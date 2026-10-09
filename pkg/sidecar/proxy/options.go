@@ -65,6 +65,7 @@ const (
 	ecMooncakePodIPFlag       = "ec-mooncake-pod-ip"
 	enableP2PPull             = "enable-p2p-pull"
 	forwardPromptTokenIDs     = "forward-prompt-token-ids"
+	nixlPushMode              = "nixl-push-mode"
 	enableSSRFProtection      = "enable-ssrf-protection"
 	enablePrefillerSampling   = "enable-prefiller-sampling"
 	enableTLS                 = "enable-tls"
@@ -129,6 +130,7 @@ type yamlConfiguration struct {
 	EnablePrefillerSampling    *bool    `json:"enable-prefiller-sampling,omitempty"`
 	EnableP2PPull              *bool    `json:"enable-p2p-pull,omitempty"`
 	ForwardPromptTokenIDs      *bool    `json:"forward-prompt-token-ids,omitempty"`
+	NIXLPushMode               *bool    `json:"nixl-push-mode,omitempty"`
 	SecureServing              *bool    `json:"secure-serving,omitempty"`
 	SecureProxy                *bool    `json:"secure-proxy,omitempty"`
 	CertPath                   string   `json:"cert-path,omitempty"`
@@ -294,6 +296,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Carry kv_transfer_params.prompt_token_ids onto prefill and decode requests. Only enable behind a gateway running the forward-prompt-token-ids EPP plugin.")
 	fs.BoolVar(&opts.EnableP2PPull, enableP2PPull, opts.EnableP2PPull,
 		"declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXL, i.e. engines run MultiConnector(NixlConnector + OffloadingConnector). Rejected with any other --kv-connector; offloading provides the tier natively without this flag.")
+	fs.BoolVar(&opts.NIXLPushMode, nixlPushMode, opts.NIXLPushMode,
+		"declare that the engines run vLLM's NixlPushConnector. Requires --kv-connector=nixlv2; rejected with MoRI-IO WRITE-mode or Wide-EP settings.")
 	fs.BoolVar(&opts.SecureServing, secureServing, opts.SecureServing, "Serve the listener over TLS.")
 	fs.BoolVar(&opts.SecureServing, secureProxy, opts.SecureServing, "Deprecated: use --secure-serving instead.")
 	_ = fs.MarkDeprecated(secureProxy, "use --secure-serving instead")
@@ -697,6 +701,14 @@ func (opts *Options) Validate() error {
 		return fmt.Errorf("--enable-p2p-pull requires --kv-connector=%s (got %q)", constants.KVConnectorNIXLV2, opts.KVConnector)
 	}
 
+	if opts.NIXLPushMode && opts.KVConnector != constants.KVConnectorNIXLV2 {
+		return fmt.Errorf("--nixl-push-mode requires --kv-connector=%s (got %q)", constants.KVConnectorNIXLV2, opts.KVConnector)
+	}
+	// The --moriio-* flags configure engines that run MoRIIOConnector.
+	if opts.NIXLPushMode && opts.hasMoRIIOFlagsSet() {
+		return errors.New("--nixl-push-mode cannot be combined with MoRI-IO WRITE-mode or Wide-EP settings")
+	}
+
 	// Validate SSRF protection requirements
 	if opts.EnableSSRFProtection {
 		if opts.InferencePoolNamespace == "" || opts.InferencePoolName == "" {
@@ -812,6 +824,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	}
 	if cfg.ForwardPromptTokenIDs != nil && !opts.isFlagSet(forwardPromptTokenIDs) {
 		opts.ForwardPromptTokenIDs = *cfg.ForwardPromptTokenIDs
+	}
+	if cfg.NIXLPushMode != nil && !opts.isFlagSet(nixlPushMode) {
+		opts.NIXLPushMode = *cfg.NIXLPushMode
 	}
 
 	if !opts.isSecureServingFlagSet() {

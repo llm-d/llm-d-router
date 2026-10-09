@@ -2122,3 +2122,57 @@ func TestVLLMGRPCEncodedPathRedirectOverH2C(t *testing.T) {
 	}
 	assert.Empty(t, decodeSrv.Calls())
 }
+
+// sendVLLMGRPCNIXLPushRequest sends one unary Generate request through a
+// sidecar in NIXL push mode whose prefill engine answers with prefillKV, and
+// returns the recorded prefill and decode calls.
+func sendVLLMGRPCNIXLPushRequest(t *testing.T, prefillKV map[string]any) (grpctest.VLLMCall, grpctest.VLLMCall) {
+	t.Helper()
+	prefillSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			return []*vllmpb.GenerateResponse{makePrefillFinishResponse(t, prefillKV, nil, 0)}, nil
+		},
+	})
+	decodeSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	decodeURL, err := url.Parse(decodeSrv.URL())
+	require.NoError(t, err)
+
+	sidecarAddr := startCustomSidecar(t, Config{
+		Port:         "0",
+		DecoderURL:   decodeURL,
+		KVConnector:  constants.KVConnectorNIXLV2,
+		NIXLPushMode: true,
+	}, nil)
+	client := newVLLMGRPCClient(t, sidecarAddr)
+	callCtx := metadata.AppendToOutgoingContext(t.Context(), routing.PrefillEndpointHeader, prefillSrv.Addr())
+	_, err = client.Generate(callCtx, &vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
+	})
+	require.NoError(t, err)
+
+	pCalls, dCalls := prefillSrv.Calls(), decodeSrv.Calls()
+	require.Len(t, pCalls, 1)
+	require.Len(t, dCalls, 1)
+	return pCalls[0], dCalls[0]
+}
+
+// The vLLM gRPC NIXLv2 path shares the serial dispatch of the HTTP path, so
+// NIXL push mode sets the same transfer_id on its prefill and decode requests.
+func TestVLLMGRPCNIXLV2PushModeTransferID(t *testing.T) {
+	prefillCall, decodeCall := sendVLLMGRPCNIXLPushRequest(t, map[string]any{
+		reqcommon.FieldDoRemotePrefill: true,
+		reqcommon.FieldDoRemoteDecode:  false,
+		reqcommon.FieldRemoteEngineID:  "nixl-eng-1",
+		reqcommon.FieldRemoteBlockIDs:  []any{7, 8},
+		reqcommon.FieldRemoteHost:      "10.9.0.1",
+		reqcommon.FieldRemotePort:      5555,
+	})
+
+	transferID, ok := prefillCall.Request.GetKv().GetKvTransferParams().AsMap()[requestFieldTransferID].(string)
+	require.True(t, ok)
+	assert.Regexp(t, `^xfer-[0-9a-f-]{36}$`, transferID)
+	decodeKV := decodeCall.Request.GetKv().GetKvTransferParams().AsMap()
+	assert.Equal(t, transferID, decodeKV[requestFieldTransferID])
+	assert.Equal(t, "nixl-eng-1", decodeKV[reqcommon.FieldRemoteEngineID])
+}
