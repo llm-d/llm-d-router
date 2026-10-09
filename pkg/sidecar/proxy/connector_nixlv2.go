@@ -437,6 +437,10 @@ retryLoop:
 		return
 	}
 
+	if s.config.NIXLPushMode {
+		s.storeNIXLPushIdentity(ctx, prefillPodHostPort, pKVTransferParams)
+	}
+
 	dCtx, decodeSpan := tracer.Start(ctx, "decode",
 		trace.WithSpanKind(trace.SpanKindInternal),
 	)

@@ -2125,8 +2125,9 @@ func TestVLLMGRPCEncodedPathRedirectOverH2C(t *testing.T) {
 
 // sendVLLMGRPCNIXLPushRequest sends one unary Generate request through a
 // sidecar in NIXL push mode whose prefill engine answers with prefillKV, and
-// returns the recorded prefill and decode calls.
-func sendVLLMGRPCNIXLPushRequest(t *testing.T, prefillKV map[string]any) (grpctest.VLLMCall, grpctest.VLLMCall) {
+// returns the recorded prefill and decode calls. A non-nil customize gets the
+// started sidecar and the prefill engine's host:port before the request.
+func sendVLLMGRPCNIXLPushRequest(t *testing.T, prefillKV map[string]any, customize func(s *Server, prefillHostPort string)) (grpctest.VLLMCall, grpctest.VLLMCall) {
 	t.Helper()
 	prefillSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
 		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
@@ -2142,7 +2143,11 @@ func sendVLLMGRPCNIXLPushRequest(t *testing.T, prefillKV map[string]any) (grpcte
 		DecoderURL:   decodeURL,
 		KVConnector:  constants.KVConnectorNIXLV2,
 		NIXLPushMode: true,
-	}, nil)
+	}, func(s *Server) {
+		if customize != nil {
+			customize(s, prefillSrv.Addr())
+		}
+	})
 	client := newVLLMGRPCClient(t, sidecarAddr)
 	callCtx := metadata.AppendToOutgoingContext(t.Context(), routing.PrefillEndpointHeader, prefillSrv.Addr())
 	_, err = client.Generate(callCtx, &vllmpb.GenerateRequest{
@@ -2167,7 +2172,7 @@ func TestVLLMGRPCNIXLV2PushModeTransferID(t *testing.T) {
 		reqcommon.FieldRemoteBlockIDs:  []any{7, 8},
 		reqcommon.FieldRemoteHost:      "10.9.0.1",
 		reqcommon.FieldRemotePort:      5555,
-	})
+	}, nil)
 
 	transferID, ok := prefillCall.Request.GetKv().GetKvTransferParams().AsMap()[requestFieldTransferID].(string)
 	require.True(t, ok)
@@ -2175,4 +2180,34 @@ func TestVLLMGRPCNIXLV2PushModeTransferID(t *testing.T) {
 	decodeKV := decodeCall.Request.GetKv().GetKvTransferParams().AsMap()
 	assert.Equal(t, transferID, decodeKV[requestFieldTransferID])
 	assert.Equal(t, "nixl-eng-1", decodeKV[reqcommon.FieldRemoteEngineID])
+}
+
+// testVLLMGRPCNIXLPushPrefillKV is the kv_transfer_params of a gRPC prefill
+// answer from vLLM's NixlPushConnector that carries
+// testNIXLPushIdentity("prefill-engine").
+func testVLLMGRPCNIXLPushPrefillKV() map[string]any {
+	return map[string]any{
+		reqcommon.FieldDoRemotePrefill: true,
+		reqcommon.FieldDoRemoteDecode:  false,
+		reqcommon.FieldRemoteEngineID:  "prefill-engine",
+		reqcommon.FieldRemoteBlockIDs:  []any{7, 8},
+		reqcommon.FieldRemoteHost:      testPrefillHostIP1,
+		reqcommon.FieldRemotePort:      5600,
+		requestFieldTPSize:             2,
+		requestFieldTransferMode:       nixlTransferModePush,
+	}
+}
+
+// The vLLM gRPC NIXLv2 path caches the NIXL push identity of a prefill answer,
+// as the HTTP path does.
+func TestVLLMGRPCNIXLV2PushModeCachesIdentity(t *testing.T) {
+	var sidecar *Server
+	var prefillHostPort string
+	sendVLLMGRPCNIXLPushRequest(t, testVLLMGRPCNIXLPushPrefillKV(), func(s *Server, hostPort string) {
+		sidecar, prefillHostPort = s, hostPort
+	})
+
+	identity, ok := sidecar.nixlPushIdentities.get(prefillHostPort)
+	require.True(t, ok)
+	assert.Equal(t, testNIXLPushIdentity("prefill-engine"), identity)
 }
