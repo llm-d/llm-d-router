@@ -537,6 +537,10 @@ func requestIDFor(r *http.Request) (string, error) {
 	return reqUUID.String(), nil
 }
 
+func newTransferID() string {
+	return "xfer-" + newUUID()
+}
+
 // isHTTPError returns true if the status code indicates an error (not in the 2xx range).
 func isHTTPError(statusCode int) bool {
 	return statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices

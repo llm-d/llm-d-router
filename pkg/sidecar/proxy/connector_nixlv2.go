@@ -362,6 +362,12 @@ func (s *Server) runNIXLV2Serial(
 	}
 
 	prefillKV := s.buildNIXLV2SerialPrefillKVParams(ctx, transferKey, globalDPRank, source)
+	// transfer_id of the current prefill attempt in NIXL push mode, else empty.
+	var pushTransferID string
+	if s.config.NIXLPushMode {
+		pushTransferID = newTransferID()
+		prefillKV[requestFieldTransferID] = pushTransferID
+	}
 	setPrefillReq, pbodyLen, observePrefillSpan, ok := leg.preparePrefill(w, r, uuidStr, prefillKV)
 	if !ok {
 		prefillSpan.End()
@@ -417,6 +423,17 @@ retryLoop:
 		case <-time.After(s.config.PrefillRetryBackoff):
 		case <-preq.Context().Done():
 			break retryLoop
+		}
+
+		// A failed attempt may still finish on P, so each attempt gets its own
+		// transfer_id and D pairs only with the attempt that succeeded.
+		if pushTransferID != "" {
+			pushTransferID = newTransferID()
+			prefillKV[requestFieldTransferID] = pushTransferID
+			if setPrefillReq, _, _, ok = leg.preparePrefill(w, r, uuidStr, prefillKV); !ok {
+				prefillSpan.End()
+				return
+			}
 		}
 	}
 
@@ -480,6 +497,10 @@ retryLoop:
 	}
 	if decodeLocalRank != "" {
 		dreq.Header.Set(routing.DataParallelRankHeader, decodeLocalRank)
+	}
+	// P's response carries no transfer_id.
+	if dKVParams, ok := pKVTransferParams.(map[string]any); ok && pushTransferID != "" {
+		dKVParams[requestFieldTransferID] = pushTransferID
 	}
 
 	wrapDecodeWriter, observeDecodeSpan, dispatchDecode, dbodyLen, ok := leg.prepareDecode(w, r, dreq, uuidStr, pKVTransferParams)
