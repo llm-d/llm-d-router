@@ -69,6 +69,7 @@ const (
 	enableP2PPull             = "enable-p2p-pull"
 	forwardPromptTokenIDs     = "forward-prompt-token-ids"
 	nixlPushMode              = "nixl-push-mode"
+	nixlPushPrefillTimeout    = "nixl-push-prefill-timeout"
 	enableSSRFProtection      = "enable-ssrf-protection"
 	enablePrefillerSampling   = "enable-prefiller-sampling"
 	enableTLS                 = "enable-tls"
@@ -116,6 +117,9 @@ const (
 	// token, so it normally resolves well within this window.
 	defaultMoRIIOParallelDecodeWaitTimeout = 30 * time.Second
 
+	// Default of Config.NIXLPushPrefillTimeout.
+	defaultNIXLPushPrefillTimeout = 120 * time.Second
+
 	// TLS stages
 	prefillStage = "prefiller"
 	decodeStage  = "decoder"
@@ -138,6 +142,7 @@ type yamlConfiguration struct {
 	EnableP2PPull              *bool    `json:"enable-p2p-pull,omitempty"`
 	ForwardPromptTokenIDs      *bool    `json:"forward-prompt-token-ids,omitempty"`
 	NIXLPushMode               *bool    `json:"nixl-push-mode,omitempty"`
+	NIXLPushPrefillTimeout     string   `json:"nixl-push-prefill-timeout,omitempty"`
 	SecureServing              *bool    `json:"secure-serving,omitempty"`
 	SecureProxy                *bool    `json:"secure-proxy,omitempty"`
 	CertPath                   string   `json:"cert-path,omitempty"`
@@ -252,6 +257,7 @@ func NewOptions() *Options {
 			MaxIdleConnsPerHost:     defaultMaxIdleConnsPerHost,
 			PrefillMaxRetries:       0,
 			PrefillRetryBackoff:     200 * time.Millisecond,
+			NIXLPushPrefillTimeout:  defaultNIXLPushPrefillTimeout,
 			MooncakeBootstrapPort:   mooncakeBootstrapPort,
 			ECMooncakePort:          ecMooncakePort,
 			ECMooncakePodIP:         os.Getenv("POD_IP"),
@@ -317,6 +323,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXL, i.e. engines run MultiConnector(NixlConnector + OffloadingConnector). Rejected with any other --kv-connector; offloading provides the tier natively without this flag.")
 	fs.BoolVar(&opts.NIXLPushMode, nixlPushMode, opts.NIXLPushMode,
 		"declare that the engines run vLLM's NixlPushConnector. Requires --kv-connector=nixlv2; rejected with MoRI-IO WRITE-mode or Wide-EP settings.")
+	fs.DurationVar(&opts.NIXLPushPrefillTimeout, nixlPushPrefillTimeout, opts.NIXLPushPrefillTimeout,
+		"how long a NIXL push dispatch that sends the prefill and decode requests at once waits for the prefill response before it cancels both requests and answers 504. Only used with --nixl-push-mode.")
 	fs.BoolVar(&opts.SecureServing, secureServing, opts.SecureServing, "Serve the listener over TLS.")
 	fs.BoolVar(&opts.SecureServing, secureProxy, opts.SecureServing, "Deprecated: use --secure-serving instead.")
 	_ = fs.MarkDeprecated(secureProxy, "use --secure-serving instead")
@@ -759,6 +767,9 @@ func (opts *Options) Validate() error {
 	if opts.NIXLPushMode && opts.hasMoRIIOFlagsSet() {
 		return errors.New("--nixl-push-mode cannot be combined with MoRI-IO WRITE-mode or Wide-EP settings")
 	}
+	if opts.NIXLPushPrefillTimeout < 0 {
+		return fmt.Errorf("--nixl-push-prefill-timeout must be a non-negative duration (0 uses the default), got %v", opts.NIXLPushPrefillTimeout)
+	}
 
 	// Validate SSRF protection requirements
 	if opts.EnableSSRFProtection {
@@ -981,6 +992,15 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 				decodeHeaderTimeout, cfg.DecodeHeaderTimeout, err, opts.DecodeHeaderTimeout)
 		} else {
 			opts.DecodeHeaderTimeout = d
+		}
+	}
+	if cfg.NIXLPushPrefillTimeout != "" && !opts.isFlagSet(nixlPushPrefillTimeout) {
+		d, err := time.ParseDuration(cfg.NIXLPushPrefillTimeout)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
+				nixlPushPrefillTimeout, cfg.NIXLPushPrefillTimeout, err, opts.NIXLPushPrefillTimeout)
+		} else {
+			opts.NIXLPushPrefillTimeout = d
 		}
 	}
 	if cfg.DecodeChunkSize != 0 && !opts.isFlagSet(decodeChunkSize) {
