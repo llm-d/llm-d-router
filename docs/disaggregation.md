@@ -929,8 +929,71 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 | `ec-mooncake` | `--ec-mooncake-pod-ip` | `POD_IP` | — | Address of the local decoder as encoder pods reach it, named to the encoders as the EC consumer when a request has no prefiller. |
 | `sglang` | — | `SGLANG_BOOTSTRAP_PORT` | `8998` | Port used for the SGLang bootstrap endpoint on prefill pods. |
 | `nixlv2` | `--enable-p2p-pull` | — | `false` | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag. |
-| `nixlv2` | `--nixl-push-mode` | — | `false` | Declare that the engines run vLLM's `NixlPushConnector`, in which the prefill pod writes KV into the decode pod. Both the prefill and the decode pods must run it. The sidecar sets the same `transfer_id` in the `kv_transfer_params` of the prefill and decode requests so vLLM pairs the two requests by it. Pairing by `transfer_id` needs a vLLM version that includes [PR #59758](https://github.com/vllm-project/vllm/pull/59758); older versions ignore the field and pair the requests by request ID. Rejected at startup with any other connector. Also rejected with MoRI-IO WRITE-mode or Wide-EP settings. |
+| `nixlv2` | `--nixl-push-mode` | — | `false` | Declare that the engines run vLLM's `NixlPushConnector`. See [NIXL Push Mode](#nixl-push-mode). Rejected at startup with any other connector. Also rejected with MoRI-IO WRITE-mode or Wide-EP settings. |
+| `nixlv2` | `--nixl-push-prefill-timeout` | — | `120s` | How long a NIXL push dispatch that sends the prefill and decode requests at once waits for the prefill response before it cancels both requests and answers `504`. `0` uses the default. `--prefill-timeout` does not apply to that prefill request, only to the serial attempts after it. Only used with `--nixl-push-mode`. |
 | `nixlv2` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
+
+### NIXL Push Mode
+
+With `--nixl-push-mode` the engines run vLLM's `NixlPushConnector`, in which the prefill pod
+writes the KV cache into blocks that the decode pod registered for the request. When the sidecar
+knows the NIXL push identity of the prefill endpoint, it sends the prefill and decode requests at
+the same time. The decode pod then registers its blocks while the prefill runs, so the prefill pod
+can write the KV as soon as the prefill finishes. The identity is the part of the
+`kv_transfer_params` in a prefill response that is the same for every request to the endpoint:
+`remote_engine_id`, `remote_host`, `remote_port`, `tp_size`, `pp_size` and `dcp_size`. A response
+carries an identity only when its `transfer_mode` is `push`. Without it the sidecar sends the decode
+request after the prefill response, as in pull mode.
+
+The sidecar learns the identity of each prefill endpoint from its responses:
+
+- A request to an endpoint without a cached identity runs serially. The sidecar caches the identity
+  of the prefill response under the endpoint's `host:port`, so later requests to that endpoint run
+  in parallel.
+- Every successful prefill response refreshes the cached identity. A response without one removes
+  it. The first such response also logs a warning, since it points at a prefill pod that does not
+  run `NixlPushConnector` on vLLM v0.28.0 or newer.
+- When a prefill response does not carry the identity the decode request was built from, the
+  sidecar cancels the decode request and sends it again with the `kv_transfer_params` of the
+  prefill response.
+- A failed parallel dispatch drops the cached identity, so the next request to that endpoint runs
+  serially.
+
+When the prefill request of a parallel dispatch answers `502`, `503` or `504` and
+`--prefill-max-retries` allows another attempt, the sidecar cancels the decode request, keeps the
+cached identity and retries on the serial path. Chunked decode (`--decode-chunk-size`) applies on
+the serial path only; a parallel dispatch sends its decode request as one request, as in MoRI-IO
+WRITE mode. In both modes the usage of the decode response reports the cached tokens of the prefill
+response. Requests on the vLLM gRPC path (`vllm.Inference`) carry the `transfer_id` and refresh the
+cached identity, but always run serially. The sidecar reports the dispatches and the identity cache
+events in the `llm_d_disagg_sidecar_nixl_push_*` metrics; see [Metrics](metrics.md#nixl-push).
+
+Requirements:
+
+- Both the prefill and the decode pods run `NixlPushConnector`.
+- vLLM v0.28.0 or newer. Older versions do not set `transfer_mode` in the prefill response, so the
+  sidecar caches no identity and every request runs serially. They also lack the fix for KV
+  corruption on partial prefix cache hits ([vLLM PR #48758](https://github.com/vllm-project/vllm/pull/48758)).
+- The sidecar sets the same `transfer_id` in the `kv_transfer_params` of the prefill and decode
+  requests, with a new one for every prefill attempt, so vLLM pairs the two requests by it. Pairing
+  by `transfer_id` needs a vLLM version that includes
+  [vLLM PR #59758](https://github.com/vllm-project/vllm/pull/59758); older versions ignore the
+  field and pair the requests by request ID.
+- With data parallelism, every rank needs its own HTTP port, for example with vLLM's
+  `--data-parallel-multi-port-external-lb`. Behind one HTTP port for all ranks the identity changes
+  with the rank that serves each request, so most parallel dispatches send their decode request
+  twice. `llm_d_disagg_sidecar_nixl_push_identity_mismatches_total` counts them.
+
+vLLM tracks the reliability of push mode in
+[vLLM issue #48633](https://github.com/vllm-project/vllm/issues/48633). A decode request that is
+cancelled after it registered its blocks frees them while the prefill pod can still write KV into
+them (C1). A parallel dispatch registers the decode request while the prefill runs, so a
+cancellation during the prefill, for example on a client disconnect or on
+`--nixl-push-prefill-timeout`, falls into this window. A decode request whose prefill pod died can
+hang for up to 480 seconds by default without failing cleanly (L1). In vLLM versions without
+[vLLM PR #53244](https://github.com/vllm-project/vllm/pull/53244), push heartbeats do not renew the
+KV lease of the prefill pod (30 seconds by default), so a decode pod that registers its blocks
+later than that after the prefill finished can lose the KV.
 
 ---
 

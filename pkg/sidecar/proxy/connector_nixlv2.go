@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/metrics"
 )
 
 // MoRI-IO WRITE-mode kv_transfer_params fields, populated by the sidecar
@@ -291,11 +292,12 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 	// A cached NIXL push identity tells the decode request everything it needs
 	// about the prefill pod, so both requests can go out at once instead of one
 	// after the other.
-	if identity, parallel := s.nixlPushParallelIdentity(prefillPodHostPort); parallel {
+	if identity, parallel := s.nixlPushParallelIdentity(r.Context(), prefillPodHostPort); parallel {
 		prefillStart := time.Now()
 		if s.runNIXLV2PushParallel(w, r, uuidStr, prefillPodHostPort, source, identity, leg) {
 			return
 		}
+		recordNIXLPushDispatch(r.Context(), metrics.NIXLPushReasonPrefillRetry)
 		// The parallel dispatch counts as the first prefill attempt, for
 		// --prefill-max-retries and for the prefill duration.
 		s.runNIXLV2SerialFrom(w, r, uuidStr, prefillPodHostPort, source, leg, 1, prefillStart)
@@ -1334,7 +1336,8 @@ const nixlPushPrefillTimeoutMessage = "prefill did not respond within the NIXL p
 
 // nixlPushParallelIdentity returns the cached NIXL push identity of the
 // prefill endpoint when the request can send its prefill and decode requests
-// at once. On a cache miss the serial path runs and learns the identity.
+// at once. On a cache miss the serial path runs and learns the identity. In
+// NIXL push mode it records the reason for the dispatch mode.
 //
 // The identity belongs to the vLLM engine that answered. An endpoint with
 // several data-parallel ranks behind one HTTP port answers from a different
@@ -1342,11 +1345,25 @@ const nixlPushPrefillTimeoutMessage = "prefill did not respond within the NIXL p
 // is sent again.
 // TODO: key the identity by data-parallel rank and pin the prefill request to
 // it with x-data-parallel-rank, once ranks behind one endpoint can be routed to.
-func (s *Server) nixlPushParallelIdentity(prefillPodHostPort string) (nixlPushIdentity, bool) {
+func (s *Server) nixlPushParallelIdentity(ctx context.Context, prefillPodHostPort string) (nixlPushIdentity, bool) {
 	if !s.config.NIXLPushMode {
 		return nixlPushIdentity{}, false
 	}
-	return s.nixlPushIdentities.get(prefillPodHostPort)
+	identity, ok := s.nixlPushIdentities.get(prefillPodHostPort)
+	if !ok {
+		recordNIXLPushDispatch(ctx, metrics.NIXLPushReasonCacheMiss)
+		return nixlPushIdentity{}, false
+	}
+	recordNIXLPushDispatch(ctx, metrics.NIXLPushReasonCacheHit)
+	return identity, true
+}
+
+// recordNIXLPushDispatch counts a NIXL push dispatch and sets its reason on the
+// request span, where the reason of a later dispatch of the same request
+// replaces it.
+func recordNIXLPushDispatch(ctx context.Context, reason string) {
+	metrics.RecordNIXLPushDispatch(reason)
+	trace.SpanFromContext(ctx).SetAttributes(semconv.LLMDPDProxyNIXLPushDispatchReason(reason))
 }
 
 // nixlPushDecodeKVParams returns the kv_transfer_params of a decode request
@@ -1446,6 +1463,7 @@ func (p *nixlPushParallel) mustResendDecode(ctx context.Context, pw *bufferedRes
 		return false
 	}
 	p.resendWith = prefillerResponse
+	metrics.RecordNIXLPushIdentityMismatch()
 	log.FromContext(ctx).Info("concurrent-dispatch: prefill response does not carry the NIXL push identity decode was given; sending decode again",
 		"request_id", p.uuidStr, "target", p.prefillPodHostPort)
 	return true
@@ -1471,13 +1489,15 @@ func (p *nixlPushParallel) retryPrefill(pw *bufferedResponseWriter) bool {
 	return pw != nil && p.leg.shouldRetryPrefill(pw) && p.s.config.PrefillMaxRetries > 0
 }
 
-// finish drops the cached identity after a failed dispatch. A stale identity
-// can cause the failure, so the next request to this endpoint runs serially
-// and learns the identity again. A client that went away says nothing about the
-// identity.
+// finish drops the cached identity after a failed dispatch and records on the
+// request span whether decode was sent again. A stale identity can cause the
+// failure, so the next request to this endpoint runs serially and learns the
+// identity again. A client that went away says nothing about the identity.
 func (p *nixlPushParallel) finish(ctx context.Context, failed bool) {
 	if failed && ctx.Err() == nil && p.s.nixlPushIdentities.dropIfMatches(p.prefillPodHostPort, p.identity) {
+		metrics.RecordNIXLPushIdentityDrop()
 		log.FromContext(ctx).V(logging.TRACE).Info("dropped NIXL push identity",
 			"target", p.prefillPodHostPort, "request_id", p.uuidStr)
 	}
+	trace.SpanFromContext(ctx).SetAttributes(semconv.LLMDPDProxyNIXLPushIdentityMismatch(p.resendWith != nil))
 }
