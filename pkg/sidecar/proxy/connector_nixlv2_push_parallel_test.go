@@ -19,6 +19,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,7 +39,20 @@ import (
 const (
 	testNIXLPushEngineID  = "prefill-engine"
 	testNIXLPushRequestID = "00000000-0000-0000-0000-000000000003"
+	// Cached tokens of the prefill responses; the mock decode engine reports
+	// another number.
+	testNIXLPushCachedTokens = 7
 )
+
+const streamingChatCompletionsRequestBody = `{
+				"model": "Qwen/Qwen2-0.5B",
+				"messages": [
+				  {"role": "user", "content": "Hello"}
+				],
+				"max_tokens": 50,
+				"stream": true,
+				"stream_options": {"include_usage": true}
+			}`
 
 // startNIXLPushParallelProxy runs startParallelCommitProxy in NIXL push mode
 // with testNIXLPushIdentity cached for the prefill endpoint, so every request
@@ -63,7 +77,7 @@ func nixlPushPrefillAnswer(engineID string) string {
 }
 
 // nixlPushPrefillAnswerWith is a prefill response of vLLM's NixlPushConnector
-// that carries identity.
+// that carries identity and reports testNIXLPushCachedTokens cached tokens.
 func nixlPushPrefillAnswerWith(identity nixlPushIdentity) string {
 	kv := identity.kvTransferParams()
 	kv[requestFieldTransferMode] = nixlTransferModePush
@@ -77,7 +91,12 @@ func nixlPrefillAnswerWith(kv map[string]any) string {
 	kv[reqcommon.FieldDoRemoteDecode] = false
 	kv[reqcommon.FieldRemoteBlockIDs] = []int{1, 2, 3}
 	kv[reqcommon.FieldRemoteRequestID] = "cmpl-prefill"
-	answer, err := json.Marshal(map[string]any{reqcommon.FieldKVTransferParams: kv})
+	answer, err := json.Marshal(map[string]any{
+		reqcommon.FieldKVTransferParams: kv,
+		reqcommon.FieldUsage: map[string]any{
+			reqcommon.FieldPromptTokensDetails: map[string]any{reqcommon.FieldCachedTokens: testNIXLPushCachedTokens},
+		},
+	})
 	Expect(err).ToNot(HaveOccurred())
 	return string(answer)
 }
@@ -131,11 +150,12 @@ func newNIXLPushMocks() (prefill, decode *mock.ChatCompletionHandler) {
 // that is sent again.
 const resentDecodeBody = `{"id":"resent-decode","choices":[]}`
 
-// staleThenResentDecode stands in for a decode engine whose first request names
-// an engine that does not run the prefill. It sends the kv_transfer_params of
-// every request to kvParams. The first request writes the start of a response,
-// closes arrived and blocks until it is cancelled, which closes cancelled, or
-// until stop is closed. Later requests get resentDecodeBody.
+// staleThenResentDecode stands in for a decode engine whose first request is
+// cancelled and sent again, as when it names an engine that does not run the
+// prefill. It sends the kv_transfer_params of every request to kvParams. The
+// first request writes the start of a response, closes arrived and blocks until
+// it is cancelled, which closes cancelled, or until stop is closed. Later
+// requests get resentDecodeBody.
 func staleThenResentDecode(arrived, cancelled, stop chan struct{}, kvParams chan<- map[string]any) http.Handler {
 	var requests atomic.Int32
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -250,7 +270,9 @@ var _ = Describe("NIXL Connector (v2) NIXL push parallel dispatch", func() {
 
 	It("returns the prefill error, cancels decode and drops the cached identity when prefill fails", func() {
 		decodeArrived, decodeCancelled, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var prefillRequests atomic.Int32
 		prefill := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			prefillRequests.Add(1)
 			select {
 			case <-decodeArrived:
 			case <-stop:
@@ -259,7 +281,9 @@ var _ = Describe("NIXL Connector (v2) NIXL push parallel dispatch", func() {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"prefill boom"}`))
 		})
-		env := startNIXLPushParallelProxy(prefill, blockUntilCancelled(decodeArrived, decodeCancelled, stop), nil)
+		// A status that is not retryable is returned although retries are left.
+		env := startNIXLPushParallelProxy(prefill, blockUntilCancelled(decodeArrived, decodeCancelled, stop),
+			func(cfg *Config) { cfg.PrefillMaxRetries = 2 })
 		// Runs before the backends close, so blocked handlers return.
 		DeferCleanup(func() { close(stop) })
 
@@ -267,6 +291,7 @@ var _ = Describe("NIXL Connector (v2) NIXL push parallel dispatch", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(status).To(Equal(http.StatusInternalServerError))
 		Expect(body).To(ContainSubstring("prefill boom"))
+		Expect(prefillRequests.Load()).To(BeEquivalentTo(1))
 		Eventually(decodeCancelled).Should(BeClosed())
 		expectDropped(env)
 	})
@@ -424,5 +449,119 @@ var _ = Describe("NIXL Connector (v2) NIXL push parallel dispatch", func() {
 		Expect(status).To(Equal(http.StatusInternalServerError))
 		Expect(body).To(ContainSubstring("decode boom"))
 		Eventually(prefillCancelled).Should(BeClosed())
+	})
+
+	DescribeTable("reports the cached tokens of the prefill response in the usage of the decode response",
+		func(requestBody, decodeResponseType, decodeResponse string) {
+			prefillMock, decodeMock := newNIXLPushMocks()
+			decodeMock.RawResponseType = decodeResponseType
+			decodeMock.RawResponse = decodeResponse
+			prefill, decode := overlapping(prefillMock, decodeMock)
+			env := startNIXLPushParallelProxy(prefill, decode, nil)
+
+			status, _, body, err := env.sendBody(requestBody, 10*time.Second)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(status).To(Equal(http.StatusOK), body)
+			Expect(body).To(ContainSubstring(fmt.Sprintf(`"cached_tokens":%d`, testNIXLPushCachedTokens)))
+		},
+		Entry("in a JSON response", chatCompletionsRequestBody, "", ""),
+		Entry("in a streamed response", streamingChatCompletionsRequestBody, eventStreamContentType,
+			"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"+
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49}}}\n\n"+
+				"data: [DONE]\n\n"),
+	)
+
+	DescribeTable("retries prefill on the serial path after it answers a retryable status",
+		func(prefillStatuses []int, wantAttempts, wantStatus int, wantBody string) {
+			decodeArrived, decodeCancelled, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var mu sync.Mutex
+			var transferIDs []any
+			prefill := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&request)
+				kv, _ := request[reqcommon.FieldKVTransferParams].(map[string]any)
+				mu.Lock()
+				transferIDs = append(transferIDs, kv[requestFieldTransferID])
+				attempt := len(transferIDs)
+				mu.Unlock()
+				if attempt == 1 {
+					// Fails the parallel attempt once its decode request arrived, so
+					// that request is seen cancelled.
+					select {
+					case <-decodeArrived:
+					case <-stop:
+						return
+					}
+				}
+				if attempt > len(prefillStatuses) {
+					statusHandler(http.StatusOK, nixlPushPrefillAnswer(testNIXLPushEngineID)).ServeHTTP(w, r)
+					return
+				}
+				statusHandler(prefillStatuses[attempt-1], fmt.Sprintf(`{"error":"prefill attempt %d"}`, attempt)).ServeHTTP(w, r)
+			})
+			decode := staleThenResentDecode(decodeArrived, decodeCancelled, stop, make(chan map[string]any, 4))
+			env := startNIXLPushParallelProxy(prefill, decode, func(cfg *Config) {
+				cfg.PrefillMaxRetries = 2
+				cfg.PrefillRetryBackoff = time.Millisecond
+			})
+			DeferCleanup(func() { close(stop) })
+
+			status, _, body, err := env.send(10 * time.Second)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(status).To(Equal(wantStatus))
+			Expect(body).To(Equal(wantBody))
+			Eventually(decodeCancelled).Should(BeClosed())
+
+			By("giving every prefill attempt its own transfer_id")
+			mu.Lock()
+			defer mu.Unlock()
+			Expect(transferIDs).To(HaveLen(wantAttempts))
+			seen := map[any]bool{}
+			for _, transferID := range transferIDs {
+				Expect(transferID).To(HavePrefix("xfer-"))
+				seen[transferID] = true
+			}
+			Expect(seen).To(HaveLen(wantAttempts))
+
+			By("keeping the cached identity")
+			identity, cached := cachedIdentity(env)
+			Expect(cached).To(BeTrue())
+			Expect(identity).To(Equal(testNIXLPushIdentity(testNIXLPushEngineID)))
+		},
+		Entry("and returns the response of the attempt that succeeds",
+			[]int{http.StatusServiceUnavailable}, 2, http.StatusOK, resentDecodeBody),
+		Entry("no more often than --prefill-max-retries allows",
+			[]int{http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout}, 3,
+			http.StatusGatewayTimeout, `{"error":"prefill attempt 3"}`),
+		Entry("until prefill answers a status that is not retryable",
+			[]int{http.StatusServiceUnavailable, http.StatusInternalServerError}, 2,
+			http.StatusInternalServerError, `{"error":"prefill attempt 2"}`),
+	)
+
+	// The parallel attempt builds its decode request from the client's body, so
+	// the retry must still find that body unchanged.
+	It("retries prefill with the request of the parallel attempt apart from its transfer_id", func() {
+		prefillRequests := make(chan map[string]any, 4)
+		var attempts atomic.Int32
+		prefill := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var request map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&request)
+			kv, _ := request[reqcommon.FieldKVTransferParams].(map[string]any)
+			delete(kv, requestFieldTransferID)
+			prefillRequests <- request
+			if attempts.Add(1) > 1 {
+				statusHandler(http.StatusOK, nixlPushPrefillAnswer(testNIXLPushEngineID)).ServeHTTP(w, r)
+				return
+			}
+			statusHandler(http.StatusServiceUnavailable, `{"error":"prefill overloaded"}`).ServeHTTP(w, r)
+		})
+		env := startNIXLPushParallelProxy(prefill, statusHandler(http.StatusOK, `{"choices":[]}`), func(cfg *Config) {
+			cfg.PrefillMaxRetries = 1
+			cfg.PrefillRetryBackoff = time.Millisecond
+		})
+
+		expectSent(env)
+		parallelAttempt, retry := <-prefillRequests, <-prefillRequests
+		Expect(retry).To(Equal(parallelAttempt))
 	})
 })
