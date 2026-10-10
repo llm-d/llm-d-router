@@ -134,6 +134,13 @@ func (c *nixlPushIdentityCache) put(hostPort string, identity nixlPushIdentity) 
 	c.lru.Add(hostPort, identity)
 }
 
+// remove removes the entry for hostPort.
+func (c *nixlPushIdentityCache) remove(hostPort string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lru.Remove(hostPort)
+}
+
 // dropIfMatches removes the entry for hostPort only while it holds identity,
 // so a failure seen with an older identity cannot remove a newer one. It
 // reports whether it removed the entry.
@@ -156,17 +163,26 @@ func newNIXLPushIdentityCache(size int) (*nixlPushIdentityCache, error) {
 }
 
 // storeNIXLPushIdentity caches the NIXL push identity in a prefill answer's
-// kv_transfer_params under the endpoint that answered. An answer without one
-// leaves the cache unchanged.
-func (s *Server) storeNIXLPushIdentity(ctx context.Context, prefillPodHostPort string, kvTransferParams any) {
+// kv_transfer_params under the endpoint that answered and returns it. An
+// answer without one removes the endpoint's entry.
+func (s *Server) storeNIXLPushIdentity(ctx context.Context, prefillPodHostPort string, kvTransferParams any) (nixlPushIdentity, bool) {
 	identity, ok := extractNIXLPushIdentity(kvTransferParams)
 	if !ok {
+		s.nixlPushIdentities.remove(prefillPodHostPort)
 		s.logMissingNIXLPushIdentity(ctx, prefillPodHostPort, kvTransferParams)
-		return
+		return nixlPushIdentity{}, false
 	}
 	s.nixlPushIdentities.put(prefillPodHostPort, identity)
 	log.FromContext(ctx).V(logging.TRACE).Info("stored NIXL push identity", "target", prefillPodHostPort,
 		"engine_id", identity.engineID, "remote_host", identity.host, "remote_port", identity.port)
+	return identity, true
+}
+
+// nixlPushIdentityMatches refreshes the cached identity from the prefill
+// response and reports whether the prefill ran on the engine decode was sent to.
+func (s *Server) nixlPushIdentityMatches(ctx context.Context, prefillPodHostPort string, sent nixlPushIdentity, prefillerResponse map[string]any) bool {
+	answered, ok := s.storeNIXLPushIdentity(ctx, prefillPodHostPort, prefillerResponse[reqcommon.FieldKVTransferParams])
+	return ok && answered == sent
 }
 
 // logMissingNIXLPushIdentity logs a prefill answer without a NIXL push
