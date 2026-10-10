@@ -2211,3 +2211,15 @@ func TestVLLMGRPCNIXLV2PushModeCachesIdentity(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, testNIXLPushIdentity("prefill-engine"), identity)
 }
+
+// The parallel NIXL push dispatch serves the HTTP path only, so a vLLM gRPC
+// request to a prefill endpoint with a cached identity runs serially and
+// decode gets the kv_transfer_params of the prefill answer.
+func TestVLLMGRPCNIXLV2PushModeCacheHitRunsSerially(t *testing.T) {
+	_, decodeCall := sendVLLMGRPCNIXLPushRequest(t, testVLLMGRPCNIXLPushPrefillKV(), func(s *Server, prefillHostPort string) {
+		s.nixlPushIdentities.put(prefillHostPort, testNIXLPushIdentity("prefill-engine"))
+	})
+
+	decodeKV := decodeCall.Request.GetKv().GetKvTransferParams().AsMap()
+	assert.Equal(t, []any{float64(7), float64(8)}, decodeKV[reqcommon.FieldRemoteBlockIDs])
+}

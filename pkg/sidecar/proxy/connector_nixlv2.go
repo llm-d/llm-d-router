@@ -282,12 +282,21 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 		return
 	}
 
-	s.runNIXLV2Serial(w, r, uuidStr, prefillPodHostPort, source, &httpNIXLSerialLeg{
+	leg := &httpNIXLSerialLeg{
 		s:          s,
 		body:       body,
 		apiType:    apiType,
 		toolFields: toolFields,
-	})
+	}
+	// A cached NIXL push identity tells the decode request everything it needs
+	// about the prefill pod, so both requests can go out at once instead of one
+	// after the other.
+	if identity, parallel := s.nixlPushParallelIdentity(prefillPodHostPort); parallel {
+		s.runNIXLV2PushParallel(w, r, uuidStr, prefillPodHostPort, source, identity, leg)
+		return
+	}
+
+	s.runNIXLV2Serial(w, r, uuidStr, prefillPodHostPort, source, leg)
 }
 
 func (s *Server) runNIXLV2Serial(
@@ -665,8 +674,22 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 
 	parentCtx := r.Context()
 	dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(parentCtx, uuidStr, transferID, prefillPodHostPort, source)
+	leg, ok := s.newHTTPNIXLParallelLeg(w, r, body, apiType, prefillKV, decodeKV, toolFields)
+	if !ok {
+		return
+	}
+	s.executeNIXLV2WriteParallel(w, r, uuidStr, prefillPodHostPort, dpRank, leg, nil)
+}
 
-	// Keeps the client's body intact for the decode request built below.
+// newHTTPNIXLParallelLeg encodes the prefill and decode requests of a parallel
+// dispatch from the client's body, which it leaves unchanged. On failure it
+// answers the client and reports false.
+func (s *Server) newHTTPNIXLParallelLeg(
+	w http.ResponseWriter, r *http.Request, body map[string]any, apiType reqcommon.APIType,
+	prefillKV, decodeKV map[string]any, toolFields *toolCallingRequest,
+) (*httpNIXLParallelLeg, bool) {
+	logger := log.FromContext(r.Context())
+
 	prefillRequest := maps.Clone(body)
 	// The EPP may forward the rendered prompt as kv_transfer_params.prompt_token_ids;
 	// both hops replace kv_transfer_params, so carry the IDs or both pods re-tokenize.
@@ -680,35 +703,50 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 		if err := errorJSONInvalid(w, r, err); err != nil {
 			logger.Error(err, "failed to send error response to client (concurrent-dispatch marshal P)")
 		}
-		return
+		return nil, false
 	}
 
+	decodeRequest := maps.Clone(body)
 	// Decode behind a prefiller has no ECConnector; the prefill stage consumed the encoder cache.
-	delete(body, reqcommon.FieldECTransferParams)
-	body[reqcommon.FieldKVTransferParams] = decodeKV
+	delete(decodeRequest, reqcommon.FieldECTransferParams)
+	decodeRequest[reqcommon.FieldKVTransferParams] = decodeKV
 	setPromptTokenIDs(decodeKV, promptTokenIDs)
 
-	dbody, err := json.Marshal(body)
+	dbody, err := json.Marshal(decodeRequest)
 	if err != nil {
 		if err := errorJSONInvalid(w, r, err); err != nil {
 			logger.Error(err, "failed to send error response to client (concurrent-dispatch marshal D)")
 		}
-		return
+		return nil, false
 	}
 
 	streamingEnabled, _ := body[reqcommon.FieldStream].(bool)
-	s.executeNIXLV2WriteParallel(w, r, uuidStr, prefillPodHostPort, dpRank, &httpNIXLParallelLeg{
+	return &httpNIXLParallelLeg{
 		pbody:      pbody,
 		dbody:      dbody,
 		streaming:  streamingEnabled,
 		toolFields: toolFields,
-	})
+	}, true
+}
+
+// nixlParallelHooks adds steps to executeNIXLV2WriteParallel. MoRI-IO WRITE
+// mode passes nil.
+type nixlParallelHooks interface {
+	// waitTimeout bounds the wait for prefill's outcome. message answers the
+	// client with a 504 when it runs out.
+	waitTimeout() (timeout time.Duration, message string)
+	// prefillSucceeded is called with a successful prefill response before
+	// decode's response is committed.
+	prefillSucceeded(ctx context.Context, pw *bufferedResponseWriter)
+	// finish runs once the dispatch has answered the client. failed reports a
+	// prefill failure relayed to the client, a timeout or a failed decode.
+	finish(ctx context.Context, failed bool)
 }
 
 func (s *Server) executeNIXLV2WriteParallel(
 	w http.ResponseWriter, r *http.Request,
 	uuidStr, prefillPodHostPort string, dpRank int,
-	leg nixlParallelLeg,
+	leg nixlParallelLeg, hooks nixlParallelHooks,
 ) {
 	logger := log.FromContext(r.Context())
 	tracer := tracing.Tracer()
@@ -867,6 +905,10 @@ func (s *Server) executeNIXLV2WriteParallel(
 	if waitTimeout <= 0 {
 		waitTimeout = defaultMoRIIOParallelDecodeWaitTimeout
 	}
+	timeoutMessage := "decode aborted: prefill did not complete within the MoRI-IO parallel-dispatch KV-wait timeout"
+	if hooks != nil {
+		waitTimeout, timeoutMessage = hooks.waitTimeout()
+	}
 	timer := time.NewTimer(waitTimeout)
 	defer timer.Stop()
 
@@ -875,6 +917,8 @@ func (s *Server) executeNIXLV2WriteParallel(
 	clientResponded := false
 	// Set when the KV-wait timer fired; decode then ran for the full timeout.
 	decodeTimedOut := false
+	// Set when prefill failed or timed out or when decode failed.
+	dispatchFailed := false
 
 	for decodeFinished := decodeDone; ; {
 		select {
@@ -892,6 +936,9 @@ func (s *Server) executeNIXLV2WriteParallel(
 			<-prefillDone
 		case <-prefillDone:
 			if prefillResp != nil && !prefillFailed {
+				if hooks != nil {
+					hooks.prefillSucceeded(parentCtx, prefillResp)
+				}
 				decodeWriter, finalize := leg.decodeWriter(w, dreq, uuidStr, prefillResp)
 				finalizeDecodeWriter = finalize
 				if !dcw.commit(decodeWriter) {
@@ -904,6 +951,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 			cancel()
 			dcw.abort()
 			observeStageError(r.Context(), routing.StagePrefill)
+			dispatchFailed = true
 			clientResponded = true
 			leg.relayPrefillFailure(w, r, uuidStr, prefillResp, prefillErr)
 		case <-timer.C:
@@ -915,10 +963,11 @@ func (s *Server) executeNIXLV2WriteParallel(
 			// prefill may still come back 2xx if it completed as the timer fired.
 			observeStageError(r.Context(), routing.StagePrefill)
 			decodeTimedOut = true
+			dispatchFailed = true
 			logger.Error(nil, "concurrent-dispatch: prefill did not complete within KV-wait timeout; aborting",
 				"request_id", uuidStr, "timeout", waitTimeout.String())
 			clientResponded = true
-			if writeErr := sendError(w, r, http.StatusGatewayTimeout, "decode aborted: prefill did not complete within the MoRI-IO parallel-dispatch KV-wait timeout"); writeErr != nil {
+			if writeErr := sendError(w, r, http.StatusGatewayTimeout, timeoutMessage); writeErr != nil {
 				logger.Error(writeErr, "failed to send timeout error to client (concurrent-dispatch)")
 			}
 			<-prefillDone // let the cancelled prefill goroutine finish to avoid a leak
@@ -950,9 +999,13 @@ func (s *Server) executeNIXLV2WriteParallel(
 		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
 		if decodeAborted.Load() || dcw.failed() || finalizeErr != nil {
 			observeStageError(r.Context(), routing.StageDecode)
+			dispatchFailed = true
 		}
 	} else if decodeTimedOut {
 		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
+	}
+	if hooks != nil {
+		hooks.finish(parentCtx, dispatchFailed)
 	}
 
 	if currentSpan := trace.SpanFromContext(parentCtx); currentSpan.SpanContext().IsValid() {
@@ -1173,4 +1226,102 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 		}
 	}
 	return dpRank, prefillKV, decodeKV
+}
+
+// nixlPushPrefillTimeoutMessage answers a parallel NIXL push dispatch that ran
+// into --nixl-push-prefill-timeout.
+const nixlPushPrefillTimeoutMessage = "prefill did not respond within the NIXL push prefill timeout"
+
+// nixlPushParallelIdentity returns the cached NIXL push identity of the
+// prefill endpoint when the request can send its prefill and decode requests
+// at once. On a cache miss the serial path runs and learns the identity.
+func (s *Server) nixlPushParallelIdentity(prefillPodHostPort string) (nixlPushIdentity, bool) {
+	if !s.config.NIXLPushMode {
+		return nixlPushIdentity{}, false
+	}
+	return s.nixlPushIdentities.get(prefillPodHostPort)
+}
+
+// nixlPushDecodeKVParams returns the kv_transfer_params of a decode request
+// sent together with its prefill request. Decode sets remote_block_ids itself
+// and reads remote_num_tokens as optional, so neither is sent.
+func nixlPushDecodeKVParams(identity nixlPushIdentity, requestID, transferID string) map[string]any {
+	kv := identity.kvTransferParams()
+	kv[reqcommon.FieldDoRemotePrefill] = true
+	kv[reqcommon.FieldDoRemoteDecode] = false
+	kv[reqcommon.FieldRemoteRequestID] = requestID
+	kv[requestFieldTransferID] = transferID
+	return kv
+}
+
+// runNIXLV2PushParallel is the NIXL push dispatch for a prefill endpoint with a
+// cached identity. It sends the prefill request of the serial path and a decode
+// request whose kv_transfer_params it builds from identity at once, through
+// executeNIXLV2WriteParallel, so decode registers its KV blocks while prefill
+// runs. Decode's response reaches the client only after a successful prefill
+// response.
+func (s *Server) runNIXLV2PushParallel(
+	w http.ResponseWriter, r *http.Request,
+	uuidStr, prefillPodHostPort string, source *kvSource,
+	identity nixlPushIdentity, leg *httpNIXLSerialLeg,
+) {
+	defer leg.report(r.Context())
+	log.FromContext(r.Context()).V(logging.DEBUG).Info("running NIXL protocol V2 (NIXL push concurrent dispatch)",
+		"url", prefillPodHostPort, "request_id", uuidStr)
+
+	transferID := newTransferID()
+	prefillKV := s.buildNIXLV2SerialPrefillKVParams(r.Context(), uuidStr, 0, source)
+	prefillKV[requestFieldTransferID] = transferID
+	parallelLeg, ok := s.newHTTPNIXLParallelLeg(w, r, leg.body, leg.apiType,
+		prefillKV, nixlPushDecodeKVParams(identity, uuidStr, transferID), leg.toolFields)
+	if !ok {
+		return
+	}
+	s.executeNIXLV2WriteParallel(w, r, uuidStr, prefillPodHostPort, 0, parallelLeg, &nixlPushParallel{
+		s:                  s,
+		uuidStr:            uuidStr,
+		prefillPodHostPort: prefillPodHostPort,
+		identity:           identity,
+	})
+}
+
+// nixlPushParallel implements nixlParallelHooks for a NIXL push dispatch to a
+// prefill endpoint with a cached identity.
+type nixlPushParallel struct {
+	s                  *Server
+	uuidStr            string
+	prefillPodHostPort string
+	// identity is the cached identity the decode request was built from.
+	identity nixlPushIdentity
+}
+
+func (p *nixlPushParallel) waitTimeout() (time.Duration, string) {
+	timeout := p.s.config.NIXLPushPrefillTimeout
+	if timeout <= 0 {
+		timeout = defaultNIXLPushPrefillTimeout
+	}
+	return timeout, nixlPushPrefillTimeoutMessage
+}
+
+// prefillSucceeded refreshes the cached identity from the prefill response. A
+// response that does not parse leaves it.
+func (p *nixlPushParallel) prefillSucceeded(ctx context.Context, pw *bufferedResponseWriter) {
+	var prefillerResponse map[string]any
+	if err := json.Unmarshal(pw.bodyBytes(), &prefillerResponse); err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Info("concurrent-dispatch: prefill response does not parse; keeping the cached NIXL push identity",
+			"request_id", p.uuidStr)
+		return
+	}
+	p.s.storeNIXLPushIdentity(ctx, p.prefillPodHostPort, prefillerResponse[reqcommon.FieldKVTransferParams])
+}
+
+// finish drops the cached identity after a failed dispatch. A stale identity
+// can cause the failure, so the next request to this endpoint runs serially
+// and learns the identity again. A client that went away says nothing about the
+// identity.
+func (p *nixlPushParallel) finish(ctx context.Context, failed bool) {
+	if failed && ctx.Err() == nil && p.s.nixlPushIdentities.dropIfMatches(p.prefillPodHostPort, p.identity) {
+		log.FromContext(ctx).V(logging.TRACE).Info("dropped NIXL push identity",
+			"target", p.prefillPodHostPort, "request_id", p.uuidStr)
+	}
 }

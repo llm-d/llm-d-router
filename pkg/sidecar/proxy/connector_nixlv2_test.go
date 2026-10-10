@@ -1683,6 +1683,60 @@ var _ = Describe("NIXL Connector (v2)", func() {
 		Entry("from a prefill answer in pull mode", true, "pull"),
 		Entry("when NIXL push mode is off", false, nixlTransferModePush),
 	)
+
+	// serialPushDecodeKV returns the kv_transfer_params the serial path sends
+	// the i-th decode request: the i-th prefill answer's, plus the transfer_id of
+	// the i-th prefill request.
+	serialPushDecodeKV := func(i int) map[string]any {
+		GinkgoHelper()
+		answerKV, ok := testInfo.prefillHandler.CompletionResponses[i][reqcommon.FieldKVTransferParams].(map[string]any)
+		Expect(ok).To(BeTrue())
+		want := maps.Clone(answerKV)
+		want[requestFieldTransferID] = kvParams(testInfo.prefillHandler, i)[requestFieldTransferID]
+		return want
+	}
+
+	It("sends a NIXL push request serially on a cache miss and the next one to that prefill endpoint in parallel", func() {
+		testInfo.proxy.config.NIXLPushMode = true
+		testInfo.prefillHandler.RawResponse = pushPrefillAnswer(nixlTransferModePush)
+		proxyBaseAddr := startProxy()
+
+		sendChatCompletionsRequest(proxyBaseAddr)
+		Expect(kvParams(testInfo.decodeHandler, 0)).To(Equal(serialPushDecodeKV(0)))
+
+		sendChatCompletionsRequest(proxyBaseAddr)
+		decodeKV := kvParams(testInfo.decodeHandler, 1)
+		Expect(decodeKV).ToNot(HaveKey(reqcommon.FieldRemoteBlockIDs))
+		Expect(decodeKV).To(HaveKeyWithValue(reqcommon.FieldRemoteRequestID,
+			testInfo.decodeHandler.GetCompletionHeaders()[1].Get(reqcommon.RequestIDHeaderKey)))
+
+		By("sending prefill the request of the serial path apart from the transfer_id")
+		prefillRequests := testInfo.prefillHandler.GetCompletionRequests()
+		for _, request := range prefillRequests {
+			delete(request[reqcommon.FieldKVTransferParams].(map[string]any), requestFieldTransferID)
+		}
+		Expect(prefillRequests[1]).To(Equal(prefillRequests[0]))
+	})
+
+	// The parallel dispatch sends decode straight to the decoder, as in MoRI-IO
+	// WRITE mode, so chunked decode applies on the serial path only.
+	It("sends a NIXL push request with chunked decode in parallel and decode as one request on a cache hit", func() {
+		testInfo.proxy.config.NIXLPushMode = true
+		// Below the request's max_tokens, so the serial path splits decode.
+		testInfo.proxy.config.DecodeChunkSize = 5
+		testInfo.prefillHandler.RawResponse = pushPrefillAnswer(nixlTransferModePush)
+		var answer map[string]any
+		Expect(json.Unmarshal([]byte(testInfo.prefillHandler.RawResponse), &answer)).To(Succeed())
+		identity, ok := extractNIXLPushIdentity(answer[reqcommon.FieldKVTransferParams])
+		Expect(ok).To(BeTrue())
+		testInfo.proxy.nixlPushIdentities.put(testInfo.prefillBackend.URL[len("http://"):], identity)
+		proxyBaseAddr := startProxy()
+
+		sendChatCompletionsRequest(proxyBaseAddr)
+
+		Expect(testInfo.decodeHandler.GetCompletionRequests()).To(HaveLen(1))
+		Expect(kvParams(testInfo.decodeHandler, 0)).ToNot(HaveKey(reqcommon.FieldRemoteBlockIDs))
+	})
 })
 
 // moriProxyEnv bundles a running MoRI-IO proxy with its mock prefill/decode
@@ -1784,7 +1838,7 @@ func (env *moriProxyEnv) sendTo(path, body string) {
 }
 
 // kvParams returns the kv_transfer_params map of the i-th request captured by h.
-func kvParams(h *mock.ChatCompletionHandler, i int) map[string]any { //nolint:unparam // i kept for future multi-request tests
+func kvParams(h *mock.ChatCompletionHandler, i int) map[string]any {
 	reqs := h.GetCompletionRequests()
 	ExpectWithOffset(1, len(reqs)).To(BeNumerically(">", i))
 	kv, ok := reqs[i][reqcommon.FieldKVTransferParams].(map[string]any)

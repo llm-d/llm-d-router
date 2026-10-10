@@ -93,6 +93,7 @@ const (
 	FieldDoRemoteDecode       = "do_remote_decode"
 	FieldRemoteBlockIDs       = "remote_block_ids"
 	FieldRemoteEngineID       = "remote_engine_id"
+	FieldRemoteRequestID      = "remote_request_id"
 	FieldRemoteHost           = "remote_host"
 	FieldRemotePort           = "remote_port"
 	// OffloadingConnector P2P tier roles, carried inside kv_transfer_params. The

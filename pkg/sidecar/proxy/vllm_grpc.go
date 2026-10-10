@@ -629,7 +629,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 			s:     s,
 			psegs: psegs,
 			dsegs: dsegs,
-		})
+		}, nil)
 		return
 	}
 
