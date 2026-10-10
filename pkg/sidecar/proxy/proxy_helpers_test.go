@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -456,6 +457,33 @@ var _ = Describe("createDecoderProxyHandler", func() {
 		Expect(w.Body.String()).To(ContainSubstring("the SGLang service is running"))
 		Expect(w.Body.String()).ToNot(ContainSubstring("vLLM"))
 		Expect(*logged).To(ContainElement(ContainSubstring("failed to connect to SGLang decoder")))
+	})
+
+	It("logs no error for a request its caller cancelled", func() {
+		arrived, stop := make(chan struct{}), make(chan struct{})
+		decoder := httptest.NewServer(blockUntilCancelled(arrived, make(chan struct{}), stop))
+		DeferCleanup(decoder.Close)
+		DeferCleanup(func() { close(stop) })
+		decoderURL, err := url.Parse(decoder.URL)
+		Expect(err).ToNot(HaveOccurred())
+
+		proxy := NewProxy(Config{Port: "0", DecoderURL: decoderURL})
+		logged := captureLogs(proxy, 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-arrived:
+			case <-ctx.Done():
+			}
+			cancel()
+		}()
+		w := httptest.NewRecorder()
+
+		proxy.createDecoderProxyHandler(decoderURL, false).ServeHTTP(w, postBody(`{"model":"m"}`).WithContext(ctx))
+
+		Expect(w.Code).To(Equal(http.StatusBadGateway))
+		Expect(*logged).To(BeEmpty())
 	})
 })
 

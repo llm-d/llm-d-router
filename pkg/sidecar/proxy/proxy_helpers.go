@@ -211,6 +211,12 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			writeError = sendError(res, r, http.StatusServiceUnavailable,
 				"The decode node is not ready. Please check that the "+engine+" service is running and the port configuration is correct.")
 
+		// The caller cancelled the request, so the decoder did not fail.
+		case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
+			logger.V(logging.DEBUG).Info("decoder request cancelled",
+				"decoderURL", s.config.DecoderURL.String())
+			writeError = errorBadGateway(res, r)
+
 		default:
 			logger.Error(err, "http: proxy error",
 				"decoderURL", s.config.DecoderURL.String())
