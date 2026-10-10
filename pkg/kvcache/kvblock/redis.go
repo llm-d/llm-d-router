@@ -126,12 +126,12 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 	// pipeline for single RTT
 	pipe := r.RedisClient.Pipeline()
-	results := make([]*redis.StringSliceCmd, len(requestKeys))
+	results := make([]*redis.MapStringStringCmd, len(requestKeys))
 
-	// queue an HKeys command for each key in the pipeline
+	// queue an HGetAll command for each key in the pipeline so field values
+	// (retrieval spans) are available for scoring.
 	for i, key := range requestKeys {
-		// HKeys gets all field names
-		results[i] = pipe.HKeys(ctx, key.String())
+		results[i] = pipe.HGetAll(ctx, key.String())
 	}
 
 	_, execErr := pipe.Exec(ctx)
@@ -148,8 +148,7 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	for idx, cmd := range results {
 		key := requestKeys[idx]
 
-		// cmd.Result() returns the slice of strings (pod IDs) which is the first layer in the mapping
-		pods, cmdErr := cmd.Result()
+		fields, cmdErr := cmd.Result()
 		if cmdErr != nil {
 			if !errors.Is(cmdErr, redis.Nil) {
 				logger.Error(cmdErr, "failed to get pods for key", "key", key)
@@ -157,10 +156,14 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 			return podsPerKey, nil // early stop since prefix-chain breaks here
 		}
+		if len(fields) == 0 {
+			logger.Info("no pods found for key, cutting search", "key", key)
+			return podsPerKey, nil
+		}
 
 		var filteredPods []PodEntry
-		for _, p := range pods {
-			decoded, ok := decodeRedisPodField(p)
+		for field, value := range fields {
+			decoded, ok := decodeRedisPodField(field, value)
 			if !ok || decoded.Speculative {
 				continue
 			}
@@ -186,7 +189,7 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 // with an error other than WRONGTYPE; a key-type collision (for example a
 // stale key of the wrong type sharing the request-key namespace) only ever
 // produces WRONGTYPE, even when it is the only key in the batch.
-func isPipelineFailure(results []*redis.StringSliceCmd) bool {
+func isPipelineFailure[C interface{ Err() error }](results []C) bool {
 	for _, cmd := range results {
 		if err := cmd.Err(); err != nil && !redis.HasErrorPrefix(err, "WRONGTYPE") {
 			return true
@@ -223,15 +226,31 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 		}
 	}
 
+	spans := requestKeyRetrievalSpans(engineKeys, requestKeys)
+
 	// Store requestKey -> PodEntry mappings for all request keys.
+	// Hash field is the identity (without RetrievalSpan) so Evict can match;
+	// the value carries the span for scoring.
 	for _, requestKey := range requestKeys {
 		redisKey := requestKey.String()
+		span := 1
+		if spans != nil {
+			span = spans[requestKey]
+		}
 		for _, entry := range entries {
-			field, err := encodeRedisPodField(entry)
+			keyed := entry
+			if keyed.RetrievalSpan < 1 && span > 1 {
+				keyed.RetrievalSpan = span
+			}
+			field, err := encodeRedisPodFieldIdentity(keyed)
 			if err != nil {
 				return err
 			}
-			pipe.HSet(ctx, redisKey, field, "")
+			value := ""
+			if keyed.RetrievalSpan > 1 {
+				value = strconv.Itoa(keyed.RetrievalSpan)
+			}
+			pipe.HSet(ctx, redisKey, field, value)
 		}
 	}
 
@@ -298,7 +317,7 @@ func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHas
 func (r *RedisIndex) evictPodsFromRequestKeys(ctx context.Context, requestKeys []BlockHash, entries []PodEntry) error {
 	fields := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		field, err := encodeRedisPodField(entry)
+		field, err := encodeRedisPodFieldIdentity(entry)
 		if err != nil {
 			return err
 		}
@@ -319,8 +338,10 @@ func (r *RedisIndex) evictPodsFromRequestKeys(ctx context.Context, requestKeys [
 	return nil
 }
 
-func encodeRedisPodField(entry PodEntry) (string, error) {
-	value, err := json.Marshal(entry)
+func encodeRedisPodFieldIdentity(entry PodEntry) (string, error) {
+	identity := entry
+	identity.RetrievalSpan = 0
+	value, err := json.Marshal(identity)
 	if err != nil {
 		return "", fmt.Errorf("failed to encode pod entry for Redis: %w", err)
 	}
@@ -329,18 +350,24 @@ func encodeRedisPodField(entry PodEntry) (string, error) {
 
 // redisPodField decodes a Redis hash field. Speculative is decoded on the wire
 // type so Lookup skips speculative rows stored in Redis independently of
-// PodEntry's fields.
+// PodEntry's fields. The hash value carries a retrieval span when it is set.
 type redisPodField struct {
 	PodEntry
 	Speculative bool
 }
 
-func decodeRedisPodField(field string) (redisPodField, bool) {
+func decodeRedisPodField(field, value string) (redisPodField, bool) {
 	var decoded redisPodField
 	if err := json.Unmarshal([]byte(field), &decoded); err != nil {
 		return redisPodField{}, false
 	}
-
+	if value != "" {
+		if span, err := strconv.Atoi(value); err == nil && span > 0 {
+			decoded.RetrievalSpan = span
+		}
+	}
+	// Legacy rows stored the full entry (including any span) as the field
+	// with an empty value; identity decoding already covers span 0/1.
 	return decoded, true
 }
 
@@ -431,7 +458,7 @@ func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
 
 			var stale []string
 			for _, field := range fields {
-				if entry, ok := decodeRedisPodField(field); ok && entry.PodIdentifier == podIdentifier {
+				if entry, ok := decodeRedisPodField(field, ""); ok && entry.PodIdentifier == podIdentifier {
 					stale = append(stale, field)
 				}
 			}

@@ -66,7 +66,8 @@ type PodMatch struct {
 	// block to block. Speculative entries end the chain.
 	ConfirmedBlocks int
 	// BlocksByTier is the per-tier chain length: a tier counts a block only
-	// while the pod holds every previous block in that same tier.
+	// while the pod holds every previous block in that same tier, and only in
+	// complete engine-retrieval units (see PodEntry.RetrievalSpan).
 	// Speculative entries count under SpeculativeTier. Never nil.
 	BlocksByTier map[string]int
 }
@@ -330,6 +331,12 @@ type tierChain struct {
 	// seen is the key stamp of the last key where the pod held this tier.
 	seen  uint32
 	alive bool
+	// seenSpan is the retrieval span observed at the current key.
+	seenSpan int
+	// pending is progress toward the in-progress retrieval unit.
+	pending int
+	// unitSpan is the retrieval span of the in-progress unit.
+	unitSpan int
 }
 
 // tierWeight is one tier's resolved weight, keyed by tier ordinal.
@@ -365,6 +372,15 @@ type matchSlot struct {
 	confirmedAlive bool
 	tiers          []tierChain
 	tiersBuf       [2]tierChain
+	// uncredited holds per-key weights for keys the pod holds that have not
+	// yet been credited because every entry at those keys belonged to an
+	// incomplete multi-key retrieval unit.
+	uncredited []float64
+	// keyHoldSpan1 / keyHoldMulti record how the pod holds the current key.
+	// MatchedBlocks credits span-1 holds immediately; multi-span-only holds
+	// defer credit until a retrieval unit completes.
+	keyHoldSpan1 bool
+	keyHoldMulti bool
 }
 
 // prefixAccumulator folds an ordered walk over request keys into per-pod
@@ -390,6 +406,9 @@ type prefixAccumulator struct {
 	active   []int32
 	keyStamp uint32
 	first    bool
+	// sawMulti is set once any entry in this accumulation belongs to a
+	// multi-key retrieval unit. Until then endKey keeps the span-1 path.
+	sawMulti bool
 
 	// prev holds the entry signatures of the last fully folded key; pendingRun
 	// counts consecutive matching keys whose slot increments are deferred.
@@ -443,6 +462,7 @@ func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[strin
 	a.active = a.active[:0]
 	a.keyStamp = 0
 	a.first = true
+	a.sawMulti = false
 	a.weightCache = a.weightCache[:0]
 	a.prev = a.prev[:0]
 	a.pendingRun = 0
@@ -458,6 +478,7 @@ func releaseAccumulator(a *prefixAccumulator) {
 	for i := range a.slots {
 		a.slots[i].pod = ""
 		clear(a.slots[i].tiers)
+		a.slots[i].uncredited = a.slots[i].uncredited[:0]
 	}
 	if a.pods != nil {
 		clear(a.pods)
@@ -486,6 +507,7 @@ func (a *prefixAccumulator) tierOrdinal(name string) uint32 {
 }
 
 // flushRun applies deferred increments from consecutive identical keys.
+// Only used on the span-1 path; multi-span keys never enter pendingRun.
 func (a *prefixAccumulator) flushRun() {
 	if a.pendingRun == 0 {
 		return
@@ -512,8 +534,11 @@ func (a *prefixAccumulator) flushRun() {
 // is still alive. entries is borrowed for the duration of the call.
 func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 	// When entries match the previous key, every live slot holds this key in
-	// the same tiers; batch the increments until the run ends.
-	if !a.first && a.samePrev(entries) && !a.hintEnds() {
+	// the same tiers; batch the increments until the run ends. Skip once any
+	// multi-canonical retrieval unit is in play: those keys must go through
+	// creditKey so incomplete spans are not scored. A hint boundary also
+	// breaks the run, because the speculative entry is not in entries.
+	if !a.first && !a.sawMulti && !entriesHaveMultiSpan(entries) && a.samePrev(entries) && !a.hintEnds() {
 		a.repeat()
 		return len(a.active) > 0
 	}
@@ -568,7 +593,7 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 		} else {
 			slot.confirmedSeen = a.keyStamp
 		}
-		a.fold(slot, tier, tierOrdinal)
+		a.fold(slot, tier, tierOrdinal, ref.RetrievalSpan)
 	}
 	if len(a.hints) > 0 {
 		a.foldHints()
@@ -577,12 +602,18 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 	return a.endKey()
 }
 
-// fold records one entry of tier for slot at the current key.
-func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint32) {
+// fold records one entry of tier for slot at the current key. span is the
+// engine retrieval span of that entry; speculative hints pass 1.
+func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint32, span int) {
 	w, primary := a.weightOf(tier, tierOrdinal)
 	if slot.seen != a.keyStamp {
 		slot.seen = a.keyStamp
 		slot.primaryWeight, slot.otherWeight = 0, 0
+		slot.weight = w
+		slot.keyHoldSpan1 = false
+		slot.keyHoldMulti = false
+	} else if w > slot.weight {
+		slot.weight = w
 	}
 	switch {
 	case !primary:
@@ -594,14 +625,30 @@ func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint3
 		slot.primaryWeight = max(slot.primaryWeight, w)
 	}
 
-	if !a.stampTier(slot, tierOrdinal) && a.first {
-		slot.tiers = append(slot.tiers, tierChain{ordinal: tierOrdinal, name: tier, seen: a.keyStamp, alive: true})
+	if span < 1 {
+		span = 1
+	}
+	if span == 1 {
+		slot.keyHoldSpan1 = true
+	} else {
+		a.sawMulti = true
+		slot.keyHoldMulti = true
+	}
+	if !a.stampTier(slot, tierOrdinal, span) && a.first {
+		slot.tiers = append(slot.tiers, tierChain{
+			ordinal:  tierOrdinal,
+			name:     tier,
+			seen:     a.keyStamp,
+			alive:    true,
+			seenSpan: span,
+		})
 	}
 }
 
 // foldHints folds a speculative entry into every hinted pod's slot whose hint
 // covers the current key. At the first key it ties each hinted pod to the
-// slot its entries created, or to a new one.
+// slot its entries created, or to a new one. Hints are span-1: they are not
+// engine retrieval units.
 func (a *prefixAccumulator) foldHints() {
 	if a.first {
 		// Hinted pods are distinct, so only the slots entries created can
@@ -627,7 +674,7 @@ func (a *prefixAccumulator) foldHints() {
 		a.hintLive++
 	}
 	for i := a.hintLive; i < len(a.hintSlots); i++ {
-		a.fold(&a.slots[a.hintSlots[i].slot], SpeculativeTier, speculativeTierOrdinal)
+		a.fold(&a.slots[a.hintSlots[i].slot], SpeculativeTier, speculativeTierOrdinal, 1)
 	}
 }
 
@@ -697,12 +744,22 @@ func (a *prefixAccumulator) samePrev(entries []kvblock.EntryRef) bool {
 	return true
 }
 
-// stampTier marks tier as held at the current key and reports whether the
-// slot tracks that tier.
-func (a *prefixAccumulator) stampTier(slot *matchSlot, tierOrdinal uint32) bool {
+func entriesHaveMultiSpan(entries []kvblock.EntryRef) bool {
+	for i := range entries {
+		if entries[i].RetrievalSpan > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// stampTier marks tier as held at the current key with the given retrieval
+// span and reports whether the slot tracks that tier.
+func (a *prefixAccumulator) stampTier(slot *matchSlot, tierOrdinal uint32, span int) bool {
 	for i := range slot.tiers {
 		if slot.tiers[i].ordinal == tierOrdinal {
 			slot.tiers[i].seen = a.keyStamp
+			slot.tiers[i].seenSpan = span
 			return true
 		}
 	}
@@ -710,8 +767,40 @@ func (a *prefixAccumulator) stampTier(slot *matchSlot, tierOrdinal uint32) bool 
 }
 
 // endKey closes the current key and reports whether any chain is still
-// alive.
+// alive. Requests whose blocks are all independently retrievable stay on
+// endKeyIndependent; the first multi-key retrieval unit switches the rest of
+// the accumulation onto creditKey.
 func (a *prefixAccumulator) endKey() bool {
+	if !a.sawMulti {
+		return a.endKeyIndependent()
+	}
+	if a.first {
+		a.first = false
+		for i := range a.slots {
+			s := &a.slots[i]
+			s.alive = true
+			a.creditKey(s, true)
+			a.active = append(a.active, int32(i))
+		}
+		return len(a.active) > 0
+	}
+
+	keep := a.active[:0]
+	for _, i := range a.active {
+		s := &a.slots[i]
+		if s.seen != a.keyStamp {
+			s.alive = false
+			continue // the chain ends at the first key the pod does not hold
+		}
+		a.creditKey(s, false)
+		keep = append(keep, i)
+	}
+	a.active = keep
+	return len(a.active) > 0
+}
+
+// endKeyIndependent is the span-1 scoring path: every held key counts.
+func (a *prefixAccumulator) endKeyIndependent() bool {
 	if a.first {
 		a.first = false
 		othersScore := true
@@ -796,6 +885,150 @@ func (s *matchSlot) keyWeight(keyStamp uint32, othersScore bool) float64 {
 	return w
 }
 
+// creditKey applies retrieval-span rules for the current key.
+//
+// MatchedBlocks / WeightedScore credit a key when the pod holds it through at
+// least one span-1 entry, or when a multi-key retrieval unit completes.
+// Holding a key only through an incomplete multi-key unit defers that credit.
+//
+// BlocksByTier still requires a contiguous per-tier chain among tiers present
+// on the first key: a tier that missed an earlier key stays broken.
+func (a *prefixAccumulator) creditKey(s *matchSlot, first bool) {
+	completedUnits := 0
+
+	for t := range s.tiers {
+		tc := &s.tiers[t]
+		heldThisKey := tc.seen == a.keyStamp
+		if !heldThisKey {
+			if !first && tc.alive {
+				tc.alive = false
+				tc.pending = 0
+				tc.unitSpan = 0
+			}
+			continue
+		}
+
+		span := tc.seenSpan
+		if span < 1 {
+			span = 1
+		}
+		if span == 1 {
+			if first {
+				tc.count = 1
+				tc.alive = true
+			} else if tc.alive {
+				tc.count++
+			}
+			continue
+		}
+
+		if !tc.alive && !first {
+			continue
+		}
+		if first {
+			tc.alive = true
+		}
+		if tc.pending == 0 {
+			tc.unitSpan = span
+		}
+		tc.pending++
+		if tc.pending == tc.unitSpan {
+			tc.count += tc.unitSpan
+			if tc.unitSpan > completedUnits {
+				completedUnits = tc.unitSpan
+			}
+			tc.pending = 0
+			tc.unitSpan = 0
+		}
+	}
+
+	// ConfirmedBlocks must stay a continuous non-speculative prefix. Update
+	// confirmedAlive for this key before any credit path so a completed
+	// multi-span unit cannot resurrect a chain that already broke.
+	keyConfirmed := s.confirmedSeen == a.keyStamp
+	if first {
+		s.confirmedAlive = keyConfirmed
+	} else if !keyConfirmed {
+		s.confirmedAlive = false
+	}
+
+	switch {
+	case s.keyHoldSpan1:
+		s.matched++
+		s.score += s.weight
+		if keyConfirmed && s.confirmedAlive {
+			s.confirmed++
+		}
+		if completedUnits > 0 {
+			// A multi-span unit completed on a key that also has a span-1 hold.
+			// The current key is already credited above; flush only deferred
+			// multi-only keys still sitting in uncredited.
+			a.flushUncredited(s)
+			if s.confirmedAlive {
+				s.confirmed = s.matched
+			}
+		} else if !hasPendingMultiSpan(s) {
+			// Safe to drop stray deferred weights once no multi-span unit is
+			// still in flight. Never wipe while earlier multi-only keys are
+			// waiting for their unit to complete.
+			s.uncredited = s.uncredited[:0]
+		}
+	case completedUnits > 0:
+		s.uncredited = append(s.uncredited, s.weight)
+		a.flushCompletedUnit(s, completedUnits)
+		// Only catch ConfirmedBlocks up to MatchedBlocks when the confirmed
+		// chain stayed alive across every key of the unit.
+		if s.confirmedAlive {
+			s.confirmed = s.matched
+		}
+	default:
+		// Multi-span-only hold that has not completed a retrieval unit yet.
+		if s.keyHoldMulti {
+			s.uncredited = append(s.uncredited, s.weight)
+		}
+	}
+}
+
+// hasPendingMultiSpan reports whether a multi-key retrieval unit is still
+// accumulating on this slot (deferred keys and/or in-progress tier pending).
+func hasPendingMultiSpan(s *matchSlot) bool {
+	if len(s.uncredited) > 0 || s.keyHoldMulti {
+		return true
+	}
+	for t := range s.tiers {
+		if s.tiers[t].pending > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// flushUncredited credits every deferred multi-only key weight into the score.
+func (a *prefixAccumulator) flushUncredited(s *matchSlot) {
+	if len(s.uncredited) == 0 {
+		return
+	}
+	for _, w := range s.uncredited {
+		s.score += w
+	}
+	s.matched += len(s.uncredited)
+	s.uncredited = s.uncredited[:0]
+}
+
+// flushCompletedUnit credits the trailing completedUnits entries of uncredited
+// (or all of them when some unit keys were already counted via span-1 holds).
+func (a *prefixAccumulator) flushCompletedUnit(s *matchSlot, completedUnits int) {
+	start := len(s.uncredited) - completedUnits
+	if start < 0 {
+		start = 0
+	}
+	for _, w := range s.uncredited[start:] {
+		s.score += w
+	}
+	s.matched += len(s.uncredited) - start
+	s.uncredited = s.uncredited[:start]
+}
+
 // result materializes the accumulated matches.
 func (a *prefixAccumulator) result() map[string]PodMatch {
 	a.flushRun()
@@ -825,7 +1058,8 @@ func (a *prefixAccumulator) newSlot(pod string) int32 {
 	if cap(s.tiers) > len(s.tiersBuf) {
 		tiers = s.tiers[:0]
 	}
-	*s = matchSlot{pod: pod}
+	uncredited := s.uncredited[:0]
+	*s = matchSlot{pod: pod, uncredited: uncredited}
 	if tiers != nil {
 		s.tiers = tiers
 	} else {
