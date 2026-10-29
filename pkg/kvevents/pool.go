@@ -827,8 +827,8 @@ func itemSpan(ef *kvblock.BlockExtraFeatures, k, engineBlockSize int) (int, int)
 }
 
 // handleDeviceTierUpdate handles offloading/location-only events (e.g., DeviceTier=CPU
-// with no tokens). It resolves existing request keys from the engine→request mapping and
-// adds the new PodEntry so the EPP tracks which device tiers hold each block.
+// with no tokens). It expands each engine key to every mapped request key and
+// re-Adds with both key lists so RetrievalSpan is stamped for 1:many mappings.
 //
 // It returns true only when at least one engine key resolved and the resulting
 // PodEntry was added to the index, so the caller knows the store took effect
@@ -845,31 +845,33 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	seen := make(map[kvblock.BlockHash]struct{})
-	var resolvedKeys []kvblock.BlockHash
-	for _, ek := range engineKeys {
-		rk, err := p.index.GetRequestKey(ctx, ek)
-		if err != nil {
-			continue
-		}
-		if _, ok := seen[rk]; !ok {
-			seen[rk] = struct{}{}
-			resolvedKeys = append(resolvedKeys, rk)
-		}
-	}
-
-	if len(resolvedKeys) == 0 {
-		debugLogger.Info("no indexed engine keys found for device-tier update, skipping",
-			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys))
-		return false
-	}
-
-	if err := p.index.Add(ctx, nil, resolvedKeys, podEntries); err != nil {
-		debugLogger.Error(err, "Failed to add device-tier update to index",
+	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
+	if err != nil {
+		debugLogger.Error(err, "Failed to resolve engine keys for device-tier update",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
 	}
-	return true
+	added := false
+	for i, ek := range engineKeys {
+		if i >= len(groups) || len(groups[i]) == 0 {
+			continue
+		}
+		// Pass the engine key with its full request-key chain so Add can
+		// stamp RetrievalSpan (nil engineKeys would force span 1).
+		if err := p.index.Add(ctx, []kvblock.BlockHash{ek}, groups[i], podEntries); err != nil {
+			debugLogger.Error(err, "Failed to add device-tier update to index",
+				"podIdentifier", podIdentifier, "deviceTier", deviceTier,
+				"engineKey", ek.String())
+			continue
+		}
+		added = true
+	}
+
+	if !added {
+		debugLogger.Info("no indexed engine keys found for device-tier update, skipping",
+			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys))
+	}
+	return added
 }
 
 // addToMappedRequestKeys adds podEntries to the request keys the index already
