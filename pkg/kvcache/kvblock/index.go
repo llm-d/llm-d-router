@@ -149,6 +149,9 @@ type Index interface {
 	Evict(ctx context.Context, keyType KeyType, keys []BlockHash, entries []PodEntry) error
 	// GetRequestKey returns the requestKey associated with the given engineKey. An
 	// engineKey that ends inside a canonical block names none and returns an error.
+	// When multiple request keys map to one engine key, this returns the last in
+	// chain order; parent-hash resolution uses that key. Use GetRequestKeys for
+	// every mapped request key.
 	GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error)
 	// GetRequestKeys returns the requestKeys mapped to each engineKey, aligned
 	// with engineKeys, in one backend operation. An engineKey with no mapping
