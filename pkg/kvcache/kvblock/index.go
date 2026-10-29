@@ -149,7 +149,13 @@ type Index interface {
 	Evict(ctx context.Context, keyType KeyType, keys []BlockHash, entries []PodEntry) error
 	// GetRequestKey returns the requestKey associated with the given engineKey. An
 	// engineKey that ends inside a canonical block names none and returns an error.
+	// When multiple request keys map to one engine key, this returns the last in
+	// chain order; parent-hash resolution uses that key. Use GetRequestKeys for
+	// every mapped request key.
 	GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error)
+	// GetRequestKeys returns every request key mapped to engineKey, in chain
+	// order from first to last. An error means the mapping is missing.
+	GetRequestKeys(ctx context.Context, engineKey BlockHash) ([]BlockHash, error)
 	// Clear removes all index entries for the given pod, across every device tier.
 	// It backs the AllBlocksCleared KV-event (a vLLM prefix-cache reset, e.g. after
 	// an RLHF weight update), which is pod-wide — vLLM emits it with no tier. Clear is
