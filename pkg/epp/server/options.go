@@ -155,6 +155,12 @@ type Options struct {
 	// operator-configured fairness IDs do not count against the cap. Bounds metric cardinality in deployments with
 	// many distinct fairness IDs.
 	FairnessIDMetricLabelLimit int
+	// SchedulingDecisionsHistory is the number of recent scheduling decisions retained for
+	// /debug/scheduling/recent. 0 disables the endpoint and decision collection.
+	SchedulingDecisionsHistory int
+	// SchedulingDecisionsTopEndpoints is the number of highest-scoring endpoints recorded per
+	// profile in each retained decision.
+	SchedulingDecisionsTopEndpoints int
 	//
 	// Configuration.
 	//
@@ -225,6 +231,8 @@ func NewOptions() *Options {
 		FairnessIDMetricLabelLimit:       metricsutil.DefaultFairnessIDLabelLimit,
 		GRPCHealthPort:                   9003,
 		EnablePprof:                      true,
+		SchedulingDecisionsHistory:       0,
+		SchedulingDecisionsTopEndpoints:  5,
 		SecureServing:                    true,
 		MetricsEndpointAuth:              true,
 	}
@@ -328,6 +336,12 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Enables pprof handlers. Defaults to true. Set to false to disable pprof handlers.")
 	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,
 		"Serves a read-only list of the pool's endpoints and their labels at "+EndpointsAPIPath+" on the metrics server. Defaults to false.")
+	fs.IntVar(&opts.SchedulingDecisionsHistory, "scheduling-decisions-history", opts.SchedulingDecisionsHistory,
+		"Number of recent scheduling decisions retained for the /debug/scheduling/recent endpoint. "+
+			"0 disables the endpoint and decision collection. Defaults to 0.")
+	fs.IntVar(&opts.SchedulingDecisionsTopEndpoints, "scheduling-decisions-top-endpoints", opts.SchedulingDecisionsTopEndpoints,
+		"Number of highest-scoring endpoints recorded per scheduler profile in each retained decision. "+
+			"Only effective when scheduling-decisions-history is greater than 0. Defaults to 5.")
 	fs.StringVar(&opts.CertPath, "cert-path", opts.CertPath,
 		"Directory with tls.crt and tls.key for secure serving. Empty generates a self-signed certificate, which is only suitable for testing.")
 	fs.BoolVar(&opts.EnableCertReload, "enable-cert-reload", opts.EnableCertReload,
@@ -550,6 +564,13 @@ func (opts *Options) Validate() error {
 	}
 	if opts.WatchConfigFile && opts.ConfigFile == "" {
 		return fmt.Errorf("flag %q requires %q", "watch-config-file", "config-file")
+	}
+
+	if opts.SchedulingDecisionsHistory < 0 {
+		return fmt.Errorf("flag %q must not be negative", "scheduling-decisions-history")
+	}
+	if opts.SchedulingDecisionsHistory > 0 && opts.SchedulingDecisionsTopEndpoints < 1 {
+		return fmt.Errorf("flag %q must be at least 1 when decision history is enabled", "scheduling-decisions-top-endpoints")
 	}
 
 	if opts.MetricsClientCAFile != "" && opts.MetricsCertDir == "" {
