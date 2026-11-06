@@ -291,7 +291,7 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 		}
 		scores := runScorer(ctx, logger, tracer, tracingActive, scopeBuf, scorer, request, endpoints)
 		if c := decisionhistory.CollectorFromContext(ctx); c != nil {
-			c.ScorerRan(typedName.Type, typedName.Name, scorer.Weight(), endpointScoresByID(scores))
+			c.ScorerRan(typedName, scorer.Weight(), endpointScoresByID(scores))
 		}
 		for endpoint, score := range scores { // weight is relative to the sum of weights
 			if debugEnabled {
