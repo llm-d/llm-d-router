@@ -189,6 +189,9 @@ func main() {
 
 	err = run(ctx, srv, cfg.Server, nil)
 	stop()
+	if closeErr := p.Close(); closeErr != nil {
+		log.Error(closeErr, "failed to close pipeline steps")
+	}
 	if shutdownTracing != nil {
 		flushCtx, cancel := context.WithTimeout(context.Background(), tracingShutdownTimeout)
 		if flushErr := shutdownTracing(flushCtx); flushErr != nil {

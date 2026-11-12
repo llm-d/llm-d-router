@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -139,6 +140,19 @@ func (p *Pipeline) Steps() []Step {
 	return p.steps
 }
 
+// Close releases resources held by any pipeline step implementing io.Closer.
+func (p *Pipeline) Close() error {
+	var errs []error
+	for _, s := range p.steps {
+		if c, ok := s.(io.Closer); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", s.Name(), err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // SetMaxStepReruns sets how many times one request may honor a
 // StepRerunError. Zero, the default, disables re-runs. Call it before the
 // pipeline serves requests.
@@ -202,6 +216,7 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	if reqCtx.RevisionDecisionID == "" {
 		reqCtx.RevisionDecisionID = uuid.NewString()
 	}
+	defer reqCtx.RunDeferred()
 
 	timings := make([]stepTiming, len(p.steps))
 	started := map[string]bool{}

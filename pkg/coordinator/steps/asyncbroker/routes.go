@@ -101,6 +101,9 @@ func (s *Step) handleFetch(w http.ResponseWriter, r *http.Request) {
 		if _, err := writeResult(w, res); err != nil {
 			s.logger.Error(err, "failed to deliver result, retaining mailbox", "id", id)
 		} else {
+			if s.mirrors != nil {
+				s.mirrors.enqueuePrimaryFetchClaim(tenant, id, res)
+			}
 			graceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if grace := s.cfg.fetchGrace(); grace > 0 {
