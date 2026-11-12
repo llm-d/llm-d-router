@@ -136,6 +136,24 @@ const (
 // (encode fan-out, media item inventory).
 var CountBuckets = []float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 256}
 
+// Label values for the async-broker traffic mirroring metrics.
+const (
+	MirrorStatusMirrored         = "mirrored"
+	MirrorStatusEnqueueError     = "enqueue_error"
+	MirrorStatusSkippedStreaming = "skipped_streaming"
+	MirrorStatusSkippedSampling  = "skipped_sampling"
+
+	MirrorPoolPrimary = "primary"
+	MirrorPoolShadow  = "shadow"
+
+	MirrorStoreSuccess       = "success"
+	MirrorStoreUpstreamError = "upstream_error"
+	MirrorStoreError         = "store_error"
+
+	MirrorWaitCompleted = "completed"
+	MirrorWaitTimeout   = "timeout"
+)
+
 var (
 	modelLabel     = []string{"model_name"}
 	stepLabel      = []string{"step"}
@@ -201,6 +219,11 @@ func allCollectors() []resettableCollector {
 		responseSize,
 		promptTokenMismatchTotal,
 		bodyFieldsSanitizedTotal,
+		mirrorRequestsTotal,
+		mirrorResultsStoredTotal,
+		mirrorShadowDuration,
+		mirrorWaitOutcomesTotal,
+		mirrorInflight,
 	}
 }
 

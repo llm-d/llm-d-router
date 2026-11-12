@@ -202,3 +202,33 @@ func streamLabelValue(stream bool) string {
 func IncPromptTokenMismatch(modelName, apiType string, idsForwarded bool) {
 	promptTokenMismatchTotal.WithLabelValues(boundModel(modelName), apiType, strconv.FormatBool(idsForwarded)).Inc()
 }
+
+// IncMirrorRequests increments mirror_requests_total for one mirroring decision.
+func IncMirrorRequests(modelName, mode, status string) {
+	mirrorRequestsTotal.WithLabelValues(boundModel(modelName), mode, status).Inc()
+}
+
+// IncMirrorResultsStored increments mirror_results_stored_total for one durable evaluation write.
+func IncMirrorResultsStored(pool, status string) {
+	mirrorResultsStoredTotal.WithLabelValues(pool, status).Inc()
+}
+
+// RecordMirrorShadowDuration observes the end-to-end shadow execution and collection latency.
+func RecordMirrorShadowDuration(modelName string, d time.Duration) {
+	mirrorShadowDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
+}
+
+// IncMirrorWaitOutcomes increments mirror_wait_outcomes_total for waitForResponse waits.
+func IncMirrorWaitOutcomes(outcome string) {
+	mirrorWaitOutcomesTotal.WithLabelValues(outcome).Inc()
+}
+
+// IncMirrorInflight increments the in-flight mirrored shadow request gauge.
+func IncMirrorInflight() {
+	mirrorInflight.WithLabelValues().Inc()
+}
+
+// DecMirrorInflight decrements the in-flight mirrored shadow request gauge.
+func DecMirrorInflight() {
+	mirrorInflight.WithLabelValues().Dec()
+}
