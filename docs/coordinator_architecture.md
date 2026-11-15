@@ -176,16 +176,16 @@ sequenceDiagram
     Note over Coordinator,Decode: conditional-decode — try decode alone first
     Coordinator->>Gateway: Call (x-llm-d-epp-profile: decode)
     Gateway->>EPP: ext_proc: pick pod (profile=decode)
-    EPP-->>Gateway: Chosen decode pod
-    Gateway->>Decode: Forward request
 
     alt Decode can serve the request
+        EPP-->>Gateway: Chosen decode pod
+        Gateway->>Decode: Forward request
         Decode-->>Gateway: 200 OK (tokens)
         Gateway-->>Coordinator: Response
         Coordinator-->>Client: Final response
     else Decode cannot serve it (e.g. no KV cache for this prompt)
-        Decode-->>Gateway: 412 Precondition Failed
-        Gateway-->>Coordinator: 412
+        EPP-->>Gateway: 204 No Content, request not forwarded
+        Gateway-->>Coordinator: 204
         Note over Coordinator: Fall back to the full pipeline
 
         opt request has multimodal entries
@@ -294,8 +294,8 @@ request. Client-provided values of the coordinator-owned headers are discarded: 
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
 `x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
-and answers `Prefer: if-available`, the `conditional-decode` step's signal, with 412 on
-any other leg. The same headers are removed from the upstream response before it
+and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
+forwarding the request on any leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
@@ -516,25 +516,32 @@ decode serve this directly" question. The step sends the decode request with the
   example because the prompt is cached or too short to disaggregate; the worker computes
   any missing prefill itself. The response (SSE or JSON) is streamed back to the client
   and the pipeline stops.
-- Otherwise the router returns a cache miss: `412 Precondition Failed`. The coordinator
-  treats the cache miss as a deferral, swallows it, and continues the pipeline to encode,
-  prefill, and decode. The coordinator also handles `204 No Content` as a cache miss (see
-  [communication.md](communication.md#response-handling)).
+- Otherwise the router answers `204 No Content` and forwards nothing. The coordinator
+  treats the 204 as a cache miss, swallows it, and continues the pipeline to encode,
+  prefill, and decode.
 
-The coordinator captures the cache-miss response headers listed in `forward_response_headers`
-and sends them on the later phases, as it does for encode and prefill responses. Hints in
-the cache-miss body are not consumed.
+The coordinator captures the 204 response headers listed in `forward_response_headers`
+and sends them on the later phases, as it does for encode and prefill responses.
 
-The 412 is enforced router-side by the `prefix-based-pd-decider` plugin's conditional-decode
-gate when configured. When no gate plugin is configured, the router still returns 412 by
-default for any `Prefer: if-available` request so a missing gate surfaces as a deferral
-rather than a silent forward. See
+The 204 is answered router-side by the `prefix-based-pd-decider` plugin's conditional-decode
+gate when configured. The router does not count it as an error: the request ends with
+`outcome="deferred"`, `reason="cache_miss"` in `llm_d_epp_request_outcome_total`, stays out of
+`llm_d_epp_request_error_total`, and its span status is not set to Error.
+
+When no gate plugin is configured, the router returns `412 Precondition Failed` for any
+`Prefer: if-available` request and counts it as an error, because the configuration is
+wrong. The coordinator also treats that 412 as a cache miss, so the request runs the full
+pipeline instead of a silent forward, and it logs a warning for each such probe. See
 [disaggregation.md](disaggregation.md#prefix-based-pd-decider) for configuration.
+
+**Upgrade the coordinator before the router.** A coordinator whose `conditional-decode`
+step accepts only 412 as a cache miss handles the 204 as a served response: it returns an
+empty response to the client and does not run the full pipeline.
 
 `conditional-decode` is not supported with `kv-sglang`. The step sends the decode
 request without bootstrap fields, and an SGLang decode server rejects such a request
 with HTTP 400 instead of serving it. When the router forwards the request (the gate
-does not answer 412), the client gets that error. The coordinator does not reject the
+does not answer 204), the client gets that error. The coordinator does not reject the
 combination at startup. When `kv_connector` is `kv-sglang`, leave the step out and keep
 the `prefill` step. Every request then runs remote prefill and a KV transfer, including
 short or already-cached prompts.
@@ -555,7 +562,9 @@ client that asks for one response, they call `Generate`, unless the pipeline set
 `force_stream_max_request_size`; a request that does not fit, or whose response options
 ask for prompt token ids, logprobs, or candidates, calls `Generate`. A merge that outgrows
 its reservation fails the request. On `conditional-decode`, the coordinator sends `Prefer: if-available`
-to decode and treats gRPC `FAILED_PRECONDITION`, or a bare HTTP cache-miss status (see
+to decode. The router's cache-miss answer (HTTP 204, or 412 without a gate plugin) reaches a
+gRPC request as the gRPC status `FAILED_PRECONDITION`. The coordinator treats that status,
+or a bare HTTP cache-miss status (see
 [communication.md](communication.md#response-handling)), as a deferral. On a
 deferral, the pipeline continues through `encode`, `prefill`, and `decode`. The `encode`
 step runs only when the request carries `media` items. The `render`,
