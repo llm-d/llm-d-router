@@ -102,6 +102,32 @@ var (
 	mockProducedDataKey = fwkplugin.NewDataKey("producedDataKey", "mock-producer")
 )
 
+func TestRefreshSchedulingMetricsPreservesRequestData(t *testing.T) {
+	director := &Director{}
+	now := time.Now()
+	source := fwkdl.NewEndpoint(
+		&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "source"}},
+		&fwkdl.Metrics{UpdateTime: now.Add(-time.Hour), KVCacheUsagePercent: .9},
+	)
+	removed := fwkdl.NewEndpoint(
+		&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "screened-out"}},
+		&fwkdl.Metrics{UpdateTime: now},
+	)
+	snapshots := director.toSchedulerEndpoints([]fwkdl.Endpoint{source})
+	snapshots[0].Put(mockProducedDataKey, mockProducedDataType{value: 42})
+	fresh := &fwkdl.Metrics{UpdateTime: now, KVCacheUsagePercent: .1}
+	source.UpdateMetrics(fresh)
+	result := refreshSchedulingMetrics([]fwkdl.Endpoint{source, removed}, snapshots)
+	require.Len(t, result, 1, "screened endpoints must not be reintroduced")
+	require.Same(t, fresh, result[0].GetMetrics())
+	require.Equal(t, .9, snapshots[0].GetMetrics().KVCacheUsagePercent, "old immutable snapshot must not be mutated")
+	produced, present := result[0].Get(mockProducedDataKey)
+	require.True(t, present, "producer data must survive metrics refresh")
+	require.Equal(t, mockProducedDataType{value: 42}, produced)
+	_, shared := source.GetAttributes().Get(mockProducedDataKey)
+	require.False(t, shared, "request data must not leak into shared attributes")
+}
+
 func newOpenAIParserWithPriorityPropagation(t *testing.T) *openai.OpenAIParser {
 	t.Helper()
 	return openai.NewOpenAIParser()

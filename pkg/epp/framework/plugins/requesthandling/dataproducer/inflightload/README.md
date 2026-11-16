@@ -30,6 +30,14 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `addEstimatedOutputTokens` | `bool` | No | `false` | If true, adds an estimate of the generated output tokens to the in-flight counter. The estimate is read from the output-length bucket published by the `outlen-bucket` plugin; enable that plugin and order it before this producer so requests are classified. |
 | `maxEstimatedOutputTokens` | `int` | No | _(none)_ | Optional upper bound on the estimated output tokens added per request when `addEstimatedOutputTokens` is true. Must be non-negative. Unset means no cap. |
 | `prefixMatchInfoProducerName` | `string` | No | _(none)_ | Optional `prefix-cache producer` name to read to find cached prefix discount. Unset defaults to approximate-prefix producer. |
+| `trackActiveBlockShadow` | `bool` | No | `false` | Tracks full input-block commitments through stream completion for capacity shadow observations. Requires `syncCrossReplicaState: false`. |
+
+Active-block tracking is separate from uncached compute-token accounting.
+Shared full input blocks on an endpoint are counted once; partial final blocks
+are private. Input commitments remain registered after the first token during
+decode and are released on completion or request-state eviction. See
+[capacity shadow](../../../../../../../docs/plugin_debug.md#active-input-block-capacity-shadow)
+for supported deployments, configuration, and observation limitations.
 
 When `addEstimatedOutputTokens` is true, the estimated output per request is determined
 by the output-length bucket published by the `outlen-bucket` plugin:

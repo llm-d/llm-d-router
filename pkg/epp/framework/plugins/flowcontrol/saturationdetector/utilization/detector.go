@@ -274,11 +274,20 @@ func (d *Detector) Filter(
 
 	for _, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
-		if podMetrics == nil || time.Since(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
+		if podMetrics == nil {
+			filtered = append(filtered, endpoint)
+			continue
+		}
+		age := time.Since(podMetrics.UpdateTime)
+		if age < 0 || age > d.config.MetricsStalenessThreshold {
+			filtered = append(filtered, endpoint)
 			continue
 		}
 
-		if float64(d.queueDepth(podMetrics, endpoint)) < qLimit && podMetrics.KVCacheUsagePercent < kvLimit {
+		queue := d.queueDepth(podMetrics, endpoint)
+		queueOK := float64(queue) < qLimit
+		kvOK := podMetrics.KVCacheUsagePercent < kvLimit
+		if queueOK && kvOK {
 			filtered = append(filtered, endpoint)
 		}
 	}

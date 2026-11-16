@@ -37,8 +37,8 @@ average and scores an all-stale pool at 0.0, consistent with the Filter's fail-o
 a fleet-wide scrape outage means dispatching with no backpressure signal at all; the stale-endpoints gauge and
 detector log are the primary operational signal in that posture.
 
-`stalenessPolicy` governs the `SaturationDetector` role only. The `Filter` role always drops stale candidates
-and falls back to the original list when every candidate is stale, independent of this setting. Slow scrape
+`stalenessPolicy` governs the `SaturationDetector` role only. The `Filter` role retains candidates with
+missing or stale metrics as unknown, without checking their old queue or KV values. Slow scrape
 cadences should be tuned with `metricsStalenessThreshold` rather than `ignore`: if the poll interval is
 longer than the staleness threshold, every sample reads stale between polls and `saturated` will block
 dispatch almost continuously. The policy field is an enum so additional degradations (for example, holding
@@ -57,7 +57,7 @@ The correction rests on these assumptions:
 - **In-flight view across EPP replicas.** `WaitingQueueSize + RunningRequestsSize` is engine-global. When a cross-replica syncer is configured and the producer's `syncCrossReplicaState` is true (the default), `InFlightRequests` is the sum over all EPP replicas, so the correction holds with multiple replicas. Without a syncer, or with `syncCrossReplicaState: false`, each replica sees only its own requests, the credit floors at 0, and the compensation is lost.
 
 ### Role in Scheduling (The Traffic Shaper)
-The detector implements the `Filter` interface to protect individual endpoints. It removes endpoints from candidate lists if their telemetry is stale, or if they exceed specific safety limits:
+The detector implements the `Filter` interface to protect individual endpoints. It removes endpoints with fresh telemetry at or above specific safety limits. Missing or stale telemetry is unknown, not proof of overload, so those endpoints remain eligible:
 
     MaxQueueLimit = QueueThreshold * (1 + Headroom)
     MaxKVCacheLimit = min(1.0, KVCacheThreshold * (1 + Headroom))
@@ -66,7 +66,11 @@ The queue depth compared against `MaxQueueLimit` includes the scrape-lag credit.
 
 This approach allows the Flow Controller to manage average pool load, while the Scheduler retains the flexibility to burst above ideal targets (the "Headroom") to satisfy affinity or scoring objectives.
 
-**Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits or stale), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option.
+For custom scheduling profiles, list the utilization detector before affinity filters when its fail-open decision should use the full candidate set. If it is omitted, the loader appends it to the profile; explicitly configured plugin order is preserved.
+
+The Director refreshes endpoint metric snapshots after data producers and admission plugins, immediately before scheduling. This retains per-request cache and token attributes and does not restore endpoints removed by screeners.
+
+**Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints have fresh telemetry at or above the safety limits, the filter returns its original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. This is a soft scheduling limit, not a hard admission guarantee; pool backpressure remains a separate decision.
 
 ## Inputs consumed
 

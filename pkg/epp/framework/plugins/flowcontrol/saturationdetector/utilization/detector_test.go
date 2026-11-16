@@ -523,10 +523,42 @@ func TestDetector_Filter(t *testing.T) {
 			wantLen: 1,
 		},
 		{
-			name: "Pass - all stale (Fail open at pool level)",
+			name: "Pass - all stale without evaluating old load",
 			endpoints: []fwksched.Endpoint{
 				makeSchedulingEndpoint("pod1", 1, 0.1, baseTime.Add(-2*time.Hour)),
 				makeSchedulingEndpoint("pod2", 1, 0.1, baseTime.Add(-2*time.Hour)),
+			},
+			wantLen: 2,
+		},
+		{
+			name: "Pass - future metrics are unknown alongside healthy endpoint",
+			endpoints: []fwksched.Endpoint{
+				makeSchedulingEndpoint("future", 100, 1, baseTime.Add(time.Hour)),
+				makeSchedulingEndpoint("fresh", 0, 0.1, baseTime),
+			},
+			wantLen: 2,
+		},
+		{
+			name: "Pass - stale high load is unknown alongside healthy endpoint",
+			endpoints: []fwksched.Endpoint{
+				makeSchedulingEndpoint("stale", 100, 1, baseTime.Add(-2*time.Hour)),
+				makeSchedulingEndpoint("fresh", 0, 0.1, baseTime),
+			},
+			wantLen: 2,
+		},
+		{
+			name: "Unknown endpoint remains while fresh overloaded endpoint is removed",
+			endpoints: []fwksched.Endpoint{
+				makeSchedulingEndpoint("stale", 100, 1, baseTime.Add(-2*time.Hour)),
+				makeSchedulingEndpoint("fresh", 100, 1, baseTime),
+			},
+			wantLen: 1,
+		},
+		{
+			name: "Missing metrics remain alongside healthy endpoint",
+			endpoints: []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "missing"}}, nil, nil),
+				makeSchedulingEndpoint("fresh", 0, 0.1, baseTime),
 			},
 			wantLen: 2,
 		},

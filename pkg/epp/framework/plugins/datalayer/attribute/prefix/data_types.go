@@ -124,6 +124,7 @@ type P2PSourceDecision struct {
 const SpeculativeTierKey = "speculative"
 
 type PrefixCacheMatchInfo struct {
+	promptBlocks *PromptBlocks
 	// matched prefix length in blocks. For the precise prefix cache this is the
 	// device-tier-weighted longest-prefix score (e.g. RAM-tier blocks count as
 	// less than 1.0), suitable for relative endpoint ranking.
@@ -233,6 +234,7 @@ func (p *PrefixCacheMatchInfo) Clone() fwkdl.Cloneable {
 		return nil
 	}
 	clone := &PrefixCacheMatchInfo{
+		promptBlocks:              p.promptBlocks.clone(),
 		matchBlocks:               p.matchBlocks,
 		totalBlocks:               p.totalBlocks,
 		blockSizeTokens:           p.blockSizeTokens,

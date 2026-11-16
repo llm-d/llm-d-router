@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -411,6 +412,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		span.SetAttributes(semconv.LLMDEPPAdmissionDecision("admitted"))
 	}
 
+	snapshotOfCandidatePods = refreshSchedulingMetrics(endpointCandidates, snapshotOfCandidatePods)
 	result, err := d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
 	if err != nil {
 		// Preserve typed errcommon.Error from the scheduler so its status code
@@ -685,6 +687,23 @@ func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.E
 		result[i] = fwksched.NewEndpointFromSnapshot(endpoint.GetMetadata(), endpoint.GetMetrics(), endpoint.GetAttributes())
 	}
 
+	return result
+}
+
+// refreshSchedulingMetrics replaces metrics held across producer execution without
+// reintroducing screened endpoints or discarding request-specific attributes.
+func refreshSchedulingMetrics(sources []fwkdl.Endpoint, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	byID := make(map[types.NamespacedName]fwkdl.Endpoint, len(sources))
+	for _, source := range sources {
+		byID[source.GetMetadata().ID] = source
+	}
+	result := make([]fwksched.Endpoint, len(endpoints))
+	for i, endpoint := range endpoints {
+		result[i] = endpoint
+		if source, ok := byID[endpoint.GetMetadata().ID]; ok {
+			result[i] = fwksched.NewEndpointFromSnapshot(endpoint.GetMetadata(), source.GetMetrics(), endpoint)
+		}
+	}
 	return result
 }
 

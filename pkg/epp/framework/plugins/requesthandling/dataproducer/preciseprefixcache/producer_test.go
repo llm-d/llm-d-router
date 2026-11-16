@@ -176,6 +176,91 @@ func newProducerWithIndexer(ctx context.Context, idx kvCacheIndexer) *Producer {
 		pluginState:     plugin.NewPluginState(ctx),
 		blockSizeTokens: testBlockSize,
 	}
+
+}
+
+func TestProducePublishesPromptBlocksOnlyWhenEnabled(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			keys := []kvblock.BlockHash{11, 22}
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(context.Context, []uint32, string, []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return keys, nil
+				},
+				matchBlockKeys: func(context.Context, []kvblock.BlockHash, sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						"10.0.0.1:8080": {WeightedScore: 1, MatchedBlocks: 1, ConfirmedBlocks: 1, BlocksByTier: map[string]int{kvcache.GPUTier: 1}},
+					}, nil
+				},
+			}
+			p := newProducerWithIndexer(ctx, idx)
+			p.publishBlockKeys = enabled
+			endpoints := freshEndpoints()[:1]
+			req := &scheduling.InferenceRequest{RequestID: "shadow", TargetModel: "model", Body: &fwkrequest.InferenceRequestBody{
+				TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 33)}}},
+			}}
+			require.NoError(t, p.Produce(ctx, req, endpoints))
+			raw, ok := endpoints[0].Get(p.dk)
+			require.True(t, ok)
+			info := raw.(*attrprefix.PrefixCacheMatchInfo)
+			require.Equal(t, 1, info.CachedBlockCount())
+			if !enabled {
+				require.Nil(t, info.PromptBlocks())
+				return
+			}
+			require.Equal(t, &attrprefix.PromptBlocks{
+				Keys: keys, BlockSizeTokens: 16, InputTokens: 33, CachedGPUBlocks: 1,
+			}, info.PromptBlocks())
+			clone := info.Clone().(*attrprefix.PrefixCacheMatchInfo)
+			clone.PromptBlocks().Keys[0] = 999
+			require.Equal(t, kvblock.BlockHash(11), info.PromptBlocks().Keys[0])
+		})
+	}
+}
+
+func TestPromptBlockPublicationRejectsUnsupportedMatches(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		match  kvcache.PodMatch
+		bigram bool
+		reason string
+	}{
+		{
+			name: "cpu",
+			match: kvcache.PodMatch{MatchedBlocks: 1, ConfirmedBlocks: 1,
+				BlocksByTier: map[string]int{"cpu": 1}},
+			reason: "non_gpu_or_speculative_cache",
+		},
+		{
+			name: "speculative",
+			match: kvcache.PodMatch{MatchedBlocks: 1,
+				BlocksByTier: map[string]int{kvcache.SpeculativeTier: 1}},
+			reason: "non_gpu_or_speculative_cache",
+		},
+		{name: "bigram", bigram: true, reason: "unsupported_prompt_format"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			const pod = "10.0.0.1:8080"
+			p := newProducerWithIndexer(ctx, &fakeKVCacheIndexer{
+				matchBlockKeys: func(context.Context, []kvblock.BlockHash, sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{pod: test.match}, nil
+				},
+			})
+			p.publishBlockKeys = true
+			req := &scheduling.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{
+				TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 32)}}},
+			}}
+			results, err := p.matchEndpointBlockKeys(ctx, trace.SpanFromContext(ctx), req,
+				[]endpointWithPodID{{endpoint: freshEndpoints()[0], podID: pod}},
+				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil},
+				kvblock.CacheFormat{BlockSize: 16, Bigram: test.bigram})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.Equal(t, test.reason, results[0].info.PromptBlocks().Reason)
+		})
+	}
 }
 
 func TestMatchEndpointBlockKeys_ReusesPodID(t *testing.T) {

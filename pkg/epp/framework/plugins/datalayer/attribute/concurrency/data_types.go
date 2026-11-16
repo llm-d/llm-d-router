@@ -21,6 +21,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
+	"time"
 )
 
 // InFlightLoadDataKey carries the per-endpoint in-flight load snapshot used by
@@ -64,6 +65,7 @@ func (l *InFlightLoad) Clone() fwkdl.Cloneable {
 // UncachedRequestTokens represents the projected impact of the current request
 // on a specific endpoint, populated statically during scheduling.
 type UncachedRequestTokens struct {
+	ActiveBlockShadow *ActiveBlockShadow
 	// Tokens is a speculative projection: the work the request currently being
 	// scheduled would add to this endpoint if it landed here. Includes the
 	// uncached input portion (accounting for prefix-cache hits) plus the
@@ -81,5 +83,36 @@ func (u *UncachedRequestTokens) Clone() fwkdl.Cloneable {
 		return nil
 	}
 	cp := *u
+	if u.ActiveBlockShadow != nil {
+		shadow := *u.ActiveBlockShadow
+		if u.ActiveBlockShadow.SoleRequestMaxOutputTokens != nil {
+			maxOutputTokens := *u.ActiveBlockShadow.SoleRequestMaxOutputTokens
+			shadow.SoleRequestMaxOutputTokens = &maxOutputTokens
+		}
+		cp.ActiveBlockShadow = &shadow
+	}
 	return &cp
+}
+
+// ActiveBlockShadow is a local EPP input-block demand estimate, not backend
+// allocation state. It excludes generated output and treats dispatched requests
+// as simultaneous commitments even when they are queued.
+type ActiveBlockShadow struct {
+	OldestReservationAt time.Time `json:"oldestReservationAt,omitempty"`
+	Reason              string    `json:"reason,omitempty"`
+	BlockSizeTokens     int       `json:"blockSizeTokens"`
+	TrackedRequests     int64     `json:"trackedRequests"`
+	UnknownRequests     int64     `json:"unknownRequests"`
+	// Streamed event counts are progress proxies; they are not guaranteed token counts.
+	SoleRequestFirstStreamedEvents int64     `json:"soleRequestFirstStreamedEvents,omitempty"`
+	SoleRequestStreamedEvents      int64     `json:"soleRequestStreamedEvents,omitempty"`
+	SoleRequestFirstStreamedAt     time.Time `json:"soleRequestFirstStreamedAt,omitempty"`
+	SoleRequestLastStreamedAt      time.Time `json:"soleRequestLastStreamedAt,omitempty"`
+	ActiveInputBlocks              int64     `json:"activeInputBlocks"`
+	RequestInputBlocks             int64     `json:"requestInputBlocks"`
+	SharedInputBlocks              int64     `json:"sharedInputBlocks"`
+	CachedBlocks                   int64     `json:"cachedBlocks"`
+	CachedNotActiveBlocks          int64     `json:"cachedNotActiveBlocks"`
+	AdditionalInputBlocks          int64     `json:"additionalInputBlocks"`
+	SoleRequestMaxOutputTokens     *int64    `json:"soleRequestMaxOutputTokens,omitempty"`
 }
