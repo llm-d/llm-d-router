@@ -144,6 +144,7 @@ const (
 )
 
 type PrefixCacheMatchInfo struct {
+	promptBlocks *PromptBlocks
 	// matched prefix length in blocks. For the precise prefix cache this is the
 	// device-tier-weighted longest-prefix score (e.g. RAM-tier blocks count as
 	// less than 1.0), suitable for relative endpoint ranking.
@@ -417,6 +418,7 @@ func (p *PrefixCacheMatchInfo) Clone() fwkdl.Cloneable {
 		return nil
 	}
 	clone := *p
+	clone.promptBlocks = p.promptBlocks.clone()
 	if p.cachedBlocksByTier != nil {
 		clone.cachedBlocksByTier = maps.Clone(p.cachedBlocksByTier)
 	}

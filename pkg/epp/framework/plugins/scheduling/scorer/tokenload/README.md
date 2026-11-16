@@ -47,3 +47,32 @@ schedulingProfiles:
       - pluginRef: token-load
         weight: 1
 ```
+
+### Projected KV capacity filter
+
+The optional `kvCapacityShadow` observes full input-block demand with shared
+blocks counted once. Enable `publishBlockKeys` on the precise prefix producer
+and `trackActiveBlockShadow` on the in-flight producer, with
+`syncCrossReplicaState: false`. Configure the token-load scorer with:
+
+```yaml
+kvCapacityShadow:
+  reservedBlocks: 1
+  safetyTokens: 0
+  applyToRouting: true
+```
+
+`applyToRouting` defaults to false (observation only). When enabled, candidates
+with known projected demand at least 100% of usable capacity are removed.
+Unknown observations retain the candidate without a U-only fallback. All-excluded
+sets fail open. Set `metricsStalenessThreshold` to a positive duration to
+override the default `200ms` metrics age limit. Scoring is unchanged. See
+[capacity shadow configuration and limitations](../../../../../../../docs/plugin_debug.md#active-input-block-capacity-shadow)
+for the formula, required deployment scope, logging, and legacy-key migration.
+
+Experimental cold-reroute protection can retain ledger-constrained endpoints
+when a single in-flight request is predicted to complete before the cold
+alternative's TTFT penalty. It is disabled by default. Set
+`coldRerouteUsePredictedTTFT: true` inside `kvCapacityShadow` to opt in; see the
+linked configuration guide for the decision rule and limitations. Set
+`latencyPredictionInfoProducerName` when the predictor uses a custom name.

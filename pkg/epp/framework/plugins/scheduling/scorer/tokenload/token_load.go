@@ -25,9 +25,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
+	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 )
 
 const (
@@ -39,8 +42,9 @@ const (
 type Config struct {
 	// QueueThresholdTokens defines the maximum number of in-flight tokens used for scoring normalization.
 	// Defaults to 4194304 if unset.
-	QueueThresholdTokens     int64  `json:"queueThresholdTokens"`
-	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
+	QueueThresholdTokens     int64                   `json:"queueThresholdTokens"`
+	InFlightLoadProducerName string                  `json:"inFlightLoadProducerName,omitempty"`
+	KVCapacityShadow         *KVCapacityShadowConfig `json:"kvCapacityShadow,omitempty"`
 }
 
 // compile-time type assertion
@@ -51,6 +55,7 @@ type TokenLoadScorer struct {
 	queueThresholdTokens         float64
 	inFlightLoadDataKey          fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
+	kvCapacityShadow             *KVCapacityShadowConfig
 }
 
 func TokenLoadScorerFactory(name string, params *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -65,12 +70,18 @@ func TokenLoadScorerFactory(name string, params *json.Decoder, _ fwkplugin.Handl
 	if cfg.QueueThresholdTokens <= 0 {
 		cfg.QueueThresholdTokens = tokenQueueThresholdDefault
 	}
+	if cfg.KVCapacityShadow != nil {
+		if err := cfg.KVCapacityShadow.validate(); err != nil {
+			return nil, err
+		}
+	}
 
 	return &TokenLoadScorer{
 		typedName:                    fwkplugin.TypedName{Type: TokenLoadScorerType, Name: name},
 		queueThresholdTokens:         float64(cfg.QueueThresholdTokens),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+		kvCapacityShadow:             cfg.KVCapacityShadow,
 	}, nil
 }
 
@@ -82,16 +93,29 @@ func (s *TokenLoadScorer) Category() fwksched.ScorerCategory {
 	return fwksched.Distribution
 }
 
-func (s *TokenLoadScorer) Consumes() fwkplugin.DataDependencies {
-	return fwkplugin.DataDependencies{
-		Required: map[fwkplugin.DataKey]any{
-			s.inFlightLoadDataKey:          attrconcurrency.InFlightLoad{},
-			s.uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokens{},
-		},
-	}
+func (s *TokenLoadScorer) latencyPredictionInfoDataKey() fwkplugin.DataKey {
+	return attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(s.kvCapacityShadow.LatencyPredictionInfoProducerName)
 }
 
-func (s *TokenLoadScorer) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+func (s *TokenLoadScorer) Consumes() fwkplugin.DataDependencies {
+	required := map[fwkplugin.DataKey]any{
+		s.inFlightLoadDataKey:          attrconcurrency.InFlightLoad{},
+		s.uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokens{},
+	}
+	if s.kvCapacityShadow != nil {
+		required[tokenproducer.TokenizedPromptDataKey] = fwkrequest.TokenizedRequest{}
+	}
+	deps := fwkplugin.DataDependencies{Required: required}
+	if s.kvCapacityShadow != nil && (s.kvCapacityShadow.LogPredictedTTFT || s.kvCapacityShadow.ColdRerouteUsePredictedTTFT) {
+		deps.Optional = map[fwkplugin.DataKey]any{
+			s.latencyPredictionInfoDataKey(): attrlatency.LatencyPredictionInfo{},
+		}
+	}
+	return deps
+}
+
+func (s *TokenLoadScorer) Score(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	s.logActiveBlockShadow(ctx, request, endpoints)
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
 	logger := log.FromContext(ctx)
 
