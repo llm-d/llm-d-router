@@ -822,8 +822,7 @@ func (p *dataProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		SyncDisabled: !p.syncCrossReplicaState,
 		StateTTL:     p.crossReplicaStateTTL(),
 		Read: func(endpointID string) datalayer.Cloneable {
-			prompts, base := p.recent.snapshotWindow(endpointID)
-			return &attrprefix.PrefixHashSet{Prompts: promptsToUint64(prompts), Base: base}
+			return p.recent.sequenced(endpointID)
 		},
 		Aggregate: func(values []any) any {
 			// Each input is already capped by the publishing replica's
