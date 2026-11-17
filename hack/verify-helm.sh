@@ -93,6 +93,8 @@ test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 
 coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth --set router.coordinator.config.gateway.address=http://my-gateway --set router.inferencePool.failureMode=FailClose --set httpRoute.create=true"
 test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --set httpRoute.headerMatches.x-my-route=blue"
 test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
+coordinator_frontend_flags="--set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
+test_cases_llm_d_router_gateway["coordinator-loopback"]="${coordinator_gateway_flags} ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
 test_cases_llm_d_router_gateway["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-override-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=GRPC --set router.modelServers.grpcServiceName=vllm.grpc.engine.VllmEngine --set router.epp.parsers[0]=vllmgrpc-parser --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -118,6 +120,29 @@ if [ $? -ne 0 ]; then
   echo "Helm dependency ${DEP_CMD} failed."
   exit 1
 fi
+
+# Checks the restart policy, ports and probes of the frontend sidecar, and server.loopback in the coordinator config.
+verify_coordinator_frontend() {
+  local epp_yaml="$1" key="$2" frontend_summary loopback_config expected_summary expected_loopback
+  frontend_summary="$("${YQ}" 'select(.kind == "Deployment" and .metadata.name == "release-name-coordinator") | .spec.template.spec' "${epp_yaml}" \
+    | "${YQ}" -o=json -I=0 '.initContainers[0] | [.restartPolicy, .ports, .startupProbe.exec.command[0], .livenessProbe.exec.command[0]]')"
+  loopback_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-coordinator") | .data["coordinator.yaml"]' "${epp_yaml}" | "${YQ}" -o=json -I=0 '.server.loopback')"
+  case "${key}" in
+    coordinator)
+      expected_summary='[null,null,null,null]'
+      expected_loopback='null' ;;
+    coordinator-loopback)
+      expected_summary='["Always",null,null,null]'
+      expected_loopback='{"callback_addr":"127.0.0.1:8001","engine":"vllm","frontend_addr":"127.0.0.1:8000"}' ;;
+    coordinator-loopback-sglang)
+      expected_summary='["Always",null,"/probe","/probe"]'
+      expected_loopback='{"callback_addr":"127.0.0.1:8101","engine":"sglang","frontend_addr":"127.0.0.1:8100"}' ;;
+  esac
+  if [ "${frontend_summary}" != "${expected_summary}" ] || [ "${loopback_config}" != "${expected_loopback}" ]; then
+    echo "Validation failed: expected frontend sidecar ${expected_summary} with server.loopback ${expected_loopback}, got ${frontend_summary} with ${loopback_config} for test: ${key}"
+    exit 1
+  fi
+}
 
 # Running tests cases
 echo "Running helm template command for llm-d-router-gateway chart..."
@@ -173,6 +198,10 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
       echo "Validation failed: the coordinator Service or config does not fit a Gateway for test: ${key}"
       exit 1
     fi
+  fi
+
+  if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-loopback" ]; then
+    verify_coordinator_frontend "${output_dir}/llm-d-router-gateway/templates/epp.yaml" "${key}"
   fi
 
   if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-gke" ]; then
@@ -463,6 +492,8 @@ test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_ba
 test_cases_llm_d_router_standalone["coordinator-per-role"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.coordinator.roles.encode.enabled=true"
 test_cases_llm_d_router_standalone["coordinator-per-role-pool"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.inferencePool.create=true --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_standalone["coordinator-render-service"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.renderService.enabled=true --set router.coordinator.config.pipeline.steps[0].type=render --set router.coordinator.config.pipeline.steps[1].type=prefill --set router.coordinator.config.pipeline.steps[2].type=decode"
+test_cases_llm_d_router_standalone["coordinator-loopback"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
+test_cases_llm_d_router_standalone["coordinator-loopback-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang --set router.coordinator.frontend.port=8100 --set router.coordinator.frontend.callbackPort=8101 --set router.coordinator.frontend.startupProbe.exec.command[0]=/probe --set router.coordinator.frontend.livenessProbe.exec.command[0]=/probe"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -600,6 +631,10 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       echo "Validation failed: header-profile-handler does not report the prefill pod and rank for test: ${key}"
       exit 1
     fi
+  fi
+
+  if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-loopback" ] || [ "${key}" == "coordinator-loopback-sglang" ]; then
+    verify_coordinator_frontend "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "${key}"
   fi
 
   if [ "${key}" == "coordinator-trust-caller" ]; then
@@ -1099,6 +1134,31 @@ expect_reject llm-d-router-gateway 'add /v1/run to requestHandler.httpAllowedPat
   "${omni_stage_flags[@]}" "${custom_epp_flags[@]}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/run' > /dev/null || exit 1
 expect_reject llm-d-router-gateway 'is not a valid HTTPRoute name' \
   ${coordinator_gateway_flags} "${omni_stage_flags[@]}" --set 'router.coordinator.config.pipeline.steps[0].params.profile=Thinker_1'
+frontend_args=("${coordinator_args[@]}" ${coordinator_frontend_flags})
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.enabled must be a boolean' "${coordinator_args[@]}" \
+  --set-string router.coordinator.frontend.enabled=false
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.image.registry, repository and tag (or digest) are required' "${coordinator_args[@]}" \
+  --set router.coordinator.frontend.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.engine must be one of' "${frontend_args[@]}" \
+  --set router.coordinator.frontend.engine=trt
+for port_key in port callbackPort; do
+  expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} must be an integer" "${frontend_args[@]}" \
+    --set "router.coordinator.frontend.${port_key}=http"
+  for bad_port in 0 65536; do
+    expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} must be from 1 to 65535" "${frontend_args[@]}" \
+      --set "router.coordinator.frontend.${port_key}=${bad_port}"
+  done
+  expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} and .Values.router.coordinator.port must differ" "${frontend_args[@]}" \
+    --set "router.coordinator.frontend.${port_key}=8081"
+  expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} and .Values.router.coordinator.metricsPort must differ" "${frontend_args[@]}" \
+    --set "router.coordinator.frontend.${port_key}=9090"
+done
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.port and callbackPort must differ' "${frontend_args[@]}" \
+  --set router.coordinator.frontend.callbackPort=8000
+expect_reject llm-d-router-standalone 'router.coordinator.config.server.loopback is set by the chart' "${frontend_args[@]}" \
+  --set router.coordinator.config.server.loopback.engine=vllm
+expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (30) must exceed' "${frontend_args[@]}" \
+  --set router.coordinator.terminationGracePeriodSeconds=30 --set router.coordinator.config.server.drain_timeout=10s
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   expect_reject "${chart}" 'router.coordinator.enabled must be a boolean' \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \

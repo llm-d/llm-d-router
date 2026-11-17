@@ -1135,6 +1135,27 @@ Parameters: root, key, default.
 {{- end -}}
 
 {{/*
+The engine frontend sidecar (router.coordinator.frontend).
+*/}}
+{{- define "llm-d-router.coordinator.frontend.enabled" -}}
+{{- $frontend := (.Values.router.coordinator | default dict).frontend | default dict -}}
+{{- include "llm-d-router.coordinator.boolValue" (dict "key" "frontend.enabled" "value" $frontend.enabled "default" false) -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.frontend.engine" -}}
+{{- $frontend := (.Values.router.coordinator | default dict).frontend | default dict -}}
+{{- $frontend.engine | default "vllm" | lower -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.frontend.port" -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "frontend.port" "default" 8000) -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.frontend.callbackPort" -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "frontend.callbackPort" "default" 8001) -}}
+{{- end -}}
+
+{{/*
 The render Service (router.coordinator.renderService) over the model server pods that serve /render.
 */}}
 {{- define "llm-d-router.coordinator.renderService.enabled" -}}
@@ -1340,7 +1361,8 @@ default client paths. Empty without an omni-stage step.
 {{- end -}}
 
 {{/*
-The coordinator config: router.coordinator.config with the chart-owned server keys set,
+The coordinator config: router.coordinator.config with the chart-owned server keys set
+(server.loopback only with router.coordinator.frontend.enabled),
 gateway.address defaulting in the standalone chart to this release's proxy gateway listener, gateway.auth_secret_file
 defaulting to the router.callerAuth Secret when one is set, and params.address of a render step
 defaulting to the render Service when it is enabled.
@@ -1352,6 +1374,12 @@ defaulting to the render Service when it is enabled.
 {{- $_ := set $server "listen_addr" (printf ":%s" (include "llm-d-router.coordinator.port" .)) -}}
 {{- $_ = set $server "metrics_port" (include "llm-d-router.coordinator.metricsPort" . | int) -}}
 {{- $_ = set $server "secure_serving" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
+{{- if eq (include "llm-d-router.coordinator.frontend.enabled" .) "true" -}}
+  {{- $_ = set $server "loopback" (dict
+        "engine" (include "llm-d-router.coordinator.frontend.engine" .)
+        "frontend_addr" (printf "127.0.0.1:%s" (include "llm-d-router.coordinator.frontend.port" .))
+        "callback_addr" (printf "127.0.0.1:%s" (include "llm-d-router.coordinator.frontend.callbackPort" .))) -}}
+{{- end -}}
 {{- $_ = set $cfg "server" $server -}}
 {{- $serviceDomain := printf "%s.svc.%s" .Release.Namespace (.Values.router.clusterDomain | default "cluster.local") -}}
 {{- $gateway := index $cfg "gateway" | default dict -}}
@@ -1431,6 +1459,73 @@ of the steps).
     {{- if and (has $role (list "encode" "prefill")) (not (has $role $roleNames)) -}}
       {{- fail (printf ".Values.router.coordinator.renderService.matchLabels selects llm-d.ai/role: %s, but .Values.router.coordinator.roles.%s is not enabled: set the label to the role of the pods that serve /render, or to null to select every pod of router.modelServers.matchLabels" $role $role) -}}
     {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Seconds in a Go duration string such as "25s", "1m30s" or "500ms". A number is
+read as nanoseconds, as the Coordinator's config decoder does.
+*/}}
+{{- define "llm-d-router.coordinator.durationSeconds" -}}
+{{- $key := index . 0 -}}
+{{- $v := index . 1 -}}
+{{- if kindIs "string" $v -}}
+  {{- $units := dict "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "ns" 0.000000001 -}}
+  {{- $parts := regexFindAll "[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)" $v -1 -}}
+  {{- if and (not $parts) (ne $v "0") -}}
+    {{- fail (printf ".Values.router.coordinator.config.server.%s must be a Go duration such as 30s, got %q" $key $v) -}}
+  {{- end -}}
+  {{- $total := 0.0 -}}
+  {{- range $part := $parts -}}
+    {{- $num := regexFind "^[0-9]+(\\.[0-9]+)?" $part -}}
+    {{- $total = addf $total (mulf (float64 $num) (get $units (trimPrefix $num $part))) -}}
+  {{- end -}}
+  {{- $total -}}
+{{- else -}}
+  {{- divf (float64 $v) 1000000000.0 -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Coordinator frontend validations.
+*/}}
+{{- define "llm-d-router.validations.coordinator.frontend" -}}
+{{- $coord := .Values.router.coordinator -}}
+{{- $frontend := $coord.frontend | default dict -}}
+{{- if eq (include "llm-d-router.coordinator.frontend.enabled" .) "true" -}}
+  {{- $image := $frontend.image | default dict -}}
+  {{- if not (and $image.registry $image.repository (or $image.tag $image.digest)) -}}
+    {{- fail ".Values.router.coordinator.frontend.image.registry, repository and tag (or digest) are required" -}}
+  {{- end -}}
+  {{- if not (has (include "llm-d-router.coordinator.frontend.engine" .) (list "vllm" "sglang")) -}}
+    {{- fail (printf ".Values.router.coordinator.frontend.engine must be one of [vllm, sglang], got %q" $frontend.engine) -}}
+  {{- end -}}
+  {{- $port := include "llm-d-router.coordinator.frontend.port" . | int -}}
+  {{- $callbackPort := include "llm-d-router.coordinator.frontend.callbackPort" . | int -}}
+  {{- $coordinatorPorts := dict "port" (include "llm-d-router.coordinator.port" . | int) "metricsPort" (include "llm-d-router.coordinator.metricsPort" . | int) -}}
+  {{- range $key, $value := dict "port" $port "callbackPort" $callbackPort -}}
+    {{- if or (lt $value 1) (gt $value 65535) -}}
+      {{- fail (printf ".Values.router.coordinator.frontend.%s must be from 1 to 65535, got %d" $key $value) -}}
+    {{- end -}}
+    {{- range $coordinatorKey, $coordinatorPort := $coordinatorPorts -}}
+      {{- if eq $value $coordinatorPort -}}
+        {{- fail (printf ".Values.router.coordinator.frontend.%s and .Values.router.coordinator.%s must differ, got %d for the two" $key $coordinatorKey $value) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if eq $port $callbackPort -}}
+    {{- fail (printf ".Values.router.coordinator.frontend.port and callbackPort must differ, got %d for the two" $port) -}}
+  {{- end -}}
+  {{- $server := dig "server" dict ($coord.config | default dict) -}}
+  {{- if hasKey $server "loopback" -}}
+    {{- fail ".Values.router.coordinator.config.server.loopback is set by the chart; use router.coordinator.frontend.engine, port and callbackPort" -}}
+  {{- end -}}
+  {{- $drain := include "llm-d-router.coordinator.durationSeconds" (list "drain_timeout" (dig "drain_timeout" "0" $server)) | float64 -}}
+  {{- $shutdown := include "llm-d-router.coordinator.durationSeconds" (list "shutdown_timeout" (dig "shutdown_timeout" "25s" $server)) | float64 -}}
+  {{- $grace := dig "terminationGracePeriodSeconds" 70 $coord -}}
+  {{- if le (float64 $grace) (addf $drain $shutdown) -}}
+    {{- fail (printf ".Values.router.coordinator.terminationGracePeriodSeconds (%v) must exceed server.drain_timeout plus server.shutdown_timeout (%vs), so the Coordinator drains before the kubelet kills it" $grace (addf $drain $shutdown)) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -1581,5 +1676,6 @@ Coordinator validations.
       {{- fail ".Values.router.coordinator.minReadySeconds must be a whole number from 0 to 599" -}}
     {{- end -}}
   {{- end -}}
+  {{- include "llm-d-router.validations.coordinator.frontend" . -}}
 {{- end -}}
 {{- end -}}
