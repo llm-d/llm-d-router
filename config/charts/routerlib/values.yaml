@@ -454,3 +454,77 @@ latencyPredictor:
     LATENCY_MAX_SAMPLE_SIZE: "10000"
     LATENCY_MAX_CONCURRENT_DISPATCHES: "36"
     LATENCY_COALESCE_WINDOW_MS: "1"
+
+# Coordinator with its pod-local engine frontend (Loopback mode). Rendered by
+# the llm-d-router-gateway chart.
+coordinator:
+  enabled: false
+  replicas: 1
+  image:
+    registry: ghcr.io/llm-d
+    repository: llm-d-router-coordinator
+    tag: main
+    pullPolicy: Always
+
+  config: {}
+
+  port: 8080
+  metricsPort: 9090
+
+  terminationGracePeriodSeconds: 60
+
+  # fsGroup gives both containers access to sockets under frontend.socketDir.
+  # 65532 is the UID of the distroless Coordinator image.
+  podSecurityContext:
+    fsGroup: 65532
+  securityContext: {}
+  resources: {}
+  env: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  priorityClassName: ""
+
+  monitoring:
+    serviceMonitor:
+      # Creates a Prometheus Operator ServiceMonitor for the metrics port.
+      enabled: false
+      interval: 10s
+      extraLabels: {}
+
+  # Engine frontend (the vLLM Rust server or sgl-router). Runs as a native
+  # sidecar (init container with restartPolicy: Always, Kubernetes 1.29+), so
+  # the kubelet starts it and waits for its startupProbe before starting the
+  # Coordinator, and stops it after the Coordinator exits.
+  # TODO(#4830): pass loopback.port or uds.socketDir to the Coordinator config
+  # once it has them.
+  frontend:
+    engine: vllm
+    image:
+      registry: ""
+      repository: ""
+      tag: ""
+      pullPolicy: IfNotPresent
+    command: []
+    args: []
+    # loopback | uds
+    # The kubelet probes healthPort on the pod IP, since it can reach neither
+    # 127.0.0.1 nor a socket.
+    transport: loopback
+    loopback:
+      port: 8000
+      healthPort: 8001
+    uds:
+      # Required when transport is uds: absolute directory for the frontend socket,
+      # mounted in both containers.
+      socketDir: ""
+      healthPort: 8001
+    startupProbe: {}
+    securityContext: {}
+    resources: {}
+    env: []
+    volumeMounts: []
+    volumes: []
+    initContainers: []

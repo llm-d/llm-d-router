@@ -78,6 +78,8 @@ test_cases_llm_d_router_gateway["latency-predictor-service"]="--set router.laten
 test_cases_llm_d_router_gateway["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_gateway["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_gateway["image-digest"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.enabled=true --set router.latencyPredictor.trainingServer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.predictionServers.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+test_cases_llm_d_router_gateway["coordinator-loopback"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
+test_cases_llm_d_router_gateway["coordinator-sglang-uds"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev --set router.coordinator.frontend.engine=sglang --set router.coordinator.frontend.transport=uds --set router.coordinator.frontend.uds.socketDir=/var/run/llm-d"
 
 # Run the install command in case this script runs from a different bash
 # source (such as in the verify-all script)
@@ -240,7 +242,41 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
     fi
   fi
 
+  if [ "${key}" == "coordinator-loopback" ]; then
+    coordinator_yaml="${output_dir}/llm-d-router-gateway/templates/coordinator.yaml"
+    if ! grep -q "restartPolicy: Always" "${coordinator_yaml}" || ! grep -q "path: /health$" "${coordinator_yaml}"; then
+      echo "Validation failed: frontend is not a native sidecar probed on /health for test: ${key}"
+      exit 1
+    fi
+    if grep -q "emptyDir" "${coordinator_yaml}"; then
+      echo "Validation failed: loopback mode mounts a socket directory for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-sglang-uds" ]; then
+    coordinator_yaml="${output_dir}/llm-d-router-gateway/templates/coordinator.yaml"
+    if ! grep -q "path: /healthz$" "${coordinator_yaml}" || ! grep -q "medium: Memory" "${coordinator_yaml}"; then
+      echo "Validation failed: sglang frontend not probed on /healthz or socket directory not memory-backed for test: ${key}"
+      exit 1
+    fi
+    if [ "$(grep -c "mountPath: /var/run/llm-d$" "${coordinator_yaml}")" -ne 2 ]; then
+      echo "Validation failed: socket directory not mounted in both containers for test: ${key}"
+      exit 1
+    fi
+  fi
+
   echo "Test case ${key} passed validation."
+done
+
+echo "Verifying invalid Coordinator frontend values fail the render..."
+coordinator_args="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true"
+coordinator_image="--set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
+for bad in "" "${coordinator_image} --set router.coordinator.frontend.engine=trt" "${coordinator_image} --set router.coordinator.frontend.transport=tcp" "${coordinator_image} --set router.coordinator.frontend.transport=uds" "${coordinator_image} --set router.coordinator.frontend.loopback.healthPort=0" "${coordinator_image} --set router.coordinator.frontend.transport=uds --set router.coordinator.frontend.uds.socketDir=run/llm-d"; do
+  if ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway ${coordinator_args} ${bad} > /dev/null 2>&1; then
+    echo "Invalid Coordinator frontend values rendered without an error: ${bad}"
+    exit 1
+  fi
 done
 
 echo "Verifying an invalid image digest fails the render..."

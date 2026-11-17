@@ -1,0 +1,285 @@
+{{- define "llm-d-coordinator.name" -}}
+{{- printf "%s-coordinator" (.Release.Name | lower | trim | trunc 40) -}}
+{{- end -}}
+
+{{- define "llm-d-coordinator.selectorLabels" -}}
+llm-d-coordinator: {{ include "llm-d-coordinator.name" . }}
+{{- end -}}
+
+{{- define "llm-d-coordinator.labels" -}}
+app.kubernetes.io/name: {{ include "llm-d-coordinator.name" . }}
+app.kubernetes.io/component: coordinator
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+{{ include "llm-d-coordinator.selectorLabels" . }}
+{{- end -}}
+
+{{/* HTTPS unless config.server.secure_serving is false, matching the Coordinator default. */}}
+{{- define "llm-d-coordinator.scheme" -}}
+{{- $server := dig "server" dict (.Values.router.coordinator.config | default dict) -}}
+{{- if eq (toString (dig "secure_serving" true $server)) "false" -}}HTTP{{- else -}}HTTPS{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-coordinator.configData" -}}
+{{- $c := .Values.router.coordinator -}}
+{{- $cfg := deepCopy ($c.config | default dict) -}}
+{{- $server := get $cfg "server" | default dict -}}
+{{- $_ := set $server "listen_addr" (printf ":%d" (int $c.port)) -}}
+{{- $_ := set $server "metrics_port" (int $c.metricsPort) -}}
+{{- $_ := set $cfg "server" $server -}}
+coordinator.yaml: |
+  {{- toYaml $cfg | nindent 2 }}
+{{- end -}}
+
+{{- define "llm-d-coordinator.configmap" -}}
+{{- if .Values.router.coordinator.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "llm-d-coordinator.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-coordinator.labels" . | nindent 4 }}
+data:
+  {{- include "llm-d-coordinator.configData" . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
+{{- define "llm-d-coordinator.deployment" -}}
+{{- $c := .Values.router.coordinator }}
+{{- if $c.enabled }}
+{{- $frontend := $c.frontend }}
+{{- $transport := $frontend.transport | default "loopback" | lower }}
+{{- $socketDir := ternary (dig "uds" "socketDir" "" $frontend) "" (eq $transport "uds") }}
+{{- $healthPort := dig $transport "healthPort" 0 $frontend }}
+{{- $healthPath := ternary "/healthz" "/health" (eq ($frontend.engine | default "vllm" | lower) "sglang") }}
+{{- $defaultProbe := dict "httpGet" (dict "path" $healthPath "port" "frontend-health") "periodSeconds" 2 "failureThreshold" 150 }}
+{{- $startupProbe := $frontend.startupProbe | default $defaultProbe }}
+{{- $scheme := include "llm-d-coordinator.scheme" . }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "llm-d-coordinator.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-coordinator.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $c.replicas }}
+  selector:
+    matchLabels:
+      {{- include "llm-d-coordinator.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "llm-d-coordinator.labels" . | nindent 8 }}
+        {{- with $c.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include "llm-d-coordinator.configData" . | sha256sum }}
+        {{- with $c.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with $c.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with $c.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # The frontend sidecar stops only after the Coordinator exits, so this
+      # budget covers the Coordinator's drain_timeout plus shutdown_timeout.
+      terminationGracePeriodSeconds: {{ $c.terminationGracePeriodSeconds }}
+      initContainers:
+        {{- with $frontend.initContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        - name: frontend
+          image: {{ printf "%s/%s:%s" $frontend.image.registry $frontend.image.repository $frontend.image.tag }}
+          imagePullPolicy: {{ $frontend.image.pullPolicy | default "IfNotPresent" }}
+          restartPolicy: Always
+          {{- with $frontend.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $frontend.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: frontend-health
+              containerPort: {{ $healthPort }}
+          startupProbe:
+            {{- toYaml $startupProbe | nindent 12 }}
+          {{- with $frontend.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $frontend.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $frontend.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if or $socketDir $frontend.volumeMounts }}
+          volumeMounts:
+            {{- if $socketDir }}
+            - name: frontend-sockets
+              mountPath: {{ $socketDir }}
+            {{- end }}
+            {{- with $frontend.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+      containers:
+        - name: coordinator
+          image: {{ printf "%s/%s:%s" $c.image.registry $c.image.repository $c.image.tag }}
+          imagePullPolicy: {{ $c.image.pullPolicy | default "IfNotPresent" }}
+          args:
+            - --config
+            - /etc/coordinator/coordinator.yaml
+          {{- with $c.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: {{ lower $scheme }}
+              containerPort: {{ $c.port }}
+            {{- if gt (int $c.metricsPort) 0 }}
+            - name: metrics
+              containerPort: {{ $c.metricsPort }}
+            {{- end }}
+          # Startup gets its own budget: generating the self-signed certificate
+          # on a slow node can outlast the liveness failure threshold.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $c.port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $c.port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: {{ $c.port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 10
+          {{- with $c.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $c.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/coordinator
+              readOnly: true
+            {{- if $socketDir }}
+            - name: frontend-sockets
+              mountPath: {{ $socketDir }}
+            {{- end }}
+      {{- with $c.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "llm-d-coordinator.name" . }}
+        {{- if $socketDir }}
+        - name: frontend-sockets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- end }}
+        {{- with $frontend.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "llm-d-coordinator.service" -}}
+{{- $c := .Values.router.coordinator }}
+{{- if $c.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "llm-d-coordinator.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-coordinator.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "llm-d-coordinator.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: {{ include "llm-d-coordinator.scheme" . | lower }}
+      protocol: TCP
+      port: {{ $c.port }}
+      targetPort: {{ $c.port }}
+    {{- if gt (int $c.metricsPort) 0 }}
+    - name: metrics
+      protocol: TCP
+      port: {{ $c.metricsPort }}
+      targetPort: {{ $c.metricsPort }}
+    {{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "llm-d-coordinator.service-monitor" -}}
+{{- $c := .Values.router.coordinator }}
+{{- $sm := dig "monitoring" "serviceMonitor" dict $c }}
+{{- if and $c.enabled $sm.enabled (gt (int $c.metricsPort) 0) }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "llm-d-coordinator.name" . }}-monitor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-coordinator.labels" . | nindent 4 }}
+    {{- with $sm.extraLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  endpoints:
+  - interval: {{ $sm.interval | default "10s" }}
+    port: metrics
+    path: /metrics
+  jobLabel: app.kubernetes.io/name
+  namespaceSelector:
+    matchNames:
+    - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "llm-d-coordinator.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- end -}}
