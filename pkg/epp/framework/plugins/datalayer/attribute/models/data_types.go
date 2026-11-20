@@ -98,3 +98,29 @@ func (m ModelDataCollection) String() string {
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
 }
+
+// InferenceHealthProducerType identifies the producer of inference-health results.
+const InferenceHealthProducerType = "model-inference-health"
+
+// InferenceHealthDataKey carries the latest inference check for the discovered base model.
+var InferenceHealthDataKey = plugin.NewDataKey("InferenceHealth", InferenceHealthProducerType)
+
+// InferenceHealth is a check result, not a routing eligibility decision.
+// Up is meaningful only when Known is true. Failed checks do not identify the faulty component.
+type InferenceHealth struct {
+	Model         string
+	Known         bool
+	Up            bool
+	Reason        string
+	ObservedAt    time.Time
+	LastSuccessAt time.Time
+}
+
+// Clone returns an independent result.
+func (s *InferenceHealth) Clone() fwkdl.Cloneable {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
