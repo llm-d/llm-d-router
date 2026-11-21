@@ -101,8 +101,8 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 
 	var matches map[string]PodMatch
 	var err error
-	if k.keyWalker != nil {
-		matches, err = matchWalk(ctx, k.keyWalker, keys, k.tierScoring, podFilter, hints)
+	if k.keyWalker != nil && k.ordinalResolver != nil {
+		matches, err = matchWalk(ctx, k.keyWalker, k.ordinalResolver, keys, k.tierScoring, podFilter, hints)
 	} else {
 		matches, err = matchLookup(ctx, k.kvBlockIndex, keys, k.tierScoring, podFilter, hints)
 	}
@@ -136,14 +136,17 @@ func maxMatchedBlocks(matches map[string]PodMatch) int {
 
 // matchWalk feeds the accumulator from an ordered index walk. The walk ends
 // at the first key with neither entries nor a hint, or once no chain is
-// alive.
-func matchWalk(ctx context.Context, walker kvblock.KeyWalker, keys []kvblock.BlockHash,
-	ts tierScoring, filter sets.Set[string], hints map[string]int,
+// alive. The resolver inverts the pod filter and the configured tier weights
+// into ordinal space once, so the per-entry loop compares integers only; pod
+// and tier names are resolved back at result time.
+func matchWalk(ctx context.Context, walker kvblock.KeyWalker, resolver kvblock.OrdinalResolver,
+	keys []kvblock.BlockHash, ts tierScoring, filter sets.Set[string], hints map[string]int,
 ) (map[string]PodMatch, error) {
 	acc := acquireAccumulator(ts, filter, hints)
 	defer releaseAccumulator(acc)
+	acc.startWalk(resolver)
 
-	err := walker.WalkKeys(ctx, keys, func(pos int, found bool, entries []kvblock.EntryRef) bool {
+	err := walker.WalkKeys(ctx, keys, func(pos int, found bool, entries []kvblock.WalkEntry) bool {
 		return ((found && len(entries) > 0) || acc.hinted(pos)) && acc.key(entries)
 	})
 	if err != nil {
@@ -176,7 +179,7 @@ func matchLookup(ctx context.Context, index kvblock.Index, keys []kvblock.BlockH
 // matchMaterialized feeds the accumulator from a Lookup result, walking keys
 // in order and stopping at the first key with neither entries nor a hint.
 // Pod and tier ordinals are assigned per call, since materialized entries
-// carry none.
+// carry none; the filter and tier weights stay name-keyed on this path.
 func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 	keyToPods map[kvblock.BlockHash][]kvblock.PodEntry,
 	ts tierScoring, filter sets.Set[string], hints map[string]int,
@@ -184,10 +187,11 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 	acc := acquireAccumulator(ts, filter, hints)
 	defer releaseAccumulator(acc)
 
-	refs := acc.refs[:0]
+	refs := acc.scratch[:0]
+	names := acc.names[:0]
 	defer func() {
-		clear(refs[:cap(refs)])
-		acc.refs = refs[:0]
+		clear(names[:cap(names)])
+		acc.names = names[:0]
 	}()
 
 	for pos, key := range keys {
@@ -204,8 +208,8 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 		same := !acc.first && len(entries) == len(refs)
 		j := 0
 		for ; j < len(entries) && j < len(refs); j++ {
-			e, r := &entries[j], &refs[j].PodEntry
-			if e.PodIdentifier != r.PodIdentifier || e.DeviceTier != r.DeviceTier || e.Speculative != r.Speculative {
+			e, n := &entries[j], &names[j]
+			if e.PodIdentifier != n.pod || e.DeviceTier != n.tier || e.Speculative != refs[j].Speculative {
 				same = false
 				break
 			}
@@ -214,15 +218,17 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 			acc.repeat()
 			continue
 		}
-		refs = refs[:j]
+		refs, names = refs[:j], names[:j]
 		for ; j < len(entries); j++ {
 			e := entries[j]
-			refs = append(refs, kvblock.EntryRef{
-				PodEntry:    e,
+			refs = append(refs, kvblock.WalkEntry{
 				PodOrdinal:  acc.podOrdinal(e.PodIdentifier),
 				TierOrdinal: acc.tierOrdinal(e.DeviceTier),
+				Speculative: e.Speculative,
 			})
+			names = append(names, entryNames{pod: e.PodIdentifier, tier: e.DeviceTier})
 		}
+		acc.names = names
 		if !acc.key(refs) {
 			break
 		}
@@ -254,8 +260,8 @@ type tierNameOrdinal struct {
 }
 
 // clampOrdinal bounds a table size below the math.MaxUint32 sentinel that
-// speculativeTierOrdinal reserves, so a table that somehow grew that large
-// cannot collide with it.
+// kvblock.ReservedTierOrdinal reserves, so a table that somehow grew that
+// large cannot collide with it.
 func clampOrdinal(n int) uint32 {
 	if n > math.MaxUint32-1 {
 		n = math.MaxUint32 - 1
@@ -263,9 +269,14 @@ func clampOrdinal(n int) uint32 {
 	return uint32(n)
 }
 
-// speculativeTierOrdinal keys the speculative per-tier chain. Feeders assign
-// tier ordinals from zero, so the top of the range never collides.
-const speculativeTierOrdinal = math.MaxUint32
+// entryNames is one materialized entry's pod and tier names, carried
+// parallel to the WalkEntry the materialized feeder builds for it. The
+// accumulator reads them only on the materialized path, where the filter
+// and configured tier weights stay name-keyed.
+type entryNames struct {
+	pod  string
+	tier string
+}
 
 // slotRef maps one pod ordinal to a request-local slot.
 type slotRef struct {
@@ -322,10 +333,10 @@ func (t *slotTable) insert(ordinal uint32, slot int32) {
 	t.buckets[i] = slotRef{ordinal: ordinal, slot: slot + 1}
 }
 
-// tierChain tracks one tier's contiguous prefix for a candidate pod.
+// tierChain tracks one tier's contiguous prefix for a candidate pod. The
+// tier's name is resolved from the ordinal at result time.
 type tierChain struct {
 	ordinal uint32
-	name    string
 	count   int
 	// seen is the key stamp of the last key where the pod held this tier.
 	seen  uint32
@@ -343,9 +354,12 @@ type tierWeight struct {
 
 // matchSlot is one candidate pod's accumulated state.
 type matchSlot struct {
-	pod     string
-	matched int
-	score   float64
+	pod string
+	// podOrdinal identifies the slot's pod on the walk path, where names are
+	// resolved through the index's resolver at result time.
+	podOrdinal uint32
+	matched    int
+	score      float64
 	// seen is the key stamp of the last key holding this pod; weight is the
 	// weight that key adds to score. primaryWeight and otherWeight are the
 	// highest weights among its primary and other entries at that key.
@@ -381,15 +395,35 @@ type matchSlot struct {
 // request-local tables and never size state, so sparse or large values cost
 // nothing.
 type prefixAccumulator struct {
+	// Walk-path state: resolver inverts names to ordinals once per request,
+	// filterOrdinals and ordinalWeights hold the inverted filter and tier
+	// weights, and specOrdinal is the index ordinal of a device tier
+	// literally named "speculative", which merges into the speculative
+	// chain. resolver is nil on the materialized path.
+	resolver       kvblock.OrdinalResolver
+	filterOrdinals map[uint32]struct{}
+	ordinalWeights []tierWeight
+	specOrdinal    uint32
+	hasSpecOrdinal bool
+
+	// Materialized-path state: string-keyed filter and weights, plus the
+	// request-local ordinal tables they are assigned through.
 	weights  map[string]float64
 	tailOnly map[string]bool
 	filter   sets.Set[string]
+	pods     ordinalTable
 
 	table    slotTable
 	slots    []matchSlot
 	active   []int32
 	keyStamp uint32
 	first    bool
+
+	// scratch is the materialized feeder's entry buffer; the walk path
+	// passes its borrowed WalkEntries to key without copying. names is the
+	// parallel pod and tier name slice the materialized path maintains.
+	scratch []kvblock.WalkEntry
+	names   []entryNames
 
 	// prev holds the entry signatures of the last fully folded key; pendingRun
 	// counts consecutive matching keys whose slot increments are deferred.
@@ -414,11 +448,8 @@ type prefixAccumulator struct {
 	// scanned linearly: requests see a handful of tiers.
 	weightCache []tierWeight
 
-	// Materialized-lookup scratch state, allocated lazily when matchMaterialized
-	// runs so walked calls allocate no extra state.
-	pods         ordinalTable
+	// tierOrdinals is the materialized path's request-local tier table.
 	tierOrdinals []tierNameOrdinal
-	refs         []kvblock.EntryRef
 }
 
 // hintSlot is one hinted pod's slot and the number of leading keys its hint
@@ -455,6 +486,12 @@ func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[strin
 
 func releaseAccumulator(a *prefixAccumulator) {
 	a.weights, a.tailOnly, a.filter, a.hints = nil, nil, nil, nil
+	a.resolver = nil
+	clear(a.filterOrdinals)
+	a.filterOrdinals = nil
+	a.ordinalWeights = nil
+	clear(a.names)
+	a.names = a.names[:0]
 	for i := range a.slots {
 		a.slots[i].pod = ""
 		clear(a.slots[i].tiers)
@@ -465,6 +502,27 @@ func releaseAccumulator(a *prefixAccumulator) {
 	clear(a.tierOrdinals)
 	a.tierOrdinals = a.tierOrdinals[:0]
 	accumulatorPool.Put(a)
+}
+
+// startWalk moves the accumulator to ordinal-keyed request state: the pod
+// filter and the configured tier weights are inverted through the index's
+// resolver once, so the per-entry loop compares ordinals only.
+func (a *prefixAccumulator) startWalk(resolver kvblock.OrdinalResolver) {
+	a.resolver = resolver
+	if a.filter.Len() > 0 {
+		a.filterOrdinals = make(map[uint32]struct{}, a.filter.Len())
+		for name := range a.filter {
+			if ordinal, ok := resolver.PodOrdinal(name); ok {
+				a.filterOrdinals[ordinal] = struct{}{}
+			}
+		}
+	}
+	for name, weight := range a.weights {
+		if ordinal, ok := resolver.TierOrdinal(name); ok {
+			a.ordinalWeights = append(a.ordinalWeights, tierWeight{ordinal: ordinal, weight: weight, primary: !a.tailOnly[name]})
+		}
+	}
+	a.specOrdinal, a.hasSpecOrdinal = resolver.TierOrdinal(SpeculativeTier)
 }
 
 func (a *prefixAccumulator) podOrdinal(name string) uint32 {
@@ -510,7 +568,7 @@ func (a *prefixAccumulator) flushRun() {
 
 // key folds one key's entries into the chains and reports whether any chain
 // is still alive. entries is borrowed for the duration of the call.
-func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
+func (a *prefixAccumulator) key(entries []kvblock.WalkEntry) bool {
 	// When entries match the previous key, every live slot holds this key in
 	// the same tiers; batch the increments until the run ends.
 	if !a.first && a.samePrev(entries) && !a.hintEnds() {
@@ -528,7 +586,7 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 		a.prev = a.prev[:len(entries)]
 	}
 
-	hasFilter := a.filter.Len() > 0
+	hasFilter := a.filter.Len() > 0 || a.filterOrdinals != nil
 	var prevSig entrySig
 	for i := range entries {
 		ref := &entries[i]
@@ -547,13 +605,13 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 			case !a.first:
 				// The first key fixes the candidate set; a pod hinted there
 				// without an entry is a candidate its first entry binds.
-				if s, ok = a.bindHint(ref); !ok {
+				if s, ok = a.bindHint(i, ref); !ok {
 					continue
 				}
-			case hasFilter && !a.filter.Has(ref.PodIdentifier):
+			case hasFilter && !a.podAllowed(i, ref):
 				continue
 			default:
-				s = a.newSlot(ref.PodIdentifier)
+				s = a.newEntrySlot(i, ref)
 				a.table.insert(ref.PodOrdinal, s)
 			}
 		}
@@ -562,13 +620,17 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 			continue
 		}
 
-		tier, tierOrdinal := ref.DeviceTier, ref.TierOrdinal
-		if ref.Speculative || ref.DeviceTier == SpeculativeTier {
-			tier, tierOrdinal = SpeculativeTier, speculativeTierOrdinal
-		} else {
+		tierOrdinal := a.effectiveTier(i, ref)
+		if tierOrdinal != kvblock.ReservedTierOrdinal {
 			slot.confirmedSeen = a.keyStamp
 		}
-		a.fold(slot, tier, tierOrdinal)
+		// weightOf reads the tier name only on the materialized path; the walk
+		// path resolves by ordinal.
+		tierName := ""
+		if a.resolver == nil {
+			tierName = a.names[i].tier
+		}
+		a.fold(slot, tierOrdinal, tierName)
 	}
 	if len(a.hints) > 0 {
 		a.foldHints()
@@ -577,9 +639,10 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 	return a.endKey()
 }
 
-// fold records one entry of tier for slot at the current key.
-func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint32) {
-	w, primary := a.weightOf(tier, tierOrdinal)
+// fold records one entry of tierOrdinal for slot at the current key. tierName
+// is read only on the materialized path, whose tier weights are name-keyed.
+func (a *prefixAccumulator) fold(slot *matchSlot, tierOrdinal uint32, tierName string) {
+	w, primary := a.weightOf(tierOrdinal, tierName)
 	if slot.seen != a.keyStamp {
 		slot.seen = a.keyStamp
 		slot.primaryWeight, slot.otherWeight = 0, 0
@@ -595,7 +658,7 @@ func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint3
 	}
 
 	if !a.stampTier(slot, tierOrdinal) && a.first {
-		slot.tiers = append(slot.tiers, tierChain{ordinal: tierOrdinal, name: tier, seen: a.keyStamp, alive: true})
+		slot.tiers = append(slot.tiers, tierChain{ordinal: tierOrdinal, seen: a.keyStamp, alive: true})
 	}
 }
 
@@ -609,14 +672,11 @@ func (a *prefixAccumulator) foldHints() {
 		fromEntries := len(a.slots)
 		for pod, length := range a.hints {
 			h := hintSlot{slot: -1, length: length, bound: true}
-			for i := range a.slots[:fromEntries] {
-				if a.slots[i].pod == pod {
-					h.slot = int32(i) //#nosec G115 -- newSlot keeps slot indexes within int32
-					break
-				}
+			if s, ok := a.entrySlotOf(pod, fromEntries); ok {
+				h.slot = s
 			}
 			if h.slot < 0 {
-				h.slot, h.bound = a.newSlot(pod), false
+				h.slot, h.bound = a.newHintSlot(pod), false
 				a.unbound++
 			}
 			a.hintSlots = append(a.hintSlots, h)
@@ -627,19 +687,43 @@ func (a *prefixAccumulator) foldHints() {
 		a.hintLive++
 	}
 	for i := a.hintLive; i < len(a.hintSlots); i++ {
-		a.fold(&a.slots[a.hintSlots[i].slot], SpeculativeTier, speculativeTierOrdinal)
+		a.fold(&a.slots[a.hintSlots[i].slot], kvblock.ReservedTierOrdinal, SpeculativeTier)
 	}
+}
+
+// entrySlotOf returns the slot a first-key entry created for the named pod:
+// through the index's ordinal on the walk path, by name on the materialized
+// path.
+func (a *prefixAccumulator) entrySlotOf(pod string, fromEntries int) (int32, bool) {
+	if a.resolver != nil {
+		ordinal, ok := a.resolver.PodOrdinal(pod)
+		if !ok {
+			return -1, false
+		}
+		s, ok := a.table.lookup(ordinal)
+		if !ok || int(s) >= fromEntries {
+			return -1, false
+		}
+		return s, true
+	}
+	for i := range a.slots[:fromEntries] {
+		if a.slots[i].pod == pod {
+			return int32(i), true //#nosec G115 -- newSlot keeps slot indexes within int32
+		}
+	}
+	return -1, false
 }
 
 // bindHint ties ref's pod ordinal to the slot a hint created for that pod at
 // the first key, where the pod had no entry.
-func (a *prefixAccumulator) bindHint(ref *kvblock.EntryRef) (int32, bool) {
+func (a *prefixAccumulator) bindHint(i int, ref *kvblock.WalkEntry) (int32, bool) {
 	if a.unbound == 0 {
 		return 0, false
 	}
-	for i := range a.hintSlots {
-		h := &a.hintSlots[i]
-		if !h.bound && a.slots[h.slot].pod == ref.PodIdentifier {
+	pod := a.podNameAt(i, ref)
+	for j := range a.hintSlots {
+		h := &a.hintSlots[j]
+		if !h.bound && a.slots[h.slot].pod == pod {
 			h.bound = true
 			a.unbound--
 			a.table.insert(ref.PodOrdinal, h.slot)
@@ -647,6 +731,17 @@ func (a *prefixAccumulator) bindHint(ref *kvblock.EntryRef) (int32, bool) {
 		}
 	}
 	return 0, false
+}
+
+// podNameAt resolves the entry's pod name: through the index's resolver on the
+// walk path, from the parallel name slice on the materialized path. The index
+// i addresses the materialized path's name slice.
+func (a *prefixAccumulator) podNameAt(i int, ref *kvblock.WalkEntry) string {
+	if a.resolver != nil {
+		name, _ := a.resolver.PodName(ref.PodOrdinal)
+		return name
+	}
+	return a.names[i].pod
 }
 
 // hinted reports whether a hint covers the key at pos.
@@ -671,21 +766,51 @@ func (a *prefixAccumulator) repeat() {
 	a.pos++
 }
 
-// entrySig packs the fields of an EntryRef that affect matching into one
+// effectiveTier maps an entry's tier to its chain ordinal: the reserved
+// ordinal for speculative entries and for a device tier literally named
+// "speculative" (matched by name on the materialized path, by the index's
+// ordinal for that name on the walk path), the entry's own ordinal
+// otherwise.
+func (a *prefixAccumulator) effectiveTier(i int, ref *kvblock.WalkEntry) uint32 {
+	if ref.Speculative {
+		return kvblock.ReservedTierOrdinal
+	}
+	if a.resolver != nil {
+		if a.hasSpecOrdinal && ref.TierOrdinal == a.specOrdinal {
+			return kvblock.ReservedTierOrdinal
+		}
+	} else if a.names[i].tier == SpeculativeTier {
+		return kvblock.ReservedTierOrdinal
+	}
+	return ref.TierOrdinal
+}
+
+// podAllowed reports whether the entry's pod passes the request filter: by
+// ordinal on the walk path, by name on the materialized path. The index i
+// addresses the materialized path's parallel name slice.
+func (a *prefixAccumulator) podAllowed(i int, ref *kvblock.WalkEntry) bool {
+	if a.resolver != nil {
+		_, ok := a.filterOrdinals[ref.PodOrdinal]
+		return ok
+	}
+	return a.filter.Has(a.names[i].pod)
+}
+
+// entrySig packs the fields of an entry that affect matching into one
 // 64-bit word so slice comparisons avoid padded-struct equality helpers.
-// Speculative entries map to speculativeTierOrdinal, which clampOrdinal and
+// Speculative entries map to kvblock.ReservedTierOrdinal, which clampOrdinal and
 // the index interner reserve above normal tier ordinals.
 type entrySig uint64
 
-func sigOf(ref *kvblock.EntryRef) entrySig {
+func sigOf(ref *kvblock.WalkEntry) entrySig {
 	tier := ref.TierOrdinal
 	if ref.Speculative {
-		tier = speculativeTierOrdinal
+		tier = kvblock.ReservedTierOrdinal
 	}
 	return entrySig(ref.PodOrdinal)<<32 | entrySig(tier)
 }
 
-func (a *prefixAccumulator) samePrev(entries []kvblock.EntryRef) bool {
+func (a *prefixAccumulator) samePrev(entries []kvblock.WalkEntry) bool {
 	if len(entries) != len(a.prev) {
 		return false
 	}
@@ -796,24 +921,50 @@ func (s *matchSlot) keyWeight(keyStamp uint32, othersScore bool) float64 {
 	return w
 }
 
-// result materializes the accumulated matches.
+// result materializes the accumulated matches, resolving pod and tier names
+// from ordinals on the walk path.
 func (a *prefixAccumulator) result() map[string]PodMatch {
 	a.flushRun()
 	out := make(map[string]PodMatch, len(a.slots))
 	for i := range a.slots {
 		s := &a.slots[i]
+		pod := s.pod
+		if pod == "" && a.resolver != nil {
+			// The ordinal came from this index's walk payload; immutability
+			// guarantees it resolves.
+			pod, _ = a.resolver.PodName(s.podOrdinal)
+		}
 		byTier := make(map[string]int, len(s.tiers))
 		for _, tc := range s.tiers {
-			byTier[tc.name] = tc.count
+			byTier[a.tierNameOf(tc.ordinal)] = tc.count
 		}
-		out[s.pod] = PodMatch{WeightedScore: s.score, MatchedBlocks: s.matched, ConfirmedBlocks: s.confirmed, BlocksByTier: byTier}
+		out[pod] = PodMatch{WeightedScore: s.score, MatchedBlocks: s.matched, ConfirmedBlocks: s.confirmed, BlocksByTier: byTier}
 	}
 	return out
 }
 
+// tierNameOf resolves a chain ordinal to its tier name: the reserved
+// speculative name, the index's name on the walk path, or the materialized
+// path's request-local table.
+func (a *prefixAccumulator) tierNameOf(ordinal uint32) string {
+	if ordinal == kvblock.ReservedTierOrdinal {
+		return SpeculativeTier
+	}
+	if a.resolver != nil {
+		name, _ := a.resolver.TierName(ordinal)
+		return name
+	}
+	for i := range a.tierOrdinals {
+		if a.tierOrdinals[i].ordinal == ordinal {
+			return a.tierOrdinals[i].name
+		}
+	}
+	return ""
+}
+
 // newSlot appends a candidate, backing its tiers slice with inline storage
 // unless a pooled slot already holds a larger backing array.
-func (a *prefixAccumulator) newSlot(pod string) int32 {
+func (a *prefixAccumulator) newSlot() int32 {
 	n := len(a.slots)
 	if n < cap(a.slots) {
 		a.slots = a.slots[:n+1]
@@ -825,7 +976,7 @@ func (a *prefixAccumulator) newSlot(pod string) int32 {
 	if cap(s.tiers) > len(s.tiersBuf) {
 		tiers = s.tiers[:0]
 	}
-	*s = matchSlot{pod: pod}
+	*s = matchSlot{}
 	if tiers != nil {
 		s.tiers = tiers
 	} else {
@@ -840,21 +991,54 @@ func (a *prefixAccumulator) newSlot(pod string) int32 {
 	return int32(slot)
 }
 
-// weightOf resolves a tier's weight and whether it is primary, caching by
-// ordinal so the configured maps are consulted once per tier per
-// accumulation.
-func (a *prefixAccumulator) weightOf(tier string, ordinal uint32) (float64, bool) {
+// newEntrySlot appends the candidate an entry creates, recording the entry's
+// pod ordinal and, on the materialized path, its pod name.
+func (a *prefixAccumulator) newEntrySlot(i int, ref *kvblock.WalkEntry) int32 {
+	slot := a.newSlot()
+	a.slots[slot].podOrdinal = ref.PodOrdinal
+	if a.resolver == nil {
+		a.slots[slot].pod = a.names[i].pod
+	}
+	return slot
+}
+
+// newHintSlot appends the candidate a speculative hint creates, before any
+// entry binds it to a pod ordinal.
+func (a *prefixAccumulator) newHintSlot(pod string) int32 {
+	slot := a.newSlot()
+	a.slots[slot].pod = pod
+	return slot
+}
+
+// weightOf resolves a chain ordinal's weight and whether it is primary,
+// caching by ordinal so the configured maps are consulted once per tier per
+// accumulation. On the walk path the resolution is ordinal-keyed against the
+// request's inverted configuration; on the materialized path it is
+// name-keyed against the entry's tier name.
+func (a *prefixAccumulator) weightOf(ordinal uint32, tierName string) (float64, bool) {
 	for i := range a.weightCache {
 		if a.weightCache[i].ordinal == ordinal {
 			return a.weightCache[i].weight, a.weightCache[i].primary
 		}
 	}
 	w, primary := unknownTierWeight, false
-	if tier == SpeculativeTier {
+	switch {
+	case ordinal == kvblock.ReservedTierOrdinal:
 		w, primary = speculativeTierWeight, true
-	}
-	if configured, ok := a.weights[tier]; ok {
-		w, primary = configured, !a.tailOnly[tier]
+		if configured, ok := a.weights[SpeculativeTier]; ok {
+			w, primary = configured, !a.tailOnly[SpeculativeTier]
+		}
+	case a.resolver != nil:
+		for i := range a.ordinalWeights {
+			if a.ordinalWeights[i].ordinal == ordinal {
+				w, primary = a.ordinalWeights[i].weight, a.ordinalWeights[i].primary
+				break
+			}
+		}
+	default:
+		if configured, ok := a.weights[tierName]; ok {
+			w, primary = configured, !a.tailOnly[tierName]
+		}
 	}
 	a.weightCache = append(a.weightCache, tierWeight{ordinal: ordinal, weight: w, primary: primary})
 	return w, primary
