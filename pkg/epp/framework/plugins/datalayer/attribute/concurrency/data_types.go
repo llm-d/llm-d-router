@@ -58,6 +58,13 @@ type InFlightLoad struct {
 	// Provisional: it may move to its own attribute, so new consumers should
 	// not depend on it.
 	CompletionsPerSecond float64
+
+	// KVGrowthTokens is the projected peak of the KV cache tokens this endpoint
+	// will need beyond its scraped usage: the prompts the scrape does not show
+	// yet, the output still to come from the running requests, and one request
+	// dispatched next. Zero unless the producer's kvGrowthProjection is
+	// configured and a request is running on the endpoint.
+	KVGrowthTokens int64
 }
 
 // Clone returns an independent copy of the InFlightLoad. The value-copy
