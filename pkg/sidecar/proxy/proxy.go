@@ -278,6 +278,7 @@ type Server struct {
 	mooncakeEngineIDs   *lru.Cache[string, map[string]string] // cached mooncake dp_rank->engine_id per prefill host:port
 	dataParallelProxies map[string]http.Handler               // Proxies to other vLLM servers
 	forwardDataParallel bool                                  // Use special Data Parallel work around
+	dataParallelRank    int                                   // Pod-local DP rank this listener serves
 
 	prefillSamplerFn func(n int) int        // allow test override
 	nixlRequestIDFn  func() (string, error) // allow test override
@@ -469,6 +470,7 @@ func (s *Server) Clone() *Server {
 		mooncakeEngineIDs:   s.mooncakeEngineIDs,
 		dataParallelProxies: s.dataParallelProxies,
 		forwardDataParallel: s.forwardDataParallel,
+		dataParallelRank:    s.dataParallelRank,
 		prefillSamplerFn:    s.prefillSamplerFn,
 		nixlRequestIDFn:     s.nixlRequestIDFn,
 		config:              s.config,

@@ -17,10 +17,19 @@ limitations under the License.
 package proxy
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 
 	"golang.org/x/crypto/blake2s"
+
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
 // pickDPRank returns a deterministic DP rank for a request as
@@ -90,4 +99,75 @@ func resolveDecodeDPRank(prefillKV any, requestID string, dpSize int) (rank int,
 		return ri, true
 	}
 	return fallback, false
+}
+
+// moriioPerRankPorts reports whether every vLLM DP rank serves on its own
+// port behind its own sidecar listener (--data-parallel-size > 1 with MoRI-IO
+// WRITE mode). Ranks are derived from the routed ports.
+func (c *Config) moriioPerRankPorts() bool {
+	return c.MoRIIOWriteMode && c.DataParallelSize > 1
+}
+
+// perRankLocalDPRank maps a rank port to its pod-local DP rank. Prefill pods
+// serve rank r on the same base+r ports as the decode sidecar listeners.
+func (s *Server) perRankLocalDPRank(hostPort string) (int, error) {
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(hostPort, "http://"))
+	if err != nil {
+		return 0, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return 0, err
+	}
+	listenPort, err := strconv.Atoi(s.config.Port)
+	if err != nil {
+		return 0, err
+	}
+	local := port - (listenPort - s.dataParallelRank)
+	if local < 0 || local >= s.config.DataParallelSize {
+		return 0, fmt.Errorf("port %d is outside the %d DP rank ports starting at --port %d",
+			port, s.config.DataParallelSize, listenPort-s.dataParallelRank)
+	}
+	return local, nil
+}
+
+// perRankDecodeDPRank returns the global DP rank of the decode server that r
+// is dispatched to: this listener's rank, or the rank named by the deprecated
+// x-data-parallel-host-port header that rank 0 forwards on.
+func (s *Server) perRankDecodeDPRank(r *http.Request) (int, error) {
+	local := s.dataParallelRank
+	if hostPort := r.Header.Get(routing.DataParallelEndpointHeader); s.forwardDataParallel && hostPort != "" {
+		if s.dataParallelProxies[hostPort] == nil {
+			return 0, fmt.Errorf("no data-parallel rank listens on %q", hostPort)
+		}
+		var err error
+		if local, err = s.perRankLocalDPRank(hostPort); err != nil {
+			return 0, err
+		}
+	}
+	pod := 0
+	if len(s.config.MoRIIODecodeHosts) > 0 {
+		pod = slices.Index(s.config.MoRIIODecodeHosts, s.config.MoRIIODecodePodIP)
+		if pod < 0 {
+			return 0, fmt.Errorf("decode pod %q is not in --moriio-decode-hosts", s.config.MoRIIODecodePodIP)
+		}
+	}
+	return pod*s.config.DataParallelSize + local, nil
+}
+
+// perRankPrefillDPRank returns the global DP rank of the prefill server the
+// router selected at prefillHostPort.
+func (s *Server) perRankPrefillDPRank(ctx context.Context, prefillHostPort string) (int, error) {
+	local, err := s.perRankLocalDPRank(prefillHostPort)
+	if err != nil {
+		return 0, err
+	}
+	pod := 0
+	if s.config.MoRIIODPSize > s.config.DataParallelSize {
+		prefillHost := s.resolver().resolveOne(ctx, routing.ExtractHost(prefillHostPort))
+		if pod = slices.Index(s.currentRemoteHosts(ctx), prefillHost); pod < 0 {
+			return 0, fmt.Errorf("prefill pod %q is not in --moriio-remote-hosts", prefillHost)
+		}
+	}
+	return pod*s.config.DataParallelSize + local, nil
 }

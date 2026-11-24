@@ -32,10 +32,12 @@ import (
 	"github.com/llm-d/llm-d-router/test/sidecar/mock"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
+	"golang.org/x/sync/errgroup"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
+	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 )
 
 const eventStreamContentType = "text/event-stream"
@@ -1492,6 +1494,47 @@ var _ = Describe("NIXL Connector (v2)", func() {
 		Expect(dkv).To(HaveKeyWithValue(reqcommon.FieldRemotePort, BeNumerically("==", 4032)))
 	})
 
+	// Per-rank ports, 2P2D: the listener (rank 3 of the second decode pod, global
+	// 11) and the routed prefill port (rank 5 of the first prefill pod) fix both
+	// ranks even though the request hash picks 7, and neither single-rank server
+	// gets a DP-rank header. A rank the prefill returns is still preferred on the
+	// serial path.
+	DescribeTable("per-rank WRITE mode takes DP ranks from the routed ports",
+		func(parallel bool, returnedRank any, wantNotifyRank int) {
+			env := startPerRankMoRIProxy(3, 5, func(c *Config) {
+				c.MoRIIOParallelDispatch = parallel
+			})
+			if returnedRank != nil {
+				response, err := json.Marshal(map[string]any{
+					reqcommon.FieldKVTransferParams: map[string]any{
+						reqcommon.FieldRemoteEngineID: "prefill-engine",
+						reqcommon.FieldRemoteHost:     env.decodePodIP,
+						requestFieldRemoteDPRank:      returnedRank,
+						"remote_dp_size_local":        1,
+					},
+				})
+				Expect(err).ToNot(HaveOccurred())
+				env.prefillHandler.RawResponse = string(response)
+			}
+			Expect(pickDPRank(testMoRIRequestID, 8)).To(Equal(7))
+			env.send()
+
+			pkv := kvParams(env.prefillHandler, 0)
+			Expect(pkv).To(HaveKeyWithValue(requestFieldRemoteDPRank, BeNumerically("==", 11)))
+			Expect(pkv).To(HaveKeyWithValue("remote_dp_size_local", BeNumerically("==", 8)))
+			Expect(pkv).To(HaveKeyWithValue("remote_dp_size", BeNumerically("==", 16)))
+			dkv := kvParams(env.decodeHandler, 0)
+			Expect(dkv).To(HaveKeyWithValue(requestFieldRemoteDPRank, BeNumerically("==", wantNotifyRank)))
+			Expect(dkv).To(HaveKeyWithValue("remote_dp_size_local", BeNumerically("==", 8)))
+			Expect(dkv).To(HaveKeyWithValue("is_request_leader", true))
+			Expect(dpRankHeader(env.prefillHandler, 0)).To(BeEmpty())
+			Expect(dpRankHeader(env.decodeHandler, 0)).To(BeEmpty())
+		},
+		Entry("serial dispatch", false, nil, 5),
+		Entry("serial dispatch with a returned prefill rank", false, 6, 6),
+		Entry("parallel dispatch", true, nil, 5),
+	)
+
 	// Flags-off path: the sidecar must produce the legacy NIXLv2 wire shape
 	// (remote_host nil, no transfer_id / remote_dp_size) with no DP-rank header.
 	It("keeps the legacy NIXLv2 wire shape and omits the DP-rank header when MoRI flags are off", func() {
@@ -1600,6 +1643,80 @@ func startMoRIProxy(mutate func(cfg *Config)) *moriProxyEnv {
 		cancelFn()
 		<-stoppedCh
 	})
+	return env
+}
+
+// startPerRankMoRIProxy starts the rank listeners of the second decode pod of
+// a 2P2D deployment with 8 ranks per pod and serves requests on the listener
+// of local rank decodeRank (>= 1). The virtual base ports put the mock decode
+// backend at that rank and the mock prefill backend, on the first prefill pod,
+// at prefill rank prefillRank.
+func startPerRankMoRIProxy(decodeRank, prefillRank int, mutate func(cfg *Config)) *moriProxyEnv {
+	env := &moriProxyEnv{
+		decodeHandler:  &mock.ChatCompletionHandler{Connector: constants.KVConnectorNIXLV2, Role: mock.RoleDecode, MoRIIOWriteMode: true},
+		prefillHandler: &mock.ChatCompletionHandler{Connector: constants.KVConnectorNIXLV2, Role: mock.RolePrefill, MoRIIOWriteMode: true},
+	}
+	env.decodeBackend = httptest.NewServer(env.decodeHandler)
+	DeferCleanup(env.decodeBackend.Close)
+	env.prefillBackend = httptest.NewServer(env.prefillHandler)
+	DeferCleanup(env.prefillBackend.Close)
+
+	decodeURL, err := url.Parse(env.decodeBackend.URL)
+	Expect(err).ToNot(HaveOccurred())
+	prefillURL, err := url.Parse(env.prefillBackend.URL)
+	Expect(err).ToNot(HaveOccurred())
+	prefillPort, err := strconv.Atoi(prefillURL.Port())
+	Expect(err).ToNot(HaveOccurred())
+	decodePort, err := strconv.Atoi(decodeURL.Port())
+	Expect(err).ToNot(HaveOccurred())
+	env.decodePodIP = decodeURL.Hostname()
+	rank0DecoderURL, err := url.Parse("http://localhost:" + strconv.Itoa(decodePort-decodeRank))
+	Expect(err).ToNot(HaveOccurred())
+
+	cfg := Config{
+		Port:                       strconv.Itoa(prefillPort - prefillRank),
+		DecoderURL:                 rank0DecoderURL,
+		KVConnector:                constants.KVConnectorNIXLV2,
+		DataParallelSize:           8,
+		MoRIIOWriteMode:            true,
+		MoRIIODecodePodIP:          env.decodePodIP,
+		MoRIIODecodeHosts:          []string{testDecodeHostIP, env.decodePodIP},
+		MoRIIORemoteHosts:          []string{prefillURL.Hostname(), testPrefillHostIP2},
+		MoRIIODecodeNotifyPort:     61005,
+		MoRIIODecodeHandshakePort:  6301,
+		MoRIIOPrefillNotifyPort:    61005,
+		MoRIIOPrefillHandshakePort: 6301,
+		MoRIIOTPSize:               1,
+		MoRIIODPSize:               16,
+		MoRIIODPSizeLocal:          8,
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	env.proxy = NewProxy(cfg)
+	env.proxy.allowlistValidator = &AllowlistValidator{}
+	env.proxy.nixlRequestIDFn = func() (string, error) { return testMoRIRequestID, nil }
+	for range cfg.DataParallelSize - 1 {
+		listener, err := fwknet.ReserveListener()
+		Expect(err).ToNot(HaveOccurred())
+		DeferCleanup(func() { _ = listener.Close() })
+		env.proxy.DataParallelListeners = append(env.proxy.DataParallelListeners, listener)
+	}
+	ctx, cancel := context.WithCancel(newTestContext())
+	group, ctx := errgroup.WithContext(ctx)
+	DeferCleanup(func() {
+		cancel()
+		Expect(group.Wait()).To(Succeed())
+	})
+	Expect(env.proxy.startDataParallel(ctx, group)).To(Succeed())
+	env.baseAddr = "http://" + env.proxy.DataParallelListeners[decodeRank-1].Addr().String()
+	Eventually(func() error {
+		response, err := http.Get(env.baseAddr + "/health")
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}, "3s", "20ms").Should(Succeed())
 	return env
 }
 

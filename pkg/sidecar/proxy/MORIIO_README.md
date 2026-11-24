@@ -43,6 +43,26 @@ the vLLM MoRI-IO connector:
 READ-mode prefill HTTP headers also use pod-local ranks. READ decode requests
 forward prefill transfer metadata without injecting rank overrides or leader flags.
 
+**Per-rank ports (opt-in).** With `--data-parallel-size=N > 1` and
+`--moriio-write-mode`, every vLLM DP rank is its own server
+(`vllm serve --data-parallel-multi-port-external-lb` with
+`kv_connector_extra_config.dp_size_local=N`) and the router picks the rank by
+port: prefill rank `r` serves on `--port + r`, and decode rank `r` sits behind
+the sidecar listener on `--port + r`. The sidecar derives both ranks from
+the ports:
+
+- decode rank = `decode_pod_index * N + (listen port - --port)`, where
+  `decode_pod_index` is the position of `--moriio-local-pod-ip` in
+  `--moriio-decode-hosts` (0 without hosts);
+- prefill rank (serial fallback when the prefill response omits it) =
+  `prefill_pod_index * N + (prefill port - --port)`; parallel dispatch sends the
+  pod-local part only, as it does without per-rank ports.
+
+No `x-data-parallel-rank` header is sent, since each server accepts only rank 0,
+and `remote_dp_size_local` is always `N`. `--moriio-dp-size` stays the global DP
+size, `--moriio-dp-size-local` defaults to `N`, and multi-pod deployments list
+every pod in both host flags; startup fails otherwise.
+
 **Which to use?** Serial is the **shipped default and the SLA-safe path**: parallel
 dispatch is **OFF unless you explicitly pass `--moriio-parallel-dispatch`**, so with
 defaults the sidecar always takes the serial `handleNIXLV2` path.
@@ -189,6 +209,19 @@ When enabled, the following counters are exposed at `GET /metrics` (unlabeled):
 --moriio-dp-size=16 \
 --moriio-dp-size-local=8 \
 --moriio-tp-size=1 \
+--moriio-remote-hosts=prefill-master.ns.svc,prefill-worker.ns.svc \
+--moriio-decode-hosts=decode-master.ns.svc,decode-worker.ns.svc
+```
+
+### 2P2D (Multi-pod, DP=EP=16, LeaderWorkerSet), serial WRITE, per-rank ports
+
+```bash
+# On decode sidecar (listens on 8000-8007, decode vLLM on 8200-8207):
+--data-parallel-size=8 \
+--moriio-write-mode=true \
+--moriio-dp-size=16 \
+--moriio-tp-size=1 \
+--moriio-local-pod-ip=$(POD_IP) \
 --moriio-remote-hosts=prefill-master.ns.svc,prefill-worker.ns.svc \
 --moriio-decode-hosts=decode-master.ns.svc,decode-worker.ns.svc
 ```

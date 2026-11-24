@@ -315,12 +315,24 @@ func (s *Server) runNIXLV2Serial(
 	preq.Header.Add(reqcommon.RequestIDHeaderKey, uuidStr)
 
 	// KV metadata uses global ranks; HTTP dispatch uses pod-local ranks.
+	// Per-rank servers are already selected by port and accept only rank 0, so
+	// they get no DP-rank header.
 	globalDPRank, localDPRank := pickDPRanks(
 		uuidStr,
 		s.config.MoRIIODPSize,
 		s.config.MoRIIODPSizeLocal,
 	)
-	if s.config.MoRIIODPSize > 1 {
+	if s.config.moriioPerRankPorts() {
+		var err error
+		if globalDPRank, err = s.perRankDecodeDPRank(r); err != nil {
+			logger.Error(err, "failed to resolve the decode DP rank", "request_id", uuidStr)
+			prefillSpan.End()
+			if err := errorBadGateway(w, r); err != nil {
+				logger.Error(err, "failed to send error response to client")
+			}
+			return
+		}
+	} else if s.config.MoRIIODPSize > 1 {
 		preq.Header.Set(requestHeaderDataParallelRank, strconv.Itoa(localDPRank))
 	}
 
@@ -589,8 +601,14 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 	logger.V(logging.DEBUG).Info("running NIXL protocol V2 (concurrent dispatch)",
 		"url", prefillPodHostPort, "request_id", uuidStr)
 
-	parentCtx := r.Context()
-	dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(parentCtx, uuidStr, transferID, prefillPodHostPort, source)
+	dpRank, prefillKV, decodeKV, err := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferID, prefillPodHostPort, source)
+	if err != nil {
+		logger.Error(err, "failed to resolve per-rank DP ranks (concurrent-dispatch)", "request_id", uuidStr)
+		if err := errorBadGateway(w, r); err != nil {
+			logger.Error(err, "failed to send error response to client (concurrent-dispatch)")
+		}
+		return
+	}
 
 	// Keeps the client's body intact for the decode request built below.
 	prefillRequest := maps.Clone(body)
@@ -669,9 +687,11 @@ func (s *Server) executeNIXLV2WriteParallel(
 		semconv.LLMDPDProxyConnector("nixlv2"),
 		semconv.LLMDPDProxyParallelDispatch(true),
 	)
+	// Per-rank servers are selected by port and accept only rank 0.
+	setDPRankHeader := s.config.MoRIIODPSize > 1 && !s.config.moriioPerRankPorts()
 	preq := r.Clone(pCtx)
 	preq.Header.Set(reqcommon.RequestIDHeaderKey, uuidStr)
-	if s.config.MoRIIODPSize > 1 {
+	if setDPRankHeader {
 		preq.Header.Set(requestHeaderDataParallelRank, strconv.Itoa(dpRank))
 	}
 	pbodyLen := leg.preparePrefill(preq, prefillSpan)
@@ -687,7 +707,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 	)
 	dreq := r.Clone(dCtx)
 	dreq.Header.Set(reqcommon.RequestIDHeaderKey, uuidStr)
-	if s.config.MoRIIODPSize > 1 {
+	if setDPRankHeader {
 		dreq.Header.Set(requestHeaderDataParallelRank, strconv.Itoa(dpRank))
 	}
 	dbodyLen := leg.prepareDecode(dreq)
@@ -942,6 +962,9 @@ func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, uuidStr s
 				pkv["remote_dp_size_local"] = s.config.MoRIIODPSizeLocal
 			}
 		}
+		if s.config.moriioPerRankPorts() {
+			pkv["remote_dp_size_local"] = s.config.DataParallelSize
+		}
 	} else {
 		pkv = map[string]any{
 			reqcommon.FieldDoRemoteDecode:  true,
@@ -967,8 +990,14 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 		return "", nil
 	}
 	decodeDPRank, usedReturned := resolveDecodeDPRank(pKVTransferParams, uuidStr, s.config.MoRIIODPSize)
+	perRank := s.config.moriioPerRankPorts()
 	if pkv, ok := pKVTransferParams.(map[string]any); ok {
-		if !usedReturned && s.config.MoRIIODPSizeLocal > 0 && s.config.MoRIIODPSize > s.config.MoRIIODPSizeLocal {
+		if !usedReturned && perRank {
+			var err error
+			if decodeDPRank, err = s.perRankPrefillDPRank(ctx, prefillPodHostPort); err != nil {
+				return "", err
+			}
+		} else if !usedReturned && s.config.MoRIIODPSizeLocal > 0 && s.config.MoRIIODPSize > s.config.MoRIIODPSizeLocal {
 			prefillHost := s.resolver().resolveOne(ctx, routing.ExtractHost(prefillPodHostPort))
 			podIndex := slices.Index(s.currentRemoteHosts(ctx), prefillHost)
 			if podIndex < 0 {
@@ -1012,8 +1041,11 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 				}
 			}
 		}
+		if perRank {
+			pkv["remote_dp_size_local"] = s.config.DataParallelSize
+		}
 	}
-	if s.config.MoRIIODPSize > 1 {
+	if s.config.MoRIIODPSize > 1 && !perRank {
 		decodeLocalDPRank := foldDPRankToLocal(
 			decodeDPRank,
 			s.config.MoRIIODPSize,
@@ -1025,10 +1057,11 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 }
 
 func (s *Server) buildNIXLV2ParallelKVParams(
-	ctx context.Context,
+	r *http.Request,
 	uuidStr, transferID, prefillPodHostPort string,
 	source *kvSource,
-) (dpRank int, prefillKV, decodeKV map[string]any) {
+) (dpRank int, prefillKV, decodeKV map[string]any, err error) {
+	ctx := r.Context()
 	dpLocal := s.config.MoRIIODPSizeLocal
 	if dpLocal <= 0 {
 		dpLocal = s.config.MoRIIODPSize
@@ -1041,6 +1074,19 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 		s.config.MoRIIODPSize,
 		s.config.MoRIIODPSizeLocal,
 	)
+	// The prefill leg writes into the decode rank; the decode leg notifies the
+	// prefill rank (pod-local, like dpRank, since its remote_hosts is the one
+	// selected prefill pod). Per-rank ports pin each side by its routed port.
+	decodeDPRank, prefillDPRank := dpRank, dpRank
+	perRank := s.config.moriioPerRankPorts()
+	if perRank {
+		if decodeDPRank, err = s.perRankDecodeDPRank(r); err != nil {
+			return 0, nil, nil, err
+		}
+		if prefillDPRank, err = s.perRankLocalDPRank(prefillPodHostPort); err != nil {
+			return 0, nil, nil, err
+		}
+	}
 
 	decodePodIP := s.currentDecodePodIP(ctx)
 	decodeHosts := s.currentDecodeHosts(ctx)
@@ -1053,7 +1099,7 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 		reqcommon.FieldRemoteHost:        decodePodIP,
 		reqcommon.FieldRemotePort:        nil,
 		requestFieldRemoteNotifyPort:     s.config.MoRIIODecodeNotifyPort,
-		requestFieldRemoteDPRank:         dpRank,
+		requestFieldRemoteDPRank:         decodeDPRank,
 		requestFieldRemoteDPRankOverride: true,
 		requestFieldRemoteHandshakePort:  s.config.MoRIIODecodeHandshakePort,
 		requestFieldTransferID:           transferID,
@@ -1070,6 +1116,9 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 			prefillKV["remote_dp_size_local"] = s.config.MoRIIODPSizeLocal
 		}
 	}
+	if perRank {
+		prefillKV["remote_dp_size_local"] = s.config.DataParallelSize
+	}
 	addP2PPullToPrefill(prefillKV, source)
 
 	prefillHost := routing.ExtractHost(prefillPodHostPort)
@@ -1083,7 +1132,7 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 		reqcommon.FieldRemoteHost:        prefillHost,
 		reqcommon.FieldRemotePort:        s.config.MoRIIOPrefillHandshakePort,
 		requestFieldRemoteNotifyPort:     s.config.MoRIIOPrefillNotifyPort,
-		requestFieldRemoteDPRank:         dpRank,
+		requestFieldRemoteDPRank:         prefillDPRank,
 		requestFieldRemoteDPRankOverride: true,
 		requestFieldRemoteHandshakePort:  s.config.MoRIIOPrefillHandshakePort,
 		requestFieldTransferID:           transferID,
@@ -1098,5 +1147,8 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 			decodeKV["remote_dp_size_local"] = s.config.MoRIIODPSizeLocal
 		}
 	}
-	return dpRank, prefillKV, decodeKV
+	if perRank {
+		decodeKV["remote_dp_size_local"] = s.config.DataParallelSize
+	}
+	return dpRank, prefillKV, decodeKV, nil
 }

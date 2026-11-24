@@ -605,7 +605,12 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 
 	if s.config.MoRIIOParallelDispatch && s.config.MoRIIOWriteMode {
 		transferID := "tx" + uuidStr
-		dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r.Context(), uuidStr, transferID, prefillPodHostPort, source)
+		dpRank, prefillKV, decodeKV, err := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferID, prefillPodHostPort, source)
+		if err != nil {
+			logger.Error(err, "failed to resolve per-rank DP ranks", "request_id", uuidStr)
+			_ = errorBadGateway(w, r)
+			return
+		}
 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   true,

@@ -98,6 +98,7 @@ func (s *Server) startDataParallel(ctx context.Context, grp *errgroup.Group) err
 		clone.config.Port = rankPort
 		clone.config.DecoderURL = decoderURL
 		clone.forwardDataParallel = false
+		clone.dataParallelRank = idx + 1
 		if idx < len(s.DataParallelListeners) {
 			clone.HTTPListener = s.DataParallelListeners[idx]
 		}

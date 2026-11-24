@@ -1155,6 +1155,67 @@ func TestCompleteWideEPValidation(t *testing.T) {
 	}
 }
 
+// TestCompleteMoRIIOPerRankPorts covers the startup checks for WRITE mode with
+// --data-parallel-size > 1, where every rank serves on its own port.
+func TestCompleteMoRIIOPerRankPorts(t *testing.T) {
+	if !MoRIIOFeatureEnabled {
+		t.Skip("MoRI-IO feature is dormant")
+	}
+	twoPods := []string{testDecodeHostIP, testDecodeHostIP2}
+	tests := []struct {
+		name        string
+		writeMode   bool
+		sharedPort  bool
+		dpSize      int
+		dpLocal     int
+		decodeHosts []string
+		remoteHosts []string
+		wantErr     string
+	}{
+		{name: "1P1D defaults dp-size-local", writeMode: true, dpSize: 8},
+		{name: "2P2D", writeMode: true, dpSize: 16, decodeHosts: twoPods,
+			remoteHosts: []string{testPrefillHostIP1, testPrefillHostIP2}},
+		{name: "NVIDIA layout without WRITE mode is unchecked", dpSize: 1},
+		{name: "AMD shared-port layout is unchecked", writeMode: true, sharedPort: true, dpSize: 16, dpLocal: 8,
+			decodeHosts: twoPods, remoteHosts: []string{testPrefillHostIP1, testPrefillHostIP2}},
+		{name: "dp-size-local disagrees", writeMode: true, dpSize: 8, dpLocal: 4,
+			wantErr: "--moriio-dp-size-local (4) must equal --data-parallel-size (8)"},
+		{name: "global DP size left at 1", writeMode: true, dpSize: 1,
+			wantErr: "--moriio-dp-size (1) must be the global DP size"},
+		{name: "multi-pod without host lists", writeMode: true, dpSize: 16,
+			wantErr: "must each list 2 hosts"},
+		{name: "pod IP not in decode hosts", writeMode: true, dpSize: 16,
+			decodeHosts: []string{testDecodeHostIP2, testDecodeHostIP3},
+			remoteHosts: []string{testPrefillHostIP1, testPrefillHostIP2},
+			wantErr:     "--moriio-local-pod-ip \"10.0.1.1\" must be one of --moriio-decode-hosts"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.DataParallelSize = 8
+			if tt.sharedPort {
+				opts.DataParallelSize = 1
+			}
+			opts.MoRIIOWriteMode = tt.writeMode
+			opts.MoRIIODecodePodIP = testDecodeHostIP
+			opts.MoRIIODPSize = tt.dpSize
+			opts.MoRIIODPSizeLocal = tt.dpLocal
+			opts.MoRIIODecodeHosts = tt.decodeHosts
+			opts.MoRIIORemoteHosts = tt.remoteHosts
+
+			err := opts.Complete()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			if tt.writeMode && !tt.sharedPort {
+				require.Equal(t, 8, opts.MoRIIODPSizeLocal)
+			}
+		})
+	}
+}
+
 // TestCompleteMoRIIOWriteModeGuards covers the WRITE-mode / parallel-dispatch
 // preconditions added by the WRITE-mode sidecar commit: WRITE mode needs a
 // routable decode pod IP, and concurrent dispatch is WRITE-mode-only.

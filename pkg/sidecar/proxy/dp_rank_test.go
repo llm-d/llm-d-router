@@ -17,9 +17,16 @@ limitations under the License.
 package proxy
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
 // Shared test IP literals, factored out so repeated use across the proxy test
@@ -230,5 +237,66 @@ func TestPickDPRankUniform(t *testing.T) {
 			t.Errorf("rank %d count = %d; want in [%d, %d] (expected %d, tol %.0f%%)",
 				r, c, lo, hi, expected, tol*100)
 		}
+	}
+}
+
+// TestPerRankDPRanks covers 2P2D per-rank ports: 8 ranks per pod on ports
+// 8000-8007, with this sidecar on the second decode pod.
+func TestPerRankDPRanks(t *testing.T) {
+	newServer := func(listenPort string, rank int) *Server {
+		s := NewProxy(Config{
+			Port:              listenPort,
+			DataParallelSize:  8,
+			MoRIIOWriteMode:   true,
+			MoRIIODPSize:      16,
+			MoRIIODecodePodIP: testDecodeHostIP2,
+			MoRIIODecodeHosts: []string{testDecodeHostIP, testDecodeHostIP2},
+			MoRIIORemoteHosts: []string{testPrefillHostIP1, testPrefillHostIP2},
+		})
+		s.dataParallelRank = rank
+		return s
+	}
+
+	t.Run("decode rank comes from the listener and the pod index", func(t *testing.T) {
+		s := newServer("8003", 3)
+		s.forwardDataParallel = false
+		rank, err := s.perRankDecodeDPRank(httptest.NewRequest(http.MethodPost, "/", http.NoBody))
+		require.NoError(t, err)
+		require.Equal(t, 11, rank)
+	})
+
+	t.Run("decode rank follows the legacy data-parallel header on rank 0", func(t *testing.T) {
+		s := newServer("8000", 0)
+		s.dataParallelProxies[testDecodeHostIP2+":8005"] = http.NotFoundHandler()
+		r := httptest.NewRequest(http.MethodPost, "/", http.NoBody)
+		r.Header.Set(routing.DataParallelEndpointHeader, testDecodeHostIP2+":8005")
+		rank, err := s.perRankDecodeDPRank(r)
+		require.NoError(t, err)
+		require.Equal(t, 13, rank)
+
+		r.Header.Set(routing.DataParallelEndpointHeader, testDecodeHostIP2+":8006")
+		_, err = s.perRankDecodeDPRank(r)
+		require.ErrorContains(t, err, "no data-parallel rank listens on")
+	})
+
+	for _, tc := range []struct {
+		prefill string
+		want    int
+		wantErr string
+	}{
+		{prefill: testPrefillHostIP1 + ":8001", want: 1},
+		{prefill: testPrefillHostIP2 + ":8006", want: 14},
+		{prefill: testPrefillHostIP2 + ":8008", wantErr: "outside the 8 DP rank ports starting at --port 8000"},
+		{prefill: "10.0.0.9:8001", wantErr: "not in --moriio-remote-hosts"},
+	} {
+		t.Run("prefill "+tc.prefill, func(t *testing.T) {
+			rank, err := newServer("8003", 3).perRankPrefillDPRank(context.Background(), tc.prefill)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, rank)
+		})
 	}
 }

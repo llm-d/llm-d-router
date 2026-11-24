@@ -277,7 +277,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&opts.Port, port, opts.Port, "the port the sidecar is listening on")
 	fs.StringVar(&opts.modelServerPort, modelServerPort, opts.modelServerPort,
 		fmt.Sprintf("the port the model server is listening on (default %s)", defaultModelServerPort))
-	fs.IntVar(&opts.DataParallelSize, dataParallelSize, opts.DataParallelSize, "the model server's data-parallel size")
+	fs.IntVar(&opts.DataParallelSize, dataParallelSize, opts.DataParallelSize, "the model server's data-parallel size. "+
+		"With --moriio-write-mode, values > 1 take MoRI-IO DP ranks from the per-rank ports.")
 	fs.StringVar(&opts.KVConnector, kvConnector, opts.KVConnector,
 		"the KV protocol between prefiller and decoder. Supported: "+supportedKVConnectorNamesStr)
 	fs.StringVar(&opts.ECConnector, ecConnector, opts.ECConnector,
@@ -335,7 +336,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Tensor-parallel size of the engines, echoed into kv_transfer_params[tp_size].")
 	fs.IntVar(&opts.MoRIIODPSize, "moriio-dp-size", opts.MoRIIODPSize,
 		"Data-parallel world size, emitted as kv_transfer_params[remote_dp_size] on both requests. "+
-			"Set to the engine DP size for Wide-EP (TP=1, DP>1); default 1 leaves the wire unchanged.")
+			"Set to the engine DP size for Wide-EP (TP=1, DP>1); default 1 leaves the wire unchanged. "+
+			"Required with per-rank ports (--data-parallel-size > 1).")
 
 	// Wide-EP multi-pod fan-out. Optional: empty preserves single-pod behaviour.
 	// remote_hosts carries the opposite side's pod DNS names (decode on the prefill
@@ -349,7 +351,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 			"Pair with --moriio-dp-size-local.")
 	fs.IntVar(&opts.MoRIIODPSizeLocal, "moriio-dp-size-local", opts.MoRIIODPSizeLocal,
 		"Wide-EP: per-pod DP size used to map a global DP rank to a pod index. "+
-			"Must satisfy --moriio-dp-size = dp-size-local * len(hosts).")
+			"Must satisfy --moriio-dp-size = dp-size-local * len(hosts). "+
+			"With per-rank ports it defaults to, and must equal, --data-parallel-size.")
 	fs.StringSliceVar(&opts.MoRIIODecodeHosts, "moriio-decode-hosts", opts.MoRIIODecodeHosts,
 		"Wide-EP: comma-separated decode-side pod hosts, emitted as the prefill request's "+
 			"remote_hosts. Kubernetes DNS names (e.g., 'pod-name.namespace.svc.cluster.local') "+
@@ -456,6 +459,12 @@ func (opts *Options) Complete() error {
 		return errors.New("--moriio-parallel-dispatch requires --moriio-write-mode")
 	}
 
+	if opts.moriioPerRankPorts() {
+		if err := opts.completeMoRIIOPerRankPorts(); err != nil {
+			return err
+		}
+	}
+
 	// Both requests share the same dp_size / dp_size_local contract; only the host
 	// list differs.
 	if err := validateWideEPHosts(
@@ -504,6 +513,35 @@ func (opts *Options) Complete() error {
 		opts.MoRIIODecodePodIP = resolved[0]
 	}
 
+	if opts.moriioPerRankPorts() && len(opts.MoRIIODecodeHosts) > 0 &&
+		!slices.Contains(opts.MoRIIODecodeHosts, opts.MoRIIODecodePodIP) {
+		return fmt.Errorf("--moriio-local-pod-ip %q must be one of --moriio-decode-hosts %v "+
+			"to place this pod's DP ranks", opts.MoRIIODecodePodIP, opts.MoRIIODecodeHosts)
+	}
+
+	return nil
+}
+
+// completeMoRIIOPerRankPorts checks the per-rank layout, in which each of this
+// pod's --data-parallel-size vLLM servers is one MoRI-IO DP rank. It defaults
+// --moriio-dp-size-local to that rank count.
+func (opts *Options) completeMoRIIOPerRankPorts() error {
+	ranks := opts.DataParallelSize
+	if opts.MoRIIODPSizeLocal == 0 {
+		opts.MoRIIODPSizeLocal = ranks
+	} else if opts.MoRIIODPSizeLocal != ranks {
+		return fmt.Errorf("--moriio-dp-size-local (%d) must equal --data-parallel-size (%d) "+
+			"with --moriio-write-mode", opts.MoRIIODPSizeLocal, ranks)
+	}
+	if opts.MoRIIODPSize < ranks || opts.MoRIIODPSize%ranks != 0 {
+		return fmt.Errorf("--moriio-dp-size (%d) must be the global DP size, a multiple of "+
+			"--data-parallel-size (%d), with --moriio-write-mode", opts.MoRIIODPSize, ranks)
+	}
+	if pods := opts.MoRIIODPSize / ranks; pods > 1 &&
+		(len(opts.MoRIIODecodeHosts) != pods || len(opts.MoRIIORemoteHosts) != pods) {
+		return fmt.Errorf("--moriio-dp-size %d spans %d pods per role; --moriio-decode-hosts and "+
+			"--moriio-remote-hosts must each list %d hosts", opts.MoRIIODPSize, pods, pods)
+	}
 	return nil
 }
 
