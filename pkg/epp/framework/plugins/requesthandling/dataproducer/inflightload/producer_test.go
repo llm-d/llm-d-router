@@ -848,6 +848,32 @@ func TestInFlightLoadProducer_ImageCompletionAfterBodyReleaseDoesNotTrainTextEst
 	require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
 }
 
+func TestInFlightLoadProducer_TranscriptionCompletionAfterBodyReleaseDoesNotTrainTextEstimate(t *testing.T) {
+	for _, path := range []string{reqcommon.PathAudioTranscriptions, reqcommon.PathAudioTranslations} {
+		t.Run(strings.TrimPrefix(path, "/v1/audio/"), func(t *testing.T) {
+			producer := newTestProducer(t)
+			body := &fwkrequest.InferenceRequestBody{
+				Transcriptions: &fwkrequest.TranscriptionRequest{Prompt: "transcript"},
+			}
+			req := &fwksched.InferenceRequest{
+				RequestID:        "req-transcription",
+				Headers:          map[string]string{":path": path},
+				Body:             body.ResponsePhaseView(),
+				SchedulingResult: &fwksched.SchedulingResult{},
+			}
+
+			producer.ResponseBody(context.Background(), req, &fwkrh.Response{
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+				Usage:            fwkrequest.Usage{CompletionTokens: 4096},
+			}, nil)
+
+			textReq := makeTokenRequest("req-text", 4)
+			require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
+		})
+	}
+}
+
 // makeTokenRequest builds a request whose tokenized prompt carries inputTokens token IDs,
 // which is what the estimator reads to derive the input token count. No outlen-bucket
 // attribute is set, so the estimator reads the request as UNKNOWN (the zero value) --
