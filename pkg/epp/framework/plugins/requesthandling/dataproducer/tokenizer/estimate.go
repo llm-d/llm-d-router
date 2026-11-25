@@ -223,6 +223,9 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		features := b.chatCompletions(&p, body.ChatCompletions, mmMetadataFromContext(ctx))
 		return promptTokens(p.Finish(), features), nil
 	}
+	if body.Embeddings != nil && len(body.Embeddings.Messages) > 0 {
+		return b.embeddingsMessagesPrompts(body.Embeddings.Messages, mmMetadataFromContext(ctx)), nil
+	}
 	if body.Messages != nil {
 		p := b.newPacker()
 		features := b.messages(&p, body.Messages)
@@ -443,6 +446,23 @@ func (b estimateBackend) appendChatMessages(p *tokenPacker, features []fwkreques
 		features = b.appendChatMessage(p, features, msg, meta)
 	}
 	return features
+}
+
+// embeddingsMessagesPrompts estimates one prompt per embeddings conversation,
+// since the engine embeds each conversation separately, while sharing the
+// request-wide multimodal placeholder budget across the batch.
+func (b estimateBackend) embeddingsMessagesPrompts(conversations fwkrequest.EmbeddingsMessages, meta mmMetadata) *fwkrequest.TokenizedRequest {
+	prompts := make([]fwkrequest.PromptTokens, 0, len(conversations))
+	mmUsed := 0
+	for _, conversation := range conversations {
+		p := b.newPacker()
+		p.mmUsed = mmUsed
+		p.Grow(chatTextBytes(conversation))
+		features := b.appendChatMessages(&p, nil, conversation, meta)
+		mmUsed = p.mmUsed
+		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: p.Finish(), MultiModalFeatures: features})
+	}
+	return &fwkrequest.TokenizedRequest{Prompts: prompts}
 }
 
 // appendChatMessage flattens a single chat-completions message into the token
