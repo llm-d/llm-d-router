@@ -168,6 +168,10 @@ type sseChoice struct {
 	stopReason   any
 }
 
+func (c *sseChoice) hasContent() bool {
+	return c.content.Len() > 0 || len(c.tokenIDs) > 0
+}
+
 // sseReassembler folds the data frames of one streamed completion into the
 // single non-streaming reply the client asked for. It captures the envelope
 // fields once (first non-empty wins, since every chunk repeats them), appends
@@ -565,39 +569,166 @@ func (r *sseReassembler) bufferedBytes() int64 {
 // always set. The other shapes write choices in index order and each field in
 // encoding/json's sorted key order, except a choice's finish_reason and
 // stop_reason, which its final frame sets: they follow the choice content.
-// For a choice after the first, the bytes before its content include the
-// earlier choices in full. Incremental delivery relies on that property: a
-// choice's head depends only on the shape and the choice's own index, and its
-// bytes are complete once its final frame is folded and the preceding choices
-// are closed.
+// A choice's head depends only on the shape and its own index, and the bytes
+// before a later choice's content include every earlier choice in full (see
+// replyStream).
+//
+// It is one final drain of a replyStream, so it moves the folded content out of
+// the reassembler.
 func (r *sseReassembler) encodeReply() ([]byte, error) {
-	e := &replyEncoder{}
+	s := newReplyStream(r)
+	s.drain(true)
+	return s.take(), s.e.err
+}
+
+// replyStream encodes a reply as its frames fold. Each drain encodes the part
+// of the reply the frames folded so far determine and releases the encoded
+// content from the reassembler. The bytes before a choice's content depend only
+// on the shape and the choice index, and each content piece is a whole decoded
+// string, which encoding/json escapes rune by rune, so a reply drained after
+// every frame encodes to the same bytes as one drained once after its last.
+type replyStream struct {
+	r *sseReassembler
+	e replyEncoder
+	// started is set once the reply's opening bytes are encoded, content once a
+	// content byte is.
+	started bool
+	content bool
+	// The chunk shapes encode choices in index order: next is the index of the
+	// choice being encoded, open is set once its head is encoded and tokens once
+	// it has encoded a token id. written counts the choices begun.
+	next    int
+	open    bool
+	tokens  bool
+	written int
+}
+
+func newReplyStream(r *sseReassembler) *replyStream {
+	return &replyStream{r: r}
+}
+
+// take returns the bytes encoded since the last take.
+func (s *replyStream) take() []byte {
+	b := s.e.buf
+	s.e.buf = nil
+	return b
+}
+
+// drain encodes what the folded frames let the reply carry so far; final
+// encodes the rest after the last frame.
+func (s *replyStream) drain(final bool) {
+	r := s.r
 	switch r.shape {
 	case sseShapeResponses:
-		e.value(r.responseObject)
-	case sseShapeMessages:
-		r.encodeMessagesHead(e)
-		e.stringBody(r.messageText.String())
-		r.encodeMessagesTail(e)
-	default:
-		e.openKey(reqcommon.FieldChoices)
-		e.raw("[")
-		indices := append([]int(nil), r.order...)
-		sort.Ints(indices)
-		for i, idx := range indices {
-			if i > 0 {
-				e.raw(",")
-			}
-			c := r.choices[idx]
-			r.encodeChoiceHead(e, c.index)
-			r.encodeChoiceContent(e, c)
-			r.encodeChoiceTail(e, c)
+		if final {
+			s.e.value(r.responseObject)
 		}
-		e.raw("]")
-		r.encodeEnvelope(e)
-		e.raw("}")
+	case sseShapeMessages:
+		hasText := r.messageText.Len() > 0
+		if !s.started && (hasText || final) {
+			r.encodeMessagesHead(&s.e)
+			s.started = true
+		}
+		if hasText {
+			s.e.stringBody(r.messageText.String())
+			r.contentBytes -= int64(r.messageText.Len())
+			r.messageText.Reset()
+			s.content = true
+		}
+		if final {
+			r.encodeMessagesTail(&s.e)
+		}
+	default:
+		s.drainChoices(final)
 	}
-	return e.buf, e.err
+}
+
+// drainChoices encodes the chunk shapes' choices in index order. Choice 0 is
+// begun once it carries content and written as it folds; every choice stays
+// open until the last frame, since a later frame can still add to its content
+// or set its finish_reason and stop_reason, so the choices after choice 0 are
+// held until then. final encodes every remaining choice and the envelope.
+func (s *replyStream) drainChoices(final bool) {
+	r := s.r
+	if c := r.choices[0]; c != nil && (s.open || c.hasContent()) {
+		s.openChoice(c)
+		s.drainContent(c)
+	}
+	if !final {
+		return
+	}
+	indices := append([]int(nil), r.order...)
+	sort.Ints(indices)
+	for _, idx := range indices {
+		if idx < s.next {
+			continue
+		}
+		c := r.choices[idx]
+		s.openChoice(c)
+		s.drainContent(c)
+		s.closeChoice(c)
+	}
+	s.start()
+	s.e.raw("]")
+	r.encodeEnvelope(&s.e)
+	s.e.raw("}")
+}
+
+// start encodes the opening bytes of a chunk-shape reply once.
+func (s *replyStream) start() {
+	if s.started {
+		return
+	}
+	s.e.openKey(reqcommon.FieldChoices)
+	s.e.raw("[")
+	s.started = true
+}
+
+// openChoice encodes c's head unless c is the open choice.
+func (s *replyStream) openChoice(c *sseChoice) {
+	if s.open {
+		return
+	}
+	s.start()
+	if s.written > 0 {
+		s.e.raw(",")
+	}
+	s.r.encodeChoiceHead(&s.e, c.index)
+	s.written++
+	s.next = c.index
+	s.open = true
+	s.tokens = false
+}
+
+func (s *replyStream) closeChoice(c *sseChoice) {
+	s.r.encodeChoiceTail(&s.e, c)
+	s.open = false
+	s.next = c.index + 1
+}
+
+// drainContent encodes the open choice's folded content and releases it.
+func (s *replyStream) drainContent(c *sseChoice) {
+	r := s.r
+	if r.shape == sseShapeGenerate {
+		if len(c.tokenIDs) == 0 {
+			return
+		}
+		if s.tokens {
+			s.e.raw(",")
+		}
+		s.e.arrayBody(c.tokenIDs)
+		s.tokens = true
+		r.contentBytes -= int64(len(c.tokenIDs)) * forceStreamBytesPerToken
+		c.tokenIDs = nil
+	} else {
+		if c.content.Len() == 0 {
+			return
+		}
+		s.e.stringBody(c.content.String())
+		r.contentBytes -= int64(c.content.Len())
+		c.content.Reset()
+	}
+	s.content = true
 }
 
 // encodeChoiceHead opens a choice up to its content: the message content string
@@ -620,14 +751,6 @@ func (r *sseReassembler) encodeChoiceHead(e *replyEncoder, index int) {
 		e.nextKey(reqcommon.FieldText)
 		e.raw(`"`)
 	}
-}
-
-func (r *sseReassembler) encodeChoiceContent(e *replyEncoder, c *sseChoice) {
-	if r.shape != sseShapeGenerate {
-		e.stringBody(c.content.String())
-		return
-	}
-	e.arrayBody(c.tokenIDs)
 }
 
 // encodeChoiceTail closes a choice's content and writes the fields that follow

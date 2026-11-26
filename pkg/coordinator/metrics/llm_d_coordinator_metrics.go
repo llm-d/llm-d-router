@@ -221,10 +221,11 @@ var (
 					"fallback_unreadable (upstream 200 but a stream it could not parse), "+
 					"error_ceiling (buffered reply exceeded its reserved budget, usually a short byte estimate), "+
 					"error_upstream (upstream 4xx/5xx, or an error frame streamed after the 200, forwarded to the client), "+
-					"or error_transport (no upstream response). "+
+					"error_transport (no upstream response), "+
+					"or error_after_commit (an incremental reply failed after its first content byte reached the client, so the connection was aborted). "+
 					"The fallback outcomes and error_ceiling take the non-forced pass-through; when the forced attempt already "+
 					"consumed a one-shot KV block handoff, the pass-through drops it and decode recomputes the prompt; "+
-					"error_upstream and error_transport are also classified generically by step_errors_total. "+
+					"error_upstream and error_transport are also classified generically by step_errors_total, which counts the abort of an error_after_commit reply as internal. "+
 					"A conditional-decode probe the worker defers (HTTP 412) records no outcome; decode records the request's.",
 				compbasemetrics.ALPHA),
 		},

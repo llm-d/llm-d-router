@@ -148,7 +148,7 @@ func TestSSEReassemble_ChoicesChargedToCeiling(t *testing.T) {
 		fmt.Fprintf(&sb, "data: {\"choices\":[{\"index\":%d,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n", i)
 	}
 	sb.WriteString("data: [DONE]\n\n")
-	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeText, 100000000), 64<<10, 0)
+	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeText, 100000000), 64<<10, 0, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "empty choices past the reservation trip the ceiling")
 }
 
@@ -278,7 +278,7 @@ func TestSSEReassemble_UsageChargedToCeiling(t *testing.T) {
 		fmt.Fprintf(&sb, "data: {\"choices\":[],\"usage\":{\"field_%04d\":\"%s\"}}\n\n", i, strings.Repeat("x", 64))
 	}
 	sb.WriteString("data: [DONE]\n\n")
-	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeChat, 1), 4096, 0)
+	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeChat, 1), 4096, 0, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "usage-only frames past the reservation trip the ceiling")
 
 	// One key, first seen small, then resent with a value past the reservation.
@@ -286,7 +286,7 @@ func TestSSEReassemble_UsageChargedToCeiling(t *testing.T) {
 		"data: {\"choices\":[],\"usage\":{\"note\":\"" + strings.Repeat("y", 3500) + "\"}}\n\n" +
 		"data: {\"choices\":[],\"usage\":{\"note\":\"" + strings.Repeat("y", 4500) + "\"}}\n\n" +
 		"data: [DONE]\n\n"
-	err = scanForcedResponse(strings.NewReader(grow), newSSEReassembler(sseShapeChat, 1), 4096, 0)
+	err = scanForcedResponse(strings.NewReader(grow), newSSEReassembler(sseShapeChat, 1), 4096, 0, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "a repeated field that grows is charged its growth")
 
 	// A field that shrinks gives back the difference, so the charge tracks what is held.
@@ -427,11 +427,11 @@ func TestSSEReassemble_DropsNegativeChoiceIndex(t *testing.T) {
 	r.add(frame(t, `{"choices":[{"index":-1,"text":"drop"},{"index":0,"text":"keep"}]}`))
 
 	require.Len(t, r.choices, 1, "the negative-index choice must not create an entry")
+	require.EqualValues(t, forceStreamPerChoiceOverheadBytes+len("keep"), r.bufferedBytes())
 	choices := decodedReply(t, r)["choices"].([]any)
 	require.Len(t, choices, 1)
 	require.EqualValues(t, 0, choices[0].(map[string]any)["index"])
 	require.Equal(t, "keep", choices[0].(map[string]any)["text"])
-	require.EqualValues(t, forceStreamPerChoiceOverheadBytes+len("keep"), r.bufferedBytes())
 }
 
 // TestSSEReassemble_ChoiceIndex verifies how a choice's index selects its
@@ -713,7 +713,9 @@ func TestSSEReassemble_GenerateBufferedBytesCountsTokens(t *testing.T) {
 
 // TestEncodeReply pins the bytes of each shape's reply: encoding/json's sorted
 // key order and string escaping, with finish_reason and stop_reason after the
-// choice content.
+// choice content. Each reply is encoded once after its last frame, as buffered
+// delivery does, and drained after every frame, as incremental delivery does;
+// both must produce the same bytes.
 func TestEncodeReply(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -743,6 +745,41 @@ func TestEncodeReply(t *testing.T) {
 				`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":1},"metrics":{"ttft_s":0.5}}`,
 			},
 			want: `{"choices":[{"index":0,"logprobs":null,"message":{"content":"A","role":"assistant"},"finish_reason":"stop","stop_reason":null},{"index":1,"logprobs":null,"message":{"content":"B","role":"assistant"},"finish_reason":"length","stop_reason":null}],"id":"c","metrics":{"ttft_s":0.5},"model":"m","object":"chat.completion","usage":{"prompt_tokens":1}}`,
+		},
+		{
+			name:       "chat_choices_out_of_order",
+			shape:      sseShapeChat,
+			maxChoices: 2,
+			frames: []string{
+				`{"choices":[{"index":1,"delta":{"content":"B"}}]}`,
+				`{"choices":[{"index":0,"delta":{"content":"A"}}]}`,
+				`{"choices":[{"index":1,"delta":{"content":"b"},"finish_reason":"stop"}]}`,
+				`{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]}`,
+			},
+			want: `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Aa","role":"assistant"},"finish_reason":"stop","stop_reason":null},{"index":1,"logprobs":null,"message":{"content":"Bb","role":"assistant"},"finish_reason":"stop","stop_reason":null}],"object":"chat.completion"}`,
+		},
+		{
+			name:       "chat_choice_finishes_before_next",
+			shape:      sseShapeChat,
+			maxChoices: 2,
+			frames: []string{
+				`{"choices":[{"index":0,"delta":{"content":"A"},"finish_reason":"stop"}]}`,
+				`{"choices":[{"index":1,"delta":{"content":"B"}}]}`,
+				`{"choices":[{"index":1,"delta":{"content":"b"},"finish_reason":"length"}]}`,
+			},
+			want: `{"choices":[{"index":0,"logprobs":null,"message":{"content":"A","role":"assistant"},"finish_reason":"stop","stop_reason":null},{"index":1,"logprobs":null,"message":{"content":"Bb","role":"assistant"},"finish_reason":"length","stop_reason":null}],"object":"chat.completion"}`,
+		},
+		{
+			name:       "chat_late_frame_for_first_choice",
+			shape:      sseShapeChat,
+			maxChoices: 2,
+			frames: []string{
+				`{"choices":[{"index":0,"delta":{"content":"A"}},{"index":1,"delta":{"content":"B"}}]}`,
+				`{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]}`,
+				`{"choices":[{"index":0,"delta":{}}]}`,
+				`{"choices":[{"index":1,"delta":{"content":"b"},"finish_reason":"stop"}]}`,
+			},
+			want: `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Aa","role":"assistant"},"finish_reason":"stop","stop_reason":null},{"index":1,"logprobs":null,"message":{"content":"Bb","role":"assistant"},"finish_reason":"stop","stop_reason":null}],"object":"chat.completion"}`,
 		},
 		{
 			name:       "chat_unfinished",
@@ -822,14 +859,38 @@ func TestEncodeReply(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newSSEReassembler(tc.shape, tc.maxChoices)
+			whole := newSSEReassembler(tc.shape, tc.maxChoices)
+			stream := newReplyStream(newSSEReassembler(tc.shape, tc.maxChoices))
+			var drained []byte
 			for _, f := range tc.frames {
-				r.add(frame(t, f))
+				whole.add(frame(t, f))
+				stream.r.add(frame(t, f))
+				stream.drain(false)
+				drained = append(drained, stream.take()...)
 			}
-			require.False(t, r.lossyFrame)
-			got, err := r.encodeReply()
+			stream.drain(true)
+			drained = append(drained, stream.take()...)
+
+			require.False(t, whole.lossyFrame)
+			require.False(t, stream.r.lossyFrame)
+			got, err := whole.encodeReply()
 			require.NoError(t, err)
+			require.NoError(t, stream.e.err)
 			require.Equal(t, tc.want, string(got))
+			require.Equal(t, tc.want, string(drained), "draining after every frame encodes the same reply")
 		})
 	}
+}
+
+// TestReplyStream_DrainReleasesContent verifies that draining moves folded
+// content out of the reassembler, so the per-request ceiling bounds only what
+// is still held.
+func TestReplyStream_DrainReleasesContent(t *testing.T) {
+	stream := newReplyStream(newSSEReassembler(sseShapeChat, 1))
+	stream.r.add(frame(t, `{"choices":[{"index":0,"delta":{"content":"Hello"}}]}`))
+	require.EqualValues(t, forceStreamPerChoiceOverheadBytes+len("Hello"), stream.r.bufferedBytes())
+
+	stream.drain(false)
+	require.EqualValues(t, forceStreamPerChoiceOverheadBytes, stream.r.bufferedBytes())
+	require.True(t, stream.content)
 }

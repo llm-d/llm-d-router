@@ -156,6 +156,12 @@ func TestLoadEnvOverride(t *testing.T) {
 			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStreamMaxRequestSize, "128KiB" },
 		},
 		{
+			name:   "force_stream_delivery",
+			envKey: "COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY",
+			envVal: "incremental",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStreamDelivery, "incremental" },
+		},
+		{
 			name:   "max step re-runs",
 			envKey: "COORDINATOR_PIPELINE_MAX_STEP_RERUNS",
 			envVal: "2",

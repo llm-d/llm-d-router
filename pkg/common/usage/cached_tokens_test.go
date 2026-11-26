@@ -914,3 +914,110 @@ func BenchmarkResponseWriterSSEContentChunk(b *testing.B) {
 		})
 	}
 }
+
+// TestOptionsApply covers the rules applied to one decoded usage block: the
+// block is reported to OnUsage before CachedTokens is written into it, and a
+// block whose schema defines no cached-token field is reported and left alone.
+func TestOptionsApply(t *testing.T) {
+	cached := 4
+	for _, tc := range []struct {
+		name        string
+		block       string
+		cached      *int
+		wantChanged bool
+		wantBlock   string
+		wantSeen    string
+	}{
+		{
+			name:        "reports_then_rewrites",
+			block:       `{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":96}}`,
+			cached:      &cached,
+			wantChanged: true,
+			wantBlock:   `{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":4}}`,
+			wantSeen:    `{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":96}}`,
+		},
+		{
+			name:      "reports_without_a_cached_count",
+			block:     `{"prompt_tokens":10}`,
+			wantBlock: `{"prompt_tokens":10}`,
+			wantSeen:  `{"prompt_tokens":10}`,
+		},
+		{
+			name:      "leaves_messages_schema_alone",
+			block:     `{"input_tokens":5,"cache_read_input_tokens":2}`,
+			cached:    &cached,
+			wantBlock: `{"cache_read_input_tokens":2,"input_tokens":5}`,
+			wantSeen:  `{"cache_read_input_tokens":2,"input_tokens":5}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var block map[string]any
+			if err := json.Unmarshal([]byte(tc.block), &block); err != nil {
+				t.Fatal(err)
+			}
+			var seen []byte
+			opts := Options{CachedTokens: tc.cached, OnUsage: func(b map[string]any) { seen, _ = json.Marshal(b) }}
+
+			changed := opts.Apply(block)
+			got, _ := json.Marshal(block)
+			if changed != tc.wantChanged || string(got) != tc.wantBlock || string(seen) != tc.wantSeen {
+				t.Fatalf("Apply = %v, block %s, seen %s; want %v, %s, %s", changed, got, seen, tc.wantChanged, tc.wantBlock, tc.wantSeen)
+			}
+		})
+	}
+}
+
+func TestOptionsApply_NilBlock(t *testing.T) {
+	cached := 4
+	reported := false
+	opts := Options{CachedTokens: &cached, OnUsage: func(map[string]any) { reported = true }}
+	if opts.Apply(nil) || reported {
+		t.Fatal("a nil block is neither reported nor rewritten")
+	}
+}
+
+// TestOptionsApply_MatchesResponseWriter verifies that Apply on a reply's
+// top-level usage block gives the block the response writer gives the same
+// reply, so a reply encoded from decoded fields follows the writer's rules.
+func TestOptionsApply_MatchesResponseWriter(t *testing.T) {
+	cached := 7
+	for _, tc := range []struct {
+		name  string
+		block string
+	}{
+		{"chat_with_details", `{"prompt_tokens":100,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":96}}`},
+		{"chat_without_details", `{"prompt_tokens":100,"completion_tokens":1}`},
+		{"responses", `{"input_tokens":100,"output_tokens":1,"input_tokens_details":{"cached_tokens":96}}`},
+		{"messages", `{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":2}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writerSeen, applySeen int
+			recorder := httptest.NewRecorder()
+			w, finalize := NewResponseWriter(recorder, Options{CachedTokens: &cached, OnUsage: func(map[string]any) { writerSeen++ }}, false)
+			if _, err := w.Write([]byte(`{"id":"r","usage":` + tc.block + `}`)); err != nil {
+				t.Fatal(err)
+			}
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+			var reply struct {
+				Usage map[string]any `json:"usage"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &reply); err != nil {
+				t.Fatal(err)
+			}
+
+			var block map[string]any
+			if err := json.Unmarshal([]byte(tc.block), &block); err != nil {
+				t.Fatal(err)
+			}
+			Options{CachedTokens: &cached, OnUsage: func(map[string]any) { applySeen++ }}.Apply(block)
+
+			fromWriter, _ := json.Marshal(reply.Usage)
+			fromApply, _ := json.Marshal(block)
+			if string(fromWriter) != string(fromApply) || writerSeen != applySeen {
+				t.Fatalf("writer %s (reported %d), Apply %s (reported %d)", fromWriter, writerSeen, fromApply, applySeen)
+			}
+		})
+	}
+}

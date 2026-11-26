@@ -30,10 +30,8 @@ import (
 )
 
 type cachedTokensUsageRewriter struct {
-	header        http.Header
-	cachedTokens  *int
-	onUsage       func(block map[string]any)
-	dropUsageOnly bool
+	header http.Header
+	opts   Options
 	// passthrough is set when no option can change a byte: the writer then
 	// forwards every write as it arrives, keeps Content-Length, and only reads
 	// the body on the side to report usage to the observer.
@@ -95,12 +93,10 @@ func NewResponseWriter(
 	w http.ResponseWriter, opts Options, streaming bool,
 ) (http.ResponseWriter, func() error) {
 	rewriter := &cachedTokensUsageRewriter{
-		header:        w.Header(),
-		cachedTokens:  opts.CachedTokens,
-		onUsage:       opts.OnUsage,
-		dropUsageOnly: opts.DropUsageOnlyFrame,
-		passthrough:   opts.CachedTokens == nil && !opts.DropUsageOnlyFrame,
-		streaming:     streaming,
+		header:      w.Header(),
+		opts:        opts,
+		passthrough: opts.CachedTokens == nil && !opts.DropUsageOnlyFrame,
+		streaming:   streaming,
 	}
 	// httpsnoop preserves optional ResponseWriter interfaces such as
 	// http.Flusher, http.Hijacker, http.Pusher, and io.ReaderFrom.
@@ -381,11 +377,11 @@ func intValue(value any) (int, bool) {
 // The replaceCachedTokens* functions are the cached-token rewrite alone, with
 // no observer and no frame dropping.
 func replaceCachedTokens(body []byte, cachedTokens int) []byte {
-	return (&cachedTokensUsageRewriter{cachedTokens: &cachedTokens}).process(body)
+	return (&cachedTokensUsageRewriter{opts: Options{CachedTokens: &cachedTokens}}).process(body)
 }
 
 func replaceCachedTokensSSELine(line []byte, cachedTokens int) ([]byte, bool) {
-	updated, isData, _ := (&cachedTokensUsageRewriter{cachedTokens: &cachedTokens}).processSSELine(line)
+	updated, isData, _ := (&cachedTokensUsageRewriter{opts: Options{CachedTokens: &cachedTokens}}).processSSELine(line)
 	return updated, isData
 }
 
@@ -406,16 +402,15 @@ func (r *cachedTokensUsageRewriter) process(body []byte) []byte {
 
 // processJSON handles one JSON document. Only the usage block is decoded: the
 // rest of the document is passed through as raw JSON, so values outside usage
-// keep the key order and number formatting the worker sent. The block is
-// reported to the observer, then rewritten if a cached-token count is set.
-// ok is false when body is not a JSON object.
+// keep the key order and number formatting the worker sent. The options apply
+// to the block (see Options.apply). ok is false when body is not a JSON object.
 func (r *cachedTokensUsageRewriter) processJSON(body []byte) ([]byte, bool) {
 	var response map[string]json.RawMessage
 	if err := json.Unmarshal(body, &response); err != nil || response == nil {
 		return nil, false
 	}
-	block, wrapper := r.observe(response)
-	if r.cachedTokens == nil || !rewritable(wrapper) || !SetCachedTokens(block, *r.cachedTokens) {
+	block, wrapper := decodeUsage(response)
+	if !r.opts.apply(block, rewritable(wrapper)) {
 		return body, true
 	}
 	return marshalWithUsage(response, wrapper, block, body), true
@@ -479,11 +474,12 @@ func (r *cachedTokensUsageRewriter) processSSELine(line []byte) (out []byte, isD
 	if err := json.Unmarshal(data, &response); err != nil || response == nil {
 		return line, true, false
 	}
-	block, wrapper := r.observe(response)
-	if r.dropUsageOnly && block != nil && wrapper == "" && hasEmptyChoices(response) {
+	block, wrapper := decodeUsage(response)
+	changed := r.opts.apply(block, rewritable(wrapper))
+	if r.opts.DropUsageOnlyFrame && block != nil && wrapper == "" && hasEmptyChoices(response) {
 		return nil, true, true
 	}
-	if r.cachedTokens == nil || !rewritable(wrapper) || !SetCachedTokens(block, *r.cachedTokens) {
+	if !changed {
 		return line, true, false
 	}
 	updated := make([]byte, 0, len(line))
@@ -493,13 +489,13 @@ func (r *cachedTokensUsageRewriter) processSSELine(line []byte) (out []byte, isD
 	return updated, true, false
 }
 
-// observe decodes the usage block a response carries and reports it to the
-// observer. It is the top-level "usage" for chat, completions, generate and
+// decodeUsage decodes the usage block a response carries. It is the top-level
+// "usage" for chat, completions, generate and
 // the final Responses and Messages objects; "response.usage" for Responses
 // stream events; "message.usage" for the Messages message_start event. wrapper
 // names the object that holds a nested block and is empty for a top-level one.
 // A null usage, which Responses sends on its early events, counts as absent.
-func (r *cachedTokensUsageRewriter) observe(response map[string]json.RawMessage) (block map[string]any, wrapper string) {
+func decodeUsage(response map[string]json.RawMessage) (block map[string]any, wrapper string) {
 	if raw, ok := response[reqcommon.FieldUsage]; ok {
 		if err := json.Unmarshal(raw, &block); err != nil {
 			block = nil
@@ -522,10 +518,29 @@ func (r *cachedTokensUsageRewriter) observe(response map[string]json.RawMessage)
 			}
 		}
 	}
-	if block != nil && r.onUsage != nil {
-		r.onUsage(block)
-	}
 	return block, wrapper
+}
+
+// Apply applies the options to the usage block a reply carries at its top
+// level: it reports the block to OnUsage, then writes CachedTokens into it, and
+// reports whether the block changed. The response writer applies the same rules
+// to every usage block it reads, so a caller that encodes a reply from decoded
+// fields gets the writer's result by calling Apply on the reply's block.
+func (o Options) Apply(block map[string]any) bool {
+	return o.apply(block, true)
+}
+
+// apply reports block to OnUsage and, when rewrite is set, writes CachedTokens
+// into it, reporting whether the block changed. It holds every rule the options
+// apply to one usage block, for both the response writer and Apply.
+func (o Options) apply(block map[string]any, rewrite bool) bool {
+	if block == nil {
+		return false
+	}
+	if o.OnUsage != nil {
+		o.OnUsage(block)
+	}
+	return rewrite && o.CachedTokens != nil && SetCachedTokens(block, *o.CachedTokens)
 }
 
 // rewritable reports whether the cached-token rewrite applies to a usage block

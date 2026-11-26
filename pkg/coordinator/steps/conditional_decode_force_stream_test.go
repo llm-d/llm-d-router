@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -118,7 +119,7 @@ func newForcedConditionalStep(t *testing.T, serverURL string, params map[string]
 	coordmetrics.Reset()
 	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: serverURL}), params)
 	require.NoError(t, err)
-	require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1GiB", "1GiB"))
+	require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1GiB", "1GiB", ""))
 	return step.(*ConditionalDecodeStep), reg
 }
 
@@ -156,6 +157,57 @@ func requireCondReleased(t *testing.T, reg *prometheus.Registry) {
 	byStep, err := forceStreamGaugeByStep(reg)
 	require.NoError(t, err)
 	require.Equal(t, map[string]float64{ConditionalDecodeStepName: 0}, byStep)
+}
+
+// A served probe takes the pipeline's delivery: incremental delivery writes the
+// same reply as buffered delivery, without a Content-Length.
+func TestConditionalDecodeForceStream_IncrementalDelivery(t *testing.T) {
+	replies := map[forceStreamDelivery]*httptest.ResponseRecorder{}
+	for _, delivery := range []forceStreamDelivery{forceStreamDeliveryBuffered, forceStreamDeliveryIncremental} {
+		server, _ := condUpstream(t, sseReply(condForcedFrames...))
+		reg := prometheus.NewRegistry()
+		require.NoError(t, coordmetrics.Register(reg))
+		coordmetrics.Reset()
+		step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), nil)
+		require.NoError(t, err)
+		require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1GiB", "1GiB", string(delivery)))
+
+		recorder := httptest.NewRecorder()
+		require.ErrorIs(t, step.Execute(t.Context(), condForcedRequest(recorder)), pipeline.ErrPipelineDone)
+		require.InDelta(t, 1.0, condForceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+		replies[delivery] = recorder
+	}
+
+	buffered, incremental := replies[forceStreamDeliveryBuffered], replies[forceStreamDeliveryIncremental]
+	require.Equal(t, buffered.Body.String(), incremental.Body.String())
+	require.NotEmpty(t, buffered.Header().Get("Content-Length"))
+	require.Empty(t, incremental.Header().Get("Content-Length"), "the incremental reply committed")
+}
+
+// A served probe whose incremental reply fails after its first content byte
+// still records the probe as served, and its connection is cut.
+func TestConditionalDecodeForceStream_IncrementalAbortRecordsProbe(t *testing.T) {
+	server, calls := condUpstream(t, sseReply(condForcedFrames[0], `{"error":{"message":"engine died","type":"server_error","code":500}}`))
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), nil)
+	require.NoError(t, err)
+	require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1GiB", "1GiB", string(forceStreamDeliveryIncremental)))
+	coordinator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = step.Execute(r.Context(), condForcedRequest(w))
+	}))
+	t.Cleanup(coordinator.Close)
+
+	resp, err := coordinator.Client().Post(coordinator.URL, "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	_, err = io.ReadAll(resp.Body)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the connection is cut")
+
+	require.Len(t, *calls, 1, "a committed reply is not re-sent")
+	require.InDelta(t, 1.0, probeCount(t, reg, coordmetrics.ProbeResultServed), 1e-9)
+	require.InDelta(t, 1.0, condForceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9)
 }
 
 // A non-streaming request the worker serves is force-streamed: the probe goes out
@@ -332,7 +384,7 @@ func TestConditionalDecodeForceStream_FallbackBudget(t *testing.T) {
 	require.NoError(t, err)
 	decode, err := NewDecodeStep(gwClient, map[string]any{})
 	require.NoError(t, err)
-	require.NoError(t, EnableForceStream([]pipeline.Step{cond, decode}, "1MiB", ""))
+	require.NoError(t, EnableForceStream([]pipeline.Step{cond, decode}, "1MiB", "", ""))
 	budget := decode.(*DecodeStep).budget
 	require.True(t, budget.tryReserve(DecodeStepName, budget.max), "decode holds the whole shared budget")
 	defer budget.release(DecodeStepName, budget.max)
@@ -480,7 +532,7 @@ func TestConditionalDecodeForceStream_PipelineCountsOnce(t *testing.T) {
 			decode, err := NewDecodeStep(gwClient, map[string]any{})
 			require.NoError(t, err)
 			stepList := []pipeline.Step{cond, decode}
-			require.NoError(t, EnableForceStream(stepList, "1GiB", "1GiB"))
+			require.NoError(t, EnableForceStream(stepList, "1GiB", "1GiB", ""))
 
 			recorder := httptest.NewRecorder()
 			reqCtx := condForcedRequest(recorder)
@@ -592,8 +644,8 @@ func TestForceStream_DeclineRecordedWhenPassThroughAborts(t *testing.T) {
 	}
 }
 
-// EnableForceStream hands one budget to every step that force-streams, and
-// rejects a size that fails validation.
+// EnableForceStream hands one budget and the delivery to every step that
+// force-streams, and rejects a size or delivery that fails validation.
 func TestEnableForceStream(t *testing.T) {
 	gwClient := gateway.New(config.GatewayConfig{})
 	cond, err := NewConditionalDecodeStep(gwClient, nil)
@@ -603,22 +655,28 @@ func TestEnableForceStream(t *testing.T) {
 	prefill, err := NewPrefillStep(gwClient, map[string]any{"use_openai_format": true})
 	require.NoError(t, err)
 
-	require.NoError(t, EnableForceStream([]pipeline.Step{prefill, cond, decode}, "", ""))
+	require.NoError(t, EnableForceStream([]pipeline.Step{prefill, cond, decode}, "", "", ""))
 	shared := decode.(*DecodeStep).budget
 	require.NotNil(t, shared)
 	require.Same(t, shared, cond.(*ConditionalDecodeStep).budget, "both steps reserve from one budget")
 	require.Equal(t, int64(1<<30), shared.max)
 	require.Equal(t, int64(256<<10), shared.perRequestMax)
+	require.Equal(t, forceStreamDeliveryBuffered, decode.(*DecodeStep).delivery, "delivery defaults to buffered")
 
-	require.Error(t, EnableForceStream([]pipeline.Step{decode}, "1KiB", ""))
-	require.Error(t, EnableForceStream(nil, "1KiB", ""), "the sizes are validated with no step to enable")
+	require.NoError(t, EnableForceStream([]pipeline.Step{cond, decode}, "", "", "incremental"))
+	require.Equal(t, forceStreamDeliveryIncremental, decode.(*DecodeStep).delivery)
+	require.Equal(t, forceStreamDeliveryIncremental, cond.(*ConditionalDecodeStep).delivery)
+
+	require.Error(t, EnableForceStream([]pipeline.Step{decode}, "1KiB", "", ""))
+	require.Error(t, EnableForceStream(nil, "1KiB", "", ""), "the sizes are validated with no step to enable")
+	require.Error(t, EnableForceStream(nil, "", "", "streamed"), "the delivery is validated with no step to enable")
 }
 
 // The force-stream keys are pipeline settings; a step that sets them fails
 // config load rather than silently not force-streaming.
 func TestForceStream_StepParamsRejected(t *testing.T) {
 	gwClient := gateway.New(config.GatewayConfig{})
-	for _, key := range []string{ParamForceStream, ParamForceStreamBufferSize, ParamForceStreamMaxRequestSize} {
+	for _, key := range []string{ParamForceStream, ParamForceStreamBufferSize, ParamForceStreamMaxRequestSize, ParamForceStreamDelivery} {
 		_, err := NewDecodeStep(gwClient, map[string]any{key: true})
 		require.ErrorContains(t, err, "pipeline."+key, "decode %s", key)
 		_, err = NewConditionalDecodeStep(gwClient, map[string]any{key: true})

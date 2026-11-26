@@ -818,6 +818,7 @@ pipeline:             # connector defaults, force-stream settings + ordered step
   force_stream: false                   # decode and conditional-decode; see coordinator.yaml
   force_stream_buffer_size: 1GiB
   force_stream_max_request_size: 256KiB
+  force_stream_delivery: buffered
   steps:
     - type: <step-type>
       params: { ... }

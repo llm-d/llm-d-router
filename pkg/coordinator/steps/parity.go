@@ -129,6 +129,14 @@ func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, i
 	if reqCtx.PrefillCachedTokens == nil && check == nil {
 		return reqCtx.ResponseWriter, func() error { return nil }
 	}
+	return usage.NewResponseWriter(reqCtx.ResponseWriter, usageOptions(reqCtx, check, injected), reqCtx.Stream)
+}
+
+// usageOptions is what a leg's reply does with its usage blocks: report them to
+// the parity check, write the prefill cache-hit count into them, and, when the
+// step injected include_usage, drop the usage-only frame the client did not ask
+// for.
+func usageOptions(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) usage.Options {
 	opts := usage.Options{
 		CachedTokens:       reqCtx.PrefillCachedTokens,
 		DropUsageOnlyFrame: injected,
@@ -136,24 +144,14 @@ func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, i
 	if check != nil {
 		opts.OnUsage = check.onUsage
 	}
-	return usage.NewResponseWriter(reqCtx.ResponseWriter, opts, reqCtx.Stream)
+	return opts
 }
 
-// applyForcedUsage does for a forced reply's usage block what
-// parityResponseWriter does for a pass-through reply's: it reports the block to
-// the parity check, then writes the prefill cache-hit count into it. A forced
-// reply is encoded from its fold, so its block is read and rewritten in place
-// before encoding.
+// applyForcedUsage applies to a forced reply's usage block the options
+// parityResponseWriter gives a pass-through reply. A forced reply is encoded
+// from its fold, so its block is rewritten in place before encoding.
 func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block map[string]any) {
-	if block == nil {
-		return
-	}
-	if check != nil {
-		check.onUsage(block)
-	}
-	if reqCtx.PrefillCachedTokens != nil {
-		usage.SetCachedTokens(block, *reqCtx.PrefillCachedTokens)
-	}
+	usageOptions(reqCtx, check, false).Apply(block)
 }
 
 // onUsage is called for each usage block in the response. Only the first

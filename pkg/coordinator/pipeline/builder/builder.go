@@ -109,13 +109,13 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 
 		pipelineSteps = append(pipelineSteps, step)
 	}
-	// The sizes are validated with force_stream off too, so a mistyped size fails
-	// config load rather than when the flag is turned on.
+	// The sizes and the delivery are validated with force_stream off too, so a
+	// mistyped value fails config load rather than when the flag is turned on.
 	var forceStreamSteps []pipeline.Step
 	if cfg.Pipeline.ForceStream {
 		forceStreamSteps = pipelineSteps
 	}
-	if err := steps.EnableForceStream(forceStreamSteps, cfg.Pipeline.ForceStreamBufferSize, cfg.Pipeline.ForceStreamMaxRequestSize); err != nil {
+	if err := steps.EnableForceStream(forceStreamSteps, cfg.Pipeline.ForceStreamBufferSize, cfg.Pipeline.ForceStreamMaxRequestSize, cfg.Pipeline.ForceStreamDelivery); err != nil {
 		return nil, fmt.Errorf("pipeline: %w", err)
 	}
 	p, err := pipeline.NewWithForwardResponseHeaders(pipelineSteps, cfg.Pipeline.ForwardResponseHeaders)
