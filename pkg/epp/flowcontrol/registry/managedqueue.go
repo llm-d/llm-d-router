@@ -71,6 +71,7 @@ type managedQueue struct {
 	// Its state must only be modified while holding `mu`.
 	queue contracts.SafeQueue
 
+	standing          *standingQueue
 	flowQueueAccessor *flowQueueAccessor
 }
 
@@ -98,6 +99,15 @@ func newManagedQueue(
 	}
 	mq.flowQueueAccessor = &flowQueueAccessor{mq: mq}
 	return mq
+}
+
+// StandingQueue returns the flow's backlog tracking, or nil when its band does not set standingRequestTTL.
+func (mq *managedQueue) StandingQueue() contracts.StandingQueue {
+	if mq.standing == nil {
+		// Return an untyped nil so callers can compare the interface with nil.
+		return nil
+	}
+	return mq.standing
 }
 
 // FlowQueueAccessor returns a read-only, flow-aware view of this queue.
@@ -202,6 +212,10 @@ func (mq *managedQueue) applyAndPropagateLocked(mutate func()) {
 	byteSizeDelta := clamp.Int64(mq.queue.ByteSize()) - clamp.Int64(beforeBytes)
 	if lenDelta == 0 && byteSizeDelta == 0 {
 		return
+	}
+
+	if beforeLen == 0 && afterLen > 0 && mq.standing != nil {
+		mq.standing.Start()
 	}
 
 	// Maintain the band's active-queue index on empty<->non-empty transitions. `mu` is held, so
