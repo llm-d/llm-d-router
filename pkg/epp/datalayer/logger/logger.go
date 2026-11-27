@@ -20,7 +20,10 @@ package logger
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -29,6 +32,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	attrmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/models"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -50,6 +54,7 @@ func StartMetricsLogger(ctx context.Context, datastore datalayer.PoolInfo, refre
 func runPrometheusRefresher(ctx context.Context, logger logr.Logger, datastore datalayer.PoolInfo, interval, stalenessThreshold time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	mismatchedPools := map[string]bool{}
 
 	for {
 		select {
@@ -57,7 +62,7 @@ func runPrometheusRefresher(ctx context.Context, logger logr.Logger, datastore d
 			logger.V(logutil.DEFAULT).Info("Shutting down prometheus metrics thread")
 			return
 		case <-ticker.C:
-			refreshPrometheusMetrics(logger, datastore, stalenessThreshold)
+			refreshPrometheusMetrics(logger, datastore, stalenessThreshold, mismatchedPools)
 		}
 	}
 }
@@ -103,10 +108,14 @@ func printDebugMetrics(logger logr.Logger, datastore datalayer.PoolInfo, stalene
 		"Fresh metrics", fmt.Sprintf("%+v", freshPods), "Stale metrics", fmt.Sprintf("%+v", stalePods))
 }
 
-func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, stalenessThreshold time.Duration) {
+// refreshPrometheusMetrics sets the pool gauges. mismatchedPools holds the pools
+// currently logged as mixing base models and is owned by the caller.
+func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, stalenessThreshold time.Duration, mismatchedPools map[string]bool) {
 	pool, err := datastore.PoolGet()
 	if err != nil {
 		logger.V(logutil.DEFAULT).Info("Pool is not initialized, skipping refreshing metrics")
+		// A pool recreated under the same name must warn again.
+		clear(mismatchedPools)
 		return
 	}
 
@@ -114,6 +123,7 @@ func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, 
 	logger.V(logutil.TRACE).Info("Refreshing Prometheus Metrics", "ReadyPods", len(podMetrics))
 	podCount := len(podMetrics)
 	metrics.RecordInferencePoolReadyPods(pool.Name, float64(podCount))
+	recordPoolBaseModels(logger, pool.Name, podMetrics, mismatchedPools)
 
 	if podCount == 0 {
 		return
@@ -127,6 +137,59 @@ func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, 
 	metrics.RecordInferencePoolStdDevKVCache(pool.Name, summary.kvCache.stdv)
 	metrics.RecordInferencePoolStdDevQueueSize(pool.Name, summary.queueSize.stdv)
 	metrics.RecordInferencePoolStdDevRunningRequests(pool.Name, summary.runningRequests.stdv)
+}
+
+// maxLoggedEndpoints caps the endpoints named in the base model mismatch warning.
+const maxLoggedEndpoints = 10
+
+// recordPoolBaseModels sets the distinct base model gauge for the pool and logs
+// once when endpoints start disagreeing on the base model and once when they
+// agree again. Entries with a Parent are LoRA adapters and endpoints without
+// /v1/models data are skipped. With no base model reported at all the mismatch
+// state is kept, since nothing shows it was resolved.
+func recordPoolBaseModels(logger logr.Logger, poolName string, endpoints []fwkdl.Endpoint, mismatchedPools map[string]bool) {
+	bases := map[string]struct{}{}
+	perEndpoint := map[string][]string{} // endpoint name -> its base models
+	for _, ep := range endpoints {
+		models, _ := fwkdl.ReadAttribute[attrmodels.ModelDataCollection](ep.GetAttributes(), attrmodels.ModelsAttributeKey)
+		var epBases []string
+		for _, m := range models {
+			if m.ID != "" && m.Parent == "" {
+				bases[m.ID] = struct{}{}
+				epBases = append(epBases, m.ID)
+			}
+		}
+		if len(epBases) > 0 {
+			perEndpoint[ep.GetMetadata().GetNamespacedName().String()] = epBases
+		}
+	}
+	metrics.RecordInferencePoolBaseModels(poolName, float64(len(bases)))
+	if len(bases) == 0 {
+		return
+	}
+
+	mismatch := len(bases) > 1
+	if mismatch == mismatchedPools[poolName] {
+		return
+	}
+	if mismatch {
+		epNames := slices.Sorted(maps.Keys(perEndpoint))
+		listed := make([]string, 0, min(len(epNames), maxLoggedEndpoints)+1)
+		for _, name := range epNames[:min(len(epNames), maxLoggedEndpoints)] {
+			epBases := perEndpoint[name]
+			slices.Sort(epBases)
+			epBases = slices.Compact(epBases)
+			listed = append(listed, name+"="+strings.Join(epBases, ","))
+		}
+		if extra := len(epNames) - maxLoggedEndpoints; extra > 0 {
+			listed = append(listed, fmt.Sprintf("and %d more", extra))
+		}
+		logger.Info("Warning: endpoints in the pool report different base models", "pool", poolName, "baseModels", slices.Sorted(maps.Keys(bases)), "endpoints", listed)
+		mismatchedPools[poolName] = true
+	} else {
+		logger.Info("Endpoints in the pool report the same base model again", "pool", poolName)
+		delete(mismatchedPools, poolName)
+	}
 }
 
 // stats holds aggregated metric values
