@@ -259,6 +259,10 @@ type RequestContext struct {
 	grpcFrameSkipRemaining uint64
 	grpcStreamCorrupted    bool
 
+	// modelNameRewriteCarry is the tail of the previous streamed response chunk that
+	// could be the start of a model-name occurrence split across chunks.
+	modelNameRewriteCarry []byte
+
 	toolCallingSurface             reqcommon.APIType
 	toolCallingRequest             bool
 	toolCallingResponseEventStream bool
@@ -1031,7 +1035,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				s.HandleResponseBody(ctx, reqCtx, chunk, endOfStream)
 				chunk = reqCtx.dropRequestedUsageFrame(upstreamChunk, endOfStream)
 				// Rewrite the model name in response body back to the original client-facing name.
-				chunk, _ = reqCtx.rewriteModelName(chunk)
+				chunk = reqCtx.rewriteStreamedModelName(chunk, endOfStream)
 				// For streaming response, we send response chunk back to envoy every time we received it.
 				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
 				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
@@ -1055,11 +1059,13 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			}
 			s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, false, span)
 			// Trailers end a stream whose last body chunk had no end of stream, so
-			// the line dropRequestedUsageFrame still holds is forwarded here.
+			// the line dropRequestedUsageFrame still holds is forwarded here, behind
+			// any model-name prefix held back from the chunk before it.
 			if reqCtx.modelServerStreaming {
-				if held := reqCtx.dropRequestedUsageFrame(nil, true); len(held) > 0 {
-					held, _ = reqCtx.rewriteModelName(held)
-					reqCtx.respBodyResp = generateResponseBodyResponses(held, false, reqCtx.Response.DynamicMetadata)
+				held := reqCtx.dropRequestedUsageFrame(nil, true)
+				if len(held) > 0 || len(reqCtx.modelNameRewriteCarry) > 0 {
+					pending := reqCtx.rewriteStreamedModelName(held, true)
+					reqCtx.respBodyResp = generateResponseBodyResponses(pending, false, reqCtx.Response.DynamicMetadata)
 				}
 			}
 			reqCtx.respTrailerResp = &extProcPb.ProcessingResponse{
@@ -1231,6 +1237,7 @@ func (r *modelNameRewriter) rewrite(body []byte, targetModel, incomingModel stri
 	}
 	if out, ok := r.replace(body, r.spacedOld, r.spacedNew); ok {
 		return out, true
+
 	}
 	return body, false
 }
@@ -1275,6 +1282,49 @@ func (r *modelNameRewriter) replace(body, from, to []byte) ([]byte, bool) {
 // name in body. It reports whether body changed.
 func (r *RequestContext) rewriteModelName(body []byte) ([]byte, bool) {
 	return r.modelRewriter.rewrite(body, r.TargetModelName, r.IncomingModelName)
+}
+
+// carryLen returns the length of the longest suffix of body that is a proper prefix of
+// a model-name occurrence, so a streamed caller can hold those bytes back: they may
+// complete a match once the next chunk arrives.
+func (r *modelNameRewriter) carryLen(body []byte) int {
+	carry := 0
+	for _, pattern := range [][]byte{r.compactOld, r.spacedOld} {
+		for n := min(len(body), len(pattern)-1); n > carry; n-- {
+			if bytes.Equal(body[len(body)-n:], pattern[:n]) {
+				carry = n
+				break
+			}
+		}
+	}
+	return carry
+}
+
+// rewriteStreamedModelName applies the model-name rewrite to one streamed response chunk.
+// Envoy splits a streamed body at arbitrary offsets, so an occurrence can straddle two
+// chunks; the suffix that could start one is held back and prepended to the next chunk,
+// and flushed on the end-of-stream chunk.
+func (r *RequestContext) rewriteStreamedModelName(chunk []byte, endOfStream bool) []byte {
+	if r.TargetModelName == "" || r.IncomingModelName == "" || r.TargetModelName == r.IncomingModelName {
+		return chunk
+	}
+	body := chunk
+	if len(r.modelNameRewriteCarry) > 0 {
+		body = append(append([]byte(nil), r.modelNameRewriteCarry...), chunk...)
+		r.modelNameRewriteCarry = nil
+	}
+	rewritten, _ := r.rewriteModelName(body)
+	if endOfStream {
+		return rewritten
+	}
+	// Hold back the tail that could still become an occurrence once the next chunk
+	// arrives. Rewriting first keeps a complete occurrence at the boundary intact.
+	if carry := r.modelRewriter.carryLen(rewritten); carry > 0 {
+		r.modelNameRewriteCarry = append([]byte(nil), rewritten[len(rewritten)-carry:]...)
+		return rewritten[:len(rewritten)-carry]
+	}
+	return rewritten
+
 }
 
 // updateStateAndSendIfNeeded checks state and can send multiple responses in a single pass, but only if ordered properly.
