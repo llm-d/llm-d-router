@@ -115,12 +115,14 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *u
 		}
 		hasFullBlock = true
 		if !p.done[i] {
+			end := len(prompt) / blockSize * blockSize
 			if lookahead != nil {
-				end := (len(prompt) - 1) / blockSize * blockSize
-				p.done[i] = slices.Equal(prompt[end-blockSize:end], tail) && prompt[end] == *lookahead
-			} else {
-				end := len(prompt) / blockSize * blockSize
-				p.done[i] = slices.Equal(prompt[end-blockSize:end], tail)
+				end = (len(prompt) - 1) / blockSize * blockSize
+			}
+			p.done[i] = len(tokens) <= end && slices.Equal(prompt[end-blockSize:end], tail) &&
+				(lookahead == nil || prompt[end] == *lookahead)
+			if p.done[i] && (blockSize != 1 || !p.disaggregated || !p.ownStamp) {
+				p.done[i] = uniqueStoredSuffix(prompt[:end], tokens, blockSize, lookahead)
 			}
 		}
 		if !p.done[i] {
@@ -134,6 +136,53 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *u
 		return complete
 	}
 	return !p.promptBlock(tail, blockSize, lookahead)
+}
+
+// uniqueStoredSuffix disambiguates a matching final block using the event's
+// block-aligned suffix. prompt excludes the final lookahead token.
+func uniqueStoredSuffix(prompt, tokens []uint32, blockSize int, lookahead *uint32) bool {
+	tail := tokens[len(tokens)-blockSize:]
+	ambiguous := false
+	for start := 0; start+blockSize < len(prompt); start += blockSize {
+		if slices.Equal(prompt[start:start+blockSize], tail) &&
+			(lookahead == nil || prompt[start+blockSize] == *lookahead) {
+			ambiguous = true
+			break
+		}
+	}
+	if !ambiguous {
+		return true
+	}
+	n := len(tokens) / blockSize * blockSize
+	if n == blockSize {
+		return false
+	}
+	tokens = tokens[len(tokens)-n:]
+	if !slices.Equal(prompt[len(prompt)-n:], tokens) {
+		return false
+	}
+	if n == len(prompt) {
+		return true
+	}
+
+	// The rolling hash filters earlier windows before comparing token contents.
+	const base uint64 = 16777619
+	var target, window uint64
+	power := uint64(1)
+	for i, token := range tokens {
+		target = target*base + uint64(token)
+		window = window*base + uint64(prompt[i])
+		power *= base
+	}
+	for end := n; end < len(prompt); end++ {
+		if end%blockSize == 0 && window == target &&
+			(lookahead == nil || prompt[end] == *lookahead) &&
+			slices.Equal(prompt[end-n:end], tokens) {
+			return false
+		}
+		window = window*base + uint64(prompt[end]) - uint64(prompt[end-n])*power
+	}
+	return true
 }
 
 // promptBlock reports whether tail (and lookahead, when set) is one of the

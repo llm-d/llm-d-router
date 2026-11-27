@@ -110,6 +110,59 @@ func TestKVEventsSourceRefFailsStartupWhenMisconfigured(t *testing.T) {
 	}
 }
 
+func TestKVEventPrefillCompletion_VLLMMultiBlockSuffix(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name          string
+		promptBlocks  []byte
+		suffixStart   int
+		completeEvent bool
+	}{
+		{name: "unique_three_block_suffix", promptBlocks: []byte("ABCA"), suffixStart: 1, completeEvent: true},
+		{name: "ambiguous_two_block_suffix", promptBlocks: []byte("ABAB"), suffixStart: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name := "kv-vllm-suffix-" + tc.name
+			producer := newKVEventsProducer(t, name)
+			ctx := t.Context()
+			prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+			decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+			prefillID := fullEndpointName("prefill-0")
+			blocks := map[byte][]uint32{
+				'A': seq(0, blockSize),
+				'B': seq(100, blockSize),
+				'C': seq(200, blockSize),
+			}
+			var prompt []uint32
+			for _, block := range tc.promptBlocks {
+				prompt = append(prompt, blocks[block]...)
+			}
+			req := newStampedRequest("req-vllm-suffix", prompt)
+			res := pdResult(prefill, decode)
+			require.NoError(t, producer.PreRequest(ctx, req, res))
+			require.Equal(t, int64(len(prompt)), producer.GetTokens(prefillID))
+
+			stored := prompt[tc.suffixStart*blockSize:]
+			require.NoError(t, producer.ProcessEvents(ctx,
+				kvevents.EventSource{Endpoint: decodeSource}, storeBatch(req.RequestID, stored)))
+			if tc.completeEvent {
+				require.Zero(t, producer.GetTokens(prefillID))
+				require.Equal(t, float64(1), completions(name, signalKVEvent))
+				return
+			}
+
+			require.Equal(t, int64(len(prompt)), producer.GetTokens(prefillID))
+			require.Equal(t, float64(0), completions(name, signalKVEvent))
+			req.SchedulingResult = res
+			producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
+			require.Zero(t, producer.GetTokens(prefillID))
+			require.Equal(t, float64(1), completions(name, signalFirstByte))
+		})
+	}
+}
+
 type stubPlugin struct{ name string }
 
 func (s *stubPlugin) TypedName() fwkplugin.TypedName {
@@ -1242,6 +1295,71 @@ func TestKVEventPrefillCompletion_SGLangBigramDecodeStore(t *testing.T) {
 	})
 }
 
+func TestKVEventPrefillCompletion_SharedStampBigramSuffix(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		prompt    []uint32
+		stored    []uint32
+		lookahead uint32
+		complete  bool
+	}{
+		{name: "unique_multi_token_suffix", prompt: []uint32{1, 2, 1, 3, 1, 2, 1}, stored: []uint32{3, 1, 2}, lookahead: 1, complete: true},
+		{name: "ambiguous_multi_token_suffix", prompt: []uint32{1, 2, 1, 2, 1}, stored: []uint32{1, 2}, lookahead: 1},
+		{name: "lookahead_disambiguates_single_token_suffix", prompt: []uint32{1, 2, 3, 2, 1}, stored: []uint32{2}, lookahead: 1, complete: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name := "kv-shared-bigram-suffix-" + tc.name
+			producer := newKVEventsProducer(t, name)
+			ctx := t.Context()
+			prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+			decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+			prefillID := fullEndpointName("prefill-0")
+			req := newStampedRequest("req-shared-bigram", tc.prompt)
+			stamp := "client-session"
+			req.Headers[sessionIDHeader] = stamp
+			res := pdResult(prefill, decode)
+			require.NoError(t, producer.PreRequest(ctx, req, res))
+			require.Equal(t, int64(len(tc.prompt)), producer.GetTokens(prefillID))
+
+			event := bigramStoreBatch(stamp, tc.stored, 1, tc.lookahead)
+			require.NoError(t, producer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: decodeSource}, event))
+			if tc.complete {
+				require.Zero(t, producer.GetTokens(prefillID))
+				require.Equal(t, float64(1), completions(name, signalKVEvent))
+				return
+			}
+
+			require.Equal(t, int64(len(tc.prompt)), producer.GetTokens(prefillID))
+			require.Equal(t, float64(0), completions(name, signalKVEvent))
+			req.SchedulingResult = res
+			producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
+			require.Zero(t, producer.GetTokens(prefillID))
+			require.Equal(t, float64(1), completions(name, signalFirstByte))
+		})
+	}
+}
+
+func BenchmarkUniqueStoredSuffix(b *testing.B) {
+	for _, size := range []int{4096, 16384, 65536} {
+		b.Run(fmt.Sprintf("tokens_%d", size), func(b *testing.B) {
+			const sizeBlock = 64
+			prompt := make([]uint32, size)
+			prompt[size-sizeBlock-1] = 1
+			tokens := prompt[size/2:]
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if !uniqueStoredSuffix(prompt, tokens, sizeBlock, nil) {
+					b.Fatal("stored suffix should be unique")
+				}
+			}
+		})
+	}
+}
+
 func TestKVEventPrefillCompletion_PageSizeOneRepeatedTokens(t *testing.T) {
 	t.Parallel()
 	// Prompt A B A B A: the trailing token A and trailing bigram (B, A) also
@@ -1337,4 +1455,164 @@ func TestKVEventPrefillCompletion_PageSizeOneRepeatedTokens(t *testing.T) {
 		require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
 		require.Equal(t, float64(1), completions(name, signalKVEvent))
 	})
+}
+
+func TestKVEventPrefillCompletion_RepeatedLastBlockFallsBack(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		promptLen   int
+		repeatAt    int
+		sharedStamp bool
+		generated   bool
+		fullPrompt  bool
+	}{
+		{name: "unique_last_block", promptLen: 256, repeatAt: -1},
+		{name: "repeated_first_block", promptLen: 256, repeatAt: 0},
+		{name: "repeated_middle_block", promptLen: 256, repeatAt: 64},
+		{name: "partial_prompt_block", promptLen: 264, repeatAt: 0},
+		{name: "shared_session", promptLen: 256, repeatAt: 0, sharedStamp: true},
+		{name: "generated_block", promptLen: 256, repeatAt: 0, generated: true},
+		{name: "shared_session_generated_block", promptLen: 256, repeatAt: 0, sharedStamp: true, generated: true},
+		{name: "full_prompt_repeated_block", promptLen: 256, repeatAt: 0, fullPrompt: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name := "kv-block-position-" + tc.name
+			producer := newKVEventsProducer(t, name)
+			ctx := t.Context()
+			prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+			decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+			prefillID := fullEndpointName("prefill-0")
+			prompt := seq(0, tc.promptLen)
+			end := len(prompt) / blockSize * blockSize
+			if tc.repeatAt >= 0 {
+				copy(prompt[end-blockSize:end], prompt[tc.repeatAt:tc.repeatAt+blockSize])
+			}
+			req := newStampedRequest("req-block-position", prompt)
+			stamp := req.RequestID
+			if tc.sharedStamp {
+				stamp = "client-session"
+				req.Headers[sessionIDHeader] = stamp
+			}
+			res := pdResult(prefill, decode)
+			req.SchedulingResult = res
+			require.NoError(t, producer.PreRequest(ctx, req, res))
+			t.Cleanup(func() {
+				producer.ResponseBody(context.Background(), req, &fwkrh.Response{EndOfStream: true}, nil)
+			})
+			require.Equal(t, int64(tc.promptLen), producer.GetTokens(prefillID))
+
+			source := kvevents.EventSource{Endpoint: decodeSource}
+			firstEnd := max(tc.repeatAt+blockSize, blockSize)
+			require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch(stamp, prompt[:firstEnd])))
+			require.Equal(t, int64(tc.promptLen), producer.GetTokens(prefillID),
+				"an early occurrence of the final block must retain prefill load")
+			require.Equal(t, float64(1), pendingWatch(name))
+			require.Equal(t, int64(1), producer.GetRequests(prefillID))
+
+			stored := prompt[end-blockSize : end]
+			if tc.fullPrompt {
+				stored = prompt[:end]
+			}
+			require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch(stamp, stored)))
+			if tc.repeatAt >= 0 && !tc.fullPrompt {
+				require.Equal(t, int64(tc.promptLen), producer.GetTokens(prefillID),
+					"identical block contents cannot establish their prompt position")
+				require.Equal(t, float64(1), pendingWatch(name))
+				if tc.generated {
+					require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch(stamp, seq(9000, blockSize))))
+					if tc.sharedStamp {
+						require.Equal(t, int64(tc.promptLen), producer.GetTokens(prefillID))
+					} else {
+						require.Zero(t, producer.GetTokens(prefillID))
+						require.Equal(t, float64(1), completions(name, signalKVEvent))
+					}
+				}
+			} else {
+				require.Zero(t, producer.GetTokens(prefillID))
+				require.Zero(t, pendingWatch(name))
+				require.Equal(t, float64(1), completions(name, signalKVEvent))
+			}
+			producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
+			require.Zero(t, producer.GetTokens(prefillID))
+			require.Zero(t, pendingWatch(name))
+		})
+	}
+}
+
+func sglangStoreBatch(t testing.TB, stamp string, tokens []uint32) kvevents.EventBatch {
+	t.Helper()
+	hashes := make([]uint64, len(tokens))
+	for i := range hashes {
+		hashes[i] = uint64(i + 1)
+	}
+	payload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type":         "BlockStored",
+		"block_hashes": hashes,
+		"token_ids":    tokens,
+		"block_size":   1,
+		"medium":       "GPU",
+		"session_id":   stamp,
+	}}, nil})
+	require.NoError(t, err)
+	_, _, batch, err := engineadapter.NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic: "kv@" + decodeSource + "@model", Payload: payload,
+	})
+	require.NoError(t, err)
+	return batch
+}
+
+func TestKVEventPrefillCompletion_SGLangPartialSuffix(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		prompt      []uint32
+		stored      []uint32
+		sharedStamp bool
+		complete    bool
+	}{
+		{name: "prefix_cached_unique_suffix", prompt: []uint32{1, 2, 3, 1}, stored: []uint32{2, 3, 1}, complete: true},
+		{name: "multi_block_unique_suffix", prompt: []uint32{1, 2, 3, 1}, stored: []uint32{2, 3, 1}, sharedStamp: true, complete: true},
+		{name: "ambiguous_multi_block_suffix", prompt: []uint32{1, 2, 1, 2}, stored: []uint32{1, 2}, sharedStamp: true},
+		{name: "longer_shared_session_event", prompt: []uint32{1, 2}, stored: []uint32{9, 1, 2}, sharedStamp: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name := "kv-sglang-suffix-" + tc.name
+			producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeSGLang, srckvevents.WithStampSessionID(true))
+			ctx := t.Context()
+			prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+			decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+			prefillID := fullEndpointName("prefill-0")
+			req := newStampedRequest("req-sglang-suffix", tc.prompt)
+			req.Body.Payload = fwkrequest.PayloadMap{"model": "m"}
+			stamp := req.RequestID
+			if tc.sharedStamp {
+				stamp = "client-session"
+				req.Body.Payload.(fwkrequest.PayloadMap)[sessionIDField] = stamp
+			}
+			res := pdResult(prefill, decode)
+			require.NoError(t, producer.PreRequest(ctx, req, res))
+			require.Equal(t, int64(len(tc.prompt)), producer.GetTokens(prefillID))
+
+			source := kvevents.EventSource{Endpoint: decodeSource}
+			require.NoError(t, producer.ProcessEvents(ctx, source, sglangStoreBatch(t, stamp, tc.stored)))
+			if tc.complete {
+				require.Zero(t, producer.GetTokens(prefillID))
+				require.Equal(t, float64(1), completions(name, signalKVEvent))
+				require.Zero(t, pendingWatch(name))
+				return
+			}
+
+			require.Equal(t, int64(len(tc.prompt)), producer.GetTokens(prefillID))
+			require.Equal(t, float64(0), completions(name, signalKVEvent))
+			req.SchedulingResult = res
+			producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
+			require.Zero(t, producer.GetTokens(prefillID))
+			require.Equal(t, float64(1), completions(name, signalFirstByte))
+		})
+	}
 }
