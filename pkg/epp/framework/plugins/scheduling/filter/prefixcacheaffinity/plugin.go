@@ -91,6 +91,15 @@ type Config struct {
 	// score >= this value are considered "sticky" (prompt is cached). Default: 0.80.
 	AffinityThreshold float64 `json:"affinityThreshold,omitempty"`
 
+	// AffinityMargin, when > 0, anchors the sticky cutoff within this margin of
+	// the best endpoint's prefix cache score whenever at least one endpoint
+	// meets AffinityThreshold:
+	//   effectiveThreshold = max(affinityThreshold, maxScore - affinityMargin)
+	// Lower-hit partial matches (for example, a shared system-prompt sibling
+	// when a full-history endpoint exists) are demoted out of the sticky set so
+	// the TTFT load gate evaluates them. Range: [0, 1]. Default: 0.
+	AffinityMargin float64 `json:"affinityMargin,omitempty"`
+
 	// ExplorationProbability is the probability of skipping the gate entirely,
 	// keeping all endpoints for exploration. Range: [0, 1]. Default: 0.
 	ExplorationProbability float64 `json:"explorationProbability,omitempty"`
@@ -98,8 +107,17 @@ type Config struct {
 	// MaxTTFTPenaltyMs is the max TTFT penalty (ms) before breaking stickiness.
 	// If the best sticky endpoint's TTFT exceeds the best non-sticky endpoint's
 	// TTFT by more than this value, all endpoints are kept. Set to 0 to always
-	// stick. Default: 5000.
+	// stick (unless MaxTTFTRelativePenalty is set). Default: 5000.
 	MaxTTFTPenaltyMs float64 `json:"maxTTFTPenaltyMs,omitempty"`
+
+	// MaxTTFTRelativePenalty, when > 0, scales the TTFT penalty threshold with
+	// the best non-sticky endpoint's TTFT:
+	//   effectiveMaxPenalty = max(maxTTFTPenaltyMs, maxTTFTRelativePenalty * max(bestNonStickyTTFT, 0))
+	// Keeps a tight absolute floor when an unloaded sibling exists while
+	// preventing prefix-cache thrashing on small prediction noise when all
+	// endpoints are symmetrically queued. Must be finite and >= 0; 0 (default)
+	// uses MaxTTFTPenaltyMs alone.
+	MaxTTFTRelativePenalty float64 `json:"maxTTFTRelativePenalty,omitempty"`
 
 	// TTFTSource selects where the load gate reads per-endpoint TTFT from.
 	// TTFTSourcePrefillThroughput (default) estimates it from in-flight tokens and
@@ -222,11 +240,17 @@ func (c *Config) validate() error {
 	if c.AffinityThreshold < 0 || c.AffinityThreshold > 1.0 {
 		return fmt.Errorf("affinityThreshold must be in [0, 1], got %f", c.AffinityThreshold)
 	}
+	if c.AffinityMargin < 0 || c.AffinityMargin > 1.0 || math.IsNaN(c.AffinityMargin) {
+		return fmt.Errorf("affinityMargin must be in [0, 1], got %f", c.AffinityMargin)
+	}
 	if c.ExplorationProbability < 0 || c.ExplorationProbability > 1.0 {
 		return fmt.Errorf("explorationProbability must be in [0, 1], got %f", c.ExplorationProbability)
 	}
 	if c.MaxTTFTPenaltyMs < 0 {
 		return fmt.Errorf("maxTTFTPenaltyMs must be >= 0, got %f", c.MaxTTFTPenaltyMs)
+	}
+	if c.MaxTTFTRelativePenalty < 0 || math.IsNaN(c.MaxTTFTRelativePenalty) || math.IsInf(c.MaxTTFTRelativePenalty, 0) {
+		return fmt.Errorf("maxTTFTRelativePenalty must be finite and >= 0, got %f", c.MaxTTFTRelativePenalty)
 	}
 	if c.PeakPrefillThroughput < 0 {
 		return fmt.Errorf("peakPrefillThroughput must be >= 0, got %f", c.PeakPrefillThroughput)
@@ -250,10 +274,14 @@ func (c *Config) validate() error {
 	if c.MaxColdKVCacheUsage < 0 || c.MaxColdKVCacheUsage > 1.0 {
 		return fmt.Errorf("maxColdKVCacheUsage must be in [0, 1], got %f", c.MaxColdKVCacheUsage)
 	}
-	if !c.usesLatencyPredictor() && c.MaxTTFTPenaltyMs > 0 && c.PeakPrefillThroughput == 0 {
+	if !c.usesLatencyPredictor() && c.loadGateEnabled() && c.PeakPrefillThroughput == 0 {
 		return errors.New("peakPrefillThroughput must be > 0 when ttftSource is prefillThroughput")
 	}
 	return nil
+}
+
+func (c *Config) loadGateEnabled() bool {
+	return c.MaxTTFTPenaltyMs > 0 || c.MaxTTFTRelativePenalty > 0
 }
 
 // usesLatencyPredictor reports whether the load gate sources TTFT from the
@@ -305,10 +333,28 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 		return endpoints
 	}
 
-	// Find sticky and non-sticky endpoints.
+	// Find sticky and non-sticky endpoints. When AffinityMargin > 0 and at least
+	// one endpoint meets AffinityThreshold, raise the sticky cutoff to
+	// max(AffinityThreshold, maxScore - AffinityMargin) so lower-hit partial
+	// matches are evaluated by the TTFT load gate.
+	scores := make([]float64, len(endpoints))
+	maxScore := 0.0
+	for i, ep := range endpoints {
+		scores[i] = p.prefixCacheScore(ep)
+		if scores[i] > maxScore {
+			maxScore = scores[i]
+		}
+	}
+	effectiveThreshold := p.config.AffinityThreshold
+	if p.config.AffinityMargin > 0 && maxScore >= effectiveThreshold {
+		if marginThreshold := maxScore - p.config.AffinityMargin; marginThreshold > effectiveThreshold {
+			effectiveThreshold = marginThreshold
+		}
+	}
+
 	var sticky, nonSticky []fwksched.Endpoint
-	for _, ep := range endpoints {
-		if p.prefixCacheScore(ep) >= p.config.AffinityThreshold {
+	for i, ep := range endpoints {
+		if scores[i] >= effectiveThreshold {
 			sticky = append(sticky, ep)
 		} else {
 			nonSticky = append(nonSticky, ep)
@@ -326,7 +372,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	}
 
 	// TTFT load gate: break stickiness if sticky endpoints are too slow.
-	if p.config.MaxTTFTPenaltyMs > 0 && len(nonSticky) > 0 {
+	if p.config.loadGateEnabled() && len(nonSticky) > 0 {
 		eligibleNonSticky := p.eligibleColdTargets(nonSticky)
 		if len(eligibleNonSticky) > 0 {
 			bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
@@ -339,10 +385,14 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 			}
 			penalty := bestStickyTTFT - bestNonStickyTTFT
 			recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
-			if penalty > p.config.MaxTTFTPenaltyMs {
+			maxPenalty := p.config.MaxTTFTPenaltyMs
+			if relPenalty := p.config.MaxTTFTRelativePenalty * math.Max(bestNonStickyTTFT, 0); relPenalty > maxPenalty {
+				maxPenalty = relPenalty
+			}
+			if penalty > maxPenalty {
 				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
 					"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
-					"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
+					"penalty", penalty, "maxPenalty", maxPenalty)
 				p.decide(request, span, OutcomeLoadOverride)
 				if len(eligibleNonSticky) == len(nonSticky) {
 					return endpoints
@@ -372,7 +422,8 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	}
 
 	logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: narrowed to sticky",
-		"affinityThreshold", p.config.AffinityThreshold, "sticky", len(sticky), "total", len(endpoints))
+		"affinityThreshold", p.config.AffinityThreshold, "effectiveThreshold", effectiveThreshold,
+		"sticky", len(sticky), "total", len(endpoints))
 	p.decide(request, span, OutcomeSticky)
 	return sticky
 }
@@ -401,7 +452,7 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 		p.prefixMatchDataKey: attrprefix.PrefixCacheMatchInfo{},
 	}
 	var optional map[fwkplugin.DataKey]any
-	if p.config.MaxTTFTPenaltyMs > 0 {
+	if p.config.loadGateEnabled() {
 		if p.config.usesLatencyPredictor() {
 			required[p.latencyPredictionInfoDataKey] = attrlatency.LatencyPredictionInfo{}
 		} else {

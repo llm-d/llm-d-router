@@ -140,8 +140,10 @@ documents the strategy and its calibration.
 | Parameter | Type | Required | Default | Description |
 | ----------- | ------ | ---------- | --------- | ------------- |
 | `affinityThreshold` | `float64` | No | `0.80` | Prefix cache score threshold for stickiness |
+| `affinityMargin` | `float64` | No | `0` | When `> 0` and `maxScore >= affinityThreshold`, raises the sticky cutoff to `max(affinityThreshold, maxScore - affinityMargin)` so lower-hit partial siblings enter the load gate |
 | `explorationProbability` | `float64` | No | `0` | Probability of skipping the gate |
-| `maxTTFTPenaltyMs` | `float64` | No | `5000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
+| `maxTTFTPenaltyMs` | `float64` | No | `5000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick (unless `maxTTFTRelativePenalty > 0`) |
+| `maxTTFTRelativePenalty` | `float64` | No | `0` | Relative TTFT penalty threshold (`max(maxTTFTPenaltyMs, maxTTFTRelativePenalty * max(bestNonStickyTTFT, 0))`) |
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
 | `prefixMatchInfoProducerName` | `string` | No | (empty) | Name of the prefix cache producer to read `PrefixCacheMatchInfo` from; empty reads `approx-prefix-cache-producer` |
