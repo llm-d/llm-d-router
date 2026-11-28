@@ -56,13 +56,31 @@ type batchResult struct {
 // Batches are dispatched asynchronously (in a goroutine) so the dispatcher
 // never blocks waiting for an HTTP response. Concurrency is capped by
 // MaxConcurrentDispatches via a semaphore.
-func (p *Predictor) coalesceDispatcher() {
+func (p *Predictor) coalesceDispatcher(stopCtx context.Context) {
 	defer p.wg.Done()
+	defer p.stopCancel()
 
 	var pending []*batchSubmission
 	var totalRows int
 	var timerCh <-chan time.Time
 	var timer *time.Timer
+
+	rejectPending := func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		for _, sub := range pending {
+			sub.resultCh <- batchResult{err: errPredictorShuttingDown}
+		}
+		for {
+			select {
+			case sub := <-p.coalesceCh:
+				sub.resultCh <- batchResult{err: errPredictorShuttingDown}
+			default:
+				return
+			}
+		}
+	}
 
 	dispatch := func() {
 		if len(pending) == 0 {
@@ -74,8 +92,19 @@ func (p *Predictor) coalesceDispatcher() {
 
 		// Acquire semaphore slot inside a goroutine so the dispatcher is never
 		// blocked and can keep accumulating new submissions while HTTP calls are
-		// in flight.
+		// in flight. Adding to wg here is safe because coalesceDispatcher holds
+		// a wg count until it returns.
+		p.wg.Add(1)
 		go func() {
+			defer p.wg.Done()
+			select {
+			case <-p.done:
+				for _, sub := range batch {
+					sub.resultCh <- batchResult{err: errPredictorShuttingDown}
+				}
+				return
+			default:
+			}
 			select {
 			case <-p.dispatchSem:
 			case <-p.done:
@@ -85,11 +114,26 @@ func (p *Predictor) coalesceDispatcher() {
 				return
 			}
 			defer func() { p.dispatchSem <- struct{}{} }()
-			p.dispatchBatch(batch)
+			select {
+			case <-p.done:
+				for _, sub := range batch {
+					sub.resultCh <- batchResult{err: errPredictorShuttingDown}
+				}
+				return
+			default:
+			}
+			p.dispatchBatch(stopCtx, batch)
 		}()
 	}
 
 	for {
+		select {
+		case <-p.done:
+			rejectPending()
+			return
+		default:
+		}
+
 		select {
 		case sub := <-p.coalesceCh:
 			pending = append(pending, sub)
@@ -116,28 +160,15 @@ func (p *Predictor) coalesceDispatcher() {
 			dispatch()
 
 		case <-p.done:
-			// Shutting down: reject all pending and buffered submissions.
-			if timer != nil {
-				timer.Stop()
-			}
-			for _, sub := range pending {
-				sub.resultCh <- batchResult{err: errPredictorShuttingDown}
-			}
-			for {
-				select {
-				case sub := <-p.coalesceCh:
-					sub.resultCh <- batchResult{err: errPredictorShuttingDown}
-				default:
-					return
-				}
-			}
+			rejectPending()
+			return
 		}
 	}
 }
 
 // dispatchBatch merges all pending submissions into one HTTP call, then fans
 // the results back to each individual caller.
-func (p *Predictor) dispatchBatch(submissions []*batchSubmission) {
+func (p *Predictor) dispatchBatch(stopCtx context.Context, submissions []*batchSubmission) {
 	// Merge all requests and track each caller's slice boundaries
 	var totalReqs int
 	for _, sub := range submissions {
@@ -160,10 +191,13 @@ func (p *Predictor) dispatchBatch(submissions []*batchSubmission) {
 		"total_items", len(allRequests))
 
 	// Make one HTTP call with the mega-batch
-	ctx, cancel := context.WithTimeout(context.Background(), p.config.HTTPTimeout)
+	ctx, cancel := context.WithTimeout(stopCtx, p.config.HTTPTimeout)
 	defer cancel()
 
 	resp, err := p.doPredictBulkStrictHTTP(ctx, allRequests)
+	if err != nil && stopCtx.Err() != nil {
+		err = errPredictorShuttingDown
+	}
 
 	// Fan out results to each caller
 	for i, sub := range submissions {
@@ -244,6 +278,9 @@ func (p *Predictor) doPredictBulkStrictHTTP(ctx context.Context, requests []Pred
 // submitCoalesced sends a set of prediction requests through the coalescer
 // and blocks until the coalesced result is available.
 func (p *Predictor) submitCoalesced(ctx context.Context, requests []PredictionRequest) (*BulkPredictionResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case <-p.done:
 		return nil, errPredictorShuttingDown

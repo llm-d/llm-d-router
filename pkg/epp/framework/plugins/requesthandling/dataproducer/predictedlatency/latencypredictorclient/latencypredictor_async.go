@@ -44,8 +44,9 @@ type Predictor struct {
 	coalesceCh  chan *batchSubmission
 	dispatchSem chan struct{} // semaphore limiting concurrent HTTP dispatches
 
-	wg   sync.WaitGroup
-	done chan struct{}
+	wg         sync.WaitGroup
+	done       chan struct{}
+	stopCancel context.CancelFunc
 }
 
 func New(config *Config, logger logr.Logger) *Predictor {
@@ -57,18 +58,20 @@ func New(config *Config, logger logr.Logger) *Predictor {
 	for range maxDispatches {
 		sem <- struct{}{}
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 
 	p := &Predictor{
 		config:      config,
 		httpClient:  &http.Client{Timeout: config.HTTPTimeout},
 		logger:      logger.WithName("latency-predictor-client"),
 		done:        make(chan struct{}),
+		stopCancel:  stopCancel,
 		coalesceCh:  make(chan *batchSubmission, 1024),
 		dispatchSem: sem,
 	}
 	p.wg.Add(2)
 	go p.backgroundLoop()
-	go p.coalesceDispatcher()
+	go p.coalesceDispatcher(stopCtx)
 	return p
 }
 
@@ -96,8 +99,9 @@ func (p *Predictor) Start(ctx context.Context) error {
 
 // Stop stops background work, then does a final flush/refresh.
 func (p *Predictor) Stop(ctx context.Context) {
+	p.stopCancel()
 	close(p.done)
-	p.wg.Wait() // Wait for the background loop to finish
+	p.wg.Wait() // Wait for background loops and in-flight dispatches to finish
 	// final flush & refresh
 	p.flushTraining(ctx)
 	p.refreshMetrics(ctx)
