@@ -1835,5 +1835,6 @@ func TestSpeechPrefixFingerprint_UseRandomIsolatesRequests(t *testing.T) {
 		Voice:       "vivian",
 		ExtraParams: json.RawMessage(`{"use_random": false}`),
 	}
-	assert.Equal(t, speechPrefixHashes(t, stable), speechPrefixHashes(t, stable), "use_random false must fingerprint stably")
+	stableFirst, stableSecond := speechPrefixHashes(t, stable), speechPrefixHashes(t, stable)
+	assert.Equal(t, stableFirst, stableSecond, "use_random false must fingerprint stably")
 }

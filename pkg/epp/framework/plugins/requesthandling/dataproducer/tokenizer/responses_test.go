@@ -505,19 +505,19 @@ func TestResponsesRenderMode(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				body, readErr := io.ReadAll(r.Body)
-				require.NoError(t, readErr)
+				assert.NoError(t, readErr)
 				if auto && calls == 1 {
-					require.Equal(t, responsesRenderPath, r.URL.Path)
-					require.JSONEq(t, `{"model":"configured-model","max_output_tokens":1,"input":"warmup"}`, string(body))
+					assert.Equal(t, responsesRenderPath, r.URL.Path)
+					assert.JSONEq(t, `{"model":"configured-model","max_output_tokens":1,"input":"warmup"}`, string(body))
 					_, _ = io.WriteString(w, `{"token_ids":[1]}`)
 					return
 				}
 				if tc.legacy {
-					require.Equal(t, chatRenderPath, r.URL.Path)
-					require.JSONEq(t, `{"model":"configured-model","messages":[{"role":"user","content":"hi"}]}`, string(body))
+					assert.Equal(t, chatRenderPath, r.URL.Path)
+					assert.JSONEq(t, `{"model":"configured-model","messages":[{"role":"user","content":"hi"}]}`, string(body))
 				} else {
-					require.Equal(t, responsesRenderPath, r.URL.Path)
-					require.JSONEq(t, raw, string(body))
+					assert.Equal(t, responsesRenderPath, r.URL.Path)
+					assert.JSONEq(t, raw, string(body))
 				}
 				_, _ = io.WriteString(w, `{"token_ids":[1,2,3],"features":{"mm_hashes":{"image":["hash"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]}}}`)
 			}))
@@ -635,7 +635,7 @@ func TestResponsesAutoDiscoveryFallsBackOnUnsupportedStatus(t *testing.T) {
 					w.WriteHeader(status)
 					return
 				}
-				require.Equal(t, chatRenderPath, r.URL.Path)
+				assert.Equal(t, chatRenderPath, r.URL.Path)
 				_, _ = io.WriteString(w, `{"token_ids":[1,2,3]}`)
 			}))
 			defer srv.Close()
@@ -677,7 +677,7 @@ func TestLegacyResponsesToolFields(t *testing.T) {
 			recorder := setupSpanRecorder(t)
 			before := renderToolFieldCounts(t)
 			renderer := newRenderServer(t, vllmConfig{}, func(w http.ResponseWriter, r *http.Request) {
-				require.Equal(t, chatRenderPath, r.URL.Path)
+				assert.Equal(t, chatRenderPath, r.URL.Path)
 				_, _ = io.WriteString(w, `{"token_ids":[1]}`)
 			})
 			parsed, err := openai.NewOpenAIParser().ParseRequest(t.Context(), []byte(tc.raw), map[string]string{":path": "/v1/responses"})

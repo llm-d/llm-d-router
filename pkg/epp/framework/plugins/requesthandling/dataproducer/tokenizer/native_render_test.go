@@ -26,6 +26,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -76,9 +77,9 @@ func TestNativeRenderPreservesRequest(t *testing.T) {
 			var got []byte
 			var path string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				require.Equal(t, http.MethodPost, r.Method)
-				require.Equal(t, "application/json", r.Header.Get("Content-Type"))
-				require.Equal(t, "Bearer native-render", r.Header.Get("Authorization"))
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+				assert.Equal(t, "Bearer native-render", r.Header.Get("Authorization"))
 				path = r.URL.Path
 				got, _ = io.ReadAll(r.Body)
 				if tt.path == "/v1/completions" {
@@ -160,7 +161,7 @@ func TestNativeRenderFailureDoesNotConvertOrEstimate(t *testing.T) {
 			calls := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
-				require.Equal(t, "/v1/messages/render", r.URL.Path)
+				assert.Equal(t, "/v1/messages/render", r.URL.Path)
 				w.WriteHeader(tt.status)
 				_, _ = io.WriteString(w, tt.response)
 			}))

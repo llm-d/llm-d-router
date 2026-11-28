@@ -40,7 +40,7 @@ func TestDiscoveredModelLimits(t *testing.T) {
 	limit.Store(265088)
 	var bad atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/v1/models", r.URL.Path)
+		assert.Equal(t, "/v1/models", r.URL.Path)
 		if bad.Load() {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return

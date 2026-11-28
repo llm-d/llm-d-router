@@ -84,20 +84,20 @@ func TestMessagesRenderMode(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				body, err := io.ReadAll(r.Body)
-				require.NoError(t, err)
-				require.Equal(t, "Bearer secret", r.Header.Get("Authorization"))
+				assert.NoError(t, err)
+				assert.Equal(t, "Bearer secret", r.Header.Get("Authorization"))
 				if auto && calls == 1 {
-					require.Equal(t, messagesRenderPath, r.URL.Path)
-					require.JSONEq(t, `{"model":"configured-model","max_tokens":1,"messages":[{"role":"user","content":"warmup"}]}`, string(body))
+					assert.Equal(t, messagesRenderPath, r.URL.Path)
+					assert.JSONEq(t, `{"model":"configured-model","max_tokens":1,"messages":[{"role":"user","content":"warmup"}]}`, string(body))
 					_, _ = io.WriteString(w, `{"token_ids":[1]}`)
 					return
 				}
 				if tc.legacy {
-					require.Equal(t, chatRenderPath, r.URL.Path)
-					require.JSONEq(t, `{"model":"configured-model","messages":[{"role":"user","content":"hi"}]}`, string(body))
+					assert.Equal(t, chatRenderPath, r.URL.Path)
+					assert.JSONEq(t, `{"model":"configured-model","messages":[{"role":"user","content":"hi"}]}`, string(body))
 				} else {
-					require.Equal(t, messagesRenderPath, r.URL.Path)
-					require.Equal(t, raw, string(body))
+					assert.Equal(t, messagesRenderPath, r.URL.Path)
+					assert.Equal(t, raw, string(body))
 				}
 				_, _ = io.WriteString(w, `{"token_ids":[1,2,3],"features":{"mm_hashes":{"image":["hash"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]}}}`)
 			}))
@@ -244,7 +244,7 @@ func TestMessagesRenderModeDoesNotFallback(t *testing.T) {
 				calls := 0
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls++
-					require.Equal(t, path, r.URL.Path)
+					assert.Equal(t, path, r.URL.Path)
 					w.WriteHeader(tc.status)
 					_, _ = io.WriteString(w, tc.body)
 				}))
@@ -291,10 +291,10 @@ func TestMessagesRenderModeLeavesOtherProtocolsUnchanged(t *testing.T) {
 				calls := 0
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls++
-					require.Equal(t, tc.renderPath, r.URL.Path)
+					assert.Equal(t, tc.renderPath, r.URL.Path)
 					raw, err := io.ReadAll(r.Body)
-					require.NoError(t, err)
-					require.Equal(t, tc.raw, string(raw))
+					assert.NoError(t, err)
+					assert.Equal(t, tc.raw, string(raw))
 					if r.URL.Path == completionsRenderPath {
 						_, _ = io.WriteString(w, `[{"token_ids":[1,2,3]}]`)
 					} else {
@@ -392,22 +392,24 @@ func TestAutoMessagesRendering(t *testing.T) {
 				const raw = ` {"model":"adapter","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"output_config":{"effort":"high"},"unknown":{"z":1,"a":2}} `
 				var calls []string
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					require.Equal(t, http.MethodPost, r.Method)
-					require.Equal(t, "Bearer secret", r.Header.Get("Authorization"))
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "Bearer secret", r.Header.Get("Authorization"))
 					body, err := io.ReadAll(r.Body)
-					require.NoError(t, err)
+					assert.NoError(t, err)
 					var payload struct {
 						Model    string `json:"model"`
 						Messages []struct {
 							Content string `json:"content"`
 						} `json:"messages"`
 					}
-					require.NoError(t, json.Unmarshal(body, &payload))
-					require.Len(t, payload.Messages, 1)
+					assert.NoError(t, json.Unmarshal(body, &payload))
+					if !assert.Len(t, payload.Messages, 1) {
+						return
+					}
 					status, response := tc.userStatus, `{"token_ids":[1,2,3]}`
 					if payload.Messages[0].Content == "warmup" {
 						calls = append(calls, "probe "+r.URL.Path)
-						require.JSONEq(t, `{"model":"configured-model","max_tokens":1,"messages":[{"role":"user","content":"warmup"}]}`, string(body))
+						assert.JSONEq(t, `{"model":"configured-model","max_tokens":1,"messages":[{"role":"user","content":"warmup"}]}`, string(body))
 						status = tc.nativeStatus
 						if r.URL.Path == chatRenderPath {
 							status = tc.chatStatus
@@ -415,7 +417,7 @@ func TestAutoMessagesRendering(t *testing.T) {
 								response = tc.chatBody
 							}
 						} else {
-							require.Equal(t, messagesRenderPath, r.URL.Path)
+							assert.Equal(t, messagesRenderPath, r.URL.Path)
 							if tc.nativeBody != "" {
 								response = tc.nativeBody
 							}
@@ -423,11 +425,11 @@ func TestAutoMessagesRendering(t *testing.T) {
 					} else {
 						calls = append(calls, "request "+r.URL.Path)
 						if tc.legacy {
-							require.Equal(t, chatRenderPath, r.URL.Path)
-							require.Equal(t, "configured-model", payload.Model)
+							assert.Equal(t, chatRenderPath, r.URL.Path)
+							assert.Equal(t, "configured-model", payload.Model)
 						} else {
-							require.Equal(t, messagesRenderPath, r.URL.Path)
-							require.Equal(t, raw, string(body))
+							assert.Equal(t, messagesRenderPath, r.URL.Path)
+							assert.Equal(t, raw, string(body))
 						}
 					}
 					if status != 0 {
@@ -491,7 +493,7 @@ func TestAutoMessagesDiscoveryConcurrent(t *testing.T) {
 						return
 					}
 				} else {
-					require.Equal(t, chatRenderPath, r.URL.Path)
+					assert.Equal(t, chatRenderPath, r.URL.Path)
 				}
 				_, _ = io.WriteString(w, `{"token_ids":[1]}`)
 			}))
@@ -619,7 +621,7 @@ func TestMessagesDiscoveryLive(t *testing.T) {
 				mu.Lock()
 				paths = append(paths, r.URL.Path)
 				mu.Unlock()
-				require.NotEqual(t, "/tokenize", r.URL.Path)
+				assert.NotEqual(t, "/tokenize", r.URL.Path)
 				if tc.hide && r.URL.Path == messagesRenderPath {
 					http.NotFound(w, r)
 					return
@@ -974,7 +976,7 @@ func TestLegacyProduceMessagesToolChoice(t *testing.T) {
 			before := renderToolFieldCounts(t)
 			var received map[string]json.RawMessage
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				require.Equal(t, chatRenderPath, r.URL.Path)
+				assert.Equal(t, chatRenderPath, r.URL.Path)
 				assert.NoError(t, json.NewDecoder(r.Body).Decode(&received))
 				_, _ = io.WriteString(w, `{"token_ids":[1]}`)
 			}))

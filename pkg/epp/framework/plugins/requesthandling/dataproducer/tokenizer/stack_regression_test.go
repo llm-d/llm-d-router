@@ -40,6 +40,7 @@ import (
 	pb "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/api/gen"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -144,10 +145,10 @@ func TestCompletionTokenBatchesUseRenderedTokens(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, parsed.Body.TokenizedRequest)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/v1/completions/render", r.URL.Path)
+		assert.Equal(t, "/v1/completions/render", r.URL.Path)
 		body, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		require.Equal(t, raw, string(body))
+		assert.NoError(t, err)
+		assert.Equal(t, raw, string(body))
 		_, _ = io.WriteString(w, `[{"token_ids":[2,3]},{"token_ids":[5,6]}]`)
 	}))
 	defer srv.Close()
@@ -170,9 +171,9 @@ func TestGRPCTextProducesTokens(t *testing.T) {
 	require.NoError(t, err)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		require.Equal(t, "/v1/completions/render", r.URL.Path)
-		require.JSONEq(t, `{"model":"grpc-model","prompt":"Hello world"}`, string(body))
+		assert.NoError(t, err)
+		assert.Equal(t, "/v1/completions/render", r.URL.Path)
+		assert.JSONEq(t, `{"model":"grpc-model","prompt":"Hello world"}`, string(body))
 		_, _ = io.WriteString(w, `[{"token_ids":[1,2,3]}]`)
 	}))
 	defer srv.Close()
