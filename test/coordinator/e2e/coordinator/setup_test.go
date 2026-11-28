@@ -33,8 +33,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	inferenceapi "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -58,14 +58,9 @@ const portForwardExitTimeout = 30 * time.Second
 // fastDeploymentOverrides bounds pod shutdown and probe intervals on
 // Deployments created by this suite without editing shared dev manifests.
 func fastDeploymentOverrides() testutils.DeploymentOverrides {
-	const (
-		terminationGracePeriodSeconds int64 = 1
-		probePeriodSeconds            int32 = 1
-	)
-	grace := terminationGracePeriodSeconds
 	return testutils.DeploymentOverrides{
-		TerminationGracePeriodSeconds: &grace,
-		ProbePeriodSeconds:            probePeriodSeconds,
+		TerminationGracePeriodSeconds: ptr.To(int64(1)),
+		ProbePeriodSeconds:            1,
 	}
 }
 
@@ -156,11 +151,11 @@ func testWrapper(test func()) func() {
 	)
 	return func() {
 		ginkgo.BeforeAll(func() {
-			nsName = nextGroupNamespace()
 			// The tracker outlives a spec whose AfterEach did not drain it (an
 			// interrupt, a failed delete, or the keepClusterOnFailure return
 			// below), and this group repeats the object names, so start from empty.
 			specWorkload = nil
+			nsName = nextGroupNamespace()
 			createdNameSpace = testutils.SetupNamespace(testConfig, nsName)
 			createEnvoy(nsName, &envoyObjects)
 			createStableInfra(nsName, &stableInfraObjects)
@@ -274,22 +269,7 @@ func createOneEndPointPicker(nsName string, e roleEPP) []string {
 	if gatewayKind == gatewayAgentgateway {
 		docs = disableEPPSecureServing(docs)
 	}
-	// Pass --drain-timeout=0 so EPP exits on SIGTERM without waiting its 30s default drain.
-	const (
-		eppContainerName   = "epp"
-		eppDrainTimeoutArg = "--drain-timeout=0"
-	)
-	matched := 0
-	ids := createTracked(nsName, docs, &specWorkload, func(obj *unstructured.Unstructured) {
-		ok, err := testutils.AppendDeploymentContainerArgs(obj, eppContainerName, eppDrainTimeoutArg)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "appending %s to EPP container %q", eppDrainTimeoutArg, eppContainerName)
-		if ok {
-			matched++
-		}
-	})
-	gomega.Expect(matched).To(gomega.Equal(1),
-		"expected 1 %q container in the EPP Deployment; the shared manifest format may have changed", eppContainerName)
-	return ids
+	return createTracked(nsName, docs, &specWorkload)
 }
 
 // renameEPPConfigVolume retargets the EPP Deployment's config volume, volume
@@ -525,21 +505,18 @@ func applyManifest(nsName, path string, subs map[string]string, objects *[]strin
 	createTracked(nsName, docs, objects)
 }
 
-// createTracked decodes docs, applies fastDeploymentOverrides and any extra
-// mutators to each object, creates them in nsName without waiting for
-// Deployment readiness, and appends each object's id to objects as soon as it
-// exists. A failure partway through still leaves the already-created ids
-// tracked for deletion, which matters when the suite did not create the
-// namespace. Callers wait for Deployment readiness via podsInDeploymentsReady.
-func createTracked(nsName string, docs []string, objects *[]string, mutators ...func(*unstructured.Unstructured)) []string {
+// createTracked decodes docs, applies fastDeploymentOverrides to each object,
+// creates them in nsName without waiting for Deployment readiness, and appends
+// each object's id to objects as soon as it exists. A failure partway through
+// still leaves the already-created ids tracked for deletion, which matters when
+// the suite did not create the namespace. Callers wait for Deployment readiness
+// via podsInDeploymentsReady.
+func createTracked(nsName string, docs []string, objects *[]string) []string {
 	objs := testutils.CreateUnstructuredObjs(testConfig, docs)
 	overrides := fastDeploymentOverrides()
 	for _, obj := range objs {
 		gomega.Expect(testutils.ApplyDeploymentOverrides(obj, overrides)).To(gomega.Succeed(),
 			"applying deployment overrides to %s/%s", obj.GetKind(), obj.GetName())
-		for _, mutate := range mutators {
-			mutate(obj)
-		}
 	}
 	return testutils.CreateObjsWithVerifier(testConfig, objs, nsName, func(kind string, clientObj client.Object) {
 		*objects = append(*objects, kind+"/"+clientObj.GetName())

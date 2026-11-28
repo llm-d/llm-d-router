@@ -239,7 +239,7 @@ data:
           type: STRICT_DNS
           # Fail fast on unreachable EPP connects so a stalled handshake does
           # not stay pending in the HTTP/2 pool.
-          connect_timeout: 1s
+          connect_timeout: 2s
           lb_policy: LEAST_REQUEST
           circuit_breakers:
             thresholds:

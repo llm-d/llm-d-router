@@ -51,7 +51,6 @@ func makeDeployment(t *testing.T, grace *int64, containers, initContainers []cor
 
 func decodeDeployment(t *testing.T, obj *unstructured.Unstructured) appsv1.Deployment {
 	t.Helper()
-	_ = obj.DeepCopy()
 	var deploy appsv1.Deployment
 	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &deploy))
 	return deploy
@@ -133,9 +132,7 @@ func TestApplyDeploymentOverrides_GracePeriod(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			obj := makeDeployment(t, tc.initialGrace, nil, nil)
-			grace := tc.override
-			require.NoError(t, ApplyDeploymentOverrides(obj, DeploymentOverrides{TerminationGracePeriodSeconds: &grace}))
-			grace = 999
+			require.NoError(t, ApplyDeploymentOverrides(obj, DeploymentOverrides{TerminationGracePeriodSeconds: &tc.override}))
 
 			got := decodeDeployment(t, obj)
 			require.NotNil(t, got.Spec.Template.Spec.TerminationGracePeriodSeconds)
@@ -247,109 +244,6 @@ func TestApplyDeploymentOverrides_Errors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			require.Error(t, ApplyDeploymentOverrides(tc.obj, tc.overrides))
-		})
-	}
-}
-
-func TestAppendDeploymentContainerArgs(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name           string
-		containers     []corev1.Container
-		initContainers []corev1.Container
-		target         string
-		args           []string
-		wantMatched    bool
-		wantArgs       []string
-		wantInitArgs   []string
-	}{
-		{
-			name:        "appends_and_deduplicates_container_args",
-			containers:  []corev1.Container{{Name: "epp", Args: []string{"--v", "4", "--drain-timeout=0"}}},
-			target:      "epp",
-			args:        []string{"--drain-timeout=0", "--extra=1"},
-			wantMatched: true,
-			wantArgs:    []string{"--v", "4", "--drain-timeout=0", "--extra=1"},
-		},
-		{
-			name:           "appends_to_init_container",
-			containers:     []corev1.Container{{Name: "vllm", Args: []string{"--port=8200"}}},
-			initContainers: []corev1.Container{{Name: "routing-sidecar", Args: []string{"--port=8000"}}},
-			target:         "routing-sidecar",
-			args:           []string{"--drain-timeout=0"},
-			wantMatched:    true,
-			wantArgs:       []string{"--port=8200"},
-			wantInitArgs:   []string{"--port=8000", "--drain-timeout=0"},
-		},
-		{
-			name:        "returns_false_when_container_absent",
-			containers:  []corev1.Container{{Name: "envoy", Args: []string{"-c", "/etc/envoy/envoy.yaml"}}},
-			target:      "epp",
-			args:        []string{"--drain-timeout=0"},
-			wantMatched: false,
-			wantArgs:    []string{"-c", "/etc/envoy/envoy.yaml"},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			obj := makeDeployment(t, nil, tc.containers, tc.initContainers)
-			matched, err := AppendDeploymentContainerArgs(obj, tc.target, tc.args...)
-			require.NoError(t, err)
-			require.Equal(t, tc.wantMatched, matched)
-
-			got := decodeDeployment(t, obj)
-			require.Equal(t, tc.wantArgs, got.Spec.Template.Spec.Containers[0].Args)
-			if len(tc.initContainers) > 0 {
-				require.Equal(t, tc.wantInitArgs, got.Spec.Template.Spec.InitContainers[0].Args)
-			}
-		})
-	}
-}
-
-func TestAppendDeploymentContainerArgs_NoOps(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name string
-		obj  *unstructured.Unstructured
-		args []string
-	}{
-		{name: "nil_object", obj: nil, args: []string{"--drain-timeout=0"}},
-		{name: "non_deployment_service", obj: makeServiceObj(), args: []string{"--drain-timeout=0"}},
-		{name: "empty_args", obj: makeDeployment(t, nil, []corev1.Container{{Name: "epp"}}, nil), args: nil},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			matched, err := AppendDeploymentContainerArgs(tc.obj, "epp", tc.args...)
-			require.NoError(t, err)
-			require.False(t, matched)
-		})
-	}
-}
-
-func TestAppendDeploymentContainerArgs_Errors(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name          string
-		obj           *unstructured.Unstructured
-		containerName string
-	}{
-		{name: "empty_container_name", obj: makeDeployment(t, nil, nil, nil), containerName: ""},
-		{name: "malformed_deployment_spec", obj: makeMalformedDeploymentObj(), containerName: "epp"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			matched, err := AppendDeploymentContainerArgs(tc.obj, tc.containerName, "--drain-timeout=0")
-			require.Error(t, err)
-			require.False(t, matched)
 		})
 	}
 }

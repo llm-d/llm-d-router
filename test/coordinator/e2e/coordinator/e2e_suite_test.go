@@ -28,6 +28,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -233,11 +234,22 @@ var _ = ginkgo.ReportAfterSuite("cleanup", func(report ginkgo.Report) {
 		// includes specs interrupted by --fail-fast) and its AfterAll then
 		// deletes it.
 		testutils.DumpPodsAndLogs(testConfig, baseNsName)
-		if testConfig != nil && testConfig.KubeCli != nil {
-			prefix := baseNsName + "-"
-			if nsList, err := testConfig.KubeCli.CoreV1().Namespaces().List(testConfig.Context, metav1.ListOptions{}); err == nil {
+		if explicitNamespace {
+			for idx := range numProcesses {
+				if nsName := testutils.NamespaceForProcess(baseNsName, numProcesses, idx+1); nsName != baseNsName {
+					testutils.DumpPodsAndLogs(testConfig, nsName)
+				}
+			}
+		} else if testConfig != nil && testConfig.KubeCli != nil {
+			// Group namespaces are <base>-<group> or <base>-<process>-<group>
+			// (see nextGroupNamespace), so find them by listing.
+			groupNamespace := regexp.MustCompile(`^` + regexp.QuoteMeta(baseNsName) + `(-\d+){1,2}$`)
+			nsList, err := testConfig.KubeCli.CoreV1().Namespaces().List(testConfig.Context, metav1.ListOptions{})
+			if err != nil {
+				ginkgo.GinkgoLogr.Error(err, "Failed to list namespaces for the failure dump")
+			} else {
 				for _, ns := range nsList.Items {
-					if strings.HasPrefix(ns.Name, prefix) {
+					if groupNamespace.MatchString(ns.Name) {
 						testutils.DumpPodsAndLogs(testConfig, ns.Name)
 					}
 				}
@@ -363,12 +375,13 @@ func getGatewayNodePort() int {
 }
 
 // nextGroupNamespace assigns and returns the namespace for the next Ordered
-// group on this process. When the suite owns parallel namespaces (numProcesses > 1
-// and NAMESPACE unset), each group receives a monotonic suffix so Service DNS
-// records do not collide with CoreDNS's 30s cache for a just-deleted group.
+// group on this process. When NAMESPACE is unset, each group receives a
+// monotonic suffix so Service DNS records do not collide with CoreDNS's 30s
+// cache for a just-deleted group. An explicit NAMESPACE keeps its names, which
+// the caller may have provisioned.
 func nextGroupNamespace() string {
 	ns := testutils.Namespace(baseNsName, numProcesses)
-	if numProcesses > 1 && !explicitNamespace {
+	if !explicitNamespace {
 		groupSeq++
 		ns = fmt.Sprintf("%s-%d", ns, groupSeq)
 	}
@@ -379,10 +392,7 @@ func nextGroupNamespace() string {
 // getNamespace returns the namespace active for the current Ordered group on
 // this process.
 func getNamespace() string {
-	if activeNamespace != "" {
-		return activeNamespace
-	}
-	return testutils.Namespace(baseNsName, numProcesses)
+	return activeNamespace
 }
 
 func gatewayBaseURL() string {
