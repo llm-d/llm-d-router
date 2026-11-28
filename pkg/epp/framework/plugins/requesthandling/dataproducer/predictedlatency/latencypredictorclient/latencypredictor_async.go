@@ -99,8 +99,8 @@ func (p *Predictor) Start(ctx context.Context) error {
 
 // Stop stops background work, then does a final flush/refresh.
 func (p *Predictor) Stop(ctx context.Context) {
-	p.stopCancel()
 	close(p.done)
+	p.stopCancel()
 	p.wg.Wait() // Wait for background loops and in-flight dispatches to finish
 	// final flush & refresh
 	p.flushTraining(ctx)
