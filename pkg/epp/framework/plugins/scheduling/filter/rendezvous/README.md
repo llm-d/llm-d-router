@@ -5,7 +5,7 @@
 Keeps each conversation on one cluster of a multi-cluster hub. Clusters take
 conversations in proportion to their ready pods; a conversation moves only when
 its cluster is full or down. Only moved conversations are stored, in memory per
-hub replica.
+hub replica, and shared with the other hub replicas when the data layer has a `CrossReplicaSyncer`.
 
 ## Decision
 
@@ -34,9 +34,12 @@ Also:
 - The scrape interval (default 50 ms) must stay well below `maxWaitSeconds`.
 - `multicluster-metrics-extractor` is required, or the config fails at startup.
 - Give the hub the clusters' objectives with `--objectives-file`; otherwise every request is priority 0.
-- The moved table is per hub replica (not shared through a `CrossReplicaSyncer`), so with active-active replicas a spilled conversation can return home on
-  another replica (measured: 30-60% of spilled sessions). Run one replica, or active-passive (chart
-  `router.proxy.mode: service` with `router.proxy.priorityRouting.enabled: true`; measured: 0%).
+- With active-active replicas, set `dataLayer.crossReplica` so the replicas share the moved table. Each replica
+  publishes, per cluster, its entries for that cluster with their last use, and copies newer entries from the
+  others once a second. The newest entry for a conversation wins, and a moved conversation that goes back home
+  keeps an entry that outranks the move. Without a syncer the table is per replica, and a spilled conversation
+  can return home on another replica (measured: 30-60% of spilled sessions); then run one replica, or
+  active-passive (chart `router.proxy.mode: service` with `router.proxy.priorityRouting.enabled: true`; measured: 0%).
 
 ## Parameters
 
@@ -54,7 +57,7 @@ Cluster label `pins` (in `clusters.yaml`): comma-separated tenants for that clus
 
 `llm_d_epp_multicluster_rendezvous_decisions_total{cluster, decision}` counts requests by decision (`home`,
 `pin`, `kept`, `spill`, `failover`); `llm_d_epp_multicluster_rendezvous_moved_entries` is the size of the moved
-table. The spill rate per cluster is `rate(...{decision="spill"}[5m])`.
+table, including moved conversations that went back home. The spill rate per cluster is `rate(...{decision="spill"}[5m])`.
 
 ## Example
 
