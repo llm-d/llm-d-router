@@ -185,9 +185,20 @@ func TestStop_EmptyBufferSkipsFlush(t *testing.T) {
 func TestStart_ServerUnavailable(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unavailable", http.StatusInternalServerError)
-	}))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		// Valid JSON body ensures the status-code guard itself rejects the response.
+		_ = json.NewEncoder(w).Encode(ServerStatusResponse{IsReady: true, ModelType: xgBoostModelType, Quantile: 0.9})
+	})
+	mux.HandleFunc("GET /model/download/info", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(ModelInfo{ModelType: xgBoostModelType, Quantile: 0.9})
+	})
+
+	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
 	p, stop := newTestPredictor(t, testConfig(srv.URL, srv.URL))
@@ -388,16 +399,19 @@ func TestPredict_Errors(t *testing.T) {
 		name          string
 		modelType     string
 		predictStatus int
+		wantHits      int32
 	}{
-		{name: "missing_model_type", modelType: "", predictStatus: http.StatusOK},
-		{name: "unsupported_model_type", modelType: "unknown_model", predictStatus: http.StatusOK},
-		{name: "predict_non_200_status", modelType: xgBoostModelType, predictStatus: http.StatusBadGateway},
+		{name: "missing_model_type", modelType: "", predictStatus: http.StatusOK, wantHits: 0},
+		{name: "unsupported_model_type", modelType: "unknown_model", predictStatus: http.StatusOK, wantHits: 0},
+		{name: "bayesian_ridge_no_coefficients", modelType: bayesianRidgeModelType, predictStatus: http.StatusOK, wantHits: 0},
+		{name: "predict_non_200_status", modelType: xgBoostModelType, predictStatus: http.StatusBadGateway, wantHits: 1},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
+			var predictHits atomic.Int32
 			mux := http.NewServeMux()
 			mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 				writeJSON(w, ServerStatusResponse{IsReady: tt.modelType != "", ModelType: tt.modelType, Quantile: 0.9})
@@ -406,8 +420,11 @@ func TestPredict_Errors(t *testing.T) {
 				writeJSON(w, ModelInfo{ModelType: tt.modelType})
 			})
 			mux.HandleFunc("POST /predict", func(w http.ResponseWriter, _ *http.Request) {
+				predictHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tt.predictStatus)
-				_, _ = w.Write([]byte("error"))
+				// Valid JSON body ensures modelType and status-code guards are what fail.
+				_ = json.NewEncoder(w).Encode(PredictionResponse{TTFT: 10, TPOT: 2, ModelType: xgBoostModelType, Quantile: 0.9})
 			})
 
 			srv := httptest.NewServer(mux)
@@ -418,6 +435,7 @@ func TestPredict_Errors(t *testing.T) {
 
 			_, err := p.Predict(t.Context(), reqOf(100, 10))
 			require.Error(t, err)
+			assert.Equal(t, tt.wantHits, predictHits.Load())
 		})
 	}
 }
@@ -524,12 +542,23 @@ func TestPredictBulk_Errors(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name   string
-		status int
-		body   string
+		name          string
+		status        int
+		body          string
+		wantSyntaxErr bool
 	}{
-		{name: "non_200_status", status: http.StatusInternalServerError, body: "boom"},
-		{name: "invalid_json", status: http.StatusOK, body: "{broken"},
+		{
+			name:   "non_200_status",
+			status: http.StatusInternalServerError,
+			// Valid JSON body ensures the status-code check itself is what fails.
+			body: `{"predictions":[{"ttft_ms":10,"tpot_ms":1}],"total_requests":1,"successful_predictions":1}`,
+		},
+		{
+			name:          "invalid_json",
+			status:        http.StatusOK,
+			body:          "{broken",
+			wantSyntaxErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -551,6 +580,10 @@ func TestPredictBulk_Errors(t *testing.T) {
 			p, _ := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 			_, err := p.PredictBulk(t.Context(), []PredictionRequest{reqOf(100, 10)})
 			require.Error(t, err)
+			if tt.wantSyntaxErr {
+				var syntaxErr *json.SyntaxError
+				require.ErrorAs(t, err, &syntaxErr)
+			}
 		})
 	}
 }
