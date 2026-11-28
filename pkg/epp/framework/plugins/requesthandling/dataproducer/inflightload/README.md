@@ -54,6 +54,7 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `ttftEstimator.transitDelayMs` | `int` | No | `0` | Dispatch-to-engine transit delay in ms; requests dispatched within this window before a scrape are not classified against that scrape under `startTime: engineQueue`. |
 | `ttftEstimator.restoreMs` | `float` | No | `0` | Optional off-GPU KV restore latency in ms, charged once per request on endpoints whose confirmed cached prefix includes non-GPU blocks (for example, CPU RAM in tiered KV deployments). Must be finite and `>= 0`. |
 | `ttftEstimator.handoffMs` | `float` | No | `0` | Optional post-prefill handoff latency in ms (for example, KV transfer in disaggregated Prefill/Decode serving). Added to each request's predicted TTFT without multiplying across the serial prefill queue. Must be finite and `>= 0`. |
+| `ttftEstimator.scoreboard` | `object` | No | _(unset: off)_ | Extends the TTFT ledger with sequence-slot admission modeling, below-cap decode contention, and KV-pressure steering. See [Sequence slots (`scoreboard`)](#sequence-slots-scoreboard). |
 
 When `addEstimatedOutputTokens` is true, a text request's estimated output is determined
 by the output-length bucket published by the `outlen-bucket` plugin:
@@ -143,6 +144,33 @@ Each entry's `floor` starts at dispatch time and tightens from runtime observati
 - **`startTime: engineQueue`**: reconciles each fresh scrape (`num_requests_running`, `num_requests_waiting`, younger than `maxScrapeAgeMs`) against pending requests. The oldest `running - decoding` pending requests are marked admitted (all but the newest capped at `scrapeTime + step`), and the rest are marked queued (`floor >= scrapeTime`). Waiting requests beyond those tracked by this replica are exported via `llm_d_epp_ttft_estimator_external_waiting_requests`.
 
 The ledger is local to each EPP replica.
+
+#### Sequence slots (`scoreboard`)
+
+Serving engines gate admission by both the per-step prefill token budget (modeled by the ledger) and sequence slots (`max_num_seqs`): a waiting request is admitted only while fewer than `C` requests are running, and each request holds its slot from admission until its final generated token. When `ttftEstimator.scoreboard` is set, the ledger also tracks active decoding requests (`D`) and projects each candidate endpoint with a min-heap of slot release times:
+
+```text
+heap   = slot free times of D: t_first_chunk + (out - 1) * poolTPOT, floored at now + poolTPOT
+stream = now
+for k in pending + [new], in dispatch order:
+  slot   = now if len(heap) < C or k is admitted, else heap.pop()
+  start  = max(slot, stream)
+  ft_k   = start + remaining_k
+  stream = ft_k
+  heap.push(ft_k + (out_k - 1) * poolTPOT)
+estimate = (ft_new - now) + decodeContention + kvPenalty
+```
+
+`out` comes from the producer's token estimator (output-length bucket or running mean, bounded by client `max_tokens`); `poolTPOT` starts at `tpotMs` and tracks a pool-wide EMA of completed requests' `(last_chunk - first_chunk) / (completion_tokens - 1)`. Slots are released on `EndOfStream`, client disconnect, or janitor eviction.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `scoreboard.slots` | `int` | `0` | Per-endpoint sequence slot limit `C` (vLLM `max_num_seqs`); `0` means unlimited unless `observeSlots` infers a cap. |
+| `scoreboard.observeSlots` | `bool` | `false` | Infers `C` from engine scrapes (requires `startTime: engineQueue`): largest `running` across confirmed admission-stall episodes (`waiting > 0`, `running > 0`, no tracked prefill admitted, `kvUsage < 0.75`, and no first chunk completing across scrapes spanning at least one engine step, over the last 64 episodes), raised by any higher post-stall `running` count and shared to sibling endpoints without a local stall yet. When `slots` is also set, the smaller value wins. |
+| `scoreboard.tpotMs` | `float` | `15` | Initial time per output token in ms. |
+| `scoreboard.overdueHoldFraction` | `float` | `0` | Fraction in `[0, 1]` of `hold(out)` retained as the minimum remaining slot hold for an overdue decode not capped at or below `out` by client `max_tokens` (capped at `max_tokens` completion when `max_tokens > out`). `0` floors overdue decodes to one `poolTPOT`. |
+| `scoreboard.decodeContentionFactor` | `float` | `0` | Scales below-cap decode-batch interference on TTFT when `busy > 0` (`steps = decodeContentionFactor * min(busy, C)`): adds `(0.5 + steps) * poolTPOT` for `steps <= 1.0`, else `1.5 * poolTPOT + (steps - 1.0) * baseTPOT`. |
+| `scoreboard.kvHighWater` | `float` | `0` | When in `(0, 1)` (requires `startTime: engineQueue`), adds `min((kvUsage - kvHighWater) / (1 - kvHighWater), 1) * max(2*poolTPOT, 2*step)` when fresh scrapes report `kvUsage >= kvHighWater` and `busy > 0`. |
 
 ---
 

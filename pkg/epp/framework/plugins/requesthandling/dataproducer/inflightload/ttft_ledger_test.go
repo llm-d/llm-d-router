@@ -35,7 +35,7 @@ const testStep = 200 * ms
 // what is left of it.
 func TestTTFTLedger_Drains(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	assert.Equal(t, time.Duration(0), l.backlog(t0), "empty")
 
 	assert.Equal(t, time.Duration(0), l.add("long", t0, 3000*ms), "nothing ahead of the first request")
@@ -50,7 +50,7 @@ func TestTTFTLedger_Drains(t *testing.T) {
 // A 3 s prefill that is 2.9 s along leaves 0.1 s, not 3 s.
 func TestTTFTLedger_NearlyDonePrefill(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	l.add("long", t0, 3000*ms)
 	assert.Equal(t, 100*ms, l.backlog(t0.Add(2900*ms)))
 }
@@ -60,7 +60,7 @@ func TestTTFTLedger_FirstTokenReanchors(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
 	for _, done := range []time.Duration{2000 * ms, 3000 * ms, 4000 * ms} {
 		t.Run(done.String(), func(t *testing.T) {
-			l := newTTFTLedger(testStep)
+			l := newScoreboardLedger(testStep, nil)
 			l.add("long", t0, 3000*ms)
 			l.add("short", t0, 100*ms)
 			at := t0.Add(done)
@@ -78,7 +78,7 @@ func TestTTFTLedger_FirstTokenReanchors(t *testing.T) {
 // the lateness error.
 func TestTTFTLedger_LateFirstTokenAfterIdleGap(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	l.add("long", t0, 1000*ms)              // predicted done at t0+1 s
 	l.add("short", t0.Add(1200*ms), 100*ms) // dispatched after that
 	l.firstToken("long", t0.Add(2000*ms))   // 1 s late
@@ -88,7 +88,7 @@ func TestTTFTLedger_LateFirstTokenAfterIdleGap(t *testing.T) {
 // Requests ahead of a first chunk are batched with it: at most one step is left.
 func TestTTFTLedger_AheadCappedAtOneStep(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	l.add("a", t0, 1000*ms)
 	l.add("b", t0, 100*ms)
 	at := t0.Add(300 * ms)
@@ -100,13 +100,13 @@ func TestTTFTLedger_AheadCappedAtOneStep(t *testing.T) {
 // (or its whole work, if shorter) from done, and so are requests behind it.
 func TestTTFTLedger_OverdueFloor(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	l.add("a", t0, 1000*ms)
 	assert.Equal(t, testStep, l.backlog(t0.Add(5000*ms)))
 	l.add("b", t0.Add(5000*ms), 100*ms)
 	assert.Equal(t, testStep+100*ms, l.backlog(t0.Add(5000*ms)))
 
-	short := newTTFTLedger(testStep)
+	short := newScoreboardLedger(testStep, nil)
 	short.add("s", t0, 50*ms)
 	assert.Equal(t, 50*ms, short.backlog(t0.Add(time.Second)))
 }
@@ -115,7 +115,7 @@ func TestTTFTLedger_OverdueFloor(t *testing.T) {
 // move up without shifting before their own dispatch floor.
 func TestTTFTLedger_Remove(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	l.add("long", t0, 3000*ms)
 	l.add("short", t0.Add(500*ms), 100*ms)
 	l.remove("long")
@@ -131,7 +131,7 @@ func TestTTFTLedger_Remove(t *testing.T) {
 // scrape regardless of its dispatch time.
 func TestTTFTLedger_QueuedStartsNoEarlierThanScrape(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	l.add("a", t0, 500*ms)
 	require.True(t, l.reconcile(t0.Add(400*ms), 2, 1, 1, 0, t0.Add(400*ms)))
 	assert.Equal(t, 500*ms, l.backlog(t0.Add(400*ms)), "a's full 0.5 s: it has not started")
@@ -143,7 +143,7 @@ func TestTTFTLedger_QueuedStartsNoEarlierThanScrape(t *testing.T) {
 // of it rather than at its dispatch.
 func TestTTFTLedger_QueuedStartsAtFirstChunkAhead(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	l.add("a", t0, 300*ms)
 	l.add("b", t0.Add(10*ms), 100*ms)
 	require.True(t, l.reconcile(t0.Add(50*ms), 1, 1, 0, 0, t0.Add(50*ms)))
@@ -160,7 +160,7 @@ func TestTTFTLedger_QueuedStartsAtFirstChunkAhead(t *testing.T) {
 func TestTTFTLedger_AdmittedKeepsProgress(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
 	build := func() *ttftLedger {
-		l := newTTFTLedger(testStep)
+		l := newScoreboardLedger(testStep, nil)
 		l.add("a", t0, 1000*ms)
 		l.add("b", t0, 1000*ms)
 		l.add("c", t0, 100*ms)
@@ -186,7 +186,7 @@ func TestTTFTLedger_AdmittedKeepsProgress(t *testing.T) {
 // transitDelay of the scrape remain unclassified.
 func TestTTFTLedger_ReconcileCounting(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
-	l := newTTFTLedger(testStep)
+	l := newScoreboardLedger(testStep, nil)
 	l.add("a", t0, 300*ms)
 	l.add("b", t0.Add(10*ms), 300*ms)
 	l.add("c", t0.Add(95*ms), 300*ms)
@@ -206,7 +206,7 @@ func TestTTFTLedger_NeverStartsBeforeDispatch(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	t0 := time.Unix(1_000_000, 0)
 	for trial := 0; trial < 200; trial++ {
-		l := newTTFTLedger(testStep)
+		l := newScoreboardLedger(testStep, nil)
 		now := t0
 		var ids []string
 		next := 0

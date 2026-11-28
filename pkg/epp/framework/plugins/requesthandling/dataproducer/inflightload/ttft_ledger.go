@@ -60,6 +60,17 @@ type ttftLedger struct {
 	queue engineQueueState
 	// lastFirstToken records the latest streaming first-chunk timestamp.
 	lastFirstToken time.Time
+	// sb, when set, extends the ledger into a sequence-slot scoreboard.
+	sb                  *scoreboard
+	decoding            map[string]decodeEntry
+	runningSamples      []int
+	waitSince           time.Time
+	stallRunning        int
+	episodeRecorded     bool
+	postStallMaxRunning int
+	maxRunningEver      int
+	kvUsage             float64
+	kvRunning           int
 }
 
 type entryState uint8
@@ -98,6 +109,10 @@ type ledgerEntry struct {
 	// admittedAt is the first scrape that saw this entry running.
 	admittedAt time.Time
 	state      entryState
+	// out is predicted output tokens for scoreboard slot hold modeling.
+	out float64
+	// maxOut, when > 0, is the client's explicit max_tokens cap.
+	maxOut float64
 }
 
 // capAt bounds the entry's finish at end.
@@ -128,17 +143,33 @@ type engineQueueState struct {
 	external   int
 }
 
-func newTTFTLedger(step time.Duration) *ttftLedger {
-	return &ttftLedger{step: step}
+// newScoreboardLedger builds a ledger with optional sequence-slot modeling.
+func newScoreboardLedger(step time.Duration, sb *scoreboard) *ttftLedger {
+	l := &ttftLedger{step: step, sb: sb}
+	if sb != nil {
+		l.decoding = map[string]decodeEntry{}
+	}
+	return l
 }
 
 // add appends a request dispatched at now with predicted prefill time work and
 // returns the remaining prefill time of requests ahead of it.
 func (l *ttftLedger) add(requestID string, now time.Time, work time.Duration) time.Duration {
+	return l.addWithOutput(requestID, now, work, 1)
+}
+
+// addWithOutput is add with out predicted output tokens.
+func (l *ttftLedger) addWithOutput(requestID string, now time.Time, work time.Duration, out float64) time.Duration {
+	return l.addWithOutputCap(requestID, now, work, out, 0)
+}
+
+// addWithOutputCap is addWithOutput with the client's explicit max_tokens cap
+// (maxOut <= 0 when unset).
+func (l *ttftLedger) addWithOutputCap(requestID string, now time.Time, work time.Duration, out, maxOut float64) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	ahead := l.backlogLocked(now)
-	l.entries = append(l.entries, &ledgerEntry{requestID: requestID, dispatched: now, work: work, floor: now})
+	l.entries = append(l.entries, &ledgerEntry{requestID: requestID, dispatched: now, work: work, floor: now, out: out, maxOut: maxOut})
 	return ahead
 }
 
@@ -221,6 +252,9 @@ func (l *ttftLedger) firstToken(requestID string, now time.Time) {
 		e.capAt(now.Add(l.step))
 	}
 	l.recent = append(l.recent, recentEntry{dispatched: l.entries[idx].dispatched, left: now})
+	if l.decoding != nil {
+		l.decoding[requestID] = decodeEntry{firstChunk: now, out: l.entries[idx].out, maxOut: l.entries[idx].maxOut}
+	}
 	l.removeAt(idx)
 	for _, e := range l.entries[idx:] {
 		anchor := now
@@ -259,12 +293,30 @@ func (l *ttftLedger) remove(requestID string) {
 //
 // Returns false without mutating state for a scrape no newer than lastScrape.
 func (l *ttftLedger) reconcile(scrapeTime time.Time, waiting, running, decoding int, transitDelay time.Duration, now time.Time) bool {
+	return l.reconcileWithKV(scrapeTime, waiting, running, decoding, 0, transitDelay, now)
+}
+
+// reconcileWithKV applies one queue and KV-cache scrape to the ledger. When
+// decoding < 0 and scoreboard tracking is active, decoding is read atomically
+// from len(l.decoding) under l.mu.
+func (l *ttftLedger) reconcileWithKV(scrapeTime time.Time, waiting, running, decoding int, kvUsage float64, transitDelay time.Duration, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !scrapeTime.After(l.lastScrape) {
 		return false
 	}
 	l.lastScrape = scrapeTime
+	if kvUsage < 0 {
+		kvUsage = 0
+	}
+	l.kvUsage = kvUsage
+	l.kvRunning = running
+	if decoding < 0 && l.decoding != nil {
+		decoding = len(l.decoding)
+	}
+	if decoding < 0 {
+		decoding = 0
+	}
 	l.pruneRecentLocked(now)
 	cutoff := scrapeTime.Add(-transitDelay)
 
@@ -323,6 +375,9 @@ func (l *ttftLedger) reconcile(scrapeTime time.Time, waiting, running, decoding 
 		admitted:   len(pending) - queued,
 		queued:     queued,
 		external:   max(waiting-queued, 0),
+	}
+	if l.sb != nil {
+		l.observeScrapeLocked(scrapeTime, waiting, running, admitted)
 	}
 	return true
 }
@@ -388,6 +443,7 @@ func (l *ttftLedger) removeAt(idx int) {
 // ttftLedgers holds one ttftLedger per endpoint.
 type ttftLedgers struct {
 	step time.Duration
+	sb   *scoreboard
 	m    sync.Map // endpoint ID -> *ttftLedger
 }
 
@@ -395,7 +451,7 @@ func (p *ttftLedgers) get(endpointID string) *ttftLedger {
 	if l, ok := p.m.Load(endpointID); ok {
 		return l.(*ttftLedger)
 	}
-	l, _ := p.m.LoadOrStore(endpointID, newTTFTLedger(p.step))
+	l, _ := p.m.LoadOrStore(endpointID, newScoreboardLedger(p.step, p.sb))
 	return l.(*ttftLedger)
 }
 
