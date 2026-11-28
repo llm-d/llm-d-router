@@ -101,6 +101,15 @@ type TTFTEstimatorConfig struct {
 	// concurrency modeling, below-cap decode contention, and KV-pressure
 	// steering.
 	Scoreboard *ScoreboardConfig `json:"scoreboard,omitempty"`
+	// PublishEstimatedTTFT, when true, publishes an EstimatedTTFT attribute
+	// (in seconds) on each candidate endpoint during Produce for scorers such
+	// as token-load-scorer (with scoreBy: estimatedTTFT).
+	PublishEstimatedTTFT bool `json:"publishEstimatedTTFT,omitempty"`
+	// PublishLatencyPredictionInfo, when true, publishes the same estimate as a
+	// LatencyPredictionInfo attribute under this producer's name so
+	// latency-scorer and prefix-cache-affinity-filter (with
+	// ttftSource: latencyPredictor) can consume it.
+	PublishLatencyPredictionInfo bool `json:"publishLatencyPredictionInfo,omitempty"`
 }
 
 // Values of TTFTEstimatorConfig.StartTime.

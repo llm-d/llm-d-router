@@ -26,15 +26,17 @@ The scorer returns category `Distribution`, helping spread requests away from en
 ## Inputs consumed
 
 The plugin consumes:
-- `attrconcurrency.InFlightLoadDataKey` (`*attrconcurrency.InFlightLoad`)
-- `attrconcurrency.UncachedRequestTokensDataKey` (`*attrconcurrency.UncachedRequestTokens`)
+- `attrconcurrency.InFlightLoadDataKey` (`*attrconcurrency.InFlightLoad`) and `attrconcurrency.UncachedRequestTokensDataKey` (`*attrconcurrency.UncachedRequestTokens`) when `scoreBy` is `tokens` (default)
+- `attrconcurrency.EstimatedTTFTDataKey` (`*attrconcurrency.EstimatedTTFT`) when `scoreBy` is `estimatedTTFT`
 
 ## Configuration
 
 The scorer supports the following runtime parameters:
 
 - `queueThresholdTokens` (integer, default: 4194304): The maximum number of in-flight tokens used for score normalization. Endpoints exceeding this threshold will receive a score of `0.0`. The default (4Mi tokens) is equivalent to 128 requests with an average size of 32K tokens.
-- `inFlightLoadProducerName` (string, default: empty): Name of the `inflight-load-producer` instance to read `InFlightLoad` and `UncachedRequestTokens` from. Empty reads the default producer.
+- `inFlightLoadProducerName` (string, default: empty): Name of the `inflight-load-producer` instance to read `InFlightLoad`, `UncachedRequestTokens`, and `EstimatedTTFT` from. Empty reads the default producer.
+- `scoreBy` (string, default: `tokens`): Selects the scoring signal. Set to `estimatedTTFT` to score by `inflight-load-producer`'s `EstimatedTTFT` attribute (requires `ttftEstimator.publishEstimatedTTFT: true` on `inflight-load-producer`) using `1.0 - min(1.0, seconds / queueThresholdSeconds)`.
+- `queueThresholdSeconds` (number, default: 60): Normalization threshold in seconds for `scoreBy: estimatedTTFT`. Must be finite and `>= 0` (`0` uses the default).
 
 **Configuration Example:**
 ```yaml
