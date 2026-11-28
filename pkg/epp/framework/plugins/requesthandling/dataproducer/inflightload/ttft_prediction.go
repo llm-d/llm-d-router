@@ -96,6 +96,10 @@ type TTFTEstimatorConfig struct {
 	// request's predicted TTFT without multiplying across the serial prefill
 	// queue. Defaults to 0; must be finite and >= 0.
 	HandoffMs float64 `json:"handoffMs,omitempty"`
+	// Scoreboard, when set, extends the per-endpoint ledger with sequence-slot
+	// concurrency modeling, below-cap decode contention, and KV-pressure
+	// steering.
+	Scoreboard *ScoreboardConfig `json:"scoreboard,omitempty"`
 }
 
 // Values of TTFTEstimatorConfig.StartTime.
@@ -134,6 +138,15 @@ func (c *TTFTEstimatorConfig) validate() error {
 	}
 	if !finiteNonNeg(c.HandoffMs) {
 		return fmt.Errorf("ttftEstimator.handoffMs must be a finite value >= 0, got %v", c.HandoffMs)
+	}
+	if err := c.Scoreboard.validate(); err != nil {
+		return fmt.Errorf("ttftEstimator: %w", err)
+	}
+	if c.Scoreboard != nil && c.Scoreboard.ObserveSlots && c.StartTime != StartTimeEngineQueue {
+		return errors.New("ttftEstimator.scoreboard.observeSlots requires ttftEstimator.startTime engineQueue")
+	}
+	if c.Scoreboard != nil && c.Scoreboard.KVHighWater > 0 && c.StartTime != StartTimeEngineQueue {
+		return errors.New("ttftEstimator.scoreboard.kvHighWater requires ttftEstimator.startTime engineQueue")
 	}
 	return nil
 }
@@ -403,9 +416,123 @@ func (p *InFlightLoadProducer) ledgerSeconds(endpointID string) float64 {
 	return 0
 }
 
-// reconcileEngineQueue applies the endpoint's latest scraped queue counts to
-// its ledger when startTime is engineQueue. Scrapes older than maxScrapeAge or
-// already applied are skipped.
+// estimatedTTFTSeconds returns the TTFT estimate for a request with
+// inputTokens prompt tokens on endpoint: remaining prefill time from the ledger
+// plus the request's own tau(u, c) (and any off-GPU restore), or the
+// scoreboard's sequence-slot projection when scoreboard is configured, plus any
+// post-prefill handoff latency.
+func (p *InFlightLoadProducer) estimatedTTFTSeconds(endpoint fwksched.Endpoint, inputTokens int64) float64 {
+	eid := endpoint.GetMetadata().ID.String()
+	uncachedPrompt := uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK)
+	promptTokens := nonNeg(inputTokens)
+	workSeconds := p.prefillWorkSeconds(endpoint, uncachedPrompt, promptTokens)
+	handoff := p.handoffSeconds(promptTokens)
+	if p.scoreboard != nil {
+		work := time.Duration(workSeconds * float64(time.Second))
+		return p.ledgers.get(eid).project(p.now(), work).ttft.Seconds() + handoff
+	}
+	return p.ledgerSeconds(eid) + workSeconds + handoff
+}
+
+// predictedOutputTokens returns the token estimator's output length for
+// request, clamped to at least 1.
+func (p *InFlightLoadProducer) predictedOutputTokens(request *fwksched.InferenceRequest) float64 {
+	return float64(max(p.tokenEstimator.EstimateOutputFromRequest(request), 1))
+}
+
+// clientMaxOutputTokens returns the client's positive max_tokens cap, or 0
+// when unset.
+func clientMaxOutputTokens(request *fwksched.InferenceRequest) float64 {
+	if request == nil || request.Body == nil || request.Body.MaxOutputTokens == nil || *request.Body.MaxOutputTokens <= 0 {
+		return 0
+	}
+	return float64(*request.Body.MaxOutputTokens)
+}
+
+// decodeSlotStateKey holds a request's decodeSlotEntry in PluginState.
+const decodeSlotStateKey fwkplugin.StateKey = "ttft-estimator-decode-slot"
+
+// decodeSlotEntry releases a request's sequence slot in its exact ledger on
+// end of stream, disconnect, or janitor eviction, and tracks its geometric
+// watermark for intermediate streaming TPOT updates.
+type decodeSlotEntry struct {
+	ledger     *ttftLedger
+	requestID  string
+	nextSample atomic.Int64
+}
+
+var _ fwkplugin.EvictableStateData = (*decodeSlotEntry)(nil)
+
+// Clone implements [fwkplugin.StateData].
+func (e *decodeSlotEntry) Clone() fwkplugin.StateData {
+	if e == nil {
+		return nil
+	}
+	cp := &decodeSlotEntry{
+		ledger:    e.ledger,
+		requestID: e.requestID,
+	}
+	cp.nextSample.Store(e.nextSample.Load())
+	return cp
+}
+
+// OnEvicted implements [fwkplugin.EvictableStateData].
+func (e *decodeSlotEntry) OnEvicted(_ string, _ fwkplugin.StateKey) {
+	if e.ledger != nil {
+		e.ledger.endDecode(e.requestID)
+	}
+}
+
+// observeDecodeProgress folds an intermediate streaming TPOT sample at
+// geometric event watermarks (16, 32, 64, ...) once at least
+// minStreamingTPOTElapsed has elapsed since the first chunk, so poolTPOT
+// converges quickly on cold long-decode surges without per-chunk ledger lock
+// contention.
+func (p *InFlightLoadProducer) observeDecodeProgress(requestID string, streamedEvents int) {
+	if p.scoreboard == nil || streamedEvents < initialStreamingTPOTSampleEvents {
+		return
+	}
+	e, err := fwkplugin.ReadPluginStateKey[*decodeSlotEntry](p.PluginState, requestID, decodeSlotStateKey)
+	if err != nil || e.ledger == nil {
+		return
+	}
+	next := e.nextSample.Load()
+	if next <= 0 || int64(streamedEvents) < next {
+		return
+	}
+	now := p.now()
+	first, active, ok := e.ledger.decodeInfo(requestID)
+	if !ok || now.Sub(first) < minStreamingTPOTElapsed {
+		return
+	}
+	newNext := next
+	for newNext <= int64(streamedEvents) {
+		newNext *= 2
+	}
+	if !e.nextSample.CompareAndSwap(next, newNext) {
+		return
+	}
+	p.scoreboard.observeTPOTWithActive(first, now, streamedEvents, active)
+}
+
+// observeDecodeEnd folds a completed request's decode rate and active batch
+// size into the pool-wide TPOT EMAs before PluginState.Delete releases its slot.
+func (p *InFlightLoadProducer) observeDecodeEnd(requestID string, completionTokens int) {
+	if p.scoreboard == nil {
+		return
+	}
+	e, err := fwkplugin.ReadPluginStateKey[*decodeSlotEntry](p.PluginState, requestID, decodeSlotStateKey)
+	if err != nil || e.ledger == nil {
+		return
+	}
+	if first, active, ok := e.ledger.decodeInfo(requestID); ok {
+		p.scoreboard.observeTPOTWithActive(first, p.now(), completionTokens, active)
+	}
+}
+
+// reconcileEngineQueue applies the endpoint's latest scraped queue and KV-cache
+// metrics to its ledger when startTime is engineQueue. Scrapes older than
+// maxScrapeAge or already applied are skipped.
 func (p *InFlightLoadProducer) reconcileEngineQueue(endpoint fwksched.Endpoint) {
 	if !p.engineQueue || p.ttftEstimator == nil {
 		return
@@ -421,8 +548,14 @@ func (p *InFlightLoadProducer) reconcileEngineQueue(endpoint fwksched.Endpoint) 
 	}
 	eid := endpoint.GetMetadata().ID.String()
 	l := p.ledgers.get(eid)
-	decoding := int(nonNeg(p.requestTracker.get(eid) - int64(l.len())))
-	if !l.reconcile(m.UpdateTime, m.WaitingQueueSize, m.RunningRequestsSize, decoding, p.transitDelay, now) {
+	// When scoreboard tracking is active, pass decoding = -1 so reconcileWithKV
+	// reads len(l.decoding) atomically under l.mu instead of subtracting across
+	// separate locks.
+	decoding := -1
+	if p.scoreboard == nil {
+		decoding = int(nonNeg(p.requestTracker.get(eid) - int64(l.len())))
+	}
+	if !l.reconcileWithKV(m.UpdateTime, m.WaitingQueueSize, m.RunningRequestsSize, decoding, m.KVCacheUsagePercent, p.transitDelay, now) {
 		return
 	}
 	engineQueueScrapes.WithLabelValues(p.typedName.Name, "applied").Inc()
@@ -448,7 +581,19 @@ func (p *InFlightLoadProducer) recordTTFTDispatch(request *fwksched.InferenceReq
 		pwlOwn = workSeconds + p.handoffSeconds(promptTokens)
 		ownNanos := time.Duration(workSeconds * float64(time.Second))
 		ledger := p.ledgers.get(eid)
-		pwlLedgerBacklog = ledger.add(request.RequestID, now, ownNanos).Seconds()
+		if p.scoreboard != nil {
+			out := p.predictedOutputTokens(request)
+			pwlLedgerBacklog = (ledger.project(now, ownNanos).ttft - ownNanos).Seconds()
+			ledger.addWithOutputCap(request.RequestID, now, ownNanos, out, clientMaxOutputTokens(request))
+			slotEntry := &decodeSlotEntry{
+				ledger:    ledger,
+				requestID: request.RequestID,
+			}
+			slotEntry.nextSample.Store(initialStreamingTPOTSampleEvents)
+			p.PluginState.Write(request.RequestID, decodeSlotStateKey, slotEntry)
+		} else {
+			pwlLedgerBacklog = ledger.add(request.RequestID, now, ownNanos).Seconds()
+		}
 		p.PluginState.Write(request.RequestID, prefillLedgerStateKey, &prefillLedgerEntry{
 			ledger:    ledger,
 			requestID: request.RequestID,

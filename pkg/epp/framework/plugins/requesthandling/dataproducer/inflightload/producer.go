@@ -168,6 +168,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		maxScrapeAge = defaultMaxScrapeAge
 		transitDelay time.Duration
 		step         time.Duration
+		sb           *scoreboard
 	)
 	if cfg.TTFTEstimator != nil {
 		stepTokens := cfg.TTFTEstimator.EngineStepTokens
@@ -180,6 +181,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		transitDelay = time.Duration(cfg.TTFTEstimator.TransitDelayMs) * time.Millisecond
 		engineQueue = cfg.TTFTEstimator.StartTime == StartTimeEngineQueue
 		step = time.Duration(cfg.TTFTEstimator.PrefillCostCurve.Seconds(stepTokens, 0) * float64(time.Second))
+		sb = newScoreboard(cfg.TTFTEstimator.Scoreboard)
 	}
 
 	if cfg.EngineLoadAttributeKey != "" {
@@ -244,7 +246,8 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		engineQueue:               engineQueue,
 		maxScrapeAge:              maxScrapeAge,
 		transitDelay:              transitDelay,
-		ledgers:                   &ttftLedgers{step: step},
+		ledgers:                   &ttftLedgers{step: step, sb: sb},
+		scoreboard:                sb,
 		now:                       time.Now,
 		PluginState:               fwkplugin.NewPluginState(ctx),
 		prefillFromKVEvents:       source != nil,
@@ -307,6 +310,8 @@ type InFlightLoadProducer struct {
 	transitDelay time.Duration
 	// ledgers holds per-endpoint ttftLedger state when ttftEstimator is configured.
 	ledgers *ttftLedgers
+	// scoreboard, when set, models sequence slots across endpoints.
+	scoreboard *scoreboard
 	// now is the clock for TTFT measurements; tests replace it.
 	now                 func() time.Time
 	registeredEndpoints sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
@@ -963,6 +968,9 @@ func (p *InFlightLoadProducer) ResponseBody(
 				p.observeCachedTokens(ctx, request.RequestID, resp.Usage)
 			}
 		}
+		if p.scoreboard != nil {
+			p.observeDecodeEnd(request.RequestID, resp.Usage.CompletionTokens)
+		}
 		// TTS, transcription, and image completion counts are not text
 		// output-length samples; they must not train the text UNKNOWN average.
 		if request.Body != nil && !isTextToSpeech(request) && !isTranscription(request) && !isImageGeneration(request) &&
@@ -979,6 +987,9 @@ func (p *InFlightLoadProducer) ResponseBody(
 		}
 		p.PluginState.Delete(request.RequestID)
 	} else {
+		if !resp.StartOfStream && p.scoreboard != nil && resp.StreamedEvents >= initialStreamingTPOTSampleEvents {
+			p.observeDecodeProgress(request.RequestID, resp.StreamedEvents)
+		}
 		// Refresh access time before unbinding so a concurrent janitor sweep cannot
 		// reap a request whose prefill exceeded stalenessThreshold.
 		p.PluginState.Touch(request.RequestID)
