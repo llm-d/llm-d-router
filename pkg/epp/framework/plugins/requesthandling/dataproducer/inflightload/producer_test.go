@@ -732,6 +732,7 @@ func makeSchedulingResult(endpointName string) *fwksched.SchedulingResult {
 type stubSchedulingEndpoint struct {
 	fwksched.Endpoint
 	metadata *datalayer.EndpointMetadata
+	metrics  *datalayer.Metrics
 	attr     datalayer.AttributeMap
 }
 
@@ -744,7 +745,7 @@ func newStubSchedulingEndpoint(name string) *stubSchedulingEndpoint {
 
 func (f *stubSchedulingEndpoint) GetMetadata() *datalayer.EndpointMetadata   { return f.metadata }
 func (f *stubSchedulingEndpoint) UpdateMetadata(*datalayer.EndpointMetadata) {}
-func (f *stubSchedulingEndpoint) GetMetrics() *datalayer.Metrics             { return nil }
+func (f *stubSchedulingEndpoint) GetMetrics() *datalayer.Metrics             { return f.metrics }
 func (f *stubSchedulingEndpoint) UpdateMetrics(*datalayer.Metrics)           {}
 func (f *stubSchedulingEndpoint) GetAttributes() datalayer.AttributeMap      { return f.attr }
 func (f *stubSchedulingEndpoint) String() string                             { return "" }

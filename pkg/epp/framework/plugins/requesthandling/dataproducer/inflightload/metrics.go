@@ -66,8 +66,8 @@ var (
 	)
 
 	// TTFT prediction metrics, recorded only when ttftPredictionMetrics is configured.
-	// Labels are bounded: estimator (inflight, inflight_plus_request) and
-	// prompt_bucket (5 buckets, on ratio and error histograms only).
+	// Labels are bounded: estimator (inflight, inflight_plus_request, pwl_ledger)
+	// and prompt_bucket (5 buckets, on ratio and error histograms only).
 
 	ttftObserved = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -83,7 +83,7 @@ var (
 		prometheus.HistogramOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 			Name:      "ttft_prediction_predicted_seconds",
-			Help:      metricsutil.HelpMsgWithStability("TTFT predicted at dispatch per estimator: inflight = tokens/R, inflight_plus_request = (tokens + uncached prompt)/R.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("TTFT predicted at dispatch per estimator: inflight = tokens/R, inflight_plus_request = (tokens + uncached prompt)/R, pwl_ledger = progress-aware prefill cost estimate.", compbasemetrics.ALPHA),
 			Buckets:   ttftSecondsBuckets,
 		},
 		[]string{"producer_name", "estimator"},
@@ -107,6 +107,25 @@ var (
 			Buckets:   ttftErrorBuckets,
 		},
 		[]string{"producer_name", "estimator", "prompt_bucket"},
+	)
+
+	// TTFT estimator metrics for startTime engineQueue.
+	engineQueueScrapes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "ttft_estimator_engine_queue_scrapes_total",
+			Help:      metricsutil.HelpMsgWithStability("Endpoint scrapes of engine running and waiting counts applied (outcome applied) or skipped as older than maxScrapeAgeMs (outcome stale) by the TTFT estimator.", compbasemetrics.ALPHA),
+		},
+		[]string{"producer_name", "outcome"},
+	)
+
+	engineQueueExternalWaiting = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "ttft_estimator_external_waiting_requests",
+			Help:      metricsutil.HelpMsgWithStability("At the endpoint's last applied scrape, waiting requests beyond those tracked by this router replica.", compbasemetrics.ALPHA),
+		},
+		[]string{"endpoint_name", "namespace", "producer_name"},
 	)
 
 	// Cached-token check metrics, recorded with TTFT prediction metrics for
@@ -192,6 +211,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 	for _, collector := range []prometheus.Collector{
 		inflightRequests, inflightTokens, prefillCompletions, prefillPending,
 		ttftObserved, ttftPredicted, ttftPredictionRatio, ttftPredictionError,
+		engineQueueScrapes, engineQueueExternalWaiting,
 		cachedTokensPromptTotal, cachedTokensPredictedTotal, cachedTokensActualTotal, cachedTokensOutcomes, cachedFractionError,
 	} {
 		if err := registerer.Register(collector); err != nil {

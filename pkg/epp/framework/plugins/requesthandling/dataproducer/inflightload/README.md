@@ -40,7 +40,14 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `kvEventsSourceRef` | `string` | No | _(none)_ | Name of the `kv-events-source` covering the engines that decode the requests (the decode engines in disaggregated serving). With it set, the producer stamps requests with a session id and completes their prefill accounting from those engines' `BlockStored` events. Requires a `token-producer` that emits exact engine tokens (`exact_tokens: "true"`, provided by `backend: vllm` or `backend: passthrough`): the match compares the request's token ids with the event's, so the producer requires that capability on the tokenized request and startup rejects `backend: estimate`. The engines have to run prefix caching with KV cache events enabled and echo the session id on `BlockStored`; requests without matching events use the response signals described under Token Release Timing. |
 | `engineLoadAttributeKey` | `string` | No | _(none)_ | Optional `core-metrics-extractor` custom metric `attributeKey` carrying engine-reported pending prompt token load. When fresh within `engineLoadMaxAge`, finite, and non-negative, anchors `InFlightLoad.Tokens` on eligible endpoints to `round(sample.Value) + postScrapeLocalTokens`; falls back to router-tracked tokens otherwise. |
 | `engineLoadMaxAge` | `duration` | No | `2s` (when key is set) | Maximum age of `engineLoadAttributeKey`'s `CustomScalarSample` before falling back to router-tracked tokens (e.g. `"2s"`). Must be positive and requires `engineLoadAttributeKey`. |
-| `ttftPredictionMetrics.peakPrefillThroughput` | `float` | No | _(unset: off)_ | Enables TTFT prediction and cached-token check metrics using this prefill throughput `R` in tokens/s. Must be finite and `> 0`. Match `prefix-cache-affinity-filter`'s `peakPrefillThroughput` to measure the estimate that filter acts on. |
+| `ttftPredictionMetrics.peakPrefillThroughput` | `float` | No | _(unset: off)_ | Enables TTFT prediction and cached-token check metrics using this prefill throughput `R` in tokens/s. Must be finite and `> 0` unless `ttftEstimator` is also configured (when `0`, only `pwl_ledger` is recorded). Match `prefix-cache-affinity-filter`'s `peakPrefillThroughput` to measure the estimate that filter acts on. |
+| `ttftEstimator.prefillCostCurve` | `object` | Required when `ttftEstimator` is set | _(unset: off)_ | Piecewise-linear prefill cost curve `tau(u, c)` with offline-fitted coefficients (`overheadSeconds >= 0`, `secondsPerToken > 0`, strictly ascending `knots`, `slopeIncrements >= 0` of matching length, `cachedContextSecondsPerTokenPair >= 0`, `cachedSecondsPerToken >= 0`). |
+| `ttftEstimator.startTime` | `string` | No | `dispatch` | Earliest start source for pending prefills in each endpoint's ledger: `dispatch` (dispatch time, re-anchored on earlier first chunks) or `engineQueue` (also reconciles scraped engine `num_requests_running` and `num_requests_waiting`). |
+| `ttftEstimator.engineStepTokens` | `int` | No | `2048` | Model server per-step token budget (vLLM `max_num_batched_tokens`). Overdue entries and entries ahead of a first chunk are held one step (`tau` of this many tokens) from done. |
+| `ttftEstimator.maxScrapeAgeMs` | `int` | No | `250` | Maximum scrape age in ms applied under `startTime: engineQueue`. |
+| `ttftEstimator.transitDelayMs` | `int` | No | `0` | Dispatch-to-engine transit delay in ms; requests dispatched within this window before a scrape are not classified against that scrape under `startTime: engineQueue`. |
+| `ttftEstimator.restoreMs` | `float` | No | `0` | Optional off-GPU KV restore latency in ms, charged once per request on endpoints whose confirmed cached prefix includes non-GPU blocks (for example, CPU RAM in tiered KV deployments). Must be finite and `>= 0`. |
+| `ttftEstimator.handoffMs` | `float` | No | `0` | Optional post-prefill handoff latency in ms (for example, KV transfer in disaggregated Prefill/Decode serving). Added to each request's predicted TTFT without multiplying across the serial prefill queue. Must be finite and `>= 0`. |
 
 When `addEstimatedOutputTokens` is true, a text request's estimated output is determined
 by the output-length bucket published by the `outlen-bucket` plugin:
@@ -99,6 +106,37 @@ The same setting enables a cached-token check at response completion when `usage
 - `llm_d_epp_ttft_prediction_cached_fraction_error` (`(predicted - actual) / prompt_tokens`)
 
 Each check is also logged at `DEBUG` as `cached-tokens-check`.
+
+When `ttftEstimator` is also configured, TTFT prediction metrics record an additional `estimator="pwl_ledger"` series using the progress-aware prefill ledger below.
+
+### TTFT estimator (`ttftEstimator`)
+
+When `ttftEstimator` is set, the producer maintains a per-endpoint prefill ledger of requests dispatched to that endpoint that have not yet streamed a first chunk, ordered by dispatch time. Each entry carries its predicted prefill cost `w = tau(u, c)` from the convex piecewise-linear cost curve:
+
+```text
+tau(u, c) = overheadSeconds
+          + secondsPerToken * u
+          + sum_j slopeIncrements[j] * max(0, u - knots[j])
+          + cachedContextSecondsPerTokenPair * u * c
+          + cachedSecondsPerToken * c
+```
+
+Here `u` is the request's uncached prompt tokens (at least 1 for a non-empty prompt, since serving engines always compute the final token) and `c` is its cached prefix tokens on that endpoint.
+
+Pending prefills run first come, first served under a per-step token budget:
+
+```text
+start(i)  = max(floor(i), finish(i - 1))
+finish(i) = min(start(i) + w(i), cap(i))
+```
+
+Each entry's `floor` starts at dispatch time and tightens from runtime observations:
+- **First chunk** of a streamed request `k` at `t`: removes `k`, caps earlier pending entries to `t + step`, and re-anchors later pending entries to `t` (unless a scrape saw an entry running earlier).
+- **Non-streaming completion or abort**: removes the entry without shifting later floors.
+- **Overdue floor**: an entry past its predicted finish without a first chunk is held `min(step, w)` from completion until its first chunk arrives.
+- **`startTime: engineQueue`**: reconciles each fresh scrape (`num_requests_running`, `num_requests_waiting`, younger than `maxScrapeAgeMs`) against pending requests. The oldest `running - decoding` pending requests are marked admitted (all but the newest capped at `scrapeTime + step`), and the rest are marked queued (`floor >= scrapeTime`). Waiting requests beyond those tracked by this replica are exported via `llm_d_epp_ttft_estimator_external_waiting_requests`.
+
+The ledger is local to each EPP replica.
 
 ---
 
