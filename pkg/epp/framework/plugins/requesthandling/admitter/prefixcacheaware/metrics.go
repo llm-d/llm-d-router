@@ -27,7 +27,8 @@ import (
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-// Decision outcome labels. Each Admit call records exactly one of these.
+// Decision outcome labels. Each sheddable Admit call records exactly one of
+// these. Priority >= 0 and a nil request do not.
 const (
 	// outcomeAdmittedBelowThreshold: the pool is below T; the request is admitted.
 	outcomeAdmittedBelowThreshold = "admitted_below_threshold"
@@ -61,7 +62,7 @@ var (
 		prometheus.GaugeOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 			Name:      "prefix_cache_aware_admitter_saturation",
-			Help:      metricsutil.HelpMsgWithStability("Pool saturation the prefix-cache-aware admitter read on its last decision.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Pool saturation the prefix-cache-aware admitter read on its last Admit call. A nil request does not update it.", compbasemetrics.ALPHA),
 		},
 		[]string{"plugin_name"},
 	)

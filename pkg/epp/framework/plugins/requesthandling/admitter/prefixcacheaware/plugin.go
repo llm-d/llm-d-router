@@ -154,22 +154,25 @@ const shedMessage = "pool saturated, request rejected"
 // errcommon.Error carrying the configured status code and the
 // rejected-saturated reason header to deny. See the package documentation.
 //
-// A nil request and any request with priority >= 0 are admitted. That is the
+// A nil request is admitted without reading saturation. Any other request
+// updates the saturation gauge. Priority >= 0 is then admitted. That is the
 // same sheddable split the other admitters use: only priority < 0 can be shed.
 // The prefix match and the uncached token count are read from the endpoints.
 func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
-	if request == nil || request.Objectives.Priority >= 0 {
+	if request == nil {
 		return nil
 	}
 
 	logger := log.FromContext(ctx).V(logutil.DEBUG)
+	saturation := p.poolSaturation(ctx, endpoints)
+	recordSaturation(p.typedName.Name, saturation)
+	if request.Objectives.Priority >= 0 {
+		return nil
+	}
 	if len(endpoints) == 0 {
 		recordDecision(p.typedName.Name, outcomeNotApplicable)
 		return nil
 	}
-
-	saturation := p.poolSaturation(ctx, endpoints)
-	recordSaturation(p.typedName.Name, saturation)
 	if saturation < p.config.ShedThreshold {
 		recordDecision(p.typedName.Name, outcomeAdmittedBelowThreshold)
 		return nil

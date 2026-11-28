@@ -306,20 +306,37 @@ func TestAdmitThresholdIsStateless(t *testing.T) {
 
 // TestAdmitSkipsNonSheddableRequests checks the priority gate shared with the
 // other admitters: a nil request and priority >= 0 are admitted, and only
-// priority < 0 reaches the shed rule.
+// priority < 0 reaches the shed rule. The saturation gauge updates on every
+// real Admit call, including priority >= 0, and stays put for a nil request.
 func TestAdmitSkipsNonSheddableRequests(t *testing.T) {
 	resetMetrics()
-	p := mustNew(t, validConfig(), &fakeDetector{saturation: 1.0})
+	det := &fakeDetector{saturation: 0.95}
+	p := mustNew(t, validConfig(), det)
 	cold := []fwksched.Endpoint{makeEndpoint("cold", 0, 9000)}
+	gauge := func() float64 {
+		return testutil.ToFloat64(observedSaturation.WithLabelValues("test"))
+	}
 
 	assert.NoError(t, p.Admit(context.Background(), nil, cold))
+	assert.Equal(t, 0.0, gauge(), "a nil request does not update the gauge")
+	assert.Equal(t, 0, testutil.CollectAndCount(decisions))
+
 	assert.NoError(t, p.Admit(context.Background(), &fwksched.InferenceRequest{
 		Objectives: fwksched.RequestObjectives{Priority: 0},
 	}, cold))
+	assert.Equal(t, 0.95, gauge(), "priority 0 still records S")
+	assert.Equal(t, 0, testutil.CollectAndCount(decisions), "priority >= 0 records no decision")
+
+	det.saturation = 0.4
 	assert.NoError(t, p.Admit(context.Background(), &fwksched.InferenceRequest{
 		Objectives: fwksched.RequestObjectives{Priority: 5},
 	}, cold))
+	assert.Equal(t, 0.4, gauge(), "a later protected request moves the gauge")
+	assert.Equal(t, 0, testutil.CollectAndCount(decisions))
+
+	det.saturation = 1.0
 	assert.Error(t, p.Admit(context.Background(), sheddableRequest(), cold))
+	assert.Equal(t, 1.0, gauge())
 	assert.Equal(t, 1.0, decisionCount(outcomeShedCold), "only the sheddable request is a shed decision")
 	assert.Equal(t, 1, testutil.CollectAndCount(decisions))
 }

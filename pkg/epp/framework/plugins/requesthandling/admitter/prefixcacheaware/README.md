@@ -80,11 +80,13 @@ Admitters are not listed in a scheduling profile; declaring the plugin is enough
 | Metric | Labels | Description |
 | --- | --- | --- |
 | `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. Priority `>= 0` and a nil request return before a decision is recorded. `not_applicable` is the empty-pool branch; the Director rejects an empty pool before admitters run, so it should stay at zero. |
-| `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last decision. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call, including priority `>= 0`. A nil request does not update it. |
 
 ## Relation to `failOpen: false` and to flow control
 
 `concurrency-detector` with `failOpen: false` rejects when every endpoint is over its own limit for the request, at any pool saturation. Flow control rejects when `S >= 1.0` and the queue is full. Neither looks at the request's cache state. This admitter rejects on a pool-wide threshold below `1.0` and a per-request hit ratio, never below `T`, and only requests without a usable prefix hit. Because its denial reuses flow control's status and reason, a client cannot tell the two apart; operators can, through `llm_d_epp_prefix_cache_aware_admitter_decisions_total{outcome="shed_cold"}`.
+
+Flow control releases a priority band only while `S` is below that band's ceiling, and that check runs before admitters. With `priority-holdback-policy`, a priority `< 0` ceiling at or below `T` queues those requests in flow control, so they never reach this admitter with `S >= T` and the shed rule does not run. A ceiling above `T` lets both apply: this admitter sheds cold requests from `T` up to the ceiling, and flow control holds the band once `S` reaches the ceiling.
 
 ## Notes
 
