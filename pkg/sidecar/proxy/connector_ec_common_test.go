@@ -269,15 +269,19 @@ func TestECPipelineResponsesImage(t *testing.T) {
 				// under input, not reshaped into chat completions' messages.
 				assert.Equal(t, reqcommon.PathResponses, r.URL.Path)
 				input, ok := body["input"].([]any)
-				require.True(t, ok, "encoder request must carry input")
-				require.Len(t, input, 1)
+				assert.True(t, ok, "encoder request must carry input")
+				if !assert.Len(t, input, 1) {
+					return
+				}
 				msg, ok := input[0].(map[string]any)
-				require.True(t, ok)
+				assert.True(t, ok)
 				content, ok := msg["content"].([]any)
-				require.True(t, ok)
-				require.Len(t, content, 1)
+				assert.True(t, ok)
+				if !assert.Len(t, content, 1) {
+					return
+				}
 				part, ok := content[0].(map[string]any)
-				require.True(t, ok)
+				assert.True(t, ok)
 				assert.Equal(t, "input_image", part["type"])
 				assert.Equal(t, "https://example.com/image.jpg", part["image_url"])
 

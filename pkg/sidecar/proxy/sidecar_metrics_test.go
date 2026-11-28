@@ -453,7 +453,7 @@ func TestECToolCallingMetrics(t *testing.T) {
 				decoder := s.decoderProxy
 				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, hasBaseline := r.Context().Value(toolCallingBaselineKey).(*toolCallingRequest)
-					require.True(t, hasBaseline, "encoder handoff must retain the client baseline")
+					assert.True(t, hasBaseline, "encoder handoff must retain the client baseline")
 					decoder.ServeHTTP(w, r)
 				})
 				if tt.mutate {
@@ -570,9 +570,9 @@ func TestECPipelineToolCallingOutcomes(t *testing.T) {
 				decoder := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					called = true
 					var body map[string]json.RawMessage
-					require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-					require.NotContains(t, body, string(toolcalling.FieldTools))
-					require.Equal(t, json.RawMessage(`"none"`), body[string(toolcalling.FieldToolChoice)])
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+					assert.NotContains(t, body, string(toolcalling.FieldTools))
+					assert.Equal(t, json.RawMessage(`"none"`), body[string(toolcalling.FieldToolChoice)])
 					if tt.abort {
 						panic(http.ErrAbortHandler)
 					}
@@ -794,7 +794,7 @@ func TestSidecarFailureLogPrivacy(t *testing.T) {
 }
 
 func TestJSONErrorForLog(t *testing.T) {
-	require.Nil(t, jsonErrorForLog(nil))
+	require.NoError(t, jsonErrorForLog(nil))
 	other := errors.New("read failure")
 	require.Same(t, other, jsonErrorForLog(other))
 	var target struct {
@@ -2338,16 +2338,16 @@ func TestChunkedDecodeToolCallingDispatchBoundaries(t *testing.T) {
 			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				sentBody, err := io.ReadAll(r.Body)
-				require.NoError(t, err)
+				assert.NoError(t, err)
 				var sent map[string]json.RawMessage
-				require.NoError(t, json.Unmarshal(sentBody, &sent))
+				assert.NoError(t, json.Unmarshal(sentBody, &sent))
 				if tt.fallback != "" {
-					require.Equal(t, []byte(requestBody), sentBody)
+					assert.Equal(t, []byte(requestBody), sentBody)
 					assert.Equal(t, recorder.Started()[0].SpanContext(), trace.SpanFromContext(r.Context()).SpanContext())
 				}
 				if calls == 2 && tt.mutateNext {
-					require.NotContains(t, sent, string(toolcalling.FieldTools))
-					require.Equal(t, json.RawMessage(`"none"`), sent[string(toolcalling.FieldToolChoice)])
+					assert.NotContains(t, sent, string(toolcalling.FieldTools))
+					assert.Equal(t, json.RawMessage(`"none"`), sent[string(toolcalling.FieldToolChoice)])
 				}
 				if tt.badResponse {
 					statusHandler(http.StatusOK, "not-json").ServeHTTP(w, r)
@@ -2775,8 +2775,8 @@ func TestP2PDispatchedToolCallingMetrics(t *testing.T) {
 					s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						decodeCount++
 						body, readErr := io.ReadAll(r.Body)
-						require.NoError(t, readErr)
-						require.Equal(t, tt.decode, string(body))
+						assert.NoError(t, readErr)
+						assert.Equal(t, tt.decode, string(body))
 						statusHandler(http.StatusOK, `{}`).ServeHTTP(w, r)
 					})
 					captured := original

@@ -1055,7 +1055,7 @@ func TestFanoutEncoderForwardsMMProcessorKwargs(t *testing.T) {
 			var mu sync.Mutex
 			encoderBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, err := io.ReadAll(r.Body)
-				require.NoError(t, err)
+				assert.NoError(t, err)
 				mu.Lock()
 				gotBodies = append(gotBodies, raw)
 				mu.Unlock()

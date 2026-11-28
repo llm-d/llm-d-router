@@ -88,12 +88,18 @@ func runECMooncake(t *testing.T, path string, apiType reqcommon.APIType, body st
 		if turns == nil {
 			turns, _ = req[reqcommon.FieldInput].([]any)
 		}
-		require.Len(t, turns, 1)
+		if !assert.Len(t, turns, 1) {
+			return
+		}
 		content := turns[0].(map[string]any)[reqcommon.FieldContent].([]any)
-		require.Len(t, content, 1)
+		if !assert.Len(t, content, 1) {
+			return
+		}
 		part := content[0].(map[string]any)
 		ec, _ := req[reqcommon.FieldECTransferParams].(map[string]any)
-		require.NotNil(t, ec, "encoder request must carry ec_transfer_params")
+		if !assert.NotNil(t, ec, "encoder request must carry ec_transfer_params") {
+			return
+		}
 		ecItems := ec[ecMooncakeFieldItems].([]any)
 		ids := make([]any, 0, len(ecItems))
 		for _, item := range ecItems {

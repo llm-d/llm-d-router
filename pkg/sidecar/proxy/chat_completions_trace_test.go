@@ -466,7 +466,7 @@ func TestToolCallingRequestSpans(t *testing.T) {
 				s.allowlistValidator = &AllowlistValidator{}
 				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, err := io.Copy(io.Discard, r.Body)
-					require.NoError(t, err)
+					assert.NoError(t, err)
 					statusHandler(http.StatusOK, chatResponse("ok", "stop", 1, 1)).ServeHTTP(w, r)
 				})
 				if route == "chunks" || route == "fallback" {
