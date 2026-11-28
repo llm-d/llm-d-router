@@ -779,3 +779,118 @@ func TestFactory_DefaultsToFullEstimate(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ttftEstimate must be")
 }
+
+func TestFilter_RelativePenaltyPreservesAffinityUnderSymmetricSaturation(t *testing.T) {
+	p := newTestPlugin(Config{
+		AffinityThreshold:      0.80,
+		MaxTTFTPenaltyMs:       50,
+		MaxTTFTRelativePenalty: 0.50,
+		TTFTSource:             TTFTSourceLatencyPredictor,
+	})
+
+	// Symmetric saturation (2906 ms sticky vs 2853 ms non-sticky):
+	// penalty = 53 ms > 50 ms absolute, but below 0.50 * 2853 = 1426.5 ms -> stays sticky.
+	symResult := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEndpoint("sticky", 95, 2906, 0, 0),
+		makeEndpoint("cold", 0, 2853, 0, 0),
+	})
+	assert.Len(t, symResult, 1, "symmetric saturation should preserve prefix-cache affinity")
+	assert.Equal(t, "sticky", symResult[0].GetMetadata().ID.Name)
+
+	// Genuine overload even under saturation (4500 ms vs 2853 ms: penalty 1647 > 1426.5 ms) -> breaks.
+	overloadResult := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEndpoint("sticky", 95, 4500, 0, 0),
+		makeEndpoint("cold", 0, 2853, 0, 0),
+	})
+	assert.Len(t, overloadResult, 2, "genuine overload (> 1.5x slower) should still spill")
+
+	// Free sibling (1000 ms sticky vs 40 ms non-sticky): max(50, 0.50*40=20) = 50 ms,
+	// penalty = 960 ms > 50 ms -> breaks immediately.
+	freeSiblingResult := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEndpoint("sticky", 95, 1000, 0, 0),
+		makeEndpoint("idle", 0, 40, 0, 0),
+	})
+	assert.Len(t, freeSiblingResult, 2, "free sibling must break stickiness at the 50 ms floor")
+}
+
+func TestFactory_MaxTTFTRelativePenaltyValidation(t *testing.T) {
+	plugin, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftSource": "latencyPredictor", "maxTTFTPenaltyMs": 50, "maxTTFTRelativePenalty": 0.5}`)), nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 0.5, plugin.(*Plugin).config.MaxTTFTRelativePenalty)
+
+	_, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftSource": "latencyPredictor", "maxTTFTRelativePenalty": -0.1}`)), nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "maxTTFTRelativePenalty must be finite and >= 0")
+
+	// Relative-only gate (maxTTFTPenaltyMs=0, maxTTFTRelativePenalty>0) still requires signal deps.
+	relOnly, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftSource": "latencyPredictor", "maxTTFTPenaltyMs": 0, "maxTTFTRelativePenalty": 0.5}`)), nil)
+	assert.NoError(t, err)
+	deps := relOnly.(*Plugin).Consumes()
+	assert.Contains(t, deps.Required, attrlatency.LatencyPredictionInfoDataKey)
+}
+
+func TestFilter_AffinityMarginDemotesLowerHitSiblingsToLoadGate(t *testing.T) {
+	p := newTestPlugin(Config{
+		AffinityThreshold:      0.80,
+		AffinityMargin:         0.05,
+		MaxTTFTPenaltyMs:       10,
+		MaxTTFTRelativePenalty: 0.75,
+		TTFTSource:             TTFTSourceLatencyPredictor,
+	})
+
+	// Full-history pod (99% hit, 120 ms) vs system-only sibling (83% hit, 110 ms):
+	// effectiveThreshold = max(0.80, 0.99 - 0.05) = 0.94, so 83% is demoted to
+	// non-sticky and evaluated by the load gate (10 ms penalty <= 82.5 ms -> stays on 99%).
+	marginStickyResult := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEndpoint("full", 99, 120, 0, 0),
+		makeEndpoint("sys-only", 83, 110, 0, 0),
+	})
+	assert.Len(t, marginStickyResult, 1, "lower-hit partial sibling should not enter sticky set silently")
+	assert.Equal(t, "full", marginStickyResult[0].GetMetadata().ID.Name)
+
+	// Endpoints within affinityMargin of maxScore (99% and 96% >= 94%) both remain sticky.
+	tiedTopResult := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEndpoint("full-a", 99, 100, 0, 0),
+		makeEndpoint("full-b", 96, 95, 0, 0),
+		makeEndpoint("sys-only", 83, 90, 0, 0),
+	})
+	assert.Len(t, tiedTopResult, 2, "endpoints within affinityMargin of maxScore remain sticky")
+	assert.Equal(t, "full-a", tiedTopResult[0].GetMetadata().ID.Name)
+	assert.Equal(t, "full-b", tiedTopResult[1].GetMetadata().ID.Name)
+
+	// When maxScore is 0.83, effectiveThreshold remains AffinityThreshold (0.80).
+	partialOnlyResult := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEndpoint("sys-a", 83, 100, 0, 0),
+		makeEndpoint("cold", 0, 95, 0, 0),
+	})
+	assert.Len(t, partialOnlyResult, 1, "when maxScore is 0.83, effectiveThreshold stays 0.80")
+	assert.Equal(t, "sys-a", partialOnlyResult[0].GetMetadata().ID.Name)
+
+	// Short prompt (~20 ms idle TTFT): maxPenalty = max(10, 0.75*20) = 15 ms,
+	// breaking single-pod pinning at 45 ms sticky TTFT.
+	shortPromptResult := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEndpoint("pinned", 95, 45, 0, 0),
+		makeEndpoint("idle", 0, 20, 0, 0),
+	})
+	assert.Len(t, shortPromptResult, 2, "10 ms floor / 0.75 relative gate should unpin queued short prompts")
+}
+
+func TestFactory_AffinityMarginValidation(t *testing.T) {
+	plugin, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftSource": "latencyPredictor", "affinityMargin": 0.05}`)), nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 0.05, plugin.(*Plugin).config.AffinityMargin)
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "below zero", raw: `{"ttftSource": "latencyPredictor", "affinityMargin": -0.01}`},
+		{name: "above one", raw: `{"ttftSource": "latencyPredictor", "affinityMargin": 1.1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Factory("test", fwkplugin.StrictDecoder([]byte(tc.raw)), nil)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "affinityMargin must be in [0, 1]")
+		})
+	}
+}
