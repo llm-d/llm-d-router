@@ -1629,7 +1629,10 @@ For each streamed request, the producer compares the observed time to first toke
 predicted at dispatch from the primary target's in-flight tokens `T` and configured
 `peakPrefillThroughput` `R`: `estimator="inflight"` is `T / R` and
 `estimator="inflight_plus_request"` is `(T + u) / R`, where `u` is the request's uncached prompt
-tokens. All labels are bounded: `prompt_bucket` is one of `lt512`, `512-2k`, `2k-8k`, `8k-32k`,
+tokens. When `ttftEstimator` is also configured, `estimator="pwl_ledger"` records the
+progress-aware prefill ledger's estimate (remaining prefill time from dispatch times, first chunks,
+and optionally engine queue scrapes, plus the request's own piecewise-linear prefill cost `tau(u, c)`).
+All labels are bounded: `prompt_bucket` is one of `lt512`, `512-2k`, `2k-8k`, `8k-32k`,
 `ge32k`.
 
 | Full metric name | Type | Labels | Notes |
@@ -1643,6 +1646,8 @@ tokens. All labels are bounded: `prompt_bucket` is one of `lt512`, `512-2k`, `2k
 | `llm_d_epp_ttft_prediction_cached_check_actual_tokens_total` | Counter | `producer_name`, `prompt_bucket` | Cached prompt tokens reported by the model server (`usage.prompt_tokens_details.cached_tokens`). |
 | `llm_d_epp_ttft_prediction_cached_check_requests_total` | Counter | `producer_name`, `prompt_bucket`, `outcome` | Requests by outcome: `match` (within 64 tokens), `over`, or `under`. |
 | `llm_d_epp_ttft_prediction_cached_fraction_error` | Histogram | `producer_name`, `prompt_bucket` | `(predicted - actual) / prompt_tokens`. |
+| `llm_d_epp_ttft_estimator_engine_queue_scrapes_total` | Counter | `producer_name`, `outcome` | With `ttftEstimator.startTime: engineQueue`, engine queue scrapes applied (`applied`) or skipped as older than `maxScrapeAgeMs` (`stale`). |
+| `llm_d_epp_ttft_estimator_external_waiting_requests` | Gauge | `endpoint_name`, `namespace`, `producer_name` | With `ttftEstimator.startTime: engineQueue`, waiting requests at the last applied scrape beyond those tracked by this router replica. |
 
 *   **Release Stage:** ALPHA
 *   **Usage:** Prediction-error distribution of the in-flight-token TTFT model by prompt length and
