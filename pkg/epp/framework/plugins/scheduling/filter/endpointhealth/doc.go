@@ -15,5 +15,6 @@ limitations under the License.
 */
 
 // Package endpointhealth provides a filter that drops endpoints whose metric
-// polls keep failing or that return consecutive failed responses.
+// polls keep failing, that return consecutive failed responses, or that make
+// no progress while requests wait on them.
 package endpointhealth

@@ -33,6 +33,8 @@ const (
 	reasonPoll = "poll"
 	// reasonResponse: the endpoint returned consecutive failed responses.
 	reasonResponse = "response"
+	// reasonStall: the endpoint made no progress while requests waited on it.
+	reasonStall = "stall"
 )
 
 var (
