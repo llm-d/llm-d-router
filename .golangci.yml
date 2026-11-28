@@ -71,7 +71,6 @@ linters:
           - forbidigo
   settings:
     usetesting:
-      os-setenv: true
       context-background: false
       context-todo: false
     forbidigo:
