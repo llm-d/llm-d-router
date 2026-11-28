@@ -13,6 +13,14 @@ Captures the current real-time load of an endpoint as tracked by the EPP.
   - `PendingRequests`: Number of in-flight requests whose tokens are still counted in `Tokens`.
   - `CompletionsPerSecond`: Requests per second that finished on this endpoint, over the last 30 s, or over the last 120 s when the last 30 s hold fewer than 5 completions.
 
+## `EstimatedTTFT`
+
+Carries the estimated time to first token (in seconds) for the current request on an endpoint, produced by `inflight-load-producer` when `ttftEstimator.publishEstimatedTTFT` is true.
+
+- **Key**: `EstimatedTTFTDataKey`
+- **Fields**:
+  - `Seconds`: Estimated time to first token in seconds (`>= 0`).
+
 ## Producers
 
 The following plugins produce this attribute:

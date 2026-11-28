@@ -19,7 +19,10 @@ package tokenload
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -149,4 +152,48 @@ func BenchmarkTokenLoadScorer_Score(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = scorer.Score(ctx, req, endpoints)
 	}
+}
+
+func TestTokenLoadScorer_EstimatedTTFT(t *testing.T) {
+	p, err := TokenLoadScorerFactory("ttft", json.NewDecoder(strings.NewReader(`{"scoreBy": "estimatedTTFT", "queueThresholdSeconds": 10}`)), nil)
+	assert.NoError(t, err)
+	scorer := p.(*TokenLoadScorer)
+	assert.Contains(t, scorer.Consumes().Required, scorer.estimatedTTFTDataKey)
+
+	endpoints := make([]fwksched.Endpoint, 6)
+	for i := range endpoints {
+		endpoints[i] = fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("pod%d", i)}}, &fwkdl.Metrics{}, nil)
+	}
+	// Token counts are ignored in estimatedTTFT mode.
+	endpoints[0].Put(scorer.inFlightLoadDataKey, &attrconcurrency.InFlightLoad{Tokens: 100000})
+	endpoints[0].Put(scorer.estimatedTTFTDataKey, &attrconcurrency.EstimatedTTFT{Seconds: 1})
+	endpoints[1].Put(scorer.estimatedTTFTDataKey, &attrconcurrency.EstimatedTTFT{Seconds: 5})
+	endpoints[2].Put(scorer.estimatedTTFTDataKey, &attrconcurrency.EstimatedTTFT{Seconds: 25})
+	// endpoints[3] has no estimate.
+	endpoints[4].Put(scorer.estimatedTTFTDataKey, &attrconcurrency.EstimatedTTFT{Seconds: math.NaN()})
+	endpoints[5].Put(scorer.estimatedTTFTDataKey, &attrconcurrency.EstimatedTTFT{Seconds: math.Inf(1)})
+
+	scores := scorer.Score(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	assert.InDelta(t, 0.9, scores[endpoints[0]], 1e-9)
+	assert.InDelta(t, 0.5, scores[endpoints[1]], 1e-9)
+	assert.InDelta(t, 0.0, scores[endpoints[2]], 1e-9, "past threshold")
+	assert.InDelta(t, 0.0, scores[endpoints[3]], 1e-9, "missing estimate")
+	assert.False(t, math.IsNaN(scores[endpoints[4]]), "NaN estimate must not produce NaN score")
+	assert.InDelta(t, 0.0, scores[endpoints[4]], 1e-9, "NaN estimate scores 0")
+	assert.InDelta(t, 0.0, scores[endpoints[5]], 1e-9, "+Inf estimate scores 0")
+}
+
+func TestTokenLoadScorerFactory_ScoreByValidation(t *testing.T) {
+	p, err := TokenLoadScorerFactory("default", nil, nil)
+	assert.NoError(t, err)
+	s := p.(*TokenLoadScorer)
+	assert.False(t, s.scoreByEstimatedTTFT)
+	assert.Equal(t, queueThresholdSecondsDefault, s.queueThresholdSeconds)
+	assert.NotContains(t, s.Consumes().Required, s.estimatedTTFTDataKey)
+
+	_, err = TokenLoadScorerFactory("bad-scoreby", json.NewDecoder(strings.NewReader(`{"scoreBy": "latency"}`)), nil)
+	assert.ErrorContains(t, err, "scoreBy")
+
+	_, err = TokenLoadScorerFactory("neg-threshold", json.NewDecoder(strings.NewReader(`{"scoreBy": "estimatedTTFT", "queueThresholdSeconds": -5}`)), nil)
+	assert.ErrorContains(t, err, "queueThresholdSeconds")
 }
