@@ -11,7 +11,7 @@ Let `S` be the pool saturation reported by the referenced saturation detector, `
 Requests with priority `>= 0` are admitted. Only priority `< 0` can be shed, the same split `probabilistic-admitter` and `latency-slo-admitter` use.
 
 - `S < T`: every sheddable request is admitted.
-- `S >= T`: a sheddable request is admitted when some endpoint has a prefix cache hit ratio `>= H` for it, when the prefix attribute is present and the prompt is shorter than one KV block (`TotalBlocks == 0`), or when it adds fewer than `minUncachedTokens` uncached tokens on some endpoint (`minUncachedTokens` off at `0`). Otherwise the request is denied. A missing prefix attribute counts as cold.
+- `S >= T`: a sheddable request is admitted when some endpoint has a prefix cache hit ratio `>= H` for it, when the prefix attribute is present and the prompt is shorter than one KV block (`TotalBlocks == 0`), or when it adds fewer than `minUncachedTokens` uncached tokens on some endpoint (`minUncachedTokens` off at `0`). Otherwise the request is denied. A missing prefix attribute counts as cold. These checks use the pods the referenced detector's `Filter` keeps. `S` is still the full post-screener pool. When that `Filter` drops every pod and returns the original list (its fail-open), every pod counts, because the scheduler will consider them again. A detector that does not implement `Filter` contributes every post-screener pod. A profile filter that is not this detector still runs later and is not part of this decision.
 
 The hit ratio is the fraction of the prompt the cache already holds, so it ranks requests by how much of their prefill is free rather than by absolute size: a 20K-token turn with 16K cached (80 %) is a better use of a slot than a 1K prompt with 600 cached (60 %), and a shed of the former risks a 20K recompute on retry. `minUncachedTokens` is the absolute complement: a request whose prefill is small is not worth shedding whatever its ratio.
 
@@ -23,7 +23,7 @@ The decision is stateless: it depends only on `S` and the request's hit ratios a
 
 ## Placement
 
-Admitters run after the data producers and before scheduling, so the admitter sees the full candidate pool and the request's prefix match on every endpoint. It does not change the candidate set. An admitted request is routed by the scheduling profile as usual; pair it with `prefix-cache-affinity-filter` so that admitted hot requests land on their warm endpoint. Whether that endpoint currently has room is the profile's decision (for example `concurrency-detector` as a filter), the same as for any admitted request.
+Admitters run after the screeners and before the scheduler. The admitter sees each pod's prefix match. It does not change the candidate set. The hit-ratio and uncached-token checks follow the referenced detector's `Filter`, including that filter's fail-open. An admitted request is then routed by the scheduling profile. Pair it with `prefix-cache-affinity-filter` so that an admitted hot request lands on its warm endpoint. Profile filters other than the referenced detector, including `load_override` on that affinity filter, still run inside the scheduler and are not visible to this decision.
 
 Below `T` the admitter changes nothing.
 

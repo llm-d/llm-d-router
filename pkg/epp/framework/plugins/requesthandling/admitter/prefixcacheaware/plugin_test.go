@@ -38,6 +38,17 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
+// filteringDetector is a fakeDetector that also implements scheduling.Filter.
+// keep selects the pods the hit-ratio and uncached-token checks see.
+type filteringDetector struct {
+	fakeDetector
+	keep func([]fwksched.Endpoint) []fwksched.Endpoint
+}
+
+func (f *filteringDetector) Filter(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	return f.keep(endpoints)
+}
+
 // fakeDetector returns a fixed saturation, or a per-stage one when byStage is
 // set, and records the pool size and stage of every call.
 type fakeDetector struct {
@@ -341,6 +352,79 @@ func TestAdmitSkipsNonSheddableRequests(t *testing.T) {
 	assert.Equal(t, 1, testutil.CollectAndCount(decisions))
 }
 
+// TestAdmitUsesDetectorFilter checks the hit-ratio and uncached-token decisions
+// against the pods the referenced detector's Filter keeps. Saturation stays on
+// the full post-screener list. A fail-open Filter result, the original list,
+// still counts the home pod.
+func TestAdmitUsesDetectorFilter(t *testing.T) {
+	home := makeEndpoint("home", 80, 10)
+	cold := makeEndpoint("cold", 0, 5000)
+
+	t.Run("home pod removed and a cold pod kept sheds", func(t *testing.T) {
+		resetMetrics()
+		det := &filteringDetector{
+			fakeDetector: fakeDetector{saturation: 1},
+			keep: func(endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+				return []fwksched.Endpoint{endpoints[1]}
+			},
+		}
+		p, err := New("test", validConfig(), det)
+		require.NoError(t, err)
+
+		require.Error(t, p.Admit(context.Background(), sheddableRequest(), []fwksched.Endpoint{home, cold}))
+		assert.Equal(t, []int{2}, det.poolSizes, "saturation still sees both pods")
+		assert.Equal(t, 1.0, decisionCount(outcomeShedCold))
+	})
+
+	t.Run("empty filter result sheds", func(t *testing.T) {
+		resetMetrics()
+		det := &filteringDetector{
+			fakeDetector: fakeDetector{saturation: 1},
+			keep: func([]fwksched.Endpoint) []fwksched.Endpoint {
+				return nil
+			},
+		}
+		p, err := New("test", validConfig(), det)
+		require.NoError(t, err)
+
+		require.Error(t, p.Admit(context.Background(), sheddableRequest(), []fwksched.Endpoint{home, cold}))
+		assert.Equal(t, 1.0, decisionCount(outcomeShedCold))
+	})
+
+	t.Run("fail-open filter result still admits on the home pod", func(t *testing.T) {
+		resetMetrics()
+		det := &filteringDetector{
+			fakeDetector: fakeDetector{saturation: 1},
+			keep: func(endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+				return endpoints
+			},
+		}
+		p, err := New("test", validConfig(), det)
+		require.NoError(t, err)
+
+		require.NoError(t, p.Admit(context.Background(), sheddableRequest(), []fwksched.Endpoint{home, cold}))
+		assert.Equal(t, 1.0, decisionCount(outcomeAdmittedHot))
+	})
+
+	t.Run("small-request exemption ignores a pod the filter removed", func(t *testing.T) {
+		resetMetrics()
+		cfg := validConfig()
+		cfg.MinUncachedTokens = 100
+		det := &filteringDetector{
+			fakeDetector: fakeDetector{saturation: 1},
+			keep: func(endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+				return []fwksched.Endpoint{endpoints[1]}
+			},
+		}
+		p, err := New("test", cfg, det)
+		require.NoError(t, err)
+
+		require.Error(t, p.Admit(context.Background(), sheddableRequest(), []fwksched.Endpoint{home, cold}))
+		assert.Equal(t, 1.0, decisionCount(outcomeShedCold))
+		assert.Equal(t, 0.0, decisionCount(outcomeAdmittedSmallRequest))
+	})
+}
+
 // TestPoolSaturationByStage checks that S is evaluated per pipeline stage and
 // the maximum taken, as flow control does, so one saturated stage is not
 // averaged away by an idle one.
@@ -444,8 +528,9 @@ func TestFactory(t *testing.T) {
 		idle := makeEndpoint("idle", 0, 10)
 		pool := []fwksched.Endpoint{busy, idle}
 
-		assert.NoError(t, p.Admit(context.Background(), sheddableRequest(), pool),
-			"the prompt is cached on busy; where it is placed is the scheduler's call")
+		dBusy := denial(t, p.Admit(context.Background(), sheddableRequest(), pool))
+		require.NotNil(t, dBusy, "Filter drops busy at its request limit, and the remaining pod is cold")
+		assert.Equal(t, errcommon.ResourceExhausted, dBusy.Code)
 
 		coldIdle := makeEndpoint("idle", 0, 10)
 		coldBusy := makeEndpoint("busy", 0, 10)

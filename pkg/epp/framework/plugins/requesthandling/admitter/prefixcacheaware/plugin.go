@@ -25,12 +25,13 @@ limitations under the License.
 // "rejected-saturated"). The status and reason header match that backpressure.
 // The body is the fixed string "pool saturated, request rejected".
 //
-// The Admitter runs after the data producers and before scheduling, so it sees
-// the full candidate pool and the request's prefix match on every endpoint. It
-// does not narrow the candidate set; an admitted hot request is routed by the
-// profile's own filters and scorers (typically the prefix cache affinity
-// filter), which keep it on its warm endpoint. Whether that endpoint has room
-// is left to the scheduling profile, as it is for every admitted request.
+// The Admitter runs after the screeners and before the scheduler. Saturation is
+// read on the post-screener pool. The hit-ratio and uncached-token checks use
+// the pods the referenced detector's Filter keeps, including that filter's
+// fail-open result. A detector that does not implement Filter contributes every
+// post-screener pod to those checks. The admitter does not narrow the candidate
+// set. Profile filters other than this detector still run later, inside the
+// scheduler.
 package prefixcacheaware
 
 import (
@@ -178,7 +179,8 @@ func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, 
 		return nil
 	}
 
-	hot, bestHit, subBlock := p.classify(endpoints)
+	kept := p.decisionEndpoints(ctx, request, endpoints)
+	hot, bestHit, subBlock := p.classify(kept)
 
 	if hot > 0 {
 		logger.Info("PrefixCacheAwareAdmitter: shedding, hot request admitted",
@@ -198,7 +200,7 @@ func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, 
 	}
 
 	if p.config.MinUncachedTokens > 0 {
-		if smallest, known := p.smallestUncached(endpoints); known && smallest < p.config.MinUncachedTokens {
+		if smallest, known := p.smallestUncached(kept); known && smallest < p.config.MinUncachedTokens {
 			logger.Info("PrefixCacheAwareAdmitter: shedding, small request exempt",
 				"saturation", saturation, "uncachedTokens", smallest, "minUncachedTokens", p.config.MinUncachedTokens)
 			recordDecision(p.typedName.Name, outcomeAdmittedSmallRequest)
@@ -214,6 +216,21 @@ func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, 
 		Msg:     shedMessage,
 		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
 	}
+}
+
+// decisionEndpoints is the set the hit-ratio and uncached-token checks use.
+// Saturation stays on the post-screener list: it is the pool signal, and flow
+// control reads it before profile filters run. When the referenced detector
+// implements Filter, these checks use the pods Filter returns. That includes
+// its fail-open result, where an empty kept list is replaced by the original
+// list, so a home pod the scheduler will consider again still counts. A profile
+// filter that is not this detector is not visible here.
+func (p *Plugin) decisionEndpoints(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	filter, ok := p.detector.(fwksched.Filter)
+	if !ok {
+		return endpoints
+	}
+	return filter.Filter(ctx, request, endpoints)
 }
 
 // classify reports how many endpoints meet H, the best hit ratio among endpoints
