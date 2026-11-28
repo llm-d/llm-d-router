@@ -33,6 +33,8 @@ import (
 // different number of predictions than requested.
 var ErrResponseLengthMismatch = errors.New("bulk prediction count does not match request count")
 
+var errPredictorShuttingDown = errors.New("predictor shutting down")
+
 // batchSubmission represents a single caller's request to PredictBulkStrict
 // waiting to be coalesced with other concurrent callers.
 type batchSubmission struct {
@@ -78,7 +80,7 @@ func (p *Predictor) coalesceDispatcher() {
 			case <-p.dispatchSem:
 			case <-p.done:
 				for _, sub := range batch {
-					sub.resultCh <- batchResult{err: errors.New("predictor shutting down")}
+					sub.resultCh <- batchResult{err: errPredictorShuttingDown}
 				}
 				return
 			}
@@ -114,14 +116,21 @@ func (p *Predictor) coalesceDispatcher() {
 			dispatch()
 
 		case <-p.done:
-			// Shutting down — reject all pending submissions
+			// Shutting down: reject all pending and buffered submissions.
 			if timer != nil {
 				timer.Stop()
 			}
 			for _, sub := range pending {
-				sub.resultCh <- batchResult{err: errors.New("predictor shutting down")}
+				sub.resultCh <- batchResult{err: errPredictorShuttingDown}
 			}
-			return
+			for {
+				select {
+				case sub := <-p.coalesceCh:
+					sub.resultCh <- batchResult{err: errPredictorShuttingDown}
+				default:
+					return
+				}
+			}
 		}
 	}
 }
@@ -235,6 +244,12 @@ func (p *Predictor) doPredictBulkStrictHTTP(ctx context.Context, requests []Pred
 // submitCoalesced sends a set of prediction requests through the coalescer
 // and blocks until the coalesced result is available.
 func (p *Predictor) submitCoalesced(ctx context.Context, requests []PredictionRequest) (*BulkPredictionResponse, error) {
+	select {
+	case <-p.done:
+		return nil, errPredictorShuttingDown
+	default:
+	}
+
 	sub := &batchSubmission{
 		requests: requests,
 		resultCh: make(chan batchResult, 1),
@@ -245,7 +260,7 @@ func (p *Predictor) submitCoalesced(ctx context.Context, requests []PredictionRe
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-p.done:
-		return nil, errors.New("predictor shutting down")
+		return nil, errPredictorShuttingDown
 	}
 
 	select {
@@ -253,5 +268,12 @@ func (p *Predictor) submitCoalesced(ctx context.Context, requests []PredictionRe
 		return result.response, result.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-p.done:
+		select {
+		case result := <-sub.resultCh:
+			return result.response, result.err
+		default:
+			return nil, errPredictorShuttingDown
+		}
 	}
 }
