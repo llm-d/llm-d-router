@@ -40,6 +40,7 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `kvEventsSourceRef` | `string` | No | _(none)_ | Name of the `kv-events-source` covering the engines that decode the requests (the decode engines in disaggregated serving). With it set, the producer stamps requests with a session id and completes their prefill accounting from those engines' `BlockStored` events. Requires a `token-producer` that emits exact engine tokens (`exact_tokens: "true"`, provided by `backend: vllm` or `backend: passthrough`): the match compares the request's token ids with the event's, so the producer requires that capability on the tokenized request and startup rejects `backend: estimate`. The engines have to run prefix caching with KV cache events enabled and echo the session id on `BlockStored`; requests without matching events use the response signals described under Token Release Timing. |
 | `engineLoadAttributeKey` | `string` | No | _(none)_ | Optional `core-metrics-extractor` custom metric `attributeKey` carrying engine-reported pending prompt token load. When fresh within `engineLoadMaxAge`, finite, and non-negative, anchors `InFlightLoad.Tokens` on eligible endpoints to `round(sample.Value) + postScrapeLocalTokens`; falls back to router-tracked tokens otherwise. |
 | `engineLoadMaxAge` | `duration` | No | `2s` (when key is set) | Maximum age of `engineLoadAttributeKey`'s `CustomScalarSample` before falling back to router-tracked tokens (e.g. `"2s"`). Must be positive and requires `engineLoadAttributeKey`. |
+| `ttftPredictionMetrics.peakPrefillThroughput` | `float` | No | _(unset: off)_ | Enables TTFT prediction and cached-token check metrics using this prefill throughput `R` in tokens/s. Must be finite and `> 0`. Match `prefix-cache-affinity-filter`'s `peakPrefillThroughput` to measure the estimate that filter acts on. |
 
 When `addEstimatedOutputTokens` is true, a text request's estimated output is determined
 by the output-length bucket published by the `outlen-bucket` plugin:
@@ -71,6 +72,33 @@ as text-only, although vLLM-Omni defaults it to include audio. The scale assumes
 includes them would charge the frames twice.
 When the `outlen-bucket` plugin is not enabled, every request reads as UNKNOWN and the producer
 logs a one-time warning.
+
+### TTFT prediction metrics
+
+`ttftPredictionMetrics` measures how accurately in-flight token TTFT estimates predict observed time to first token. It records metrics only and changes no counters or routing decisions.
+
+At `PreRequest` for the primary profile's target endpoint, the producer records:
+- `T`: the endpoint's in-flight tokens before adding this request;
+- `u`: the request's uncached prompt tokens on that endpoint (excluding estimated output tokens);
+- prompt length and dispatch timestamp.
+
+On the first chunk of a streamed response, the producer observes TTFT once and compares it against `inflight` (`T / R`) and `inflight_plus_request` (`(T + u) / R`). Single-chunk responses (`EndOfStream` on the first chunk) are skipped because non-streaming latency includes decode.
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `llm_d_epp_ttft_prediction_observed_seconds` | `producer_name` | Observed TTFT |
+| `llm_d_epp_ttft_prediction_predicted_seconds` | `producer_name`, `estimator` | Predicted TTFT |
+| `llm_d_epp_ttft_prediction_ratio` | `producer_name`, `estimator`, `prompt_bucket` | Observed / predicted (skipped when prediction is 0) |
+| `llm_d_epp_ttft_prediction_error_seconds` | `producer_name`, `estimator`, `prompt_bucket` | Observed minus predicted |
+
+`prompt_bucket` is one of `lt512`, `512-2k`, `2k-8k`, `8k-32k`, `ge32k`. At log verbosity `DEBUG`, each observation is also logged as `ttft-prediction`.
+
+The same setting enables a cached-token check at response completion when `usage.prompt_tokens_details.cached_tokens` is present (for example, vLLM `--enable-prompt-tokens-details`):
+- `llm_d_epp_ttft_prediction_cached_check_{prompt,predicted,actual}_tokens_total`
+- `llm_d_epp_ttft_prediction_cached_check_requests_total` (`outcome` in `match` within 64 tokens, `over`, `under`)
+- `llm_d_epp_ttft_prediction_cached_fraction_error` (`(predicted - actual) / prompt_tokens`)
+
+Each check is also logged at `DEBUG` as `cached-tokens-check`.
 
 ---
 
