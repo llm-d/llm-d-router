@@ -29,7 +29,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
-	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 )
 
 const (
@@ -164,13 +163,11 @@ func (f *UtilizationFilter) Consumes() plugin.DataDependencies {
 		case MetricActiveRequests:
 			deps.Required = map[plugin.DataKey]any{f.inFlightLoadDataKey: attrconcurrency.InFlightLoad{}}
 		case MetricWaitingQueue:
-			deps.Optional = map[plugin.DataKey]any{deferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
+			deps.Optional = map[plugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
 		}
 	}
 	return deps
 }
-
-var deferredQueueSizeDataKey = attrmetrics.ScalarMetricDataKey(extractormetrics.DeferredQueueSizeKey)
 
 // Filter keeps the endpoints that satisfy every condition. When all endpoints
 // are filtered out and fallbackOnEmpty is set, the original candidates are
@@ -215,13 +212,7 @@ func (f *UtilizationFilter) metricValue(ctx context.Context, endpoint scheduling
 	case MetricRunningRequests:
 		return float64(metrics.RunningRequestsSize)
 	case MetricWaitingQueue:
-		waiting := float64(metrics.WaitingQueueSize)
-		// A deferred count above the waiting queue comes from series scraped
-		// out of step and leaves the value unchanged.
-		if deferred, ok := attrmetrics.ReadScalarMetricValue(endpoint, deferredQueueSizeDataKey); ok && deferred >= 0 && float64(deferred) <= waiting {
-			waiting -= float64(deferred)
-		}
-		return waiting
+		return attrmetrics.EffectiveWaitingQueueSize(metrics.WaitingQueueSize, endpoint)
 	case MetricKVCacheUtilization:
 		return metrics.KVCacheUsagePercent
 	default:

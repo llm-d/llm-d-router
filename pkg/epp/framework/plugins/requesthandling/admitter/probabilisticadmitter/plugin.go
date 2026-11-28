@@ -31,7 +31,6 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
-	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 )
 
 const (
@@ -127,11 +126,9 @@ func (p *ProbabilisticAdmitter) TypedName() fwkplugin.TypedName {
 // deferredRequestsSpec publish it.
 func (p *ProbabilisticAdmitter) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
-		Optional: map[fwkplugin.DataKey]any{deferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)},
+		Optional: map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)},
 	}
 }
-
-var deferredQueueSizeDataKey = attrmetrics.ScalarMetricDataKey(extractormetrics.DeferredQueueSizeKey)
 
 // Admit implements requesthandling.Admitter.
 // Returns nil to admit, or a ResourceExhausted error to reject.
@@ -162,8 +159,7 @@ func (p *ProbabilisticAdmitter) Admit(_ context.Context, request *fwksched.Infer
 }
 
 // computeSaturation calculates avg(max(QD/qdThreshold, KV/kvThreshold)) across pods with collected metrics.
-// QD is WaitingQueueSize less DeferredQueueSize. A deferred count above the waiting queue comes from
-// series scraped out of step and leaves QD unchanged.
+// QD is WaitingQueueSize less DeferredQueueSize (see attrmetrics.EffectiveWaitingQueueSize).
 func (p *ProbabilisticAdmitter) computeSaturation(pods []fwksched.Endpoint) float64 {
 	var total float64
 	collected := 0
@@ -172,11 +168,7 @@ func (p *ProbabilisticAdmitter) computeSaturation(pods []fwksched.Endpoint) floa
 		if !m.Updated() {
 			continue
 		}
-		queued := float64(m.WaitingQueueSize)
-		if deferred, ok := attrmetrics.ReadScalarMetricValue(pod, deferredQueueSizeDataKey); ok && deferred >= 0 && float64(deferred) <= queued {
-			queued -= float64(deferred)
-		}
-		qRatio := queued / p.queueDepthThreshold
+		qRatio := attrmetrics.EffectiveWaitingQueueSize(m.WaitingQueueSize, pod) / p.queueDepthThreshold
 		kvRatio := m.KVCacheUsagePercent / p.kvCacheUtilThreshold
 		total += math.Max(qRatio, kvRatio)
 		collected++
