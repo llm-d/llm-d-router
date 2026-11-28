@@ -55,6 +55,8 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `ttftEstimator.restoreMs` | `float` | No | `0` | Optional off-GPU KV restore latency in ms, charged once per request on endpoints whose confirmed cached prefix includes non-GPU blocks (for example, CPU RAM in tiered KV deployments). Must be finite and `>= 0`. |
 | `ttftEstimator.handoffMs` | `float` | No | `0` | Optional post-prefill handoff latency in ms (for example, KV transfer in disaggregated Prefill/Decode serving). Added to each request's predicted TTFT without multiplying across the serial prefill queue. Must be finite and `>= 0`. |
 | `ttftEstimator.scoreboard` | `object` | No | _(unset: off)_ | Extends the TTFT ledger with sequence-slot admission modeling, below-cap decode contention, and KV-pressure steering. See [Sequence slots (`scoreboard`)](#sequence-slots-scoreboard). |
+| `ttftEstimator.publishEstimatedTTFT` | `bool` | No | `false` | Publishes each candidate endpoint's estimated TTFT in seconds as attribute `EstimatedTTFT` (consumed by `token-load-scorer` with `scoreBy: estimatedTTFT`). |
+| `ttftEstimator.publishLatencyPredictionInfo` | `bool` | No | `false` | Publishes the same TTFT estimate (in ms) as attribute `LatencyPredictionInfo` under this producer's instance name (consumed by `latency-scorer` and `prefix-cache-affinity-filter` with `ttftSource: latencyPredictor`). |
 
 When `addEstimatedOutputTokens` is true, a text request's estimated output is determined
 by the output-length bucket published by the `outlen-bucket` plugin:
@@ -171,6 +173,40 @@ estimate = (ft_new - now) + decodeContention + kvPenalty
 | `scoreboard.overdueHoldFraction` | `float` | `0` | Fraction in `[0, 1]` of `hold(out)` retained as the minimum remaining slot hold for an overdue decode not capped at or below `out` by client `max_tokens` (capped at `max_tokens` completion when `max_tokens > out`). `0` floors overdue decodes to one `poolTPOT`. |
 | `scoreboard.decodeContentionFactor` | `float` | `0` | Scales below-cap decode-batch interference on TTFT when `busy > 0` (`steps = decodeContentionFactor * min(busy, C)`): adds `(0.5 + steps) * poolTPOT` for `steps <= 1.0`, else `1.5 * poolTPOT + (steps - 1.0) * baseTPOT`. |
 | `scoreboard.kvHighWater` | `float` | `0` | When in `(0, 1)` (requires `startTime: engineQueue`), adds `min((kvUsage - kvHighWater) / (1 - kvHighWater), 1) * max(2*poolTPOT, 2*step)` when fresh scrapes report `kvUsage >= kvHighWater` and `busy > 0`. |
+
+#### Publishing estimated TTFT for routing
+
+Set `publishEstimatedTTFT: true` and/or `publishLatencyPredictionInfo: true` inside `ttftEstimator` to expose the estimate to downstream filters and scorers:
+
+```yaml
+plugins:
+  - type: inflight-load-producer
+    name: inflight-load
+    parameters:
+      prefixMatchInfoProducerName: precise-prefix-cache-producer
+      ttftEstimator:
+        prefillCostCurve:
+          overheadSeconds: 0.012
+          secondsPerToken: 0.0000368
+          knots: [2048, 8192]
+          slopeIncrements: [0.0000041, 0.0000102]
+          cachedContextSecondsPerTokenPair: 0.0000000009
+          cachedSecondsPerToken: 0.000007
+        startTime: engineQueue
+        publishEstimatedTTFT: true
+        publishLatencyPredictionInfo: true
+        scoreboard:
+          slots: 256
+          observeSlots: true
+          overdueHoldFraction: 0.5
+          decodeContentionFactor: 0.25
+          kvHighWater: 0.85
+  - type: token-load-scorer
+    name: ttft-scorer
+    parameters:
+      inFlightLoadProducerName: inflight-load
+      scoreBy: estimatedTTFT
+```
 
 ---
 

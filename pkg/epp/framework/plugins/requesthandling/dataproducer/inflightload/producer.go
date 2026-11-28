@@ -44,6 +44,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
@@ -177,11 +178,13 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	}
 
 	var (
-		engineQueue  bool
-		maxScrapeAge = defaultMaxScrapeAge
-		transitDelay time.Duration
-		step         time.Duration
-		sb           *scoreboard
+		engineQueue          bool
+		publishEstimatedTTFT bool
+		publishLPI           bool
+		maxScrapeAge         = defaultMaxScrapeAge
+		transitDelay         time.Duration
+		step                 time.Duration
+		sb                   *scoreboard
 	)
 	if cfg.TTFTEstimator != nil {
 		stepTokens := cfg.TTFTEstimator.EngineStepTokens
@@ -193,6 +196,8 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		}
 		transitDelay = time.Duration(cfg.TTFTEstimator.TransitDelayMs) * time.Millisecond
 		engineQueue = cfg.TTFTEstimator.StartTime == StartTimeEngineQueue
+		publishEstimatedTTFT = cfg.TTFTEstimator.PublishEstimatedTTFT
+		publishLPI = cfg.TTFTEstimator.PublishLatencyPredictionInfo
 		step = time.Duration(cfg.TTFTEstimator.PrefillCostCurve.Seconds(stepTokens, 0) * float64(time.Second))
 		sb = newScoreboard(cfg.TTFTEstimator.Scoreboard)
 	}
@@ -257,6 +262,12 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		syncCrossReplicaState:     syncCrossReplicaState,
 		ttftPrediction:            cfg.TTFTPredictionMetrics,
 		ttftEstimator:             cfg.TTFTEstimator,
+		publishEstimatedTTFT:      publishEstimatedTTFT,
+		estimatedTTFTDk:           attrconcurrency.EstimatedTTFTDataKey.WithNonEmptyProducerName(name),
+		estimatedTTFTSlot:         datalayer.NewSlot[*attrconcurrency.EstimatedTTFT](attrconcurrency.EstimatedTTFTDataKey.WithNonEmptyProducerName(name)),
+		publishLPI:                publishLPI,
+		lpiDk:                     attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(name),
+		lpiSlot:                   datalayer.NewSlot[*attrlatency.LatencyPredictionInfo](attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(name)),
 		engineQueue:               engineQueue,
 		maxScrapeAge:              maxScrapeAge,
 		transitDelay:              transitDelay,
@@ -320,6 +331,14 @@ type InFlightLoadProducer struct {
 	ttftPrediction *TTFTPredictionMetricsConfig
 	// ttftEstimator is nil unless the progress-aware TTFT estimator is configured.
 	ttftEstimator *TTFTEstimatorConfig
+	// publishEstimatedTTFT writes EstimatedTTFT on candidate endpoints in Produce.
+	publishEstimatedTTFT bool
+	estimatedTTFTDk      fwkplugin.DataKey
+	estimatedTTFTSlot    *datalayer.Slot[*attrconcurrency.EstimatedTTFT]
+	// publishLPI writes LatencyPredictionInfo on candidate endpoints in Produce.
+	publishLPI bool
+	lpiDk      fwkplugin.DataKey
+	lpiSlot    *datalayer.Slot[*attrlatency.LatencyPredictionInfo]
 	// engineQueue reconciles per-endpoint ledgers against scraped engine queue counts.
 	engineQueue  bool
 	maxScrapeAge time.Duration
@@ -693,6 +712,11 @@ func (p *InFlightLoadProducer) Produce(ctx context.Context, request *fwksched.In
 		inputTokens = p.tokenEstimator.EstimateInput(request)
 		skipsCache = requestSkipsPrefixCache(request)
 	}
+	publishEstimate := request != nil && (p.publishEstimatedTTFT || p.publishLPI)
+	var ttftSLOMs float64
+	if publishEstimate && p.publishLPI {
+		ttftSLOMs = ttftSLOFromHeaders(ctx, request)
+	}
 
 	for _, e := range endpoints {
 		if err := ctx.Err(); err != nil {
@@ -708,6 +732,15 @@ func (p *InFlightLoadProducer) Produce(ctx context.Context, request *fwksched.In
 			})
 			if p.engineQueue {
 				p.reconcileEngineQueue(e)
+			}
+			if publishEstimate {
+				seconds := p.estimatedTTFTSeconds(e, inputTokens)
+				if p.publishEstimatedTTFT {
+					p.estimatedTTFTSlot.Put(e, &attrconcurrency.EstimatedTTFT{Seconds: seconds})
+				}
+				if p.publishLPI {
+					p.lpiSlot.Put(e, p.latencyPredictionInfo(e, seconds, ttftSLOMs))
+				}
 			}
 		}
 	}
@@ -1339,14 +1372,20 @@ func scalePromptTokens(tokens int64, scale float64) int64 {
 }
 
 func (p *InFlightLoadProducer) Produces() map[fwkplugin.DataKey]any {
-	out := map[fwkplugin.DataKey]any{
+	produced := map[fwkplugin.DataKey]any{
 		p.dk:                      attrconcurrency.InFlightLoad{},
 		p.uncachedRequestTokensDk: attrconcurrency.UncachedRequestTokens{},
 	}
 	if p.engineLedger != nil && p.syncCrossReplicaState {
-		out[p.syncDK] = attrconcurrency.InFlightLoad{}
+		produced[p.syncDK] = attrconcurrency.InFlightLoad{}
 	}
-	return out
+	if p.publishEstimatedTTFT {
+		produced[p.estimatedTTFTDk] = attrconcurrency.EstimatedTTFT{}
+	}
+	if p.publishLPI {
+		produced[p.lpiDk] = attrlatency.LatencyPredictionInfo{}
+	}
+	return produced
 }
 
 // Consumes declares TokenizedRequest as required so the data-layer DAG orders a
