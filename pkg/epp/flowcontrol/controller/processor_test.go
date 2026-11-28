@@ -95,7 +95,7 @@ func (m *mockSaturationDetector) ReleaseDispatch(requestID string) bool {
 	return false
 }
 
-// testHarness provides a unified, mock-based testing environment for the Processor. It centralizes all mock state
+// testHarness provides a unified, mock-based testing environment for the processor. It centralizes all mock state
 // and provides helper methods for setting up tests and managing the processor's lifecycle.
 type testHarness struct {
 	t *testing.T
@@ -108,7 +108,7 @@ type testHarness struct {
 	startSignal chan struct{}
 
 	// Core components under test
-	processor          *Processor
+	processor          *processor
 	clock              *testclock.FakeClock
 	logger             logr.Logger
 	saturationDetector *mockSaturationDetector
@@ -154,7 +154,7 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration) *testHarn
 		}, nil
 	}
 
-	h.processor = NewProcessor(
+	h.processor = newProcessor(
 		h.ctx,
 		"test-pool",
 		h,
@@ -169,7 +169,7 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration) *testHarn
 		100,
 		h.logger,
 		nil)
-	require.NotNil(t, h.processor, "NewProcessor should not return nil")
+	require.NotNil(t, h.processor, "newProcessor should not return nil")
 
 	t.Cleanup(func() { h.Stop() })
 
@@ -204,7 +204,7 @@ func (h *testHarness) Stop() {
 }
 
 // waitForFinalization blocks until an item is finalized or a timeout is reached.
-func (h *testHarness) waitForFinalization(item *FlowItem) (types.QueueOutcome, error) {
+func (h *testHarness) waitForFinalization(item *flowItem) (types.QueueOutcome, error) {
 	h.t.Helper()
 	select {
 	case finalState := <-item.Done():
@@ -215,11 +215,11 @@ func (h *testHarness) waitForFinalization(item *FlowItem) (types.QueueOutcome, e
 	}
 }
 
-// newTestItem creates a new FlowItem for testing purposes.
-func (h *testHarness) newTestItem(id string, key flowcontrol.FlowKey, ttl time.Duration) *FlowItem {
+// newTestItem creates a new flowItem for testing purposes.
+func (h *testHarness) newTestItem(id string, key flowcontrol.FlowKey, ttl time.Duration) *flowItem {
 	h.t.Helper()
 	req := fwkfcmocks.NewMockFlowControlRequest(100, id, key)
-	return NewItem(context.Background(), req, ttl, h.clock.Now(), h.clock, logr.Discard())
+	return newItem(context.Background(), req, ttl, h.clock.Now(), h.clock, logr.Discard())
 }
 
 // addQueue centrally registers a new mock queue for a given flow, ensuring all harness components are aware of it.
@@ -314,7 +314,7 @@ func (h *testHarness) fairnessPolicy(p int) (flowcontrol.FairnessPolicy, error) 
 	return policy, nil
 }
 
-// TestProcessor contains all tests for the `Processor`.
+// TestProcessor contains all tests for the `processor`.
 func TestProcessor(t *testing.T) {
 	t.Parallel()
 
@@ -461,7 +461,7 @@ func TestProcessor(t *testing.T) {
 			h := newTestHarness(t, testCleanupTick)
 			const numConcurrentItems = 20
 			q := h.addQueue(testFlow)
-			itemsToTest := make([]*FlowItem, 0, numConcurrentItems)
+			itemsToTest := make([]*flowItem, 0, numConcurrentItems)
 			for i := range numConcurrentItems {
 				item := h.newTestItem(fmt.Sprintf("req-concurrent-%d", i), testFlow, testTTL)
 				itemsToTest = append(itemsToTest, item)
@@ -473,7 +473,7 @@ func TestProcessor(t *testing.T) {
 			var wg sync.WaitGroup
 			for _, item := range itemsToTest {
 				wg.Add(1)
-				go func(fi *FlowItem) {
+				go func(fi *flowItem) {
 					defer wg.Done()
 					require.NoError(t, h.processor.Submit(fi), "Submit should not fail")
 				}(item)
@@ -619,15 +619,15 @@ func TestProcessor(t *testing.T) {
 			testCases := []struct {
 				name         string
 				setupHarness func(h *testHarness)
-				item         *FlowItem
-				assert       func(t *testing.T, h *testHarness, item *FlowItem)
+				item         *flowItem
+				assert       func(t *testing.T, h *testHarness, item *flowItem)
 			}{
 				{
 					name: "should reject item on registry queue lookup failure",
 					setupHarness: func(h *testHarness) {
 						h.ManagedQueueFunc = func(flowcontrol.FlowKey) (contracts.ManagedQueue, error) { return nil, testErr }
 					},
-					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
+					assert: func(t *testing.T, h *testHarness, item *flowItem) {
 						assert.Equal(t, types.QueueOutcomeRejectedOther, item.FinalState().Outcome,
 							"Outcome should be RejectedOther")
 						require.Error(t, item.FinalState().Err, "An error should be returned")
@@ -643,7 +643,7 @@ func TestProcessor(t *testing.T) {
 							return contracts.CapacitySnapshot{}, testErr
 						}
 					},
-					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
+					assert: func(t *testing.T, h *testHarness, item *flowItem) {
 						assert.Equal(t, types.QueueOutcomeRejectedOther, item.FinalState().Outcome,
 							"Outcome should be RejectedOther")
 						require.Error(t, item.FinalState().Err, "An error should be returned")
@@ -657,7 +657,7 @@ func TestProcessor(t *testing.T) {
 						mockQueue := h.addQueue(testFlow)
 						mockQueue.AddFunc = func(flowcontrol.QueueItemAccessor) error { return testErr }
 					},
-					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
+					assert: func(t *testing.T, h *testHarness, item *flowItem) {
 						assert.Equal(t, types.QueueOutcomeRejectedOther, item.FinalState().Outcome,
 							"Outcome should be RejectedOther")
 						require.Error(t, item.FinalState().Err, "An error should be returned")
@@ -678,7 +678,7 @@ func TestProcessor(t *testing.T) {
 							}, nil
 						}
 					},
-					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
+					assert: func(t *testing.T, h *testHarness, item *flowItem) {
 						assert.Equal(t, types.QueueOutcomeRejectedNoEndpoints, item.FinalState().Outcome,
 							"Outcome should be RejectedNoEndpoints when the pool is empty")
 						require.Error(t, item.FinalState().Err, "A no-endpoints rejection should produce an error")
@@ -698,7 +698,7 @@ func TestProcessor(t *testing.T) {
 							}, nil
 						}
 					},
-					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
+					assert: func(t *testing.T, h *testHarness, item *flowItem) {
 						assert.Equal(t, types.QueueOutcomeRejectedCapacity, item.FinalState().Outcome,
 							"Outcome should be RejectedCapacity when the pool is non-empty")
 						require.Error(t, item.FinalState().Err, "A capacity rejection should produce an error")
@@ -720,13 +720,13 @@ func TestProcessor(t *testing.T) {
 							assert.Equal(t, 0, addCallCount, "Queue.Add should not have been called for a finalized item")
 						})
 					},
-					item: func() *FlowItem {
+					item: func() *flowItem {
 						// Create a pre-finalized item.
 						item := newTestHarness(t, 0).newTestItem("req-finalized", testFlow, testTTL)
 						item.FinalizeWithError(nil)
 						return item
 					}(),
-					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
+					assert: func(t *testing.T, h *testHarness, item *flowItem) {
 						// The item was already finalized, so its state should not change.
 						assert.Equal(t, types.QueueOutcomeDispatched, item.FinalState().Outcome, "Outcome should remain unchanged")
 						assert.NoError(t, item.FinalState().Err, "Error should remain unchanged")
@@ -1152,8 +1152,8 @@ func TestProcessor(t *testing.T) {
 				qLow := h.addQueue(keyLow)
 
 				const numItems = 3
-				highPrioItems := make([]*FlowItem, numItems)
-				lowPrioItems := make([]*FlowItem, numItems)
+				highPrioItems := make([]*flowItem, numItems)
+				lowPrioItems := make([]*flowItem, numItems)
 				for i := range numItems {
 					// Add high priority items.
 					itemH := h.newTestItem(fmt.Sprintf("req-high-%d", i), keyHigh, testTTL)
@@ -1196,7 +1196,7 @@ func TestProcessor(t *testing.T) {
 				keyLow := flowcontrol.FlowKey{ID: "flow-low", Priority: 10}
 
 				// setup stocks both bands and returns the item queued in each.
-				setup := func(h *testHarness) (high, low *FlowItem) {
+				setup := func(h *testHarness) (high, low *flowItem) {
 					qHigh := h.addQueue(keyHigh)
 					qLow := h.addQueue(keyLow)
 					high = h.newTestItem("item-high", keyHigh, testTTL)
@@ -1990,16 +1990,16 @@ func TestProcessor(t *testing.T) {
 		t.Run("Submit", func(t *testing.T) {
 			t.Parallel()
 
-			t.Run("should return ErrProcessorBusy when channel is full", func(t *testing.T) {
+			t.Run("should return errProcessorBusy when channel is full", func(t *testing.T) {
 				t.Parallel()
 				h := newTestHarness(t, testCleanupTick)
-				h.processor.enqueueChan = make(chan *FlowItem, 1)
+				h.processor.enqueueChan = make(chan *flowItem, 1)
 				h.processor.enqueueChan <- h.newTestItem("item-filler", testFlow, testTTL) // Fill the channel to capacity.
 
 				// The next submit should be non-blocking and fail immediately.
 				err := h.processor.Submit(h.newTestItem("item-to-reject", testFlow, testTTL))
 				require.Error(t, err, "Submit must return an error when the channel is full")
-				assert.ErrorIs(t, err, ErrProcessorBusy, "The returned error must be ErrProcessorBusy")
+				assert.ErrorIs(t, err, errProcessorBusy, "The returned error must be errProcessorBusy")
 			})
 
 			t.Run("should return ErrFlowControllerNotRunning if lifecycleCtx is cancelled", func(t *testing.T) {
@@ -2029,7 +2029,7 @@ func TestProcessor(t *testing.T) {
 			t.Run("should block when channel is full and succeed when space becomes available", func(t *testing.T) {
 				t.Parallel()
 				h := newTestHarness(t, testCleanupTick)
-				h.processor.enqueueChan = make(chan *FlowItem, 1)
+				h.processor.enqueueChan = make(chan *flowItem, 1)
 				h.processor.enqueueChan <- h.newTestItem("item-filler", testFlow, testTTL) // Fill the channel to capacity.
 
 				itemToSubmit := h.newTestItem("item-to-block", testFlow, testTTL)
@@ -2056,7 +2056,7 @@ func TestProcessor(t *testing.T) {
 			t.Run("should unblock and return context error on cancellation", func(t *testing.T) {
 				t.Parallel()
 				h := newTestHarness(t, testCleanupTick)
-				h.processor.enqueueChan = make(chan *FlowItem) // Use an unbuffered channel to guarantee the first send blocks.
+				h.processor.enqueueChan = make(chan *flowItem) // Use an unbuffered channel to guarantee the first send blocks.
 				itemToSubmit := h.newTestItem("item-to-cancel", testFlow, testTTL)
 				submitErr := make(chan error, 1)
 				ctx, cancel := context.WithCancel(context.Background())
@@ -2310,7 +2310,7 @@ func TestProcessor_QueueWaitBudget(t *testing.T) {
 					regimeSince = base.Add(tc.regimeAfter)
 				}
 
-				item := NewItem(context.Background(), fwkfcmocks.NewMockFlowControlRequest(100, "req-budget", testFlow), itemTTL, base, nil, logr.Discard())
+				item := newItem(context.Background(), fwkfcmocks.NewMockFlowControlRequest(100, "req-budget", testFlow), itemTTL, base, nil, logr.Discard())
 				regime := &regimeSample{empty: tc.poolEmpty, since: regimeSince}
 				expired := isExpired(item, base.Add(tc.elapsed), regime, noEndpoint)
 

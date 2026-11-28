@@ -34,25 +34,25 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-// FinalState encapsulates the terminal outcome of a FlowItem's lifecycle.
-type FinalState struct {
+// finalState encapsulates the terminal outcome of a flowItem's lifecycle.
+type finalState struct {
 	Outcome types.QueueOutcome
 	Err     error
 }
 
-// FlowItem is the internal representation of a request managed by the Flow Controller.
+// flowItem is the internal representation of a request managed by the Flow Controller.
 //
 // # Lifecycle Management
 //
-// Finalization (determining outcome) can be initiated by the Controller (e.g., Context expiry) or the Processor (e.g.,
+// Finalization (determining outcome) can be initiated by the Controller (e.g., Context expiry) or the processor (e.g.,
 // Dispatch/Reject). It sets the outcome and signals the waiting goroutine.
 //
 // # Synchronization
 //
-// Atomic operations synchronize state across the Controller and Processor goroutines:
+// Atomic operations synchronize state across the Controller and processor goroutines:
 //   - finalState (atomic.Pointer): Safely publishes the outcome.
 //   - handle (atomic.Pointer): Safely publishes the queue admission status.
-type FlowItem struct {
+type flowItem struct {
 	// --- Immutable fields during a single lifecycle ---
 
 	enqueueTime     time.Time
@@ -68,7 +68,7 @@ type FlowItem struct {
 	// --- Synchronized State ---
 
 	// handle stores the types.QueueItemHandle atomically.
-	// Written by the Processor (SetHandle) when admitted.
+	// Written by the processor (SetHandle) when admitted.
 	// Read by Finalize to select the error family (Rejected vs. Evicted).
 	// Distinguishing between pre-admission (Rejection) and post-admission (Eviction) during asynchronous finalization
 	// relies on whether this handle is nil or non-nil.
@@ -76,63 +76,63 @@ type FlowItem struct {
 
 	// finalState holds the result of the finalization. Stored atomically once.
 	// Use FinalState() for safe access.
-	finalState atomic.Pointer[FinalState]
+	finalState atomic.Pointer[finalState]
 
 	// --- Finalization Signaling ---
 
 	// done is the channel used to signal the completion of the item's lifecycle.
 	// Buffered to size 1 to prevent Finalize from blocking.
-	done chan *FinalState
+	done chan *finalState
 
 	// onceFinalize ensures the finalization logic runs exactly once per lifecycle.
 	onceFinalize sync.Once
 }
 
-var _ flowcontrol.QueueItemAccessor = &FlowItem{}
+var _ flowcontrol.QueueItemAccessor = &flowItem{}
 
-// NewItem allocates and initializes a new FlowItem for a request lifecycle. Only the trace span is kept from ctx.
+// newItem allocates and initializes a new flowItem for a request lifecycle. Only the trace span is kept from ctx.
 // A nil clk defaults to the real clock.
-func NewItem(
+func newItem(
 	ctx context.Context,
 	req flowcontrol.FlowControlRequest,
 	effectiveTTL time.Duration,
 	enqueueTime time.Time,
 	clk clock.PassiveClock,
 	logger logr.Logger,
-) *FlowItem {
+) *flowItem {
 	if clk == nil {
 		clk = clock.RealClock{}
 	}
-	return &FlowItem{
+	return &flowItem{
 		enqueueTime:     enqueueTime,
 		effectiveTTL:    effectiveTTL,
 		originalRequest: req,
 		logger:          logger,
 		clock:           clk,
 		span:            trace.SpanFromContext(ctx),
-		done:            make(chan *FinalState, 1),
+		done:            make(chan *finalState, 1),
 	}
 }
 
 // EnqueueTime returns the time the item was logically accepted by the FlowController.
-func (fi *FlowItem) EnqueueTime() time.Time { return fi.enqueueTime }
+func (fi *flowItem) EnqueueTime() time.Time { return fi.enqueueTime }
 
 // EffectiveTTL returns the actual time-to-live assigned to this item.
-func (fi *FlowItem) EffectiveTTL() time.Duration { return fi.effectiveTTL }
+func (fi *flowItem) EffectiveTTL() time.Duration { return fi.effectiveTTL }
 
 // OriginalRequest returns the original FlowControlRequest object.
-func (fi *FlowItem) OriginalRequest() flowcontrol.FlowControlRequest { return fi.originalRequest }
+func (fi *flowItem) OriginalRequest() flowcontrol.FlowControlRequest { return fi.originalRequest }
 
-// Done returns a read-only channel that will receive the FinalState pointer exactly once.
-func (fi *FlowItem) Done() <-chan *FinalState { return fi.done }
+// Done returns a read-only channel that will receive the finalState pointer exactly once.
+func (fi *flowItem) Done() <-chan *finalState { return fi.done }
 
-// FinalState returns the FinalState if the item has been finalized, or nil otherwise.
+// FinalState returns the finalState if the item has been finalized, or nil otherwise.
 // Safe for concurrent access.
-func (fi *FlowItem) FinalState() *FinalState { return fi.finalState.Load() }
+func (fi *flowItem) FinalState() *finalState { return fi.finalState.Load() }
 
 // Handle returns the QueueItemHandle for this item within a queue.
 // Returns nil if the item is not in a queue. Safe for concurrent access.
-func (fi *FlowItem) Handle() flowcontrol.QueueItemHandle {
+func (fi *flowItem) Handle() flowcontrol.QueueItemHandle {
 	ptr := fi.handle.Load()
 	if ptr == nil {
 		return nil
@@ -140,16 +140,16 @@ func (fi *FlowItem) Handle() flowcontrol.QueueItemHandle {
 	return *ptr
 }
 
-// SetHandle associates a QueueItemHandle with this item. Called by the queue implementation (via Processor).
+// SetHandle associates a QueueItemHandle with this item. Called by the queue implementation (via processor).
 // Safe for concurrent access.
-func (fi *FlowItem) SetHandle(handle flowcontrol.QueueItemHandle) { fi.handle.Store(&handle) }
+func (fi *flowItem) SetHandle(handle flowcontrol.QueueItemHandle) { fi.handle.Store(&handle) }
 
 // Finalize determines the item's terminal state based on the provided cause (e.g., Context error) and the item's
 // current admission status (queued or not).
 //
 // This method is intended for asynchronous finalization initiated by the Controller (e.g., TTL expiry).
 // It is idempotent.
-func (fi *FlowItem) Finalize(cause error) {
+func (fi *flowItem) Finalize(cause error) {
 	fi.onceFinalize.Do(func() {
 		// Atomically load the handle to determine if the item was admitted to a queue.
 		// This synchronization is critical for correctly classifying the outcome across goroutines.
@@ -161,10 +161,10 @@ func (fi *FlowItem) Finalize(cause error) {
 // FinalizeWithError sets the item's terminal state from a pre-wrapped finalization error: nil for dispatch, otherwise
 // an error wrapping `types.ErrRejected` or `types.ErrEvicted`. The outcome is derived from the error.
 //
-// This method is intended for synchronous finalization by the Processor (Dispatch, Reject) or the Controller
+// This method is intended for synchronous finalization by the processor (Dispatch, Reject) or the Controller
 // (Distribution failure).
 // It is idempotent.
-func (fi *FlowItem) FinalizeWithError(err error) {
+func (fi *flowItem) FinalizeWithError(err error) {
 	fi.onceFinalize.Do(func() {
 		fi.finalizeInternal(err)
 	})
@@ -172,14 +172,14 @@ func (fi *FlowItem) FinalizeWithError(err error) {
 
 // finalizeInternal is the core finalization logic. It must be called within the sync.Once.Do block.
 // It derives the outcome from the error, captures the state, stores it atomically, and signals the Done channel.
-func (fi *FlowItem) finalizeInternal(err error) {
+func (fi *flowItem) finalizeInternal(err error) {
 	outcome, ok := types.OutcomeFromError(err)
 	if !ok {
 		fi.logger.Error(err, "Invariant violation: finalization error wraps neither ErrRejected nor ErrEvicted",
 			"requestID", fi.originalRequest.ID(), "flowKey", fi.originalRequest.FlowKey())
 	}
 
-	finalState := &FinalState{
+	finalState := &finalState{
 		Outcome: outcome,
 		Err:     err,
 	}

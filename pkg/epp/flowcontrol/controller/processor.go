@@ -44,20 +44,20 @@ import (
 // from overwhelming the Go scheduler with too many goroutines.
 const maxCleanupWorkers = 4
 
-// ErrProcessorBusy is a sentinel error returned by the processor's Submit method indicating that the processor's
+// errProcessorBusy is a sentinel error returned by the processor's Submit method indicating that the processor's
 // internal buffer is momentarily full and cannot accept new work.
-var ErrProcessorBusy = errors.New("processor is busy")
+var errProcessorBusy = errors.New("processor is busy")
 
-// Processor is the core worker of the FlowController.
+// processor is the core worker of the FlowController.
 //
-// A single Processor owns the entire request data plane and is responsible for all request lifecycle operations from
+// A single processor owns the entire request data plane and is responsible for all request lifecycle operations from
 // the point an item is successfully submitted to it.
 //
 // # Request Lifecycle Management & Ownership
 //
-// The Processor takes ownership of a FlowItem only after it has been successfully sent to its internal enqueueChan
+// The processor takes ownership of a flowItem only after it has been successfully sent to its internal enqueueChan
 // via Submit or SubmitOrBlock (i.e., when these methods return nil).
-// Once the Processor takes ownership, it is solely responsible for ensuring that item.Finalize() or
+// Once the processor takes ownership, it is solely responsible for ensuring that item.Finalize() or
 // item.FinalizeWithError() is called exactly once for that item, under all circumstances (dispatch, rejection, sweep,
 // or shutdown).
 //
@@ -69,7 +69,7 @@ var ErrProcessorBusy = errors.New("processor is busy")
 // To ensure correctness and high performance, the processor uses a single-goroutine, actor-based model. The main run
 // loop is the sole writer for all state-mutating operations. This makes complex transactions (like capacity checks)
 // inherently atomic without coarse-grained locks.
-type Processor struct {
+type processor struct {
 	poolName             string
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
@@ -84,13 +84,13 @@ type Processor struct {
 
 	// reclamation, when non-nil, enables demand-driven in-flight eviction on HoL blocking.
 	// See docs/flow-control-eviction.md.
-	reclamation *ReclamationController
+	reclamation *reclamationController
 
 	// lifecycleCtx controls the processor's lifetime. Monitored by Submit* methods for safe shutdown.
 	lifecycleCtx context.Context
 
 	// enqueueChan is the entry point for new requests.
-	enqueueChan chan *FlowItem
+	enqueueChan chan *flowItem
 
 	// regime caches the unavailability regime observed by the most recent dispatchCycle. enqueue reads it to distinguish
 	// a queue-capacity rejection caused by genuine unavailability (no backends, e.g. scale-from-zero) from one caused by
@@ -129,8 +129,8 @@ type regimeSample struct {
 	since time.Time
 }
 
-// NewProcessor creates a new Processor instance.
-func NewProcessor(
+// newProcessor creates a new processor instance.
+func newProcessor(
 	ctx context.Context,
 	poolName string,
 	registry contracts.FlowRegistry,
@@ -144,9 +144,9 @@ func NewProcessor(
 	cleanupSweepInterval time.Duration,
 	enqueueChannelBufferSize int,
 	logger logr.Logger,
-	reclamation *ReclamationController,
-) *Processor {
-	p := &Processor{
+	reclamation *reclamationController,
+) *processor {
+	p := &processor{
 		registry:             registry,
 		registryBackground:   registryBackground,
 		poolName:             poolName,
@@ -159,7 +159,7 @@ func NewProcessor(
 		cleanupSweepInterval: cleanupSweepInterval,
 		logger:               logger,
 		lifecycleCtx:         ctx,
-		enqueueChan:          make(chan *FlowItem, enqueueChannelBufferSize),
+		enqueueChan:          make(chan *flowItem, enqueueChannelBufferSize),
 		reclamation:          reclamation,
 	}
 	// Seeded so readers never handle a nil sample. The pool reads as non-empty until the first dispatch cycle observes
@@ -172,14 +172,14 @@ func NewProcessor(
 //
 // Ownership Contract:
 //   - Returns nil: The item was successfully handed off.
-//     The Processor takes responsibility for calling Finalize on the item.
+//     The processor takes responsibility for calling Finalize on the item.
 //   - Returns error: The item was not handed off.
-//     Ownership of the FlowItem remains with the caller, who is responsible for calling Finalize.
+//     Ownership of the flowItem remains with the caller, who is responsible for calling Finalize.
 //
 // Possible errors:
-//   - ErrProcessorBusy: The processor's input channel is full.
+//   - errProcessorBusy: The processor's input channel is full.
 //   - types.ErrFlowControllerNotRunning: The processor is shutting down.
-func (p *Processor) Submit(item *FlowItem) error {
+func (p *processor) Submit(item *flowItem) error {
 	if p.isShuttingDown.Load() {
 		return types.ErrFlowControllerNotRunning
 	}
@@ -189,7 +189,7 @@ func (p *Processor) Submit(item *FlowItem) error {
 	case <-p.lifecycleCtx.Done():
 		return types.ErrFlowControllerNotRunning
 	default:
-		return ErrProcessorBusy
+		return errProcessorBusy
 	}
 }
 
@@ -198,14 +198,14 @@ func (p *Processor) Submit(item *FlowItem) error {
 //
 // Ownership Contract:
 //   - Returns nil: The item was successfully handed off.
-//     The Processor takes responsibility for calling Finalize on the item.
+//     The processor takes responsibility for calling Finalize on the item.
 //   - Returns error: The item was not handed off.
-//     Ownership of the FlowItem remains with the caller, who is responsible for calling Finalize.
+//     Ownership of the flowItem remains with the caller, who is responsible for calling Finalize.
 //
 // Possible errors:
 //   - ctx.Err(): The provided context was cancelled or its deadline exceeded.
 //   - types.ErrFlowControllerNotRunning: The processor is shutting down.
-func (p *Processor) SubmitOrBlock(ctx context.Context, item *FlowItem) error {
+func (p *processor) SubmitOrBlock(ctx context.Context, item *flowItem) error {
 	if p.isShuttingDown.Load() {
 		return types.ErrFlowControllerNotRunning
 	}
@@ -223,7 +223,7 @@ func (p *Processor) SubmitOrBlock(ctx context.Context, item *FlowItem) error {
 // Run is the main operational loop for the processor. It must be run as a goroutine.
 // It uses a `select` statement to interleave accepting new requests with dispatching existing ones, balancing
 // responsiveness with throughput.
-func (p *Processor) Run(ctx context.Context) {
+func (p *processor) Run(ctx context.Context) {
 	// Log any panic with processor context before the default handlers repanic; the process
 	// fail-stops rather than continuing on state a panicked goroutine may have left inconsistent.
 	defer utilruntime.HandleCrashWithLogger(p.logger)
@@ -288,7 +288,7 @@ func (p *Processor) Run(ctx context.Context) {
 
 // enqueue processes an item received from the enqueueChan.
 // It handles capacity checks, checks for external finalization, and either admits the item to a queue or rejects it.
-func (p *Processor) enqueue(item *FlowItem) {
+func (p *processor) enqueue(item *flowItem) {
 
 	req := item.OriginalRequest()
 	key := req.FlowKey()
@@ -391,7 +391,7 @@ func (p *Processor) enqueue(item *FlowItem) {
 // flowLimit reports that the flow's own per-flow limit is the only limit refusing the item.
 // A non-nil error means the capacity could not be read (the priority band is not configured), not that capacity is
 // exhausted.
-func (p *Processor) hasCapacity(flowQueue flowcontrol.FlowQueueAccessor, itemByteSize uint64) (ok, flowLimit bool, snapshot contracts.CapacitySnapshot, err error) {
+func (p *processor) hasCapacity(flowQueue flowcontrol.FlowQueueAccessor, itemByteSize uint64) (ok, flowLimit bool, snapshot contracts.CapacitySnapshot, err error) {
 	snapshot, err = p.registry.CapacitySnapshot(flowQueue.FlowKey().Priority)
 	if err != nil {
 		return false, false, snapshot, err
@@ -436,7 +436,7 @@ func flowAtLimit(snapshot contracts.CapacitySnapshot, flowQueue flowcontrol.Flow
 //
 // Band capacities always resolve to a value (applyDefaults supplies a fallback), so every configured band reports.
 // Global capacity is optional, so its series is omitted when unset rather than reported as a misleading 0.
-func (p *Processor) recordCapacityUtilization() {
+func (p *processor) recordCapacityUtilization() {
 	var global contracts.CapacityDimension
 	for _, priority := range p.registry.AllOrderedPriorityLevels() {
 		snapshot, err := p.registry.CapacitySnapshot(priority)
@@ -481,7 +481,7 @@ func (p *Processor) recordCapacityUtilization() {
 // saturation holding back higher-priority work. Ceilings are monotonically non-increasing across descending
 // priority, so gated bands form a contiguous tail and a skip under strict order only ever reaches further
 // gated bands.
-func (p *Processor) dispatchCycle(ctx context.Context) bool {
+func (p *processor) dispatchCycle(ctx context.Context) bool {
 	dispatchCycleStart := p.clock.Now()
 	defer func() {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
@@ -611,7 +611,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 // ceilingsBuffer returns the reusable ceilings buffer sized to n, every element reset to 1.0 (no
 // gating). Pre-filling guarantees that an entry the policy does not write fails open rather than
 // carrying a stale value from the previous cycle.
-func (p *Processor) ceilingsBuffer(n int) []float64 {
+func (p *processor) ceilingsBuffer(n int) []float64 {
 	if cap(p.ceilings) < n {
 		p.ceilings = make([]float64, n)
 	}
@@ -625,7 +625,7 @@ func (p *Processor) ceilingsBuffer(n int) []float64 {
 // orderBuffer returns the reusable band order buffer sized to n, reset to the identity permutation.
 // Pre-filling with strict highest-to-lowest order guarantees that a policy which writes nothing falls
 // back to strict dispatch rather than replaying the previous cycle's order.
-func (p *Processor) orderBuffer(n int) []int {
+func (p *processor) orderBuffer(n int) []int {
 	if cap(p.order) < n {
 		p.order = make([]int, n)
 	}
@@ -671,7 +671,7 @@ func partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, decode, interleave
 }
 
 // selectItem applies the configured fairness and ordering policies to select a single item.
-func (p *Processor) selectItem(
+func (p *processor) selectItem(
 	ctx context.Context,
 	flowGroup flowcontrol.PriorityBandAccessor,
 ) (flowcontrol.QueueItemAccessor, error) {
@@ -694,7 +694,7 @@ func (p *Processor) selectItem(
 
 // dispatchItem handles the final steps of dispatching an item: removing it from the queue and finalizing its outcome.
 // It reports whether the item was actually dispatched.
-func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, error) {
+func (p *processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, error) {
 	req := itemAcc.OriginalRequest()
 	key := req.FlowKey()
 	managedQ, err := p.registry.ManagedQueue(key)
@@ -711,7 +711,7 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 		return false, nil
 	}
 
-	removedItem, ok := removedItemAcc.(*FlowItem)
+	removedItem, ok := removedItemAcc.(*flowItem)
 	if !ok {
 		// Nothing to finalize on an unknown type; surface the error so the cycle moves to the next band.
 		return false, fmt.Errorf("internal error: item %q for flow %s has unexpected type %T", req.ID(), key, removedItemAcc)
@@ -739,7 +739,7 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 
 // runCleanupSweep starts a background goroutine that periodically scans all queues for externally finalized items
 // ("zombie" items) and removes them in batches.
-func (p *Processor) runCleanupSweep(ctx context.Context) {
+func (p *processor) runCleanupSweep(ctx context.Context) {
 	defer p.wg.Done()
 	logger := p.logger.WithName("runCleanupSweep")
 	defer utilruntime.HandleCrashWithLogger(logger)
@@ -766,14 +766,14 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 // Expiry is evaluated here rather than at admission because the budget depends on the unavailability regime, which the
 // request outlives: a pool that scales from zero moves its queued requests from the no-endpoint budget onto the
 // saturation budget. The regime is sampled once per sweep so that every queue decides against the same view.
-func (p *Processor) sweepFinalizedItems() {
+func (p *processor) sweepFinalizedItems() {
 	now := p.clock.Now()
 	regime := p.regime.Load()
 	expiryErr := expiryError(regime.empty)
 
 	processFn := func(managedQ contracts.ManagedQueue, logger logr.Logger) {
 		predicate := func(itemAcc flowcontrol.QueueItemAccessor) bool {
-			item, ok := itemAcc.(*FlowItem)
+			item, ok := itemAcc.(*flowItem)
 			if !ok {
 				// Nothing to finalize on an unknown type; leave it for the queue that owns it.
 				return false
@@ -796,7 +796,7 @@ func (p *Processor) sweepFinalizedItems() {
 		removedItems := managedQ.Cleanup(predicate)
 		if len(removedItems) > 0 {
 			for _, itemAcc := range removedItems {
-				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil && fi.FinalState() != nil {
+				if fi, ok := itemAcc.(*flowItem); ok && fi != nil && fi.FinalState() != nil {
 					p.recordDrop(fi.FinalState().Outcome)
 				}
 			}
@@ -815,7 +815,7 @@ func (p *Processor) sweepFinalizedItems() {
 // nominally elapsed would find that budget already spent, even though the request has only now become servable. Each
 // regime change therefore starts its budget fresh.
 func isExpired(
-	item *FlowItem,
+	item *flowItem,
 	now time.Time,
 	regime *regimeSample,
 	noEndpointRequestTTL time.Duration,
@@ -846,7 +846,7 @@ func expiryError(poolEmpty bool) error {
 
 // shutdown handles the graceful termination of the processor, ensuring all pending items (in channel and queues) are
 // Finalized.
-func (p *Processor) shutdown() {
+func (p *processor) shutdown() {
 	p.shutdownOnce.Do(func() {
 		p.isShuttingDown.Store(true)
 		p.logger.V(logutil.DEFAULT).Info("Processor shutting down.")
@@ -872,14 +872,14 @@ func (p *Processor) shutdown() {
 }
 
 // evictAll drains all queues, finalizes every item, and releases their memory.
-func (p *Processor) evictAll() {
+func (p *processor) evictAll() {
 	processFn := func(managedQ contracts.ManagedQueue, logger logr.Logger) {
 		key := managedQ.FlowQueueAccessor().FlowKey()
 		removedItems := managedQ.Drain()
 
 		errShutdown := fmt.Errorf("%w: %w", types.ErrEvicted, types.ErrFlowControllerNotRunning)
 		for _, i := range removedItems {
-			item, ok := i.(*FlowItem)
+			item, ok := i.(*flowItem)
 			if !ok {
 				logger.Error(fmt.Errorf("internal error: unexpected type %T", i),
 					"Panic condition detected during shutdown", "flowKey", key)
@@ -896,19 +896,19 @@ func (p *Processor) evictAll() {
 // finalizeAndRecordDrop finalizes item with err and counts the outcome actually stored. Finalization is idempotent
 // (sync.Once), so when the controller goroutine finalizes the same item concurrently (e.g. a TTL expiry racing the
 // processor's capacity rejection), the winner's outcome is the one counted.
-func (p *Processor) finalizeAndRecordDrop(item *FlowItem, err error) {
+func (p *processor) finalizeAndRecordDrop(item *flowItem, err error) {
 	item.FinalizeWithError(err)
 	p.recordDrop(item.FinalState().Outcome)
 }
 
-func (p *Processor) recordDrop(outcome types.QueueOutcome) {
+func (p *processor) recordDrop(outcome types.QueueOutcome) {
 	if outcome == types.QueueOutcomeDispatched {
 		return
 	}
 	p.dropCounts[outcome].Add(1)
 }
 
-func (p *Processor) flushDropSummary() {
+func (p *processor) flushDropSummary() {
 	var total uint64
 	counts := make(map[string]uint64)
 	for i := range p.dropCounts {
@@ -927,7 +927,7 @@ func (p *Processor) flushDropSummary() {
 
 // processAllQueuesConcurrently iterates over all queues in all priority bands and executes the given
 // `processFn` for each queue using a dynamically sized worker pool.
-func (p *Processor) processAllQueuesConcurrently(
+func (p *processor) processAllQueuesConcurrently(
 	ctxName string,
 	processFn func(mq contracts.ManagedQueue, logger logr.Logger),
 ) {

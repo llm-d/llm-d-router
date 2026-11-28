@@ -36,7 +36,7 @@ import (
 )
 
 // FlowController is the central, high-throughput engine of the Flow Control layer.
-// It is the request-facing front end that hands each request to a single stateful worker (the Processor) and blocks
+// It is the request-facing front end that hands each request to a single stateful worker (the processor) and blocks
 // until the request reaches a terminal outcome.
 //
 // Request Lifecycle Management:
@@ -44,8 +44,8 @@ import (
 //  1. Asynchronous Finalization (Controller-Owned): The Controller actively monitors the request Context
 //     (TTL/Cancellation) in EnqueueAndWait. If the Context expires, the Controller immediately Finalizes the item and
 //     unblocks the caller.
-//  2. Synchronous Finalization (Processor-Owned): The Processor handles Dispatch, Capacity Rejection, and Shutdown.
-//  3. Cleanup (Processor-Owned): The Processor periodically sweeps externally finalized items to reclaim capacity.
+//  2. Synchronous Finalization (processor-Owned): The processor handles Dispatch, Capacity Rejection, and Shutdown.
+//  3. Cleanup (processor-Owned): The processor periodically sweeps externally finalized items to reclaim capacity.
 type FlowController struct {
 	// --- Immutable dependencies (set at construction) ---
 
@@ -59,7 +59,7 @@ type FlowController struct {
 	bandSelectionPolicy flowcontrol.BandSelectionPolicy
 	clock               clock.WithTicker
 	logger              logr.Logger
-	processor           *Processor
+	processor           *processor
 
 	// --- Lifecycle state ---
 
@@ -80,7 +80,7 @@ type Deps struct {
 	// InFlightEvictor enables demand-driven in-flight eviction when Config.EnableEviction is set.
 	// Satisfied by *eviction.RequestEvictor. The FlowController registers the reclamation
 	// controller's Confirm as the evictor's eviction-terminated listener.
-	InFlightEvictor InFlightEvictor
+	InFlightEvictor inFlightEvictor
 }
 
 // NewFlowController creates and starts a new FlowController instance.
@@ -130,10 +130,10 @@ func newUnstartedFlowController(
 	// Demand-driven in-flight eviction is active only when both the config enables it and the
 	// eviction plumbing was wired in. The reclamation controller's Confirm becomes the evictor's
 	// eviction-terminated listener, closing the confirmation loop.
-	var reclamation *ReclamationController
+	var reclamation *reclamationController
 	if config.EnableEviction && deps.InFlightEvictor != nil {
-		reclamation = NewReclamationController(
-			ReclamationConfig{
+		reclamation = newReclamationController(
+			reclamationConfig{
 				MaxRevocationsPerDecision: config.MaxRevocationsPerDecision,
 				ConfirmationGrace:         config.EvictionConfirmationGrace,
 				ConfirmationTimeout:       config.EvictionConfirmationTimeout,
@@ -151,7 +151,7 @@ func newUnstartedFlowController(
 	}
 
 	// Construct a new worker, but do not start its goroutine yet.
-	fc.processor = NewProcessor(
+	fc.processor = newProcessor(
 		fc.parentCtx,
 		poolName,
 		fc.flowRegistry,
@@ -334,9 +334,9 @@ func (fc *FlowController) tryDistribution(
 	enqueueTime time.Time,
 	saturationTTL time.Duration,
 	conn contracts.ActiveFlowConnection,
-) (*FlowItem, error) {
-	// We must create a fresh FlowItem on each attempt as finalization is per-lifecycle.
-	item := NewItem(reqCtx, req, saturationTTL, enqueueTime, fc.clock, fc.logger)
+) (*flowItem, error) {
+	// We must create a fresh flowItem on each attempt as finalization is per-lifecycle.
+	item := newItem(reqCtx, req, saturationTTL, enqueueTime, fc.clock, fc.logger)
 
 	dp := conn.GetDataPlane()
 	_, err := dp.ManagedQueue(conn.FlowKey())
@@ -379,7 +379,7 @@ func (fc *FlowController) tryDistribution(
 	return item, item.FinalState().Err
 }
 
-func finalizeOnControllerShutdown(item *FlowItem) error {
+func finalizeOnControllerShutdown(item *flowItem) error {
 	item.Finalize(types.ErrFlowControllerNotRunning)
 	return item.FinalState().Err
 }
@@ -388,7 +388,7 @@ func finalizeOnControllerShutdown(item *FlowItem) error {
 // itself due to context expiry or shutdown (asynchronously).
 func (fc *FlowController) awaitFinalization(
 	reqCtx context.Context,
-	item *FlowItem,
+	item *flowItem,
 ) error {
 	select {
 	case <-reqCtx.Done():
@@ -449,12 +449,12 @@ func (fc *FlowController) createRequestContext(
 // The provided context (ctx) is used for the blocking submission phase (SubmitOrBlock).
 //
 // Ownership Contract:
-//   - Returns nil: Success. Ownership transferred to the Processor.
+//   - Returns nil: Success. Ownership transferred to the processor.
 //   - Returns error: Failure (context expiry, shutdown, etc.).
 //     Ownership retained by the Controller, which MUST finalize the item.
 func (fc *FlowController) distributeRequest(
 	ctx context.Context,
-	item *FlowItem,
+	item *flowItem,
 ) error {
 	reqID := item.OriginalRequest().ID()
 	// Reject items that expire during lease acquisition because Submit does not check the context.

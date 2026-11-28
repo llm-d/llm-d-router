@@ -53,9 +53,9 @@ func perFlowProcessor(t *testing.T, opts ...registry.ConfigOption) (*testHarness
 	return h, reg
 }
 
-func enqueuePerFlow(t *testing.T, h *testHarness, reg *registry.FlowRegistry, id string, key flowcontrol.FlowKey, size uint64) *FlowItem {
+func enqueuePerFlow(t *testing.T, h *testHarness, reg *registry.FlowRegistry, id string, key flowcontrol.FlowKey, size uint64) *flowItem {
 	t.Helper()
-	item := NewItem(t.Context(), fwkfcmocks.NewMockFlowControlRequest(size, id, key), testTTL, h.clock.Now(), h.clock, logr.Discard())
+	item := newItem(t.Context(), fwkfcmocks.NewMockFlowControlRequest(size, id, key), testTTL, h.clock.Now(), h.clock, logr.Discard())
 	require.NoError(t, reg.WithConnection(key, func(contracts.ActiveFlowConnection) error {
 		h.processor.enqueue(item)
 		return nil
@@ -65,7 +65,7 @@ func enqueuePerFlow(t *testing.T, h *testHarness, reg *registry.FlowRegistry, id
 
 // requireCapacityRejection asserts a capacity rejection; flowLimit says whether the error must also wrap
 // ErrFlowAtCapacity.
-func requireCapacityRejection(t *testing.T, item *FlowItem, flowLimit bool) {
+func requireCapacityRejection(t *testing.T, item *flowItem, flowLimit bool) {
 	t.Helper()
 	state := item.FinalState()
 	require.NotNil(t, state, "a flow must not consume the rest of the band's capacity")
@@ -275,7 +275,7 @@ func TestPerFlowCapacityReasonMatchesDecision(t *testing.T) {
 	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
 		return contracts.CapacitySnapshot{MaxRequestsPerFlow: 3}, nil
 	}
-	item := NewItem(t.Context(), fwkfcmocks.NewMockFlowControlRequest(1, "overflow", testFlow), testTTL, h.clock.Now(), h.clock, logr.Discard())
+	item := newItem(t.Context(), fwkfcmocks.NewMockFlowControlRequest(1, "overflow", testFlow), testTTL, h.clock.Now(), h.clock, logr.Discard())
 	h.processor.enqueue(item)
 	// The per-flow limit refused the request, so the reason must say so even though the flow shrank afterwards.
 	requireCapacityRejection(t, item, true)

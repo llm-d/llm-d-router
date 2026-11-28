@@ -80,7 +80,7 @@ func withHarnessClock(c clock.WithTicker) unitHarnessOption {
 	}
 }
 
-// newUnitHarness creates a test environment whose `Processor` is built but not running, suitable for focused unit
+// newUnitHarness creates a test environment whose `processor` is built but not running, suitable for focused unit
 // tests of the controller's logic. Nothing drains the enqueue channel, so the test decides what happens to a submitted
 // item: with `Config.EnqueueChannelBufferSize` 0 every submission blocks, and with a buffer the item waits in the
 // channel until the test receives it.
@@ -133,7 +133,7 @@ func newUnitHarness(
 }
 
 // receiveItem takes the next submitted item off the enqueue channel, as the processor's run loop would.
-func (h *controllerHarness) receiveItem(t *testing.T) *FlowItem {
+func (h *controllerHarness) receiveItem(t *testing.T) *flowItem {
 	t.Helper()
 	select {
 	case item := <-h.fc.processor.enqueueChan:
@@ -146,7 +146,7 @@ func (h *controllerHarness) receiveItem(t *testing.T) *FlowItem {
 
 // dispatchNextItem finalizes the next submitted item as dispatched from a separate goroutine, so a test can call
 // EnqueueAndWait synchronously. onItem, when set, runs with the item before it is finalized.
-func (h *controllerHarness) dispatchNextItem(t *testing.T, onItem func(item *FlowItem)) {
+func (h *controllerHarness) dispatchNextItem(t *testing.T, onItem func(item *flowItem)) {
 	t.Helper()
 	ctx := t.Context()
 	go func() {
@@ -161,7 +161,7 @@ func (h *controllerHarness) dispatchNextItem(t *testing.T, onItem func(item *Flo
 	}()
 }
 
-// newIntegrationHarness creates a test environment that uses real `Processor`s, suitable for integration tests
+// newIntegrationHarness creates a test environment that uses a real, running `processor`, suitable for integration tests
 // validating the controller-processor interaction.
 func newIntegrationHarness(ctx context.Context, t *testing.T, cfg *Config, registry *mockRegistryClient) *controllerHarness {
 	t.Helper()
@@ -402,7 +402,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			h := newUnitHarness(ctx, t, &Config{}, nil)
-			item := NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
+			item := newItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
 
 			result := make(chan error, 1)
 			go func() {
@@ -426,7 +426,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			h := newUnitHarness(ctx, t, &Config{}, nil)
 			reqCtx, reqCancel := context.WithCancel(context.Background())
-			item := NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
+			item := newItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
 
 			reqCancel()
 			cancel()
@@ -442,7 +442,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			h := newUnitHarness(ctx, t, &Config{}, nil)
-			item := NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
+			item := newItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
 			item.SetHandle(&fwkfcmocks.MockQueueItemHandle{})
 
 			cancel()
@@ -766,7 +766,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			assert.ErrorIs(t, err, types.ErrContextCancelled, "error should wrap ErrContextCancelled")
 			assert.Equal(t, types.QueueOutcomeEvictedContextCancelled, outcome, "outcome should be EvictedContextCancelled")
 
-			// 5. Assert that the FlowItem itself was indeed finalized by the controller.
+			// 5. Assert that the item itself was indeed finalized by the controller.
 			finalState := item.FinalState()
 			require.NotNil(t, finalState, "Item should have been finalized asynchronously by the controller")
 			assert.Equal(t, types.QueueOutcomeEvictedContextCancelled, finalState.Outcome,
@@ -829,7 +829,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			assert.ErrorIs(t, err, types.ErrContextCancelled, "error should wrap ErrContextCancelled")
 			assert.Equal(t, types.QueueOutcomeEvictedContextCancelled, outcome, "outcome should be EvictedContextCancelled")
 
-			// 4. Assert FlowItem final state.
+			// 4. Assert the item's final state.
 			finalState := item.FinalState()
 			require.NotNil(t, finalState, "Item should have been finalized asynchronously by the controller")
 			assert.Equal(t, types.QueueOutcomeEvictedContextCancelled, finalState.Outcome,
@@ -860,7 +860,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 					return err
 				}
 
-				// 2. Setup Processor: the unbuffered channel holds the request in the handoff until the test receives it.
+				// 2. Setup processor: the unbuffered channel holds the request in the handoff until the test receives it.
 				h := newUnitHarness(t.Context(), t, &Config{}, mockRegistry)
 
 				// requireLeaseHeld waits until EnqueueAndWait can make no further progress, then checks the lease.
@@ -994,7 +994,7 @@ func setupRegistryForConcurrency(t *testing.T, flowKey flowcontrol.FlowKey) *moc
 }
 
 // TestFlowController_Concurrency_Distribution performs an integration test under high contention, using a real
-// Processor.
+// processor.
 // It validates the thread-safety of the distribution logic and the overall system throughput.
 func TestFlowController_Concurrency_Distribution(t *testing.T) {
 	const (
@@ -1123,7 +1123,7 @@ func TestFlowController_Concurrency_Backpressure(t *testing.T) {
 }
 
 // TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority verifies that when the requested priority band is not
-// provisioned, the request is not only leased at the fallback priority (0) but also enqueued there: the FlowItem handed
+// provisioned, the request is not only leased at the fallback priority (0) but also enqueued there: the flowItem handed
 // to the processor must report the fallback flow key, not the original (unprovisioned) priority. Without this, the
 // processor looks up a managed queue at the missing band and rejects the request.
 func TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority(t *testing.T) {
@@ -1196,7 +1196,7 @@ func TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority(t *testing.T
 
 	h := newUnitHarness(ctx, t, &Config{DefaultRequestTTL: time.Minute, EnqueueChannelBufferSize: 1}, registry)
 	// The item is finalized only after the gauges are read, so the values are the ones held while the request is queued.
-	h.dispatchNextItem(t, func(item *FlowItem) {
+	h.dispatchNextItem(t, func(item *flowItem) {
 		capturedKey = item.OriginalRequest().FlowKey()
 		inFlightQueueSize, _ = gaugeValue("llm_d_epp_flow_control_queue_size", "0")
 		inFlightBytes, _ = gaugeValue("llm_d_epp_flow_control_queue_bytes", "0")

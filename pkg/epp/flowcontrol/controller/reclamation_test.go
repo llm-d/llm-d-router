@@ -31,7 +31,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
-// fakeInFlightEvictor is a configurable InFlightEvictor for controller tests.
+// fakeInFlightEvictor is a configurable inFlightEvictor for controller tests.
 type fakeInFlightEvictor struct {
 	mu             sync.Mutex
 	inFlight       int
@@ -99,12 +99,12 @@ func (f *fakeInFlightEvictor) totalEvictCalls() []int {
 func newTestReclamationController(
 	evictor *fakeInFlightEvictor,
 	clk *testclock.FakeClock,
-	cfg ReclamationConfig,
-) *ReclamationController {
-	return NewReclamationController(cfg, evictor, clk, logr.Discard(), "test-pool")
+	cfg reclamationConfig,
+) *reclamationController {
+	return newReclamationController(cfg, evictor, clk, logr.Discard(), "test-pool")
 }
 
-var testReclamationConfig = ReclamationConfig{
+var testReclamationConfig = reclamationConfig{
 	MaxRevocationsPerDecision: 2,
 	ConfirmationGrace:         100 * time.Millisecond,
 	ConfirmationTimeout:       5 * time.Second,
@@ -252,8 +252,8 @@ func TestReclamationController_PendingDebit_SuppressesRepeatDecision(t *testing.
 
 // withReclamation attaches a reclamation controller backed by the fake evictor to the harness
 // processor.
-func withReclamation(h *testHarness, evictor *fakeInFlightEvictor, cfg ReclamationConfig) {
-	h.processor.reclamation = NewReclamationController(cfg, evictor, h.clock, logr.Discard(), "test-pool")
+func withReclamation(h *testHarness, evictor *fakeInFlightEvictor, cfg reclamationConfig) {
+	h.processor.reclamation = newReclamationController(cfg, evictor, h.clock, logr.Discard(), "test-pool")
 }
 
 func TestDispatchCycle_HoLBlock_TriggersReclamation(t *testing.T) {

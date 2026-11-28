@@ -41,9 +41,9 @@ func TestFlowItem_New(t *testing.T) {
 	req := mocks.NewMockFlowControlRequest(100, "req-1", flowcontrol.FlowKey{})
 
 	enqueueTime := time.Now()
-	item := NewItem(context.Background(), req, time.Minute, enqueueTime, nil, logr.Discard())
+	item := newItem(context.Background(), req, time.Minute, enqueueTime, nil, logr.Discard())
 
-	require.NotNil(t, item, "NewItem should not return a nil item")
+	require.NotNil(t, item, "newItem should not return a nil item")
 	assert.Equal(t, enqueueTime, item.EnqueueTime(), "EnqueueTime should be populated")
 	assert.Equal(t, time.Minute, item.EffectiveTTL(), "EffectiveTTL should be populated")
 	assert.Same(t, req, item.OriginalRequest(), "OriginalRequest should be populated")
@@ -58,7 +58,7 @@ func TestFlowItem_New(t *testing.T) {
 
 func TestFlowItem_Handle(t *testing.T) {
 	t.Parallel()
-	item := &FlowItem{}
+	item := &flowItem{}
 	handle := &mocks.MockQueueItemHandle{}
 	item.SetHandle(handle)
 	assert.Same(t, handle, item.Handle(), "Handle() must retrieve the identical handle instance set by SetHandle()")
@@ -71,17 +71,17 @@ func TestFlowItem_Finalize_Idempotency(t *testing.T) {
 
 	testCases := []struct {
 		name            string
-		firstCall       func(item *FlowItem)
-		secondCall      func(item *FlowItem)
+		firstCall       func(item *flowItem)
+		secondCall      func(item *flowItem)
 		expectedOutcome types.QueueOutcome
 		expectedErrIs   error
 	}{
 		{
 			name: "Finalize then Finalize",
-			firstCall: func(item *FlowItem) {
+			firstCall: func(item *flowItem) {
 				item.Finalize(types.ErrTTLExpired)
 			},
-			secondCall: func(item *FlowItem) {
+			secondCall: func(item *flowItem) {
 				item.Finalize(context.Canceled)
 			},
 			expectedOutcome: types.QueueOutcomeRejectedOther,
@@ -89,10 +89,10 @@ func TestFlowItem_Finalize_Idempotency(t *testing.T) {
 		},
 		{
 			name: "Finalize then FinalizeWithError",
-			firstCall: func(item *FlowItem) {
+			firstCall: func(item *flowItem) {
 				item.Finalize(types.ErrTTLExpired)
 			},
-			secondCall: func(item *FlowItem) {
+			secondCall: func(item *flowItem) {
 				item.FinalizeWithError(nil)
 			},
 			expectedOutcome: types.QueueOutcomeRejectedOther,
@@ -100,10 +100,10 @@ func TestFlowItem_Finalize_Idempotency(t *testing.T) {
 		},
 		{
 			name: "FinalizeWithError then FinalizeWithError",
-			firstCall: func(item *FlowItem) {
+			firstCall: func(item *flowItem) {
 				item.FinalizeWithError(nil)
 			},
-			secondCall: func(item *FlowItem) {
+			secondCall: func(item *flowItem) {
 				item.FinalizeWithError(fmt.Errorf("%w: %w", types.ErrRejected, types.ErrQueueAtCapacity))
 			},
 			expectedOutcome: types.QueueOutcomeDispatched,
@@ -111,10 +111,10 @@ func TestFlowItem_Finalize_Idempotency(t *testing.T) {
 		},
 		{
 			name: "FinalizeWithError then Finalize",
-			firstCall: func(item *FlowItem) {
+			firstCall: func(item *flowItem) {
 				item.FinalizeWithError(nil)
 			},
-			secondCall: func(item *FlowItem) {
+			secondCall: func(item *flowItem) {
 				item.Finalize(types.ErrTTLExpired)
 			},
 			expectedOutcome: types.QueueOutcomeDispatched,
@@ -125,7 +125,7 @@ func TestFlowItem_Finalize_Idempotency(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			item := NewItem(context.Background(), req, time.Minute, now, nil, logr.Discard())
+			item := newItem(context.Background(), req, time.Minute, now, nil, logr.Discard())
 
 			// First call
 			tc.firstCall(item)
@@ -233,7 +233,7 @@ func TestFlowItem_Finalize_OutcomeClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			req := mocks.NewMockFlowControlRequest(100, "req-1", flowcontrol.FlowKey{})
-			item := NewItem(context.Background(), req, time.Minute, now, nil, logr.Discard())
+			item := newItem(context.Background(), req, time.Minute, now, nil, logr.Discard())
 			if tc.isQueued {
 				item.SetHandle(&mocks.MockQueueItemHandle{})
 			}
@@ -261,7 +261,7 @@ func TestFlowItem_Finalize_RecordsQueueDurationFromClock(t *testing.T) {
 	fakeClock := testclock.NewFakeClock(baseTime)
 
 	req := mocks.NewMockFlowControlRequest(100, "req-clock", flowcontrol.FlowKey{ID: flowID, Priority: 0})
-	item := NewItem(context.Background(), req, time.Minute, fakeClock.Now(), fakeClock, logr.Discard())
+	item := newItem(context.Background(), req, time.Minute, fakeClock.Now(), fakeClock, logr.Discard())
 
 	fakeClock.Step(simulatedLag)
 	item.FinalizeWithError(nil)

@@ -19,7 +19,7 @@ limitations under the License.
 //
 // # Testing Philosophy: High-Fidelity Mocks
 //
-// The components that consume these contracts, particularly the `controller.Processor`, are complex, concurrent
+// The components that consume these contracts, particularly the `controller.processor`, are complex, concurrent
 // orchestrators. Testing them reliably requires more than simple stubs. It requires high-fidelity mocks that allow for
 // the deterministic simulation of race conditions and specific failure modes.
 //
@@ -210,7 +210,7 @@ var _ contracts.SafeQueue = &MockSafeQueue{}
 // --- ManagedQueue Mock ---
 
 // MockManagedQueue is a high-fidelity, thread-safe mock of the `contracts.ManagedQueue` interface, designed
-// specifically for testing the concurrent `controller.Processor`.
+// specifically for testing the concurrent `controller.processor`.
 //
 // This mock is essential for creating deterministic and focused unit tests. It allows for precise control over queue
 // behavior and enables the testing of critical edge cases (e.g., empty queues, dispatch failures) in complete

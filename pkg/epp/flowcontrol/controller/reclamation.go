@@ -31,9 +31,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-// InFlightEvictor is the narrow view of the eviction subsystem the reclamation controller needs.
+// inFlightEvictor is the narrow view of the eviction subsystem the reclamation controller needs.
 // It is satisfied by *eviction.RequestEvictor.
-type InFlightEvictor interface {
+type inFlightEvictor interface {
 	// EvictN evicts up to n requests in victim-policy order, stopping at the first victim whose
 	// priority is not strictly below priorityBound, and returns the IDs actually evicted.
 	EvictN(ctx context.Context, n int, priorityBound int) ([]string, error)
@@ -46,9 +46,9 @@ type InFlightEvictor interface {
 	SetEvictionTerminatedListener(listener func(requestID string))
 }
 
-// ReclamationConfig holds the tuning parameters for the ReclamationController.
+// reclamationConfig holds the tuning parameters for the reclamationController.
 // See docs/flow-control-eviction.md for the derivation of each parameter.
-type ReclamationConfig struct {
+type reclamationConfig struct {
 	// MaxRevocationsPerDecision caps how many revocations a single decision may issue. It bounds the
 	// damage from mean-footprint misestimation.
 	MaxRevocationsPerDecision int
@@ -78,7 +78,7 @@ type coolingDebit struct {
 	expiresAt time.Time
 }
 
-// ReclamationController decides when in-flight eviction fires and how many leases it revokes.
+// reclamationController decides when in-flight eviction fires and how many leases it revokes.
 // It implements the sizing and pacing rules from docs/flow-control-eviction.md:
 //
 //   - Sizing: deficit in saturation-gauge units against a mean-footprint credit estimate, capped by
@@ -91,9 +91,9 @@ type coolingDebit struct {
 // Confirm is called from ext_proc handler goroutines. The mutex is held across EvictN inside
 // Reclaim so a confirmation arriving mid-decision blocks until its revocation is registered; the
 // evictor never calls back into the controller synchronously, so this cannot deadlock.
-type ReclamationController struct {
-	evictor  InFlightEvictor
-	cfg      ReclamationConfig
+type reclamationController struct {
+	evictor  inFlightEvictor
+	cfg      reclamationConfig
 	clock    clock.PassiveClock
 	logger   logr.Logger
 	poolName string
@@ -104,16 +104,16 @@ type ReclamationController struct {
 	pendingReclaim float64
 }
 
-// NewReclamationController constructs a controller. The caller is responsible for registering
+// newReclamationController constructs a controller. The caller is responsible for registering
 // Confirm as the evictor's eviction-terminated listener.
-func NewReclamationController(
-	cfg ReclamationConfig,
-	evictor InFlightEvictor,
+func newReclamationController(
+	cfg reclamationConfig,
+	evictor inFlightEvictor,
 	clk clock.PassiveClock,
 	logger logr.Logger,
 	poolName string,
-) *ReclamationController {
-	return &ReclamationController{
+) *reclamationController {
+	return &reclamationController{
 		evictor:     evictor,
 		cfg:         cfg,
 		clock:       clk,
@@ -131,7 +131,7 @@ func NewReclamationController(
 // A sliding-window relaxation (issue while outstanding < W) was prototyped and benchmarked with no
 // measurable benefit: sizing is deficit-bound at the ceiling boundary, so the epoch rate, not the
 // gate, limits reclaim throughput. See docs/flow-control-eviction.md, Alternatives.
-func (c *ReclamationController) GateOpen(now time.Time) bool {
+func (c *reclamationController) GateOpen(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sweepTimeoutsLocked(now)
@@ -140,7 +140,7 @@ func (c *ReclamationController) GateOpen(now time.Time) bool {
 }
 
 // VictimPriority returns the priority of the next lease the selector would revoke.
-func (c *ReclamationController) VictimPriority() (int, bool) {
+func (c *reclamationController) VictimPriority() (int, bool) {
 	return c.evictor.PeekVictimPriority()
 }
 
@@ -158,7 +158,7 @@ func (c *ReclamationController) VictimPriority() (int, bool) {
 // bound on victim priority so that no victim in the decision sits at or above the demand band
 // (the victim-head check in the trigger does not cover later victims of a multi-revocation
 // decision).
-func (c *ReclamationController) Reclaim(ctx context.Context, saturation, ceiling float64, demandPriority int) {
+func (c *reclamationController) Reclaim(ctx context.Context, saturation, ceiling float64, demandPriority int) {
 	inFlight, evictable := c.evictor.Stats()
 	if inFlight <= 0 || evictable <= 0 {
 		return
@@ -218,7 +218,7 @@ func (c *ReclamationController) Reclaim(ctx context.Context, saturation, ceiling
 // Confirm records that an evicted request's stream has terminated. Safe for concurrent use; called
 // from ext_proc handler goroutines via the evictor's eviction-terminated listener. IDs that are
 // not outstanding (e.g. already retired by timeout) are ignored.
-func (c *ReclamationController) Confirm(requestID string) {
+func (c *reclamationController) Confirm(requestID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r, ok := c.outstanding[requestID]
@@ -234,7 +234,7 @@ func (c *ReclamationController) Confirm(requestID string) {
 
 // sweepTimeoutsLocked retires revocations whose confirmation never arrived within
 // ConfirmationTimeout, so a hung stream cannot hold the pacing gate closed forever.
-func (c *ReclamationController) sweepTimeoutsLocked(now time.Time) {
+func (c *reclamationController) sweepTimeoutsLocked(now time.Time) {
 	for requestID, r := range c.outstanding {
 		if now.Sub(r.issuedAt) < c.cfg.ConfirmationTimeout {
 			continue
@@ -250,12 +250,12 @@ func (c *ReclamationController) sweepTimeoutsLocked(now time.Time) {
 // startCoolingLocked moves a confirmed revocation's debit into the reclaiming (cooling) stage: the
 // stream is dead, but the freed capacity is assumed gauge-invisible for another ConfirmationGrace,
 // so the debit keeps suppressing re-sizing until then.
-func (c *ReclamationController) startCoolingLocked(r revocation, now time.Time) {
+func (c *reclamationController) startCoolingLocked(r revocation, now time.Time) {
 	c.cooling = append(c.cooling, coolingDebit{credit: r.credit, expiresAt: now.Add(c.cfg.ConfirmationGrace)})
 }
 
 // expireCoolingLocked releases cooling debits whose grace has elapsed.
-func (c *ReclamationController) expireCoolingLocked(now time.Time) {
+func (c *reclamationController) expireCoolingLocked(now time.Time) {
 	kept := c.cooling[:0]
 	changed := false
 	for _, d := range c.cooling {
@@ -282,7 +282,7 @@ func (c *ReclamationController) expireCoolingLocked(now time.Time) {
 //
 // priorities is ordered highest first, so once a band's priority is not strictly greater than the
 // victim's, no later band can be eligible and the scan stops.
-func (p *Processor) maybeReclaim(
+func (p *processor) maybeReclaim(
 	ctx context.Context,
 	saturation float64,
 	priorities []int,
