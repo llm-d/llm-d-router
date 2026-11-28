@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -43,6 +44,7 @@ import (
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -104,19 +106,22 @@ func readDispatch(p *InFlightLoadProducer, requestID string) (*ttftDispatch, err
 
 func TestTTFTPredictionMetricsConfigValidation(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		cfg     *TTFTPredictionMetricsConfig
-		wantErr bool
+		name         string
+		cfg          *TTFTPredictionMetricsConfig
+		hasEstimator bool
+		wantErr      bool
 	}{
 		{name: "unset", cfg: nil},
 		{name: "positive", cfg: ttftCfg(27170)},
-		{name: "zero", cfg: ttftCfg(0), wantErr: true},
+		{name: "zero without estimator", cfg: ttftCfg(0), wantErr: true},
+		{name: "zero with estimator", cfg: ttftCfg(0), hasEstimator: true},
 		{name: "negative", cfg: ttftCfg(-1), wantErr: true},
+		{name: "negative with estimator", cfg: ttftCfg(-1), hasEstimator: true, wantErr: true},
 		{name: "infinite", cfg: ttftCfg(math.Inf(1)), wantErr: true},
 		{name: "nan", cfg: ttftCfg(math.NaN()), wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.cfg.validate()
+			err := tc.cfg.validate(tc.hasEstimator)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -125,7 +130,7 @@ func TestTTFTPredictionMetricsConfigValidation(t *testing.T) {
 		})
 	}
 
-	t.Run("factory rejects zero", func(t *testing.T) {
+	t.Run("factory rejects zero without estimator", func(t *testing.T) {
 		raw := []byte(`{"ttftPredictionMetrics": {"peakPrefillThroughput": 0}}`)
 		_, err := InFlightLoadProducerFactory("bad", json.NewDecoder(bytes.NewReader(raw)), testutils.NewTestHandle(context.Background()))
 		require.ErrorContains(t, err, "peakPrefillThroughput")
@@ -1025,6 +1030,345 @@ func BenchmarkObserveTTFT(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		d.ttftObserved.Store(false)
-		p.observeTTFT(ctx, "req", false)
+		p.observeTTFT(ctx, "req", false, true)
 	}
+}
+
+// linearCurve is tau(u) = 0.001 s per token: 3000 tokens cost 3 s and 100
+// tokens cost 0.1 s.
+func linearCurve() *PrefillCostCurveConfig {
+	return &PrefillCostCurveConfig{SecondsPerToken: 0.001}
+}
+
+func newConfiguredProducer(t *testing.T, name string, cfg Config) (*InFlightLoadProducer, *fakeClock) {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	p, err := InFlightLoadProducerFactory(name, json.NewDecoder(bytes.NewReader(raw)), testutils.NewTestHandle(ctx))
+	require.NoError(t, err)
+	producer := p.(*InFlightLoadProducer)
+	clock := newFakeClock()
+	producer.now = clock.now
+	return producer, clock
+}
+
+func TestPrefillCostCurveConfigValidation(t *testing.T) {
+	valid := func() *PrefillCostCurveConfig {
+		return &PrefillCostCurveConfig{
+			OverheadSeconds: 0.01, SecondsPerToken: 1e-4,
+			Knots: []int64{2048, 8192}, SlopeIncrements: []float64{1e-5, 2e-5},
+			CachedContextSecondsPerTokenPair: 1e-9,
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		mutate  func(c *PrefillCostCurveConfig)
+		wantErr string
+	}{
+		{name: "valid", mutate: func(*PrefillCostCurveConfig) {}},
+		{name: "linear, no knots", mutate: func(c *PrefillCostCurveConfig) { c.Knots, c.SlopeIncrements = nil, nil }},
+		{name: "negative overhead", mutate: func(c *PrefillCostCurveConfig) { c.OverheadSeconds = -1 }, wantErr: "overheadSeconds"},
+		{name: "zero slope", mutate: func(c *PrefillCostCurveConfig) { c.SecondsPerToken = 0 }, wantErr: "secondsPerToken"},
+		{name: "nan slope", mutate: func(c *PrefillCostCurveConfig) { c.SecondsPerToken = math.NaN() }, wantErr: "secondsPerToken"},
+		{name: "length mismatch", mutate: func(c *PrefillCostCurveConfig) { c.SlopeIncrements = []float64{0} }, wantErr: "same length"},
+		{name: "unsorted knots", mutate: func(c *PrefillCostCurveConfig) { c.Knots = []int64{8192, 2048} }, wantErr: "ascending"},
+		{name: "duplicate knots", mutate: func(c *PrefillCostCurveConfig) { c.Knots = []int64{2048, 2048} }, wantErr: "ascending"},
+		{name: "zero knot", mutate: func(c *PrefillCostCurveConfig) { c.Knots = []int64{0, 2048} }, wantErr: "ascending"},
+		{name: "negative increment", mutate: func(c *PrefillCostCurveConfig) { c.SlopeIncrements = []float64{1e-5, -1e-5} }, wantErr: "slopeIncrements"},
+		{name: "infinite cached term", mutate: func(c *PrefillCostCurveConfig) { c.CachedContextSecondsPerTokenPair = math.Inf(1) }, wantErr: "cachedContext"},
+		{name: "negative cached per-token term", mutate: func(c *PrefillCostCurveConfig) { c.CachedSecondsPerToken = -1e-6 }, wantErr: "cachedSecondsPerToken"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := valid()
+			tc.mutate(c)
+			err := (&TTFTEstimatorConfig{PrefillCostCurve: c}).validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "prefillCostCurve")
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestTTFTEstimatorConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     Config
+		wantErr string
+	}{
+		{name: "missing curve", cfg: Config{TTFTEstimator: &TTFTEstimatorConfig{}}, wantErr: "prefillCostCurve is required"},
+		{name: "unknown start time", cfg: Config{TTFTEstimator: &TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), StartTime: "arrival"}}, wantErr: "startTime"},
+		{name: "negative step tokens", cfg: Config{TTFTEstimator: &TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), EngineStepTokens: -1}}, wantErr: "engineStepTokens"},
+		{name: "negative scrape age", cfg: Config{TTFTEstimator: &TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), MaxScrapeAgeMs: -1}}, wantErr: "maxScrapeAgeMs"},
+		{name: "negative transit delay", cfg: Config{TTFTEstimator: &TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), TransitDelayMs: -1}}, wantErr: "transitDelayMs"},
+		{name: "standalone without metrics", cfg: Config{TTFTEstimator: &TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), StartTime: StartTimeEngineQueue, EngineStepTokens: 4096, MaxScrapeAgeMs: 100, TransitDelayMs: 5}}},
+		{name: "metrics without peakPrefillThroughput", cfg: Config{TTFTEstimator: &TTFTEstimatorConfig{PrefillCostCurve: linearCurve()}, TTFTPredictionMetrics: &TTFTPredictionMetricsConfig{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.cfg)
+			require.NoError(t, err)
+			_, err = InFlightLoadProducerFactory("validate-est-"+strings.ReplaceAll(tc.name, " ", "-"),
+				json.NewDecoder(bytes.NewReader(raw)), testutils.NewTestHandle(context.Background()))
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// tau(u, c) = 0.01 + 0.001u + 0.001 max(0, u-1000) + 0.002 max(0, u-4000) + 1e-6 u c + 1e-5 c.
+func TestPrefillCostCurveSeconds(t *testing.T) {
+	curve := &PrefillCostCurveConfig{
+		OverheadSeconds: 0.01, SecondsPerToken: 0.001,
+		Knots: []int64{1000, 4000}, SlopeIncrements: []float64{0.001, 0.002},
+		CachedContextSecondsPerTokenPair: 1e-6, CachedSecondsPerToken: 1e-5,
+	}
+	for _, tc := range []struct {
+		u, c int64
+		want float64
+	}{
+		{u: 0, c: 5000, want: 0},
+		{u: 1, c: 1000, want: 0.011 + 1e-3 + 1e-2},
+		{u: -5, c: 0, want: 0},
+		{u: 1, c: 0, want: 0.011},
+		{u: 1000, c: 0, want: 1.01},
+		{u: 2000, c: 0, want: 0.01 + 2 + 1},
+		{u: 4000, c: 0, want: 0.01 + 4 + 3},
+		{u: 5000, c: 0, want: 0.01 + 5 + 4 + 2},
+		{u: 1000, c: 3000, want: 1.01 + 3 + 0.03},
+		{u: 1000, c: -3000, want: 1.01},
+	} {
+		assert.InDelta(t, tc.want, curve.Seconds(tc.u, tc.c), 1e-9, "u=%d c=%d", tc.u, tc.c)
+	}
+
+	t.Run("convex and non-decreasing in u", func(t *testing.T) {
+		prev, prevSlope := 0.0, 0.0
+		for u := int64(1); u <= 8000; u += 250 {
+			cur := curve.Seconds(u, 0)
+			require.GreaterOrEqual(t, cur, prev, "u=%d", u)
+			if u > 1 {
+				slope := (cur - prev) / 250
+				require.GreaterOrEqual(t, slope, prevSlope-1e-12, "u=%d", u)
+				prevSlope = slope
+			}
+			prev = cur
+		}
+	})
+}
+
+// A fully cached non-empty prompt still charges one computed token plus
+// overhead and cached-token cost: 0.01 + 0.001*1 + 0.0001*7 = 0.0117 s.
+func TestTTFTEstimator_FullyCachedPromptChargesFinalToken(t *testing.T) {
+	curve := &PrefillCostCurveConfig{OverheadSeconds: 0.01, SecondsPerToken: 0.001, CachedSecondsPerToken: 0.0001}
+	p, _ := newConfiguredProducer(t, "ttft-fully-cached", Config{
+		TTFTEstimator:         &TTFTEstimatorConfig{PrefillCostCurve: curve},
+		TTFTPredictionMetrics: ttftCfg(1000),
+	})
+	endpoint := newStubSchedulingEndpoint("ep")
+	endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(2, 2, 4))
+	req := dispatch(t, p, "r", 8, endpoint)
+	d, err := readDispatch(p, req.RequestID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), d.uncachedPromptTokens)
+	assert.InDelta(t, 0.0117, d.pwlOwnSeconds, 1e-9)
+}
+
+// pwl_ledger records remaining prefill time plus own tau, and works even when
+// peakPrefillThroughput is omitted from ttftPredictionMetrics.
+func TestTTFTPrediction_PWLLedgerMetric(t *testing.T) {
+	const name = "ttft-pwl-ledger"
+	p, clock := newConfiguredProducer(t, name, Config{
+		TTFTEstimator:         &TTFTEstimatorConfig{PrefillCostCurve: linearCurve()},
+		TTFTPredictionMetrics: &TTFTPredictionMetricsConfig{},
+	})
+	ep := newStubSchedulingEndpoint("ep")
+	dispatch(t, p, "a", 3000, ep)
+	clock.advance(time.Second)
+	b := dispatch(t, p, "b", 100, ep)
+	clock.advance(2500 * time.Millisecond)
+	p.ResponseBody(context.Background(), b, &fwkrh.Response{StartOfStream: true}, nil)
+
+	_, sum, ok := histogram(t, ttftPredicted, name, estimatorPWLLedger)
+	require.True(t, ok)
+	assert.InDelta(t, 2.1, sum, 1e-6)
+	_, _, inflightOK := histogram(t, ttftPredicted, name, estimatorInFlight)
+	assert.False(t, inflightOK, "inflight series omitted when peakPrefillThroughput is 0")
+}
+
+// Non-streaming responses fire ResponseBody once at end of decode
+// (StartOfStream && EndOfStream && !Streaming). They must remove their entry
+// without shifting queued prefill floors or advancing lastFirstToken.
+func TestTTFTEstimator_NonStreamingCompletionDoesNotReanchorQueuedFloors(t *testing.T) {
+	p, clock := newConfiguredProducer(t, "ttft-non-streaming", Config{
+		TTFTEstimator: &TTFTEstimatorConfig{PrefillCostCurve: linearCurve()},
+	})
+	ep := newStubSchedulingEndpoint("ep")
+	nonStream := dispatch(t, p, "ns", 1000, ep) // 1 s prefill, dispatched at t0
+	clock.advance(200 * time.Millisecond)
+	behind := dispatch(t, p, "behind", 1000, ep) // 1 s prefill, dispatched at t0+0.2 s
+	// Advance 8 s to end of decode for the non-streaming request.
+	clock.advance(7800 * time.Millisecond)
+	p.ResponseBody(context.Background(), nonStream, &fwkrh.Response{
+		StartOfStream: true,
+		EndOfStream:   true,
+		Streaming:     false,
+	}, nil)
+
+	l := p.ledgers.peek(fullEndpointName("ep"))
+	require.NotNil(t, l)
+	assert.True(t, l.lastFirstToken.IsZero(), "non-streaming completion must not advance lastFirstToken")
+	// behind was dispatched at t0+0.2 s with 1 s of work: by t0+8 s it is
+	// overdue and held at one step (not re-anchored to a full 1 s at t0+8 s).
+	assert.Equal(t, min(l.step, time.Second), l.backlog(clock.now()))
+	p.ResponseBody(context.Background(), behind, &fwkrh.Response{StartOfStream: true}, nil)
+	assert.Equal(t, 0, l.len())
+}
+
+// Endpoint flap safety: deleting and recreating an endpoint leaves late first
+// chunks from the old instance acting on the orphaned ledger rather than
+// mutating the replacement ledger.
+func TestTTFTEstimator_EndpointFlapSafety(t *testing.T) {
+	p, clock := newConfiguredProducer(t, "ttft-flap", Config{
+		TTFTEstimator: &TTFTEstimatorConfig{PrefillCostCurve: linearCurve()},
+	})
+	ep := newStubSchedulingEndpoint("ep")
+	id := fullEndpointName("ep")
+
+	oldReq := dispatch(t, p, "old", 1000, ep)
+	p.DeleteEndpoint(id)
+	assert.Nil(t, p.ledgers.peek(id))
+
+	dispatch(t, p, "new", 2000, ep)
+	clock.advance(500 * time.Millisecond)
+	p.ResponseBody(context.Background(), oldReq, &fwkrh.Response{StartOfStream: true}, nil)
+
+	l := p.ledgers.peek(id)
+	require.NotNil(t, l)
+	assert.Equal(t, 1, l.len())
+	assert.True(t, l.lastFirstToken.IsZero(), "old request must not mutate replacement ledger")
+	assert.InDelta(t, 1.5, p.ledgerSeconds(id), 1e-6)
+}
+
+// Produce respects ctx cancellation before reconciling or mutating attributes.
+func TestInFlightLoadProducer_ProduceChecksContextCancellation(t *testing.T) {
+	p, _ := newConfiguredProducer(t, "ttft-ctx-cancel", Config{
+		TTFTEstimator: &TTFTEstimatorConfig{
+			PrefillCostCurve: linearCurve(),
+			StartTime:        StartTimeEngineQueue,
+		},
+	})
+	ep := newStubSchedulingEndpoint("ep")
+	ep.metrics = &datalayer.Metrics{RunningRequestsSize: 1, WaitingQueueSize: 1, UpdateTime: p.now()}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := p.Produce(ctx, makeTokenRequest("r", 100), []fwksched.Endpoint{ep})
+	require.ErrorIs(t, err, context.Canceled)
+	_, ok := ep.Get(p.uncachedRequestTokensDk)
+	assert.False(t, ok, "cancelled Produce must not write attributes")
+	assert.Nil(t, p.ledgers.peek(fullEndpointName("ep")), "cancelled Produce must not create or reconcile ledger")
+}
+
+func TestTTFTEstimatorConfig_RestoreAndHandoffValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     TTFTEstimatorConfig
+		wantErr string
+	}{
+		{name: "valid zero", cfg: TTFTEstimatorConfig{PrefillCostCurve: linearCurve()}},
+		{name: "valid positive", cfg: TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), RestoreMs: 120, HandoffMs: 45}},
+		{name: "negative restoreMs", cfg: TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), RestoreMs: -1}, wantErr: "restoreMs"},
+		{name: "nan restoreMs", cfg: TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), RestoreMs: math.NaN()}, wantErr: "restoreMs"},
+		{name: "inf restoreMs", cfg: TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), RestoreMs: math.Inf(1)}, wantErr: "restoreMs"},
+		{name: "negative handoffMs", cfg: TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), HandoffMs: -0.5}, wantErr: "handoffMs"},
+		{name: "nan handoffMs", cfg: TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), HandoffMs: math.NaN()}, wantErr: "handoffMs"},
+		{name: "inf handoffMs", cfg: TTFTEstimatorConfig{PrefillCostCurve: linearCurve(), HandoffMs: math.Inf(1)}, wantErr: "handoffMs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.validate()
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestTTFTEstimator_RestoreMsOffGPUConfirmedOnly(t *testing.T) {
+	p, _ := newConfiguredProducer(t, "ttft-restore", Config{
+		TTFTEstimator: &TTFTEstimatorConfig{
+			PrefillCostCurve: linearCurve(),
+			RestoreMs:        150,
+		},
+		TTFTPredictionMetrics: &TTFTPredictionMetricsConfig{},
+	})
+
+	prefillWork := func(ep fwksched.Endpoint, inputTokens int64) float64 {
+		return p.prefillWorkSeconds(ep, uncachedInputTokens(ep, inputTokens, p.prefixMatchInfoDK), inputTokens)
+	}
+
+	// 1. Confirmed blocks in CPU tier -> charges restoreMs (0.15 s) on top of
+	// tau(64, 64): 4 of 8 blocks (64 of 128 tokens) cached on CPU -> u=64, tau=0.064 s.
+	epCPU := newStubSchedulingEndpoint("ep-cpu")
+	epCPU.Put(attrprefix.PrefixCacheMatchInfoDataKey,
+		attrprefix.NewPrefixCacheMatchInfo(4, 8, 16).
+			WithCachedBlockCount(4).
+			WithConfirmedCachedBlockCount(4).
+			WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 2, kvcache.CPUTier: 2}))
+	assert.InDelta(t, 0.064+0.150, prefillWork(epCPU, 128), 1e-9)
+
+	// 2. All confirmed blocks in GPU tier -> no restoreMs penalty.
+	epGPU := newStubSchedulingEndpoint("ep-gpu")
+	epGPU.Put(attrprefix.PrefixCacheMatchInfoDataKey,
+		attrprefix.NewPrefixCacheMatchInfo(4, 8, 16).
+			WithCachedBlockCount(4).
+			WithConfirmedCachedBlockCount(4).
+			WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 4}))
+	assert.InDelta(t, 0.064, prefillWork(epGPU, 128), 1e-9)
+
+	// 3. No tier data -> no restoreMs penalty.
+	epNoTier := newStubSchedulingEndpoint("ep-notier")
+	epNoTier.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(4, 8, 16))
+	assert.InDelta(t, 0.064, prefillWork(epNoTier, 128), 1e-9)
+
+	// 4. Speculative-only blocks beyond GPU tier -> confirmed == gpuBlocks, no restoreMs.
+	epSpec := newStubSchedulingEndpoint("ep-spec")
+	epSpec.Put(attrprefix.PrefixCacheMatchInfoDataKey,
+		attrprefix.NewPrefixCacheMatchInfo(4, 8, 16).
+			WithCachedBlockCount(4).
+			WithConfirmedCachedBlockCount(2).
+			WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 2, kvcache.SpeculativeTier: 2}))
+	assert.InDelta(t, 0.064, prefillWork(epSpec, 128), 1e-9)
+}
+
+// HandoffMs is added to each request's predicted TTFT (pwlOwn) without entering
+// the serial prefill ledger, so queued requests do not pay handoffMs multiple times.
+func TestTTFTEstimator_HandoffMsDoesNotMultiplyInQueue(t *testing.T) {
+	p, _ := newConfiguredProducer(t, "ttft-handoff", Config{
+		TTFTEstimator: &TTFTEstimatorConfig{
+			PrefillCostCurve: linearCurve(), // 1 ms per token
+			HandoffMs:        200,
+		},
+		TTFTPredictionMetrics: &TTFTPredictionMetricsConfig{},
+	})
+	ep := newStubSchedulingEndpoint("ep")
+	reqA := dispatch(t, p, "a", 1000, ep) // work = 1.0 s, handoff = 0.2 s
+	reqB := dispatch(t, p, "b", 1000, ep) // backlog = 1.0 s (not 1.2 s), own = 1.2 s
+
+	dA, err := readDispatch(p, reqA.RequestID)
+	require.NoError(t, err)
+	assert.InDelta(t, 0.0, dA.pwlLedgerBacklogSeconds, 1e-9)
+	assert.InDelta(t, 1.2, dA.pwlOwnSeconds, 1e-9)
+
+	dB, err := readDispatch(p, reqB.RequestID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.0, dB.pwlLedgerBacklogSeconds, 1e-9, "handoffMs must not inflate serial ledger backlog")
+	assert.InDelta(t, 1.2, dB.pwlOwnSeconds, 1e-9)
 }
