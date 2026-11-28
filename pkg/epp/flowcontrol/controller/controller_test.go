@@ -1530,7 +1530,7 @@ func hasLabels(m *dto.Metric, want map[string]string) bool {
 	return matched == len(want)
 }
 
-// setRecordingSyncer reports each published state key and ID. Only TypedName and Set are implemented.
+// setRecordingSyncer reports each published state key and ID. Only TypedName, Set and Get are implemented.
 type setRecordingSyncer struct {
 	datalayer.CrossReplicaSyncer
 	sets chan string
@@ -1546,6 +1546,10 @@ func (s *setRecordingSyncer) Set(_ context.Context, spec datalayer.CrossReplicaS
 	default:
 	}
 	return nil
+}
+
+func (s *setRecordingSyncer) Get(context.Context, datalayer.CrossReplicaSpec, string) (any, bool, error) {
+	return nil, false, nil
 }
 
 func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.T) {

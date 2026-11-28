@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -117,6 +118,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlDispatchCycleDuration)
 		metrics.Registry.MustRegister(llmdFlowControlQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlQueueBytes)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasQueueSize)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasRecentWait)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasLastDispatch)
 		metrics.Registry.MustRegister(llmdFlowControlPoolSaturation)
 		// No deprecated inference_extension twin: new flow control metrics are emitted under the
 		// llm_d_epp prefix only.
@@ -188,6 +192,9 @@ func Reset() {
 	llmdFlowControlRequestQueueDuration.Reset()
 	llmdFlowControlQueueSize.Reset()
 	llmdFlowControlQueueBytes.Reset()
+	llmdFlowControlReplicasQueueSize.Reset()
+	llmdFlowControlReplicasRecentWait.Reset()
+	llmdFlowControlReplicasLastDispatch.Reset()
 	llmdFlowControlPoolSaturation.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
@@ -591,6 +598,62 @@ func RecordFlowControlRequestQueueDuration(
 		inferencePool,
 		modelName, targetModelName,
 	), duration.Seconds())
+}
+
+// FlowControlWaitTotals are the total queue time and count of dispatched requests.
+type FlowControlWaitTotals struct {
+	Sum   float64
+	Count uint64
+}
+
+// FlowControlWaitTotalsByPriority returns, per priority, the queue time and count of the requests with
+// outcome this process finalized since it started, read back from
+// llm_d_epp_flow_control_request_queue_duration_seconds.
+func FlowControlWaitTotalsByPriority(outcome string) map[int]FlowControlWaitTotals {
+	ch := make(chan prometheus.Metric)
+	go func() {
+		llmdFlowControlRequestQueueDuration.Collect(ch)
+		close(ch)
+	}()
+	totals := map[int]FlowControlWaitTotals{}
+	for m := range ch {
+		var out dto.Metric
+		if m.Write(&out) != nil || out.GetHistogram() == nil {
+			continue
+		}
+		priority, matched, ok := 0, false, true
+		for _, label := range out.GetLabel() {
+			switch label.GetName() {
+			case "priority":
+				p, err := strconv.Atoi(label.GetValue())
+				priority, ok = p, err == nil
+			case "outcome":
+				matched = label.GetValue() == outcome
+			}
+		}
+		if !ok || !matched {
+			continue
+		}
+		t := totals[priority]
+		t.Sum += out.GetHistogram().GetSampleSum()
+		t.Count += out.GetHistogram().GetSampleCount()
+		totals[priority] = t
+	}
+	return totals
+}
+
+// RecordFlowControlReplicas sets the flow control state of one band summed over the EPP replicas.
+func RecordFlowControlReplicas(priority, inferencePool string, held, recentWait, lastDispatch float64) {
+	llmdFlowControlReplicasQueueSize.WithLabelValues(priority, inferencePool).Set(held)
+	llmdFlowControlReplicasRecentWait.WithLabelValues(priority, inferencePool).Set(recentWait)
+	llmdFlowControlReplicasLastDispatch.WithLabelValues(priority, inferencePool).Set(lastDispatch)
+}
+
+// DeleteFlowControlReplicas removes the replicas gauges of a band that no longer exists.
+func DeleteFlowControlReplicas(priority, inferencePool string) {
+	llmdFlowControlReplicasQueueSize.DeleteLabelValues(priority, inferencePool)
+	llmdFlowControlReplicasRecentWait.DeleteLabelValues(priority, inferencePool)
+	llmdFlowControlReplicasLastDispatch.DeleteLabelValues(priority, inferencePool)
 }
 
 // RecordFlowControlDispatchCycleDuration records the duration of a dispatch cycle in the Flow Control layer.

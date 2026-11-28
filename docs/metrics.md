@@ -1106,6 +1106,9 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
 | `llm_d_epp_flow_control_pending_reclaim` | Gauge | `inference_pool` | Outstanding and cooling reclamation debit. |
 | `llm_d_epp_flow_control_revocation_confirmation_seconds` | Histogram | `inference_pool` | Time from revocation to confirmed stream termination. |
+| `llm_d_epp_flow_control_replicas_queue_size` | Gauge | `priority`, `inference_pool` | Requests held across all EPP replicas of the pool. Exported only when `flowControl.crossReplica` is set; every replica reports the same pool-wide value. |
+| `llm_d_epp_flow_control_replicas_recent_wait_seconds` | Gauge | `priority`, `inference_pool` | Mean queue wait of requests dispatched in the last 30 s, across all EPP replicas. Exported only when `flowControl.crossReplica` is set. |
+| `llm_d_epp_flow_control_replicas_last_dispatch_timestamp_seconds` | Gauge | `priority`, `inference_pool` | Latest time any EPP replica saw a dispatch from the band, Unix seconds. Exported only when `flowControl.crossReplica` is set. |
 
 #### `llm_d_epp_flow_control_request_queue_duration_seconds`
 

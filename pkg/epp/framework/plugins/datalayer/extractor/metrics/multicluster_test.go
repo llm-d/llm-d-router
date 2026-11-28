@@ -488,3 +488,35 @@ func TestReadyEndpoints(t *testing.T) {
 		})
 	}
 }
+
+// TestFlowControlFromReplicasGauges: a pool whose replicas export the shared
+// gauges reads the same bands from any replica. A band progresses when the last
+// dispatch time changes, on the hub's clock, and ages while it is held without one.
+func TestFlowControlFromReplicasGauges(t *testing.T) {
+	s := newFlowScraper(t)
+	replicas := func(held, wait, last float64) sourcemetrics.PrometheusMetricMap {
+		g := func(v float64) *dto.MetricFamily {
+			return &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{
+				{Label: labeled("60", "inference_pool", "p"), Gauge: &dto.Gauge{Value: ptr.To(v)}}}}
+		}
+		return sourcemetrics.PrometheusMetricMap{
+			defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+			// A replica's own histogram differs per replica and must be ignored.
+			defaultFlowControlWaitMetric: {Type: dto.MetricType_HISTOGRAM.Enum(), Metric: []*dto.Metric{waitSeries("60", "x", held*100, held*10)}},
+			replicasQueueMetric:          g(held), replicasWaitMetric: g(wait), replicasLastDispatchMetric: g(last),
+		}
+	}
+	start := float64(s.clock.Unix())
+	b, _ := s.extract(0, replicas(7, 10, 100))
+	require.Equal(t, attrmetrics.FlowControlBand{Held: 7, RecentWait: 10, LastProgress: start}, b[60])
+
+	b, _ = s.extract(10*time.Second, replicas(7, 10, 100))
+	require.InDelta(t, start, b[60].LastProgress, 1e-6, "held, no dispatch: it ages")
+	b, _ = s.extract(10*time.Second, replicas(7, 12, 105))
+	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "a dispatch on any replica is progress")
+	require.InDelta(t, 12, b[60].RecentWait, 1e-9)
+
+	b, _ = s.extract(10*time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+		replicasQueueMetric: {Type: dto.MetricType_GAUGE.Enum()}, replicasWaitMetric: {Type: dto.MetricType_GAUGE.Enum()}, replicasLastDispatchMetric: {Type: dto.MetricType_GAUGE.Enum()}})
+	require.Empty(t, b, "no bands reported: none kept")
+}

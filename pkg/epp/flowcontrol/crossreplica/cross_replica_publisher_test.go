@@ -34,8 +34,10 @@ import (
 )
 
 const (
-	key100 = "flowcontrol-priorityband-demand:ns/pool:100"
-	key0   = "flowcontrol-priorityband-demand:ns/pool:0"
+	key100  = "flowcontrol-priorityband-demand:ns/pool:100"
+	key0    = "flowcontrol-priorityband-demand:ns/pool:0"
+	wait100 = "flowcontrol-priorityband-wait:ns/pool:100"
+	wait0   = "flowcontrol-priorityband-wait:ns/pool:0"
 )
 
 type fakeBandRegistry struct {
@@ -155,7 +157,7 @@ func TestPublisher_PublishesEveryBandIncludingIdle(t *testing.T) {
 
 	p.publishAll(context.Background())
 
-	assert.Equal(t, []string{key0, key100}, syncer.setKeys())
+	assert.Equal(t, []string{key0, key100, wait0, wait100}, syncer.setKeys())
 	assert.Equal(t, &bandDemand{Requests: 3, Bytes: 300}, syncer.sets[key100])
 	assert.Equal(t, &bandDemand{}, syncer.sets[key0], "an idle band publishes zero")
 }
@@ -167,8 +169,9 @@ func TestPublisher_UsesBatchWhenSupported(t *testing.T) {
 
 	p.publishAll(context.Background())
 
-	require.Len(t, syncer.batches, 1)
+	require.Len(t, syncer.batches, 2, "one batch per source")
 	assert.Equal(t, []string{"100", "0"}, syncer.batches[0])
+	assert.Equal(t, []string{"100", "0"}, syncer.batches[1])
 }
 
 func TestPublisher_StopsPublishingRemovedBands(t *testing.T) {
@@ -180,7 +183,7 @@ func TestPublisher_StopsPublishingRemovedBands(t *testing.T) {
 	registry.removeBand(0)
 	p.publishAll(context.Background())
 
-	assert.Equal(t, []string{key100}, syncer.setKeys())
+	assert.Equal(t, []string{key100, wait100}, syncer.setKeys())
 }
 
 func TestPublisher_PublishesEverySource(t *testing.T) {
