@@ -201,18 +201,80 @@ func TestEngineOwnershipReadPromotesMapping(t *testing.T) {
 }
 
 func TestEngineOwnershipTierUpdateSkipsInteriorSentinel(t *testing.T) {
-	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 8})
+	for _, byCapacity := range []bool{false, true} {
+		idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 2})
+		require.NoError(t, err)
+		ctx := t.Context()
+		gpu := []PodEntry{{PodIdentifier: "pod1", DeviceTier: "gpu"}}
+		cpu := []PodEntry{{PodIdentifier: "pod1", DeviceTier: "cpu"}}
+		require.NoError(t, idx.Add(ctx, []BlockHash{1, 2}, []BlockHash{11}, gpu,
+			EngineGeometry{BlockSize: 16, CanonicalBlockSize: 32}))
+		_, err = idx.GetRequestKey(ctx, 1)
+		require.Error(t, err)
+		count, err := idx.AddByEngineKeys(ctx, []BlockHash{1}, cpu)
+		require.NoError(t, err)
+		require.Zero(t, count)
+		hits, err := idx.Lookup(ctx, []BlockHash{11}, nil)
+		require.NoError(t, err)
+		require.Equal(t, gpu, hits[11])
+
+		count, err = idx.AddByEngineKeys(ctx, []BlockHash{2}, cpu)
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		hits, err = idx.Lookup(ctx, []BlockHash{11}, nil)
+		require.NoError(t, err)
+		require.ElementsMatch(t, append(append([]PodEntry(nil), gpu...), cpu...), hits[11])
+		require.NotContains(t, idx.data.Keys(), EmptyBlockHash)
+		require.NotContains(t, idx.owners, EmptyBlockHash)
+
+		// Remove GPU ownership so it cannot incidentally drive CPU cleanup.
+		require.NoError(t, idx.Evict(ctx, RequestKey, []BlockHash{11}, gpu))
+		if byCapacity {
+			_, err = idx.GetRequestKey(ctx, 2)
+			require.NoError(t, err)
+			require.NoError(t, idx.Add(ctx, []BlockHash{3}, []BlockHash{12}, gpu))
+			require.False(t, idx.engineToRequestKeys.Contains(1))
+		} else {
+			require.NoError(t, idx.Evict(ctx, EngineKey, []BlockHash{1}, cpu))
+		}
+		hits, err = idx.Lookup(ctx, []BlockHash{11}, nil)
+		require.NoError(t, err)
+		require.Empty(t, hits)
+	}
+}
+
+func TestEngineOwnershipPromotionDeduplicatesConstituents(t *testing.T) {
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 8, PodCacheSize: 8})
+	require.NoError(t, err)
+	pods := make([]PodEntry, 8)
+	for i := range pods {
+		pods[i] = PodEntry{PodIdentifier: string(rune('a' + i)), DeviceTier: "gpu"}
+	}
+	ctx := t.Context()
+	require.NoError(t, idx.Add(ctx, []BlockHash{1, 2, 3, 4}, []BlockHash{11}, pods))
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	previousGets := 0
+	for _, engines := range idx.owners[11] {
+		for engine := range engines {
+			previousGets += len(idx.constituents[engine])
+		}
+	}
+	got := idx.collectPromotionEngineKeys([]BlockHash{11}, nil)
+	require.Equal(t, 128, previousGets)
+	require.ElementsMatch(t, []BlockHash{1, 2, 3, 4}, got)
+	t.Logf("engine mapping promotions: %d -> %d", previousGets, len(got))
+}
+
+func TestEngineOwnershipPromotionKeepsLastRequestOccurrence(t *testing.T) {
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4})
 	require.NoError(t, err)
 	ctx := t.Context()
-	gpu := []PodEntry{{PodIdentifier: "pod1", DeviceTier: "gpu"}}
-	cpu := []PodEntry{{PodIdentifier: "pod1", DeviceTier: "cpu"}}
-	require.NoError(t, idx.Add(ctx, []BlockHash{1, 2}, []BlockHash{11}, gpu,
-		EngineGeometry{BlockSize: 16, CanonicalBlockSize: 32}))
-	_, err = idx.GetRequestKey(ctx, 1)
-	require.Error(t, err)
-	count, err := idx.AddByEngineKeys(ctx, []BlockHash{1}, cpu)
-	require.NoError(t, err)
-	require.Equal(t, 1, count)
-	require.NotContains(t, idx.data.Keys(), EmptyBlockHash)
-	require.NotContains(t, idx.owners, EmptyBlockHash)
+	pods := []PodEntry{{PodIdentifier: "pod1", DeviceTier: "gpu"}}
+	require.NoError(t, idx.Add(ctx, []BlockHash{1}, []BlockHash{11, 13}, pods))
+	require.NoError(t, idx.Add(ctx, []BlockHash{2}, []BlockHash{12}, pods))
+	idx.promoteReadKeys([]BlockHash{11, 12, 13})
+	oldest, _, ok := idx.engineToRequestKeys.GetOldest()
+	require.True(t, ok)
+	require.Equal(t, BlockHash(2), oldest)
 }

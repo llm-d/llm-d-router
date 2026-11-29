@@ -411,18 +411,36 @@ func (m *InMemoryIndex) promoteReadKeys(keys []BlockHash) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	m.data.Promote(keys)
-	for _, key := range keys {
+	var scratch [16]BlockHash
+	engineKeys := m.collectPromotionEngineKeys(keys, scratch[:0])
+	for _, engine := range slices.Backward(engineKeys) {
+		m.engineToRequestKeys.Get(engine)
+	}
+}
+
+// collectPromotionEngineKeys returns unique mappings in reverse promotion order.
+// Visiting the request keys backwards retains each engine's last occurrence.
+func (m *InMemoryIndex) collectPromotionEngineKeys(keys, dst []BlockHash) []BlockHash {
+	seen := sets.New[BlockHash]()
+	appendOnce := func(engine BlockHash) {
+		if !seen.Has(engine) {
+			seen.Insert(engine)
+			dst = append(dst, engine)
+		}
+	}
+	for _, key := range slices.Backward(keys) {
 		for _, engines := range m.owners[key] {
 			for engine := range engines {
-				m.engineToRequestKeys.Get(engine)
 				for peer := range m.constituents[engine] {
 					if peer != engine {
-						m.engineToRequestKeys.Get(peer)
+						appendOnce(peer)
 					}
 				}
+				appendOnce(engine)
 			}
 		}
 	}
+	return dst
 }
 
 // Add adds a set of engineKeys/requestKeys and their associated pod entries to the index backend.
@@ -463,8 +481,9 @@ func (m *InMemoryIndex) AddByEngineKeys(ctx context.Context, engineKeys []BlockH
 	var requestKeys []BlockHash
 	pending := make(map[BlockHash]sets.Set[BlockHash])
 	for _, key := range engineKeys {
+		group := m.constituents[key]
 		complete := true
-		for peer := range m.constituents[key] {
+		for peer := range group {
 			if !m.engineToRequestKeys.Contains(peer) {
 				complete = false
 				break
@@ -474,7 +493,7 @@ func (m *InMemoryIndex) AddByEngineKeys(ctx context.Context, engineKeys []BlockH
 			continue
 		}
 		mappedKeys, found := m.engineToRequestKeys.Get(key)
-		if !found {
+		if !found || len(mappedKeys) == 0 || mappedKeys[len(mappedKeys)-1] == EmptyBlockHash {
 			continue
 		}
 		for _, requestKey := range mappedKeys {
@@ -485,6 +504,10 @@ func (m *InMemoryIndex) AddByEngineKeys(ctx context.Context, engineKeys []BlockH
 				pending[requestKey] = sets.New[BlockHash]()
 			}
 			pending[requestKey].Insert(key)
+			// A boundary names the canonical block, but any constituent can invalidate it.
+			for peer := range group {
+				pending[requestKey].Insert(peer)
+			}
 			if !seen.Has(requestKey) {
 				seen.Insert(requestKey)
 				requestKeys = append(requestKeys, requestKey)
