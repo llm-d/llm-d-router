@@ -96,7 +96,13 @@ func podsInDeploymentsReady(nsName string, objects []string) {
 			err := testConfig.K8sClient.Get(testConfig.Context,
 				types.NamespacedName{Namespace: nsName, Name: deploymentName}, &deployment)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
+			if err != nil {
+				return
+			}
 			g.Expect(deployment.Spec.Replicas).NotTo(gomega.BeNil())
+			if deployment.Spec.Replicas == nil {
+				return
+			}
 			g.Expect(deployment.Status.Replicas).To(gomega.Equal(*deployment.Spec.Replicas),
 				"deployment %q status: %#v", deploymentName, deployment.Status)
 			g.Expect(deployment.Status.ReadyReplicas).To(gomega.Equal(deployment.Status.Replicas),
