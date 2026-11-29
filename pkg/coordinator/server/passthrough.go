@@ -122,13 +122,13 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 				if vals := pr.In.Header.Values("X-Forwarded-For"); len(vals) > 0 {
 					pr.Out.Header["X-Forwarded-For"] = slices.Clone(vals)
 				}
+			}
 
-				if clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
-					if prior := pr.Out.Header["X-Forwarded-For"]; len(prior) > 0 {
-						clientIP = strings.Join(prior, ", ") + ", " + clientIP
-					}
-					pr.Out.Header.Set("X-Forwarded-For", clientIP)
+			if clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
+				if prior := pr.Out.Header["X-Forwarded-For"]; len(prior) > 0 {
+					clientIP = strings.Join(prior, ", ") + ", " + clientIP
 				}
+				pr.Out.Header.Set("X-Forwarded-For", clientIP)
 			}
 
 			for _, h := range forwardedHeaderKeys {

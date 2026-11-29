@@ -641,7 +641,7 @@ func TestPassthrough_ConnectionHeaderDropsNominatedForwardingHeadersAndKeepsVali
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 
-	req.Header.Set("Connection", "forwarded, x-forwarded-for, x-forwarded-host, x-forwarded-proto, x-llm-d-epp-profile")
+	req.Header.Set("Connection", "forwarded, x-forwarded-for, x-forwarded-host, x-forwarded-proto, x-llm-d-epp-profile, x-request-id")
 	req.Header.Set("Forwarded", "for=10.0.0.1;proto=https")
 	req.Header.Set("X-Forwarded-For", "10.0.0.1")
 	req.Header.Set("X-Forwarded-Host", "api.example.com")
