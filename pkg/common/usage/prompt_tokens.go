@@ -22,10 +22,10 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
-// Count reads a JSON-decoded token count. A count a non-conforming provider
-// emits as a string is converted to json.Number first; a value
-// NonNegativeInt rejects reads as absent rather than an error, so a
-// malformed count does not fail the response.
+// Count reads a JSON-decoded token count. A string count is converted to
+// json.Number; NonNegativeInt validates it and rejects negatives,
+// non-integers, and out-of-range values, which Count translates to ok=false,
+// so a malformed count does not fail the response.
 func Count(value any) (int, bool) {
 	if s, ok := value.(string); ok {
 		value = json.Number(s)
@@ -75,6 +75,7 @@ func PromptTokens(block any) (int, bool) {
 	if !ok {
 		return 0, false
 	}
+	// Cache buckets are best-effort; a malformed bucket counts as zero.
 	read, _ := Count(fields[reqcommon.FieldCacheReadInputTokens])
 	created, _ := Count(fields[reqcommon.FieldCacheCreationInputTokens])
 	return n + read + created, true
