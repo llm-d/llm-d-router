@@ -38,7 +38,7 @@ func TestCacheClassMetricsOnHandle(t *testing.T) {
 	resetCacheClassMetrics()
 	t.Cleanup(resetCacheClassMetrics)
 
-	const name = "cache-class-metrics"
+	const name = cacheClassMetricsName
 	p, err := newDataProducer(t.Context(), name, classifyConfig(), classifyHandle(t))
 	require.NoError(t, err)
 	require.NoError(t, p.recordTokenBackend(map[string]string{"backend": tokenproducer.BackendEstimate}))
@@ -49,9 +49,9 @@ func TestCacheClassMetricsOnHandle(t *testing.T) {
 
 	cold := chatRequest("m", strings.Repeat("abcd", 5000), "s")
 	require.NoError(t, p.header.RequestHeader(t.Context(), cold))
-	assert.Equal(t, float64(1), classCount(name, cacheClassUnready))
-	assert.Equal(t, float64(0), classCount(name, cacheClassMiss))
-	assert.Equal(t, float64(0), classCount(name, cacheClassHit))
+	assert.Equal(t, float64(1), classCount(cacheClassUnready))
+	assert.Equal(t, float64(0), classCount(cacheClassMiss))
+	assert.Equal(t, float64(0), classCount(cacheClassHit))
 
 	endpoint := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-metrics"}},
@@ -69,8 +69,8 @@ func TestCacheClassMetricsOnHandle(t *testing.T) {
 	require.NoError(t, p.Produce(t.Context(), admitted, endpoints))
 	miss := chatRequest("m", strings.Repeat("bbbb", 5000), "s")
 	require.NoError(t, p.header.RequestHeader(t.Context(), miss))
-	assert.Equal(t, float64(1), classCount(name, cacheClassMiss))
-	assert.Equal(t, float64(1), classCount(name, cacheClassUnready))
+	assert.Equal(t, float64(1), classCount(cacheClassMiss))
+	assert.Equal(t, float64(1), classCount(cacheClassUnready))
 	ratio, err := getHistogram(cacheClassMatchRatio, name, ApproxPrefixCachePluginType)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(1), ratio.GetSampleCount())
@@ -106,8 +106,10 @@ func TestCacheClassMetricsOnHandle(t *testing.T) {
 	assert.InDelta(t, 1, engine.GetSampleSum(), 0.001)
 }
 
-func classCount(name, class string) float64 {
-	return testutil.ToFloat64(cacheClassRequests.WithLabelValues(name, ApproxPrefixCachePluginType, class))
+const cacheClassMetricsName = "cache-class-metrics"
+
+func classCount(class string) float64 {
+	return testutil.ToFloat64(cacheClassRequests.WithLabelValues(cacheClassMetricsName, ApproxPrefixCachePluginType, class))
 }
 
 func hasFamily(g prometheus.Gatherer, name string) error {
