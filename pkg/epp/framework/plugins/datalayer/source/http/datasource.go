@@ -48,6 +48,9 @@ import (
 
 var ErrExtractorTypeMismatch = errors.New("extractor type mismatch")
 
+// MaxResponseBytes is the read limit for models and metrics response parsers.
+const MaxResponseBytes = 8 << 20 // 8 MiB
+
 // defaultStepTimeout bounds each Poll and each Extract independently so a slow
 // extractor cannot starve sibling extractors of their tick budget.
 const defaultStepTimeout = time.Second

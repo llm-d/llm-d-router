@@ -56,13 +56,13 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return k, nil
 }
 
-// A response larger than the cap is read only up to maxResponseBytes.
+// A response larger than the cap is read only up to sourcehttp.MaxResponseBytes.
 func TestParseBoundedMetricsCapsResponse(t *testing.T) {
-	cr := &countingReader{n: maxResponseBytes + 4096}
+	cr := &countingReader{n: sourcehttp.MaxResponseBytes + 4096}
 	parse, _ := newMetricsParser(nil)
 	_, err := parse(cr)
 	require.NoError(t, err)
-	require.LessOrEqual(t, cr.read, maxResponseBytes, "must not read past the cap")
+	require.LessOrEqual(t, cr.read, sourcehttp.MaxResponseBytes, "must not read past the cap")
 }
 
 // The pod metrics source applies the same cap as the multicluster source: a
@@ -71,7 +71,7 @@ func TestParseBoundedMetricsCapsResponse(t *testing.T) {
 // the parser.
 func TestPodMetricsSourceCapsResponse(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.Copy(w, &countingReader{n: maxResponseBytes})
+		_, _ = io.Copy(w, &countingReader{n: sourcehttp.MaxResponseBytes})
 		_, _ = w.Write([]byte("not a metrics line {{{\n"))
 	}))
 	defer srv.Close()
