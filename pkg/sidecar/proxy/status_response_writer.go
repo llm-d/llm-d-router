@@ -330,15 +330,17 @@ func (w *deferredCommitWriter) commit(dst http.ResponseWriter) bool {
 // abort discards buffered output and drops all future writes. It is a no-op
 // once decode's response has been relayed to the client, which the
 // concurrent-dispatch decode abort path reaches: the response is already on the
-// wire, so the caller tears the connection down instead.
-func (w *deferredCommitWriter) abort() {
+// wire, so the caller tears the connection down instead. It returns whether
+// this call discarded the response.
+func (w *deferredCommitWriter) abort() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.headerFlushed {
-		return
+	if w.headerFlushed || w.aborted {
+		return false
 	}
 	w.aborted = true
 	w.buffer.Reset()
+	return true
 }
 
 // failed reports whether decode's response carried an error status or could
