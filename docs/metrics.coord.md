@@ -169,7 +169,7 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 
 #### `force_stream_buffered_bytes` (Gauge)
 *   **Labels:** `step` (`decode` or `conditional-decode`)
-*   **Description:** Bytes currently reserved against the shared `force_stream_buffer_size` budget by in-flight forced requests of each step. Both steps reserve from one budget, so the sum over `step` is what the budget bounds. A request reserves for its generated reply and, on the Responses API, also its own body size, since the reply echoes the request fields. It returns to 0 when no forced request is in flight. It counts wire bytes, not process memory.
+*   **Description:** Bytes currently reserved against the shared `force_stream_buffer_size` budget by in-flight forced requests of each step. Both steps reserve from one budget, so the sum over `step` is what the budget bounds. A request reserves for its generated reply and, on the Responses API, also its own body size, since the reply echoes the request fields. Under incremental delivery (`pipeline.force_stream_delivery: incremental`), a single-choice chat, completions or generate reply, or a Messages reply, holds one frame at a time and reserves that frame and its envelope instead. It returns to 0 when no forced request is in flight. It counts wire bytes, not process memory.
 
 ## Relationship to EPP metrics
 

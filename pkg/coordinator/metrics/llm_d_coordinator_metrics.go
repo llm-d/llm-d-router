@@ -212,7 +212,7 @@ var (
 				"Total number of force-stream candidate requests by model, step and outcome: "+
 					"forced (reassembled from a streamed upstream into one reply and written to the client), "+
 					"fallback_budget (budget full), "+
-					"fallback_unbounded (the reply estimate exceeds the per-request cap: a declared token limit too large for it, or an n whose per-choice overhead alone exceeds it), "+
+					"fallback_unbounded (the reply estimate exceeds the per-request cap: a declared token limit too large for it, or an n whose per-choice overhead alone exceeds it; an incremental reply that holds one frame reserves that frame instead and is not refused this way), "+
 					"fallback_unsupported (declined before any upstream call: the request declares a field the reassembler drops, the engine would not serve it as a stream, "+
 					"or, on the decode step, the kv-sglang connector, whose decode server cannot recompute a prompt on fallback), "+
 					"fallback_lossy_frame (a streamed frame carried a field the reassembler drops, such as reasoning from a server-side parser, so the request is re-sent after one upstream attempt; "+

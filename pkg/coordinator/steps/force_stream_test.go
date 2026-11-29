@@ -3695,6 +3695,7 @@ func TestForceStreamIncremental_AbortsAfterCommit(t *testing.T) {
 		{"error_frame", sse(content, `{"error":{"message":"engine died","type":"server_error","code":500}}`, "[DONE]")},
 		{"lossy_frame", sse(content, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]}}]}`, "[DONE]")},
 		{"truncated", sse(content)},
+		{"frame_larger_than_hold", sse(content, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, strings.Repeat("x", forceStreamFrameBytes)), "[DONE]")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -3764,4 +3765,108 @@ func TestForceStreamIncremental_WritesBeforeUpstreamEnds(t *testing.T) {
 		`{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hello world","role":"assistant"},"finish_reason":"stop","stop_reason":null}],"id":"c","model":"m","object":"chat.completion"}`,
 		string(got)+string(rest))
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+}
+
+// TestForceStreamDelivery_Reservation reads the budget a forced request holds
+// while the upstream serves it. Buffered delivery reserves the reply estimate.
+// Incremental delivery of a single-choice or Messages reply holds one frame at a
+// time, so it reserves one frame and the fold state beside it, whatever the
+// token limit, and never more than the estimate; with several choices it holds
+// the later choices until the stream ends, so it reserves the estimate.
+func TestForceStreamDelivery_Reservation(t *testing.T) {
+	const frameHold = forceStreamFrameBytes + forceStreamBaseOverheadBytes + forceStreamPerChoiceOverheadBytes
+	chat := sse(
+		`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}`,
+		`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"[DONE]")
+	chatN2 := sse(
+		`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"A"}},{"index":1,"delta":{"role":"assistant","content":"B"}}]}`,
+		`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"stop"}]}`,
+		"[DONE]")
+	messages := sse(
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","usage":{"input_tokens":3,"output_tokens":0}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`,
+		`{"type":"message_stop"}`)
+	chatBody := func(extra map[string]any) map[string]any {
+		body := map[string]any{"model": "m", "stream": false, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+		for k, v := range extra {
+			body[k] = v
+		}
+		return body
+	}
+	for _, tc := range []struct {
+		name         string
+		delivery     forceStreamDelivery
+		path         string
+		body         map[string]any
+		stream       string
+		wantReserved int64
+		wantResult   string
+	}{
+		{"buffered_no_token_limit", forceStreamDeliveryBuffered, reqcommon.PathChatCompletions, chatBody(nil), chat,
+			defaultForceStreamMaxRequestBytes, coordmetrics.ForceStreamResultForced},
+		{"incremental_no_token_limit", forceStreamDeliveryIncremental, reqcommon.PathChatCompletions, chatBody(nil), chat,
+			frameHold, coordmetrics.ForceStreamResultForced},
+		{"incremental_small_token_limit", forceStreamDeliveryIncremental, reqcommon.PathChatCompletions, chatBody(map[string]any{"max_tokens": 16}), chat,
+			16*forceStreamBytesPerToken + forceStreamPerChoiceOverheadBytes + forceStreamBaseOverheadBytes, coordmetrics.ForceStreamResultForced},
+		{"buffered_large_token_limit", forceStreamDeliveryBuffered, reqcommon.PathChatCompletions, chatBody(map[string]any{"max_tokens": 100000}), chat,
+			0, coordmetrics.ForceStreamResultFallbackUnbounded},
+		{"incremental_large_token_limit", forceStreamDeliveryIncremental, reqcommon.PathChatCompletions, chatBody(map[string]any{"max_tokens": 100000}), chat,
+			frameHold, coordmetrics.ForceStreamResultForced},
+		{"incremental_messages", forceStreamDeliveryIncremental, reqcommon.PathMessages, chatBody(map[string]any{"max_tokens": 100000}), messages,
+			frameHold, coordmetrics.ForceStreamResultForced},
+		{"incremental_multiple_choices", forceStreamDeliveryIncremental, reqcommon.PathChatCompletions, chatBody(map[string]any{"max_tokens": 16, "n": 2}), chatN2,
+			2*(16*forceStreamBytesPerToken+forceStreamPerChoiceOverheadBytes) + forceStreamBaseOverheadBytes, coordmetrics.ForceStreamResultForced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			require.NoError(t, coordmetrics.Register(reg))
+			coordmetrics.Reset()
+			var reserved atomic.Int64
+			var seen atomic.Bool
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if byStep, err := forceStreamGaugeByStep(reg); err == nil && seen.CompareAndSwap(false, true) {
+					reserved.Store(int64(byStep[DecodeStepName]))
+				}
+				raw, _ := io.ReadAll(r.Body)
+				var body map[string]any
+				_ = json.Unmarshal(raw, &body)
+				if body["stream"] != true {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, deliveryPassthrough)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, tc.stream)
+			}))
+			t.Cleanup(upstream.Close)
+			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: upstream.URL}), map[string]any{})
+			require.NoError(t, err)
+			require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1GiB", "", string(tc.delivery)))
+
+			reqCtx := &pipeline.RequestContext{
+				RequestID: "req-reservation", OriginalPath: tc.path, Model: "m", Stream: false,
+				KVTransferParams: map[string]any{}, Body: tc.body, ResponseWriter: httptest.NewRecorder(),
+			}
+			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			require.Equal(t, tc.wantReserved, reserved.Load(), "bytes reserved while the upstream served the request")
+			require.InDelta(t, 1.0, forceStreamCount(t, reg, tc.wantResult), 1e-9)
+		})
+	}
+}
+
+// TestForceStreamIncremental_FrameLargerThanHold covers a frame past the one
+// frame an incremental reply reserves. Before the first content byte nothing is
+// written, so the request falls back as error_ceiling and the pass-through
+// serves it.
+func TestForceStreamIncremental_FrameLargerThanHold(t *testing.T) {
+	big := strings.Repeat("x", forceStreamFrameBytes+forceStreamBaseOverheadBytes+forceStreamPerChoiceOverheadBytes)
+	stream := sse(fmt.Sprintf(`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":%q}}]}`, big), "[DONE]")
+	outcome := runDelivery(t, forceStreamDeliveryIncremental, reqcommon.PathChatCompletions,
+		map[string]any{"model": "m", "stream": false, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}, stream)
+
+	require.Equal(t, map[string]float64{coordmetrics.ForceStreamResultErrorCeiling: 1}, outcome.results)
+	require.EqualValues(t, 2, outcome.calls, "the forced attempt, then the pass-through")
+	require.Equal(t, deliveryPassthrough, outcome.body)
 }

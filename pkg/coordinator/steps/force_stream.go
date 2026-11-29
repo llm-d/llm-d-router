@@ -80,6 +80,17 @@ const (
 	// forceStreamScanStartBytes is the SSE scanner's initial buffer size; it
 	// grows as needed toward the per-request frame cap.
 	forceStreamScanStartBytes = 64 << 10
+	// forceStreamFrameBytes bounds the frame an incremental reply that holds one
+	// frame at a time reserves for (see frameReservation). A streamed chunk
+	// carries a token delta of a few hundred bytes, so 16KiB covers chunks that
+	// batch many tokens; a frame past it fails the frame cap like an oversized
+	// frame on any shape.
+	forceStreamFrameBytes = 16 << 10
+	// forceStreamFrameScanStartBytes is the initial scanner buffer of an
+	// incremental reply that holds one frame, so a reply whose chunks stay small
+	// allocates no more than a chunk needs; the buffer grows toward the frame cap
+	// only for a larger frame.
+	forceStreamFrameScanStartBytes = 4 << 10
 )
 
 // errForceStreamCeiling marks a forced request aborted because its buffered
@@ -354,6 +365,37 @@ func (b *forceStreamBudget) estimateReservation(reqCtx *pipeline.RequestContext)
 	return int64(n)*perChoice + forceStreamBaseOverheadBytes, true
 }
 
+// holdsOneFrame reports whether an incremental reply of shape with n choices
+// writes its content as each frame folds, holding one frame at a time: a
+// single-choice chat, text, or generate reply, and a Messages reply. With several
+// choices the choices after the first are held until the stream ends, and a
+// Responses reply arrives whole in its terminal frame, so those reserve the
+// buffered estimate.
+func holdsOneFrame(shape sseShape, n int) bool {
+	switch shape {
+	case sseShapeMessages:
+		return true
+	case sseShapeChat, sseShapeText, sseShapeGenerate:
+		return n <= 1
+	default:
+		return false
+	}
+}
+
+// frameReservation is what an incremental reply that holds one frame reserves:
+// the frame, up to forceStreamFrameBytes, and the fold state kept beside it (the
+// reply envelope and usage block, and the streamed choice's overhead). The reply
+// never holds more than a buffered one would, so a smaller buffered estimate is
+// reserved instead, and the per-request cap bounds it like any reservation. The
+// reservation is also the reply's frame cap and ceiling (see maxFrameBytes).
+func (b *forceStreamBudget) frameReservation(estimate int64, estimated bool) int64 {
+	hold := int64(forceStreamFrameBytes + forceStreamBaseOverheadBytes + forceStreamPerChoiceOverheadBytes)
+	if estimated && estimate < hold {
+		hold = estimate
+	}
+	return min(hold, b.perRequestMax)
+}
+
 // responsesEchoBytes is the share of a forced request's reservation set aside for
 // the request fields the Responses terminal frame echoes back (tools,
 // instructions, schema): the forced body's size for the Responses shape, zero for
@@ -394,6 +436,12 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 		return coordmetrics.ForceStreamResultFallbackUnsupported, false, nil
 	}
 	generated, ok := budget.estimateReservation(reqCtx)
+	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
+	if delivery == forceStreamDeliveryIncremental && holdsOneFrame(shape, n) {
+		// The reply is written as each frame folds, so it holds one frame whatever
+		// its token limit.
+		generated, ok = budget.frameReservation(generated, ok), true
+	}
 	if !ok {
 		return coordmetrics.ForceStreamResultFallbackUnbounded, false, nil
 	}
@@ -766,7 +814,11 @@ func initialScanBuf(frameCap int) int {
 func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, echoBytes int64, onFrame func() error) error {
 	scanner := bufio.NewScanner(r)
 	frameCap := maxFrameBytes(reassembler.shape, generated, echoBytes)
-	scanner.Buffer(make([]byte, 0, initialScanBuf(frameCap)), frameCap)
+	start := initialScanBuf(frameCap)
+	if onFrame != nil && holdsOneFrame(reassembler.shape, reassembler.maxChoices) {
+		start = min(start, forceStreamFrameScanStartBytes)
+	}
+	scanner.Buffer(make([]byte, 0, start), frameCap)
 	sawDone := false
 	for scanner.Scan() {
 		payload, ok := reqcommon.SSEDataPayload(scanner.Bytes())

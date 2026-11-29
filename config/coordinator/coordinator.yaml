@@ -225,10 +225,16 @@ pipeline:
   # counted error_after_commit. A reply that ends before any content, and a
   # Responses reply, whose terminal event carries the whole reply, are
   # written as buffered delivery writes them. Both deliveries write the
-  # same bytes for a reply that fits its reservation and reserve the same
-  # budget. Content incremental delivery has written no longer counts
-  # toward the per-request reservation, so a longer reply keeps streaming
-  # where buffered delivery falls back, counted error_ceiling.
+  # same bytes for a reply within buffered delivery's estimate.
+  # A single-choice chat, completions or generate reply, or a Messages
+  # reply, is written as each frame folds and holds one frame at a time, so
+  # under incremental delivery it reserves one frame (up to 16KiB) and its
+  # envelope from the buffer, whatever its token limit, and is never
+  # refused as fallback_unbounded. A frame larger than that falls back
+  # before the commit and aborts the connection after it. A reply with
+  # several choices holds the later choices until the stream ends, and a
+  # Responses reply arrives in its terminal frame, so both reserve as
+  # buffered delivery does.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY
   # force_stream_delivery: buffered
 
