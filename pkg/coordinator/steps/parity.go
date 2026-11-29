@@ -140,10 +140,10 @@ func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, i
 }
 
 // applyForcedUsage does for a forced reply's usage block what
-// parityResponseWriter does for a pass-through reply's: it reports the block to
-// the parity check, then writes the prefill cache-hit count into it. A forced
-// reply is encoded from its fold, so its block is read and rewritten in place
-// before encoding.
+// parityResponseWriter does for a pass-through reply's, in the same order: the
+// parity check reads the block as the pod reported it, then the cached-token
+// count is overwritten with prefill's. A forced reply is encoded from its
+// fold, so its block is read and rewritten in place before encoding.
 func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block map[string]any) {
 	if block == nil {
 		return
