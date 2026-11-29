@@ -88,8 +88,8 @@ type Window struct {
 	sliceDur  time.Duration
 	slots     int
 	ring      []slice
-	epoch     int64            // epoch of the live slice, ring[epoch % len(ring)]
-	index     map[string]int32 // live slice only: id -> heap position
+	epoch     int64          // epoch of the live slice, ring[epoch % len(ring)]
+	index     map[string]int // live slice only: id -> heap position
 	merged    map[string]*mergedEntry
 	total     int64
 	evictions uint64
@@ -123,7 +123,7 @@ func New(cfg Config, origin time.Time) (*Window, error) {
 		sliceDur: cfg.Slice,
 		slots:    cfg.Slots,
 		ring:     ring,
-		index:    make(map[string]int32, cfg.Slots),
+		index:    make(map[string]int, cfg.Slots),
 		merged:   make(map[string]*mergedEntry),
 	}, nil
 }
@@ -145,7 +145,7 @@ func (w *Window) Add(now time.Time, id string, weight int64) {
 		sl := &live.slots[pos]
 		sl.count += weight
 		w.merged[sl.id].weight += weight
-		w.siftDown(live, int(pos))
+		w.siftDown(live, pos)
 		return
 	}
 
@@ -153,7 +153,7 @@ func (w *Window) Add(now time.Time, id string, weight int64) {
 		me := w.mergedEntryFor(id)
 		live.slots = append(live.slots, slot{id: me.id, count: weight})
 		me.weight += weight
-		w.index[me.id] = int32(len(live.slots) - 1)
+		w.index[me.id] = len(live.slots) - 1
 		w.siftUp(live, len(live.slots)-1)
 		return
 	}
@@ -244,11 +244,11 @@ func (w *Window) advance(now time.Time) {
 	}
 	if e-w.epoch >= int64(len(w.ring)) {
 		for i := range w.ring {
-			w.expire(i)
+			w.expire(int64(i))
 		}
 	} else {
 		for i := int64(1); i <= e-w.epoch; i++ {
-			w.expire(int((w.epoch + i) % int64(len(w.ring))))
+			w.expire((w.epoch + i) % int64(len(w.ring)))
 		}
 	}
 	// Every expired slice is reset, and the new live slice is always among them, so the index
@@ -258,7 +258,7 @@ func (w *Window) advance(now time.Time) {
 }
 
 // expire drops a ring slice from the merged view and resets it. The caller holds the lock.
-func (w *Window) expire(idx int) {
+func (w *Window) expire(idx int64) {
 	s := &w.ring[idx]
 	for _, sl := range s.slots {
 		w.unmerge(sl.id, sl.count, sl.err)
@@ -326,8 +326,8 @@ func (w *Window) siftDown(s *slice, i int) {
 
 func (w *Window) swap(s *slice, a, b int) {
 	s.slots[a], s.slots[b] = s.slots[b], s.slots[a]
-	w.index[s.slots[a].id] = int32(a)
-	w.index[s.slots[b].id] = int32(b)
+	w.index[s.slots[a].id] = a
+	w.index[s.slots[b].id] = b
 }
 
 // worseEntry reports whether a ranks below b in the snapshot order (heaviest first, ties by ID
