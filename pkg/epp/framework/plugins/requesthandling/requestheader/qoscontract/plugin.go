@@ -48,8 +48,6 @@ const (
 	ClassHeader = "x-llm-d-qos-class"
 	// ConcurrencyRemainingHeader reports the team's unused concurrency.
 	ConcurrencyRemainingHeader = "x-llm-d-qos-concurrency-remaining"
-	// RetryAfterHeader carries the seconds a rejected client should wait.
-	RetryAfterHeader = "retry-after"
 
 	defaultTeamID = "default"
 
@@ -430,7 +428,7 @@ func (p *Plugin) quotaError(team *teamState, class string, retryAfter time.Durat
 	headers := p.quotaHeaders(team)
 	headers[errcommon.RequestDroppedReasonHeaderKey] = string(errcommon.RequestDroppedReasonOverQuota)
 	headers[ClassHeader] = class
-	headers[RetryAfterHeader] = strconv.FormatInt(int64(math.Max(1, math.Ceil(retryAfter.Seconds()))), 10)
+	headers[errcommon.RetryAfterHeaderKey] = strconv.FormatInt(int64(math.Max(1, math.Ceil(retryAfter.Seconds()))), 10)
 	return errcommon.Error{
 		Code:    errcommon.ResourceExhausted,
 		Msg:     fmt.Sprintf("team %q: %s", team.cfg.ID, reason),

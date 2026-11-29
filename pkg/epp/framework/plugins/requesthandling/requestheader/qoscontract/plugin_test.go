@@ -405,7 +405,7 @@ func TestRequestHeader_LowestClassOverConcurrencyRejects(t *testing.T) {
 	e := requireCode(t, p.RequestHeader(t.Context(), newRequest("team-b", 10, 10)), errcommon.ResourceExhausted)
 	assert.Equal(t, string(errcommon.RequestDroppedReasonOverQuota), e.Headers[errcommon.RequestDroppedReasonHeaderKey])
 	assert.Equal(t, "batch", e.Headers[ClassHeader])
-	assert.Equal(t, "1", e.Headers[RetryAfterHeader])
+	assert.Equal(t, "1", e.Headers[errcommon.RetryAfterHeaderKey])
 	assert.Equal(t, "0", e.Headers[ConcurrencyRemainingHeader])
 
 	complete(p, first, 10, 10)
@@ -418,7 +418,7 @@ func TestRequestHeader_LowestClassOverDailyRejects(t *testing.T) {
 	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-d", 100, 100))) // 300
 	e := requireCode(t, p.RequestHeader(t.Context(), newRequest("team-d", 100, 100)), errcommon.ResourceExhausted)
 	assert.Equal(t, string(errcommon.RequestDroppedReasonOverQuota), e.Headers[errcommon.RequestDroppedReasonHeaderKey])
-	assert.Equal(t, "43200", e.Headers[RetryAfterHeader], "noon UTC waits 12h for the next day")
+	assert.Equal(t, "43200", e.Headers[errcommon.RetryAfterHeaderKey], "noon UTC waits 12h for the next day")
 
 	clock.t = clock.t.Add(12 * time.Hour)
 	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-d", 100, 100)), "the budget resets at the UTC day boundary")

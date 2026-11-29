@@ -121,7 +121,7 @@ func TestQoSContract(t *testing.T) {
 		require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, ir.GetStatus().GetCode())
 		reason, _ := immediateHeader(responses[0], errcommon.RequestDroppedReasonHeaderKey)
 		require.Equal(t, string(errcommon.RequestDroppedReasonOverQuota), reason)
-		retry, ok := immediateHeader(responses[0], qoscontract.RetryAfterHeader)
+		retry, ok := immediateHeader(responses[0], errcommon.RetryAfterHeaderKey)
 		require.True(t, ok)
 		require.NotEmpty(t, retry)
 	})
