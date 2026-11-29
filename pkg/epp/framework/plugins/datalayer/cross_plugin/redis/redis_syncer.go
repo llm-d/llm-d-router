@@ -183,7 +183,7 @@ func (s *RedisSyncer) coordKey(key fwkdl.StateKey, id string) string {
 
 // set publishes this replica's value and prepares the peer aggregate returned
 // by get.
-func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID string, value any, aggregate func([]any) any) error {
+func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID string, value any, aggregate func([]any) any, ttl time.Duration) error {
 	logger := ctrl.LoggerFrom(ctx)
 
 	data, err := crossreplica.EncodeValue(value)
@@ -194,8 +194,8 @@ func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID st
 	hashKey := s.hashKey(key, endpointID)
 	pipe := s.client.TxPipeline()
 	pipe.HSet(ctx, hashKey, s.replicaID, data)
-	pipe.HPExpire(ctx, hashKey, s.stateTTL, s.replicaID)
-	pipe.PExpire(ctx, hashKey, s.stateTTL)
+	pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
+	extendKeyExpiry(ctx, pipe, hashKey, ttl)
 	result := pipe.HGetAll(ctx, hashKey)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4 or newer with HPEXPIRE is required: %w", err)
@@ -273,7 +273,26 @@ func (s *RedisSyncer) peerVersion(sortedFields []string, raw map[string]string) 
 }
 
 func (s *RedisSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
-	return s.set(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate)
+	return s.set(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate, s.ttl(spec))
+}
+
+// ttl is the field and key expiry for spec. A spec can lengthen the syncer's
+// TTL but not shorten it, so its fields never expire between refreshes.
+func (s *RedisSyncer) ttl(spec fwkdl.CrossReplicaSpec) time.Duration {
+	return max(spec.StateTTL, s.stateTTL)
+}
+
+// extendKeyExpiry sets the hash key expiry to ttl when the key has none and
+// otherwise only extends it, so a replica with a shorter TTL never cuts the
+// fields of a replica with a longer one. GT alone cannot set an expiry on a
+// key without one, since Redis treats that as infinite. A replica that still
+// sets the key expiry with a plain PEXPIRE can shorten it; a later call here
+// extends it to at most that call's ttl.
+func extendKeyExpiry(ctx context.Context, pipe goredis.Pipeliner, hashKey string, ttl time.Duration) []goredis.Cmder {
+	return []goredis.Cmder{
+		pipe.Do(ctx, "pexpire", hashKey, ttl.Milliseconds(), "nx"),
+		pipe.Do(ctx, "pexpire", hashKey, ttl.Milliseconds(), "gt"),
+	}
 }
 
 func (s *RedisSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, timeout time.Duration) map[string]error {
@@ -323,6 +342,7 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 		return failures
 	}
 	logger := ctrl.LoggerFrom(ctx)
+	ttl := s.ttl(spec)
 
 	pipe := s.client.TxPipeline()
 	type publication struct {
@@ -341,12 +361,12 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 		}
 		hashKey := s.hashKey(spec.StateKey, endpointID)
 		hset := pipe.HSet(ctx, hashKey, s.replicaID, data)
-		hpexpire := pipe.HPExpire(ctx, hashKey, s.stateTTL, s.replicaID)
-		pexpire := pipe.PExpire(ctx, hashKey, s.stateTTL)
+		hpexpire := pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
+		commands := append([]goredis.Cmder{hset, hpexpire}, extendKeyExpiry(ctx, pipe, hashKey, ttl)...)
 		result := pipe.HGetAll(ctx, hashKey)
 		publications = append(publications, publication{
 			endpointID: endpointID, value: value,
-			commands: []goredis.Cmder{hset, hpexpire, pexpire, result}, result: result,
+			commands: append(commands, result), result: result,
 		})
 	}
 	if len(publications) == 0 {

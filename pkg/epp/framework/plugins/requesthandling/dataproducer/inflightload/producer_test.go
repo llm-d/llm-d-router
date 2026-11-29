@@ -1203,6 +1203,11 @@ func TestInFlightLoadProducer_LateResponseAfterReap(t *testing.T) {
 	require.Equal(t, int64(0), producer.tokenTracker.get(endpointID))
 }
 
+func TestCrossReplicaStateKeepsSyncerTTL(t *testing.T) {
+	require.Zero(t, newTestProducer(t).CrossReplicaState().StateTTL,
+		"dead in-flight load must expire with the syncer TTL")
+}
+
 // newTestProducerWithFastJanitor rebuilds the producer's PluginState with a
 // short staleness threshold and cleanup interval so tests can exercise the real
 // janitor goroutine.

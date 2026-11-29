@@ -163,4 +163,10 @@ type CrossReplicaSpec struct {
 	// attribute, so the plugin's local value is used as-is. The zero value
 	// (false) keeps synchronization enabled.
 	SyncDisabled bool
+
+	// StateTTL asks the syncer to keep this replica's published value for at
+	// least this long after its last successful Set or SetBatch. A syncer
+	// that supports it uses the larger of StateTTL and its own configured
+	// TTL; a syncer may ignore it. Zero keeps the syncer's TTL.
+	StateTTL time.Duration
 }
