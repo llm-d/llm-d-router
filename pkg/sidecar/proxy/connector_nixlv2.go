@@ -64,6 +64,15 @@ func newNIXLV2RequestID() (string, error) {
 	return id.String(), nil
 }
 
+// nixlRequestID returns the valid inbound x-request-id of a NIXLv2 request,
+// or a value from nixlRequestIDFn.
+func (s *Server) nixlRequestID(r *http.Request) (string, error) {
+	if id := r.Header.Get(reqcommon.RequestIDHeaderKey); reqcommon.ValidRequestID(id) {
+		return id, nil
+	}
+	return s.nixlRequestIDFn()
+}
+
 // nixlSerialLeg adapts one wire format (JSON or vLLM gRPC) to the serial NIXLv2 flow.
 type nixlSerialLeg interface {
 	report(ctx context.Context)
@@ -260,8 +269,7 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 	// Telemetry failure must not change routing or reject an inference request.
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 
-	// Generate unique request UUID
-	uuidStr, err := s.nixlRequestIDFn()
+	uuidStr, err := s.nixlRequestID(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		if err := errorBadGateway(w, r); err != nil {
@@ -315,7 +323,7 @@ func (s *Server) runNIXLV2Serial(
 
 	preq := r.Clone(pCtx)
 	setPrefillDPRank(preq)
-	preq.Header.Add(reqcommon.RequestIDHeaderKey, uuidStr)
+	preq.Header.Set(reqcommon.RequestIDHeaderKey, uuidStr)
 
 	// KV metadata uses global ranks; HTTP dispatch uses pod-local ranks.
 	globalDPRank, localDPRank := pickDPRanks(
@@ -437,7 +445,7 @@ retryLoop:
 	decodeStart := time.Now()
 
 	dreq := r.Clone(dCtx)
-	dreq.Header.Add(reqcommon.RequestIDHeaderKey, uuidStr)
+	dreq.Header.Set(reqcommon.RequestIDHeaderKey, uuidStr)
 
 	decodeLocalRank, err := s.prepareNIXLV2SerialDecodeKVParams(ctx, logger, pKVTransferParams, uuidStr, prefillPodHostPort, globalDPRank, localDPRank)
 	if err != nil {

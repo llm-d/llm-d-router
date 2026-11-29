@@ -964,9 +964,13 @@ func TestECEPDDecodeBody(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			prefillBodies := make(chan []byte, 4)
 			decodeBodies := make(chan []byte, 4)
+			prefillIDs := make(chan []string, 4)
+			decodeIDs := make(chan []string, 4)
+			encoderIDs := make(chan string, 4)
 
-			recorder := func(out chan<- []byte, resp string) http.HandlerFunc {
+			recorder := func(out chan<- []byte, ids chan<- []string, resp string) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
+					ids <- r.Header.Values(reqcommon.RequestIDHeaderKey)
 					buf, _ := io.ReadAll(r.Body)
 					out <- buf
 					w.Header().Set("Content-Type", "application/json")
@@ -975,16 +979,17 @@ func TestECEPDDecodeBody(t *testing.T) {
 				}
 			}
 
-			encoderBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			encoderBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				encoderIDs <- r.Header.Get(reqcommon.RequestIDHeaderKey)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":""}}],"ec_transfer_params":{"hash-0":{"peer_host":"10.0.0.1"}}}`))
 			}))
 			defer encoderBackend.Close()
-			prefillBackend := httptest.NewServer(recorder(prefillBodies,
+			prefillBackend := httptest.NewServer(recorder(prefillBodies, prefillIDs,
 				`{"choices":[],"kv_transfer_params":{"do_remote_prefill":true}}`))
 			defer prefillBackend.Close()
-			decodeBackend := httptest.NewServer(recorder(decodeBodies, `{"choices":[]}`))
+			decodeBackend := httptest.NewServer(recorder(decodeBodies, decodeIDs, `{"choices":[]}`))
 			defer decodeBackend.Close()
 
 			encoderURL, err := url.Parse(encoderBackend.URL)
@@ -1007,6 +1012,7 @@ func TestECEPDDecodeBody(t *testing.T) {
 
 			reqBody, _ := json.Marshal(userMessageRequest(imageURLItem("https://example.com/img.jpg")))
 			httpReq := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, io.NopCloser(bytes.NewReader(reqBody)))
+			httpReq.Header.Set(reqcommon.RequestIDHeaderKey, testInboundRequestID)
 			rw := httptest.NewRecorder()
 
 			srv.handleECNIXL(rw, httpReq, prefillHost, []string{encoderURL.Host}, p2pRouting{}, reqcommon.APITypeChatCompletions)
@@ -1031,6 +1037,14 @@ func TestECEPDDecodeBody(t *testing.T) {
 				assertEC("prefill", prefillBodies, tc.wantPrefillEC)
 			}
 			assertEC("decode", decodeBodies, tc.wantDecodeEC)
+
+			// The inbound x-request-id is the sidecar's ID on every stage. Encoder
+			// sub-requests add "-enc-N", and each engine request carries it once.
+			assert.Equal(t, testInboundRequestID+"-enc-0", <-encoderIDs, "encoder x-request-id")
+			if tc.prefillEndpoint {
+				assert.Equal(t, []string{testInboundRequestID}, <-prefillIDs, "prefill x-request-id values")
+			}
+			assert.Equal(t, []string{testInboundRequestID}, <-decodeIDs, "decode x-request-id values")
 		})
 	}
 }
