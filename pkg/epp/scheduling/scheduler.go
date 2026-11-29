@@ -155,12 +155,23 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	// errcommon.Error raised inside a profile run (e.g. filters draining the
 	// candidate set) stays reachable via errors.As in the caller.
 	if err != nil && len(profileRunErrors) > 0 {
+		// The handler does not say which failed profile failed the request.
+		// The request counts as saturated only when every failed profile was
+		// drained by a saturation filter.
+		// A failed profile that the handler tolerates, such as an optional
+		// encode profile, therefore keeps a saturated profile at 503.
+		allSaturated := true
+		for _, profileErr := range profileRunErrors {
+			allSaturated = allSaturated && errors.Is(profileErr, fwksched.ErrSaturated)
+		}
 		errs := make([]error, 0, len(profileRunErrors)+1)
 		errs = append(errs, err)
 		// Sorted so error composition, and therefore errors.As selection when
 		// profiles fail with different typed codes, is deterministic.
 		for _, name := range slices.Sorted(maps.Keys(profileRunErrors)) {
-			errs = append(errs, profileRunErrors[name])
+			if allSaturated || !errors.Is(profileRunErrors[name], fwksched.ErrSaturated) {
+				errs = append(errs, profileRunErrors[name])
+			}
 		}
 		err = errors.Join(errs...)
 	}

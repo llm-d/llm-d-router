@@ -139,8 +139,15 @@ func (p *SchedulerProfile) String() string {
 // Run runs a SchedulerProfile. It invokes all the SchedulerProfile plugins for the given request in this
 // order - Filters, Scorers, Picker. After completing all, it returns the result.
 func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
-	endpoints := p.runFilterPlugins(ctx, request, candidateEndpoints)
+	endpoints, drainedBy := p.runFilterPlugins(ctx, request, candidateEndpoints)
 	if len(endpoints) == 0 {
+		if _, ok := drainedBy.(fwksched.SaturationFilter); ok {
+			return nil, fmt.Errorf("%w: %w", fwksched.ErrSaturated, errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Msg:     "no candidate endpoint can accept the request within its capacity limit",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			})
+		}
 		return nil, errcommon.Error{
 			Code:    errcommon.ServiceUnavailable,
 			Msg:     "no endpoints available for the given request",
@@ -155,9 +162,12 @@ func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceR
 	return result, nil
 }
 
-func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+// runFilterPlugins returns the endpoints left by the filters and, when none are
+// left, the filter that removed the last of them.
+func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, fwksched.Filter) {
 	logger := log.FromContext(ctx)
 	filteredEndpoints := endpoints
+	var drainedBy fwksched.Filter
 	debug := logger.V(logutil.DEBUG)
 	debugEnabled := debug.Enabled()
 	verbose := logger.V(logutil.VERBOSE)
@@ -201,6 +211,9 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksch
 			debug.Info("Completed running filter plugin successfully", "plugin", typedName, "endpoints", filteredEndpoints)
 		}
 		if len(filteredEndpoints) == 0 {
+			if candidates > 0 {
+				drainedBy = filter
+			}
 			if verboseEnabled {
 				verbose.Info("Filter eliminated all endpoints", "plugin", typedName, "endpointsBefore", len(endpoints))
 			}
@@ -214,7 +227,7 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksch
 		verbose.Info("Completed running filter plugins", "remainingEndpoints", len(filteredEndpoints))
 	}
 
-	return filteredEndpoints
+	return filteredEndpoints, drainedBy
 }
 
 func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
