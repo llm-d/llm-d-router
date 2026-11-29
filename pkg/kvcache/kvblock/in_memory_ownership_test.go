@@ -260,7 +260,9 @@ func TestEngineOwnershipPromotionDeduplicatesConstituents(t *testing.T) {
 			previousGets += len(idx.constituents[engine])
 		}
 	}
-	got := idx.collectPromotionEngineKeys([]BlockHash{11}, nil)
+	buf := &promotionBuffer{seen: make(map[BlockHash]struct{})}
+	idx.collectPromotionEngineKeys([]BlockHash{11}, buf)
+	got := buf.order
 	require.Equal(t, 128, previousGets)
 	require.ElementsMatch(t, []BlockHash{1, 2, 3, 4}, got)
 	t.Logf("engine mapping promotions: %d -> %d", previousGets, len(got))
@@ -277,4 +279,24 @@ func TestEngineOwnershipPromotionKeepsLastRequestOccurrence(t *testing.T) {
 	oldest, _, ok := idx.engineToRequestKeys.GetOldest()
 	require.True(t, ok)
 	require.Equal(t, BlockHash(2), oldest)
+}
+
+func TestPromotionBufferReuseBound(t *testing.T) {
+	buf := &promotionBuffer{
+		seen:  map[BlockHash]struct{}{1: {}},
+		order: []BlockHash{1},
+	}
+	require.True(t, buf.reusable())
+	buf.reset()
+	require.Empty(t, buf.seen)
+	require.Empty(t, buf.order)
+	require.Equal(t, 1, cap(buf.order))
+
+	buf.order = make([]BlockHash, 0, maxPooledPromotionKeys+1)
+	require.False(t, buf.reusable())
+	buf.order = nil
+	for i := range maxPooledPromotionKeys + 1 {
+		buf.seen[BlockHash(i)] = struct{}{}
+	}
+	require.False(t, buf.reusable())
 }

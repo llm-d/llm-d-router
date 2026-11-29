@@ -403,29 +403,57 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	return podsPerKey, nil
 }
 
+// Bound the temporary storage retained after unusually long reads.
+const maxPooledPromotionKeys = 1024
+
+type promotionBuffer struct {
+	seen  map[BlockHash]struct{}
+	order []BlockHash
+}
+
+var promotionBuffers = sync.Pool{
+	New: func() any {
+		return &promotionBuffer{seen: make(map[BlockHash]struct{})}
+	},
+}
+
+func (b *promotionBuffer) reset() {
+	clear(b.seen)
+	b.order = b.order[:0]
+}
+
+func (b *promotionBuffer) reusable() bool {
+	return cap(b.order) <= maxPooledPromotionKeys && len(b.seen) <= maxPooledPromotionKeys
+}
+
 // A read refreshes the mappings needed to keep its resident entries evictable.
 func (m *InMemoryIndex) promoteReadKeys(keys []BlockHash) {
 	if len(keys) == 0 {
 		return
 	}
+	buf := promotionBuffers.Get().(*promotionBuffer)
+	buf.reset()
+	defer func() {
+		if buf.reusable() {
+			promotionBuffers.Put(buf)
+		}
+	}()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	m.data.Promote(keys)
-	var scratch [16]BlockHash
-	engineKeys := m.collectPromotionEngineKeys(keys, scratch[:0])
-	for _, engine := range slices.Backward(engineKeys) {
+	m.collectPromotionEngineKeys(keys, buf)
+	for _, engine := range slices.Backward(buf.order) {
 		m.engineToRequestKeys.Get(engine)
 	}
 }
 
-// collectPromotionEngineKeys returns unique mappings in reverse promotion order.
-// Visiting the request keys backwards retains each engine's last occurrence.
-func (m *InMemoryIndex) collectPromotionEngineKeys(keys, dst []BlockHash) []BlockHash {
-	seen := sets.New[BlockHash]()
+// collectPromotionEngineKeys collects unique mappings in reverse promotion order.
+// The caller holds m.mu; walking backwards retains each engine's last occurrence.
+func (m *InMemoryIndex) collectPromotionEngineKeys(keys []BlockHash, buf *promotionBuffer) {
 	appendOnce := func(engine BlockHash) {
-		if !seen.Has(engine) {
-			seen.Insert(engine)
-			dst = append(dst, engine)
+		if _, found := buf.seen[engine]; !found {
+			buf.seen[engine] = struct{}{}
+			buf.order = append(buf.order, engine)
 		}
 	}
 	for _, key := range slices.Backward(keys) {
@@ -440,7 +468,6 @@ func (m *InMemoryIndex) collectPromotionEngineKeys(keys, dst []BlockHash) []Bloc
 			}
 		}
 	}
-	return dst
 }
 
 // Add adds a set of engineKeys/requestKeys and their associated pod entries to the index backend.
