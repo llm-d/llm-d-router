@@ -613,7 +613,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		total += len(hashes)
 	}
 	matchLen := state.PrefixCacheServers[ServerID(targetEndpoint.GetMetadata().ID)]
-	blockSize := p.GetBlockSize(primaryProfileResult.TargetEndpoints)
+	blockSize := state.BlockSize
 	recordPrefixCacheMatch(p.typedName.Name, p.typedName.Type, matchLen*blockSize*fwkrequest.BytesPerToken, total*blockSize*fwkrequest.BytesPerToken)
 	if request.Body != nil {
 		predictionProfile, role := prefixmetrics.PredictionTarget(schedulingResult)
