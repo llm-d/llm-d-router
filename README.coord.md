@@ -102,7 +102,7 @@ make -f Makefile.coord.mk test-e2e-coordinator-3epp   # 3-EPP
 
 **Running the tests in parallel**
 
-The end to end tests run as parallel spec groups. Each process gets its own namespace and its own gateway NodePort, so the groups do not interfere with each other. One vllm-render deployment is shared by every process and lives in the base namespace. `E2E_NUM_PROCS`, `NAMESPACE`, and `E2E_GATEWAY_PORT` in the variables table control the group count and the per-process names and ports. To run the suite serially:
+The end to end tests run as parallel spec groups. Each process gets its own gateway NodePort and its own namespaces, so the groups do not interfere with each other. One vllm-render deployment is shared by every process and lives in the base namespace. `E2E_NUM_PROCS`, `NAMESPACE`, and `E2E_GATEWAY_PORT` in the variables table control the group count and the per-process names and ports. To run the suite serially:
 
 ```bash
 E2E_NUM_PROCS=1 make -f Makefile.coord.mk test-e2e-coordinator
@@ -111,7 +111,6 @@ E2E_NUM_PROCS=1 make -f Makefile.coord.mk test-e2e-coordinator
 **Keeping the cluster on failure**
 
 Set `E2E_KEEP_CLUSTER_ON_FAILURE=true` to preserve the cluster when any test fails. This is useful for inspecting pod logs, events, or cluster state after a failure.
-
 ```bash
 E2E_KEEP_CLUSTER_ON_FAILURE=true make -f Makefile.coord.mk test-e2e-coordinator
 ```
@@ -151,7 +150,7 @@ kubectl --context kind-e2e-coordinator-tests get pods
 | `VLLM_RENDER_PORT` | `8082` | Port the vllm-render service listens on |
 | `COORDINATOR_IMAGE` | _(empty)_ | Coordinator image loaded into the Kind cluster |
 | `MODEL_NAME` | `Qwen/Qwen3-VL-2B-Instruct` | Model name used by the test pools |
-| `NAMESPACE` | `e2e-coordinator` in parallel, `default` when `E2E_NUM_PROCS=1` | Base namespace for test resources. In parallel runs each process uses `<base>-N` |
+| `NAMESPACE` | `e2e-coordinator` in parallel, `default` when `E2E_NUM_PROCS=1` | Base namespace for test resources. By default each spec group gets its own namespace: `<base>-N-M` in parallel runs (process `N`, group `M`), `<base>-M` serially. When `NAMESPACE` is set, the groups share `<base>-N` per process, or `<base>` serially |
 | `K8S_CONTEXT` | _(empty)_ | Use an existing cluster context instead of creating a Kind cluster |
 | `READY_TIMEOUT` | `10m` | How long to wait for resources to become ready. The shared test helpers in `test/utils` read the same variable with a `3m` default, so an unset value gives the coordinator suite `10m` and helper waits such as namespace deletion `3m` |
 | `E2E_EPP_TOPOLOGY` | `single` | EPP topology: `single` (one EPP + one pool) or `3epp` (per-role EPP + pool). `test-e2e-coordinator-3epp` sets `3epp` |

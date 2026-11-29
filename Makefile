@@ -185,6 +185,9 @@ sidecar_TEST_PACKAGES = ./pkg/sidecar/...
 # The EPP harness is excluded: it is envtest-driven and exercised (though not
 # measured) by make test-integration-hermetic, so unit coverage would report 0%.
 framework_TEST_PACKAGES = $$(go list ./test/framework/... | grep -vE '/test/framework/epp/harness($$|/)' | tr '\n' ' ')
+# Separate from framework so the mostly Ginkgo-driven package does not move
+# that component's coverage.
+testutils_TEST_PACKAGES = ./test/utils/...
 
 # Internal variables for generic targets
 epp_IMAGE = $(EPP_IMAGE)
@@ -303,7 +306,7 @@ lint-security: image-build-builder ## Run security linters and write gosec.sarif
 test: test-unit test-e2e ## Run all tests (unit and e2e)
 
 .PHONY: test-unit
-test-unit: test-unit-epp test-unit-sidecar test-unit-framework ## Run unit tests
+test-unit: test-unit-epp test-unit-sidecar test-unit-framework test-unit-testutils ## Run unit tests
 
 .PHONY: test-unit-%
 test-unit-%: image-build-builder
