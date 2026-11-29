@@ -20,9 +20,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -97,6 +99,15 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
+var forwardedHeaderKeys = []struct {
+	canonical string
+	lower     string
+}{
+	{canonical: "Forwarded", lower: "forwarded"},
+	{canonical: "X-Forwarded-Host", lower: "x-forwarded-host"},
+	{canonical: "X-Forwarded-Proto", lower: "x-forwarded-proto"},
+}
+
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
 // The rewrite routes the outbound scheme/host to the gateway, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
@@ -106,23 +117,25 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			inClone := pr.In.Header.Clone()
-			pipeline.StripHopByHopHeaders(inClone)
-			priorXFF := inClone["X-Forwarded-For"]
+			nominated := pipeline.ConnectionTokens(pr.In.Header)
+			if !nominated["x-forwarded-for"] {
+				if vals := pr.In.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+					pr.Out.Header["X-Forwarded-For"] = slices.Clone(vals)
+				}
 
-			if len(priorXFF) > 0 {
-				pr.Out.Header["X-Forwarded-For"] = priorXFF
+				if clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
+					if prior := pr.Out.Header["X-Forwarded-For"]; len(prior) > 0 {
+						clientIP = strings.Join(prior, ", ") + ", " + clientIP
+					}
+					pr.Out.Header.Set("X-Forwarded-For", clientIP)
+				}
 			}
 
-			pr.SetXForwarded()
-
-			if len(priorXFF) > 0 && pr.Out.Header.Get("X-Forwarded-For") == "" {
-				pr.Out.Header.Set("X-Forwarded-For", strings.Join(priorXFF, ", "))
-			}
-
-			for _, h := range []string{"Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"} {
-				if vals := inClone.Values(h); len(vals) > 0 {
-					pr.Out.Header[h] = vals
+			for _, h := range forwardedHeaderKeys {
+				if !nominated[h.lower] {
+					if vals := pr.In.Header.Values(h.canonical); len(vals) > 0 {
+						pr.Out.Header[h.canonical] = slices.Clone(vals)
+					}
 				}
 			}
 

@@ -17,6 +17,7 @@ limitations under the License.
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,7 @@ import (
 	"github.com/stretchr/testify/require"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -687,6 +689,52 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	if got := step.captured.OriginalHeaders.Get("x-user-data"); got != "keep-me" {
 		t.Fatalf("unrelated headers must pass through, got %q", got)
 	}
+}
+
+func TestHandleInference_StripsConnectionNominatedHeaders(t *testing.T) {
+	step := &capturingStep{}
+	p := pipeline.New([]pipeline.Step{step})
+	srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Connection", "x-hop-secret, keep-alive")
+	req.Header.Set("Proxy-Connection", "keep-alive")
+	req.Header.Set("X-Hop-Secret", "secret")
+	req.Header.Set("X-Keep", "keep-me")
+
+	rec := httptest.NewRecorder()
+	srv.handleInference(rec, req)
+
+	require.NotNil(t, step.captured)
+	for _, dropped := range []string{"Connection", "Proxy-Connection", "X-Hop-Secret"} {
+		require.Empty(t, step.captured.OriginalHeaders.Values(dropped))
+	}
+	require.Equal(t, "keep-me", step.captured.OriginalHeaders.Get("X-Keep"))
+}
+
+func TestServeGRPC_StripsConnectionNominatedHeaders(t *testing.T) {
+	step := &capturingStep{}
+	p := pipeline.New([]pipeline.Step{step})
+	srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	require.NoError(t, err)
+
+	// 5-byte uncompressed empty gRPC message frame.
+	req := httptest.NewRequest(http.MethodPost, "/vllm.Inference/Generate", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	req.Header.Set("Connection", "x-hop-secret, keep-alive")
+	req.Header.Set("Proxy-Connection", "keep-alive")
+	req.Header.Set("X-Hop-Secret", "secret")
+	req.Header.Set("X-Keep", "keep-me")
+
+	rec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, req)
+
+	require.NotNil(t, step.captured)
+	for _, dropped := range []string{"Connection", "Proxy-Connection", "X-Hop-Secret"} {
+		require.Empty(t, step.captured.OriginalHeaders.Values(dropped))
+	}
+	require.Equal(t, "keep-me", step.captured.OriginalHeaders.Get("X-Keep"))
 }
 
 // handlerLog captures the request-scoped handler logger, which hangs off the

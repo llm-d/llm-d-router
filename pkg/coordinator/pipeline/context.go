@@ -39,6 +39,18 @@ var hopByHopHeaders = map[string]bool{
 	"upgrade":             true,
 }
 
+var canonicalHopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
 // internalForwardingHeaders are set by the coordinator on outbound phase calls
 // or stamped by EPP or the gateway and read by the coordinator from a phase
 // response; a client copy is dropped, and so is a value of
@@ -77,13 +89,16 @@ func StripInternalHeaders(headers http.Header) {
 // StripHopByHopHeaders removes the hop-by-hop headers, which describe one
 // connection and must not be relayed to the next.
 func StripHopByHopHeaders(headers http.Header) {
-	nominated := connectionTokens(headers)
-
-	for key := range headers {
-		lower := strings.ToLower(key)
-		if hopByHopHeaders[lower] || nominated[lower] {
-			delete(headers, key)
+	for _, val := range headers["Connection"] {
+		for token := range strings.SplitSeq(val, ",") {
+			if token = textproto.TrimString(token); token != "" {
+				headers.Del(token)
+			}
 		}
+	}
+
+	for _, key := range canonicalHopByHopHeaders {
+		delete(headers, key)
 	}
 }
 
@@ -94,7 +109,7 @@ func StripHopByHopHeaders(headers http.Header) {
 // stamped explicitly by forwarding steps (e.g. x-request-id).
 func (rc *RequestContext) ForwardedHeaders() map[string]string {
 	out := make(map[string]string)
-	nominated := connectionTokens(rc.OriginalHeaders)
+	nominated := ConnectionTokens(rc.OriginalHeaders)
 
 	for key, vals := range rc.OriginalHeaders {
 		lower := strings.ToLower(key)
@@ -398,20 +413,17 @@ type PlaceholderRange struct {
 	Length int `json:"length"`
 }
 
-func connectionTokens(headers http.Header) map[string]bool {
+// ConnectionTokens returns the lowercase header names nominated by Connection.
+func ConnectionTokens(headers http.Header) map[string]bool {
+	vals := headers["Connection"]
+	if len(vals) == 0 {
+		return nil
+	}
+
 	var tokens map[string]bool
-
-	for key, vals := range headers {
-		if !strings.EqualFold(key, "connection") {
-			continue
-		}
-
-		for _, val := range vals {
-			for token := range strings.SplitSeq(val, ",") {
-				token = strings.ToLower(textproto.TrimString(token))
-				if token == "" {
-					continue
-				}
+	for _, val := range vals {
+		for token := range strings.SplitSeq(val, ",") {
+			if token = strings.ToLower(textproto.TrimString(token)); token != "" {
 				if tokens == nil {
 					tokens = make(map[string]bool)
 				}
@@ -419,6 +431,5 @@ func connectionTokens(headers http.Header) map[string]bool {
 			}
 		}
 	}
-
 	return tokens
 }
