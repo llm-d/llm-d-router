@@ -30,7 +30,8 @@ spec:
           - "1024"
           - "--max-model-len"
           - "16000"
-          # Bound request draining to leave time for preStop and process cleanup.
+          # vLLM aborts in-flight requests on SIGTERM unless this is greater than 0.
+          # Keep preStop.sleep plus this value below terminationGracePeriodSeconds.
           - "--shutdown-timeout"
           - "60"
           env:
