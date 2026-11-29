@@ -18,12 +18,17 @@ package approximateprefix
 
 import (
 	"encoding/binary"
+	"slices"
 	"sync"
 )
 
 // recentWindow buffers recently recorded prompt hash sequences per endpoint.
 // Each inner slice is one prompt's hashes starting at block 0. Cap is on total
 // hashes across prompts so cross-replica publish payloads stay small.
+//
+// A stored prompt is never modified. record and replace store a fresh copy,
+// and eviction, compaction, and removal change only the outer slice. keySet
+// relies on this to read prompts after releasing mu.
 type recentWindow struct {
 	mu      sync.Mutex
 	pending map[string]*endpointWindow
@@ -133,30 +138,31 @@ func (w *recentWindow) snapshot(endpointID string) [][]blockHash {
 	return copyPromptHashes(buf.prompts[buf.start:])
 }
 
-// keySet returns the promptKey of each prompt buffered for endpointID.
-// The caller owns the map. It is nil when the endpoint has no prompts.
-func (w *recentWindow) keySet(endpointID string) map[string]struct{} {
+// keySet returns the promptKey of each prompt buffered for endpointID, encoding
+// through scratch and returning the grown buffer for reuse. The caller owns the
+// map. It is nil when the endpoint has no prompts. Only the outer slice is
+// copied under mu, so encoding does not block other endpoints.
+func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]struct{}, []byte) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	buf := w.pending[endpointID]
-	if buf == nil {
-		return nil
+	var prompts [][]blockHash
+	if buf := w.pending[endpointID]; buf != nil {
+		prompts = slices.Clone(buf.prompts[buf.start:])
 	}
-	prompts := buf.prompts[buf.start:]
+	w.mu.Unlock()
 	if len(prompts) == 0 {
-		return nil
+		return nil, scratch
 	}
-	keys := make(map[string]struct{}, len(prompts))
 	longest := 0
 	for _, p := range prompts {
 		longest = max(longest, len(p))
 	}
-	scratch := make([]byte, 0, 8+8*longest)
+	scratch = slices.Grow(scratch[:0], 8+8*longest)
+	keys := make(map[string]struct{}, len(prompts))
 	for _, p := range prompts {
 		scratch = appendPromptKey(scratch[:0], p)
 		keys[string(scratch)] = struct{}{}
 	}
-	return keys
+	return keys, scratch
 }
 
 // forget drops the buffer for endpointID when the endpoint leaves the pool.

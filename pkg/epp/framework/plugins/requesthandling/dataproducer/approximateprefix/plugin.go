@@ -393,6 +393,9 @@ func (p *dataProducer) mergeRemoteHashes(pods []fwksched.Endpoint) {
 	if !p.syncerActive() || p.indexerInst == nil {
 		return
 	}
+	// One buffer encodes every key of this call. Stored keys are string
+	// copies, so reuse across pods does not change them.
+	var scratch []byte
 	for _, pod := range pods {
 		set, ok := peekPrefixHashSet(pod, p.syncHashDK)
 		if !ok || set == nil {
@@ -408,14 +411,14 @@ func (p *dataProducer) mergeRemoteHashes(pods []fwksched.Endpoint) {
 			p.rememberPeerMergedDigest(endpointID, digest)
 			continue
 		}
-		localSet := p.recent.keySet(endpointID)
+		var localSet map[string]struct{}
+		localSet, scratch = p.recent.keySet(endpointID, scratch)
 		longest := 0
 		for _, prompt := range set.Prompts {
 			longest = max(longest, len(prompt))
 		}
-		// One buffer for every peer key. A map lookup of string(scratch) does
-		// not allocate; storing a new key does.
-		scratch := make([]byte, 0, 8+8*longest)
+		// A map lookup of string(scratch) does not allocate; storing a new key does.
+		scratch = slices.Grow(scratch[:0], 8+8*longest)
 		active := make(map[string]struct{}, len(set.Prompts))
 		for _, prompt := range set.Prompts {
 			if len(prompt) == 0 {
