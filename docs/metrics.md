@@ -616,6 +616,29 @@ when the producer is created; observations require prefix lookups.
 | `llm_d_epp_prefix_indexer_hit_ratio` | Histogram | `plugin_name`, `plugin_type` | Prefix-match hit ratio. |
 | `llm_d_epp_prefix_indexer_hit_bytes` | Histogram | `plugin_name`, `plugin_type` | Bytes matched per lookup. |
 
+### Cache class
+
+These metrics belong to `approx-prefix-cache-producer` when `classify` is set. They describe the
+pre-admission cache class. The index size stays on `llm_d_epp_prefix_indexer_size`. The families are
+registered when a classifying producer is created. `cache_class` is `hit`, `miss`, or `unready`.
+`unready` is a request seen before Produce has recorded a block size. It is its own class.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_cache_class_requests_total` | Counter | `plugin_name`, `plugin_type`, `cache_class` | Requests classified before admission. |
+| `llm_d_epp_cache_class_match_ratio` | Histogram | `plugin_name`, `plugin_type` | Block match ratio for `hit` and `miss` requests. `unready` requests are absent. |
+| `llm_d_epp_cache_class_turned_away_requests_total` | Counter | `plugin_name`, `plugin_type`, `cache_class` | Classified requests abandoned before dispatch. |
+| `llm_d_epp_cache_class_turned_away_tokens_total` | Counter | `plugin_name`, `plugin_type`, `cache_class` | `MatchedTokens` on those abandoned requests. `unready` adds zero. |
+| `llm_d_epp_cache_class_predicted_matched_fraction` | Histogram | `plugin_name`, `plugin_type`, `cache_class` | Predicted matched tokens divided by prompt tokens, for the endpoint selected at PreRequest. |
+| `llm_d_epp_cache_class_engine_cached_fraction` | Histogram | `plugin_name`, `plugin_type`, `cache_class` | Engine `cached_tokens` divided by the same prompt length, labeled by the predicted class. |
+
+The two fraction histograms are observed together, and only when the response carries
+`prompt_tokens_details`. A response without that block drops the prediction. Dividing
+`llm_d_epp_cache_class_engine_cached_fraction_sum` by
+`llm_d_epp_cache_class_predicted_matched_fraction_sum` compares the engine report with the
+prediction over the same requests. The `cache_class` label is the selected endpoint's class, so a
+false hit and a false miss stay on different series.
+
 ### Prefix cache prediction
 
 The `approx-prefix-cache-producer` and the `precise-prefix-cache-producer` emit these metrics,

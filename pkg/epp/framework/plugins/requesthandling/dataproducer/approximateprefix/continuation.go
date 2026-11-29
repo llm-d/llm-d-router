@@ -52,7 +52,11 @@ func (c *continuationState) Clone() plugin.StateData {
 // It accepts every backend and records whether it is the estimate backend,
 // the only one whose keys this plugin can derive from response text.
 func (p *dataProducer) recordTokenBackend(attrs map[string]string) error {
-	p.estimateTokens.Store(attrs["backend"] == tokenproducer.BackendEstimate)
+	estimate := attrs["backend"] == tokenproducer.BackendEstimate
+	p.estimateTokens.Store(estimate)
+	if estimate {
+		p.resolveEstimator()
+	}
 	return nil
 }
 

@@ -100,6 +100,27 @@ type dataProducer struct {
 	// estimateTokens is set during startup dependency validation when the
 	// token-producer this plugin consumes is the estimate backend.
 	estimateTokens atomic.Bool
+	// estimator is the consumed token-producer, resolved at startup when
+	// Classify is set and that producer is the estimate backend. RequestHeader
+	// runs before it, so classification calls it directly.
+	estimator atomic.Pointer[tokenproducer.Plugin]
+	// header publishes the cache class before flow control when Classify is set.
+	// It is a separate plugin: this producer consumes the token-producer output,
+	// and a RequestHeaderProcessor is ordered before that producer.
+	header *cacheClassHeader
+	// classKey is the request attribute the header plugin writes when Classify is set.
+	classKey plugin.DataKey
+	// hitMatchRatio and minMatchedTokens are the hit thresholds. They are
+	// populated only when Classify is set.
+	hitMatchRatio    float64
+	minMatchedTokens int
+	// lastBlockSize is the block size, in tokens, of the most recent Produce.
+	// RequestHeader has no endpoint list, so classification reuses this value.
+	// Zero means Produce has not run yet.
+	lastBlockSize atomic.Int64
+	// classPredictions holds the selected-endpoint prediction from PreRequest
+	// until the response reports usage.
+	classPredictions sync.Map
 }
 
 // mergedKeySet is the per-endpoint set stored in peerMerged. keys holds only
@@ -215,11 +236,32 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 			return nil, fmt.Errorf("invalid configuration: CapacityTiers entries must be %q or %q (current value: %q)", capacityTierHBM, capacityTierCPU, tier)
 		}
 	}
+	hitRatio := defaultHitMatchRatio
+	minTokens := defaultMinMatchedTokens
+	if config.Classify {
+		if config.HitMatchRatio != nil {
+			hitRatio = *config.HitMatchRatio
+		}
+		if hitRatio < 0 || hitRatio > 1 {
+			return nil, fmt.Errorf("invalid configuration: hitMatchRatio must be in [0, 1] (current value: %v)", hitRatio)
+		}
+		if config.MinMatchedTokens != nil {
+			minTokens = *config.MinMatchedTokens
+		}
+		if minTokens < 0 {
+			return nil, fmt.Errorf("invalid configuration: minMatchedTokens must be >= 0 (current value: %d)", minTokens)
+		}
+	}
 	if handle == nil {
 		return nil, errors.New("plugin handle is required")
 	}
 	if err := registerMetrics(handle.Metrics()); err != nil {
 		return nil, err
+	}
+	if config.Classify {
+		if err := registerCacheClassMetrics(handle.Metrics()); err != nil {
+			return nil, err
+		}
 	}
 	prefixmetrics.Register()
 	// Surface the override to the operator so a too-small configured value is
@@ -256,6 +298,14 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 		syncHashDK:            attrprefix.PrefixHashSetDataKey.WithNonEmptyProducerName(name),
 		syncCrossReplicaState: syncCrossReplicaState,
 		recent:                newRecentWindow(maxSynced),
+		classKey:              plugin.NewDataKey(cacheClassAttribute, ApproxPrefixCachePluginType).WithNonEmptyProducerName(name),
+		hitMatchRatio:         hitRatio,
+		minMatchedTokens:      minTokens,
+	}
+	if config.Classify {
+		initCacheClassSeries(p.typedName)
+		p.header = &cacheClassHeader{producer: p, name: name + "-cache-class"}
+		handle.AddPlugin(p.header.name, p.header)
 	}
 
 	go p.CleanUpInactivePods(ctx, handle)
@@ -336,6 +386,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	p.mergeRemoteHashes(pods)
 
 	blockSize := p.GetBlockSize(pods)
+	p.observeClassification(blockSize)
 	perPromptHashes, perPromptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, request, blockSize, p.resolveMaxBlocks(blockSize))
 
 	candidates := make([]ServerID, len(pods))
@@ -628,12 +679,17 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			bestAvailable = state.BestAvailableCachedTokens
 		}
 		modality, _ := mmobs.Summary(request)
+		promptTokens := 0
+		if request.Body.TokenizedRequest != nil {
+			promptTokens = request.Body.TokenizedRequest.TokenCount()
+		}
 		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prefixmetrics.Prediction{
 			Selected:      selected,
 			BestPredicted: bestPredicted,
 			BestAvailable: bestAvailable,
-			PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
+			PromptTokens:  promptTokens,
 		})
+		p.noteClassPrediction(request.RequestID, selected, promptTokens)
 	}
 	return nil
 }
@@ -648,6 +704,7 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 	if request == nil || response == nil || !response.EndOfStream {
 		return
 	}
+	p.observeClassAccuracy(response, request.RequestID)
 	record, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.pluginState, request.RequestID, indexUpdateStateKey)
 	if err != nil {
 		// PreRequest never ran, or the staleness janitor already reaped the record.
@@ -943,5 +1000,10 @@ func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle p
 // RequestAbandoned releases the per-request state when the request is abandoned
 // before reaching PreRequest.
 func (p *dataProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil {
+		return
+	}
+	p.recordClassTurnedAway(request)
+	p.classPredictions.Delete(request.RequestID)
 	p.pluginState.Delete(request.RequestID)
 }

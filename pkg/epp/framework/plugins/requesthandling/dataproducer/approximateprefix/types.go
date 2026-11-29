@@ -45,6 +45,9 @@ type indexerInterface interface {
 	RemovePod(server ServerID)
 	Pods() []ServerID
 	PodBlockCounts() map[ServerID]int
+	// Version changes whenever an entry may have been inserted or removed, so
+	// an unchanged Version means MatchLongestPrefix returns the same result.
+	Version() uint64
 }
 
 // blockHash is a hash of a block of request data. It aliases prefixhash.BlockHash
@@ -195,6 +198,15 @@ const (
 	// 31250 * 64 = 2,000,000 tokens per server.
 	defaultLRUCapacityPerServer = 31250
 
+	// defaultHitMatchRatio is the block-match fraction that counts as a hit when
+	// Classify is set and hitMatchRatio is omitted.
+	defaultHitMatchRatio = 0.3
+
+	// defaultMinMatchedTokens is the matched-token floor for a hit when Classify
+	// is set and minMatchedTokens is omitted. A short prefix below this floor
+	// stays a miss even when its block ratio is high.
+	defaultMinMatchedTokens = 1024
+
 	// defaultMaxSyncedTokens caps the recent-window published per endpoint when
 	// cross-replica sync is enabled. Sized to the default per-pod index
 	// (defaultLRUCapacityPerServer blocks × defaultBlockSizeTokens) so one
@@ -245,6 +257,16 @@ type config struct {
 	// non-streamed /v1/completions request on the decode endpoint that served it.
 	// It applies only with the estimate token-producer backend.
 	IndexCompletions bool `json:"indexCompletions,omitempty"`
+	// Classify publishes a pre-admission cache class from this producer's indexer.
+	// Unset leaves scheduling behavior unchanged and publishes no class attribute.
+	Classify bool `json:"classify,omitempty"`
+	// HitMatchRatio is the fraction of hashed blocks that must match, across the
+	// best pod for each prompt, before the class is a hit. Nil uses
+	// defaultHitMatchRatio. Read only when Classify is true.
+	HitMatchRatio *float64 `json:"hitMatchRatio,omitempty"`
+	// MinMatchedTokens is the matched-token floor for a hit. Nil uses
+	// defaultMinMatchedTokens. Read only when Classify is true.
+	MinMatchedTokens *int `json:"minMatchedTokens,omitempty"`
 }
 
 // defaultConfig provides sensible defaults for the prefix cache plugins.

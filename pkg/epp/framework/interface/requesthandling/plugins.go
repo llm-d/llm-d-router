@@ -141,14 +141,12 @@ type TimeoutAwareProducer interface {
 }
 
 // RequestAbandoned is an optional interface for DataProducer implementations that
-// keep per-request state between RequestHeader or Produce and PreRequest. The
-// Director calls it when a request leaves HandleRequest after RequestHeader
-// without reaching PreRequest, including a flow-control rejection, so the
-// producer can release that state immediately instead of waiting for the
-// staleness janitor.
+// keep per-request state between Produce and PreRequest. The Director calls it
+// when a request leaves HandleRequest after Produce without reaching PreRequest,
+// including a flow-control rejection, so the plugin can release that state immediately.
 type RequestAbandoned interface {
-	// RequestAbandoned releases any per-request state written by RequestHeader or
-	// Produce for the given request. It must be safe to call when no state exists.
+	// RequestAbandoned releases any per-request state written by Produce for the
+	// given request. It must be safe to call when no state exists.
 	RequestAbandoned(ctx context.Context, request *fwksched.InferenceRequest)
 }
 
