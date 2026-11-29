@@ -456,6 +456,13 @@ retryLoop:
 	if trace := logger.V(logging.TRACE); trace.Enabled() {
 		trace.Info("sending request to decoder", logBodyBytesKey, dbodyLen)
 	}
+	if _, requested := r.Context().Value(pdExecutionReceiptKey).(bool); requested {
+		if params, ok := pKVTransferParams.(map[string]any); ok && len(params) != 0 {
+			if summary := requestSummaryFrom(r.Context()); summary != nil {
+				summary.pdHandoff.Store(true)
+			}
+		}
+	}
 	statusWriter, decodeStatus := captureResponseStatus(w)
 	decodeWriter, finalizeDecodeWriter := wrapDecodeWriter(statusWriter, pCachedTokens, rewriteCachedTokens, streamingEnabled)
 	decodeReturned := false

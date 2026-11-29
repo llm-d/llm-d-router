@@ -19,6 +19,7 @@ package proxy
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -35,6 +36,7 @@ type requestSummary struct {
 	mu          sync.Mutex
 	durations   map[string]time.Duration
 	failedStage string
+	pdHandoff   atomic.Bool
 }
 
 type requestSummaryKey struct{}

@@ -216,6 +216,9 @@ type RequestContext struct {
 	// Lifecycle bookkeeping.
 	apiSurface                 reqcommon.APISurface
 	firstTokenTimestamp        time.Time
+	GeneratedTokenTimestamp    time.Time
+	StreamCompleted            bool
+	generationStreamFailed     bool
 	lastChunkReceivedTimestamp time.Time
 	responseCompleteTimestamp  time.Time
 	responseSize               int

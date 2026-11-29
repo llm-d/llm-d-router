@@ -101,6 +101,12 @@ const (
 	// are the contract; other mentions point here.
 	FailedStageHeader = "x-llm-d-failed-stage"
 
+	// PDExecutionHeader requests a serial NIXL handoff receipt. On a response
+	// the receipt indicates that the sidecar supplied KV parameters to Decode.
+	PDExecutionHeader    = "x-llm-d-pd-execution"
+	PDExecutionRequested = "receipt"
+	PDExecutionConfirmed = "handoff"
+
 	// Names of the disaggregated stages, used as the sidecar's stage labels and
 	// as the values carried on FailedStageHeader. StageNone and
 	// StageNonePrefilled are the values a response carries when no stage

@@ -1,0 +1,27 @@
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: approx-prefix-cache-producer
+- type: inflight-load-producer
+- type: label-selector-filter
+  name: whole-request-workers
+  parameters:
+    matchLabels:
+      llm-d.ai/role: prefill-decode
+- type: prefix-cache-affinity-filter
+- type: token-load-scorer
+- type: e2e-prediction-pd-profile-handler
+  parameters:
+    predictorURL: http://pd-route-predictor:8080
+    model: example-model
+    runtime: example-runtime
+    verifiedPD: [ap-nd, np-ad]
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: whole-request-workers
+  - pluginRef: prefix-cache-affinity-filter
+  - pluginRef: token-load-scorer
+- name: pd-route-candidates
+  plugins:
+  - pluginRef: token-load-scorer

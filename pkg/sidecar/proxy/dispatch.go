@@ -42,7 +42,10 @@ import (
 // contextKey is a custom type for context keys to avoid collisions
 type contextKey string
 
-const requestStartTimeKey contextKey = "request_start_time"
+const (
+	requestStartTimeKey   contextKey = "request_start_time"
+	pdExecutionReceiptKey contextKey = "pd_execution_receipt"
+)
 
 func openAIAPIAttr(apiType reqcommon.APIType) attribute.KeyValue {
 	return semconv.LLMDOpenAIAPI(apiType.String())
@@ -86,6 +89,9 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			openAIAPIAttr(apiType),
 		)
 
+		if routing.TakeRoutingHeaderValue(r.Header, routing.PDExecutionHeader) == routing.PDExecutionRequested {
+			r = r.WithContext(context.WithValue(r.Context(), pdExecutionReceiptKey, true))
+		}
 		prefillHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.PrefillEndpointHeader)
 
 		if len(prefillHostPorts) == 1 {

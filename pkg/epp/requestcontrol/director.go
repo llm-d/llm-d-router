@@ -870,6 +870,8 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 		response.Completion = reqCtx.Completion
 		response.ReceivedTimestamp = reqCtx.RequestReceivedTimestamp
 		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp()
+		response.GeneratedTokenTimestamp = reqCtx.GeneratedTokenTimestamp
+		response.StreamCompleted = reqCtx.StreamCompleted
 		response.CompleteTimestamp = reqCtx.ResponseCompleteTimestamp()
 		response.Streaming = reqCtx.ModelServerStreaming()
 		// Drain the async queue: close the channel and wait for the goroutine to finish
