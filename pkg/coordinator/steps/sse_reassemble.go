@@ -564,8 +564,12 @@ func (r *sseReassembler) bufferedBytes() int64 {
 // errForceStreamTruncated unless a terminal event captured it, so by here it is
 // always set. The other shapes write choices in index order and each field in
 // encoding/json's sorted key order, except a choice's finish_reason and
-// stop_reason, which its final frame sets: they follow the choice content, so
-// the bytes before the content depend only on the shape and the choice index.
+// stop_reason, which its final frame sets: they follow the choice content.
+// For a choice after the first, the bytes before its content include the
+// earlier choices in full. Incremental delivery relies on that property: a
+// choice's head depends only on the shape and the choice's own index, and its
+// bytes are complete once its final frame is folded and the preceding choices
+// are closed.
 func (r *sseReassembler) encodeReply() ([]byte, error) {
 	e := &replyEncoder{}
 	switch r.shape {

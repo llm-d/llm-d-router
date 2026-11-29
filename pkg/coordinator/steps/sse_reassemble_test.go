@@ -780,6 +780,18 @@ func TestEncodeReply(t *testing.T) {
 			want:       `{"choices":[{"index":0,"logprobs":null,"token_ids":[],"finish_reason":"stop","stop_reason":null}],"kv_transfer_params":null,"prompt_logprobs":null}`,
 		},
 		{
+			name:  "messages with a string stop sequence",
+			shape: sseShapeMessages,
+			frames: []string{
+				`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude","usage":{"input_tokens":25,"output_tokens":1}}}`,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"stop","stop_sequence":"done\n"},"usage":{"output_tokens":2}}`,
+				`{"type":"message_stop"}`,
+			},
+			want: `{"content":[{"text":"Hi","type":"text"}],"id":"msg_1","model":"claude","role":"assistant","stop_reason":"stop","stop_sequence":"done\n","type":"message","usage":{"input_tokens":25,"output_tokens":2}}`,
+		},
+		{
 			name:  "messages",
 			shape: sseShapeMessages,
 			frames: []string{
@@ -791,6 +803,13 @@ func TestEncodeReply(t *testing.T) {
 				`{"type":"message_stop"}`,
 			},
 			want: `{"content":[{"text":"Hello \u003cworld\u003e","type":"text"}],"id":"msg_1","model":"claude","role":"assistant","stop_reason":"end_turn","type":"message","usage":{"input_tokens":25,"output_tokens":2}}`,
+		},
+		{
+			name:       "chat usage only",
+			shape:      sseShapeChat,
+			maxChoices: 0,
+			frames:     []string{`{"choices":[],"usage":{"prompt_tokens":5,"total_tokens":6}}`},
+			want:       `{"choices":[],"object":"chat.completion","usage":{"prompt_tokens":5,"total_tokens":6}}`,
 		},
 		{
 			name:  "responses",

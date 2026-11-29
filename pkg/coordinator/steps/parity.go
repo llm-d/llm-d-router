@@ -144,7 +144,7 @@ func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, i
 // parityResponseWriter does for a pass-through reply's: it reports the block to
 // the parity check, then writes the prefill cache-hit count into it. A forced
 // reply is encoded from its fold, so its block is read and rewritten in place
-// before encoding. A nil block is left alone.
+// before encoding.
 func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block map[string]any) {
 	if block == nil {
 		return

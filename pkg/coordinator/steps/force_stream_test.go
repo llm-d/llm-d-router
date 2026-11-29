@@ -3209,6 +3209,7 @@ func TestForceStream_PrefillCachedTokens(t *testing.T) {
 		body       map[string]any
 		frames     []string
 		detailsKey string
+		cached     int
 	}{
 		{
 			name: "chat",
@@ -3223,6 +3224,9 @@ func TestForceStream_PrefillCachedTokens(t *testing.T) {
 				`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":1,"total_tokens":101,"prompt_tokens_details":{"cached_tokens":96}}}`,
 			},
 			detailsKey: "prompt_tokens_details",
+			// One digit against the upstream 96, so a Content-Length computed
+			// before the rewrite cannot match the rewritten body by coincidence.
+			cached: 7,
 		},
 		{
 			name: "responses",
@@ -3233,6 +3237,7 @@ func TestForceStream_PrefillCachedTokens(t *testing.T) {
 				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":1,"total_tokens":101,"input_tokens_details":{"cached_tokens":96}}}}`,
 			},
 			detailsKey: "input_tokens_details",
+			cached:     32,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3240,7 +3245,7 @@ func TestForceStream_PrefillCachedTokens(t *testing.T) {
 			defer server.Close()
 
 			step, reg := newForceStreamStep(t, server.URL, "1GiB")
-			prefillCached := 32
+			prefillCached := tc.cached
 			recorder := httptest.NewRecorder()
 			reqCtx := &pipeline.RequestContext{
 				RequestID:           "req-cached",
