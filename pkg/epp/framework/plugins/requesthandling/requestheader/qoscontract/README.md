@@ -107,6 +107,7 @@ Configure a flow-control priority band for each class priority, or rely on dynam
 - The daily budget covers one fixed UTC day, the period daily token quotas are usually stated for. It does not spread load across the day: a team can spend the whole budget in the first hour, and its traffic is then downgraded, or rejected in the lowest class, until 00:00 UTC. `maxConcurrency` bounds a team's burst, not the budget. A request reserved before 00:00 UTC and settled after it belongs to the earlier day: its refund or overrun is not carried into the new day's budget.
 - A request whose route skips response processing is settled when it is routed: the EPP never sees its response, so it is charged the reservation and its concurrency slot is released while it still runs.
 - The team ID comes from a client header. Authenticate it upstream, for example at the gateway, before trusting it for quota.
+- Do not combine `enforce-limits` with the [agent-lineage](../agentlineage/README.md) plugin yet. The Director applies the band agent-lineage resolves after the class this plugin sets, so a request sent with a parent session header such as `x-parent-session-id` takes its parent's band instead. A downgraded request is then served at the team's class while holding no concurrency slot and no daily charge, so a team can run past its commits. Rejections are not affected.
 
 ## Observability
 
