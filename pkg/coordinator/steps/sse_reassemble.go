@@ -590,10 +590,8 @@ func (r *sseReassembler) encodeReply() ([]byte, error) {
 type replyStream struct {
 	r *sseReassembler
 	e replyEncoder
-	// started is set once the reply's opening bytes are encoded, content once a
-	// content byte is.
+	// started is set once the reply's opening bytes are encoded.
 	started bool
-	content bool
 	// The chunk shapes encode choices in index order: next is the index of the
 	// choice being encoded, open is set once its head is encoded and tokens once
 	// it has encoded a token id. written counts the choices begun.
@@ -633,7 +631,6 @@ func (s *replyStream) drain(final bool) {
 			s.e.stringBody(r.messageText.String())
 			r.contentBytes -= int64(r.messageText.Len())
 			r.messageText.Reset()
-			s.content = true
 		}
 		if final {
 			r.encodeMessagesTail(&s.e)
@@ -728,7 +725,29 @@ func (s *replyStream) drainContent(c *sseChoice) {
 		r.contentBytes -= int64(c.content.Len())
 		c.content.Reset()
 	}
-	s.content = true
+}
+
+// pendingBytes is the folded content the next drain would encode, counted as
+// the ceiling counts it: choice 0's text or token ids for the chunk shapes, and
+// the text for Messages. The choices after choice 0 are held until the last
+// frame, and a Responses reply until its terminal event, so they are not
+// pending.
+func (s *replyStream) pendingBytes() int64 {
+	r := s.r
+	switch r.shape {
+	case sseShapeMessages:
+		return int64(r.messageText.Len())
+	case sseShapeResponses:
+		return 0
+	}
+	c := r.choices[0]
+	if c == nil {
+		return 0
+	}
+	if r.shape == sseShapeGenerate {
+		return int64(len(c.tokenIDs)) * forceStreamBytesPerToken
+	}
+	return int64(c.content.Len())
 }
 
 // encodeChoiceHead opens a choice up to its content: the message content string

@@ -28,6 +28,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/go-logr/logr"
@@ -80,17 +81,21 @@ const (
 	// forceStreamScanStartBytes is the SSE scanner's initial buffer size; it
 	// grows as needed toward the per-request frame cap.
 	forceStreamScanStartBytes = 64 << 10
-	// forceStreamFrameBytes bounds the frame an incremental reply that holds one
-	// frame at a time reserves for (see frameReservation). A streamed chunk
-	// carries a token delta of a few hundred bytes, so 16KiB covers chunks that
-	// batch many tokens; a frame past it fails the frame cap like an oversized
-	// frame on any shape.
+	// forceStreamFrameBytes is the content an incremental reply accumulates
+	// before it sends it: one HTTP/2 DATA frame at the default maximum frame
+	// size, the piece a buffered reply's body is cut into on the way to the
+	// client. It is also the content such a reply reserves (see
+	// frameReservation).
 	forceStreamFrameBytes = 16 << 10
 	// forceStreamFrameScanStartBytes is the initial scanner buffer of an
 	// incremental reply that holds one frame, so a reply whose chunks stay small
 	// allocates no more than a chunk needs; the buffer grows toward the frame cap
 	// only for a larger frame.
 	forceStreamFrameScanStartBytes = 4 << 10
+	// forceStreamFlushInterval is how long accumulated content shorter than
+	// forceStreamFrameBytes waits before it is sent. It is checked as each frame
+	// arrives, so content waits at most until the first frame after it.
+	forceStreamFlushInterval = time.Second
 )
 
 // errForceStreamCeiling marks a forced request aborted because its buffered
@@ -135,11 +140,10 @@ var errForceStreamTruncated = errors.New("force-stream: upstream stream ended be
 // handled like errForceStreamUnreadable.
 var errForceStreamLossyFrame = errors.New("force-stream: stream carried data the reassembler drops; falling back to pass-through")
 
-// errForceStreamAborted marks an incremental reply that failed after its first
-// content byte reached the client (see finishCommitted). The 200 and part of the
-// body are on the wire, so the step records its own outcome and then calls
-// abortCommitted.
-var errForceStreamAborted = errors.New("force-stream: reply failed after its first content byte")
+// errForceStreamAborted marks an incremental reply that failed after it began
+// reaching the client (see finishCommitted). The 200 and part of the body are on
+// the wire, so the step records its own outcome and then calls abortCommitted.
+var errForceStreamAborted = errors.New("force-stream: reply failed after it began reaching the client")
 
 // errForceStreamEncode marks a reply that could not be encoded. Nothing has
 // reached the client, so the server answers a 502, as it does for a buffered
@@ -366,11 +370,11 @@ func (b *forceStreamBudget) estimateReservation(reqCtx *pipeline.RequestContext)
 }
 
 // holdsOneFrame reports whether an incremental reply of shape with n choices
-// writes its content as each frame folds, holding one frame at a time: a
-// single-choice chat, text, or generate reply, and a Messages reply. With several
-// choices the choices after the first are held until the stream ends, and a
-// Responses reply arrives whole in its terminal frame, so those reserve the
-// buffered estimate.
+// sends all its content as it folds, holding at most one frame
+// (forceStreamFrameBytes) of it: a single-choice chat, text, or generate reply,
+// and a Messages reply. With several choices the choices after the first are
+// held until the stream ends, and a Responses reply arrives whole in its
+// terminal frame, so those reserve the buffered estimate.
 func holdsOneFrame(shape sseShape, n int) bool {
 	switch shape {
 	case sseShapeMessages:
@@ -383,11 +387,12 @@ func holdsOneFrame(shape sseShape, n int) bool {
 }
 
 // frameReservation is what an incremental reply that holds one frame reserves:
-// the frame, up to forceStreamFrameBytes, and the fold state kept beside it (the
-// reply envelope and usage block, and the streamed choice's overhead). The reply
-// never holds more than a buffered one would, so a smaller buffered estimate is
-// reserved instead, and the per-request cap bounds it like any reservation. The
-// reservation is also the reply's frame cap and ceiling (see maxFrameBytes).
+// the content it accumulates before sending, up to forceStreamFrameBytes, and the
+// fold state kept beside it (the reply envelope and usage block, and the streamed
+// choice's overhead). The reply never holds more than a buffered one would, so a
+// smaller buffered estimate is reserved instead, and the per-request cap bounds
+// it like any reservation. The reservation is also the reply's frame cap and
+// ceiling (see maxFrameBytes).
 func (b *forceStreamBudget) frameReservation(estimate int64, estimated bool) int64 {
 	hold := int64(forceStreamFrameBytes + forceStreamBaseOverheadBytes + forceStreamPerChoiceOverheadBytes)
 	if estimated && estimate < hold {
@@ -438,8 +443,8 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	generated, ok := budget.estimateReservation(reqCtx)
 	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
 	if delivery == forceStreamDeliveryIncremental && holdsOneFrame(shape, n) {
-		// The reply is written as each frame folds, so it holds one frame whatever
-		// its token limit.
+		// The reply is sent a frame at a time as it folds, so it holds at most one
+		// frame of content whatever its token limit.
 		generated, ok = budget.frameReservation(generated, ok), true
 	}
 	if !ok {
@@ -500,9 +505,9 @@ func forceStreamFallbackResult(err error) (result string, ok bool) {
 // of it bounding the generated reply, which the per-request ceiling enforces.
 //
 // Buffered delivery writes nothing until the whole response is folded.
-// Incremental delivery writes the reply as it folds, committing the response on
-// its first content byte (see incrementalReply); until then it takes the same
-// path, and a fault after it is handled by finishCommitted. So every error
+// Incremental delivery sends the reply in pieces as it folds, committing the
+// response with the first piece (see incrementalReply); until then it takes the
+// same path, and a fault after it is handled by finishCommitted. So every error
 // before the reply is written leaves the client uncommitted. A transport failure
 // returns an unwritten error and the server answers a clean 5xx; an upstream
 // 4xx/5xx, or an error frame streamed after the 200, is forwarded and reported
@@ -810,7 +815,9 @@ func initialScanBuf(frameCap int) int {
 // frame returns a forceStreamUpstreamError carrying it. generated is the
 // reservation for the generated reply, which the ceiling enforces; echoBytes adds
 // the Responses terminal-frame allowance (see maxFrameBytes). onFrame, when set,
-// runs after each frame those checks accept, and its error ends the scan.
+// runs after each frame that passes the error and lossy checks, before the
+// ceiling, so content it sends no longer counts toward the ceiling; its error
+// ends the scan.
 func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, echoBytes int64, onFrame func() error) error {
 	scanner := bufio.NewScanner(r)
 	frameCap := maxFrameBytes(reassembler.shape, generated, echoBytes)
@@ -849,13 +856,13 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 		if reassembler.lossyFrame {
 			return errForceStreamLossyFrame
 		}
-		if reassembler.bufferedBytes() > generated {
-			return errForceStreamCeiling
-		}
 		if onFrame != nil {
 			if err := onFrame(); err != nil {
 				return err
 			}
+		}
+		if reassembler.bufferedBytes() > generated {
+			return errForceStreamCeiling
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -919,29 +926,47 @@ func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, r
 	return nil
 }
 
-// incrementalReply writes a forced reply to the client as its frames fold:
-// after each frame scanForcedResponse accepts, flush drains the reassembler and
-// writes the encoded bytes. The response commits with the first content byte,
-// so a stream that ends or fails before any content takes the buffered
-// delivery's path, and every frame before the commit has passed the checks
-// buffered delivery applies. A committed reply carries no Content-Length.
+// incrementalReply sends a forced reply to the client in pieces as its frames
+// fold, as a buffered reply's body is cut into frames on the way to the client:
+// the content accumulates in the reassembler, as it does for buffered delivery,
+// and is sent once a frame of it (forceStreamFrameBytes) has accumulated, or
+// forceStreamFlushInterval after the oldest unsent content was folded. The
+// response commits with the first piece, so a reply that ends or fails before
+// then takes the buffered delivery's path, and every frame before the commit has
+// passed the error and lossy checks buffered delivery applies. A committed reply
+// carries no Content-Length.
 type incrementalReply struct {
 	w              http.ResponseWriter
 	rc             *http.ResponseController
 	upstreamHeader http.Header
 	stream         *replyStream
 	committed      bool
+	// pendingSince is when the oldest unsent content was folded; zero when none
+	// is pending.
+	pendingSince time.Time
 }
 
 func newIncrementalReply(w http.ResponseWriter, upstreamHeader http.Header, r *sseReassembler) *incrementalReply {
 	return &incrementalReply{w: w, rc: http.NewResponseController(w), upstreamHeader: upstreamHeader, stream: newReplyStream(r)}
 }
 
+// flush sends the folded content once a frame of it has accumulated or the
+// oldest of it has waited forceStreamFlushInterval; with no content folded since
+// the last send it sends nothing.
 func (ir *incrementalReply) flush() error {
-	ir.stream.drain(false)
-	if !ir.stream.content {
+	pending := ir.stream.pendingBytes()
+	if pending == 0 {
 		return nil
 	}
+	now := time.Now()
+	if ir.pendingSince.IsZero() {
+		ir.pendingSince = now
+	}
+	if pending < forceStreamFrameBytes && now.Sub(ir.pendingSince) < forceStreamFlushInterval {
+		return nil
+	}
+	ir.stream.drain(false)
+	ir.pendingSince = time.Time{}
 	return ir.write()
 }
 
@@ -998,7 +1023,7 @@ func finishCommitted(ctx context.Context, logger logr.Logger, step string, reqCt
 		return fmt.Errorf("%s: %w", step, ctxErr)
 	}
 	coordmetrics.IncForceStreamTotal(reqCtx.Model, step, coordmetrics.ForceStreamResultErrorAfterCommit)
-	logger.Error(err, "force-stream reply failed after its first content byte")
+	logger.Error(err, "force-stream reply failed after it began reaching the client")
 	return fmt.Errorf("%s: %w: %w", step, errForceStreamAborted, err)
 }
 

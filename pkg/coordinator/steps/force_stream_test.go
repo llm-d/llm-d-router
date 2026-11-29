@@ -25,11 +25,13 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -3367,6 +3369,23 @@ func sse(payloads ...string) string {
 	return b.String()
 }
 
+// fillText is one piece of reply content, with characters encoding/json
+// escapes. fillFrameCount pieces are more content than the frame an incremental
+// reply accumulates before it sends (forceStreamFrameBytes), so the reply
+// commits mid-stream.
+var fillText = strings.Repeat("ab<c>&", 170)
+
+const fillFrameCount = 17
+
+// fillStream is an SSE stream of head, fillFrameCount copies of fill, then rest.
+func fillStream(head []string, fill string, rest ...string) string {
+	frames := append([]string(nil), head...)
+	for range fillFrameCount {
+		frames = append(frames, fill)
+	}
+	return sse(append(frames, rest...)...)
+}
+
 // deliveryUpstream answers a streaming request with stream, written as is, and
 // a non-streaming one, the pass-through a fallback sends, with passthrough.
 // calls counts the requests it served.
@@ -3484,13 +3503,15 @@ func runDelivery(t *testing.T, delivery forceStreamDelivery, path string, body m
 	return out
 }
 
+// The delivery bodies declare no token limit, so an incremental reply reserves
+// the frame it accumulates (see frameReservation).
 var (
 	deliveryChatBody = map[string]any{
-		"model": "m", "stream": false, "max_tokens": 16,
+		"model": "m", "stream": false,
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 	}
 	deliveryChatN2Body = map[string]any{
-		"model": "m", "stream": false, "max_tokens": 16, "n": 2,
+		"model": "m", "stream": false, "n": 2,
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 	}
 )
@@ -3511,9 +3532,14 @@ func requireSameOutcome(t *testing.T, result string, buffered, incremental deliv
 }
 
 // TestForceStreamDelivery_SameReply runs each upstream stream through both
-// deliveries. The reply carries content, so the incremental response commits:
-// it has no Content-Length, and is otherwise what buffered delivery writes.
+// deliveries. The reply carries more than a frame of content, so the incremental
+// response commits mid-stream: it has no Content-Length, and is otherwise what
+// buffered delivery writes.
 func TestForceStreamDelivery_SameReply(t *testing.T) {
+	const tokenIDs = "1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234," +
+		"1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234," +
+		"1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234," +
+		"1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234"
 	for _, tc := range []struct {
 		name   string
 		path   string
@@ -3524,19 +3550,32 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 			name: "chat",
 			path: reqcommon.PathChatCompletions,
 			body: deliveryChatBody,
-			stream: sse(
-				`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`,
-				`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hello"}}]}`,
+			stream: fillStream(
+				[]string{`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`},
+				fmt.Sprintf(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":%q}}]}`, fillText),
 				`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":" <b>world</b>"},"finish_reason":"stop"}]}`,
 				`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`,
 				"[DONE]"),
 		},
 		{
+			// The last fill frame fills the frame and would take the held content
+			// past the reservation, so it is sent before the ceiling is checked.
+			name: "frame_fills_past_reservation",
+			path: reqcommon.PathChatCompletions,
+			body: deliveryChatBody,
+			stream: sse(append(append(append([]string(nil), committingHead...),
+				slices.Repeat([]string{fmt.Sprintf(`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":%q}}]}`, strings.Repeat("x", 1000))}, 16)...),
+				fmt.Sprintf(`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":%q}}]}`, strings.Repeat("y", 2700)),
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+				"[DONE]")...),
+		},
+		{
 			name: "chat_multiple_choices",
 			path: reqcommon.PathChatCompletions,
 			body: deliveryChatN2Body,
-			stream: sse(
-				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"A"}},{"index":1,"delta":{"role":"assistant","content":"B"}}]}`,
+			stream: fillStream(
+				[]string{`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"A"}},{"index":1,"delta":{"role":"assistant","content":"B"}}]}`},
+				fmt.Sprintf(`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":%q}},{"index":1,"delta":{"content":"b"}}]}`, fillText),
 				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]}`,
 				`{"id":"c","model":"m","choices":[{"index":0,"delta":{}}]}`,
 				`{"id":"c","model":"m","choices":[{"index":1,"delta":{"content":"b"},"finish_reason":"stop"}]}`,
@@ -3545,18 +3584,20 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 		{
 			name: "text",
 			path: reqcommon.PathCompletions,
-			body: map[string]any{"model": "m", "stream": false, "max_tokens": 16, "prompt": "hi"},
-			stream: sse(
-				`{"id":"t","object":"text_completion","model":"m","choices":[{"index":0,"text":"He"}]}`,
+			body: map[string]any{"model": "m", "stream": false, "prompt": "hi"},
+			stream: fillStream(
+				[]string{`{"id":"t","object":"text_completion","model":"m","choices":[{"index":0,"text":"He"}]}`},
+				fmt.Sprintf(`{"id":"t","object":"text_completion","model":"m","choices":[{"index":0,"text":%q}]}`, fillText),
 				`{"id":"t","object":"text_completion","model":"m","choices":[{"index":0,"text":"llo","finish_reason":"length"}]}`,
 				"[DONE]"),
 		},
 		{
 			name: "generate",
 			path: reqcommon.PathVLLMGenerate,
-			body: map[string]any{"model": "m", "stream": false, "token_ids": []any{1, 2, 3}, "sampling_params": map[string]any{"max_tokens": 16}},
-			stream: sse(
-				`{"request_id":"g","choices":[{"index":0,"token_ids":[576,9396]}]}`,
+			body: map[string]any{"model": "m", "stream": false, "token_ids": []any{1, 2, 3}},
+			stream: fillStream(
+				[]string{`{"request_id":"g","choices":[{"index":0,"token_ids":[576,9396]}]}`},
+				`{"request_id":"g","choices":[{"index":0,"token_ids":[`+tokenIDs+`]}]}`,
 				`{"request_id":"g","choices":[{"index":0,"token_ids":[374],"finish_reason":"length"}]}`,
 				"[DONE]"),
 		},
@@ -3564,11 +3605,12 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 			name: "messages",
 			path: reqcommon.PathMessages,
 			body: deliveryChatBody,
-			stream: sse(
-				`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","usage":{"input_tokens":3,"output_tokens":0}}}`,
-				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}`,
+			stream: fillStream(
+				[]string{
+					`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","usage":{"input_tokens":3,"output_tokens":0}}}`,
+					`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				},
+				fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, fillText),
 				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
 				`{"type":"message_stop"}`),
 		},
@@ -3585,7 +3627,7 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 }
 
 // TestForceStreamDelivery_SameReplyBeforeCommit covers replies that end, or
-// fail, before a first content byte, so the incremental response never commits:
+// fail, before an incremental reply's first send, so its response never commits:
 // it falls back, forwards the error, or writes the buffered reply, the same in
 // every byte as buffered delivery, Content-Length included.
 func TestForceStreamDelivery_SameReplyBeforeCommit(t *testing.T) {
@@ -3603,6 +3645,17 @@ func TestForceStreamDelivery_SameReplyBeforeCommit(t *testing.T) {
 			stream: sse(
 				`{"type":"response.output_text.delta","delta":"Hi"}`,
 				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1}}}`),
+			result: coordmetrics.ForceStreamResultForced,
+		},
+		{
+			// Less than a frame of content, folded within the flush interval.
+			name: "short_reply",
+			path: reqcommon.PathChatCompletions,
+			body: deliveryChatBody,
+			stream: sse(
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}`,
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":"stop"}]}`,
+				"[DONE]"),
 			result: coordmetrics.ForceStreamResultForced,
 		},
 		{
@@ -3674,7 +3727,7 @@ func forcedChatHandler(step *DecodeStep) http.HandlerFunc {
 			Stream:           false,
 			KVTransferParams: map[string]any{},
 			Body: map[string]any{
-				"model": "m", "stream": false, "max_tokens": 16,
+				"model": "m", "stream": false,
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 			},
 			ResponseWriter: w,
@@ -3682,20 +3735,26 @@ func forcedChatHandler(step *DecodeStep) http.HandlerFunc {
 	}
 }
 
-// TestForceStreamIncremental_AbortsAfterCommit covers a fault after the first
-// content byte reached the client. The 200 is committed, so the request is not
+// committingHead and committingFill start a chat reply with more than a frame of
+// content, so an incremental reply has committed by the time they end.
+var (
+	committingHead = []string{`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`}
+	committingFill = fmt.Sprintf(`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":%q}}]}`, fillText)
+)
+
+// TestForceStreamIncremental_AbortsAfterCommit covers a fault after the reply
+// began reaching the client. The 200 is committed, so the request is not
 // re-sent; the connection is cut, so the client reads an unexpected EOF rather
 // than a reply that ends cleanly without its tail.
 func TestForceStreamIncremental_AbortsAfterCommit(t *testing.T) {
-	const content = `{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}`
 	for _, tc := range []struct {
 		name   string
 		stream string
 	}{
-		{"error_frame", sse(content, `{"error":{"message":"engine died","type":"server_error","code":500}}`, "[DONE]")},
-		{"lossy_frame", sse(content, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]}}]}`, "[DONE]")},
-		{"truncated", sse(content)},
-		{"frame_larger_than_hold", sse(content, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, strings.Repeat("x", forceStreamFrameBytes)), "[DONE]")},
+		{"error_frame", fillStream(committingHead, committingFill, `{"error":{"message":"engine died","type":"server_error","code":500}}`, "[DONE]")},
+		{"lossy_frame", fillStream(committingHead, committingFill, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]}}]}`, "[DONE]")},
+		{"truncated", fillStream(committingHead, committingFill)},
+		{"frame_larger_than_hold", fillStream(committingHead, committingFill, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, strings.Repeat("x", 19<<10)), "[DONE]")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -3707,7 +3766,7 @@ func TestForceStreamIncremental_AbortsAfterCommit(t *testing.T) {
 			resp, err := coordinator.Client().Post(coordinator.URL, "application/json", strings.NewReader("{}"))
 			require.NoError(t, err)
 			defer resp.Body.Close()
-			require.Equal(t, http.StatusOK, resp.StatusCode, "the reply committed on its first content byte")
+			require.Equal(t, http.StatusOK, resp.StatusCode, "the reply committed with its first piece")
 			_, err = io.ReadAll(resp.Body)
 			require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the connection is cut")
 
@@ -3720,15 +3779,15 @@ func TestForceStreamIncremental_AbortsAfterCommit(t *testing.T) {
 }
 
 // TestForceStreamIncremental_WritesBeforeUpstreamEnds verifies the reply's first
-// content reaches the client while the upstream is still generating, and that the
-// whole reply is the one buffered delivery writes, without a Content-Length.
+// piece reaches the client once a frame of content has folded, while the
+// upstream is still generating, and that the reply carries no Content-Length.
 func TestForceStreamIncremental_WritesBeforeUpstreamEnds(t *testing.T) {
 	release := make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, sse(`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}`))
+		_, _ = io.WriteString(w, fillStream(committingHead, committingFill))
 		w.(http.Flusher).Flush()
 		select {
 		case <-release:
@@ -3752,18 +3811,25 @@ func TestForceStreamIncremental_WritesBeforeUpstreamEnds(t *testing.T) {
 	defer resp.Body.Close()
 	require.EqualValues(t, -1, resp.ContentLength, "an incremental reply carries no Content-Length")
 
-	const head = `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hello`
+	const head = `{"choices":[{"index":0,"logprobs":null,"message":{"content":"ab\u003cc\u003e\u0026`
 	got := make([]byte, len(head))
 	_, err = io.ReadFull(resp.Body, got)
 	require.NoError(t, err)
-	require.Equal(t, head, string(got), "the first content is written before the upstream finishes")
+	require.Equal(t, head, string(got), "the first piece is written before the upstream finishes")
 
 	releaseOnce()
 	rest, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
-	require.Equal(t,
-		`{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hello world","role":"assistant"},"finish_reason":"stop","stop_reason":null}],"id":"c","model":"m","object":"chat.completion"}`,
-		string(got)+string(rest))
+	var reply struct {
+		Choices []struct {
+			Message      struct{ Content string } `json:"message"`
+			FinishReason string                   `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	require.NoError(t, json.Unmarshal(slices.Concat(got, rest), &reply))
+	require.Len(t, reply.Choices, 1)
+	require.Equal(t, strings.Repeat(fillText, fillFrameCount)+" world", reply.Choices[0].Message.Content)
+	require.Equal(t, "stop", reply.Choices[0].FinishReason)
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 }
 
@@ -3869,4 +3935,54 @@ func TestForceStreamIncremental_FrameLargerThanHold(t *testing.T) {
 	require.Equal(t, map[string]float64{coordmetrics.ForceStreamResultErrorCeiling: 1}, outcome.results)
 	require.EqualValues(t, 2, outcome.calls, "the forced attempt, then the pass-through")
 	require.Equal(t, deliveryPassthrough, outcome.body)
+}
+
+// TestIncrementalReply_SendsWhenFrameFills verifies content shorter than a frame
+// waits, and is sent once a frame of it has accumulated.
+func TestIncrementalReply_SendsWhenFrameFills(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		r := newSSEReassembler(sseShapeChat, 1)
+		reply := newIncrementalReply(recorder, http.Header{}, r)
+		half := strings.Repeat("x", forceStreamFrameBytes/2)
+
+		r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
+		require.NoError(t, reply.flush())
+		require.False(t, reply.committed, "half a frame waits")
+
+		r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
+		require.NoError(t, reply.flush())
+		require.True(t, reply.committed, "a full frame is sent")
+		require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"`+half+half, recorder.Body.String())
+	})
+}
+
+// TestIncrementalReply_SendsAfterFlushInterval verifies content shorter than a
+// frame is sent at the first frame after it has waited the flush interval, and
+// that a frame adding no content sends nothing.
+func TestIncrementalReply_SendsAfterFlushInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		r := newSSEReassembler(sseShapeChat, 1)
+		reply := newIncrementalReply(recorder, http.Header{}, r)
+
+		r.add(frame(t, `{"choices":[{"index":0,"delta":{"content":"Hello"}}]}`))
+		require.NoError(t, reply.flush())
+		time.Sleep(forceStreamFlushInterval / 2)
+		r.add(frame(t, `{"choices":[{"index":0,"delta":{"content":" big"}}]}`))
+		require.NoError(t, reply.flush())
+		require.False(t, reply.committed, "the oldest content has waited less than the interval")
+
+		time.Sleep(forceStreamFlushInterval / 2)
+		r.add(frame(t, `{"choices":[{"index":0,"delta":{"content":" world"}}]}`))
+		require.NoError(t, reply.flush())
+		require.True(t, reply.committed, "the oldest content has waited the interval")
+		sent := `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hello big world`
+		require.Equal(t, sent, recorder.Body.String())
+
+		time.Sleep(2 * forceStreamFlushInterval)
+		r.add(frame(t, `{"choices":[],"usage":{"prompt_tokens":1}}`))
+		require.NoError(t, reply.flush())
+		require.Equal(t, sent, recorder.Body.String(), "a frame with no content sends nothing")
+	})
 }

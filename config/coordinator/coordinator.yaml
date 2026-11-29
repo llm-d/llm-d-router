@@ -217,21 +217,23 @@ pipeline:
   # force_stream_max_request_size: 256KiB
 
   # force_stream_delivery selects how a forced reply reaches the client.
-  # buffered (default) writes it once the upstream stream ends, with its
-  # Content-Length. incremental writes it as the stream folds, without a
-  # Content-Length, and commits the response on the first content byte.
+  # buffered (default) holds the whole reply and writes it once the
+  # upstream stream ends, with its Content-Length. incremental holds at
+  # most one frame of it: the reply's content accumulates as the stream
+  # folds and is sent, without a Content-Length, once 16KiB of it (one
+  # HTTP/2 DATA frame) has accumulated or 1s after the oldest unsent
+  # content was folded. The response commits with the first piece sent.
   # Before that a fault falls back or forwards the upstream error as
   # buffered does; after it the connection is aborted and the request is
-  # counted error_after_commit. A reply that ends before any content, and a
-  # Responses reply, whose terminal event carries the whole reply, are
-  # written as buffered delivery writes them. Both deliveries write the
+  # counted error_after_commit. A reply that ends before its first piece,
+  # and a Responses reply, whose terminal event carries the whole reply,
+  # are written as buffered delivery writes them. Both deliveries write the
   # same bytes for a reply within buffered delivery's estimate.
-  # A single-choice chat, completions or generate reply, or a Messages
-  # reply, is written as each frame folds and holds one frame at a time, so
-  # under incremental delivery it reserves one frame (up to 16KiB) and its
+  # Under incremental delivery a single-choice chat, completions or
+  # generate reply, or a Messages reply, reserves one frame (16KiB) and its
   # envelope from the buffer, whatever its token limit, and is never
-  # refused as fallback_unbounded. A frame larger than that falls back
-  # before the commit and aborts the connection after it. A reply with
+  # refused as fallback_unbounded. An upstream frame larger than that falls
+  # back before the commit and aborts the connection after it. A reply with
   # several choices holds the later choices until the stream ends, and a
   # Responses reply arrives in its terminal frame, so both reserve as
   # buffered delivery does.

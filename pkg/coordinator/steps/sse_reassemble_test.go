@@ -889,8 +889,9 @@ func TestReplyStream_DrainReleasesContent(t *testing.T) {
 	stream := newReplyStream(newSSEReassembler(sseShapeChat, 1))
 	stream.r.add(frame(t, `{"choices":[{"index":0,"delta":{"content":"Hello"}}]}`))
 	require.EqualValues(t, forceStreamPerChoiceOverheadBytes+len("Hello"), stream.r.bufferedBytes())
+	require.EqualValues(t, len("Hello"), stream.pendingBytes())
 
 	stream.drain(false)
 	require.EqualValues(t, forceStreamPerChoiceOverheadBytes, stream.r.bufferedBytes())
-	require.True(t, stream.content)
+	require.Zero(t, stream.pendingBytes())
 }

@@ -159,12 +159,31 @@ func requireCondReleased(t *testing.T, reg *prometheus.Registry) {
 	require.Equal(t, map[string]float64{ConditionalDecodeStepName: 0}, byStep)
 }
 
+// condIncrementalRequest is condForcedRequest without a token limit, so an
+// incremental reply reserves the frame it accumulates.
+func condIncrementalRequest(w http.ResponseWriter) *pipeline.RequestContext {
+	reqCtx := condForcedRequest(w)
+	delete(reqCtx.Body, "max_tokens")
+	return reqCtx
+}
+
+// condCommittingFrames start a served probe's reply with more than a frame of
+// content, so an incremental reply has committed by the time they end.
+func condCommittingFrames() []string {
+	frames := make([]string, 0, 1+fillFrameCount)
+	frames = append(frames, condForcedFrames[0])
+	for range fillFrameCount {
+		frames = append(frames, fmt.Sprintf(`{"id":"c","choices":[{"index":0,"delta":{"content":%q}}]}`, fillText))
+	}
+	return frames
+}
+
 // A served probe takes the pipeline's delivery: incremental delivery writes the
 // same reply as buffered delivery, without a Content-Length.
 func TestConditionalDecodeForceStream_IncrementalDelivery(t *testing.T) {
 	replies := map[forceStreamDelivery]*httptest.ResponseRecorder{}
 	for _, delivery := range []forceStreamDelivery{forceStreamDeliveryBuffered, forceStreamDeliveryIncremental} {
-		server, _ := condUpstream(t, sseReply(condForcedFrames...))
+		server, _ := condUpstream(t, sseReply(append(condCommittingFrames(), condForcedFrames[1])...))
 		reg := prometheus.NewRegistry()
 		require.NoError(t, coordmetrics.Register(reg))
 		coordmetrics.Reset()
@@ -173,7 +192,7 @@ func TestConditionalDecodeForceStream_IncrementalDelivery(t *testing.T) {
 		require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1GiB", "1GiB", string(delivery)))
 
 		recorder := httptest.NewRecorder()
-		require.ErrorIs(t, step.Execute(t.Context(), condForcedRequest(recorder)), pipeline.ErrPipelineDone)
+		require.ErrorIs(t, step.Execute(t.Context(), condIncrementalRequest(recorder)), pipeline.ErrPipelineDone)
 		require.InDelta(t, 1.0, condForceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 		replies[delivery] = recorder
 	}
@@ -184,10 +203,10 @@ func TestConditionalDecodeForceStream_IncrementalDelivery(t *testing.T) {
 	require.Empty(t, incremental.Header().Get("Content-Length"), "the incremental reply committed")
 }
 
-// A served probe whose incremental reply fails after its first content byte
-// still records the probe as served, and its connection is cut.
+// A served probe whose incremental reply fails after it began reaching the
+// client still records the probe as served, and its connection is cut.
 func TestConditionalDecodeForceStream_IncrementalAbortRecordsProbe(t *testing.T) {
-	server, calls := condUpstream(t, sseReply(condForcedFrames[0], `{"error":{"message":"engine died","type":"server_error","code":500}}`))
+	server, calls := condUpstream(t, sseReply(append(condCommittingFrames(), `{"error":{"message":"engine died","type":"server_error","code":500}}`)...))
 	reg := prometheus.NewRegistry()
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
@@ -195,7 +214,7 @@ func TestConditionalDecodeForceStream_IncrementalAbortRecordsProbe(t *testing.T)
 	require.NoError(t, err)
 	require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1GiB", "1GiB", string(forceStreamDeliveryIncremental)))
 	coordinator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = step.Execute(r.Context(), condForcedRequest(w))
+		_ = step.Execute(r.Context(), condIncrementalRequest(w))
 	}))
 	t.Cleanup(coordinator.Close)
 
