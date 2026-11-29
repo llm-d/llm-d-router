@@ -25,8 +25,11 @@ import (
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -40,6 +43,84 @@ import (
 	extmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/models"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
+
+type responseReadCounter struct {
+	io.Reader
+	read int
+}
+
+func (r *responseReadCounter) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.read += n
+	return n, err
+}
+
+func TestParseModelsResponseLimit(t *testing.T) {
+	const payload = `{"object":"list","data":[{"id":"model-1"}]}`
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "normal_response", body: payload},
+		{name: "response_at_limit", body: strings.Repeat(" ", maxResponseBytes-len(payload)) + payload},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := &responseReadCounter{Reader: strings.NewReader(tt.body)}
+			got, err := parseModels(reader)
+			require.NoError(t, err)
+			assert.Equal(t, len(tt.body), reader.read)
+			require.NotNil(t, got)
+			assert.Equal(t, "list", got.Object)
+			require.Len(t, got.Data, 1)
+			assert.Equal(t, "model-1", got.Data[0].ID)
+		})
+	}
+}
+
+func TestParseModelsResponseErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		reader  io.Reader
+		wantErr error
+	}{
+		{name: "response_above_limit", wantErr: errResponseTooLarge, reader: strings.NewReader(strings.Repeat(" ", maxResponseBytes+4096) + `{"data":[]}`)},
+		{name: "valid_json_with_oversized_trailing_whitespace", wantErr: errResponseTooLarge, reader: strings.NewReader(`{"data":[]}` + strings.Repeat(" ", maxResponseBytes+4096))},
+		{name: "invalid_json", reader: strings.NewReader(`{"data":`)},
+		{name: "read_error", wantErr: io.ErrUnexpectedEOF, reader: iotest.ErrReader(io.ErrUnexpectedEOF)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := &responseReadCounter{Reader: tt.reader}
+			got, err := parseModels(reader)
+			assert.LessOrEqual(t, reader.read, maxResponseBytes+1, "must not read past the limit probe")
+			require.Error(t, err)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
+			assert.Nil(t, got)
+		})
+	}
+}
+
+func TestModelsSourceResponseLimit(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, strings.Repeat(" ", maxResponseBytes+4096)+`{"data":[]}`)
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	src, err := NewDefaultHTTPModelsDataSource("models")
+	require.NoError(t, err)
+	endpoint := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host}, fwkdl.NewMetrics())
+
+	got, err := src.Poll(t.Context(), endpoint)
+	assert.Equal(t, int64(1), requests.Load())
+	require.ErrorIs(t, err, errResponseTooLarge)
+	assert.Nil(t, got)
+}
 
 func TestModelDataSourceFactory_TLS(t *testing.T) {
 	tests := []struct {
