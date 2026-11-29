@@ -233,3 +233,58 @@ func TestRuntimeConfigure_LowersBaseTickToSmallestInterval(t *testing.T) {
 	require.True(t, ok, "slow source should be wrapped")
 	assert.Equal(t, 5, id.period) // 5s / 1s base = 5 ticks
 }
+
+// TestPollingIntervalsMatchConfigure verifies that PollingIntervals reports the
+// interval at which Configure dispatches each polling source.
+func TestPollingIntervalsMatchConfigure(t *testing.T) {
+	type source struct {
+		name     string
+		interval time.Duration
+	}
+	tests := []struct {
+		name            string
+		pollingInterval time.Duration
+		sources         []source
+		want            map[string]time.Duration
+	}{
+		{
+			name:            "default_base_tick",
+			pollingInterval: 50 * time.Millisecond,
+			sources:         []source{{"every-tick", 0}, {"rounded", 75 * time.Millisecond}, {"slow", time.Second}},
+			want: map[string]time.Duration{
+				"every-tick": 50 * time.Millisecond, "rounded": 100 * time.Millisecond, "slow": time.Second,
+			},
+		},
+		{
+			name:            "lowered_base_tick",
+			pollingInterval: 5 * time.Second,
+			sources:         []source{{"every-tick", 0}, {"fast", time.Second}},
+			want:            map[string]time.Duration{"every-tick": time.Second, "fast": time.Second},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{}
+			for _, src := range tc.sources {
+				cfg.Sources = append(cfg.Sources, DataSourceConfig{Plugin: &intervalMockSource{
+					MetricsDataSource: *mocks.NewDataSource(fwkplugin.TypedName{Type: "test", Name: src.name}),
+					interval:          src.interval,
+				}})
+			}
+			require.Equal(t, tc.want, PollingIntervals(cfg, tc.pollingInterval))
+
+			r := NewRuntime(tc.pollingInterval)
+			require.NoError(t, r.Configure(cfg, newTestLogger(t)))
+			dispatched := map[string]time.Duration{}
+			for name, d := range r.dispatchers.Dispatchers() {
+				period := 1
+				if id, ok := d.(*intervalDispatcher); ok {
+					period = id.period
+				}
+				dispatched[name] = time.Duration(period) * r.pollingInterval
+			}
+			require.Equal(t, tc.want, dispatched)
+		})
+	}
+}

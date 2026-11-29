@@ -146,6 +146,7 @@ func InstantiateAndConfigure(
 	if len(dataConfig.Sources) == 0 {
 		logger.Info("No data sources configured; metrics collection is disabled")
 	}
+	warnStaleScrapeIntervals(handle, dataConfig, logger)
 
 	featureGates, err := loadFeatureConfig(rawConfig.FeatureGates)
 	if err != nil {
