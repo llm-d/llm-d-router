@@ -287,6 +287,7 @@ func TestScore(t *testing.T) {
 
 			scores := s.Score(ctx, nil, []fwksched.Endpoint{calibrated, uncalibrated})
 			require.Equal(t, 0.0, scores[uncalibrated])
+			require.Equal(t, 1.0, scores[calibrated], "the only trusted endpoint must take the traffic")
 		}
 	})
 
@@ -300,6 +301,39 @@ func TestScore(t *testing.T) {
 
 		scores := s.Score(ctx, nil, []fwksched.Endpoint{calibrated, noInflight})
 		assert.Equal(t, 0.0, scores[noInflight])
+		assert.Equal(t, 1.0, scores[calibrated], "the only trusted endpoint must take the traffic")
 	})
 
+	t.Run("exploration_ranks_trusted_endpoints_among_themselves", func(t *testing.T) {
+		fast := newEndpoint(trusted(), inflightPtr(2))  // pred 0.275
+		slow := newEndpoint(trusted(), inflightPtr(20)) // pred 0.99
+		seed := newEndpoint(with(func(m *pct) {
+			m.RecentRequestCount = 2 // floor 0.20, below both trusted predictions
+		}), inflightPtr(0))
+		endpoints := []fwksched.Endpoint{fast, slow, seed}
+
+		// Without exploration the seed competes on its floor.
+		off := NewScorer(DefaultConfig).WithExplorationRate(0)
+		scores := off.Score(ctx, nil, endpoints)
+		assert.InDelta(t, 1.0, scores[seed], 1e-9)
+		assert.InDelta(t, (0.99-0.275)/(0.99-0.20), scores[fast], 1e-9)
+
+		// With exploration the seed's score is replaced, so the trusted pair sets the range.
+		on := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
+		scores = on.Score(ctx, nil, endpoints)
+		assert.InDelta(t, 1.0, scores[fast], 1e-9)
+		assert.InDelta(t, 0.0, scores[slow], 1e-9)
+		assert.Equal(t, 0.0, scores[seed])
+	})
+
+	t.Run("exploration_without_a_trusted_endpoint_ranks_seeds_by_floor", func(t *testing.T) {
+		s := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
+
+		fastSeed := newEndpoint(with(func(m *pct) { m.RecentRequestCount = 2 }), inflightPtr(0))
+		slowSeed := newEndpoint(with(func(m *pct) { m.RecentRequestCount, m.FloorTTFT = 2, 0.40 }), inflightPtr(0))
+
+		scores := s.Score(ctx, nil, []fwksched.Endpoint{fastSeed, slowSeed})
+		assert.InDelta(t, 1.0, scores[fastSeed], 1e-9)
+		assert.InDelta(t, 0.0, scores[slowSeed], 1e-9)
+	})
 }
