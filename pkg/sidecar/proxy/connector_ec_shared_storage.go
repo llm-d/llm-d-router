@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -60,8 +59,7 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 	r = r.WithContext(context.WithValue(r.Context(), toolCallingBaselineKey, toolFields))
 
-	// Generate unique request UUID
-	reqUUID, err := uuid.NewUUID()
+	requestID, err := requestIDFor(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		if err := errorBadGateway(w, r); err != nil {
@@ -69,7 +67,6 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 		}
 		return
 	}
-	requestID := reqUUID.String()
 
 	// Step 1: Process through Encoder cluster (if has MM input)
 	if len(encodeEndPoints) > 0 {
