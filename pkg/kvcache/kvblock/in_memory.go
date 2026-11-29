@@ -86,6 +86,7 @@ func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 
 	m := &InMemoryIndex{
 		engineToRequestKeys: engineToRequestKeys,
+		siblingRefs:         make(map[BlockHash]map[PodEntry]uint32),
 		podCacheSize:        podCacheSize,
 		pods:                newInterner(maxInternedPods),
 		tiers:               newInterner(maxInternedTiers),
@@ -123,6 +124,12 @@ type InMemoryIndex struct {
 	data *lruStore
 	// engineToRequestKeys holds the mapping of engineKeys to requestKeys.
 	engineToRequestKeys *lru.Cache[BlockHash, []BlockHash]
+	// siblingRefs counts, per request key and entry, the resident 1:many engine
+	// blocks beyond the first that map to that key. Engine blocks with one
+	// parent that diverge inside the block share their leading request keys,
+	// so evicting one of them keeps the entry until the last one is evicted.
+	// Only shared keys appear here. Guarded by mu.
+	siblingRefs map[BlockHash]map[PodEntry]uint32
 	// podCacheSize is the maximum number of pod entries per key.
 	podCacheSize int
 	// pods and tiers assign the ordinals EntryRef carries. Neither is
@@ -258,6 +265,18 @@ func (pc *PodCache) removeAll(entries []PodEntry) (removed int, empty bool) {
 		}
 	}
 	return removed, len(pc.entries) == 0
+}
+
+// has reports whether the cache holds entry.
+func (pc *PodCache) has(entry PodEntry) bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	for i := range pc.entries {
+		if pc.entries[i].PodEntry == entry {
+			return true
+		}
+	}
+	return false
 }
 
 // size returns the number of entries.
@@ -438,6 +457,11 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
 		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		if len(engineKeys) < len(requestKeys) {
+			for _, rks := range mappings {
+				m.countSiblingRefsLocked(rks, entries)
+			}
+		}
 		for ek, rks := range mappings {
 			m.engineToRequestKeys.Add(ek, rks)
 		}
@@ -448,6 +472,8 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	for _, requestKey := range requestKeys {
 		podCache, found := m.data.Get(requestKey)
 		if !found {
+			// References left by a capacity eviction of this key are void.
+			delete(m.siblingRefs, requestKey)
 			newPodCache := &PodCache{capacity: m.podCacheSize}
 
 			// Try to add, but use existing if another thread added it first
@@ -507,6 +533,10 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 				continue
 			}
 			groups[i] = rks
+			if isOneToManyMapping(rks) {
+				m.evictOneToManyEngineKey(key, rks, entries, traceLogger)
+				continue
+			}
 			for _, rk := range rks {
 				m.evictPodsFromRequestKey(rk, key, entries, traceLogger)
 			}
@@ -537,6 +567,11 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		for _, key := range keys {
 			m.evictPodsFromRequestKey(key, EmptyBlockHash, entries, traceLogger)
 		}
+		m.mu.Lock()
+		for _, key := range keys {
+			m.dropSiblingRefsLocked(key, entries)
+		}
+		m.mu.Unlock()
 		m.reportResidency()
 		return nil
 	default:
@@ -547,18 +582,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 // evictPodsFromRequestKey removes the given pod entries from a single request key's cache.
 // If the cache becomes empty, the request key is removed from the index.
 func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, entries []PodEntry, traceLogger logr.Logger) {
-	podCache, found := m.data.Peek(requestKey)
-	if !found || podCache == nil {
-		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
-		return
-	}
-
-	removedEntries, isEmpty := podCache.removeAll(entries)
-	m.entries.Add(-int64(removedEntries))
-
-	traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
-
-	if !isEmpty {
+	if !m.removeEntries(requestKey, engineKey, entries, traceLogger) {
 		return
 	}
 
@@ -567,6 +591,120 @@ func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash,
 	m.mu.Unlock()
 	if removed && traceLogger.Enabled() {
 		traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
+	}
+}
+
+// removeEntries removes the given pod entries from a single request key's
+// cache and reports whether the cache is empty afterwards.
+func (m *InMemoryIndex) removeEntries(requestKey, engineKey BlockHash, entries []PodEntry, traceLogger logr.Logger) bool {
+	podCache, found := m.data.Peek(requestKey)
+	if !found || podCache == nil {
+		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		return false
+	}
+
+	removedEntries, isEmpty := podCache.removeAll(entries)
+	m.entries.Add(-int64(removedEntries))
+
+	traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+	return isEmpty
+}
+
+// isOneToManyMapping reports whether rks is the mapping of an engine block
+// larger than the canonical block. A many:1 engine block that ends inside a
+// canonical block maps to its request key followed by EmptyBlockHash.
+func isOneToManyMapping(rks []BlockHash) bool {
+	return len(rks) > 1 && rks[len(rks)-1] != EmptyBlockHash
+}
+
+// countSiblingRefsLocked records, before Add inserts the entries, which of an
+// engine block's leading request keys already hold an entry from a sibling
+// engine block. The last request key covers the whole engine block, so an
+// entry it already holds is a repeated Add of the same block and counts no
+// new reference. The caller holds m.mu.
+func (m *InMemoryIndex) countSiblingRefsLocked(rks []BlockHash, entries []PodEntry) {
+	if len(rks) < 2 {
+		return
+	}
+	lastCache, _ := m.data.Peek(rks[len(rks)-1])
+	for _, entry := range entries {
+		if lastCache != nil && lastCache.has(entry) {
+			continue
+		}
+		for _, rk := range rks[:len(rks)-1] {
+			pc, found := m.data.Peek(rk)
+			if !found || pc == nil || !pc.has(entry) {
+				continue
+			}
+			refs := m.siblingRefs[rk]
+			if refs == nil {
+				refs = make(map[PodEntry]uint32)
+				m.siblingRefs[rk] = refs
+			}
+			refs[entry]++
+		}
+	}
+}
+
+// evictOneToManyEngineKey removes an engine block's entries from its request
+// keys, keeping an entry on a leading request key while a sibling engine
+// block still references it. It holds m.mu throughout so an Add of a sibling
+// cannot count a reference to an entry this call is removing.
+func (m *InMemoryIndex) evictOneToManyEngineKey(engineKey BlockHash, rks []BlockHash, entries []PodEntry, traceLogger logr.Logger) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	last := len(rks) - 1
+	for i, rk := range rks {
+		remove := entries
+		if i < last {
+			remove = m.releaseSiblingRefsLocked(rk, entries)
+		}
+		if len(remove) == 0 || !m.removeEntries(rk, engineKey, remove, traceLogger) {
+			continue
+		}
+		if m.removeIfEmptyLocked(rk, evictionsEmpty) && traceLogger.Enabled() {
+			traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", rk)
+		}
+	}
+}
+
+// releaseSiblingRefsLocked drops one sibling reference per entry on
+// requestKey and returns the entries no sibling references, which the caller
+// removes. The caller holds m.mu.
+func (m *InMemoryIndex) releaseSiblingRefsLocked(requestKey BlockHash, entries []PodEntry) []PodEntry {
+	refs := m.siblingRefs[requestKey]
+	if refs == nil {
+		return entries
+	}
+	remove := make([]PodEntry, 0, len(entries))
+	for _, entry := range entries {
+		switch n := refs[entry]; n {
+		case 0:
+			remove = append(remove, entry)
+		case 1:
+			delete(refs, entry)
+		default:
+			refs[entry] = n - 1
+		}
+	}
+	if len(refs) == 0 {
+		delete(m.siblingRefs, requestKey)
+	}
+	return remove
+}
+
+// dropSiblingRefsLocked forgets the sibling references of entries removed
+// from requestKey. The caller holds m.mu.
+func (m *InMemoryIndex) dropSiblingRefsLocked(requestKey BlockHash, entries []PodEntry) {
+	refs := m.siblingRefs[requestKey]
+	if refs == nil {
+		return
+	}
+	for _, entry := range entries {
+		delete(refs, entry)
+	}
+	if len(refs) == 0 {
+		delete(m.siblingRefs, requestKey)
 	}
 }
 
@@ -591,6 +729,7 @@ func (m *InMemoryIndex) removeIfEmptyLocked(requestKey BlockHash, cause promethe
 	// The cache cannot gain entries in between: Add holds m.mu across its
 	// inserts, and the caller holds m.mu here.
 	m.data.Remove(requestKey)
+	delete(m.siblingRefs, requestKey)
 	cause.Inc()
 	return true
 }
@@ -648,6 +787,19 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 		}
 		m.mu.Unlock()
 	}
+
+	m.mu.Lock()
+	for requestKey, refs := range m.siblingRefs {
+		for entry := range refs {
+			if entry.PodIdentifier == podIdentifier {
+				delete(refs, entry)
+			}
+		}
+		if len(refs) == 0 {
+			delete(m.siblingRefs, requestKey)
+		}
+	}
+	m.mu.Unlock()
 
 	metrics.IndexClearDuration.Observe(time.Since(start).Seconds())
 	m.reportResidency()

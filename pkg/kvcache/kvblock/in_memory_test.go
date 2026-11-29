@@ -510,3 +510,91 @@ func TestInMemoryIndexRecencyPromotion(t *testing.T) {
 		})
 	}
 }
+
+// oneToManySiblings returns two engine blocks of four request keys each that
+// share a parent and their first three request keys, as when two prompts
+// diverge inside one engine block larger than the canonical block.
+func oneToManySiblings() (eOld, eLive BlockHash, old, live []BlockHash) {
+	return 1001, 1002, []BlockHash{11, 12, 13, 14}, []BlockHash{11, 12, 13, 24}
+}
+
+func TestInMemoryIndexEvictKeepsRequestKeysSharedBySiblingEngineBlock(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index := createInMemoryIndexForTesting(t)
+	pod := []PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}}
+	eOld, eLive, old, live := oneToManySiblings()
+
+	require.NoError(t, index.Add(ctx, []BlockHash{eOld}, old, pod))
+	require.NoError(t, index.Add(ctx, []BlockHash{eLive}, live, pod))
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{eOld}, pod))
+
+	got, err := index.Lookup(ctx, live, nil)
+	require.NoError(t, err)
+	assert.Len(t, got, len(live), "the live sibling still holds every request key")
+	got, err = index.Lookup(ctx, old[3:], nil)
+	require.NoError(t, err)
+	assert.Empty(t, got, "the evicted block's own request key is removed")
+
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{eLive}, pod))
+	got, err = index.Lookup(ctx, live, nil)
+	require.NoError(t, err)
+	assert.Empty(t, got, "evicting the last sibling removes the shared request keys")
+}
+
+func TestInMemoryIndexEvictSharedRequestKeysPerEntry(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index := createInMemoryIndexForTesting(t)
+	podA := []PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}}
+	podB := []PodEntry{{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}}
+	eOld, eLive, old, live := oneToManySiblings()
+
+	require.NoError(t, index.Add(ctx, []BlockHash{eOld}, old, podA))
+	require.NoError(t, index.Add(ctx, []BlockHash{eLive}, live, podB))
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{eOld}, podA))
+
+	got, err := index.Lookup(ctx, live, nil)
+	require.NoError(t, err)
+	require.Len(t, got, len(live))
+	for _, rk := range live {
+		assert.Equal(t, podB, got[rk], "a sibling on another pod does not keep pod A's entry")
+	}
+}
+
+func TestInMemoryIndexRepeatedAddOfEngineBlockDoesNotPinSharedKeys(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index := createInMemoryIndexForTesting(t)
+	pod := []PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}}
+	eOld, _, old, _ := oneToManySiblings()
+
+	require.NoError(t, index.Add(ctx, []BlockHash{eOld}, old, pod))
+	require.NoError(t, index.Add(ctx, []BlockHash{eOld}, old, pod))
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{eOld}, pod))
+
+	got, err := index.Lookup(ctx, old, nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestInMemoryIndexClearDropsSharedRequestKeyReferences(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index := createInMemoryIndexForTesting(t)
+	podA := []PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}}
+	podB := []PodEntry{{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}}
+	eOld, eLive, old, live := oneToManySiblings()
+
+	// Pod B keeps the shared request keys resident across pod A's clear.
+	require.NoError(t, index.Add(ctx, []BlockHash{eOld}, old, podB))
+	require.NoError(t, index.Add(ctx, []BlockHash{eOld}, old, podA))
+	require.NoError(t, index.Add(ctx, []BlockHash{eLive}, live, podA))
+	require.NoError(t, index.Clear(ctx, podA[0].PodIdentifier))
+
+	// After pod A re-announces one block, its eviction removes pod A everywhere.
+	require.NoError(t, index.Add(ctx, []BlockHash{eOld}, old, podA))
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{eOld}, podA))
+	got, err := index.Lookup(ctx, old, nil)
+	require.NoError(t, err)
+	require.Len(t, got, len(old))
+	for _, rk := range old {
+		assert.Equal(t, podB, got[rk])
+	}
+}
