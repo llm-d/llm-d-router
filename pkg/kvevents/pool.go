@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -78,11 +79,17 @@ func isPrefixIndexableSpecKind(kind KVCacheSpecKind) bool {
 	}
 }
 
+// maxCacheKindLabelValues caps the distinct cache_kind label values. The kind
+// is read from the KV event payload, so it can be any byte string.
+const maxCacheKindLabelValues = 32
+
+var cacheKindLimiter = metricsutil.NewBoundedLabel(maxCacheKindLabelValues)
+
 func cacheKindLabel(kind KVCacheSpecKind) string {
 	if kind == "" {
 		return string(KVCacheSpecKindUnknown)
 	}
-	return string(kind)
+	return cacheKindLimiter.Bound(string(kind))
 }
 
 // engineBlockSize returns ev's declared block size. Events without one fall
