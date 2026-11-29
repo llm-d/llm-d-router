@@ -42,6 +42,8 @@ import (
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
 
+	"github.com/go-logr/logr/funcr"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -270,6 +272,80 @@ var _ = Describe("AllowlistValidator", func() {
 			Eventually(func() bool { return validator.IsAllowed("10.244.1.2:9000") },
 				3*time.Second, 10*time.Millisecond).Should(BeTrue())
 			Expect(validator.IsAllowed("10.244.1.2:8000")).To(BeFalse())
+		})
+
+		captureLogs := func(verbosity int) func() []string {
+			var mu sync.Mutex
+			var lines []string
+			validator.logger = funcr.New(func(prefix, args string) {
+				mu.Lock()
+				defer mu.Unlock()
+				lines = append(lines, prefix+" "+args)
+			}, funcr.Options{Verbosity: verbosity})
+			return func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]string(nil), lines...)
+			}
+		}
+
+		It("should skip rebuilding when a pod resync or status update leaves name and podIP unchanged", func() {
+			logs := captureLogs(logging.DEBUG)
+
+			validator.podInformersMu.RLock()
+			podStore := validator.podInformers["test"].GetStore()
+			validator.podInformersMu.RUnlock()
+
+			cached, exists, err := podStore.GetByKey("test/pod-0")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(exists).To(BeTrue())
+
+			// Resync delivers the cached pod as both old and new.
+			validator.onPodUpdate(cached, cached)
+
+			// Status/readiness update bumps ResourceVersion without changing podIP or name.
+			statusUpdated := cached.(*unstructured.Unstructured).DeepCopy()
+			statusUpdated.SetResourceVersion("42")
+			Expect(unstructured.SetNestedField(statusUpdated.Object, "Running", "status", "phase")).To(Succeed())
+			validator.onPodUpdate(cached, statusUpdated)
+
+			Expect(logs()).ToNot(ContainElement(ContainSubstring("rebuilt allowlist")))
+			Expect(validator.IsAllowed("10.244.1.1:8000")).To(BeTrue())
+		})
+
+		It("should rebuild when a pod update changes podIP", func() {
+			logs := captureLogs(logging.DEBUG)
+
+			validator.podInformersMu.RLock()
+			podStore := validator.podInformers["test"].GetStore()
+			validator.podInformersMu.RUnlock()
+
+			cached, exists, err := podStore.GetByKey("test/pod-0")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(exists).To(BeTrue())
+
+			ipChanged := cached.(*unstructured.Unstructured).DeepCopy()
+			Expect(unstructured.SetNestedField(ipChanged.Object, "10.244.1.99", "status", "podIP")).To(Succeed())
+			Expect(podStore.Update(ipChanged)).To(Succeed())
+			validator.onPodUpdate(cached, ipChanged)
+
+			Expect(logs()).To(ContainElement(ContainSubstring("rebuilt allowlist")))
+			Expect(validator.IsAllowed("10.244.1.99:8000")).To(BeTrue())
+			Expect(validator.IsAllowed("10.244.1.1:8000")).To(BeFalse())
+		})
+
+		It("should log allowlist rebuilds at debug with targetCount only", func() {
+			infoLogs := captureLogs(0)
+			validator.rebuildAllowlist()
+			Expect(infoLogs()).ToNot(ContainElement(ContainSubstring("rebuilt allowlist")))
+
+			debugLogs := captureLogs(logging.DEBUG)
+			validator.rebuildAllowlist()
+			Expect(debugLogs()).To(ContainElement(And(
+				ContainSubstring("rebuilt allowlist"),
+				ContainSubstring("targetCount"),
+				Not(ContainSubstring("10.244.1.1:8000")),
+			)))
 		})
 	})
 

@@ -453,10 +453,18 @@ func (av *AllowlistValidator) onPodAdd(obj interface{}) {
 	av.rebuildAllowlist()
 }
 
-// onPodUpdate handles updated pods
-func (av *AllowlistValidator) onPodUpdate(_, newObj interface{}) {
+// onPodUpdate handles updated pods. Informer resyncs redeliver every cached
+// pod unchanged, and status updates such as readiness probes leave the pod's
+// name and IP untouched; skip rebuilding when neither changed.
+func (av *AllowlistValidator) onPodUpdate(oldObj, newObj interface{}) {
 	pod := newObj.(*unstructured.Unstructured)
 	podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
+	if oldPod, ok := oldObj.(*unstructured.Unstructured); ok {
+		oldIP, _, _ := unstructured.NestedString(oldPod.Object, "status", "podIP")
+		if oldPod.GetName() == pod.GetName() && oldIP == podIP {
+			return
+		}
+	}
 	av.logger.V(logging.DEBUG).Info("Pod updated", "name", pod.GetName(), "ip", podIP)
 	av.rebuildAllowlist()
 }
@@ -500,7 +508,7 @@ func (av *AllowlistValidator) rebuildAllowlist() {
 		}
 	}
 
-	av.logger.Info("rebuilt allowlist", "targetCount", len(av.allowedTargets), "targets", av.allowedTargets)
+	av.logger.V(logging.DEBUG).Info("rebuilt allowlist", "targetCount", len(av.allowedTargets))
 }
 
 // addPodToAllowlist adds a host:port entry for each of the pod's addresses on each pool target port
