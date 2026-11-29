@@ -387,7 +387,7 @@ func TestVllmHTTPParser_ParseRequest_GenerateErrorPaths(t *testing.T) {
 		{
 			name:        "negative token id surfaces unmarshal error",
 			body:        `{"token_ids":[1,2,-1]}`,
-			errContains: "token_ids[2]: invalid value",
+			errContains: "token_ids: token id at index 2",
 		},
 		{
 			name:        "empty token_ids surfaces empty-field error",
@@ -451,6 +451,14 @@ func TestVllmHTTPParser_ParseRequest_MaxOutputTokens(t *testing.T) {
 				"sampling_params": map[string]any{"max_tokens": float64(128)},
 			},
 			want: ptr.To(int64(128)),
+		},
+		{
+			name: "sampling_params max_tokens written as a decimal float",
+			body: map[string]any{
+				"token_ids":       []any{1, 2, 3},
+				"sampling_params": map[string]any{"max_tokens": json.Number("1000.0")},
+			},
+			want: ptr.To(int64(1000)),
 		},
 		{
 			name: "no sampling_params",

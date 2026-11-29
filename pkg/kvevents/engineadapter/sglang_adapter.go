@@ -47,7 +47,7 @@ var sglangBlockStoredFieldDecoders = []eventFieldDecoder{
 	{"lora_id", decodeLoraID},
 	{"medium", decodeMedium},
 	{"cache_salt", decodeSGLangCacheSalt},
-	{"session_id", func(dec *msgpack.Decoder, _ *typedEventFields) error { return skipValue(dec) }},
+	{"session_id", decodeSessionID},
 	{"lora_name", decodeLoraName},
 }
 
@@ -59,6 +59,10 @@ var sglangBlockRemovedFieldDecoders = []eventFieldDecoder{
 // NewSGLangAdapter creates a SGLang adapter.
 func NewSGLangAdapter() *SGLangAdapter {
 	return &SGLangAdapter{}
+}
+
+func init() {
+	Register(EngineTypeSGLang, func() kvevents.EngineAdapter { return NewSGLangAdapter() })
 }
 
 // ShardingKey extracts the pod-id segment from a SGLang raw message topic.

@@ -27,11 +27,13 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -117,7 +119,7 @@ var _ = Describe("SGLang Connector", func() {
 		Expect(prq1).To(HaveKey(reqcommon.FieldBootstrapPort))
 		Expect(prq1).To(HaveKey(reqcommon.FieldBootstrapRoom))
 
-		expectedHost := extractHost(prefillHostPort)
+		expectedHost := routing.ExtractHost(prefillHostPort)
 		Expect(prq1[reqcommon.FieldBootstrapHost]).To(Equal(expectedHost))
 		Expect(prq1[reqcommon.FieldBootstrapPort]).To(Equal(float64(sglangBootstrapPort)))
 		Expect(prq1[reqcommon.FieldBootstrapRoom]).ToNot(BeNil())
@@ -264,7 +266,7 @@ var _ = Describe("SGLang Connector", func() {
 		Expect(prefillReq.GetText().GetOne()).To(Equal("Hello from gRPC"))
 		Expect(decodeReq.GetText().GetOne()).To(Equal("Hello from gRPC"))
 
-		expectedHost := extractHost(prefillBackend.addr)
+		expectedHost := routing.ExtractHost(prefillBackend.addr)
 		Expect(prefillReq.GetBootstrapHost().GetOne().GetValue()).To(Equal(expectedHost))
 		Expect(decodeReq.GetBootstrapHost().GetOne().GetValue()).To(Equal(expectedHost))
 		Expect(prefillReq.GetBootstrapPort().GetOne().GetValue()).To(Equal(int64(sglangBootstrapPort)))
@@ -323,7 +325,7 @@ var _ = Describe("SGLang Connector", func() {
 		}, routing.PrefillEndpointHeader, prefillBackend.addr)).To(Equal([]string{"ok"}))
 
 		Eventually(prefillBackend.RequestCount).Should(Equal(1))
-		expectedHost := extractHost(prefillBackend.addr)
+		expectedHost := routing.ExtractHost(prefillBackend.addr)
 		for _, got := range []*sglangapiv1.GenerateRequest{prefillBackend.LastRequest(), decodeBackend.LastRequest()} {
 			Expect(got.GetBootstrapHost().GetMany()).To(BeNil())
 			Expect(got.GetBootstrapHost().GetOne().GetValue()).To(Equal(expectedHost))
@@ -507,4 +509,20 @@ func (m *mockSGLangGRPCServer) Generate(req *sglangapiv1.GenerateRequest, stream
 		}
 	}
 	return nil
+}
+
+// Every decode sidecar sends rooms to the same prefill pods, so rooms must not
+// repeat across concurrent requests, and they must stay exact in JSON decoders
+// that read numbers as float64.
+func TestGenerateSGLangRoomIDIsUniqueAndFloat64Exact(t *testing.T) {
+	s := &Server{}
+	seen := make(map[int64]struct{}, 10000)
+	for range 10000 {
+		room := s.generateSGLangRoomID()
+		require.GreaterOrEqual(t, room, int64(0))
+		require.Less(t, room, int64(1<<53))
+		_, dup := seen[room]
+		require.False(t, dup, "room %d repeated", room)
+		seen[room] = struct{}{}
+	}
 }

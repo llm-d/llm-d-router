@@ -43,6 +43,10 @@ func NewVLLMAdapter() *VLLMAdapter {
 	return &VLLMAdapter{}
 }
 
+func init() {
+	Register(EngineTypeVLLM, func() kvevents.EngineAdapter { return NewVLLMAdapter() })
+}
+
 // ShardingKey extracts the pod ID from a vLLM message topic.
 func (v *VLLMAdapter) ShardingKey(msg *kvevents.RawMessage) string {
 	podID, _ := parseTopic(msg.Topic)
@@ -62,6 +66,7 @@ func (v *VLLMAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, kv
 		Timestamp:        vllmBatch.timestamp,
 		Events:           vllmBatch.events,
 		DataParallelRank: vllmBatch.dataParallelRank,
+		SkippedTags:      vllmBatch.skippedTags,
 	}, nil
 }
 

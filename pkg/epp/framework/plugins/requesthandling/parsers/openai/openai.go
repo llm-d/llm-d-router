@@ -80,6 +80,13 @@ const (
 
 	octetStreamType = "application/octet-stream"
 
+	textCompletionObject = "text_completion"
+	finishReasonStop     = "stop"
+	finishReasonLength   = "length"
+	// maxCompletionResponseBytes bounds the non-streamed completions body whose text is
+	// returned in ParsedResponse.Completion. Larger bodies are not decoded for text.
+	maxCompletionResponseBytes = 1 << 20
+
 	// Text to speech api response format:
 	// https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/speech_api/#response-format
 	vllmOmniInputTokensHeader  = "x-vllm-omni-input-tokens"  //#nosec G101 -- HTTP header name, not a credential
@@ -89,9 +96,10 @@ const (
 
 // compile-time type validation
 var (
-	_ fwkrh.Parser            = &OpenAIParser{}
-	_ fwkrh.ModelNameRewriter = &OpenAIParser{}
-	_ fwkrh.PriorityRewriter  = &OpenAIParser{}
+	_ fwkrh.Parser               = &OpenAIParser{}
+	_ fwkrh.ModelNameRewriter    = &OpenAIParser{}
+	_ fwkrh.PriorityRewriter     = &OpenAIParser{}
+	_ fwkrh.StreamUsageRequester = &OpenAIParser{}
 )
 
 // OpenAIParser implements the fwkrh.Parser interface for OpenAI API
@@ -206,6 +214,10 @@ var envelopeRawFields = map[string][]string{
 	chatCompletionsAPI: {reqcommon.FieldPrompt},
 	completionsAPI:     {reqcommon.FieldPrompt},
 	responsesAPI:       {reqcommon.FieldInput, reqcommon.FieldInstructions},
+	// input and instructions are decoded once into the typed body; ref_audio_2
+	// can be a large inline data URI, and the object and array conditioning
+	// fields stay raw on their own shape.
+	audioSpeechAPI: {reqcommon.FieldInput, reqcommon.FieldInstructions, "ref_audio", "ref_audio_2"},
 }
 
 func isStreamingRequest(apiType string, bodyMap map[string]any) bool {
@@ -238,6 +250,29 @@ func (p *OpenAIParser) RewriteModelName(payload request.MarshalablePayload, mode
 	return m, nil
 }
 
+// RequestStreamUsage sets stream_options.include_usage on a streamed chat
+// completions or completions request that does not ask for usage. The director
+// only calls this when requestHandler.requestStreamUsage is enabled.
+func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
+	m, ok := payload.(request.PayloadMap)
+	if !ok || request.MatchPathSuffix(requestPath, chatCompletionsAPI+"/render") ||
+		request.MatchPathSuffix(requestPath, completionsAPI+"/render") {
+		return payload, false
+	}
+	var apiType reqcommon.APIType
+	api := determineAPITypeFromPath(requestPath)
+	switch api {
+	case chatCompletionsAPI:
+		apiType = reqcommon.APITypeChatCompletions
+	case completionsAPI:
+		apiType = reqcommon.APITypeCompletions
+	default:
+		return payload, false
+	}
+	injected, _ := reqcommon.InjectIncludeUsage(m, isStreamingRequest(api, m), apiType)
+	return m, injected
+}
+
 // RewritePriority removes any client-supplied priority from the
 // OpenAI-compatible request payload and writes the resolved EPP priority. The
 // director only calls this when priority propagation is enabled; see
@@ -250,20 +285,27 @@ func (p *OpenAIParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload
 	return parsers.RewritePriority(ctx, payload, priority)
 }
 
-// maxOutputTokensForAPI normalizes the per-API output-token cap field into a
-// single value, applying each API's field name and precedence. Endpoints with no
-// output-token concept (conversations, embeddings) return nil.
+// maxOutputTokensForAPI reads the output-token cap through the shared per-API
+// field table. Endpoints with no output-token concept (conversations,
+// embeddings) return nil.
 func maxOutputTokensForAPI(apiType string, bodyMap map[string]any) *int64 {
+	var limitAPI reqcommon.APIType
 	switch apiType {
 	case chatCompletionsAPI:
-		return request.MaxOutputTokensFromPayload(bodyMap, "max_completion_tokens", "max_tokens")
+		limitAPI = reqcommon.APITypeChatCompletions
 	case completionsAPI:
-		return request.MaxOutputTokensFromPayload(bodyMap, "max_tokens")
+		limitAPI = reqcommon.APITypeCompletions
 	case responsesAPI:
-		return request.MaxOutputTokensFromPayload(bodyMap, "max_output_tokens")
+		limitAPI = reqcommon.APITypeResponses
+	case audioSpeechAPI:
+		limitAPI = reqcommon.APITypeAudioSpeech
 	default:
 		return nil
 	}
+	if n, ok := reqcommon.OutputTokenLimit(bodyMap, limitAPI); ok {
+		return ptr.To(int64(n))
+	}
+	return nil
 }
 
 // ParseResponse extracts usage metadata from JSON, SSE, and binary audio and video responses.
@@ -291,11 +333,30 @@ func (p *OpenAIParser) ParseResponse(ctx context.Context, body []byte, headers m
 		return nil, nil //nolint:nilnil
 	}
 
-	usage, err := extractUsage(body)
-	if err != nil {
-		return nil, err
+	return extractResponse(body)
+}
+
+// completionChoices holds the fields of a completions response that
+// ParsedResponse.Completion is built from.
+type completionChoices struct {
+	Object  string `json:"object"`
+	Choices []struct {
+		Text         *string `json:"text"`
+		FinishReason string  `json:"finish_reason"`
+	} `json:"choices"`
+}
+
+// completion returns the text of a completions response with exactly one choice
+// that finished with "stop" or "length", or nil.
+func (c *completionChoices) completion(bodyLen int) *fwkrh.Completion {
+	if bodyLen > maxCompletionResponseBytes || c.Object != textCompletionObject || len(c.Choices) != 1 {
+		return nil
 	}
-	return &fwkrh.ParsedResponse{Usage: usage}, nil
+	choice := c.Choices[0]
+	if choice.Text == nil || (choice.FinishReason != finishReasonStop && choice.FinishReason != finishReasonLength) {
+		return nil
+	}
+	return &fwkrh.Completion{Text: *choice.Text, FinishReason: choice.FinishReason}
 }
 
 func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
@@ -312,18 +373,12 @@ func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse,
 func countStreamEvents(chunk []byte) int {
 	count := 0
 	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
-		content, ok := bytes.CutPrefix(line, []byte(reqcommon.SSEDataPrefix))
-		if ok && !isStreamTerminator(content) {
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if ok && !reqcommon.SSEIsDone(payload) {
 			count++
 		}
 	}
 	return count
-}
-
-// isStreamTerminator reports whether an SSE data payload is the [DONE] terminator, tolerating a
-// trailing \r left by CRLF line splitting.
-func isStreamTerminator(content []byte) bool {
-	return bytes.Equal(bytes.TrimSuffix(content, []byte("\r")), []byte(reqcommon.SSEDoneMarker))
 }
 
 func responseMediaType(headers map[string]string) string {
@@ -453,23 +508,64 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 
 	case audioSpeechAPI:
 		var speechRequest struct {
-			Input        *string `json:"input"`
-			Instructions string  `json:"instructions,omitempty"`
-			RefText      string  `json:"ref_text,omitempty"`
-			CacheSalt    string  `json:"cache_salt,omitempty"`
+			Input            *string         `json:"input"`
+			Instructions     string          `json:"instructions,omitempty"`
+			RefText          string          `json:"ref_text,omitempty"`
+			CacheSalt        string          `json:"cache_salt,omitempty"`
+			Voice            json.RawMessage `json:"voice,omitempty"`
+			Speaker          json.RawMessage `json:"speaker,omitempty"`
+			Language         string          `json:"language,omitempty"`
+			TaskType         string          `json:"task_type,omitempty"`
+			RefAudio         json.RawMessage `json:"ref_audio,omitempty"`
+			RefAudio2        json.RawMessage `json:"ref_audio_2,omitempty"`
+			References       json.RawMessage `json:"references,omitempty"`
+			RefAudioCodes    json.RawMessage `json:"ref_audio_codes,omitempty"`
+			ExtraParams      json.RawMessage `json:"extra_params,omitempty"`
+			SpeakerEmbedding json.RawMessage `json:"speaker_embedding,omitempty"`
+			XVectorOnlyMode  *bool           `json:"x_vector_only_mode,omitempty"`
 		}
 		if err := json.Unmarshal(rawBody, &speechRequest); err != nil {
-			return nil, requestBodyDecodeError(err, "text to speech", errors.New("invalid text to speech request: input, instructions, ref_text, and cache_salt must be strings"))
+			return nil, requestBodyDecodeError(err, "text to speech", errors.New("invalid text to speech request: input, instructions, ref_text, and cache_salt must be strings and x_vector_only_mode a boolean"))
 		}
 		if speechRequest.Input == nil {
 			return nil, errors.New("invalid text to speech request: must have string input field")
 		}
+		// The engine treats an explicit JSON null and an absent field as the
+		// same None conditioning; keep the raw fields that way too.
+		refAudio := rawFieldOrNull(speechRequest.RefAudio)
+		refAudio2 := rawFieldOrNull(speechRequest.RefAudio2)
+		references := rawFieldOrNull(speechRequest.References)
+		refAudioCodes := rawFieldOrNull(speechRequest.RefAudioCodes)
+		extraParams := rawFieldOrNull(speechRequest.ExtraParams)
+		speakerEmbedding := rawFieldOrNull(speechRequest.SpeakerEmbedding)
+		// The engine resolves "voice" and "speaker" by key presence, so
+		// "speaker" applies only when "voice" is absent; an explicit null
+		// "voice" selects the default voice. Both are a string or an object
+		// carrying an id, normalized to one string.
+		rawVoice := speechRequest.Voice
+		if len(rawVoice) == 0 {
+			rawVoice = speechRequest.Speaker
+		}
+		voice, err := voiceField(rawVoice)
+		if err != nil {
+			return nil, err
+		}
 		return &request.InferenceRequestBody{
 			TextToSpeech: &request.TextToSpeechRequest{
-				Input:        *speechRequest.Input,
-				Instructions: speechRequest.Instructions,
-				RefText:      speechRequest.RefText,
-				CacheSalt:    speechRequest.CacheSalt,
+				Input:            *speechRequest.Input,
+				Instructions:     speechRequest.Instructions,
+				RefText:          speechRequest.RefText,
+				CacheSalt:        speechRequest.CacheSalt,
+				Voice:            voice,
+				Language:         speechRequest.Language,
+				TaskType:         speechRequest.TaskType,
+				RefAudio:         refAudio,
+				RefAudio2:        refAudio2,
+				References:       references,
+				RefAudioCodes:    refAudioCodes,
+				ExtraParams:      extraParams,
+				SpeakerEmbedding: speakerEmbedding,
+				XVectorOnlyMode:  speechRequest.XVectorOnlyMode,
 			},
 		}, nil
 
@@ -501,14 +597,18 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 
 	case completionsAPI:
 		validationErr := errors.New("invalid completions request: must have prompt field")
-		var completions request.CompletionsRequest
+		var completions struct {
+			request.CompletionsRequest
+			// vLLM accepts prompt_embeds in place of prompt.
+			PromptEmbeds jsonPresent `json:"prompt_embeds"`
+		}
 		if err := json.Unmarshal(rawBody, &completions); err != nil {
 			return nil, requestBodyDecodeError(err, "completions", validationErr)
 		}
-		if completions.Prompt.IsEmpty() {
+		if completions.Prompt.IsEmpty() && !bool(completions.PromptEmbeds) {
 			return nil, validationErr
 		}
-		return &request.InferenceRequestBody{Completions: &completions}, nil
+		return &request.InferenceRequestBody{Completions: &completions.CompletionsRequest}, nil
 
 	case embeddingsAPI:
 		validationErr := errors.New("invalid embeddings request: must have input field")
@@ -644,9 +744,9 @@ func readUploadedMedia(part *multipart.Part) (request.UploadedMedia, error) {
 }
 
 // parseImagesEditsRequest parses a multipart/form-data /v1/images/edits request.
-// The uploaded image part is the image-to-image conditioning input, so it is
-// captured as UploadedMedia for input-cost estimation; the original body is
-// forwarded unchanged.
+// Each uploaded image part, under the "image" or "image[]" form name, is an
+// image-to-image conditioning input, so it is captured as UploadedMedia for
+// input-cost estimation; the original body is forwarded unchanged.
 func parseImagesEditsRequest(body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	images := &request.ImagesGenerationsRequest{}
 	extractedBody := &request.InferenceRequestBody{
@@ -675,8 +775,16 @@ func parseImagesEditsRequest(body []byte, headers map[string]string) (*fwkrh.Par
 				return fmt.Errorf("invalid images edits num_inference_steps field: %w", err)
 			}
 			images.NumInferenceSteps = &steps
+		case "layers":
+			if layers, err := strconv.ParseInt(string(value), 10, 64); err == nil {
+				images.Layers = &layers
+			}
+		case "resolution":
+			if resolution, err := strconv.ParseInt(string(value), 10, 64); err == nil {
+				images.Resolution = &resolution
+			}
 		case "stream":
-			stream, err := strconv.ParseBool(string(value))
+			stream, err := parseFormBool(value)
 			if err != nil {
 				return fmt.Errorf("invalid images edits stream field: %w", err)
 			}
@@ -684,9 +792,9 @@ func parseImagesEditsRequest(body []byte, headers map[string]string) (*fwkrh.Par
 		}
 		return nil
 	}, func(name string) bool {
-		return name == "image"
+		return name == "image" || name == "image[]"
 	}, func(_ string, media request.UploadedMedia) error {
-		images.Image = media
+		images.InputImages = append(images.InputImages, media)
 		return nil
 	})
 	if err != nil {
@@ -759,6 +867,14 @@ func parseVideosRequest(body []byte, headers map[string]string) (*fwkrh.ParseRes
 	return &fwkrh.ParseResult{Body: extractedBody, SkipResponseProcessing: false}, nil
 }
 
+// jsonPresent records whether a field holds a non-null value without copying it.
+type jsonPresent bool
+
+func (p *jsonPresent) UnmarshalJSON(data []byte) error {
+	*p = jsonPresent(!bytes.Equal(data, []byte("null")))
+	return nil
+}
+
 // parseTranscriptionsRequest parses a multipart/form-data /v1/audio/transcriptions
 // or /v1/audio/translations request. The audio file part drives the engine's
 // cost, so it is captured as UploadedMedia for input-cost estimation; the
@@ -777,7 +893,7 @@ func parseTranscriptionsRequest(apiType string, body []byte, headers map[string]
 		case "prompt":
 			transcriptions.Prompt = string(value)
 		case "stream":
-			stream, err := strconv.ParseBool(string(value))
+			stream, err := parseFormBool(value)
 			if err != nil {
 				return fmt.Errorf("invalid %s stream field: %w", apiType, err)
 			}
@@ -838,6 +954,44 @@ func validateChatCompletionsMessages(messages []request.Message) error {
 	return nil
 }
 
+// rawFieldOrNull returns nil for a raw JSON field holding a literal null, so
+// it salts and fingerprints the same as an absent field.
+func rawFieldOrNull(raw json.RawMessage) json.RawMessage {
+	if string(raw) == "null" {
+		return nil
+	}
+	return raw
+}
+
+// voiceField returns the voice a voice or speaker field carries: the string
+// itself, or the object form's id, the two shapes the engine normalizes to one
+// voice name. An object's id may be null, which the engine treats as absent.
+// Empty input is an absent field.
+func voiceField(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", errors.New("invalid text to speech request: voice must be a string or an object with an id")
+	}
+	id, ok := obj["id"]
+	if !ok {
+		return "", errors.New("invalid text to speech request: a voice object must have an id")
+	}
+	if string(id) == "null" {
+		return "", nil
+	}
+	if err := json.Unmarshal(id, &s); err != nil {
+		return "", errors.New("invalid text to speech request: a voice object's id must be a string")
+	}
+	return s, nil
+}
+
 // toInt coerces a JSON-decoded number-ish value into an int. JSON numbers
 // land as float64 after json.Unmarshal into map[string]any; some
 // non-conforming providers emit strings. Anything else is ignored so that
@@ -857,23 +1011,36 @@ func toInt(v any) int {
 	return 0
 }
 
-func extractUsage(responseBytes []byte) (*request.Usage, error) {
+// extractResponse reads usage and completion text in one decode. A type
+// mismatch outside "usage" leaves Completion nil and does not fail usage.
+func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	var responseBody struct {
 		Usage map[string]any `json:"usage"`
+		completionChoices
 	}
+	var completion *fwkrh.Completion
 	err := json.Unmarshal(responseBytes, &responseBody)
-	if err != nil {
+	var typeErr *json.UnmarshalTypeError
+	switch {
+	case err == nil:
+		completion = responseBody.completion(len(responseBytes))
+	case !errors.As(err, &typeErr) || typeErr.Field == reqcommon.FieldUsage:
 		return nil, err
 	}
-	if responseBody.Usage == nil {
-		return nil, nil //nolint:nilnil
+	return &fwkrh.ParsedResponse{Usage: usageFromFields(responseBody.Usage), Completion: completion}, nil
+}
+
+// usageFromFields converts a decoded "usage" object, or returns nil when absent.
+func usageFromFields(fields map[string]any) *request.Usage {
+	if fields == nil {
+		return nil
 	}
 
 	usage := request.Usage{}
 
 	// Chat/Completions APIs use prompt_tokens. Responses/Conversations APIs use input_tokens.
 	for _, inputTokens := range []string{reqcommon.FieldPromptTokens, reqcommon.FieldInputTokens} {
-		if v, ok := responseBody.Usage[inputTokens]; ok && v != nil {
+		if v, ok := fields[inputTokens]; ok && v != nil {
 			usage.PromptTokens = toInt(v)
 			break
 		}
@@ -881,7 +1048,7 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 
 	// Chat/Completions APIs use completion_tokens. Responses/Conversations APIs use output_tokens.
 	for _, outputTokens := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
-		if v, ok := responseBody.Usage[outputTokens]; ok && v != nil {
+		if v, ok := fields[outputTokens]; ok && v != nil {
 			usage.CompletionTokens = toInt(v)
 			break
 		}
@@ -889,7 +1056,7 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 
 	// Chat/Completions APIs use prompt_tokens_details. Responses/Conversations APIs use input_tokens_details.
 	for _, details := range []string{reqcommon.FieldPromptTokensDetails, reqcommon.FieldInputTokensDetails} {
-		if detailsMap, ok := responseBody.Usage[details].(map[string]any); ok {
+		if detailsMap, ok := fields[details].(map[string]any); ok {
 			if cachedTokens, ok := detailsMap[reqcommon.FieldCachedTokens]; ok {
 				usage.PromptTokenDetails = &request.PromptTokenDetails{
 					CachedTokens: toInt(cachedTokens),
@@ -899,11 +1066,50 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 	}
 
 	// total_tokens field name is consistent across all API types.
-	if v, ok := responseBody.Usage[reqcommon.FieldTotalTokens]; ok && v != nil {
+	if v, ok := fields[reqcommon.FieldTotalTokens]; ok && v != nil {
 		usage.TotalTokens = toInt(v)
 	}
 
-	return &usage, nil
+	return &usage
+}
+
+var (
+	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
+	jsonNull = []byte("null")
+)
+
+// hasUsageObject reports whether payload contains a JSON "usage" property whose
+// value starts with '{'. Scanning for the quoted key checks every occurrence so
+// an earlier "usage":null cannot hide a usage object later on the same line.
+func hasUsageObject(payload []byte) bool {
+	rest := payload
+	for {
+		idx := bytes.Index(rest, usageKey)
+		if idx < 0 {
+			return false
+		}
+		rest = trimLeadingJSONSpace(rest[idx+len(usageKey):])
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = trimLeadingJSONSpace(rest[1:])
+		if len(rest) > 0 && rest[0] == '{' {
+			return true
+		}
+	}
+}
+
+func trimLeadingJSONSpace(b []byte) []byte {
+	i := 0
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return b[i:]
+		}
+	}
+	return nil
 }
 
 // Example message if "stream_options": {"include_usage": "true"} is included in the request:
@@ -932,12 +1138,12 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 	var result *request.Usage
 	lines := bytes.SplitSeq(responseBytes, []byte("\n"))
 	for line := range lines {
-		content, ok := bytes.CutPrefix(line, []byte(reqcommon.SSEDataPrefix))
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
 		if !ok {
 			continue
 		}
-		// When the stream is terminated with [DONE] or there's not any usage data, skip the line
-		if isStreamTerminator(content) || !bytes.Contains(content, []byte("usage")) {
+		// Skip [DONE] and chunks that carry no usage object (such as "usage":null).
+		if reqcommon.SSEIsDone(payload) || !hasUsageObject(payload) {
 			continue
 		}
 		var streamResponse struct {
@@ -947,24 +1153,29 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			} `json:"response"`
 			Type string `json:"type"`
 		}
-		if err := json.Unmarshal(content, &streamResponse); err != nil {
+		if err := json.Unmarshal(payload, &streamResponse); err != nil {
 			continue
 		}
 		// Standard ChatCompletion / vLLM usage format
 		if len(streamResponse.Usage) > 0 {
 			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
 				if streamResponse.Type == "speech.audio.done" {
+					if bytes.Equal(streamResponse.Usage, jsonNull) {
+						return nil
+					}
 					return extractRawUsage(streamResponse.Usage)
 				}
 				continue
 			}
-			var usage *request.Usage
-			if err := json.Unmarshal(streamResponse.Usage, &usage); err == nil && usage != nil {
-				result = usage
+			if !bytes.Equal(streamResponse.Usage, jsonNull) {
+				var usage *request.Usage
+				if err := json.Unmarshal(streamResponse.Usage, &usage); err == nil && usage != nil {
+					result = usage
+				}
 			}
 		}
 		// Responses API streaming format
-		if len(streamResponse.Response.Usage) > 0 && isResponsesTerminalEvent(streamResponse.Type) {
+		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && isResponsesTerminalEvent(streamResponse.Type) {
 			if usage := extractRawUsage(streamResponse.Response.Usage); usage != nil {
 				result = usage
 			}
@@ -986,10 +1197,21 @@ func isResponsesTerminalEvent(eventType string) bool {
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {
-	jsonBytes, _ := json.Marshal(map[string]any{"usage": raw})
-	usage, err := extractUsage(jsonBytes)
-	if err != nil {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil
 	}
-	return usage
+	return usageFromFields(fields)
+}
+
+// parseFormBool parses a boolean form field with the values the model servers'
+// form parsing (pydantic) accepts, in any letter case.
+func parseFormBool(value []byte) (bool, error) {
+	switch strings.ToLower(string(value)) {
+	case "1", "on", "t", "true", "y", "yes":
+		return true, nil
+	case "0", "off", "f", "false", "n", "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid boolean %q", value)
 }

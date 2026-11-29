@@ -75,8 +75,7 @@ func listenGenerationSocket(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The frontend connects using the Pod's shared volume group.
-	if err := os.Chmod(path, 0o660); err != nil {
+	if err := os.Chmod(path, 0o660); err != nil { //#nosec G302 -- the frontend connects through the Pod's shared volume group.
 		_ = ln.Close()
 		return nil, err
 	}

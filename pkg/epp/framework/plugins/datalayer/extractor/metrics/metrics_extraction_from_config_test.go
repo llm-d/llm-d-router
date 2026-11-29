@@ -276,6 +276,43 @@ func TestMetricsExtractionLoRADisabledViaConfig(t *testing.T) {
 	assert.Zero(t, m.MaxActiveModels)
 }
 
+// TestMetricsExtractionDeferredDroppedByEngineConfigOverride: an engineConfigs
+// entry named vllm replaces the built-in config, so one without
+// deferredRequestsSpec publishes no DeferredQueueSize.
+func TestMetricsExtractionDeferredDroppedByEngineConfigOverride(t *testing.T) {
+	srv := createMockServer([]MetricMock{
+		{Name: WaitingMetric, Value: 5},
+		{Name: "vllm:num_requests_kv_fetch_by_stage", Value: 2, Labels: map[string]string{"stage": "in_progress"}},
+		{Name: RunningMetric, Value: 2},
+		{Name: KVCacheMetric, Value: 0.3},
+	})
+	defer srv.Close()
+
+	params := &modelServerExtractorParams{
+		EngineConfigs: []engineConfigParams{
+			{
+				Name:                "vllm",
+				QueuedRequestsSpec:  "vllm:num_requests_waiting",
+				RunningRequestsSpec: "vllm:num_requests_running",
+				KVUsageSpec:         "vllm:kv_cache_usage_perc",
+			},
+		},
+	}
+
+	p, err := buildPipeline(t, srv.URL, params)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	ep := newEndpointAt(mustHost(t, srv.URL), map[string]string{
+		DefaultEngineTypeLabelKey: "vllm",
+	})
+
+	require.NoError(t, p.Poll(ctx, ep))
+
+	assert.Equal(t, 5, ep.GetMetrics().WaitingQueueSize)
+	assertNoScalarMetric(t, ep, "DeferredQueueSize")
+}
+
 // TestMetricsExtractionMissingMetricFamilyReturnsError verifies the error-path behavior:
 // when the server does not serve a required metric that the extractor is configured to
 // collect, Poll returns an error whose message names the missing metric family.
@@ -367,7 +404,9 @@ func TestMetricsExtractionLoRAFamilyAbsentNoError(t *testing.T) {
 }
 
 // TestMetricsExtractionDisabledSpecNoError verifies that when all metric specs are
-// disabled (empty strings), Poll does NOT return an error even when the server serves nothing.
+// disabled (empty strings), Extract does not return an error even when the server
+// serves nothing. It calls Extract directly because Poll records extractor errors
+// to LlmdDataLayerExtractErrorsTotal and returns nil.
 func TestMetricsExtractionDisabledSpecNoError(t *testing.T) {
 	srv := createMockServer([]MetricMock{})
 	defer srv.Close()
@@ -388,12 +427,15 @@ func TestMetricsExtractionDisabledSpecNoError(t *testing.T) {
 	p, err := buildPipeline(t, srv.URL, params)
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	ep := newEndpointAt(mustHost(t, srv.URL), map[string]string{
 		DefaultEngineTypeLabelKey: "vllm",
 	})
 
-	assert.NoError(t, p.Poll(ctx, ep))
+	data, err := p.source.Poll(ctx, ep)
+	require.NoError(t, err)
+	assert.NoError(t, p.ext.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: data, Endpoint: ep}),
+		"disabled specs must not be extracted, so absent metric families are not an error")
 }
 
 func TestMetricsExtractionCustomScalarFromConfig(t *testing.T) {
