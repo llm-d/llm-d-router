@@ -64,6 +64,12 @@ type pendingPrefill struct {
 	// ownStamp is set when the producer chose the stamp (the request id), so
 	// no other request's blocks carry it.
 	ownStamp bool
+	// disaggregated is set when a separate prefill endpoint handed off to the
+	// watched decode endpoint(s). In disaggregated serving the decode engine
+	// emits its store events after KV transfer completes; a single engine
+	// running chunked prefill stores per chunk without token offsets, where
+	// blockSize == 1 cannot disambiguate repeated tokens or bigrams.
+	disaggregated bool
 
 	mu      sync.Mutex
 	prompts [][]uint32
@@ -81,9 +87,14 @@ type pendingPrefill struct {
 // the engine block store no prompt block; a request made only of such
 // prompts never completes from events. With a lookahead token (SGLang bigram
 // events), a block of blockSize cached positions spans blockSize+1 tokens
-// ending at *lookahead.
+// ending at *lookahead. Single-engine requests ignore events at blockSize 1 and
+// complete at StartOfStream, since per-chunk stores carry no token offset to
+// disambiguate repeated single-token or bigram pages.
 func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *uint32) bool {
 	if blockSize <= 0 || len(tokens) < blockSize {
+		return false
+	}
+	if blockSize == 1 && !p.disaggregated {
 		return false
 	}
 	tail := tokens[len(tokens)-blockSize:]
@@ -297,20 +308,25 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 		pending.prompts = append(pending.prompts, prompt.TokenIDs)
 	}
 	prefillProfile := result.PrefillProfileName
+	var prefillAddr string
+	if prefillProfile != "" {
+		if endpoint, ok := targets[prefillProfile]; ok {
+			prefillAddr = eventEndpoint(endpoint)
+		}
+	}
 	for profileName, endpoint := range targets {
 		if profileName == prefillProfile {
 			continue
 		}
 		if addr := eventEndpoint(endpoint); addr != "" {
 			pending.endpoints = append(pending.endpoints, addr)
-		}
-	}
-	if len(pending.endpoints) == 0 {
-		if endpoint, ok := targets[prefillProfile]; ok {
-			if addr := eventEndpoint(endpoint); addr != "" {
-				pending.endpoints = append(pending.endpoints, addr)
+			if prefillAddr != "" && addr != prefillAddr {
+				pending.disaggregated = true
 			}
 		}
+	}
+	if len(pending.endpoints) == 0 && prefillAddr != "" {
+		pending.endpoints = append(pending.endpoints, prefillAddr)
 	}
 	if len(pending.endpoints) == 0 {
 		return
