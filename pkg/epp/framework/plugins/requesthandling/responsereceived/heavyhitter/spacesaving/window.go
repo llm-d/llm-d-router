@@ -200,19 +200,20 @@ func (w *Window) Snapshot(now time.Time, k int) Snapshot {
 		k = len(w.merged)
 	}
 
-	// Bounded min-heap whose root is the worst kept entry: the lowest weight, then the highest
-	// ID. A candidate replaces the root only when it beats it, so the kept set is the k best.
+	// Bounded min-heap whose root is the lowest-ranked kept entry: the lowest weight, and
+	// among equal weights the highest ID. A candidate replaces the root only when it ranks
+	// higher, so the kept set is the k heaviest.
 	top := make([]Entry, 0, k)
 	for _, me := range w.merged {
 		e := Entry{ID: me.id, Weight: me.weight, Error: me.err}
 		if len(top) < k {
 			top = append(top, e)
-			siftWorstUp(top, len(top)-1)
+			siftLowestUp(top, len(top)-1)
 			continue
 		}
-		if worseEntry(top[0], e) {
+		if lowerRanked(top[0], e) {
 			top[0] = e
-			siftWorstDown(top, 0)
+			siftLowestDown(top, 0)
 		}
 	}
 	snap.Entries = w.sortEntries(top)
@@ -330,19 +331,19 @@ func (w *Window) swap(s *slice, a, b int) {
 	w.index[s.slots[b].id] = b
 }
 
-// worseEntry reports whether a ranks below b in the snapshot order (heaviest first, ties by ID
-// ascending); the worst kept entry is the root of the selection heap.
-func worseEntry(a, b Entry) bool {
+// lowerRanked reports whether a ranks below b in the snapshot order (heaviest first, ties by
+// ID ascending); the lowest-ranked kept entry is the root of the selection heap.
+func lowerRanked(a, b Entry) bool {
 	if a.Weight != b.Weight {
 		return a.Weight < b.Weight
 	}
 	return a.ID > b.ID
 }
 
-func siftWorstUp(top []Entry, i int) {
+func siftLowestUp(top []Entry, i int) {
 	for i > 0 {
 		parent := (i - 1) / 2
-		if !worseEntry(top[i], top[parent]) {
+		if !lowerRanked(top[i], top[parent]) {
 			return
 		}
 		top[parent], top[i] = top[i], top[parent]
@@ -350,14 +351,14 @@ func siftWorstUp(top []Entry, i int) {
 	}
 }
 
-func siftWorstDown(top []Entry, i int) {
+func siftLowestDown(top []Entry, i int) {
 	n := len(top)
 	for {
 		left, right, min := 2*i+1, 2*i+2, i
-		if left < n && worseEntry(top[left], top[min]) {
+		if left < n && lowerRanked(top[left], top[min]) {
 			min = left
 		}
-		if right < n && worseEntry(top[right], top[min]) {
+		if right < n && lowerRanked(top[right], top[min]) {
 			min = right
 		}
 		if min == i {
