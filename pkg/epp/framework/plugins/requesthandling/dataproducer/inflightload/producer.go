@@ -734,12 +734,12 @@ func (p *InFlightLoadProducer) Produce(ctx context.Context, request *fwksched.In
 				p.reconcileEngineQueue(e)
 			}
 			if publishEstimate {
-				seconds := p.estimatedTTFTSeconds(e, inputTokens)
+				est := p.estimatedTTFT(e, inputTokens)
 				if p.publishEstimatedTTFT {
-					p.estimatedTTFTSlot.Put(e, &attrconcurrency.EstimatedTTFT{Seconds: seconds})
+					p.estimatedTTFTSlot.Put(e, &est)
 				}
 				if p.publishLPI {
-					p.lpiSlot.Put(e, p.latencyPredictionInfo(e, seconds, ttftSLOMs))
+					p.lpiSlot.Put(e, p.latencyPredictionInfo(e, est.Seconds, ttftSLOMs))
 				}
 			}
 		}

@@ -63,8 +63,8 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
   (0 = always stick). When `maxColdKVCacheUsage > 0` (default `0.85`), non-sticky endpoints
   with KV cache usage at or above `maxColdKVCacheUsage` are excluded from spillover; if no
   non-sticky endpoint remains below it, stickiness is kept, and the outcome is
-  `cold_target_guard` instead of `sticky` when best sticky TTFT exceeds best non-sticky by
-  more than `maxTTFTPenaltyMs`. The
+  `cold_target_guard` instead of `sticky` when the TTFT load gate would otherwise
+  have broken stickiness. The
   per-endpoint TTFT is estimated from in-flight tokens as
   `(inFlightTokens + uncachedRequestTokens) / peakPrefillThroughput * 1000` (ms) when
   `ttftSource` is `prefillThroughput` (default) and `ttftEstimate` is `full` (default);
@@ -87,9 +87,14 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
   overestimated, even with the 120 s window. With the queue wait, `maxTTFTPenaltyMs` acts as a budget for
   queueing on the sticky endpoint: its queue grows until its wait exceeds the other
   endpoints' by about that much, then requests spill over. The TTFT comes from the latency predictor when
-  `ttftSource` is `latencyPredictor`
+  `ttftSource` is `latencyPredictor`, or from `EstimatedTTFT` (produced by `in-flight-load-producer`) when
+  `ttftSource` is `estimatedTTFT`. When `ttftSource` is `estimatedTTFT` (or `cacheSavingsPenaltyFactor` /
+  `decodeExternalityFactor` > 0), the gate evaluates each eligible non-sticky endpoint `n` pairwise against
+  the best sticky endpoint `s*` using `TTFT(s*) - TTFT(n) > max(maxTTFTPenaltyMs, maxTTFTRelativePenalty * wait(n), (cacheSavingsPenaltyFactor + decodeExternalityFactor * B_n) * max(own(n) - own(s*), 0))`,
+  where `wait(n) = max(ttftMs - ownMs, 0)` and `B_n` is active decoding sequences, returning sticky plus only
+  the passing non-sticky endpoints.
 - If either the sticky or non-sticky set has no endpoint with the TTFT source attribute
-  (`LatencyPredictionInfo` or `InFlightLoad`, plus `UncachedRequestTokens` when
+  (`LatencyPredictionInfo`, `EstimatedTTFT`, or `InFlightLoad` plus `UncachedRequestTokens` when
   `ttftEstimate` is `full`), the TTFT load gate is skipped and all
   endpoints are kept; the `missing_signal` outcome is recorded. If no endpoints have
   `PrefixCacheMatchInfo`, all prefix scores default to 0 and no endpoints pass the affinity
@@ -142,12 +147,14 @@ documents the strategy and its calibration.
 | `affinityThreshold` | `float64` | No | `0.80` | Prefix cache score threshold for stickiness |
 | `affinityMargin` | `float64` | No | `0` | When `> 0` and `maxScore >= affinityThreshold`, raises the sticky cutoff to `max(affinityThreshold, maxScore - affinityMargin)` so lower-hit partial siblings enter the load gate |
 | `explorationProbability` | `float64` | No | `0` | Probability of skipping the gate |
-| `maxTTFTPenaltyMs` | `float64` | No | `5000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick (unless `maxTTFTRelativePenalty > 0`) |
-| `maxTTFTRelativePenalty` | `float64` | No | `0` | Relative TTFT penalty threshold (`max(maxTTFTPenaltyMs, maxTTFTRelativePenalty * max(bestNonStickyTTFT, 0))`) |
-| `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
+| `maxTTFTPenaltyMs` | `float64` | No | `5000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick (unless `maxTTFTRelativePenalty > 0`, `cacheSavingsPenaltyFactor > 0`, or `decodeExternalityFactor > 0`) |
+| `maxTTFTRelativePenalty` | `float64` | No | `0` | Scales the TTFT penalty threshold with non-sticky queue wait `max(ttftMs - ownMs, 0)` when `EstimatedTTFT` is available or total TTFT otherwise (`max(maxTTFTPenaltyMs, maxTTFTRelativePenalty * waitMs)`) |
+| `cacheSavingsPenaltyFactor` | `float64` | No | `0` | Pairwise cache-savings penalty multiplier (`beta`) requiring `TTFT(s*) - TTFT(n) > (beta + alpha * B_n) * max(own(n) - own(s*), 0)` using `EstimatedTTFT` (0 disables) |
+| `decodeExternalityFactor` | `float64` | No | `0` | Decode-stall externality multiplier (`alpha`) per active decoding sequence `B_n` on non-sticky endpoint `n` in the pairwise cache-cost gate (0 disables) |
+| `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput`, `latencyPredictor`, or `estimatedTTFT` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
 | `prefixMatchInfoProducerName` | `string` | No | (empty) | Name of the prefix cache producer to read `PrefixCacheMatchInfo` from; empty reads `approx-prefix-cache-producer` |
-| `inFlightLoadProducerName` | `string` | No | (empty) | Name of the `inflight-load-producer` to read `InFlightLoad` (and `UncachedRequestTokens` when `ttftEstimate` is `full`) from when `maxTTFTPenaltyMs` > 0 and `ttftSource` is `prefillThroughput`; empty reads the default producer |
+| `inFlightLoadProducerName` | `string` | No | (empty) | Name of the `inflight-load-producer` to read `InFlightLoad` (and `UncachedRequestTokens` when `ttftEstimate` is `full`) or `EstimatedTTFT` from when the load gate is enabled; empty reads the default producer |
 | `latencyPredictionInfoProducerName` | `string` | No | (empty) | Name of the `predicted-latency-producer` to read `LatencyPredictionInfo` from when `ttftSource` is `latencyPredictor`; empty reads the default producer |
 | `p2pSourceProducerName` | `string` | No | (empty) | Name of the `p2p-source-producer` whose decision is paired with this filter's outcome per request; empty disables the pairing |
 | `ttftEstimate` | `string` | No | `full` | TTFT estimation method with `prefillThroughput` source: `full` or `backlog` |
@@ -185,6 +192,7 @@ from [#4042](https://github.com/llm-d/llm-d-router/issues/4042)
 
 - Reads `PrefixCacheMatchInfo` from endpoint attributes (from `prefix-cache-scorer`)
 - Reads `InFlightLoad` for the TTFT load gate when `ttftSource` is `prefillThroughput`, and with `ttftEstimate: full` the endpoint's `WaitingQueueSize` metric (from `in-flight-load-producer` and the metrics extractor)
+- Reads `EstimatedTTFT` from `in-flight-load-producer` when `ttftSource` is `estimatedTTFT`, and optionally when `cacheSavingsPenaltyFactor > 0` or `decodeExternalityFactor > 0`
 - Reads the endpoint's `KVCacheUsagePercent` metric (from the metrics extractor) when `maxColdKVCacheUsage > 0`, or when `ttftEstimate` is `full` with `queueWaitKVCacheThreshold > 0`
 - Reads `UncachedRequestTokens` for the TTFT load gate when `ttftEstimate` is `full` (from `in-flight-load-producer`)
 - Reads `LatencyPredictionInfo` for the TTFT load gate when `ttftSource` is `latencyPredictor` (from `predicted-latency-producer`)

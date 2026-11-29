@@ -35,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -790,4 +791,27 @@ func TestScoreboard_ProducerStreamingTPOTConvergesBeforeEOS(t *testing.T) {
 	clock.advance(2720 * time.Millisecond) // total 5.12 s / 34 = 150.6 ms/tok
 	p.ResponseBody(context.Background(), reqs[0], &fwkrh.Response{StreamedEvents: 35}, nil)
 	assert.NotEqual(t, tpotAfter16, p.scoreboard.tpot())
+}
+
+func TestScoreboard_PublishEstimatedTTFTIncludesOwnAndDecoding(t *testing.T) {
+	p, _ := newConfiguredProducer(t, "sb-pub-est", Config{
+		TTFTEstimator: &TTFTEstimatorConfig{
+			PrefillCostCurve:     linearCurve(),
+			PublishEstimatedTTFT: true,
+			Scoreboard:           &ScoreboardConfig{Slots: 16, TPOTMs: 20, DecodeContentionFactor: 0.05},
+		},
+	})
+	ep := newStubSchedulingEndpoint("a")
+	for i := 0; i < 3; i++ {
+		r := dispatchWithMaxTokens(t, p, fmt.Sprintf("d-%d", i), 100, 200, ep)
+		p.ResponseBody(context.Background(), r, &fwkrh.Response{StartOfStream: true}, nil)
+	}
+	probe := makeTokenRequest("probe", 100)
+	require.NoError(t, p.Produce(context.Background(), probe, []fwksched.Endpoint{ep}))
+	raw, ok := ep.Get(p.estimatedTTFTDk)
+	require.True(t, ok)
+	est := raw.(*attrconcurrency.EstimatedTTFT)
+	assert.InDelta(t, 0.1, est.OwnSeconds, 1e-6)
+	assert.Equal(t, 3, est.Decoding)
+	assert.Greater(t, est.Seconds, est.OwnSeconds)
 }
