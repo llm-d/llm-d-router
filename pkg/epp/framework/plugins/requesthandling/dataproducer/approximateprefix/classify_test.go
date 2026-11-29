@@ -193,6 +193,7 @@ func TestClassifyHitUsesMaxPodAndCapsPartialBlock(t *testing.T) {
 	blockSize := int(p.lastBlockSize.Load())
 	require.NotZero(t, promptTokens%blockSize, "prompt length must exercise the partial-block cap")
 	assert.Equal(t, promptTokens, class.MatchedTokens)
+	assert.Equal(t, promptTokens, class.PromptTokens)
 	assert.Less(t, class.MatchedTokens, class.MatchedBlocks*blockSize)
 	assert.Contains(t, p.indexerInst.Pods(), shortPod)
 	assert.Contains(t, p.indexerInst.Pods(), longPod)

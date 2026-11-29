@@ -34,15 +34,18 @@ const (
 // CacheClass is the pre-admission prefix-cache class of one request, measured
 // against this producer's indexer. MatchRatio is matched blocks over hashed
 // blocks. Hit is true when MatchRatio reaches hitMatchRatio and MatchedTokens
-// reaches minMatchedTokens. MatchedTokens is the longest per-prompt match in
-// the pool, summed across prompts and capped at each prompt's token count.
-// Ready is false until Produce has recorded a block size on the estimate path.
+// reaches minMatchedTokens. PromptTokens is the estimated length of the prompt.
+// MatchedTokens is the longest per-prompt match in the pool, summed across
+// prompts and capped at each prompt's length. The uncached remainder is
+// PromptTokens minus MatchedTokens. Ready is false until Produce has recorded
+// a block size on the estimate path.
 type CacheClass struct {
 	MatchRatio    float64
 	Hit           bool
 	MatchedBlocks int
 	TotalBlocks   int
 	MatchedTokens int
+	PromptTokens  int
 	Ready         bool
 }
 
@@ -79,20 +82,26 @@ func (h *cacheClassHeader) RequestHeader(ctx context.Context, request *fwksched.
 	}
 	blockSize := int(p.lastBlockSize.Load())
 	if blockSize <= 0 {
+		class := CacheClass{}
+		p.recordClassAdmission(class)
 		request.PutAttribute(p.classKey, fwksched.DynamicRequestAttribute{Get: func() any {
-			return CacheClass{}
+			return class
 		}})
 		return nil
 	}
 	hashes, promptTokens, err := p.classificationHashes(ctx, request, blockSize)
 	if err != nil {
+		class := CacheClass{}
+		p.recordClassAdmission(class)
 		request.PutAttribute(p.classKey, fwksched.DynamicRequestAttribute{Get: func() any {
-			return CacheClass{}
+			return class
 		}})
 		return nil
 	}
 	// Hashes are fixed for this request. The getter re-reads the indexer so a
 	// prefix admitted while this request waits is visible at admission.
+	// The admission counter records the class at this call.
+	p.recordClassAdmission(p.classFromHashes(hashes, promptTokens, blockSize))
 	request.PutAttribute(p.classKey, fwksched.DynamicRequestAttribute{Get: func() any {
 		return p.classFromHashes(hashes, promptTokens, blockSize)
 	}})
@@ -144,12 +153,74 @@ func (p *dataProducer) classFromHashes(hashes [][]blockHash, promptTokens []int,
 		}
 		class.MatchedBlocks += best
 		class.MatchedTokens += tokens
+		if i < len(promptTokens) {
+			class.PromptTokens += promptTokens[i]
+		}
 	}
 	if class.TotalBlocks > 0 {
 		class.MatchRatio = float64(class.MatchedBlocks) / float64(class.TotalBlocks)
 	}
 	class.Hit = class.MatchRatio >= p.hitMatchRatio && class.MatchedTokens >= p.minMatchedTokens
 	return class
+}
+
+// classPrediction is the selected endpoint's match, kept until the response
+// reports usage.
+type classPrediction struct {
+	matchedTokens int
+	promptTokens  int
+	class         string
+}
+
+// noteClassPrediction stores the selected endpoint's predicted match until the
+// response arrives. The class is that endpoint's prediction, so the accuracy
+// sample compares the pod that served the request.
+func (p *dataProducer) noteClassPrediction(requestID string, matchedTokens, promptTokens int) {
+	if !p.config.Classify || !p.estimateTokens.Load() || promptTokens <= 0 {
+		return
+	}
+	fraction := float64(matchedTokens) / float64(promptTokens)
+	class := cacheClassMiss
+	if fraction >= p.hitMatchRatio && matchedTokens >= p.minMatchedTokens {
+		class = cacheClassHit
+	}
+	p.classPredictions.Store(requestID, classPrediction{
+		matchedTokens: matchedTokens,
+		promptTokens:  promptTokens,
+		class:         class,
+	})
+}
+
+// observeClassAccuracy records the predicted and engine fractions for one
+// finished request. A response without cache usage drops the prediction and
+// records nothing.
+func (p *dataProducer) observeClassAccuracy(response *fwkrh.Response, requestID string) {
+	if !p.config.Classify {
+		return
+	}
+	v, ok := p.classPredictions.LoadAndDelete(requestID)
+	if !ok {
+		return
+	}
+	pred := v.(classPrediction)
+	if response.Usage.PromptTokenDetails == nil || pred.promptTokens <= 0 {
+		return
+	}
+	predicted := float64(pred.matchedTokens) / float64(pred.promptTokens)
+	observed := float64(response.Usage.PromptTokenDetails.CachedTokens) / float64(pred.promptTokens)
+	recordClassFractions(p.typedName, pred.class, predicted, observed)
+}
+
+// recordClassTurnedAway counts a classified request that left before dispatch.
+func (p *dataProducer) recordClassTurnedAway(request *fwksched.InferenceRequest) {
+	if !p.config.Classify || request == nil {
+		return
+	}
+	class, ok := fwksched.ReadRequestAttribute[CacheClass](request, p.classKey)
+	if !ok {
+		return
+	}
+	recordTurnedAway(p.typedName, class)
 }
 
 // observeClassification records the block size Produce just used. The estimate

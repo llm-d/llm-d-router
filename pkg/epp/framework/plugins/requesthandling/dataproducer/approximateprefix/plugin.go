@@ -114,6 +114,9 @@ type dataProducer struct {
 	// RequestHeader has no endpoint list, so classification reuses this value.
 	// Zero means Produce has not run yet.
 	lastBlockSize atomic.Int64
+	// classPredictions holds the selected-endpoint prediction from PreRequest
+	// until the response reports usage.
+	classPredictions sync.Map
 }
 
 // mergedKeySet is the per-endpoint set stored in peerMerged. keys holds only
@@ -251,6 +254,11 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 	if err := registerMetrics(handle.Metrics()); err != nil {
 		return nil, err
 	}
+	if config.Classify {
+		if err := registerCacheClassMetrics(handle.Metrics()); err != nil {
+			return nil, err
+		}
+	}
 	prefixmetrics.Register()
 	// Surface the override to the operator so a too-small configured value is
 	// not silently swallowed. The clamp itself happens at request time in
@@ -291,6 +299,7 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 		minMatchedTokens:      minTokens,
 	}
 	if config.Classify {
+		initCacheClassSeries(p.typedName)
 		p.header = &cacheClassHeader{producer: p, name: name + "-cache-class"}
 		handle.AddPlugin(p.header.name, p.header)
 	}
@@ -666,12 +675,17 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			bestAvailable = state.BestAvailableCachedTokens
 		}
 		modality, _ := mmobs.Summary(request)
+		promptTokens := 0
+		if request.Body.TokenizedRequest != nil {
+			promptTokens = request.Body.TokenizedRequest.TokenCount()
+		}
 		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prefixmetrics.Prediction{
 			Selected:      selected,
 			BestPredicted: bestPredicted,
 			BestAvailable: bestAvailable,
-			PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
+			PromptTokens:  promptTokens,
 		})
+		p.noteClassPrediction(request.RequestID, selected, promptTokens)
 	}
 	return nil
 }
@@ -686,6 +700,7 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 	if request == nil || response == nil || !response.EndOfStream {
 		return
 	}
+	p.observeClassAccuracy(response, request.RequestID)
 	record, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.pluginState, request.RequestID, indexUpdateStateKey)
 	if err != nil {
 		// PreRequest never ran, or the staleness janitor already reaped the record.
@@ -981,5 +996,10 @@ func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle p
 // RequestAbandoned releases the per-request state when the request is abandoned
 // before reaching PreRequest.
 func (p *dataProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil {
+		return
+	}
+	p.recordClassTurnedAway(request)
+	p.classPredictions.Delete(request.RequestID)
 	p.pluginState.Delete(request.RequestID)
 }
