@@ -449,8 +449,7 @@ Chunked decode is enabled with the deprecated pd-sidecar flag:
 
 ## InferencePool, InferenceObjective & InferenceModelRewrite Design
 
-An `InferenceObjective` sets per-request scheduling goals such as priority
-within a pool.
+An `InferenceObjective` sets request priority within a pool.
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
 
