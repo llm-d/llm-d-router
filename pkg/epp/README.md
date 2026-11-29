@@ -12,7 +12,7 @@ An EPP instance handles a single `InferencePool` (and so for each `InferencePool
   - The EPP determines the appropriate Pod endpoint for the load balancer (LB) to route requests.
   - It selects from the pool of ready Pods designated by the assigned InferencePool's [Selector](https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/main/api/v1/inferencepool_types.go) field.
 - Request Priority
-  - The `InferenceObjective` named by the `x-llm-d-inference-objective` request header sets per-request scheduling goals such as priority, which admission and flow control use to rank requests.
+  - The `InferenceObjective` named by the `x-llm-d-inference-objective` request header sets the request's priority. Flow control uses it to order requests, and admission uses it to decide which requests can be shed under saturation.
   - Requests without a matching `InferenceObjective` use the default priority of 0.
 - Traffic Splitting and ModelName Rewriting
   - The EPP facilitates controlled rollouts of new model or adapter versions by implementing weighted traffic splitting between models within the same `InferencePool`, as defined by the `InferenceModelRewrite`.
