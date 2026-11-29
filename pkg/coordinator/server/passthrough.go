@@ -82,7 +82,7 @@ func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, m
 func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
+	requestIDReplaced := !reqcommon.IsValidRequestID(requestID)
 	if requestIDReplaced {
 		requestID = uuid.New().String()
 	}
