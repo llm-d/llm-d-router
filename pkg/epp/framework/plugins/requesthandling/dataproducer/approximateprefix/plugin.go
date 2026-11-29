@@ -100,6 +100,20 @@ type dataProducer struct {
 	// estimateTokens is set during startup dependency validation when the
 	// token-producer this plugin consumes is the estimate backend.
 	estimateTokens atomic.Bool
+	// header publishes the cache class before flow control when Classify is set.
+	// It is a separate plugin: this producer consumes the token-producer output,
+	// and a RequestHeaderProcessor is ordered before that producer.
+	header *cacheClassHeader
+	// classKey is the request attribute the header plugin writes when Classify is set.
+	classKey plugin.DataKey
+	// hitMatchRatio and minMatchedTokens are the hit thresholds. They are
+	// populated only when Classify is set.
+	hitMatchRatio    float64
+	minMatchedTokens int
+	// lastBlockSize is the block size, in tokens, of the most recent Produce.
+	// RequestHeader has no endpoint list, so classification reuses this value.
+	// Zero means Produce has not run yet.
+	lastBlockSize atomic.Int64
 }
 
 // mergedKeySet is the per-endpoint set stored in peerMerged. keys holds only
@@ -215,6 +229,22 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 			return nil, fmt.Errorf("invalid configuration: CapacityTiers entries must be %q or %q (current value: %q)", capacityTierHBM, capacityTierCPU, tier)
 		}
 	}
+	hitRatio := defaultHitMatchRatio
+	minTokens := defaultMinMatchedTokens
+	if config.Classify {
+		if config.HitMatchRatio != nil {
+			hitRatio = *config.HitMatchRatio
+		}
+		if hitRatio < 0 || hitRatio > 1 {
+			return nil, fmt.Errorf("invalid configuration: hitMatchRatio must be in [0, 1] (current value: %v)", hitRatio)
+		}
+		if config.MinMatchedTokens != nil {
+			minTokens = *config.MinMatchedTokens
+		}
+		if minTokens < 0 {
+			return nil, fmt.Errorf("invalid configuration: minMatchedTokens must be >= 0 (current value: %d)", minTokens)
+		}
+	}
 	if handle == nil {
 		return nil, errors.New("plugin handle is required")
 	}
@@ -256,6 +286,13 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 		syncHashDK:            attrprefix.PrefixHashSetDataKey.WithNonEmptyProducerName(name),
 		syncCrossReplicaState: syncCrossReplicaState,
 		recent:                newRecentWindow(maxSynced),
+		classKey:              plugin.NewDataKey(cacheClassAttribute, ApproxPrefixCachePluginType).WithNonEmptyProducerName(name),
+		hitMatchRatio:         hitRatio,
+		minMatchedTokens:      minTokens,
+	}
+	if config.Classify {
+		p.header = &cacheClassHeader{producer: p, name: name + "-cache-class"}
+		handle.AddPlugin(p.header.name, p.header)
 	}
 
 	go p.CleanUpInactivePods(ctx, handle)
@@ -336,6 +373,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	p.mergeRemoteHashes(pods)
 
 	blockSize := p.GetBlockSize(pods)
+	p.observeClassification(blockSize)
 	perPromptHashes, perPromptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, request, blockSize, p.resolveMaxBlocks(blockSize))
 
 	candidates := make([]ServerID, len(pods))
