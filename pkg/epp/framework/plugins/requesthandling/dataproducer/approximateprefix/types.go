@@ -45,6 +45,9 @@ type indexerInterface interface {
 	RemovePod(server ServerID)
 	Pods() []ServerID
 	PodBlockCounts() map[ServerID]int
+	// Version changes whenever an entry may have been inserted or removed, so
+	// an unchanged Version means MatchLongestPrefix returns the same result.
+	Version() uint64
 }
 
 // blockHash is a hash of a block of request data. It aliases prefixhash.BlockHash

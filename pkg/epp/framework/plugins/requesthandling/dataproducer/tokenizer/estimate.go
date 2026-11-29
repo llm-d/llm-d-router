@@ -174,7 +174,68 @@ func parseAudioMetadataHeaders(headers map[string]string) audioMetadata {
 	return meta
 }
 
+// rawPrompt is one prompt's byte stream before it is packed into pseudo-tokens.
+type rawPrompt struct {
+	raw      []byte
+	features []fwkrequest.MultiModalFeature
+}
+
 func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
+	tokens, raws, err := b.prompts(ctx, body)
+	if err != nil || tokens != nil {
+		return tokens, err
+	}
+	prompts := make([]fwkrequest.PromptTokens, len(raws))
+	for i, r := range raws {
+		prompts[i] = fwkrequest.PromptTokens{TokenIDs: PackBytes(r.raw), MultiModalFeatures: r.features}
+	}
+	return &fwkrequest.TokenizedRequest{Prompts: prompts}, nil
+}
+
+// produceCapped is produce with each prompt holding at most maxTokens token
+// IDs. counts holds each prompt's untruncated length. Bytes past the cap are
+// never packed, and the kept IDs equal the leading IDs produce returns.
+func (b estimateBackend) produceCapped(ctx context.Context, body *fwkrequest.InferenceRequestBody, maxTokens int) (*fwkrequest.TokenizedRequest, []int, error) {
+	tokens, raws, err := b.prompts(ctx, body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if tokens != nil {
+		capped, counts := truncatePrompts(tokens, maxTokens)
+		return capped, counts, nil
+	}
+	prompts := make([]fwkrequest.PromptTokens, len(raws))
+	counts := make([]int, len(raws))
+	for i, r := range raws {
+		counts[i] = (len(r.raw) + fwkrequest.BytesPerToken - 1) / fwkrequest.BytesPerToken
+		raw := r.raw
+		if maxTokens > 0 && counts[i] > maxTokens {
+			raw = raw[:maxTokens*fwkrequest.BytesPerToken]
+		}
+		prompts[i] = fwkrequest.PromptTokens{TokenIDs: PackBytes(raw), MultiModalFeatures: r.features}
+	}
+	return &fwkrequest.TokenizedRequest{Prompts: prompts}, counts, nil
+}
+
+// truncatePrompts returns a copy of tr whose prompts hold at most maxTokens
+// token IDs, sharing tr's ID arrays, and each prompt's untruncated length.
+func truncatePrompts(tr *fwkrequest.TokenizedRequest, maxTokens int) (*fwkrequest.TokenizedRequest, []int) {
+	out := *tr
+	out.Prompts = make([]fwkrequest.PromptTokens, len(tr.Prompts))
+	counts := make([]int, len(tr.Prompts))
+	for i, p := range tr.Prompts {
+		counts[i] = len(p.TokenIDs)
+		if maxTokens > 0 && len(p.TokenIDs) > maxTokens {
+			p.TokenIDs = p.TokenIDs[:maxTokens]
+		}
+		out.Prompts[i] = p
+	}
+	return &out, counts
+}
+
+// prompts returns either the token IDs a pre-tokenized body carries or the
+// byte stream of each prompt, not both.
+func (b estimateBackend) prompts(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, []rawPrompt, error) {
 	// Pre-tokenized inputs are already real tokens; pass them through unchanged
 	// rather than byte-estimating. Token-ID inputs are valid for generate,
 	// /v1/completions, and /v1/embeddings.
@@ -183,77 +244,56 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
 			TokenIDs:           body.Generate.TokenIDs,
 			MultiModalFeatures: convertMMFeaturesToUpstream(body.Generate.Features),
-		}}}, nil
+		}}}, nil, nil
 	case body.Completions != nil && len(body.Completions.Prompt.TokenIDs) > 0:
-		return fwkrequest.NewTokenizedRequest(body.Completions.Prompt.TokenIDs), nil
+		return fwkrequest.NewTokenizedRequest(body.Completions.Prompt.TokenIDs), nil, nil
 	case body.Embeddings != nil && len(body.Embeddings.Input.TokenIDs) > 0:
-		return fwkrequest.NewTokenizedRequest(body.Embeddings.Input.TokenIDs), nil
+		return fwkrequest.NewTokenizedRequest(body.Embeddings.Input.TokenIDs), nil, nil
 	}
 
 	// Chat and Anthropic messages fold multimodal placeholders into the stream
 	// and report them as features.
 	if body.ChatCompletions != nil {
 		raw, features := b.chatCompletionsBytes(body.ChatCompletions, mmMetadataFromContext(ctx))
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           PackBytes(raw),
-			MultiModalFeatures: features,
-		}}}, nil
+		return nil, []rawPrompt{{raw: raw, features: features}}, nil
 	}
 	if body.Messages != nil {
 		raw, features := b.messagesBytes(body.Messages)
-		tokens := PackBytes(raw)
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
 			"messageCount", len(body.Messages.Messages),
 			"rawBytes", len(raw),
-			"tokenCount", len(tokens),
+			"tokenCount", (len(raw)+fwkrequest.BytesPerToken-1)/fwkrequest.BytesPerToken,
 			"mmFeatureCount", len(features),
 			"mmFeatures", features,
 		)
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           tokens,
-			MultiModalFeatures: features,
-		}}}, nil
+		return nil, []rawPrompt{{raw: raw, features: features}}, nil
 	}
 	if body.Responses != nil {
 		raw, features := b.responsesBytes(body.Responses)
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           PackBytes(raw),
-			MultiModalFeatures: features,
-		}}}, nil
+		return nil, []rawPrompt{{raw: raw, features: features}}, nil
 	}
 	if body.Images != nil {
 		raw, features := b.imagesBytes(body.Images)
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           PackBytes(raw),
-			MultiModalFeatures: features,
-		}}}, nil
+		return nil, []rawPrompt{{raw: raw, features: features}}, nil
 	}
 	if body.Transcriptions != nil {
 		raw, features := b.transcriptionsBytes(body.Transcriptions, mmMetadataFromContext(ctx))
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           PackBytes(raw),
-			MultiModalFeatures: features,
-		}}}, nil
+		return nil, []rawPrompt{{raw: raw, features: features}}, nil
 	}
 
 	if body.Completions != nil && len(body.Completions.Prompt.Strings) > 1 {
-		return estimateMultiStringCompletions(body.Completions)
+		raws := make([]rawPrompt, 0, len(body.Completions.Prompt.Strings))
+		for _, s := range body.Completions.Prompt.Strings {
+			raws = append(raws, rawPrompt{raw: []byte(s)})
+		}
+		return nil, raws, nil
 	}
 
 	raw, err := estimateBytes(body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: PackBytes(raw)}}}, nil
-}
-
-func estimateMultiStringCompletions(req *fwkrequest.CompletionsRequest) (*fwkrequest.TokenizedRequest, error) {
-	prompts := make([]fwkrequest.PromptTokens, 0, len(req.Prompt.Strings))
-	for _, s := range req.Prompt.Strings {
-		ids := PackBytes([]byte(s))
-		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: ids})
-	}
-	return &fwkrequest.TokenizedRequest{Prompts: prompts}, nil
+	return nil, []rawPrompt{{raw: raw}}, nil
 }
 
 // estimateBytes serializes the user input of a non-chat request body to a byte

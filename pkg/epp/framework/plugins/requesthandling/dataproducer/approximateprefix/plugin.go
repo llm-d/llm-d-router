@@ -100,6 +100,10 @@ type dataProducer struct {
 	// estimateTokens is set during startup dependency validation when the
 	// token-producer this plugin consumes is the estimate backend.
 	estimateTokens atomic.Bool
+	// estimator is the consumed token-producer, resolved at startup when
+	// Classify is set and that producer is the estimate backend. RequestHeader
+	// runs before it, so classification calls it directly.
+	estimator atomic.Pointer[tokenproducer.Plugin]
 	// header publishes the cache class before flow control when Classify is set.
 	// It is a separate plugin: this producer consumes the token-producer output,
 	// and a RequestHeaderProcessor is ordered before that producer.

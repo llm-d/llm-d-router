@@ -21,6 +21,7 @@ import (
 	"context"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -39,6 +40,7 @@ type indexer struct {
 	pluginName     string
 	pluginType     string
 	logger         logr.Logger
+	version        atomic.Uint64
 }
 
 type podCache struct {
@@ -125,6 +127,7 @@ func (i *indexer) resizeIfNeeded(pc *podCache, pod server) {
 		return
 	}
 	pc.lru.Resize(newSize)
+	i.version.Add(1)
 	i.logger.V(logutil.DEFAULT).Info("Resized prefix index for pod",
 		"pod", pod.ServerID, "fromBlocks", oldSize, "toBlocks", newSize, "capacityFromMetrics", pod.CapacityFromMetrics)
 }
@@ -161,6 +164,9 @@ func (i *indexer) Add(hashes []blockHash, pod server) []blockHash {
 			inserted = append(inserted, hashes[idx])
 		}
 	}
+	if len(inserted) > 0 {
+		i.version.Add(1)
+	}
 	return inserted
 }
 
@@ -182,6 +188,7 @@ func (i *indexer) Remove(hashes []blockHash, pod ServerID) {
 	for _, hash := range hashes {
 		pc.lru.Remove(hash)
 	}
+	i.version.Add(1)
 }
 
 // MatchLongestPrefix finds each candidate's run by galloping search over its
@@ -289,6 +296,12 @@ func (i *indexer) RemovePod(pod ServerID) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	delete(i.pods, pod)
+	i.version.Add(1)
+}
+
+// Version returns a counter that advances after every insert or removal.
+func (i *indexer) Version() uint64 {
+	return i.version.Load()
 }
 
 // Pods returns the list of all pods currently tracked in the indexer.

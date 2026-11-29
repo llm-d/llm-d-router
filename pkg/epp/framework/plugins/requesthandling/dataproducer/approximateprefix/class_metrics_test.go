@@ -17,7 +17,6 @@ limitations under the License.
 package approximateprefix
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -40,7 +39,7 @@ func TestCacheClassMetricsOnHandle(t *testing.T) {
 	t.Cleanup(resetCacheClassMetrics)
 
 	const name = "cache-class-metrics"
-	p, err := newDataProducer(context.Background(), name, classifyConfig(), testHandle())
+	p, err := newDataProducer(t.Context(), name, classifyConfig(), classifyHandle(t))
 	require.NoError(t, err)
 	require.NoError(t, p.recordTokenBackend(map[string]string{"backend": tokenproducer.BackendEstimate}))
 
@@ -49,7 +48,7 @@ func TestCacheClassMetricsOnHandle(t *testing.T) {
 	require.NoError(t, hasFamily(gatherer, "llm_d_epp_cache_class_requests_total"))
 
 	cold := chatRequest("m", strings.Repeat("abcd", 5000), "s")
-	require.NoError(t, p.header.RequestHeader(context.Background(), cold))
+	require.NoError(t, p.header.RequestHeader(t.Context(), cold))
 	assert.Equal(t, float64(1), classCount(name, cacheClassUnready))
 	assert.Equal(t, float64(0), classCount(name, cacheClassMiss))
 	assert.Equal(t, float64(0), classCount(name, cacheClassHit))
@@ -67,33 +66,33 @@ func TestCacheClassMetricsOnHandle(t *testing.T) {
 	}
 
 	admitted := withEstimate(t, cold)
-	require.NoError(t, p.Produce(context.Background(), admitted, endpoints))
+	require.NoError(t, p.Produce(t.Context(), admitted, endpoints))
 	miss := chatRequest("m", strings.Repeat("bbbb", 5000), "s")
-	require.NoError(t, p.header.RequestHeader(context.Background(), miss))
+	require.NoError(t, p.header.RequestHeader(t.Context(), miss))
 	assert.Equal(t, float64(1), classCount(name, cacheClassMiss))
 	assert.Equal(t, float64(1), classCount(name, cacheClassUnready))
 	ratio, err := getHistogram(cacheClassMatchRatio, name, ApproxPrefixCachePluginType)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(1), ratio.GetSampleCount())
 
-	p.RequestAbandoned(context.Background(), miss)
+	p.RequestAbandoned(t.Context(), miss)
 	assert.Equal(t, float64(1), testutil.ToFloat64(cacheClassTurnedAwayRequests.WithLabelValues(name, ApproxPrefixCachePluginType, cacheClassMiss)))
 	assert.Equal(t, float64(0), testutil.ToFloat64(cacheClassTurnedAwayRequests.WithLabelValues(name, ApproxPrefixCachePluginType, cacheClassUnready)))
 	assert.Equal(t, float64(0), testutil.ToFloat64(cacheClassTurnedAwayTokens.WithLabelValues(name, ApproxPrefixCachePluginType, cacheClassMiss)))
 
-	require.NoError(t, p.PreRequest(context.Background(), admitted, result))
+	require.NoError(t, p.PreRequest(t.Context(), admitted, result))
 	p.wg.Wait()
-	p.ResponseBody(context.Background(), admitted, &fwkrh.Response{EndOfStream: true}, nil)
+	p.ResponseBody(t.Context(), admitted, &fwkrh.Response{EndOfStream: true}, nil)
 	predicted, err := getHistogram(cacheClassPredictedFraction, name, ApproxPrefixCachePluginType, cacheClassMiss)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(0), predicted.GetSampleCount(), "a response without cache usage records no fraction")
 
 	repeat := withEstimate(t, cold)
-	require.NoError(t, p.Produce(context.Background(), repeat, endpoints))
-	require.NoError(t, p.PreRequest(context.Background(), repeat, result))
+	require.NoError(t, p.Produce(t.Context(), repeat, endpoints))
+	require.NoError(t, p.PreRequest(t.Context(), repeat, result))
 	p.wg.Wait()
 	promptTokens := repeat.Body.TokenizedRequest.TokenCount()
-	p.ResponseBody(context.Background(), repeat, &fwkrh.Response{
+	p.ResponseBody(t.Context(), repeat, &fwkrh.Response{
 		EndOfStream: true,
 		Usage:       fwkrequest.Usage{PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: promptTokens}},
 	}, nil)

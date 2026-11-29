@@ -18,6 +18,10 @@ package approximateprefix
 
 import (
 	"context"
+	"math"
+	"sync/atomic"
+
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -80,6 +84,10 @@ func (h *cacheClassHeader) RequestHeader(ctx context.Context, request *fwksched.
 	if request == nil || !p.estimateTokens.Load() {
 		return nil
 	}
+	estimator := p.estimator.Load()
+	if estimator == nil {
+		return nil
+	}
 	blockSize := int(p.lastBlockSize.Load())
 	if blockSize <= 0 {
 		class := CacheClass{}
@@ -89,7 +97,7 @@ func (h *cacheClassHeader) RequestHeader(ctx context.Context, request *fwksched.
 		}})
 		return nil
 	}
-	hashes, promptTokens, err := p.classificationHashes(ctx, request, blockSize)
+	hashes, promptTokens, err := p.classificationHashes(ctx, estimator, request, blockSize)
 	if err != nil {
 		class := CacheClass{}
 		p.recordClassAdmission(class)
@@ -99,23 +107,49 @@ func (h *cacheClassHeader) RequestHeader(ctx context.Context, request *fwksched.
 		return nil
 	}
 	// Hashes are fixed for this request. The getter re-reads the indexer so a
-	// prefix admitted while this request waits is visible at admission.
-	// The admission counter records the class at this call.
-	p.recordClassAdmission(p.classFromHashes(hashes, promptTokens, blockSize))
+	// prefix admitted while this request waits is visible at admission, and
+	// reuses the last result while the indexer is unchanged. The admission
+	// counter records the class at this call.
+	version := p.indexerInst.Version()
+	class := p.classFromHashes(hashes, promptTokens, blockSize)
+	p.recordClassAdmission(class)
+	latest := new(atomic.Pointer[classAtVersion])
+	latest.Store(&classAtVersion{version: version, class: class})
 	request.PutAttribute(p.classKey, fwksched.DynamicRequestAttribute{Get: func() any {
-		return p.classFromHashes(hashes, promptTokens, blockSize)
+		version := p.indexerInst.Version()
+		if cached := latest.Load(); cached.version == version {
+			return cached.class
+		}
+		class := p.classFromHashes(hashes, promptTokens, blockSize)
+		latest.Store(&classAtVersion{version: version, class: class})
+		return class
 	}})
 	return nil
 }
 
-// classificationHashes estimates the prompt and hashes it with the block size
-// and block cap Produce used. The shadow request carries only the estimate, so
-// a TokenizedRequest already attached to the live request is not hashed.
-func (p *dataProducer) classificationHashes(ctx context.Context, request *fwksched.InferenceRequest, blockSize int) ([][]blockHash, []int, error) {
+// classAtVersion is a class computed while the indexer was at version.
+type classAtVersion struct {
+	version uint64
+	class   CacheClass
+}
+
+// classificationHashes estimates the prompt as the consumed token-producer
+// would and hashes it with the block size and block cap Produce used. Tokens
+// past the block cap cannot change those hashes, so they are not packed;
+// promptTokens still holds each hashed prompt's full length.
+func (p *dataProducer) classificationHashes(ctx context.Context, estimator *tokenproducer.Plugin, request *fwksched.InferenceRequest, blockSize int) ([][]blockHash, []int, error) {
 	if request == nil || request.Body == nil {
 		return nil, nil, nil
 	}
-	estimated, err := tokenproducer.EstimatePromptTokens(ctx, request.Body)
+	maxBlocks := p.resolveMaxBlocks(blockSize)
+	if maxBlocks <= 0 {
+		return nil, nil, nil
+	}
+	maxTokens := 0
+	if maxBlocks <= math.MaxInt/blockSize {
+		maxTokens = maxBlocks * blockSize
+	}
+	estimated, counts, err := estimator.EstimatePrompt(ctx, request, maxTokens)
 	if err != nil || estimated == nil {
 		return nil, nil, err
 	}
@@ -124,8 +158,33 @@ func (p *dataProducer) classificationHashes(ctx context.Context, request *fwksch
 		TargetModel: request.TargetModel,
 		Body:        &fwkrequest.InferenceRequestBody{TokenizedRequest: estimated},
 	}
-	hashes, tokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, shadow, blockSize, p.resolveMaxBlocks(blockSize))
-	return hashes, tokens, nil
+	hashes := prefixhash.GetBlockHashes(ctx, shadow, blockSize, maxBlocks)
+	if len(hashes) == 0 {
+		return nil, nil, nil
+	}
+	// Prompts without tokens yield no hashes, so align counts with hashes.
+	promptTokens := make([]int, 0, len(hashes))
+	for i, prompt := range estimated.Prompts {
+		if len(prompt.TokenIDs) > 0 {
+			promptTokens = append(promptTokens, counts[i])
+		}
+	}
+	return hashes, promptTokens, nil
+}
+
+// resolveEstimator looks up the token-producer this plugin consumes. Its data
+// key names the producer, so the lookup is by that name.
+func (p *dataProducer) resolveEstimator() {
+	if !p.config.Classify || p.handle == nil {
+		return
+	}
+	estimator, err := plugin.PluginByType[*tokenproducer.Plugin](p.handle, tokenproducer.PluginType)
+	if err != nil {
+		log.FromContext(p.handle.Context()).Error(err, "Cache classification disabled: consumed token-producer not found",
+			"plugin", p.typedName.String())
+		return
+	}
+	p.estimator.Store(estimator)
 }
 
 // classFromHashes takes, per prompt, the longest match any indexed pod holds,

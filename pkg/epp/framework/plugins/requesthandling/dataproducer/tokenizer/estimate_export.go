@@ -19,32 +19,57 @@ package tokenizer
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
-// EstimatePromptTokens packs a request body's prompt bytes into pseudo-tokens using the
-// tokenizer-free estimate backend, handling every body shape (chat, Anthropic messages,
-// completions, embeddings, pre-tokenized input) the same way the configured backend would.
+// EstimatePrompt returns the TokenizedRequest Produce would attach to request,
+// without attaching it. It serves callers that run before Produce, such as
+// admission-time classification, and uses the same estimate configuration,
+// x-llm-d-* request headers, and request-supplied token IDs that Produce uses.
 //
-// It exists for consumers that run before the token-producer DataProducer and cannot afford
-// its /render round-trip -- notably admission-time callers, which need a stable content hash
-// rather than engine-accurate token IDs. The IDs are suitable for content-locality hashing
-// only; they never match engine KV blocks, so they must not be fed to engine-correlated
-// consumers such as the precise prefix cache. Callers pair this with their own index, built
-// from the same pseudo-tokens, so the hashes are self-consistent.
+// When maxTokens is positive, each prompt holds at most maxTokens token IDs and
+// the bytes past the cap are not packed. counts holds each prompt's
+// untruncated length. The returned TokenizedRequest never aliases a slice
+// header of request.Body, though it may share token ID arrays with it.
 //
-// The returned TokenizedRequest is freshly allocated and never aliases body.
-func EstimatePromptTokens(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
-	if body == nil {
-		return nil, errors.New("nil request body")
+// It returns an error when the plugin's backend is not the estimate backend,
+// and a nil TokenizedRequest when Produce would attach none.
+func (p *Plugin) EstimatePrompt(ctx context.Context, request *scheduling.InferenceRequest, maxTokens int) (*fwkrequest.TokenizedRequest, []int, error) {
+	backend, ok := p.backend.(estimateBackend)
+	if !ok {
+		return nil, nil, fmt.Errorf("token-producer backend %q does not estimate", p.backendName)
 	}
-	b := estimateBackend{img: newImageEstimator(nil), vid: newVideoEstimator(nil)}
-	tp, err := b.produce(ctx, body)
-	if err != nil || tp == nil {
-		return tp, err
+	if request == nil || request.Body == nil {
+		return nil, nil, errors.New("request body is nil")
 	}
-	// Match the token-producer: prefix hashing reads TokenizedRequest.CacheSalt.
+	body := request.Body
+	if body.RenderRequest {
+		return nil, nil, nil
+	}
+	if body.TokenizedRequest != nil {
+		tp, counts := truncatePrompts(body.TokenizedRequest, maxTokens)
+		if tp.CacheSalt == "" {
+			tp.CacheSalt = CacheSaltFromBody(body)
+		}
+		return tp, counts, nil
+	}
+	var tp *fwkrequest.TokenizedRequest
+	var counts []int
+	if arrays, _ := clientPromptTokenIDs(body); arrays != nil {
+		tp, counts = truncatePrompts(fwkrequest.NewTokenizedRequest(arrays), maxTokens)
+	} else {
+		var err error
+		tp, counts, err = backend.produceCapped(withMMMetadata(ctx, parseMMMetadataHeaders(request.Headers)), body, maxTokens)
+		if err != nil && !errors.Is(err, errUnsupportedBody) {
+			return nil, nil, err
+		}
+		if tp == nil || tp.TokenCount() == 0 {
+			return nil, nil, nil
+		}
+	}
 	tp.CacheSalt = CacheSaltFromBody(body)
-	return tp, nil
+	return tp, counts, nil
 }
