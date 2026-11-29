@@ -1039,6 +1039,74 @@ func TestHandleResponseBodyModelStreaming_TokenAccumulation(t *testing.T) {
 	}
 }
 
+// recordingDirector records the end-of-stream flag of every response body call.
+type recordingDirector struct {
+	mockDirector
+	bodyCalls []bool
+}
+
+func (d *recordingDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+	d.bodyCalls = append(d.bodyCalls, endOfStream)
+	return reqCtx
+}
+
+// TestHandleResponseBodySkipsEmptyIntermediateChunks covers body frames that
+// carry no bytes: the plugins see a chunk only when it delivers bytes, so the
+// first chunk they see is the first response byte, and they always see the
+// end of the stream.
+func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
+	type frame struct {
+		body        []byte
+		endOfStream bool
+	}
+	tests := []struct {
+		name          string
+		chunks        []frame
+		wantBodyCalls []bool
+	}{
+		{
+			name: "empty_frames_around_data",
+			chunks: []frame{
+				{body: nil},
+				{body: []byte(streamingBodyWithUsage)},
+				{body: []byte{}},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "only_empty_frames_before_end",
+			chunks: []frame{
+				{body: nil},
+				{body: []byte{}},
+				{body: []byte(streamingBodyWithUsage), endOfStream: true},
+			},
+			wantBodyCalls: []bool{true},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			director := &recordingDirector{}
+			server := &StreamingServer{
+				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				director:       director,
+			}
+			reqCtx := &RequestContext{
+				Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			}
+			reqCtx.modelServerStreaming = true
+
+			for _, chunk := range tc.chunks {
+				server.HandleResponseBody(t.Context(), reqCtx, chunk.body, chunk.endOfStream)
+			}
+
+			assert.Equal(t, tc.wantBodyCalls, director.bodyCalls)
+			assert.Equal(t, 10, reqCtx.Usage.CompletionTokens, "the empty chunks do not change the parsed usage")
+		})
+	}
+}
+
 // Cache read and cache creation counts reported by message_start must survive
 // a later message_delta delivered in a separate HTTP body chunk, including when
 // Envoy sends end of stream as a separate final frame.

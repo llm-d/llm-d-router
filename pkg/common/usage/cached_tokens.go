@@ -229,10 +229,19 @@ func (r *cachedTokensUsageRewriter) writePassthrough(next httpsnoop.WriteFunc, b
 // observeSSEChunk runs the observer over the complete SSE lines in body,
 // holding an unterminated tail for the next write. Nothing is rewritten.
 func (r *cachedTokensUsageRewriter) observeSSEChunk(body []byte) {
+	if len(body) == 0 {
+		return
+	}
+	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
+		return
+	}
 	r.streamBuffer = append(r.streamBuffer, body...)
 	for {
 		lineEnd := bytes.IndexByte(r.streamBuffer, '\n')
 		if lineEnd < 0 {
+			if len(r.streamBuffer) == 0 {
+				r.streamBuffer = nil
+			}
 			return
 		}
 		r.processSSELine(r.streamBuffer[:lineEnd+1])
@@ -241,6 +250,12 @@ func (r *cachedTokensUsageRewriter) observeSSEChunk(body []byte) {
 }
 
 func (r *cachedTokensUsageRewriter) rewriteSSEChunk(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
+		return body
+	}
 	r.streamBuffer = append(r.streamBuffer, body...)
 	updated := make([]byte, 0, len(r.streamBuffer))
 	for {
@@ -256,7 +271,30 @@ func (r *cachedTokensUsageRewriter) rewriteSSEChunk(body []byte) []byte {
 		}
 		r.streamBuffer = r.streamBuffer[lineEnd+1:]
 	}
+	if len(r.streamBuffer) == 0 {
+		r.streamBuffer = nil
+	}
 	return updated
+}
+
+// sseChunkPassThrough reports whether every newline-terminated line in body
+// passes processSSELine unchanged, undropped, and without invoking onUsage.
+func sseChunkPassThrough(body []byte) bool {
+	if len(body) == 0 || body[len(body)-1] != '\n' {
+		return false
+	}
+	if !bytes.Contains(body, usageKey) {
+		return true
+	}
+	for len(body) > 0 {
+		lineEnd := bytes.IndexByte(body, '\n')
+		line := bytes.TrimRight(body[:lineEnd], "\r")
+		if data, ok := reqcommon.SSEDataPayload(line); ok && bytes.Contains(data, usageKey) {
+			return false
+		}
+		body = body[lineEnd+1:]
+	}
+	return true
 }
 
 func (r *cachedTokensUsageRewriter) flushSSEBuffer(next httpsnoop.WriteFunc) error {
@@ -396,7 +434,7 @@ func (r *cachedTokensUsageRewriter) processJSON(body []byte) ([]byte, bool) {
 		return nil, false
 	}
 	block, wrapper := r.observe(response)
-	if cached, ok := r.cachedTokensToApply(); !ok || !rewritable(wrapper) || !setCachedTokens(block, cached) {
+	if cached, ok := r.cachedTokensToApply(); !ok || !rewritable(wrapper) || !SetCachedTokens(block, cached) {
 		return body, true
 	}
 	return marshalWithUsage(response, wrapper, block, body), true
@@ -464,7 +502,7 @@ func (r *cachedTokensUsageRewriter) processSSELine(line []byte) (out []byte, isD
 	if r.dropUsageOnly && block != nil && wrapper == "" && hasEmptyChoices(response) {
 		return nil, true, true
 	}
-	if cached, ok := r.cachedTokensToApply(); !ok || !rewritable(wrapper) || !setCachedTokens(block, cached) {
+	if cached, ok := r.cachedTokensToApply(); !ok || !rewritable(wrapper) || !SetCachedTokens(block, cached) {
 		return line, true, false
 	}
 	updated := make([]byte, 0, len(line))
@@ -576,7 +614,10 @@ func UsageOnlyFrame(line []byte) bool {
 	return hasEmptyChoices(response)
 }
 
-func setCachedTokens(block map[string]any, cachedTokens int) bool {
+// SetCachedTokens writes cachedTokens into a decoded usage block as its
+// cached-token count, in the details object the block's own schema documents
+// (see tokenDetails), and reports whether the block changed.
+func SetCachedTokens(block map[string]any, cachedTokens int) bool {
 	if block == nil {
 		return false
 	}

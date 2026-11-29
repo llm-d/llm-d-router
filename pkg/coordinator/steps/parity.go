@@ -113,7 +113,7 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 	case reqcommon.APITypeVLLMGenerate:
 		return true
 	case reqcommon.APITypeCompletions:
-		_, ok := body[reqcommon.FieldPrompt].([]int)
+		_, ok := body[reqcommon.FieldPrompt].([]uint32)
 		return ok
 	}
 	kv, ok := body[reqcommon.FieldKVTransferParams].(map[string]any)
@@ -137,6 +137,23 @@ func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, i
 		opts.OnUsage = check.onUsage
 	}
 	return usage.NewResponseWriter(reqCtx.ResponseWriter, opts, reqCtx.Stream)
+}
+
+// applyForcedUsage does for a forced reply's usage block what
+// parityResponseWriter does for a pass-through reply's, in the same order: the
+// parity check reads the block as the pod reported it, then the cached-token
+// count is overwritten with prefill's. A forced reply is encoded from its
+// fold, so its block is read and rewritten in place before encoding.
+func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block map[string]any) {
+	if block == nil {
+		return
+	}
+	if check != nil {
+		check.onUsage(block)
+	}
+	if reqCtx.PrefillCachedTokens != nil {
+		usage.SetCachedTokens(block, *reqCtx.PrefillCachedTokens)
+	}
 }
 
 // onUsage is called for each usage block in the response. Only the first

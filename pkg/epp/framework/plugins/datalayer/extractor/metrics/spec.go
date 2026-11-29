@@ -282,19 +282,20 @@ func labelValue(metric *dto.Metric, name string) (string, bool) {
 	return "", false
 }
 
-// labelsMatch checks if metric labels match the specification labels.
+// labelsMatch checks if metric labels match the specification labels. As in
+// PromQL, a series without a label has that label's value "".
 // Scans the label pairs directly rather than building a map: this runs per
 // series per scrape tick, and specs carry at most a couple of label matchers.
 func (spec *Spec) labelsMatch(metricLabels []*dto.LabelPair) bool {
 	for name, value := range spec.Labels {
-		found := false
+		actual := ""
 		for _, label := range metricLabels {
 			if label.GetName() == name {
-				found = label.GetValue() == value
+				actual = label.GetValue()
 				break
 			}
 		}
-		if !found {
+		if actual != value {
 			return false
 		}
 	}

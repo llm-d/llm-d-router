@@ -298,7 +298,8 @@ Scheduling:
 - When `schedulingProfiles` is omitted, a single `default` profile is created and populated with the
   listed plugins that are filters, scorers, or pickers.
 - When there is exactly one profile (including the auto-created `default`) and no handler is configured, `single-profile-handler` is added.
-- `max-score-picker` is added when no picker is configured, and appended to any profile that lacks one.
+- A profile that lacks a picker gets the first `max-score-picker` in `plugins`, or the first picker in
+  `plugins` when none is a `max-score-picker`. When no picker is configured, `max-score-picker` is added.
 - A scorer's `weight` defaults to `1.0` when omitted.
 
 RequestHandler:
@@ -389,7 +390,12 @@ The **vLLM sidecar** handles orchestration between Encode, Prefill and Decode st
 
 ---
 
-## Chunked Decode (Experimental)
+## Chunked Decode (Experimental, Deprecated)
+
+> [!WARNING]
+> Chunked decode is deprecated and will be removed after the two-release deprecation period.
+> Deployments that set `--decode-chunk-size` still get chunked decode and log a deprecation
+> warning at startup.
 
 Chunked decode is an experimental feature of the pd-sidecar that splits the decode stage into a
 sequence of shorter decode calls, each capped at a configurable token budget.
@@ -421,11 +427,11 @@ chunk continues seamlessly from where the previous one left off.
 
 ### Configuration
 
-Enable chunked decode via the pd-sidecar flag:
+Chunked decode is enabled with the deprecated pd-sidecar flag:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--decode-chunk-size` | `0` (disabled) | Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
+| `--decode-chunk-size` | `0` (disabled) | Deprecated. Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
 
 > [!NOTE]
 > The sidecar falls back to a single regular decode call without chunking in any of these cases:
@@ -444,8 +450,7 @@ Enable chunked decode via the pd-sidecar flag:
 
 ## InferencePool, InferenceObjective & InferenceModelRewrite Design
 
-An `InferenceObjective` sets per-request scheduling goals such as priority
-within a pool.
+An `InferenceObjective` sets request priority within a pool.
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
 

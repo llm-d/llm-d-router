@@ -725,7 +725,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 	// Seed the parent at band 5 directly; the Director-level cases below run
 	// the real plugin for the children.
 	require.NoError(t, realLineage.RequestHeader(context.Background(), &fwksched.InferenceRequest{
-		Headers:    map[string]string{agentlineage.OpenCodeSessionHeader: "R"},
+		Headers:    map[string]string{agentidentity.OpenCodeOwnSessionHeader: "R"},
 		FairnessID: "tenant-1",
 		Objectives: fwksched.RequestObjectives{Priority: 5},
 	}))
@@ -1604,8 +1604,8 @@ func TestDirector_HandleRequest(t *testing.T) {
 			inferenceObjectiveName: objectiveName,
 			fairnessIDHeader:       "tenant-1",
 			requestHeaders: map[string]string{
-				agentlineage.OpenCodeSessionHeader: "S1",
-				agentlineage.ParentSessionHeader:   "R",
+				agentidentity.OpenCodeOwnSessionHeader: "S1",
+				agentidentity.ParentSessionHeader:      "R",
 			},
 			requestHeaderPlugin: realLineage,
 			wantFairnessID:      "tenant-1",
@@ -1625,9 +1625,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 			inferenceObjectiveName: "ioFoodReviewZero",
 			fairnessIDHeader:       "tenant-1",
 			requestHeaders: map[string]string{
-				agentlineage.OpenCodeSessionHeader: "S2",
-				agentlineage.ParentSessionHeader:   "R",
-				metadata.ObjectiveKey:              "ioFoodReviewZero",
+				agentidentity.OpenCodeOwnSessionHeader: "S2",
+				agentidentity.ParentSessionHeader:      "R",
+				metadata.ObjectiveKey:                  "ioFoodReviewZero",
 			},
 			requestHeaderPlugin: realLineage,
 			wantFairnessID:      "tenant-1",
@@ -3943,6 +3943,98 @@ llm_d_epp_fairness_id_overflow_total{inference_pool="test-pool",source="header"}
 		"llm_d_epp_fairness_id_resolved_total", "llm_d_epp_fairness_id_overflow_total"))
 }
 
+// TestDirector_AgentIdentityPublishIdentity proves publishIdentity:false is
+// routing-neutral for fairness attribution: a request carrying a session
+// header but no fairness header resolves the same FairnessID and attribution
+// source as when agent-identity is not configured at all, while the default
+// (publishIdentity:true) keeps deriving the FairnessID from the agent id.
+func TestDirector_AgentIdentityPublishIdentity(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	})
+
+	newPlugin := func(name, params string) fwkrh.RequestHeaderProcessor {
+		pi, err := agentidentity.PluginFactory(name, fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		require.NoError(t, err)
+		rh, ok := pi.(fwkrh.RequestHeaderProcessor)
+		require.True(t, ok)
+		return rh
+	}
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name           string
+		plugin         fwkrh.RequestHeaderProcessor // nil = agent-identity not configured
+		wantFairnessID string
+		wantSource     string
+	}{
+		{name: "agent-identity not configured", wantFairnessID: reqcommon.DefaultFairnessID, wantSource: tracing.AttributionSourceDefault},
+		{name: "publishIdentity false", plugin: newPlugin("agent-identity-silent", `{"publishIdentity": false, "metrics": true}`), wantFairnessID: reqcommon.DefaultFairnessID, wantSource: tracing.AttributionSourceDefault},
+		{name: "publishIdentity true", plugin: newPlugin("agent-identity-publishing", `{}`), wantFairnessID: "session-abc", wantSource: tracing.AttributionSourceAgentIdentity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			previousProvider := otel.GetTracerProvider()
+			provider := sdktrace.NewTracerProvider(
+				sdktrace.WithSpanProcessor(tracing.NewRequestAttributionProcessor()),
+				sdktrace.WithSpanProcessor(recorder),
+			)
+			otel.SetTracerProvider(provider)
+			t.Cleanup(func() { otel.SetTracerProvider(previousProvider); _ = provider.Shutdown(context.Background()) })
+
+			cfg := NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil))
+			if tc.plugin != nil {
+				cfg = cfg.WithRequestHeaderPlugins(tc.plugin)
+			}
+			dir.requestControlPlugins = *cfg
+
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{
+					ID: "req-" + tc.name,
+					Headers: map[string]string{
+						":path":                               "/v1/completions",
+						agentidentity.ClaudeCodeSessionHeader: "session-abc",
+					},
+					RawBody: body,
+				},
+				Parser: openai.NewOpenAIParser(),
+			}
+			parseResult, parseErr := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+			require.NoError(t, parseErr)
+			reqTraceCtx := tracing.BeginRequestAttribution(ctx, "")
+			returned, err := dir.HandleRequest(reqTraceCtx, reqCtx, parseResult.Body)
+			require.NoError(t, err)
+			require.NotNil(t, returned.SchedulingRequest)
+			assert.Equal(t, tc.wantFairnessID, returned.SchedulingRequest.FairnessID, "FairnessID mismatch")
+
+			found := false
+			for _, span := range recorder.Ended() {
+				if span.Name() != "request_orchestration" {
+					continue
+				}
+				found = true
+				attrs := attribute.NewSet(span.Attributes()...)
+				id, hasID := attrs.Value(semconv.LLMDEPPFairnessIDKey)
+				source, hasSource := attrs.Value(semconv.LLMDEPPFairnessSourceKey)
+				require.True(t, hasID && hasSource, "attribution must be paired")
+				assert.Equal(t, tc.wantFairnessID, id.AsString())
+				assert.Equal(t, tc.wantSource, source.AsString())
+			}
+			require.True(t, found, "request orchestration span must exist")
+		})
+	}
+}
+
 // TestRunPreRequestPlugins_NoPlugins verifies that runPreRequestPlugins returns
 // nil when no PreRequest plugins are registered.
 func TestRunPreRequestPlugins_NoPlugins(t *testing.T) {
@@ -4206,6 +4298,221 @@ func TestEscapeFairnessTenant(t *testing.T) {
 			assert.Equal(t, tt.want, escapeFairnessTenant(tt.in))
 		})
 	}
+}
+
+type priorityCapturingAdmissionController struct {
+	priority int
+	called   bool
+}
+
+func (m *priorityCapturingAdmissionController) Admit(_ context.Context, _ *handlers.RequestContext, priority int) error {
+	m.priority = priority
+	m.called = true
+	return nil
+}
+
+// overrideRequestHeaderPlugin sets a priority and a tenant. By default it writes them through
+// PriorityKey and TenantKey, declared in Produces. With direct it writes the request fields
+// instead; with undeclared it writes the keys without declaring them.
+type overrideRequestHeaderPlugin struct {
+	name       string
+	priority   *int
+	tenant     string
+	direct     bool
+	undeclared bool
+}
+
+func (m *overrideRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: m.name, Type: "mock-override"}
+}
+
+func (m *overrideRequestHeaderPlugin) Produces() map[fwkplugin.DataKey]any {
+	if m.undeclared || m.direct {
+		return nil
+	}
+	return map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}
+}
+
+func (m *overrideRequestHeaderPlugin) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
+	if m.direct {
+		if m.priority != nil {
+			request.Objectives.Priority = *m.priority
+		}
+		if m.tenant != "" {
+			request.FairnessID = m.tenant
+		}
+		return nil
+	}
+	if m.priority != nil {
+		request.PutAttribute(fwkrh.PriorityKey, *m.priority)
+	}
+	if m.tenant != "" {
+		request.PutAttribute(fwkrh.TenantKey, m.tenant)
+	}
+	return nil
+}
+
+// observingRequestHeaderPlugin records the priority and fairness ID it sees. It consumes the
+// override keys, as a processor that relies on them must.
+type observingRequestHeaderPlugin struct {
+	priority   int
+	fairnessID string
+}
+
+func (m *observingRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: "observer", Type: "mock-observer"}
+}
+
+func (m *observingRequestHeaderPlugin) Consumes() fwkplugin.DataDependencies {
+	return fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}}
+}
+
+func (m *observingRequestHeaderPlugin) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
+	m.priority = request.Objectives.Priority
+	m.fairnessID = request.FairnessID
+	return nil
+}
+
+// runOverrideRequest runs one request with the given headers through a director whose only
+// RequestHeader processors are plugins.
+func runOverrideRequest(t *testing.T, headers map[string]string, plugins ...fwkrh.RequestHeaderProcessor) (
+	*handlers.RequestContext, *priorityCapturingAdmissionController, error) {
+	t.Helper()
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	}
+	dir, ctx := newSinglePodDirector(t, result)
+	admission := &priorityCapturingAdmissionController{}
+	dir.admissionController = admission
+	dir.requestControlPlugins = *NewConfig().WithRequestHeaderPlugins(plugins...)
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+	allHeaders := map[string]string{
+		reqcommon.RequestIDHeaderKey: "test-override",
+		":path":                      "/v1/completions",
+	}
+	for k, v := range headers {
+		allHeaders[k] = v
+	}
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{ID: "test-override", Headers: allHeaders, RawBody: body},
+		Parser:  openai.NewOpenAIParser(),
+	}
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+	require.NoError(t, err)
+
+	reqCtx, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	return reqCtx, admission, err
+}
+
+// abandonTrackingRequestHeaderPlugin counts RequestAbandoned calls.
+type abandonTrackingRequestHeaderPlugin struct {
+	abandoned int
+}
+
+func (m *abandonTrackingRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: "abandon", Type: "mock-abandon"}
+}
+
+func (m *abandonTrackingRequestHeaderPlugin) RequestHeader(context.Context, *fwksched.InferenceRequest) error {
+	return nil
+}
+
+func (m *abandonTrackingRequestHeaderPlugin) RequestAbandoned(context.Context, *fwksched.InferenceRequest) {
+	m.abandoned++
+}
+
+// failingRequestHeaderPlugin fails every request.
+type failingRequestHeaderPlugin struct{}
+
+func (m *failingRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: "zz-fail", Type: "mock-fail"}
+}
+
+func (m *failingRequestHeaderPlugin) RequestHeader(context.Context, *fwksched.InferenceRequest) error {
+	return errcommon.Error{Code: errcommon.BadRequest, Msg: "rejected"}
+}
+
+// TestDirector_RequestHeaderPluginRequestAbandoned verifies that a RequestHeaderProcessor that
+// implements RequestAbandoned is called once when the request leaves before dispatch, and not
+// when it is dispatched.
+func TestDirector_RequestHeaderPluginRequestAbandoned(t *testing.T) {
+	dispatched := &abandonTrackingRequestHeaderPlugin{}
+	_, _, err := runOverrideRequest(t, nil, dispatched)
+	require.NoError(t, err)
+	assert.Equal(t, 0, dispatched.abandoned, "a dispatched request is settled at end of stream")
+
+	abandoned := &abandonTrackingRequestHeaderPlugin{}
+	_, _, err = runOverrideRequest(t, nil, abandoned, &failingRequestHeaderPlugin{})
+	require.Error(t, err)
+	assert.Equal(t, 1, abandoned.abandoned, "a request a later plugin fails is abandoned")
+}
+
+// TestDirector_RequestHeaderPluginSetsDeclaredPriority verifies that a priority produced through
+// PriorityKey is the one admission control and the request context see.
+func TestDirector_RequestHeaderPluginSetsDeclaredPriority(t *testing.T) {
+	reqCtx, admission, err := runOverrideRequest(t, nil, &overrideRequestHeaderPlugin{name: "override", priority: ptr.To(-7)})
+	require.NoError(t, err)
+	require.True(t, admission.called)
+	assert.Equal(t, -7, admission.priority)
+	assert.Equal(t, -7, reqCtx.Priority)
+	assert.Equal(t, -7, reqCtx.SchedulingRequest.Objectives.Priority)
+}
+
+// TestDirector_RequestHeaderPluginSetsDeclaredTenant verifies that a tenant produced through
+// TenantKey becomes the fairness ID only when the request has no fairness-ID header.
+func TestDirector_RequestHeaderPluginSetsDeclaredTenant(t *testing.T) {
+	plugin := &overrideRequestHeaderPlugin{name: "override", tenant: "team-a"}
+
+	reqCtx, _, err := runOverrideRequest(t, nil, plugin)
+	require.NoError(t, err)
+	assert.Equal(t, "team-a", reqCtx.SchedulingRequest.FairnessID)
+
+	reqCtx, _, err = runOverrideRequest(t, map[string]string{metadata.FlowFairnessIDKey: "from-header"}, plugin)
+	require.NoError(t, err)
+	assert.Equal(t, "from-header", reqCtx.SchedulingRequest.FairnessID, "the fairness-ID header wins")
+}
+
+// TestDirector_LaterRequestHeaderPluginSeesDeclaredOverrides verifies that the director applies
+// the produced priority and tenant before the next processor runs.
+func TestDirector_LaterRequestHeaderPluginSeesDeclaredOverrides(t *testing.T) {
+	observer := &observingRequestHeaderPlugin{}
+	_, _, err := runOverrideRequest(t, nil,
+		&overrideRequestHeaderPlugin{name: "override", priority: ptr.To(-7), tenant: "team-a"}, observer)
+	require.NoError(t, err)
+	assert.Equal(t, -7, observer.priority)
+	assert.Equal(t, "team-a", observer.fairnessID)
+}
+
+// TestDirector_RequestHeaderPluginDirectFieldWritesAreIgnored verifies that a processor cannot
+// change the priority or fairness ID by writing the request fields.
+func TestDirector_RequestHeaderPluginDirectFieldWritesAreIgnored(t *testing.T) {
+	reqCtx, admission, err := runOverrideRequest(t, nil,
+		&overrideRequestHeaderPlugin{name: "direct", priority: ptr.To(-7), tenant: "team-a", direct: true})
+	require.NoError(t, err)
+	assert.Equal(t, 0, admission.priority)
+	assert.Equal(t, 0, reqCtx.Priority)
+	assert.NotEqual(t, "team-a", reqCtx.SchedulingRequest.FairnessID)
+}
+
+// TestDirector_RequestHeaderPluginUndeclaredOverrideFails verifies that writing PriorityKey
+// without declaring it fails the request, like any undeclared attribute write.
+func TestDirector_RequestHeaderPluginUndeclaredOverrideFails(t *testing.T) {
+	_, admission, err := runOverrideRequest(t, nil,
+		&overrideRequestHeaderPlugin{name: "undeclared", priority: ptr.To(-7), undeclared: true})
+	var e errcommon.Error
+	require.True(t, errors.As(err, &e), "want errcommon.Error, got %v", err)
+	assert.Equal(t, errcommon.Internal, e.Code)
+	assert.False(t, admission.called)
 }
 
 // TestDirector_HandleResponseBody_LifecycleTimestamps verifies that the end-of-stream response

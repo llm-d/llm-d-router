@@ -67,11 +67,44 @@ type roundRobinCursor struct {
 	mu           sync.Mutex
 	hasLast      bool
 	lastSelected flowcontrol.FlowKey
+
+	// scan accumulates the candidates of the Pick in progress, and visit is the callback Pick hands to
+	// IterateQueues. A callback passed through the PriorityBandAccessor interface escapes to the heap together with
+	// everything it captures, so the callback is bound to the cursor once and its state lives here: Pick runs on
+	// every dispatch cycle and must not allocate. Both are guarded by mu.
+	scan  roundRobinScan
+	visit func(q flowcontrol.FlowQueueAccessor) bool
+}
+
+// roundRobinScan holds the candidates found in one pass over a band's active queues: the non-empty queue with the
+// smallest FlowKey, and the non-empty queue with the smallest FlowKey greater than the cursor's lastSelected.
+type roundRobinScan struct {
+	minQueue, nextQueue flowcontrol.FlowQueueAccessor
+	minKey, nextKey     flowcontrol.FlowKey
 }
 
 // NewState initializes the policy state for a specific priority band.
 func (p *roundRobin) NewState(_ context.Context) any {
-	return &roundRobinCursor{}
+	c := &roundRobinCursor{}
+	c.visit = c.scanQueue
+	return c
+}
+
+// scanQueue folds q into the scan of the Pick in progress. The caller must hold c.mu.
+func (c *roundRobinCursor) scanQueue(q flowcontrol.FlowQueueAccessor) bool {
+	if q == nil || q.Len() == 0 {
+		return true
+	}
+	s := &c.scan
+	key := q.FlowKey()
+	if s.minQueue == nil || key.Compare(s.minKey) < 0 {
+		s.minQueue, s.minKey = q, key
+	}
+	if c.hasLast && key.Compare(c.lastSelected) > 0 &&
+		(s.nextQueue == nil || key.Compare(s.nextKey) < 0) {
+		s.nextQueue, s.nextKey = q, key
+	}
+	return true
 }
 
 // Pick selects the next flow queue in a round-robin fashion from the given priority band.
@@ -93,24 +126,13 @@ func (p *roundRobin) Pick(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var minQueue, nextQueue flowcontrol.FlowQueueAccessor
-	var minKey, nextKey flowcontrol.FlowKey
-	flowGroup.IterateQueues(func(q flowcontrol.FlowQueueAccessor) bool {
-		if q == nil || q.Len() == 0 {
-			return true
-		}
-		key := q.FlowKey()
-		if minQueue == nil || key.Compare(minKey) < 0 {
-			minQueue, minKey = q, key
-		}
-		if c.hasLast && key.Compare(c.lastSelected) > 0 &&
-			(nextQueue == nil || key.Compare(nextKey) < 0) {
-			nextQueue, nextKey = q, key
-		}
-		return true
-	})
+	flowGroup.IterateQueues(c.visit)
+	scan := c.scan
+	c.scan = roundRobinScan{} // The cursor outlives the pass and must not keep the queues it saw reachable.
+
+	nextQueue, nextKey := scan.nextQueue, scan.nextKey
 	if nextQueue == nil {
-		nextQueue, nextKey = minQueue, minKey
+		nextQueue, nextKey = scan.minQueue, scan.minKey
 	}
 	if nextQueue == nil {
 		// Keep lastSelected across empty ticks so bursts resume where the band left off.
