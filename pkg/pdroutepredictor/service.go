@@ -93,7 +93,7 @@ func loadCalibration(path string) ([]api.Observation, error) {
 	if path == "" {
 		return nil, nil
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- The operator supplies the calibration file at startup.
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +113,12 @@ func loadCalibration(path string) ([]api.Observation, error) {
 }
 
 func (s *Service) read(name string, out any) error {
-	bytes, err := os.ReadFile(filepath.Join(s.dir, name))
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	bytes, err := root.ReadFile(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
