@@ -425,22 +425,38 @@ func (p *InFlightLoadProducer) ledgerSeconds(endpointID string) float64 {
 	return 0
 }
 
+// estimatedTTFT returns the TTFT estimate along with the request's own
+// unloaded cost (tau(u, c) plus any off-GPU restore and P/D handoff) and the
+// endpoint's active decoding count.
+func (p *InFlightLoadProducer) estimatedTTFT(endpoint fwksched.Endpoint, inputTokens int64) attrconcurrency.EstimatedTTFT {
+	eid := endpoint.GetMetadata().ID.String()
+	uncachedPrompt := uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK)
+	promptTokens := nonNeg(inputTokens)
+	workSeconds := p.prefillWorkSeconds(endpoint, uncachedPrompt, promptTokens)
+	handoff := p.handoffSeconds(promptTokens)
+	own := workSeconds + handoff
+	if p.scoreboard != nil {
+		work := time.Duration(workSeconds * float64(time.Second))
+		proj := p.ledgers.get(eid).project(p.now(), work)
+		return attrconcurrency.EstimatedTTFT{
+			Seconds:    proj.ttft.Seconds() + handoff,
+			OwnSeconds: own,
+			Decoding:   proj.decoding,
+		}
+	}
+	return attrconcurrency.EstimatedTTFT{
+		Seconds:    p.ledgerSeconds(eid) + own,
+		OwnSeconds: own,
+	}
+}
+
 // estimatedTTFTSeconds returns the TTFT estimate for a request with
 // inputTokens prompt tokens on endpoint: remaining prefill time from the ledger
 // plus the request's own tau(u, c) (and any off-GPU restore), or the
 // scoreboard's sequence-slot projection when scoreboard is configured, plus any
 // post-prefill handoff latency.
 func (p *InFlightLoadProducer) estimatedTTFTSeconds(endpoint fwksched.Endpoint, inputTokens int64) float64 {
-	eid := endpoint.GetMetadata().ID.String()
-	uncachedPrompt := uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK)
-	promptTokens := nonNeg(inputTokens)
-	workSeconds := p.prefillWorkSeconds(endpoint, uncachedPrompt, promptTokens)
-	handoff := p.handoffSeconds(promptTokens)
-	if p.scoreboard != nil {
-		work := time.Duration(workSeconds * float64(time.Second))
-		return p.ledgers.get(eid).project(p.now(), work).ttft.Seconds() + handoff
-	}
-	return p.ledgerSeconds(eid) + workSeconds + handoff
+	return p.estimatedTTFT(endpoint, inputTokens).Seconds
 }
 
 // predictedOutputTokens returns the token estimator's output length for

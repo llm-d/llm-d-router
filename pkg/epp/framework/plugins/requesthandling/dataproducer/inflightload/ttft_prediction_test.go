@@ -969,3 +969,36 @@ func TestTTFTEstimator_HandoffMsDoesNotMultiplyInQueue(t *testing.T) {
 	assert.InDelta(t, 1.0, dB.pwlLedgerBacklogSeconds, 1e-9, "handoffMs must not inflate serial ledger backlog")
 	assert.InDelta(t, 1.2, dB.pwlOwnSeconds, 1e-9)
 }
+
+func TestTTFTEstimator_EstimatedTTFTWithRestoreAndHandoff(t *testing.T) {
+	p, _ := newConfiguredProducer(t, "ttft-est-restore-handoff", Config{
+		TTFTEstimator: &TTFTEstimatorConfig{
+			PrefillCostCurve:     linearCurve(), // 1 ms per token
+			RestoreMs:            150,
+			HandoffMs:            200,
+			PublishEstimatedTTFT: true,
+			Scoreboard:           &ScoreboardConfig{Slots: 4, TPOTMs: 10},
+		},
+	})
+	epCPU := newStubSchedulingEndpoint("ep-cpu")
+	epCPU.Put(attrprefix.PrefixCacheMatchInfoDataKey,
+		attrprefix.NewPrefixCacheMatchInfo(4, 8, 16).
+			WithCachedBlockCount(4).
+			WithConfirmedCachedBlockCount(4).
+			WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 2, kvcache.CPUTier: 2}))
+
+	// Idle endpoint: u = 64 -> tau = 0.064 s, restore = 0.150 s, handoff = 0.200 s.
+	// Wait (Seconds - OwnSeconds) must stay 0 on an idle endpoint.
+	est := p.estimatedTTFT(epCPU, 128)
+	assert.InDelta(t, 0.064+0.150+0.200, est.Seconds, 1e-9)
+	assert.InDelta(t, 0.064+0.150+0.200, est.OwnSeconds, 1e-9)
+	assert.InDelta(t, 0.0, est.Seconds-est.OwnSeconds, 1e-9)
+
+	// After dispatching a 1000-token request (work = 1.0 s, handoff = 0.2 s),
+	// a second request sees 1.0 s wait (not 1.2 s) plus its own work + restore + handoff.
+	epQueue := newStubSchedulingEndpoint("ep-queue")
+	dispatch(t, p, "q1", 1000, epQueue)
+	estQueued := p.estimatedTTFT(epQueue, 1000)
+	assert.InDelta(t, 1.0+1.0+0.2, estQueued.Seconds, 1e-6)
+	assert.InDelta(t, 1.0+0.2, estQueued.OwnSeconds, 1e-6)
+}

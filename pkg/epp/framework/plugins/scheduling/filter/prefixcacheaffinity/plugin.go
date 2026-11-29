@@ -71,6 +71,11 @@ const (
 	// PeakPrefillThroughput, reading InFlightLoad (produced by the
 	// in-flight-load-producer).
 	TTFTSourcePrefillThroughput TTFTSource = "prefillThroughput"
+	// TTFTSourceEstimatedTTFT reads EstimatedTTFT (produced by the
+	// inflight-load-producer when ttftEstimator.publishEstimatedTTFT is true),
+	// enabling pairwise cache-savings, decode-externality, and queue-wait
+	// relative gating.
+	TTFTSourceEstimatedTTFT TTFTSource = "estimatedTTFT"
 )
 
 const (
@@ -111,18 +116,34 @@ type Config struct {
 	MaxTTFTPenaltyMs float64 `json:"maxTTFTPenaltyMs,omitempty"`
 
 	// MaxTTFTRelativePenalty, when > 0, scales the TTFT penalty threshold with
-	// the best non-sticky endpoint's TTFT:
-	//   effectiveMaxPenalty = max(maxTTFTPenaltyMs, maxTTFTRelativePenalty * max(bestNonStickyTTFT, 0))
-	// Keeps a tight absolute floor when an unloaded sibling exists while
-	// preventing prefix-cache thrashing on small prediction noise when all
-	// endpoints are symmetrically queued. Must be finite and >= 0; 0 (default)
-	// uses MaxTTFTPenaltyMs alone.
+	// the non-sticky endpoint's queue wait (when own prefill time is available
+	// via EstimatedTTFT) or total TTFT otherwise:
+	//   effectiveMaxPenalty = max(maxTTFTPenaltyMs, maxTTFTRelativePenalty * waitMs)
+	// Keeps a tight floor when an unloaded sibling exists while preventing
+	// prefix-cache thrashing on small prediction noise when all endpoints are
+	// symmetrically queued. Must be finite and >= 0; 0 (default) disables it.
 	MaxTTFTRelativePenalty float64 `json:"maxTTFTRelativePenalty,omitempty"`
+
+	// CacheSavingsPenaltyFactor (beta), when > 0, requires breaking stickiness
+	// from best sticky endpoint s* to a non-sticky endpoint n to beat
+	//   (beta + alpha * B_n) * max(own(n) - own(s*), 0)
+	// where own is the request's unloaded prefill time from EstimatedTTFT and
+	// B_n is the active decoding batch size on endpoint n. Evaluated pairwise
+	// per non-sticky endpoint so passing partial-hit siblings do not leak
+	// failing cold endpoints. Must be finite and >= 0; 0 (default) disables it.
+	CacheSavingsPenaltyFactor float64 `json:"cacheSavingsPenaltyFactor,omitempty"`
+
+	// DecodeExternalityFactor (alpha), when > 0, prices the decode-stall
+	// externality imposed on the B_n active decoding sequences on non-sticky
+	// endpoint n when spilling uncached prefill work Delta_tau = max(own(n) -
+	// own(s*), 0) onto it. Must be finite and >= 0; 0 (default) disables it.
+	DecodeExternalityFactor float64 `json:"decodeExternalityFactor,omitempty"`
 
 	// TTFTSource selects where the load gate reads per-endpoint TTFT from.
 	// TTFTSourcePrefillThroughput (default) estimates it from in-flight tokens and
 	// PeakPrefillThroughput; TTFTSourceLatencyPredictor reads predicted TTFT from
-	// the latency predictor.
+	// the latency predictor; TTFTSourceEstimatedTTFT reads EstimatedTTFT from
+	// inflight-load-producer.
 	TTFTSource TTFTSource `json:"ttftSource,omitempty"`
 
 	// PeakPrefillThroughput is the peak prefill throughput in tokens/sec, used to
@@ -182,6 +203,7 @@ type Plugin struct {
 	prefixMatchDataKey           fwkplugin.DataKey
 	latencyPredictionInfoDataKey fwkplugin.DataKey
 	inFlightLoadDataKey          fwkplugin.DataKey
+	estimatedTTFTDataKey         fwkplugin.DataKey
 	outcomeDataKey               fwkplugin.DataKey
 	p2pDecisionDataKey           fwkplugin.DataKey
 	uncachedRequestDataKey       fwkplugin.DataKey
@@ -217,6 +239,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
 		latencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(config.LatencyPredictionInfoProducerName),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		estimatedTTFTDataKey:         attrconcurrency.EstimatedTTFTDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
@@ -243,13 +266,19 @@ func (c *Config) validate() error {
 	if c.MaxTTFTRelativePenalty < 0 || math.IsNaN(c.MaxTTFTRelativePenalty) || math.IsInf(c.MaxTTFTRelativePenalty, 0) {
 		return fmt.Errorf("maxTTFTRelativePenalty must be finite and >= 0, got %f", c.MaxTTFTRelativePenalty)
 	}
+	if c.CacheSavingsPenaltyFactor < 0 || math.IsNaN(c.CacheSavingsPenaltyFactor) || math.IsInf(c.CacheSavingsPenaltyFactor, 0) {
+		return fmt.Errorf("cacheSavingsPenaltyFactor must be finite and >= 0, got %f", c.CacheSavingsPenaltyFactor)
+	}
+	if c.DecodeExternalityFactor < 0 || math.IsNaN(c.DecodeExternalityFactor) || math.IsInf(c.DecodeExternalityFactor, 0) {
+		return fmt.Errorf("decodeExternalityFactor must be finite and >= 0, got %f", c.DecodeExternalityFactor)
+	}
 	if c.PeakPrefillThroughput < 0 {
 		return fmt.Errorf("peakPrefillThroughput must be >= 0, got %f", c.PeakPrefillThroughput)
 	}
 	switch c.TTFTSource {
-	case TTFTSourceLatencyPredictor, TTFTSourcePrefillThroughput:
+	case TTFTSourceLatencyPredictor, TTFTSourcePrefillThroughput, TTFTSourceEstimatedTTFT:
 	default:
-		return fmt.Errorf("ttftSource must be %q or %q, got %q", TTFTSourceLatencyPredictor, TTFTSourcePrefillThroughput, c.TTFTSource)
+		return fmt.Errorf("ttftSource must be %q, %q, or %q, got %q", TTFTSourceLatencyPredictor, TTFTSourcePrefillThroughput, TTFTSourceEstimatedTTFT, c.TTFTSource)
 	}
 	switch c.TTFTEstimate {
 	case TTFTEstimateBackLog, TTFTEstimateFull:
@@ -265,14 +294,22 @@ func (c *Config) validate() error {
 	if c.MaxColdKVCacheUsage < 0 || c.MaxColdKVCacheUsage > 1.0 {
 		return fmt.Errorf("maxColdKVCacheUsage must be in [0, 1], got %f", c.MaxColdKVCacheUsage)
 	}
-	if !c.usesLatencyPredictor() && c.loadGateEnabled() && c.PeakPrefillThroughput == 0 {
+	if c.TTFTSource == TTFTSourcePrefillThroughput && c.loadGateEnabled() && c.PeakPrefillThroughput == 0 {
 		return errors.New("peakPrefillThroughput must be > 0 when ttftSource is prefillThroughput")
 	}
 	return nil
 }
 
 func (c *Config) loadGateEnabled() bool {
-	return c.MaxTTFTPenaltyMs > 0 || c.MaxTTFTRelativePenalty > 0
+	return c.MaxTTFTPenaltyMs > 0 || c.MaxTTFTRelativePenalty > 0 || c.cacheCostGateEnabled()
+}
+
+func (c *Config) cacheCostGateEnabled() bool {
+	return c.CacheSavingsPenaltyFactor > 0 || c.DecodeExternalityFactor > 0
+}
+
+func (c *Config) usesEstimatedTTFT() bool {
+	return c.TTFTSource == TTFTSourceEstimatedTTFT
 }
 
 // usesLatencyPredictor reports whether the load gate sources TTFT from the
@@ -366,32 +403,91 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	if p.config.loadGateEnabled() && len(nonSticky) > 0 {
 		eligibleNonSticky := p.eligibleColdTargets(nonSticky)
 		if len(eligibleNonSticky) > 0 {
-			bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
-			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(eligibleNonSticky)
-			if !stickyOk || !nonStickyOk {
-				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
-					"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
-				p.decide(request, span, outcomeMissingSignal)
-				return endpoints
-			}
-			penalty := bestStickyTTFT - bestNonStickyTTFT
-			span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
-			maxPenalty := p.config.MaxTTFTPenaltyMs
-			if relPenalty := p.config.MaxTTFTRelativePenalty * math.Max(bestNonStickyTTFT, 0); relPenalty > maxPenalty {
-				maxPenalty = relPenalty
-			}
-			if penalty > maxPenalty {
-				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
-					"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
-					"penalty", penalty, "maxPenalty", maxPenalty)
-				p.decide(request, span, outcomeLoadOverride)
-				if len(eligibleNonSticky) == len(nonSticky) {
+			if p.config.usesEstimatedTTFT() || p.config.cacheCostGateEnabled() {
+				bestSticky, stickyOk := p.bestSignal(sticky)
+				if !stickyOk {
+					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
+						"stickyObserved", false, "nonStickyObserved", false)
+					p.decide(request, span, outcomeMissingSignal)
 					return endpoints
 				}
-				kept := make([]fwksched.Endpoint, 0, len(sticky)+len(eligibleNonSticky))
-				kept = append(kept, sticky...)
-				kept = append(kept, eligibleNonSticky...)
-				return kept
+				minNonStickyTTFT := math.MaxFloat64
+				nonStickyOk := false
+				var passed []fwksched.Endpoint
+				for _, ep := range eligibleNonSticky {
+					sig, ok := p.endpointSignal(ep)
+					if !ok {
+						continue
+					}
+					nonStickyOk = true
+					if sig.ttftMs < minNonStickyTTFT {
+						minNonStickyTTFT = sig.ttftMs
+					}
+					epPenalty := bestSticky.ttftMs - sig.ttftMs
+					maxPenalty := p.config.MaxTTFTPenaltyMs
+					relBase := math.Max(sig.ttftMs, 0)
+					if sig.hasOwn {
+						relBase = math.Max(sig.ttftMs-sig.ownMs, 0)
+					}
+					if relPenalty := p.config.MaxTTFTRelativePenalty * relBase; relPenalty > maxPenalty {
+						maxPenalty = relPenalty
+					}
+					if p.config.cacheCostGateEnabled() && sig.hasOwn && bestSticky.hasOwn {
+						deltaTauMs := math.Max(sig.ownMs-bestSticky.ownMs, 0)
+						cachePenalty := (p.config.CacheSavingsPenaltyFactor + p.config.DecodeExternalityFactor*float64(max(sig.decoding, 0))) * deltaTauMs
+						if cachePenalty > maxPenalty {
+							maxPenalty = cachePenalty
+						}
+					}
+					if epPenalty > maxPenalty {
+						passed = append(passed, ep)
+					}
+				}
+				if !nonStickyOk {
+					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
+						"stickyObserved", true, "nonStickyObserved", false)
+					p.decide(request, span, outcomeMissingSignal)
+					return endpoints
+				}
+				span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(bestSticky.ttftMs - minNonStickyTTFT))
+				if len(passed) > 0 {
+					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: pairwise TTFT load gate broken",
+						"bestStickyTTFT", bestSticky.ttftMs, "bestNonStickyTTFT", minNonStickyTTFT,
+						"sticky", len(sticky), "passedNonSticky", len(passed), "total", len(endpoints))
+					p.decide(request, span, outcomeLoadOverride)
+					result := make([]fwksched.Endpoint, 0, len(sticky)+len(passed))
+					result = append(result, sticky...)
+					result = append(result, passed...)
+					return result
+				}
+			} else {
+				bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
+				bestNonStickyTTFT, nonStickyOk := p.bestTTFT(eligibleNonSticky)
+				if !stickyOk || !nonStickyOk {
+					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
+						"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
+					p.decide(request, span, outcomeMissingSignal)
+					return endpoints
+				}
+				penalty := bestStickyTTFT - bestNonStickyTTFT
+				span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+				maxPenalty := p.config.MaxTTFTPenaltyMs
+				if relPenalty := p.config.MaxTTFTRelativePenalty * math.Max(bestNonStickyTTFT, 0); relPenalty > maxPenalty {
+					maxPenalty = relPenalty
+				}
+				if penalty > maxPenalty {
+					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
+						"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
+						"penalty", penalty, "maxPenalty", maxPenalty)
+					p.decide(request, span, outcomeLoadOverride)
+					if len(eligibleNonSticky) == len(nonSticky) {
+						return endpoints
+					}
+					kept := make([]fwksched.Endpoint, 0, len(sticky)+len(eligibleNonSticky))
+					kept = append(kept, sticky...)
+					kept = append(kept, eligibleNonSticky...)
+					return kept
+				}
 			}
 		}
 	}
@@ -428,15 +524,30 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 	}
 	var optional map[fwkplugin.DataKey]any
 	if p.config.loadGateEnabled() {
-		if p.config.usesLatencyPredictor() {
+		switch p.config.TTFTSource {
+		case TTFTSourceEstimatedTTFT:
+			required[p.estimatedTTFTDataKey] = attrconcurrency.EstimatedTTFT{}
+		case TTFTSourceLatencyPredictor:
 			required[p.latencyPredictionInfoDataKey] = attrlatency.LatencyPredictionInfo{}
-		} else {
+			if p.config.cacheCostGateEnabled() {
+				if optional == nil {
+					optional = make(map[fwkplugin.DataKey]any, 1)
+				}
+				optional[p.estimatedTTFTDataKey] = attrconcurrency.EstimatedTTFT{}
+			}
+		default:
 			required[p.inFlightLoadDataKey] = attrconcurrency.InFlightLoad{}
 			if p.config.usesFullEstimate() {
 				required[p.uncachedRequestDataKey] = attrconcurrency.UncachedRequestTokens{}
 				if p.config.QueueWaitKVCacheThreshold > 0 {
 					optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
 				}
+			}
+			if p.config.cacheCostGateEnabled() {
+				if optional == nil {
+					optional = make(map[fwkplugin.DataKey]any, 1)
+				}
+				optional[p.estimatedTTFTDataKey] = attrconcurrency.EstimatedTTFT{}
 			}
 		}
 	}
@@ -520,6 +631,64 @@ func (p *Plugin) eligibleColdTargets(nonSticky []fwksched.Endpoint) []fwksched.E
 		return nonSticky
 	}
 	return eligible
+}
+
+type ttftSignal struct {
+	ttftMs   float64
+	ownMs    float64
+	decoding int
+	hasOwn   bool
+}
+
+// bestSignal returns the lowest-TTFT signal across endpoints.
+func (p *Plugin) bestSignal(endpoints []fwksched.Endpoint) (ttftSignal, bool) {
+	best := ttftSignal{ttftMs: math.MaxFloat64}
+	found := false
+	for _, ep := range endpoints {
+		if sig, ok := p.endpointSignal(ep); ok && sig.ttftMs < best.ttftMs {
+			best = sig
+			found = true
+		}
+	}
+	return best, found
+}
+
+// endpointSignal returns the endpoint's TTFT signal (ms), along with own
+// unloaded prefill time (ms) and active decoding count when EstimatedTTFT is
+// available.
+func (p *Plugin) endpointSignal(ep fwksched.Endpoint) (ttftSignal, bool) {
+	if p.config.usesEstimatedTTFT() {
+		est, ok := p.estimatedTTFT(ep)
+		if !ok {
+			return ttftSignal{}, false
+		}
+		return ttftSignal{
+			ttftMs:   est.Seconds * 1000,
+			ownMs:    est.OwnSeconds * 1000,
+			decoding: est.Decoding,
+			hasOwn:   true,
+		}, true
+	}
+	ttftMs, ok := p.endpointTTFT(ep)
+	if !ok {
+		return ttftSignal{}, false
+	}
+	sig := ttftSignal{ttftMs: ttftMs}
+	if est, ok := p.estimatedTTFT(ep); ok {
+		sig.ownMs = est.OwnSeconds * 1000
+		sig.decoding = est.Decoding
+		sig.hasOwn = true
+	}
+	return sig, true
+}
+
+func (p *Plugin) estimatedTTFT(ep fwksched.Endpoint) (*attrconcurrency.EstimatedTTFT, bool) {
+	if raw, ok := ep.Get(p.estimatedTTFTDataKey); ok {
+		if est, ok := raw.(*attrconcurrency.EstimatedTTFT); ok && est != nil {
+			return est, true
+		}
+	}
+	return nil, false
 }
 
 // bestTTFT returns the lowest per-endpoint TTFT (ms) across endpoints.

@@ -62,6 +62,7 @@ func newTestPlugin(config Config) *Plugin {
 		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
 		latencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(config.LatencyPredictionInfoProducerName),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		estimatedTTFTDataKey:         attrconcurrency.EstimatedTTFTDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName("test"),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
@@ -893,4 +894,120 @@ func TestFactory_AffinityMarginValidation(t *testing.T) {
 			assert.Contains(t, err.Error(), "affinityMargin must be in [0, 1]")
 		})
 	}
+}
+
+func makeEstimatedEndpoint(name string, prefixMatch int, ttftMs, ownMs float64, decoding int) fwksched.Endpoint {
+	meta := &fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: name, Namespace: "default"},
+	}
+	ep := fwksched.NewEndpoint(meta, &fwkdl.Metrics{}, fwkdl.NewAttributes())
+	if prefixMatch >= 0 {
+		ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(prefixMatch, 100, 16))
+	}
+	if ttftMs >= 0 {
+		ep.Put(attrconcurrency.EstimatedTTFTDataKey, &attrconcurrency.EstimatedTTFT{
+			Seconds:    ttftMs / 1000,
+			OwnSeconds: ownMs / 1000,
+			Decoding:   decoding,
+		})
+	}
+	return ep
+}
+
+func TestFilter_PairwiseCacheSavingsAndDecodeExternality(t *testing.T) {
+	p := newTestPlugin(Config{
+		AffinityThreshold:         0.80,
+		AffinityMargin:            0.05,
+		MaxTTFTPenaltyMs:          0,
+		MaxTTFTRelativePenalty:    0.75,
+		CacheSavingsPenaltyFactor: 0.5,
+		DecodeExternalityFactor:   0.75,
+		TTFTSource:                TTFTSourceEstimatedTTFT,
+	})
+
+	// 1. Tiny shared prefix (lmb-short-input): deltaTau = 0.6 ms, B_n = 0, idle
+	// sibling has wait = 0 -> threshold = max(0, 0.75*0, 0.5*0.6) = 0.3 ms.
+	// Queued sticky pod (25 ms) breaks immediately to idle sibling (16 ms).
+	shortRes := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEstimatedEndpoint("sticky", 95, 25.0, 15.4, 0),
+		makeEstimatedEndpoint("idle", 0, 16.0, 16.0, 0),
+	})
+	assert.Len(t, shortRes, 2, "tiny prefix savings with idle sibling should spread immediately")
+
+	// 2. Pairwise non-sticky filtering (h100 b2b-38):
+	// sticky is slot-full (160 ms, own 18 ms);
+	// sys-only has deltaTau = 4 ms, B_n = 15 -> cache threshold = (0.5 + 0.75*15)*4 = 47 ms,
+	//   wait = 58 ms -> rel = 43.5 ms, penalty = 80 ms > 47 ms -> PASSES;
+	// cold has deltaTau = 23 ms, B_n = 15 -> cache threshold = (0.5 + 0.75*15)*23 = 270.25 ms,
+	//   penalty = 85 ms <= 270.25 ms -> BLOCKED (must not leak despite 75 ms < 80 ms!).
+	pairwiseRes := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEstimatedEndpoint("sticky", 99, 160.0, 18.0, 16),
+		makeEstimatedEndpoint("sys-only", 83, 80.0, 22.0, 15),
+		makeEstimatedEndpoint("cold", 0, 75.0, 41.0, 15),
+	})
+	assert.Len(t, pairwiseRes, 2, "cold pod failing pairwise threshold must not leak when sys-only passes")
+	assert.Equal(t, "sticky", pairwiseRes[0].GetMetadata().ID.Name)
+	assert.Equal(t, "sys-only", pairwiseRes[1].GetMetadata().ID.Name)
+
+	// 3. Deep symmetric queue (h100 b2b-40 / L4 b2b-7.5): wait = 2000 ms ->
+	// rel * wait = 1500 ms blocks noise spills (penalty = 459 ms <= 1500 ms).
+	deepRes := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEstimatedEndpoint("sticky", 99, 2500.0, 18.0, 16),
+		makeEstimatedEndpoint("sys-only", 83, 2022.0, 22.0, 16),
+		makeEstimatedEndpoint("cold", 0, 2041.0, 41.0, 16),
+	})
+	assert.Len(t, deepRes, 1, "wait-relative threshold should preserve affinity under deep symmetric queueing")
+	assert.Equal(t, "sticky", deepRes[0].GetMetadata().ID.Name)
+
+	// 4. Genuine 2+-slot backup (sticky = 400 ms, cold = 41 ms idle, B_n = 15):
+	// penalty = 359 ms > max(0, 0, 270.25) -> breaks to cold sibling.
+	severeRes := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEstimatedEndpoint("sticky", 99, 400.0, 18.0, 16),
+		makeEstimatedEndpoint("cold", 0, 41.0, 41.0, 15),
+	})
+	assert.Len(t, severeRes, 2, "severe backup exceeding decode-externality cost should still spill")
+
+	// 5. Missing signal returns all endpoints.
+	missingRes := p.Filter(context.Background(), nil, []fwksched.Endpoint{
+		makeEstimatedEndpoint("sticky", 99, -1, 0, 0),
+		makeEstimatedEndpoint("cold", 0, 41.0, 41.0, 0),
+	})
+	assert.Len(t, missingRes, 2)
+}
+
+func TestFactory_EstimatedTTFTAndCacheCostValidation(t *testing.T) {
+	plugin, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{
+		"ttftSource": "estimatedTTFT",
+		"maxTTFTPenaltyMs": 0,
+		"maxTTFTRelativePenalty": 0.75,
+		"cacheSavingsPenaltyFactor": 0.5,
+		"decodeExternalityFactor": 0.75,
+		"peakPrefillThroughput": 0
+	}`)), nil)
+	assert.NoError(t, err)
+	p := plugin.(*Plugin)
+	assert.Equal(t, TTFTSourceEstimatedTTFT, p.config.TTFTSource)
+	deps := p.Consumes()
+	assert.Contains(t, deps.Required, p.estimatedTTFTDataKey)
+	assert.NotContains(t, deps.Required, p.inFlightLoadDataKey)
+
+	// latencyPredictor + cache-cost factors + P2P pairing preserves both Optional keys.
+	paired, err := Factory("paired", fwkplugin.StrictDecoder([]byte(`{
+		"ttftSource": "latencyPredictor",
+		"cacheSavingsPenaltyFactor": 0.5,
+		"p2pSourceProducerName": "p2p"
+	}`)), nil)
+	assert.NoError(t, err)
+	pairedDeps := paired.(*pairedPlugin).Consumes()
+	assert.Contains(t, pairedDeps.Required, paired.(*pairedPlugin).latencyPredictionInfoDataKey)
+	assert.Contains(t, pairedDeps.Optional, paired.(*pairedPlugin).estimatedTTFTDataKey)
+	assert.Contains(t, pairedDeps.Optional, paired.(*pairedPlugin).p2pDecisionDataKey)
+
+	_, err = Factory("bad-beta", fwkplugin.StrictDecoder([]byte(`{"ttftSource": "estimatedTTFT", "cacheSavingsPenaltyFactor": -0.1}`)), nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "cacheSavingsPenaltyFactor must be finite and >= 0")
+
+	_, err = Factory("bad-alpha", fwkplugin.StrictDecoder([]byte(`{"ttftSource": "estimatedTTFT", "decodeExternalityFactor": -0.1}`)), nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "decodeExternalityFactor must be finite and >= 0")
 }

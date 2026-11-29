@@ -108,6 +108,12 @@ var EstimatedTTFTDataKey = plugin.NewDataKey("EstimatedTTFTDataKey", inflightloa
 type EstimatedTTFT struct {
 	// Seconds is the estimated TTFT in seconds, >= 0.
 	Seconds float64
+	// OwnSeconds is the request's own unloaded prefill cost tau(u, c) on this
+	// endpoint in seconds, >= 0.
+	OwnSeconds float64
+	// Decoding is the number of active decoding requests currently tracked on
+	// this endpoint (0 when sequence-slot tracking is disabled).
+	Decoding int
 }
 
 // Clone returns an independent copy of the EstimatedTTFT.
