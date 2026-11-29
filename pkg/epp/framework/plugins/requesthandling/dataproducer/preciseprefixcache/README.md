@@ -162,29 +162,17 @@ plugin is of another type, or when `kvEventsConfig` is set alongside the referen
 ### SGLang disaggregated decode
 
 An SGLang decode worker (`--disaggregation-mode decode`) disables its radix
-cache by default and publishes no KV events. Pass
-`--disaggregation-decode-enable-radix-cache` and `--enable-kv-cache-events` on
-the decode workers so transferred prefixes enter the decode radix tree and emit
-`BlockStored` and `BlockRemoved` events, and set `engineType: sglang` on the
-`kv-events-source` (or `kvEventsConfig.engineType: sglang` when the producer
-manages its own subscriptions).
-
-SGLang marks `--disaggregation-decode-enable-radix-cache` experimental and
-enforces these constraints on decode workers:
-
-- Incompatible with `--enable-hisparse`, `--disaggregation-transfer-backend fake`,
-  and `--disaggregation-decode-allocation-policy prefill_complete`.
-- Speculative decoding accepts `EAGLE`, `EAGLE3` (`NEXTN`), `DSPARK`, and
-  `DFLASH` (`EAGLE` and `NEXTN` on Gemma4 drafts resolve to `FROZEN_KV_MTP` and
-  are rejected). `EAGLE` and `EAGLE3` publish bigram events; `DSPARK` and
-  `DFLASH` publish plain token events.
-- Sliding-window attention (SWA) models reject `--enable-hierarchical-cache`
-  alongside decode radix caching, SWA-compress models (such as Gemma4 and
-  MiMo-V2) are rejected, and DeepSeek-V4 requires the unified KV layout.
-- Multimodal models using the `transformers` model implementation disable the
-  radix cache.
-- Data-parallel attention (`--enable-dp-attention`) logs an experimental
-  warning and requires rank-aware routing for prefix hits.
+cache by default and publishes no KV events. Start decode workers with
+`--disaggregation-decode-enable-radix-cache` and
+`--kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:<socketPort>","topic":"kv@<model-name>"}'`
+(using `kv@<pod-id>@<model-name>` for `zmqEndpoint`) so transferred prefixes
+enter the decode radix tree and emit `BlockStored` and `BlockRemoved` events,
+and set `engineType: sglang` on the `kv-events-source` (or
+`kvEventsConfig.engineType: sglang` when the producer manages its own
+subscriptions). See the
+[SGLang server arguments reference](https://docs.sglang.io/docs/advanced_features/server_arguments)
+for current `--disaggregation-decode-enable-radix-cache` compatibility limits
+and `--kv-events-config` options.
 
 Decode radix caching lets a matched decode worker skip re-transferring cached
 prefix pages from prefill, while SGLang decode workers reject requests that

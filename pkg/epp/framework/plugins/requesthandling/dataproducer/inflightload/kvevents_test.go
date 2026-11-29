@@ -690,7 +690,7 @@ func bigramStoreBatch(stamp string, tokens []uint32, pageSize int, lookahead uin
 
 func TestKVEventPrefillCompletion_SGLangBigramDecodeStore(t *testing.T) {
 	t.Parallel()
-	t.Run("page size 1 releases on final prompt bigram", func(t *testing.T) {
+	t.Run("page_size_1_releases_on_final_prompt_bigram", func(t *testing.T) {
 		t.Parallel()
 		const name = "kv-bigram-page1"
 		producer := newKVEventsProducer(t, name)
@@ -716,7 +716,7 @@ func TestKVEventPrefillCompletion_SGLangBigramDecodeStore(t *testing.T) {
 		require.Equal(t, float64(1), completions(name, signalKVEvent))
 	})
 
-	t.Run("exact page multiple releases on last full bigram page", func(t *testing.T) {
+	t.Run("exact_page_multiple_releases_on_last_full_bigram_page", func(t *testing.T) {
 		t.Parallel()
 		const (
 			name     = "kv-bigram-exact"
@@ -746,7 +746,7 @@ func TestKVEventPrefillCompletion_SGLangBigramDecodeStore(t *testing.T) {
 		require.Equal(t, float64(1), completions(name, signalKVEvent))
 	})
 
-	t.Run("cached prompt generated bigram page respects stamp ownership", func(t *testing.T) {
+	t.Run("cached_prompt_generated_bigram_page_respects_stamp_ownership", func(t *testing.T) {
 		t.Parallel()
 		const (
 			name     = "kv-bigram-cached"
@@ -787,7 +787,7 @@ func TestKVEventPrefillCompletion_SGLangBigramDecodeStore(t *testing.T) {
 		require.Equal(t, float64(1), completions(name, signalFirstByte))
 	})
 
-	t.Run("prompt with pageSize tokens has no full bigram page", func(t *testing.T) {
+	t.Run("prompt_with_page_size_tokens_has_no_full_bigram_page", func(t *testing.T) {
 		t.Parallel()
 		const (
 			name     = "kv-bigram-short"
@@ -812,5 +812,102 @@ func TestKVEventPrefillCompletion_SGLangBigramDecodeStore(t *testing.T) {
 		producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
 		require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
 		require.Equal(t, float64(1), completions(name, signalFirstByte))
+	})
+}
+
+func TestKVEventPrefillCompletion_PageSizeOneRepeatedTokens(t *testing.T) {
+	t.Parallel()
+	// Prompt A B A B A: the trailing token A and trailing bigram (B, A) also
+	// appear in earlier positions.
+	prompt := []uint32{1, 2, 1, 2, 1}
+
+	t.Run("single_engine_bigram_chunk_falls_back_to_first_byte", func(t *testing.T) {
+		t.Parallel()
+		const name = "kv-page1-single-bigram"
+		producer := newKVEventsProducer(t, name)
+		ctx := context.Background()
+		engine := newEventEndpoint("engine-0", bylabel.RolePrefillDecode, prefillAddress)
+		engineID := fullEndpointName("engine-0")
+
+		req := newStampedRequest("req-single-bg", prompt)
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{engine}}},
+		}
+		require.NoError(t, producer.PreRequest(ctx, req, res))
+		source := kvevents.EventSource{Endpoint: prefillSource}
+
+		// Chunk 1 stores (1, 2) and (2, 1), matching the prompt's trailing bigram.
+		require.NoError(t, producer.ProcessEvents(ctx, source, bigramStoreBatch("req-single-bg", prompt[0:1], 1, prompt[1])))
+		require.NoError(t, producer.ProcessEvents(ctx, source, bigramStoreBatch("req-single-bg", prompt[1:2], 1, prompt[2])))
+		require.Equal(t, int64(len(prompt)), producer.tokenTracker.get(engineID))
+		require.Equal(t, float64(0), completions(name, signalKVEvent))
+
+		req.SchedulingResult = res
+		producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
+		require.Equal(t, int64(0), producer.tokenTracker.get(engineID))
+		require.Equal(t, float64(1), completions(name, signalFirstByte))
+	})
+
+	t.Run("single_engine_plain_chunk_falls_back_to_first_byte", func(t *testing.T) {
+		t.Parallel()
+		const name = "kv-page1-single-plain"
+		producer := newKVEventsProducer(t, name)
+		ctx := context.Background()
+		engine := newEventEndpoint("engine-0", bylabel.RolePrefillDecode, prefillAddress)
+		engineID := fullEndpointName("engine-0")
+
+		req := newStampedRequest("req-single-plain", prompt)
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{engine}}},
+		}
+		require.NoError(t, producer.PreRequest(ctx, req, res))
+		source := kvevents.EventSource{Endpoint: prefillSource}
+
+		stamp := "req-single-plain"
+		batch := kvevents.EventBatch{Events: []kvevents.GenericEvent{&kvevents.BlockStoredEvent{
+			SessionID:   &stamp,
+			BlockSize:   1,
+			Tokens:      prompt[0:1],
+			BlockHashes: []uint64{1},
+		}}}
+		require.NoError(t, producer.ProcessEvents(ctx, source, batch))
+		require.Equal(t, int64(len(prompt)), producer.tokenTracker.get(engineID))
+		require.Equal(t, float64(0), completions(name, signalKVEvent))
+
+		req.SchedulingResult = res
+		producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
+		require.Equal(t, int64(0), producer.tokenTracker.get(engineID))
+		require.Equal(t, float64(1), completions(name, signalFirstByte))
+	})
+
+	t.Run("disaggregated_decode_releases_on_decode_store_batch", func(t *testing.T) {
+		t.Parallel()
+		const name = "kv-page1-pd-repeated"
+		producer := newKVEventsProducer(t, name)
+		ctx := context.Background()
+		prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+		decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+		prefillID := fullEndpointName("prefill-0")
+
+		req := newStampedRequest("req-pd-rep", prompt)
+		require.NoError(t, producer.PreRequest(ctx, req, pdResult(prefill, decode)))
+
+		stamp := "req-pd-rep"
+		events := make([]kvevents.GenericEvent, 0, len(prompt)-1)
+		for i := range len(prompt) - 1 {
+			la := prompt[i+1]
+			events = append(events, &kvevents.BlockStoredEvent{
+				SessionID:      &stamp,
+				BlockSize:      1,
+				Tokens:         prompt[i : i+1],
+				LookaheadToken: &la,
+				BlockHashes:    []uint64{uint64(100 + i)},
+			})
+		}
+		require.NoError(t, producer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: decodeSource}, kvevents.EventBatch{Events: events}))
+		require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
+		require.Equal(t, float64(1), completions(name, signalKVEvent))
 	})
 }
