@@ -437,6 +437,26 @@ var _ = Describe("createDecoderProxyHandler", func() {
 		Expect(requestLogged).To(ContainElement(ContainSubstring("failed to connect to vLLM decoder")))
 		Expect(*proxyLogged).To(BeEmpty())
 	})
+
+	It("names the SGLang decoder when the sglang connector is configured", func() {
+		decoder := httptest.NewServer(http.NotFoundHandler())
+		decoderURL, err := url.Parse(decoder.URL)
+		Expect(err).ToNot(HaveOccurred())
+		decoder.Close()
+
+		proxy := NewProxy(Config{Port: "0", DecoderURL: decoderURL, KVConnector: constants.KVConnectorSGLang})
+		logged := captureLogs(proxy, 0)
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader([]byte(`{"model":"m"}`)))
+
+		proxy.createDecoderProxyHandler(decoderURL, false).ServeHTTP(w, r)
+
+		resp := w.Result()
+		Expect(resp.StatusCode).To(Equal(http.StatusServiceUnavailable))
+		Expect(w.Body.String()).To(ContainSubstring("the SGLang service is running"))
+		Expect(w.Body.String()).ToNot(ContainSubstring("vLLM"))
+		Expect(*logged).To(ContainElement(ContainSubstring("failed to connect to SGLang decoder")))
+	})
 })
 
 // httputil.ReverseProxy's default error handler answers a transport failure

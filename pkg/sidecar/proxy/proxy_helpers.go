@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
 const logBodyBytesKey = "bodyBytes"
@@ -200,10 +201,15 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			_, writeError = res.Write(prefillErr.response.bodyBytes())
 
 		case errors.Is(err, syscall.ECONNREFUSED):
-			logger.Error(err, "failed to connect to vLLM decoder",
+			// The engine name matches the configured connector's engine.
+			engine := "vLLM"
+			if s.config.KVConnector == constants.KVConnectorSGLang {
+				engine = "SGLang"
+			}
+			logger.Error(err, "failed to connect to "+engine+" decoder",
 				"decoderURL", s.config.DecoderURL.String())
 			writeError = sendError(res, r, http.StatusServiceUnavailable,
-				"The decode node is not ready. Please check that the vLLM service is running and the port configuration is correct.")
+				"The decode node is not ready. Please check that the "+engine+" service is running and the port configuration is correct.")
 
 		default:
 			logger.Error(err, "http: proxy error",
