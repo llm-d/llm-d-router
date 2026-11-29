@@ -29,6 +29,10 @@ spec:
           - "1024"
           - "--max-model-len"
           - "16000"
+          # vLLM aborts in-flight requests on SIGTERM unless this is greater than 0.
+          # Keep preStop.sleep plus this value below terminationGracePeriodSeconds.
+          - "--shutdown-timeout"
+          - "60"
           - "--enable-lora"
           - "--max-loras"
           - "2"

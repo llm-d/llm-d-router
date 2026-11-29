@@ -162,9 +162,11 @@ var defaultEngineConfigs = []engineConfigParams{
 		},
 	},
 	{ //#nosec G101 -- CacheTotalTokensSpec names a metric, not a credential
-		Name:                "sglang",
-		QueuedRequestsSpec:  "sglang:num_queue_reqs",
-		RunningRequestsSpec: "sglang:num_running_reqs",
+		Name: "sglang",
+		// With --enable-priority-scheduling, SGLang reports the total under
+		// priority="" and adds one series per request priority.
+		QueuedRequestsSpec:  `sglang:num_queue_reqs{priority=""}`,
+		RunningRequestsSpec: `sglang:num_running_reqs{priority=""}`,
 		KVUsageSpec:         "sglang:token_usage",
 		LoRASpec:            "",
 		CacheInfoSpec:       "",

@@ -75,11 +75,13 @@ func newWeightedScores(names ...string) map[fwksched.Endpoint]float64 {
 	return scores
 }
 
-// fakePicker returns the first selected candidates as targets, or a nil result
-// when nilResult is set, and optionally emits a child span from its context.
+// fakePicker returns the named candidates in order when pickNames is set,
+// otherwise the first selected candidates as targets, or a nil result when
+// nilResult is set, and optionally emits a child span from its context.
 type fakePicker struct {
 	typedName fwkplugin.TypedName
 	selected  int
+	pickNames []string
 	nilResult bool
 	emitChild bool
 }
@@ -95,6 +97,19 @@ func (f *fakePicker) Pick(ctx context.Context, scoredPods []*fwksched.ScoredEndp
 	}
 	if f.nilResult {
 		return nil
+	}
+	if len(f.pickNames) > 0 {
+		byName := make(map[string]fwksched.Endpoint, len(scoredPods))
+		for _, se := range scoredPods {
+			byName[se.GetMetadata().ID.Name] = se.Endpoint
+		}
+		targets := make([]fwksched.Endpoint, 0, len(f.pickNames))
+		for _, name := range f.pickNames {
+			if ep, ok := byName[name]; ok {
+				targets = append(targets, ep)
+			}
+		}
+		return &fwksched.ProfileRunResult{TargetEndpoints: targets}
 	}
 	targets := make([]fwksched.Endpoint, 0, f.selected)
 	for i := 0; i < f.selected && i < len(scoredPods); i++ {
@@ -153,6 +168,9 @@ func TestRunPickerPluginSingleSpan(t *testing.T) {
 	if got, want := attrs[semconv.LLMDEPPPickerTopScoresKey].AsFloat64Slice(), []float64{2, 1, 0}; !reflect.DeepEqual(got, want) {
 		t.Errorf("top_scores = %v, want %v", got, want)
 	}
+	if got, want := attrs[semconv.LLMDEPPPickerTargetEndpointsKey].AsStringSlice(), []string{result.TargetEndpoints[0].GetMetadata().ID.String()}; !reflect.DeepEqual(got, want) {
+		t.Errorf("target_endpoints = %v, want %v", got, want)
+	}
 }
 
 func TestRunPickerPluginTopScoresCapped(t *testing.T) {
@@ -200,8 +218,12 @@ func TestRunPickerPluginNilResult(t *testing.T) {
 	}
 	// Scores are captured from the candidates before Pick, so they are recorded
 	// even when the picker selects nothing.
-	if got, want := pickerSpanAttributes(spans[0])[semconv.LLMDEPPPickerTopScoresKey].AsFloat64Slice(), []float64{1, 0}; !reflect.DeepEqual(got, want) {
+	attrs := pickerSpanAttributes(spans[0])
+	if got, want := attrs[semconv.LLMDEPPPickerTopScoresKey].AsFloat64Slice(), []float64{1, 0}; !reflect.DeepEqual(got, want) {
 		t.Errorf("top_scores = %v, want %v", got, want)
+	}
+	if _, ok := attrs[semconv.LLMDEPPPickerTargetEndpointsKey]; ok {
+		t.Errorf("%s set when picker returned nil", semconv.LLMDEPPPickerTargetEndpointsKey)
 	}
 }
 
@@ -248,5 +270,54 @@ func TestRunPickerPluginOmitsEmptyGenAI(t *testing.T) {
 	}
 	if _, ok := attrs[semconv.GenAIRequestIDKey]; ok {
 		t.Errorf("%s set without x-request-id", semconv.GenAIRequestIDKey)
+	}
+}
+
+func TestRunPickerPluginTargetEndpointsFollowsPickOrder(t *testing.T) {
+	recorder := setupPickerSpanRecorder(t)
+
+	picker := &fakePicker{
+		typedName: fwkplugin.TypedName{Type: "weighted-random", Name: "wr"},
+		pickNames: []string{"pod1", "pod2"},
+	}
+	profile := NewSchedulerProfile().WithPicker(picker)
+	// pod3 has the highest score (2), while the picker chooses pod1 then pod2.
+	scores := newWeightedScores("pod1", "pod2", "pod3")
+
+	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
+	profile.runPickerPlugin(ctx, &fwksched.InferenceRequest{}, scores)
+	root.End()
+
+	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
+	if len(spans) != 1 {
+		t.Fatalf("got %d pick_endpoints spans, want 1", len(spans))
+	}
+	attrs := pickerSpanAttributes(spans[0])
+	if got, want := attrs[semconv.LLMDEPPPickerTopEndpointsKey].AsStringSlice(), []string{"/pod3", "/pod2", "/pod1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("top_endpoints = %v, want %v", got, want)
+	}
+	if got, want := attrs[semconv.LLMDEPPPickerTargetEndpointsKey].AsStringSlice(), []string{"/pod1", "/pod2"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("target_endpoints = %v, want %v", got, want)
+	}
+}
+
+func TestRunPickerPluginOmitsEmptyTargetEndpoints(t *testing.T) {
+	recorder := setupPickerSpanRecorder(t)
+
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "empty", Name: "empty"}, selected: 0}
+	profile := NewSchedulerProfile().WithPicker(picker)
+	scores := newWeightedScores("pod1")
+
+	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
+	profile.runPickerPlugin(ctx, &fwksched.InferenceRequest{}, scores)
+	root.End()
+
+	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
+	if len(spans) != 1 {
+		t.Fatalf("got %d pick_endpoints spans, want 1", len(spans))
+	}
+	attrs := pickerSpanAttributes(spans[0])
+	if _, ok := attrs[semconv.LLMDEPPPickerTargetEndpointsKey]; ok {
+		t.Errorf("%s set when picker returned empty TargetEndpoints", semconv.LLMDEPPPickerTargetEndpointsKey)
 	}
 }

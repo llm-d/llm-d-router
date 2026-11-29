@@ -507,6 +507,12 @@ func TestLabelsMatch(t *testing.T) {
 			want:         false,
 		},
 		{
+			name:         "missing label in metric and empty required value",
+			metricLabels: []*dto.LabelPair{{Name: proto.String("a"), Value: proto.String("b")}},
+			spec:         &Spec{Labels: map[string]string{"c": ""}},
+			want:         true,
+		},
+		{
 			name:         "value mismatch",
 			metricLabels: []*dto.LabelPair{{Name: proto.String("a"), Value: proto.String("b")}},
 			spec:         &Spec{Labels: map[string]string{"a": "c"}},
