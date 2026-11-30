@@ -18,10 +18,11 @@ limitations under the License.
 package concurrency
 
 import (
+	"time"
+
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
-	"time"
 )
 
 // InFlightLoadDataKey carries the per-endpoint in-flight load snapshot used by

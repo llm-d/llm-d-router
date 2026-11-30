@@ -83,7 +83,7 @@ func TestKVCapacityConfigurableMetricsStaleness(t *testing.T) {
 	s := plugin.(*TokenLoadScorer)
 	ep := capacityEndpoint(s, "busy", .7, 70, 0)
 	idle := capacityEndpoint(s, "idle", 0, 0, 0)
-	request := testKVRequest(640)
+	request := testKVRequest()
 	endpoints := []fwksched.Endpoint{ep, idle}
 
 	ep.GetMetrics().UpdateTime = time.Now().Add(-500 * time.Millisecond)
@@ -133,7 +133,7 @@ func TestKVCapacityNamedLatencyPredictor(t *testing.T) {
 			shadow.SoleRequestLastStreamedAt = time.Now()
 			hot.Put(s.uncachedRequestTokensDataKey, raw)
 			hot.Put(attrlatency.LatencyPredictionInfoDataKey, attrlatency.NewLatencyPredictionInfo(false, false, 0, 0, 1000, 10, 0))
-			require.Equal(t, "missing", s.observeKVCapacity(hot, testKVRequest(640)).PredictorTTFTStatus)
+			require.Equal(t, "missing", s.observeKVCapacity(hot, testKVRequest()).PredictorTTFTStatus)
 			hot.Put(key, attrlatency.NewLatencyPredictionInfo(false, false, 0, 0, 2000, 10, 0))
 			cold.Put(key, attrlatency.NewLatencyPredictionInfo(false, false, 0, 0, 62000, 10, 0))
 			endpoints := []fwksched.Endpoint{hot, cold}
@@ -143,7 +143,7 @@ func TestKVCapacityNamedLatencyPredictor(t *testing.T) {
 			}
 			var buf bytes.Buffer
 			logger := logutil.NewLogger("test", zap.WriteTo(&buf), zap.Level(zapcore.Level(-logutil.DEFAULT)))
-			require.Equal(t, expected, s.Filter(log.IntoContext(context.Background(), logger), testKVRequest(640), endpoints))
+			require.Equal(t, expected, s.Filter(log.IntoContext(context.Background(), logger), testKVRequest(), endpoints))
 			entry := readCapacityFilterLog(t, &buf)
 			require.Equal(t, "available", entry.Candidates[0].Capacity.PredictorColdReroute.Status)
 			require.True(t, *entry.Candidates[0].Capacity.PredictorColdReroute.WouldProtect)
@@ -175,10 +175,10 @@ func newKVCapacityScorer() *TokenLoadScorer {
 	}
 }
 
-func testKVRequest(inputTokens int) *fwksched.InferenceRequest {
+func testKVRequest() *fwksched.InferenceRequest {
 	return &fwksched.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{
 		TokenizedRequest: &fwkrequest.TokenizedRequest{
-			Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, inputTokens)}},
+			Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 640)}},
 		},
 	}}
 }
@@ -220,7 +220,7 @@ func TestActiveBlockCapacityRouting(t *testing.T) {
 			s.kvCapacityShadow.SafetyTokens = test.safety
 			ep := capacityEndpoint(s, "busy", test.usage, test.active, test.shared)
 			idle := capacityEndpoint(s, "idle", 0, 0, 0)
-			request := testKVRequest(640)
+			request := testKVRequest()
 			capacity := s.observeKVCapacity(ep, request)
 			require.InDelta(t, test.expected, capacity.ActiveBlockShadow.ProjectedUsageEstimate, 1e-12)
 			require.Equal(t, float64(1), capacity.UsageThreshold)
@@ -285,7 +285,7 @@ func TestActiveBlockCapacityUnknownRetainsCandidate(t *testing.T) {
 			test.change(ep, impact)
 			ep.Put(s.uncachedRequestTokensDataKey, impact)
 			idle := capacityEndpoint(s, "idle", 0, 0, 0)
-			request := testKVRequest(640)
+			request := testKVRequest()
 			capacity := s.observeKVCapacity(ep, request)
 			require.Equal(t, "unknown", capacity.ActiveBlockShadow.Classification)
 			require.Equal(t, test.reason, capacity.ActiveBlockShadow.Reason)
@@ -303,7 +303,7 @@ func TestActiveBlockCapacitySwitch(t *testing.T) {
 	ep := capacityEndpoint(s, "busy", .7, 70, 0)
 	idle := capacityEndpoint(s, "idle", 0, 0, 0)
 	endpoints := []fwksched.Endpoint{ep, idle}
-	request := testKVRequest(640)
+	request := testKVRequest()
 	before := s.Score(ctx, request, endpoints)
 	require.Equal(t, []fwksched.Endpoint{idle}, s.Filter(ctx, request, endpoints))
 	s.kvCapacityShadow.ApplyToRouting = false
@@ -318,13 +318,13 @@ func TestActiveBlockCapacityRequestAndMissingMetrics(t *testing.T) {
 	s := newKVCapacityScorer()
 	ep := capacityEndpoint(s, "busy", .7, 70, 0)
 	require.Equal(t, "missing_tokenized_prompt", s.observeKVCapacity(ep, nil).ActiveBlockShadow.Reason)
-	unsupported := testKVRequest(640)
+	unsupported := testKVRequest()
 	unsupported.Body.TokenizedRequest.LegacyTranslated = true
 	require.Equal(t, "unsupported_prompt", s.observeKVCapacity(ep, unsupported).ActiveBlockShadow.Reason)
 	noMetrics := fwksched.NewEndpoint(ep.GetMetadata(), nil, nil)
 	raw, _ := ep.Get(s.uncachedRequestTokensDataKey)
 	noMetrics.Put(s.uncachedRequestTokensDataKey, raw)
-	require.Equal(t, "missing_metrics", s.observeKVCapacity(noMetrics, testKVRequest(640)).ActiveBlockShadow.Reason)
+	require.Equal(t, "missing_metrics", s.observeKVCapacity(noMetrics, testKVRequest()).ActiveBlockShadow.Reason)
 	require.Equal(t, []fwksched.Endpoint{ep}, s.Filter(context.Background(), nil, []fwksched.Endpoint{ep}))
 }
 
@@ -337,7 +337,7 @@ func TestActiveBlockCapacityDecisionLogs(t *testing.T) {
 	logger := logutil.NewLogger("test", zap.WriteTo(&buf), zap.Level(zapcore.Level(-logutil.DEFAULT)))
 	ctx := log.IntoContext(context.Background(), logger)
 	require.Equal(t, []fwksched.Endpoint{unknown},
-		s.Filter(ctx, testKVRequest(640), []fwksched.Endpoint{ep, unknown}))
+		s.Filter(ctx, testKVRequest(), []fwksched.Endpoint{ep, unknown}))
 	entry := readCapacityFilterLog(t, &buf)
 	require.NotContains(t, buf.String(), `"soleRequestFirstTokenAt"`)
 	require.NotContains(t, buf.String(), `"projectedInputBlocks"`)
@@ -346,7 +346,7 @@ func TestActiveBlockCapacityDecisionLogs(t *testing.T) {
 	require.False(t, entry.Candidates[1].Excluded)
 	require.Equal(t, "missing_active_block_shadow", entry.Candidates[1].Capacity.ActiveBlockShadow.Reason)
 	buf.Reset()
-	require.Equal(t, []fwksched.Endpoint{ep}, s.Filter(ctx, testKVRequest(640), []fwksched.Endpoint{ep}))
+	require.Equal(t, []fwksched.Endpoint{ep}, s.Filter(ctx, testKVRequest(), []fwksched.Endpoint{ep}))
 	entry = readCapacityFilterLog(t, &buf)
 	require.True(t, entry.FailOpen)
 }
@@ -377,7 +377,7 @@ func TestActiveBlockCapacityPredictorLogging(t *testing.T) {
 			var buf bytes.Buffer
 			logger := logutil.NewLogger("test", zap.WriteTo(&buf), zap.Level(zapcore.Level(-logutil.DEFAULT)))
 			ctx := log.IntoContext(context.Background(), logger)
-			require.Equal(t, []fwksched.Endpoint{cold}, s.Filter(ctx, testKVRequest(640), []fwksched.Endpoint{hot, cold}))
+			require.Equal(t, []fwksched.Endpoint{cold}, s.Filter(ctx, testKVRequest(), []fwksched.Endpoint{hot, cold}))
 
 			var entry struct {
 				Candidates []struct {
@@ -398,7 +398,7 @@ func TestActiveBlockCapacityPredictorLogging(t *testing.T) {
 	logger := logutil.NewLogger("test", zap.WriteTo(&buf), zap.Level(zapcore.Level(-logutil.DEFAULT)))
 	hot := capacityEndpoint(defaultScorer, "hot", .7, 70, 0)
 	cold := capacityEndpoint(defaultScorer, "cold", 0, 0, 0)
-	defaultScorer.Filter(log.IntoContext(context.Background(), logger), testKVRequest(640), []fwksched.Endpoint{hot, cold})
+	defaultScorer.Filter(log.IntoContext(context.Background(), logger), testKVRequest(), []fwksched.Endpoint{hot, cold})
 	require.NotContains(t, buf.String(), "predictorColdReroute")
 }
 
@@ -542,7 +542,7 @@ func TestPredictorColdRerouteShadow(t *testing.T) {
 				}
 				endpoints = append(endpoints, second)
 			}
-			request := testKVRequest(640)
+			request := testKVRequest()
 			original := s.Filter(context.Background(), request, endpoints)
 			require.Equal(t, endpoints[1:], original)
 			s.kvCapacityShadow.LogPredictedTTFT = true

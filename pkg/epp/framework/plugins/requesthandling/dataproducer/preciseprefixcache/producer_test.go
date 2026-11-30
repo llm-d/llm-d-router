@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -181,7 +182,7 @@ func newProducerWithIndexer(ctx context.Context, idx kvCacheIndexer) *Producer {
 
 func TestProducePublishesPromptBlocksOnlyWhenEnabled(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
-		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
 			ctx := utils.NewTestContext(t)
 			keys := []kvblock.BlockHash{11, 22}
 			idx := &fakeKVCacheIndexer{

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -63,13 +64,13 @@ func (c *KVCapacityShadowConfig) UnmarshalJSON(data []byte) error {
 
 func (c KVCapacityShadowConfig) validate() error {
 	if c.ReservedBlocks < 0 || c.SafetyTokens < 0 {
-		return fmt.Errorf("kvCapacityShadow requires non-negative reservedBlocks/safetyTokens")
+		return errors.New("kvCapacityShadow requires non-negative reservedBlocks/safetyTokens")
 	}
 	if c.ColdRerouteUsePredictedTTFT && !c.ApplyToRouting {
-		return fmt.Errorf("coldRerouteUsePredictedTTFT requires applyToRouting")
+		return errors.New("coldRerouteUsePredictedTTFT requires applyToRouting")
 	}
 	if c.MetricsStalenessThreshold != nil && c.MetricsStalenessThreshold.Duration <= 0 {
-		return fmt.Errorf("metricsStalenessThreshold must be strictly positive")
+		return errors.New("metricsStalenessThreshold must be strictly positive")
 	}
 	return nil
 }
