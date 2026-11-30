@@ -72,7 +72,7 @@ jobs:
         # The App token cannot be minted either: secrets are withheld on
         # pull_request_review from a fork, so HAS_APP is false and both label
         # steps below would run with the read-only github.token.
-        if: steps.cmd.outputs.cmd != '' && env.PR_IS_FORK == 'true'
+        if: steps.cmd.outputs.cmd != '' && steps.check-access.outputs.skip != 'true' && env.PR_IS_FORK == 'true'
         run: |
           echo "::error::A /hold in a review body cannot change labels on a cross-repository PR: the pull_request_review event from a fork runs with a read-only GITHUB_TOKEN and withholds secrets. Post /hold as a comment instead."
           exit 1
