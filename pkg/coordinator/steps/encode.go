@@ -329,6 +329,11 @@ func (s *EncodeStep) buildEncodeContentPartsBody(reqCtx *pipeline.RequestContext
 		"token_ids":     tokenIDs,
 		"content_parts": []map[string]any{part},
 	}
+	// The worker scopes the item's hash to cache_salt, as the prefill request
+	// that carries the same salt does.
+	if salt, ok := reqCtx.Body[reqcommon.FieldCacheSalt]; ok {
+		body[reqcommon.FieldCacheSalt] = salt
+	}
 	reqcommon.CapSingleToken(body, reqcommon.APITypeVLLMGenerate)
 	return body, nil
 }
