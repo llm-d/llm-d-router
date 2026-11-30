@@ -49,6 +49,16 @@ func (f *fakeDecider) disaggregate(context.Context, *scheduling.InferenceRequest
 	return f.result
 }
 
+// fakeProducerDecider is a decider that also implements plugin.ProducerPlugin.
+type fakeProducerDecider struct {
+	fakeDecider
+	produced map[plugin.DataKey]any
+}
+
+func (f *fakeProducerDecider) Produces() map[plugin.DataKey]any {
+	return f.produced
+}
+
 func kvEndpoint(name, role, key string, extra map[string]string) scheduling.Endpoint {
 	labels := map[string]string{bylabel.RoleLabel: role}
 	if key != "" {
@@ -134,9 +144,13 @@ func TestKVCompatPDDeciderRejectOnIncompatible(t *testing.T) {
 		inner := &fakeDecider{result: true}
 		d := newKVCompatDecider(t, inner, KVCompatPDDeciderParameters{RejectOnIncompatible: true},
 			decode, incompatiblePrefill)
+		d.typedName.Name = "kv-compat-reject-counter-test"
+		before := testutil.ToFloat64(LlmdKVCompatDeclinedCount.WithLabelValues(d.typedName.Name))
 		got := d.disaggregate(context.Background(), makeRequestWithTokens(2000), decode)
 		assert.True(t, got, "must return true to force the prefill profile to run and fail")
 		assert.Equal(t, 0, inner.calls, "the inner decider must not be called")
+		assert.Equal(t, before, testutil.ToFloat64(LlmdKVCompatDeclinedCount.WithLabelValues(d.typedName.Name)),
+			"the declined counter must not increment when rejectOnIncompatible forces disaggregation")
 	})
 
 	t.Run("delegates to inner when a compatible prefill exists", func(t *testing.T) {
@@ -165,6 +179,21 @@ func TestKVCompatPDDeciderReturnsWrappedAnswer(t *testing.T) {
 	assert.False(t, d.disaggregate(context.Background(), makeRequestWithTokens(2000), decode))
 	assert.Equal(t, 1, inner.calls)
 	assert.False(t, d.disaggregate(context.Background(), makeRequestWithTokens(2000), nil))
+}
+
+func TestKVCompatPDDeciderProducesForwarding(t *testing.T) {
+	t.Run("forwards inner decider Produces", func(t *testing.T) {
+		produced := map[plugin.DataKey]any{attrprefix.PrefixCacheMatchInfoDataKey: "witness"}
+		inner := &fakeProducerDecider{produced: produced}
+		d := newKVCompatDecider(t, inner, KVCompatPDDeciderParameters{})
+		assert.Equal(t, produced, d.Produces())
+	})
+
+	t.Run("returns nil when inner decider does not produce", func(t *testing.T) {
+		inner := &fakeDecider{}
+		d := newKVCompatDecider(t, inner, KVCompatPDDeciderParameters{})
+		assert.Nil(t, d.Produces())
+	})
 }
 
 func TestKVCompatPDDeciderIndexFollowsEvents(t *testing.T) {

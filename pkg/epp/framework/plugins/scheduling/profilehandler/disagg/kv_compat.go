@@ -259,9 +259,8 @@ func (d *KVCompatPDDecider) Produces() map[plugin.DataKey]any {
 // Consumes is not forwarded: the profile handler already declares TokenizedPromptDataKey and
 // PrefixCacheMatchInfoDataKey as Required in its own Consumes(), and forwarding them here would
 // register the wrapper as a standalone consumer in the data graph, triggering an execution-order
-// conflict with the token-producer. The handler's merge loop (lines 310-315 of
-// disagg_profile_handler.go) will pick up any future decider dependencies that go beyond the
-// handler's hard-coded set.
+// conflict with the token-producer. The handler's Handler.Consumes merge loop picks up any
+// future decider dependencies that go beyond the handler's hard-coded set.
 
 func (d *KVCompatPDDecider) disaggregate(ctx context.Context, request *scheduling.InferenceRequest, endpoint scheduling.Endpoint) bool {
 	if endpoint == nil || endpoint.GetMetadata() == nil {
