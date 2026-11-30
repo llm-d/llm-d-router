@@ -412,12 +412,12 @@ const (
 	pastTTL   = 320 * time.Second
 )
 
-// startRequest runs PreRequest for a request of the session routed to pod and
+// startRequest runs PreRequest for a request of session s1 routed to pod and
 // returns the function that ends its stream.
-func startRequest(t *testing.T, s *SessionIDHeader, sessionID, pod string) (end func()) {
+func startRequest(t *testing.T, s *SessionIDHeader, pod string) (end func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	s.PreRequest(ctx, requestWithSession(sessionID), schedulingResultFor(newTestEndpoint(pod)))
+	s.PreRequest(ctx, requestWithSession("s1"), schedulingResultFor(newTestEndpoint(pod)))
 	return func() {
 		cancel()
 		synctest.Wait()
@@ -427,7 +427,7 @@ func startRequest(t *testing.T, s *SessionIDHeader, sessionID, pod string) (end 
 func TestSessionIDHeader_RunningRequestHoldsBinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTestSessionIDHeader(t, nil)
-		end := startRequest(t, s, "s1", "pod-a")
+		end := startRequest(t, s, "pod-a")
 
 		time.Sleep(pastTTL)
 		if got, want := s.boundPod("s1"), podKey("pod-a"); got != want {
@@ -450,8 +450,8 @@ func TestSessionIDHeader_RunningRequestHoldsBinding(t *testing.T) {
 func TestSessionIDHeader_LastRunningRequestReleasesBinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTestSessionIDHeader(t, nil)
-		endLong := startRequest(t, s, "s1", "pod-a")
-		endShort := startRequest(t, s, "s1", "pod-a")
+		endLong := startRequest(t, s, "pod-a")
+		endShort := startRequest(t, s, "pod-a")
 
 		endShort()
 		time.Sleep(pastTTL)
@@ -475,10 +475,10 @@ func TestSessionIDHeader_LastRunningRequestReleasesBinding(t *testing.T) {
 func TestSessionIDHeader_RequestOnPreviousPodDoesNotHoldBinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTestSessionIDHeader(t, nil)
-		startRequest(t, s, "s1", "pod-a")
-		endEarlier := startRequest(t, s, "s1", "pod-a")
+		startRequest(t, s, "pod-a")
+		endEarlier := startRequest(t, s, "pod-a")
 		s.Choose(t.Context(), requestWithSession("s1"), []scheduling.Endpoint{newTestEndpoint("pod-b")})
-		endOnB := startRequest(t, s, "s1", "pod-b")
+		endOnB := startRequest(t, s, "pod-b")
 		if got, want := s.boundPod("s1"), podKey("pod-b"); got != want {
 			t.Fatalf("boundPod after migration = %q, want %q", got, want)
 		}
@@ -498,8 +498,8 @@ func TestSessionIDHeader_RequestOnPreviousPodDoesNotHoldBinding(t *testing.T) {
 func TestSessionIDHeader_RequestEndDoesNotBind(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTestSessionIDHeader(t, nil)
-		endOnA := startRequest(t, s, "s1", "pod-a")
-		endOutvoted := startRequest(t, s, "s1", "pod-b")
+		endOnA := startRequest(t, s, "pod-a")
+		endOutvoted := startRequest(t, s, "pod-b")
 		endOnA()
 		time.Sleep(pastTTL)
 
