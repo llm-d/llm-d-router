@@ -63,6 +63,10 @@ type InMemoryIndexConfig struct {
 	// keys at: 0 or 1 keeps every key, 16 keeps roughly one key in 16. The
 	// engine-key map is not sampled; it keeps every pair. Match results
 	// keep block granularity with a resolution of up to modulus-1 blocks.
+	// The first sampled query key anchors the match: candidates are the
+	// pods holding that key, and every count and score starts from that
+	// key's position in the request, crediting up to modulus-1 leading
+	// blocks the candidate may not hold.
 	SampleModulus int `json:"sampleModulus,omitempty"`
 }
 
