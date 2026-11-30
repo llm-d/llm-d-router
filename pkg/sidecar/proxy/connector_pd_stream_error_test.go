@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -90,6 +91,41 @@ func TestConcurrentPDStreamingPrefillFailureBeforeResponseCommit(t *testing.T) {
 			require.Contains(t, string(got), "prefill overloaded")
 		})
 	}
+}
+
+func TestConcurrentPDStreamingBufferedDecodeWriteFailure(t *testing.T) {
+	const prefillHost = "prefill:8000"
+	spans := recordSpans(t)
+	before := snapshotStageMetrics(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx, summary := withRequestSummary(ctx)
+	decodeBuffered := make(chan struct{})
+
+	s := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Host: "decode:8000"}})
+	s.logger = log.Log
+	s.prefillerProxies.Add(prefillHost, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-decodeBuffered:
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
+	}))
+	s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, err := io.WriteString(w, "data: first token\n\n")
+		close(decodeBuffered)
+		require.NoError(t, err)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil).WithContext(ctx)
+	body := []byte(`{"model":"m","stream":true}`)
+	s.runConcurrentPD(errWriter{}, req, body, body, prefillHost, constants.KVConnectorSGLang, true, nil, nil)
+
+	require.Equal(t, routing.StageDecode, summary.failedStageMarker())
+	require.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, snapshotStageMetrics(t).delta(before))
+	decodeSpan := newSpanTree(t, spans.Ended()).span(t, "decode")
+	require.Equal(t, codes.Error, decodeSpan.Status().Code)
 }
 
 func TestConcurrentPDStreamingOutcomes(t *testing.T) {

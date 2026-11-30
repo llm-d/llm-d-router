@@ -196,7 +196,9 @@ func (s *Server) runConcurrentPD(
 	decodeReq = decodeReq.WithContext(dCtx)
 	decodeWriter, decodeStatus := captureResponseStatus(clientWriter)
 	decodeFailed := func() bool {
-		return decodeStatus.failed() || grpcframe.HasErrorStatus(decodeWriter.Header())
+		return decodeStatus.failed() ||
+			(deferred != nil && deferred.responseStarted() && deferred.failed()) ||
+			grpcframe.HasErrorStatus(decodeWriter.Header())
 	}
 	decodeReturned := false
 	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
@@ -244,7 +246,7 @@ func (s *Server) runConcurrentPD(
 		// Decode errors can end the request without waiting for prefill.
 		if decodeStatus.statusCode >= http.StatusBadRequest && deferred.commit(w) {
 			cancelPrefill()
-		} else {
+		} else if !deferred.responseStarted() {
 			relayPrefillResult := func(pw *bufferedResponseWriter, ok bool) {
 				if r.Context().Err() != nil || deferred.responseStarted() {
 					return
