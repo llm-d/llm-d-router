@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -391,7 +392,10 @@ func TestDataProducerPluginsWithTimeout_LateBodyReadIsIsolated(t *testing.T) {
 	)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	<-plugin.started
-	t.Cleanup(func() { <-plugin.done })
+	t.Cleanup(func() {
+		plugin.stop()
+		<-plugin.done
+	})
 
 	// Release before mutating so -race observes any shared-state overlap.
 	plugin.stop()
@@ -442,11 +446,12 @@ func TestDataProducerPluginsWithTimeout_LateBodyReadIsIsolated(t *testing.T) {
 	assert.Equal(t, "changed", detachedPayload["items"].([]any)[1])
 }
 
-// onCancelWritePlugin writes to request.Body as soon as ctx is cancelled,
-// overlapping with the timeout handler in dataProducerPluginsWithTimeout.
+// onCancelWritePlugin runs optional hooks before and after ctx cancellation so
+// tests can pin pre-deadline writes and writes overlapping with <-ctx.Done().
 type onCancelWritePlugin struct {
-	done chan struct{}
-	fn   func(*fwksched.InferenceRequest)
+	beforeCancel func(*fwksched.InferenceRequest)
+	done         chan struct{}
+	fn           func(*fwksched.InferenceRequest)
 }
 
 func (p *onCancelWritePlugin) TypedName() fwkplugin.TypedName {
@@ -455,8 +460,13 @@ func (p *onCancelWritePlugin) TypedName() fwkplugin.TypedName {
 
 func (p *onCancelWritePlugin) Produce(ctx context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) error {
 	defer close(p.done)
+	if p.beforeCancel != nil {
+		p.beforeCancel(request)
+	}
 	<-ctx.Done()
-	p.fn(request)
+	if p.fn != nil {
+		p.fn(request)
+	}
 	return ctx.Err()
 }
 
@@ -489,7 +499,10 @@ func TestDataProducerPluginsWithTimeout_LateTokenizedWriteIsIsolated(t *testing.
 		)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		<-plugin.started
-		t.Cleanup(func() { <-plugin.done })
+		t.Cleanup(func() {
+			plugin.stop()
+			<-plugin.done
+		})
 
 		plugin.stop()
 		view := request.Body.ResponsePhaseView()
@@ -528,7 +541,10 @@ func TestDataProducerPluginsWithTimeout_LateTokenizedWriteIsIsolated(t *testing.
 		)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		<-plugin.started
-		t.Cleanup(func() { <-plugin.done })
+		t.Cleanup(func() {
+			plugin.stop()
+			<-plugin.done
+		})
 
 		plugin.stop()
 		gotSalt := request.Body.TokenizedRequest.CacheSalt
@@ -568,6 +584,42 @@ func TestDataProducerPluginsWithTimeout_LateTokenizedWriteIsIsolated(t *testing.
 		require.NotNil(t, request.Body.TokenizedRequest)
 		assert.Empty(t, request.Body.TokenizedRequest.CacheSalt)
 		assert.Equal(t, []uint32{1, 2, 3}, request.Body.TokenizedRequest.Prompts[0].TokenIDs)
+	})
+
+	t.Run("pre_deadline_write_is_dropped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			request := &fwksched.InferenceRequest{
+				Body: &fwkrequest.InferenceRequestBody{Model: "m"},
+			}
+			wrote := make(chan struct{})
+			plugin := &onCancelWritePlugin{
+				beforeCancel: func(req *fwksched.InferenceRequest) {
+					tp := fwkrequest.NewTokenizedRequest([][]uint32{{1, 2, 3}})
+					tp.CacheSalt = "pre-deadline"
+					req.Body.TokenizedRequest = tp
+					close(wrote)
+				},
+				done: make(chan struct{}),
+			}
+
+			err := dataProducerPluginsWithTimeout(
+				t.Context(),
+				fwkrh.DataProducerExtensionPoint,
+				plugin.ProduceTimeout(),
+				[]fwkrh.DataProducer{plugin},
+				request,
+				nil,
+			)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			select {
+			case <-wrote:
+			default:
+				t.Fatal("producer write did not complete before timeout")
+			}
+			<-plugin.done
+
+			assert.Nil(t, request.Body.TokenizedRequest)
+		})
 	})
 }
 

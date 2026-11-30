@@ -103,6 +103,11 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Snapshot Body and TokenizedRequest struct fields before launching the
+	// goroutine so the timeout path can detach without reading live fields
+	// concurrently. A timeout restores this snapshot and drops any
+	// TokenizedRequest or CacheSalt write from the timed-out producer; Prompts
+	// and MultiModalFeatures backing arrays stay shared and read-only.
 	var bodySnapshot fwkrequest.InferenceRequestBody
 	var tokenizedSnapshot fwkrequest.TokenizedRequest
 	hasBody := request.Body != nil
@@ -159,6 +164,9 @@ func clonePayloadMap(m fwkrequest.PayloadMap) fwkrequest.PayloadMap {
 	return cloned
 }
 
+// cloneJSONValue deep-copies encoding/json container types (PayloadMap,
+// map[string]any, []any). Other values, including json.RawMessage and typed
+// maps or slices, are shared by reference and must not be mutated in place.
 func cloneJSONValue(v any) any {
 	switch val := v.(type) {
 	case fwkrequest.PayloadMap:
