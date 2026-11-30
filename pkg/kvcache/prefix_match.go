@@ -170,7 +170,7 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 	acc := acquireAccumulator(ts, filter)
 	defer releaseAccumulator(acc)
 
-	refs := acc.scratch[:0]
+	var refs []kvblock.WalkEntry
 	names := acc.names[:0]
 	defer func() {
 		clear(names[:cap(names)])
@@ -399,11 +399,10 @@ type prefixAccumulator struct {
 	keyStamp uint32
 	first    bool
 
-	// scratch is the materialized feeder's entry buffer; the walk path
-	// passes its borrowed WalkEntries to key without copying. names is the
-	// parallel pod and tier name slice the materialized path maintains.
-	scratch []kvblock.WalkEntry
-	names   []entryNames
+	// names is the parallel pod and tier name slice the materialized path
+	// maintains; the walk path passes its borrowed WalkEntries to key
+	// without copying.
+	names []entryNames
 
 	// prev holds the entry signatures of the last fully folded key; pendingRun
 	// counts consecutive matching keys whose slot increments are deferred.

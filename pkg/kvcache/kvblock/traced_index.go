@@ -29,21 +29,31 @@ type tracedIndex struct {
 	next Index
 }
 
-// tracedWalker carries the KeyWalker and OrdinalResolver capabilities of the
-// wrapped index.
+// tracedWalker carries the wrapped index's KeyWalker capability.
 type tracedWalker struct {
 	*tracedIndex
 	walker KeyWalker
-	resolverForwarder
+}
+
+// tracedWalkerResolver adds ordinal resolution when the wrapped index
+// resolves ordinals, so the decorator's capability set matches the wrapped
+// index's exactly: a walker without a resolver keeps the matcher on the
+// materialized lookup path instead of walking against a nil resolver.
+type tracedWalkerResolver struct {
+	tracedWalker
+	OrdinalResolver
 }
 
 // NewTracedIndex wraps an Index and emits OpenTelemetry traces for index
-// operations. The wrapper is a KeyWalker exactly when next is one.
+// operations. The wrapper is a KeyWalker exactly when next is one, and an
+// OrdinalResolver exactly when next is one.
 func NewTracedIndex(next Index) Index {
 	t := &tracedIndex{next: next}
 	if walker, ok := next.(KeyWalker); ok {
-		resolver, _ := next.(OrdinalResolver)
-		return &tracedWalker{tracedIndex: t, walker: walker, resolverForwarder: resolverForwarder{resolver: resolver}}
+		if resolver, ok := next.(OrdinalResolver); ok {
+			return &tracedWalkerResolver{tracedWalker{tracedIndex: t, walker: walker}, resolver}
+		}
+		return &tracedWalker{tracedIndex: t, walker: walker}
 	}
 	return t
 }
