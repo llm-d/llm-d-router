@@ -56,10 +56,10 @@ func TestRateLimit(t *testing.T) {
 		want   int
 	}{
 		{name: "whole", rps: 10, window: time.Second, want: 10},
-		{name: "fraction floors", rps: 2.5, window: time.Second, want: 2},
-		{name: "rate below one per second", rps: 0.5, window: 4 * time.Second, want: 2},
-		{name: "float rounding does not lose a request", rps: 0.29, window: 100 * time.Second, want: 29},
-		{name: "huge product is clamped above the cap", rps: 1e300, window: time.Hour, want: maxRateWindowRequests + 1},
+		{name: "fraction_floors", rps: 2.5, window: time.Second, want: 2},
+		{name: "rate_below_one_per_second", rps: 0.5, window: 4 * time.Second, want: 2},
+		{name: "float_rounding_does_not_lose_a_request", rps: 0.29, window: 100 * time.Second, want: 29},
+		{name: "huge_product_is_clamped_above_the_cap", rps: 1e300, window: time.Hour, want: maxRateWindowRequests + 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
