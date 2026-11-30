@@ -225,7 +225,7 @@ func (pl *PredictedLatency) validatePredictionWithLogger(
 
 	isValid = ttftOk && tpotOk
 
-	return
+	return ttftOk, tpotOk, isValid, headroom, ttftHeadroom
 }
 
 // hasPrefillRole returns true if the endpoint has the prefill role label set.
