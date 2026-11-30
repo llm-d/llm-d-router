@@ -29,6 +29,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # Single-job workflow with no matrix legs or cross-job artifacts; unpinned resolution is safe.
       - name: Merge PR onto live base branch
         uses: ./.github/actions/merge-pr-onto-base
 

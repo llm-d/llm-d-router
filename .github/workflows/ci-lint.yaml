@@ -37,21 +37,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       src: ${{ steps.filter.outputs.src }}
-      base_sha: ${{ steps.base.outputs.sha }}
+      base_sha: ${{ steps.base.outputs.pinned_base_sha }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
       - name: Resolve base commit
         id: base
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          sha=$(git ls-remote origin "refs/heads/${BASE_REF}" | awk -v ref="refs/heads/${BASE_REF}" '$2 == ref {print $1; exit}')
-          test -n "$sha"
-          echo "sha=${RUN_ATTEMPT}:${sha}" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          mode: resolve
       - uses: dorny/paths-filter@v4
         id: filter
         with:
@@ -72,6 +66,7 @@ jobs:
               - docs/metrics.md
               - test/**
               - .github/actions/merge-pr-onto-base/action.yml
+              - .github/scripts/merge-pr-onto-base.*
               - .github/workflows/ci-lint.yaml
 
   lint:
@@ -126,6 +121,9 @@ jobs:
           key: gobuild-lint-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
           restore-keys: |
             gobuild-lint-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-
+
+      - name: Test merge-pr-onto-base script
+        run: bash .github/scripts/merge-pr-onto-base.test.sh
 
       - name: Verify telemetry generation and contracts
         env:
@@ -233,6 +231,7 @@ jobs:
           # The diff below needs the merge base with the target branch.
           fetch-depth: 0
 
+      # Independent single job with no cross-job artifacts; unpinned resolution is safe.
       - name: Merge PR onto live base branch
         id: merge-base
         uses: ./.github/actions/merge-pr-onto-base
