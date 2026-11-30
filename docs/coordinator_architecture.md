@@ -232,6 +232,12 @@ completions prompt is already a token array). See
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
 
+With `server.vllm_frontend` enabled, the coordinator forwards chat completions,
+completions, Responses, and native vLLM inference requests to a [pod-local vLLM
+frontend](../test/e2e/artifacts/coordinator/patch-vllm-frontend.yaml). The frontend
+handles tokenization and response formatting. It sends token IDs back to the
+coordinator over a Unix socket so the pipeline can route generation through the gateway.
+
 ## Request lifecycle
 
 1. [pkg/coordinator/server/handlers.go](../pkg/coordinator/server/handlers.go) reads and size-limits the body,
