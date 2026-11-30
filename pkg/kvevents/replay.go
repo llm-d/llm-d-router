@@ -177,6 +177,9 @@ func (p *Pool) ReplayFile(path string) error {
 	}
 	defer f.Close()
 	return forEachRecord(f, func(msg *RawMessage) error {
+		// Replayed batches carry the recording's original timestamps; the
+		// processing-lag histogram counts live batches only.
+		msg.replayed = true
 		p.dispatch(msg)
 		return nil
 	})
