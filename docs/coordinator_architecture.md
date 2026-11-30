@@ -304,12 +304,15 @@ On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messa
 `/v1/responses`) the coordinator also drops `prompt_token_ids`,
 `prompt_render_fingerprint`, `render_fingerprint`, and `input_ids`, because a worker uses
 client token IDs in place of the chat template.
-With `server.reject_client_prompt_ids: true`, a text request that carries one of these
-fields gets HTTP 400. The token routes keep client token IDs.
-The passthrough forwards the body verbatim and sets `x-llm-d-unsanitized-body: true`.
-That header instructs EPP to sanitize passthrough requests even when EPP sets
-`requestHandler.trustCallerFields: true`, and EPP removes the header before forwarding to
-the worker. [Caller fields](#caller-fields) describes the EPP setting for pipeline calls.
+With `server.body_fields_sanitization_policy: reject`, a text request that carries one of
+these fields gets HTTP 400 (the default is `strip`). Setting `trustCaller` preserves
+caller-supplied fields when a trusted ingress sits in front of the coordinator. The token
+routes keep client token IDs under `strip` and `reject`.
+Under `strip` and `reject`, the passthrough forwards the body verbatim and sets
+`x-llm-d-unsanitized-body: true`. That header instructs EPP to sanitize passthrough
+requests even when EPP sets `requestHandler.bodyFieldsSanitizationPolicy: trustCaller`,
+and EPP removes the header before forwarding to the worker.
+[Caller fields](#caller-fields) describes the EPP setting for pipeline calls.
 The pipeline can allowlist response headers with `forward_response_headers`;
 values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each
@@ -338,19 +341,20 @@ The coordinator writes `kv_transfer_params` into the prefill and decode requests
 sends through the gateway, and `ec_transfer_params` for a multimodal request. With
 `forward_prompt_token_ids`, a request also carries
 `kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
-an external client and drops these fields. Set `requestHandler.trustCallerFields` in the
-config of each EPP that receives coordinator requests:
+an external client and drops these fields. Set
+`requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` in the config of each EPP
+that receives coordinator requests:
 
 ```yaml
 requestHandler:
-  trustCallerFields: true
+  bodyFieldsSanitizationPolicy: trustCaller
 ```
 
 Without this setting, the EPP drops the fields before the request reaches the worker.
-The EPP logs each drop, and `llm_d_epp_prompt_ids_sanitized_total` counts each drop on a
+The EPP logs each drop, and `llm_d_epp_body_fields_sanitized_total` counts each drop on a
 text route. Passthrough requests carry `x-llm-d-unsanitized-body: true`, so EPP still
-sanitizes them when `requestHandler.trustCallerFields` is enabled. Use the setting only
-when clients cannot reach the EPP directly.
+sanitizes them when `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`. Use
+`trustCaller` only when clients cannot reach the EPP directly.
 
 ### Per-phase scheduling profiles
 

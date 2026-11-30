@@ -151,7 +151,7 @@ plugins:
 - type: max-score-picker
 - type: single-profile-handler
 requestHandler:
-  trustCallerFields: true
+  bodyFieldsSanitizationPolicy: trustCaller
   parsers:
    - pluginRef: vllmhttp-parser 
 schedulingProfiles:

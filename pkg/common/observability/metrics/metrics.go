@@ -51,7 +51,7 @@ const (
 	DisaggPathEncodePrefillDecode = "encode-prefill-decode"
 )
 
-// Prompt-ID sanitization metric label values shared by the coordinator and EPP.
+// Body-field sanitization metric label values shared by the coordinator and EPP.
 const (
 	SanitizeComponentCoordinator = "coordinator"
 	SanitizeComponentEPP         = "epp"

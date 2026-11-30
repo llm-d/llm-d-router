@@ -32,6 +32,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -235,6 +236,24 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	}
 }
 
+func TestPassthrough_TrustCallerOmitsUnsanitizedBodyHeader(t *testing.T) {
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+	gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyTrustCaller}, pipeline.New(nil), gw)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{}`))
+	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
+	doPassthrough(t, srv, req)
+
+	_, _, _, headers, _ := cap.get()
+	if got := headers.Values(reqcommon.UnsanitizedBodyHeaderKey); len(got) != 0 {
+		t.Fatalf("%s = %q, want empty under trustCaller", reqcommon.UnsanitizedBodyHeaderKey, got)
+	}
+}
+
 func TestPassthrough_StripsUpstreamSuppliedInternalHeaders(t *testing.T) {
 	// topology-stamp-handler on the decode profile stamps the serving pod's
 	// topology on the response; it is meaningful only between phases and must
@@ -340,7 +359,7 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 				},
 			} {
 				t.Run(failure.name, func(t *testing.T) {
-					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1")
+					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
 					rec := httptest.NewRecorder()
 					req := httptest.NewRequest(http.MethodPost, tc.path, nil)
 
@@ -382,7 +401,7 @@ func TestPassthrough_GRPCProxyErrorResponses(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1")
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", nil)
 			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -537,7 +556,7 @@ func TestPassthrough_ClientCancelNotLoggedAsError(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := &logCaptureSink{}
-			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1")
+			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1", true)
 
 			ctx, cancel := tt.reqCtx()
 			defer cancel()

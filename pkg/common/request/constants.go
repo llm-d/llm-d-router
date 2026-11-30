@@ -37,9 +37,10 @@ const (
 	// running in coordinator deployments.
 	PeerTopologyHeaderKey = "x-llm-d-peer-topology"
 	// UnsanitizedBodyHeaderKey tells an EPP configured with
-	// requestHandler.trustCallerFields to still sanitize the request body. The
-	// coordinator sets it on passthrough requests, whose bodies it forwards
-	// verbatim without parsing.
+	// requestHandler.bodyFieldsSanitizationPolicy: trustCaller to still
+	// sanitize the request body. The coordinator sets it on passthrough
+	// requests when it does not trust its own caller, because passthrough
+	// forwards bodies verbatim without parsing.
 	UnsanitizedBodyHeaderKey = "x-llm-d-unsanitized-body"
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.

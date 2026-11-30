@@ -372,6 +372,44 @@ func (dle DataLayerExtractor) String() string {
 	return fmt.Sprintf("{PluginRef: %s}", dle.PluginRef)
 }
 
+// BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
+// fields are handled on incoming requests.
+// +kubebuilder:validation:Enum=strip;reject;trustCaller
+type BodyFieldsSanitizationPolicy string
+
+const (
+	// BodyFieldsSanitizationPolicyStrip removes caller-supplied router-owned
+	// body fields (default).
+	BodyFieldsSanitizationPolicyStrip BodyFieldsSanitizationPolicy = "strip"
+	// BodyFieldsSanitizationPolicyReject rejects external text-route requests
+	// carrying caller-supplied router-owned body fields with 400 Bad Request,
+	// and strips transfer fields on other non-render routes.
+	BodyFieldsSanitizationPolicyReject BodyFieldsSanitizationPolicy = "reject"
+	// BodyFieldsSanitizationPolicyTrustCaller preserves caller-supplied fields
+	// when a trusted ingress sits in front of the component.
+	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
+)
+
+// Validate reports whether p is empty (unset, defaulting to strip) or one of
+// the defined sanitization policies.
+func (p BodyFieldsSanitizationPolicy) Validate() error {
+	switch p {
+	case "", BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyTrustCaller:
+		return nil
+	default:
+		return fmt.Errorf("invalid bodyFieldsSanitizationPolicy %q: must be one of %q, %q, or %q",
+			p, BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyTrustCaller)
+	}
+}
+
+// Effective returns p, or BodyFieldsSanitizationPolicyStrip when p is empty.
+func (p BodyFieldsSanitizationPolicy) Effective() BodyFieldsSanitizationPolicy {
+	if p == "" {
+		return BodyFieldsSanitizationPolicyStrip
+	}
+	return p
+}
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -414,21 +452,19 @@ type RequestHandlerConfig struct {
 	ForwardInputControlHeaders bool `json:"forwardInputControlHeaders,omitempty"`
 
 	// +optional
-	// RejectClientPromptIDs, when true, rejects external text-route requests
-	// (/v1/chat/completions, string /v1/completions, /v1/messages, /v1/responses)
-	// that carry client-supplied prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, or input_ids
-	// with 400 Bad Request instead of stripping those fields. Mutually exclusive
-	// with TrustCallerFields.
-	RejectClientPromptIDs bool `json:"rejectClientPromptIDs,omitempty"`
-
-	// +optional
-	// TrustCallerFields, when true, preserves caller-supplied prompt-token and
-	// fingerprint fields on text routes, and kv_transfer_params and
-	// ec_transfer_params on text routes and dedicated token routes. Enable this only when a trusted ingress
-	// component such as the Coordinator sits in front of the EPP and sanitizes
-	// external client requests. Mutually exclusive with RejectClientPromptIDs.
-	TrustCallerFields bool `json:"trustCallerFields,omitempty"`
+	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
+	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	//
+	// - "strip" (default): removes those fields on external text routes and
+	//   removes kv_transfer_params and ec_transfer_params on non-render routes.
+	// - "reject": rejects external text-route requests carrying any of those
+	//   fields with 400 Bad Request, and strips transfer fields on other
+	//   non-render routes.
+	// - "trustCaller": preserves caller-supplied fields. Enable this only when a
+	//   trusted ingress component such as the Coordinator sits in front of the
+	//   EPP and sanitizes external client requests.
+	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 
 	// +optional
 	// DataProducers lists DataProducer plugins that run during request
@@ -475,11 +511,8 @@ func (rhc *RequestHandlerConfig) String() string {
 	if rhc.ForwardInputControlHeaders {
 		parts = append(parts, "ForwardInputControlHeaders: true")
 	}
-	if rhc.RejectClientPromptIDs {
-		parts = append(parts, "RejectClientPromptIDs: true")
-	}
-	if rhc.TrustCallerFields {
-		parts = append(parts, "TrustCallerFields: true")
+	if rhc.BodyFieldsSanitizationPolicy != "" {
+		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
 	}
 	if len(rhc.DataProducers) > 0 {
 		producerStrs := make([]string, len(rhc.DataProducers))

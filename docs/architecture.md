@@ -115,21 +115,21 @@ or encoder outputs from. A vLLM worker also reads both fields from `vllm_xargs`,
 handles those copies as it handles the top-level fields.
 
 EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
-the drop does not affect them. Two `requestHandler` settings change the behavior, and
-they cannot both be `true`:
+the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
+behavior (`strip` by default):
 
 ```yaml
 requestHandler:
-  # Return HTTP 400 for a text request that carries one of the fields.
-  rejectClientPromptIDs: true
-  # Keep the fields. Use this only for an EPP that clients cannot reach directly,
-  # such as an EPP behind the Coordinator.
-  # trustCallerFields: true
+  # "strip" (default): remove caller-supplied router-owned body fields.
+  # "reject": return HTTP 400 for a text request that carries one of the fields.
+  # "trustCaller": keep the fields. Use this only for an EPP that clients cannot
+  # reach directly, such as an EPP behind the Coordinator.
+  bodyFieldsSanitizationPolicy: reject
 ```
 
 The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that carries
-one of the fields gets HTTP 400 under both values of `rejectClientPromptIDs`. The EPP
-does not inspect native gRPC requests (`vllm.Inference`, `sglang.api.v1`).
+one of the fields gets HTTP 400 under both `strip` and `reject`. The EPP does not
+inspect native gRPC requests (`vllm.Inference`, `sglang.api.v1`).
 
 #### Scheduling
 

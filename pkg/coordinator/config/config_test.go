@@ -22,6 +22,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 )
 
 // writeConfig writes body to a temp file and returns its path.
@@ -57,7 +59,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"server.shutdown_timeout", cfg.Server.ShutdownTimeout, 25 * time.Second},
 		{"server.drain_timeout", cfg.Server.DrainTimeout, time.Duration(0)},
 		{"server.max_request_body_size", cfg.Server.MaxRequestBodySize, int64(DefaultMaxRequestBodySize)},
-		{"server.reject_client_prompt_ids", cfg.Server.RejectClientPromptIDs, false},
+		{"server.body_fields_sanitization_policy", cfg.Server.BodyFieldsSanitizationPolicy, configapiv1.BodyFieldsSanitizationPolicyStrip},
 		{"gateway.max_idle_conns_per_host", cfg.Gateway.MaxIdleConnsPerHost, 100},
 		{"gateway.idle_conn_timeout", cfg.Gateway.IdleConnTimeout, 90 * time.Second},
 		{"gateway.timeout", cfg.Gateway.Timeout, 60 * time.Second},
@@ -119,10 +121,12 @@ func TestLoadEnvOverride(t *testing.T) {
 		check  func(*Config) (got, want any)
 	}{
 		{
-			name:   "server.reject_client_prompt_ids",
-			envKey: "COORDINATOR_SERVER_REJECT_CLIENT_PROMPT_IDS",
-			envVal: "true",
-			check:  func(c *Config) (any, any) { return c.Server.RejectClientPromptIDs, true },
+			name:   "server.body_fields_sanitization_policy",
+			envKey: "COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY",
+			envVal: "reject",
+			check: func(c *Config) (any, any) {
+				return c.Server.BodyFieldsSanitizationPolicy, configapiv1.BodyFieldsSanitizationPolicyReject
+			},
 		},
 		{
 			name:   "top-level scalar",

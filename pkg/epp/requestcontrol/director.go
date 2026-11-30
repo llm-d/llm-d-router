@@ -40,6 +40,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -503,18 +504,20 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 
 // sanitizeClientFields removes request fields that only a trusted caller may
 // set, before token-producer or PreRequest plugins run. An EPP behind a trusted
-// Coordinator opts out with requestHandler.trustCallerFields, unless the
-// coordinator marked the request with x-llm-d-unsanitized-body (passthrough).
+// Coordinator opts out with requestHandler.bodyFieldsSanitizationPolicy set to
+// trustCaller, unless the coordinator marked the request with
+// x-llm-d-unsanitized-body (passthrough).
 //
 // On external text routes it strips the client-supplied prompt-token,
 // fingerprint, KV-transfer, and EC-transfer fields, or rejects the request
-// with 400 when rejectClientPromptIDs is enabled. On all other non-render JSON
+// with 400 when bodyFieldsSanitizationPolicy is reject. On all other non-render JSON
 // PayloadMap routes (token routes, audio, embeddings, images, conversations,
 // count_tokens) it keeps any client token IDs and drops kv_transfer_params and
 // ec_transfer_params. It does not inspect native gRPC requests
 // (vllm.Inference, sglang.api.v1).
 func (d *Director) sanitizeClientFields(ctx context.Context, headers map[string]string, body *fwkrequest.InferenceRequestBody) error {
-	if d.requestControlPlugins.TrustCallerFields() && !hasUnsanitizedBodyHeader(headers) {
+	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
+	if policy == configapiv1.BodyFieldsSanitizationPolicyTrustCaller && !hasUnsanitizedBodyHeader(headers) {
 		return nil
 	}
 	route, ok := externalTextRouteName(body)
@@ -530,13 +533,13 @@ func (d *Director) sanitizeClientFields(ctx context.Context, headers map[string]
 	if len(found) == 0 {
 		return nil
 	}
-	if d.requestControlPlugins.RejectClientPromptIDs() {
+	if policy == configapiv1.BodyFieldsSanitizationPolicyReject {
 		return rejectClientFields(route, found)
 	}
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
 		reqcommon.StripExternalTextFields(m)
 	})
-	metrics.RecordPromptIDsSanitized(route, metricsutil.SanitizeActionStripped)
+	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
 	// Field names only: the values are client-controlled.
 	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", found)
 	return nil
@@ -546,7 +549,7 @@ func (d *Director) sanitizeClientFields(ctx context.Context, headers map[string]
 // message names a field from a fixed list, so it reflects no client-controlled
 // content. The request handler logs the error.
 func rejectClientFields(route string, found []string) error {
-	metrics.RecordPromptIDsSanitized(route, metricsutil.SanitizeActionRejected)
+	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
 	return errcommon.Error{
 		Code: errcommon.BadRequest,
 		Msg:  fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route),

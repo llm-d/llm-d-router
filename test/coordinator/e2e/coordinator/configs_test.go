@@ -115,7 +115,7 @@ plugins:
 - type: max-score-picker
 - type: header-profile-handler
 requestHandler:
-  trustCallerFields: true
+  bodyFieldsSanitizationPolicy: trustCaller
   parsers:
   - pluginRef: openai-parser
   - pluginRef: vllmhttp-parser
@@ -161,7 +161,7 @@ plugins:
 - type: max-score-picker
 - type: single-profile-handler
 requestHandler:
-  trustCallerFields: true
+  bodyFieldsSanitizationPolicy: trustCaller
   parsers:
   - pluginRef: openai-parser
   - pluginRef: vllmhttp-parser
@@ -187,7 +187,7 @@ plugins:
 - type: max-score-picker
 - type: single-profile-handler
 requestHandler:
-  trustCallerFields: true
+  bodyFieldsSanitizationPolicy: trustCaller
   parsers:
   - pluginRef: openai-parser
   - pluginRef: vllmhttp-parser

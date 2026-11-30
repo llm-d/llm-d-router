@@ -20,6 +20,7 @@ package requestcontrol
 import (
 	"sort"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
@@ -65,14 +66,10 @@ type Config struct {
 	// untouched.
 	requestStreamUsage bool
 
-	// rejectClientPromptIDs rejects external text-route requests that carry
-	// forbidden prompt-token, fingerprint, KV-transfer, or EC-transfer fields
-	// with 400 instead of stripping them.
-	rejectClientPromptIDs bool
-
-	// trustCallerFields disables client field sanitization on text routes and
-	// token routes for internal EPPs behind a trusted Coordinator.
-	trustCallerFields bool
+	// bodyFieldsSanitizationPolicy controls how the director handles
+	// caller-supplied router-owned body fields: "strip" (default), "reject",
+	// or "trustCaller".
+	bodyFieldsSanitizationPolicy configapiv1.BodyFieldsSanitizationPolicy
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request
@@ -102,30 +99,16 @@ func (c *Config) WithRequestStreamUsage(requestStreamUsage bool) *Config {
 	return c
 }
 
-// RejectClientPromptIDs reports whether the director rejects external
-// text-route requests carrying forbidden client fields with 400.
-func (c *Config) RejectClientPromptIDs() bool {
-	return c.rejectClientPromptIDs
+// BodyFieldsSanitizationPolicy returns the effective body-field sanitization
+// policy ("strip" when unset).
+func (c *Config) BodyFieldsSanitizationPolicy() configapiv1.BodyFieldsSanitizationPolicy {
+	return c.bodyFieldsSanitizationPolicy.Effective()
 }
 
-// WithRejectClientPromptIDs enables or disables rejecting external text-route
-// requests carrying forbidden client fields with 400 instead of stripping them.
-func (c *Config) WithRejectClientPromptIDs(reject bool) *Config {
-	c.rejectClientPromptIDs = reject
-	return c
-}
-
-// TrustCallerFields reports whether the director preserves caller-supplied
-// prompt-token, KV-transfer, and EC-transfer fields on text routes and token
-// routes.
-func (c *Config) TrustCallerFields() bool {
-	return c.trustCallerFields
-}
-
-// WithTrustCallerFields enables or disables skipping client field sanitization
-// for internal EPPs behind a trusted Coordinator.
-func (c *Config) WithTrustCallerFields(trust bool) *Config {
-	c.trustCallerFields = trust
+// WithBodyFieldsSanitizationPolicy sets how the director handles
+// caller-supplied router-owned body fields.
+func (c *Config) WithBodyFieldsSanitizationPolicy(policy configapiv1.BodyFieldsSanitizationPolicy) *Config {
+	c.bodyFieldsSanitizationPolicy = policy
 	return c
 }
 

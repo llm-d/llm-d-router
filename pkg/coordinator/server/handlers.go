@@ -31,6 +31,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -135,29 +136,31 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Not every step rebuilds the body, so client copies of router-owned
-	// fields are dropped once here.
+	// fields are dropped once here unless the coordinator trusts its caller.
 	var droppedFields []string
-	if reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt]) {
-		if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
-			if s.rejectClientPromptIDs {
-				coordmetrics.IncPromptIDsSanitized(route, metricsutil.SanitizeActionRejected)
-				coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-				// Field names only: the values are client-controlled.
-				serverLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
-				rejectInference(serverLog, cw, apiType, http.StatusBadRequest,
-					fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
-				return
+	if s.bodyFieldsSanitizationPolicy != configapiv1.BodyFieldsSanitizationPolicyTrustCaller {
+		if reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt]) {
+			if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
+				if s.bodyFieldsSanitizationPolicy == configapiv1.BodyFieldsSanitizationPolicyReject {
+					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
+					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+					// Field names only: the values are client-controlled.
+					serverLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
+					rejectInference(serverLog, cw, apiType, http.StatusBadRequest,
+						fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
+					return
+				}
+				droppedFields = reqcommon.StripExternalTextFields(parsed)
+				coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
 			}
-			droppedFields = reqcommon.StripExternalTextFields(parsed)
-			coordmetrics.IncPromptIDsSanitized(route, metricsutil.SanitizeActionStripped)
+		} else {
+			// A token route keeps the client token IDs. kv_transfer_params and
+			// ec_transfer_params tell a model server which pod to pull KV blocks
+			// or encoder outputs from, so only the connectors and the EPP may
+			// write them. A worker also reads them from vllm_xargs and from
+			// sampling_params.
+			droppedFields = reqcommon.StripTransferParams(parsed)
 		}
-	} else {
-		// A token route keeps the client token IDs. kv_transfer_params and
-		// ec_transfer_params tell a model server which pod to pull KV blocks
-		// or encoder outputs from, so only the connectors and the EPP may
-		// write them. A worker also reads them from vllm_xargs and from
-		// sampling_params.
-		droppedFields = reqcommon.StripTransferParams(parsed)
 	}
 	if len(droppedFields) > 0 {
 		// OriginalBody must not keep the dropped fields either.

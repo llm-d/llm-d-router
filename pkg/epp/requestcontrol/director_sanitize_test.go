@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -48,7 +49,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-const eppPromptIDsSanitizedMetric = "llm_d_epp_prompt_ids_sanitized_total"
+const eppBodyFieldsSanitizedMetric = "llm_d_epp_body_fields_sanitized_total"
 
 type sanitizeInspectProducer struct {
 	called   bool
@@ -194,14 +195,14 @@ func TestDirector_SanitizesExternalTextRoutes(t *testing.T) {
 				"PreRequest plugin KV transfer metadata must survive client stripping")
 
 			wantMetric := `
-# HELP llm_d_epp_prompt_ids_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
-# TYPE llm_d_epp_prompt_ids_sanitized_total counter
-llm_d_epp_prompt_ids_sanitized_total{action="stripped",component="epp",route="` + tc.wantRoute + `"} 1
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# TYPE llm_d_epp_body_fields_sanitized_total counter
+llm_d_epp_body_fields_sanitized_total{action="stripped",component="epp",route="` + tc.wantRoute + `"} 1
 `
-			require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(wantMetric), eppPromptIDsSanitizedMetric))
+			require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(wantMetric), eppBodyFieldsSanitizedMetric))
 		})
 
-		t.Run(tc.name+"/rejectClientPromptIDs returns 400 before producers", func(t *testing.T) {
+		t.Run(tc.name+"/reject policy returns 400 before producers", func(t *testing.T) {
 			metrics.Reset()
 			producer := &sanitizeInspectProducer{}
 			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
@@ -210,7 +211,7 @@ llm_d_epp_prompt_ids_sanitized_total{action="stripped",component="epp",route="` 
 			dir.requestControlPlugins = *NewConfig().
 				WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
 				WithDataProducerPlugins(producer).
-				WithRejectClientPromptIDs(true)
+				WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyReject)
 
 			headers := map[string]string{":path": tc.path}
 			parsed, err := tc.parser.ParseRequest(ctx, raw, headers)
@@ -227,14 +228,14 @@ llm_d_epp_prompt_ids_sanitized_total{action="stripped",component="epp",route="` 
 			require.False(t, producer.called, "rejected request must not reach data producers")
 
 			wantMetric := `
-# HELP llm_d_epp_prompt_ids_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
-# TYPE llm_d_epp_prompt_ids_sanitized_total counter
-llm_d_epp_prompt_ids_sanitized_total{action="rejected",component="epp",route="` + tc.wantRoute + `"} 1
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# TYPE llm_d_epp_body_fields_sanitized_total counter
+llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="` + tc.wantRoute + `"} 1
 `
-			require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(wantMetric), eppPromptIDsSanitizedMetric))
+			require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(wantMetric), eppBodyFieldsSanitizedMetric))
 		})
 
-		t.Run(tc.name+"/trustCallerFields preserves fields for internal callers", func(t *testing.T) {
+		t.Run(tc.name+"/trustCaller policy preserves fields for internal callers", func(t *testing.T) {
 			metrics.Reset()
 			producer := &sanitizeInspectProducer{}
 			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
@@ -243,7 +244,7 @@ llm_d_epp_prompt_ids_sanitized_total{action="rejected",component="epp",route="` 
 			dir.requestControlPlugins = *NewConfig().
 				WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
 				WithDataProducerPlugins(producer).
-				WithTrustCallerFields(true)
+				WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyTrustCaller)
 
 			headers := map[string]string{":path": tc.path}
 			parsed, err := tc.parser.ParseRequest(ctx, raw, headers)
@@ -260,19 +261,19 @@ llm_d_epp_prompt_ids_sanitized_total{action="rejected",component="epp",route="` 
 				require.True(t, producer.seenKeys[field], "trusted caller field %s must be preserved", field)
 			}
 			require.False(t, parsed.Body.Mutated, "trusted caller request should not force re-marshaling")
-			require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(""), eppPromptIDsSanitizedMetric))
+			require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(""), eppBodyFieldsSanitizedMetric))
 		})
 	}
 }
 
-func TestDirector_RejectClientPromptIDsAlsoRejectsKVTransferParams(t *testing.T) {
+func TestDirector_RejectPolicyAlsoRejectsKVTransferParams(t *testing.T) {
 	metrics.Register()
 	metrics.Reset()
 
 	dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
 	dir.requestControlPlugins = *NewConfig().
 		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
-		WithRejectClientPromptIDs(true)
+		WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyReject)
 
 	parser := openai.NewOpenAIParser()
 	raw := []byte(`{"model":"llama-3-8b","messages":[{"role":"user","content":"hi"}],"kv_transfer_params":{"do_remote_prefill":true}}`)
@@ -319,7 +320,7 @@ func forwardedBody(t *testing.T, reqCtx *handlers.RequestContext) map[string]any
 
 func requireNoSanitizeMetric(t *testing.T) {
 	t.Helper()
-	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(""), eppPromptIDsSanitizedMetric))
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(""), eppBodyFieldsSanitizedMetric))
 }
 
 // A dedicated token route keeps the client token IDs, because sending them is
@@ -367,13 +368,12 @@ func TestDirector_TokenRoutesKeepTokenIDsAndDropKVTransferParams(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		for _, strict := range []bool{false, true} {
-			mode := "strip mode"
-			if strict {
-				mode = "reject mode"
-			}
-			t.Run(tc.name+"/"+mode+" drops client kv_transfer_params and keeps token IDs", func(t *testing.T) {
-				cfg := NewConfig().WithRejectClientPromptIDs(strict)
+		for _, policy := range []configapiv1.BodyFieldsSanitizationPolicy{
+			configapiv1.BodyFieldsSanitizationPolicyStrip,
+			configapiv1.BodyFieldsSanitizationPolicyReject,
+		} {
+			t.Run(tc.name+"/"+string(policy)+" mode drops client kv_transfer_params and keeps token IDs", func(t *testing.T) {
+				cfg := NewConfig().WithBodyFieldsSanitizationPolicy(policy)
 				reqCtx, body, err := handleSanitizeRequest(t, cfg, tc.parser, tc.path, []byte(tc.body+clientKV+"}"))
 
 				require.NoError(t, err, "a token route drops the field and never returns 400")
@@ -395,9 +395,9 @@ func TestDirector_TokenRoutesKeepTokenIDsAndDropKVTransferParams(t *testing.T) {
 			requireNoSanitizeMetric(t)
 		})
 
-		t.Run(tc.name+"/trustCallerFields keeps kv_transfer_params", func(t *testing.T) {
+		t.Run(tc.name+"/trustCaller policy keeps kv_transfer_params", func(t *testing.T) {
 			raw := []byte(tc.body + clientKV + "}")
-			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithTrustCallerFields(true), tc.parser, tc.path, raw)
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyTrustCaller), tc.parser, tc.path, raw)
 
 			require.NoError(t, err)
 			require.False(t, body.Mutated)
@@ -412,8 +412,11 @@ func TestDirector_RenderRequestIsNotSanitized(t *testing.T) {
 	metrics.Register()
 
 	raw := []byte(`{"model":"llama-3-8b","messages":[{"role":"user","content":"hi"}],"prompt_token_ids":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true}}`)
-	for _, strict := range []bool{false, true} {
-		cfg := NewConfig().WithRejectClientPromptIDs(strict)
+	for _, policy := range []configapiv1.BodyFieldsSanitizationPolicy{
+		configapiv1.BodyFieldsSanitizationPolicyStrip,
+		configapiv1.BodyFieldsSanitizationPolicyReject,
+	} {
+		cfg := NewConfig().WithBodyFieldsSanitizationPolicy(policy)
 		reqCtx, body, err := handleSanitizeRequest(t, cfg, openai.NewOpenAIParser(), "/v1/chat/completions/render", raw)
 
 		require.NoError(t, err)
@@ -493,32 +496,31 @@ func TestDirector_VertexAITextRequestWithForbiddenFieldIsRejected(t *testing.T) 
 			"nested kv_transfer_params":  `,"vllm_xargs":{"kv_transfer_params":{"do_remote_prefill":true}}`,
 		}
 		for fieldName, field := range forbidden {
-			for _, strict := range []bool{false, true} {
-				mode := "strip mode"
-				if strict {
-					mode = "reject mode"
-				}
-				t.Run(tc.name+"/"+fieldName+"/"+mode+" returns 400", func(t *testing.T) {
+			for _, policy := range []configapiv1.BodyFieldsSanitizationPolicy{
+				configapiv1.BodyFieldsSanitizationPolicyStrip,
+				configapiv1.BodyFieldsSanitizationPolicyReject,
+			} {
+				t.Run(tc.name+"/"+fieldName+"/"+string(policy)+" mode returns 400", func(t *testing.T) {
 					raw := frame(t, tc.wrap([]byte(tc.json+field+"}")))
-					cfg := NewConfig().WithRejectClientPromptIDs(strict)
+					cfg := NewConfig().WithBodyFieldsSanitizationPolicy(policy)
 					_, _, err := handleSanitizeRequest(t, cfg, vertexai.NewVertexAIParser(), tc.path, raw)
 
 					var reqErr errcommon.Error
 					require.ErrorAs(t, err, &reqErr)
 					require.Equal(t, errcommon.BadRequest, reqErr.Code)
 					wantMetric := `
-# HELP llm_d_epp_prompt_ids_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
-# TYPE llm_d_epp_prompt_ids_sanitized_total counter
-llm_d_epp_prompt_ids_sanitized_total{action="rejected",component="epp",route="` + tc.wantRoute + `"} 1
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# TYPE llm_d_epp_body_fields_sanitized_total counter
+llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="` + tc.wantRoute + `"} 1
 `
-					require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(wantMetric), eppPromptIDsSanitizedMetric))
+					require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(wantMetric), eppBodyFieldsSanitizedMetric))
 				})
 			}
 		}
 
 		t.Run(tc.name+"/request without a forbidden field forwards the original bytes", func(t *testing.T) {
 			raw := frame(t, tc.wrap([]byte(tc.json+"}")))
-			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithRejectClientPromptIDs(true), vertexai.NewVertexAIParser(), tc.path, raw)
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyReject), vertexai.NewVertexAIParser(), tc.path, raw)
 
 			require.NoError(t, err)
 			require.False(t, body.Mutated)
@@ -526,9 +528,9 @@ llm_d_epp_prompt_ids_sanitized_total{action="rejected",component="epp",route="` 
 			requireNoSanitizeMetric(t)
 		})
 
-		t.Run(tc.name+"/trustCallerFields forwards the original bytes", func(t *testing.T) {
+		t.Run(tc.name+"/trustCaller policy forwards the original bytes", func(t *testing.T) {
 			raw := frame(t, tc.wrap([]byte(tc.json+`,"kv_transfer_params":{"do_remote_prefill":true}}`)))
-			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithTrustCallerFields(true), vertexai.NewVertexAIParser(), tc.path, raw)
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyTrustCaller), vertexai.NewVertexAIParser(), tc.path, raw)
 
 			require.NoError(t, err)
 			require.False(t, body.Mutated)
@@ -545,7 +547,7 @@ func TestDirector_CleanExternalTextRequestLeavesRawBodyUnmutated(t *testing.T) {
 	dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
 	dir.requestControlPlugins = *NewConfig().
 		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
-		WithRejectClientPromptIDs(true)
+		WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyReject)
 
 	parser := openai.NewOpenAIParser()
 	raw := []byte(`{"model":"llama-3-8b","messages":[{"role":"user","content":"hello"}]}`)
@@ -561,7 +563,7 @@ func TestDirector_CleanExternalTextRequestLeavesRawBodyUnmutated(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, parsed.Body.Mutated)
 	require.Equal(t, raw, reqCtx.Request.RawBody)
-	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(""), eppPromptIDsSanitizedMetric))
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(""), eppBodyFieldsSanitizedMetric))
 }
 
 // A vLLM worker also reads kv_transfer_params and ec_transfer_params from
@@ -632,7 +634,7 @@ func TestDirector_DropsNestedTransferParams(t *testing.T) {
 
 		t.Run(tc.name+"/trust_caller_fields", func(t *testing.T) {
 			raw := []byte(tc.body)
-			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithTrustCallerFields(true), tc.parser, tc.path, raw)
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyTrustCaller), tc.parser, tc.path, raw)
 
 			require.NoError(t, err)
 			require.False(t, body.Mutated)
@@ -641,11 +643,11 @@ func TestDirector_DropsNestedTransferParams(t *testing.T) {
 	}
 }
 
-func TestDirector_RejectClientPromptIDsRejectsNestedKVTransferParams(t *testing.T) {
+func TestDirector_RejectPolicyRejectsNestedKVTransferParams(t *testing.T) {
 	metrics.Register()
 
 	raw := []byte(`{"model":"llama-3-8b","messages":[{"role":"user","content":"hi"}],"vllm_xargs":{"kv_transfer_params":{"do_remote_prefill":true}}}`)
-	_, _, err := handleSanitizeRequest(t, NewConfig().WithRejectClientPromptIDs(true), openai.NewOpenAIParser(), reqcommon.PathChatCompletions, raw)
+	_, _, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyReject), openai.NewOpenAIParser(), reqcommon.PathChatCompletions, raw)
 
 	var reqErr errcommon.Error
 	require.ErrorAs(t, err, &reqErr)
@@ -693,7 +695,7 @@ func TestDirector_TokenRoutesDropECTransferParams(t *testing.T) {
 
 		t.Run(tc.name+"/trust_caller_fields", func(t *testing.T) {
 			raw := []byte(tc.body + clientEC + "}")
-			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithTrustCallerFields(true), tc.parser, tc.path, raw)
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyTrustCaller), tc.parser, tc.path, raw)
 
 			require.NoError(t, err)
 			require.False(t, body.Mutated)
@@ -702,7 +704,7 @@ func TestDirector_TokenRoutesDropECTransferParams(t *testing.T) {
 	}
 }
 
-func TestDirector_RejectClientPromptIDsRejectsECTransferParams(t *testing.T) {
+func TestDirector_RejectPolicyRejectsECTransferParams(t *testing.T) {
 	metrics.Register()
 
 	tests := []struct {
@@ -716,7 +718,7 @@ func TestDirector_RejectClientPromptIDsRejectsECTransferParams(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(`{"model":"llama-3-8b","messages":[{"role":"user","content":"hi"}],` + tc.field + `}`)
-			_, _, err := handleSanitizeRequest(t, NewConfig().WithRejectClientPromptIDs(true), openai.NewOpenAIParser(), reqcommon.PathChatCompletions, raw)
+			_, _, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyReject), openai.NewOpenAIParser(), reqcommon.PathChatCompletions, raw)
 
 			var reqErr errcommon.Error
 			require.ErrorAs(t, err, &reqErr)
@@ -763,7 +765,7 @@ func TestDirector_CompletionsDuplicateAndCaseVariantPromptCannotBypassSanitizati
 		})
 
 		t.Run(tc.name+"/reject", func(t *testing.T) {
-			_, _, err := handleSanitizeRequest(t, NewConfig().WithRejectClientPromptIDs(true), openai.NewOpenAIParser(), reqcommon.PathCompletions, []byte(tc.raw))
+			_, _, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyReject), openai.NewOpenAIParser(), reqcommon.PathCompletions, []byte(tc.raw))
 
 			var reqErr errcommon.Error
 			require.ErrorAs(t, err, &reqErr)
@@ -848,7 +850,7 @@ func TestDirector_OtherPayloadMapRoutesDropTransferParams(t *testing.T) {
 	}
 }
 
-func TestDirector_UnsanitizedBodyHeaderOverridesTrustCallerFields(t *testing.T) {
+func TestDirector_UnsanitizedBodyHeaderOverridesTrustCallerPolicy(t *testing.T) {
 	metrics.Register()
 
 	runWithHeaders := func(t *testing.T, parser fwkrh.Parser, path string, extraHeaders map[string]string, raw []byte) (*handlers.RequestContext, *fwkrequest.InferenceRequestBody, error) {
@@ -857,7 +859,7 @@ func TestDirector_UnsanitizedBodyHeaderOverridesTrustCallerFields(t *testing.T) 
 		dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
 		dir.requestControlPlugins = *NewConfig().
 			WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
-			WithTrustCallerFields(true)
+			WithBodyFieldsSanitizationPolicy(configapiv1.BodyFieldsSanitizationPolicyTrustCaller)
 
 		headers := map[string]string{":path": path}
 		for k, v := range extraHeaders {

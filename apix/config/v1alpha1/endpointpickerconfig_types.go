@@ -344,6 +344,17 @@ func (dle DataLayerExtractor) String() string {
 	return fmt.Sprintf("{PluginRef: %s}", dle.PluginRef)
 }
 
+// BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
+// fields are handled on incoming requests.
+// +kubebuilder:validation:Enum=strip;reject;trustCaller
+type BodyFieldsSanitizationPolicy string
+
+const (
+	BodyFieldsSanitizationPolicyStrip       BodyFieldsSanitizationPolicy = "strip"
+	BodyFieldsSanitizationPolicyReject      BodyFieldsSanitizationPolicy = "reject"
+	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
+)
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -386,20 +397,11 @@ type RequestHandlerConfig struct {
 	ForwardInputControlHeaders bool `json:"forwardInputControlHeaders,omitempty"`
 
 	// +optional
-	// RejectClientPromptIDs, when true, rejects external text-route requests
-	// carrying client-supplied prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, or input_ids
-	// with 400 Bad Request instead of stripping them. Mutually exclusive with
-	// TrustCallerFields.
-	RejectClientPromptIDs bool `json:"rejectClientPromptIDs,omitempty"`
-
-	// +optional
-	// TrustCallerFields, when true, preserves caller-supplied prompt-token and
-	// fingerprint fields on text routes, and kv_transfer_params and
-	// ec_transfer_params on text routes and dedicated token routes, for internal
-	// EPPs behind a trusted Coordinator. Mutually exclusive with
-	// RejectClientPromptIDs.
-	TrustCallerFields bool `json:"trustCallerFields,omitempty"`
+	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
+	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// Valid values are "strip" (default), "reject", and "trustCaller".
+	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -426,11 +428,8 @@ func (rhc *RequestHandlerConfig) String() string {
 	if rhc.ForwardInputControlHeaders {
 		parts = append(parts, "ForwardInputControlHeaders: true")
 	}
-	if rhc.RejectClientPromptIDs {
-		parts = append(parts, "RejectClientPromptIDs: true")
-	}
-	if rhc.TrustCallerFields {
-		parts = append(parts, "TrustCallerFields: true")
+	if rhc.BodyFieldsSanitizationPolicy != "" {
+		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }

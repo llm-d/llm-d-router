@@ -106,13 +106,18 @@ server:
   # env: COORDINATOR_SERVER_MAX_REQUEST_BODY_SIZE
   # max_request_body_size: 64
 
-  # reject_client_prompt_ids rejects external text requests with HTTP 400 when
-  # the body includes prompt_token_ids, prompt_render_fingerprint,
-  # render_fingerprint, kv_transfer_params, or input_ids. When false (default),
-  # the coordinator strips these fields before pipeline steps run. Dedicated
-  # token routes keep client token IDs under both settings.
-  # env: COORDINATOR_SERVER_REJECT_CLIENT_PROMPT_IDS
-  # reject_client_prompt_ids: false
+  # body_fields_sanitization_policy controls how the coordinator handles
+  # caller-supplied router-owned body fields (prompt_token_ids,
+  # prompt_render_fingerprint, render_fingerprint, kv_transfer_params,
+  # ec_transfer_params, and input_ids):
+  #   - strip (default): strips these fields on external text routes and strips
+  #     kv_transfer_params and ec_transfer_params on token routes.
+  #   - reject: returns HTTP 400 on external text routes carrying any of these
+  #     fields, and strips transfer fields on token routes.
+  #   - trustCaller: preserves caller-supplied fields (use only behind a
+  #     trusted ingress component that sanitizes external client requests).
+  # env: COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY
+  # body_fields_sanitization_policy: strip
 
 # ---------------------------------------------------------------------------
 # gateway: outbound HTTP client used by encode/prefill/decode to reach the

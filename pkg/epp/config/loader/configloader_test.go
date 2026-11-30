@@ -710,42 +710,48 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			},
 		},
 		{
-			name:       "Success - rejectClientPromptIDs and trustCallerFields default off",
+			name:       "Success - bodyFieldsSanitizationPolicy defaults to strip",
 			configText: successSchedulerConfigText,
 			wantErr:    false,
 			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
 				require.NotNil(t, rawCfg.RequestHandler)
-				require.False(t, rawCfg.RequestHandler.RejectClientPromptIDs)
-				require.False(t, rawCfg.RequestHandler.TrustCallerFields)
-				require.False(t, cfg.RejectClientPromptIDs)
-				require.False(t, cfg.TrustCallerFields)
+				require.Empty(t, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
 			},
 		},
 		{
-			name:       "Success - rejectClientPromptIDs enabled",
-			configText: successSchedulerConfigText + "\nrequestHandler:\n  rejectClientPromptIDs: true\n",
+			name:       "Success - bodyFieldsSanitizationPolicy strip",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: strip\n",
 			wantErr:    false,
 			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
 				require.NotNil(t, rawCfg.RequestHandler)
-				require.True(t, rawCfg.RequestHandler.RejectClientPromptIDs)
-				require.True(t, cfg.RejectClientPromptIDs)
-				require.False(t, cfg.TrustCallerFields)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyStrip, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
 			},
 		},
 		{
-			name:       "Success - trustCallerFields enabled",
-			configText: successSchedulerConfigText + "\nrequestHandler:\n  trustCallerFields: true\n",
+			name:       "Success - bodyFieldsSanitizationPolicy reject",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: reject\n",
 			wantErr:    false,
 			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
 				require.NotNil(t, rawCfg.RequestHandler)
-				require.True(t, rawCfg.RequestHandler.TrustCallerFields)
-				require.True(t, cfg.TrustCallerFields)
-				require.False(t, cfg.RejectClientPromptIDs)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyReject, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyReject, cfg.BodyFieldsSanitizationPolicy)
 			},
 		},
 		{
-			name:       "Error - trustCallerFields and rejectClientPromptIDs mutually exclusive",
-			configText: successSchedulerConfigText + "\nrequestHandler:\n  trustCallerFields: true\n  rejectClientPromptIDs: true\n",
+			name:       "Success - bodyFieldsSanitizationPolicy trustCaller",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: trustCaller\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyTrustCaller, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyTrustCaller, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Error - invalid bodyFieldsSanitizationPolicy",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: allow\n",
 			wantErr:    true,
 		},
 		{

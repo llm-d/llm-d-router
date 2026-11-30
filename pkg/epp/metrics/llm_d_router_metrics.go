@@ -82,10 +82,10 @@ var (
 		append(append([]string{}, requestLabelsWithAPISurface...), "outcome", "reason"),
 	)
 
-	llmdPromptIDsSanitizedTotal = prometheus.NewCounterVec(
+	llmdBodyFieldsSanitizedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "prompt_ids_sanitized_total",
+			Name:      "body_fields_sanitized_total",
 			Help:      metricsutil.HelpMsgWithStability("Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.", compbasemetrics.ALPHA),
 		},
 		[]string{"component", "route", "action"},

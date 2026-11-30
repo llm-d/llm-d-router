@@ -26,6 +26,7 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -35,7 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-const promptIDsSanitizedMetric = "llm_d_coordinator_prompt_ids_sanitized_total"
+const bodyFieldsSanitizedMetric = "llm_d_coordinator_body_fields_sanitized_total"
 
 func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 	cases := []struct {
@@ -87,7 +88,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 				require.NotContains(t, line, "secret-fp-2", "client field values must not reach logs")
 			}
 
-			got := promtestutil.ToFloat64(mustCounter(t, reg, promptIDsSanitizedMetric, map[string]string{
+			got := promtestutil.ToFloat64(mustCounter(t, reg, bodyFieldsSanitizedMetric, map[string]string{
 				"component": metricsutil.SanitizeComponentCoordinator,
 				"route":     tc.wantRoute,
 				"action":    metricsutil.SanitizeActionStripped,
@@ -95,10 +96,10 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 			require.InDelta(t, 1.0, got, 1e-9)
 		})
 
-		t.Run(tc.name+"/rejects with 400 when reject_client_prompt_ids is true", func(t *testing.T) {
+		t.Run(tc.name+"/rejects with 400 when policy is reject", func(t *testing.T) {
 			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 			step := &capturingStep{}
-			srv, err := New(config.ServerConfig{RejectClientPromptIDs: true}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+			srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 			require.NoError(t, err)
 
 			raw := `{"model":"m",` + tc.baseField + `,"prompt_token_ids":[1,2,3]}`
@@ -109,20 +110,37 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 			require.Nil(t, step.captured, "rejected request must not reach pipeline")
 			require.Contains(t, rec.Body.String(), reqcommon.FieldPromptTokenIDs)
 
-			got := promtestutil.ToFloat64(mustCounter(t, reg, promptIDsSanitizedMetric, map[string]string{
+			got := promtestutil.ToFloat64(mustCounter(t, reg, bodyFieldsSanitizedMetric, map[string]string{
 				"component": metricsutil.SanitizeComponentCoordinator,
 				"route":     tc.wantRoute,
 				"action":    metricsutil.SanitizeActionRejected,
 			}))
 			require.InDelta(t, 1.0, got, 1e-9)
 		})
+
+		t.Run(tc.name+"/preserves fields when policy is trustCaller", func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+			step := &capturingStep{}
+			srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyTrustCaller}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+			require.NoError(t, err)
+
+			raw := `{"model":"m",` + tc.baseField + `,"prompt_token_ids":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true}}`
+			rec := httptest.NewRecorder()
+			srv.handleInference(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(raw)))
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.NotNil(t, step.captured)
+			require.Contains(t, step.captured.Body, reqcommon.FieldPromptTokenIDs)
+			require.Contains(t, step.captured.Body, reqcommon.FieldKVTransferParams)
+			require.Zero(t, seriesCount(t, reg, bodyFieldsSanitizedMetric))
+		})
 	}
 }
 
-func TestHandleInference_RejectClientPromptIDsAlsoRejectsKVTransferParams(t *testing.T) {
+func TestHandleInference_RejectPolicyAlsoRejectsKVTransferParams(t *testing.T) {
 	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 	step := &capturingStep{}
-	srv, err := New(config.ServerConfig{RejectClientPromptIDs: true}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 	require.NoError(t, err)
 
 	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}],"kv_transfer_params":{"do_remote_prefill":true}}`
@@ -131,7 +149,7 @@ func TestHandleInference_RejectClientPromptIDsAlsoRejectsKVTransferParams(t *tes
 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Nil(t, step.captured)
-	got := promtestutil.ToFloat64(mustCounter(t, reg, promptIDsSanitizedMetric, map[string]string{
+	got := promtestutil.ToFloat64(mustCounter(t, reg, bodyFieldsSanitizedMetric, map[string]string{
 		"component": metricsutil.SanitizeComponentCoordinator,
 		"route":     coordmetrics.RouteChatCompletions,
 		"action":    metricsutil.SanitizeActionRejected,
@@ -200,15 +218,14 @@ func TestHandleInference_PreservesClientTokensOnDedicatedTokenRoutes(t *testing.
 	}
 
 	for _, tc := range cases {
-		for _, strict := range []bool{false, true} {
-			mode := "strip"
-			if strict {
-				mode = "reject"
-			}
-			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+		for _, policy := range []configapiv1.BodyFieldsSanitizationPolicy{
+			configapiv1.BodyFieldsSanitizationPolicyStrip,
+			configapiv1.BodyFieldsSanitizationPolicyReject,
+		} {
+			t.Run(tc.name+"/"+string(policy), func(t *testing.T) {
 				reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 				step := &capturingStep{}
-				srv, err := New(config.ServerConfig{RejectClientPromptIDs: strict}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+				srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: policy}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 				require.NoError(t, err)
 
 				rec := httptest.NewRecorder()
@@ -218,7 +235,7 @@ func TestHandleInference_PreservesClientTokensOnDedicatedTokenRoutes(t *testing.
 				require.NotNil(t, step.captured)
 				require.Contains(t, step.captured.Body, tc.preservedField)
 				require.NotContains(t, step.captured.Body, reqcommon.FieldKVTransferParams, "kv_transfer_params is still dropped on token routes")
-				require.Zero(t, seriesCount(t, reg, promptIDsSanitizedMetric))
+				require.Zero(t, seriesCount(t, reg, bodyFieldsSanitizedMetric))
 			})
 		}
 	}
@@ -292,10 +309,10 @@ func TestHandleInference_DropsNestedTransferParams(t *testing.T) {
 	}
 }
 
-func TestHandleInference_RejectClientPromptIDsRejectsNestedKVTransferParams(t *testing.T) {
+func TestHandleInference_RejectPolicyRejectsNestedKVTransferParams(t *testing.T) {
 	metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 	step := &capturingStep{}
-	srv, err := New(config.ServerConfig{RejectClientPromptIDs: true}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 	require.NoError(t, err)
 
 	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}],"vllm_xargs":{"kv_transfer_params":{"do_remote_prefill":true}}}`
@@ -307,10 +324,10 @@ func TestHandleInference_RejectClientPromptIDsRejectsNestedKVTransferParams(t *t
 	require.Nil(t, step.captured)
 }
 
-func TestHandleInference_RejectClientPromptIDsRejectsECTransferParams(t *testing.T) {
+func TestHandleInference_RejectPolicyRejectsECTransferParams(t *testing.T) {
 	metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 	step := &capturingStep{}
-	srv, err := New(config.ServerConfig{RejectClientPromptIDs: true}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 	require.NoError(t, err)
 
 	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}],"ec_transfer_params":{"image":[]}}`
@@ -320,4 +337,10 @@ func TestHandleInference_RejectClientPromptIDsRejectsECTransferParams(t *testing
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), reqcommon.FieldECTransferParams)
 	require.Nil(t, step.captured)
+}
+
+func TestNew_RejectsInvalidBodyFieldsSanitizationPolicy(t *testing.T) {
+	_, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: "invalid"}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "bodyFieldsSanitizationPolicy")
 }

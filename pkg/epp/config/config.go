@@ -20,6 +20,7 @@ package config
 import (
 	"fmt"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -50,15 +51,10 @@ type Config struct {
 	// when true the EPP passes the client's input-control headers to the chosen
 	// endpoint (a multi-cluster hub's cluster EPPs).
 	ForwardInputControlHeaders bool
-	// RejectClientPromptIDs mirrors requestHandler.rejectClientPromptIDs: when
-	// true the director rejects external text-route requests that carry
-	// forbidden prompt-token, fingerprint, KV-transfer, or EC-transfer fields
-	// with 400.
-	RejectClientPromptIDs bool
-	// TrustCallerFields mirrors requestHandler.trustCallerFields: when true the
-	// director skips client field sanitization on text routes and token routes
-	// (for internal EPPs behind a trusted Coordinator).
-	TrustCallerFields bool
+	// BodyFieldsSanitizationPolicy mirrors
+	// requestHandler.bodyFieldsSanitizationPolicy: "strip" (default), "reject",
+	// or "trustCaller".
+	BodyFieldsSanitizationPolicy configapiv1.BodyFieldsSanitizationPolicy
 	// DataProducerPhases places the producers listed in
 	// requestHandler.dataProducers, keyed by plugin name, in
 	// DataProducerPhaseRequestHandling. Producers not listed are absent.

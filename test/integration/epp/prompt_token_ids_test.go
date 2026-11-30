@@ -104,7 +104,7 @@ schedulingProfiles:
       - pluginRef: kv-cache-utilization-scorer
 requestHandler:
   propagatePriority: true
-  trustCallerFields: true
+  bodyFieldsSanitizationPolicy: trustCaller
   parsers:
   - pluginRef: openai-parser
 dataLayer:
@@ -232,7 +232,7 @@ schedulingProfiles:
       - pluginRef: queue-scorer
       - pluginRef: kv-cache-utilization-scorer
 requestHandler:
-  trustCallerFields: true
+  bodyFieldsSanitizationPolicy: trustCaller
   parsers:
   - pluginRef: openai-parser
 dataLayer:
@@ -339,7 +339,7 @@ schedulingProfiles:
       - pluginRef: queue-scorer
       - pluginRef: kv-cache-utilization-scorer
 requestHandler:
-  trustCallerFields: true
+  bodyFieldsSanitizationPolicy: trustCaller
   parsers:
   - pluginRef: openai-parser
 dataLayer:
@@ -456,7 +456,7 @@ dataLayer:
 // boundary through the ext-proc stream. By default, EPP strips client-supplied
 // prompt token IDs, render fingerprints, and KV and EC transfer fields before
 // token-producer runs, so the request renders normally and the forwarded body
-// omits those fields. With rejectClientPromptIDs enabled, EPP rejects the
+// omits those fields. With bodyFieldsSanitizationPolicy set to reject, EPP rejects the
 // request with HTTP 400.
 func TestExternalTextRouteSanitization(t *testing.T) {
 	t.Run("default strips untrusted fields before token-producer", func(t *testing.T) {
@@ -529,7 +529,7 @@ dataLayer:
 			"token-producer must render after client kv_transfer_params.prompt_token_ids is stripped")
 	})
 
-	t.Run("rejectClientPromptIDs returns 400", func(t *testing.T) {
+	t.Run("bodyFieldsSanitizationPolicy reject returns 400", func(t *testing.T) {
 		recorder := &renderRecorder{}
 		renderSrv := httptest.NewServer(http.HandlerFunc(recorder.handle))
 		t.Cleanup(renderSrv.Close)
@@ -552,7 +552,7 @@ schedulingProfiles:
     plugins:
       - pluginRef: queue-scorer
 requestHandler:
-  rejectClientPromptIDs: true
+  bodyFieldsSanitizationPolicy: reject
   parsers:
   - pluginRef: openai-parser
 dataLayer:
