@@ -28,7 +28,6 @@ import (
 	"math"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/go-logr/logr"
@@ -92,10 +91,6 @@ const (
 	// allocates no more than a chunk needs; the buffer grows toward the frame cap
 	// only for a larger frame.
 	forceStreamFrameScanStartBytes = 4 << 10
-	// forceStreamFlushInterval is how long accumulated content shorter than
-	// forceStreamFrameBytes waits before it is sent. It is checked as each frame
-	// arrives, so content waits at most until the first frame after it.
-	forceStreamFlushInterval = time.Second
 )
 
 // errForceStreamCeiling marks a forced request aborted because its buffered
@@ -929,10 +924,10 @@ func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, r
 // incrementalReply sends a forced reply to the client in pieces as its frames
 // fold, as a buffered reply's body is cut into frames on the way to the client:
 // the content accumulates in the reassembler, as it does for buffered delivery,
-// and is sent once a frame of it (forceStreamFrameBytes) has accumulated, or
-// forceStreamFlushInterval after the oldest unsent content was folded. The
-// response commits with the first piece, so a reply that ends or fails before
-// then takes the buffered delivery's path, and every frame before the commit has
+// and is sent each time a frame of it (forceStreamFrameBytes) has accumulated,
+// and the rest once the stream ends (see finish). The response commits with the
+// first piece, so a reply that ends or fails before then, a reply shorter than a
+// frame among them, takes the buffered delivery's path, and every frame before the commit has
 // passed the error and lossy checks buffered delivery applies. A committed reply
 // carries no Content-Length.
 type incrementalReply struct {
@@ -941,32 +936,18 @@ type incrementalReply struct {
 	upstreamHeader http.Header
 	stream         *replyStream
 	committed      bool
-	// pendingSince is when the oldest unsent content was folded; zero when none
-	// is pending.
-	pendingSince time.Time
 }
 
 func newIncrementalReply(w http.ResponseWriter, upstreamHeader http.Header, r *sseReassembler) *incrementalReply {
 	return &incrementalReply{w: w, rc: http.NewResponseController(w), upstreamHeader: upstreamHeader, stream: newReplyStream(r)}
 }
 
-// flush sends the folded content once a frame of it has accumulated or the
-// oldest of it has waited forceStreamFlushInterval; with no content folded since
-// the last send it sends nothing.
+// flush sends the folded content once a frame of it has accumulated.
 func (ir *incrementalReply) flush() error {
-	pending := ir.stream.pendingBytes()
-	if pending == 0 {
-		return nil
-	}
-	now := time.Now()
-	if ir.pendingSince.IsZero() {
-		ir.pendingSince = now
-	}
-	if pending < forceStreamFrameBytes && now.Sub(ir.pendingSince) < forceStreamFlushInterval {
+	if ir.stream.pendingBytes() < forceStreamFrameBytes {
 		return nil
 	}
 	ir.stream.drain(false)
-	ir.pendingSince = time.Time{}
 	return ir.write()
 }
 

@@ -220,9 +220,9 @@ pipeline:
   # buffered (default) holds the whole reply and writes it once the
   # upstream stream ends, with its Content-Length. incremental holds at
   # most one frame of it: the reply's content accumulates as the stream
-  # folds and is sent, without a Content-Length, once 16KiB of it (one
-  # HTTP/2 DATA frame) has accumulated or 1s after the oldest unsent
-  # content was folded. The response commits with the first piece sent.
+  # folds and is sent, without a Content-Length, each time 16KiB of it (one
+  # HTTP/2 DATA frame) has accumulated, and the rest when the stream ends.
+  # The response commits with the first piece sent.
   # Before that a fault falls back or forwards the upstream error as
   # buffered does; after it the connection is aborted and the request is
   # counted error_after_commit. A reply that ends before its first piece,

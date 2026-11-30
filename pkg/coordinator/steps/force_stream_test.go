@@ -31,7 +31,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -3648,7 +3647,7 @@ func TestForceStreamDelivery_SameReplyBeforeCommit(t *testing.T) {
 			result: coordmetrics.ForceStreamResultForced,
 		},
 		{
-			// Less than a frame of content, folded within the flush interval.
+			// Less than a frame of content, so it is sent when the stream ends.
 			name: "short_reply",
 			path: reqcommon.PathChatCompletions,
 			body: deliveryChatBody,
@@ -3940,49 +3939,17 @@ func TestForceStreamIncremental_FrameLargerThanHold(t *testing.T) {
 // TestIncrementalReply_SendsWhenFrameFills verifies content shorter than a frame
 // waits, and is sent once a frame of it has accumulated.
 func TestIncrementalReply_SendsWhenFrameFills(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		recorder := httptest.NewRecorder()
-		r := newSSEReassembler(sseShapeChat, 1)
-		reply := newIncrementalReply(recorder, http.Header{}, r)
-		half := strings.Repeat("x", forceStreamFrameBytes/2)
+	recorder := httptest.NewRecorder()
+	r := newSSEReassembler(sseShapeChat, 1)
+	reply := newIncrementalReply(recorder, http.Header{}, r)
+	half := strings.Repeat("x", forceStreamFrameBytes/2)
 
-		r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
-		require.NoError(t, reply.flush())
-		require.False(t, reply.committed, "half a frame waits")
+	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
+	require.NoError(t, reply.flush())
+	require.False(t, reply.committed, "half a frame waits")
 
-		r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
-		require.NoError(t, reply.flush())
-		require.True(t, reply.committed, "a full frame is sent")
-		require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"`+half+half, recorder.Body.String())
-	})
-}
-
-// TestIncrementalReply_SendsAfterFlushInterval verifies content shorter than a
-// frame is sent at the first frame after it has waited the flush interval, and
-// that a frame adding no content sends nothing.
-func TestIncrementalReply_SendsAfterFlushInterval(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		recorder := httptest.NewRecorder()
-		r := newSSEReassembler(sseShapeChat, 1)
-		reply := newIncrementalReply(recorder, http.Header{}, r)
-
-		r.add(frame(t, `{"choices":[{"index":0,"delta":{"content":"Hello"}}]}`))
-		require.NoError(t, reply.flush())
-		time.Sleep(forceStreamFlushInterval / 2)
-		r.add(frame(t, `{"choices":[{"index":0,"delta":{"content":" big"}}]}`))
-		require.NoError(t, reply.flush())
-		require.False(t, reply.committed, "the oldest content has waited less than the interval")
-
-		time.Sleep(forceStreamFlushInterval / 2)
-		r.add(frame(t, `{"choices":[{"index":0,"delta":{"content":" world"}}]}`))
-		require.NoError(t, reply.flush())
-		require.True(t, reply.committed, "the oldest content has waited the interval")
-		sent := `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hello big world`
-		require.Equal(t, sent, recorder.Body.String())
-
-		time.Sleep(2 * forceStreamFlushInterval)
-		r.add(frame(t, `{"choices":[],"usage":{"prompt_tokens":1}}`))
-		require.NoError(t, reply.flush())
-		require.Equal(t, sent, recorder.Body.String(), "a frame with no content sends nothing")
-	})
+	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
+	require.NoError(t, reply.flush())
+	require.True(t, reply.committed, "a full frame is sent")
+	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"`+half+half, recorder.Body.String())
 }
