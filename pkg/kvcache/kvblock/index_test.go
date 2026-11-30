@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -34,7 +35,7 @@ import (
 
 // testCommonIndexBehavior runs a comprehensive test suite for any Index implementation.
 // indexFactory should return a fresh index instance for each test to ensure test isolation.
-func testCommonIndexBehavior(t *testing.T, indexFactory func(t *testing.T) Index) {
+func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) {
 	t.Helper()
 	logger := logging.NewTestLogger().V(logging.DEBUG)
 	ctx := log.IntoContext(t.Context(), logger)
@@ -727,12 +728,23 @@ func testStressConcurrentEvictDuringLookup(t *testing.T, ctx context.Context, in
 	require.NoError(t, err)
 }
 
-// testStressHighCardinality exercises 1000+ unique keys with 100+ goroutines
-// performing Add, Lookup, and Evict simultaneously.
+// testStressHighCardinality runs a small high cardinality workload that is cheap
+// enough for -race on every backend.
 func testStressHighCardinality(t *testing.T, ctx context.Context, index Index) {
 	t.Helper()
-	const numKeys = 1000
-	const numGoroutines = 120
+	requestKeys, err := runHighCardinalityWorkload(ctx, index, 100, 24)
+	require.NoError(t, err)
+
+	podsPerKey, err := index.Lookup(ctx, requestKeys[:10], sets.Set[string]{})
+	require.NoError(t, err)
+	assert.NotNil(t, podsPerKey)
+}
+
+// runHighCardinalityWorkload performs concurrent Add, Lookup and Evict calls,
+// numKeys per goroutine, and returns the request keys it used. Goroutines share
+// pod names so that Evict removes entries other goroutines added.
+func runHighCardinalityWorkload(ctx context.Context, index Index, numKeys, numGoroutines int) ([]BlockHash, error) {
+	const numPods = 4
 
 	requestKeys := make([]BlockHash, numKeys)
 	engineKeys := make([]BlockHash, numKeys)
@@ -741,49 +753,34 @@ func testStressHighCardinality(t *testing.T, ctx context.Context, index Index) {
 		engineKeys[i] = BlockHash(uint64(2000000) + uint64(i))  //#nosec G115 -- test data, i is small
 	}
 
-	var wg sync.WaitGroup
-	errChan := make(chan error, numGoroutines*100)
+	var g errgroup.Group
 
-	for goroutine := range numGoroutines {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+	for id := range numGoroutines {
+		g.Go(func() error {
+			entry := PodEntry{PodIdentifier: fmt.Sprintf("hc-%d", id%numPods), DeviceTier: "gpu"}
 			for i := range numKeys {
 				k := (id*7 + i) % numKeys // spread access across keys
+				var err error
 				switch i % 3 {
 				case 0:
-					entry := PodEntry{PodIdentifier: fmt.Sprintf("hc-%d", id), DeviceTier: "gpu"}
-					if err := index.Add(ctx, []BlockHash{engineKeys[k]}, []BlockHash{requestKeys[k]}, []PodEntry{entry}); err != nil {
-						errChan <- err
-						return
-					}
+					err = index.Add(ctx, []BlockHash{engineKeys[k]}, []BlockHash{requestKeys[k]}, []PodEntry{entry})
 				case 1:
-					if _, err := index.Lookup(ctx, []BlockHash{requestKeys[k]}, sets.Set[string]{}); err != nil {
-						errChan <- err
-						return
-					}
+					_, err = index.Lookup(ctx, []BlockHash{requestKeys[k]}, sets.Set[string]{})
 				case 2:
-					entry := PodEntry{PodIdentifier: fmt.Sprintf("hc-%d", id), DeviceTier: "gpu"}
-					if err := index.Evict(ctx, EngineKey, []BlockHash{engineKeys[k]}, []PodEntry{entry}); err != nil {
-						errChan <- err
-						return
-					}
+					err = index.Evict(ctx, EngineKey, []BlockHash{engineKeys[k]}, []PodEntry{entry})
+				}
+				if err != nil {
+					return err
 				}
 			}
-		}(goroutine)
+			return nil
+		})
 	}
 
-	wg.Wait()
-	close(errChan)
-	for err := range errChan {
-		require.NoError(t, err)
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
-
-	// Verify index is still consistent: lookup a sample of keys.
-	sample := requestKeys[:10]
-	podsPerKey, err := index.Lookup(ctx, sample, sets.Set[string]{})
-	require.NoError(t, err)
-	assert.NotNil(t, podsPerKey)
+	return requestKeys, nil
 }
 
 // testAddMappingOneToOne verifies 1:1 mapping when len(engineKeys) == len(requestKeys).

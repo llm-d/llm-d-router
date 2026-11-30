@@ -40,9 +40,6 @@ const (
 	// --- Internal Keys (for Legacy/Gauge Usage) ---
 	KVCacheUsagePercentKey = "KVCacheUsagePercent"
 	WaitingQueueSizeKey    = "WaitingQueueSize"
-	// DeferredQueueSizeKey is published for engine configs with a
-	// deferredRequestsSpec.
-	DeferredQueueSizeKey   = "DeferredQueueSize"
 	RunningRequestsSizeKey = "RunningRequestsSize"
 	ActiveModelsKey        = "ActiveModels"
 	WaitingModelsKey       = "WaitingModels"
@@ -101,7 +98,7 @@ func (ext *Extractor) Produces() map[fwkplugin.DataKey]any {
 	produced := map[fwkplugin.DataKey]any{
 		attrmetrics.ScalarMetricDataKey(KVCacheUsagePercentKey):      attrmetrics.ScalarMetricValue(0),
 		attrmetrics.ScalarMetricDataKey(WaitingQueueSizeKey):         attrmetrics.ScalarMetricValue(0),
-		attrmetrics.ScalarMetricDataKey(DeferredQueueSizeKey):        attrmetrics.ScalarMetricValue(0),
+		attrmetrics.DeferredQueueSizeDataKey:                         attrmetrics.ScalarMetricValue(0),
 		attrmetrics.ScalarMetricDataKey(RunningRequestsSizeKey):      attrmetrics.ScalarMetricValue(0),
 		fwkplugin.NewDataKey(ActiveModelsKey, MetricsExtractorType):  map[string]int{},
 		fwkplugin.NewDataKey(WaitingModelsKey, MetricsExtractorType): map[string]int{},
@@ -170,7 +167,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 						trace.Info("Deferred queue series not reported", "reason", err.Error())
 					}
 				}
-				putBuiltinScalarAttribute(ep, mapping, DeferredQueueSizeKey, deferredValue)
+				putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
 			}
 			updated = true
 		}

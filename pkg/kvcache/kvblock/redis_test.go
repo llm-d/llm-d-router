@@ -34,7 +34,7 @@ import (
 )
 
 // createRedisIndexForTesting creates a new RedisIndex with a mock Redis server for testing.
-func createRedisIndexForTesting(t *testing.T) Index {
+func createRedisIndexForTesting(t testing.TB) Index {
 	t.Helper()
 	server, err := miniredis.Run()
 	require.NoError(t, err)

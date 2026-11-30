@@ -24,7 +24,7 @@ The current total number of requests in the queue.
 | Model server | Metric |
 | --- | --- |
 | vLLM | `vllm:num_requests_waiting` |
-| SGLang | `sglang:num_queue_reqs` |
+| SGLang | `sglang:num_queue_reqs{priority=""}` |
 | ATOM | `atom:requests_waiting` |
 | Triton TensorRT-LLM | `nv_trt_llm_request_metrics{request_type=waiting}` |
 | trtllm-serve | `trtllm_num_requests_waiting` |
@@ -39,7 +39,7 @@ The current total number of requests actively being served on the model server.
 | Model server | Metric |
 | --- | --- |
 | vLLM | `vllm:num_requests_running` |
-| SGLang | `sglang:num_running_reqs` |
+| SGLang | `sglang:num_running_reqs{priority=""}` |
 | ATOM | `atom:requests_running` |
 | Triton TensorRT-LLM | `nv_trt_llm_request_metrics{request_type=scheduled}` |
 | trtllm-serve | `trtllm_num_requests_running` |
