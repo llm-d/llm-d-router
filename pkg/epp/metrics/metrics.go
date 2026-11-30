@@ -84,6 +84,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
+		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
 		metrics.Registry.MustRegister(llmdResponseSizes)
@@ -155,6 +156,7 @@ func Reset() {
 	llmdFairnessIDResolvedCounter.Reset()
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
+	llmdBodyFieldsSanitizedTotal.Reset()
 	llmdRequestLatencies.Reset()
 	llmdRequestSizes.Reset()
 	llmdResponseSizes.Reset()
@@ -262,6 +264,12 @@ func RecordRequestOutcome(modelName, targetModelName string, apiSurface reqcommo
 	modelName, targetModelName = boundModels(modelName, targetModelName)
 	fairnessID = boundFairnessID(fairnessID)
 	llmdRequestOutcomeCounter.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), outcome, reason).Inc()
+}
+
+// RecordBodyFieldsSanitized increments body_fields_sanitized_total when EPP
+// strips or rejects forbidden client-supplied fields on an external text route.
+func RecordBodyFieldsSanitized(route, action string) {
+	llmdBodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentEPP, route, action).Inc()
 }
 
 // RecordRequestSizes records the request sizes.

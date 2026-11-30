@@ -372,6 +372,24 @@ func (dle DataLayerExtractor) String() string {
 	return fmt.Sprintf("{PluginRef: %s}", dle.PluginRef)
 }
 
+// BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
+// fields are handled on incoming requests.
+// +kubebuilder:validation:Enum=strip;reject;trustCaller
+type BodyFieldsSanitizationPolicy string
+
+const (
+	// BodyFieldsSanitizationPolicyStrip removes caller-supplied router-owned
+	// body fields (default).
+	BodyFieldsSanitizationPolicyStrip BodyFieldsSanitizationPolicy = "strip"
+	// BodyFieldsSanitizationPolicyReject rejects external text-route requests
+	// carrying caller-supplied router-owned body fields with 400 Bad Request,
+	// and strips transfer fields on other non-render routes.
+	BodyFieldsSanitizationPolicyReject BodyFieldsSanitizationPolicy = "reject"
+	// BodyFieldsSanitizationPolicyTrustCaller preserves caller-supplied fields
+	// when a trusted ingress sits in front of the component.
+	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
+)
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -412,6 +430,21 @@ type RequestHandlerConfig struct {
 	// hub, whose endpoints are cluster EPPs that apply those headers themselves.
 	// It is off by default: a model server has no use for them.
 	ForwardInputControlHeaders bool `json:"forwardInputControlHeaders,omitempty"`
+
+	// +optional
+	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
+	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	//
+	// - "strip" (default): removes those fields on external text routes and
+	//   removes kv_transfer_params and ec_transfer_params on non-render routes.
+	// - "reject": rejects external text-route requests carrying any of those
+	//   fields with 400 Bad Request, and strips transfer fields on other
+	//   non-render routes.
+	// - "trustCaller": preserves caller-supplied fields. Enable this only when a
+	//   trusted ingress component such as the Coordinator sits in front of the
+	//   EPP and sanitizes external client requests.
+	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 
 	// +optional
 	// DataProducers lists DataProducer plugins that run during request
@@ -457,6 +490,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.ForwardInputControlHeaders {
 		parts = append(parts, "ForwardInputControlHeaders: true")
+	}
+	if rhc.BodyFieldsSanitizationPolicy != "" {
+		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
 	}
 	if len(rhc.DataProducers) > 0 {
 		producerStrs := make([]string, len(rhc.DataProducers))

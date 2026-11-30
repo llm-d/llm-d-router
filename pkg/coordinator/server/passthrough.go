@@ -49,9 +49,10 @@ import (
 // coordinator-owned headers are stripped from the request and the response,
 // as on the registered paths.
 type passthroughHandler struct {
-	gatewayURL         *url.URL
-	transport          http.RoundTripper
-	maxRequestBodySize int64
+	gatewayURL          *url.URL
+	transport           http.RoundTripper
+	maxRequestBodySize  int64
+	markUnsanitizedBody bool
 }
 
 // newPassthroughHandler resolves and validates the gateway target once, at
@@ -59,7 +60,7 @@ type passthroughHandler struct {
 // than the first passthrough request. maxRequestBodySize is the same MB
 // bound New() applies to /v1/chat/completions et al; the passthrough enforces
 // it via http.MaxBytesReader so unregistered paths cannot bypass the cap.
-func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64) (*passthroughHandler, error) {
+func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, markUnsanitizedBody bool) (*passthroughHandler, error) {
 	if gwClient == nil {
 		return nil, errors.New("server: gateway client is required")
 	}
@@ -71,9 +72,10 @@ func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64) (
 		return nil, fmt.Errorf("server: gateway URL %q is missing a host", gwClient.BaseURL())
 	}
 	return &passthroughHandler{
-		gatewayURL:         gatewayURL,
-		transport:          gwClient.Transport(),
-		maxRequestBodySize: maxRequestBodySize,
+		gatewayURL:          gatewayURL,
+		transport:           gwClient.Transport(),
+		maxRequestBodySize:  maxRequestBodySize,
+		markUnsanitizedBody: markUnsanitizedBody,
 	}, nil
 }
 
@@ -95,7 +97,7 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
-	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID)
+	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, h.markUnsanitizedBody)
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
@@ -114,7 +116,7 @@ var forwardedHeaderKeys = []struct {
 // request id. Transport errors return 502; a failure after the upstream
 // response has started can only surface through ErrorLog, so it is wired to
 // the request-scoped logger.
-func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string) *httputil.ReverseProxy {
+func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string, markUnsanitizedBody bool) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			nominated := pipeline.ConnectionTokens(pr.In.Header)
@@ -147,6 +149,9 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
 			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
+			if markUnsanitizedBody {
+				pr.Out.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
+			}
 		},
 		// A plugin on the decode profile can stamp coordinator-owned headers on
 		// the response.
