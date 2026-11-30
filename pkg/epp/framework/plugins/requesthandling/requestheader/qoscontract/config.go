@@ -179,6 +179,9 @@ func validateTeam(t *TeamConfig, classes map[string]struct{}, defaultWindow time
 		return fmt.Errorf("rateWindow must be > 0, got %s", t.RateWindow.Duration)
 	}
 	if t.MaxReqsPerSec == 0 {
+		if t.RateWindow != nil {
+			return errors.New("rateWindow requires maxReqsPerSec")
+		}
 		return nil
 	}
 	window, limit := rateLimit(*t, defaultWindow)

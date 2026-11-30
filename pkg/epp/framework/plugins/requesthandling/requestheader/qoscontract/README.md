@@ -104,7 +104,7 @@ plugins:
 | `teams[].maxOutputTokens` | `0` | Output cap above which a request moves one class down, and the default reservation. A request without an output cap is not checked against it. `0` is unlimited. |
 | `teams[].dailyTokens` | `0` | Committed weighted-token budget per UTC day. `0` is unlimited. |
 | `teams[].maxReqsPerSec` | `0` | Committed request rate: at most `floor(maxReqsPerSec * rateWindow)` requests within the contract in any sliding `rateWindow`, which must be at least `1`. `0` is unlimited. |
-| `teams[].rateWindow` | plugin `rateWindow` | Sliding window for this team's `maxReqsPerSec`. A longer window allows larger bursts at the same average rate. |
+| `teams[].rateWindow` | plugin `rateWindow` | Sliding window for this team's `maxReqsPerSec`, which it requires. A longer window allows larger bursts at the same average rate. |
 
 Configure a flow-control priority band for each class priority, or rely on dynamic band provisioning from the default band templates.
 

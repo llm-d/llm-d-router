@@ -172,6 +172,7 @@ func TestFactory_InvalidConfig(t *testing.T) {
 		"rate above window cap":     `{"rateWindow":"1h","classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxReqsPerSec":1000}]}`,
 		"zero plugin rate window":   `{"rateWindow":"0s","classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"}}`,
 		"zero team rate window":     `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxReqsPerSec":1,"rateWindow":"0s"}]}`,
+		"rate window without rate":  `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","rateWindow":"60s"}]}`,
 		"bad rate window":           `{"rateWindow":"soon","classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"}}`,
 		"default team rate":         `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a","maxReqsPerSec":0.5}}`,
 	}
