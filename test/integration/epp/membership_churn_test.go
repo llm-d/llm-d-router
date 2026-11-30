@@ -60,13 +60,18 @@ func setupChurnHarness(t *testing.T) *eppharness.TestHarness {
 }
 
 // routeThrough sends requests until settled holds, then for churnWindow more,
-// and returns the count per address; each must go to an address in allowed.
-func routeThrough(t *testing.T, h *eppharness.TestHarness, settled func() bool, allowed ...string) map[string]int {
+// and returns the count per address. A request sent before settled holds must
+// go to an address in during, and a request sent after it to an address in after.
+func routeThrough(t *testing.T, h *eppharness.TestHarness, settled func() bool, during, after []string) map[string]int {
 	t.Helper()
 	routed := map[string]int{}
 	start := time.Now()
 	var settledAt time.Time
 	for settledAt.IsZero() || time.Since(settledAt) < churnWindow {
+		allowed := during
+		if !settledAt.IsZero() {
+			allowed = after
+		}
 		endpoint := routeAndRespond(t, h, respondOK)
 		require.Contains(t, allowed, endpoint, "request routed outside the pool members")
 		routed[endpoint]++
@@ -105,8 +110,9 @@ func datastoreHolds(h *eppharness.TestHarness, addrs ...string) func() bool {
 func TestMembershipChurn_ScaleUp(t *testing.T) {
 	h := setupChurnHarness(t)
 
+	both := []string{churnFirstAddr, churnSecondAddr}
 	h.WithPods([]eppharness.PodState{eppharness.P(1, 0, 0, modelMyModelTarget)})
-	routed := routeThrough(t, h, datastoreHolds(h, churnFirstAddr, churnSecondAddr), churnFirstAddr, churnSecondAddr)
+	routed := routeThrough(t, h, datastoreHolds(h, churnFirstAddr, churnSecondAddr), both, both)
 	assert.Positive(t, routed[churnSecondAddr], "the added Pod received no requests")
 }
 
@@ -125,7 +131,8 @@ func TestMembershipChurn_LabelOutsideSelector(t *testing.T) {
 		pods := h.Datastore.PodList(datastore.AllPodsPredicate)
 		return len(pods) == 1 && pods[0].GetMetadata().Labels["version"] == "v2"
 	}
-	routeThrough(t, h, relabeled, churnFirstAddr)
+	only := []string{churnFirstAddr}
+	routeThrough(t, h, relabeled, only, only)
 }
 
 // TestMembershipChurn_Replace adds a replacement Pod, then deletes the original;
@@ -133,13 +140,12 @@ func TestMembershipChurn_LabelOutsideSelector(t *testing.T) {
 func TestMembershipChurn_Replace(t *testing.T) {
 	h := setupChurnHarness(t)
 
+	both := []string{churnFirstAddr, churnSecondAddr}
 	h.WithPods([]eppharness.PodState{eppharness.P(1, 0, 0, modelMyModelTarget)})
-	routeThrough(t, h, datastoreHolds(h, churnFirstAddr, churnSecondAddr), churnFirstAddr, churnSecondAddr)
+	routeThrough(t, h, datastoreHolds(h, churnFirstAddr, churnSecondAddr), both, both)
 
 	original := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: h.Namespace, Name: "pod-0"}}
 	require.NoError(t, eppharness.K8sClient().Delete(t.Context(), original, client.GracePeriodSeconds(0)))
-	routeThrough(t, h, datastoreHolds(h, churnSecondAddr), churnFirstAddr, churnSecondAddr)
-
-	routed := routeThrough(t, h, func() bool { return true }, churnSecondAddr)
-	assert.Positive(t, routed[churnSecondAddr])
+	routed := routeThrough(t, h, datastoreHolds(h, churnSecondAddr), both, []string{churnSecondAddr})
+	assert.Positive(t, routed[churnSecondAddr], "the replacement Pod received no requests after the original left")
 }
