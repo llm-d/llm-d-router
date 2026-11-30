@@ -36,8 +36,8 @@ type EntryRef struct {
 	TierOrdinal uint32
 }
 
-// WalkEntry is the decoded walk payload: one (pod ordinal, tier ordinal,
-// speculative) triple per (pod, tier) pair a key holds. The ordinals are the
+// WalkEntry is the decoded walk payload: one entry per distinct
+// (pod ordinal, tier ordinal, speculative) triple a key holds. The ordinals are the
 // index's EntryRef ordinals; Speculative marks an entry stored without
 // engine confirmation. The reserved ordinal math.MaxUint32 never appears as
 // a TierOrdinal: no interner assigns it, and consumers reserve it for the
@@ -57,9 +57,10 @@ const ReservedTierOrdinal = math.MaxUint32
 // ordinal assignment for pod identifiers and device tiers. A consumer uses
 // it to move string-keyed request state into ordinal space once per request
 // (a pod filter, configured tier weights), and to resolve ordinals back to
-// names when materializing string-keyed results. Every KeyWalker also
-// implements OrdinalResolver: the walk payload carries ordinals, so a
-// consumer must be able to interpret them.
+// names when materializing string-keyed results. The walk payload carries
+// ordinals, so a consumer that walks needs a resolver to interpret them; the
+// kvcache matcher walks only indexes that carry both capabilities and falls
+// back to materialized lookup when a walker lacks the resolver.
 //
 // An ordinal's meaning never changes over the index lifetime (see EntryRef),
 // so a name resolved at the start of a request still names the same ordinal
@@ -80,29 +81,6 @@ type OrdinalResolver interface {
 	TierName(ordinal uint32) (string, bool)
 }
 
-// resolverForwarder forwards ordinal resolution to a wrapped index, so a
-// decorator that carries the wrapped KeyWalker inherits the OrdinalResolver
-// methods by embedding instead of restating them.
-type resolverForwarder struct {
-	resolver OrdinalResolver
-}
-
-func (f resolverForwarder) PodOrdinal(name string) (uint32, bool) {
-	return f.resolver.PodOrdinal(name)
-}
-
-func (f resolverForwarder) PodName(ordinal uint32) (string, bool) {
-	return f.resolver.PodName(ordinal)
-}
-
-func (f resolverForwarder) TierOrdinal(name string) (uint32, bool) {
-	return f.resolver.TierOrdinal(name)
-}
-
-func (f resolverForwarder) TierName(ordinal uint32) (string, bool) {
-	return f.resolver.TierName(ordinal)
-}
-
 // KeyWalker is an optional Index capability: visit requestKeys in input
 // order without materializing per-key entry slices.
 //
@@ -114,8 +92,8 @@ func (f resolverForwarder) TierName(ordinal uint32) (string, bool) {
 //   - found reports whether the index held a generation of the key when the
 //     position was looked up. A miss is visited with found=false and no
 //     entries; the walk continues.
-//   - entries is every unfiltered (pod, tier) pair in that generation, one
-//     WalkEntry each, in an order the consumer must not rely on. It is
+//   - entries is one WalkEntry per distinct (pod, tier, speculative)
+//     triple in that generation, in an order the consumer must not rely on. It is
 //     borrowed: read-only and valid only until visit returns, after which
 //     the index may reorder or overwrite its backing array. Consumers copy
 //     what they keep.
@@ -192,8 +170,8 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 
 // visitEntries materializes the cache's entries as WalkEntries, one per
 // distinct (pod, tier, speculative) triple, and hands them to visit under
-// the cache's lock. Duplicate triples (the same pod and tier under different
-// groups) fold to one entry: the walk payload is per (pod, tier) pair.
+// the cache's lock. Duplicate triples (the same pod, tier, and speculative
+// flag under different groups) fold to one entry.
 // Duplicates can only coexist when entries differ in their group fields, so
 // the duplicate scan runs only while the cache holds such an entry; the
 // grouped flag is recomputed on the first visit after a mutation.

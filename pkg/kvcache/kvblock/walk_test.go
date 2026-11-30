@@ -370,6 +370,34 @@ func TestWalkKeysOrdinalsAreStable(t *testing.T) {
 // nonWalkerIndex is an Index without the walk capability.
 type nonWalkerIndex struct{ Index }
 
+// resolverlessWalker is an Index with the walk capability but no ordinal
+// resolution: a third-party backend shape the decorators must not paper
+// over with a nil resolver.
+type resolverlessWalker struct {
+	Index
+	KeyWalker
+}
+
+// TestDecoratedWalkerWithoutResolver pins the decorators' capability
+// exactness: a walker without a resolver must not advertise one, so the
+// matcher falls back to materialized lookup instead of walking against a
+// nil resolver and panicking on the first resolution.
+func TestDecoratedWalkerWithoutResolver(t *testing.T) {
+	var next Index = resolverlessWalker{}
+	for name, wrap := range map[string]func(Index) Index{
+		"instrumented": NewInstrumentedIndex,
+		"traced":       NewTracedIndex,
+	} {
+		t.Run(name, func(t *testing.T) {
+			wrapped := wrap(next)
+			_, ok := wrapped.(KeyWalker)
+			require.True(t, ok, "the wrapper keeps the walk capability")
+			_, ok = wrapped.(OrdinalResolver)
+			require.False(t, ok, "a walker without a resolver must not advertise one")
+		})
+	}
+}
+
 func TestWalkCapabilityThroughDecorators(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	index, err := NewInMemoryIndex(nil)
