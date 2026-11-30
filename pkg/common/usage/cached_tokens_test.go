@@ -564,8 +564,8 @@ func TestSetCachedTokens_MatchingStringCountStays(t *testing.T) {
 		reqcommon.FieldPromptTokens:        float64(64),
 		reqcommon.FieldPromptTokensDetails: map[string]any{reqcommon.FieldCachedTokens: "49"},
 	}
-	if setCachedTokens(block, 49) {
-		t.Error("setCachedTokens rewrote a count that already matches")
+	if SetCachedTokens(block, 49) {
+		t.Error("SetCachedTokens rewrote a count that already matches")
 	}
 	if got := block[reqcommon.FieldPromptTokensDetails].(map[string]any)[reqcommon.FieldCachedTokens]; got != "49" {
 		t.Errorf("cached_tokens = %v, want the server's original string \"49\"", got)
