@@ -576,7 +576,8 @@ on the syncer and is not reported.
 
 These metrics belong to `endpoint-health-filter`. They are registered when the filter is configured
 and updated when the filter observes a change in an endpoint's health. The `reason` label is
-`poll` for failing metric polls and `response` for consecutive failed responses.
+`poll` for failing metric polls, `response` for consecutive failed responses, and `stall` for an
+endpoint that returned no response body bytes while requests waited on it.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
