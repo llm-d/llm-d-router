@@ -32,7 +32,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -239,7 +238,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 func TestPassthrough_TrustCallerOmitsUnsanitizedBodyHeader(t *testing.T) {
 	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
 	gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
-	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyTrustCaller}, pipeline.New(nil), gw)
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller}, pipeline.New(nil), gw)
 	if err != nil {
 		t.Fatalf("New(): %v", err)
 	}

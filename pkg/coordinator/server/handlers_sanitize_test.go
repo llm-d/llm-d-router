@@ -26,7 +26,6 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -99,7 +98,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 		t.Run(tc.name+"/rejects with 400 when policy is reject", func(t *testing.T) {
 			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 			step := &capturingStep{}
-			srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+			srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 			require.NoError(t, err)
 
 			raw := `{"model":"m",` + tc.baseField + `,"prompt_token_ids":[1,2,3]}`
@@ -121,7 +120,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 		t.Run(tc.name+"/preserves fields when policy is trustCaller", func(t *testing.T) {
 			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 			step := &capturingStep{}
-			srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyTrustCaller}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+			srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 			require.NoError(t, err)
 
 			raw := `{"model":"m",` + tc.baseField + `,"prompt_token_ids":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true}}`
@@ -140,7 +139,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 func TestHandleInference_RejectPolicyAlsoRejectsKVTransferParams(t *testing.T) {
 	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 	step := &capturingStep{}
-	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 	require.NoError(t, err)
 
 	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}],"kv_transfer_params":{"do_remote_prefill":true}}`
@@ -218,9 +217,9 @@ func TestHandleInference_PreservesClientTokensOnDedicatedTokenRoutes(t *testing.
 	}
 
 	for _, tc := range cases {
-		for _, policy := range []configapiv1.BodyFieldsSanitizationPolicy{
-			configapiv1.BodyFieldsSanitizationPolicyStrip,
-			configapiv1.BodyFieldsSanitizationPolicyReject,
+		for _, policy := range []reqcommon.BodyFieldsSanitizationPolicy{
+			reqcommon.BodyFieldsSanitizationPolicyStrip,
+			reqcommon.BodyFieldsSanitizationPolicyReject,
 		} {
 			t.Run(tc.name+"/"+string(policy), func(t *testing.T) {
 				reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
@@ -312,7 +311,7 @@ func TestHandleInference_DropsNestedTransferParams(t *testing.T) {
 func TestHandleInference_RejectPolicyRejectsNestedKVTransferParams(t *testing.T) {
 	metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 	step := &capturingStep{}
-	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 	require.NoError(t, err)
 
 	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}],"vllm_xargs":{"kv_transfer_params":{"do_remote_prefill":true}}}`
@@ -327,7 +326,7 @@ func TestHandleInference_RejectPolicyRejectsNestedKVTransferParams(t *testing.T)
 func TestHandleInference_RejectPolicyRejectsECTransferParams(t *testing.T) {
 	metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 	step := &capturingStep{}
-	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 	require.NoError(t, err)
 
 	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}],"ec_transfer_params":{"image":[]}}`

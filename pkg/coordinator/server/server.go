@@ -33,7 +33,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	ctrl "sigs.k8s.io/controller-runtime"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -199,7 +198,7 @@ type Server struct {
 	pipeline                     *pipeline.Pipeline
 	workerProtocol               string
 	maxRequestBodySize           int64
-	bodyFieldsSanitizationPolicy configapiv1.BodyFieldsSanitizationPolicy
+	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
 	passthrough                  *passthroughHandler
 	secureServing                bool
 	certPath                     string
@@ -228,7 +227,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, fmt.Errorf("server: %w", err)
 	}
 	sanitizationPolicy := cfg.BodyFieldsSanitizationPolicy.Effective()
-	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != configapiv1.BodyFieldsSanitizationPolicyTrustCaller)
+	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller)
 	if err != nil {
 		return nil, err
 	}

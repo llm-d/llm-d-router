@@ -34,6 +34,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
@@ -716,7 +717,7 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
 				require.NotNil(t, rawCfg.RequestHandler)
 				require.Empty(t, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
-				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
 			},
 		},
 		{
@@ -726,7 +727,7 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
 				require.NotNil(t, rawCfg.RequestHandler)
 				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyStrip, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
-				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
 			},
 		},
 		{
@@ -736,7 +737,7 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
 				require.NotNil(t, rawCfg.RequestHandler)
 				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyReject, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
-				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyReject, cfg.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyReject, cfg.BodyFieldsSanitizationPolicy)
 			},
 		},
 		{
@@ -746,7 +747,7 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
 				require.NotNil(t, rawCfg.RequestHandler)
 				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyTrustCaller, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
-				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyTrustCaller, cfg.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyTrustCaller, cfg.BodyFieldsSanitizationPolicy)
 			},
 		},
 		{

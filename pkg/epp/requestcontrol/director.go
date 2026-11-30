@@ -40,7 +40,6 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -517,7 +516,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // (vllm.Inference, sglang.api.v1).
 func (d *Director) sanitizeClientFields(ctx context.Context, headers map[string]string, body *fwkrequest.InferenceRequestBody) error {
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
-	if policy == configapiv1.BodyFieldsSanitizationPolicyTrustCaller && !hasUnsanitizedBodyHeader(headers) {
+	if policy == reqcommon.BodyFieldsSanitizationPolicyTrustCaller && !hasUnsanitizedBodyHeader(headers) {
 		return nil
 	}
 	route, ok := externalTextRouteName(body)
@@ -533,7 +532,7 @@ func (d *Director) sanitizeClientFields(ctx context.Context, headers map[string]
 	if len(found) == 0 {
 		return nil
 	}
-	if policy == configapiv1.BodyFieldsSanitizationPolicyReject {
+	if policy == reqcommon.BodyFieldsSanitizationPolicyReject {
 		return rejectClientFields(route, found)
 	}
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {

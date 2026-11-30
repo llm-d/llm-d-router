@@ -20,7 +20,7 @@ package config
 import (
 	"fmt"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -54,7 +54,7 @@ type Config struct {
 	// BodyFieldsSanitizationPolicy mirrors
 	// requestHandler.bodyFieldsSanitizationPolicy: "strip" (default), "reject",
 	// or "trustCaller".
-	BodyFieldsSanitizationPolicy configapiv1.BodyFieldsSanitizationPolicy
+	BodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
 	// DataProducerPhases places the producers listed in
 	// requestHandler.dataProducers, keyed by plugin name, in
 	// DataProducerPhaseRequestHandling. Producers not listed are absent.

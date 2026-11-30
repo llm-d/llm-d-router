@@ -31,7 +31,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -138,10 +137,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	// Not every step rebuilds the body, so client copies of router-owned
 	// fields are dropped once here unless the coordinator trusts its caller.
 	var droppedFields []string
-	if s.bodyFieldsSanitizationPolicy != configapiv1.BodyFieldsSanitizationPolicyTrustCaller {
+	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
 		if reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt]) {
 			if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
-				if s.bodyFieldsSanitizationPolicy == configapiv1.BodyFieldsSanitizationPolicyReject {
+				if s.bodyFieldsSanitizationPolicy == reqcommon.BodyFieldsSanitizationPolicyReject {
 					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
 					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
 					// Field names only: the values are client-controlled.

@@ -390,26 +390,6 @@ const (
 	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
 )
 
-// Validate reports whether p is empty (unset, defaulting to strip) or one of
-// the defined sanitization policies.
-func (p BodyFieldsSanitizationPolicy) Validate() error {
-	switch p {
-	case "", BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyTrustCaller:
-		return nil
-	default:
-		return fmt.Errorf("invalid bodyFieldsSanitizationPolicy %q: must be one of %q, %q, or %q",
-			p, BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyTrustCaller)
-	}
-}
-
-// Effective returns p, or BodyFieldsSanitizationPolicyStrip when p is empty.
-func (p BodyFieldsSanitizationPolicy) Effective() BodyFieldsSanitizationPolicy {
-	if p == "" {
-		return BodyFieldsSanitizationPolicyStrip
-	}
-	return p
-}
-
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional

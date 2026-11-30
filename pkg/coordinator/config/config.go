@@ -23,7 +23,6 @@ import (
 
 	"github.com/spf13/viper"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
@@ -48,18 +47,18 @@ const BytesPerMB = 1024 * 1024
 const DefaultMaxRequestBodySize = 64 // 64 MB
 
 type ServerConfig struct {
-	ListenAddr                   string                                   `mapstructure:"listen_addr"`
-	MetricsPort                  int                                      `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
-	MetricsCertDir               string                                   `mapstructure:"metrics_cert_dir"`
-	SecureServing                bool                                     `mapstructure:"secure_serving"`
-	CertPath                     string                                   `mapstructure:"cert_path"`
-	TLSMinVersion                string                                   `mapstructure:"tls_min_version"`
-	TLSCipherSuites              []string                                 `mapstructure:"tls_cipher_suites"`
-	ReadTimeout                  time.Duration                            `mapstructure:"read_timeout"`
-	ShutdownTimeout              time.Duration                            `mapstructure:"shutdown_timeout"`
-	DrainTimeout                 time.Duration                            `mapstructure:"drain_timeout"`
-	MaxRequestBodySize           int64                                    `mapstructure:"max_request_body_size"`
-	BodyFieldsSanitizationPolicy configapiv1.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
+	ListenAddr                   string                               `mapstructure:"listen_addr"`
+	MetricsPort                  int                                  `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
+	MetricsCertDir               string                               `mapstructure:"metrics_cert_dir"`
+	SecureServing                bool                                 `mapstructure:"secure_serving"`
+	CertPath                     string                               `mapstructure:"cert_path"`
+	TLSMinVersion                string                               `mapstructure:"tls_min_version"`
+	TLSCipherSuites              []string                             `mapstructure:"tls_cipher_suites"`
+	ReadTimeout                  time.Duration                        `mapstructure:"read_timeout"`
+	ShutdownTimeout              time.Duration                        `mapstructure:"shutdown_timeout"`
+	DrainTimeout                 time.Duration                        `mapstructure:"drain_timeout"`
+	MaxRequestBodySize           int64                                `mapstructure:"max_request_body_size"`
+	BodyFieldsSanitizationPolicy request.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
 }
 
 type GatewayConfig struct {
@@ -125,7 +124,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.shutdown_timeout", 25*time.Second)
 	v.SetDefault("server.drain_timeout", 0)
 	v.SetDefault("server.max_request_body_size", DefaultMaxRequestBodySize)
-	v.SetDefault("server.body_fields_sanitization_policy", string(configapiv1.BodyFieldsSanitizationPolicyStrip))
+	v.SetDefault("server.body_fields_sanitization_policy", string(request.BodyFieldsSanitizationPolicyStrip))
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
 	v.SetDefault("gateway.timeout", 60*time.Second)

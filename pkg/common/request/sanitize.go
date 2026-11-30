@@ -19,7 +19,45 @@ package request
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 )
+
+// BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
+// fields are handled on incoming requests.
+type BodyFieldsSanitizationPolicy string
+
+const (
+	// BodyFieldsSanitizationPolicyStrip removes caller-supplied router-owned
+	// body fields (default).
+	BodyFieldsSanitizationPolicyStrip BodyFieldsSanitizationPolicy = "strip"
+	// BodyFieldsSanitizationPolicyReject rejects external text-route requests
+	// carrying caller-supplied router-owned body fields with 400 Bad Request,
+	// and strips transfer fields on other non-render routes.
+	BodyFieldsSanitizationPolicyReject BodyFieldsSanitizationPolicy = "reject"
+	// BodyFieldsSanitizationPolicyTrustCaller preserves caller-supplied fields
+	// when a trusted ingress sits in front of the component.
+	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
+)
+
+// Validate reports whether p is empty (unset, defaulting to strip) or one of
+// the defined sanitization policies.
+func (p BodyFieldsSanitizationPolicy) Validate() error {
+	switch p {
+	case "", BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyTrustCaller:
+		return nil
+	default:
+		return fmt.Errorf("invalid bodyFieldsSanitizationPolicy %q: must be one of %q, %q, or %q",
+			p, BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyTrustCaller)
+	}
+}
+
+// Effective returns p, or BodyFieldsSanitizationPolicyStrip when p is empty.
+func (p BodyFieldsSanitizationPolicy) Effective() BodyFieldsSanitizationPolicy {
+	if p == "" {
+		return BodyFieldsSanitizationPolicyStrip
+	}
+	return p
+}
 
 // Top-level request fields that only a trusted caller may set on an external
 // text route. FieldPromptTokenIDs, FieldKVTransferParams, and

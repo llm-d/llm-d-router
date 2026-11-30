@@ -292,3 +292,16 @@ func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
 		_ = FindExternalTextFields(clean)
 	}))
 }
+
+func TestBodyFieldsSanitizationPolicy(t *testing.T) {
+	require.NoError(t, BodyFieldsSanitizationPolicy("").Validate())
+	require.NoError(t, BodyFieldsSanitizationPolicyStrip.Validate())
+	require.NoError(t, BodyFieldsSanitizationPolicyReject.Validate())
+	require.NoError(t, BodyFieldsSanitizationPolicyTrustCaller.Validate())
+	require.Error(t, BodyFieldsSanitizationPolicy("allow").Validate())
+
+	require.Equal(t, BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicy("").Effective())
+	require.Equal(t, BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyStrip.Effective())
+	require.Equal(t, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyReject.Effective())
+	require.Equal(t, BodyFieldsSanitizationPolicyTrustCaller, BodyFieldsSanitizationPolicyTrustCaller.Effective())
+}

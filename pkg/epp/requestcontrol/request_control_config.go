@@ -20,7 +20,7 @@ package requestcontrol
 import (
 	"sort"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
@@ -69,7 +69,7 @@ type Config struct {
 	// bodyFieldsSanitizationPolicy controls how the director handles
 	// caller-supplied router-owned body fields: "strip" (default), "reject",
 	// or "trustCaller".
-	bodyFieldsSanitizationPolicy configapiv1.BodyFieldsSanitizationPolicy
+	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request
@@ -101,13 +101,13 @@ func (c *Config) WithRequestStreamUsage(requestStreamUsage bool) *Config {
 
 // BodyFieldsSanitizationPolicy returns the effective body-field sanitization
 // policy ("strip" when unset).
-func (c *Config) BodyFieldsSanitizationPolicy() configapiv1.BodyFieldsSanitizationPolicy {
+func (c *Config) BodyFieldsSanitizationPolicy() reqcommon.BodyFieldsSanitizationPolicy {
 	return c.bodyFieldsSanitizationPolicy.Effective()
 }
 
 // WithBodyFieldsSanitizationPolicy sets how the director handles
 // caller-supplied router-owned body fields.
-func (c *Config) WithBodyFieldsSanitizationPolicy(policy configapiv1.BodyFieldsSanitizationPolicy) *Config {
+func (c *Config) WithBodyFieldsSanitizationPolicy(policy reqcommon.BodyFieldsSanitizationPolicy) *Config {
 	c.bodyFieldsSanitizationPolicy = policy
 	return c
 }

@@ -34,6 +34,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	configapiv1alpha1 "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
@@ -182,7 +183,8 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("plugin '%s' is not a fwkfc.SaturationDetector", rawConfig.FlowControl.SaturationDetector.PluginRef)
 	}
 
-	if err := rawConfig.RequestHandler.BodyFieldsSanitizationPolicy.Validate(); err != nil {
+	sanitizationPolicy := reqcommon.BodyFieldsSanitizationPolicy(rawConfig.RequestHandler.BodyFieldsSanitizationPolicy)
+	if err := sanitizationPolicy.Validate(); err != nil {
 		return nil, fmt.Errorf("requestHandler.bodyFieldsSanitizationPolicy: %w", err)
 	}
 
@@ -196,7 +198,7 @@ func InstantiateAndConfigure(
 		ComposeFairnessIDs:           rawConfig.RequestHandler.ComposeFairnessIDs,
 		RequestStreamUsage:           rawConfig.RequestHandler.RequestStreamUsage,
 		ForwardInputControlHeaders:   rawConfig.RequestHandler.ForwardInputControlHeaders,
-		BodyFieldsSanitizationPolicy: rawConfig.RequestHandler.BodyFieldsSanitizationPolicy.Effective(),
+		BodyFieldsSanitizationPolicy: sanitizationPolicy.Effective(),
 		DataProducerPhases:           dataProducerPhases,
 	}, nil
 }
