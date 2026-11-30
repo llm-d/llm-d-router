@@ -464,6 +464,19 @@ func TestVLLMGRPCDecoderOnlyDropsCallerPDFlags(t *testing.T) {
 			assert.Equal(t, "s", got.GetCacheSalt(), name)
 		}
 	}
+
+	onlyFlags, err := structpb.NewStruct(map[string]any{"do_remote_prefill": true})
+	require.NoError(t, err)
+	_, err = client.Generate(t.Context(), &vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: req.Prompt,
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s", KvTransferParams: onlyFlags},
+	})
+	require.NoError(t, err)
+	calls := decodeBackend.Calls()
+	require.Len(t, calls, 3)
+	assert.Nil(t, calls[2].Request.GetKv().GetKvTransferParams())
+	assert.Equal(t, "s", calls[2].Request.GetKv().GetCacheSalt())
 }
 
 func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
