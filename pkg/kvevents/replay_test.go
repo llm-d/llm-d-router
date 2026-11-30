@@ -16,16 +16,20 @@ package kvevents
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // recordedMessages returns the messages a recording holds, in record order.
@@ -109,6 +113,43 @@ func TestEventRecorderAppendsAcrossSessions(t *testing.T) {
 	assert.Equal(t, uint64(2), got[1].Sequence)
 }
 
+// A write to a sink that has failed surfaces from Close.
+func TestEventRecorderCloseSurfacesWriteError(t *testing.T) {
+	rec, err := newEventRecorder(recordingPath(t))
+	require.NoError(t, err)
+	require.NoError(t, rec.f.Close())
+
+	rec.record(&RawMessage{Topic: "kv@pod-1", Sequence: 1, Payload: []byte{1}})
+	require.ErrorIs(t, rec.Close(), os.ErrClosed)
+}
+
+// record after Close must not write to the closed file or change the result
+// Close reports.
+func TestEventRecorderRecordAfterClose(t *testing.T) {
+	rec, err := newEventRecorder(recordingPath(t))
+	require.NoError(t, err)
+	require.NoError(t, rec.Close())
+
+	rec.record(&RawMessage{Topic: "kv@pod-1", Sequence: 1, Payload: []byte{1}})
+	assert.NoError(t, rec.failed)
+	assert.NoError(t, rec.Close(), "a second Close must return the first result")
+}
+
+// A frame the replayer would refuse to decode is rejected before it reaches
+// the sink.
+func TestEventRecorderRejectsOversizedRecord(t *testing.T) {
+	path := recordingPath(t)
+	rec, err := newEventRecorder(path)
+	require.NoError(t, err)
+
+	rec.record(&RawMessage{Topic: "kv@pod-1", Payload: make([]byte, maxRecordSize+1)})
+	require.Error(t, rec.Close())
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Zero(t, info.Size(), "an oversized record must not be written")
+}
+
 // countingAdapter counts the messages the pool decoded.
 type countingAdapter struct {
 	stubAdapter
@@ -173,4 +214,117 @@ func TestReplayFileTruncatedTail(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	replayPool.Shutdown(context.Background())
 	assert.Equal(t, int64(1), adapter.calls.Load(), "the complete first record must still be processed")
+}
+
+// timestampedAdapter decodes batches carrying an old timestamp, so the
+// processing-lag histogram would sample them unless the replay marks them
+// replayed.
+type timestampedAdapter struct{ stubAdapter }
+
+func (a timestampedAdapter) ParseMessage(msg *RawMessage) (string, string, EventBatch, error) {
+	pod, model, batch, err := a.stubAdapter.ParseMessage(msg)
+	batch.Timestamp = float64(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
+	return pod, model, batch, err
+}
+
+func processingLagCount(t *testing.T) uint64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, metrics.EventsProcessingLag.(prometheus.Metric).Write(&m))
+	return m.GetHistogram().GetSampleCount()
+}
+
+// Replayed batches carry the recording's original timestamps, and the
+// processing-lag histogram counts live batches only: a replay must not push
+// samples as old as the recording, while a live batch with the same
+// timestamp does.
+func TestReplayFileDoesNotCountProcessingLag(t *testing.T) {
+	recorded := recordingPath(t)
+	pool := recordingPool(t, recorded, stubAdapter{})
+	const messages = 3
+	for i := range uint64(messages) {
+		pool.AddTask(&RawMessage{Topic: "kv@pod-1@model-1", Sequence: i, Payload: []byte{byte(i)}})
+	}
+	pool.Shutdown(context.Background())
+
+	lagBefore := processingLagCount(t)
+	livePool := recordingPool(t, recordingPath(t), timestampedAdapter{})
+	livePool.Start(context.Background())
+	livePool.AddTask(&RawMessage{Topic: "kv@pod-1@model-1", Sequence: 9, Payload: []byte{9}})
+	require.Eventually(t, func() bool {
+		return livePool.queueDepth.Load() == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	livePool.Shutdown(context.Background())
+	lagLive := processingLagCount(t)
+	assert.Equal(t, lagBefore+1, lagLive, "a live batch with an old timestamp must sample the lag histogram")
+
+	replayPool := recordingPool(t, recorded, timestampedAdapter{})
+	replayPool.Start(context.Background())
+	require.NoError(t, replayPool.ReplayFile(recorded))
+	require.Eventually(t, func() bool {
+		return replayPool.queueDepth.Load() == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	replayPool.Shutdown(context.Background())
+	assert.Equal(t, lagLive, processingLagCount(t), "replayed batches must not sample the lag histogram")
+}
+
+// Malformed records fail the replay with the record's defect named, and the
+// complete records before them are still processed.
+func TestReplayFileMalformedRecords(t *testing.T) {
+	uvarint := func(v uint64) []byte {
+		var b [binary.MaxVarintLen64]byte
+		n := binary.PutUvarint(b[:], v)
+		return b[:n]
+	}
+	frame := func(body []byte) []byte {
+		rec := make([]byte, 4, 4+len(body))
+		binary.BigEndian.PutUint32(rec[:4], uint32(len(body)))
+		return append(rec, body...)
+	}
+	goodBody := func() []byte {
+		body := append(uvarint(3), "kv@"...)
+		body = append(body, 1, 0, 0, 0, 0, 0, 0, 0) // sequence 1
+		body = append(body, uvarint(0)...)          // empty source
+		return append(body, 0x01)                   // payload
+	}
+	overlong := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}
+
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"topic length past the record", append(uvarint(100), "short"...)},
+		{"topic uvarint overflow", overlong},
+		{"short sequence", append(uvarint(0), 1, 2, 3)},
+		{"source length past the record", append(append(append(uvarint(0), make([]byte, 8)...), uvarint(100)...), 'x')},
+		{"source uvarint overflow", append(append(uvarint(0), make([]byte, 8)...), overlong...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "malformed.rec")
+			require.NoError(t, os.WriteFile(path, append(frame(goodBody()), frame(tc.body)...), 0o600))
+
+			adapter := &countingAdapter{}
+			pool := recordingPool(t, recordingPath(t), adapter)
+			pool.Start(context.Background())
+			require.Error(t, pool.ReplayFile(path))
+			require.Eventually(t, func() bool {
+				return pool.queueDepth.Load() == 0
+			}, 5*time.Second, 10*time.Millisecond)
+			pool.Shutdown(context.Background())
+			assert.Equal(t, int64(1), adapter.calls.Load(), "the complete first record must still be processed")
+		})
+	}
+
+	t.Run("length above the cap", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "oversized.rec")
+		rec := make([]byte, 12)
+		binary.BigEndian.PutUint32(rec[:4], uint32(maxRecordSize+1))
+		copy(rec[4:], goodBody())
+		require.NoError(t, os.WriteFile(path, rec, 0o600))
+
+		pool := recordingPool(t, recordingPath(t), &countingAdapter{})
+		require.Error(t, pool.ReplayFile(path))
+		pool.Shutdown(context.Background())
+	})
 }

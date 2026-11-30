@@ -220,8 +220,10 @@ type Config struct {
 	// EventRecordingPath enables wire-event recording when set: every event
 	// message the subscribers hand to the pool is appended to this file as a
 	// length-delimited record, capturing the stream Pool.ReplayFile feeds
-	// back. Recording adds one buffered write per event; leave it unset
-	// outside a capture or replay session.
+	// back. Records buffer and flush in batches; the final buffered bytes
+	// reach the file when the pool shuts down, so a pool whose owner never
+	// calls Shutdown loses the tail of its recording. Leave it unset outside
+	// a capture or replay session.
 	EventRecordingPath string `json:"eventRecordingPath,omitempty"`
 	// PodDiscoveryConfig holds the configuration for pod discovery.
 	// Only used when DiscoverPods is true.

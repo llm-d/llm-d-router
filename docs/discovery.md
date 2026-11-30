@@ -356,6 +356,16 @@ endpoints:
     zmqPort: 7002
 ```
 
+`kvEventsConfig.eventRecordingPath` appends every event message the
+subscribers hand to the pool to that file as a length-delimited record.
+Control messages are not captured. The recording is what
+`Pool.ReplayFile` feeds back through a pool, so a captured session can be
+replayed against an index change; set it only for a capture session, since
+it writes every event to disk. `Pool.Shutdown` flushes the final buffered
+records, but the `precise-prefix-cache-producer` creates a pool and does not
+call `Pool.Shutdown` on `ctx.Done()`, so following the example loses the
+buffered tail on EPP exit unless the producer is wired to shut the pool down.
+
 **Constraints:**
 
 - `address` must be a literal IPv4 address (IPv6 is not supported).

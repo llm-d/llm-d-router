@@ -202,15 +202,11 @@ func BenchmarkInMemoryIndexWalkKeys(b *testing.B) {
 
 // BenchmarkInMemoryIndexGetRequestKey isolates the engine-key map's read
 // path (parent-hash resolution) over a million 1:1 mappings.
-func BenchmarkInMemoryIndexGetRequestKey(b *testing.B) {
-	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 21, PodCacheSize: 8})
-	if err != nil {
-		b.Fatal(err)
-	}
-	const (
-		numKeys   = 1 << 20
-		batchSize = 64
-	)
+// populateEngineMappedKeys fills idx with numKeys 1:1 engine and request
+// keys in Add batches, and returns every key in order.
+func populateEngineMappedKeys(b *testing.B, idx *kvblock.InMemoryIndex, numKeys int) []kvblock.BlockHash {
+	b.Helper()
+	const batchSize = 64
 	entries := []kvblock.PodEntry{{PodIdentifier: workload.PodName(0), DeviceTier: "gpu"}}
 	keys := make([]kvblock.BlockHash, batchSize)
 	ctx := context.Background()
@@ -226,6 +222,17 @@ func BenchmarkInMemoryIndexGetRequestKey(b *testing.B) {
 	for i := range allKeys {
 		allKeys[i] = kvblock.BlockHash(uint64(i) + 1)
 	}
+	return allKeys
+}
+
+func BenchmarkInMemoryIndexGetRequestKey(b *testing.B) {
+	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 21, PodCacheSize: 8})
+	if err != nil {
+		b.Fatal(err)
+	}
+	const numKeys = 1 << 20
+	allKeys := populateEngineMappedKeys(b, idx, numKeys)
+	ctx := context.Background()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -257,30 +264,17 @@ func BenchmarkInMemoryIndexAddNoEngineKeys(b *testing.B) {
 
 // BenchmarkInMemoryIndexGetRequestKeyContention measures parent-hash
 // resolution (GetRequestKey) under concurrent writers, across read:write
-// mixes with parallel readers: the path the engine-key map's caller-held
-// mutex serializes against Add's critical section.
+// mixes with parallel readers. Readers take the engine-key LRU's internal
+// lock, which Add's mapping writes also take inside its critical section,
+// so the bench measures that lock under write pressure.
 func BenchmarkInMemoryIndexGetRequestKeyContention(b *testing.B) {
 	const numKeys = 1 << 20
 	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: numKeys * 2, PodCacheSize: 8})
 	if err != nil {
 		b.Fatal(err)
 	}
-	const batchSize = 64
-	entries := []kvblock.PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}}
-	keys := make([]kvblock.BlockHash, batchSize)
+	allKeys := populateEngineMappedKeys(b, idx, numKeys)
 	ctx := context.Background()
-	for base := uint64(1); base <= uint64(numKeys); base += batchSize {
-		for j := range keys {
-			keys[j] = kvblock.BlockHash(base + uint64(j))
-		}
-		if err := idx.Add(ctx, keys, keys, entries); err != nil {
-			b.Fatal(err)
-		}
-	}
-	allKeys := make([]kvblock.BlockHash, numKeys)
-	for i := range allKeys {
-		allKeys[i] = kvblock.BlockHash(uint64(i) + 1)
-	}
 
 	for _, writers := range []int{0, 1, 4} {
 		name := fmt.Sprintf("writers=%d", writers)
@@ -289,9 +283,15 @@ func BenchmarkInMemoryIndexGetRequestKeyContention(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			stop := make(chan struct{})
-			defer close(stop)
+			var wg sync.WaitGroup
+			defer func() {
+				close(stop)
+				wg.Wait()
+			}()
 			for w := 0; w < writers; w++ {
+				wg.Add(1)
 				go func(w int) {
+					defer wg.Done()
 					writerEntries := []kvblock.PodEntry{{PodIdentifier: fmt.Sprintf("10.1.0.%d:8000", w), DeviceTier: "gpu"}}
 					engineKeys := make([]kvblock.BlockHash, 64)
 					requestKeys := make([]kvblock.BlockHash, 64)

@@ -47,14 +47,24 @@ import (
 // most tens of kilobytes; the bound leaves orders of magnitude of slack.
 const maxRecordSize = 1 << 26
 
+// recorderBufSize holds several event batches, so a batch appended to a
+// partly filled buffer rarely forces a write. recorderFlushThresh flushes
+// once half the buffer holds data, keeping the unwritten tail bounded.
+const (
+	recorderBufSize     = 64 << 10
+	recorderFlushThresh = recorderBufSize / 2
+)
+
 // eventRecorder appends wire events to a file sink. Once a write fails,
 // recording stops and the error is surfaced by Close; a sink that cannot
-// be written must not take the event path down with it.
+// be written must not take the event path down with it. Close marks the
+// recorder closed so a later record does not write to the closed file.
 type eventRecorder struct {
 	mu     sync.Mutex
 	f      *os.File
 	w      *bufio.Writer
 	failed error
+	closed bool
 }
 
 func newEventRecorder(path string) (*eventRecorder, error) {
@@ -62,7 +72,7 @@ func newEventRecorder(path string) (*eventRecorder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &eventRecorder{f: f, w: bufio.NewWriter(f)}, nil
+	return &eventRecorder{f: f, w: bufio.NewWriterSize(f, recorderBufSize)}, nil
 }
 
 // record appends one message. Control messages are not wire events.
@@ -70,40 +80,59 @@ func (r *eventRecorder) record(msg *RawMessage) {
 	if msg.reset {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.failed != nil {
+	// Build the frame before taking the lock. The length prefix is filled
+	// once the body length is known.
+	var head [binary.MaxVarintLen64]byte
+	topicHeader := binary.PutUvarint(head[:], uint64(len(msg.Topic)))
+	sourceHeader := binary.PutUvarint(head[:], uint64(len(msg.SourceEndpoint)))
+	bodyLen := topicHeader + len(msg.Topic) + 8 + sourceHeader + len(msg.SourceEndpoint) + len(msg.Payload)
+	if bodyLen > maxRecordSize {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !r.closed && r.failed == nil {
+			r.failed = fmt.Errorf("event record of %d bytes exceeds the replayer's %d-byte limit", bodyLen, maxRecordSize)
+		}
 		return
 	}
-	var head [binary.MaxVarintLen64]byte
 
-	var buf []byte
+	frame := make([]byte, 4, 4+2*binary.MaxVarintLen64+8+len(msg.Topic)+len(msg.SourceEndpoint)+len(msg.Payload))
 	n := binary.PutUvarint(head[:], uint64(len(msg.Topic)))
-	buf = append(buf, head[:n]...)
-	buf = append(buf, msg.Topic...)
+	frame = append(frame, head[:n]...)
+	frame = append(frame, msg.Topic...)
 	var seq [8]byte
 	binary.BigEndian.PutUint64(seq[:], msg.Sequence)
-	buf = append(buf, seq[:]...)
+	frame = append(frame, seq[:]...)
 	n = binary.PutUvarint(head[:], uint64(len(msg.SourceEndpoint)))
-	buf = append(buf, head[:n]...)
-	buf = append(buf, msg.SourceEndpoint...)
-	buf = append(buf, msg.Payload...)
+	frame = append(frame, head[:n]...)
+	frame = append(frame, msg.SourceEndpoint...)
+	frame = append(frame, msg.Payload...)
+	binary.BigEndian.PutUint32(frame[:4], uint32(bodyLen)) //#nosec G115 -- bodyLen is bounded by maxRecordSize
 
-	var lenPrefix [4]byte
-	binary.BigEndian.PutUint32(lenPrefix[:], uint32(len(buf))) //#nosec G115 -- a message this large cannot fit in memory
-	if _, err := r.w.Write(lenPrefix[:]); err != nil {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.failed != nil {
+		return
+	}
+	if _, err := r.w.Write(frame); err != nil {
 		r.failed = err
 		return
 	}
-	if _, err := r.w.Write(buf); err != nil {
-		r.failed = err
+	if r.w.Buffered() >= recorderFlushThresh {
+		if err := r.w.Flush(); err != nil {
+			r.failed = err
+		}
 	}
 }
 
-// Close flushes the sink and reports the first write failure, if any.
+// Close flushes the sink and reports the first write failure, if any. It is
+// idempotent: later calls return the same result and leave the file alone.
 func (r *eventRecorder) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return r.failed
+	}
+	r.closed = true
 	if r.failed != nil {
 		_ = r.f.Close()
 		return r.failed
@@ -111,9 +140,13 @@ func (r *eventRecorder) Close() error {
 	if err := r.w.Flush(); err != nil {
 		r.failed = err
 		_ = r.f.Close()
-		return err
+		return r.failed
 	}
-	return r.f.Close()
+	if err := r.f.Close(); err != nil {
+		r.failed = err
+		return r.failed
+	}
+	return nil
 }
 
 // forEachRecord decodes a recording and calls fn for each message in
@@ -177,6 +210,9 @@ func (p *Pool) ReplayFile(path string) error {
 	}
 	defer f.Close()
 	return forEachRecord(f, func(msg *RawMessage) error {
+		// Replayed batches carry the recording's original timestamps; the
+		// processing-lag histogram counts live batches only.
+		msg.replayed = true
 		p.dispatch(msg)
 		return nil
 	})
