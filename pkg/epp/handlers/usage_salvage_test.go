@@ -30,6 +30,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 )
 
@@ -106,7 +107,7 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	chunks := []string{
 		`data: {"text":"` + pad + `\"meta_info\":{\"prompt_tokens\":999,\"finish_reason\":{}}","meta_`,
 		`info":{"prompt_tokens":37,"completion_tokens":8,"cached_tokens":12,"finish_reason":{"type":"stop"}},`,
-		`"debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{}}}}` + "\n\n",
+		`"debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{}},"usage":{"prompt_tokens":99,"completion_tokens":99}}}` + "\n\n",
 		"data: [DONE]\n\n",
 	}
 	for i, chunk := range chunks {
@@ -119,6 +120,25 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 		TotalTokens:        45,
 		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12},
 	}, reqCtx.Usage)
+}
+
+func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
+	t.Parallel()
+
+	server := &StreamingServer{
+		parserRegistry: NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
+		director:       &mockDirector{},
+	}
+	reqCtx := &RequestContext{
+		Request:           &Request{Headers: map[string]string{":path": "/v1/audio/generate"}},
+		Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+	}
+	line := `data: {"text":"` + strings.Repeat("x", maxSSELineBytes) +
+		`","meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}}}`
+	server.HandleResponseBody(t.Context(), reqCtx, []byte(line), true)
+
+	assert.Equal(t, fwkrequest.Usage{}, reqCtx.Usage)
 }
 
 func TestSalvageSGLangMetaInfo(t *testing.T) {
@@ -135,8 +155,8 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
 			want: &fwkrequest.Usage{PromptTokens: 5, TotalTokens: 5, PromptTokenDetails: &fwkrequest.PromptTokenDetails{}},
 		},
 		{
-			name: "intermediate_event",
-			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"cached_tokens":2,"finish_reason":null}}`,
+			name: "intermediate_event_with_embedded_usage",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"cached_tokens":2,"finish_reason":null},"debug":{"usage":{"prompt_tokens":99,"completion_tokens":99}}}`,
 		},
 		{
 			name: "missing_finish_reason",
@@ -153,7 +173,7 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &RequestContext{Request: &Request{Headers: map[string]string{":path": reqcommon.APITypeSGLangGenerate.Path()}}}
+			reqCtx := &RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}
 			salvageDroppedSSELine(t.Context(), reqCtx, []byte(tc.line), true)
 			assert.Equal(t, tc.want, reqCtx.salvagedUsage)
 		})

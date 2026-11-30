@@ -50,6 +50,7 @@ var (
 	_ fwkrh.Parser            = &SGLangHTTPParser{}
 	_ fwkrh.ModelNameRewriter = &SGLangHTTPParser{}
 	_ fwkrh.PriorityRewriter  = &SGLangHTTPParser{}
+	_ fwkrh.SSEUsageSalvager  = &SGLangHTTPParser{}
 )
 
 // SGLangHTTPParser implements fwkrh.Parser for SGLang's native /generate
@@ -253,7 +254,27 @@ func maxOutputTokens(data json.RawMessage) *int64 {
 }
 
 type sgLangResponse struct {
-	MetaInfo request.SGLangMetaInfo `json:"meta_info"`
+	MetaInfo metaInfo `json:"meta_info"`
+}
+
+type metaInfo struct {
+	FinishReason     json.RawMessage `json:"finish_reason"`
+	PromptTokens     *int            `json:"prompt_tokens"`
+	CompletionTokens *int            `json:"completion_tokens"`
+	CachedTokens     *int            `json:"cached_tokens"`
+}
+
+// SSEUsageSalvage recovers the final token counts from an oversized /generate event.
+func (*SGLangHTTPParser) SSEUsageSalvage() (string, func([]byte) *request.Usage) {
+	return "meta_info", salvageMetaInfo
+}
+
+func salvageMetaInfo(obj []byte) *request.Usage {
+	var meta metaInfo
+	if err := json.Unmarshal(obj, &meta); err != nil || !hasJSONValue(meta.FinishReason) {
+		return nil
+	}
+	return meta.tokenUsage()
 }
 
 // ParseResponse extracts token usage from a /generate response.
@@ -325,8 +346,8 @@ func extractStreamingUsage(body []byte) *request.Usage {
 		if err := json.Unmarshal(data, &resp); err != nil {
 			continue
 		}
-		if resp.MetaInfo.Finished() {
-			return resp.MetaInfo.TokenUsage()
+		if hasJSONValue(resp.MetaInfo.FinishReason) {
+			return resp.MetaInfo.tokenUsage()
 		}
 	}
 	return nil
@@ -337,5 +358,23 @@ func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, err
 	}
-	return resp.MetaInfo.TokenUsage(), nil
+	return resp.MetaInfo.tokenUsage(), nil
+}
+
+func (m metaInfo) tokenUsage() *request.Usage {
+	if m.PromptTokens == nil && m.CompletionTokens == nil {
+		return nil
+	}
+	u := &request.Usage{}
+	if m.PromptTokens != nil {
+		u.PromptTokens = *m.PromptTokens
+	}
+	if m.CompletionTokens != nil {
+		u.CompletionTokens = *m.CompletionTokens
+	}
+	u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	if m.CachedTokens != nil {
+		u.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: *m.CachedTokens}
+	}
+	return u
 }
