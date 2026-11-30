@@ -105,14 +105,22 @@ func datastoreHolds(h *eppharness.TestHarness, addrs ...string) func() bool {
 	}
 }
 
+// addSecondMember creates pod-1. WithPods replaces the whole metrics map, so
+// pod-0 leaves the mock metrics source and its UpdateTime stays at setup; the
+// 1h staleness threshold in endpointHealthConfig keeps it a candidate.
+func addSecondMember(h *eppharness.TestHarness) {
+	h.WithPods([]eppharness.PodState{eppharness.P(1, 0, 0, modelMyModelTarget)})
+}
+
 // TestMembershipChurn_ScaleUp adds a ready Pod; both members receive traffic
 // once it is in the datastore.
 func TestMembershipChurn_ScaleUp(t *testing.T) {
 	h := setupChurnHarness(t)
 
 	both := []string{churnFirstAddr, churnSecondAddr}
-	h.WithPods([]eppharness.PodState{eppharness.P(1, 0, 0, modelMyModelTarget)})
+	addSecondMember(h)
 	routed := routeThrough(t, h, datastoreHolds(h, churnFirstAddr, churnSecondAddr), both, both)
+	assert.Positive(t, routed[churnFirstAddr], "the original Pod received no requests")
 	assert.Positive(t, routed[churnSecondAddr], "the added Pod received no requests")
 }
 
@@ -141,7 +149,7 @@ func TestMembershipChurn_Replace(t *testing.T) {
 	h := setupChurnHarness(t)
 
 	both := []string{churnFirstAddr, churnSecondAddr}
-	h.WithPods([]eppharness.PodState{eppharness.P(1, 0, 0, modelMyModelTarget)})
+	addSecondMember(h)
 	routeThrough(t, h, datastoreHolds(h, churnFirstAddr, churnSecondAddr), both, both)
 
 	original := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: h.Namespace, Name: "pod-0"}}
