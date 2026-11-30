@@ -40,6 +40,7 @@ import (
 
 // prefillRankPath is a running proxy on one of the paths that send a prefill request.
 type prefillRankPath struct {
+	srv             *Server
 	baseAddr        string
 	prefillHostPort string
 	prefill, decode *mock.ChatCompletionHandler
@@ -109,6 +110,7 @@ func startPrefillRankTestProxy(t *testing.T, connector string, moriWriteParallel
 	})
 
 	return prefillRankPath{
+		srv:             srv,
 		baseAddr:        "http://" + srv.addr.String(),
 		prefillHostPort: strings.TrimPrefix(prefillBackend.URL, "http://"),
 		prefill:         prefillHandler,
@@ -140,9 +142,10 @@ type mooncakeBootstrapStub struct {
 	port    int
 	queries atomic.Int32
 
-	mu     sync.RWMutex
-	status int
-	body   string
+	mu      sync.RWMutex
+	status  int
+	body    string
+	onQuery func()
 }
 
 func startMooncakeBootstrapStub(t *testing.T, initialBody string) *mooncakeBootstrapStub {
@@ -154,6 +157,12 @@ func startMooncakeBootstrapStub(t *testing.T, initialBody string) *mooncakeBoots
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		stub.queries.Add(1)
+		stub.mu.RLock()
+		onQuery := stub.onQuery
+		stub.mu.RUnlock()
+		if onQuery != nil {
+			onQuery()
+		}
 		stub.mu.RLock()
 		status := stub.status
 		body := stub.body
@@ -199,8 +208,14 @@ func decodeRemoteEngineID(t *testing.T, h *mock.ChatCompletionHandler, idx int) 
 	return engineID
 }
 
+func (b *mooncakeBootstrapStub) setOnQuery(fn func()) {
+	b.mu.Lock()
+	b.onQuery = fn
+	b.mu.Unlock()
+}
+
 // Each path builds its prefill request from the client request, which carries the
-// decode rank. The NIXL v2 serial, Mooncake, SGLang, and vllm.Inference paths have
+// decode rank. The NIXL v2 serial, Mooncake, and vllm.Inference paths have
 // rank tests of their own.
 func TestPrefillDataParallelRank(t *testing.T) {
 	cases := []struct {
@@ -407,4 +422,121 @@ func TestMooncakePrefillDPRankNoneSelectsRandomRank(t *testing.T) {
 	wantEngine, ok := engines[gotRank]
 	require.True(t, ok, "unexpected prefill rank %q", gotRank)
 	require.Equal(t, wantEngine, decodeRemoteEngineID(t, path.decode, 0))
+}
+
+func TestMooncakePrefillDPRankCanonicalizesNumericHeader(t *testing.T) {
+	bootstrap := startMooncakeBootstrapStub(t, `{"0": {"engine_id": "engine-dp0"}, "1": {"engine_id": "engine-dp1"}}`)
+	path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, bootstrap.port)
+
+	for i, rawRank := range []string{"01", "+1"} {
+		resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+			routing.PrefillEndpointHeader:         path.prefillHostPort,
+			routing.PrefillDataParallelRankHeader: rawRank,
+			routing.DataParallelRankHeader:        "0",
+		})
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		waitForCompletionCount(t, path.prefill, i+1)
+		require.Equal(t, "1", path.prefill.GetCompletionHeaders()[i].Get(routing.DataParallelRankHeader))
+		require.Equal(t, "engine-dp1", decodeRemoteEngineID(t, path.decode, i))
+	}
+	require.Equal(t, int32(1), bootstrap.queries.Load())
+}
+
+func TestMooncakePrefillDPRankRefreshCoalescesAndAppliesCooldown(t *testing.T) {
+	const (
+		rank0Body  = `{"0": {"engine_id": "engine-dp0"}}`
+		rank02Body = `{"0": {"engine_id": "engine-dp0"}, "2": {"engine_id": "engine-dp2"}}`
+	)
+
+	bootstrap := startMooncakeBootstrapStub(t, rank0Body)
+	path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, bootstrap.port)
+
+	// Seed the cache with rank 0 (query #1).
+	seed := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+		routing.PrefillEndpointHeader:         path.prefillHostPort,
+		routing.PrefillDataParallelRankHeader: "0",
+	})
+	defer seed.Body.Close()
+	require.Equal(t, http.StatusOK, seed.StatusCode)
+	waitForCompletionCount(t, path.prefill, 1)
+	require.Equal(t, int32(1), bootstrap.queries.Load())
+
+	// Block the refresh query so concurrent missing-rank requests overlap and coalesce.
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	var notifyOnce sync.Once
+	bootstrap.setOnQuery(func() {
+		notifyOnce.Do(func() { close(inFlight) })
+		<-release
+	})
+
+	const concurrency = 6
+	statuses := make([]int, concurrency)
+	errs := make([]error, concurrency)
+	var wg sync.WaitGroup
+	for i := range concurrency {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req, err := http.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				path.baseAddr+reqcommon.PathChatCompletions,
+				bytes.NewBufferString(chatCompletionsRequestBody),
+			)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(routing.PrefillEndpointHeader, path.prefillHostPort)
+			req.Header.Set(routing.PrefillDataParallelRankHeader, "2")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			defer resp.Body.Close()
+			statuses[idx] = resp.StatusCode
+		}(i)
+	}
+
+	<-inFlight
+	// Release after the first refresh enters the bootstrap stub; any request that
+	// arrives while in flight joins the singleflight call, and any request that
+	// arrives right after hits the refresh cooldown.
+	close(release)
+	wg.Wait()
+	bootstrap.setOnQuery(nil)
+
+	for i, err := range errs {
+		require.NoError(t, err)
+		require.Equal(t, http.StatusBadGateway, statuses[i])
+	}
+	require.Equal(t, int32(2), bootstrap.queries.Load())
+
+	// Repeated miss inside the cooldown window must not query the bootstrap endpoint.
+	bootstrap.setResponse(http.StatusOK, rank02Body)
+	throttled := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+		routing.PrefillEndpointHeader:         path.prefillHostPort,
+		routing.PrefillDataParallelRankHeader: "2",
+	})
+	defer throttled.Body.Close()
+	require.Equal(t, http.StatusBadGateway, throttled.StatusCode)
+	require.Equal(t, int32(2), bootstrap.queries.Load())
+
+	// Once the cooldown has elapsed, the next miss refreshes and discovers rank 2.
+	path.srv.mooncakeRefreshAt.Add(path.prefillHostPort, time.Now().Add(-mooncakeBootstrapRefreshCooldown-time.Second))
+	recovered := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+		routing.PrefillEndpointHeader:         path.prefillHostPort,
+		routing.PrefillDataParallelRankHeader: "2",
+		routing.DataParallelRankHeader:        "0",
+	})
+	defer recovered.Body.Close()
+	require.Equal(t, http.StatusOK, recovered.StatusCode)
+	waitForCompletionCount(t, path.prefill, 2)
+	require.Equal(t, int32(3), bootstrap.queries.Load())
+	require.Equal(t, "2", path.prefill.GetCompletionHeaders()[1].Get(routing.DataParallelRankHeader))
+	require.Equal(t, "engine-dp2", decodeRemoteEngineID(t, path.decode, 1))
 }

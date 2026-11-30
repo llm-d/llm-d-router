@@ -71,7 +71,10 @@ sends `x-llm-d-prefiller-data-parallel-rank: none`, and the sidecar removes
 reach the Prefill Worker. When neither worker is a rank endpoint, EPP omits the
 header and the sidecar leaves any client or gateway `x-data-parallel-rank`
 header unchanged on both legs. With `--moriio-dp-size` above 1, the sidecar
-picks both ranks itself and ignores the header.
+picks both ranks itself and ignores the header. With the Mooncake connector,
+when the header is absent or `none`, the sidecar picks a prefill rank from the
+prefill pod's bootstrap map so `x-data-parallel-rank` matches the
+`remote_engine_id` sent to decode.
 
 The sidecar sends no `x-data-parallel-rank` to Encode Workers. The header on
 the client request is the rank of the Decode Worker.

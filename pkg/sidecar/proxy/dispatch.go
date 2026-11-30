@@ -154,7 +154,7 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			} else if n, err := strconv.Atoi(rank); err != nil || n < 0 {
 				logger.Info("ignoring malformed prefill data-parallel rank header", "value", rank)
 			} else {
-				r = r.WithContext(context.WithValue(r.Context(), prefillDPRankKey, rank))
+				r = r.WithContext(context.WithValue(r.Context(), prefillDPRankKey, strconv.Itoa(n)))
 			}
 		}
 

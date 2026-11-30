@@ -38,7 +38,10 @@ import (
 // Mooncake transfer fields
 const requestFieldRemoteBootstrapAddr = "remote_bootstrap_addr"
 
-const mooncakeBootstrapTimeout = 5 * time.Second // set to same value as the other timeout on vllm
+const (
+	mooncakeBootstrapTimeout         = 5 * time.Second // set to same value as the other timeout on vllm
+	mooncakeBootstrapRefreshCooldown = 5 * time.Second // minimum interval between miss-triggered bootstrap refreshes
+)
 
 func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
 	logger := log.FromContext(r.Context())
@@ -126,11 +129,13 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 		var ok bool
 		engineID, ok = engineMap[dpRank]
 		if !ok && fromCache {
-			engineMap, err = s.fetchMooncakeEngineMap(ctx, prefillPodHostPort, bootstrapAddr)
-			if err != nil {
-				return "", nil, nil, err
+			refreshedMap, refreshed, refreshErr := s.refreshMooncakeEngineMap(ctx, prefillPodHostPort, bootstrapAddr)
+			if refreshErr != nil {
+				return "", nil, nil, refreshErr
 			}
-			engineID, ok = engineMap[dpRank]
+			if refreshed {
+				engineID, ok = refreshedMap[dpRank]
+			}
 		}
 		if !ok {
 			return "", nil, nil, fmt.Errorf("mooncake prefill %s has no engine_id for dp_rank %q", prefillPodHostPort, dpRank)
@@ -164,8 +169,66 @@ func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, boot
 	if m, ok := s.mooncakeEngineIDs.Get(prefillHostPort); ok {
 		return m, true, nil
 	}
-	m, err := s.fetchMooncakeEngineMap(ctx, prefillHostPort, bootstrapAddr)
+	m, err := s.fetchMooncakeEngineMapCoalesced(ctx, prefillHostPort, bootstrapAddr, false)
 	return m, false, err
+}
+
+// refreshMooncakeEngineMap re-queries the bootstrap server for a cached prefill
+// whose map lacked an explicit rank. Concurrent refreshes coalesce per prefill
+// host:port, and repeated misses within mooncakeRefreshCooldown skip querying.
+func (s *Server) refreshMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, bool, error) {
+	if s.mooncakeRefreshOnCooldown(prefillHostPort) {
+		return nil, false, nil
+	}
+	m, err := s.fetchMooncakeEngineMapCoalesced(ctx, prefillHostPort, bootstrapAddr, true)
+	if err != nil {
+		return nil, false, err
+	}
+	return m, true, nil
+}
+
+func (s *Server) mooncakeRefreshOnCooldown(prefillHostPort string) bool {
+	if s.mooncakeRefreshAt == nil || s.mooncakeRefreshCooldown <= 0 {
+		return false
+	}
+	last, ok := s.mooncakeRefreshAt.Get(prefillHostPort)
+	return ok && time.Since(last) < s.mooncakeRefreshCooldown
+}
+
+// fetchMooncakeEngineMapCoalesced deduplicates concurrent bootstrap fetches per
+// prefill host:port. It detaches cancellation from the initiating request so a
+// cancelled caller does not abort a shared fetch while still returning on ctx.Done().
+func (s *Server) fetchMooncakeEngineMapCoalesced(ctx context.Context, prefillHostPort, bootstrapAddr string, isRefresh bool) (map[string]string, error) {
+	if s.mooncakeRefreshGroup == nil {
+		if isRefresh && s.mooncakeRefreshAt != nil {
+			defer func() {
+				s.mooncakeRefreshAt.Add(prefillHostPort, time.Now())
+			}()
+		}
+		return s.fetchMooncakeEngineMap(ctx, prefillHostPort, bootstrapAddr)
+	}
+	ch := s.mooncakeRefreshGroup.DoChan(prefillHostPort, func() (any, error) {
+		if isRefresh && s.mooncakeRefreshOnCooldown(prefillHostPort) {
+			if m, ok := s.mooncakeEngineIDs.Get(prefillHostPort); ok {
+				return m, nil
+			}
+		}
+		if isRefresh && s.mooncakeRefreshAt != nil {
+			defer func() {
+				s.mooncakeRefreshAt.Add(prefillHostPort, time.Now())
+			}()
+		}
+		return s.fetchMooncakeEngineMap(context.WithoutCancel(ctx), prefillHostPort, bootstrapAddr)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(map[string]string), nil
+	}
 }
 
 // fetchMooncakeEngineMap queries the bootstrap server for the dp_rank -> engine_id
