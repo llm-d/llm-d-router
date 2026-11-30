@@ -47,6 +47,8 @@ type mockPredictor struct {
 	err                     error
 	nilBulkResponse         bool
 	bulkPredictionsOverride []latencypredictor.PredictionResponse
+	// delay is how long PredictBulkStrict takes.
+	delay time.Duration
 	// capturedBulkStrictRequests records the requests passed to the most recent
 	// PredictBulkStrict call, so tests can assert what was sent to the predictor.
 	capturedBulkStrictRequests []latencypredictor.PredictionRequest
@@ -83,6 +85,7 @@ func (m *mockPredictor) PredictBulk(ctx context.Context, requests []latencypredi
 
 func (m *mockPredictor) PredictBulkStrict(ctx context.Context, requests []latencypredictor.PredictionRequest) (*latencypredictor.BulkPredictionResponse, error) {
 	m.capturedBulkStrictRequests = requests
+	time.Sleep(m.delay)
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -149,7 +152,20 @@ func createTestEndpoint(name string, kvCacheUsage float64, runningRequestsSize, 
 			KVCacheUsagePercent: kvCacheUsage,
 			RunningRequestsSize: runningRequestsSize,
 			WaitingQueueSize:    waitingQueueSize,
+			UpdateTime:          time.Now(),
 		},
+		nil,
+	)
+}
+
+// createNeverScrapedTestEndpoint returns an endpoint whose metrics were never scraped.
+func createNeverScrapedTestEndpoint(name string) fwksched.Endpoint {
+	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{
+			Name:      name,
+			Namespace: "default",
+		}},
+		fwkdl.NewMetrics(),
 		nil,
 	)
 }
@@ -229,6 +245,19 @@ func TestParseSLOHeaders(t *testing.T) {
 			},
 			wantTTFT: 102,
 			wantTPOT: 52,
+		},
+		{
+			name:     "only TTFT header",
+			headers:  map[string]string{metadata.TTFTSLOHeaderKey: "100"},
+			wantTTFT: 100,
+		},
+		{
+			name:     "only TPOT header",
+			headers:  map[string]string{metadata.TPOTSLOHeaderKey: "50"},
+			wantTPOT: 50,
+		},
+		{
+			name: "no SLO headers",
 		},
 	}
 
@@ -410,6 +439,12 @@ func TestPredictedLatencyFactory(t *testing.T) {
 			expectErr:  false,
 		},
 		{
+			name:       "contextTTL as a duration string",
+			pluginName: "context-ttl",
+			jsonParams: `{"contextTTL": "30s"}`,
+			expectErr:  false,
+		},
+		{
 			name:       "invalid sloBufferFactor <= 0",
 			pluginName: "bad-buffer",
 			jsonParams: `{"sloBufferFactor": 0}`,
@@ -434,6 +469,29 @@ func TestPredictedLatencyFactory(t *testing.T) {
 	}
 }
 
+func TestPredictedLatencyFactoryContextTTL(t *testing.T) {
+	tests := []struct {
+		name       string
+		jsonParams string
+		want       time.Duration
+	}{
+		{name: "duration string", jsonParams: `{"contextTTL": "90s"}`, want: 90 * time.Second},
+		{name: "integer nanoseconds", jsonParams: `{"contextTTL": 300000000000}`, want: 5 * time.Minute},
+		{name: "omitted keeps the default", jsonParams: `{}`, want: 5 * time.Minute},
+		{name: "null keeps the default", jsonParams: `{"contextTTL": null}`, want: 5 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handle := testutils.NewTestHandle(context.Background())
+			plugin, err := PredictedLatencyFactory("context-ttl", fwkplugin.StrictDecoder(json.RawMessage(tt.jsonParams)), handle)
+			assert.NoError(t, err)
+			if assert.IsType(t, &PredictedLatency{}, plugin) {
+				assert.Equal(t, tt.want, plugin.(*PredictedLatency).config.ContextTTL.Duration)
+			}
+		})
+	}
+}
+
 func TestPredictedLatencyFactoryInvalidJSON(t *testing.T) {
 	invalidTests := []struct {
 		name       string
@@ -446,6 +504,10 @@ func TestPredictedLatencyFactoryInvalidJSON(t *testing.T) {
 		{
 			name:       "samplingMean as string",
 			jsonParams: `{"samplingMean": "100"}`,
+		},
+		{
+			name:       "contextTTL as an unparsable string",
+			jsonParams: `{"contextTTL": "5 minutes"}`,
 		},
 		{
 			name:       "maxSampledTokens as float",
@@ -467,7 +529,7 @@ func TestPredictedLatencyFactoryInvalidJSON(t *testing.T) {
 
 func TestSloContextStoreEviction(t *testing.T) {
 	config := DefaultConfig
-	config.ContextTTL = 100 * time.Millisecond
+	config.ContextTTL.Duration = 100 * time.Millisecond
 	pl := NewPredictedLatency(LatencyDataProviderPluginType, config, nil)
 
 	requestID := "test-req-id"

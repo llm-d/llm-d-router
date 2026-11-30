@@ -57,11 +57,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
+	sessionaffinityscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -79,6 +81,7 @@ const (
 	testWithDependencies       = "test-with-dependencies"
 	testWithNestedDependencies = "test-with-nested-dependencies"
 	testDrainFilterType        = "test-drain-filter"
+	testProfileNameFilterType  = "test-profile-name-filter"
 
 	testFeatureGate = "test-feature-gate"
 )
@@ -114,6 +117,47 @@ func TestBuildDataLayerConfigExposesCrossReplicaSyncerOnHandle(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, syncer, cfg.Syncer)
 	require.Same(t, syncer, handle.CrossReplicaSyncer())
+}
+
+// uncoordinatedSyncer cannot serve GetOrSet.
+type uncoordinatedSyncer struct{ testCrossReplicaSyncer }
+
+func (uncoordinatedSyncer) CheckCoordination() error { return fwkdl.ErrCoordinationUnsupported }
+
+type testCoordinationConsumer struct{ required bool }
+
+func (testCoordinationConsumer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "test-coordination-consumer", Name: "consumer"}
+}
+
+func (c testCoordinationConsumer) RequiresCoordination() bool { return c.required }
+
+func TestBuildDataLayerConfigRejectsSyncerWithoutRequiredCoordination(t *testing.T) {
+	for name, tc := range map[string]struct {
+		syncer   fwkdl.CrossReplicaSyncer
+		required bool
+		wantErr  bool
+	}{
+		"unsupported and required":     {syncer: &uncoordinatedSyncer{}, required: true, wantErr: true},
+		"unsupported and not required": {syncer: &uncoordinatedSyncer{}, required: false},
+		"supported and required":       {syncer: &testCrossReplicaSyncer{}, required: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			handle := fwkplugin.NewEppHandle(context.Background(), nil)
+			handle.AddPlugin("syncer", tc.syncer)
+			handle.AddPlugin("screener", &testCoordinationConsumer{required: tc.required})
+			_, err := buildDataLayerConfig(&configapiv1.DataLayerConfig{
+				CrossReplica: &configapiv1.CrossReplicaConfig{SyncerPluginRef: "syncer"},
+			}, handle)
+			if !tc.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, fwkdl.ErrCoordinationUnsupported)
+			require.ErrorContains(t, err, "plugin screener")
+			require.Nil(t, handle.CrossReplicaSyncer(), "a rejected syncer is not exposed on the handle")
+		})
+	}
 }
 
 // --- Test: Phase 1 (Raw Loading & Static Defaults) ---
@@ -628,6 +672,44 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			},
 		},
 		{
+			name:       "Success - requestStreamUsage defaults off",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.False(t, rawCfg.RequestHandler.RequestStreamUsage)
+				require.False(t, cfg.RequestStreamUsage)
+			},
+		},
+		{
+			name:       "Success - requestStreamUsage enabled",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  requestStreamUsage: true\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.True(t, rawCfg.RequestHandler.RequestStreamUsage)
+				require.True(t, cfg.RequestStreamUsage)
+			},
+		},
+		{
+			name:       "Success - forwardInputControlHeaders defaults off",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.False(t, rawCfg.RequestHandler.ForwardInputControlHeaders)
+				require.False(t, cfg.ForwardInputControlHeaders)
+			},
+		},
+		{
+			name:       "Success - forwardInputControlHeaders enabled",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  forwardInputControlHeaders: true\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.True(t, rawCfg.RequestHandler.ForwardInputControlHeaders)
+				require.True(t, cfg.ForwardInputControlHeaders)
+			},
+		},
+		{
 			name:       "Success - Default Scorer Weight",
 			configText: successWithNoWeightText,
 			wantErr:    false,
@@ -869,6 +951,26 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			configText: errorDuplicateProfileText,
 			wantErr:    true,
 		},
+		{
+			name:       "Error (Deep Validation) - Plugin References Undefined Profile",
+			configText: errorPluginReferencesUndefinedProfileText,
+			wantErr:    true,
+		},
+		{
+			name:       "Success (Deep Validation) - Plugin References Defined Profile",
+			configText: successPluginReferencesDefinedProfileText,
+			wantErr:    false,
+		},
+		{
+			name:       "Success (Deep Validation) - Plugin Omits Optional Profile",
+			configText: successPluginOmitsProfileText,
+			wantErr:    false,
+		},
+		{
+			name:       "Success (Deep Validation) - Plugin References Implicit Default Profile",
+			configText: successPluginReferencesImplicitDefaultProfileText,
+			wantErr:    false,
+		},
 
 		// --- Feature Validation: Scheduling ---
 		{
@@ -998,7 +1100,7 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			}
 
 			// 2. Instantiate & Configure
-			handle := testutils.NewTestHandle(context.Background())
+			handle := testutils.NewTestHandleWithSchedulingProfiles(context.Background(), SchedulingProfileNames(rawConfig))
 			cfg, err := InstantiateAndConfigure(rawConfig, handle, logger)
 
 			if tc.wantErr {
@@ -1172,6 +1274,201 @@ schedulingProfiles:
 	}
 }
 
+func TestProfileWithoutPickerGetsDefaultPicker(t *testing.T) {
+	registerTestPlugins(t)
+
+	tests := []struct {
+		name       string
+		configText string
+		wantPicker string
+	}{
+		{
+			name: "only another picker type is configured",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+- name: otherPicker
+  type: test-picker
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: otherPicker
+- name: b
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: "otherPicker",
+		},
+		{
+			name: "configured max-score-picker is reused next to another picker type",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+- name: otherPicker
+  type: test-picker
+- name: myMaxScore
+  type: max-score-picker
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: otherPicker
+- name: b
+  plugins:
+  - pluginRef: myMaxScore
+- name: c
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: "myMaxScore",
+		},
+		{
+			name: "first configured max-score-picker is used",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+- name: firstMaxScore
+  type: max-score-picker
+- name: secondMaxScore
+  type: max-score-picker
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: secondMaxScore
+- name: b
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: "firstMaxScore",
+		},
+		{
+			name: "first configured picker is used when none is a max-score-picker",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+- name: firstPicker
+  type: test-picker
+- name: secondPicker
+  type: test-picker
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: secondPicker
+- name: b
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: "firstPicker",
+		},
+		{
+			name: "no picker is configured",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: test-scorer
+- name: b
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: maxscore.MaxScorePickerType,
+		},
+	}
+
+	logger := logging.NewTestLogger()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The loader keeps plugins in a map, so repeat to cover its iteration orders.
+			for range 20 {
+				rawConfig, _, err := LoadRawConfig([]byte(tc.configText), logger)
+				require.NoError(t, err)
+				handle := testutils.NewTestHandle(t.Context())
+				_, err = InstantiateAndConfigure(rawConfig, handle, logger)
+				require.NoError(t, err)
+
+				last := rawConfig.SchedulingProfiles[len(rawConfig.SchedulingProfiles)-1]
+				var pickers []string
+				for _, ref := range last.Plugins {
+					if _, ok := handle.Plugin(ref.PluginRef).(fwksched.Picker); ok {
+						pickers = append(pickers, ref.PluginRef)
+					}
+				}
+				require.Equal(t, []string{tc.wantPicker}, pickers, "profile %q", last.Name)
+			}
+		})
+	}
+}
+
+func TestSessionAffinityProfileNameValidation(t *testing.T) {
+	registerTestPlugins(t)
+	fwkplugin.Register(sessionaffinityfilter.SessionAffinityType, fwkplugin.StabilityStable, sessionaffinityfilter.Factory)
+	fwkplugin.Register(sessionaffinityfilter.MultiClusterFilterType, fwkplugin.StabilityStable, sessionaffinityfilter.MultiClusterFactory)
+	fwkplugin.Register(sessionaffinityscorer.SessionAffinityType, fwkplugin.StabilityStable, sessionaffinityscorer.Factory)
+
+	const text = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: affinity
+  type: %s
+  parameters:
+    strategy: %s
+    profileName: %s
+- name: profileHandler
+  type: test-profile-handler
+schedulingProfiles:
+- name: prefill
+  plugins:
+  - pluginRef: affinity
+- name: decode
+  plugins:
+  - pluginRef: affinity
+`
+	for _, pluginType := range []string{
+		sessionaffinityfilter.SessionAffinityType,
+		sessionaffinityfilter.MultiClusterFilterType,
+		sessionaffinityscorer.SessionAffinityType,
+	} {
+		for _, strategy := range []string{"encoded_endpoint_header", "session_id"} {
+			t.Run(pluginType+"/"+strategy, func(t *testing.T) {
+				logger := logging.NewTestLogger()
+				for _, tc := range []struct {
+					profileName string
+					wantErr     string
+				}{
+					{profileName: "prefill"},
+					{profileName: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
+				} {
+					rawConfig, _, err := LoadRawConfig([]byte(fmt.Sprintf(text, pluginType, strategy, tc.profileName)), logger)
+					require.NoError(t, err)
+					handle := testutils.NewTestHandleWithSchedulingProfiles(t.Context(), SchedulingProfileNames(rawConfig))
+					_, err = InstantiateAndConfigure(rawConfig, handle, logger)
+					if tc.wantErr == "" {
+						require.NoError(t, err, "profileName %q", tc.profileName)
+					} else {
+						require.ErrorContains(t, err, tc.wantErr)
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestFlowControlConfigIgnoredWarning verifies that a flowControl config section combined with a
 // disabled flowControl feature gate logs a warning that the settings are ignored, and that the
 // warning stays silent otherwise. The silent cases carry the weight here: ensureSaturationDetector
@@ -1333,6 +1630,13 @@ var _ fwksched.Filter = &mockDrainFilter{}
 
 func (m *mockDrainFilter) Filter(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) []fwksched.Endpoint {
 	return nil
+}
+
+// Mock Filter that names a scheduling profile in its parameters
+type mockProfileNameFilter struct{ mockPlugin }
+
+func (m *mockProfileNameFilter) Filter(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	return endpoints
 }
 
 // Mock Handler
@@ -1525,6 +1829,21 @@ func registerTestPlugins(t *testing.T) {
 			return &mockWithNestedDependencies{mockPlugin{t: fwkplugin.TypedName{Name: name, Type: testWithNestedDependencies}}}, nil
 		}, mockWithNestedDependenciesConfigParser,
 	)
+
+	fwkplugin.Register(testProfileNameFilterType, fwkplugin.StabilityStable, func(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		var p struct {
+			ProfileName string `json:"profileName"`
+		}
+		if params != nil {
+			if err := params.Decode(&p); err != nil {
+				return nil, err
+			}
+		}
+		if err := fwkplugin.ValidateProfileName(handle, p.ProfileName); err != nil {
+			return nil, err
+		}
+		return &mockProfileNameFilter{mockPlugin{t: fwkplugin.TypedName{Name: name, Type: testProfileNameFilterType}}}, nil
+	})
 
 	fwkplugin.Register(testSourceType, fwkplugin.StabilityStable, func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
 		return &mockSource{mockPlugin{t: fwkplugin.TypedName{Name: name, Type: testSourceType}}}, nil

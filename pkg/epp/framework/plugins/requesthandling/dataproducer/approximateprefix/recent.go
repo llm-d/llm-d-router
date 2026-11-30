@@ -18,16 +18,27 @@ package approximateprefix
 
 import (
 	"encoding/binary"
+	"slices"
 	"sync"
 )
 
 // recentWindow buffers recently recorded prompt hash sequences per endpoint.
 // Each inner slice is one prompt's hashes starting at block 0. Cap is on total
 // hashes across prompts so cross-replica publish payloads stay small.
+//
+// A stored prompt is never modified. record and replace store a fresh copy,
+// and eviction, compaction, and removal change only the outer slice. keySet
+// relies on this to read prompts after releasing mu.
 type recentWindow struct {
 	mu      sync.Mutex
-	pending map[string][][]blockHash
+	pending map[string]*endpointWindow
 	max     int
+}
+
+type endpointWindow struct {
+	prompts [][]blockHash
+	start   int
+	total   int
 }
 
 func newRecentWindow(max int) *recentWindow {
@@ -35,31 +46,83 @@ func newRecentWindow(max int) *recentWindow {
 		max = defaultLRUCapacityPerServer
 	}
 	return &recentWindow{
-		pending: make(map[string][][]blockHash),
+		pending: make(map[string]*endpointWindow),
 		max:     max,
 	}
 }
 
 // record appends one prompt's hashes for endpointID and trims oldest prompts
 // until the total hash count is at most max. A single oversized prompt is
-// head-capped to max so matching still anchors at block 0.
-func (w *recentWindow) record(endpointID string, hashes []blockHash) {
+// head-capped to max so matching still anchors at block 0. It returns the
+// stored entry, which replace identifies by its backing array.
+func (w *recentWindow) record(endpointID string, hashes []blockHash) []blockHash {
 	if len(hashes) == 0 {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	cp := w.headCopy(hashes)
+	buf := w.pending[endpointID]
+	if buf == nil {
+		buf = &endpointWindow{}
+		w.pending[endpointID] = buf
+	}
+	buf.evict(w.max - len(cp))
+	// Compact only after enough evictions to amortize copying the retained records.
+	if buf.start > 0 && buf.start >= len(buf.prompts)-buf.start {
+		n := copy(buf.prompts, buf.prompts[buf.start:])
+		clear(buf.prompts[n:])
+		buf.prompts = buf.prompts[:n]
+		buf.start = 0
+	}
+	buf.prompts = append(buf.prompts, cp)
+	buf.total += len(cp)
+	return cp
+}
+
+// replace swaps the entry that record returned as entry for hashes, keeping its
+// position. It does nothing when the entry has already been trimmed or the
+// endpoint forgotten, so entries recorded since, including an equal prompt of
+// another request, are left as they are.
+func (w *recentWindow) replace(endpointID string, entry, hashes []blockHash) {
+	if len(entry) == 0 || len(hashes) == 0 {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	prompt := hashes
-	if len(prompt) > w.max {
-		prompt = prompt[:w.max]
-	}
-	cp := make([]blockHash, len(prompt))
-	copy(cp, prompt)
-
 	buf := w.pending[endpointID]
-	buf = append(buf, cp)
-	w.pending[endpointID] = trimPromptHashes(buf, w.max)
+	if buf == nil {
+		return
+	}
+	for i := buf.start; i < len(buf.prompts); i++ {
+		if p := buf.prompts[i]; &p[0] == &entry[0] {
+			cp := w.headCopy(hashes)
+			buf.prompts[i] = cp
+			buf.total += len(cp) - len(p)
+			buf.evict(w.max)
+			return
+		}
+	}
+}
+
+// evict drops the oldest prompts until the total hash count is at most limit.
+func (b *endpointWindow) evict(limit int) {
+	for b.total > limit {
+		b.total -= len(b.prompts[b.start])
+		b.prompts[b.start] = nil
+		b.start++
+	}
+}
+
+func (w *recentWindow) headCopy(hashes []blockHash) []blockHash {
+	if len(hashes) > w.max {
+		hashes = hashes[:w.max]
+	}
+	cp := make([]blockHash, len(hashes))
+	copy(cp, hashes)
+	return cp
 }
 
 // snapshot returns a deep copy of pending prompts for endpointID without clearing.
@@ -68,7 +131,38 @@ func (w *recentWindow) record(endpointID string, hashes []blockHash) {
 func (w *recentWindow) snapshot(endpointID string) [][]blockHash {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return copyPromptHashes(w.pending[endpointID])
+	buf := w.pending[endpointID]
+	if buf == nil {
+		return nil
+	}
+	return copyPromptHashes(buf.prompts[buf.start:])
+}
+
+// keySet returns the promptKey of each prompt buffered for endpointID, encoding
+// through scratch and returning the grown buffer for reuse. The caller owns the
+// map. It is nil when the endpoint has no prompts. Only the outer slice is
+// copied under mu, so encoding does not block other endpoints.
+func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]struct{}, []byte) {
+	w.mu.Lock()
+	var prompts [][]blockHash
+	if buf := w.pending[endpointID]; buf != nil {
+		prompts = slices.Clone(buf.prompts[buf.start:])
+	}
+	w.mu.Unlock()
+	if len(prompts) == 0 {
+		return nil, scratch
+	}
+	longest := 0
+	for _, p := range prompts {
+		longest = max(longest, len(p))
+	}
+	scratch = slices.Grow(scratch[:0], 8+8*longest)
+	keys := make(map[string]struct{}, len(prompts))
+	for _, p := range prompts {
+		scratch = appendPromptKey(scratch[:0], p)
+		keys[string(scratch)] = struct{}{}
+	}
+	return keys, scratch
 }
 
 // forget drops the buffer for endpointID when the endpoint leaves the pool.
@@ -78,34 +172,35 @@ func (w *recentWindow) forget(endpointID string) {
 	delete(w.pending, endpointID)
 }
 
-// trimPromptHashes drops oldest whole prompts until total hashes <= max.
-// If one prompt still exceeds max, it is head-capped.
-func trimPromptHashes(prompts [][]blockHash, max int) [][]blockHash {
-	if max <= 0 || len(prompts) == 0 {
-		return prompts
+// removePrompt drops one prompt's hashes from endpointID's buffer so a request
+// that failed stops being published to peers. hashes are normalized with the
+// same head-cap record applies, so a recording that was capped is still
+// matched. A prompt already trimmed out by a later record is a no-op.
+func (w *recentWindow) removePrompt(endpointID string, hashes []blockHash) {
+	if len(hashes) == 0 {
+		return
 	}
-	total := promptHashCount(prompts)
-	for total > max && len(prompts) > 1 {
-		total -= len(prompts[0])
-		prompts = prompts[1:]
+	prompt := hashes
+	if len(prompt) > w.max {
+		prompt = prompt[:w.max]
 	}
-	if total > max {
-		head := make([]blockHash, max)
-		copy(head, prompts[0][:max])
-		return [][]blockHash{head}
+	key := promptKey(prompt)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	buf := w.pending[endpointID]
+	if buf == nil {
+		return
 	}
-	// Own the slice so a later append cannot overwrite retained prompts.
-	out := make([][]blockHash, len(prompts))
-	copy(out, prompts)
-	return out
-}
-
-func promptHashCount(prompts [][]blockHash) int {
-	n := 0
-	for _, p := range prompts {
-		n += len(p)
+	out := make([][]blockHash, 0, len(buf.prompts)-buf.start)
+	for _, p := range buf.prompts[buf.start:] {
+		if promptKey(p) != key {
+			out = append(out, p)
+		} else {
+			buf.total -= len(p)
+		}
 	}
-	return n
+	buf.prompts = out
+	buf.start = 0
 }
 
 func copyPromptHashes(prompts [][]blockHash) [][]blockHash {
@@ -150,24 +245,29 @@ func promptKey(hashes []blockHash) string {
 	if len(hashes) == 0 {
 		return ""
 	}
-	b := make([]byte, 8+8*len(hashes))
-	binary.LittleEndian.PutUint64(b[:8], uint64(len(hashes)))
-	for i, h := range hashes {
-		binary.LittleEndian.PutUint64(b[8+8*i:], uint64(h))
-	}
-	return string(b)
+	return string(appendPromptKey(make([]byte, 0, 8+8*len(hashes)), hashes))
 }
 
-// promptKeyUint64 is promptKey for sync-attribute prompts that are still
-// []uint64, avoiding a blockHash conversion on the steady-state merge path.
-func promptKeyUint64(hashes []uint64) string {
+// appendPromptKey appends the promptKey encoding of hashes to dst.
+func appendPromptKey(dst []byte, hashes []blockHash) []byte {
 	if len(hashes) == 0 {
-		return ""
+		return dst
 	}
-	b := make([]byte, 8+8*len(hashes))
-	binary.LittleEndian.PutUint64(b[:8], uint64(len(hashes)))
-	for i, h := range hashes {
-		binary.LittleEndian.PutUint64(b[8+8*i:], h)
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(len(hashes)))
+	for _, h := range hashes {
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(h))
 	}
-	return string(b)
+	return dst
+}
+
+// appendPromptKeyUint64 appends the promptKey encoding of hashes to dst.
+func appendPromptKeyUint64(dst []byte, hashes []uint64) []byte {
+	if len(hashes) == 0 {
+		return dst
+	}
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(len(hashes)))
+	for _, h := range hashes {
+		dst = binary.LittleEndian.AppendUint64(dst, h)
+	}
+	return dst
 }

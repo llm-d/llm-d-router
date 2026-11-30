@@ -20,8 +20,10 @@ package metrics
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +39,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
@@ -1247,6 +1250,27 @@ func TestFlowControlDetectorSaturationMetric(t *testing.T) {
 		"only the prefill series should remain")
 }
 
+func TestFlowControlDetectorCapacityMetric(t *testing.T) {
+	Reset()
+
+	RecordFlowControlDetectorCapacity("concurrency", "prefill", "requests", 40)
+	RecordFlowControlDetectorCapacity("concurrency", "prefill", "tokens", 4000)
+	RecordFlowControlDetectorCapacity("concurrency", "decode", "requests", 90)
+	RecordFlowControlDetectorCapacity("concurrency", "decode", "tokens", 9000)
+
+	val, err := testutil.GetGaugeMetricValue(llmdFlowControlDetectorCapacity.WithLabelValues("concurrency", "prefill", "requests"))
+	require.NoError(t, err)
+	require.Equal(t, 40.0, val)
+
+	val, err = testutil.GetGaugeMetricValue(llmdFlowControlDetectorCapacity.WithLabelValues("concurrency", "decode", "tokens"))
+	require.NoError(t, err)
+	require.Equal(t, 9000.0, val)
+
+	DeleteFlowControlDetectorCapacityStage("decode")
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdFlowControlDetectorCapacity),
+		"only the prefill requests and tokens series should remain")
+}
+
 func TestFlowControlRequestsTotalMetric(t *testing.T) {
 	Reset()
 
@@ -1370,6 +1394,105 @@ func TestRecordInterTokenLatency(t *testing.T) {
 	})
 }
 
+func TestObserveInterTokenLatency(t *testing.T) {
+	t.Cleanup(Reset)
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+
+	t.Run("valid_observations", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APITypeChatCompletions.Surface(), "tenant-a", "3")
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0.05))
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0.08))
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0.12))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APITypeChatCompletions.String())
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), h.GetSampleCount())
+		require.InDelta(t, 0.25, h.GetSampleSum(), 0.001)
+	})
+
+	t.Run("zero_latency_accepted", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3")
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APISurfaceUnknown.String())
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), h.GetSampleCount())
+	})
+
+	t.Run("negative_latency_rejected", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3")
+		require.False(t, ObserveInterTokenLatency(ctx, obs, -0.01))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APISurfaceUnknown.String())
+		require.NoError(t, err)
+		require.Zero(t, h.GetSampleCount())
+	})
+
+	t.Run("nan_latency_rejected", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3")
+		require.False(t, ObserveInterTokenLatency(ctx, obs, math.NaN()))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APISurfaceUnknown.String())
+		require.NoError(t, err)
+		require.Zero(t, h.GetSampleCount())
+	})
+
+	t.Run("inf_latency_rejected", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3")
+		require.False(t, ObserveInterTokenLatency(ctx, obs, math.Inf(1)))
+		require.False(t, ObserveInterTokenLatency(ctx, obs, math.Inf(-1)))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APISurfaceUnknown.String())
+		require.NoError(t, err)
+		require.Zero(t, h.GetSampleCount())
+	})
+
+	t.Run("negative_latency_with_nil_observer", func(t *testing.T) {
+		Reset()
+		require.False(t, ObserveInterTokenLatency(ctx, nil, -0.01))
+		require.Zero(t, promtestutil.CollectAndCount(llmdInterTokenLatency))
+	})
+
+	t.Run("nil_observer_rejected", func(t *testing.T) {
+		Reset()
+		require.False(t, ObserveInterTokenLatency(ctx, nil, 0.05))
+		require.Zero(t, promtestutil.CollectAndCount(llmdInterTokenLatency))
+	})
+
+	t.Run("record_negative_latency_creates_no_series", func(t *testing.T) {
+		Reset()
+		require.False(t, RecordInterTokenLatency(ctx, "m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3", -0.01))
+		require.Zero(t, promtestutil.CollectAndCount(llmdInterTokenLatency))
+	})
+
+	t.Run("record_non_finite_latency_creates_no_series", func(t *testing.T) {
+		Reset()
+		for _, itl := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			require.False(t, RecordInterTokenLatency(ctx, "m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3", itl))
+		}
+		require.Zero(t, promtestutil.CollectAndCount(llmdInterTokenLatency))
+	})
+}
+
+func TestPluginProcessingLatencyObserver(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+
+	obs := PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, "openai-parser", "openai-parser")
+	obs.Observe((5 * time.Millisecond).Seconds())
+	RecordPluginProcessingLatency(fwkrh.ResponseParsingExtensionPoint, "openai-parser", "openai-parser", 15*time.Millisecond)
+
+	h, err := getHistogramVecLabelValues(t, llmdPluginProcessingLatencies, fwkrh.ResponseParsingExtensionPoint, "openai-parser", "openai-parser")
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), h.GetSampleCount())
+	require.InDelta(t, 0.02, h.GetSampleSum(), 0.0001)
+}
+
 func TestInferenceModelRewriteDecisionsTotalMetric(t *testing.T) {
 	Reset()
 
@@ -1473,4 +1596,76 @@ func TestRecordSchedulerFailure(t *testing.T) {
 		"llm_d_epp_scheduler_failures_total"); err != nil {
 		t.Error(err)
 	}
+}
+
+// TestRecordDataLayerPoll confirms both poll families reach the scrape with
+// their outcome and duration samples, and that Reset clears them.
+func TestRecordDataLayerPoll(t *testing.T) {
+	Register()
+	t.Cleanup(Reset)
+	Reset()
+
+	polls := []struct {
+		sourceType, outcome string
+		duration            time.Duration
+	}{
+		{"http-type", DataLayerPollOutcomeSuccess, 250 * time.Millisecond},
+		{"http-type", DataLayerPollOutcomeSuccess, 125 * time.Millisecond},
+		{"http-type", DataLayerPollOutcomeError, 500 * time.Millisecond},
+		{"http-type", DataLayerPollOutcomeTimeout, time.Second},
+		{"dcgm-type", DataLayerPollOutcomeSuccess, 2 * time.Second},
+	}
+	for _, p := range polls {
+		RecordDataLayerPoll(p.sourceType, p.outcome, p.duration)
+	}
+
+	for _, tc := range []struct{ golden, family string }{
+		{"llm_d_datalayer_polls_total_metric", "llm_d_epp_datalayer_polls_total"},
+		{"llm_d_datalayer_poll_duration_seconds_metric", "llm_d_epp_datalayer_poll_duration_seconds"},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			want, err := openGoldenFile(tc.golden)
+			require.NoError(t, err)
+			defer want.Close()
+			require.NoError(t, promtestutil.GatherAndCompare(metrics.Registry, want, tc.family))
+		})
+	}
+
+	Reset()
+	require.Zero(t, promtestutil.CollectAndCount(LlmdDataLayerPollsTotal))
+	require.Zero(t, promtestutil.CollectAndCount(LlmdDataLayerPollDuration))
+}
+
+// TestInitDataLayerPollMetrics confirms every outcome series and the histogram
+// exist at zero after init, that init is idempotent, and that a later poll
+// increments the pre-existing series rather than creating one.
+func TestInitDataLayerPollMetrics(t *testing.T) {
+	Register()
+	t.Cleanup(Reset)
+	Reset()
+
+	InitDataLayerPollMetrics("http-type")
+	InitDataLayerPollMetrics("http-type")
+
+	want := `
+# HELP llm_d_epp_datalayer_polls_total [ALPHA] Data-source polls per source type and outcome.
+# TYPE llm_d_epp_datalayer_polls_total counter
+llm_d_epp_datalayer_polls_total{outcome="error",source_type="http-type"} 0
+llm_d_epp_datalayer_polls_total{outcome="success",source_type="http-type"} 0
+llm_d_epp_datalayer_polls_total{outcome="timeout",source_type="http-type"} 0
+`
+	require.NoError(t, promtestutil.GatherAndCompare(metrics.Registry, strings.NewReader(want), "llm_d_epp_datalayer_polls_total"))
+	require.Equal(t, 1, promtestutil.CollectAndCount(LlmdDataLayerPollDuration), "one histogram series per source type")
+	families, err := metrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() == "llm_d_epp_datalayer_poll_duration_seconds" {
+			require.Len(t, f.GetMetric(), 1)
+			require.Zero(t, f.GetMetric()[0].GetHistogram().GetSampleCount(), "histogram exists with no observations")
+		}
+	}
+
+	RecordDataLayerPoll("http-type", DataLayerPollOutcomeTimeout, time.Second)
+	require.Equal(t, 3, promtestutil.CollectAndCount(LlmdDataLayerPollsTotal), "no new series after a poll")
+	require.Equal(t, float64(1), promtestutil.ToFloat64(LlmdDataLayerPollsTotal.WithLabelValues("http-type", DataLayerPollOutcomeTimeout)))
 }

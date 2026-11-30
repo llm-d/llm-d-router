@@ -25,6 +25,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/jellydator/ttlcache/v3"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -42,10 +43,9 @@ import (
 )
 
 const (
-	defaultSpeculativeTTL      = 2 * time.Second
-	experimentalPrefillProfile = "prefill"
-	blockKeysStateKey          = plugin.StateKey("precise-prefix-cache-producer.block-keys")
-	bestAvailableStateKey      = plugin.StateKey("precise-prefix-cache-producer.best-available")
+	defaultSpeculativeTTL = 2 * time.Second
+	blockKeysStateKey     = plugin.StateKey("precise-prefix-cache-producer.block-keys")
+	bestAvailableStateKey = plugin.StateKey("precise-prefix-cache-producer.best-available")
 )
 
 var _ fwkrh.PreRequest = &Producer{}
@@ -165,17 +165,21 @@ func (s *blockKeysState) Clone() plugin.StateData {
 	return &blockKeysState{perFormatKeys: cp}
 }
 
-// bestAvailableState carries candidate predictions and their maximum from
+// bestAvailableState carries candidate predictions and their maxima from
 // Produce to PreRequest, before the scheduler's filters narrow the candidates.
 type bestAvailableState struct {
 	cachedTokens          int
 	predictedCachedTokens map[datalayer.ID]int
+	gpuCachedTokens       map[datalayer.ID]int
+	maxGPUCachedTokens    int
+	maxConfirmedTokens    int
 }
 
 // Clone implements plugin.StateData.
 func (s *bestAvailableState) Clone() plugin.StateData {
 	cp := *s
 	cp.predictedCachedTokens = maps.Clone(s.predictedCachedTokens)
+	cp.gpuCachedTokens = maps.Clone(s.gpuCachedTokens)
 	return &cp
 }
 
@@ -188,6 +192,18 @@ func (s *bestAvailableState) Clone() plugin.StateData {
 // length.
 func predictedCachedTokens(info *attrprefix.PrefixCacheMatchInfo) int {
 	return info.CachedBlockCount() * info.BlockSizeTokens()
+}
+
+// gpuCachedTokens converts a match into the contiguous prompt tokens the index
+// holds in the endpoint's GPU memory.
+func gpuCachedTokens(info *attrprefix.PrefixCacheMatchInfo) int {
+	return info.CachedBlocksByTier()[kvcache.GPUTier] * info.BlockSizeTokens()
+}
+
+// confirmedCachedTokens converts a match into the contiguous prompt tokens the
+// engine confirmed in any device tier.
+func confirmedCachedTokens(info *attrprefix.PrefixCacheMatchInfo) int {
+	return info.ConfirmedCachedBlockCount() * info.BlockSizeTokens()
 }
 
 // matchInfo reads the match the producer attached to an endpoint.
@@ -206,7 +222,7 @@ func (p *Producer) matchInfo(endpoint scheduling.Endpoint) (*attrprefix.PrefixCa
 // routing decision left behind is separable from the reuse filtering put out of
 // reach.
 func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.InferenceRequest, schedulingResult *scheduling.SchedulingResult) {
-	profile, role := prefixmetrics.PredictionTarget(schedulingResult, experimentalPrefillProfile)
+	profile, role := prefixmetrics.PredictionTarget(schedulingResult)
 	if profile == nil {
 		return
 	}
@@ -248,7 +264,37 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 		BestAvailable: bestAvailable,
 		PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
 	})
+	p.recordGPUMiss(request, profile, role, info)
 	p.recordMMPrediction(ctx, request, role, info)
+}
+
+// recordGPUMiss attributes the prompt tokens the chosen endpoint lacks in GPU
+// memory to where the index holds them. Without scored candidates or Produce
+// state the chosen endpoint stands in for the maxima, as in recordPrediction.
+func (p *Producer) recordGPUMiss(request *scheduling.InferenceRequest, profile *scheduling.ProfileRunResult,
+	role string, info *attrprefix.PrefixCacheMatchInfo,
+) {
+	selected, confirmed := gpuCachedTokens(info), confirmedCachedTokens(info)
+	miss := prefixmetrics.GPUMiss{
+		Selected:               selected,
+		BestPredicted:          selected,
+		BestAvailable:          selected,
+		SelectedConfirmed:      confirmed,
+		BestAvailableConfirmed: confirmed,
+		PromptTokens:           request.Body.TokenizedRequest.TokenCount(),
+	}
+	state, err := plugin.ReadPluginStateKey[*bestAvailableState](
+		p.pluginState, request.RequestID, bestAvailableStateKey)
+	if err == nil && len(profile.ScoredCandidates) > 0 {
+		for _, candidate := range profile.ScoredCandidates {
+			if md := candidate.GetMetadata(); md != nil {
+				miss.BestPredicted = max(miss.BestPredicted, state.gpuCachedTokens[md.ID])
+			}
+		}
+		miss.BestAvailable = max(miss.BestPredicted, state.maxGPUCachedTokens)
+		miss.BestAvailableConfirmed = max(confirmed, state.maxConfirmedTokens)
+	}
+	prefixmetrics.RecordGPUMiss(p.typedName.Name, p.typedName.Type, role, miss)
 }
 
 // recordMMPrediction reports the multimodal prompt tokens the index expects
@@ -368,24 +414,46 @@ func (p *Producer) PreRequest(ctx context.Context,
 	}
 	index := p.kvCacheIndexer.KVBlockIndex()
 	targets := []scheduling.Endpoint{targetEndpoint}
-	if prefill := schedulingResult.ProfileResults[experimentalPrefillProfile].FirstEndpoint(); prefill != nil {
-		targets = append(targets, prefill)
+	if prefill := schedulingResult.PrefillProfile().FirstEndpoint(); prefill != nil {
+		if p.seedDecode {
+			targets = append(targets, prefill)
+		} else {
+			targets = []scheduling.Endpoint{prefill}
+		}
 	}
 	perPodKeys := make(map[string][][]kvblock.BlockHash, len(targets))
-	var podIDs []string // seeding order: primary, then prefill
+	var podIDs []string // seeding order follows targets
 	for _, target := range targets {
 		md := target.GetMetadata()
 		if md == nil {
 			continue
 		}
-		podID := fmt.Sprintf("%s:%s", md.Address, md.Port)
-		prompts := state.perFormatKeys[p.kvCacheIndexer.CacheFormat(podID)]
-		for _, promptKeys := range prompts {
-			if len(promptKeys) > 0 {
-				perPodKeys[podID] = prompts
-				podIDs = append(podIDs, podID)
-				break
+		podID := p.indexPodIdentifier(md)
+		format := p.kvCacheIndexer.CacheFormat(podID)
+		engineBlockSize := 0
+		if metrics := target.GetMetrics(); metrics != nil {
+			engineBlockSize = metrics.CacheBlockSize
+		}
+		var prompts [][]kvblock.BlockHash
+		kept, dropped := 0, 0
+		for _, promptKeys := range state.perFormatKeys[format] {
+			n := engineReusableKeys(len(promptKeys), format.BlockSize, engineBlockSize)
+			kept += n
+			dropped += len(promptKeys) - n
+			if n > 0 {
+				prompts = append(prompts, promptKeys[:n])
 			}
+		}
+		logger.V(logging.TRACE).Info("Speculative keys within whole engine blocks",
+			"requestID", request.RequestID,
+			"pod", podID,
+			"blockSize", format.BlockSize,
+			"engineBlockSize", engineBlockSize,
+			"keptKeys", kept,
+			"droppedKeys", dropped)
+		if len(prompts) > 0 {
+			perPodKeys[podID] = prompts
+			podIDs = append(podIDs, podID)
 		}
 	}
 	if len(perPodKeys) == 0 {
@@ -402,9 +470,6 @@ func (p *Producer) PreRequest(ctx context.Context,
 		pod := kvblock.PodEntry{PodIdentifier: podID, Speculative: true}
 		// Insert per-prompt keys separately to preserve correct block adjacency.
 		for _, promptKeys := range perPodKeys[podID] {
-			if len(promptKeys) == 0 {
-				continue
-			}
 			if err := index.Add(ctx, nil, promptKeys, []kvblock.PodEntry{pod}); err != nil {
 				logger.Error(err, "Failed to add speculative entries to index", "pod", podID)
 			}
@@ -416,6 +481,18 @@ func (p *Producer) PreRequest(ctx context.Context,
 		"pods", len(perPodKeys),
 		"ttl", p.speculativeTTL)
 	return nil
+}
+
+// engineReusableKeys returns how many of numKeys leading blocks of blockSize
+// tokens fall within whole engine blocks of engineBlockSize tokens. The engine
+// reuses only whole blocks, so an entry past the last one credits tokens the
+// engine recomputes. An engineBlockSize of 0, from an endpoint that reports no
+// block size, keeps every key.
+func engineReusableKeys(numKeys, blockSize, engineBlockSize int) int {
+	if engineBlockSize <= 0 {
+		return numKeys
+	}
+	return numKeys * blockSize / engineBlockSize * engineBlockSize / blockSize
 }
 
 // RequestAbandoned releases the per-request state when the request is abandoned

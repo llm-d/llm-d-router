@@ -34,7 +34,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
-	"github.com/llm-d/llm-d-router/pkg/sidecar/metrics"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"golang.org/x/sync/errgroup"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -334,6 +334,10 @@ func (s *Server) runPDPipeline(
 	logger := log.FromContext(r.Context())
 	// Skip decode-first; the encoder has run and prefill must execute.
 	body[reqcommon.FieldCacheHitThreshold] = 0
+	// Behind a prefiller the P/D connector sets the flags.
+	if len(prefillEndPoint) == 0 {
+		deleteCallerPDFlags(body)
+	}
 
 	modifiedBody, err := json.Marshal(body)
 	if err != nil {
@@ -387,8 +391,8 @@ func (s *Server) runPDPipeline(
 		}
 	}
 	decodeReturned = true
-	observeStageDuration(r.Context(), metrics.StageDecode, time.Since(decodeStart))
+	observeStageDuration(r.Context(), routing.StageDecode, time.Since(decodeStart))
 	if decodeStatus.failed() {
-		observeStageError(r.Context(), metrics.StageDecode)
+		observeStageError(r.Context(), routing.StageDecode)
 	}
 }

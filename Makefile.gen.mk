@@ -4,9 +4,9 @@
 GIE_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api-inference-extension)
 GATEWAY_API_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api)
 # Pinned vllm-project/vllm ref (tag or commit SHA) for upstream vLLM .proto schemas (rust/proto).
-VLLM_REF ?= 2fb5111bbac7a2e31c0c19c1eb0aa01df5ecb664
+VLLM_REF ?= 2e119a3e847cc88463aa600974832af1b2b85565
 # Pinned sgl-project/sglang ref (tag or commit SHA) for SGLang .proto schemas.
-SGLANG_REF ?= 93a936d007ada66544cb5ac855de540a596c2ca4
+SGLANG_REF ?= b5554189a8b110a548930f675878b26410f859f6
 
 ## Location to install dependencies to
 LOCALBIN ?= $(shell pwd)/bin
@@ -91,6 +91,8 @@ generate-proto-vllm-engine: protoc-gen-go protoc-gen-go-grpc ## Generate Go bind
 generate-proto-vllm-upstream: buf protoc-gen-go protoc-gen-go-grpc ## Generate upstream vLLM Go bindings from vllm-project/vllm@$(VLLM_REF).
 	PATH="$(LOCALBIN):$$PATH" $(BUF) generate \
 		--template $(VLLM_GRPC_DIR)/buf.gen.yaml \
+		--path inference.proto \
+		--path control.proto \
 		"https://github.com/vllm-project/vllm.git#ref=$(VLLM_REF),subdir=rust/proto,depth=1"
 
 .PHONY: verify-vllm-proto

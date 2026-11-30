@@ -53,6 +53,10 @@ const (
 	// kv_transfer_params.remote_kv_source. It has no pre-convention alias.
 	KVCacheSourceHeader = "x-llm-d-kv-cache-source-p2p-host-port"
 
+	// DataParallelRankHeader names the vLLM data-parallel rank that serves the request,
+	// for a model server that runs several ranks behind one port.
+	DataParallelRankHeader = "x-data-parallel-rank"
+
 	// LegacyPrefillEndpointHeader is the pre-convention name of PrefillEndpointHeader.
 	LegacyPrefillEndpointHeader = "x-prefiller-host-port"
 
@@ -75,6 +79,37 @@ const (
 	// EndpointPinHeader carries the worker <ip:port> a request must be scheduled
 	// on. The endpoint-pin-screener keeps only that endpoint.
 	EndpointPinHeader = "x-llm-d-pin-host-port"
+
+	// FailedStageHeader is the response header the sidecar's disaggregated
+	// handler sets on every response it writes, to the name of the stage that
+	// failed (StageEncode, StagePrefill, or StageDecode). When no stage failed
+	// it carries StageNonePrefilled if the prefill stage completed before the
+	// response was written, and StageNone otherwise. The EPP reads it to charge
+	// a failure to the endpoint that ran the failed stage: a prefill failure
+	// reaches the EPP as the decode endpoint's response status, and without the
+	// header it cannot be told apart from a decode failure. StageNonePrefilled
+	// tells the EPP the prefill endpoint succeeded, which a successful response
+	// alone does not: decode can answer before prefill runs or completes. Only
+	// failures known before the response is written name their stage: prefill
+	// and encode failures, and the concurrent-dispatch decode abort, which
+	// writes the response itself. A decode failure observed after the response
+	// is on the wire carries StageNone or StageNonePrefilled. A sidecar that
+	// predates the header writes no header at all, which tells the EPP it
+	// cannot attribute the status. The sidecar drops any value the model server
+	// set, so only the sidecar marks stages. The EPP strips the header before
+	// the response reaches the client. This comment and docs/disaggregation.md
+	// are the contract; other mentions point here.
+	FailedStageHeader = "x-llm-d-failed-stage"
+
+	// Names of the disaggregated stages, used as the sidecar's stage labels and
+	// as the values carried on FailedStageHeader. StageNone and
+	// StageNonePrefilled are the values a response carries when no stage
+	// failed.
+	StageEncode        = "encode"
+	StagePrefill       = "prefill"
+	StageDecode        = "decode"
+	StageNone          = "none"
+	StageNonePrefilled = "none-prefilled"
 )
 
 // IsTCPPort reports whether port is in 1-65535.
@@ -112,6 +147,22 @@ func StripScheme(endpoint string) string {
 		return endpoint // not a valid URL, return as-is
 	}
 	return u.Host
+}
+
+// ExtractHost returns the host portion of a host:port endpoint string,
+// stripping a leading http:// or https:// scheme when present. When
+// hostWithPort has no port, the scheme-stripped input is returned as-is.
+func ExtractHost(hostWithPort string) string {
+	if after, ok := strings.CutPrefix(hostWithPort, "http://"); ok {
+		hostWithPort = after
+	} else if after, ok := strings.CutPrefix(hostWithPort, "https://"); ok {
+		hostWithPort = after
+	}
+	host, _, err := net.SplitHostPort(hostWithPort)
+	if err != nil {
+		return hostWithPort
+	}
+	return host
 }
 
 // HasPreference reports whether the request headers carry the given Prefer

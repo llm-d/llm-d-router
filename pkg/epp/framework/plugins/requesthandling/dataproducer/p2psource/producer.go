@@ -50,17 +50,6 @@ const (
 	// PluginType is the registered type name of the p2p-source-producer.
 	PluginType = p2psourceconstants.P2PSourcePluginType
 
-	// defaultPrefillProfile is the disaggregation prefill profile name; when
-	// that profile's result carries an endpoint, that endpoint computes the
-	// prefix. Operators who rename it (disagg-profile-handler profiles.prefill)
-	// must set prefillProfileName to match.
-	defaultPrefillProfile = "prefill"
-
-	// prefixMetricsPrefillProfile is the prefill profile name the prefix-cache
-	// prediction metrics read. endpoint_role uses it, not prefillProfileName, so
-	// both metric families give a request the same role.
-	prefixMetricsPrefillProfile = "prefill"
-
 	defaultMinCachedTokenDelta = 1
 
 	// defaultP2PConnectorPort is the port of the vLLM OffloadingConnector P2P
@@ -78,8 +67,8 @@ type Config struct {
 	// to be set. Must be >= 1; defaults to 1.
 	MinCachedTokenDelta int `json:"minCachedTokenDelta,omitempty"`
 	// PrefillProfileName is the disaggregation prefill profile name, matching
-	// the disagg-profile-handler's profiles.prefill. Empty defaults to
-	// "prefill".
+	// the disagg-profile-handler's profiles.prefill. Empty follows the prefill
+	// profile name in the scheduling result, then "prefill".
 	PrefillProfileName string `json:"prefillProfileName,omitempty"`
 	// P2PConnectorPort is the OffloadingConnector P2P tier port of data
 	// parallel rank 0 on every endpoint; rank r listens on P2PConnectorPort+r.
@@ -89,6 +78,12 @@ type Config struct {
 	// pull saves against the transfer and the waits a pull pays on busy pods,
 	// after the MinCachedTokenDelta floor. Nil keeps the fixed-delta decision.
 	CostModel *CostModelConfig `json:"costModel,omitempty"`
+	// TTFTByDecision records the TTFT of each streaming request whose stream
+	// ends naturally in p2p_source_request_ttft_seconds, labelled with this
+	// producer's decision.
+	// It adds a response-body hook, so it is off by default. Only
+	// PluginFactory applies it; New ignores it.
+	TTFTByDecision bool `json:"ttftByDecision,omitempty"`
 }
 
 // CostModelConfig holds the calibrated constants of the pull cost model. The
@@ -190,9 +185,57 @@ func (c *CostModelConfig) evaluate(delta, sourceWaiting, computingWaiting, compu
 
 // compile-time type assertions
 var (
-	_ fwkrh.DataProducer = &Producer{}
-	_ fwkrh.PreRequest   = &Producer{}
+	_ fwkrh.DataProducer          = &Producer{}
+	_ fwkrh.PreRequest            = &Producer{}
+	_ fwkrh.ResponseBodyProcessor = &ttftRecorder{}
 )
+
+// decisionStateKey keys the decision PreRequest stores for ResponseBody.
+const decisionStateKey = plugin.StateKey("p2p-decision")
+
+// decisionState is one request's decision, the labels of its TTFT
+// observation.
+type decisionState struct {
+	role       string
+	outcome    string
+	costMargin string
+}
+
+// Clone implements [plugin.StateData].
+func (d *decisionState) Clone() plugin.StateData {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	return &cp
+}
+
+// ttftRecorder is the producer with ttftByDecision set. Only it implements
+// ResponseBodyProcessor, so a producer without the option adds no
+// response-body hook.
+type ttftRecorder struct {
+	*Producer
+}
+
+// ResponseBody records the TTFT of a streaming response under the decision
+// PreRequest stored, and releases that decision when the stream ends. The
+// director sets the receipt and first-token times on the end-of-stream call
+// only, the timestamps the EPP's request TTFT uses. A stream that does not end
+// naturally (a disconnect, error or eviction), or whose first byte is not
+// after receipt, is not recorded.
+func (r *ttftRecorder) ResponseBody(_ context.Context, request *scheduling.InferenceRequest,
+	response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	if request == nil || response == nil || !response.EndOfStream || request.RequestID == "" {
+		return
+	}
+	decision, err := plugin.ReadPluginStateKey[*decisionState](r.pluginState, request.RequestID, decisionStateKey)
+	r.pluginState.Delete(request.RequestID)
+	if err != nil || !response.Streaming || response.TerminationCause != fwkrh.TerminationCauseNatural ||
+		response.FirstTokenTimestamp.IsZero() || !response.FirstTokenTimestamp.After(response.ReceivedTimestamp) {
+		return
+	}
+	recordRequestTTFT(r.typedName.Name, decision, response.FirstTokenTimestamp.Sub(response.ReceivedTimestamp).Seconds())
+}
 
 // Producer stashes a pull-source candidate holding within one block of the
 // most cached prefix tokens and publishes a reusable-prefix floor during
@@ -211,10 +254,13 @@ type Producer struct {
 	p2pConnectorPort            int
 	attrKeyValue                plugin.DataKey
 	costModel                   *CostModelConfig
+	// pluginState carries each request's decision to ResponseBody. Nil
+	// unless ttftByDecision is set.
+	pluginState *plugin.PluginState
 }
 
 // PluginFactory parses the raw plugin configuration and returns a configured
-// Producer.
+// Producer, wrapped to record TTFT by decision when ttftByDecision is set.
 func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
 	cfg := Config{MinCachedTokenDelta: defaultMinCachedTokenDelta, P2PConnectorPort: defaultP2PConnectorPort}
 	if rawParameters != nil {
@@ -238,16 +284,21 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 			return nil, err
 		}
 	}
-	return New(name, cfg), nil
+	p := New(name, cfg)
+	if !cfg.TTFTByDecision {
+		return p, nil
+	}
+	ctx := context.Background()
+	if handle != nil && handle.Context() != nil {
+		ctx = handle.Context()
+	}
+	p.pluginState = plugin.NewPluginState(ctx)
+	return &ttftRecorder{Producer: p}, nil
 }
 
 // New constructs a p2p-source-producer bound to the configured
 // PrefixCacheMatchInfo producer name.
 func New(name string, cfg Config) *Producer {
-	prefillProfile := cfg.PrefillProfileName
-	if prefillProfile == "" {
-		prefillProfile = defaultPrefillProfile
-	}
 	minCachedTokenDelta := cfg.MinCachedTokenDelta
 	if minCachedTokenDelta < 1 {
 		minCachedTokenDelta = defaultMinCachedTokenDelta
@@ -268,7 +319,7 @@ func New(name string, cfg Config) *Producer {
 		reusablePrefixTokensDataKey: attrprefix.ReusablePrefixTokensDataKey.WithNonEmptyProducerName(name),
 		decisionDataKey:             attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(name),
 		minCachedTokenDelta:         minCachedTokenDelta,
-		prefillProfile:              prefillProfile,
+		prefillProfile:              cfg.PrefillProfileName,
 		p2pConnectorPort:            p2pConnectorPort,
 		attrKeyValue:                plugin.NewDataKey("best-match", PluginType).WithNonEmptyProducerName(name),
 		costModel:                   costModel,
@@ -305,6 +356,7 @@ func (p *Producer) Consumes() plugin.DataDependencies {
 // chosen peer's own count, which may be one block below the pool maximum.
 type bestMatchPeer struct {
 	hostPort     string
+	rankIndex    int
 	address      string
 	p2pPort      int
 	cachedTokens int
@@ -424,6 +476,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 			md := candidates[chosen].ep.GetMetadata()
 			best = bestMatchPeer{
 				hostPort:     net.JoinHostPort(md.Address, md.Port),
+				rankIndex:    md.GetRankIndex(),
 				address:      md.Address,
 				p2pPort:      candidates[chosen].p2pPort,
 				cachedTokens: candidates[chosen].cached,
@@ -508,27 +561,44 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	dlog := log.FromContext(ctx).WithName(p.typedName.String()).V(logging.DEFAULT)
 	logDecision := dlog.Enabled()
 	outcome := "no-best-match"
+	costMargin := costMarginNone
 	var kv []any
 	if logDecision {
 		kv = []any{"requestID", request.RequestID}
 	}
-	_, role := prefixmetrics.PredictionTarget(schedulingResult, prefixMetricsPrefillProfile)
+	_, role := prefixmetrics.PredictionTarget(schedulingResult)
 	defer func() {
 		recordDecision(p.typedName.Name, role, outcome)
 		request.PutAttribute(p.decisionDataKey, attrprefix.P2PSourceDecision{Outcome: outcome, EndpointRole: role})
+		if p.pluginState != nil && request.RequestID != "" {
+			p.pluginState.Write(request.RequestID, decisionStateKey,
+				&decisionState{role: role, outcome: outcome, costMargin: costMargin})
+			// ctx is the ext_proc stream context: binding it keeps the janitor
+			// from reaping the decision of a stream that outlasts the
+			// staleness threshold before its end-of-stream call.
+			p.pluginState.BindLiveness(ctx, request.RequestID)
+		}
 		if logDecision {
 			dlog.Info("p2p decision", append(kv, "outcome", outcome)...)
 		}
 	}()
 
+	prefillProfile := p.prefillProfile
+	if prefillProfile == "" {
+		prefillProfile = schedulingResult.PrefillProfileName
+	}
+	if prefillProfile == "" {
+		prefillProfile = scheduling.DefaultPrefillProfile
+	}
 	computing := schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]
-	pr, exists := schedulingResult.ProfileResults[p.prefillProfile]
+	pr, exists := schedulingResult.ProfileResults[prefillProfile]
 	prefillPicked := exists && pr != nil && len(pr.TargetEndpoints) > 0
 	if logDecision {
-		// On a disaggregated request, false means prefillProfileName does not
-		// match the profile handler's prefill profile, and the sidecar
-		// offloading connector fails the request for the missing header.
-		kv = append(kv, "prefillProfile", p.prefillProfile, "prefillEndpoint", prefillPicked)
+		// On a disaggregated request, false means neither prefillProfileName nor
+		// the scheduling result names a profile carrying a prefill endpoint, and
+		// the sidecar offloading connector fails the request for the missing
+		// header.
+		kv = append(kv, "prefillProfile", prefillProfile, "prefillEndpoint", prefillPicked)
 	}
 	if prefillPicked {
 		computing = pr
@@ -569,13 +639,16 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	// delta check below only covers the first endpoint; with
 	// maxNumOfEndpoints > 1 the routing layer receives every selected
 	// endpoint and may serve the request from any of them.
-	if isSelected(best.hostPort, computing.TargetEndpoints) {
+	if isSelected(best, computing.TargetEndpoints) {
 		outcome = "self"
 		return nil
 	}
 	delta := best.cachedTokens - computingCached
 	if delta < p.minCachedTokenDelta {
 		outcome = "below-floor"
+		if delta > 0 {
+			recordUnpulledTokens(p.typedName.Name, role, outcome, delta)
+		}
 		return nil
 	}
 	params := kvTransferParams(request.Body)
@@ -588,8 +661,10 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		if logDecision {
 			kv = append(kv, "gainMs", gain, "costMs", cost)
 		}
+		costMargin = costMarginBucket(gain - cost)
 		if gain <= cost {
 			outcome = "declined"
+			recordUnpulledTokens(p.typedName.Name, role, outcome, delta)
 			return nil
 		}
 	}
@@ -612,10 +687,14 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	return nil
 }
 
-// isSelected reports whether hostPort names one of the selected endpoints.
-func isSelected(hostPort string, endpoints []scheduling.Endpoint) bool {
+// isSelected reports whether best names one of the selected endpoints. Another
+// rank endpoint behind the same serving host:port has its own P2P tier port and
+// is a valid source peer.
+func isSelected(best *bestMatchPeer, endpoints []scheduling.Endpoint) bool {
 	for _, ep := range endpoints {
-		if md := ep.GetMetadata(); md != nil && net.JoinHostPort(md.Address, md.Port) == hostPort {
+		if md := ep.GetMetadata(); md != nil &&
+			net.JoinHostPort(md.Address, md.Port) == best.hostPort &&
+			md.GetRankIndex() == best.rankIndex {
 			return true
 		}
 	}
@@ -625,6 +704,8 @@ func isSelected(hostPort string, endpoints []scheduling.Endpoint) bool {
 // p2pPort returns the endpoint's OffloadingConnector P2P tier port, the rank-0
 // port plus the endpoint's data parallel rank, and false when the sum is not a
 // TCP port, which the bound on p2pConnectorPort alone does not rule out.
+// vLLM offsets the port by the global rank, which a rank endpoint carries in
+// RankIndex.
 func (p *Producer) p2pPort(md *fwkdl.EndpointMetadata) (int, bool) {
 	return routing.RankPort(p.p2pConnectorPort, md.GetRankIndex())
 }

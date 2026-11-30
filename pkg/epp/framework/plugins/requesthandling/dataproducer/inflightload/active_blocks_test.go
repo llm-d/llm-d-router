@@ -29,7 +29,9 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 	"github.com/stretchr/testify/require"
 )
@@ -129,6 +131,42 @@ func TestActiveBlocksLifecycle(t *testing.T) {
 			require.Zero(t, snapshot.TrackedRequests)
 		})
 	}
+}
+
+func TestActiveBlocksRemainAfterKVEventPrefillCompletion(t *testing.T) {
+	p := newKVEventsProducer(t, "active-blocks-kv-event")
+	p.trackActiveBlockShadow = true
+	ctx := context.Background()
+	engine := newEventEndpoint("engine-0", bylabel.RolePrefillDecode, prefillAddress)
+	prompt := seq(0, 200)
+	req := newStampedRequest("active-kv", prompt)
+	maxOutputTokens := int64(1000)
+	req.Body.MaxOutputTokens = &maxOutputTokens
+	keys := make([]kvblock.BlockHash, len(prompt)/16)
+	for i := range keys {
+		keys[i] = kvblock.BlockHash(i + 1)
+	}
+	engine.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(0, len(keys), 16).
+		WithPromptBlocks(shadowPrompt(keys, len(prompt), 0)))
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{engine}},
+		},
+	}
+	req.SchedulingResult = result
+	require.NoError(t, p.PreRequest(ctx, req, result))
+	require.NoError(t, p.ProcessEvents(ctx, kvevents.EventSource{Endpoint: prefillSource}, storeBatch(req.RequestID, prompt[:192])))
+	require.Zero(t, p.GetTokens(engine.GetMetadata().ID.String()))
+	require.Equal(t, int64(1), p.observeActiveBlocks(engine, req).TrackedRequests)
+
+	p.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true, StreamedEvents: 1}, nil)
+	snapshot := p.observeActiveBlocks(engine, req)
+	require.Equal(t, int64(1), snapshot.TrackedRequests)
+	require.Equal(t, int64(1), snapshot.SoleRequestStreamedEvents)
+
+	p.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
+	require.Zero(t, p.observeActiveBlocks(engine, req).TrackedRequests)
 }
 
 func TestActiveBlocksUnknownAndEndpointReplacement(t *testing.T) {

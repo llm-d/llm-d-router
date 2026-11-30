@@ -37,6 +37,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -127,26 +128,31 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 
 // Consumes declares InFlightLoad as an optional dependency: it supplies the
 // scrape-lag compensation in Saturation and Filter, but the detector still functions on
-// scraped metrics alone when no inflight-load-producer is configured.
+// scraped metrics alone when no inflight-load-producer is configured. DeferredQueueSize is
+// optional too: only engine configs with a deferredRequestsSpec publish it.
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
-		Optional: map[fwkplugin.DataKey]any{d.inFlightLoadDataKey: attrconcurrency.InFlightLoad{}},
+		Optional: map[fwkplugin.DataKey]any{
+			d.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
+			attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
+		},
 	}
 }
 
-// queueDepth returns the scraped waiting queue plus the in-flight requests the
+// queueDepth returns the scraped waiting queue less DeferredQueueSize (see
+// attrmetrics.EffectiveWaitingQueueSize), plus the in-flight requests the
 // scrape does not yet reflect (see Saturation).
-func (d *Detector) queueDepth(m *datalayer.Metrics, attrs datalayer.AttributeMap) int64 {
-	waiting := int64(m.WaitingQueueSize)
+func (d *Detector) queueDepth(m *datalayer.Metrics, attrs datalayer.AttributeMap) float64 {
 	if attrs == nil {
-		return waiting
+		return float64(m.WaitingQueueSize)
 	}
+	queued := attrmetrics.EffectiveWaitingQueueSize(m.WaitingQueueSize, attrs)
 	if val, ok := attrs.Get(d.inFlightLoadDataKey); ok {
 		if load, ok := val.(*attrconcurrency.InFlightLoad); ok {
-			return waiting + max(0, load.Requests-waiting-int64(m.RunningRequestsSize))
+			queued += float64(max(0, load.Requests-int64(m.WaitingQueueSize)-int64(m.RunningRequestsSize)))
 		}
 	}
-	return waiting
+	return queued
 }
 
 // TypedName returns the type and name tuple of this plugin instance.
@@ -163,6 +169,9 @@ func (d *Detector) TypedName() fwkplugin.TypedName {
 // For each pod, the score is determined by the most constrained resource (Compute or Memory):
 //
 //	PodScore = Max(WaitingQueue / QueueThreshold, KVCacheUsage / KVCacheThreshold)
+//
+// WaitingQueue is WaitingQueueSize less the DeferredQueueSize attribute when the extractor
+// publishes one.
 //
 // Pods with missing or stale metrics contribute 1.0 under the saturated policy, or are excluded
 // from the average under the ignore policy.
@@ -213,7 +222,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			continue
 		}
 
-		qRatio := float64(d.queueDepth(podMetrics, e.GetAttributes())) / float64(d.config.QueueDepthThreshold)
+		qRatio := d.queueDepth(podMetrics, e.GetAttributes()) / float64(d.config.QueueDepthThreshold)
 		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
 
 		// Roofline Analysis: The pod is saturated if either resource is exhausted.
@@ -260,6 +269,7 @@ func (d *Detector) maybeLogStaleEndpoints(staleCount, total int) {
 // Filter blocks traffic to specific pods that are physically saturated or exceeding their safety limits.
 //
 // It applies a relaxed limit (Threshold * (1 + Headroom)) to allow for scheduling flexibility and burst tolerance.
+// The KV cache limit is capped at 1.0.
 // The queue depth includes the same scrape-lag compensation as Saturation.
 func (d *Detector) Filter(
 	_ context.Context,
@@ -267,7 +277,7 @@ func (d *Detector) Filter(
 	endpoints []fwksched.Endpoint,
 ) []fwksched.Endpoint {
 	qLimit := float64(d.config.QueueDepthThreshold) * (1.0 + d.config.Headroom)
-	kvLimit := d.config.KVCacheUtilThreshold * (1.0 + d.config.Headroom)
+	kvLimit := min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
 
 	// Pre-allocate assuming most endpoints will pass the filter to minimize allocations.
 	filtered := make([]fwksched.Endpoint, 0, len(endpoints))
@@ -284,10 +294,7 @@ func (d *Detector) Filter(
 			continue
 		}
 
-		queue := d.queueDepth(podMetrics, endpoint)
-		queueOK := float64(queue) < qLimit
-		kvOK := podMetrics.KVCacheUsagePercent < kvLimit
-		if queueOK && kvOK {
+		if d.queueDepth(podMetrics, endpoint) < qLimit && podMetrics.KVCacheUsagePercent < kvLimit {
 			filtered = append(filtered, endpoint)
 		}
 	}

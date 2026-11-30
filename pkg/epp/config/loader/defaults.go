@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
@@ -143,6 +144,23 @@ func applySystemDefaults(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin
 	return nil
 }
 
+// defaultProfileName names the profile ensureSchedulingLayer creates when the
+// config defines none.
+const defaultProfileName = "default"
+
+// SchedulingProfileNames returns the profile names the config ends up with
+// after InstantiateAndConfigure applies defaults.
+func SchedulingProfileNames(cfg *configapiv1.EndpointPickerConfig) sets.Set[string] {
+	if len(cfg.SchedulingProfiles) == 0 {
+		return sets.New(defaultProfileName)
+	}
+	names := sets.New[string]()
+	for _, profile := range cfg.SchedulingProfiles {
+		names.Insert(profile.Name)
+	}
+	return names
+}
+
 // ensureSchedulingLayer guarantees that the scheduling subsystem is structurally complete.
 // It ensures a valid profile exists and injects missing architectural components (like Pickers and ProfileHandlers) if
 // they are not explicitly configured.
@@ -152,7 +170,7 @@ func ensureSchedulingLayer(
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
 	if len(cfg.SchedulingProfiles) == 0 {
-		defaultProfile := configapiv1.SchedulingProfile{Name: "default"}
+		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
 		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins found.
 		for name, p := range allPlugins {
 			switch p.(type) {
@@ -179,22 +197,7 @@ func ensureSchedulingLayer(
 		}
 	}
 
-	// Find or Create a default MaxScorePicker to reuse across profiles.
-	var maxScorePickerName string
-	for name, p := range allPlugins {
-		if _, ok := p.(fwksched.Picker); ok {
-			maxScorePickerName = name
-			break
-		}
-	}
-
-	if maxScorePickerName == "" {
-		if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType); err != nil {
-			return err
-		}
-		maxScorePickerName = maxscore.MaxScorePickerType
-	}
-
+	var defaultPicker string
 	for i, prof := range cfg.SchedulingProfiles {
 		hasPicker := false
 		for j, pluginRef := range prof.Plugins {
@@ -210,14 +213,46 @@ func ensureSchedulingLayer(
 		}
 
 		if !hasPicker {
+			if defaultPicker == "" {
+				name, err := defaultPickerName(cfg, handle, allPlugins)
+				if err != nil {
+					return err
+				}
+				defaultPicker = name
+			}
 			cfg.SchedulingProfiles[i].Plugins = append(
 				cfg.SchedulingProfiles[i].Plugins,
-				configapiv1.SchedulingPlugin{PluginRef: maxScorePickerName},
+				configapiv1.SchedulingPlugin{PluginRef: defaultPicker},
 			)
 		}
 	}
 
 	return nil
+}
+
+// defaultPickerName returns the picker appended to profiles that list none:
+// the first max-score-picker in configuration order, else the first picker in
+// configuration order, else a max-score-picker registered with default parameters.
+func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) (string, error) {
+	firstPicker := ""
+	for _, spec := range cfg.Plugins {
+		if _, ok := allPlugins[spec.Name].(fwksched.Picker); !ok {
+			continue
+		}
+		if spec.Type == maxscore.MaxScorePickerType {
+			return spec.Name, nil
+		}
+		if firstPicker == "" {
+			firstPicker = spec.Name
+		}
+	}
+	if firstPicker != "" {
+		return firstPicker, nil
+	}
+	if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType); err != nil {
+		return "", err
+	}
+	return maxscore.MaxScorePickerType, nil
 }
 
 // ensureFlowControlLayer guarantees that the flow control subsystem is structurally complete.

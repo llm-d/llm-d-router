@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
@@ -71,6 +72,7 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		ctx = context.WithValue(ctx, requestStartTimeKey, requestStart)
 		ctx, summary := withRequestSummary(ctx)
 		r = r.WithContext(ctx)
+		w = stampFailedStage(w, summary)
 
 		requestPath := ""
 		if r.URL != nil {
@@ -110,7 +112,15 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			route.path = metricsutil.DisaggPathPrefillDecode
 			route.prefiller = prefillHostPort
 		}
-		defer func() { summary.log(logger, route, status, time.Since(requestStart)) }()
+		defer func() {
+			// A gRPC error is an HTTP 200 with a grpc-status header or
+			// trailer, so the HTTP status alone does not show it.
+			grpcStatus, _ := grpcframe.Status(w.Header())
+			if grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
+				span.SetStatus(codes.Error, "grpc-status "+grpcStatus)
+			}
+			summary.log(logger, route, status, grpcStatus, time.Since(requestStart))
+		}()
 
 		if len(prefillHostPort) == 0 {
 			logger.V(logging.DEBUG).Info("skip disaggregated prefill", "api", apiType.String())
@@ -138,12 +148,11 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		// The decode pod dials this address. EPP sets it from the prefill
 		// endpoint it chose. Checked only when the host differs from the
 		// prefill target, which IsAllowed already cleared.
-		if p2p.prefill != nil && p2p.prefill.host != extractHost(prefillHostPort) && !s.allowlistValidator.IsAllowedHost(p2p.prefill.host) {
+		if p2p.prefill != nil && p2p.prefill.host != routing.ExtractHost(prefillHostPort) && !s.allowlistValidator.IsAllowedHost(p2p.prefill.host) {
 			denySSRF(w, r, logger, span, "prefill P2P address", p2p.prefill.String())
 			return
 		}
-		// The source header is the signal to read the body: reading every body
-		// to learn that most carry no source would buffer every request. The
+		// The source header is the signal to look for a source block. The
 		// P/D and EC connectors and decodeWithP2PSource take the source from
 		// p2p. The other paths forward r, rebuilt over the body without the
 		// source when one was present, so a rejected source never reaches vLLM.
@@ -156,6 +165,12 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			// pool whose sidecar cannot pull, so the feature is off here.
 			logger.Info("warning: ignoring KV cache source: connector does not support P2P pulls",
 				"connector", s.config.KVConnector, "source", kvCacheSource)
+		case isVLLMGRPCRequest(r):
+			var ok bool
+			p2p, ok = s.prepareVLLMGRPCP2PSource(w, r, logger, p2p)
+			if !ok {
+				return
+			}
 		default:
 			raw, parsed, ok := s.readJSONBody(r, w)
 			if !ok {
@@ -204,23 +219,29 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		}
 
 		if len(allowedEncoders) > 0 && s.handleECConnector != nil {
-			logger.V(logging.DEBUG).Info("encoder headers detected, using EC connector",
-				"encoderCount", len(allowedEncoders),
-				"encoderCandidates", len(encoderHostPorts),
-				"hasPrefiller", len(prefillHostPort) > 0)
-			span.SetAttributes(
-				semconv.LLMDECProxyEncodeDisaggregationUsed(true),
-				semconv.LLMDECProxyEncoderCount(len(allowedEncoders)),
-				semconv.LLMDECProxyEncoderCandidates(len(encoderHostPorts)),
-			)
-			route.path = metricsutil.DisaggPathEncodeDecode
-			if len(prefillHostPort) > 0 {
-				route.path = metricsutil.DisaggPathEncodePrefillDecode
+			if grpcframe.IsContentType(r.Header.Get(reqcommon.HeaderContentType)) && !isVLLMGRPCRequest(r) {
+				// SGLang gRPC does not support EC disaggregation and falls back to P/D
+				// or decode-only, where the prefiller or decoder encodes the media.
+				logger.V(logging.DEBUG).Info("skipping EC connector for a gRPC request", "encoderCount", len(allowedEncoders))
+			} else {
+				logger.V(logging.DEBUG).Info("encoder headers detected, using EC connector",
+					"encoderCount", len(allowedEncoders),
+					"encoderCandidates", len(encoderHostPorts),
+					"hasPrefiller", len(prefillHostPort) > 0)
+				span.SetAttributes(
+					semconv.LLMDECProxyEncodeDisaggregationUsed(true),
+					semconv.LLMDECProxyEncoderCount(len(allowedEncoders)),
+					semconv.LLMDECProxyEncoderCandidates(len(encoderHostPorts)),
+				)
+				route.path = metricsutil.DisaggPathEncodeDecode
+				if len(prefillHostPort) > 0 {
+					route.path = metricsutil.DisaggPathEncodePrefillDecode
+				}
+				route.encoders = len(allowedEncoders)
+				metrics.RecordDisagg(route.path)
+				s.handleECConnector(w, r, prefillHostPort, allowedEncoders, p2p, apiType)
+				return
 			}
-			route.encoders = len(allowedEncoders)
-			metrics.RecordDisagg(route.path)
-			s.handleECConnector(w, r, prefillHostPort, allowedEncoders, p2p, apiType)
-			return
 		}
 
 		if len(encoderHostPorts) > 0 && len(allowedEncoders) == 0 {
@@ -240,15 +261,27 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		}
 
 		logger.V(logging.DEBUG).Info("no prefiller or encoder, using decoder only")
-		// dataParallelHandler and the decoder passthrough forward r unread, so
-		// the guard in readJSONBody would never run on those branches.
-		// readJSONBody consumes r.Body, so r is rebuilt over the same bytes.
-		if apiType == reqcommon.APITypeResponses && p2p.body == nil {
-			raw, _, ok := s.readJSONBody(r, w)
+		// dataParallelHandler and the decoder passthrough forward r as given, so
+		// a caller's P/D flags are removed here for every HTTP branch below. An
+		// unknown data-parallel replica is refused without reading the body.
+		dataParallelTarget := r.Header.Get(routing.DataParallelEndpointHeader)
+		unknownReplica := s.forwardDataParallel && dataParallelTarget != "" && s.dataParallelProxies[dataParallelTarget] == nil
+		if !isGRPCRequest(r) && !unknownReplica {
+			var ok bool
+			if r, ok = s.decoderOnlyRequest(w, r, p2p, apiType); !ok {
+				return
+			}
+		}
+		if p2p.grpcReq != nil {
+			if p2p.source != nil {
+				s.decodeWithP2PSourceVLLMGRPC(w, r, p2p)
+				return
+			}
+			var ok bool
+			r, ok = s.rebuildSanitizedVLLMGRPCRequest(w, r, p2p.grpcReq)
 			if !ok {
 				return
 			}
-			r = cloneRequestWithBody(r.Context(), r, raw)
 		}
 		if !s.forwardDataParallel || !s.dataParallelHandler(w, r, func() {
 			observeToolCallingPassthrough(r, apiType)

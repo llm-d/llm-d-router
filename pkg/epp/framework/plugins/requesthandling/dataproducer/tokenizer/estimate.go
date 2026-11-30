@@ -20,7 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
+	"math"
 	"strconv"
 	"strings"
 
@@ -146,7 +146,11 @@ func parseVideoMetadataHeaders(headers map[string]string) videoMetadata {
 		}
 	}
 	if s, ok := metadata.GetLowerCaseHeaderValue(headers, metadata.VideoResolutionHeaderKey); ok {
-		meta.width, meta.height = parseResolution(s)
+		w, h := fwkrequest.ParseResolution(s)
+		if w > int64(math.MaxInt) || h > int64(math.MaxInt) {
+			return meta
+		}
+		meta.width, meta.height = int(w), int(h)
 	}
 	return meta
 }
@@ -170,24 +174,6 @@ func parseAudioMetadataHeaders(headers map[string]string) audioMetadata {
 	return meta
 }
 
-// parseResolution splits a "WIDTHxHEIGHT" value into pixel dimensions, returning
-// zeros when the value is empty or malformed.
-func parseResolution(s string) (width, height int) {
-	i := strings.IndexAny(s, "xX")
-	if i <= 0 {
-		return 0, 0
-	}
-	w, err := strconv.Atoi(strings.TrimSpace(s[:i]))
-	if err != nil || w <= 0 {
-		return 0, 0
-	}
-	h, err := strconv.Atoi(strings.TrimSpace(s[i+1:]))
-	if err != nil || h <= 0 {
-		return 0, 0
-	}
-	return w, h
-}
-
 func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
 	// Pre-tokenized inputs are already real tokens; pass them through unchanged
 	// rather than byte-estimating. Token-ID inputs are valid for generate,
@@ -209,13 +195,13 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	if body.ChatCompletions != nil {
 		raw, features := b.chatCompletionsBytes(body.ChatCompletions, mmMetadataFromContext(ctx))
 		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           packBytes(raw),
+			TokenIDs:           PackBytes(raw),
 			MultiModalFeatures: features,
 		}}}, nil
 	}
 	if body.Messages != nil {
 		raw, features := b.messagesBytes(body.Messages)
-		tokens := packBytes(raw)
+		tokens := PackBytes(raw)
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
 			"messageCount", len(body.Messages.Messages),
 			"rawBytes", len(raw),
@@ -231,7 +217,21 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	if body.Responses != nil {
 		raw, features := b.responsesBytes(body.Responses)
 		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           packBytes(raw),
+			TokenIDs:           PackBytes(raw),
+			MultiModalFeatures: features,
+		}}}, nil
+	}
+	if body.Images != nil {
+		raw, features := b.imagesBytes(body.Images)
+		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+			TokenIDs:           PackBytes(raw),
+			MultiModalFeatures: features,
+		}}}, nil
+	}
+	if body.Transcriptions != nil {
+		raw, features := b.transcriptionsBytes(body.Transcriptions, mmMetadataFromContext(ctx))
+		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+			TokenIDs:           PackBytes(raw),
 			MultiModalFeatures: features,
 		}}}, nil
 	}
@@ -244,13 +244,13 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	if err != nil {
 		return nil, err
 	}
-	return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: packBytes(raw)}}}, nil
+	return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: PackBytes(raw)}}}, nil
 }
 
 func estimateMultiStringCompletions(req *fwkrequest.CompletionsRequest) (*fwkrequest.TokenizedRequest, error) {
 	prompts := make([]fwkrequest.PromptTokens, 0, len(req.Prompt.Strings))
 	for _, s := range req.Prompt.Strings {
-		ids := packBytes([]byte(s))
+		ids := PackBytes([]byte(s))
 		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: ids})
 	}
 	return &fwkrequest.TokenizedRequest{Prompts: prompts}, nil
@@ -269,14 +269,12 @@ func estimateBytes(body *fwkrequest.InferenceRequestBody) ([]byte, error) {
 		return []byte(body.Embeddings.Input.PlainText()), nil
 	case body.Generate != nil && body.Generate.Text != "":
 		return []byte(body.Generate.Text), nil
-	case body.Images != nil:
-		return []byte(imageGenerationText(body.Images)), nil
 	case body.AudioGenerate != nil:
 		return []byte(audioGenerateText(body.AudioGenerate)), nil
 	case body.TextToSpeech != nil:
 		return []byte(ttsText(body.TextToSpeech)), nil
 	default:
-		return nil, errors.New("unsupported request body type, skipping estimation")
+		return nil, errUnsupportedBody
 	}
 }
 
@@ -290,6 +288,24 @@ func imageGenerationText(r *fwkrequest.ImagesGenerationsRequest) string {
 		return r.Prompt
 	}
 	return r.Prompt + "\n" + r.NegativePrompt
+}
+
+// imagesBytes flattens an images request's conditioning text and, for each of
+// an edits request's uploaded images, its placeholder tokens into the byte
+// stream with an image feature, mirroring the chat multimodal representation so
+// downstream consumers treat both alike. A request without an image part
+// (generations) carries the text alone.
+func (b estimateBackend) imagesBytes(images *fwkrequest.ImagesGenerationsRequest) ([]byte, []fwkrequest.MultiModalFeature) {
+	out := []byte(imageGenerationText(images))
+	var features []fwkrequest.MultiModalFeature
+	for _, img := range images.InputImages {
+		if img.SizeBytes == 0 {
+			continue
+		}
+		out, features = appendMMAssetHash(out, features, reqcommon.ModalityImage, img.Hash,
+			b.img.placeholderCountFromHead(img.Head))
+	}
+	return out, features
 }
 
 // audioGenerateText joins an audio-generate request's prompt with its
@@ -316,6 +332,15 @@ func ttsText(r *fwkrequest.TextToSpeechRequest) string {
 		text += "\n" + r.RefText
 	}
 	return text
+}
+
+// transcriptionsBytes flattens a transcription request's conditioning text and
+// uploaded audio into pseudo-token bytes with one audio feature, mirroring the
+// chat multimodal representation so downstream consumers treat both alike.
+func (b estimateBackend) transcriptionsBytes(tr *fwkrequest.TranscriptionRequest, meta mmMetadata) ([]byte, []fwkrequest.MultiModalFeature) {
+	out := []byte(tr.Prompt)
+	return appendMMAssetHash(out, nil, reqcommon.ModalityAudio, tr.Audio.Hash,
+		b.aud.placeholderCountUploaded(tr.Audio.Head, tr.Audio.SizeBytes, meta.audio))
 }
 
 // chatCompletionsBytes flattens roles + text into pseudo-token bytes, folding
@@ -600,11 +625,17 @@ const maxEstimatedPromptTokens = 1 << 20
 // clamped so the stream stays within maxEstimatedPromptTokens, but every asset
 // keeps at least one placeholder so it still carries weight.
 func appendMMAsset(out []byte, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, content string, count int) ([]byte, []fwkrequest.MultiModalFeature) {
+	return appendMMAssetHash(out, features, modality, xxhash.Sum64String(content), count)
+}
+
+// appendMMAssetHash appends count placeholder tokens (a precomputed content
+// hash repeated count times) so the asset carries weight in the stream, and
+// reports it as a MultiModalFeature with its token offset and span.
+func appendMMAssetHash(out []byte, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, sum uint64, count int) ([]byte, []fwkrequest.MultiModalFeature) {
 	out = align(out)
 	offset := len(out) / fwkrequest.BytesPerToken
 	count = max(min(count, maxEstimatedPromptTokens-offset), 1)
 
-	sum := xxhash.Sum64String(content)
 	token := make([]byte, fwkrequest.BytesPerToken)
 	binary.LittleEndian.PutUint32(token, uint32(sum)) //#nosec G115 -- intentional hash truncation to build a placeholder token, not an overflow
 	for i := 0; i < count; i++ {
@@ -620,9 +651,9 @@ func appendMMAsset(out []byte, features []fwkrequest.MultiModalFeature, modality
 	return out, features
 }
 
-// packBytes packs bytes into little-endian uint32 tokens (zero-padded tail).
+// PackBytes packs bytes into little-endian uint32 tokens (zero-padded tail).
 // Reinterpreting them reproduces the input, so locality keys are unchanged.
-func packBytes(raw []byte) []uint32 {
+func PackBytes(raw []byte) []uint32 {
 	if len(raw) == 0 {
 		return nil
 	}

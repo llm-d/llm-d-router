@@ -20,11 +20,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
@@ -92,38 +93,60 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
 
-	// The passthrough proxies request bodies verbatim and never parses them,
-	// so it cannot detect stream:true without defeating that design. Clear
-	// the write deadline unconditionally: a streaming response would otherwise
-	// be cut by WriteTimeout mid-stream. The trade-off is that non-streaming
-	// passthrough responses lose the slow-client guard; the gateway and
-	// server IdleTimeout still bound stalled connections.
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		logger.V(logutil.DEFAULT).Info("could not clear write deadline", "error", err)
-	}
-
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
 	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID)
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
+var forwardedHeaderKeys = []struct {
+	canonical string
+	lower     string
+}{
+	{canonical: "Forwarded", lower: "forwarded"},
+	{canonical: "X-Forwarded-Host", lower: "x-forwarded-host"},
+	{canonical: "X-Forwarded-Proto", lower: "x-forwarded-proto"},
+}
+
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
-// The director rewrites the outbound scheme/host to the gateway, strips the
+// The rewrite routes the outbound scheme/host to the gateway, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
 // request id. Transport errors return 502; a failure after the upstream
 // response has started can only surface through ErrorLog, so it is wired to
 // the request-scoped logger.
 func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
-		Director: func(r *http.Request) { //nolint:staticcheck // SA1019: Rewrite does not append X-Forwarded-For, which Director does.
-			r.URL.Scheme = gatewayURL.Scheme
-			r.URL.Host = gatewayURL.Host
-			r.Host = gatewayURL.Host
-			pipeline.StripInternalHeaders(r.Header)
-			r.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
-			r.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
-			r.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			nominated := pipeline.ConnectionTokens(pr.In.Header)
+			if !nominated["x-forwarded-for"] {
+				if vals := pr.In.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+					pr.Out.Header["X-Forwarded-For"] = slices.Clone(vals)
+				}
+			}
+
+			if clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
+				if prior := pr.Out.Header["X-Forwarded-For"]; len(prior) > 0 {
+					clientIP = strings.Join(prior, ", ") + ", " + clientIP
+				}
+				pr.Out.Header.Set("X-Forwarded-For", clientIP)
+			}
+
+			for _, h := range forwardedHeaderKeys {
+				if !nominated[h.lower] {
+					if vals := pr.In.Header.Values(h.canonical); len(vals) > 0 {
+						pr.Out.Header[h.canonical] = slices.Clone(vals)
+					}
+				}
+			}
+
+			pr.Out.URL.Scheme = gatewayURL.Scheme
+			pr.Out.URL.Host = gatewayURL.Host
+			pr.Out.Host = gatewayURL.Host
+
+			pipeline.StripInternalHeaders(pr.Out.Header)
+			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
+			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
+			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
 		},
 		// A plugin on the decode profile can stamp coordinator-owned headers on
 		// the response.

@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -100,7 +99,7 @@ func (p PayloadBytes) Marshal() ([]byte, error) { return p, nil }
 // to be used in forming scheduling decisions.
 // An InferenceRequestBody must contain exactly one of CompletionsRequest, ChatCompletionsRequest, ResponsesRequest,
 // TextToSpeechRequest, AudioGenerateRequest, ConversationsRequest, EmbeddingsRequest, GenerateRequest,
-// ImagesGenerationsRequest, VideoGenerationRequest, or MessagesRequest.
+// ImagesGenerationsRequest, VideoGenerationRequest, TranscriptionRequest, or MessagesRequest.
 type InferenceRequestBody struct {
 	// CompletionsRequest is the representation of the OpenAI /v1/completions request body.
 	Completions *CompletionsRequest `json:"completions,omitempty"`
@@ -127,6 +126,9 @@ type InferenceRequestBody struct {
 	// Videos is the representation of the OpenAI-compatible vLLM-Omni
 	// /v1/videos and /v1/videos/sync multipart request body.
 	Videos *VideoGenerationRequest `json:"videos,omitempty"`
+	// Transcriptions is the representation of the OpenAI-compatible
+	// /v1/audio/transcriptions and /v1/audio/translations multipart request body.
+	Transcriptions *TranscriptionRequest `json:"transcriptions,omitempty"`
 	// Payload contains the unmarshaled request payload or raw bytes.
 	// If the payload is unmarshaled, we can perform advanced processing (like prefix cache aware routing).
 	// If it remains as raw bytes, such processing may not be supported.
@@ -195,43 +197,6 @@ func (b *InferenceRequestBody) ResponsePhaseView() *InferenceRequestBody {
 		MaxOutputTokens:  b.MaxOutputTokens,
 		Model:            b.Model,
 	}
-}
-
-// MaxOutputTokensFromPayload returns the client-requested output-token cap read
-// from a decoded JSON request body. The keys are tried in order and the first one
-// holding a valid value wins, so callers express per-API precedence (e.g. chat
-// completions: max_completion_tokens then the legacy max_tokens). JSON numbers
-// may decode as float64 or json.Number; both are accepted. A present key whose
-// value is the wrong type, negative, or non-integral is treated as absent and the
-// next key is tried. An explicit non-negative whole number (including 0) is
-// returned; if no key holds a valid value the result is nil ("no cap").
-func MaxOutputTokensFromPayload(m PayloadMap, keys ...string) *int64 {
-	for _, k := range keys {
-		v, ok := m[k]
-		if !ok {
-			continue
-		}
-		var f float64
-		switch n := v.(type) {
-		case float64:
-			f = n
-		case json.Number:
-			parsed, err := n.Float64()
-			if err != nil {
-				continue
-			}
-			f = parsed
-		default:
-			continue
-		}
-		// Skip negative or non-integral values as malformed and try the next key.
-		if f < 0 || f != math.Trunc(f) {
-			continue
-		}
-		out := int64(f)
-		return &out
-	}
-	return nil
 }
 
 // BytesPerToken is the average number of request bytes per prompt token, used
@@ -336,16 +301,9 @@ type arrayInputResult struct {
 }
 
 func parseTokenIDs(v []any, errorPrefix string) ([]uint32, error) {
-	ids := make([]uint32, len(v))
-	for i, val := range v {
-		flt, ok := val.(float64)
-		if !ok {
-			return nil, fmt.Errorf("%s: mixed types in array", errorPrefix)
-		}
-		if flt != float64(uint32(flt)) {
-			return nil, fmt.Errorf("%s: floating-point number %f is not a valid token ID", errorPrefix, flt)
-		}
-		ids[i] = uint32(flt)
+	ids, err := reqcommon.ParseTokenIDs(v)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", errorPrefix, err)
 	}
 	return ids, nil
 }
@@ -406,6 +364,8 @@ func (p *Prompt) UnmarshalJSON(data []byte) error {
 	}
 
 	switch v := raw.(type) {
+	case nil:
+		return nil
 	case string:
 		p.Raw = v
 		return nil
@@ -466,6 +426,14 @@ type CompletionsRequest struct {
 	Prompt Prompt `json:"prompt"`
 	// CacheSalt is an optional request parameter to isolate prefix caches for security reasons.
 	CacheSalt string `json:"cache_salt,omitempty"`
+	// Echo is kept raw so a malformed value does not fail request parsing.
+	Echo json.RawMessage `json:"echo,omitempty"`
+}
+
+// EchoDisabled reports whether the request leaves echo unset or sets it to false.
+func (r *CompletionsRequest) EchoDisabled() bool {
+	e := bytes.TrimSpace(r.Echo)
+	return len(e) == 0 || bytes.Equal(e, []byte("false")) || bytes.Equal(e, []byte("null"))
 }
 
 func (r *CompletionsRequest) String() string {
@@ -541,14 +509,44 @@ type TextToSpeechRequest struct {
 	RefText string `json:"ref_text,omitempty"`
 	// CacheSalt isolates prefix caches for security.
 	CacheSalt string `json:"cache_salt,omitempty"`
+	// Voice is the speaker to synthesize with. The engine's prefix cache
+	// holds a different prompt per conditioning, so the fingerprint salt
+	// covers it; the token estimate does not.
+	Voice string `json:"voice,omitempty"`
+	// Language is the spoken language of Input.
+	Language string `json:"language,omitempty"`
+	// TaskType is the synthesis task the engine selects conditioning by.
+	TaskType string `json:"task_type,omitempty"`
+	// RefAudio is the raw reference-audio field of a voice-cloning request,
+	// carried for fingerprinting only.
+	RefAudio json.RawMessage `json:"ref_audio,omitempty"`
+	// RefAudio2 is the raw second-speaker reference-audio field of a
+	// two-speaker request, carried for fingerprinting only.
+	RefAudio2 json.RawMessage `json:"ref_audio_2,omitempty"`
+	// References is the raw Higgs Audio v3 reference array, which the engine
+	// normalizes into ref_audio and ref_text, carried for fingerprinting only.
+	References json.RawMessage `json:"references,omitempty"`
+	// RefAudioCodes is the raw pre-computed reference-codes field (fish omni),
+	// carried for fingerprinting only.
+	RefAudioCodes json.RawMessage `json:"ref_audio_codes,omitempty"`
+	// ExtraParams is the raw extra-params object, whose entries the engine's
+	// adapters fold into their conditioning (indextts2's emotion settings and
+	// use_random among them), carried for fingerprinting only.
+	ExtraParams json.RawMessage `json:"extra_params,omitempty"`
+	// SpeakerEmbedding is the raw speaker-embedding field, carried for
+	// fingerprinting only.
+	SpeakerEmbedding json.RawMessage `json:"speaker_embedding,omitempty"`
+	// XVectorOnlyMode selects x-vector-only speaker conditioning; nil keeps
+	// the engine default. Absent and false salt differently.
+	XVectorOnlyMode *bool `json:"x_vector_only_mode,omitempty"`
 }
 
 func (r *TextToSpeechRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{InputLength: %d, InstructionsLength: %d, RefTextLength: %d}",
-		len(r.Input), len(r.Instructions), len(r.RefText))
+	return fmt.Sprintf("{InputLength: %d, InstructionsLength: %d, RefTextLength: %d, Voice: %s, Language: %s, TaskType: %s}",
+		len(r.Input), len(r.Instructions), len(r.RefText), r.Voice, r.Language, r.TaskType)
 }
 
 // AudioGenerateRequest represents the fields parsed from a vLLM Omni
@@ -673,17 +671,80 @@ type ImagesGenerationsRequest struct {
 	Size string `json:"size,omitempty"`
 	// NumInferenceSteps is the number of denoising steps. Nil means the server default.
 	NumInferenceSteps *int64 `json:"num_inference_steps,omitempty"`
+	// Layers is the number of output layers for layered image models. Nil means
+	// the server default.
+	Layers *int64 `json:"layers,omitempty"`
+	// Resolution is the requested resolution for layered image models, in pixels.
+	// Nil means the server default.
+	Resolution *int64 `json:"resolution,omitempty"`
 	// NegativePrompt describes what to avoid in the generated image(s) and is
 	// encoded alongside Prompt for classifier-free guidance.
 	NegativePrompt string `json:"negative_prompt,omitempty"`
+	// InputImages are the uploaded image parts of an images-edits request, the
+	// image-to-image conditioning inputs, in form order. Empty means the request
+	// carried no image part (images-generations requests never do).
+	InputImages []UploadedMedia `json:"-"`
+}
+
+// UnmarshalJSON accepts integer resolution and layer values and ignores other
+// representations, so requests for backends that use those fields differently
+// remain forwardable.
+func (i *ImagesGenerationsRequest) UnmarshalJSON(data []byte) error {
+	type imageRequest ImagesGenerationsRequest
+	aux := struct {
+		*imageRequest
+		Resolution json.RawMessage `json:"resolution"`
+		Layers     json.RawMessage `json:"layers"`
+	}{imageRequest: (*imageRequest)(i)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	i.Resolution = optionalInt64(aux.Resolution)
+	i.Layers = optionalInt64(aux.Layers)
+	return nil
+}
+
+func optionalInt64(raw json.RawMessage) *int64 {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return &n
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+			return &v
+		}
+	}
+	return nil
 }
 
 func (i *ImagesGenerationsRequest) String() string {
 	if i == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{PromptLength: %d, Size: %s, N: %v, NumInferenceSteps: %v, NegativePromptLength: %d}",
-		len(i.Prompt), i.Size, i.N, i.NumInferenceSteps, len(i.NegativePrompt))
+	return fmt.Sprintf("{PromptLength: %d, Size: %s, N: %v, NumInferenceSteps: %v, Layers: %v, Resolution: %v, NegativePromptLength: %d}",
+		len(i.Prompt), i.Size, i.N, i.NumInferenceSteps, derefInt(i.Layers), derefInt(i.Resolution), len(i.NegativePrompt))
+}
+
+// ParseResolution splits a "WIDTHxHEIGHT" value into pixel dimensions, returning
+// zeros when the value is empty or malformed.
+func ParseResolution(s string) (width, height int64) {
+	i := strings.IndexAny(s, "xX")
+	if i <= 0 {
+		return 0, 0
+	}
+	w, err := strconv.ParseInt(strings.TrimSpace(s[:i]), 10, 64)
+	if err != nil || w <= 0 {
+		return 0, 0
+	}
+	h, err := strconv.ParseInt(strings.TrimSpace(s[i+1:]), 10, 64)
+	if err != nil || h <= 0 {
+		return 0, 0
+	}
+	return w, h
 }
 
 // derefInt formats an optional integer pointer for logging without
@@ -744,6 +805,40 @@ func (v *VideoGenerationRequest) String() string {
 		derefInt(v.NumFrames), derefFloat(v.FPS),
 		derefInt(v.NumInferenceSteps), derefInt(v.NumOutputsPerPrompt))
 }
+
+// TranscriptionRequest represents the routing-relevant fields of an
+// OpenAI-compatible /v1/audio/transcriptions or /v1/audio/translations
+// request. Both endpoints are served by the same handler and accept
+// multipart/form-data, so they share this shape. The uploaded audio drives
+// the engine's cost, so it is carried as UploadedMedia; the scalar fields
+// the engine validates are not modeled here.
+type TranscriptionRequest struct {
+	// Prompt is the optional conditioning text.
+	Prompt string `json:"prompt,omitempty"`
+	// Audio carries the uploaded file part. Its zero value means the request
+	// carried no file part.
+	Audio UploadedMedia `json:"-"`
+}
+
+// UploadedMedia describes one uploaded multipart file part without retaining
+// its body: Hash covers the full stream, SizeBytes its length, and Head its
+// leading bytes for container sniffing.
+type UploadedMedia struct {
+	// ContentType is the file part's declared MIME type.
+	ContentType string `json:"-"`
+	// SizeBytes is the file part's length in bytes.
+	SizeBytes int64 `json:"-"`
+	// Head holds the leading bytes of the file part.
+	Head []byte `json:"-"`
+	// Hash is the xxhash of the file part's full byte stream.
+	Hash uint64 `json:"-"`
+}
+
+// UploadedMediaHeadBytes bounds how many leading bytes of a media payload are
+// retained for container sniffing: the parser captures this many bytes of an
+// uploaded file part, and the estimator's dimension and duration walks read
+// within it.
+const UploadedMediaHeadBytes = 1024
 
 // GenerateRequest holds pre-tokenized input for native generate endpoints
 // (vLLM /inference/v1/generate and SGLang /generate). Unlike OpenAI-compatible
@@ -833,7 +928,7 @@ func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 
 func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 	var raw struct {
-		TokenIDs  []float64     `json:"token_ids"`
+		TokenIDs  []any         `json:"token_ids"`
 		CacheSalt string        `json:"cache_salt,omitempty"`
 		Features  *wireFeatures `json:"features,omitempty"`
 	}
@@ -841,13 +936,11 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 		return err
 	}
 	r.CacheSalt = raw.CacheSalt
-	r.TokenIDs = make([]uint32, len(raw.TokenIDs))
-	for i, v := range raw.TokenIDs {
-		if v < 0 || v > math.MaxUint32 || v != math.Trunc(v) {
-			return fmt.Errorf("token_ids[%d]: invalid value %v", i, v)
-		}
-		r.TokenIDs[i] = uint32(v)
+	ids, err := parseTokenIDs(raw.TokenIDs, "token_ids")
+	if err != nil {
+		return err
 	}
+	r.TokenIDs = ids
 	r.setGenerateRequestFeatures(raw.Features)
 	return nil
 }

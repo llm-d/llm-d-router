@@ -37,6 +37,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -282,9 +283,16 @@ func (av *AllowlistValidator) onInferencePoolAdd(obj interface{}) {
 	av.updatePodsForPool(pool)
 }
 
-// onInferencePoolUpdate handles updated InferencePool resources
-func (av *AllowlistValidator) onInferencePoolUpdate(_, newObj interface{}) {
+// onInferencePoolUpdate handles updated InferencePool resources. The informer
+// also calls it on every resync with the pool unchanged, and a status update
+// leaves the spec as it was. Neither changes the selector or target ports, and
+// restarting the pod informer for them would rebuild the allowlist from a
+// partly relisted pod cache, denying pool pods until the relist completes.
+func (av *AllowlistValidator) onInferencePoolUpdate(oldObj, newObj interface{}) {
 	pool := newObj.(*unstructured.Unstructured)
+	if oldPool, ok := oldObj.(*unstructured.Unstructured); ok && reflect.DeepEqual(oldPool.Object["spec"], pool.Object["spec"]) {
+		return
+	}
 	av.logger.Info("InferencePool updated", "name", pool.GetName())
 	av.updatePodsForPool(pool)
 }
@@ -435,6 +443,15 @@ func (av *AllowlistValidator) createPodInformer(poolName string, selector labels
 
 	// Start the informer with its own stop channel
 	go podInformer.Run(podStopCh)
+
+	// The pods of a replaced informer stay allowed until a rebuild, and a
+	// selector that matches no pods delivers no events, so rebuild once the
+	// new informer has listed its pods.
+	go func() {
+		if cache.WaitForCacheSync(podStopCh, podInformer.HasSynced) {
+			av.rebuildAllowlist()
+		}
+	}()
 }
 
 // onPodAdd handles new pods matching our selectors
@@ -445,10 +462,17 @@ func (av *AllowlistValidator) onPodAdd(obj interface{}) {
 	av.rebuildAllowlist()
 }
 
-// onPodUpdate handles updated pods
-func (av *AllowlistValidator) onPodUpdate(_, newObj interface{}) {
+// onPodUpdate handles updated pods. The informer also calls it for every pod
+// on each resync. The allowlist reads only the pod's name, which an update
+// cannot change, and its IP, so an update that keeps the IP is skipped.
+func (av *AllowlistValidator) onPodUpdate(oldObj, newObj interface{}) {
 	pod := newObj.(*unstructured.Unstructured)
 	podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
+	if oldPod, ok := oldObj.(*unstructured.Unstructured); ok {
+		if oldIP, _, _ := unstructured.NestedString(oldPod.Object, "status", "podIP"); oldIP == podIP {
+			return
+		}
+	}
 	av.logger.V(logging.DEBUG).Info("Pod updated", "name", pod.GetName(), "ip", podIP)
 	av.rebuildAllowlist()
 }
@@ -492,7 +516,7 @@ func (av *AllowlistValidator) rebuildAllowlist() {
 		}
 	}
 
-	av.logger.Info("rebuilt allowlist", "targetCount", len(av.allowedTargets), "targets", av.allowedTargets)
+	av.logger.V(logging.TRACE).Info("rebuilt allowlist", "targetCount", len(av.allowedTargets), "targets", av.allowedTargets)
 }
 
 // addPodToAllowlist adds a host:port entry for each of the pod's addresses on each pool target port

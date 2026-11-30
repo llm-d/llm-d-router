@@ -57,7 +57,8 @@ The default `0 / 1 / 2` weights an output token at twice an input token. The coe
 *   **Minimum virtual service**: Reads and advances the minimum virtual service stored on the priority band, which a flow returning from idle is raised to.
 *   **Request headers**: `x-llm-d-inference-fairness-id` only, which supplies the flow id and falls back to a single default id when absent. No weight is read from the request.
 *   **Policy configuration**: the `flowWeights` table and `defaultFlowWeight`, which together resolve every flow's weight.
-*   **Response usage**: `PromptTokens` and `CompletionTokens` from `Response.Usage` at stream completion. A streaming response carries usage only if the request set `stream_options.include_usage`, or the model server forces it (vLLM: `--enable-force-include-usage`). Positive `CompletionTokens` supplies the output token count. Otherwise, positive `Response.StreamedEvents` is used as an output-token estimate. This fallback also applies to streams cut short by a disconnect or error. If neither usage nor observed events are available, only `costPerRequest` is charged.
+*   **Response usage**: `PromptTokens` and `CompletionTokens` from `Response.Usage` at stream completion. A streaming response carries usage only if the request set `stream_options.include_usage`, or the model server forces it (vLLM: `--enable-force-include-usage`). Positive `CompletionTokens` supplies the output token count. Otherwise, positive `Response.StreamedEvents` is used as an output-token estimate, and a missing `PromptTokens` is replaced by the tokenized prompt count. This fallback also applies to streams cut short by a disconnect or error. If neither usage nor observed events are available, only `costPerRequest` is charged.
+*   **Tokenized prompt**: the prompt token count the token producer stores on `InferenceRequestBody.TokenizedRequest`, read only for a stream without usage. With the token producer's `vllm` backend it is the model server's own tokenization; the default `estimate` backend packs 4 bytes of message text into each token and counts no chat-template tokens, so the prompt charge is approximate. The token producer runs after flow control, so this policy cannot request one. A token producer runs when another plugin consumes `TokenizedPrompt`, for example `prefix-cache-scorer` (through `approx-prefix-cache-producer`) or `inflight-load-producer`. Without one, a stream without usage is charged no prompt tokens.
 
 ## Configuration
 
@@ -75,7 +76,7 @@ The default `0 / 1 / 2` weights an output token at twice an input token. The coe
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `flowWeights` | `{}` | Weight per fairness ID. Values must be `> 0`; there is no upper bound. |
+| `flowWeights` | `{}` | Weight per fairness ID. Values must be `> 0`; there is no upper bound. Each entry adds one metric label value (see [Observability](#observability)). |
 | `defaultFlowWeight` | `1` | Weight for any fairness ID absent from `flowWeights`, including the default tenant unstamped callers fall into. Must be `> 0`. |
 | `idleTtlSeconds` | `3600` | Idle flows are pruned after this. `0` disables pruning. |
 | `sweepSeconds` | `300` | Minimum interval between idle sweeps. |
@@ -112,7 +113,7 @@ Under contention the virtual-service gauges of backlogged flows in one band stay
 
 The weight gauge shows the weight resolved for each flow. A fairness ID that does not match a `flowWeights` key silently takes `defaultFlowWeight`, and this gauge is how to detect that. Collectors are per-instance and registered through `handle.Metrics()`, so two instances can share one registry.
 
-Both gauges label `flow_id` with the fairness ID, so they share the `--fairness-id-metric-label-limit` cap. Flows past the cap are still scheduled and charged; they just get no series.
+Both gauges label `flow_id` with the fairness ID, so they share the `--fairness-id-metric-label-limit` cap. Flows past the cap are still scheduled and charged; they just get no series. A fairness ID named in `flowWeights` keeps its own label on these gauges and on every `fairness_id` metric after the cap fills, unless the limit is 0 or the ID is `other`, the overflow label. The match is on the whole fairness ID, as for the weight. The IDs are pinned when the policy is built, so this applies to every configured instance, whether or not a priority band references it. The EPP logs the number of pinned IDs at startup (see the metrics docs).
 
 ## Trade-offs
 
