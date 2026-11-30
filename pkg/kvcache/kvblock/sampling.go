@@ -40,19 +40,23 @@ func filterSampledKeys(keys []BlockHash, modulus int) []BlockHash {
 }
 
 // validSampleModulus reports whether modulus is 0, 1, or a power of two.
+// A negative modulus is invalid: it would silently disable sampling instead
+// of failing construction.
 func validSampleModulus(modulus int) bool {
-	return modulus <= 1 || modulus&(modulus-1) == 0
+	return modulus >= 0 && (modulus <= 1 || modulus&(modulus-1) == 0)
 }
 
 // ConfigSampleModulus returns the sampling modulus of the backend cfg
-// selects, zero when the configuration selects no sampling. The kvcache
+// selects, zero when the configuration selects no sampling. It mirrors
+// NewIndex's backend selection, so the modulus is read only when the
+// in-memory configuration is the one that builds the index. The kvcache
 // matcher filters its query keys by the same test, so it reads the modulus
 // from the configuration rather than through the index.
 func ConfigSampleModulus(cfg *IndexConfig) int {
 	if cfg == nil {
 		return 0
 	}
-	if cfg.InMemoryConfig != nil {
+	if cfg.CostAwareMemoryConfig == nil && cfg.RedisConfig == nil && cfg.InMemoryConfig != nil {
 		return cfg.InMemoryConfig.SampleModulus
 	}
 	return 0

@@ -149,8 +149,8 @@ func (k *Indexer) sampledQueryKeys(keys []kvblock.BlockHash) ([]kvblock.BlockHas
 	if k.sampleModulus <= 1 {
 		return keys, nil
 	}
-	var sampled []kvblock.BlockHash
-	var positions []int
+	sampled := make([]kvblock.BlockHash, 0, len(keys)/k.sampleModulus+1)
+	positions := make([]int, 0, cap(sampled))
 	for i, key := range keys {
 		if kvblock.SampledKey(key, k.sampleModulus) {
 			sampled = append(sampled, key)
@@ -243,7 +243,7 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash, positions 
 			}
 		}
 		if same && !acc.hintEnds() {
-			acc.batchKey()
+			acc.key(refs)
 			continue
 		}
 		refs, names = refs[:j], names[:j]
@@ -546,21 +546,10 @@ func releaseAccumulator(a *prefixAccumulator) {
 }
 
 // setPositions records the probed keys' positions in the request's full key
-// list and resets the folded-key counters. A nil positions slice probes every
-// key, so folded index i means position i.
+// list. A nil positions slice probes every key, so folded index i means
+// position i. The folded-key counters are reset on acquire.
 func (a *prefixAccumulator) setPositions(positions []int) {
 	a.positions = positions
-	a.keyCount = 0
-	a.lastPos = -1
-}
-
-// batchKey counts one key whose entries repeat the previous key's, folding it
-// directly into the pending run. The materialized feeder detects the repeat
-// itself and skips rebuilding the entry refs.
-func (a *prefixAccumulator) batchKey() {
-	a.keyCount++
-	a.pendingRun++
-	a.pos = a.nextPos()
 }
 
 // posOf returns the folded key's position in the request's full key list.
@@ -652,15 +641,18 @@ func (a *prefixAccumulator) flushRun(end int) {
 // key folds one key's entries into the chains and reports whether any chain
 // is still alive. entries is borrowed for the duration of the call.
 func (a *prefixAccumulator) key(entries []kvblock.WalkEntry) bool {
-	a.keyCount++
 	// When entries match the previous key, every live slot holds this key in
 	// the same tiers; batch the increments until the run ends.
 	if !a.first && a.samePrev(entries) && !a.hintEnds() {
-		a.repeat()
+		a.keyCount++
+		a.pendingRun++
+		a.pos = a.nextPos()
 		return len(a.active) > 0
 	}
-	// The current key ends any pending run; the run's keys precede it.
-	a.flushRun(a.keyCount - 2)
+	// The current key ends any pending run; the run's keys precede it, so
+	// its last key sits one before the current fold count.
+	a.flushRun(a.keyCount - 1)
+	a.keyCount++
 	a.keyStamp++
 	if a.first {
 		a.table.reset(len(entries) + len(a.hints))
@@ -840,20 +832,13 @@ func (a *prefixAccumulator) hinted(pos int) bool {
 // be several keys apart, so a hint ends at any length in that span.
 func (a *prefixAccumulator) hintEnds() bool {
 	prev := -1
-	if a.keyCount >= 2 {
-		prev = a.posOf(a.keyCount - 2)
+	if a.keyCount >= 1 {
+		prev = a.posOf(a.keyCount - 1)
 	}
 	for a.hintLive < len(a.hintSlots) && a.hintSlots[a.hintLive].length <= prev {
 		a.hintLive++
 	}
 	return a.hintLive < len(a.hintSlots) && a.hintSlots[a.hintLive].length <= a.pos
-}
-
-// repeat defers the next key's increments: it holds the previous key's
-// entries and hints.
-func (a *prefixAccumulator) repeat() {
-	a.pendingRun++
-	a.pos = a.nextPos()
 }
 
 // effectiveTier maps an entry's tier to its chain ordinal: the reserved

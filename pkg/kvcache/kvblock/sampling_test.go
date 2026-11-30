@@ -81,8 +81,10 @@ func TestSampleModulusKeepsEngineMappings(t *testing.T) {
 // TestSampleModulusValidation checks that a non-power-of-two modulus is
 // rejected at construction.
 func TestSampleModulusValidation(t *testing.T) {
-	_, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 12, SampleModulus: 3})
-	assert.Error(t, err)
+	for _, modulus := range []int{3, -3, -16} {
+		_, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 12, SampleModulus: modulus})
+		assert.Error(t, err, "modulus %d must fail construction", modulus)
+	}
 }
 
 func TestConfigSampleModulus(t *testing.T) {
@@ -90,6 +92,14 @@ func TestConfigSampleModulus(t *testing.T) {
 	assert.Zero(t, kvblock.ConfigSampleModulus(&kvblock.IndexConfig{}))
 	assert.Equal(t, 16, kvblock.ConfigSampleModulus(&kvblock.IndexConfig{
 		InMemoryConfig: &kvblock.InMemoryIndexConfig{SampleModulus: 16},
+	}))
+	// The read mirrors NewIndex's backend selection: a configuration that
+	// builds another backend reports no sampling even with an in-memory
+	// modulus set, so the matcher does not filter against a modulus the
+	// index never applied.
+	assert.Zero(t, kvblock.ConfigSampleModulus(&kvblock.IndexConfig{
+		CostAwareMemoryConfig: &kvblock.CostAwareMemoryIndexConfig{},
+		InMemoryConfig:        &kvblock.InMemoryIndexConfig{SampleModulus: 16},
 	}))
 }
 

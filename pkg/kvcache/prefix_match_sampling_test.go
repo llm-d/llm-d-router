@@ -122,3 +122,62 @@ func TestSampledKey(t *testing.T) {
 	assert.True(t, kvblock.SampledKey(6, 0))
 	assert.True(t, kvblock.SampledKey(6, 1))
 }
+
+// A run of consecutive sampled keys holding identical entries advances the
+// chain counts by the position distance it covers, and a match whose first
+// sampled key sits past the head of the query starts from that key's
+// position. Both paths run on both matchers.
+func TestMatchBlockKeysSampledRunSpanAndHeadShift(t *testing.T) {
+	podA, podB := "pod-a", "pod-b"
+	runBoth := func(t *testing.T, modulus int,
+		entries map[kvblock.BlockHash][]kvblock.PodEntry,
+		query []kvblock.BlockHash,
+		want map[string]kvcache.PodMatch,
+	) {
+		t.Helper()
+		ctx := logging.NewTestLoggerIntoContext(t.Context())
+		walked, idx := newSampledMatcher(t, modulus)
+		populateIndex(t, idx, entries)
+		got, err := walked.MatchBlockKeys(ctx, query, nil)
+		require.NoError(t, err)
+		assertPodMatches(t, want, got)
+
+		got, err = kvcache.NewSampledIndexerForTest(&mockTokenProcessor{}, nonWalkerIndex{idx},
+			kvcache.DefaultKVCacheBackendConfig(), modulus).MatchBlockKeys(ctx, query, nil)
+		require.NoError(t, err)
+		assertPodMatches(t, want, got)
+	}
+
+	// Modulus 4 samples 4 (position 0), 8 (position 2), and 12 (position 3).
+	// Keys 4 and 8 hold identical entries, so their run spans the unsampled
+	// key 5: a pod holding both covers 3 blocks, a pod also holding 12
+	// covers 4.
+	t.Run("run spanning a gap", func(t *testing.T) {
+		runBoth(t, 4,
+			map[kvblock.BlockHash][]kvblock.PodEntry{
+				4:  {{PodIdentifier: podA, DeviceTier: "gpu"}, {PodIdentifier: podB, DeviceTier: "gpu"}},
+				8:  {{PodIdentifier: podA, DeviceTier: "gpu"}, {PodIdentifier: podB, DeviceTier: "gpu"}},
+				12: {{PodIdentifier: podB, DeviceTier: "gpu"}},
+			},
+			[]kvblock.BlockHash{4, 5, 8, 12},
+			map[string]kvcache.PodMatch{
+				podA: {WeightedScore: 3.0, MatchedBlocks: 3, ConfirmedBlocks: 3, BlocksByTier: map[string]int{"gpu": 3}},
+				podB: {WeightedScore: 4.0, MatchedBlocks: 4, ConfirmedBlocks: 4, BlocksByTier: map[string]int{"gpu": 4}},
+			})
+	})
+
+	// The first sampled key 8 sits at position 2 of the query: the match
+	// anchors there and credits 4 blocks, the two it cannot verify at the
+	// head plus the two held.
+	t.Run("first sampled key past the head", func(t *testing.T) {
+		runBoth(t, 4,
+			map[kvblock.BlockHash][]kvblock.PodEntry{
+				8:  {{PodIdentifier: podA, DeviceTier: "gpu"}},
+				12: {{PodIdentifier: podA, DeviceTier: "gpu"}},
+			},
+			[]kvblock.BlockHash{5, 6, 8, 12},
+			map[string]kvcache.PodMatch{
+				podA: {WeightedScore: 4.0, MatchedBlocks: 4, ConfirmedBlocks: 4, BlocksByTier: map[string]int{"gpu": 4}},
+			})
+	})
+}
