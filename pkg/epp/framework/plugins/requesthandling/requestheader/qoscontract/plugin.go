@@ -228,11 +228,13 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	overSize := (team.cfg.MaxPromptTokens > 0 && prompt > team.cfg.MaxPromptTokens) ||
 		(team.cfg.MaxOutputTokens > 0 && hasOutputCap && (output < 0 || output > team.cfg.MaxOutputTokens))
 
-	now := p.now()
 	team.mu.Lock()
-	// The day only moves forward: a request whose now was read before midnight but takes the lock
-	// after one read after it is charged to the current day, as is one read after the wall clock
-	// stepped back.
+	// The clock is read under the lock, so the times a team's requests see follow the order they
+	// take it: the rate window holds its admissions oldest first, and a request that waited for the
+	// lock is not checked against admissions made after its time.
+	now := p.now()
+	// The day only moves forward: a request read after the wall clock stepped back is charged to
+	// the current day.
 	if day := dayNumber(now); day > team.dailyDay {
 		team.dailyDay, team.dailyUsed = day, 0
 	}

@@ -20,7 +20,8 @@ import "time"
 
 // slidingWindow is an exact sliding-log rate limit: it holds the times of the last limit requests
 // it admitted, so a request is over the limit when limit requests were admitted within the last
-// window. The oldest time is at next. Callers serialize access.
+// window. The oldest time is at next. Callers serialize access and read now after acquiring it,
+// so the times added never decrease.
 type slidingWindow struct {
 	window time.Duration
 	times  []time.Time // ring buffer of the last len(times) admissions

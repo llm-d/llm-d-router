@@ -391,9 +391,33 @@ func TestSettlementAcrossMidnight(t *testing.T) {
 	})
 }
 
-// TestDayNeverMovesBack verifies that a request whose clock was read before midnight, but that
-// takes the team lock after a request read after it, is charged to the current day instead of
-// moving the day back and zeroing the new day's charges. Each request reserves 100 + 2*100 = 300.
+// TestClockReadUnderTeamLock verifies that RequestHeader reads the clock while it holds the team
+// lock. A time read before the lock could be older than admissions added by requests that took
+// the lock first, putting the rate window out of order.
+func TestClockReadUnderTeamLock(t *testing.T) {
+	var p *Plugin
+	reads := 0
+	now := func() time.Time {
+		reads++
+		mu := &p.teams["team-r"].mu
+		if mu.TryLock() {
+			mu.Unlock()
+			t.Error("the clock was read without the team lock")
+		}
+		return time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	}
+	var err error
+	p, err = newPlugin("qos", testParams(), now)
+	require.NoError(t, err)
+
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)))
+	_ = requireCode(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), errcommon.ResourceExhausted)
+	assert.Equal(t, 2, reads)
+}
+
+// TestDayNeverMovesBack verifies that a request read after the wall clock stepped back across
+// midnight is charged to the current day instead of moving the day back and zeroing the new
+// day's charges. Each request reserves 100 + 2*100 = 300.
 func TestDayNeverMovesBack(t *testing.T) {
 	p, clock := newTestPlugin(t, func(params *Parameters) { params.Teams[2].DailyTokens = 1000 })
 	clock.t = time.Date(2026, 10, 23, 0, 1, 0, 0, time.UTC)
