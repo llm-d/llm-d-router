@@ -437,10 +437,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
-		for ek, rks := range mappings {
-			m.engineToRequestKeys.Add(ek, rks)
-		}
+		m.setEngineMappings(engineKeys, requestKeys, geometry...)
 	}
 
 	// Store requestKey -> PodCache mappings for all request keys.
@@ -481,6 +478,50 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 
 	m.reportResidency()
 	return nil
+}
+
+// setEngineMappings stores the proportional engine-key mappings without
+// building the intermediate map. Distribution position i maps to engine key
+// i*len(engineKeys)/n and request key i*len(requestKeys)/n, both monotone in
+// i, so each engine key's request keys are one contiguous subslice of
+// requestKeys: a run longer than one position arises only when
+// len(requestKeys) equals n, where the subslice is exact, and every shorter
+// run takes one request key. The equal-length geometry stores subslices and
+// allocates nothing. Engine keys within one Add are distinct (per-event
+// block hashes are chained); a repeated engine key would keep only its last
+// run, where the map-based build accumulated all of them. The caller holds
+// mu.
+func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) {
+	e, r := len(engineKeys), len(requestKeys)
+	if e == 0 || r == 0 {
+		return
+	}
+	n := max(e, r)
+	var sizes EngineGeometry
+	if len(geometry) > 0 {
+		sizes = geometry[0]
+	}
+	for prev := 0; prev < n; {
+		pe := prev * e / n
+		next := prev + 1
+		for next < n && next*e/n == pe {
+			next++
+		}
+		lo := prev * r / n
+		rks := requestKeys[lo : lo+next-prev]
+		if e > r {
+			// A many:1 engine block names a request key only when it ends
+			// one, mirroring engineToRequestMapping's geometry pass.
+			if !endsCanonicalBlock(pe, e, r, sizes) {
+				rks = append(slices.Clone(rks), EmptyBlockHash)
+			} else if sizes.valid() {
+				ri := min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
+				rks = requestKeys[ri : ri+1]
+			}
+		}
+		m.engineToRequestKeys.Add(engineKeys[pe], rks)
+		prev = next
+	}
 }
 
 // Evict removes keys and their associated pod entries from the index backend.

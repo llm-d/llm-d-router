@@ -576,7 +576,8 @@ on the syncer and is not reported.
 
 These metrics belong to `endpoint-health-filter`. They are registered when the filter is configured
 and updated when the filter observes a change in an endpoint's health. The `reason` label is
-`poll` for failing metric polls and `response` for consecutive failed responses.
+`poll` for failing metric polls, `response` for consecutive failed responses, and `stall` for an
+endpoint that returned no response body bytes while requests waited on it.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
@@ -1457,6 +1458,169 @@ served on the sidecar `/metrics` endpoint; see [P/D sidecar](#pd-sidecar) for en
 | `moriio_dns_reresolve_total` | Counter | - | Successful request-path re-resolutions of a peer DNS name (counted per actual lookup; concurrent lookups coalesced by singleflight count once). |
 | `moriio_dns_ip_changed_total` | Counter | - | Re-resolutions where the peer resolved to a different IP than the cached value (peer pod likely restarted at a new IP). |
 | `moriio_dns_lookup_failures_total` | Counter | - | Failed peer DNS lookups on the request path; the resolver then serves the last-known-good IP (or, on cold start, the raw spec). |
+
+## OpenTelemetry GenAI metrics
+
+[`genai-metrics.yaml`](../config/observability/otel-collector/genai-metrics.yaml) is an
+OpenTelemetry Collector configuration that scrapes EPP `/metrics` and exports the request metrics a
+second time under the
+[GenAI client inference metric names](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md#metrics).
+The `llm_d_epp_*` metrics pass through unchanged, and the EPP emits no GenAI metric names itself.
+The GenAI conventions have Development stability, so names and attributes can change in a later
+convention release.
+
+The EPP is reported as a client of the model server it routes to. Each value is what a caller of
+the router observes, flow-control queueing and scheduling included. A model server that follows the
+conventions reports `gen_ai.server.*` metrics, which keeps the two layers under different names. The
+`service.name` resource attribute is `llm-d-router`, the scrape job name.
+
+With the [disaggregation coordinator](coordinator_architecture.md), a client request reaches the EPP
+once per phase, so a phase's duration and token values cover one stage and do not add up to a client
+request.
+
+| GenAI metric | Type | Source | Measurement |
+|---|---|---|---|
+| `gen_ai.client.inference.duration` | Histogram, `s` | `llm_d_epp_request_duration_seconds` | Request received by the EPP until the last response body chunk. |
+| `gen_ai.client.inference.time_to_first_chunk` | Histogram, `s` | `llm_d_epp_request_ttft_seconds{streaming="true"}` | Request received until the first non-empty response body chunk. Streaming responses only. |
+| `gen_ai.client.inference.time_per_output_chunk` | Histogram, `s` | `llm_d_epp_request_streaming_itl_seconds` | Time between consecutive response body chunks of a stream. One chunk can carry several SSE events, and one event several tokens. |
+| `gen_ai.client.inference.operation.input_tokens` | Histogram, `{token}` | `llm_d_epp_request_input_tokens` | Prompt tokens per request from the response `usage`, cached tokens included. |
+| `gen_ai.client.inference.operation.output_tokens` | Histogram, `{token}` | `llm_d_epp_request_output_tokens` | Completion tokens per request from the response `usage`. |
+| `gen_ai.client.inference.usage.input_tokens` | Counter, `{token}` | Sum of `llm_d_epp_request_input_tokens` | |
+| `gen_ai.client.inference.usage.output_tokens` | Counter, `{token}` | Sum of `llm_d_epp_request_output_tokens` | |
+| `gen_ai.client.inference.usage.cache_read.input_tokens` | Counter, `{token}` | Sum of `llm_d_epp_request_cached_tokens` | Prompt tokens the model server reported as read from its cache. |
+
+| Attribute | Value |
+|---|---|
+| `gen_ai.operation.name` | `chat` for the `chat_completions`, `responses`, and `messages` API surfaces; `text_completion` for `completions`, `vllm_generate`, and `sglang_generate`. Requests with `api_surface="unknown"`, and audio speech requests (`api_surface="audio_speech"`), for which the conventions define no operation name, are not exported. |
+| `gen_ai.provider.name` | The `llm-d.ai/model-server-type` label on the EPP Service, which the chart sets from `router.modelServers.type`. A pool deployed without the chart names its engine in the Collector's `GEN_AI_PROVIDER_NAME` environment variable. With neither, these metrics are not exported, because the conventions require the attribute. |
+| `gen_ai.request.model` | `model_name`, the model in the request body. |
+| `gen_ai.response.model` | `target_model_name`, the model sent to the model server after any InferenceModelRewrite. |
+| `gen_ai.token.modality` | `unknown`, on the usage counters only. The EPP does not split token counts by modality. |
+
+`fairness_id` and `priority` are summed away; the per-tenant view stays on the `llm_d_epp_*`
+series. The mapping differs from the conventions in these points:
+
+- The histograms keep the EPP bucket edges instead of the conventions' advisory boundaries, because
+  a Collector cannot re-bucket a histogram. `metrics.requestITLBuckets` sets the
+  `time_per_output_chunk` edges; see [Streaming latency buckets](#streaming-latency-buckets).
+- `error.type` is not set. A model server error response is counted in
+  `gen_ai.client.inference.duration` without it. Interrupted requests and requests the EPP rejects
+  before dispatch are not recorded.
+- A response without `usage` adds no token observation, where the conventions record `0`.
+- `server.address` and `server.port` are not set on data points. The Prometheus receiver sets them
+  as resource attributes holding the scrape target, which is the EPP.
+
+The configuration needs the Collector contrib distribution, v0.146.0 or later, for its `transform`
+and `filter` processors. It exports over OTLP gRPC to `OTLP_ENDPOINT`, with TLS unless
+`OTLP_INSECURE` is `true`. It watches EndpointSlices in its own namespace and keeps the Services
+carrying the `app.kubernetes.io/name` label the chart puts on every EPP Service, including the GKE
+preferred and backup Services, whose names do not end in `-epp`. It scrapes their `http-metrics`
+port with the Collector's ServiceAccount token. Run the Collector in the router's namespace, or
+override `namespaces.names` in a second config file to scrape several namespaces.
+
+In the router's namespace, the ServiceAccount needs a Role for discovery. While metric
+authentication is enabled, it also needs `get` on the `/metrics` non-resource URL, which only a
+ClusterRole grants; see [Router pod / EPP](#router-pod--epp).
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: genai-collector
+  namespace: llm-d-router
+rules:
+  - apiGroups: [""]
+    resources: [services, pods]
+    verbs: [list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: genai-collector
+  namespace: llm-d-router
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: genai-collector
+subjects:
+  - kind: ServiceAccount
+    name: genai-collector
+    namespace: llm-d-router
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: genai-collector-metrics-reader
+rules:
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: genai-collector-metrics-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: genai-collector-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: genai-collector
+    namespace: llm-d-router
+```
+
+To run the Collector, put the file in a ConfigMap and start one otelcol-contrib Deployment with it:
+
+```bash
+kubectl -n llm-d-router create configmap genai-collector \
+  --from-file=genai-metrics.yaml=config/observability/otel-collector/genai-metrics.yaml
+```
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: genai-collector
+  namespace: llm-d-router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: genai-collector
+  template:
+    metadata:
+      labels:
+        app: genai-collector
+    spec:
+      serviceAccountName: genai-collector
+      containers:
+        - name: otelcol
+          image: otel/opentelemetry-collector-contrib:0.165.0
+          args: ["--config=/etc/otel/genai-metrics.yaml"]
+          env:
+            - name: OTLP_ENDPOINT
+              value: otel-gateway.observability.svc:4317
+            - name: OTLP_INSECURE
+              value: "true"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otel
+      volumes:
+        - name: config
+          configMap:
+            name: genai-collector
+```
+
+`genai-collector` is the ServiceAccount the RBAC above names; create it, and the RBAC, before the Deployment.
+A later `--config` file overrides the same keys in an earlier one and replaces lists, so a second
+file can supply a different scrape target or exporter:
+
+```bash
+otelcol-contrib --config=genai-metrics.yaml --config=overrides.yaml
+```
 
 ## Deprecated series
 
