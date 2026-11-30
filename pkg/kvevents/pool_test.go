@@ -2349,6 +2349,78 @@ func TestPool_DuplicateCPUOffloadRemovalSurvivesFirstRemove(t *testing.T) {
 	}
 }
 
+// TestBlockStoredEvent_TierStoreKeepsMappedRequestKeys stores an image block on
+// the GPU tier, then the CPU tier stores the same blocks with tokens but without
+// extra keys, as vLLM's offloading connector publishes them. The CPU store must
+// add residency to the image-aware request keys, and a later GPU child of those
+// blocks must chain from them.
+func TestBlockStoredEvent_TierStoreKeepsMappedRequestKeys(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(192)
+	engineKeys := makeEngineKeys(3, 700)
+	extras := []*kvblock.BlockExtraFeatures{{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}, nil, nil}
+
+	store := func(hashes []uint64, toks []uint32, parent uint64, extraKeys [][]any, tier string) {
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: hashes,
+			Tokens:      toks,
+			ParentHash:  parent,
+			ExtraKeys:   extraKeys,
+			DeviceTier:  tier,
+		}}}, "pod-a", "test-model")
+	}
+	store(engineKeys[:2], tokens[:128], 0, [][]any{{"img-1"}, nil}, "GPU")
+	store(engineKeys[:2], tokens[:128], 0, nil, "CPU")
+	store(engineKeys[2:], tokens[128:], engineKeys[1], nil, "GPU")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", extras)
+	require.NoError(t, err)
+	require.Len(t, requestKeys, 3)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		tiers := map[string]bool{}
+		for _, e := range result[key] {
+			tiers[e.DeviceTier] = true
+		}
+		assert.True(t, tiers["gpu"], "block %d: image-aware key has no gpu entry", i)
+		if i < 2 {
+			assert.True(t, tiers["cpu"], "block %d: image-aware key has no cpu entry", i)
+		}
+	}
+
+	imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens[:128], "test-model", nil)
+	require.NoError(t, err)
+	result, err = idx.Lookup(ctx, imageless[:1], nil)
+	require.NoError(t, err)
+	assert.Empty(t, result[imageless[0]], "the CPU store indexed an image-less key for an image block")
+}
+
+// TestBlockStoredEvent_TierStoreForUnmappedKeysIndexesTokens checks that a CPU
+// store with tokens for blocks the index has never mapped is indexed from its
+// tokens.
+func TestBlockStoredEvent_TierStoreForUnmappedKeysIndexesTokens(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(128)
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: makeEngineKeys(2, 800),
+		Tokens:      tokens,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		require.Len(t, result[key], 1, "block %d not indexed", i)
+		assert.Equal(t, "cpu", result[key][0].DeviceTier)
+	}
+}
+
 // TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack pins the contract of
 // handleDeviceTierUpdate's bool return: a CPU offload for engine keys that were
 // never stored resolves nothing, so the store must NOT be reference-counted.

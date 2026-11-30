@@ -806,6 +806,27 @@ func (p *Pool) handleDeviceTierUpdate(
 	return true
 }
 
+// mappedRequestKeys returns the distinct request keys of engineKeys, or nil
+// unless every engine key resolves to one.
+func (p *Pool) mappedRequestKeys(ctx context.Context, engineKeys []kvblock.BlockHash) []kvblock.BlockHash {
+	seen := make(map[kvblock.BlockHash]struct{}, len(engineKeys))
+	requestKeys := make([]kvblock.BlockHash, 0, len(engineKeys))
+	for _, ek := range engineKeys {
+		rk, err := p.index.GetRequestKey(ctx, ek)
+		if err != nil {
+			return nil
+		}
+		if _, ok := seen[rk]; !ok {
+			seen[rk] = struct{}{}
+			requestKeys = append(requestKeys, rk)
+		}
+	}
+	if len(requestKeys) == 0 {
+		return nil
+	}
+	return requestKeys
+}
+
 func observeProcessingLag(timestamp float64) {
 	sec, nsec := math.Modf(timestamp)
 	eventTime := time.Unix(int64(sec), int64(nsec*float64(time.Second)))
@@ -913,6 +934,29 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				engineKeys[i] = namespacedEngineKey(modelSeed, hash)
 			}
 
+			// Bigram keys follow engine pages; plain keys use canonical blocks.
+			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize()}
+			if ev.LookaheadToken != nil {
+				format = kvblock.CacheFormat{Bigram: true, BlockSize: ev.BlockSize}
+			}
+
+			// A store from another tier for blocks the index already maps adds
+			// residency to their request keys. Its tokens can arrive without the
+			// extra keys of the first store, and recomputing would remap the blocks.
+			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
+				engineBlockSize(ev) <= format.BlockSize {
+				if requestKeys := p.mappedRequestKeys(ctx, engineKeys); requestKeys != nil {
+					if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+						debugLogger.Error(err, "Failed to add device-tier store to index",
+							"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+						continue
+					}
+					p.cacheFormats.Learn(podIdentifier, format)
+					p.dedup.trackStore(storeScope, ev.BlockHashes)
+					continue
+				}
+			}
+
 			parentRequestKey := kvblock.EmptyBlockHash
 			if ev.ParentHash != 0 {
 				parentEngineKey := namespacedEngineKey(modelSeed, ev.ParentHash)
@@ -1005,12 +1049,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				}
 			}
 
-			// Bigram keys follow engine pages; plain keys use canonical blocks.
 			var requestKeys []kvblock.BlockHash
 			var err error
-			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize()}
 			if ev.LookaheadToken != nil {
-				format = kvblock.CacheFormat{Bigram: true, BlockSize: ev.BlockSize}
 				rawTokens := make([]uint32, len(ev.Tokens)+1)
 				copy(rawTokens, ev.Tokens)
 				rawTokens[len(ev.Tokens)] = *ev.LookaheadToken
