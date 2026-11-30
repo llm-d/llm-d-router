@@ -79,11 +79,33 @@ func isPrefixIndexableSpecKind(kind KVCacheSpecKind) bool {
 	}
 }
 
-// maxCacheKindLabelValues caps the distinct cache_kind label values. The kind
-// is read from the KV event payload, so it can be any byte string.
+// maxCacheKindLabelValues caps the distinct cache_kind label values beyond the
+// pinned known kinds. The kind is read from the KV event payload, so it can be
+// any byte string.
 const maxCacheKindLabelValues = 32
 
-var cacheKindLimiter = metricsutil.NewBoundedLabel(maxCacheKindLabelValues)
+var cacheKindLimiter = newCacheKindLimiter()
+
+// newCacheKindLimiter pins the known kinds, so they keep their own label after
+// bogus kinds fill the cap.
+func newCacheKindLimiter() *metricsutil.BoundedLabel {
+	limiter := metricsutil.NewBoundedLabel(maxCacheKindLabelValues)
+	for _, kind := range []KVCacheSpecKind{
+		KVCacheSpecKindFullAttention,
+		KVCacheSpecKindMlaAttention,
+		KVCacheSpecKindSlidingWindow,
+		KVCacheSpecKindSlidingWindowMla,
+		KVCacheSpecKindMamba,
+		KVCacheSpecKindChunkedLocal,
+		KVCacheSpecKindSinkFull,
+		KVCacheSpecKindEncoder,
+		KVCacheSpecKindCross,
+		KVCacheSpecKindUnknown,
+	} {
+		limiter.Pin(string(kind))
+	}
+	return limiter
+}
 
 func cacheKindLabel(kind KVCacheSpecKind) string {
 	if kind == "" {
