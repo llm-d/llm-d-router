@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/go-logr/logr"
 	latencypredictor "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -47,6 +48,11 @@ type endpointPredictionResult struct {
 // generatePredictions creates prediction results for all candidate pods
 func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fwksched.InferenceRequest, predictedLatencyCtx *predictedLatencyCtx, candidateEndpoints []fwksched.Endpoint) ([]endpointPredictionResult, error) {
 	logger := log.FromContext(ctx)
+	debugLogger := logger.V(logutil.DEBUG)
+	debugEnabled := debugLogger.Enabled()
+	traceLogger := logger.V(logutil.TRACE)
+	traceEnabled := traceLogger.Enabled()
+
 	predictions := make([]endpointPredictionResult, 0, len(candidateEndpoints))
 
 	// Prepare inputs for bulk prediction
@@ -61,25 +67,31 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 	encoderMatchedSizes := make([]int, len(candidateEndpoints))
 
 	for i, endpoint := range candidateEndpoints {
-		logger.V(logutil.TRACE).Info("Candidate pod for scheduling", "endpoint", endpoint.GetMetadata().String(), "metrics", endpoint.GetMetrics().String())
+		meta := endpoint.GetMetadata()
+		metrics := endpoint.GetMetrics()
+
+		if traceEnabled {
+			traceLogger.Info("Candidate pod for scheduling", "endpoint", meta.String(), "metrics", metrics.String())
+		}
 
 		// Get prefix cache score for the pod
-		prefixCacheScore := predictedLatencyCtx.prefixCacheScoresForEndpoints[endpoint.GetMetadata().ID.Name]
+		prefixCacheScore := predictedLatencyCtx.prefixCacheScoresForEndpoints[meta.ID.Name]
+		if debugEnabled {
+			debugLogger.Info("Prefix cache score for pod", "pod", meta.String(), "prefixCacheScore", prefixCacheScore)
+		}
 
-		logger.V(logutil.DEBUG).Info("Prefix cache score for pod", "pod", endpoint.GetMetadata().String(), "prefixCacheScore", prefixCacheScore)
-
-		metricsStates[i] = endpoint.GetMetrics()
-		targetEndpointsMetadatas[i] = endpoint.GetMetadata()
+		metricsStates[i] = metrics
+		targetEndpointsMetadatas[i] = meta
 		inputTokenLengths[i] = predictedLatencyCtx.inputTokenCount
 		generatedTokenCounts[i] = 1
 		prefixCacheScores[i] = prefixCacheScore
 		encoderInputSizes[i] = predictedLatencyCtx.encoderInputSize
-		encoderMatchedSizes[i] = predictedLatencyCtx.encoderMatchedSizeForEndpoints[endpoint.GetMetadata().ID.Name]
+		encoderMatchedSizes[i] = predictedLatencyCtx.encoderMatchedSizeForEndpoints[meta.ID.Name]
 
 		// Reuse the in-flight load captured for this endpoint earlier in Produce,
 		// so the prediction features are identical to the dispatch-time training
 		// features and neither depends on PreRequest hook ordering.
-		snapshot, ok := predictedLatencyCtx.inFlightLoadForEndpoints[endpoint.GetMetadata().ID.String()]
+		snapshot, ok := predictedLatencyCtx.inFlightLoadForEndpoints[meta.ID]
 		if !ok {
 			snapshot = pl.readInFlightLoad(endpoint)
 		}
@@ -90,7 +102,9 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 	// Bulk predict
 	bulkPredictions, err := bulkPredictWithMetrics(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx, pl.latencypredictor, metricsStates, pl.config.EndpointRoleLabel, targetEndpointsMetadatas, inputTokenLengths, generatedTokenCounts, prefixCacheScores, prefillTokensInFlights, numRequestRunnings, encoderInputSizes, encoderMatchedSizes)
 	if err != nil {
-		logger.V(logutil.DEBUG).Info("Bulk prediction failed", "error", err)
+		if debugEnabled {
+			debugLogger.Info("Bulk prediction failed", "error", err)
+		}
 		return nil, err
 	}
 	if len(bulkPredictions) != len(candidateEndpoints) {
@@ -111,7 +125,7 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 		predResult.TPOT = prediction.TPOT
 
 		podMinTPOTSLO := pl.getEndpointMinTPOTSLO(endpoint)
-		predResult.TTFTValid, predResult.TPOTValid, predResult.IsValid, predResult.Headroom, predResult.TTFTHeadroom = pl.validatePrediction(prediction, predictedLatencyCtx, podMinTPOTSLO)
+		predResult.TTFTValid, predResult.TPOTValid, predResult.IsValid, predResult.Headroom, predResult.TTFTHeadroom = pl.validatePredictionWithLogger(debugLogger, debugEnabled, prediction, predictedLatencyCtx, podMinTPOTSLO)
 
 		// Neutralize TPOT when it's not meaningful:
 		// - Non-streaming mode: TPOT is never trained (no per-token observations)
@@ -124,20 +138,22 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 			predResult.IsValid = predResult.TTFTValid
 		}
 
-		logger.V(logutil.DEBUG).Info("Prediction for scheduling",
-			"endpoint", endpoint.GetMetadata().String(),
-			"prefixCacheScore", predResult.PrefixCacheScore,
-			"TTFT", prediction.TTFT,
-			"TPOT", prediction.TPOT,
-			"buffer", pl.config.SLOBufferFactor,
-			"podMinTPOTSLO", podMinTPOTSLO,
-			"ttftSLO", predictedLatencyCtx.ttftSLO,
-			"requestTPOTSLO", predictedLatencyCtx.avgTPOTSLO,
-			"tpotHeadroom", predResult.Headroom,
-			"ttftHeadroom", predResult.TTFTHeadroom,
-			"tpotValid", predResult.TPOTValid,
-			"ttftValid", predResult.TTFTValid,
-		)
+		if debugEnabled {
+			debugLogger.Info("Prediction for scheduling",
+				"endpoint", targetEndpointsMetadatas[i].String(),
+				"prefixCacheScore", predResult.PrefixCacheScore,
+				"TTFT", prediction.TTFT,
+				"TPOT", prediction.TPOT,
+				"buffer", pl.config.SLOBufferFactor,
+				"podMinTPOTSLO", podMinTPOTSLO,
+				"ttftSLO", predictedLatencyCtx.ttftSLO,
+				"requestTPOTSLO", predictedLatencyCtx.avgTPOTSLO,
+				"tpotHeadroom", predResult.Headroom,
+				"ttftHeadroom", predResult.TTFTHeadroom,
+				"tpotValid", predResult.TPOTValid,
+				"ttftValid", predResult.TTFTValid,
+			)
+		}
 
 		predictions = append(predictions, predResult)
 	}
@@ -174,6 +190,18 @@ func (pl *PredictedLatency) validatePrediction(
 	predictedLatencyCtx *predictedLatencyCtx,
 	podMinTPOTSLO float64,
 ) (ttftOk, tpotOk, isValid bool, headroom float64, ttftHeadroom float64) {
+	debugLogger := log.FromContext(context.Background()).V(logutil.DEBUG)
+	debugEnabled := debugLogger.Enabled()
+	return pl.validatePredictionWithLogger(debugLogger, debugEnabled, pred, predictedLatencyCtx, podMinTPOTSLO)
+}
+
+func (pl *PredictedLatency) validatePredictionWithLogger(
+	debugLogger logr.Logger,
+	debugEnabled bool,
+	pred *latencypredictor.PredictionResponse,
+	predictedLatencyCtx *predictedLatencyCtx,
+	podMinTPOTSLO float64,
+) (ttftOk, tpotOk, isValid bool, headroom float64, ttftHeadroom float64) {
 
 	ttftHeadroom = predictedLatencyCtx.ttftSLO - predictedLatencyCtx.elapsedMs - pred.TTFT
 	ttftOk = ttftHeadroom > 0
@@ -185,8 +213,8 @@ func (pl *PredictedLatency) validatePrediction(
 		bufferedTPOT := predictedLatencyCtx.avgTPOTSLO * pl.config.SLOBufferFactor
 		// a podMinTPOTSLO of 0 means no either no requests, or no TPOT SLOs specified on running requests
 		if podMinTPOTSLO > 0 {
-			if podMinTPOTSLO < predictedLatencyCtx.avgTPOTSLO {
-				log.FromContext(context.Background()).V(logutil.DEBUG).Info("Endpoint min TPOT SLO is less than the req SLO, adjusting", "podMinTPOTSLO", podMinTPOTSLO, "bufferedTPOT", predictedLatencyCtx.avgTPOTSLO)
+			if podMinTPOTSLO < predictedLatencyCtx.avgTPOTSLO && debugEnabled {
+				debugLogger.Info("Endpoint min TPOT SLO is less than the req SLO, adjusting", "podMinTPOTSLO", podMinTPOTSLO, "bufferedTPOT", predictedLatencyCtx.avgTPOTSLO)
 			}
 			bufferedTPOT = min(bufferedTPOT, podMinTPOTSLO*pl.config.SLOBufferFactor)
 		}

@@ -21,6 +21,7 @@ import (
 	"context"
 	"math"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -41,39 +42,50 @@ var _ fwkrh.DataProducer = &PredictedLatency{}
 // parsing SLO headers, gathering prefix cache scores, and generating predictions.
 func (pl *PredictedLatency) Produce(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	logger := log.FromContext(ctx)
+	debugLogger := logger.V(logutil.DEBUG)
+	debugEnabled := debugLogger.Enabled()
 	predictedLatencyCtx := pl.getOrMakePredictedLatencyContextForRequest(request)
 
 	pl.parseSLOHeaders(ctx, request, predictedLatencyCtx)
 	var prefixCacheScore float64
 	for _, endpoint := range endpoints {
+		meta := endpoint.GetMetadata()
 
 		if prefixCacheInfoRaw, ok := endpoint.Get(pl.prefixMatchDataKey); ok {
 			prefixCacheInfo := prefixCacheInfoRaw.(*attrprefix.PrefixCacheMatchInfo)
 			prefixCacheScore = float64(prefixCacheInfo.MatchBlocks()) / float64(prefixCacheInfo.TotalBlocks())
 			if !math.IsNaN(prefixCacheScore) {
-				logger.V(logutil.DEBUG).Info("Found prefix cache score in pod attribute", "pod", endpoint.GetMetadata().ID.Name, "score", prefixCacheScore)
+				if debugEnabled {
+					debugLogger.Info("Found prefix cache score in pod attribute", "pod", meta.ID.Name, "score", prefixCacheScore)
+				}
 			} else {
 				prefixCacheScore = 0.0
-				logger.V(logutil.DEBUG).Info("Prefix cache score is NaN, defaulting to 0", "pod", endpoint.GetMetadata().ID.Name)
+				if debugEnabled {
+					debugLogger.Info("Prefix cache score is NaN, defaulting to 0", "pod", meta.ID.Name)
+				}
 			}
 		} else {
-			logger.V(logutil.DEBUG).Info("No prefix cache score found in pod attribute, defaulting to 0", "pod", endpoint.GetMetadata().ID.Name)
+			if debugEnabled {
+				debugLogger.Info("No prefix cache score found in pod attribute, defaulting to 0", "pod", meta.ID.Name)
+			}
 			prefixCacheScore = 0.0
 		}
-		predictedLatencyCtx.prefixCacheScoresForEndpoints[endpoint.GetMetadata().ID.Name] = prefixCacheScore
+		predictedLatencyCtx.prefixCacheScoresForEndpoints[meta.ID.Name] = prefixCacheScore
 
 		if pl.config.UseEncoderCacheFeatures {
-			pl.captureEncoderCacheSizes(ctx, predictedLatencyCtx, endpoint)
+			pl.captureEncoderCacheSizes(debugLogger, debugEnabled, predictedLatencyCtx, endpoint)
 		}
 
 		// Capture the in-flight load here, in the DAG-ordered Produce hook, and
 		// reuse it for both the prediction features and the dispatch-time training
 		// features. Re-reading the live attribute in PreRequest would make the
 		// value depend on undefined PreRequest hook ordering.
-		predictedLatencyCtx.inFlightLoadForEndpoints[endpoint.GetMetadata().ID.String()] = pl.readInFlightLoad(endpoint)
+		predictedLatencyCtx.inFlightLoadForEndpoints[meta.ID] = pl.readInFlightLoad(endpoint)
 	}
 	if !pl.config.PredictInProduce {
-		logger.V(logutil.DEBUG).Info("PredictInProduce disabled, skipping predictions")
+		if debugEnabled {
+			debugLogger.Info("PredictInProduce disabled, skipping predictions")
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -104,14 +116,16 @@ func (pl *PredictedLatency) Produce(ctx context.Context, request *fwksched.Infer
 					pl.getEndpointRunningRequestCount(pred.Endpoint),
 				)
 				pred.Endpoint.Put(pl.latencyPredictionInfoDataKey, latencyInfo)
-				logger.V(logutil.DEBUG).Info("Stored latency prediction in endpoint",
-					"pod", pred.Endpoint.GetMetadata().ID.Name,
-					"ttft", pred.TTFT,
-					"tpot", pred.TPOT,
-					"ttftValid", pred.TTFTValid,
-					"tpotValid", pred.TPOTValid,
-					"ttftHeadroom", pred.TTFTHeadroom,
-					"tpotHeadroom", pred.Headroom)
+				if debugEnabled {
+					debugLogger.Info("Stored latency prediction in endpoint",
+						"pod", pred.Endpoint.GetMetadata().ID.Name,
+						"ttft", pred.TTFT,
+						"tpot", pred.TPOT,
+						"ttftValid", pred.TTFTValid,
+						"tpotValid", pred.TPOTValid,
+						"ttftHeadroom", pred.TTFTHeadroom,
+						"tpotHeadroom", pred.Headroom)
+				}
 			}
 		}
 	} else if reason := classifyPredictionError(err); reason != "" {
@@ -137,8 +151,7 @@ func (pl *PredictedLatency) Produce(ctx context.Context, request *fwksched.Infer
 // data is attached by the multimodal encoder-cache producer, which the DAG
 // orders before this plugin; absence means a text-only request and leaves the
 // sizes at 0.
-func (pl *PredictedLatency) captureEncoderCacheSizes(ctx context.Context, predictedLatencyCtx *predictedLatencyCtx, endpoint fwksched.Endpoint) {
-	logger := log.FromContext(ctx)
+func (pl *PredictedLatency) captureEncoderCacheSizes(debugLogger logr.Logger, debugEnabled bool, predictedLatencyCtx *predictedLatencyCtx, endpoint fwksched.Endpoint) {
 	raw, ok := endpoint.Get(pl.encoderCacheDataKey)
 	if !ok {
 		return
@@ -152,18 +165,22 @@ func (pl *PredictedLatency) captureEncoderCacheSizes(ctx context.Context, predic
 	// The predictor rejects matched > input, so clamp inconsistent match data
 	// rather than dropping the whole prediction or training entry.
 	if matchedSize > inputSize {
-		logger.V(logutil.DEBUG).Info("Encoder cache matched size exceeds input size, clamping",
-			"pod", endpoint.GetMetadata().String(),
-			"encoderInputSize", inputSize,
-			"encoderMatchedSize", matchedSize)
+		if debugEnabled {
+			debugLogger.Info("Encoder cache matched size exceeds input size, clamping",
+				"pod", endpoint.GetMetadata().String(),
+				"encoderInputSize", inputSize,
+				"encoderMatchedSize", matchedSize)
+		}
 		matchedSize = inputSize
 	}
 	predictedLatencyCtx.encoderInputSize = inputSize
 	predictedLatencyCtx.encoderMatchedSizeForEndpoints[endpoint.GetMetadata().ID.Name] = matchedSize
-	logger.V(logutil.DEBUG).Info("Encoder cache sizes for pod",
-		"pod", endpoint.GetMetadata().String(),
-		"encoderInputSize", inputSize,
-		"encoderMatchedSize", matchedSize)
+	if debugEnabled {
+		debugLogger.Info("Encoder cache sizes for pod",
+			"pod", endpoint.GetMetadata().String(),
+			"encoderInputSize", inputSize,
+			"encoderMatchedSize", matchedSize)
+	}
 }
 
 func sumItemSizes(items []attrmm.MatchItem) int {

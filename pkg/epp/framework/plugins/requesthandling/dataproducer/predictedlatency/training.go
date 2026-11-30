@@ -159,8 +159,8 @@ func predictedLatencyMSPtr(ms float64) *float64 {
 func refreshLastSeenMetrics(ctx context.Context, predictedLatencyCtx *predictedLatencyCtx) {
 	if sr := predictedLatencyCtx.schedulingResult; sr != nil {
 		for profileName, profileResult := range sr.ProfileResults {
-			if profileResult != nil && profileResult.TargetEndpoints != nil && len(profileResult.TargetEndpoints) > 0 {
-				predictedLatencyCtx.lastSeenMetrics[profileName] = profileResult.TargetEndpoints[0].GetMetrics().Clone()
+			if profileResult != nil && len(profileResult.TargetEndpoints) > 0 {
+				predictedLatencyCtx.lastSeenMetrics[profileName] = profileResult.TargetEndpoints[0].GetMetrics()
 			}
 		}
 	} else {
