@@ -54,10 +54,10 @@ const (
 // ecMooncakeEmbedsTypes maps each chat media part type to the metadata-only
 // embeds part it is rewritten to once the encoder has pushed its embedding.
 var ecMooncakeEmbedsTypes = map[string]string{
-	reqcommon.PartTypeImageURL:   "image_embeds",
-	reqcommon.PartTypeAudioURL:   "audio_embeds",
-	reqcommon.PartTypeInputAudio: "audio_embeds",
-	reqcommon.PartTypeVideoURL:   "video_embeds",
+	reqcommon.PartTypeImageURL:   reqcommon.PartTypeImageEmbeds,
+	reqcommon.PartTypeAudioURL:   reqcommon.PartTypeAudioEmbeds,
+	reqcommon.PartTypeInputAudio: reqcommon.PartTypeAudioEmbeds,
+	reqcommon.PartTypeVideoURL:   reqcommon.PartTypeVideoEmbeds,
 }
 
 // ecMooncakeItem is one multimodal item's state across the encoder fan-out.
