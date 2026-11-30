@@ -82,6 +82,8 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		reqCtx.lastChunkReceivedTimestamp = now
 	}
 
+	// Oversized SSE lines use the selected parser's usage field.
+	parser, err := s.getOrResolveParser(reqCtx)
 	var parsedResp *fwkrh.ParsedResponse
 	parseBytes := responseBytes
 	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
@@ -90,7 +92,6 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
 	}
-	parser, err := s.getOrResolveParser(reqCtx)
 	if err != nil {
 		logger.Error(err, "parsing response: failed to resolve parser")
 	} else if len(parseBytes) > 0 || endOfStream {
