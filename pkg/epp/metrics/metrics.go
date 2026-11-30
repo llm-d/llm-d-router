@@ -19,6 +19,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strconv"
 	"sync"
@@ -830,6 +831,17 @@ const (
 	// syncer that refuses writes shows under error.
 	CrossReplicaPublishOutcomeTimeout = "timeout"
 )
+
+// IsCrossReplicaPublishTimeout reports whether a publish error counts under
+// CrossReplicaPublishOutcomeTimeout: either a context deadline or a network
+// timeout from the syncer's client.
+func IsCrossReplicaPublishTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
 
 // InitCrossReplicaPublishMetrics creates every outcome series for a state key at
 // zero, so the first failed publish is an increment on an existing series that

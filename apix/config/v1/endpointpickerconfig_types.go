@@ -232,6 +232,7 @@ type DataLayerConfig struct {
 	// CrossReplica groups the settings that publish local per-endpoint state to
 	// other EPP replicas and read theirs back. If omitted, no cross-replica syncer
 	// is used and plugins that read cross-replica state fall back to local data.
+	// Independent of flowControl.crossReplica.
 	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 
@@ -243,7 +244,7 @@ func (dlc *DataLayerConfig) String() string {
 		dlc.Sources, dlc.Discovery, dlc.CrossReplica)
 }
 
-// CrossReplicaConfig configures publication of local per-endpoint state to peer EPP replicas.
+// CrossReplicaConfig configures publication of local state to peer EPP replicas.
 type CrossReplicaConfig struct {
 	// +optional
 	// SyncerPluginRef names the plugin instance to use as the cross-EPP cross-replica
@@ -667,6 +668,13 @@ type FlowControlConfig struct {
 	// saturation detector. See docs/flow-control-eviction.md.
 	// Defaults to false.
 	EnableEviction bool `json:"enableEviction,omitempty"`
+
+	// +optional
+	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
+	// EPP replicas. It is independent of dataLayer.crossReplica. Any CrossReplicaSyncer works: the
+	// publisher calls only Set, or SetBatch when the syncer implements it. PublishTimeout bounds one
+	// band publish or one batch chunk. If SyncerPluginRef is unset, nothing is published.
+	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 
 func (fcc *FlowControlConfig) String() string {
@@ -721,6 +729,10 @@ func (fcc *FlowControlConfig) String() string {
 
 	if fcc.EnableEviction {
 		parts = append(parts, "EnableEviction: true")
+	}
+
+	if fcc.CrossReplica != nil {
+		parts = append(parts, fmt.Sprintf("CrossReplica: %v", fcc.CrossReplica))
 	}
 
 	return "{" + strings.Join(parts, ", ") + "}"
