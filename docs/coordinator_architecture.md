@@ -573,7 +573,7 @@ sequential prefill and decode steps:
 ```yaml
 pipeline:
   kv_connector: kv-mooncake
-  use_openai_format: true
+  worker_format: passthrough
   worker_protocol: http
   steps:
     - type: prefill

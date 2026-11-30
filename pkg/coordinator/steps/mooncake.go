@@ -57,10 +57,7 @@ func ValidateMooncakeRequest(reqCtx *pipeline.RequestContext) error {
 	if hasMedia || len(reqCtx.MultimodalEntries) > 0 || len(clientMediaParts(reqCtx)) > 0 {
 		return fmt.Errorf("%w: %s requires text-only input", pipeline.ErrBadRequest, kv.Mooncake)
 	}
-	if err := validateMooncakeChoiceCount(reqCtx.Body, apiType); err != nil {
-		return err
-	}
-	return nil
+	return validateMooncakeChoiceCount(reqCtx.Body, apiType)
 }
 
 // validateMooncakeChoiceCount rejects every request whose completion count is

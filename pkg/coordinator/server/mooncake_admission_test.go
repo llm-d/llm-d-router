@@ -69,7 +69,6 @@ func postChat(t *testing.T, ts *httptest.Server, body string) *http.Response {
 	t.Helper()
 	resp, err := ts.Client().Post(ts.URL+reqcommon.PathChatCompletions, "application/json", strings.NewReader(body))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
 }
 
@@ -95,6 +94,7 @@ func TestHandleInferenceMooncakeAdmissionRejectsUnsupportedRequest(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &countingPrefillRunner{}
 			resp := postChat(t, newMooncakeAdmissionServer(t, runner), tc.body)
+			defer resp.Body.Close()
 			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 			require.Zero(t, runner.runs)
 		})
@@ -120,6 +120,7 @@ func TestHandleInferenceMooncakeAdmissionAdmitsSupportedRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &countingPrefillRunner{}
 			resp := postChat(t, newMooncakeAdmissionServer(t, runner), tc.body)
+			defer resp.Body.Close()
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			require.Equal(t, tc.prefills, runner.runs)
 		})
