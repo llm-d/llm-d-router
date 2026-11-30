@@ -113,6 +113,9 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 		}
 		coordmetrics.IncRequestTotal(model)
 		coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
+		if firstByteAt := cw.FirstByteAt(); stream && !firstByteAt.IsZero() {
+			coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
+		}
 		coordmetrics.RecordRequestSize(model, len(body))
 		stepDuration := time.Duration(0)
 		if reqCtx != nil {

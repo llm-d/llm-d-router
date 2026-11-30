@@ -179,6 +179,7 @@ func allCollectors() []resettableCollector {
 		requestTotal,
 		requestErrorTotal,
 		requestDuration,
+		requestTTFT,
 		requestSize,
 		requestInputTokens,
 		requestRunning,
