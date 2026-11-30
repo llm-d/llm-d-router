@@ -19,9 +19,11 @@ package endpointhealth
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,6 +194,29 @@ func TestProgressOfAnyRequestPreventsStall(t *testing.T) {
 
 	clock.advance(time.Millisecond)
 	assert.Equal(t, []string{"b"}, kept(t, f), "no progress since r3 while r1 and r2 still wait")
+}
+
+// TestProgressDoesNotMoveBack covers chunks of concurrent streams recorded out
+// of order: a chunk observed at an earlier time leaves the later progress.
+func TestProgressDoesNotMoveBack(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	dispatch(t, f, "r1", podA)
+	dispatch(t, f, "r2", podA)
+	dispatch(t, f, "r3", podA)
+	start := clock.now()
+
+	clock.advance(4 * time.Second)
+	chunk(t, f, "r3", podA, httpHeaders("200"))
+	progressed := clock.now()
+	clock.t = start.Add(time.Second)
+	chunk(t, f, "r3", podA, httpHeaders("200"))
+	clock.t = progressed
+
+	clock.advance(stallDuration - time.Millisecond)
+	require.Equal(t, []string{"a", "b"}, kept(t, f), "the progress at 4s holds")
+
+	clock.advance(time.Millisecond)
+	assert.Equal(t, []string{"b"}, kept(t, f))
 }
 
 // TestResponseHeadersAreNotProgress covers a server that accepts streaming
@@ -625,10 +650,12 @@ func TestStallTransitionsLogOnceAtInfo(t *testing.T) {
 		}
 	}
 
+	dispatch(t, f, "r0", podA)
 	stall(t, f, clock, podA, "r")
 	filter()
 	require.Len(t, lines, 1)
 	assert.Contains(t, lines[0], "made no progress while requests waited on it, ejecting it")
+	assert.Contains(t, lines[0], `"pendingRequests"=3`, "the log counts every waiting request")
 
 	clock.advance(defaultEjectionDuration)
 	filter()
@@ -711,6 +738,94 @@ func TestBodyProgress(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, bodyProgress(&tt.response))
+		})
+	}
+}
+
+// benchmarkPool returns a filter with stall health enabled, and the candidates
+// and targets of a pool of size endpoints with one request in flight on each.
+func benchmarkPool(b *testing.B, size int) (*EndpointHealthFilter, []fwksched.Endpoint, []*fwkdl.EndpointMetadata) {
+	b.Helper()
+	resetMetrics()
+	b.Cleanup(resetMetrics)
+	f, err := NewEndpointHealthFilter("health", parameters{StallDuration: durationPtr(stallDuration)})
+	require.NoError(b, err)
+	candidates := make([]fwksched.Endpoint, size)
+	targets := make([]*fwkdl.EndpointMetadata, size)
+	for i := range size {
+		targets[i] = &fwkdl.EndpointMetadata{
+			ID: id(fmt.Sprintf("pod%d", i)), Address: fmt.Sprintf("10.0.0.%d", i+1), Port: "8000",
+		}
+		candidates[i] = fwksched.NewEndpoint(targets[i], fwkdl.NewMetrics(), fwkdl.NewAttributes())
+		request := &fwksched.InferenceRequest{RequestID: fmt.Sprintf("r%d", i)}
+		require.NoError(b, f.PreRequest(b.Context(), request, result(targets[i])))
+	}
+	return f, candidates, targets
+}
+
+// chunkResponse returns an intermediate body chunk of a successful response
+// that the proxy reports target served.
+func chunkResponse(requestID string, target *fwkdl.EndpointMetadata) *fwkrh.Response {
+	return &fwkrh.Response{RequestID: requestID, Headers: httpHeaders("200"), ReqMetadata: servedBy(target)}
+}
+
+// BenchmarkResponseBodyChunk measures stall health's cost per response body
+// chunk of one stream.
+func BenchmarkResponseBodyChunk(b *testing.B) {
+	f, _, targets := benchmarkPool(b, 30)
+	ctx := log.IntoContext(b.Context(), logr.Discard())
+	response := chunkResponse("r0", targets[0])
+	b.ReportAllocs()
+	for b.Loop() {
+		f.ResponseBody(ctx, nil, response, targets[0])
+	}
+}
+
+// BenchmarkResponseBodyChunkParallel measures stall health's cost per response
+// body chunk with GOMAXPROCS streams delivering chunks at once, each on its
+// own endpoint.
+func BenchmarkResponseBodyChunkParallel(b *testing.B) {
+	f, _, targets := benchmarkPool(b, 30)
+	ctx := log.IntoContext(b.Context(), logr.Discard())
+	var next atomic.Int64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		i := int(next.Add(1)) % len(targets)
+		response := chunkResponse(fmt.Sprintf("r%d", i), targets[i])
+		for pb.Next() {
+			f.ResponseBody(ctx, nil, response, targets[i])
+		}
+	})
+}
+
+// BenchmarkFilter measures Filter over a pool of 30 endpoints, alone and while
+// 64 streams deliver response body chunks without pause.
+func BenchmarkFilter(b *testing.B) {
+	for _, streams := range []int{0, 64} {
+		b.Run(fmt.Sprintf("streams_%d", streams), func(b *testing.B) {
+			f, candidates, targets := benchmarkPool(b, 30)
+			ctx := log.IntoContext(b.Context(), logr.Discard())
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range streams {
+				target := targets[i%len(targets)]
+				response := chunkResponse(fmt.Sprintf("r%d", i%len(targets)), target)
+				wg.Go(func() {
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+							f.ResponseBody(ctx, nil, response, target)
+						}
+					}
+				})
+			}
+			for b.Loop() {
+				f.Filter(ctx, nil, candidates)
+			}
+			close(stop)
+			wg.Wait()
 		})
 	}
 }

@@ -19,6 +19,7 @@ package endpointhealth
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,12 @@ func failFrom(f *EndpointHealthFilter, name, address, served string) {
 	f.ResponseHeader(context.Background(), nil,
 		&fwkrh.Response{Headers: map[string]string{reqcommon.PseudoHeaderStatus: "502"}, ReqMetadata: reqMetadata},
 		&fwkdl.EndpointMetadata{ID: id(name), Address: address, Port: "8000"})
+}
+
+// hostPort returns the endpoint's address in the host:port form the proxy
+// reports the endpoint that served a request in.
+func hostPort(md *fwkdl.EndpointMetadata) string {
+	return net.JoinHostPort(md.GetIPAddress(), md.GetPort())
 }
 
 func failing(count int, since time.Time) *fwkdl.PollStatus {
@@ -1193,4 +1200,29 @@ func TestMaxEjectionPercentIgnoresPollHealth(t *testing.T) {
 	}
 	assert.Equal(t, []string{"d"}, names(f.Filter(context.Background(), nil, candidates)),
 		"an endpoint marked unhealthy by poll health does not count toward the cap")
+}
+
+func TestEndpointAddressIs(t *testing.T) {
+	tests := []struct {
+		name     string
+		address  endpointAddress
+		hostPort string
+		want     bool
+	}{
+		{name: "ipv4", address: endpointAddress{ip: "10.0.0.1", port: "8000"}, hostPort: "10.0.0.1:8000", want: true},
+		{name: "ipv6", address: endpointAddress{ip: "fd00::1", port: "8000"}, hostPort: "[fd00::1]:8000", want: true},
+		{name: "other_ip", address: endpointAddress{ip: "10.0.0.1", port: "8000"}, hostPort: "10.0.0.2:8000"},
+		{name: "other_port", address: endpointAddress{ip: "10.0.0.1", port: "8000"}, hostPort: "10.0.0.1:8001"},
+		{name: "no_port", address: endpointAddress{ip: "10.0.0.1", port: "8000"}, hostPort: "10.0.0.1"},
+		{name: "empty", address: endpointAddress{ip: "10.0.0.1", port: "8000"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.address.is(tt.hostPort))
+			if tt.want {
+				md := &fwkdl.EndpointMetadata{Address: tt.address.ip, Port: tt.address.port}
+				assert.Equal(t, hostPort(md), tt.hostPort, "the form matches the proxy's")
+			}
+		})
+	}
 }

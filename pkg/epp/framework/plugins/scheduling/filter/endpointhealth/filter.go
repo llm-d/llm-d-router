@@ -302,19 +302,14 @@ func (f *EndpointHealthFilter) Consumes() fwkplugin.DataDependencies {
 func (f *EndpointHealthFilter) Filter(ctx context.Context, _ *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	logger := log.FromContext(ctx)
-	now := f.now()
-	pollHealth := f.tracker.cfg.pollFailureThreshold > 0
-	healthy := make([]fwksched.Endpoint, 0, len(endpoints))
-	for _, endpoint := range endpoints {
-		var status *fwkdl.PollStatus
-		if pollHealth {
-			status, _ = fwkdl.ReadAttribute[*fwkdl.PollStatus](endpoint, f.pollStatusKey)
-		}
-		md := endpoint.GetMetadata()
-		if !f.tracker.evaluate(logger, md.ID, hostPort(md), status, now) {
-			healthy = append(healthy, endpoint)
+	var statuses []*fwkdl.PollStatus
+	if f.tracker.cfg.pollFailureThreshold > 0 {
+		statuses = make([]*fwkdl.PollStatus, len(endpoints))
+		for i, endpoint := range endpoints {
+			statuses[i], _ = fwkdl.ReadAttribute[*fwkdl.PollStatus](endpoint, f.pollStatusKey)
 		}
 	}
+	healthy := f.tracker.filter(logger, endpoints, statuses, f.now())
 
 	if len(healthy) == 0 && len(endpoints) > 0 {
 		failOpens.WithLabelValues(f.typedName.Name).Inc()
@@ -337,8 +332,10 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 	if response == nil {
 		return
 	}
-	if f.tracker.stallEnabled() && targetEndpoint != nil && servedElsewhere(response, targetEndpoint) {
-		f.tracker.forget(targetEndpoint.ID, hostPort(targetEndpoint), requestID(request, response))
+	if f.tracker.stallEnabled() && targetEndpoint != nil {
+		if address := addressOf(targetEndpoint); servedElsewhere(response, address) {
+			f.tracker.forget(targetEndpoint.ID, address, requestID(request, response))
+		}
 	}
 	if grpcResponse(response.Headers) {
 		return
@@ -389,7 +386,7 @@ func (f *EndpointHealthFilter) PreRequest(_ context.Context, request *fwksched.I
 	if md == nil {
 		return nil
 	}
-	f.tracker.observeDispatch(md.ID, hostPort(md), request.RequestID, f.now())
+	f.tracker.observeDispatch(md.ID, addressOf(md), request.RequestID, f.now())
 	return nil
 }
 
@@ -403,9 +400,9 @@ func (f *EndpointHealthFilter) observeStallBody(request *fwksched.InferenceReque
 	if !f.tracker.stallEnabled() || targetEndpoint == nil {
 		return
 	}
-	address := hostPort(targetEndpoint)
+	address := addressOf(targetEndpoint)
 	id := requestID(request, response)
-	if servedElsewhere(response, targetEndpoint) {
+	if servedElsewhere(response, address) {
 		f.tracker.forget(targetEndpoint.ID, address, id)
 		return
 	}
@@ -435,10 +432,10 @@ func bodyProgress(response *fwkrh.Response) bool {
 }
 
 // servedElsewhere reports whether the proxy served the request from an
-// endpoint other than the one the EPP picked first.
-func servedElsewhere(response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) bool {
+// endpoint other than the one at address, which the EPP picked first.
+func servedElsewhere(response *fwkrh.Response, address endpointAddress) bool {
 	served, ok := metadata.ServedEndpoint(response.ReqMetadata)
-	return ok && served != hostPort(targetEndpoint)
+	return ok && !address.is(served)
 }
 
 // requestID returns the ID the request was recorded under at PreRequest.
@@ -482,10 +479,10 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 	if f.tracker.cfg.responseFailureThreshold == 0 || targetEndpoint == nil {
 		return
 	}
-	address := hostPort(targetEndpoint)
+	address := addressOf(targetEndpoint)
 	// The proxy can serve a request from a later endpoint of those picked, and
 	// that response says nothing about the target.
-	if servedElsewhere(response, targetEndpoint) {
+	if servedElsewhere(response, address) {
 		return
 	}
 	_, failed := f.tracker.cfg.responseFailureCodes[code]
@@ -510,7 +507,7 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 		// As StageNone, and the prefill stage completed, which resets the
 		// prefill endpoint's failure run whatever the decode stage returned.
 		if prefill != nil {
-			f.tracker.observeResponse(log.FromContext(ctx), prefill.ID, hostPort(prefill), false, f.now())
+			f.tracker.observeResponse(log.FromContext(ctx), prefill.ID, addressOf(prefill), false, f.now())
 		}
 	case routing.StagePrefill:
 		if prefill == nil || !failed {
@@ -518,7 +515,7 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 			// responseFailureCodes, which is neither a failure nor a reset.
 			return
 		}
-		f.tracker.observeResponse(log.FromContext(ctx), prefill.ID, hostPort(prefill), failed, f.now())
+		f.tracker.observeResponse(log.FromContext(ctx), prefill.ID, addressOf(prefill), failed, f.now())
 		return
 	case "":
 		if failed && prefill != nil {
@@ -543,16 +540,17 @@ func prefillTarget(request *fwksched.InferenceRequest) *fwkdl.EndpointMetadata {
 	if request == nil || request.SchedulingResult == nil {
 		return nil
 	}
-	address := request.Headers[routing.PrefillEndpointHeader]
-	if address == "" {
+	host, port, err := net.SplitHostPort(request.Headers[routing.PrefillEndpointHeader])
+	if err != nil {
 		return nil
 	}
+	address := endpointAddress{ip: host, port: port}
 	for _, result := range request.SchedulingResult.ProfileResults {
 		if result == nil {
 			continue
 		}
 		for _, endpoint := range result.TargetEndpoints {
-			if md := endpoint.GetMetadata(); md != nil && hostPort(md) == address {
+			if md := endpoint.GetMetadata(); md != nil && addressOf(md) == address {
 				return md
 			}
 		}
@@ -560,10 +558,23 @@ func prefillTarget(request *fwksched.InferenceRequest) *fwkdl.EndpointMetadata {
 	return nil
 }
 
-// hostPort returns the endpoint's address in the form the proxy reports the
-// endpoint that served a request.
-func hostPort(md *fwkdl.EndpointMetadata) string {
-	return net.JoinHostPort(md.GetIPAddress(), md.GetPort())
+// endpointAddress is the IP address and port an endpoint serves on. Building
+// it from the endpoint's metadata does not allocate, so the response hooks
+// can identify the endpoint on every body chunk.
+type endpointAddress struct {
+	ip   string
+	port string
+}
+
+func addressOf(md *fwkdl.EndpointMetadata) endpointAddress {
+	return endpointAddress{ip: md.GetIPAddress(), port: md.GetPort()}
+}
+
+// is reports whether hostPort, in the host:port form the proxy and the
+// routing headers use, names the address.
+func (a endpointAddress) is(hostPort string) bool {
+	host, port, err := net.SplitHostPort(hostPort)
+	return err == nil && host == a.ip && port == a.port
 }
 
 func responseStatus(headers map[string]string) (int, bool) {

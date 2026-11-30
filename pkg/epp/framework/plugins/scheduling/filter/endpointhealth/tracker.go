@@ -24,12 +24,13 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 // endpointState is the health state of one endpoint.
 type endpointState struct {
-	// address is the endpoint's host and port when the state started.
-	address string
+	// address is the endpoint's address when the state started.
+	address endpointAddress
 	// pollUnhealthy is the poll health decision of the latest evaluation.
 	pollUnhealthy bool
 	// responseFailures counts consecutive failed responses since the last
@@ -103,12 +104,32 @@ func (t *tracker) pollUnhealthy(status *fwkdl.PollStatus, now time.Time) bool {
 		now.Sub(status.FailingSince) >= t.cfg.pollFailureDuration
 }
 
-// evaluate updates the endpoint's state from its latest poll status and the
-// passage of time, and reports whether the endpoint is excluded.
-func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address string, status *fwkdl.PollStatus, now time.Time) bool {
+// filter updates the state of each endpoint from its latest poll status in
+// statuses, nil when poll health is disabled, and the passage of time, and
+// returns the endpoints that are not excluded. It takes mu once for all of
+// them, because response body chunks take it too.
+func (t *tracker) filter(logger logr.Logger, endpoints []fwksched.Endpoint, statuses []*fwkdl.PollStatus,
+	now time.Time) []fwksched.Endpoint {
+	healthy := make([]fwksched.Endpoint, 0, len(endpoints))
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	for i, endpoint := range endpoints {
+		var status *fwkdl.PollStatus
+		if statuses != nil {
+			status = statuses[i]
+		}
+		md := endpoint.GetMetadata()
+		if !t.evaluate(logger, md.ID, addressOf(md), status, now) {
+			healthy = append(healthy, endpoint)
+		}
+	}
+	return healthy
+}
 
+// evaluate updates the endpoint's state from its latest poll status and the
+// passage of time, and reports whether the endpoint is excluded. Callers hold
+// mu.
+func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address endpointAddress, status *fwkdl.PollStatus, now time.Time) bool {
 	st := t.state(id, address)
 	wasExcluded := st.excluded()
 
@@ -120,7 +141,7 @@ func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address string, stat
 				"endpoint", id, "source", t.cfg.pollSource,
 				"consecutiveFailures", status.ConsecutiveFailures, "failingFor", now.Sub(status.FailingSince))
 		} else {
-			clear(st.pending)
+			st.pending = nil
 			readmissions.WithLabelValues(t.pluginName, reasonPoll).Inc()
 			logger.Info("Endpoint metric polls recovered, clearing its poll unhealthy mark",
 				"endpoint", id, "source", t.cfg.pollSource, "excluded", st.ejected())
@@ -129,7 +150,7 @@ func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address string, stat
 
 	if st.ejected() && !now.Before(st.ejectedUntil) {
 		st.ejectedUntil = time.Time{}
-		clear(st.pending)
+		st.pending = nil
 		readmissions.WithLabelValues(t.pluginName, st.ejectionReason).Inc()
 		logger.Info("Endpoint ejection expired",
 			"endpoint", id, "reason", st.ejectionReason, "excluded", st.pollUnhealthy)
@@ -150,10 +171,18 @@ func (t *tracker) evaluateStall(logger logr.Logger, id fwkdl.ID, st *endpointSta
 	if !st.lastProgress.IsZero() && now.Sub(st.lastProgress) < t.cfg.stallDuration {
 		return
 	}
+	// Filter calls this for every request while the endpoint stays in the pool,
+	// so the scan stops at stallMinRequests.
+	if len(st.pending) < t.cfg.stallMinRequests {
+		return
+	}
 	stalled := 0
 	for _, dispatchedAt := range st.pending {
 		if now.Sub(dispatchedAt) >= t.cfg.stallDuration {
 			stalled++
+			if stalled == t.cfg.stallMinRequests {
+				break
+			}
 		}
 	}
 	if stalled < t.cfg.stallMinRequests {
@@ -161,12 +190,12 @@ func (t *tracker) evaluateStall(logger logr.Logger, id fwkdl.ID, st *endpointSta
 	}
 	if t.ejectionCapReached(now) {
 		logger.V(logutil.DEBUG).Info("Endpoint made no progress while requests waited on it, but maxEjectionPercent of the pool is already ejected",
-			"endpoint", id, "stalledRequests", stalled)
+			"endpoint", id, "pendingRequests", len(st.pending))
 		return
 	}
 	duration := t.eject(st, reasonStall, now)
 	logger.Info("Endpoint made no progress while requests waited on it, ejecting it",
-		"endpoint", id, "stalledRequests", stalled, "stallDuration", t.cfg.stallDuration, "ejectionDuration", duration)
+		"endpoint", id, "pendingRequests", len(st.pending), "stallDuration", t.cfg.stallDuration, "ejectionDuration", duration)
 }
 
 // eject starts an ejection of the endpoint for the given reason and returns
@@ -186,7 +215,7 @@ func (t *tracker) stallEnabled() bool {
 }
 
 // observeDispatch records a request the EPP sent to the endpoint.
-func (t *tracker) observeDispatch(id fwkdl.ID, address, requestID string, now time.Time) {
+func (t *tracker) observeDispatch(id fwkdl.ID, address endpointAddress, requestID string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -201,7 +230,10 @@ func (t *tracker) observeDispatch(id fwkdl.ID, address, requestID string, now ti
 // endpoint. progress reports whether it delivered body bytes of a successful
 // response, and end whether the response ended, in which case the request no
 // longer waits on the endpoint.
-func (t *tracker) observeBody(id fwkdl.ID, address, requestID string, progress, end bool, now time.Time) {
+func (t *tracker) observeBody(id fwkdl.ID, address endpointAddress, requestID string, progress, end bool, now time.Time) {
+	if !progress && !end {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -215,7 +247,11 @@ func (t *tracker) observeBody(id fwkdl.ID, address, requestID string, progress, 
 	if !progress {
 		return
 	}
-	st.lastProgress = now
+	// Chunks of concurrent streams read the time before they take mu, so a
+	// chunk can arrive with an earlier time than the last one.
+	if now.After(st.lastProgress) {
+		st.lastProgress = now
+	}
 	// Progress during an ejection neither ends it nor resets the backoff of
 	// the next one, as for responses.
 	if !st.ejected() {
@@ -225,7 +261,7 @@ func (t *tracker) observeBody(id fwkdl.ID, address, requestID string, progress, 
 
 // forget drops a request the endpoint no longer serves, without counting it
 // as progress.
-func (t *tracker) forget(id fwkdl.ID, address, requestID string) {
+func (t *tracker) forget(id fwkdl.ID, address endpointAddress, requestID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -252,7 +288,7 @@ func (t *tracker) prunePending(now time.Time, ttl time.Duration) {
 
 // observeResponse records the outcome of one response the endpoint returned
 // toward response health.
-func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address string, failed bool, now time.Time) {
+func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address endpointAddress, failed bool, now time.Time) {
 	if t.cfg.responseFailureThreshold == 0 {
 		return
 	}
@@ -337,7 +373,7 @@ func (t *tracker) prune(active []fwkdl.ID) {
 // state returns the endpoint's state. It starts a new state on first use, and
 // when the endpoint is recreated at another address under the same ID, such as
 // a restarted pod that keeps its name. Callers hold mu.
-func (t *tracker) state(id fwkdl.ID, address string) *endpointState {
+func (t *tracker) state(id fwkdl.ID, address endpointAddress) *endpointState {
 	st, ok := t.endpoints[id]
 	if ok && st.address == address {
 		return st
