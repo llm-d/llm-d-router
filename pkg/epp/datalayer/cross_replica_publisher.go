@@ -588,7 +588,7 @@ func (c *publishCycle) update(stateKey fwkdl.StateKey, f func(*publishResult)) {
 }
 
 func (r *publishResult) count(err error, deadlineExpired bool) {
-	if deadlineExpired || isTimeout(err) {
+	if deadlineExpired || metrics.IsCrossReplicaPublishTimeout(err) {
 		r.timedOut++
 		return
 	}
@@ -604,14 +604,4 @@ func (c *publishCycle) record(now time.Time) {
 		succeeded := r.attempted - r.errored - r.timedOut
 		metrics.RecordCrossReplicaCycleOutcome(string(stateKey), succeeded, r.errored, r.timedOut, now)
 	}
-}
-
-// isTimeout reports whether err is an expired deadline, either a context
-// deadline or a network timeout from the syncer's client.
-func isTimeout(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var timeout interface{ Timeout() bool }
-	return errors.As(err, &timeout) && timeout.Timeout()
 }

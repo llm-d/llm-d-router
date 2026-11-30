@@ -85,9 +85,11 @@ type CoordinationConsumer interface {
 
 // CrossReplicaBatchSyncer is an optional interface for a CrossReplicaSyncer
 // that publishes many endpoints in one call. When the syncer implements it,
-// the publisher calls SetBatch once per contributor per cycle in place of Set.
-// The publisher does not hold its endpoint lock during the call; endpoints
-// removed while it runs are deleted afterwards.
+// the data layer publisher calls SetBatch once per contributor per cycle in
+// place of Set. It does not hold its endpoint lock during the call; endpoints
+// removed while it runs are deleted afterwards. The flow control publisher
+// calls SetBatch once per cycle with every priority band and never deletes:
+// a removed band's last value, which is zero, expires after the syncer's state TTL.
 type CrossReplicaBatchSyncer interface {
 	// SetBatch publishes the live local value for each endpoint in endpointIDs
 	// and refreshes the peer aggregates used by Get. timeout is positive and

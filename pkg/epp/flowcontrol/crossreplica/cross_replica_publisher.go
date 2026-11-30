@@ -18,6 +18,7 @@ package crossreplica
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -27,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 const (
@@ -79,6 +81,9 @@ func newPublisher(
 	if publishTimeout <= 0 {
 		publishTimeout = defaultCrossReplicaPublishTimeout
 	}
+	for _, src := range sources {
+		metrics.InitCrossReplicaPublishMetrics(string(src.spec.StateKey))
+	}
 	return &Publisher{
 		syncer:         syncer,
 		sources:        sources,
@@ -118,20 +123,39 @@ func (p *Publisher) publishAll(ctx context.Context) {
 
 func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossReplicaSource) {
 	ids := src.ids()
+	if len(ids) == 0 {
+		return
+	}
+	var errored, timedOut int
+	fail := func(err error, deadlineExpired bool, id string) {
+		if deadlineExpired || metrics.IsCrossReplicaPublishTimeout(err) {
+			timedOut++
+		} else {
+			errored++
+		}
+		p.logFailure(logger, err, src.spec.StateKey, id)
+	}
 	if batch, ok := p.syncer.(fwkdl.CrossReplicaBatchSyncer); ok {
 		for id, err := range batch.SetBatch(ctx, src.spec, ids, p.publishTimeout) {
-			p.logFailure(logger, err, src.spec.StateKey, id)
+			fail(err, false, id)
 		}
 	} else {
 		for _, id := range ids {
 			setCtx, cancel := context.WithTimeout(ctx, p.publishTimeout)
 			err := p.syncer.Set(setCtx, src.spec, id)
+			deadlineExpired := errors.Is(setCtx.Err(), context.DeadlineExceeded)
 			cancel()
 			if err != nil {
-				p.logFailure(logger, err, src.spec.StateKey, id)
+				fail(err, deadlineExpired, id)
 			}
 		}
 	}
+	// A cycle cut short by shutdown says nothing about the syncer.
+	if ctx.Err() != nil {
+		return
+	}
+	metrics.RecordCrossReplicaCycleOutcome(string(src.spec.StateKey),
+		len(ids)-errored-timedOut, errored, timedOut, p.clock.Now())
 }
 
 func (p *Publisher) logFailure(logger logr.Logger, err error, key fwkdl.StateKey, id string) {

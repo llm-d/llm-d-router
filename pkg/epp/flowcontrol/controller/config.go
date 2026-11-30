@@ -120,6 +120,8 @@ type CrossReplicaConfig struct {
 	// PublishTimeout bounds one band publish, or one batch chunk when the syncer supports batching.
 	// Non-positive selects the default (1s).
 	PublishTimeout time.Duration
+	// Scope identifies the EPP deployment, as namespace/name, whose replicas share band demand.
+	Scope string
 }
 
 func (c *Config) String() string {

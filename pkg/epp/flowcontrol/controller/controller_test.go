@@ -1564,12 +1564,12 @@ func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.
 		UsageLimitPolicy:    usagelimits.DefaultPolicy(),
 		BandSelectionPolicy: bandselection.DefaultPolicy(),
 		ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
-		CrossReplica:        CrossReplicaConfig{Syncer: syncer, SyncInterval: time.Millisecond},
+		CrossReplica:        CrossReplicaConfig{Syncer: syncer, SyncInterval: time.Millisecond, Scope: "test-ns/test-pool"},
 	})
 
 	select {
 	case key := <-syncer.sets:
-		assert.Equal(t, "flowcontrol-priorityband-demand:test-pool:5", key)
+		assert.Equal(t, "flowcontrol-priorityband-demand:test-ns/test-pool:5", key)
 	case <-time.After(time.Second):
 		t.Fatal("band demand was not published")
 	}

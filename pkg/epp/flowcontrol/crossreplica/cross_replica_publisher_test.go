@@ -83,6 +83,7 @@ type fakeDemandSyncer struct {
 	mu      sync.Mutex
 	sets    map[string]any
 	batches [][]string
+	setErr  error
 }
 
 func newFakeDemandSyncer() *fakeDemandSyncer {
@@ -96,6 +97,9 @@ func (s *fakeDemandSyncer) TypedName() fwkplugin.TypedName {
 func (s *fakeDemandSyncer) Set(_ context.Context, spec fwkdl.CrossReplicaSpec, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.setErr != nil {
+		return s.setErr
+	}
 	s.sets[string(spec.StateKey)+":"+id] = spec.Read(id)
 	return nil
 }
@@ -125,6 +129,7 @@ func (s *fakeDemandSyncer) setKeys() []string {
 
 type fakeBatchDemandSyncer struct {
 	*fakeDemandSyncer
+	failures map[string]error
 }
 
 func (s *fakeBatchDemandSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, ids []string, _ time.Duration) map[string]error {
@@ -132,9 +137,11 @@ func (s *fakeBatchDemandSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossRe
 	s.batches = append(s.batches, slices.Clone(ids))
 	s.mu.Unlock()
 	for _, id := range ids {
-		_ = s.Set(ctx, spec, id)
+		if _, failed := s.failures[id]; !failed {
+			_ = s.Set(ctx, spec, id)
+		}
 	}
-	return nil
+	return s.failures
 }
 
 func newTestPublisher(syncer fwkdl.CrossReplicaSyncer, registry bandOccupancy, interval time.Duration) *Publisher {

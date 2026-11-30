@@ -232,6 +232,7 @@ type DataLayerConfig struct {
 	// CrossReplica groups the settings that publish local per-endpoint state to
 	// other EPP replicas and read theirs back. If omitted, no cross-replica syncer
 	// is used and plugins that read cross-replica state fall back to local data.
+	// Independent of flowControl.crossReplica.
 	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 
@@ -634,8 +635,9 @@ type FlowControlConfig struct {
 
 	// +optional
 	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
-	// EPP replicas. It is independent of dataLayer.crossReplica. PublishTimeout bounds one band
-	// publish. If SyncerPluginRef is unset, nothing is published.
+	// EPP replicas. It is independent of dataLayer.crossReplica. Any CrossReplicaSyncer works: the
+	// publisher calls only Set, or SetBatch when the syncer implements it. PublishTimeout bounds one
+	// band publish or one batch chunk. If SyncerPluginRef is unset, nothing is published.
 	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 
