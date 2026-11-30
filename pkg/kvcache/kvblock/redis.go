@@ -171,6 +171,12 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 				return podsPerKey, nil // early stop since prefix-chain breaks here
 			}
 
+			if len(fields) == 0 {
+				// Prefix end is the common case; keep it off the default verbosity.
+				logger.V(logging.TRACE).Info("no pods found for key, cutting search", "key", key)
+				return podsPerKey, nil
+			}
+
 			var filteredPods []PodEntry
 			for field, value := range fields {
 				decoded, ok := decodeRedisPodField(field, value)
