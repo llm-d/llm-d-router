@@ -1,7 +1,7 @@
 # Agent Identity
 
 **Type:** `agent-identity`
-**Interfaces:** `requesthandling.RequestHeaderProcessor`, `plugin.ProducerPlugin`
+**Interfaces:** `requesthandling.RequestHeaderProcessor`, `plugin.ProducerPlugin`, `plugin.ConsumerPlugin`
 
 Resolves a per-session identity from agent-specific HTTP headers and stores it as a request attribute (`"agent-identity"`) for use by other subsystems. It also resolves the thread that sent the request and the thread that spawned it, stored as the `"thread-id"` and `"parent-thread-id"` attributes. The Director then uses the `"agent-identity"` attribute when deriving `FairnessID`, so every turn of an agent session lands in the same flow-control fairness queue. When `requestHandler.composeFairnessIDs` is enabled (off by default) and the request also carries a tenant fairness ID, the Director composes the two into `<tenant>/<session>`.
 
@@ -39,6 +39,8 @@ The `x-llm-d-thread-id` and `x-llm-d-parent-thread-id` pair is the standard llm-
    A Claude Code sub-agent that sends its agent id but no parent header is a depth-1 child of the main thread, so its parent is the session id. This inference only fires when `x-claude-code-agent-id` supplied the thread: a request carrying both `x-llm-d-thread-id` and the Claude agent header gets no inferred parent. A parent equal to the thread id is not published, and a root thread publishes no parent: an absent or empty read means root.
 4. If no session header matches, no `"agent-identity"` attribute is stored — the Director falls through to `metadata.DefaultFairnessID`, so the request is still admitted, just into the shared default queue.
 
+With `implicitIdentity`, steps 2 and 4 have exceptions for requests without a thread header; see [Implicit identity](#implicit-identity).
+
 After the plugin returns, the Director derives `FairnessID`:
 1. If `requestHandler.composeFairnessIDs` is enabled and the `x-llm-d-inference-fairness-id` header is set, percent-encode `%` (`%25`) and `/` (`%2F`) in the header, then append `/<agent-identity>` when the attribute is non-empty. The first path segment is therefore always the whole tenant, and flow control keys one queue per session while the tenant stays part of the fairness ID and metric labels.
 2. Else if the `x-llm-d-inference-fairness-id` header is set (composition disabled), use it as FairnessID as sent.
@@ -49,17 +51,50 @@ Agent session IDs may contain `/`.
 
 With `publishIdentity: false` the plugin resolves the identity but stores no attribute, so the Director and every other consumer behave as if agent-identity were not configured. Use it to measure session-header coverage (`metrics: true`) before letting the identity drive fairness.
 
-Without `metrics` the plugin is stateless. With it, the plugin keeps the bounded active-session set described under [Metrics](#metrics). It is safe under concurrent use either way.
+Without `metrics` or `implicitIdentity` the plugin is stateless. With `metrics`, the plugin keeps the bounded active-session set described under [Metrics](#metrics); with `implicitIdentity`, the bounded thread table described under [Implicit identity](#implicit-identity). It is safe under concurrent use either way.
+
+## Implicit identity
+
+With `implicitIdentity: true`, a request that names no thread gets a `"thread-id"` derived from its content when it also has no session header, or only a session header from `additionalSessionHeaders`. The built-in session headers keep `"thread-id"` equal to the session, because their harnesses define how a session relates to its conversations; for a header an operator adds, the content separates the conversations of one session. A request with no session header also gets the derived id as its `"agent-identity"`, so each headerless conversation gets its own fairness queue.
+
+| Request | `"thread-id"` | `"agent-identity"` |
+|---|---|---|
+| has a thread header | the header | the session header, or none |
+| has a built-in session header only | the session | the session |
+| has a session header from `additionalSessionHeaders` only | content-derived thread; the session when the request is not recorded | the session |
+| no session or thread header | content-derived thread; a new id for this request only when it is not recorded | the content-derived thread, or none |
+
+A request is not recorded when it has no tokens, is shorter than one block, or continues no thread while `maxThreads` threads are kept. So with `implicitIdentity` every request gets a `"thread-id"`. A session header the plugin does not know counts as none; add it to `additionalSessionHeaders` to keep it as the `"agent-identity"`, which a consumer such as `session-affinity` with an `attribute: agent-identity` source then reads. A built-in header listed in `additionalSessionHeaders` keeps its built-in behavior. Because the thread of a session from `additionalSessionHeaders` is content-derived, a parent header that names that session, as the [standard headers](#standard-headers) convention does for a root that omits `x-llm-d-thread-id`, matches no `"thread-id"`; such a root should send `x-llm-d-thread-id`.
+
+The prompt tokens are split into blocks of `blockSizeTokens`. A request continues the thread whose last request it starts with: every full block of that request except the last `continuationSlackBlocks`, and always at least its first block. The slack absorbs differences in how a chat template renders the end of a prompt once it becomes history. A request that continues no thread starts a new one with a random id. A thread is removed after `evictionTtlSeconds` without a request.
+
+The tokens come from a `token-producer` with `produceAtRequestHeader: true`, so that it tokenizes before this plugin runs. When the token producer has a name other than the default `token-producer`, set `tokenizedPromptProducerName` to it:
+
+```yaml
+plugins:
+  - type: token-producer
+    parameters:
+      modelName: <model>
+      produceAtRequestHeader: true
+  - type: agent-identity
+    parameters:
+      implicitIdentity: true
+```
+
+Without `produceAtRequestHeader`, including a token producer created automatically because another plugin requires tokens, configuration loading fails because the token producer would run after this plugin. With no token producer of the configured name, configuration loads with a warning that the optional input has no producer, and requests may reach this plugin without tokens.
 
 ## Inputs Consumed
 
 - `scheduling.InferenceRequest.Headers` — read-only lookup of the session headers above (built-in defaults plus any from `additionalSessionHeaders`) and of the thread and parent headers (built-in defaults plus any from `additionalThreadHeaders` / `additionalParentThreadHeaders`). Keys are expected lowercase (Envoy normalizes inbound headers).
+- With `implicitIdentity`: `InferenceRequestBody.TokenizedRequest`, declared as an optional input on the `TokenizedPrompt` key of the token producer named by `tokenizedPromptProducerName`.
 
 ## Outputs Produced
 
 - `scheduling.InferenceRequest` attribute `"agent-identity"` (`string`) — set when a session header matches.
 - `scheduling.InferenceRequest` attribute `"thread-id"` (`string`) — set when a thread header matches or the agent identity is set.
 - `scheduling.InferenceRequest` attribute `"parent-thread-id"` (`string`) — set when the request belongs to a spawned thread; absent on a root.
+
+With `implicitIdentity`, [Implicit identity](#implicit-identity) describes when each attribute is set.
 
 With `publishIdentity: false` none of the three is stored and `Produces()` declares nothing. A plugin that **requires** one of them (`session-state-producer`, `thunder-agent`) then fails configuration loading rather than silently reading nothing. A plugin that reads one as an **optional** session source (`session-affinity` with an `attribute:` source, the multicluster `rendezvous` filter) falls back to its next source, as it would without agent-identity configured. `publishIdentity: false` requires `metrics: true`; without it the plugin would do nothing and configuration loading fails.
 
@@ -100,6 +135,15 @@ Behind a proxy that replaces `user-agent` (for example LiteLLM), `harness` repor
 | `additionalParentThreadHeaders` | `[]string` | No | `[]` | Extra parent-ID header names, prepended the same way as `additionalSessionHeaders`. |
 | `publishIdentity` | `bool` | No | `true` | Store the resolved identities as request attributes. `false` resolves the session without storing anything, so it cannot affect fairness or scheduling; requires `metrics: true`. |
 | `metrics` | `bool` | No | `false` | Export `llm_d_epp_agent_identity_requests_total`, `llm_d_epp_agent_identity_active_sessions` and `llm_d_epp_agent_identity_active_sessions_untracked_total`. One instance per EPP. |
+| `implicitIdentity` | `bool` | No | `false` | Derive the thread of requests without a thread header from their content; see [Implicit identity](#implicit-identity). Rejected with `publishIdentity: false`. |
+| `implicitIdentityConfig.blockSizeTokens` | `int` | No | `64` | Block length in tokens. |
+| `implicitIdentityConfig.continuationSlackBlocks` | `int` | No | `1` | Trailing full blocks of a thread's last request that the next request need not match. `0` requires all of them. |
+| `implicitIdentityConfig.maxThreads` | `int` | No | `100000` | Threads kept per EPP replica. |
+| `implicitIdentityConfig.evictionTtlSeconds` | `float` | No | `3600` | Seconds a thread is kept without a request. |
+| `implicitIdentityConfig.evictionSweepSeconds` | `float` | No | `60` | Seconds between removals of idle threads. |
+| `implicitIdentityConfig.tokenizedPromptProducerName` | `string` | No | `""` | Name of the token producer whose tokens are read; empty selects the default name. |
+
+`implicitIdentityConfig` has no effect unless `implicitIdentity` is `true`.
 
 ### Examples
 
@@ -217,6 +261,11 @@ Codex emits a session header automatically on every outbound request. Current bu
 - **Thread and parent values are client-supplied.** Any caller can claim any thread id, so consumers keying state on them should scope by tenant, the way agent-lineage does.
 - **The lists are independent.** A thread and a parent may come from different header families when a client sends more than one.
 - **The standard pair carries no program identity.** A client that sends only the thread pair gets `thread-id` and `parent-thread-id` but no `agent-identity`; send a session header as well to get a per-program fairness key.
+- **Implicit threads follow the content.** A conversation whose history is rewritten, for example by compaction or an edit before its last block, starts a new thread. A request that copies a conversation's history and adds to it, such as a side request a client forks from the conversation without headers, continues the conversation's thread, and the conversation's next turn then starts a new thread. A model change also starts a new thread, because the model is part of the block hashes.
+- **Implicit threads can be shared until conversations diverge.** Conversations whose requests differ only in the last `continuationSlackBlocks` full blocks and a partial final block, such as two conversations with the same system prompt and a short first message, share a thread, and for headerless clients an agent-identity, until one of them sends a request the other does not start with. This holds across sessions.
+- **Implicit threads are per EPP replica.** The thread table is in memory, so a conversation whose requests reach different replicas gets a different thread on each.
+- **Implicit identity tokenizes before admission.** With `produceAtRequestHeader` the token producer renders every request before flow control, including requests that are queued or rejected. A render that fails at that point is tried again in the token producer's data producer step, so a failing renderer is called twice per request.
+- **Implicit identity cannot feed the token producer's session-affinity render load balancer.** A `token-producer` whose `vllm.endpointDiscovery.loadBalancer` reads an attribute this plugin publishes would need that attribute before tokenizing while this plugin needs the tokens, so configuration loading fails with a cycle.
 
 ## Related Documentation
 - Claude Code session header (official): <https://code.claude.com/docs/en/llm-gateway> — the `X-Claude-Code-Session-Id` row in "Request headers Claude Code includes."

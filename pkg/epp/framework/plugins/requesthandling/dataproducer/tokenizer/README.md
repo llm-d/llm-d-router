@@ -14,6 +14,15 @@ screener or another request handling producer consumes `TokenizedPrompt`, for
 example an `approx-prefix-cache-producer` that feeds
 `disaggregatedset-rollout-screener`; see
 [Request Control](../../../../../../../docs/architecture.md#request-control).
+With `produceAtRequestHeader: true` it also implements
+`requesthandling.RequestHeaderProcessor` and tokenizes at the RequestHeader
+extension point, before FairnessID derivation and admission, so request header
+processors such as `agent-identity` with `implicitIdentity` can read the tokens;
+the later data producer step then skips, or tries again when that render
+failed. The producer then runs among the request header processors, so an
+`attribute:` source of `vllm.endpointDiscovery.loadBalancer` must be published
+by a request header processor: an attribute from a data producer such as
+`session-id-producer` fails configuration loading.
 The plugin is idempotent: if
 `InferenceRequestBody.TokenizedRequest` is already populated by an earlier
 producer, tokenization is skipped. A request that already carries prompt token
@@ -182,6 +191,7 @@ EPP contract does not establish parity for them.
 | -------------------------- | ----------------------- | ---------------------------------------------------------------------------- |
 | `backend`                  | - (inferred)            | Selects the backend explicitly: `estimate`, `passthrough`, or `vllm`. `vllm` requires `modelName` and rejects `estimate`. `estimate` rejects `vllm` and `modelName`. `passthrough` rejects `vllm`, `modelName`, and `estimate`. Without `backend`, EPP infers `vllm` or `estimate` from `modelName`, `vllm`, and `estimate`. |
 | `modelName`                | - (required for `vllm`) | Model for startup probes, model-limit discovery, native gRPC text, and legacy Messages/Responses conversion. Native HTTP rendering retains the effective request model. |
+| `produceAtRequestHeader`   | `false`                 | Tokenize at the RequestHeader extension point for request header processors. Required by `agent-identity` with `implicitIdentity`. |
 | `vllm.messagesRenderMode`  | `auto`                 | Discover Messages rendering, or force `native` (pass-through) or `legacy` (deprecated conversion). |
 | `vllm.responsesRenderMode` | `auto`                 | Discover Responses rendering, or force `native` (pass-through) or `legacy` (deprecated conversion). |
 | `vllm.url`                 | `http://localhost:8000` | Base URL of one vLLM render endpoint. Mutually exclusive with `endpointDiscovery`. |
