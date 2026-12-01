@@ -46,6 +46,7 @@ var (
 		metadata.AudioDurationHeaderKey,
 		metadata.AudioBytesPerSecondHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.UnsanitizedBodyHeaderKey,
 	)
 
 	// OutputInjectionHeaders are headers EPP injects for the backend.
@@ -70,6 +71,7 @@ var (
 		routing.PrefillEndpointHeader,
 		routing.KVCachePrefillHeader,
 		routing.KVCacheSourceHeader,
+		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 	)...)
@@ -82,15 +84,17 @@ var (
 		routing.EndpointPinHeader,
 	)
 
-	// ProtocolHeaders are managed by the proxy layer (Envoy/EPP).
-	// W3C trace context headers are re-injected from the active span in
-	// generateHeaders and must not be forwarded from the client.
-	ProtocolHeaders = sets.New(
-		"content-length",
+	// TracePropagationHeaders are the W3C Trace Context and Baggage headers.
+	// generateHeaders sets them from the propagator, and EPP removes a client
+	// copy that the propagator does not re-inject.
+	TracePropagationHeaders = sets.New(
 		"traceparent",
 		"tracestate",
 		"baggage",
 	)
+
+	// ProtocolHeaders are managed by the proxy layer (Envoy/EPP).
+	ProtocolHeaders = sets.New("content-length").Union(TracePropagationHeaders)
 )
 
 func IsSystemOwnedHeader(key string) bool {

@@ -31,8 +31,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -115,7 +115,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	body, err = io.ReadAll(io.LimitReader(r.Body, s.maxRequestBodySize*config.BytesPerMB+1))
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, "failed to read request body")
+		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
 		return
 	}
 	if int64(len(body)) > s.maxRequestBodySize*config.BytesPerMB {
@@ -130,17 +130,50 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	// kv_transfer_params tells a model server which pod to pull KV from, so
-	// only the KV connector and the EPP may write it, but not every step
-	// rebuilds the body, so a client copy is dropped once here.
-	_, clientKVTransferParams := parsed[reqcommon.FieldKVTransferParams]
-	delete(parsed, reqcommon.FieldKVTransferParams)
-	parseDuration = time.Since(parseStart)
-	parseDone = true
-
 	if m, ok := parsed["model"].(string); ok && m != "" {
 		model = m
 	}
+
+	// Not every step rebuilds the body, so client copies of router-owned
+	// fields are dropped once here unless the coordinator trusts its caller.
+	var droppedFields []string
+	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		if reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt]) {
+			if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
+				if s.bodyFieldsSanitizationPolicy == reqcommon.BodyFieldsSanitizationPolicyReject {
+					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
+					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+					// Field names only: the values are client-controlled.
+					serverLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
+					rejectInference(serverLog, cw, apiType, http.StatusBadRequest,
+						fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
+					return
+				}
+				droppedFields = reqcommon.StripExternalTextFields(parsed)
+				coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
+			}
+		} else {
+			// A token route keeps the client token IDs. kv_transfer_params and
+			// ec_transfer_params tell a model server which pod to pull KV blocks
+			// or encoder outputs from, so only the connectors and the EPP may
+			// write them. A worker also reads them from vllm_xargs and from
+			// sampling_params.
+			droppedFields = reqcommon.StripTransferParams(parsed)
+		}
+	}
+	if len(droppedFields) > 0 {
+		// OriginalBody must not keep the dropped fields either.
+		sanitizedBody, err := json.Marshal(parsed)
+		if err != nil {
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+			rejectInference(serverLog, cw, apiType, http.StatusInternalServerError, "failed to sanitize request body")
+			return
+		}
+		body = sanitizedBody
+	}
+	parseDuration = time.Since(parseStart)
+	parseDone = true
+
 	stream, err = reqcommon.StreamRequested(parsed)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
@@ -177,6 +210,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	headers := r.Header.Clone()
 	pipeline.StripInternalHeaders(headers)
+	pipeline.StripHopByHopHeaders(headers)
 
 	reqCtx = &pipeline.RequestContext{
 		RequestID:        requestID,
@@ -192,6 +226,27 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		ParseDuration:    parseDuration,
 	}
 
+	if apiType == reqcommon.APITypeVLLMGenerate && s.workerProtocol == config.WorkerProtocolGRPC {
+		converted, convErr := prepareVLLMGenerateFromHTTP(parsed, requestID)
+		if convErr != nil {
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+			rejectInference(serverLog, cw, apiType, http.StatusBadRequest, convErr.Error())
+			return
+		}
+		if converted.droppedTransferParams {
+			droppedFields = append(droppedFields, reqcommon.FieldECTransferParams)
+		}
+		reqCtx.GRPC = &pipeline.VLLMGRPCRequest{
+			Req: converted.req,
+			HTTP: &pipeline.HTTPGenerateReply{
+				IncludeUsage:    converted.includeUsage,
+				ReturnTokenIDs:  converted.returnTokenIDs,
+				OutputMode:      converted.outputMode,
+				ClientRequestID: converted.clientRequestID,
+			},
+		}
+	}
+
 	logger := ctrl.Log.WithName("handler").WithValues(reqcommon.RequestIDHeaderKey, reqCtx.RequestID)
 	ctx := log.IntoContext(r.Context(), logger)
 	ctx = tracing.LoggerWithSpanContext(ctx, trace.SpanFromContext(ctx))
@@ -201,9 +256,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		// attacker-controlled content into the log.
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
-	if clientKVTransferParams {
-		// Presence only: the value carries a host, a port and a request id.
-		logger.V(logutil.DEFAULT).Info("dropped client-supplied kv_transfer_params")
+	if len(droppedFields) > 0 {
+		// Field names only: the values are client-controlled, and
+		// kv_transfer_params carries a host, a port and a request id.
+		logger.V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", droppedFields)
 	}
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
@@ -231,6 +287,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 // inferenceRoute maps an inbound path onto the bounded route label used by
 // orchestration_overhead_seconds.
 func inferenceRoute(path string) string {
+	if gr, ok := lookupGRPCRoute(path); ok {
+		return gr.route
+	}
 	switch path {
 	case reqcommon.PathChatCompletions:
 		return coordmetrics.RouteChatCompletions
@@ -240,7 +299,7 @@ func inferenceRoute(path string) string {
 		return coordmetrics.RouteResponses
 	case reqcommon.PathMessages:
 		return coordmetrics.RouteMessages
-	case reqcommon.PathVLLMGenerate, reqcommon.PathSGLangGenerate, sglangapiv1.SglangService_Generate_FullMethodName:
+	case reqcommon.PathVLLMGenerate, reqcommon.PathSGLangGenerate:
 		return coordmetrics.RouteGenerate
 	default:
 		return coordmetrics.RouteUnknown
@@ -248,12 +307,9 @@ func inferenceRoute(path string) string {
 }
 
 // inspectedRequestFields lists the top-level request fields the handler and
-// the pipeline steps read as Go values. decodeRequestBody decodes only these;
-// every other field stays a json.RawMessage so its bytes are forwarded
-// unchanged. encoding/json sorts map keys at every depth on Marshal, which
-// would reorder free-form content such as tools[].function.parameters that
-// chat templates render into the prompt verbatim. The steps that read messages
-// or input decode them on use (promptItems).
+// the pipeline steps read as Go values; see reqcommon.DecodeRequestBody for why
+// every other field stays raw. The steps that read messages or input decode
+// them on use (promptItems).
 var inspectedRequestFields = map[string]struct{}{
 	reqcommon.FieldModel:          {},
 	reqcommon.FieldStream:         {},
@@ -265,26 +321,7 @@ var inspectedRequestFields = map[string]struct{}{
 
 // decodeRequestBody parses a JSON object body, applying inspectedRequestFields.
 func decodeRequestBody(raw []byte) (map[string]any, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil, err
-	}
-	if fields == nil {
-		return nil, errors.New("request body is not a JSON object")
-	}
-	parsed := make(map[string]any, len(fields))
-	for k, v := range fields {
-		if _, ok := inspectedRequestFields[k]; !ok {
-			parsed[k] = v
-			continue
-		}
-		var decoded any
-		if err := json.Unmarshal(v, &decoded); err != nil {
-			return nil, err
-		}
-		parsed[k] = decoded
-	}
-	return parsed, nil
+	return reqcommon.DecodeRequestBody(raw, inspectedRequestFields)
 }
 
 // classifyPipelineError maps a pipeline error to a client-facing status and

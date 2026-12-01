@@ -18,6 +18,7 @@ limitations under the License.
 package inflightload
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -27,6 +28,33 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 )
+
+// ttsRequest builds a request whose body carries a text-to-speech payload.
+func ttsRequest(input, instructions, refText string, maxOut *int64) *fwksched.InferenceRequest {
+	return &fwksched.InferenceRequest{
+		Body: &fwkrequest.InferenceRequestBody{
+			TextToSpeech: &fwkrequest.TextToSpeechRequest{
+				Input:        input,
+				Instructions: instructions,
+				RefText:      refText,
+			},
+			MaxOutputTokens: maxOut,
+		},
+	}
+}
+
+// imagesRequest builds a request whose body carries an image generation payload.
+func imagesRequest(size string, steps, n *int64) *fwksched.InferenceRequest {
+	return &fwksched.InferenceRequest{
+		Body: &fwkrequest.InferenceRequestBody{
+			Images: &fwkrequest.ImagesGenerationsRequest{
+				Size:              size,
+				NumInferenceSteps: steps,
+				N:                 n,
+			},
+		},
+	}
+}
 
 // tokenizedRequest builds a request whose body carries a tokenized prompt of n tokens.
 func tokenizedRequest(n int) *fwksched.InferenceRequest {
@@ -150,6 +178,59 @@ func TestEstimateOutputFromRequest_Buckets(t *testing.T) {
 	})
 }
 
+func TestEstimateOutputFromRequest_Images(t *testing.T) {
+	e := NewSimpleTokenEstimator(nil)
+
+	tests := []struct {
+		name       string
+		size       string
+		steps      *int64
+		n          *int64
+		layers     *int64
+		resolution *int64
+		want       int64
+	}{
+		{name: "default size and steps", size: "", want: 5243},
+		{name: "512 square twenty steps", size: "512x512", steps: ptr.To(int64(20)), want: 525},
+		{name: "1024 square fifty steps", size: "1024x1024", steps: ptr.To(int64(50)), want: 5243},
+		{name: "two images", size: "1024x1024", steps: ptr.To(int64(50)), n: ptr.To(int64(2)), want: 10486},
+		{name: "malformed size falls back", size: "1024", steps: ptr.To(int64(50)), want: 5243},
+		{name: "steps are capped", size: "1024x1024", steps: ptr.To(int64(1000)), want: 20972},
+		{name: "images are capped", size: "1024x1024", steps: ptr.To(int64(50)), n: ptr.To(int64(100)), want: 52429},
+		{name: "pixels are capped", size: "8192x8192", steps: ptr.To(int64(50)), want: 83887},
+		{name: "oversized dimension does not overflow", size: "2000000000x2", steps: ptr.To(int64(50)), want: 83887},
+		{name: "uppercase and whitespace size", size: " 1024X1024 ", steps: ptr.To(int64(50)), want: 5243},
+		{name: "zero steps and images use defaults", size: "1024x1024", steps: ptr.To(int64(0)), n: ptr.To(int64(0)), want: 5243},
+		{name: "four layers", size: "1024x1024", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), want: 26215},
+		{name: "two layers", size: "1024x1024", steps: ptr.To(int64(50)), layers: ptr.To(int64(2)), want: 15729},
+		{name: "layers use default resolution", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), want: 10240},
+		{name: "resolution uses default layers", steps: ptr.To(int64(50)), resolution: ptr.To(int64(640)), want: 10240},
+		{name: "resolution and layers", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), resolution: ptr.To(int64(640)), want: 10240},
+		{name: "size wins over resolution", size: "1024x1024", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), resolution: ptr.To(int64(640)), want: 26215},
+		{name: "layer count is capped", size: "1024x1024", steps: ptr.To(int64(50)), layers: ptr.To(int64(100)), want: 57672},
+		{name: "zero layers use default", steps: ptr.To(int64(50)), layers: ptr.To(int64(0)), want: 10240},
+		{name: "layered images multiply", size: "1024x1024", steps: ptr.To(int64(50)), n: ptr.To(int64(2)), layers: ptr.To(int64(4)), want: 52429},
+		{name: "resolution is capped", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), resolution: ptr.To(int64(8192)), want: 419431},
+		{name: "oversized resolution does not overflow", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), resolution: ptr.To(int64(2000000000)), want: 419431},
+		{name: "zero resolution uses layered default", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), resolution: ptr.To(int64(0)), want: 10240},
+		{name: "negative resolution uses layered default", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), resolution: ptr.To(int64(-1)), want: 10240},
+		{name: "auto size uses layered resolution", size: "auto", steps: ptr.To(int64(50)), layers: ptr.To(int64(4)), resolution: ptr.To(int64(640)), want: 10240},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := imagesRequest(tt.size, tt.steps, tt.n)
+			req.Body.Images.Layers = tt.layers
+			req.Body.Images.Resolution = tt.resolution
+			require.Equal(t, tt.want, e.EstimateOutputFromRequest(req))
+		})
+	}
+}
+
+func TestEstimateOutputFromRequest_ImagesSkipOperatorCap(t *testing.T) {
+	e := NewSimpleTokenEstimator(ptr.To(int64(10)))
+	require.Equal(t, int64(5243), e.EstimateOutputFromRequest(imagesRequest("", nil, nil)))
+}
+
 func TestEstimateOutputFromRequest_OperatorCap(t *testing.T) {
 	t.Run("LONG capped by operator cap", func(t *testing.T) {
 		e := NewSimpleTokenEstimator(ptr.To(int64(200)))
@@ -216,5 +297,36 @@ func TestEstimateOutputFromRequest_UnknownRunningAverage(t *testing.T) {
 			e.ObserveOutput(outlenbucket.Unknown, 2000)
 		}
 		require.Greater(t, e.EstimateOutputFromRequest(unknown), int64(1100))
+	})
+}
+
+func TestEstimateOutputFromRequest_TTS(t *testing.T) {
+	e := NewSimpleTokenEstimator(nil)
+
+	t.Run("scales with spoken text", func(t *testing.T) {
+		require.Equal(t, int64(5), e.EstimateOutputFromRequest(ttsRequest("Hello", "", "", nil)))
+		require.Equal(t, int64(1000), e.EstimateOutputFromRequest(ttsRequest(strings.Repeat("a", 1000), "", "", nil)))
+	})
+
+	t.Run("instructions and reference transcript do not extend output", func(t *testing.T) {
+		short := e.EstimateOutputFromRequest(ttsRequest("Hello", "", "", nil))
+		padded := e.EstimateOutputFromRequest(ttsRequest("Hello", strings.Repeat("style ", 100), strings.Repeat("ref ", 100), nil))
+		require.Equal(t, short, padded)
+	})
+
+	t.Run("max_new_tokens caps the estimate", func(t *testing.T) {
+		require.Equal(t, int64(2), e.EstimateOutputFromRequest(ttsRequest(strings.Repeat("a", 1000), "", "", ptr.To(int64(2)))))
+	})
+
+	t.Run("max_new_tokens above the estimate does not raise it", func(t *testing.T) {
+		require.Equal(t, int64(5), e.EstimateOutputFromRequest(ttsRequest("Hello", "", "", ptr.To(int64(100)))))
+	})
+
+	t.Run("empty input still carries one frame", func(t *testing.T) {
+		require.Equal(t, int64(1), e.EstimateOutputFromRequest(ttsRequest("", "", "", nil)))
+	})
+
+	t.Run("clamped to the audio frame ceiling", func(t *testing.T) {
+		require.Equal(t, int64(4096), e.EstimateOutputFromRequest(ttsRequest(strings.Repeat("a", 5000), "", "", nil)))
 	})
 }

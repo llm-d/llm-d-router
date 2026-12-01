@@ -47,17 +47,18 @@ const BytesPerMB = 1024 * 1024
 const DefaultMaxRequestBodySize = 64 // 64 MB
 
 type ServerConfig struct {
-	ListenAddr         string        `mapstructure:"listen_addr"`
-	MetricsPort        int           `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
-	MetricsCertDir     string        `mapstructure:"metrics_cert_dir"`
-	SecureServing      bool          `mapstructure:"secure_serving"`
-	CertPath           string        `mapstructure:"cert_path"`
-	TLSMinVersion      string        `mapstructure:"tls_min_version"`
-	TLSCipherSuites    []string      `mapstructure:"tls_cipher_suites"`
-	ReadTimeout        time.Duration `mapstructure:"read_timeout"`
-	ShutdownTimeout    time.Duration `mapstructure:"shutdown_timeout"`
-	DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
-	MaxRequestBodySize int64         `mapstructure:"max_request_body_size"`
+	ListenAddr                   string                               `mapstructure:"listen_addr"`
+	MetricsPort                  int                                  `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
+	MetricsCertDir               string                               `mapstructure:"metrics_cert_dir"`
+	SecureServing                bool                                 `mapstructure:"secure_serving"`
+	CertPath                     string                               `mapstructure:"cert_path"`
+	TLSMinVersion                string                               `mapstructure:"tls_min_version"`
+	TLSCipherSuites              []string                             `mapstructure:"tls_cipher_suites"`
+	ReadTimeout                  time.Duration                        `mapstructure:"read_timeout"`
+	ShutdownTimeout              time.Duration                        `mapstructure:"shutdown_timeout"`
+	DrainTimeout                 time.Duration                        `mapstructure:"drain_timeout"`
+	MaxRequestBodySize           int64                                `mapstructure:"max_request_body_size"`
+	BodyFieldsSanitizationPolicy request.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
 }
 
 type GatewayConfig struct {
@@ -67,12 +68,35 @@ type GatewayConfig struct {
 	Timeout             time.Duration `mapstructure:"timeout"`
 }
 
+// Worker protocol values for PipelineConfig.WorkerProtocol.
+const (
+	WorkerProtocolHTTP = "http"
+	WorkerProtocolGRPC = "grpc"
+)
+
+// ValidateWorkerProtocol checks that protocol is empty ("http" default),
+// "http", or "grpc".
+func ValidateWorkerProtocol(protocol string) error {
+	switch protocol {
+	case "", WorkerProtocolHTTP, WorkerProtocolGRPC:
+		return nil
+	default:
+		return fmt.Errorf("pipeline.worker_protocol must be %q or %q, got %q",
+			WorkerProtocolHTTP, WorkerProtocolGRPC, protocol)
+	}
+}
+
 type PipelineConfig struct {
-	KVConnector            string       `mapstructure:"kv_connector"`
-	ECConnector            string       `mapstructure:"ec_connector"`
-	UseOpenAIFormat        bool         `mapstructure:"use_openai_format"`
-	ForwardResponseHeaders []string     `mapstructure:"forward_response_headers"`
-	Steps                  []StepConfig `mapstructure:"steps"`
+	KVConnector               string       `mapstructure:"kv_connector"`
+	ECConnector               string       `mapstructure:"ec_connector"`
+	WorkerProtocol            string       `mapstructure:"worker_protocol"`
+	UseOpenAIFormat           bool         `mapstructure:"use_openai_format"`
+	ForwardResponseHeaders    []string     `mapstructure:"forward_response_headers"`
+	ForceStream               bool         `mapstructure:"force_stream"`
+	ForceStreamBufferSize     string       `mapstructure:"force_stream_buffer_size"`
+	ForceStreamMaxRequestSize string       `mapstructure:"force_stream_max_request_size"`
+	MaxStepReruns             int          `mapstructure:"max_step_reruns"`
+	Steps                     []StepConfig `mapstructure:"steps"`
 }
 
 type StepConfig struct {
@@ -100,11 +124,17 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.shutdown_timeout", 25*time.Second)
 	v.SetDefault("server.drain_timeout", 0)
 	v.SetDefault("server.max_request_body_size", DefaultMaxRequestBodySize)
+	v.SetDefault("server.body_fields_sanitization_policy", string(request.BodyFieldsSanitizationPolicyStrip))
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
 	v.SetDefault("gateway.timeout", 60*time.Second)
+	v.SetDefault("pipeline.worker_protocol", WorkerProtocolHTTP)
 	v.SetDefault("pipeline.use_openai_format", true)
 	v.SetDefault("pipeline.forward_response_headers", []string{request.DisaggregatedRevisionHeaderKey})
+	v.SetDefault("pipeline.force_stream", false)
+	v.SetDefault("pipeline.force_stream_buffer_size", "")
+	v.SetDefault("pipeline.force_stream_max_request_size", "")
+	v.SetDefault("pipeline.max_step_reruns", 0)
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)

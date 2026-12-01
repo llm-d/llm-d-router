@@ -636,7 +636,7 @@ func TestPDToolCallingStageSpans(t *testing.T) {
 					case "nixl", "parallel":
 						s.handleNIXLV2(rw, r, prefillURL.Host, p2pRouting{}, api)
 					case "p2p":
-						s.handleP2P(rw, r, prefillURL.Host, p2pRouting{prefill: &p2pPeer{host: extractHost(prefillURL.Host), port: p2pConnectorPort}}, api)
+						s.handleP2P(rw, r, prefillURL.Host, p2pRouting{prefill: &p2pPeer{host: routing.ExtractHost(prefillURL.Host), port: p2pConnectorPort}}, api)
 					case "mooncake":
 						s.mooncakeEngineIDs.Add(prefillURL.Host, map[string]string{"0": "engine"})
 						s.handleMooncake(rw, r, prefillURL.Host, api)
@@ -822,7 +822,7 @@ func TestConcurrentPDStageSpansDoNotWaitForPrefill(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.runConcurrentPD(httptest.NewRecorder(), r, []byte(`{"tools":[]}`), []byte(original), "prefill:8000", constants.KVConnectorSGLang, nil, request)
+		s.runConcurrentPD(httptest.NewRecorder(), r, []byte(`{"tools":[]}`), []byte(original), "prefill:8000", constants.KVConnectorSGLang, false, nil, request)
 	}()
 	select {
 	case <-done:

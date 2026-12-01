@@ -14,7 +14,7 @@
   - [Available plugins](#available-plugins)
 - [Metric Scraping and the Data Layer](#metric-scraping-and-the-data-layer)
 - [Disaggregated Encode/Prefill/Decode (E/P/D)](#disaggregated-encodeprefilldecode-epd)
-- [InferencePool & InferenceModel Design](#inferencepool--inferencemodel-design)
+- [InferencePool, InferenceObjective & InferenceModelRewrite Design](#inferencepool-inferenceobjective--inferencemodelrewrite-design)
   - [Current Assumptions](#current-assumptions)
 - [References](#references)
 
@@ -27,7 +27,7 @@
 
 The design enables:
 
-- Support for **multiple base models** within a shared cluster (see [InferencePool & InferenceModel Design](#inferencepool--inferencemodel-design))
+- Support for **multiple base models** within a shared cluster (see [InferencePool, InferenceObjective & InferenceModelRewrite Design](#inferencepool-inferenceobjective--inferencemodelrewrite-design))
 - Efficient routing based on **KV cache locality**, **session affinity**, **load**, and
 **model metadata**
 - Disaggregated **Prefill/Decode (P/D)** execution
@@ -98,6 +98,38 @@ For example, `disaggregatedset-rollout-screener` with `revisionGating.affinity.p
 `PrefixCacheMatchInfo`, so `approx-prefix-cache-producer` and the `token-producer` it consumes run in
 step 3 with no `dataProducers` entry; see its
 [producer setup](../pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/README.md#producer-setup).
+
+Before request control starts, the EPP drops client copies of router-owned body fields:
+
+- On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
+  `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
+  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, and `input_ids`. A
+  worker uses client token IDs in place of the chat template.
+- On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
+  `/generate`) it keeps the token IDs and drops `kv_transfer_params` and
+  `ec_transfer_params`.
+
+`kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
+or encoder outputs from. A vLLM worker also reads both fields from `vllm_xargs`,
+`sampling_params.extra_args`, and `sampling_params.vllm_xargs`. On each route, the EPP
+handles those copies as it handles the top-level fields.
+
+EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
+the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
+behavior (`strip` by default):
+
+```yaml
+requestHandler:
+  # "strip" (default): remove caller-supplied router-owned body fields.
+  # "reject": return HTTP 400 for a text request that carries one of the fields.
+  # "trustCaller": keep the fields. Use this only for an EPP that clients cannot
+  # reach directly, such as an EPP behind the Coordinator.
+  bodyFieldsSanitizationPolicy: reject
+```
+
+The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that carries
+one of the fields gets HTTP 400 under both `strip` and `reject`. The EPP does not
+inspect native gRPC requests (`vllm.Inference`, `sglang.api.v1`).
 
 #### Scheduling
 
@@ -265,6 +297,25 @@ If the configuration is in a file, the EPP command line argument `--config-file`
  to specify the full path of the file in question. If the configuration is passed as in-line
  text the EPP command line argument `--config-text` should be used.
 
+To check a configuration before deploying it, add `--validate-config`. The EPP then runs the same
+ configuration checks as a real start (plugin types and parameters, scheduling profiles, data
+ dependencies, plugin stability and the data layer setup), logs the result and exits with code 0
+ when the configuration is valid or 1 when it is not. It does not connect to Kubernetes or start
+ any server, so it runs anywhere the EPP binary does, such as a laptop or a CI job. It checks the
+ configuration only, not whether the services that plugins connect to are reachable.
+
+Pass the same flags as the real start, since validation checks them as well. A configuration
+ without a discovery plugin runs in Kubernetes mode, which needs `--pool-name` or
+ `--endpoint-selector` and rejects `--objectives-file`:
+
+```bash
+epp --validate-config --config-file epp-config.yaml --pool-name my-pool
+```
+
+Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
+ `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
+ `--objectives-file` is loaded and checked too.
+
 Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These
  entries are applied after the configuration's own `featureGates` list, so they override it.
@@ -279,7 +330,8 @@ Scheduling:
 - When `schedulingProfiles` is omitted, a single `default` profile is created and populated with the
   listed plugins that are filters, scorers, or pickers.
 - When there is exactly one profile (including the auto-created `default`) and no handler is configured, `single-profile-handler` is added.
-- `max-score-picker` is added when no picker is configured, and appended to any profile that lacks one.
+- A profile that lacks a picker gets the first `max-score-picker` in `plugins`, or the first picker in
+  `plugins` when none is a `max-score-picker`. When no picker is configured, `max-score-picker` is added.
 - A scorer's `weight` defaults to `1.0` when omitted.
 
 RequestHandler:
@@ -297,9 +349,9 @@ FlowControl:
 - When the saturation detector implements the scheduling filter interface, as `utilization-detector`
   does, it is also appended as a filter to every scheduling profile that does not list it, whether or
   not the `flowControl` feature gate is enabled. With default parameters, `utilization-detector`
-  removes endpoints whose metrics are missing or older than 200ms, whose waiting queue is 5 or more,
-  or whose KV cache utilization is 0.8 or more. When that would remove every endpoint, it keeps them
-  all.
+  removes endpoints whose metrics are missing or older than 200ms, whose waiting queue, less the
+  requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 0.8 or
+  more. When that would remove every endpoint, it keeps them all.
 
 DataLayer:
 - `metrics-data-source` and `core-metrics-extractor` are injected and wired together. Skipped when
@@ -370,7 +422,12 @@ The **vLLM sidecar** handles orchestration between Encode, Prefill and Decode st
 
 ---
 
-## Chunked Decode (Experimental)
+## Chunked Decode (Experimental, Deprecated)
+
+> [!WARNING]
+> Chunked decode is deprecated and will be removed after the two-release deprecation period.
+> Deployments that set `--decode-chunk-size` still get chunked decode and log a deprecation
+> warning at startup.
 
 Chunked decode is an experimental feature of the pd-sidecar that splits the decode stage into a
 sequence of shorter decode calls, each capped at a configurable token budget.
@@ -402,11 +459,11 @@ chunk continues seamlessly from where the previous one left off.
 
 ### Configuration
 
-Enable chunked decode via the pd-sidecar flag:
+Chunked decode is enabled with the deprecated pd-sidecar flag:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--decode-chunk-size` | `0` (disabled) | Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
+| `--decode-chunk-size` | `0` (disabled) | Deprecated. Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
 
 > [!NOTE]
 > The sidecar falls back to a single regular decode call without chunking in any of these cases:
@@ -423,7 +480,11 @@ Enable chunked decode via the pd-sidecar flag:
 
 ---
 
-## InferencePool & InferenceModel Design
+## InferencePool, InferenceObjective & InferenceModelRewrite Design
+
+An `InferenceObjective` sets request priority within a pool.
+An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
+with weighted targets for A/B tests and canary rollouts.
 
 ### Current Assumptions
 
@@ -433,8 +494,9 @@ Enable chunked decode via the pd-sidecar flag:
   Multiple models are supported via multiple `InferencePools`.
 
 > [!NOTE]
-> The `InferenceModel` CRD is in the process of being significantly changed in IGW.
-> Once finalized, these changes would be reflected in llm-d as well.
+> The llm-d Router repository defines `InferenceObjective` in `apix/v1` and
+> `InferenceModelRewrite` in `apix/v1alpha2`.
+> The Gateway API Inference Extension (GIE) defines the `InferencePool` API.
 
 ---
 

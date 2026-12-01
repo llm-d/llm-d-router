@@ -19,6 +19,8 @@ package metrics
 
 import (
 	"context"
+	"errors"
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -83,6 +85,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
+		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
 		metrics.Registry.MustRegister(llmdResponseSizes)
@@ -119,6 +122,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
+		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationRequests)
@@ -135,6 +139,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(LlmdDataLayerExtractErrorsTotal)
 		metrics.Registry.MustRegister(LlmdDataLayerPollsTotal)
 		metrics.Registry.MustRegister(LlmdDataLayerPollDuration)
+		metrics.Registry.MustRegister(LlmdCrossReplicaPublishesTotal)
+		metrics.Registry.MustRegister(LlmdCrossReplicaLastPublishTimestamp)
+		metrics.Registry.MustRegister(LlmdCrossReplicaPublishCycleDuration)
 		metrics.Registry.MustRegister(llmdToolCallingFieldStatusTotal)
 		for _, collector := range customCollectors {
 			metrics.Registry.MustRegister(collector)
@@ -150,6 +157,7 @@ func Reset() {
 	llmdFairnessIDResolvedCounter.Reset()
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
+	llmdBodyFieldsSanitizedTotal.Reset()
 	llmdRequestLatencies.Reset()
 	llmdRequestSizes.Reset()
 	llmdResponseSizes.Reset()
@@ -183,6 +191,7 @@ func Reset() {
 	llmdFlowControlPoolSaturation.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
+	llmdFlowControlDetectorCapacity.Reset()
 	llmdFlowControlCapacityUtilizationRequests.Reset()
 	llmdFlowControlCapacityUtilizationBytes.Reset()
 	llmdFlowControlGlobalCapacityUtilizationRequests.Reset()
@@ -200,6 +209,9 @@ func Reset() {
 	LlmdDataLayerExtractErrorsTotal.Reset()
 	LlmdDataLayerPollsTotal.Reset()
 	LlmdDataLayerPollDuration.Reset()
+	LlmdCrossReplicaPublishesTotal.Reset()
+	LlmdCrossReplicaLastPublishTimestamp.Reset()
+	LlmdCrossReplicaPublishCycleDuration.Reset()
 	llmdToolCallingFieldStatusTotal.Reset()
 }
 
@@ -253,6 +265,12 @@ func RecordRequestOutcome(modelName, targetModelName string, apiSurface reqcommo
 	modelName, targetModelName = boundModels(modelName, targetModelName)
 	fairnessID = boundFairnessID(fairnessID)
 	llmdRequestOutcomeCounter.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), outcome, reason).Inc()
+}
+
+// RecordBodyFieldsSanitized increments body_fields_sanitized_total when EPP
+// strips or rejects forbidden client-supplied fields on an external text route.
+func RecordBodyFieldsSanitized(route, action string) {
+	llmdBodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentEPP, route, action).Inc()
 }
 
 // RecordRequestSizes records the request sizes.
@@ -382,17 +400,40 @@ func RecordRequestTPOT(ctx context.Context, modelName, targetModelName string, a
 	return true
 }
 
-// RecordInterTokenLatency records the time between consecutive response body chunks for streaming requests.
-func RecordInterTokenLatency(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, itlSeconds float64) bool {
+// InterTokenLatencyObserver returns the histogram observer for a streaming
+// request's inter-token latency with bounded model and fairness labels.
+// Retain the returned observer only for a single request so Reset can clear
+// the collector between runs.
+func InterTokenLatencyObserver(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) prometheus.Observer {
 	modelName, targetModelName = boundModels(modelName, targetModelName)
 	fairnessID = boundFairnessID(fairnessID)
-	if itlSeconds < 0 {
+	return llmdInterTokenLatency.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String())
+}
+
+// ObserveInterTokenLatency records one inter-token latency sample on observer
+// with trace exemplar attachment when sampled.
+func ObserveInterTokenLatency(ctx context.Context, observer prometheus.Observer, itlSeconds float64) bool {
+	if !(itlSeconds >= 0) || math.IsInf(itlSeconds, 1) {
+		log.FromContext(ctx).Error(nil, "Inter-token latency value must be non-negative",
+			"itlSeconds", itlSeconds)
+		return false
+	}
+	if observer == nil {
+		return false
+	}
+	metricsutil.ObserveWithTraceExemplar(ctx, observer, itlSeconds)
+	return true
+}
+
+// RecordInterTokenLatency records the time between consecutive response body chunks for streaming requests.
+func RecordInterTokenLatency(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, itlSeconds float64) bool {
+	if !(itlSeconds >= 0) || math.IsInf(itlSeconds, 1) {
+		modelName, targetModelName = boundModels(modelName, targetModelName)
 		log.FromContext(ctx).Error(nil, "Inter-token latency value must be non-negative",
 			"modelName", modelName, "targetModelName", targetModelName, "itlSeconds", itlSeconds)
 		return false
 	}
-	metricsutil.ObserveWithTraceExemplar(ctx, llmdInterTokenLatency.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()), itlSeconds)
-	return true
+	return ObserveInterTokenLatency(ctx, InterTokenLatencyObserver(modelName, targetModelName, apiSurface, fairnessID, priority), itlSeconds)
 }
 
 // IncRunningRequests increases the current running requests.
@@ -507,9 +548,16 @@ func RecordSchedulerFailure(reason string) {
 	llmdSchedulerFailuresTotal.WithLabelValues(reason).Inc()
 }
 
+// PluginProcessingLatencyObserver returns the histogram observer for a plugin
+// at an extension point. Retain the returned observer only for a single
+// request so Reset can clear the collector between runs.
+func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName string) prometheus.Observer {
+	return llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
+}
+
 // RecordPluginProcessingLatency records the processing latency for a plugin.
 func RecordPluginProcessingLatency(extensionPoint, pluginType, pluginName string, duration time.Duration) {
-	llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName).Observe(duration.Seconds())
+	PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName).Observe(duration.Seconds())
 }
 
 // Access kinds for RecordPluginDataScopeViolation.
@@ -623,6 +671,18 @@ func RecordFlowControlDetectorSaturation(detector, stage string, saturation floa
 // detector for a pipeline stage.
 func DeleteFlowControlDetectorSaturationStage(stage string) {
 	llmdFlowControlDetectorSaturation.DeletePartialMatch(prometheus.Labels{"stage": stage})
+}
+
+// RecordFlowControlDetectorCapacity records the aggregate capacity, in the given unit, of the
+// endpoints a concurrency detector evaluated for a pipeline stage.
+func RecordFlowControlDetectorCapacity(detector, stage, unit string, capacity int64) {
+	llmdFlowControlDetectorCapacity.WithLabelValues(detector, stage, unit).Set(float64(capacity))
+}
+
+// DeleteFlowControlDetectorCapacityStage removes the per-detector capacity series of every
+// detector for a pipeline stage.
+func DeleteFlowControlDetectorCapacityStage(stage string) {
+	llmdFlowControlDetectorCapacity.DeletePartialMatch(prometheus.Labels{"stage": stage})
 }
 
 // RecordFlowControlCapacityUtilizationRequests sets the request-count capacity utilization ratio
@@ -756,6 +816,70 @@ func InitDataLayerPollMetrics(sourceType string) {
 func RecordDataLayerPoll(sourceType, outcome string, duration time.Duration) {
 	LlmdDataLayerPollsTotal.WithLabelValues(sourceType, outcome).Inc()
 	LlmdDataLayerPollDuration.WithLabelValues(sourceType).Observe(duration.Seconds())
+}
+
+// Outcome label values of LlmdCrossReplicaPublishesTotal.
+const (
+	// CrossReplicaPublishOutcomeSuccess: the syncer accepted the endpoint's value.
+	CrossReplicaPublishOutcomeSuccess = "success"
+	// CrossReplicaPublishOutcomeError: the syncer returned an error other than
+	// an expired deadline for the endpoint.
+	CrossReplicaPublishOutcomeError = "error"
+	// CrossReplicaPublishOutcomeTimeout: the publish deadline expired before
+	// the syncer accepted the endpoint's value, including an endpoint left
+	// unattempted because the deadline ran out. A slow syncer shows here; a
+	// syncer that refuses writes shows under error.
+	CrossReplicaPublishOutcomeTimeout = "timeout"
+)
+
+// IsCrossReplicaPublishTimeout reports whether a publish error counts under
+// CrossReplicaPublishOutcomeTimeout: either a context deadline or a network
+// timeout from the syncer's client.
+func IsCrossReplicaPublishTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
+// InitCrossReplicaPublishMetrics creates every outcome series for a state key at
+// zero, so the first failed publish is an increment on an existing series that
+// rate() and increase() can see, and exposes the cycle-duration histogram with
+// zero observations. It does not create the last-publish timestamp series:
+// before the first successful publish that series must be absent, not 0.
+// Safe to call repeatedly.
+func InitCrossReplicaPublishMetrics(stateKey string) {
+	for _, outcome := range []string{CrossReplicaPublishOutcomeSuccess, CrossReplicaPublishOutcomeError, CrossReplicaPublishOutcomeTimeout} {
+		LlmdCrossReplicaPublishesTotal.WithLabelValues(stateKey, outcome)
+	}
+	LlmdCrossReplicaPublishCycleDuration.WithLabelValues()
+}
+
+// RecordCrossReplicaCycleOutcome records one publish cycle for a state key: it
+// counts the endpoints published, failed with an error, and timed out, and
+// stamps the last-publish time only when the cycle was clean, that is, it
+// published at least one endpoint and none errored or timed out. A partial
+// failure therefore stops the clock just like an outage, so a staleness alert
+// also catches an endpoint that never publishes.
+func RecordCrossReplicaCycleOutcome(stateKey string, succeeded, errored, timedOut int, now time.Time) {
+	for outcome, n := range map[string]int{
+		CrossReplicaPublishOutcomeSuccess: succeeded,
+		CrossReplicaPublishOutcomeError:   errored,
+		CrossReplicaPublishOutcomeTimeout: timedOut,
+	} {
+		if n > 0 {
+			LlmdCrossReplicaPublishesTotal.WithLabelValues(stateKey, outcome).Add(float64(n))
+		}
+	}
+	if succeeded > 0 && errored == 0 && timedOut == 0 {
+		LlmdCrossReplicaLastPublishTimestamp.WithLabelValues(stateKey).Set(float64(now.UnixNano()) / float64(time.Second))
+	}
+}
+
+// RecordCrossReplicaPublishCycle observes the duration of one publish cycle.
+func RecordCrossReplicaPublishCycle(duration time.Duration) {
+	LlmdCrossReplicaPublishCycleDuration.WithLabelValues().Observe(duration.Seconds())
 }
 
 // RecordToolCallingFieldStatuses records outcomes only for fields present on at

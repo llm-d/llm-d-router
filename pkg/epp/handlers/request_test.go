@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -43,6 +44,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 	grpcmetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/structpb"
+	"k8s.io/apimachinery/pkg/util/sets"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -54,11 +56,13 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
 func TestExtractTraceContext(t *testing.T) {
@@ -322,6 +326,80 @@ func TestGenerateHeaders_ForwardsTraceContextWhenTracingDisabled(t *testing.T) {
 	assert.Equal(t, "vendor=abc", got["tracestate"])
 }
 
+// Envoy keeps a client header unless the mutation removes it, so a trace header
+// the propagator does not re-inject must be removed.
+func TestGenerateRequestHeaderResponse_RemovesUninjectedTraceHeaders(t *testing.T) {
+	const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0c9902b7-01"
+
+	tests := []struct {
+		name    string
+		client  map[string]string
+		wantSet map[string]string
+	}{
+		{
+			name:    "valid headers are set from the propagator",
+			client:  map[string]string{"traceparent": traceparent, "tracestate": "vendor=abc", "baggage": "k=v"},
+			wantSet: map[string]string{"traceparent": traceparent, "tracestate": "vendor=abc", "baggage": "k=v"},
+		},
+		{
+			name:   "tracestate without traceparent",
+			client: map[string]string{"tracestate": "vendor=abc"},
+		},
+		{
+			name:    "malformed tracestate",
+			client:  map[string]string{"traceparent": traceparent, "tracestate": "vendor"},
+			wantSet: map[string]string{"traceparent": traceparent},
+		},
+		{
+			name:    "malformed baggage",
+			client:  map[string]string{"traceparent": traceparent, "baggage": "=;;=bad"},
+			wantSet: map[string]string{"traceparent": traceparent},
+		},
+		{
+			name:   "invalid traceparent",
+			client: map[string]string{"traceparent": "garbage", "tracestate": "vendor=abc"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			useTracerProvider(t, noop.NewTracerProvider())
+			tracing.InitTextMapPropagator()
+
+			clientHeaders := make([]*configPb.HeaderValue, 0, len(tc.client))
+			for k, v := range tc.client {
+				clientHeaders = append(clientHeaders, &configPb.HeaderValue{Key: k, RawValue: []byte(v)})
+			}
+			ctx := extractTraceContext(context.Background(), &extProcPb.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: clientHeaders}},
+			})
+			ctx, span := tracing.Tracer("test").Start(ctx, "request", trace.WithSpanKind(trace.SpanKindServer))
+			defer span.End()
+
+			reqCtx := &RequestContext{
+				TargetEndpoint: "1.2.3.4:8080",
+				Request:        &Request{Headers: tc.client},
+				Response:       &Response{},
+			}
+			mutation := (&StreamingServer{}).generateRequestHeaderResponse(ctx, reqCtx).
+				GetRequestHeaders().GetResponse().GetHeaderMutation()
+
+			gotSet := make(map[string]string)
+			for _, h := range mutation.GetSetHeaders() {
+				gotSet[strings.ToLower(h.Header.Key)] = string(h.Header.RawValue)
+			}
+			for _, name := range []string{"traceparent", "tracestate", "baggage"} {
+				if want, ok := tc.wantSet[name]; ok {
+					assert.Equal(t, want, gotSet[name], name)
+					assert.NotContains(t, mutation.GetRemoveHeaders(), name)
+					continue
+				}
+				assert.NotContains(t, gotSet, name)
+				assert.Contains(t, mutation.GetRemoveHeaders(), name)
+			}
+		})
+	}
+}
+
 func TestGenerateHeaders_Sanitization(t *testing.T) {
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
@@ -352,6 +430,67 @@ func TestGenerateHeaders_Sanitization(t *testing.T) {
 	assert.Equal(t, "1.2.3.4:8080", gotHeaders[metadata.DestinationEndpointKey])
 	assert.Equal(t, "123", gotHeaders["Content-Length"])
 	assert.NotContains(t, gotHeaders, "traceparent")
+}
+
+// A multi-cluster hub forwards the client's input-control headers: its endpoint
+// is a cluster EPP that applies the objective and fairness ID. Every other
+// EPP-owned header is still set or stripped by EPP.
+func TestGenerateRequestHeaderResponse_HubForwardsInputControlHeaders(t *testing.T) {
+	client := map[string]string{
+		"x-user-data":                         "important",
+		metadata.ObjectiveKey:                 "premium",
+		metadata.FlowFairnessIDKey:            "tenant-a",
+		metadata.InferenceTTLHeaderKey:        "30s",
+		reqcommon.RevisionDecisionIDHeaderKey: "rev-7",
+		reqcommon.UnsanitizedBodyHeaderKey:    "true",
+		metadata.DestinationEndpointKey:       "1.1.1.1:666",
+	}
+	inputControl := []string{metadata.ObjectiveKey, metadata.FlowFairnessIDKey,
+		metadata.InferenceTTLHeaderKey, reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.UnsanitizedBodyHeaderKey}
+	mutate := func(forward bool, resolvedTenant string) (map[string]string, []string) {
+		server := &StreamingServer{}
+		server.SetForwardInputControlHeaders(forward)
+		reqCtx := &RequestContext{
+			TargetEndpoint:    "1.2.3.4:8080",
+			Request:           &Request{Headers: maps.Clone(client)},
+			Response:          &Response{},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: resolvedTenant},
+		}
+		mutation := server.generateRequestHeaderResponse(context.Background(), reqCtx).
+			GetRequestHeaders().GetResponse().GetHeaderMutation()
+		set := map[string]string{}
+		for _, h := range mutation.GetSetHeaders() {
+			key := strings.ToLower(h.Header.Key)
+			_, dup := set[key]
+			assert.False(t, dup, "%s set twice", key)
+			set[key] = string(h.Header.RawValue)
+		}
+		return set, mutation.GetRemoveHeaders()
+	}
+
+	t.Run("model-server EPP strips input-control headers", func(t *testing.T) {
+		set, removed := mutate(false, "tenant-a")
+		assert.Equal(t, "important", set["x-user-data"])
+		assert.Equal(t, "1.2.3.4:8080", set[metadata.DestinationEndpointKey])
+		for _, key := range inputControl {
+			assert.NotContains(t, set, key)
+			assert.Contains(t, removed, key)
+		}
+	})
+	t.Run("hub forwards every input-control header", func(t *testing.T) {
+		set, removed := mutate(true, "tenant-a")
+		assert.Equal(t, "important", set["x-user-data"])
+		assert.Equal(t, "1.2.3.4:8080", set[metadata.DestinationEndpointKey], "EPP still owns the destination")
+		for _, key := range inputControl {
+			assert.Equal(t, client[key], set[key], "hub forwards %s", key)
+			assert.NotContains(t, removed, key)
+		}
+	})
+	t.Run("hub forwards the client's tenant, not the one it resolved", func(t *testing.T) {
+		set, _ := mutate(true, "tenant-a/agent-42")
+		assert.Equal(t, "tenant-a", set[metadata.FlowFairnessIDKey])
+	})
 }
 
 // EPP hands the sidecar the fairness identity it resolved, replacing any client
@@ -542,6 +681,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 		routing.KVCacheSourceHeader,
 		routing.LegacyKVCacheSourceHeaders[0],
 		routing.LegacyKVCacheSourceHeaders[1],
+		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 		routing.EndpointPinHeader,
@@ -575,6 +715,30 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 				routing.LegacyPrefillEndpointHeader: "10.0.0.1:8000",
 			},
 			wantRemoved: []string{
+				routing.PrefillDataParallelRankHeader,
+				routing.EncoderEndpointsHeader,
+				routing.LegacyEncoderEndpointsHeader,
+				routing.DataParallelEndpointHeader,
+				routing.KVCachePrefillHeader,
+				routing.KVCacheSourceHeader,
+				routing.LegacyKVCacheSourceHeaders[0],
+				routing.LegacyKVCacheSourceHeaders[1],
+				routing.EndpointPinHeader,
+			},
+		},
+		{
+			name: "prefill rank is set with its prefill target",
+			headers: map[string]string{
+				routing.PrefillEndpointHeader:         "10.0.0.1:8000",
+				routing.LegacyPrefillEndpointHeader:   "10.0.0.1:8000",
+				routing.PrefillDataParallelRankHeader: "1",
+			},
+			wantSet: map[string]string{
+				routing.PrefillEndpointHeader:         "10.0.0.1:8000",
+				routing.LegacyPrefillEndpointHeader:   "10.0.0.1:8000",
+				routing.PrefillDataParallelRankHeader: "1",
+			},
+			wantRemoved: []string{
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
@@ -593,6 +757,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 			wantSet: map[string]string{routing.LegacyPrefillEndpointHeader: "10.0.0.1:8000"},
 			wantRemoved: []string{
 				routing.PrefillEndpointHeader,
+				routing.PrefillDataParallelRankHeader,
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
@@ -631,9 +796,134 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 			for k, v := range tc.wantSet {
 				assert.Equal(t, v, gotSet[k])
 			}
-			// The context is unsampled, so client copies of the attribution handoff are removed too.
-			wantRemoved := slices.Concat(tc.wantRemoved, []string{tracing.FairnessIDHandoffHeader, tracing.FairnessSourceHandoffHeader})
+			// The context carries no trace, so client copies of the attribution
+			// handoff and the trace headers are removed too.
+			wantRemoved := slices.Concat(tc.wantRemoved, clientControlHeaders,
+				[]string{tracing.FairnessIDHandoffHeader, tracing.FairnessSourceHandoffHeader},
+				sets.List(request.TracePropagationHeaders))
 			assert.ElementsMatch(t, wantRemoved, mutation.GetRemoveHeaders())
+		})
+	}
+}
+
+// clientControlHeaders are the input control and output injection names,
+// aliases included, that generateHeaders leaves unset on an unsampled request.
+var clientControlHeaders = sets.List(request.InputControlHeaders.
+	Union(request.OutputInjectionHeaders).
+	Difference(sets.New(
+		metadata.DestinationEndpointKey,
+		tracing.FairnessIDHandoffHeader,
+		tracing.FairnessSourceHandoffHeader,
+	)))
+
+// Envoy keeps a client header unless the mutation removes it, so a client copy
+// of a control or injection name reaches the model server unless it is listed
+// in RemoveHeaders.
+func TestGenerateRequestHeaderResponse_RemovesClientControlHeaders(t *testing.T) {
+	t.Parallel()
+
+	headers := map[string]string{metadata.DestinationEndpointKey: "9.9.9.9:1"}
+	for _, h := range clientControlHeaders {
+		headers[h] = "client-value"
+	}
+	reqCtx := &RequestContext{
+		TargetEndpoint: "1.2.3.4:8080",
+		Request:        &Request{Headers: headers},
+		Response:       &Response{},
+	}
+
+	mutation := (&StreamingServer{}).generateRequestHeaderResponse(context.Background(), reqCtx).
+		GetRequestHeaders().GetResponse().GetHeaderMutation()
+
+	gotSet := make(map[string]string)
+	for _, h := range mutation.GetSetHeaders() {
+		gotSet[h.Header.Key] = string(h.Header.RawValue)
+	}
+	for _, h := range clientControlHeaders {
+		assert.Contains(t, mutation.GetRemoveHeaders(), h)
+		assert.NotContains(t, gotSet, h)
+	}
+	// EPP replaces the client's destination, so the name is set and not removed.
+	assert.Equal(t, "1.2.3.4:8080", gotSet[metadata.DestinationEndpointKey])
+	assert.NotContains(t, mutation.GetRemoveHeaders(), metadata.DestinationEndpointKey)
+}
+
+// Envoy forwards a client header unless remove_headers lists it, so a header a
+// plugin deletes from the request must be listed there.
+func TestGenerateRequestHeaderResponse_RemovesDeletedClientHeaders(t *testing.T) {
+	t.Parallel()
+
+	// The context is unsampled and no plugin set a routing header.
+	baseRemoved := sets.List(eppOwnedHeaders.Difference(sets.New(metadata.DestinationEndpointKey)))
+
+	tests := []struct {
+		name        string
+		deleted     []string
+		wantRemoved []string
+	}{
+		{
+			name:        "no header deleted",
+			wantRemoved: baseRemoved,
+		},
+		{
+			name:        "a deleted client header is removed",
+			deleted:     []string{"x-llm-d-lane"},
+			wantRemoved: slices.Concat(baseRemoved, []string{"x-llm-d-lane"}),
+		},
+		{
+			// EPP sets the destination; only the system-owned guard keeps
+			// content-length out.
+			name:        "deleted system-owned headers are not added to remove_headers",
+			deleted:     []string{metadata.DestinationEndpointKey, "content-length"},
+			wantRemoved: baseRemoved,
+		},
+		{
+			name:        "a deleted pseudo-header or host is not removed",
+			deleted:     []string{":authority", "host"},
+			wantRemoved: baseRemoved,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &StreamingServer{}
+			reqCtx := &RequestContext{
+				Request:  &Request{Headers: make(map[string]string)},
+				Response: &Response{},
+			}
+			req := &extProcPb.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+						{Key: "X-LLM-D-Lane", Value: "client-chosen-lane"},
+						{Key: "x-keep", Value: "kept"},
+						{Key: metadata.DestinationEndpointKey, Value: "9.9.9.9:1"},
+						{Key: "content-length", Value: "42"},
+						{Key: ":authority", Value: "gw.example.com"},
+						{Key: "host", Value: "gw.example.com"},
+					}},
+				},
+			}
+			require.NoError(t, server.HandleRequestHeaders(context.Background(), reqCtx, req))
+			for _, h := range tc.deleted {
+				delete(reqCtx.Request.Headers, h)
+			}
+			reqCtx.TargetEndpoint = "1.2.3.4:8080"
+
+			mutation := server.generateRequestHeaderResponse(context.Background(), reqCtx).
+				GetRequestHeaders().GetResponse().GetHeaderMutation()
+
+			gotSet := make(map[string]string)
+			for _, h := range mutation.GetSetHeaders() {
+				gotSet[h.Header.Key] = string(h.Header.RawValue)
+			}
+			assert.Equal(t, "kept", gotSet["x-keep"])
+			assert.Equal(t, "1.2.3.4:8080", gotSet[metadata.DestinationEndpointKey])
+			for _, h := range tc.deleted {
+				if h != metadata.DestinationEndpointKey {
+					assert.NotContains(t, gotSet, h)
+				}
+			}
+			assert.ElementsMatch(t, tc.wantRemoved, mutation.GetRemoveHeaders())
 		})
 	}
 }
@@ -723,6 +1013,68 @@ func TestFallbackToRandomEndpointWithoutEndpoints(t *testing.T) {
 	require.ErrorAs(t, err, &epErr)
 	assert.Equal(t, errcommon.ServiceUnavailable, epErr.Code)
 	assert.Equal(t, string(errcommon.RequestDroppedReasonNoEndpoints), epErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+}
+
+func TestFallbackToEndpoint_DataParallelRankHeader(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		endpoint *datalayer.EndpointMetadata
+		wantRank string
+		wantSet  bool
+	}{
+		{
+			name: "rank endpoint sets x-data-parallel-rank",
+			endpoint: &datalayer.EndpointMetadata{
+				Address:      "10.0.0.1",
+				Port:         "8000",
+				RankIndex:    3,
+				RankByHeader: true,
+			},
+			wantRank: "3",
+			wantSet:  true,
+		},
+		{
+			// A port of a multi-port pod has a RankIndex and no marker.
+			name: "endpoint without the marker leaves x-data-parallel-rank unset",
+			endpoint: &datalayer.EndpointMetadata{
+				Address:   "10.0.0.1",
+				Port:      "8001",
+				RankIndex: 1,
+			},
+			wantSet: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &StreamingServer{
+				director: &mockDirectorRequest{endpoint: tc.endpoint},
+			}
+			reqCtx := &RequestContext{
+				Request:  &Request{Headers: make(map[string]string)},
+				Response: &Response{Headers: make(map[string]string)},
+			}
+
+			require.NoError(t, server.fallbackToRandomEndpoint(context.Background(), reqCtx, 0))
+			mutation := reqCtx.reqHeaderResp.GetRequestHeaders().GetResponse().GetHeaderMutation()
+			require.NotNil(t, mutation)
+
+			var gotRank string
+			var found bool
+			for _, h := range mutation.GetSetHeaders() {
+				if h.GetHeader().GetKey() == routing.DataParallelRankHeader {
+					gotRank = string(h.GetHeader().GetRawValue())
+					found = true
+				}
+			}
+			assert.Equal(t, tc.wantSet, found)
+			if tc.wantSet {
+				assert.Equal(t, tc.wantRank, gotRank)
+			}
+		})
+	}
 }
 
 type emptyPoolDirector struct {

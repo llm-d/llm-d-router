@@ -141,7 +141,8 @@ schedulingProfiles:
 
 // generatePrefillConfig is the prefill-only EPP config for /inference/v1/generate.
 // Uses single-profile-handler so the EPP routes directly to prefill pods without
-// requiring a decode stage.
+// requiring a decode stage. The test sends prefill bodies that carry
+// kv_transfer_params, as a Coordinator does, so this EPP trusts caller fields.
 const generatePrefillConfig = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
@@ -150,6 +151,7 @@ plugins:
 - type: max-score-picker
 - type: single-profile-handler
 requestHandler:
+  bodyFieldsSanitizationPolicy: trustCaller
   parsers:
    - pluginRef: vllmhttp-parser 
 schedulingProfiles:
@@ -247,6 +249,7 @@ plugins:
       hashSeed: "42"
     kvEventsConfig:
       zmqEndpoint: tcp://0.0.0.0:5557
+      allowUntrustedPublishers: true  # simulator pods publish to the EPP's bound socket
     indexerConfig:
       kvBlockIndexConfig:
         enableMetrics: false                  # enable kv-block index metrics (prometheus)
@@ -285,6 +288,7 @@ plugins:
       hashSeed: "42"
     kvEventsConfig:
       zmqEndpoint: tcp://0.0.0.0:5557
+      allowUntrustedPublishers: true  # simulator pods publish to the EPP's bound socket
     indexerConfig:
       kvBlockIndexConfig:
         enableMetrics: false

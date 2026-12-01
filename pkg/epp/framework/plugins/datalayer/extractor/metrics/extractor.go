@@ -60,6 +60,7 @@ type Extractor struct {
 	typedName      fwkplugin.TypedName
 	registry       *MappingRegistry
 	engineLabelKey string
+	filterByRank   bool
 }
 
 // NewCoreMetricsExtractor returns a new model server protocol (MSP) metrics extractor,
@@ -90,20 +91,27 @@ var _ fwkplugin.ProducerPlugin = &Extractor{}
 
 // Produces declares the built-in and custom scalar metric attributes stored in
 // the endpoint's AttributeMap as ScalarMetricValue, plus the LoRA adapter maps
-// written into the endpoint's Metrics struct that scorers declare as Consumes()
-// dependencies. Declaring all of them lets the data-attribute registry and the
-// DAG builder validate the scorers and filters that read them.
+// and the scalar samples written into the endpoint's Metrics struct that
+// scorers declare as Consumes() dependencies. Declaring all of them lets the
+// data-attribute registry and the DAG builder validate the scorers and filters
+// that read them.
 func (ext *Extractor) Produces() map[fwkplugin.DataKey]any {
 	produced := map[fwkplugin.DataKey]any{
 		attrmetrics.ScalarMetricDataKey(KVCacheUsagePercentKey):      attrmetrics.ScalarMetricValue(0),
 		attrmetrics.ScalarMetricDataKey(WaitingQueueSizeKey):         attrmetrics.ScalarMetricValue(0),
+		attrmetrics.DeferredQueueSizeDataKey:                         attrmetrics.ScalarMetricValue(0),
 		attrmetrics.ScalarMetricDataKey(RunningRequestsSizeKey):      attrmetrics.ScalarMetricValue(0),
 		fwkplugin.NewDataKey(ActiveModelsKey, MetricsExtractorType):  map[string]int{},
 		fwkplugin.NewDataKey(WaitingModelsKey, MetricsExtractorType): map[string]int{},
+
+		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldWaitingQueueSize):    fwkdl.ScalarSample{},
+		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldRunningRequestsSize): fwkdl.ScalarSample{},
+		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldKVCacheUsagePercent): fwkdl.ScalarSample{},
 	}
 	for _, mapping := range ext.registry.Mappings() {
 		for _, custom := range mapping.CustomMetrics {
 			produced[attrmetrics.ScalarMetricDataKey(custom.AttributeKey)] = attrmetrics.ScalarMetricValue(0)
+			produced[attrmetrics.CustomScalarSampleDataKey(custom.AttributeKey)] = fwkdl.ScalarSample{}
 		}
 	}
 	return produced
@@ -117,7 +125,7 @@ func (ext *Extractor) MetricFamilies() []string {
 	var names []string
 	for _, mapping := range ext.registry.Mappings() {
 		names = append(names, mapping.MetricNames()...)
-		for _, spec := range []*Spec{mapping.CacheBlockSize, mapping.CacheNumBlocks} {
+		for _, spec := range []*Spec{mapping.CacheBlockSize, mapping.CacheNumBlocks, mapping.CacheTotalTokens, mapping.CacheOffloadDetection} {
 			if spec != nil {
 				names = append(names, spec.Name)
 			}
@@ -136,51 +144,71 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if !ok {
 		return fmt.Errorf("no mapping found for engine type %q and no default mapping registered", engineType)
 	}
+	var rank rankFilter
+	if meta := ep.GetMetadata(); meta != nil && (meta.RankByHeader || ext.filterByRank) && mapping.RankLabel != "" {
+		rank = rankFilter{label: mapping.RankLabel, value: strconv.Itoa(meta.RankIndex)}
+	}
 
 	var errs []error
 	current := ep.GetMetrics()
 	clone := current.Clone()
 	updated := false
+	// UpdateTime and every sample this scrape observes share one timestamp.
+	scrapeTime := time.Now()
+	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
 	if spec := mapping.TotalQueuedRequests; spec != nil { // extract queued requests
-		if value, err := spec.aggregateMetric(families, aggregateSum); err != nil {
+		if value, err := spec.aggregateMetric(families, aggregateSum, rank); err != nil {
 			errs = append(errs, err)
 		} else {
 			clone.WaitingQueueSize = int(value)
 			putBuiltinScalarAttribute(ep, mapping, WaitingQueueSizeKey, value)
+			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, value)
+			if deferred := mapping.DeferredQueuedRequests; deferred != nil {
+				deferredValue, err := deferred.aggregateMetric(families, aggregateSum, rank)
+				if err != nil {
+					deferredValue = 0
+					if trace := log.FromContext(ctx).V(logutil.TRACE); trace.Enabled() {
+						trace.Info("Deferred queue series not reported", "reason", err.Error())
+					}
+				}
+				putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
+			}
 			updated = true
 		}
 	}
 
 	if spec := mapping.TotalRunningRequests; spec != nil { // extract running requests
-		if value, err := spec.aggregateMetric(families, aggregateSum); err != nil {
+		if value, err := spec.aggregateMetric(families, aggregateSum, rank); err != nil {
 			errs = append(errs, err)
 		} else {
 			clone.RunningRequestsSize = int(value)
 			putBuiltinScalarAttribute(ep, mapping, RunningRequestsSizeKey, value)
+			samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, value)
 			updated = true
 		}
 	}
 
 	if spec := mapping.KVCacheUtilization; spec != nil { // extract KV cache usage
-		if value, err := spec.aggregateMetric(families, aggregateMax); err != nil {
+		if value, err := spec.aggregateMetric(families, aggregateMax, rank); err != nil {
 			errs = append(errs, err)
 		} else {
 			clone.KVCacheUsagePercent = value
 			putBuiltinScalarAttribute(ep, mapping, KVCacheUsagePercentKey, value)
+			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, value)
 			updated = true
 		}
 	}
 
 	if spec := mapping.LoraRequestInfo; spec != nil { // extract LoRA-specific metrics
-		if metric := spec.getLatestMetric(families); metric != nil {
+		if metric := spec.getLatestMetric(families, rank); metric != nil {
 			populateLoRAMetrics(clone, metric, &errs)
 			updated = true
 		}
 	}
 
 	if spec := mapping.CacheInfo; spec != nil { // extract CacheInfo-specific metrics (labels)
-		metric, err := spec.getLatestMetric(families)
+		metric, err := spec.getLatestMetric(families, rank)
 		if err != nil {
 			errs = append(errs, err)
 		} else if metric != nil {
@@ -198,7 +226,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	}
 
 	if spec := mapping.CacheBlockSize; spec != nil { // extract block size as direct gauge value
-		if metric, err := spec.getLatestMetric(families); err != nil {
+		if metric, err := spec.getLatestMetric(families, rank); err != nil {
 			errs = append(errs, err)
 		} else {
 			clone.CacheBlockSize = int(extractValue(metric))
@@ -207,10 +235,29 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	}
 
 	if spec := mapping.CacheNumBlocks; spec != nil { // extract num GPU blocks as direct gauge value
-		if metric, err := spec.getLatestMetric(families); err != nil {
+		if metric, err := spec.getLatestMetric(families, rank); err != nil {
 			errs = append(errs, err)
 		} else {
 			clone.CacheNumBlocks = int(extractValue(metric))
+			updated = true
+		}
+	}
+
+	// The offload tier's capacity and the offload signal are optional: an engine
+	// reports them only when offloading is configured, and some only after the
+	// first request, so an absent family is neither an error nor a reset.
+	if spec := mapping.CacheTotalTokens; spec != nil {
+		if tokens, ok := spec.maxValue(families, mapping.CacheTotalTokensLabel, rank); ok {
+			clone.KvCacheMaxTokenCapacity = tokens
+			updated = true
+		}
+	}
+
+	if spec := mapping.CacheOffloadDetection; spec != nil {
+		// A positive value rather than the family's presence: vLLM registers its
+		// transfer counters at zero on startup, before the capacity label exists.
+		if detected, ok := spec.hasPositiveValue(families, rank); ok && detected != clone.KvCacheOffloadDetected {
+			clone.KvCacheOffloadDetected = detected
 			updated = true
 		}
 	}
@@ -220,10 +267,10 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		var value float64
 		var err error
 		if custom.Aggregation == metricAggregationSum {
-			value, err = custom.Spec.aggregateMetric(families, aggregateSum)
+			value, err = custom.Spec.aggregateMetric(families, aggregateSum, rank)
 		} else {
 			var metric *dto.Metric
-			metric, err = custom.Spec.getLatestMetric(families)
+			metric, err = custom.Spec.getLatestMetric(families, rank)
 			if err == nil {
 				value = extractValue(metric)
 			}
@@ -237,11 +284,15 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			continue
 		}
 		ep.GetAttributes().Put(attrmetrics.ScalarMetricDataKey(custom.AttributeKey), attrmetrics.ScalarMetricValue(value))
+		samples.ObserveCustom(custom.AttributeKey, value)
 		updated = true
 	}
 
+	// A mapping change discards the samples even when the scrape observed
+	// nothing, so they never describe the metrics of another mapping.
+	clone.ScalarSamples = samples.Result()
 	if updated {
-		clone.UpdateTime = time.Now()
+		clone.UpdateTime = scrapeTime
 		// Guarded: this runs per endpoint per scrape tick, and the logger
 		// construction, MetricNames slice, and boxed args all allocate even
 		// when TRACE is off.
@@ -252,6 +303,8 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 				"updated", clone,
 			)
 		}
+	}
+	if updated || clone.ScalarSamples != current.ScalarSamples {
 		ep.UpdateMetrics(clone)
 	}
 

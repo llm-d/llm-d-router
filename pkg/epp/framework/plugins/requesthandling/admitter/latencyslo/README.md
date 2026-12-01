@@ -18,8 +18,12 @@ are met:
 | Condition | What it checks |
 |-----------|---------------|
 | **hasValid** | At least one endpoint has valid predictions meeting SLOs |
-| **hasIdle** | At least one endpoint has zero dispatched requests |
+| **hasIdle** | At least one endpoint has no dispatched requests and no running requests |
 | **hasCold** | At least one endpoint has <2% KV cache (predictions unreliable) |
+
+Endpoints whose metrics have never been scraped are skipped, including their predictions, which
+were computed from zero-value metrics. When no candidate endpoint has scraped metrics, the request
+is admitted.
 
 If none are met, the request is rejected with HTTP 429 and
 `x-llm-d-request-dropped-reason: rejected-saturated`, the same response Flow Control gives when it
@@ -36,6 +40,7 @@ because the predictor already neutralizes TPOT for non-streaming mode and prefil
 - Requires `predicted-latency-producer` to run first (in Produce) to populate
   `LatencyPredictionInfo` attributes on endpoints.
 - Reads `DispatchedRequestCount` from the same attributes for idle detection.
+- Reads `RunningRequestsSize` from endpoint metrics for idle detection.
 - Reads `KVCacheUsagePercent` from endpoint metrics for cold detection.
 
 **Configuration Example:**

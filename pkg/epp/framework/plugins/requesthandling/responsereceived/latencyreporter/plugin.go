@@ -30,13 +30,13 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
 )
 
 const (
@@ -67,6 +67,7 @@ type Parameters struct {
 	// every request is labeled "all".
 	PromptBuckets []int `json:"promptBuckets,omitempty"`
 	// PrefillProfileName is the scheduling profile whose result marks a remote prefill.
+	// Empty follows the prefill profile name in the scheduling result.
 	PrefillProfileName string `json:"prefillProfileName,omitempty"`
 	// Priorities limits recording to these served priorities. Empty records every priority.
 	Priorities []int `json:"priorities,omitempty"`
@@ -85,7 +86,7 @@ type Plugin struct {
 
 // PluginFactory builds the plugin from its parameters.
 func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
-	params := Parameters{PrefillProfileName: disagg.DefaultPrefillProfile}
+	var params Parameters
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&params); err != nil {
 			return nil, fmt.Errorf("failed to parse the parameters of the '%s' plugin - %w", PluginType, err)
@@ -106,9 +107,6 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 func newPlugin(name string, params Parameters) (*Plugin, error) {
 	if !slices.IsSorted(params.PromptBuckets) || len(slices.Compact(slices.Clone(params.PromptBuckets))) != len(params.PromptBuckets) {
 		return nil, fmt.Errorf("%s plugin %q: promptBuckets must strictly increase", PluginType, name)
-	}
-	if params.PrefillProfileName == "" {
-		params.PrefillProfileName = disagg.DefaultPrefillProfile
 	}
 	labels := make([]string, 0, len(params.PromptBuckets)+1)
 	for _, b := range params.PromptBuckets {
@@ -206,12 +204,12 @@ func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRe
 
 // outcome classifies a dispatched request with the values and precedence of
 // llm_d_epp_request_outcome_total: an eviction wins over the error that ends the stream, and a
-// non-200 status wins over a cancel. It sees only the response status and termination cause.
+// 4xx or 5xx status wins over a cancel. It sees only the response status and termination cause.
 func outcome(status string, cause requesthandling.TerminationCause) string {
 	switch {
 	case cause == requesthandling.TerminationCauseEvicted:
 		return outcomeEvicted
-	case status != "" && status != "200":
+	case status != "" && errcommon.ModelServerStatusCode(status) != "":
 		return outcomeFailed
 	case cause == requesthandling.TerminationCauseNatural:
 		return outcomeCompleted
@@ -258,7 +256,14 @@ func (p *Plugin) path(request *scheduling.InferenceRequest) string {
 	if request.SchedulingResult == nil {
 		return pathLocal
 	}
-	if res := request.SchedulingResult.ProfileResults[p.prefillProfile]; res != nil && len(res.TargetEndpoints) > 0 {
+	prefillProfile := p.prefillProfile
+	if prefillProfile == "" {
+		prefillProfile = request.SchedulingResult.PrefillProfileName
+	}
+	if prefillProfile == "" {
+		prefillProfile = scheduling.DefaultPrefillProfile
+	}
+	if res := request.SchedulingResult.ProfileResults[prefillProfile]; res != nil && len(res.TargetEndpoints) > 0 {
 		return pathRemote
 	}
 	return pathLocal

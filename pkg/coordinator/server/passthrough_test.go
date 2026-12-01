@@ -213,6 +213,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req.Header.Set(reqcommon.RevisionDecisionIDHeaderKey, "shared-by-everyone")
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-a")
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-b")
+	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "false")
 	req.Header.Set("X-Keep", "kept")
 	doPassthrough(t, srv, req)
 
@@ -226,8 +227,29 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 			t.Fatalf("client %s reached the gateway: %q", name, got)
 		}
 	}
+	if got := headers.Values(reqcommon.UnsanitizedBodyHeaderKey); len(got) != 1 || got[0] != "true" {
+		t.Fatalf("%s = %q, want [\"true\"]", reqcommon.UnsanitizedBodyHeaderKey, got)
+	}
 	if got := headers.Get("X-Keep"); got != "kept" {
 		t.Fatalf("X-Keep: got %q want %q, other client headers must still be forwarded", got, "kept")
+	}
+}
+
+func TestPassthrough_TrustCallerOmitsUnsanitizedBodyHeader(t *testing.T) {
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+	gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller}, pipeline.New(nil), gw)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{}`))
+	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
+	doPassthrough(t, srv, req)
+
+	_, _, _, headers, _ := cap.get()
+	if got := headers.Values(reqcommon.UnsanitizedBodyHeaderKey); len(got) != 0 {
+		t.Fatalf("%s = %q, want empty under trustCaller", reqcommon.UnsanitizedBodyHeaderKey, got)
 	}
 }
 
@@ -336,7 +358,7 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 				},
 			} {
 				t.Run(failure.name, func(t *testing.T) {
-					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1")
+					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
 					rec := httptest.NewRecorder()
 					req := httptest.NewRequest(http.MethodPost, tc.path, nil)
 
@@ -378,7 +400,7 @@ func TestPassthrough_GRPCProxyErrorResponses(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1")
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", nil)
 			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -533,7 +555,7 @@ func TestPassthrough_ClientCancelNotLoggedAsError(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := &logCaptureSink{}
-			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1")
+			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1", true)
 
 			ctx, cancel := tt.reqCtx()
 			defer cancel()
@@ -596,4 +618,76 @@ func TestPassthrough_RegisteredPathsBypass(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("registered path expected 200, got %d", rec.Code)
 	}
+}
+
+func TestPassthrough_ConnectionHeaderCannotStripStampedHeaders(t *testing.T) {
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, `{"data":[]}`)
+	srv := newTestServerWithGateway(nil, upstream.URL)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+
+	req.Header.Add("Connection", "x-llm-d-epp-profile, x-request-id, x-hop-only")
+	req.Header.Set("X-Hop-Only", "drop-me")
+
+	req.Header.Set("Forwarded", "for=10.0.0.1;proto=https;host=api.example.com")
+	req.Header.Set("X-Forwarded-For", "10.0.0.1")
+	req.Header.Set("X-Forwarded-Host", "api.example.com")
+	req.Header.Set("X-Forwarded-Proto", "https")
+
+	req.Header.Set("X-Request-Id", "evil\r\nInjected: 1")
+	req.Header.Set("X-Keep", "kept")
+
+	rec := doPassthrough(t, srv, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	_, _, _, headers, _ := cap.get()
+	require.Equal(t, gateway.PhaseDecode, headers.Get(reqcommon.EPPProfileHeaderKey))
+
+	requestID := headers.Get(reqcommon.RequestIDHeaderKey)
+	require.NotEmpty(t, requestID)
+	require.NotContains(t, requestID, "evil")
+
+	require.Equal(t, "for=10.0.0.1;proto=https;host=api.example.com", headers.Get("Forwarded"))
+	require.Equal(t, "10.0.0.1", headers.Get("X-Forwarded-For"))
+	require.Equal(t, "api.example.com", headers.Get("X-Forwarded-Host"))
+	require.Equal(t, "https", headers.Get("X-Forwarded-Proto"))
+
+	require.Empty(t, headers.Values("X-Hop-Only"))
+	require.Equal(t, "kept", headers.Get("X-Keep"))
+}
+
+func TestPassthrough_ConnectionHeaderDropsNominatedForwardingHeadersAndKeepsValidRequestID(t *testing.T) {
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, `{"data":[]}`)
+	srv := newTestServerWithGateway(nil, upstream.URL)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+
+	req.Header.Set("Connection", "forwarded, x-forwarded-for, x-forwarded-host, x-forwarded-proto, x-llm-d-epp-profile, x-request-id")
+	req.Header.Set("Forwarded", "for=10.0.0.1;proto=https")
+	req.Header.Set("X-Forwarded-For", "10.0.0.1")
+	req.Header.Set("X-Forwarded-Host", "api.example.com")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Request-Id", "req-valid-123")
+	req.Header.Set("X-Keep", "kept")
+
+	rec := doPassthrough(t, srv, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	_, _, _, headers, _ := cap.get()
+
+	require.Equal(t, gateway.PhaseDecode, headers.Get(reqcommon.EPPProfileHeaderKey))
+	require.Equal(t, "req-valid-123", headers.Get(reqcommon.RequestIDHeaderKey))
+
+	for _, dropped := range []string{
+		"Forwarded",
+		"X-Forwarded-For",
+		"X-Forwarded-Host",
+		"X-Forwarded-Proto",
+	} {
+		require.Empty(t, headers.Values(dropped))
+	}
+
+	require.Equal(t, "kept", headers.Get("X-Keep"))
 }

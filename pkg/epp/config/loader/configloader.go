@@ -20,7 +20,9 @@ package loader
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	configapiv1alpha1 "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
@@ -180,15 +183,23 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("plugin '%s' is not a fwkfc.SaturationDetector", rawConfig.FlowControl.SaturationDetector.PluginRef)
 	}
 
+	sanitizationPolicy := reqcommon.BodyFieldsSanitizationPolicy(rawConfig.RequestHandler.BodyFieldsSanitizationPolicy)
+	if err := sanitizationPolicy.Validate(); err != nil {
+		return nil, fmt.Errorf("requestHandler.bodyFieldsSanitizationPolicy: %w", err)
+	}
+
 	return &config.Config{
-		SchedulerConfig:    schedulerConfig,
-		SaturationDetector: saturationDetector,
-		DataConfig:         dataConfig,
-		FlowControlConfig:  flowControlConfig,
-		ParserRegistry:     parserRegistry,
-		PropagatePriority:  rawConfig.RequestHandler.PropagatePriority,
-		ComposeFairnessIDs: rawConfig.RequestHandler.ComposeFairnessIDs,
-		DataProducerPhases: dataProducerPhases,
+		SchedulerConfig:              schedulerConfig,
+		SaturationDetector:           saturationDetector,
+		DataConfig:                   dataConfig,
+		FlowControlConfig:            flowControlConfig,
+		ParserRegistry:               parserRegistry,
+		PropagatePriority:            rawConfig.RequestHandler.PropagatePriority,
+		ComposeFairnessIDs:           rawConfig.RequestHandler.ComposeFairnessIDs,
+		RequestStreamUsage:           rawConfig.RequestHandler.RequestStreamUsage,
+		ForwardInputControlHeaders:   rawConfig.RequestHandler.ForwardInputControlHeaders,
+		BodyFieldsSanitizationPolicy: sanitizationPolicy.Effective(),
+		DataProducerPhases:           dataProducerPhases,
 	}, nil
 }
 
@@ -203,7 +214,8 @@ func flowControlSettingsConfigured(fc *configapiv1.FlowControlConfig) bool {
 	return fc.MaxBytes != nil || fc.MaxRequests != nil || fc.DefaultRequestTTL != nil ||
 		fc.NoEndpointRequestTTL != nil || fc.DefaultPriorityBand != nil ||
 		fc.DefaultNegativePriorityBand != nil || len(fc.PriorityBands) > 0 ||
-		fc.UsageLimitPolicyPluginRef != "" || fc.BandSelectionPolicyPluginRef != ""
+		fc.UsageLimitPolicyPluginRef != "" || fc.BandSelectionPolicyPluginRef != "" ||
+		fc.CrossReplica != nil
 }
 
 // decodeRawConfig decodes a configuration in any accepted apiVersion and returns
@@ -495,6 +507,31 @@ func buildDataLayerConfig(rawDataConfig *configapiv1.DataLayerConfig, handle fwk
 			return nil, fmt.Errorf("the plugin %s is not a fwkdl.DataSource", source.PluginRef)
 		}
 	}
+	if err := checkCoordination(cfg.Syncer, handle); err != nil {
+		return nil, err
+	}
 	handle.SetCrossReplicaSyncer(cfg.Syncer)
 	return &cfg, nil
+}
+
+// checkCoordination rejects a syncer that cannot serve GetOrSet when a
+// configured plugin requires it, so the mismatch fails startup instead of
+// every coordinated request.
+func checkCoordination(syncer fwkdl.CrossReplicaSyncer, handle fwkplugin.Handle) error {
+	checker, ok := syncer.(fwkdl.CoordinationChecker)
+	if !ok {
+		return nil
+	}
+	unsupported := checker.CheckCoordination()
+	if unsupported == nil {
+		return nil
+	}
+	plugins := handle.GetAllPluginsWithNames()
+	for _, name := range slices.Sorted(maps.Keys(plugins)) {
+		if consumer, ok := plugins[name].(fwkdl.CoordinationConsumer); ok && consumer.RequiresCoordination() {
+			return fmt.Errorf("plugin %s requires request-level coordination, which cross-replica syncer %s does not provide: %w",
+				name, syncer.TypedName().Name, unsupported)
+		}
+	}
+	return nil
 }

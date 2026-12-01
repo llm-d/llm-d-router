@@ -100,7 +100,7 @@ func (p *LatencyAdmission) Consumes() fwkplugin.DataDependencies {
 //
 // Reject only when ALL of:
 //   - No endpoint has a valid prediction (all violate SLO)
-//   - No endpoint is idle (all have running requests)
+//   - No endpoint is idle (all have dispatched or running requests)
 //   - No cold pod exists (predictions are reliable)
 func (p *LatencyAdmission) Admit(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	logger := log.FromContext(ctx)
@@ -130,15 +130,15 @@ func (p *LatencyAdmission) Admit(ctx context.Context, request *fwksched.Inferenc
 
 	for _, endpoint := range endpoints {
 		metrics := endpoint.GetMetrics()
+		// A never-scraped endpoint has only zero-value metrics, and any prediction
+		// for it was computed from them, so it is no evidence either way.
+		if !metrics.Updated() {
+			continue
+		}
 
 		// Cold pod: KV cache < 2% — predictions may be unreliable, don't reject.
 		if metrics.KVCacheUsagePercent < 0.02 {
 			hasCold = true
-		}
-
-		// Idle pod: no running requests — likely can serve the request.
-		if metrics.RunningRequestsSize == 0 {
-			hasIdle = true
 		}
 
 		// Valid prediction: both TTFT and TPOT within SLO.
@@ -147,6 +147,10 @@ func (p *LatencyAdmission) Admit(ctx context.Context, request *fwksched.Inferenc
 			latencyInfo := latencyInfoRaw.(*attrlatency.LatencyPredictionInfo)
 			if latencyInfo.IsValid() {
 				hasValid = true
+			}
+			// Idle pod: neither dispatched nor running requests — likely can serve the request.
+			if latencyInfo.DispatchedRequestCount() == 0 && metrics.RunningRequestsSize == 0 {
+				hasIdle = true
 			}
 		}
 	}
