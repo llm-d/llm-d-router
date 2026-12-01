@@ -24,7 +24,7 @@ The current total number of requests in the queue.
 | Model server | Metric |
 | --- | --- |
 | vLLM | `vllm:num_requests_waiting` |
-| SGLang | `sglang:num_queue_reqs` |
+| SGLang | `sglang:num_queue_reqs{priority=""}` |
 | ATOM | `atom:requests_waiting` |
 | Triton TensorRT-LLM | `nv_trt_llm_request_metrics{request_type=waiting}` |
 | trtllm-serve | `trtllm_num_requests_waiting` |
@@ -39,7 +39,7 @@ The current total number of requests actively being served on the model server.
 | Model server | Metric |
 | --- | --- |
 | vLLM | `vllm:num_requests_running` |
-| SGLang | `sglang:num_running_reqs` |
+| SGLang | `sglang:num_running_reqs{priority=""}` |
 | ATOM | `atom:requests_running` |
 | Triton TensorRT-LLM | `nv_trt_llm_request_metrics{request_type=scheduled}` |
 | trtllm-serve | `trtllm_num_requests_running` |
@@ -88,6 +88,39 @@ If absent, the value is taken from the `approximate-prefix` plugin's `LRUCapacit
 | SGLang | `sglang:num_pages` | — |
 | Triton TensorRT-LLM | `nv_trt_llm_kv_cache_block_metrics{kv_cache_block_type=max}` | — |
 | trtllm-serve | `trtllm_kv_cache_max_blocks` | — |
+
+With trtllm-serve's default KV cache manager, `trtllm_kv_cache_max_blocks` counts GPU and host
+(`kv_cache_config.host_cache_size`) blocks together, so the auto-tuned capacity already covers the
+host tier. With `use_kv_cache_manager_v2` the gauge counts GPU blocks only and the host tier is not
+reported (NVIDIA/TensorRT-LLM#21395); set `lruCapacityPerServer` with `autoTune: false` on such
+deployments.
+
+### TotalKVCacheTokens (optional)
+
+The capacity in tokens of the model server's offload-extended KV cache, for example a host-memory
+tier that holds a copy of the HBM cache. Used to auto-tune the approximate prefix cache: the
+per-pod index is sized to the larger of this value and NumGPUBlocks x BlockSize, or to one of
+them when the producer's `capacityTiers` lists a single tier. Absent on model servers without an
+offload tier.
+
+- **Type:** Labeled/Gauge
+- **Required by:** `prefix-cache-scorer`, `prefix-cache-affinity-filter` (via `approximate-prefix` when `AutoTune` is enabled)
+
+| Model server | Metric | Label | Notes |
+| --- | --- | --- | --- |
+| vLLM | `vllm:kv_offload_config_info` | `cpu_kv_cache_size_tokens` | Releases after v0.32.0, with `CPUOffloadingSpec` or `TieringOffloadingSpec`. The series appears after the engine's first scheduler step. |
+| SGLang | `sglang:hicache_host_total_tokens` | — | v0.5.10 and later, with `--enable-hierarchical-cache`. |
+| trtllm-serve | — | — | Not needed under the default KV cache manager, see NumGPUBlocks. |
+
+### KVCacheOffloadDetection (optional)
+
+A metric whose value above zero reports that the model server has offloaded KV cache to another
+tier. When it is above zero and TotalKVCacheTokens is not reported, the approximate prefix cache
+logs a warning, once per pod, that the index covers the HBM tier only.
+
+| Model server | Metric |
+| --- | --- |
+| vLLM | `vllm:kv_offload_total_bytes_total`. The `OffloadingConnector` registers it at zero on startup, so a zero value does not count. |
 
 ## LoRA Adapter Serving
 

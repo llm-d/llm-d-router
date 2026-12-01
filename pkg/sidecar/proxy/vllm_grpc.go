@@ -58,7 +58,7 @@ func (s *Server) readVLLMGRPCRequest(r *http.Request, w http.ResponseWriter) (*v
 	frame, code, err := grpcframe.ReadUnaryRequest(r, grpcframe.MaxPayloadLen)
 	if err != nil {
 		logger.V(logging.DEBUG).Info("invalid gRPC request frame", "error", err)
-		grpcframe.WriteError(w, code, err.Error())
+		grpcframe.WriteError(w, code, grpcframe.ReadErrorMessage(err))
 		return nil, false
 	}
 
@@ -675,9 +675,9 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, func(prefillReq, _ *http.Request) {
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, false, func(prefillReq, _ *http.Request) {
 		setUnaryGeneratePath(prefillReq)
-		prefillReq.Header.Set(requestHeaderDataParallelRank, dpRank)
+		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 	}, nil)
 }
 
@@ -699,6 +699,7 @@ func (l *vllmSequentialPDLeg) runPrefill(
 	_ trace.Span,
 ) error {
 	preq := r.Clone(prefillCtx)
+	setPrefillDPRank(preq)
 	setUnaryGeneratePath(preq)
 	grpcframe.SetSegmentedBody(preq, l.psegs)
 	return servePrefill(prefillHandler, pw, preq)
@@ -745,7 +746,7 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
 	logger := log.FromContext(r.Context())
 	if p2p.prefill == nil {
 		err := fmt.Errorf("request header %s is absent or not a host:port with a TCP port; the EPP must run p2p-source-producer with prefillProfileName matching the disaggregation prefill profile", routing.KVCachePrefillHeader)
-		logger.Error(err, "cannot build the decode request", "prefill_host", extractHost(prefillPodHostPort))
+		logger.Error(err, "cannot build the decode request", "prefill_host", routing.ExtractHost(prefillPodHostPort))
 		_ = errorInternalServerError(w, r, err)
 		return
 	}
@@ -909,17 +910,13 @@ func prepareVLLMEncoderPlan(scanned *vllmwire.Request, uuidOverrides []string) (
 	}
 
 	plan.subTokenIDs = make([][]uint32, len(items))
-	bosToken := promptTokenIDs[0]
-	promptLen := uint64(len(promptTokenIDs))
 	for i, item := range items {
 		// EncoderSubFrame places the item at FeaturesOffset=1 after bosToken, so
 		// placeholder spans must have positive length.
-		if item.Length == 0 || item.Offset > promptLen || item.Length > promptLen-item.Offset {
-			return vllmEncoderPlan{}, fmt.Errorf("media[%d] features range [%d, +%d) exceeds prompt length %d", i, item.Offset, item.Length, promptLen)
+		ids, err := item.EncoderTokenIDs(promptTokenIDs)
+		if err != nil {
+			return vllmEncoderPlan{}, fmt.Errorf("media[%d]: %w", i, err)
 		}
-		ids := make([]uint32, 1+item.Length)
-		ids[0] = bosToken
-		copy(ids[1:], promptTokenIDs[item.Offset:item.Offset+item.Length])
 		plan.subTokenIDs[i] = ids
 	}
 	return plan, nil
@@ -962,6 +959,8 @@ func (s *Server) fanoutVLLMEncoder(
 			return fmt.Errorf("build raw media encoder frame: %w", err)
 		}
 		subReq := baseReq.Clone(ctx)
+		// The rank header of the client request names a rank of the decode worker.
+		subReq.Header.Del(routing.DataParallelRankHeader)
 		setUnaryGeneratePath(subReq)
 		grpcframe.SetSegmentedBody(subReq, segs)
 		subReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -1012,6 +1011,7 @@ func (s *Server) fanoutVLLMEncoder(
 			}
 
 			subReq := cloneRequestWithBody(grpCtx, baseReq, frame)
+			subReq.Header.Del(routing.DataParallelRankHeader)
 			setUnaryGeneratePath(subReq)
 			subReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 			subReq.Header.Set(reqcommon.RequestIDHeaderKey, subReqID)

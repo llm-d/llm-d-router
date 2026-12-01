@@ -23,11 +23,14 @@ import (
 )
 
 // BuildImmediateResponse builds an ImmediateResponse: Envoy answers the caller
-// with httpCode, setHeaders and body, and forwards nothing upstream.
-func BuildImmediateResponse(httpCode envoyTypePb.StatusCode, setHeaders []*corev3.HeaderValueOption, body []byte) *extProcPb.ProcessingResponse {
+// with httpCode, setHeaders and body, and forwards nothing upstream. Envoy
+// applies grpcStatus only to a gRPC request; nil leaves the gRPC status for
+// Envoy to derive from httpCode.
+func BuildImmediateResponse(httpCode envoyTypePb.StatusCode, setHeaders []*corev3.HeaderValueOption, body []byte, grpcStatus *extProcPb.GrpcStatus) *extProcPb.ProcessingResponse {
 	ir := &extProcPb.ImmediateResponse{
-		Status: &envoyTypePb.HttpStatus{Code: httpCode},
-		Body:   body,
+		Status:     &envoyTypePb.HttpStatus{Code: httpCode},
+		Body:       body,
+		GrpcStatus: grpcStatus,
 	}
 	if len(setHeaders) > 0 {
 		ir.Headers = &extProcPb.HeaderMutation{SetHeaders: setHeaders}

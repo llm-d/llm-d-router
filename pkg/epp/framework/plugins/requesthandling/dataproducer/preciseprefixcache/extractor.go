@@ -19,14 +19,13 @@ package preciseprefixcache
 import (
 	"context"
 	"fmt"
-	"net"
-	"strconv"
 
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
@@ -36,10 +35,11 @@ var (
 )
 
 // RegisterDependencies requests endpoint events for per-pod subscriptions.
-// A global zmqEndpoint can leave discoverPods enabled but needs no such events.
+// A global zmqEndpoint can leave discoverPods enabled but needs no such events,
+// and a bound kv-events-source follows the endpoints itself.
 func (p *Producer) RegisterDependencies(r fwkdl.Registrar) error {
 	kc := p.kvEventsConfig
-	if !kc.DiscoverPods || kc.PodDiscoveryConfig == nil || kc.ZMQEndpoint != "" {
+	if p.sharedEvents != nil || !kc.DiscoverPods || kc.PodDiscoveryConfig == nil || kc.ZMQEndpoint != "" {
 		return nil
 	}
 	return r.Register(fwkdl.PendingRegistration{
@@ -55,7 +55,7 @@ func (p *Producer) RegisterDependencies(r fwkdl.Registrar) error {
 // enabled. Deleted endpoints and endpoints that stop matching lose their
 // subscriber and cached index entries.
 func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
-	if !p.kvEventsConfig.DiscoverPods || p.kvEventsConfig.PodDiscoveryConfig == nil {
+	if p.sharedEvents != nil || !p.kvEventsConfig.DiscoverPods || p.kvEventsConfig.PodDiscoveryConfig == nil {
 		return nil
 	}
 	meta := event.Endpoint.GetMetadata()
@@ -81,24 +81,17 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 }
 
 // ensureSubscriber idempotently installs a KV-events subscriber for the given
-// endpoint, dialing SocketPort + RankIndex to match standard inference-engine port offsetting
-// (one ZMQ PUB socket per DP rank on the same pod IP).
+// endpoint, dialing SocketPort plus a rank offset to match standard inference-engine port offsetting
+// (one ZMQ PUB socket per DP rank on the same pod IP), or the endpoint's
+// ZMQPort when discovery sets one. A ZMQPort endpoint receives live events
+// only, without replay or snapshot.
 func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMetadata) error {
 	if meta == nil || meta.Address == "" {
 		return nil
 	}
 	endpointKey := meta.ID.String()
-	port := p.kvEventsConfig.PodDiscoveryConfig.SocketPort + meta.GetRankIndex()
-	zmqEndpoint := "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(port))
-	replayEndpoint := ""
-	if replayPort := p.kvEventsConfig.PodDiscoveryConfig.EffectiveReplayPort(); replayPort > 0 {
-		replayEndpoint = "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(replayPort+meta.GetRankIndex()))
-	}
-	snapshotEndpoint := ""
-	if snapshotPort := p.kvEventsConfig.PodDiscoveryConfig.SnapshotSocketPort; snapshotPort > 0 {
-		snapshotEndpoint = "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(snapshotPort+meta.GetRankIndex()))
-	}
-	sourceEndpoint := fmt.Sprintf("%s:%s", meta.Address, meta.Port)
+	zmqEndpoint, replayEndpoint, snapshotEndpoint := p.subscriberEndpoints(meta)
+	sourceEndpoint := p.indexPodIdentifier(meta)
 
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
 	// subscriberCtx is plugin-lifetime; caller ctx would tear subscribers
@@ -112,4 +105,10 @@ func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMet
 	logger.V(logging.DEBUG).Info("Ensured KV-events subscriber",
 		"endpoint", endpointKey, "zmq", zmqEndpoint, "replay", replayEndpoint, "snapshot", snapshotEndpoint)
 	return nil
+}
+
+// subscriberEndpoints returns the endpoint's KV-events, replay, and snapshot
+// socket addresses.
+func (p *Producer) subscriberEndpoints(meta *fwkdl.EndpointMetadata) (zmqEndpoint, replayEndpoint, snapshotEndpoint string) {
+	return srckvevents.SubscriberEndpoints(meta, p.kvEventsConfig.PodDiscoveryConfig)
 }

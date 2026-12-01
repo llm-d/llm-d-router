@@ -490,7 +490,7 @@ func TestAnthropicContentBlock_ToolResultContent(t *testing.T) {
 	}
 }
 
-func TestPrompt_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
+func TestPrompt_UnmarshalJSONClearsStaleFields(t *testing.T) {
 	stale := Prompt{
 		Raw:      "stale",
 		Strings:  []string{"stale"},
@@ -499,15 +499,19 @@ func TestPrompt_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
 
 	p := stale
 	require.NoError(t, p.UnmarshalJSON([]byte(`[1,2,3]`)))
-	assert.Equal(t, Prompt{Raw: "stale", TokenIDs: [][]uint32{{1, 2, 3}}}, p)
+	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1, 2, 3}}}, p)
 
 	p = stale
 	require.NoError(t, p.UnmarshalJSON([]byte(`[1.0]`)))
-	assert.Equal(t, Prompt{Raw: "stale", TokenIDs: [][]uint32{{1}}}, p)
+	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1}}}, p)
 
 	p = stale
 	require.NoError(t, p.UnmarshalJSON([]byte(`"hello"`)))
-	assert.Equal(t, Prompt{Raw: "hello", Strings: []string{"stale"}, TokenIDs: [][]uint32{{99}}}, p)
+	assert.Equal(t, Prompt{Raw: "hello"}, p)
+
+	p = stale
+	require.NoError(t, p.UnmarshalJSON([]byte(`null`)))
+	assert.Equal(t, Prompt{}, p)
 }
 
 func TestEmbeddingsInput_UnmarshalJSON(t *testing.T) {
@@ -569,7 +573,7 @@ func TestEmbeddingsInput_UnmarshalJSON(t *testing.T) {
 	}
 }
 
-func TestEmbeddingsInput_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
+func TestEmbeddingsInput_UnmarshalJSONClearsStaleFields(t *testing.T) {
 	stale := EmbeddingsInput{
 		Raw:      "stale",
 		Strings:  []string{"stale"},
@@ -578,15 +582,15 @@ func TestEmbeddingsInput_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
 
 	e := stale
 	require.NoError(t, e.UnmarshalJSON([]byte(`[1,2,3]`)))
-	assert.Equal(t, EmbeddingsInput{Raw: "stale", TokenIDs: [][]uint32{{1, 2, 3}}}, e)
+	assert.Equal(t, EmbeddingsInput{TokenIDs: [][]uint32{{1, 2, 3}}}, e)
 
 	e = stale
 	require.NoError(t, e.UnmarshalJSON([]byte(`[1e0]`)))
-	assert.Equal(t, EmbeddingsInput{Raw: "stale", TokenIDs: [][]uint32{{1}}}, e)
+	assert.Equal(t, EmbeddingsInput{TokenIDs: [][]uint32{{1}}}, e)
 
 	e = stale
 	require.NoError(t, e.UnmarshalJSON([]byte(`"hello"`)))
-	assert.Equal(t, EmbeddingsInput{Raw: "hello", Strings: []string{"stale"}, TokenIDs: [][]uint32{{99}}}, e)
+	assert.Equal(t, EmbeddingsInput{Raw: "hello"}, e)
 }
 
 func TestPrompt_PlainText(t *testing.T) {
@@ -631,9 +635,9 @@ func TestPrompt_MarshalJSON(t *testing.T) {
 }
 
 func TestTextToSpeechRequest_String(t *testing.T) {
-	assert.Equal(t, "{InputLength: 5, InstructionsLength: 0, RefTextLength: 0}", (&TextToSpeechRequest{Input: "hello"}).String())
-	assert.Equal(t, "{InputLength: 5, InstructionsLength: 8, RefTextLength: 0}", (&TextToSpeechRequest{Input: "hello", Instructions: "cheerful"}).String())
-	assert.Equal(t, "{InputLength: 5, InstructionsLength: 0, RefTextLength: 11}", (&TextToSpeechRequest{Input: "hello", RefText: "hello there"}).String())
+	assert.Equal(t, "{InputLength: 5, InstructionsLength: 0, RefTextLength: 0, Voice: , Language: , TaskType: }", (&TextToSpeechRequest{Input: "hello"}).String())
+	assert.Equal(t, "{InputLength: 5, InstructionsLength: 8, RefTextLength: 0, Voice: , Language: , TaskType: }", (&TextToSpeechRequest{Input: "hello", Instructions: "cheerful"}).String())
+	assert.Equal(t, "{InputLength: 5, InstructionsLength: 0, RefTextLength: 11, Voice: ryan, Language: en, TaskType: CustomVoice}", (&TextToSpeechRequest{Input: "hello", RefText: "hello there", Voice: "ryan", Language: "en", TaskType: "CustomVoice"}).String())
 	assert.Equal(t, nilStr, (*TextToSpeechRequest)(nil).String())
 }
 
@@ -692,19 +696,19 @@ func TestGenerateRequest_UnmarshalJSON(t *testing.T) {
 			name:        "negative token id rejected",
 			input:       `{"token_ids":[1,2,-1]}`,
 			wantErr:     true,
-			errContains: "token_ids[2]: invalid value",
+			errContains: "token_ids: token id at index 2",
 		},
 		{
 			name:        "non-integer token id rejected",
 			input:       `{"token_ids":[1,2.5,3]}`,
 			wantErr:     true,
-			errContains: "token_ids[1]: invalid value",
+			errContains: "token_ids: token id at index 1",
 		},
 		{
 			name:        "value above MaxUint32 rejected",
 			input:       `{"token_ids":[4294967296]}`,
 			wantErr:     true,
-			errContains: "token_ids[0]: invalid value",
+			errContains: "token_ids: token id at index 0",
 		},
 		{
 			name:        "NaN token id rejected",
@@ -759,8 +763,10 @@ func TestGenerateRequest_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
 	}
 
 	err := g.UnmarshalJSON([]byte(`{"token_ids":[1,2.5,3],"cache_salt":"updated"}`))
-	require.EqualError(t, err, "token_ids[1]: invalid value 2.5")
-	assert.Equal(t, []uint32{1, 0, 0}, g.TokenIDs)
+	require.EqualError(t, err, "token_ids: token id at index 1: expected non-negative integer, got 2.5")
+	// A failed decode leaves the receiver's token IDs untouched; only the
+	// fields decoded before the failure are set.
+	assert.Equal(t, []uint32{99}, g.TokenIDs)
 	assert.Equal(t, "updated", g.CacheSalt)
 	assert.Equal(t, []string{"stale"}, g.Features.MMHashes["image"])
 
@@ -786,49 +792,16 @@ func TestGenerateRequest_UnmarshalJSONCanonicalPreservesAbsentFeatures(t *testin
 	assert.Equal(t, []string{"stale"}, g.Features.MMHashes["image"])
 }
 
-func TestMaxOutputTokensFromPayload(t *testing.T) {
-	tests := []struct {
-		name string
-		m    PayloadMap
-		keys []string
-		want *int64
-	}{
-		{name: "absent", m: PayloadMap{"other": float64(1)}, keys: []string{"max_tokens"}, want: nil},
-		{name: "float64 value", m: PayloadMap{"max_tokens": float64(64)}, keys: []string{"max_tokens"}, want: ptr.To(int64(64))},
-		{name: "json.Number value", m: PayloadMap{"max_tokens": json.Number("128")}, keys: []string{"max_tokens"}, want: ptr.To(int64(128))},
-		{name: "explicit zero binds", m: PayloadMap{"max_tokens": float64(0)}, keys: []string{"max_tokens"}, want: ptr.To(int64(0))},
-		{name: "negative ignored", m: PayloadMap{"max_tokens": float64(-1)}, keys: []string{"max_tokens"}, want: nil},
-		{name: "non-integral ignored", m: PayloadMap{"max_tokens": float64(1.5)}, keys: []string{"max_tokens"}, want: nil},
-		{name: "wrong type ignored", m: PayloadMap{"max_tokens": "64"}, keys: []string{"max_tokens"}, want: nil},
-		{
-			name: "precedence: first present key wins",
-			m:    PayloadMap{"max_completion_tokens": float64(100), "max_tokens": float64(50)},
-			keys: []string{"max_completion_tokens", "max_tokens"},
-			want: ptr.To(int64(100)),
-		},
-		{
-			name: "precedence: fall back to absent second key",
-			m:    PayloadMap{"max_tokens": float64(50)},
-			keys: []string{"max_completion_tokens", "max_tokens"},
-			want: ptr.To(int64(50)),
-		},
-		{
-			name: "fall back when primary is negative",
-			m:    PayloadMap{"max_completion_tokens": float64(-1), "max_tokens": float64(50)},
-			keys: []string{"max_completion_tokens", "max_tokens"},
-			want: ptr.To(int64(50)),
-		},
-		{
-			name: "fall back when primary is wrong type",
-			m:    PayloadMap{"max_completion_tokens": "bad", "max_tokens": float64(50)},
-			keys: []string{"max_completion_tokens", "max_tokens"},
-			want: ptr.To(int64(50)),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, MaxOutputTokensFromPayload(tt.m, tt.keys...))
-		})
+func TestCompletionsRequestEchoDisabled(t *testing.T) {
+	for raw, want := range map[string]bool{
+		`{"prompt":"p"}`:              true,
+		`{"prompt":"p","echo":false}`: true,
+		`{"prompt":"p","echo":null}`:  true,
+		`{"prompt":"p","echo":true}`:  false,
+		`{"prompt":"p","echo":"yes"}`: false,
+	} {
+		var r CompletionsRequest
+		require.NoError(t, json.Unmarshal([]byte(raw), &r), raw)
+		assert.Equal(t, want, r.EchoDisabled(), raw)
 	}
 }

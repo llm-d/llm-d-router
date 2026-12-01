@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 
 	dto "github.com/prometheus/client_model/go"
@@ -116,8 +117,43 @@ func extractFamily(spec *Spec, families sourcemetrics.PrometheusMetricMap) (*dto
 	return family, nil
 }
 
+// rankFilter narrows a metric family's series to one data-parallel rank without
+// copying the scraped map or families. The zero value (empty label) matches
+// every series, and series without label are kept.
+type rankFilter struct {
+	label string
+	value string
+}
+
+func (f rankFilter) matches(metric *dto.Metric) bool {
+	if f.label == "" {
+		return true
+	}
+	v, ok := labelValue(metric, f.label)
+	return !ok || v == f.value
+}
+
+func (spec *Spec) noMatchError(rank rankFilter) error {
+	if rank.label != "" {
+		return fmt.Errorf(
+			"no matching metric found for %q with labels %v and excluded label values %v for %s=%q",
+			spec.Name,
+			spec.Labels,
+			spec.NotLabels,
+			rank.label,
+			rank.value,
+		)
+	}
+	return fmt.Errorf(
+		"no matching metric found for %q with labels %v and excluded label values %v",
+		spec.Name,
+		spec.Labels,
+		spec.NotLabels,
+	)
+}
+
 // getLatestMetric retrieves the latest metric based on Spec.
-func (spec *Spec) getLatestMetric(families sourcemetrics.PrometheusMetricMap) (*dto.Metric, error) {
+func (spec *Spec) getLatestMetric(families sourcemetrics.PrometheusMetricMap, rank rankFilter) (*dto.Metric, error) {
 	family, err := extractFamily(spec, families)
 	if err != nil {
 		return nil, err
@@ -127,7 +163,7 @@ func (spec *Spec) getLatestMetric(families sourcemetrics.PrometheusMetricMap) (*
 	var recent int64 = -1
 
 	for _, metric := range family.GetMetric() {
-		if spec.labelsMatch(metric.GetLabel()) {
+		if rank.matches(metric) && spec.labelsMatch(metric.GetLabel()) {
 			ts := metric.GetTimestampMs()
 			if ts > recent {
 				recent = ts
@@ -137,12 +173,7 @@ func (spec *Spec) getLatestMetric(families sourcemetrics.PrometheusMetricMap) (*
 	}
 
 	if latest == nil {
-		return nil, fmt.Errorf(
-			"no matching metric found for %q with labels %v and excluded label values %v",
-			spec.Name,
-			spec.Labels,
-			spec.NotLabels,
-		)
+		return nil, spec.noMatchError(rank)
 	}
 
 	if v := extractValue(latest); math.IsNaN(v) || math.IsInf(v, 0) {
@@ -164,7 +195,7 @@ const (
 // aggregateMetric folds every series matching Spec into one value, so a pod
 // exposing one series per engine reports all of its engines. A non-finite
 // value on any matching series fails the whole family.
-func (spec *Spec) aggregateMetric(families sourcemetrics.PrometheusMetricMap, agg aggregation) (float64, error) {
+func (spec *Spec) aggregateMetric(families sourcemetrics.PrometheusMetricMap, agg aggregation, rank rankFilter) (float64, error) {
 	family, err := extractFamily(spec, families)
 	if err != nil {
 		return 0, err
@@ -174,7 +205,7 @@ func (spec *Spec) aggregateMetric(families sourcemetrics.PrometheusMetricMap, ag
 	matched := 0
 
 	for _, metric := range family.GetMetric() {
-		if !spec.labelsMatch(metric.GetLabel()) {
+		if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
 			continue
 		}
 		value := extractValue(metric)
@@ -193,29 +224,103 @@ func (spec *Spec) aggregateMetric(families sourcemetrics.PrometheusMetricMap, ag
 	}
 
 	if matched == 0 {
-		return 0, fmt.Errorf(
-			"no matching metric found for %q with labels %v and excluded label values %v",
-			spec.Name,
-			spec.Labels,
-			spec.NotLabels,
-		)
+		return 0, spec.noMatchError(rank)
 	}
 	return result, nil
 }
 
-// labelsMatch checks if metric labels match the specification labels.
+// maxValue returns the largest positive integer value across the series
+// matching Spec, read from the gauge or counter value or, when labelName is
+// set, from that label. A pod running several engines reports one series per
+// engine, and each series is one engine's value. Series whose value is
+// missing, non-numeric (vLLM writes "None" for a capacity it cannot compute),
+// or not positive are skipped. ok is false when no series qualifies, and when
+// any matching series is NaN, infinite, or beyond the int range: the largest
+// of the remaining series can be lower than the true maximum.
+func (spec *Spec) maxValue(families sourcemetrics.PrometheusMetricMap, labelName string, rank rankFilter) (value int, ok bool) {
+	family, err := extractFamily(spec, families)
+	if err != nil {
+		return 0, false
+	}
+	for _, metric := range family.GetMetric() {
+		if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
+			continue
+		}
+		var v float64
+		if labelName == "" {
+			v = extractValue(metric)
+		} else {
+			raw, found := labelValue(metric, labelName)
+			if !found {
+				continue
+			}
+			parsed, err := strconv.ParseFloat(raw, 64)
+			if err != nil {
+				continue
+			}
+			v = parsed
+		}
+		// float64(math.MaxInt) rounds up to 2^63, which does not fit an int.
+		if math.IsNaN(v) || math.IsInf(v, 0) || v >= float64(math.MaxInt) {
+			return 0, false
+		}
+		if v <= 0 {
+			continue
+		}
+		if int(v) > value {
+			value, ok = int(v), true
+		}
+	}
+	return value, ok
+}
+
+// hasPositiveValue reports whether a series matching Spec has a value above
+// zero. A family that is absent or has no matching series has none. ok is
+// false when a matching series is NaN or infinite.
+func (spec *Spec) hasPositiveValue(families sourcemetrics.PrometheusMetricMap, rank rankFilter) (detected, ok bool) {
+	family, err := extractFamily(spec, families)
+	if err != nil {
+		return false, true
+	}
+	for _, metric := range family.GetMetric() {
+		if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
+			continue
+		}
+		v := extractValue(metric)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false, false
+		}
+		if v > 0 {
+			detected = true
+		}
+	}
+	return detected, true
+}
+
+// labelValue returns the value of the named label on metric.
+func labelValue(metric *dto.Metric, name string) (string, bool) {
+	for _, label := range metric.GetLabel() {
+		if label.GetName() == name {
+			return label.GetValue(), true
+		}
+	}
+	return "", false
+}
+
+// labelsMatch checks if metric labels match the specification labels. As in
+// PromQL, a series without a label has that label's value "".
 // Scans the label pairs directly rather than building a map: this runs per
 // series per scrape tick, and specs carry at most a couple of label matchers.
 func (spec *Spec) labelsMatch(metricLabels []*dto.LabelPair) bool {
 	for name, value := range spec.Labels {
-		found := false
+		actual := ""
 		for _, label := range metricLabels {
 			if label.GetName() == name {
-				found = label.GetValue() == value
+				actual = label.GetValue()
 				break
 			}
 		}
-		if !found {
+		if actual != value {
 			return false
 		}
 	}

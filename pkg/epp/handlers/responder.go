@@ -80,5 +80,5 @@ func immediateResponse(resp *fwkrh.LocalResponse) *extProcPb.ProcessingResponse 
 		statusCode = http.StatusOK
 	}
 
-	return envoy.BuildImmediateResponse(envoyTypePb.StatusCode(statusCode), envoy.GenerateHeadersMutation(resp.Headers), resp.Body)
+	return envoy.BuildImmediateResponse(envoyTypePb.StatusCode(statusCode), envoy.GenerateHeadersMutation(resp.Headers), resp.Body, nil)
 }

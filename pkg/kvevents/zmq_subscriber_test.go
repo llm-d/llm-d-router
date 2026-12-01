@@ -27,11 +27,14 @@ import (
 	"time"
 
 	zmq4 "github.com/go-zeromq/zmq4"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
@@ -45,40 +48,17 @@ func buildEventBatchPayload(t *testing.T) []byte {
 
 func buildEventPayload(t *testing.T, events ...[]any) []byte {
 	t.Helper()
-
-	rawEvents := make([]msgpack.RawMessage, 0, len(events))
-	for _, event := range events {
-		rawEvent, err := msgpack.Marshal(event)
-		require.NoError(t, err)
-		rawEvents = append(rawEvents, rawEvent)
-	}
-
-	// EventBatch is array-encoded: [TS, Events, DataParallelRank]
-	batch := []any{
-		1234567890.0, // TS
-		rawEvents,    // Events
-		nil,          // DataParallelRank
-	}
-
-	var buf bytes.Buffer
-	enc := msgpack.NewEncoder(&buf)
-	enc.UseArrayEncodedStructs(true)
-	require.NoError(t, enc.Encode(batch))
-	return buf.Bytes()
+	return buildEventPayloadAt(t, 1234567890.0, events...)
 }
 
 func buildDistinctBlockStoredPayload(t *testing.T, blockHash uint64) []byte {
 	t.Helper()
 
-	tokens := make([]uint32, 64)
-	for i := range tokens {
-		tokens[i] = uint32(blockHash) + uint32(i) + 1 //#nosec G115 -- test data is small
-	}
 	return buildEventPayload(t, []any{
 		string(kvevents.EventTypeBlockStored),
 		[]uint64{blockHash},
 		uint64(0),
-		tokens,
+		makeTestTokens(blockHash),
 		64,
 	})
 }
@@ -479,11 +459,12 @@ func TestZMQSubscriber_ShortSequenceFrameSkipped(t *testing.T) {
 }
 
 type replayHarness struct {
-	ctx    context.Context
-	index  kvblock.Index
-	buffer *replayBuffer
-	pub    zmq4.Socket
-	topic  []byte
+	ctx        context.Context
+	index      kvblock.Index
+	buffer     *replayBuffer
+	pub        zmq4.Socket
+	subManager *kvevents.SubscriberManager
+	topic      []byte
 }
 
 func newReplayHarness(t *testing.T, messages []replayMessage, fail bool) *replayHarness {
@@ -539,11 +520,12 @@ func newReplayHarnessWithBehavior(
 		cancel()
 	})
 	return &replayHarness{
-		ctx:    ctx,
-		index:  index,
-		buffer: buffer,
-		pub:    pub,
-		topic:  []byte("kv@10.0.0.1:8000@TestModel"),
+		ctx:        ctx,
+		index:      index,
+		buffer:     buffer,
+		pub:        pub,
+		subManager: subManager,
+		topic:      []byte("kv@10.0.0.1:8000@TestModel"),
 	}
 }
 
@@ -773,6 +755,35 @@ func TestZMQSubscriber_UnavailableReplayIndexesLiveEvents(t *testing.T) {
 	assert.Equal(t, int32(1), h.buffer.requests.Load(), "the replay is retried only after the cooldown")
 }
 
+// TestZMQSubscriber_FullReplayReplacesLiveState verifies that a full replay
+// replaces live-indexed state, so one BlockRemoved evicts the block.
+func TestZMQSubscriber_FullReplayReplacesLiveState(t *testing.T) {
+	h := newReplayHarness(t, nil, false)
+
+	// The replay buffer is empty, so the full replay succeeds without events and the frame is indexed.
+	h.send(t, 5, buildDistinctBlockStoredPayload(t, 50))
+	require.Eventually(t, func() bool { return h.indexed(50) },
+		5*time.Second, 50*time.Millisecond, "the first frame must be indexed")
+
+	// A backwards sequence restarts the stream, and the empty rebuild leaves it live-only.
+	h.send(t, 3, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool { return h.indexed(100) },
+		5*time.Second, 50*time.Millisecond, "the restarted frame must be indexed")
+
+	// The next frame finds the buffer filled, so the full replay announces block 100 again.
+	h.buffer.set(
+		replayMessage{seq: 3, payload: buildDistinctBlockStoredPayload(t, 100)},
+		replayMessage{seq: 4, payload: buildDistinctBlockStoredPayload(t, 200)},
+	)
+	h.send(t, 4, buildDistinctBlockStoredPayload(t, 200))
+	require.Eventually(t, func() bool { return h.indexed(200) },
+		5*time.Second, 50*time.Millisecond, "the replayed frames must be indexed")
+
+	h.send(t, 5, buildBlockRemovedPayload(t, 100))
+	require.Eventually(t, func() bool { return !h.indexed(100) },
+		5*time.Second, 50*time.Millisecond, "one remove must evict a block that is resident once")
+}
+
 func TestZMQSubscriber_SequenceResetClearsAndRebuildsPod(t *testing.T) {
 	h := newReplayHarness(t, nil, false)
 	h.send(t, 0, buildDistinctBlockStoredPayload(t, 100))
@@ -956,7 +967,7 @@ func newSnapshotReplayHarness(
 
 	subManager := kvevents.NewSubscriberManager(pool)
 	require.NoError(t, subManager.EnsureSubscriber(
-		ctx, "test-pod", "10.0.0.1:8000", pubEndpoint, replayEndpoint, snapshotEndpoint, "kv@", true))
+		ctx, t.Name(), "10.0.0.1:8000", pubEndpoint, replayEndpoint, snapshotEndpoint, "kv@", true))
 	time.Sleep(100 * time.Millisecond)
 
 	t.Cleanup(func() {
@@ -966,7 +977,8 @@ func newSnapshotReplayHarness(
 		cancel()
 	})
 	return &replayHarness{
-		ctx: ctx, index: index, buffer: buffer, pub: pub, topic: []byte("kv@10.0.0.1:8000@TestModel"),
+		ctx: ctx, index: index, buffer: buffer, pub: pub, subManager: subManager,
+		topic: []byte("kv@10.0.0.1:8000@TestModel"),
 	}, server
 }
 
@@ -1029,6 +1041,73 @@ func TestZMQSubscriber_SnapshotSequenceResetReloadsPod(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond, "a sequence reset must replace the pod's state with a new snapshot")
 	assert.False(t, h.indexed(999), "a frame at or before the cut is already in the snapshot")
 	assert.Equal(t, int32(2), server.requests.Load())
+}
+
+func TestZMQSubscriber_SnapshotMetrics(t *testing.T) {
+	liveOnly := func() float64 {
+		var m dto.Metric
+		require.NoError(t, metrics.LiveOnlySubscribers.Write(&m))
+		return m.GetGauge().GetValue()
+	}
+	loads := func() uint64 {
+		var m dto.Metric
+		require.NoError(t, metrics.SnapshotLoadDuration.Write(&m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	before := loads()
+	baseline := liveOnly()
+
+	h, server := newSnapshotHarness(t, -2)
+	h.send(t, 5, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool { return h.indexed(100) && liveOnly() == baseline+1 },
+		5*time.Second, 50*time.Millisecond, "a subscriber whose snapshot failed must be counted as live-only")
+	assert.Equal(t, before, loads(), "an unavailable snapshot is not a load")
+
+	// The engine restarted and serves a snapshot.
+	server.set(0, buildDistinctBlockStoredPayload(t, 300))
+	h.send(t, 0, buildEventBatchPayload(t))
+	require.Eventually(t, func() bool { return h.indexed(300) && liveOnly() == baseline },
+		5*time.Second, 50*time.Millisecond, "a loaded snapshot must leave the live-only count")
+	assert.Equal(t, before+1, loads())
+
+	// The snapshot is unavailable when a gap rebuilds the pod.
+	server.set(-2)
+	h.send(t, 3, buildDistinctBlockStoredPayload(t, 400))
+	require.Eventually(t, func() bool { return h.indexed(400) && liveOnly() == baseline+1 },
+		5*time.Second, 50*time.Millisecond, "a failed rebuild must count the subscriber as live-only again")
+	assert.Equal(t, before+1, loads())
+
+	require.True(t, h.subManager.RemoveSubscriber(h.ctx, t.Name()))
+	require.Eventually(t, func() bool { return liveOnly() == baseline },
+		5*time.Second, 50*time.Millisecond, "a removed live-only subscriber must leave the count")
+
+	// With a replay buffer, the snapshot and the replay both fail on join.
+	h, _ = newSnapshotReplayHarness(t, []replayMessage{}, -2)
+	h.buffer.fail.Store(true)
+	h.send(t, 5, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool { return h.indexed(100) && liveOnly() == baseline+1 },
+		5*time.Second, 50*time.Millisecond, "a subscriber whose snapshot and replay failed must be counted as live-only")
+
+	// The engine restarted and its replay buffer serves the stream; the frame is inside the replay.
+	h.buffer.fail.Store(false)
+	h.buffer.set(replayMessage{seq: 0, payload: buildDistinctBlockStoredPayload(t, 200)})
+	h.send(t, 0, buildDistinctBlockStoredPayload(t, 999))
+	require.Eventually(t, func() bool { return h.indexed(200) && liveOnly() == baseline },
+		5*time.Second, 50*time.Millisecond, "a completed replay must leave the live-only count")
+	assert.False(t, h.indexed(999), "a frame at or before the replayed sequence is already indexed")
+
+	// A failed gap replay starts the cooldown, so the next frame is indexed live.
+	h.buffer.fail.Store(true)
+	h.send(t, 2, buildEventBatchPayload(t))
+	h.send(t, 3, buildDistinctBlockStoredPayload(t, 300))
+	require.Eventually(t, func() bool { return h.indexed(300) && liveOnly() == baseline+1 },
+		5*time.Second, 50*time.Millisecond, "a failed gap replay must count the subscriber as live-only again")
+
+	// A restart from sequence 0 whose rebuild fails still indexes a complete stream.
+	h.send(t, 0, buildDistinctBlockStoredPayload(t, 500))
+	require.Eventually(t, func() bool { return h.indexed(500) && liveOnly() == baseline },
+		5*time.Second, 50*time.Millisecond, "a restart from sequence 0 must leave the live-only count")
+	assert.Equal(t, before+1, loads())
 }
 
 func TestZMQSubscriber_SnapshotPreferredOverReplay(t *testing.T) {
@@ -1100,4 +1179,211 @@ func TestZMQSubscriber_SnapshotFromAnotherPublisherIsNotApplied(t *testing.T) {
 		return lookupErr == nil && len(oldHits[oldRequestKey]) == 0 && h.indexed(100) && h.indexed(300)
 	}, 5*time.Second, 50*time.Millisecond, "the restarted publisher's snapshot must replace the old blocks")
 	assert.Equal(t, int32(2), server.requests.Load())
+}
+
+func readCounterVec(t *testing.T, vec *prometheus.CounterVec, labels ...string) float64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, vec.WithLabelValues(labels...).Write(&m))
+	return m.GetCounter().GetValue()
+}
+
+func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
+	h := newReplayHarness(t, nil, true)
+	const podID = "test-pod"
+	gapsBefore := readCounterVec(t, metrics.EventsSequenceGaps, podID)
+	missedBefore := readCounterVec(t, metrics.EventsMissed, podID)
+	droppedBefore := readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown")
+
+	h.send(t, 0, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool { return h.indexed(100) },
+		5*time.Second, 50*time.Millisecond)
+
+	// Proactive replay on connect failed (replay fail=true), so cooldown is active.
+	// Sending seq 4 creates a gap of 3 missed events (seq 1, 2, 3).
+	h.send(t, 4, buildDistinctBlockStoredPayload(t, 400))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsSequenceGaps, podID) >= gapsBefore+1
+	}, 5*time.Second, 50*time.Millisecond)
+
+	assert.Equal(t, missedBefore+3, readCounterVec(t, metrics.EventsMissed, podID))
+	assert.Equal(t, droppedBefore+1, readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown"))
+}
+
+func TestZMQSubscriber_MalformedFrameIncrementsDroppedMetric(t *testing.T) {
+	h := newReplayHarness(t, nil, false)
+	const podID = "test-pod"
+	droppedBefore := readCounterVec(t, metrics.EventsDropped, podID, "malformed_frame")
+
+	// Send a 2-frame message (missing payload frame) with the subscribed topic.
+	require.NoError(t, h.pub.Send(zmq4.NewMsgFrom(h.topic, seqFrame(0))))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsDropped, podID, "malformed_frame") >= droppedBefore+1
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestZMQSubscriber_DecodeErrorSeriesCleanedUpOnRemove(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const (
+		podID          = "default/pod-decode-cleanup"
+		sourceEndpoint = "10.0.9.5:8000"
+	)
+	t.Cleanup(func() { metrics.CleanupSubscriber(podID) })
+
+	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
+	require.NoError(t, err)
+	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
+	require.NoError(t, err)
+	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
+	require.NoError(t, err)
+	pool.Start(ctx)
+	defer pool.Shutdown(ctx)
+
+	pub := zmq4.NewPub(ctx)
+	pubEndpoint := listenEphemeral(t, pub)
+	defer pub.Close()
+	_, replayEndpoint := startReplayBuffer(t, ctx)
+
+	subManager := kvevents.NewSubscriberManager(pool)
+	defer subManager.Shutdown(ctx)
+	require.NoError(t, subManager.EnsureSubscriber(
+		ctx, podID, sourceEndpoint, pubEndpoint, replayEndpoint, "", "kv@", true))
+
+	topic := []byte("kv@" + sourceEndpoint + "@TestModel")
+	require.Eventually(t, func() bool {
+		if readCounterVec(t, metrics.EventsDropped, podID, "decode_error") >= 1 {
+			return true
+		}
+		_ = pub.Send(zmq4.NewMsgFrom(topic, seqFrame(0), []byte{0xff}))
+		return false
+	}, 5*time.Second, 20*time.Millisecond)
+
+	gatherDropped := func(tb require.TestingT) map[string]map[string]float64 {
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(metrics.EventsDropped)
+		mfs, gatherErr := reg.Gather()
+		require.NoError(tb, gatherErr)
+		got := make(map[string]map[string]float64)
+		for _, mf := range mfs {
+			for _, m := range mf.GetMetric() {
+				var labelPod, labelReason string
+				for _, l := range m.GetLabel() {
+					switch l.GetName() {
+					case "pod_identifier":
+						labelPod = l.GetValue()
+					case "reason":
+						labelReason = l.GetValue()
+					}
+				}
+				if got[labelPod] == nil {
+					got[labelPod] = make(map[string]float64)
+				}
+				got[labelPod][labelReason] = m.GetCounter().GetValue()
+			}
+		}
+		return got
+	}
+
+	series := gatherDropped(t)
+	assert.Equal(t, 1.0, series[podID]["decode_error"])
+	assert.Empty(t, series[sourceEndpoint])
+
+	require.True(t, subManager.RemoveSubscriber(ctx, podID))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Empty(c, gatherDropped(c)[podID])
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestZMQSubscriber_ReplayAndSnapshotSkipProcessingLagMetric(t *testing.T) {
+	readLag := func() (uint64, float64) {
+		var m dto.Metric
+		require.NoError(t, metrics.EventsProcessingLag.Write(&m))
+		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
+	}
+
+	t.Run("gap_replay", func(t *testing.T) {
+		h := newReplayHarness(t, nil, false)
+		countBefore, sumBefore := readLag()
+
+		// Live seq=0 with timestamp 0 skips lag so only the post-replay live frame increments it.
+		h.send(t, 0, buildEventPayloadAt(t, 0, []any{
+			string(kvevents.EventTypeBlockStored),
+			[]uint64{100},
+			uint64(0),
+			makeTestTokens(100),
+			64,
+		}))
+		require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
+
+		h.buffer.set(
+			replayMessage{seq: 1, payload: buildDistinctBlockStoredPayload(t, 200)},
+			replayMessage{seq: 2, payload: buildDistinctBlockStoredPayload(t, 300)},
+		)
+		h.send(t, 2, buildDistinctBlockStoredPayload(t, 300))
+		require.Eventually(t, func() bool { return h.indexed(200) && h.indexed(300) },
+			5*time.Second, 50*time.Millisecond)
+
+		countAfterReplay, sumAfterReplay := readLag()
+		assert.Equal(t, countBefore, countAfterReplay)
+		assert.InDelta(t, sumBefore, sumAfterReplay, 1e-9)
+
+		recentTS := float64(time.Now().UnixNano()) / 1e9
+		h.send(t, 3, buildEventPayloadAt(t, recentTS, []any{
+			string(kvevents.EventTypeBlockStored),
+			[]uint64{400},
+			uint64(0),
+			makeTestTokens(400),
+			64,
+		}))
+		require.Eventually(t, func() bool { return h.indexed(400) }, 5*time.Second, 50*time.Millisecond)
+
+		countAfterLive, sumAfterLive := readLag()
+		assert.Equal(t, countAfterReplay+1, countAfterLive)
+		assert.Less(t, sumAfterLive-sumAfterReplay, 10.0)
+	})
+
+	t.Run("snapshot_rebuild", func(t *testing.T) {
+		countBefore, sumBefore := readLag()
+		h, _ := newSnapshotHarness(t, 5, buildDistinctBlockStoredPayload(t, 100))
+
+		h.send(t, 5, buildDistinctBlockStoredPayload(t, 999))
+		require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
+
+		countAfterSnapshot, sumAfterSnapshot := readLag()
+		assert.Equal(t, countBefore, countAfterSnapshot)
+		assert.InDelta(t, sumBefore, sumAfterSnapshot, 1e-9)
+	})
+}
+
+func makeTestTokens(blockHash uint64) []uint32 {
+	tokens := make([]uint32, 64)
+	for i := range tokens {
+		tokens[i] = uint32(blockHash) + uint32(i) + 1 //#nosec G115 -- test data is small
+	}
+	return tokens
+}
+
+func buildEventPayloadAt(t *testing.T, timestamp float64, events ...[]any) []byte {
+	t.Helper()
+
+	rawEvents := make([]msgpack.RawMessage, 0, len(events))
+	for _, event := range events {
+		rawEvent, err := msgpack.Marshal(event)
+		require.NoError(t, err)
+		rawEvents = append(rawEvents, rawEvent)
+	}
+
+	batch := []any{
+		timestamp,
+		rawEvents,
+		nil,
+	}
+
+	var buf bytes.Buffer
+	enc := msgpack.NewEncoder(&buf)
+	enc.UseArrayEncodedStructs(true)
+	require.NoError(t, enc.Encode(batch))
+	return buf.Bytes()
 }

@@ -428,6 +428,13 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, request *fwksche
 		// selection. Pickers reorder and truncate the pointer slice, never the
 		// backing array, so storage still holds every scored candidate.
 		result.ScoredCandidates = storage
+		if span.IsRecording() && len(result.TargetEndpoints) > 0 {
+			targets := make([]string, len(result.TargetEndpoints))
+			for i, ep := range result.TargetEndpoints {
+				targets[i] = ep.GetMetadata().ID.String()
+			}
+			span.SetAttributes(semconv.LLMDEPPPickerTargetEndpoints(targets))
+		}
 	}
 
 	return result
