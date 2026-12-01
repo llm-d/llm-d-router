@@ -18,6 +18,7 @@ package pipeline
 
 import (
 	"net/http"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -31,10 +32,23 @@ var hopByHopHeaders = map[string]bool{
 	"keep-alive":          true,
 	"proxy-authenticate":  true,
 	"proxy-authorization": true,
+	"proxy-connection":    true,
 	"te":                  true,
 	"trailer":             true,
 	"transfer-encoding":   true,
 	"upgrade":             true,
+}
+
+var canonicalHopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
 }
 
 // internalForwardingHeaders are set by the coordinator on outbound phase calls
@@ -49,11 +63,13 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.EPPProfileHeaderKey:         true,
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
+	reqcommon.UnsanitizedBodyHeaderKey:    true,
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
+	routing.PrefillDataParallelRankHeader: true,
 }
 
 func isForwardableHeader(name string) bool {
@@ -75,8 +91,16 @@ func StripInternalHeaders(headers http.Header) {
 // StripHopByHopHeaders removes the hop-by-hop headers, which describe one
 // connection and must not be relayed to the next.
 func StripHopByHopHeaders(headers http.Header) {
-	for key := range hopByHopHeaders {
-		headers.Del(key)
+	for _, val := range headers["Connection"] {
+		for token := range strings.SplitSeq(val, ",") {
+			if token = textproto.TrimString(token); token != "" {
+				headers.Del(token)
+			}
+		}
+	}
+
+	for _, key := range canonicalHopByHopHeaders {
+		delete(headers, key)
 	}
 }
 
@@ -87,9 +111,11 @@ func StripHopByHopHeaders(headers http.Header) {
 // stamped explicitly by forwarding steps (e.g. x-request-id).
 func (rc *RequestContext) ForwardedHeaders() map[string]string {
 	out := make(map[string]string)
+	nominated := ConnectionTokens(rc.OriginalHeaders)
+
 	for key, vals := range rc.OriginalHeaders {
 		lower := strings.ToLower(key)
-		if !isForwardableHeader(lower) {
+		if !isForwardableHeader(lower) || nominated[lower] {
 			continue
 		}
 		if _, reserved := rc.forwardResponseHeaders[lower]; reserved {
@@ -191,7 +217,7 @@ type RequestContext struct {
 	// run, was skipped, or found no multimodal entries.
 	EncodeFanout int
 
-	TokenIDs          []int
+	TokenIDs          []uint32
 	MultimodalEntries []MultimodalEntry
 	// MMPayload is the render step's mm_payload when render returned no
 	// kwargs_data for the entries: "none". Empty when the entries
@@ -387,4 +413,25 @@ type MultimodalEntry struct {
 type PlaceholderRange struct {
 	Offset int `json:"offset"`
 	Length int `json:"length"`
+}
+
+// ConnectionTokens returns the lowercase header names nominated by Connection.
+func ConnectionTokens(headers http.Header) map[string]bool {
+	vals := headers["Connection"]
+	if len(vals) == 0 {
+		return nil
+	}
+
+	var tokens map[string]bool
+	for _, val := range vals {
+		for token := range strings.SplitSeq(val, ",") {
+			if token = strings.ToLower(textproto.TrimString(token)); token != "" {
+				if tokens == nil {
+					tokens = make(map[string]bool)
+				}
+				tokens[token] = true
+			}
+		}
+	}
+	return tokens
 }

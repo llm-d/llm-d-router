@@ -241,7 +241,7 @@ func (w *deferredCommitWriter) WriteHeader(statusCode int) {
 	}
 	// Informational 1xx statuses precede the final status. Recording them would
 	// freeze initial headers early and mark the response failed via isHTTPError.
-	if statusCode >= http.StatusContinue && statusCode < http.StatusOK && statusCode != http.StatusSwitchingProtocols {
+	if isInformationalStatus(statusCode) {
 		return
 	}
 	if !w.wroteHeader {
@@ -367,15 +367,17 @@ func (w *deferredCommitWriter) commit(dst http.ResponseWriter) bool {
 // abort discards buffered output and drops all future writes. It is a no-op
 // once decode's response has been relayed to the client, which the
 // concurrent-dispatch decode abort path reaches: the response is already on the
-// wire, so the caller tears the connection down instead.
-func (w *deferredCommitWriter) abort() {
+// wire, so the caller tears the connection down instead. It returns whether
+// this call discarded the response.
+func (w *deferredCommitWriter) abort() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.headerFlushed {
-		return
+	if w.headerFlushed || w.aborted {
+		return false
 	}
 	w.aborted = true
 	w.buffer.Reset()
+	return true
 }
 
 // failed reports whether decode's response carried an error status or could
@@ -499,9 +501,18 @@ func (w *responseWriterWithBuffer) WriteHeader(statusCode int) {
 		return
 	}
 
-	if w.statusCode == 0 {
+	// A 1xx precedes the final status; recording it would hide that status
+	// and fail the attempt via isHTTPError before cache_threshold is checked.
+	if w.statusCode == 0 && !isInformationalStatus(statusCode) {
 		w.statusCode = statusCode
 	}
+}
+
+// isInformationalStatus reports whether statusCode is a non-final 1xx status,
+// which net/http and httputil.ReverseProxy pass to WriteHeader before the
+// final one. 101 Switching Protocols is final.
+func isInformationalStatus(statusCode int) bool {
+	return statusCode >= http.StatusContinue && statusCode < http.StatusOK && statusCode != http.StatusSwitchingProtocols
 }
 
 func (w *responseWriterWithBuffer) Flush() {
