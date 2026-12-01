@@ -26,6 +26,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	usagepkg "github.com/llm-d/llm-d-router/pkg/common/usage"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
 // maxSalvageObjectBytes caps the usage object collected from a dropped line.
@@ -33,18 +34,16 @@ import (
 const maxSalvageObjectBytes = 64 << 10
 
 // salvageDroppedSSELine feeds the bytes of an SSE line dropped for exceeding
-// maxSSELineBytes. A dropped line still carries the request's only usage event
-// (a response.completed repeats instructions and output before it), so its
-// usage object is scanned out and merged instead of being lost with the line.
+// maxSSELineBytes. A dropped line can carry the request's only usage event.
 // lineDone marks the end of the dropped line, flushing the collected usage.
 // The scan starts at the head of the dropped line, so string parsing stays in
-// phase and a "usage" key echoed inside a string value never matches.
+// phase and usage keys echoed inside a string value never match.
 func salvageDroppedSSELine(ctx context.Context, reqCtx *RequestContext, dropped []byte, lineDone bool) {
 	if reqCtx.sseSalvage == nil {
 		if len(dropped) == 0 {
 			return
 		}
-		reqCtx.sseSalvage = &usageSalvager{}
+		reqCtx.sseSalvage = newUsageSalvager(reqCtx.Parser)
 	}
 	reqCtx.sseSalvage.feed(dropped)
 	if !lineDone {
@@ -67,32 +66,43 @@ func salvageDroppedSSELine(ctx context.Context, reqCtx *RequestContext, dropped 
 // scanDroppedSSEUsage returns the usage object carried by a full dropped SSE
 // line, the last one winning like the streaming parsers.
 func scanDroppedSSEUsage(data []byte) *fwkrequest.Usage {
-	salvager := &usageSalvager{}
+	salvager := newUsageSalvager(nil)
 	salvager.feed(data)
 	return salvager.finish()
 }
 
 // usageSalvager scans the byte stream of one dropped SSE line as it arrives,
-// collecting the value of every "usage" key that maps to a JSON object. Only
-// state that spans chunks is retained: a partial string being read (as a
-// key candidate) and a usage object being collected. A usage value over
+// collecting JSON objects under the selected usage field. It retains a partial
+// key candidate and the usage object being collected. A usage value over
 // maxSalvageObjectBytes is discarded and skipped to its closing brace.
 // Everything else is processed byte by byte, so the memory overhead stays flat.
 type usageSalvager struct {
-	state       int // one of the states below
-	escape      bool
-	str         []byte // a string key being read, truncated just past len("usage")
-	obj         []byte // the usage object being collected
-	objInString bool
-	objEscape   bool
-	objDepth    int
-	last        *fwkrequest.Usage
+	field        string
+	decode       func([]byte) *fwkrequest.Usage
+	topLevelOnly bool
+	state        int // one of the states below
+	depth        int // enclosing JSON objects and arrays
+	escape       bool
+	str          []byte // a string key being read, truncated just past len(field)
+	obj          []byte // the usage object being collected
+	objInString  bool
+	objEscape    bool
+	objDepth     int
+	last         *fwkrequest.Usage
+}
+
+func newUsageSalvager(parser fwkrh.Parser) *usageSalvager {
+	if parser, ok := parser.(fwkrh.SSEUsageSalvager); ok {
+		field, decode := parser.SSEUsageSalvage()
+		return &usageSalvager{field: field, decode: decode, topLevelOnly: true}
+	}
+	return &usageSalvager{field: reqcommon.FieldUsage, decode: parseSalvagedUsage}
 }
 
 const (
 	scanOutsideString = iota // outside a JSON string
 	scanInString             // inside a string, accumulating it
-	scanAfterUsageKey        // a "usage" key just closed, expecting ':'
+	scanAfterUsageKey        // a usage key just closed, expecting ':'
 	scanAfterColon           // the colon was seen, expecting '{' or a non-object value
 	scanCollect              // inside the usage object
 	scanSkipObject           // usage value exceeded the cap; skip to its closing brace
@@ -108,10 +118,15 @@ func (s *usageSalvager) feed(data []byte) {
 func (s *usageSalvager) step(c byte) {
 	switch s.state {
 	case scanOutsideString:
-		if c == '"' {
+		switch c {
+		case '"':
 			s.str = s.str[:0]
 			s.escape = false
 			s.state = scanInString
+		case '{', '[':
+			s.depth++
+		case '}', ']':
+			s.depth--
 		}
 	case scanInString:
 		switch {
@@ -119,8 +134,11 @@ func (s *usageSalvager) step(c byte) {
 			s.escape = false
 		case c == '\\':
 			s.escape = true
+			if len(s.str) <= len(s.field) {
+				s.str = append(s.str, c)
+			}
 		case c == '"':
-			if string(s.str) == reqcommon.FieldUsage {
+			if string(s.str) == s.field && (!s.topLevelOnly || s.depth == 1) {
 				s.state = scanAfterUsageKey
 			} else {
 				s.state = scanOutsideString
@@ -128,7 +146,7 @@ func (s *usageSalvager) step(c byte) {
 		default:
 			// Longer strings are not the key, but keep one extra byte so an
 			// overlong string never equals the candidate.
-			if len(s.str) <= len(reqcommon.FieldUsage) {
+			if len(s.str) <= len(s.field) {
 				s.str = append(s.str, c)
 			}
 		}
@@ -137,6 +155,7 @@ func (s *usageSalvager) step(c byte) {
 			s.state = scanAfterColon
 		} else if c != ' ' && c != '\t' {
 			s.state = scanOutsideString
+			s.step(c)
 		}
 	case scanAfterColon:
 		switch c {
@@ -146,7 +165,7 @@ func (s *usageSalvager) step(c byte) {
 			s.objInString, s.objEscape, s.objDepth = false, false, 1
 			s.state = scanCollect
 		case '"':
-			// A string-valued "usage" key is not the token block. Enter the
+			// A string-valued field cannot carry the token block. Enter the
 			// string so its closing quote stays in phase; otherwise that quote
 			// is read as the start of the next string and the real usage object
 			// later in the line is missed.
@@ -157,12 +176,13 @@ func (s *usageSalvager) step(c byte) {
 			// keep waiting for the object
 		default:
 			s.state = scanOutsideString
+			s.step(c)
 		}
 	case scanCollect:
 		s.obj = append(s.obj, c)
 		s.trackUsageValue(c)
 		if s.objDepth == 0 {
-			if usage := parseSalvagedUsage(s.obj); usage != nil {
+			if usage := s.decode(s.obj); usage != nil {
 				s.last = usage
 			}
 			s.state = scanOutsideString

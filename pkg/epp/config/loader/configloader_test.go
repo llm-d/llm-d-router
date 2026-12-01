@@ -34,6 +34,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
@@ -708,6 +709,51 @@ func TestInstantiateAndConfigure(t *testing.T) {
 				require.True(t, rawCfg.RequestHandler.ForwardInputControlHeaders)
 				require.True(t, cfg.ForwardInputControlHeaders)
 			},
+		},
+		{
+			name:       "Success - bodyFieldsSanitizationPolicy defaults to strip",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Empty(t, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Success - bodyFieldsSanitizationPolicy strip",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: strip\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyStrip, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Success - bodyFieldsSanitizationPolicy reject",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: reject\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyReject, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyReject, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Success - bodyFieldsSanitizationPolicy trustCaller",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: trustCaller\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyTrustCaller, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyTrustCaller, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Error - invalid bodyFieldsSanitizationPolicy",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: allow\n",
+			wantErr:    true,
 		},
 		{
 			name:       "Success - Default Scorer Weight",

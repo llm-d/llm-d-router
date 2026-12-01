@@ -244,6 +244,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 			"pod-local index under hybrid or external load balancing, so this label requires the vLLM Rust frontend.")
 	fs.BoolVar(&opts.DisableEndpointSubsetFilter, "disable-endpoint-subset-filter", opts.DisableEndpointSubsetFilter,
 		"Disables respecting the destination endpoint subset metadata for dispatching requests in EPP.")
+	_ = fs.MarkDeprecated("disable-endpoint-subset-filter",
+		"endpoint subsetting is deprecated and will be removed; the flag will be removed with it")
 	fs.BoolVar(&opts.EmitEndpointScores, "emit-endpoint-scores", opts.EmitEndpointScores,
 		"Enables emitting the scheduler's per-endpoint scores in the request-path dynamic metadata under the "+
 			"'x-gateway-destination-endpoint-scores' key of the 'envoy.lb' namespace.")

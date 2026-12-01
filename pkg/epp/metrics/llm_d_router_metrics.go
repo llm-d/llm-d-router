@@ -82,6 +82,15 @@ var (
 		append(append([]string{}, requestLabelsWithAPISurface...), "outcome", "reason"),
 	)
 
+	llmdBodyFieldsSanitizedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "body_fields_sanitized_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.", compbasemetrics.ALPHA),
+		},
+		[]string{"component", "route", "action"},
+	)
+
 	llmdRequestLatencies = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -595,26 +604,26 @@ var (
 		[]string{"source_type"},
 	)
 
-	// LlmdCrossReplicaPublishesTotal records per-endpoint cross-replica
-	// publishes per state key and outcome.
+	// LlmdCrossReplicaPublishesTotal records cross-replica publishes, one per
+	// endpoint or flow control state, per state key and outcome.
 	LlmdCrossReplicaPublishesTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "cross_replica_publishes_total",
-			Help:      metricsutil.HelpMsgWithStability("Per-endpoint cross-replica state publishes per state key and outcome.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Per-endpoint or per-flow-control-state cross-replica state publishes per state key and outcome.", compbasemetrics.ALPHA),
 		},
 		[]string{"state_key", "outcome"},
 	)
 
 	// LlmdCrossReplicaLastPublishTimestamp records when a state key last
-	// completed a clean publish cycle (every attempted endpoint published), so
-	// time() minus it bounds how old this replica's shared state can be for
-	// its peers.
+	// completed a clean publish cycle (every attempted endpoint or flow control state
+	// published), so time() minus it bounds how old this replica's shared
+	// state can be for its peers.
 	LlmdCrossReplicaLastPublishTimestamp = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "cross_replica_last_publish_timestamp_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Unix time of the last cross-replica publish cycle in which every attempted endpoint published, per state key.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Unix time of the last cross-replica publish cycle in which every attempted endpoint or priority band published, per state key.", compbasemetrics.ALPHA),
 		},
 		[]string{"state_key"},
 	)

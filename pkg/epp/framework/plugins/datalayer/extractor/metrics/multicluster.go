@@ -196,7 +196,7 @@ func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollI
 	e.prune(endpointID(ep))
 	var errs []error
 	for _, m := range e.metrics {
-		metric, err := m.spec.getLatestMetric(in.Payload)
+		metric, err := m.spec.getLatestMetric(in.Payload, rankFilter{})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", m.key, err))
 			continue
@@ -370,7 +370,7 @@ func seriesKey(metric *dto.Metric) string {
 // readyFromZeroHold), except a drop to 0, which applies at once.
 func (e *MultiClusterMetricsExtractor) readyEndpoints(ep fwkdl.Endpoint, payload sourcemetrics.PrometheusMetricMap) (float64, bool) {
 	id := endpointID(ep)
-	metric, err := e.readySpec.getLatestMetric(payload)
+	metric, err := e.readySpec.getLatestMetric(payload, rankFilter{})
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := float64(e.now().UnixNano()) / 1e9

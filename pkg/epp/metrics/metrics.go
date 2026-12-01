@@ -19,6 +19,8 @@ package metrics
 
 import (
 	"context"
+	"errors"
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -83,6 +85,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
+		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
 		metrics.Registry.MustRegister(llmdResponseSizes)
@@ -154,6 +157,7 @@ func Reset() {
 	llmdFairnessIDResolvedCounter.Reset()
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
+	llmdBodyFieldsSanitizedTotal.Reset()
 	llmdRequestLatencies.Reset()
 	llmdRequestSizes.Reset()
 	llmdResponseSizes.Reset()
@@ -261,6 +265,12 @@ func RecordRequestOutcome(modelName, targetModelName string, apiSurface reqcommo
 	modelName, targetModelName = boundModels(modelName, targetModelName)
 	fairnessID = boundFairnessID(fairnessID)
 	llmdRequestOutcomeCounter.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), outcome, reason).Inc()
+}
+
+// RecordBodyFieldsSanitized increments body_fields_sanitized_total when EPP
+// strips or rejects forbidden client-supplied fields on an external text route.
+func RecordBodyFieldsSanitized(route, action string) {
+	llmdBodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentEPP, route, action).Inc()
 }
 
 // RecordRequestSizes records the request sizes.
@@ -390,17 +400,40 @@ func RecordRequestTPOT(ctx context.Context, modelName, targetModelName string, a
 	return true
 }
 
-// RecordInterTokenLatency records the time between consecutive response body chunks for streaming requests.
-func RecordInterTokenLatency(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, itlSeconds float64) bool {
+// InterTokenLatencyObserver returns the histogram observer for a streaming
+// request's inter-token latency with bounded model and fairness labels.
+// Retain the returned observer only for a single request so Reset can clear
+// the collector between runs.
+func InterTokenLatencyObserver(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) prometheus.Observer {
 	modelName, targetModelName = boundModels(modelName, targetModelName)
 	fairnessID = boundFairnessID(fairnessID)
-	if itlSeconds < 0 {
+	return llmdInterTokenLatency.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String())
+}
+
+// ObserveInterTokenLatency records one inter-token latency sample on observer
+// with trace exemplar attachment when sampled.
+func ObserveInterTokenLatency(ctx context.Context, observer prometheus.Observer, itlSeconds float64) bool {
+	if !(itlSeconds >= 0) || math.IsInf(itlSeconds, 1) {
+		log.FromContext(ctx).Error(nil, "Inter-token latency value must be non-negative",
+			"itlSeconds", itlSeconds)
+		return false
+	}
+	if observer == nil {
+		return false
+	}
+	metricsutil.ObserveWithTraceExemplar(ctx, observer, itlSeconds)
+	return true
+}
+
+// RecordInterTokenLatency records the time between consecutive response body chunks for streaming requests.
+func RecordInterTokenLatency(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, itlSeconds float64) bool {
+	if !(itlSeconds >= 0) || math.IsInf(itlSeconds, 1) {
+		modelName, targetModelName = boundModels(modelName, targetModelName)
 		log.FromContext(ctx).Error(nil, "Inter-token latency value must be non-negative",
 			"modelName", modelName, "targetModelName", targetModelName, "itlSeconds", itlSeconds)
 		return false
 	}
-	metricsutil.ObserveWithTraceExemplar(ctx, llmdInterTokenLatency.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()), itlSeconds)
-	return true
+	return ObserveInterTokenLatency(ctx, InterTokenLatencyObserver(modelName, targetModelName, apiSurface, fairnessID, priority), itlSeconds)
 }
 
 // IncRunningRequests increases the current running requests.
@@ -515,9 +548,16 @@ func RecordSchedulerFailure(reason string) {
 	llmdSchedulerFailuresTotal.WithLabelValues(reason).Inc()
 }
 
+// PluginProcessingLatencyObserver returns the histogram observer for a plugin
+// at an extension point. Retain the returned observer only for a single
+// request so Reset can clear the collector between runs.
+func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName string) prometheus.Observer {
+	return llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
+}
+
 // RecordPluginProcessingLatency records the processing latency for a plugin.
 func RecordPluginProcessingLatency(extensionPoint, pluginType, pluginName string, duration time.Duration) {
-	llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName).Observe(duration.Seconds())
+	PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName).Observe(duration.Seconds())
 }
 
 // Access kinds for RecordPluginDataScopeViolation.
@@ -791,6 +831,17 @@ const (
 	// syncer that refuses writes shows under error.
 	CrossReplicaPublishOutcomeTimeout = "timeout"
 )
+
+// IsCrossReplicaPublishTimeout reports whether a publish error counts under
+// CrossReplicaPublishOutcomeTimeout: either a context deadline or a network
+// timeout from the syncer's client.
+func IsCrossReplicaPublishTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
 
 // InitCrossReplicaPublishMetrics creates every outcome series for a state key at
 // zero, so the first failed publish is an increment on an existing series that
