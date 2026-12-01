@@ -1019,7 +1019,6 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			if v.ResponseHeaders.EndOfStream && reqCtx.opaqueResponse {
 				reqCtx.responseComplete = true
 				reqCtx.responseCompleteTimestamp = respHeadersReceivedAt
-				reqCtx.observeToolCallingResponse(nil, true, false, span)
 				s.HandleResponseBody(ctx, reqCtx, nil, true)
 				// No body response follows, so the headers response carries the final dynamic metadata.
 				reqCtx.respHeaderResp.DynamicMetadata = reqCtx.Response.DynamicMetadata
@@ -1324,6 +1323,10 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 			return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
 		}
 		r.requestState = headerResponseResponseComplete
+		if r.responseComplete {
+			// The headers ended the response, so the forwarded response is complete with no body.
+			r.toolCallingForwardedComplete = true
+		}
 	}
 	if r.requestState == headerResponseResponseComplete {
 		loggerTrace.Info("Sending response body response(s)")

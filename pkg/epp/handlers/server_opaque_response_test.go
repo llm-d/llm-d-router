@@ -204,6 +204,25 @@ func (m *pacedProcessServer) next(t *testing.T, waitingFor string) *extProcPb.Pr
 	}
 }
 
+// wait returns what Process returned, failing the test when Process does not return.
+func wait(t *testing.T, done <-chan error) error {
+	t.Helper()
+	progress := time.NewTicker(lockstepProgress)
+	defer progress.Stop()
+	deadline := time.After(lockstepTimeout)
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-progress.C:
+			t.Log("still waiting for Process to return")
+		case <-deadline:
+			t.Fatal("Process did not return")
+			return nil
+		}
+	}
+}
+
 func grpcFrame(t *testing.T, payload []byte) []byte {
 	t.Helper()
 	frame, err := grpcframe.FramePayload(payload)
@@ -330,7 +349,7 @@ func TestProcessForwardsPassthroughGRPCMessageBeforeBackendFinishes(t *testing.T
 	require.NotNil(t, final.GetDynamicMetadata().GetFields()[finalMetadataKey], "final dynamic metadata precedes the trailers")
 	require.NotNil(t, srv.next(t, "the trailers").GetResponseTrailers())
 	close(srv.in)
-	require.NoError(t, <-done)
+	require.NoError(t, wait(t, done))
 
 	calls, causes, _ := director.terminal()
 	require.Equal(t, 1, calls)
@@ -422,7 +441,7 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 			}
 			require.NotNil(t, last.GetDynamicMetadata().GetFields()[finalMetadataKey], "final dynamic metadata")
 			close(srv.in)
-			require.NoError(t, <-done)
+			require.NoError(t, wait(t, done))
 			require.Equal(t, string(bytes.Join(tc.chunks, nil)), string(forwarded), "bytes are forwarded unchanged")
 
 			calls, causes, usage := director.terminal()
@@ -482,7 +501,7 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 				require.NotNil(t, headersResp.GetResponseHeaders())
 				require.NotNil(t, headersResp.GetDynamicMetadata().GetFields()[finalMetadataKey], "final dynamic metadata on the headers response")
 				close(srv.in)
-				require.NoError(t, <-done)
+				require.NoError(t, wait(t, done))
 				require.Empty(t, srv.out, "no body response for a trailers-only response")
 
 				require.Equal(t, []string{""}, parser.bodies, "one final ParseResponse call with an empty body")
@@ -561,7 +580,7 @@ func TestProcessPassthroughKeepsResponseMetadata(t *testing.T) {
 				require.Nil(t, srv.next(t, "the trailers").GetResponseTrailers().GetHeaderMutation(), "trailers pass through without a mutation")
 			}
 			close(srv.in)
-			require.NoError(t, <-done)
+			require.NoError(t, wait(t, done))
 		})
 	}
 }
@@ -584,7 +603,7 @@ func TestProcessPassthroughDisconnectAfterFirstMessage(t *testing.T) {
 
 	cancel()
 	// Process returns nil when the cancelled receive wins its select, and the context error otherwise.
-	if err := <-done; err != nil {
+	if err := wait(t, done); err != nil {
 		require.ErrorIs(t, err, context.Canceled)
 	}
 	calls, causes, _ := director.terminal()
@@ -640,7 +659,7 @@ func TestProcessPassthroughResponseTiming(t *testing.T) {
 					srv.next(t, "the trailers")
 				}
 				close(srv.in)
-				require.NoError(t, <-done)
+				require.NoError(t, wait(t, done))
 
 				firstByte, completed := director.timestamps()
 				require.True(t, firstByte.Equal(firstByteAt), "first byte at %v, want %v", firstByte, firstByteAt)
@@ -667,7 +686,7 @@ func TestProcessPassthroughBodySendFailure(t *testing.T) {
 	srv.failBodySends = true
 	srv.feed(t, responseBodyMsg(grpcFrame(t, []byte("message 1")), false))
 
-	err := <-done
+	err := wait(t, done)
 	require.Equal(t, codes.Unknown, status.Code(err), "Process reports the failed send: %v", err)
 	require.ErrorContains(t, err, errBodySend.Error())
 	calls, causes, _ := director.terminal()
@@ -681,11 +700,14 @@ func TestProcessPassthroughBodySendFailure(t *testing.T) {
 func TestProcessPassthroughToolCallingResponse(t *testing.T) {
 	toolJSON := `{"choices":[{"message":{"tool_calls":[{"function":{"name":"sentinel_name","arguments":"sentinel_arguments"}}]}}]}`
 	for _, tc := range []struct {
-		name     string
-		trailers bool
+		name        string
+		trailers    bool
+		headersOnly bool
 	}{
 		{name: "body_end_of_stream"},
 		{name: "trailers", trailers: true},
+		// An event stream that ends with its headers is complete and carries no tool call.
+		{name: "headers_only", headersOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := tracetest.NewSpanRecorder()
@@ -696,10 +718,14 @@ func TestProcessPassthroughToolCallingResponse(t *testing.T) {
 			srv := &replayProcessServer{ctx: context.Background(), reqs: []*extProcPb.ProcessingRequest{
 				newRequestHeaders(map[string]string{":path": reqcommon.PathChatCompletions}),
 				requestBodyMsg([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}`)),
-				responseHeadersMsg("application/json", false),
-				responseBodyMsg([]byte(toolJSON[:20]), false),
-				responseBodyMsg([]byte(toolJSON[20:]), !tc.trailers),
 			}}
+			if tc.headersOnly {
+				srv.reqs = append(srv.reqs, responseHeadersMsg("text/event-stream", true))
+			} else {
+				srv.reqs = append(srv.reqs, responseHeadersMsg("application/json", false),
+					responseBodyMsg([]byte(toolJSON[:20]), false),
+					responseBodyMsg([]byte(toolJSON[20:]), !tc.trailers))
+			}
 			if tc.trailers {
 				srv.reqs = append(srv.reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseTrailers{
 					ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{}},
@@ -716,8 +742,8 @@ func TestProcessPassthroughToolCallingResponse(t *testing.T) {
 				attributes[string(attr.Key)] = attr.Value.AsBool()
 			}
 			for key, want := range map[string]bool{
-				string(semconv.LLMDToolCallingResponseUpstreamPresentKey):              true,
-				string(semconv.LLMDToolCallingResponseForwardedPresentKey):             true,
+				string(semconv.LLMDToolCallingResponseUpstreamPresentKey):              !tc.headersOnly,
+				string(semconv.LLMDToolCallingResponseForwardedPresentKey):             !tc.headersOnly,
 				string(semconv.LLMDToolCallingResponseUpstreamDetectionIncompleteKey):  false,
 				string(semconv.LLMDToolCallingResponseForwardedDetectionIncompleteKey): false,
 			} {
@@ -908,7 +934,7 @@ func TestProcessNonStreamingJSONParserReceivesCompleteBody(t *testing.T) {
 	require.True(t, streamedBody(resp).GetEndOfStream())
 	require.NotNil(t, resp.GetDynamicMetadata().GetFields()[finalMetadataKey])
 	close(srv.in)
-	require.NoError(t, <-done)
+	require.NoError(t, wait(t, done))
 	require.Empty(t, srv.out, "one body response for the whole body")
 
 	require.Equal(t, []string{body}, parser.bodies)
@@ -917,6 +943,40 @@ func TestProcessNonStreamingJSONParserReceivesCompleteBody(t *testing.T) {
 	require.Equal(t, 1, calls)
 	require.Equal(t, fwkrequest.Usage{PromptTokens: 3, CompletionTokens: 5, TotalTokens: 8}, usage)
 	require.Zero(t, runningRequests(t))
+}
+
+// TestProcessNonOpaqueResponseEndingWithHeaders checks that headers with end of stream complete only an opaque response.
+// A parser that reads the body keeps the response open at the headers, so the headers response carries no final metadata.
+func TestProcessNonOpaqueResponseEndingWithHeaders(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+	ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
+	defer cancel()
+
+	parser := &recordingParser{OpenAIParser: openai.NewOpenAIParser()}
+	director := &lifecycleDirector{incomingModel: "m", targetModel: "m"}
+	srv := newPacedProcessServer(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
+	}()
+	srv.feed(t, newRequestHeaders(map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"}))
+	srv.feed(t, requestBodyMsg([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)))
+	srv.next(t, "the request header response")
+	srv.next(t, "the request body response")
+	srv.feed(t, responseHeadersMsg("application/json", true))
+	headersResp := srv.next(t, "the response header response")
+	require.NotNil(t, headersResp.GetResponseHeaders())
+	require.Nil(t, headersResp.GetDynamicMetadata().GetFields()[finalMetadataKey], "no final dynamic metadata on the headers response")
+
+	parser.mu.Lock()
+	require.Empty(t, parser.bodies, "no ParseResponse call at the headers")
+	parser.mu.Unlock()
+	calls, _, _ := director.terminal()
+	require.Zero(t, calls, "the response is not completed at the headers")
+	close(srv.in)
+	require.NoError(t, wait(t, done))
 }
 
 // TestProcessChatCompletionsSSEUsageAccounting pins per-chunk forwarding and usage for a recognized token stream.
@@ -948,7 +1008,7 @@ func TestProcessChatCompletionsSSEUsageAccounting(t *testing.T) {
 		require.Equal(t, eos, streamedBody(got).GetEndOfStream())
 	}
 	close(srv.in)
-	require.NoError(t, <-done)
+	require.NoError(t, wait(t, done))
 	calls, _, usage := director.terminal()
 	require.Equal(t, 1, calls)
 	require.Equal(t, fwkrequest.Usage{PromptTokens: 7, CompletionTokens: 10, TotalTokens: 17}, usage)
