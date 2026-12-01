@@ -675,7 +675,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, func(prefillReq, _ *http.Request) {
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, false, func(prefillReq, _ *http.Request) {
 		setUnaryGeneratePath(prefillReq)
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 	}, nil)
@@ -699,6 +699,7 @@ func (l *vllmSequentialPDLeg) runPrefill(
 	_ trace.Span,
 ) error {
 	preq := r.Clone(prefillCtx)
+	setPrefillDPRank(preq)
 	setUnaryGeneratePath(preq)
 	grpcframe.SetSegmentedBody(preq, l.psegs)
 	return servePrefill(prefillHandler, pw, preq)
@@ -958,6 +959,8 @@ func (s *Server) fanoutVLLMEncoder(
 			return fmt.Errorf("build raw media encoder frame: %w", err)
 		}
 		subReq := baseReq.Clone(ctx)
+		// The rank header of the client request names a rank of the decode worker.
+		subReq.Header.Del(routing.DataParallelRankHeader)
 		setUnaryGeneratePath(subReq)
 		grpcframe.SetSegmentedBody(subReq, segs)
 		subReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -1008,6 +1011,7 @@ func (s *Server) fanoutVLLMEncoder(
 			}
 
 			subReq := cloneRequestWithBody(grpCtx, baseReq, frame)
+			subReq.Header.Del(routing.DataParallelRankHeader)
 			setUnaryGeneratePath(subReq)
 			subReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 			subReq.Header.Set(reqcommon.RequestIDHeaderKey, subReqID)

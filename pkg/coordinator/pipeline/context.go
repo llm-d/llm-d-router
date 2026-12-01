@@ -63,11 +63,13 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.EPPProfileHeaderKey:         true,
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
+	reqcommon.UnsanitizedBodyHeaderKey:    true,
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
+	routing.PrefillDataParallelRankHeader: true,
 }
 
 func isForwardableHeader(name string) bool {

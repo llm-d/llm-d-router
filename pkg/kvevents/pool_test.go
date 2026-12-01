@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -1601,6 +1602,24 @@ func TestHMAGroupMetadataLearnedForSubCanonicalRejectedKinds(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
+}
+
+// A KV-event publisher can send a kv_cache_spec_kind that is not valid UTF-8.
+// The store is skipped like any other unsupported kind and counted under the
+// overflow label, and the pool keeps running.
+func TestUnsupportedCacheKindNotValidUTF8(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 64)
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(metricsutil.OverflowValue, "unsupported_cache_kind")
+	before := counterValue(t, skipped)
+
+	groupIdx := 0
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: makeEngineKeys(1, 1950), Tokens: makeTokens(4), ParentHash: 999,
+		GroupIdx: &groupIdx, KVCacheSpecKind: KVCacheSpecKind("\xff"), BlockSize: 4,
+	}}}, "pod-bad-kind", "test-model")
+
+	assert.Equal(t, 1.0, counterValue(t, skipped)-before)
 }
 
 func TestHMAGroupBackfilledKindPreservesSlidingWindowMetadata(t *testing.T) {

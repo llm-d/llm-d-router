@@ -19,6 +19,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strconv"
 	"sync"
@@ -84,6 +85,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
+		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
 		metrics.Registry.MustRegister(llmdResponseSizes)
@@ -155,6 +157,7 @@ func Reset() {
 	llmdFairnessIDResolvedCounter.Reset()
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
+	llmdBodyFieldsSanitizedTotal.Reset()
 	llmdRequestLatencies.Reset()
 	llmdRequestSizes.Reset()
 	llmdResponseSizes.Reset()
@@ -262,6 +265,12 @@ func RecordRequestOutcome(modelName, targetModelName string, apiSurface reqcommo
 	modelName, targetModelName = boundModels(modelName, targetModelName)
 	fairnessID = boundFairnessID(fairnessID)
 	llmdRequestOutcomeCounter.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), outcome, reason).Inc()
+}
+
+// RecordBodyFieldsSanitized increments body_fields_sanitized_total when EPP
+// strips or rejects forbidden client-supplied fields on an external text route.
+func RecordBodyFieldsSanitized(route, action string) {
+	llmdBodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentEPP, route, action).Inc()
 }
 
 // RecordRequestSizes records the request sizes.
@@ -822,6 +831,17 @@ const (
 	// syncer that refuses writes shows under error.
 	CrossReplicaPublishOutcomeTimeout = "timeout"
 )
+
+// IsCrossReplicaPublishTimeout reports whether a publish error counts under
+// CrossReplicaPublishOutcomeTimeout: either a context deadline or a network
+// timeout from the syncer's client.
+func IsCrossReplicaPublishTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
 
 // InitCrossReplicaPublishMetrics creates every outcome series for a state key at
 // zero, so the first failed publish is an increment on an existing series that

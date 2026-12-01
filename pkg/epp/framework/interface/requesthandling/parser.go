@@ -108,6 +108,15 @@ type StreamUsageRequester interface {
 	RequestStreamUsage(requestPath string, payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool)
 }
 
+// SSEUsageSalvager is implemented by parsers that recover token usage from
+// a parser-specific field in an oversized SSE line.
+type SSEUsageSalvager interface {
+	// SSEUsageSalvage returns the top-level JSON field to scan in place of
+	// the default usage field and the decoder for its bounded object value.
+	// The decoder returns nil when the object does not report usable counts.
+	SSEUsageSalvage() (field string, decode func([]byte) *fwkrequest.Usage)
+}
+
 // Claims defines the matching criteria for a parser.
 type Claims struct {
 	Paths     []string         // path patterns this parser claims (e.g., "chat/completions")

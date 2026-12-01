@@ -442,10 +442,12 @@ func TestGenerateRequestHeaderResponse_HubForwardsInputControlHeaders(t *testing
 		metadata.FlowFairnessIDKey:            "tenant-a",
 		metadata.InferenceTTLHeaderKey:        "30s",
 		reqcommon.RevisionDecisionIDHeaderKey: "rev-7",
+		reqcommon.UnsanitizedBodyHeaderKey:    "true",
 		metadata.DestinationEndpointKey:       "1.1.1.1:666",
 	}
 	inputControl := []string{metadata.ObjectiveKey, metadata.FlowFairnessIDKey,
-		metadata.InferenceTTLHeaderKey, reqcommon.RevisionDecisionIDHeaderKey}
+		metadata.InferenceTTLHeaderKey, reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.UnsanitizedBodyHeaderKey}
 	mutate := func(forward bool, resolvedTenant string) (map[string]string, []string) {
 		server := &StreamingServer{}
 		server.SetForwardInputControlHeaders(forward)
@@ -679,6 +681,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 		routing.KVCacheSourceHeader,
 		routing.LegacyKVCacheSourceHeaders[0],
 		routing.LegacyKVCacheSourceHeaders[1],
+		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 		routing.EndpointPinHeader,
@@ -712,6 +715,30 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 				routing.LegacyPrefillEndpointHeader: "10.0.0.1:8000",
 			},
 			wantRemoved: []string{
+				routing.PrefillDataParallelRankHeader,
+				routing.EncoderEndpointsHeader,
+				routing.LegacyEncoderEndpointsHeader,
+				routing.DataParallelEndpointHeader,
+				routing.KVCachePrefillHeader,
+				routing.KVCacheSourceHeader,
+				routing.LegacyKVCacheSourceHeaders[0],
+				routing.LegacyKVCacheSourceHeaders[1],
+				routing.EndpointPinHeader,
+			},
+		},
+		{
+			name: "prefill rank is set with its prefill target",
+			headers: map[string]string{
+				routing.PrefillEndpointHeader:         "10.0.0.1:8000",
+				routing.LegacyPrefillEndpointHeader:   "10.0.0.1:8000",
+				routing.PrefillDataParallelRankHeader: "1",
+			},
+			wantSet: map[string]string{
+				routing.PrefillEndpointHeader:         "10.0.0.1:8000",
+				routing.LegacyPrefillEndpointHeader:   "10.0.0.1:8000",
+				routing.PrefillDataParallelRankHeader: "1",
+			},
+			wantRemoved: []string{
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
@@ -730,6 +757,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 			wantSet: map[string]string{routing.LegacyPrefillEndpointHeader: "10.0.0.1:8000"},
 			wantRemoved: []string{
 				routing.PrefillEndpointHeader,
+				routing.PrefillDataParallelRankHeader,
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,

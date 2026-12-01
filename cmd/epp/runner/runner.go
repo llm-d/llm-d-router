@@ -188,6 +188,9 @@ import (
 	"github.com/llm-d/llm-d-router/version"
 )
 
+// eppComponentName names the EPP in logs, tracing and the startup build message.
+const eppComponentName = "llm-d-epp"
+
 var (
 	setupLog = ctrl.Log.WithName("setup")
 
@@ -198,7 +201,7 @@ var (
 // NewRunner initializes a new EPP Runner and returns its pointer.
 func NewRunner() *Runner {
 	return &Runner{
-		eppExecutableName:    "GIE",
+		eppExecutableName:    eppComponentName,
 		requestControlConfig: requestcontrol.NewConfig(), // default requestcontrol config has empty plugin list
 		customCollectors:     []prometheus.Collector{},
 	}
@@ -259,7 +262,7 @@ func (r *Runner) WithCustomCollectors(collectors ...prometheus.Collector) *Runne
 func (r *Runner) Run(ctx context.Context) error {
 	// Setup a very basic logger in case command line argument parsing fails
 	// Request handlers log, so a stdout nobody reads must not stall them.
-	logutil.InitSetupLogging("llm-d-epp", logutil.NonBlockingStdout("llm-d-epp"))
+	logutil.InitSetupLogging(eppComponentName, logutil.NonBlockingStdout(eppComponentName))
 	defer logutil.Flush()
 
 	setupLog.Info(r.eppExecutableName+" build", "commit-sha", version.CommitSHA, "build-ref", version.BuildRef)
@@ -293,7 +296,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	tracing.InitTextMapPropagator()
 
 	if opts.Tracing {
-		shutdown, err := tracing.InitTracing(ctx, setupLog, "llm-d-epp")
+		shutdown, err := tracing.InitTracing(ctx, setupLog, eppComponentName)
 		if err != nil {
 			return fmt.Errorf("failed to init tracing %w", err)
 		}
@@ -580,7 +583,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, priorityBandControlPlane, requestEvictor := r.initAdmissionControl(servingCtx, opts, eppConfig, endpointCandidates)
+	endpointCandidates, admissionController, priorityBandControlPlane, requestEvictor := r.initAdmissionControl(servingCtx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
 
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
 	if requestEvictor != nil {
@@ -1022,6 +1025,7 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	r.requestControlConfig.WithPropagatePriority(cfg.PropagatePriority)
 	r.requestControlConfig.WithComposeFairnessIDs(cfg.ComposeFairnessIDs)
 	r.requestControlConfig.WithRequestStreamUsage(cfg.RequestStreamUsage)
+	r.requestControlConfig.WithBodyFieldsSanitizationPolicy(cfg.BodyFieldsSanitizationPolicy)
 	logger.Info("loaded configuration from file/text successfully")
 
 	return cfg, nil
@@ -1236,6 +1240,7 @@ func (r *Runner) initAdmissionControl(
 	opts *runserver.Options,
 	eppConfig *config.Config,
 	endpointCandidates contracts.EndpointCandidates,
+	crossReplicaScope string,
 ) (contracts.EndpointCandidates, requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
 	if !r.featureGates[flowcontrol.FeatureGate] {
 		setupLog.Info("Flow Control layer is disabled via the flowControl feature gate, using legacy admission control")
@@ -1253,7 +1258,9 @@ func (r *Runner) initAdmissionControl(
 		EndpointCandidates:  endpointCandidates,
 		UsageLimitPolicy:    eppConfig.FlowControlConfig.UsageLimitPolicy,
 		BandSelectionPolicy: eppConfig.FlowControlConfig.BandSelectionPolicy,
+		CrossReplica:        eppConfig.FlowControlConfig.CrossReplica,
 	}
+	deps.CrossReplica.Scope = crossReplicaScope
 
 	var requestEvictor *fceviction.RequestEvictor
 	if eppConfig.FlowControlConfig.Controller.EnableEviction {
@@ -1448,18 +1455,18 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// objective is not loaded gets Director.defaultPriority.
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
+	gknn := common.GKNN{
+		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
+	}
 	// Static bands from config apply at registry construction; --objectives-file
 	// bands are provisioned here, before the server starts serving.
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates)
+	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
 	provisionObjectiveBands(bandControlPlane, objectivePriorities)
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, poolName)
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
 	}
 
-	gknn := common.GKNN{
-		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
-	}
 	// nil control plane: file-discovery mode has no InferenceObjective reconciler to drive one.
 	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, runserver.NewControllerConfig(false),
 		ds, director, r.parserRegistry, eppConfig.SaturationDetector, nil)
