@@ -359,6 +359,9 @@ requestHandler:
   bodyFieldsSanitizationPolicy: trustCaller
 ```
 
+With a built-in config of the Helm charts, the chart value
+`router.epp.bodyFieldsSanitizationPolicy: trustCaller` writes this setting.
+
 Without this setting, the EPP drops the fields before the request reaches the worker.
 The EPP logs each drop, and `llm_d_epp_body_fields_sanitized_total` counts each drop on a
 text route. Passthrough requests carry `x-llm-d-unsanitized-body: true`, so EPP still
