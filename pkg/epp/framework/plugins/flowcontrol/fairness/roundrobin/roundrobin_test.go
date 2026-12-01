@@ -407,3 +407,45 @@ func TestRoundRobin_Pick_Concurrency(t *testing.T) {
 		})
 	}
 }
+
+func newBenchBand(policy *roundRobin, numQueues int) *fwkfcmocks.MockPriorityBandAccessor {
+	queues := make([]flowcontrol.FlowQueueAccessor, numQueues)
+	for i := range queues {
+		queues[i] = &fwkfcmocks.MockFlowQueueAccessor{
+			LenV:     1,
+			FlowKeyV: flowcontrol.FlowKey{ID: fmt.Sprintf("flow%03d", i)},
+		}
+	}
+	return newMockBand(policy.NewState(context.Background()), queues...)
+}
+
+// Pick runs on every dispatch cycle, so it must not allocate.
+func TestRoundRobin_Pick_DoesNotAllocate(t *testing.T) {
+	policy := newRoundRobin("")
+	ctx := context.Background()
+	for _, numQueues := range []int{0, 1, 8} {
+		band := newBenchBand(policy, numQueues)
+		allocs := testing.AllocsPerRun(100, func() {
+			if _, err := policy.Pick(ctx, band); err != nil {
+				t.Fatal(err)
+			}
+		})
+		assert.Zero(t, allocs, "Pick over %d queues must not allocate", numQueues)
+	}
+}
+
+func BenchmarkRoundRobin_Pick(b *testing.B) {
+	for _, numQueues := range []int{0, 1, 8, 64} {
+		b.Run(fmt.Sprintf("queues=%d", numQueues), func(b *testing.B) {
+			policy := newRoundRobin("")
+			ctx := context.Background()
+			band := newBenchBand(policy, numQueues)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := policy.Pick(ctx, band); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

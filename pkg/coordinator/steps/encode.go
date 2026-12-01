@@ -103,11 +103,6 @@ func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return nil
 	}
 
-	reqCtx.EncodeFanout = len(reqCtx.MultimodalEntries)
-
-	results := make([]map[string]any, len(reqCtx.MultimodalEntries))
-	responseHeaders := make([]http.Header, len(reqCtx.MultimodalEntries))
-
 	format := resolveFormat(s.useOpenAIFormat, reqCtx.OriginalPath)
 	var partsByMod map[reqcommon.Modality][]mediaPart
 	if format != reqcommon.APITypeVLLMGenerate || reqCtx.MMPayload != "" {
@@ -139,13 +134,30 @@ func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		bodies[i] = body
 	}
 
+	// A repeated non-empty hash needs one encoder response; empty hashes are independent.
+	requestIndices := make([]int, 0, len(reqCtx.MultimodalEntries))
+	seenHashes := make(map[string]struct{}, len(reqCtx.MultimodalEntries))
+	for i, entry := range reqCtx.MultimodalEntries {
+		if entry.Hash != "" {
+			if _, seen := seenHashes[entry.Hash]; seen {
+				continue
+			}
+			seenHashes[entry.Hash] = struct{}{}
+		}
+		requestIndices = append(requestIndices, i)
+	}
+
+	reqCtx.EncodeFanout = len(requestIndices)
+	results := make([]map[string]any, len(requestIndices))
+	responseHeaders := make([]http.Header, len(requestIndices))
+
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(s.maxParallel)
-	for i := range reqCtx.MultimodalEntries {
+	for resultIndex, entryIndex := range requestIndices {
 		g.Go(func() error {
-			result, headers, err := s.executeOne(gCtx, logger, reqCtx, i, bodies[i], format)
-			results[i] = result
-			responseHeaders[i] = headers
+			result, headers, err := s.executeOne(gCtx, logger, reqCtx, entryIndex, bodies[entryIndex], format)
+			results[resultIndex] = result
+			responseHeaders[resultIndex] = headers
 			return err
 		})
 	}
@@ -220,8 +232,8 @@ func (s *EncodeStep) executeOne(
 // buildEncodeTokenIDs builds the encode sub-request prompt: BOS plus the
 // entry's placeholder span as it sits in the full prompt, so the encoder
 // preprocesses the same token sequence the prefiller expands.
-func (s *EncodeStep) buildEncodeTokenIDs(fullTokenIDs []int, entry pipeline.MultimodalEntry) ([]int, error) {
-	bos := 1
+func (s *EncodeStep) buildEncodeTokenIDs(fullTokenIDs []uint32, entry pipeline.MultimodalEntry) ([]uint32, error) {
+	bos := uint32(1)
 	if len(fullTokenIDs) > 0 {
 		bos = fullTokenIDs[0]
 	}

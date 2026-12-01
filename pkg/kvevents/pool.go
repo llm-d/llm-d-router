@@ -19,20 +19,24 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"net"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"golang.org/x/sync/semaphore"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -43,6 +47,7 @@ import (
 const (
 	defaultEventSourceDeviceTier = kvcache.GPUTier
 	defaultPodSelector           = ""
+	defaultMaxConcurrentReplays  = 8
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -74,11 +79,17 @@ func isPrefixIndexableSpecKind(kind KVCacheSpecKind) bool {
 	}
 }
 
+// maxCacheKindLabelValues caps the distinct cache_kind label values. The kind
+// is read from the KV event payload, so it can be any byte string.
+const maxCacheKindLabelValues = 32
+
+var cacheKindLimiter = metricsutil.NewBoundedLabel(maxCacheKindLabelValues)
+
 func cacheKindLabel(kind KVCacheSpecKind) string {
 	if kind == "" {
 		return string(KVCacheSpecKindUnknown)
 	}
-	return string(kind)
+	return cacheKindLimiter.Bound(string(kind))
 }
 
 // engineBlockSize returns ev's declared block size. Events without one fall
@@ -196,6 +207,11 @@ type PodDiscoveryConfig struct {
 	// offset by rank like SocketPort. A subscriber loads the snapshot in place
 	// of a full replay. Disabled when not set (0 or negative).
 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
+	// MaxConcurrentReplays bounds the snapshot loads and replay requests in
+	// flight across the pool's subscribers. A snapshot's timeout starts once
+	// it holds a slot, so a load that waits for one does not fail.
+	// Default: 8.
+	MaxConcurrentReplays int `json:"maxConcurrentReplays,omitempty"`
 }
 
 // EffectiveReplayPort returns the replay socket port.
@@ -270,7 +286,11 @@ type Pool struct {
 	// Nil when Config.Tracing is unset, which is what startSpan tests to skip
 	// span construction on the default path.
 	tracer trace.Tracer
-	wg     sync.WaitGroup
+	// replayLimiter is shared by every subscriber of the pool, so a burst of
+	// joining pods does not load all of their snapshots or replays at once.
+	replayLimiter   *semaphore.Weighted
+	snapshotTimeout time.Duration
+	wg              sync.WaitGroup
 	// queueDepth mirrors the number of tasks queued across all shards. It is
 	// tracked incrementally rather than by summing queue.Len() so that the
 	// depth gauge stays O(1) on the enqueue/dequeue hot path.
@@ -303,16 +323,27 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 			"which the EPP subscribes to by default, or set kvEventsConfig.allowUntrustedPublishers", cfg.ZMQEndpoint)
 	}
 
+	maxConcurrentReplays := defaultMaxConcurrentReplays
+	if pd := cfg.PodDiscoveryConfig; pd != nil && pd.MaxConcurrentReplays != 0 {
+		if pd.MaxConcurrentReplays < 0 {
+			return nil, fmt.Errorf("kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays must not be negative, got %d",
+				pd.MaxConcurrentReplays)
+		}
+		maxConcurrentReplays = pd.MaxConcurrentReplays
+	}
+
 	p := &Pool{
-		queues:         make([]workqueue.TypedRateLimitingInterface[*RawMessage], cfg.Concurrency),
-		concurrency:    cfg.Concurrency,
-		index:          index,
-		tokenProcessor: tokenProcessor,
-		adapter:        adapter,
-		groupCatalog:   kvblock.NewGroupCatalog(),
-		cacheFormats:   kvblock.NewCacheFormatCatalog(),
-		dedup:          newEventDedupFilter(),
-		tracer:         newEventTracer(cfg.Tracing),
+		queues:          make([]workqueue.TypedRateLimitingInterface[*RawMessage], cfg.Concurrency),
+		concurrency:     cfg.Concurrency,
+		index:           index,
+		tokenProcessor:  tokenProcessor,
+		adapter:         adapter,
+		groupCatalog:    kvblock.NewGroupCatalog(),
+		cacheFormats:    kvblock.NewCacheFormatCatalog(),
+		dedup:           newEventDedupFilter(),
+		tracer:          newEventTracer(cfg.Tracing),
+		replayLimiter:   semaphore.NewWeighted(int64(maxConcurrentReplays)),
+		snapshotTimeout: snapshotTimeout,
 	}
 
 	for i := 0; i < p.concurrency; i++ {
@@ -501,6 +532,14 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	podID, modelName, batch, err := p.decode(ctx, msg)
 	if err != nil {
+		// Attribute decode drops to the subscriber's pod identifier, or "unknown"
+		// when unset, so CleanupSubscriber removes the series and untrusted
+		// wire topics do not mint unbounded labels.
+		dropPodID := msg.PodIdentifier
+		if dropPodID == "" {
+			dropPodID = "unknown"
+		}
+		metrics.EventsDropped.WithLabelValues(dropPodID, "decode_error").Inc()
 		if tracingActive {
 			span.SetStatus(codes.Error, err.Error())
 		}
@@ -510,6 +549,9 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	if msg.SourceEndpoint != "" {
 		podID = msg.SourceEndpoint
+	}
+	if !msg.replayed && batch.Timestamp > 0 {
+		observeProcessingLag(batch.Timestamp)
 	}
 	if tracingActive {
 		span.SetAttributes(
@@ -764,10 +806,20 @@ func (p *Pool) handleDeviceTierUpdate(
 	return true
 }
 
+func observeProcessingLag(timestamp float64) {
+	sec, nsec := math.Modf(timestamp)
+	eventTime := time.Unix(int64(sec), int64(nsec*float64(time.Second)))
+	lag := time.Since(eventTime).Seconds()
+	if lag < 0 {
+		lag = 0
+	}
+	metrics.EventsProcessingLag.Observe(lag)
+}
+
 // processEventBatch processes a batch of events using type switches.
 func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
-	debugLogger.V(logging.TRACE).Info("Processing event batch",
+	log.FromContext(ctx).V(logging.TRACE).Info("Processing event batch",
 		"podID", podIdentifier,
 		"modelName", modelName,
 		"eventCount", len(batch.Events))
@@ -782,8 +834,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			deviceTier := normalizeDeviceTier(ev.DeviceTier)
 
 			// Scope for reference-counting this store against duplicate removes.
-			// Mirrors the index eviction identity (pod, tier, group); DP rank is
-			// the sentinel until PR #370 makes the index DP-aware.
+			// Rank endpoints already include the rank in podIdentifier, so
+			// dataParallelRank stays noDataParallelRank.
 			storeScope := blockScope{
 				podIdentifier:    podIdentifier,
 				deviceTier:       deviceTier,
@@ -982,9 +1034,14 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			// Index.Add infers the engine->request mapping from the ratio of
-			// len(engineKeys) to len(requestKeys) (1:1, many:1, or 1:many).
+			// len(engineKeys) to len(requestKeys) (1:1, many:1, or 1:many), and
+			// needs the block sizes to place the canonical block boundaries.
 			engineKeys = coveredEngineKeys(ev, engineKeys, len(requestKeys), format.BlockSize)
-			if err := p.index.Add(ctx, engineKeys, requestKeys, podEntries); err != nil {
+			geometry := kvblock.EngineGeometry{
+				BlockSize:          engineBlockSize(ev),
+				CanonicalBlockSize: format.BlockSize,
+			}
+			if err := p.index.Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				continue
