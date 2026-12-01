@@ -40,6 +40,9 @@ import (
 )
 
 const (
+	// VllmGRPCParserType is the plugin type for the vllm.grpc.engine.VllmEngine parser.
+	//
+	// Deprecated: Use vllminference-parser (vllm.Inference) instead.
 	VllmGRPCParserType = "vllmgrpc-parser"
 
 	vllmGeneratePath = "vllm.grpc.engine.VllmEngine/Generate"
@@ -64,6 +67,9 @@ func NewVllmGRPCParser() *VllmGRPCParser {
 	}
 }
 
+// VllmGRPCParserPluginFactory constructs a VllmGRPCParser plugin instance.
+//
+// Deprecated: Use vllminference.VllmInferenceParserPluginFactory instead.
 func VllmGRPCParserPluginFactory(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	return NewVllmGRPCParser().WithName(name), nil
 }
