@@ -69,6 +69,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -1251,6 +1252,117 @@ func TestHandleResponseBodyAnthropicCacheReadAcrossChunks(t *testing.T) {
 				assert.Equal(t, tc.want, reqCtx.Usage)
 			})
 		}
+	}
+}
+
+// With sampling_params.n above 1 SGLang streams each sample under its own index
+// and reports only that sample's completion tokens on its final event, so the
+// samples must be summed across chunks rather than merged last-wins.
+func TestHandleResponseBodySGLangParallelSamplingAcrossChunks(t *testing.T) {
+	t.Parallel()
+
+	sse := func(index int, completion int, finished bool) string {
+		finish := "null"
+		if finished {
+			finish = `{"type":"stop"}`
+		}
+		return fmt.Sprintf(`data: {"text":"x","index":%d,"meta_info":{"prompt_tokens":10,"completion_tokens":%d,"cached_tokens":4,"finish_reason":%s}}`+"\n\n",
+			index, completion, finish)
+	}
+	grpcFrame := func(index uint32, completion uint64, finished bool) string {
+		meta := &sglangapiv1.GenerateMetaInfo{PromptTokens: 10, CompletionTokens: completion, CachedTokens: 4}
+		if finished {
+			meta.FinishReason = &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Length{
+				Length: &sglangapiv1.FinishLength{Length: proto.Uint64(completion)},
+			}}
+		}
+		framed, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{
+			Frame: &sglangapiv1.GenerateResponse{Text: "x", Index: proto.Uint32(index), MetaInfo: meta},
+		}})
+		require.NoError(t, err)
+		return string(framed)
+	}
+
+	tests := []struct {
+		name        string
+		parser      fwkrh.Parser
+		path        string
+		contentType string
+		chunks      []string
+		want        fwkrequest.Usage
+	}{
+		{
+			name:        "http samples finishing in separate chunks",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				sse(0, 1, false) + sse(1, 1, false),
+				sse(1, 5, true),
+				sse(0, 2, false),
+				sse(0, 3, true) + "data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 8, TotalTokens: 18,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+		{
+			name:        "http samples finishing in one chunk",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				sse(0, 1, false) + sse(1, 1, false) + sse(2, 1, false),
+				sse(2, 4, true) + sse(0, 3, true) + sse(1, 6, true) + "data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 13, TotalTokens: 23,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+		{
+			name:        "http single sample without index",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				`data: {"text":"he","meta_info":{"prompt_tokens":10,"completion_tokens":2,"finish_reason":null}}` + "\n\n",
+				`data: {"text":"hello","meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"stop"}}}` + "\n\n",
+				"data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+		},
+		{
+			name:        "grpc samples finishing in separate chunks",
+			parser:      sglanggrpc.NewSGLangGRPCParser(),
+			path:        sglangapiv1.SglangService_Generate_FullMethodName,
+			contentType: grpcframe.MediaType + "+proto",
+			chunks: []string{
+				grpcFrame(0, 1, false) + grpcFrame(1, 1, false),
+				grpcFrame(0, 3, true),
+				grpcFrame(1, 7, true),
+				"",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 10, TotalTokens: 20,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := &StreamingServer{
+				parserRegistry: NewParserRegistry([]fwkrh.Parser{tc.parser}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			reqCtx := &RequestContext{
+				Request:              &Request{Headers: map[string]string{":path": tc.path}},
+				Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				modelServerStreaming: true,
+			}
+			for i, chunk := range tc.chunks {
+				server.HandleResponseBody(t.Context(), reqCtx, []byte(chunk), i == len(tc.chunks)-1)
+			}
+			assert.Equal(t, tc.want, reqCtx.Usage)
+		})
 	}
 }
 

@@ -235,6 +235,10 @@ type RequestContext struct {
 	// disjointInput holds the input token buckets folded from the response chunks
 	// whose parser reports them separately; Usage.PromptTokens is their sum.
 	disjointInput fwkrh.DisjointInputTokens
+	// sampleCompletionTokens holds the completion tokens of each finished sample,
+	// keyed by sample index, for parsers that report SampleCompletionTokens;
+	// Usage.CompletionTokens is their sum.
+	sampleCompletionTokens map[int]int
 
 	// sseLineCarry is the partial last SSE line of the previous response chunk.
 	sseLineCarry      []byte
