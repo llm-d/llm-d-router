@@ -1601,3 +1601,28 @@ func TestInFlightLoadProducer_WarnsOnceOnMissingOutlenBucket(t *testing.T) {
 
 	require.Equal(t, 1, warnings, "missing-outlen-bucket warning must fire exactly once")
 }
+
+// TestCrossReplicaReadIncludesReservations verifies that the cross-replica
+// state's Read returns the same effective load (real counters plus
+// reservations) as the local dynamic attribute. With a cross-replica syncer
+// configured, the publisher overwrites the attribute key with a closure that
+// falls back to Read; if Read omitted reservations, every scorer on every
+// replica would read load without them and pick-time scoring would silently
+// no-op in HA deployments.
+func TestCrossReplicaReadIncludesReservations(t *testing.T) {
+	producer := newTestProducer(t)
+	endpoint := newStubSchedulingEndpoint("cross-replica-endpoint")
+	eid := endpoint.GetMetadata().ID.String()
+
+	endpoint.Put(producer.uncachedRequestTokensDk, &attrconcurrency.UncachedRequestTokens{Tokens: 1500})
+	producer.ReserveProfileResult(context.Background(), "req-cr", "default",
+		&fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{endpoint}})
+
+	spec := producer.CrossReplicaState()
+	require.NotNil(t, spec.Read)
+	load, ok := spec.Read(eid).(*attrconcurrency.InFlightLoad)
+	require.True(t, ok)
+	require.NotNil(t, load)
+	require.Equal(t, int64(1), load.Requests, "Read must include the reservation")
+	require.Equal(t, int64(1500), load.Tokens, "Read must include the reservation tokens")
+}

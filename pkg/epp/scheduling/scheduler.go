@@ -34,7 +34,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -63,6 +62,7 @@ func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 		profileHandler: config.profileHandler,
 		profiles:       config.profiles,
 		reservers:      config.reservers,
+		pickMu:         pickMu,
 	}
 }
 
@@ -74,7 +74,13 @@ type Scheduler struct {
 	// reserves its own pick inside Run, right after its picker returns; the
 	// scheduler reserves after Run only for other SchedulerProfile
 	// implementations.
-	reservers []fwkrh.EndpointReserver
+	reservers []fwksched.EndpointReserver
+	// pickMu is the mutex shared with the scheduler's SchedulerProfiles.
+	// Reservations made outside a profile's own pick critical section (the
+	// scheduler-level loop below) also take it, so a request re-scoring the
+	// live load inside pickWithLiveLoad cannot miss a reservation that a
+	// profile without pick-time scorers is about to write.
+	pickMu *sync.Mutex
 }
 
 // Schedule finds the target pod based on metrics and the requested lora adapter.
@@ -142,9 +148,17 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 				// (ProcessResults, logging) must not delay its visibility to
 				// concurrently-scheduled requests.
 				if !reservesInRun(profile) {
+					// Under the shared pick mutex: a concurrent request in
+					// another profile's pickWithLiveLoad must not re-score
+					// the live load before this reservation lands, or the
+					// burst race this PR closes would reopen across
+					// profiles (e.g. a prefill/decode pair where only one
+					// side opts into pick-time scoring).
+					s.pickMu.Lock()
 					for _, r := range s.reservers {
 						r.ReserveProfileResult(ctx, request.RequestID, name, profileRunResult)
 					}
+					s.pickMu.Unlock()
 				}
 				if verboseEnabled {
 					loggerVerbose.Info("Completed running scheduler profile successfully", "profile", name)

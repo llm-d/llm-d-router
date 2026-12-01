@@ -66,6 +66,7 @@ import (
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrgpu "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/gpu"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
@@ -1501,12 +1502,21 @@ func toRawMap(cfg *configapiv1.EndpointPickerConfig) map[string]any {
 }
 
 // endpointReservers returns the EndpointReserver implementations among the
-// scheduling-phase data producers, so the scheduler can reserve picked
-// endpoints for each request.
-func endpointReservers(cfg *requestcontrol.Config) []fwkrh.EndpointReserver {
-	var reservers []fwkrh.EndpointReserver
+// data producers of both phases, so the scheduler can reserve picked
+// endpoints for each request. Both lists are scanned because
+// ApplyDataProducerPhases moves a producer configured under
+// requestHandler.dataProducers out of the scheduling list; an
+// inflight-load-producer placed there still implements EndpointReserver,
+// and silently skipping it would disable reserve-at-pick with no error.
+func endpointReservers(cfg *requestcontrol.Config) []fwksched.EndpointReserver {
+	var reservers []fwksched.EndpointReserver
 	for _, plugin := range cfg.SchedulingDataProducers() {
-		if r, ok := plugin.(fwkrh.EndpointReserver); ok {
+		if r, ok := plugin.(fwksched.EndpointReserver); ok {
+			reservers = append(reservers, r)
+		}
+	}
+	for _, plugin := range cfg.RequestHandlingDataProducers() {
+		if r, ok := plugin.(fwksched.EndpointReserver); ok {
 			reservers = append(reservers, r)
 		}
 	}

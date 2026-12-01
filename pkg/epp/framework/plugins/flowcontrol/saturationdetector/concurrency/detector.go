@@ -181,8 +181,11 @@ func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 // reflected in the pool signal.
 //
 // The inflight counts are read from the InFlightLoad attribute, which the
-// InFlightLoadProducer increments at dispatch and decrements on request
-// completion, so the signal already reflects completions with no scrape lag.
+// InFlightLoadProducer increments at dispatch (and, since reserve-at-pick,
+// already at scheduling time through per-endpoint reservations) and
+// decrements on request completion, so the signal already reflects
+// completions with no scrape lag. Scheduled-but-not-dispatched requests
+// therefore count toward this saturation signal.
 func (d *detector) Saturation(_ context.Context, endpoints []datalayer.Endpoint) float64 {
 	if len(endpoints) == 0 {
 		return 1.0

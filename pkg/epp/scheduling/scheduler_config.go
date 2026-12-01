@@ -19,8 +19,6 @@ package scheduling
 
 import (
 	"fmt"
-
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
@@ -39,12 +37,12 @@ type SchedulerConfig struct {
 	// reservers are consulted after each profile run to reserve the picked
 	// endpoint for the request, so concurrently-scheduled requests observe
 	// each pick immediately. Wired at construction; empty means no reserving.
-	reservers []fwkrh.EndpointReserver
+	reservers []fwksched.EndpointReserver
 }
 
 // WithReservers sets the EndpointReserver implementations the scheduler
 // consults after each profile run.
-func (c *SchedulerConfig) WithReservers(reservers []fwkrh.EndpointReserver) *SchedulerConfig {
+func (c *SchedulerConfig) WithReservers(reservers []fwksched.EndpointReserver) *SchedulerConfig {
 	c.reservers = reservers
 	return c
 }

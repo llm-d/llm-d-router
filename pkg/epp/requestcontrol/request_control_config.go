@@ -141,6 +141,12 @@ func (c *Config) WithDataProducerPlugins(plugins ...fwkrh.DataProducer) *Config 
 	return c
 }
 
+// RequestHandlingDataProducers returns the DataProducer plugins that run in
+// the request-handling phase, ordered by configuration.
+func (c *Config) RequestHandlingDataProducers() []fwkrh.DataProducer {
+	return c.requestHandlingDataProducers
+}
+
 // WithRequestHandlingDataProducers sets the given plugins as the DataProducer
 // plugins that run in fwkrh.DataProducerPhaseRequestHandling.
 func (c *Config) WithRequestHandlingDataProducers(plugins ...fwkrh.DataProducer) *Config {

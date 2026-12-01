@@ -36,7 +36,6 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -65,7 +64,7 @@ type SchedulerProfile struct {
 	// reservers reserve the endpoint the picker selects, under
 	// reservationName, as soon as the picker returns. Bound by
 	// NewSchedulerWithConfig; empty means no reserving.
-	reservers       []fwkrh.EndpointReserver
+	reservers       []fwksched.EndpointReserver
 	reservationName string
 	// bound records that NewSchedulerWithConfig bound the profile, so the
 	// scheduler leaves reserving its picks to the profile.
@@ -80,7 +79,7 @@ type SchedulerProfile struct {
 // bindReservations makes the profile reserve every pick through reservers
 // under the profile name the scheduler knows it by, and run its pick-time
 // critical section under pickMu.
-func (p *SchedulerProfile) bindReservations(name string, reservers []fwkrh.EndpointReserver, pickMu *sync.Mutex) {
+func (p *SchedulerProfile) bindReservations(name string, reservers []fwksched.EndpointReserver, pickMu *sync.Mutex) {
 	p.reservationName = name
 	p.reservers = reservers
 	p.pickMu = pickMu
@@ -185,35 +184,30 @@ func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceR
 	}
 
 	result := p.runPickerPlugin(ctx, request, weightedScorePerEndpoint)
+	// Under the pick mutex even without pick-time scorers, so a concurrent
+	// request in another profile's pickWithLiveLoad cannot re-score before
+	// this reservation lands (the burst race would otherwise reopen across
+	// profiles in mixed configurations).
+	p.pickMu.Lock()
 	p.reserve(ctx, request, result)
+	p.pickMu.Unlock()
 
 	return result, nil
 }
 
 // pickWithLiveLoad runs the pick-time scorers, the picker and the reservation
-// of the picked endpoint as one critical section.
-//
-// Requests are scheduled concurrently, one goroutine each. A load scorer that
-// runs with the other scorers reads the in-flight load as it was when the
-// request started scoring; endpoints that concurrent requests pick and reserve
-// between that read and this request's own pick are invisible to it, so a
-// burst converges on whichever endpoint looked least loaded. Reserving earlier
-// cannot close that gap, because the stale read has already happened. Here the
-// load is read only after every earlier pick has been reserved, and this
-// request's reservation lands before the next request reads it, so the burst
-// is placed exactly as if its requests had been scheduled one at a time.
-//
-// The critical section holds only the pick-time scorers, the picker and the
-// reservation; filters and the other scorers run concurrently before it.
+// of the picked endpoint as one critical section: the load is read only after
+// every earlier pick has been reserved, and this request's reservation lands
+// before the next request reads it, so a concurrent burst is placed exactly
+// as if its requests had been scheduled one at a time (see PickTimeScorer for
+// the full rationale). The critical section holds only the pick-time scorers,
+// the picker and the reservation; filters and the other scorers run
+// concurrently before it.
 func (p *SchedulerProfile) pickWithLiveLoad(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 	weightedScorePerEndpoint map[fwksched.Endpoint]float64,
 ) *fwksched.ProfileRunResult {
-	pickMu := p.pickMu
-	if pickMu == nil {
-		pickMu = &unboundPickMu
-	}
-	pickMu.Lock()
-	defer pickMu.Unlock()
+	p.pickMu.Lock()
+	defer p.pickMu.Unlock()
 
 	p.addScores(ctx, request, endpoints, weightedScorePerEndpoint, true)
 	result := p.runPickerPlugin(ctx, request, weightedScorePerEndpoint)
@@ -221,10 +215,6 @@ func (p *SchedulerProfile) pickWithLiveLoad(ctx context.Context, request *fwksch
 
 	return result
 }
-
-// unboundPickMu guards the pick-time critical section of a profile that was
-// not constructed through NewSchedulerProfile.
-var unboundPickMu sync.Mutex
 
 // hasPickTimeScorers reports whether any of the profile's scorers runs at
 // pick time.
@@ -322,18 +312,6 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksch
 	return weightedScorePerEndpoint
 }
 
-// numScorers returns how many of the profile's scorers run at pick time
-// (atPick true) or with the other scorers (atPick false).
-func (p *SchedulerProfile) numScorers(atPick bool) int {
-	n := 0
-	for _, scorer := range p.scorers {
-		if scorer.scoresAtPick() == atPick {
-			n++
-		}
-	}
-	return n
-}
-
 // addScores runs the scorers of one phase, the pick-time scorers when atPick
 // is true and the other scorers otherwise, and adds their weighted scores to
 // weightedScorePerEndpoint.
@@ -376,8 +354,13 @@ func (p *SchedulerProfile) addScores(ctx context.Context, request *fwksched.Infe
 	// stays allocation-free, matching the rest of this package.
 	tracingActive := span.IsRecording()
 	if tracingActive {
+		// Report the configured scorer count on both phases' spans (with a
+		// pick-time scorer configured, addScores runs twice and each span
+		// would otherwise report only its own phase's count, and the
+		// attribute's documented meaning - the number of scorers configured
+		// in the profile - would silently change between the two spans).
 		span.SetAttributes(
-			semconv.LLMDEPPScorerCount(p.numScorers(atPick)),
+			semconv.LLMDEPPScorerCount(len(p.scorers)),
 			semconv.LLMDEPPScoringCandidateEndpoints(len(endpoints)),
 		)
 		span.SetAttributes(requestSpanAttributes(request)...)

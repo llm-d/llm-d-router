@@ -32,9 +32,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -46,29 +46,15 @@ import (
 )
 
 // fakeHandle satisfies fwkplugin.Handle for factory construction.
-type fakeHandle struct{}
-
-func (fakeHandle) Context() context.Context                            { return context.Background() }
-func (fakeHandle) Plugin(string) fwkplugin.Plugin                      { return nil }
-func (fakeHandle) AddPlugin(string, fwkplugin.Plugin)                  {}
-func (fakeHandle) GetAllPlugins() []fwkplugin.Plugin                   { return nil }
-func (fakeHandle) GetAllPluginsWithNames() map[string]fwkplugin.Plugin { return nil }
-func (fakeHandle) PodList() []k8stypes.NamespacedName                  { return nil }
-func (fakeHandle) Metrics() fwkplugin.MetricsRecorder                  { return prometheus.DefaultRegisterer }
-func (fakeHandle) CrossReplicaSyncer() fwkplugin.Plugin                { return nil }
-func (fakeHandle) SetCrossReplicaSyncer(fwkplugin.Plugin)              {}
-func (fakeHandle) RefreshMetricsInterval() time.Duration               { return 0 }
-func (fakeHandle) SchedulingProfileNames() sets.Set[string]            { return nil }
-
 const (
-	producerName = "inflight-load-producer"
 	numEndpoints = 4
 	burstSize    = 64
 )
 
 func newProducer(t testing.TB) *inflightload.InFlightLoadProducer {
 	t.Helper()
-	pl, err := inflightload.InFlightLoadProducerFactory(producerName, nil, fakeHandle{})
+	pl, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, nil,
+		testutils.NewTestHandle(testutils.NewTestContext(t.(*testing.T))))
 	if err != nil {
 		t.Fatalf("producer factory: %v", err)
 	}
@@ -96,12 +82,12 @@ func newRig(t testing.TB) (*inflightload.InFlightLoadProducer, fwksched.Scorer, 
 		eps[i] = fwksched.NewEndpoint(srv.GetMetadata(), srv.GetMetrics(), srv.GetAttributes())
 	}
 
-	cfg, _ := json.Marshal(map[string]any{"inFlightLoadProducerName": producerName})
-	spl, err := tokenload.TokenLoadScorerFactory("token-load-scorer", json.NewDecoder(bytes.NewReader(cfg)), fakeHandle{})
+	cfg, _ := json.Marshal(map[string]any{"inFlightLoadProducerName": inflightload.InFlightLoadProducerType})
+	spl, err := tokenload.TokenLoadScorerFactory("token-load-scorer", json.NewDecoder(bytes.NewReader(cfg)), testutils.NewTestHandle(context.Background()))
 	if err != nil {
 		t.Fatalf("scorer factory: %v", err)
 	}
-	uncachedKey := concurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(producerName)
+	uncachedKey := concurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(inflightload.InFlightLoadProducerType)
 	return prod, spl.(fwksched.Scorer), eps, uncachedKey
 }
 
@@ -247,9 +233,15 @@ func dumpReservations(t *testing.T, prod *inflightload.InFlightLoadProducer) dum
 // and the real in-flight counters carry the load.
 func TestReserveConvertsAtPreRequest(t *testing.T) {
 	ctx := context.Background()
-	prod, _, eps, _ := newRig(t)
+	prod, _, eps, uncachedKey := newRig(t)
 	ep := eps[0]
 	eid := ep.GetMetadata().ID.String()
+
+	// The Produce phase records the request's uncached-token estimate on
+	// the endpoint; the reservation must carry it and the conversion must
+	// land it on the real token counter.
+	const tokenEstimate = int64(1500)
+	ep.Put(uncachedKey, &concurrency.UncachedRequestTokens{Tokens: tokenEstimate})
 
 	result := &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{ep}}
 	prod.ReserveProfileResult(ctx, "req-convert", "default", result)
@@ -258,13 +250,57 @@ func TestReserveConvertsAtPreRequest(t *testing.T) {
 		t.Errorf("real counter should be 0 before PreRequest, got %d", got)
 	}
 
-	req := &fwksched.InferenceRequest{RequestID: "req-convert", SchedulingResult: &fwksched.SchedulingResult{ProfileResults: map[string]*fwksched.ProfileRunResult{"default": result}}}
+	req := &fwksched.InferenceRequest{
+		RequestID: "req-convert",
+		// The parser-derived tokenization the estimator reads: one prompt
+		// of tokenEstimate tokens, so PreRequest charges the same amount
+		// the reservation carried.
+		Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{make([]uint32, tokenEstimate)}),
+		},
+		SchedulingResult: &fwksched.SchedulingResult{ProfileResults: map[string]*fwksched.ProfileRunResult{"default": result}},
+	}
 	if err := prod.PreRequest(ctx, req, req.SchedulingResult); err != nil {
 		t.Fatalf("PreRequest: %v", err)
 	}
 	if got := prod.GetRequests(eid); got != 1 {
 		t.Errorf("real counter should be 1 after PreRequest, got %d", got)
 	}
+	state := dumpReservations(t, prod)
+	for _, e := range state.Endpoints {
+		if e.Endpoint != eid {
+			continue
+		}
+		if e.Tokens != tokenEstimate {
+			t.Errorf("real tokens after PreRequest: want %d, got %d", tokenEstimate, e.Tokens)
+		}
+		if e.Reservations != 0 {
+			t.Errorf("reservations after PreRequest: want 0 (converted), got %d", e.Reservations)
+		}
+	}
+	// The effective load the scorers read (real + reservation tokens) must
+	// be exactly the estimate: a stranded reservation token rollback would
+	// double-count it here.
+	if load := inFlightLoadOf(t, ep, inflightload.InFlightLoadProducerType); load.Tokens != tokenEstimate {
+		t.Errorf("effective load tokens after PreRequest: want %d, got %d", tokenEstimate, load.Tokens)
+	}
+}
+
+// inFlightLoadOf reads the producer's live InFlightLoad attribute from the
+// endpoint - the same value every scorer reads (real counters plus
+// reservations).
+func inFlightLoadOf(t *testing.T, ep fwksched.Endpoint, producer string) *concurrency.InFlightLoad {
+	t.Helper()
+	key := concurrency.InFlightLoadDataKey.WithNonEmptyProducerName(producer)
+	raw, ok := ep.Get(key)
+	if !ok {
+		t.Fatalf("InFlightLoad attribute missing on endpoint")
+	}
+	load, ok := raw.(*concurrency.InFlightLoad)
+	if !ok || load == nil {
+		t.Fatalf("InFlightLoad attribute has unexpected type %T", raw)
+	}
+	return load
 }
 
 // TestPreRequestDoesNotReleaseForeignReservation verifies that a request
@@ -311,9 +347,12 @@ func TestPreRequestDoesNotReleaseForeignReservation(t *testing.T) {
 // plugin state is reclaimed.
 func TestAbandonedReservationReclaimed(t *testing.T) {
 	ctx := context.Background()
-	prod, _, eps, _ := newRig(t)
+	prod, _, eps, uncachedKey := newRig(t)
 	ep := eps[0]
 	eid := ep.GetMetadata().ID.String()
+
+	const tokenEstimate = int64(1500)
+	ep.Put(uncachedKey, &concurrency.UncachedRequestTokens{Tokens: tokenEstimate})
 
 	result := &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{ep}}
 	prod.ReserveProfileResult(ctx, "req-abandoned", "default", result)
@@ -331,9 +370,21 @@ func TestAbandonedReservationReclaimed(t *testing.T) {
 
 	state = dumpReservations(t, prod)
 	for _, e := range state.Endpoints {
-		if e.Endpoint == eid && e.Reservations != 0 {
+		if e.Endpoint != eid {
+			continue
+		}
+		if e.Reservations != 0 {
 			t.Errorf("reservations after reclaim: want 0, got %d", e.Reservations)
 		}
+		if e.Tokens != 0 {
+			t.Errorf("tokens after reclaim: want 0 (reservation rolled back), got %d", e.Tokens)
+		}
+	}
+	// The effective load must be fully zero: a stranded reservation-token
+	// rollback would leave it at the estimate.
+	if load := inFlightLoadOf(t, ep, inflightload.InFlightLoadProducerType); load.Tokens != 0 || load.Requests != 0 {
+		t.Errorf("effective load after reclaim: want 0/0, got tokens=%d requests=%d",
+			load.Tokens, load.Requests)
 	}
 }
 

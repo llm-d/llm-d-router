@@ -26,8 +26,6 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
@@ -43,7 +41,7 @@ func (r *recordingReserver) ReserveProfileResult(_ context.Context, requestID, p
 	r.calls = append(r.calls, requestID+"/"+profileName)
 }
 
-var _ fwkrh.EndpointReserver = (*recordingReserver)(nil)
+var _ fwksched.EndpointReserver = (*recordingReserver)(nil)
 
 func TestSchedulerReservesAfterProfileRun(t *testing.T) {
 	ctx := context.Background()
@@ -62,7 +60,7 @@ func TestSchedulerReservesAfterProfileRun(t *testing.T) {
 
 	cfg := scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
 		"default": profile,
-	}).WithReservers([]fwkrh.EndpointReserver{reserver})
+	}).WithReservers([]fwksched.EndpointReserver{reserver})
 
 	sched := scheduling.NewSchedulerWithConfig(cfg)
 
@@ -109,6 +107,3 @@ func TestSchedulerNoReserverIsNoOp(t *testing.T) {
 		t.Fatal("expected a scheduling result")
 	}
 }
-
-// Verify the config setter compiles and returns the same config.
-var _ = fwkplugin.TypedName{} // keep the import used if the others change

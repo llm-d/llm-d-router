@@ -42,11 +42,10 @@ type Config struct {
 	QueueThresholdTokens     int64  `json:"queueThresholdTokens"`
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 	// ScoreAtPick runs the scorer at pick time, inside the scheduler
-	// profile's pick critical section, so that each request is scored
-	// against the in-flight load including every endpoint reserved by the
-	// requests picked before it. This keeps a burst of concurrently
-	// scheduled requests from converging on the endpoint that looked least
-	// loaded when they started scoring. Default: false.
+	// profile's pick critical section, so each request is scored against
+	// the in-flight load including every reservation made by the requests
+	// picked before it (see fwksched.PickTimeScorer for the full
+	// rationale). Default: false.
 	ScoreAtPick bool `json:"scoreAtPick,omitempty"`
 }
 

@@ -21,6 +21,18 @@ The producer hooks three lifecycle phases:
 - **PreRequest**: Increments counters when a request is dispatched to an endpoint.
 - **ResponseBody**: Decrements counters when a response completes or the request is aborted.
 
+In addition, whenever this producer is configured the scheduler **reserves
+each pick at scheduling time** (not only at dispatch): a scheduled-but-not-yet-dispatched
+request is counted in a per-endpoint reservation tracker, and the
+`InFlightLoad` attribute every consumer reads reports real counters plus
+reservations. Consumers therefore see scheduled requests slightly earlier
+than before. This affects every reader of the attribute: the load-based
+scorers, the utilization scheduling filter's active-requests conditions,
+and the flow-control saturation detectors - scheduled-but-not-dispatched
+requests now count toward filtering and shedding thresholds. Reservations
+are converted into the real counters at PreRequest and rolled back when a
+request is abandoned before dispatch.
+
 Endpoint departure events (pod removed from the pool) are handled via the `EndpointExtractor` interface to clean up stale counters.
 
 ## Parameters

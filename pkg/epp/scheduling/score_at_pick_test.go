@@ -16,11 +16,10 @@ limitations under the License.
 
 package scheduling_test
 
-// Tests for pick-time scoring. A scorer that opts into
-// fwksched.PickTimeScorer runs inside the scheduler profile's pick critical
-// section, together with the picker and the reservation of the picked
-// endpoint, so a burst of concurrently scheduled requests is placed exactly
-// as if its requests had been scheduled one at a time.
+// Tests for pick-time scoring (fwksched.PickTimeScorer): opted-in scorers
+// run inside the scheduler profile's pick critical section, so a
+// concurrently scheduled burst is placed exactly as if its requests had
+// been scheduled one at a time.
 //
 // The tests drive the real scheduler (Scheduler.Schedule) with the real
 // inflight-load-producer, token-load-scorer and max-score-picker. Each
@@ -44,11 +43,11 @@ import (
 	"testing"
 	"time"
 
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
@@ -116,10 +115,10 @@ func newPickTimeRig(t testing.TB, scoreAtPick bool, barrier *barrierScorer, prel
 	prod, _, shared, uncachedKey := newRig(t)
 
 	cfg, _ := json.Marshal(map[string]any{
-		"inFlightLoadProducerName": producerName,
+		"inFlightLoadProducerName": inflightload.InFlightLoadProducerType,
 		"scoreAtPick":              scoreAtPick,
 	})
-	plugin, err := tokenload.TokenLoadScorerFactory("token-load-scorer", json.NewDecoder(bytes.NewReader(cfg)), fakeHandle{})
+	plugin, err := tokenload.TokenLoadScorerFactory("token-load-scorer", json.NewDecoder(bytes.NewReader(cfg)), testutils.NewTestHandle(context.Background()))
 	if err != nil {
 		t.Fatalf("scorer factory: %v", err)
 	}
@@ -131,13 +130,13 @@ func newPickTimeRig(t testing.TB, scoreAtPick bool, barrier *barrierScorer, prel
 		WithPicker(maxscore.NewMaxScorePicker(1))
 	sched := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(single.NewSingleProfileHandler(),
 		map[string]fwksched.SchedulerProfile{pickTimeProfile: profile}).
-		WithReservers([]fwkrh.EndpointReserver{prod}))
+		WithReservers([]fwksched.EndpointReserver{prod}))
 
 	rig := &pickTimeRig{
 		prod:        prod,
 		shared:      shared,
 		uncachedKey: uncachedKey,
-		inFlightKey: concurrency.InFlightLoadDataKey.WithNonEmptyProducerName(producerName),
+		inFlightKey: concurrency.InFlightLoadDataKey.WithNonEmptyProducerName(inflightload.InFlightLoadProducerType),
 		sched:       sched,
 	}
 	ctx := context.Background()
@@ -349,7 +348,7 @@ func TestReservesOncePerProfileRun(t *testing.T) {
 			reserver := &recordingReserver{}
 			sched := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(single.NewSingleProfileHandler(),
 				map[string]fwksched.SchedulerProfile{"p1": tc.profile}).
-				WithReservers([]fwkrh.EndpointReserver{reserver}))
+				WithReservers([]fwksched.EndpointReserver{reserver}))
 			if _, err := sched.Schedule(context.Background(), &fwksched.InferenceRequest{RequestID: "r1"},
 				[]fwksched.Endpoint{endpoint}); err != nil {
 				t.Fatalf("Schedule: %v", err)

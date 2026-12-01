@@ -126,7 +126,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 }
 
 var (
-	_ fwkrh.EndpointReserver            = &InFlightLoadProducer{}
+	_ fwksched.EndpointReserver         = &InFlightLoadProducer{}
 	_ fwkrh.RequestAbandoned            = &InFlightLoadProducer{}
 	_ fwkrh.PreRequest                  = &InFlightLoadProducer{}
 	_ fwkrh.ResponseBodyProcessor       = &InFlightLoadProducer{}
@@ -331,6 +331,11 @@ func (p *InFlightLoadProducer) RegisterDependencies(r datalayer.Registrar) error
 }
 
 // CrossReplicaState declares the cross-EPP state this plugin contributes.
+// Read returns the same effective load the local dynamic attribute computes
+// (real counters plus pick-time reservations), so a replica whose attribute
+// was overwritten by the cross-replica publisher still exposes reservations
+// to its scorers, and reservations propagate to remote replicas through the
+// syncer with the same eventual-consistency slack as the real counters.
 func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 	return datalayer.CrossReplicaSpec{
 		StateKey:     datalayer.StateKey("inflight:" + p.typedName.Name),
@@ -338,8 +343,8 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		SyncDisabled: !p.syncCrossReplicaState,
 		Read: func(endpointID string) datalayer.Cloneable {
 			return &attrconcurrency.InFlightLoad{
-				Requests: p.requestTracker.get(endpointID),
-				Tokens:   p.tokenTracker.get(endpointID),
+				Requests: p.GetRequests(endpointID) + p.reservationTracker.get(endpointID),
+				Tokens:   p.GetTokens(endpointID) + p.reservationTokenTracker.get(endpointID),
 			}
 		},
 		Aggregate: func(values []any) any {
@@ -843,7 +848,7 @@ func (e *reservationEntry) OnEvicted(_ string, _ fwkplugin.StateKey) {
 	}
 }
 
-// ReserveProfileResult implements fwkrh.EndpointReserver: the scheduler
+// ReserveProfileResult implements fwksched.EndpointReserver: the scheduler
 // calls it immediately after a profile's picker has selected an endpoint,
 // so concurrent scheduling cycles see this request's pick immediately. The
 // primary target is reserved under the request's plugin state and converted
@@ -870,6 +875,15 @@ func (p *InFlightLoadProducer) ReserveProfileResult(ctx context.Context, request
 			tokens = ut.Tokens
 		}
 	}
+
+	// Roll back any displaced reservation for the same request, endpoint
+	// and profile before writing the new one: PluginState.Write does not
+	// fire OnEvicted on a displaced value, so a repeated reservation (which
+	// an out-of-tree profile handler can issue through Schedule's Pick
+	// loop) would otherwise strand the old entry's counter increments and
+	// permanently depress this endpoint's score. Deleting first makes the
+	// reserve idempotent.
+	p.PluginState.DeleteKey(requestID, fwkplugin.StateKey(reservationKey(eid, profileName)))
 
 	requestCtr := p.reservationTracker.inc(eid)
 	tokenCtr := p.reservationTokenTracker.add(eid, tokens)
@@ -900,9 +914,7 @@ func reservationKey(endpointID, profileName string) string {
 //     the first error, so this producer's PreRequest may already have
 //     converted the reservation into real in-flight counters. Deleting the
 //     request's state then rolls those back too, which is correct: the
-//     request is never forwarded. (Before RequestAbandoned existed, these
-//     counters stayed elevated until the request's context ended and the
-//     janitor reaped the entries.)
+//     request is never forwarded.
 func (p *InFlightLoadProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
 	if request == nil || request.RequestID == "" || p.PluginState == nil {
 		return
