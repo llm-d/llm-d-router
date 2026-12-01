@@ -19,18 +19,23 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -38,6 +43,8 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -53,7 +60,11 @@ const (
 	// lockstepTimeout bounds a wait for a response that must already be on its way.
 	// It only turns a missing response into a failure instead of a hang.
 	lockstepTimeout = 5 * time.Second
+	// lockstepProgress is how often a pending wait logs what it is waiting for.
+	lockstepProgress = time.Second
 )
+
+var errBodySend = errors.New("body send failed")
 
 // lifecycleDirector keeps the parsed body for scheduling, as the Director does.
 // It counts terminal response calls and writes dynamic metadata on them.
@@ -61,11 +72,15 @@ type lifecycleDirector struct {
 	mockDirector
 	incomingModel string
 	targetModel   string
+	// terminalDelay is how long the terminal response call takes.
+	terminalDelay time.Duration
 
 	mu            sync.Mutex
 	terminalCalls int
 	causes        []fwkrh.TerminationCause
 	usage         fwkrequest.Usage
+	firstByte     time.Time
+	completed     time.Time
 }
 
 func (d *lifecycleDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
@@ -86,9 +101,12 @@ func (d *lifecycleDirector) HandleResponseBody(_ context.Context, reqCtx *Reques
 	d.terminalCalls++
 	d.causes = append(d.causes, reqCtx.TerminationCause)
 	d.usage = reqCtx.Usage
+	d.firstByte = reqCtx.FirstTokenTimestamp()
+	d.completed = reqCtx.ResponseCompleteTimestamp()
 	reqCtx.Response.DynamicMetadata = &structpb.Struct{Fields: map[string]*structpb.Value{
 		finalMetadataKey: structpb.NewNumberValue(float64(d.terminalCalls)),
 	}}
+	time.Sleep(d.terminalDelay)
 	return reqCtx
 }
 
@@ -98,12 +116,21 @@ func (d *lifecycleDirector) terminal() (int, []fwkrh.TerminationCause, fwkreques
 	return d.terminalCalls, append([]fwkrh.TerminationCause(nil), d.causes...), d.usage
 }
 
+// timestamps returns the first-byte and completion timestamps the terminal response call saw.
+func (d *lifecycleDirector) timestamps() (firstByte, completed time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.firstByte, d.completed
+}
+
 // pacedProcessServer hands Process the messages the test feeds it and passes on each response Process sends.
 type pacedProcessServer struct {
 	mockProcessServer
 	ctx context.Context
 	in  chan *extProcPb.ProcessingRequest
 	out chan *extProcPb.ProcessingResponse
+	// failBodySends makes every response body Send fail, as when the proxy is gone.
+	failBodySends bool
 }
 
 func newPacedProcessServer(ctx context.Context) *pacedProcessServer {
@@ -128,6 +155,9 @@ func (m *pacedProcessServer) Recv() (*extProcPb.ProcessingRequest, error) {
 }
 
 func (m *pacedProcessServer) Send(resp *extProcPb.ProcessingResponse) error {
+	if m.failBodySends && resp.GetResponseBody() != nil {
+		return errBodySend
+	}
 	select {
 	case m.out <- resp:
 		return nil
@@ -140,22 +170,37 @@ func (m *pacedProcessServer) Context() context.Context { return m.ctx }
 
 func (m *pacedProcessServer) feed(t *testing.T, req *extProcPb.ProcessingRequest) {
 	t.Helper()
-	select {
-	case m.in <- req:
-	case <-time.After(lockstepTimeout):
-		t.Fatal("Process stopped reading the stream")
+	progress := time.NewTicker(lockstepProgress)
+	defer progress.Stop()
+	deadline := time.After(lockstepTimeout)
+	for {
+		select {
+		case m.in <- req:
+			return
+		case <-progress.C:
+			t.Log("still waiting for Process to read the next stream message")
+		case <-deadline:
+			t.Fatal("Process stopped reading the stream")
+		}
 	}
 }
 
 // next returns the next response Process sends, failing the test when none arrives.
 func (m *pacedProcessServer) next(t *testing.T, waitingFor string) *extProcPb.ProcessingResponse {
 	t.Helper()
-	select {
-	case resp := <-m.out:
-		return resp
-	case <-time.After(lockstepTimeout):
-		t.Fatalf("no response from the EPP while waiting for %s", waitingFor)
-		return nil
+	progress := time.NewTicker(lockstepProgress)
+	defer progress.Stop()
+	deadline := time.After(lockstepTimeout)
+	for {
+		select {
+		case resp := <-m.out:
+			return resp
+		case <-progress.C:
+			t.Logf("still waiting for %s", waitingFor)
+		case <-deadline:
+			t.Fatalf("no response from the EPP while waiting for %s", waitingFor)
+			return nil
+		}
 	}
 }
 
@@ -215,6 +260,23 @@ func runningRequests(t *testing.T) float64 {
 		}
 		for _, metric := range family.GetMetric() {
 			total += metric.GetGauge().GetValue()
+		}
+	}
+	return total
+}
+
+// histogramSampleSum sums the observed values of a histogram over every series.
+func histogramSampleSum(t *testing.T, name string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var total float64
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			total += metric.GetHistogram().GetSampleSum()
 		}
 	}
 	return total
@@ -286,6 +348,22 @@ type opaqueCase struct {
 	wantCause  fwkrh.TerminationCause
 }
 
+// recordingPassthroughParser records the calls the handler makes to ParseResponse.
+type recordingPassthroughParser struct {
+	*passthrough.PassthroughParser
+	mu     sync.Mutex
+	bodies []string
+	ends   []bool
+}
+
+func (p *recordingPassthroughParser) ParseResponse(ctx context.Context, body []byte, headers map[string]string, endOfStream bool) (*fwkrh.ParsedResponse, error) {
+	p.mu.Lock()
+	p.bodies = append(p.bodies, string(body))
+	p.ends = append(p.ends, endOfStream)
+	p.mu.Unlock()
+	return p.PassthroughParser.ParseResponse(ctx, body, headers, endOfStream)
+}
+
 func TestProcessPassthroughResponseProtocols(t *testing.T) {
 	frameA := grpcFrame(t, []byte("alpha"))
 	frameB := grpcFrame(t, []byte("bravo-bravo"))
@@ -293,16 +371,16 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 	large := grpcFrame(t, bytes.Repeat([]byte("L"), 200_000))
 	cases := []opaqueCase{
 		{name: "unary", contentType: "application/grpc", chunks: [][]byte{frameA}, grpcStatus: "0"},
-		{name: "server streaming", contentType: "application/grpc", chunks: [][]byte{frameA, frameB, frameC}, grpcStatus: "0"},
-		{name: "zero messages", contentType: "application/grpc", grpcStatus: "0"},
-		{name: "non-zero grpc-status", contentType: "application/grpc", chunks: [][]byte{frameA, frameB}, grpcStatus: "13", wantCause: fwkrh.TerminationCauseError},
-		{name: "split inside the 5-byte prefix", contentType: "application/grpc", chunks: [][]byte{frameB[:2], frameB[2:], frameC}, grpcStatus: "0"},
-		{name: "split inside the payload", contentType: "application/grpc", chunks: [][]byte{frameB[:8], frameB[8:]}, grpcStatus: "0"},
-		{name: "multiple frames per chunk", contentType: "application/grpc", chunks: [][]byte{append(append(bytes.Clone(frameA), frameB...), frameC...)}, grpcStatus: "0"},
-		{name: "large single message", contentType: "application/grpc+proto", chunks: [][]byte{large}, grpcStatus: "0"},
-		{name: "SSE with content type", contentType: "text/event-stream", chunks: [][]byte{[]byte("data: {\"a\":1}\n\n"), []byte("data: [DONE]\n\n")}},
-		{name: "SSE without content type", chunks: [][]byte{[]byte("data: {\"a\":1}\n\n"), []byte("data: [DONE]\n\n")}},
-		{name: "JSON over HTTP", contentType: "application/json", chunks: [][]byte{[]byte(`{"model":"m",`), []byte(`"x":1}`)}},
+		{name: "server_streaming", contentType: "application/grpc", chunks: [][]byte{frameA, frameB, frameC}, grpcStatus: "0"},
+		{name: "zero_messages", contentType: "application/grpc", grpcStatus: "0"},
+		{name: "non_ok_grpc_status", contentType: "application/grpc", chunks: [][]byte{frameA, frameB}, grpcStatus: "13", wantCause: fwkrh.TerminationCauseError},
+		{name: "split_inside_prefix", contentType: "application/grpc", chunks: [][]byte{frameB[:2], frameB[2:], frameC}, grpcStatus: "0"},
+		{name: "split_inside_payload", contentType: "application/grpc", chunks: [][]byte{frameB[:8], frameB[8:]}, grpcStatus: "0"},
+		{name: "multiple_frames_per_chunk", contentType: "application/grpc", chunks: [][]byte{append(append(bytes.Clone(frameA), frameB...), frameC...)}, grpcStatus: "0"},
+		{name: "large_single_message", contentType: "application/grpc+proto", chunks: [][]byte{large}, grpcStatus: "0"},
+		{name: "sse_with_content_type", contentType: "text/event-stream", chunks: [][]byte{[]byte("data: {\"a\":1}\n\n"), []byte("data: [DONE]\n\n")}},
+		{name: "sse_without_content_type", chunks: [][]byte{[]byte("data: {\"a\":1}\n\n"), []byte("data: [DONE]\n\n")}},
+		{name: "json_over_http", contentType: "application/json", chunks: [][]byte{[]byte(`{"model":"m",`), []byte(`"x":1}`)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,8 +394,9 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 			if tc.grpcStatus != "" {
 				reqHeaders = map[string]string{":path": grpcMethodPath, "content-type": "application/grpc"}
 			}
+			parser := &recordingPassthroughParser{PassthroughParser: passthrough.NewPassthroughParser()}
 			director := &lifecycleDirector{incomingModel: "m", targetModel: "m"}
-			srv, done := startRouted(ctx, t, director, passthroughRegistry(), reqHeaders, []byte("request"), responseHeadersMsg(tc.contentType, false))
+			srv, done := startRouted(ctx, t, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), reqHeaders, []byte("request"), responseHeadersMsg(tc.contentType, false))
 
 			var forwarded []byte
 			var last *extProcPb.ProcessingResponse
@@ -350,29 +429,17 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 			require.Equal(t, 1, calls, "exactly one terminal response call")
 			require.Equal(t, []fwkrh.TerminationCause{tc.wantCause}, causes)
 			require.Equal(t, fwkrequest.Usage{}, usage, "an unparsed response reports no usage")
+			require.Equal(t, float64(len(forwarded)), histogramSampleSum(t, "llm_d_epp_response_size_bytes"), "response size")
 			if tc.contentType == "text/event-stream" {
 				// An event stream stays on the streaming path, which records inter-token latency per chunk.
 				require.Equal(t, uint64(len(tc.chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", nil))
+			} else {
+				require.Equal(t, []string{""}, parser.bodies, "one final ParseResponse call with an empty body")
+				require.Equal(t, []bool{true}, parser.ends)
 			}
 			require.Zero(t, runningRequests(t))
 		})
 	}
-}
-
-// recordingPassthroughParser records the calls the handler makes to ParseResponse.
-type recordingPassthroughParser struct {
-	*passthrough.PassthroughParser
-	mu     sync.Mutex
-	bodies []string
-	ends   []bool
-}
-
-func (p *recordingPassthroughParser) ParseResponse(ctx context.Context, body []byte, headers map[string]string, endOfStream bool) (*fwkrh.ParsedResponse, error) {
-	p.mu.Lock()
-	p.bodies = append(p.bodies, string(body))
-	p.ends = append(p.ends, endOfStream)
-	p.mu.Unlock()
-	return p.PassthroughParser.ParseResponse(ctx, body, headers, endOfStream)
 }
 
 // TestProcessPassthroughTrailersOnlyResponse covers a gRPC response sent as headers with end of stream.
@@ -383,44 +450,54 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 		wantCause        fwkrh.TerminationCause
 		wantOutcome      [2]string
 	}{
-		{name: "error status", grpcStatus: "5", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{outcomeFailed, errcommon.ModelServerError}},
-		{name: "OK status", grpcStatus: "0", wantOutcome: [2]string{outcomeCompleted, ""}},
+		// grpc-status 5 (NOT_FOUND) maps to HTTP 404 and 13 (INTERNAL) to HTTP 500.
+		{name: "not_found_status", grpcStatus: "5", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{outcomeFailed, errcommon.ModelServerClientError}},
+		{name: "internal_status", grpcStatus: "13", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{outcomeFailed, errcommon.ModelServerError}},
+		{name: "ok_status", grpcStatus: "0", wantOutcome: [2]string{outcomeCompleted, ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eppmetrics.Register()
-			eppmetrics.Reset()
-			t.Cleanup(eppmetrics.Reset)
-			ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
-			defer cancel()
+			// The fake clock of the bubble pins the completion timestamp to the headers.
+			synctest.Test(t, func(t *testing.T) {
+				eppmetrics.Register()
+				eppmetrics.Reset()
+				t.Cleanup(eppmetrics.Reset)
+				ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
+				defer cancel()
 
-			parser := &recordingPassthroughParser{PassthroughParser: passthrough.NewPassthroughParser()}
-			director := &lifecycleDirector{incomingModel: "m", targetModel: "m"}
-			srv := newPacedProcessServer(ctx)
-			done := make(chan error, 1)
-			go func() {
-				done <- NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
-			}()
-			srv.feed(t, newRequestHeaders(map[string]string{":path": grpcMethodPath, "content-type": "application/grpc"}))
-			srv.feed(t, requestBodyMsg(grpcFrame(t, []byte("request"))))
-			srv.next(t, "the request header response")
-			srv.next(t, "the request body response")
-			srv.feed(t, responseHeadersMsg("application/grpc", true, "grpc-status", tc.grpcStatus))
-			headersResp := srv.next(t, "the response header response")
-			require.NotNil(t, headersResp.GetResponseHeaders())
-			require.NotNil(t, headersResp.GetDynamicMetadata().GetFields()[finalMetadataKey], "final dynamic metadata on the headers response")
-			close(srv.in)
-			require.NoError(t, <-done)
-			require.Empty(t, srv.out, "no body response for a trailers-only response")
+				parser := &recordingPassthroughParser{PassthroughParser: passthrough.NewPassthroughParser()}
+				director := &lifecycleDirector{incomingModel: "m", targetModel: "m"}
+				srv := newPacedProcessServer(ctx)
+				done := make(chan error, 1)
+				go func() {
+					done <- NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
+				}()
+				srv.feed(t, newRequestHeaders(map[string]string{":path": grpcMethodPath, "content-type": "application/grpc"}))
+				srv.feed(t, requestBodyMsg(grpcFrame(t, []byte("request"))))
+				srv.next(t, "the request header response")
+				srv.next(t, "the request body response")
+				time.Sleep(time.Second)
+				headersAt := time.Now()
+				srv.feed(t, responseHeadersMsg("application/grpc", true, "grpc-status", tc.grpcStatus))
+				headersResp := srv.next(t, "the response header response")
+				require.NotNil(t, headersResp.GetResponseHeaders())
+				require.NotNil(t, headersResp.GetDynamicMetadata().GetFields()[finalMetadataKey], "final dynamic metadata on the headers response")
+				close(srv.in)
+				require.NoError(t, <-done)
+				require.Empty(t, srv.out, "no body response for a trailers-only response")
 
-			require.Equal(t, []string{""}, parser.bodies, "one final ParseResponse call with an empty body")
-			require.Equal(t, []bool{true}, parser.ends)
-			calls, causes, _ := director.terminal()
-			require.Equal(t, 1, calls)
-			require.Equal(t, []fwkrh.TerminationCause{tc.wantCause}, causes)
-			require.Equal(t, map[[2]string]float64{tc.wantOutcome: 1}, requestOutcomes(t))
-			require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_response_size_bytes", nil))
-			require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_request_duration_seconds", nil))
-			require.Zero(t, runningRequests(t))
+				require.Equal(t, []string{""}, parser.bodies, "one final ParseResponse call with an empty body")
+				require.Equal(t, []bool{true}, parser.ends)
+				calls, causes, _ := director.terminal()
+				require.Equal(t, 1, calls)
+				require.Equal(t, []fwkrh.TerminationCause{tc.wantCause}, causes)
+				require.Equal(t, map[[2]string]float64{tc.wantOutcome: 1}, requestOutcomes(t))
+				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_response_size_bytes", nil))
+				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_request_duration_seconds", nil))
+				firstByte, completed := director.timestamps()
+				require.True(t, firstByte.IsZero(), "no response byte arrived")
+				require.True(t, completed.Equal(headersAt), "completed at %v, want the headers time %v", completed, headersAt)
+				require.Zero(t, runningRequests(t))
+			})
 		})
 	}
 }
@@ -434,11 +511,11 @@ func TestProcessPassthroughKeepsResponseMetadata(t *testing.T) {
 		reqHeaders                map[string]string
 		trailers                  []*configPb.HeaderValue
 	}{
-		{name: "gRPC", status: "200", contentType: "application/grpc",
+		{name: "grpc", status: "200", contentType: "application/grpc",
 			reqHeaders: map[string]string{":path": grpcMethodPath, "content-type": "application/grpc"},
 			trailers: []*configPb.HeaderValue{{Key: "grpc-status", RawValue: []byte("3")},
 				{Key: "grpc-message", RawValue: []byte("bad%20arg")}, {Key: "x-trace-bin", RawValue: binValue}}},
-		{name: "HTTP", status: "404", contentType: "application/json", reqHeaders: map[string]string{":path": "/v1/raw"}},
+		{name: "http", status: "404", contentType: "application/json", reqHeaders: map[string]string{":path": "/v1/raw"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eppmetrics.Register()
@@ -514,6 +591,141 @@ func TestProcessPassthroughDisconnectAfterFirstMessage(t *testing.T) {
 	require.Equal(t, 1, calls)
 	require.Equal(t, []fwkrh.TerminationCause{fwkrh.TerminationCauseClientDisconnect}, causes)
 	require.Zero(t, runningRequests(t))
+}
+
+// TestProcessPassthroughResponseTiming pins the timestamps and the EPP processing time of an opaque response.
+// The bubble's clock moves only while every goroutine waits, so handler work takes no time and the gaps are backend time.
+func TestProcessPassthroughResponseTiming(t *testing.T) {
+	const terminalDelay = 100 * time.Millisecond
+	for _, tc := range []struct {
+		name       string
+		grpcStatus string
+	}{
+		{name: "body_end_of_stream"},
+		{name: "trailers", grpcStatus: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				eppmetrics.Register()
+				eppmetrics.Reset()
+				t.Cleanup(eppmetrics.Reset)
+				ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
+				defer cancel()
+
+				reqHeaders := map[string]string{":path": "/v1/raw"}
+				if tc.grpcStatus != "" {
+					reqHeaders = map[string]string{":path": grpcMethodPath, "content-type": "application/grpc"}
+				}
+				director := &lifecycleDirector{incomingModel: "m", targetModel: "m", terminalDelay: terminalDelay}
+				srv, done := startRouted(ctx, t, director, passthroughRegistry(), reqHeaders, []byte("request"), responseHeadersMsg("application/octet-stream", false))
+
+				// An empty chunk carries no response byte, and a later chunk keeps the first-byte time.
+				var firstByteAt, lastAt time.Time
+				chunks := []string{"", "ab", "cde", "f"}
+				for i, chunk := range chunks {
+					time.Sleep(time.Second)
+					lastAt = time.Now()
+					if chunk != "" && firstByteAt.IsZero() {
+						firstByteAt = lastAt
+					}
+					eos := tc.grpcStatus == "" && i == len(chunks)-1
+					srv.feed(t, responseBodyMsg([]byte(chunk), eos))
+					require.Equal(t, chunk, string(streamedBody(srv.next(t, "chunk "+chunk)).GetBody()))
+				}
+				if tc.grpcStatus != "" {
+					time.Sleep(time.Second)
+					lastAt = time.Now()
+					srv.feed(t, responseTrailersMsg(tc.grpcStatus))
+					srv.next(t, "the final body response")
+					srv.next(t, "the trailers")
+				}
+				close(srv.in)
+				require.NoError(t, <-done)
+
+				firstByte, completed := director.timestamps()
+				require.True(t, firstByte.Equal(firstByteAt), "first byte at %v, want %v", firstByte, firstByteAt)
+				require.True(t, completed.Equal(lastAt), "completed at %v, want %v", completed, lastAt)
+				// Only the terminal call takes time, so the backend gaps between chunks must not count.
+				require.InDelta(t, terminalDelay.Seconds(), histogramSampleSum(t, "llm_d_epp_response_processing_duration_seconds"), 1e-9)
+			})
+		})
+	}
+}
+
+// TestProcessPassthroughBodySendFailure checks cleanup when forwarding an opaque chunk to the proxy fails.
+func TestProcessPassthroughBodySendFailure(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+	ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
+	defer cancel()
+
+	director := &lifecycleDirector{incomingModel: "m", targetModel: "m"}
+	srv, done := startRouted(ctx, t, director, passthroughRegistry(),
+		map[string]string{":path": grpcMethodPath, "content-type": "application/grpc"},
+		grpcFrame(t, []byte("request")), responseHeadersMsg("application/grpc", false))
+	srv.failBodySends = true
+	srv.feed(t, responseBodyMsg(grpcFrame(t, []byte("message 1")), false))
+
+	err := <-done
+	require.Equal(t, codes.Unknown, status.Code(err), "Process reports the failed send: %v", err)
+	require.ErrorContains(t, err, errBodySend.Error())
+	calls, causes, _ := director.terminal()
+	require.Equal(t, 1, calls, "the abnormal-termination cleanup runs the terminal call")
+	require.Equal(t, []fwkrh.TerminationCause{fwkrh.TerminationCauseError}, causes)
+	require.Zero(t, runningRequests(t))
+}
+
+// TestProcessPassthroughToolCallingResponse checks that an opaque response still feeds the tool-calling response observation.
+// The passthrough parser serves any path, so a chat completions request with tools can take the opaque path.
+func TestProcessPassthroughToolCallingResponse(t *testing.T) {
+	toolJSON := `{"choices":[{"message":{"tool_calls":[{"function":{"name":"sentinel_name","arguments":"sentinel_arguments"}}]}}]}`
+	for _, tc := range []struct {
+		name     string
+		trailers bool
+	}{
+		{name: "body_end_of_stream"},
+		{name: "trailers", trailers: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSpanProcessor(recorder))
+			useTracerProvider(t, provider)
+			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+			srv := &replayProcessServer{ctx: context.Background(), reqs: []*extProcPb.ProcessingRequest{
+				newRequestHeaders(map[string]string{":path": reqcommon.PathChatCompletions}),
+				requestBodyMsg([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}`)),
+				responseHeadersMsg("application/json", false),
+				responseBodyMsg([]byte(toolJSON[:20]), false),
+				responseBodyMsg([]byte(toolJSON[20:]), !tc.trailers),
+			}}
+			if tc.trailers {
+				srv.reqs = append(srv.reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseTrailers{
+					ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{}},
+				}})
+			}
+			server := NewStreamingServer(nil, &lifecycleDirector{incomingModel: "m", targetModel: "m"}, passthroughRegistry(), 0)
+			server.SetToolCallingTelemetryEnabled(true)
+			require.NoError(t, server.Process(srv))
+
+			ended := recorder.Ended()
+			require.Len(t, ended, 1)
+			attributes := make(map[string]bool)
+			for _, attr := range ended[0].Attributes() {
+				attributes[string(attr.Key)] = attr.Value.AsBool()
+			}
+			for key, want := range map[string]bool{
+				string(semconv.LLMDToolCallingResponseUpstreamPresentKey):              true,
+				string(semconv.LLMDToolCallingResponseForwardedPresentKey):             true,
+				string(semconv.LLMDToolCallingResponseUpstreamDetectionIncompleteKey):  false,
+				string(semconv.LLMDToolCallingResponseForwardedDetectionIncompleteKey): false,
+			} {
+				require.Contains(t, attributes, key)
+				require.Equal(t, want, attributes[key], key)
+			}
+		})
+	}
 }
 
 // countingProcessServer streams a long passthrough gRPC response and discards what Process sends.

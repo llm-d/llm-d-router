@@ -78,6 +78,14 @@ func TestPassthroughGRPCServerStreamForwardsEachMessage(t *testing.T) {
 		t.Helper()
 		require.NoError(t, client.Send(req))
 	}
+	// recv logs the stage it waits for, so a stall under the stream deadline names that stage.
+	recv := func(stage string) *extProcPb.ProcessingResponse {
+		t.Helper()
+		t.Logf("waiting for %s", stage)
+		resp, err := client.Recv()
+		require.NoError(t, err, "waiting for %s", stage)
+		return resp
+	}
 	headers := func(kv map[string]string, eos bool) *extProcPb.HttpHeaders {
 		return &extProcPb.HttpHeaders{Headers: &envoyCorev3.HeaderMap{Headers: buildEnvoyHeaders(kv)}, EndOfStream: eos}
 	}
@@ -88,40 +96,30 @@ func TestPassthroughGRPCServerStreamForwardsEachMessage(t *testing.T) {
 		metadata.ObjectiveKey: modelMyModel,
 	}, false)}})
 	send(&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: frame("request"), EndOfStream: true}}})
-	resp, err := client.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, resp.GetRequestHeaders())
-	resp, err = client.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, resp.GetRequestBody())
+	require.NotNil(t, recv("the request header response").GetRequestHeaders())
+	require.NotNil(t, recv("the request body response").GetRequestBody())
 
 	send(&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseHeaders{ResponseHeaders: headers(map[string]string{
 		":status": "200", "content-type": "application/grpc",
 	}, false)}})
-	resp, err = client.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, resp.GetResponseHeaders())
+	require.NotNil(t, recv("the response header response").GetResponseHeaders())
 
 	for _, message := range []string{"message 1", "message 2"} {
 		body := frame(message)
 		send(&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{ResponseBody: &extProcPb.HttpBody{Body: body}}})
-		resp, err = client.Recv()
-		require.NoError(t, err, "waiting for %s", message)
+		resp := recv(message)
 		require.Equal(t, body, resp.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
 	}
 
 	send(&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseTrailers{ResponseTrailers: &extProcPb.HttpTrailers{
 		Trailers: &envoyCorev3.HeaderMap{Headers: buildEnvoyHeaders(map[string]string{"grpc-status": "0"})},
 	}}})
-	resp, err = client.Recv()
-	require.NoError(t, err)
+	resp := recv("the final body response")
 	streamed := resp.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
 	require.Empty(t, streamed.GetBody())
 	require.False(t, streamed.GetEndOfStream())
 	cost := resp.GetDynamicMetadata().GetFields()["envoy.lb"].GetStructValue().GetFields()["x-gateway-inference-request-cost"]
 	require.NotNil(t, cost, "final dynamic metadata precedes the trailers")
 	require.Equal(t, 1.0, cost.GetNumberValue())
-	resp, err = client.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, resp.GetResponseTrailers())
+	require.NotNil(t, recv("the trailers").GetResponseTrailers())
 }
