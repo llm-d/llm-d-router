@@ -53,14 +53,13 @@ const (
 	// operator's estimate.
 	slotsHeadroom = 2
 
-	// maxSlices and maxTrackedSlots bound the window's memory: slices * slotsPerSlice slots.
-	// The cap also bounds the lock hold of a snapshot: the default sizing scans in hundreds of
-	// microseconds, and the cap keeps the worst case near a millisecond.
-	maxSlices        = 3600
+	// maxSlotsPerSlice and maxTrackedSlots bound the window's memory: slices * slotsPerSlice
+	// slots. The cap also bounds the lock hold of a read, which scans every tracked key: a top-k
+	// or threshold read at the cap holds the lock for about 2 ms.
 	maxSlotsPerSlice = 1 << 16
 	maxTrackedSlots  = 1 << 17
 
-	// maxMetricTopK bounds the per-ID series the collector emits.
+	// maxMetricTopK bounds the per-ID series the collector emits in top-k mode.
 	maxMetricTopK = 100
 )
 
@@ -73,8 +72,8 @@ type Parameters struct {
 	WindowSeconds float64 `json:"windowSeconds,omitempty"`
 	// SliceSeconds is the slice length; the window boundary moves in slice steps.
 	SliceSeconds float64 `json:"sliceSeconds,omitempty"`
-	// HeavyThreshold is the windowed load at or above which an ID is heavy. 0 reports the top
-	// metricTopK IDs instead of the heavy ones.
+	// HeavyThreshold is the windowed load at or above which an ID is heavy. When set, the
+	// per-ID series report every heavy ID; 0 reports the top metricTopK IDs instead.
 	HeavyThreshold float64 `json:"heavyThreshold,omitempty"`
 	// ExpectedWindowLoad is the operator's estimate of the peak total load of all IDs in one
 	// window, in cost units. With HeavyThreshold it sizes the table: every ID whose windowed
@@ -91,7 +90,7 @@ type Parameters struct {
 	CostPerInputToken float64 `json:"costPerInputToken,omitempty"`
 	// CostPerOutputToken is the cost per completion token.
 	CostPerOutputToken float64 `json:"costPerOutputToken,omitempty"`
-	// MetricTopK bounds the per-ID series the collector emits.
+	// MetricTopK bounds the per-ID series the collector emits while no HeavyThreshold is set.
 	MetricTopK int `json:"metricTopK,omitempty"`
 }
 
@@ -113,16 +112,14 @@ func (p Parameters) validate() error {
 	if err := duration.ValidateSeconds("sliceSeconds", p.SliceSeconds); err != nil {
 		return err
 	}
-	// Bound the ratio in float space: an int conversion of an out-of-range float is
-	// implementation-defined, and the ratio of two valid durations can be astronomical.
-	ratio := p.WindowSeconds / p.SliceSeconds
+	window, slice := p.durations()
 	switch {
-	case p.SliceSeconds > p.WindowSeconds:
+	case slice > window:
 		return fmt.Errorf("sliceSeconds must be <= windowSeconds, got %v > %v", p.SliceSeconds, p.WindowSeconds)
-	case ratio < 2:
-		return fmt.Errorf("windowSeconds/sliceSeconds must yield at least 2 slices, got %v", ratio)
-	case ratio > maxSlices:
-		return fmt.Errorf("windowSeconds/sliceSeconds must yield at most %d slices, got %v", maxSlices, ratio)
+	case window%slice != 0:
+		return fmt.Errorf("windowSeconds must be a multiple of sliceSeconds, got %v and %v", p.WindowSeconds, p.SliceSeconds)
+	case window/slice < 2 || window/slice > spacesaving.MaxSlices:
+		return fmt.Errorf("windowSeconds/sliceSeconds must yield 2 to %d slices, got %d", spacesaving.MaxSlices, window/slice)
 	case p.HeavyThreshold < 0:
 		return fmt.Errorf("heavyThreshold must be >= 0, got %v", p.HeavyThreshold)
 	case p.ExpectedWindowLoad < 0:
@@ -151,6 +148,14 @@ func (p Parameters) validate() error {
 	return nil
 }
 
+// durations converts the window geometry once, so validation and the window built from it use
+// the same values. Rounding keeps a decimal such as 4.1 seconds, which float64 holds as slightly
+// less, an exact divisor of the window.
+func (p Parameters) durations() (window, slice time.Duration) {
+	return time.Duration(math.Round(p.WindowSeconds * float64(time.Second))),
+		time.Duration(math.Round(p.SliceSeconds * float64(time.Second)))
+}
+
 // slotsPerSlice returns the Space-Saving table size per slice.
 func (p Parameters) slotsPerSlice() (int, error) {
 	if p.SlotsPerSlice > 0 {
@@ -168,12 +173,27 @@ func (p Parameters) slotsPerSlice() (int, error) {
 	return int(math.Ceil(sized)), nil
 }
 
+// heavyLowerBound converts a threshold to the lower bound Weight - Error a heavy ID reaches.
+// Weights are integers, so the lower bound is at or above the threshold exactly when it is at
+// least ceil(threshold); a threshold beyond int64 makes no ID heavy.
+func heavyLowerBound(threshold float64) int64 {
+	if c := math.Ceil(threshold); c < math.MaxInt64 {
+		return int64(c)
+	}
+	return math.MaxInt64
+}
+
+// Entry is one tracking key's windowed load estimate; spacesaving.Entry documents its bounds.
+type Entry = spacesaving.Entry
+
 // Plugin charges each completed request's cost to its user over a sliding window. See the
 // package README.
 type Plugin struct {
 	typedName fwkplugin.TypedName
 	params    Parameters
 	window    *spacesaving.Window
+	// minHeavy is heavyLowerBound(params.HeavyThreshold).
+	minHeavy int64
 }
 
 var _ fwkrh.ResponseBodyProcessor = &Plugin{}
@@ -193,19 +213,15 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle fwkplugin.Ha
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", PluginType, name, err)
 	}
-	slices := int(math.Ceil(params.WindowSeconds / params.SliceSeconds))
-	if slices*slots > maxTrackedSlots {
+	windowDur, sliceDur := params.durations()
+	if slices := int(windowDur / sliceDur); slices*slots > maxTrackedSlots {
 		return nil, fmt.Errorf("%s plugin %q: slices*slotsPerSlice must be <= %d, got %d*%d",
 			PluginType, name, maxTrackedSlots, slices, slots)
 	}
 	if name == "" {
 		name = PluginType
 	}
-	window, err := spacesaving.New(spacesaving.Config{
-		Window: time.Duration(params.WindowSeconds * float64(time.Second)),
-		Slice:  time.Duration(params.SliceSeconds * float64(time.Second)),
-		Slots:  slots,
-	}, time.Now())
+	window, err := spacesaving.New(spacesaving.Config{Window: windowDur, Slice: sliceDur, Slots: slots}, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", PluginType, name, err)
 	}
@@ -213,6 +229,7 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle fwkplugin.Ha
 		typedName: fwkplugin.TypedName{Type: PluginType, Name: name},
 		params:    params,
 		window:    window,
+		minHeavy:  heavyLowerBound(params.HeavyThreshold),
 	}
 	if handle != nil {
 		if reg := handle.Metrics(); reg != nil {
@@ -227,8 +244,8 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle fwkplugin.Ha
 // TypedName returns the type and name tuple of this plugin instance.
 func (p *Plugin) TypedName() fwkplugin.TypedName { return p.typedName }
 
-// ResponseBody charges the request's cost to its user at end of stream. Every termination
-// cause is counted: a disconnected or errored stream consumed capacity too.
+// ResponseBody charges the request's cost to its user at end of stream, for every termination
+// cause, with the token counts fwkrh.Response.ChargedTokens reports.
 func (p *Plugin) ResponseBody(
 	_ context.Context,
 	request *fwksched.InferenceRequest,
@@ -238,26 +255,43 @@ func (p *Plugin) ResponseBody(
 	if request == nil || response == nil || !response.EndOfStream {
 		return
 	}
-	cost := p.cost(request, response)
+	promptTokens, completionTokens := response.ChargedTokens(request.Body)
+	cost := p.params.CostPerRequest +
+		p.params.CostPerInputToken*float64(promptTokens) +
+		p.params.CostPerOutputToken*float64(completionTokens)
 	if cost <= 0 {
 		return
 	}
 	weight := math.Ceil(min(cost, maxRequestWeight))
+	p.window.Add(time.Now(), TrackingKey(request.Headers), int64(weight))
+}
+
+// TrackingKey returns the key that a request with these headers is charged to. A consumer
+// passes it to Lookup and IsHeavy, so it addresses the entry the update path wrote.
+func TrackingKey(headers map[string]string) string {
 	// The deprecated fairness-header alias is accepted, as the director accepts it.
-	tenant, _ := metadata.GetLowerCaseHeaderValue(request.Headers, metadata.FlowFairnessIDKey)
-	user := request.Headers[metadata.FlowUserIDKey]
-	p.window.Add(time.Now(), normalizeID(trackingKey(tenant, user)), int64(weight))
+	tenant, _ := metadata.GetLowerCaseHeaderValue(headers, metadata.FlowFairnessIDKey)
+	return normalizeID(trackingKey(tenant, headers[metadata.FlowUserIDKey]))
 }
 
 // Top returns the heaviest IDs in the current window, heaviest first, at most k of them (all
 // when k is negative).
-func (p *Plugin) Top(k int) []spacesaving.Entry {
+func (p *Plugin) Top(k int) []Entry {
 	return p.window.Snapshot(time.Now(), k).Entries
+}
+
+// HeavyHitters returns every ID whose windowed lower bound Weight - Error is at or above
+// heavyThreshold, in no particular order. It returns nil while the threshold is unset.
+func (p *Plugin) HeavyHitters() []Entry {
+	if p.params.HeavyThreshold <= 0 {
+		return nil
+	}
+	return p.window.AtLeast(time.Now(), p.minHeavy).Entries
 }
 
 // Lookup returns the windowed entry for a tracking key, applying the same truncation as the
 // update path, so a caller passing a key longer than the label bound still finds the entry.
-func (p *Plugin) Lookup(key string) (spacesaving.Entry, bool) {
+func (p *Plugin) Lookup(key string) (Entry, bool) {
 	return p.window.Lookup(time.Now(), normalizeID(key))
 }
 
@@ -269,24 +303,7 @@ func (p *Plugin) IsHeavy(key string) bool {
 		return false
 	}
 	entry, ok := p.Lookup(key)
-	return ok && float64(entry.Weight-entry.Error) >= p.params.HeavyThreshold
-}
-
-func (p *Plugin) cost(request *fwksched.InferenceRequest, response *fwkrh.Response) float64 {
-	promptTokens := response.Usage.PromptTokens
-	completionTokens := response.Usage.CompletionTokens
-	if completionTokens <= 0 && response.StreamedEvents > 0 {
-		completionTokens = response.StreamedEvents
-	}
-	// Unlike weighted-fair-share, the prompt fallback also covers a response that ends with
-	// no usage and no stream events: a request whose prefill ran but produced no output still
-	// consumed the prompt's capacity.
-	if promptTokens <= 0 && request.Body != nil {
-		promptTokens = request.Body.TokenizedRequest.TokenCount()
-	}
-	return p.params.CostPerRequest +
-		p.params.CostPerInputToken*float64(promptTokens) +
-		p.params.CostPerOutputToken*float64(completionTokens)
+	return ok && entry.Weight-entry.Error >= p.minHeavy
 }
 
 // trackingKey builds the key a request is charged to: the user ID from its header, inside the

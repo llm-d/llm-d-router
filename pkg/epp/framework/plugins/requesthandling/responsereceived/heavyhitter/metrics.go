@@ -24,11 +24,12 @@ import (
 	compbasemetrics "k8s.io/component-base/metrics"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/heavyhitter/spacesaving"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // collector reports the window at scrape time, so the gauges stay current when no request
-// arrives, and series for IDs that leave the top-k disappear on the next scrape without
+// arrives, and series for IDs that leave the reported set disappear on the next scrape without
 // DeleteLabelValues bookkeeping.
 type collector struct {
 	plugin       *Plugin
@@ -70,18 +71,21 @@ func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect implements prometheus.Collector.
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
-	snap := c.plugin.window.Snapshot(time.Now(), c.plugin.params.MetricTopK)
+	// A threshold reports every heavy ID, on the lower bound IsHeavy uses; their count is at
+	// most the window total divided by the threshold, because the lower bounds sum to at most
+	// the total. Without one, the heaviest metricTopK IDs are reported. Exposition order comes
+	// from the registry, so the threshold read is left unsorted.
+	var snap spacesaving.Snapshot
+	if c.plugin.params.HeavyThreshold > 0 {
+		snap = c.plugin.window.AtLeast(time.Now(), c.plugin.minHeavy)
+	} else {
+		snap = c.plugin.window.Snapshot(time.Now(), c.plugin.params.MetricTopK)
+	}
 	ch <- prometheus.MustNewConstMetric(c.windowWeight, prometheus.GaugeValue, float64(snap.Total))
 	ch <- prometheus.MustNewConstMetric(c.evictions, prometheus.CounterValue, float64(snap.Evictions))
-	// A configured threshold narrows the series to the heavy IDs on the same lower bound
-	// IsHeavy uses; the snapshot already holds the heaviest metricTopK of them.
-	threshold := c.plugin.params.HeavyThreshold
 	for _, e := range snap.Entries {
-		if threshold > 0 && float64(e.Weight-e.Error) < threshold {
-			continue
-		}
-		// These series are rebuilt on every scrape and bounded by metricTopK, so they do not
-		// pass through the shared fairness-ID label limiter: admitting top-k keys there would
+		// These series are rebuilt on every scrape and bounded per scrape, so they do not pass
+		// through the shared fairness-ID label limiter: admitting tracking keys there would
 		// consume the process-wide cap that flow-control and request metrics share. Keys must
 		// be valid UTF-8 or MustNewConstMetric panics; truncation already bounds their length.
 		if !utf8.ValidString(e.ID) {

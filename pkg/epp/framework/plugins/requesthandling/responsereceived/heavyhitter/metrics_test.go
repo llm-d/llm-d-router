@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -90,6 +92,68 @@ llm_d_epp_heavy_hitter_weight{fairness_id="tenant-a/user-heavy",plugin_name="hh"
 	assert.Equal(t, 1, promtestutil.CollectAndCount(newCollector("test", p), "llm_d_epp_heavy_hitter_weight"))
 }
 
+// With a threshold, every heavy ID gets a series; metricTopK bounds only the top-k mode.
+func TestCollector_ThresholdReportsEveryHeavyID(t *testing.T) {
+	p := newPlugin(t, `{"heavyThreshold": 10, "slotsPerSlice": 8, "metricTopK": 1, "windowSeconds": 60, "sliceSeconds": 1}`)
+	for i := range 3 {
+		charge(p, "tenant-a", fmt.Sprintf("user-%d", i), 10+i, 0)
+	}
+
+	assert.Equal(t, 3, promtestutil.CollectAndCount(newCollector("test", p), "llm_d_epp_heavy_hitter_weight"))
+}
+
+// The threshold filter uses the lower bound Weight - Error, as IsHeavy does. With one slot,
+// user-y takes over user-x's slot: weight 110 and error 60, so it is not reported at a
+// threshold of 100, and the takeover shows on the evictions counter.
+func TestCollector_ThresholdUsesLowerBound(t *testing.T) {
+	p := newPlugin(t, `{"heavyThreshold": 100, "slotsPerSlice": 1, "windowSeconds": 60, "sliceSeconds": 1}`)
+	charge(p, "tenant-a", "user-x", 60, 0)
+	charge(p, "tenant-a", "user-y", 50, 0)
+
+	c := newCollector("test", p)
+	assert.Zero(t, promtestutil.CollectAndCount(c, "llm_d_epp_heavy_hitter_weight"))
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(c))
+	require.NoError(t, promtestutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP llm_d_epp_heavy_hitter_evictions_total [ALPHA] Cumulative slot takeovers. A nonzero rate means the reported loads are approximate and slotsPerSlice is below the active fairness-ID count per slice.
+# TYPE llm_d_epp_heavy_hitter_evictions_total counter
+llm_d_epp_heavy_hitter_evictions_total{plugin_name="test"} 1
+# HELP llm_d_epp_heavy_hitter_window_weight [ALPHA] Exact windowed load of all fairness IDs.
+# TYPE llm_d_epp_heavy_hitter_window_weight gauge
+llm_d_epp_heavy_hitter_window_weight{plugin_name="test"} 110
+`), "llm_d_epp_heavy_hitter_window_weight", "llm_d_epp_heavy_hitter_evictions_total"))
+}
+
+// The collector builds series from the window on every scrape, so a heavy ID's series is gone on
+// the first scrape after the window expires, while the totals and the evictions counter remain.
+func TestCollector_SeriesDisappearAfterWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPlugin(t, `{"heavyThreshold": 10, "slotsPerSlice": 8, "windowSeconds": 1, "sliceSeconds": 0.5}`)
+		charge(p, "tenant-a", "user-1", 20, 0)
+		charge(p, "tenant-a", "user-2", 30, 0)
+		reg := prometheus.NewRegistry()
+		require.NoError(t, reg.Register(newCollector("test", p)))
+
+		count, err := promtestutil.GatherAndCount(reg, "llm_d_epp_heavy_hitter_weight")
+		require.NoError(t, err)
+		assert.Equal(t, 2, count)
+
+		time.Sleep(2 * time.Second)
+
+		count, err = promtestutil.GatherAndCount(reg, "llm_d_epp_heavy_hitter_weight", "llm_d_epp_heavy_hitter_weight_error")
+		require.NoError(t, err)
+		assert.Zero(t, count)
+		require.NoError(t, promtestutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP llm_d_epp_heavy_hitter_evictions_total [ALPHA] Cumulative slot takeovers. A nonzero rate means the reported loads are approximate and slotsPerSlice is below the active fairness-ID count per slice.
+# TYPE llm_d_epp_heavy_hitter_evictions_total counter
+llm_d_epp_heavy_hitter_evictions_total{plugin_name="test"} 0
+# HELP llm_d_epp_heavy_hitter_window_weight [ALPHA] Exact windowed load of all fairness IDs.
+# TYPE llm_d_epp_heavy_hitter_window_weight gauge
+llm_d_epp_heavy_hitter_window_weight{plugin_name="test"} 0
+`), "llm_d_epp_heavy_hitter_window_weight", "llm_d_epp_heavy_hitter_evictions_total"))
+	})
+}
+
 // The per-ID series do not use the shared fairness-ID label limiter: they are rebuilt on
 // every scrape and bounded by metricTopK, so a changing top-k must not consume the
 // process-wide cap that other fairness_id metrics share.
@@ -112,7 +176,7 @@ func TestCollector_SkipsInvalidUTF8Key(t *testing.T) {
 	chargeWithHeaders(p, map[string]string{
 		metadata.FlowFairnessIDKey: "tenant-\x80\x81",
 		metadata.FlowUserIDKey:     "user-1",
-	}, 10, 0)
+	}, 10)
 	charge(p, "tenant-ok", "user-1", 5, 0)
 
 	c := newCollector("test", p)
@@ -135,4 +199,16 @@ func TestFactory_TwoInstancesShareRegistry(t *testing.T) {
 	require.NoError(t, err)
 	_, err = PluginFactory("window-5m", fwkplugin.StrictDecoder(json.RawMessage(`{"windowSeconds": 300}`)), handle)
 	require.NoError(t, err)
+}
+
+// Two instances with one name would emit identical series, so the second registration fails.
+func TestFactory_DuplicateNameFailsRegistration(t *testing.T) {
+	handle := fwkplugin.NewEppHandle(context.Background(),
+		func() []types.NamespacedName { return nil }, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
+
+	_, err := PluginFactory("hh", nil, handle)
+	require.NoError(t, err)
+	_, err = PluginFactory("hh", nil, handle)
+	var already prometheus.AlreadyRegisteredError
+	assert.ErrorAs(t, err, &already)
 }

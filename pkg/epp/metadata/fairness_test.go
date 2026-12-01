@@ -28,12 +28,12 @@ func TestEscapeTenantID(t *testing.T) {
 		in   string
 		want string
 	}{
-		{name: "no special characters", in: "tenant-1", want: "tenant-1"},
+		{name: "no_special_characters", in: "tenant-1", want: "tenant-1"},
 		{name: "separator", in: "tenant-1/eu", want: "tenant-1%2Feu"},
-		{name: "percent sign", in: "tenant-1%2F", want: "tenant-1%252F"},
-		{name: "separator and percent sign", in: "a%/b", want: "a%25%2Fb"},
-		{name: "multiple separators", in: "a/b/c", want: "a%2Fb%2Fc"},
-		{name: "leading separator", in: "/tenant", want: "%2Ftenant"},
+		{name: "percent_sign", in: "tenant-1%2F", want: "tenant-1%252F"},
+		{name: "separator_and_percent_sign", in: "a%/b", want: "a%25%2Fb"},
+		{name: "multiple_separators", in: "a/b/c", want: "a%2Fb%2Fc"},
+		{name: "leading_separator", in: "/tenant", want: "%2Ftenant"},
 		{name: "empty", in: "", want: ""},
 	}
 
