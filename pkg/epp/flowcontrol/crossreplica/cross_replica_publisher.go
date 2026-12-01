@@ -44,6 +44,8 @@ type crossReplicaSource struct {
 	// ids lists the IDs to publish in the current cycle.
 	// For a priority band demand source, this is the list of priority values.
 	ids func() []string
+	// afterPublish, when set, runs after each cycle's publish of the source.
+	afterPublish func(ctx context.Context) error
 }
 
 // Publisher writes this replica's flow control state to the cross-replica syncer on a
@@ -56,10 +58,6 @@ type Publisher struct {
 	clock          clock.WithTicker
 	failureLog     rate.Sometimes
 
-	// bandSource, registry and scope build the peer demand view on request.
-	bandSource  *crossReplicaSource
-	registry    bandOccupancy
-	scope       string
 	view        *peerDemandView
 	dispatching *Dispatching
 }
@@ -76,7 +74,9 @@ func NewPublisher(
 	dispatching := NewDispatching()
 	source := newPriorityBandDemandSource(registry, scope, dispatching)
 	p := newPublisher(syncer, []*crossReplicaSource{source}, interval, publishTimeout, clk)
-	p.bandSource, p.registry, p.scope, p.dispatching = source, registry, scope, dispatching
+	p.dispatching = dispatching
+	p.view = newPeerDemandView(syncer, source, registry, scope, p.interval, clk)
+	source.afterPublish = p.view.refresh
 	return p
 }
 
@@ -86,11 +86,8 @@ func (p *Publisher) Dispatching() *Dispatching {
 }
 
 // PeerDemand returns a view of the requests queued per priority band on peer replicas, refreshed after each
-// publish. Call it before Run.
+// publish.
 func (p *Publisher) PeerDemand() flowcontrol.PeerDemand {
-	if p.view == nil {
-		p.view = newPeerDemandView(p.syncer, p.bandSource, p.registry, p.scope, p.interval, p.clock)
-	}
 	return p.view
 }
 
@@ -135,11 +132,6 @@ func (p *Publisher) Run(ctx context.Context) {
 			return
 		case <-ticker.C():
 			p.publishAll(ctx)
-			if p.view != nil {
-				if err := p.view.refresh(ctx); err != nil {
-					p.failureLog.Do(func() { logger.Error(err, "cross-replica peer demand read failed") })
-				}
-			}
 		}
 	}
 }
@@ -148,6 +140,14 @@ func (p *Publisher) publishAll(ctx context.Context) {
 	logger := log.FromContext(ctx)
 	for _, src := range p.sources {
 		p.publish(ctx, logger, src)
+		if src.afterPublish == nil {
+			continue
+		}
+		if err := src.afterPublish(ctx); err != nil {
+			p.failureLog.Do(func() {
+				logger.Error(err, "cross-replica read after publish failed", "key", src.spec.StateKey)
+			})
+		}
 	}
 }
 

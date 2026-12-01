@@ -1556,7 +1556,8 @@ func hasLabels(m *dto.Metric, want map[string]string) bool {
 	return matched == len(want)
 }
 
-// setRecordingSyncer reports each published state key and ID. Only TypedName and Set are implemented.
+// setRecordingSyncer reports each published state key and ID, and answers Get with the live local value alone, as
+// a syncer with no peers does. Only TypedName, Set and Get are implemented.
 type setRecordingSyncer struct {
 	datalayer.CrossReplicaSyncer
 	sets chan string
@@ -1572,6 +1573,10 @@ func (s *setRecordingSyncer) Set(_ context.Context, spec datalayer.CrossReplicaS
 	default:
 	}
 	return nil
+}
+
+func (s *setRecordingSyncer) Get(_ context.Context, spec datalayer.CrossReplicaSpec, id string) (any, bool, error) {
+	return spec.Read(id), true, nil
 }
 
 func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.T) {
@@ -1601,15 +1606,6 @@ func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.
 	}
 }
 
-// getSyncer answers Get with the live local value alone, as a syncer with no peers does.
-type getSyncer struct {
-	setRecordingSyncer
-}
-
-func (s *getSyncer) Get(_ context.Context, spec datalayer.CrossReplicaSpec, id string) (any, bool, error) {
-	return spec.Read(id), true, nil
-}
-
 // peerDemandRecordingPolicy is a usage limit policy that reads peer demand.
 type peerDemandRecordingPolicy struct {
 	flowcontrol.UsageLimitPolicy
@@ -1635,7 +1631,7 @@ func TestNewFlowController_GivesPeerDemandToAConsumingPolicy(t *testing.T) {
 		BandSelectionPolicy: bandselection.DefaultPolicy(),
 		ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
 		CrossReplica: CrossReplicaConfig{
-			Syncer:       &getSyncer{setRecordingSyncer{sets: make(chan string, 1)}},
+			Syncer:       &setRecordingSyncer{sets: make(chan string, 1)},
 			SyncInterval: time.Millisecond,
 		},
 	})

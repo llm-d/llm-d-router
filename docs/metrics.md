@@ -1154,8 +1154,7 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `priority`, `inference_pool`
 *   **Description:** Requests queued per priority band on the other EPP replicas of the pool,
-    including requests dispatched and not yet on an endpoint, as last read from the cross-replica syncer. Reported only when `flowControl.crossReplica` is set
-    and the usage limit policy reads peer demand (`peer-demand-holdback-policy`).
+    including requests dispatched and not yet on an endpoint, as last read from the cross-replica syncer. Reported only when `flowControl.crossReplica` is set.
 *   **Usage:** Shows which peer bands hold this replica's lower bands. Compare against
     `llm_d_epp_flow_control_queue_size` on the peer.
 

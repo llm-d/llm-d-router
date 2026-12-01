@@ -114,8 +114,14 @@ func TestPeerDemand_ReadErrorKeepsThePreviousSnapshot(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestPeerDemand_SameViewOnEveryCall(t *testing.T) {
+func TestPeerDemand_RefreshedByEachPublishCycle(t *testing.T) {
 	t.Parallel()
-	p, _, _ := newPeerTestPublisher(t)
-	assert.Same(t, p.PeerDemand(), p.PeerDemand())
+	p, syncer, _ := newPeerTestPublisher(t)
+	syncer.peer["100"] = &bandDemand{Requests: 5}
+	view := p.PeerDemand()
+
+	p.publishAll(context.Background())
+	queued, ok := view.QueuedRequests(100)
+	assert.True(t, ok)
+	assert.Equal(t, uint64(5), queued)
 }
