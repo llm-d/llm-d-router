@@ -298,7 +298,8 @@ The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_par
 every inference route. The fields name the pod a model server pulls KV blocks or encoder
 outputs from, and `p2p-source-producer` treats a request that carries `remote_prefiller`
 as a decode request.
-A vLLM worker also reads both fields from `vllm_xargs`, `sampling_params.extra_args`, and
+A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and
+`kv_cache_report_mode` from `vllm_xargs`, `sampling_params.extra_args`, and
 `sampling_params.vllm_xargs`, so the coordinator drops those copies too.
 On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
 `/v1/responses`) the coordinator also drops `prompt_token_ids`,
