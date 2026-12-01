@@ -7,7 +7,9 @@
 * Path suffix: `sglang.api.v1.SglangService/Generate`
 * Protocol: `kubernetes.io/h2c`
 
-Other `sglang.api.v1.SglangService` RPCs (`HealthCheck`, `GetModelInfo`, `GetServerInfo`, `ListModels`, `Detokenize`, `Abort`, and HiCache control RPCs) are not claimed by `sglanggrpc-parser`; configure `passthrough-parser` after `sglanggrpc-parser` so unmatched gRPC methods pass through without interpretation.
+Other `sglang.api.v1.SglangService` RPCs (`HealthCheck`, `GetModelInfo`, `GetServerInfo`, `ListModels`, `Detokenize`, `Abort`, and HiCache control RPCs) are not claimed by `sglanggrpc-parser`. With `passthrough-parser` after `sglanggrpc-parser`, the EPP forwards `HealthCheck` and each method in `requestHandler.grpcAllowedMethods` without interpretation, and answers the others with `PERMISSION_DENIED`.
+
+The EPP drops the client's `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`, which name the prefill worker of a disaggregated request, unless `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`.
 
 ## Request and Response Behavior
 

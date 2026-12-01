@@ -243,6 +243,7 @@ func fullyPopulatedV1alpha1() *configapiv1alpha1.EndpointPickerConfig {
 			RequestStreamUsage:           true,
 			ForwardInputControlHeaders:   true,
 			BodyFieldsSanitizationPolicy: configapiv1alpha1.BodyFieldsSanitizationPolicyReject,
+			GRPCAllowedMethods:           []string{"/vllm.Control/GetModelInfo"},
 		},
 	}
 }
