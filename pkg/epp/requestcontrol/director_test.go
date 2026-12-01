@@ -586,9 +586,11 @@ func (m *mockAdmissionPlugin) Admit(ctx context.Context, request *fwksched.Infer
 }
 
 type mockRequestHeaderPlugin struct {
-	name           string
-	attributeKey   fwkplugin.DataKey
-	attributeValue string
+	name         string
+	attributeKey fwkplugin.DataKey
+	// attributeValue is the value written for attributeKey; int for
+	// requesthandling.PriorityKey, string for the attribute keys.
+	attributeValue any
 	// extraProduces declares additional attribute keys modifyFn may write.
 	extraProduces []fwkplugin.DataKey
 	modifyFn      func(*fwksched.InferenceRequest)
@@ -905,19 +907,21 @@ func TestDirector_HandleRequest(t *testing.T) {
 		emptyEndpoints          bool // If true, the director locates no endpoint candidates.
 		preRequestPlugins       []*mockPreRequestPlugin
 		requestHeaderPlugin     fwkrh.RequestHeaderProcessor
-		requestHeaders          map[string]string // Extra headers set on the incoming request.
-		wantMutatedBody         map[string]any
-		wantRawBodyUnchanged    bool   // If true, assert reqCtx.Request.RawBody is byte-identical to the marshaled reqBodyMap.
-		propagatePriority       bool   // If true, enable requestHandler.propagatePriority on the director.
-		composeFairnessIDs      bool   // If true, enable requestHandler.composeFairnessIDs on the director.
-		requestStreamUsage      bool   // If true, enable requestHandler.requestStreamUsage on the director.
-		wantUsageRequested      bool   // Asserted against returnedReqCtx.StreamUsageRequested.
-		fairnessIDHeader        string // If non-empty, set as metadata.FlowFairnessIDKey on the incoming request.
-		wantFairnessID          string // If non-empty, asserted against returnedReqCtx.SchedulingRequest.FairnessID.
-		wantAdmitPriority       *int   // If non-nil, asserted against the priority passed to Admit and carried on the request.
-		wantSpanFairnessID      string // If non-empty, asserted against request_orchestration span fairness ID.
-		wantSource              string // If non-empty, asserted against request_orchestration span source.
-		rewrites                []*v1alpha2.InferenceModelRewrite
+		// extraRequestHeaderPlugins run after requestHeaderPlugin, in order.
+		extraRequestHeaderPlugins []fwkrh.RequestHeaderProcessor
+		requestHeaders            map[string]string // Extra headers set on the incoming request.
+		wantMutatedBody           map[string]any
+		wantRawBodyUnchanged      bool   // If true, assert reqCtx.Request.RawBody is byte-identical to the marshaled reqBodyMap.
+		propagatePriority         bool   // If true, enable requestHandler.propagatePriority on the director.
+		composeFairnessIDs        bool   // If true, enable requestHandler.composeFairnessIDs on the director.
+		requestStreamUsage        bool   // If true, enable requestHandler.requestStreamUsage on the director.
+		wantUsageRequested        bool   // Asserted against returnedReqCtx.StreamUsageRequested.
+		fairnessIDHeader          string // If non-empty, set as metadata.FlowFairnessIDKey on the incoming request.
+		wantFairnessID            string // If non-empty, asserted against returnedReqCtx.SchedulingRequest.FairnessID.
+		wantAdmitPriority         *int   // If non-nil, asserted against the priority passed to Admit and carried on the request.
+		wantSpanFairnessID        string // If non-empty, asserted against request_orchestration span fairness ID.
+		wantSource                string // If non-empty, asserted against request_orchestration span source.
+		rewrites                  []*v1alpha2.InferenceModelRewrite
 	}{
 		{
 			name: "successful completions request with priority propagation",
@@ -1632,6 +1636,81 @@ func TestDirector_HandleRequest(t *testing.T) {
 			requestHeaderPlugin: realLineage,
 			wantFairnessID:      "tenant-1",
 			wantAdmitPriority:   ptr.To(0),
+		},
+		{
+			name: "a declared priority caps a higher resolved band",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract-band",
+				attributeKey:   fwkrh.PriorityKey,
+				attributeValue: 0,
+				extraProduces:  []fwkplugin.DataKey{agentlineage.ResolvedBandKey},
+				modifyFn: func(req *fwksched.InferenceRequest) {
+					req.PutAttribute(agentlineage.ResolvedBandKey, 5)
+				},
+			},
+			wantAdmitPriority: ptr.To(0),
+		},
+		{
+			name: "a resolved band lowers a declared priority",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract-band-high",
+				attributeKey:   fwkrh.PriorityKey,
+				attributeValue: 5,
+				extraProduces:  []fwkplugin.DataKey{agentlineage.ResolvedBandKey},
+				modifyFn: func(req *fwksched.InferenceRequest) {
+					req.PutAttribute(agentlineage.ResolvedBandKey, 0)
+				},
+			},
+			wantAdmitPriority: ptr.To(0),
+		},
+		{
+			name: "a declared priority holds against lineage band inheritance",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			fairnessIDHeader:       "tenant-1",
+			requestHeaders: map[string]string{
+				agentidentity.OpenCodeOwnSessionHeader: "S3",
+				agentidentity.ParentSessionHeader:      "R",
+			},
+			// A qos-contract downgrade runs before agent-lineage, which would
+			// otherwise inherit the parent's higher band for this stamped child.
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract-down",
+				attributeKey:   fwkrh.PriorityKey,
+				attributeValue: 0,
+				extraProduces:  []fwkplugin.DataKey{fwkrh.TenantKey},
+			},
+			extraRequestHeaderPlugins: []fwkrh.RequestHeaderProcessor{realLineage},
+			wantFairnessID:            "tenant-1",
+			wantAdmitPriority:         ptr.To(0),
 		},
 		{
 			name: "successful request with preRequest plugin adding key",
@@ -2363,8 +2442,13 @@ func TestDirector_HandleRequest(t *testing.T) {
 					}
 					config = config.WithPreRequestPlugins(plugins...)
 				}
-				if test.requestHeaderPlugin != nil {
-					config = config.WithRequestHeaderPlugins(test.requestHeaderPlugin)
+				if len(test.extraRequestHeaderPlugins) > 0 || test.requestHeaderPlugin != nil {
+					plugins := make([]fwkrh.RequestHeaderProcessor, 0, 1+len(test.extraRequestHeaderPlugins))
+					if test.requestHeaderPlugin != nil {
+						plugins = append(plugins, test.requestHeaderPlugin)
+					}
+					plugins = append(plugins, test.extraRequestHeaderPlugins...)
+					config = config.WithRequestHeaderPlugins(plugins...)
 				}
 				config = config.WithAdmissionPlugins(newMockAdmissionPlugin("test-admit-plugin", test.admitRequestDenialError))
 				if test.propagatePriority {
