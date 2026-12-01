@@ -145,6 +145,18 @@ func TestUtilizationFilter_Filter(t *testing.T) {
 			want: []string{"pod-a"},
 		},
 		{
+			name:   "in-flight-requests caps the sum of running and waiting requests",
+			params: parameters{Conditions: []condition{condCap(MetricInFlightRequests, 5)}},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{
+					newTestEndpointWithMetrics("pod-a", datalayer.Metrics{RunningRequestsSize: 3, WaitingQueueSize: 2}),
+					newTestEndpointWithMetrics("pod-b", datalayer.Metrics{RunningRequestsSize: 5, WaitingQueueSize: 1}),
+					newTestEndpointWithMetrics("pod-c", datalayer.Metrics{RunningRequestsSize: 0, WaitingQueueSize: 6}),
+				}
+			},
+			want: []string{"pod-a"},
+		},
+		{
 			name:   "kv-cache-utilization keeps endpoints at or below maxValue",
 			params: parameters{Conditions: []condition{condCap(MetricKVCacheUtilization, 0.8)}},
 			endpoints: func() []scheduling.Endpoint {
@@ -330,7 +342,7 @@ func TestUtilizationFilter_Consumes(t *testing.T) {
 	})
 
 	t.Run("model-server metrics require no producer", func(t *testing.T) {
-		for _, metric := range []string{MetricRunningRequests, MetricKVCacheUtilization} {
+		for _, metric := range []string{MetricRunningRequests, MetricInFlightRequests, MetricKVCacheUtilization} {
 			filter, err := NewUtilizationFilter("", parameters{Conditions: []condition{condCap(metric, 1)}})
 			require.NoError(t, err)
 
