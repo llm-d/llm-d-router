@@ -20,15 +20,96 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
+	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
+
+type dispatchScoreProbe func()
+
+func (dispatchScoreProbe) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "dispatch-score-probe", Name: "probe"}
+}
+
+func (probe dispatchScoreProbe) PreRequest(context.Context, *fwksched.InferenceRequest, *fwksched.SchedulingResult) error {
+	probe()
+	return nil
+}
+
+func TestUtilizationReservationHandoffDuringPreRequest(t *testing.T) {
+	ctx := t.Context()
+	opts := runserver.NewOptions()
+	opts.PoolName = testPoolName
+	opts.ConfigText = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates: [flowControl]
+plugins:
+- type: inflight-load-producer
+  name: first
+- type: inflight-load-producer
+  name: selected
+- type: utilization-detector
+  name: queue
+  parameters:
+    inFlightLoadProducerName: selected
+    queueDepthThreshold: 2
+    metricsStalenessThreshold: 1h
+- type: max-saturation-detector
+  name: gate
+  parameters:
+    detectors: [queue]
+flowControl:
+  saturationDetector:
+    pluginRef: gate
+`
+	r := NewRunner()
+	raw, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
+	cfg, err := r.parseConfigurationPhaseTwo(ctx, raw, ds, opts.RefreshMetricsInterval)
+	require.NoError(t, err)
+
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:      types.NamespacedName{Namespace: "default", Name: "server"},
+		Address: "127.0.0.1",
+		Port:    "8000",
+	}, &fwkdl.Metrics{UpdateTime: time.Now()})
+	pool := []fwkdl.Endpoint{ep}
+	candidates := &mocks.MockEndpointCandidates{Candidates: pool}
+	_, admission, _, _ := r.initAdmissionControl(ctx, opts, cfg, candidates, "")
+	first := r.PluginHandle.Plugin("first").(*inflightload.InFlightLoadProducer)
+	selected := r.PluginHandle.Plugin("selected").(*inflightload.InFlightLoadProducer)
+	for _, p := range []*inflightload.InFlightLoadProducer{first, selected} {
+		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	}
+
+	var scores []float64
+	probe := dispatchScoreProbe(func() {
+		scores = append(scores, cfg.SaturationDetector.Saturation(ctx, pool))
+	})
+	// Sample in a later hook while the director still holds its final release.
+	hooks := requestcontrol.NewConfig().WithPreRequestPlugins(first, probe, selected, probe)
+	dir := requestcontrol.NewDirectorWithConfig(ds, scheduling.NewSchedulerWithConfig(cfg.SchedulerConfig), admission, candidates, hooks, opts.PoolName)
+	req := &handlers.RequestContext{Request: &handlers.Request{ID: "request"}}
+	_, err = dir.HandleRequest(ctx, req, &fwkrequest.InferenceRequestBody{Model: "m"})
+	require.NoError(t, err)
+	require.Equal(t, []float64{0.5, 0.5}, scores, "the selected producer takes over the one pending queue unit")
+}
 
 // TestHAPopulateNonLeaderDatastoreFeatureGate verifies the gate is enabled by
 // default and can be turned off through the featureGates config section.

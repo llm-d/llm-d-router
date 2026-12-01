@@ -36,6 +36,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -178,6 +179,7 @@ var (
 )
 
 type InFlightLoadProducer struct {
+	dispatchTrackers         []flowcontrol.DispatchReservationTracker
 	typedName                fwkplugin.TypedName
 	requestTracker           *concurrencyTracker
 	tokenTracker             *concurrencyTracker
@@ -473,6 +475,12 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 	return nil
 }
 
+// AddDispatchReservationTracker registers a consumer of this producer's load during startup.
+// PreRequest releases its reservation once all selected endpoints have received the request count.
+func (p *InFlightLoadProducer) AddDispatchReservationTracker(tracker flowcontrol.DispatchReservationTracker) {
+	p.dispatchTrackers = append(p.dispatchTrackers, tracker)
+}
+
 func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	if result == nil || len(result.ProfileResults) == 0 {
 		return nil
@@ -576,7 +584,13 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		p.PluginState.Write(request.RequestID, key, entry)
 		tracked = true
 	}
-	if stamp != "" && tracked {
+	if !tracked {
+		return nil
+	}
+	for _, tracker := range p.dispatchTrackers {
+		tracker.ReleaseDispatch(request.RequestID)
+	}
+	if stamp != "" {
 		p.watchPrefill(ctx, request, result, stamp, ownStamp, targets)
 	}
 
@@ -586,9 +600,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 	// requests that are still in flight but have produced no response chunk,
 	// e.g. long prefill or a deep model-server queue.
 	// Bind only when an entry exists: an unbacked binding is never reclaimed.
-	if tracked {
-		p.PluginState.BindLiveness(ctx, request.RequestID)
-	}
+	p.PluginState.BindLiveness(ctx, request.RequestID)
 	return nil
 }
 

@@ -474,6 +474,75 @@ func TestDetector_Saturation_DispatchReservation(t *testing.T) {
 	require.InDelta(t, 0.125, detector.Saturation(ctx, pool), 1e-4)
 }
 
+func TestDetector_Saturation_DispatchReservationQueueAndKV(t *testing.T) {
+	t.Parallel()
+
+	d := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       4,
+		KVCacheUtilThreshold:      1,
+		MetricsStalenessThreshold: time.Minute,
+	}, logr.Discard())
+	now := time.Now()
+	pool := []fwkdl.Endpoint{makePodMetric("kv", 0, 0.75, now)}
+	require.True(t, d.ReserveDispatch("a"))
+	require.Equal(t, 0.75, d.Saturation(t.Context(), pool), "one queue unit fits under the measured KV score")
+
+	pool = append(pool, makePodMetric("busy-queue", 4, 0, now))
+	require.True(t, d.ReserveDispatch("b"))
+	require.True(t, d.ReserveDispatch("c"))
+	require.Equal(t, 0.875, d.Saturation(t.Context(), pool), "three unplaced requests can fit on the KV-limited endpoint")
+	require.True(t, d.ReserveDispatch("d"))
+	require.Equal(t, 1.0, d.Saturation(t.Context(), pool), "eight measured and reserved queue units fill this two-endpoint pool")
+}
+
+func TestDetector_Saturation_DispatchReservationHandoff(t *testing.T) {
+	t.Parallel()
+
+	d := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       1,
+		KVCacheUtilThreshold:      1,
+		MetricsStalenessThreshold: time.Minute,
+	}, logr.Discard())
+	require.True(t, d.ReserveDispatch("a"))
+	pod := makePodMetric("pod", 0, 0, time.Now())
+	pool := []fwkdl.Endpoint{pod}
+	// Finish PreRequest after the endpoint read has sampled the old in-flight count.
+	pod.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &fwkdl.DynamicAttribute{Get: func() fwkdl.Cloneable {
+		withInFlightLoad(pod, 1)
+		require.True(t, d.ReleaseDispatch("a"))
+		return &attrconcurrency.InFlightLoad{}
+	}})
+	require.Equal(t, 1.0, d.Saturation(t.Context(), pool), "the handoff must preserve the last occupied slot")
+	require.Equal(t, 1.0, d.Saturation(t.Context(), pool), "the next evaluation observes the published load")
+}
+
+func TestDetector_Saturation_DispatchReservationStaleEndpoints(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	stale := makePodMetric("stale", 0, 0, now.Add(-time.Hour))
+	fresh := makePodMetric("fresh", 0, 0.75, now)
+	for _, tc := range []struct {
+		policy          StalenessPolicy
+		mixed, allStale float64
+	}{
+		{StalenessSaturated, 0.875, 1},
+		{StalenessIgnore, 0.75, 0},
+	} {
+		t.Run(string(tc.policy), func(t *testing.T) {
+			d := NewDetector("test-detector", Config{
+				QueueDepthThreshold:       4,
+				KVCacheUtilThreshold:      1,
+				MetricsStalenessThreshold: time.Minute,
+				StalenessPolicy:           tc.policy,
+			}, logr.Discard())
+			require.True(t, d.ReserveDispatch("a"))
+			require.Equal(t, tc.mixed, d.Saturation(t.Context(), []fwkdl.Endpoint{fresh, stale}))
+			require.Equal(t, tc.allStale, d.Saturation(t.Context(), []fwkdl.Endpoint{stale}))
+		})
+	}
+}
+
 func TestDetector_Filter(t *testing.T) {
 	t.Parallel()
 

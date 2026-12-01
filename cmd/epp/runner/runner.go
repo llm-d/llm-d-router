@@ -1008,6 +1008,20 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 		return nil, fmt.Errorf("failed to create missing data producers - %w", err)
 	}
 
+	// Hand off each utilization reservation when its own producer publishes the
+	// request. The director's final release also covers pools without that producer.
+	if cfg.FlowControlConfig != nil {
+		for _, plugin := range handle.GetAllPlugins() {
+			detector, ok := plugin.(*utilization.Detector)
+			if !ok {
+				continue
+			}
+			if producer, ok := handle.Plugin(detector.InFlightLoadProducerName()).(*inflightload.InFlightLoadProducer); ok {
+				producer.AddDispatchReservationTracker(detector)
+			}
+		}
+	}
+
 	// Add requestControl plugins
 	r.requestControlConfig.AddPlugins(handle.GetAllPlugins()...)
 	// Resolve producer phases after auto-created producers are added, so they
