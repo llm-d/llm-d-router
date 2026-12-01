@@ -483,11 +483,10 @@ func TestDetector_Saturation_DispatchReservationQueueAndKV(t *testing.T) {
 		MetricsStalenessThreshold: time.Minute,
 	}, logr.Discard())
 	now := time.Now()
-	pool := []fwkdl.Endpoint{makePodMetric("kv", 0, 0.75, now)}
+	pool := []fwkdl.Endpoint{makePodMetric("kv", 0, 0.75, now), makePodMetric("busy-queue", 4, 0, now)}
 	require.True(t, d.ReserveDispatch("a"))
-	require.Equal(t, 0.75, d.Saturation(t.Context(), pool), "one queue unit fits under the measured KV score")
+	require.Equal(t, 0.75, d.Saturation(t.Context(), pool[:1]), "one queue unit fits under the measured KV score")
 
-	pool = append(pool, makePodMetric("busy-queue", 4, 0, now))
 	require.True(t, d.ReserveDispatch("b"))
 	require.True(t, d.ReserveDispatch("c"))
 	require.Equal(t, 0.875, d.Saturation(t.Context(), pool), "three unplaced requests can fit on the KV-limited endpoint")
