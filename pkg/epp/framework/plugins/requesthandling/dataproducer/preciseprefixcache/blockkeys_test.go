@@ -289,7 +289,10 @@ func TestServableBlockKeys(t *testing.T) {
 		{"partial last block", 4, 70, kvblock.CacheFormat{BlockSize: 16}, 4},
 		{"single whole block", 1, 16, kvblock.CacheFormat{BlockSize: 16}, 0},
 		{"no keys", 0, 8, kvblock.CacheFormat{BlockSize: 16}, 0},
-		{"bigram keys already stop before the last token", 4, 64, kvblock.CacheFormat{BlockSize: 16, Bigram: true}, 4},
+		{"bigram: 65 tokens give 4 keys, the match is capped at 63 raw tokens", 4, 65, kvblock.CacheFormat{BlockSize: 16, Bigram: true}, 3},
+		{"bigram: 66 tokens keep all 4 keys", 4, 66, kvblock.CacheFormat{BlockSize: 16, Bigram: true}, 4},
+		{"bigram: 64 tokens give 3 keys and all stay", 3, 64, kvblock.CacheFormat{BlockSize: 16, Bigram: true}, 3},
+		{"bigram at page size 1 loses the last key of every full hit", 7, 8, kvblock.CacheFormat{BlockSize: 1, Bigram: true}, 6},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
