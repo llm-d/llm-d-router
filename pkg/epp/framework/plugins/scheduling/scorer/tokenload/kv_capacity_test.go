@@ -29,11 +29,14 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -47,7 +50,13 @@ func TestKVCapacityConfigWiring(t *testing.T) {
 	require.True(t, scorer.kvCapacityShadow.ApplyToRouting)
 	require.True(t, scorer.kvCapacityShadow.ColdRerouteUsePredictedTTFT)
 	require.Contains(t, scorer.Consumes().Required, tokenproducer.TokenizedPromptDataKey)
-	require.Len(t, scorer.Consumes().Required, 3)
+	for _, field := range []fwkdl.ScalarField{
+		fwkdl.ScalarFieldKVCacheUsagePercent,
+		fwkdl.ScalarFieldRunningRequestsSize,
+		fwkdl.ScalarFieldWaitingQueueSize,
+	} {
+		require.Contains(t, scorer.Consumes().Required, attrmetrics.ScalarSampleDataKey(field))
+	}
 	for _, field := range []string{
 		`"usageThreshold":0.8`, `"includePendingKV":true`,
 		`"useActiveBlockShadow":true`, `"prefixMatchInfoProducerName":"precise"`,
@@ -184,9 +193,16 @@ func testKVRequest() *fwksched.InferenceRequest {
 }
 
 func capacityEndpoint(s *TokenLoadScorer, name string, usage float64, active, shared int64) fwksched.Endpoint {
-	ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: name}},
-		&fwkdl.Metrics{UpdateTime: time.Now(), CacheBlockSize: 16,
-			CacheNumBlocks: 101, KVCacheUsagePercent: usage}, nil)
+	now := time.Now()
+	samples := fwkdl.NewScalarSampleUpdate(nil, "test", now, 0)
+	samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, usage)
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, 0)
+	ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: name}, Labels: map[string]string{fwkplugins.EngineTypeLabelKey: "vllm"},
+	},
+		&fwkdl.Metrics{UpdateTime: now, CacheBlockSize: 16,
+			CacheNumBlocks: 101, KVCacheUsagePercent: usage, ScalarSamples: samples.Result()}, nil)
 	ep.Put(s.inFlightLoadDataKey, &attrconcurrency.InFlightLoad{})
 	ep.Put(s.uncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{
 		Tokens: 160,
@@ -197,6 +213,120 @@ func capacityEndpoint(s *TokenLoadScorer, name string, usage float64, active, sh
 		},
 	})
 	return ep
+}
+
+func TestKVCapacityRejectsMissingOrOldScalarSamples(t *testing.T) {
+	fields := []struct {
+		name  string
+		field fwkdl.ScalarField
+	}{
+		{"kv_usage", fwkdl.ScalarFieldKVCacheUsagePercent},
+		{"running", fwkdl.ScalarFieldRunningRequestsSize},
+		{"waiting", fwkdl.ScalarFieldWaitingQueueSize},
+	}
+	states := []struct {
+		name   string
+		offset time.Duration
+		reason string
+	}{
+		{"missing", 0, "missing_metric_sample"},
+		{"stale", -time.Second, "stale_or_future_metric_sample"},
+		{"future", time.Second, "stale_or_future_metric_sample"},
+	}
+	for _, field := range fields {
+		for _, state := range states {
+			t.Run(field.name+"_"+state.name, func(t *testing.T) {
+				s := newKVCapacityScorer()
+				ep := capacityEndpoint(s, "busy", .95, 95, 0)
+				idle := capacityEndpoint(s, "idle", 0, 0, 0)
+				now := time.Now()
+				samples := fwkdl.NewScalarSampleUpdate(nil, "test", now, 0)
+				for _, other := range fields {
+					if other.field != field.field {
+						sample, ok := ep.GetMetrics().ScalarSample(other.field)
+						require.True(t, ok)
+						samples.Observe(other.field, sample.Value)
+					}
+				}
+				if state.name != "missing" {
+					sample, ok := ep.GetMetrics().ScalarSample(field.field)
+					require.True(t, ok)
+					samples = fwkdl.NewScalarSampleUpdate(samples.Result(), "test", now.Add(state.offset), 0)
+					samples.Observe(field.field, sample.Value)
+				}
+				ep.GetMetrics().ScalarSamples = samples.Result()
+				ep.GetMetrics().UpdateTime = now
+
+				capacity := s.observeKVCapacity(ep, testKVRequest())
+				require.Equal(t, "unknown", capacity.ActiveBlockShadow.Classification)
+				require.Equal(t, state.reason+":"+field.field.String(), capacity.ActiveBlockShadow.Reason)
+				require.Equal(t, []fwksched.Endpoint{ep, idle},
+					s.Filter(context.Background(), testKVRequest(), []fwksched.Endpoint{ep, idle}))
+			})
+		}
+	}
+}
+
+func TestKVCapacityScalarSamplesUseConfiguredStaleness(t *testing.T) {
+	s := newKVCapacityScorer()
+	ep := capacityEndpoint(s, "busy", .95, 95, 0)
+	samples := fwkdl.NewScalarSampleUpdate(nil, "test", time.Now().Add(-500*time.Millisecond), 0)
+	samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, .95)
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, 0)
+	ep.GetMetrics().ScalarSamples = samples.Result()
+
+	require.Equal(t, "unknown", s.observeKVCapacity(ep, testKVRequest()).ActiveBlockShadow.Classification)
+	s.kvCapacityShadow.MetricsStalenessThreshold = &metav1.Duration{Duration: time.Second}
+	require.Equal(t, kvCapacityAtOrAboveThreshold, s.observeKVCapacity(ep, testKVRequest()).ActiveBlockShadow.Classification)
+}
+
+func TestKVCapacityBackendUsageDenominator(t *testing.T) {
+	s := newKVCapacityScorer()
+	s.kvCapacityShadow.ReservedBlocks = 21
+	ep := capacityEndpoint(s, "busy", .75, 0, 24)
+	idle := capacityEndpoint(s, "idle", 0, 0, 0)
+	request := testKVRequest()
+
+	capacity := s.observeKVCapacity(ep, request)
+	require.InDelta(t, 75, capacity.EstimatedUsedBlocks, 1e-12)
+	require.InDelta(t, 91.0/80, capacity.ActiveBlockShadow.ProjectedUsageEstimate, 1e-12)
+	require.Equal(t, []fwksched.Endpoint{idle}, s.Filter(context.Background(), request, []fwksched.Endpoint{ep, idle}))
+}
+
+func TestKVCapacityRejectsOnlyNullBlock(t *testing.T) {
+	s := newKVCapacityScorer()
+	s.kvCapacityShadow.ReservedBlocks = 0
+	ep := capacityEndpoint(s, "busy", 0, 0, 0)
+	ep.GetMetrics().CacheNumBlocks = 1
+
+	capacity := s.observeKVCapacity(ep, testKVRequest())
+	require.Equal(t, "unknown", capacity.ActiveBlockShadow.Classification)
+	require.Equal(t, "missing_or_invalid_capacity", capacity.ActiveBlockShadow.Reason)
+}
+
+func TestKVCapacityUnknownBackendRetainsCandidate(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		engine string
+	}{
+		{name: "missing"},
+		{name: "sglang", engine: "sglang"},
+		{name: "other", engine: "other"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newKVCapacityScorer()
+			ep := capacityEndpoint(s, "unknown", .95, 95, 0)
+			ep.GetMetadata().Labels[fwkplugins.EngineTypeLabelKey] = test.engine
+			idle := capacityEndpoint(s, "idle", 0, 0, 0)
+
+			capacity := s.observeKVCapacity(ep, testKVRequest())
+			require.Equal(t, "unknown", capacity.ActiveBlockShadow.Classification)
+			require.Equal(t, "unsupported_usage_metric_backend", capacity.ActiveBlockShadow.Reason)
+			require.Equal(t, []fwksched.Endpoint{ep, idle},
+				s.Filter(context.Background(), testKVRequest(), []fwksched.Endpoint{ep, idle}))
+		})
+	}
 }
 
 func TestActiveBlockCapacityRouting(t *testing.T) {

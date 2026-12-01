@@ -26,7 +26,9 @@ import (
 	"time"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -371,6 +373,11 @@ func (s *TokenLoadScorer) observeKVCapacity(endpoint fwksched.Endpoint, request 
 		input.Reason = "unknown_inflight_requests"
 		return result
 	}
+	metadata := endpoint.GetMetadata()
+	if metadata == nil || metadata.Labels[fwkplugins.EngineTypeLabelKey] != "vllm" {
+		input.Reason = "unsupported_usage_metric_backend"
+		return result
+	}
 	m := endpoint.GetMetrics()
 	if m == nil || !m.Updated() {
 		input.Reason = "missing_metrics"
@@ -392,8 +399,25 @@ func (s *TokenLoadScorer) observeKVCapacity(endpoint fwksched.Endpoint, request 
 		input.Reason = "stale_or_future_metrics"
 		return result
 	}
+	now := time.Now()
+	for _, field := range []fwkdl.ScalarField{
+		fwkdl.ScalarFieldKVCacheUsagePercent,
+		fwkdl.ScalarFieldRunningRequestsSize,
+		fwkdl.ScalarFieldWaitingQueueSize,
+	} {
+		sample, ok := m.ScalarSample(field)
+		if !ok {
+			input.Reason = "missing_metric_sample:" + field.String()
+			return result
+		}
+		sampleAge := now.Sub(sample.ScrapeTime)
+		if sampleAge < 0 || sampleAge > s.kvCapacityShadow.metricsStalenessThreshold() {
+			input.Reason = "stale_or_future_metric_sample:" + field.String()
+			return result
+		}
+	}
 	cfg := s.kvCapacityShadow
-	if m.CacheBlockSize <= 0 || m.CacheNumBlocks <= cfg.ReservedBlocks {
+	if m.CacheBlockSize <= 0 || m.CacheNumBlocks <= 1 || m.CacheNumBlocks <= cfg.ReservedBlocks {
 		input.Reason = "missing_or_invalid_capacity"
 		return result
 	}
@@ -407,7 +431,7 @@ func (s *TokenLoadScorer) observeKVCapacity(endpoint fwksched.Endpoint, request 
 		return result
 	}
 	result.UsableBlocks = m.CacheNumBlocks - cfg.ReservedBlocks
-	result.EstimatedUsedBlocks = result.CurrentUsage * float64(result.UsableBlocks)
+	result.EstimatedUsedBlocks = result.CurrentUsage * float64(m.CacheNumBlocks-1)
 	safety := math.Ceil(float64(cfg.SafetyTokens) / float64(input.BlockSizeTokens))
 	// Scraped usage and the ledger overlap; adding them would double-count
 	// input commitments already admitted by the backend.
