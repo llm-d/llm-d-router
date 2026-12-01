@@ -140,7 +140,8 @@ func TestDirector_ScopesPluginsToTheirDeclarations(t *testing.T) {
 				return c.WithRequestHeaderPlugins(p)
 			},
 			run: func(ctx context.Context, d *Director, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) {
-				require.NoError(t, d.runRequestHeaderProcessors(ctx, request))
+				_, err := d.runRequestHeaderProcessors(ctx, request)
+				require.NoError(t, err)
 			},
 			wantCalls: 1,
 		},
@@ -262,7 +263,8 @@ func TestRunRequestHeaderProcessors_EnforcesProducesDeclaration(t *testing.T) {
 		director := &Director{requestControlPlugins: *NewConfig().WithRequestHeaderPlugins(plugin)}
 		request := &fwksched.InferenceRequest{}
 
-		require.NoError(t, director.runRequestHeaderProcessors(context.Background(), request))
+		_, err := director.runRequestHeaderProcessors(context.Background(), request)
+		require.NoError(t, err)
 
 		value, ok := request.GetAttribute(scopeDeclaredKey)
 		assert.True(t, ok)
@@ -275,7 +277,7 @@ func TestRunRequestHeaderProcessors_EnforcesProducesDeclaration(t *testing.T) {
 		director := &Director{requestControlPlugins: *NewConfig().WithRequestHeaderPlugins(plugin)}
 		request := &fwksched.InferenceRequest{}
 
-		err := director.runRequestHeaderProcessors(context.Background(), request)
+		_, err := director.runRequestHeaderProcessors(context.Background(), request)
 
 		require.Error(t, err)
 		assert.Equal(t, errcommon.Internal, errcommon.CanonicalCode(err), "an untyped error would reach Envoy as a stream error")

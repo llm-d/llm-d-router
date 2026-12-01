@@ -889,7 +889,8 @@ included. Requests that fail earlier, such as a body that cannot be parsed, are 
   `requestHandler.composeFairnessIDs` is enabled.
 - `derived_root`: no header, and the agent-lineage plugin derived a program root.
 - `agent_identity`: no header, and the agent identity plugin supplied an ID.
-- `default`: neither, so the request uses `default-flow`.
+- `tenant_key`: no header, and a RequestHeaderProcessor produced a tenant through `TenantKey`.
+- `default`: none of the above, so the request uses `default-flow`.
 
 `inference_pool` is the pool the EPP serves, the same value as the `name` label on the inference
 pool metrics. Flow Control metrics leave `inference_pool` empty when the EPP runs without
@@ -901,21 +902,23 @@ identity or `default-flow`. A gateway in front of the EPP should set the fairnes
 overwrite any client-supplied value under both header names.
 
 When `requestHandler.composeFairnessIDs` is enabled, a request carrying both the header and an
-agent identity is recorded under the composed `<tenant>/<session>` ID with `source="header"`. The
-tenant part is percent-encoded (`%` to `%25`, `/` to `%2F`), so the first segment is always the
-whole tenant. On such a pool, `llm_d:epp_named_fairness_ids:count5m` counts distinct composed IDs,
-which are sessions rather than tenants, `llm_d:epp_request_running:ratio` splits a tenant's share
-across its sessions, and `llm_d:epp_agent_sessions:count5m` does not count tenant-stamped sessions
-because those requests resolve with `source="header"`.
+agent identity is recorded under the composed `<tenant>/<session>` ID with `source="header"`. A
+tenant produced through `TenantKey` composes the same way and is recorded with
+`source="tenant_key"`. The tenant part is percent-encoded (`%` to `%25`, `/` to `%2F`), so the
+first segment is always the whole tenant. On such a pool, `llm_d:epp_named_fairness_ids:count5m`
+counts distinct composed IDs, which are sessions rather than tenants,
+`llm_d:epp_request_running:ratio` splits a tenant's share across its sessions, and
+`llm_d:epp_agent_sessions:count5m` does not count tenant-stamped sessions
+because those requests resolve with `source="header"` or `source="tenant_key"`.
 
 The `fairness_id` label uses the shared cap described in [Metrics catalog](#metrics-catalog).
 Scheduling and Flow Control always use the original ID; only the label is folded. Per replica:
 
 - `fairness_id` takes at most cap + 2 values (`default-flow` and `other` on top of the cap), plus
   at most one for each distinct fairness ID named in a `flowWeights` table.
-  `llm_d_epp_fairness_id_resolved_total` has about cap + 3 series, and at most 2 × cap + 5 when
-  the same IDs arrive from both the header and agent identity, plus one for each `flowWeights` ID
-  and source it arrives from.
+  `llm_d_epp_fairness_id_resolved_total` has about cap + 3 series, at most 2 × cap + 5 when the
+  same IDs arrive from both the header and agent identity, and one more cap for each further
+  source the same IDs arrive from, plus one for each `flowWeights` ID and source it arrives from.
 - Cap slots are not freed until the EPP restarts. Short-lived agent session IDs can fill the cap,
   after which new header IDs are folded too.
 - A client that sends `default-flow` or `other` as its ID is counted with `source="header"`. A
