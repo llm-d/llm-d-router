@@ -53,9 +53,22 @@ const (
 // sections (see SchedulerProfile.pickWithLiveLoad).
 func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 	pickMu := &sync.Mutex{}
+	logger := log.FromContext(context.Background())
 	for name, profile := range config.profiles {
 		if schedulerProfile, ok := profile.(*SchedulerProfile); ok {
 			schedulerProfile.bindReservations(name, config.reservers, pickMu)
+			// Defense in depth for a misconfiguration that would otherwise be
+			// silent: a scorer opted into pick-time scoring re-reads the live
+			// load inside the pick critical section, but with no reserver
+			// wired that load never changes at pick time (only at dispatch),
+			// so the flag has no effect. Point the operator at the missing
+			// producer instead of letting the herd come back unexplained.
+			if schedulerProfile.hasPickTimeScorers() && len(config.reservers) == 0 {
+				logger.Info("profile has a scorer with scoreAtPick enabled but no EndpointReserver is wired: "+
+					"pick-time scoring will read load that does not change at pick time. "+
+					"Configure the inflight-load-producer so picks can be reserved.",
+					"profile", name)
+			}
 		}
 	}
 	return &Scheduler{
