@@ -27,12 +27,15 @@ import (
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/structpb"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
@@ -42,6 +45,30 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
+
+// recordUsageOnSpan sets the token counts and TTFT on the request span under
+// the same conditions as their metrics, so a trace shows one request's values.
+// TTFT is set only for streaming responses: the span has no streaming label, and
+// the first chunk of a non-streaming response is the whole response.
+func recordUsageOnSpan(span trace.Span, reqCtx *RequestContext, ttftRecorded bool) {
+	if !span.IsRecording() {
+		return
+	}
+	attrs := make([]attribute.KeyValue, 0, 4)
+	if reqCtx.Usage.PromptTokens > 0 {
+		attrs = append(attrs, semconv.GenAIUsageInputTokens(reqCtx.Usage.PromptTokens))
+	}
+	if reqCtx.Usage.CompletionTokens > 0 {
+		attrs = append(attrs, semconv.GenAIUsageOutputTokens(reqCtx.Usage.CompletionTokens))
+	}
+	if reqCtx.Usage.PromptTokenDetails != nil {
+		attrs = append(attrs, semconv.GenAIUsageCacheReadInputTokens(reqCtx.Usage.PromptTokenDetails.CachedTokens))
+	}
+	if ttftRecorded && reqCtx.modelServerStreaming {
+		attrs = append(attrs, semconv.LLMDEPPTTFTMs(float64(reqCtx.firstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp))/float64(time.Millisecond)))
+	}
+	span.SetAttributes(attrs...)
+}
 
 // HandleResponseBody processes response data for both streaming and non-streaming models.
 //
@@ -140,8 +167,9 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
 		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp)
 		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.responseSize)
-		metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
+		ttftRecorded := metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
 		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		recordUsageOnSpan(trace.SpanFromContext(ctx), reqCtx, ttftRecorded)
 	}
 	// Plugins treat their first body call as the first response byte, so a
 	// frame without bytes reaches them only when it ends the stream.
