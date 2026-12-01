@@ -33,6 +33,9 @@ replica, monolithic single-rank full-attention workers, and matching tokenizer
 and engine block sizes for this experiment. Keep existing plugin names and
 other parameters when applying the example. Cross-replica block synchronization
 is unsupported; enabling tracking requires `syncCrossReplicaState: false`.
+Capacity observations require the Pod label `llm-d.ai/engine-type: vllm` and
+the standard vLLM KV usage metric. Other or missing engine labels return unknown.
+Set `reservedBlocks` to at least 1 to account for the vLLM null block.
 
 With `applyToRouting: false` (the default), scoring emits
 `Projected KV active block shadow` without changing filtering or scores.
@@ -49,6 +52,10 @@ native utilization detector, affinity filter, and token-load scorer.
 defaults to `200ms` and must be positive. Set it in `kvCapacityShadow` to match
 the metrics collection cadence, for example `metricsStalenessThreshold: 1s`.
 Longer thresholds increase the risk of routing using outdated capacity data.
+KV usage, running requests, and waiting requests must each have a sample within
+the threshold. Missing, stale, or future-dated samples return unknown; the
+reason identifies the affected metric. Fresh samples need not come from the
+same scrape.
 
 Set `logPredictedTTFT: true` in `kvCapacityShadow` to include the predictor's
 per-candidate `predictorTTFTMs` and `predictorTTFTStatus` in capacity logs.
@@ -118,6 +125,9 @@ The nested fields include:
 - `projectedUsageEstimate`:
   `(max(scrapedUsedBlocks, activeInputBlocks) + additionalInputBlocks
   + safetyBlocks) / usableBlocks`.
+
+For vLLM, `scrapedUsedBlocks` is KV usage multiplied by total blocks minus one;
+`usableBlocks` is total blocks minus `reservedBlocks`.
 
 Scraped usage is a floor for the estimate, rather than an additive term, because
 it overlaps the ledger. All dispatched input commitments, including requests

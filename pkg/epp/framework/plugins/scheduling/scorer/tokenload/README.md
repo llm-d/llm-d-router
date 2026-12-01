@@ -69,6 +69,9 @@ sets fail open. Set `metricsStalenessThreshold` to a positive duration to
 override the default `200ms` metrics age limit. Scoring is unchanged. See
 [capacity shadow configuration and limitations](../../../../../../../docs/plugin_debug.md#active-input-block-capacity-shadow)
 for the formula, required deployment scope, logging, and legacy-key migration.
+Capacity observations require the `llm-d.ai/engine-type: vllm` Pod label and
+the standard vLLM KV usage metric. Set `reservedBlocks` to at least 1 for the
+vLLM null block. Other or missing engine labels return unknown.
 
 Experimental cold-reroute protection can retain ledger-constrained endpoints
 when a single in-flight request is predicted to complete before the cold

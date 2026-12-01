@@ -26,10 +26,12 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 )
 
@@ -104,6 +106,13 @@ func (s *TokenLoadScorer) Consumes() fwkplugin.DataDependencies {
 	}
 	if s.kvCapacityShadow != nil {
 		required[tokenproducer.TokenizedPromptDataKey] = fwkrequest.TokenizedRequest{}
+		for _, field := range []fwkdl.ScalarField{
+			fwkdl.ScalarFieldKVCacheUsagePercent,
+			fwkdl.ScalarFieldRunningRequestsSize,
+			fwkdl.ScalarFieldWaitingQueueSize,
+		} {
+			required[attrmetrics.ScalarSampleDataKey(field)] = fwkdl.ScalarSample{}
+		}
 	}
 	deps := fwkplugin.DataDependencies{Required: required}
 	if s.kvCapacityShadow != nil && (s.kvCapacityShadow.LogPredictedTTFT || s.kvCapacityShadow.ColdRerouteUsePredictedTTFT) {
