@@ -32,9 +32,10 @@ import (
 	"testing"
 	"time"
 
+	k8stypes "k8s.io/apimachinery/pkg/types"
+
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
