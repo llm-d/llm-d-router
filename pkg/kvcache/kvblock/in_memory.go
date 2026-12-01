@@ -59,6 +59,15 @@ type InMemoryIndexConfig struct {
 	// PodCacheSize is the maximum number of pod entries per key.
 	// A non-positive value selects defaultPodsPerKey.
 	PodCacheSize int `json:"podCacheSize"`
+	// SampleModulus is the power-of-two modulus the index samples request
+	// keys at: 0 or 1 keeps every key, 16 keeps roughly one key in 16. The
+	// engine-key map is not sampled; it keeps every pair. Match results
+	// keep block granularity with a resolution of up to modulus-1 blocks.
+	// The first sampled query key anchors the match: candidates are the
+	// pods holding that key, and every count and score starts from that
+	// key's position in the request, crediting up to modulus-1 leading
+	// blocks the candidate may not hold.
+	SampleModulus int `json:"sampleModulus,omitempty"`
 }
 
 // DefaultInMemoryIndexConfig returns a default configuration for the InMemoryIndex.
@@ -78,6 +87,9 @@ func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 	if podCacheSize <= 0 {
 		podCacheSize = defaultPodsPerKey
 	}
+	if !validSampleModulus(cfg.SampleModulus) {
+		return nil, fmt.Errorf("sampleModulus must be 0, 1, or a power of two, got %d", cfg.SampleModulus)
+	}
 
 	engineToRequestKeys, err := lru.New[BlockHash, []BlockHash](cfg.Size)
 	if err != nil {
@@ -87,6 +99,7 @@ func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 	m := &InMemoryIndex{
 		engineToRequestKeys: engineToRequestKeys,
 		podCacheSize:        podCacheSize,
+		sampleModulus:       cfg.SampleModulus,
 		pods:                newInterner(maxInternedPods),
 		tiers:               newInterner(maxInternedTiers),
 	}
@@ -125,6 +138,9 @@ type InMemoryIndex struct {
 	engineToRequestKeys *lru.Cache[BlockHash, []BlockHash]
 	// podCacheSize is the maximum number of pod entries per key.
 	podCacheSize int
+	// sampleModulus is the power-of-two request-key sampling modulus; 0 or
+	// 1 keeps every key.
+	sampleModulus int
 	// pods and tiers assign the ordinals EntryRef carries. Neither is
 	// reclaimed when entries leave the index: pod identifiers are endpoint
 	// address:port values, bounded by the pod network's address space, and
@@ -163,6 +179,30 @@ func (m *InMemoryIndex) onKeyEvicted(pc *PodCache) {
 
 var _ Index = &InMemoryIndex{}
 
+var _ OrdinalResolver = &InMemoryIndex{}
+
+// PodOrdinal returns the ordinal assigned to the pod identifier, and whether
+// the index has interned it.
+func (m *InMemoryIndex) PodOrdinal(name string) (uint32, bool) {
+	return m.pods.ordinalOf(name)
+}
+
+// PodName returns the pod identifier assigned to ordinal, and whether one is.
+func (m *InMemoryIndex) PodName(ordinal uint32) (string, bool) {
+	return m.pods.nameOf(ordinal)
+}
+
+// TierOrdinal returns the ordinal assigned to the device tier, and whether
+// the index has interned it.
+func (m *InMemoryIndex) TierOrdinal(name string) (uint32, bool) {
+	return m.tiers.ordinalOf(name)
+}
+
+// TierName returns the device tier assigned to ordinal, and whether one is.
+func (m *InMemoryIndex) TierName(ordinal uint32) (string, bool) {
+	return m.tiers.nameOf(ordinal)
+}
+
 // PodCache holds one request key's pod entries in LRU order (least recent
 // first), bounded by the index's podCacheSize. At per-key pod counts the
 // linear slice operations are cheaper than a map-backed LRU, and iteration
@@ -175,6 +215,12 @@ type PodCache struct {
 	// capacity bounds len(entries); see overflowVictim for the entry an
 	// add beyond it evicts.
 	capacity int
+	// grouped reports whether entries may hold a duplicate (pod, tier)
+	// pair under different group fields; groupedKnown caches the scan's
+	// validity across visits. Both are guarded by mu and invalidated by
+	// every mutation.
+	grouped      bool
+	groupedKnown bool
 }
 
 // addAll inserts records with LRU semantics: an existing entry refreshes its
@@ -185,6 +231,7 @@ func (pc *PodCache) addAll(recs []EntryRef) (delta, truncated, slots int) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	before := cap(pc.entries)
+	pc.groupedKnown = false
 	for _, rec := range recs {
 		found := false
 		for i := range pc.entries {
@@ -248,6 +295,7 @@ func (pc *PodCache) overflowVictim(speculative bool) int {
 func (pc *PodCache) removeAll(entries []PodEntry) (removed int, empty bool) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+	pc.groupedKnown = false
 	for _, entry := range entries {
 		for i := range pc.entries {
 			if pc.entries[i].PodEntry == entry {
@@ -440,9 +488,13 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		m.setEngineMappings(engineKeys, requestKeys, geometry...)
 	}
 
-	// Store requestKey -> PodCache mappings for all request keys.
+	// Store requestKey -> PodCache mappings for the sampled request keys.
 
-	for _, requestKey := range requestKeys {
+	sampledKeys := requestKeys
+	if m.sampleModulus > 1 {
+		sampledKeys = filterSampledKeys(requestKeys, m.sampleModulus)
+	}
+	for _, requestKey := range sampledKeys {
 		podCache, found := m.data.Get(requestKey)
 		if !found {
 			newPodCache := &PodCache{capacity: m.podCacheSize}
@@ -562,6 +614,14 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 			}
 			allEmpty := true
 			for _, rk := range groups[i] {
+				if !SampledKey(rk, m.sampleModulus) {
+					// An unsampled request key never has a pod cache, so its
+					// emptiness cannot be checked. The mapping stays for pods
+					// that still hold the block; the engine map's count cap
+					// reclaims it.
+					allEmpty = false
+					break
+				}
 				if pc, found := m.data.Peek(rk); found && pc != nil && pc.size() > 0 {
 					allEmpty = false
 					break
