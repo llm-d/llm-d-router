@@ -39,9 +39,9 @@ engines.
   every device tier that announced it, or the pod is cleared. A store whose
   parent has no anchor, such as one stored before the pool started on a
   persisted index, resumes from the request key the index maps the parent
-  to. Engine block
-  sizes that do not divide the canonical block are not anchored; a store there
-  whose parent ends mid canonical block is skipped or misaligned.
+  to. The index maps one only to an engine block that ends a canonical block,
+  so a store whose unanchored parent ends mid canonical block is skipped.
+  Engine block sizes that do not divide the canonical block are not anchored.
 - **Reference-count dedup.** A dedup filter reference-counts block hashes so a
   removal is forwarded to the index only once no remaining announcement
   references the block, preventing premature eviction of blocks that multiple

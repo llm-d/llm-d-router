@@ -366,6 +366,29 @@ func TestSubCanonicalStores_ParentResolvedFromIndex(t *testing.T) {
 	assert.Equal(t, total, indexed)
 }
 
+// A pool that starts on an index another pool filled has no anchor for a page
+// that ends inside a canonical block, and the index maps no request key to it.
+// A child of that page is skipped and the blocks already indexed stay.
+func TestSubCanonicalStores_InteriorParentAfterRestart(t *testing.T) {
+	first, idx, tp := newTestPool(t, 16)
+	conversation := makeTokens(100)
+	processStores(t, first, radixNodeStore(conversation, 0, 40, 1, trunkHashBase))
+
+	restarted, err := NewPool(DefaultConfig(), idx, tp, nil)
+	require.NoError(t, err)
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(""), "unresolved_sub_canonical_parent")
+	before := counterValue(t, skipped)
+	child := radixNodeStore(conversation, 40, 100, 1, trunkHashBase)
+	processStores(t, restarted, child)
+
+	assert.Equal(t, 1.0, counterValue(t, skipped)-before)
+	_, found := restarted.anchors.lookup("pod-a", ModelEngineKey(anchorTestModel, child.BlockHashes[0]))
+	assert.False(t, found, "a skipped store leaves no anchor")
+	indexed, total := indexedPrefixBlocks(t, idx, tp, conversation, nil)
+	assert.Equal(t, 6, total)
+	assert.Equal(t, 2, indexed)
+}
+
 // A remove on a device tier that never announced the block releases nothing.
 func TestSubCanonicalStores_RemoveWithoutStoreKeepsAnchor(t *testing.T) {
 	pool, idx, tp := newTestPool(t, 16)

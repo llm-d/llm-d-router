@@ -108,6 +108,10 @@ func subCanonicalStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
 	return size > 0 && size < canonicalBlockSize
 }
 
+// reasonUnresolvedSubCanonicalParent labels a skipped sub-canonical store whose
+// parent resolves to no position on the canonical hash chain.
+const reasonUnresolvedSubCanonicalParent = "unresolved_sub_canonical_parent"
+
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
 // has a position on the canonical hash chain.
@@ -836,7 +840,7 @@ func observeProcessingLag(timestamp float64) {
 // tokens, so the request keys stay aligned with the keys a request produces.
 // Every engine block of the event is recorded as an anchor for later stores.
 func (p *Pool) anchoredStore(
-	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
+	ctx context.Context, ev *BlockStoredEvent, specKind KVCacheSpecKind, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, scope blockScope, modelSeed uint64, modelName string,
 ) {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
@@ -865,13 +869,13 @@ func (p *Pool) anchoredStore(
 		var resolved bool
 		head, resolved = p.resumeParent(ctx, podIdentifier, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical)
 		if !resolved {
-			const reason = "unresolved_sub_canonical_parent"
-			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(ev.KVCacheSpecKind), reason).Inc()
+			metrics.KVEventStoresSkipped.WithLabelValues(
+				cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
 			log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 				"podIdentifier", podIdentifier,
 				"groupIdx", ev.GroupIdx,
-				"cacheKind", ev.KVCacheSpecKind,
-				"reason", reason,
+				"cacheKind", specKind,
+				"reason", reasonUnresolvedSubCanonicalParent,
 				"parentHash", ev.ParentHash,
 				"numTokens", len(ev.Tokens),
 				"numBlockHashes", len(ev.BlockHashes),
@@ -933,8 +937,9 @@ func (p *Pool) anchoredStore(
 // resumeParent returns the residual a store of engine block size size chains
 // from when its parent is parentKey. A parent without an anchor, such as one
 // stored before the pool started on a persisted index, resumes from the
-// request key the index maps it to with no residual; that key is the parent's
-// own only when the parent ends a canonical block.
+// request key the index maps it to with no residual. The index maps one only
+// to an engine block that ends a canonical block, so an unanchored parent that
+// ends inside one is unresolved.
 func (p *Pool) resumeParent(
 	ctx context.Context, podIdentifier string, parentKey kvblock.BlockHash, size, canonical int,
 ) (residual, bool) {
@@ -1049,7 +1054,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if anchorableStore(ev, p.tokenProcessor.BlockSize()) {
-				p.anchoredStore(ctx, ev, engineKeys, podEntries, storeScope, modelSeed, effectiveModelName)
+				p.anchoredStore(ctx, ev, specKind, engineKeys, podEntries, storeScope, modelSeed, effectiveModelName)
 				continue
 			}
 
@@ -1062,13 +1067,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// canonical block yield no request key, so their hashes stay
 					// unmapped and a child naming one as parent cannot resolve it.
 					if subCanonicalStore(ev, p.tokenProcessor.BlockSize()) {
-						const reason = "unresolved_sub_canonical_parent"
-						metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
+						metrics.KVEventStoresSkipped.WithLabelValues(
+							cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 							"podIdentifier", podIdentifier,
 							"groupIdx", ev.GroupIdx,
 							"cacheKind", specKind,
-							"reason", reason,
+							"reason", reasonUnresolvedSubCanonicalParent,
 							"parentHash", ev.ParentHash,
 							"parentEngineKey", parentEngineKey,
 							"numTokens", len(ev.Tokens),
