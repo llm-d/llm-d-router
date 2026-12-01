@@ -110,6 +110,10 @@ type MultiClusterMetricsExtractor struct {
 	// waits keeps, per endpoint, the wait histogram's series and per-priority
 	// history, to turn cumulative counters into recent waits.
 	waits map[string]*poolWaits
+	// replicas keeps, per endpoint, the per-priority state built from the
+	// replicas gauges. It is apart from waits, so a pool that switches between
+	// the gauges and the histogram starts the other one fresh.
+	replicas map[string]map[int]*replicasBand
 	// ready keeps, per endpoint, the applied and pending ready-pod counts.
 	ready map[string]*readyCount
 	// seen is when each endpoint was last scraped; state of an endpoint not
@@ -147,6 +151,11 @@ type waitHistory struct {
 	// held is the band's held count at the previous scrape: a band that starts
 	// holding again starts its stall clock then, not at its last departure.
 	held float64
+}
+
+// replicasBand is one band's state built from the replicas gauges.
+type replicasBand struct {
+	lastProgress, held float64
 	// lastDispatch is the replicas' last dispatch time at the previous scrape.
 	lastDispatch float64
 }
@@ -182,6 +191,7 @@ func NewMultiClusterMetricsExtractor(name string, params *multiClusterMetricsExt
 		readySpec:              readySpec,
 		now:                    time.Now,
 		waits:                  map[string]*poolWaits{},
+		replicas:               map[string]map[int]*replicasBand{},
 		ready:                  map[string]*readyCount{},
 		seen:                   map[string]float64{},
 	}, nil
@@ -241,6 +251,7 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 	if bands := e.replicasFlowControl(id, payload); bands != nil {
 		return bands
 	}
+	delete(e.replicas, id)
 	heldFamily, waitFamily := payload[e.flowControlQueueFamily], payload[e.flowControlWaitFamily]
 	pool := e.waits[id]
 	if heldFamily == nil && waitFamily == nil && pool == nil {
@@ -364,32 +375,35 @@ func (e *MultiClusterMetricsExtractor) replicasFlowControl(id string, payload so
 		return values
 	}
 	held, wait, last := byPriority(heldFamily), byPriority(waitFamily), byPriority(lastFamily)
-	pool := e.waits[id]
+	// The histogram state is stale now: if the gauges go away, its series start
+	// over as a baseline rather than reading their lifetime totals as growth.
+	delete(e.waits, id)
+	pool := e.replicas[id]
 	if pool == nil {
-		pool = &poolWaits{bands: map[int]*waitHistory{}}
-		e.waits[id] = pool
+		pool = map[int]*replicasBand{}
+		e.replicas[id] = pool
 	}
 	now := float64(e.now().UnixNano()) / 1e9
 	bands := attrmetrics.MultiClusterFlowControl{}
 	for p := range held {
-		h := pool.bands[p]
-		if h == nil {
-			h = &waitHistory{lastProgress: now, lastDispatch: last[p]}
-			pool.bands[p] = h
+		b := pool[p]
+		if b == nil {
+			b = &replicasBand{lastProgress: now, lastDispatch: last[p]}
+			pool[p] = b
 		}
-		if last[p] != h.lastDispatch || (held[p] > 0 && h.held == 0) {
-			h.lastProgress = now
+		// Only a later dispatch is progress: the aggregate goes back in time
+		// when the replica that dispatched last goes away.
+		if last[p] > b.lastDispatch || (held[p] > 0 && b.held == 0) {
+			b.lastProgress = now
 		}
-		h.held, h.lastDispatch = held[p], last[p]
-		bands[p] = attrmetrics.FlowControlBand{Held: held[p], RecentWait: wait[p], LastProgress: h.lastProgress}
+		b.held, b.lastDispatch = held[p], last[p]
+		bands[p] = attrmetrics.FlowControlBand{Held: held[p], RecentWait: wait[p], LastProgress: b.lastProgress}
 	}
-	for p := range pool.bands {
+	for p := range pool {
 		if _, ok := bands[p]; !ok {
-			delete(pool.bands, p)
+			delete(pool, p)
 		}
 	}
-	// The histogram baseline is stale now; were the gauges to go away, its series start over.
-	pool.series = nil
 	return bands
 }
 
@@ -481,6 +495,7 @@ func (e *MultiClusterMetricsExtractor) prune(id string) {
 		if now-at > endpointStateTTL.Seconds() {
 			delete(e.seen, other)
 			delete(e.waits, other)
+			delete(e.replicas, other)
 			delete(e.ready, other)
 		}
 	}

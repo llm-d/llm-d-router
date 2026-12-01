@@ -73,17 +73,18 @@ func NewPublisher(
 ) *Publisher {
 	demand := newPriorityBandDemandSource(registry, scope)
 	wait := newPriorityBandWaitSource(registry, scope, dispatchedWaitTotals, clk.Now)
-	p := newPublisher(syncer, []*crossReplicaSource{demand, wait}, interval, publishTimeout, clk)
-	p.exporter = &replicasExporter{syncer: syncer, registry: registry, demand: demand.spec, wait: wait.spec,
+	bands := newPriorityBandListSource(registry, scope)
+	p := newPublisher(syncer, []*crossReplicaSource{demand, wait, bands}, interval, publishTimeout, clk)
+	p.exporter = &replicasExporter{syncer: syncer, registry: registry, demand: demand.spec, wait: wait.spec, bands: bands.spec,
 		scope: scope, record: metrics.RecordFlowControlReplicas, remove: metrics.DeleteFlowControlReplicas}
 	return p
 }
 
-// dispatchedWaitTotals reads this process's dispatched waits from its queue duration histogram.
+// dispatchedWaitTotals reads this process's dispatched waits, accumulated as they are recorded.
 func dispatchedWaitTotals() map[int]waitTotals {
 	totals := map[int]waitTotals{}
 	for priority, t := range metrics.FlowControlWaitTotalsByPriority(types.QueueOutcomeDispatched.String()) {
-		totals[priority] = waitTotals{sum: t.Sum, count: t.Count}
+		totals[priority] = waitTotals{sum: t.Sum, count: t.Count, last: t.Last}
 	}
 	return totals
 }
@@ -191,25 +192,33 @@ type replicasExporter struct {
 	syncer       fwkdl.CrossReplicaSyncer
 	registry     bandOccupancy
 	demand, wait fwkdl.CrossReplicaSpec
-	scope        string
-	record       func(priority, scope string, held, recentWait, lastDispatch float64)
-	remove       func(priority, scope string)
+	// bands is the band list of every replica; nil Aggregate when not shared.
+	bands  fwkdl.CrossReplicaSpec
+	scope  string
+	record func(priority, scope string, held, recentWait, lastDispatch float64)
+	remove func(priority, scope string)
 	// exported are the priorities of the gauges set last cycle.
 	exported map[string]bool
 }
 
 func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Publisher) {
 	current := map[string]bool{}
-	for _, priority := range e.registry.AllOrderedPriorityLevels() {
-		id := strconv.Itoa(priority)
+	for id := range e.priorities(ctx, logger, p) {
 		demand, err := get[*bandDemand](ctx, e.syncer, e.demand, id, p.publishTimeout)
 		if err != nil {
 			p.logFailure(logger, err, e.demand.StateKey, id)
+			// A failed read says nothing about the band: keep its gauges.
+			if e.exported[id] {
+				current[id] = true
+			}
 			continue
 		}
 		wait, err := get[*bandWait](ctx, e.syncer, e.wait, id, p.publishTimeout)
 		if err != nil {
 			p.logFailure(logger, err, e.wait.StateKey, id)
+			if e.exported[id] {
+				current[id] = true
+			}
 			continue
 		}
 		recentWait := 0.0
@@ -225,6 +234,30 @@ func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Pu
 		}
 	}
 	e.exported = current
+}
+
+// priorities are the bands of this replica and of its peers. When the peers' list cannot be read,
+// the bands exported last cycle stand in for it.
+func (e *replicasExporter) priorities(ctx context.Context, logger logr.Logger, p *Publisher) map[string]bool {
+	ids := map[string]bool{}
+	for _, priority := range e.registry.AllOrderedPriorityLevels() {
+		ids[strconv.Itoa(priority)] = true
+	}
+	if e.bands.Aggregate == nil {
+		return ids
+	}
+	list, err := get[*bandList](ctx, e.syncer, e.bands, bandListID, p.publishTimeout)
+	if err != nil {
+		p.logFailure(logger, err, e.bands.StateKey, bandListID)
+		for id := range e.exported {
+			ids[id] = true
+		}
+		return ids
+	}
+	for _, priority := range list.Priorities {
+		ids[strconv.Itoa(priority)] = true
+	}
+	return ids
 }
 
 // get reads the aggregate of every replica's value for id, or this replica's value alone when the

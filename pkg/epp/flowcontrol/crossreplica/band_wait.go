@@ -31,10 +31,12 @@ const (
 	waitWindow = 30 * time.Second
 )
 
-// waitTotals are the queue time and count of the requests dispatched since this process started.
+// waitTotals are the queue time and count of the requests dispatched since this process started,
+// and when the last one was dispatched.
 type waitTotals struct {
 	sum   float64
 	count uint64
+	last  time.Time
 }
 
 // bandWait is the value each replica publishes for one priority band: the queue time and count
@@ -79,7 +81,7 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 			value.LastDispatch = last.LastDispatch
 		}
 		if n := len(samples); n > 0 && cur.count > samples[n-1].count {
-			value.LastDispatch = float64(now.UnixNano()) / 1e9
+			value.LastDispatch = float64(cur.last.UnixNano()) / 1e9
 		}
 		if n := len(samples); n > 0 && cur.count < samples[n-1].count {
 			samples = nil // the totals were reset

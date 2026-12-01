@@ -515,8 +515,36 @@ func TestFlowControlFromReplicasGauges(t *testing.T) {
 	b, _ = s.extract(10*time.Second, replicas(7, 12, 105))
 	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "a dispatch on any replica is progress")
 	require.InDelta(t, 12, b[60].RecentWait, 1e-9)
+	b, _ = s.extract(10*time.Second, replicas(7, 12, 95))
+	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "the last dispatcher went away: not progress")
 
 	b, _ = s.extract(10*time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
 		replicasQueueMetric: {Type: dto.MetricType_GAUGE.Enum()}, replicasWaitMetric: {Type: dto.MetricType_GAUGE.Enum()}, replicasLastDispatchMetric: {Type: dto.MetricType_GAUGE.Enum()}})
 	require.Empty(t, b, "no bands reported: none kept")
+}
+
+// TestFlowControlFromGaugesBackToHistogram: when a scrape loses one of the
+// replicas gauges, the histogram takes over from a fresh baseline: no panic,
+// and its lifetime totals do not read as a recent wait.
+func TestFlowControlFromGaugesBackToHistogram(t *testing.T) {
+	s := newFlowScraper(t)
+	g := func(v float64) *dto.MetricFamily {
+		return &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{
+			{Label: labeled("60", "inference_pool", "p"), Gauge: &dto.Gauge{Value: ptr.To(v)}}}}
+	}
+	histogram := &dto.MetricFamily{Type: dto.MetricType_HISTOGRAM.Enum(), Metric: []*dto.Metric{waitSeries("60", "x", 700, 70)}}
+	b, _ := s.extract(0, sourcemetrics.PrometheusMetricMap{
+		defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+		defaultFlowControlQueueMetric: g(7), defaultFlowControlWaitMetric: histogram,
+		replicasQueueMetric: g(7), replicasWaitMetric: g(10), replicasLastDispatchMetric: g(100),
+	})
+	require.InDelta(t, 10, b[60].RecentWait, 1e-9)
+
+	b, _ = s.extract(time.Second, sourcemetrics.PrometheusMetricMap{
+		defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+		defaultFlowControlQueueMetric: g(7), defaultFlowControlWaitMetric: histogram,
+		replicasQueueMetric: g(7), replicasWaitMetric: g(10),
+	})
+	require.Equal(t, 7.0, b[60].Held)
+	require.Zero(t, b[60].RecentWait, "the histogram's lifetime totals are a baseline")
 }

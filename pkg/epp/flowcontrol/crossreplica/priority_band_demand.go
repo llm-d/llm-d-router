@@ -23,7 +23,12 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
-const priorityBandDemandStateKeyPrefix = "flowcontrol-priorityband-demand:"
+const (
+	priorityBandDemandStateKeyPrefix = "flowcontrol-priorityband-demand:"
+	priorityBandListStateKeyPrefix   = "flowcontrol-priorityband-list:"
+	// bandListID is the one ID the band list is published under.
+	bandListID = "all"
+)
 
 // bandOccupancy is the subset of the flow registry the priority band source reads.
 type bandOccupancy interface {
@@ -82,4 +87,44 @@ func aggregateBandDemand(values []any) any {
 		}
 	}
 	return total
+}
+
+// bandList is the priority bands one replica has. The registry creates a band on its first request,
+// so a band can exist on some replicas only. Fields are exported for gob.
+type bandList struct {
+	Priorities []int
+}
+
+func (l *bandList) Clone() fwkdl.Cloneable {
+	return &bandList{Priorities: append([]int(nil), l.Priorities...)}
+}
+
+// newPriorityBandListSource shares the priority bands of this replica, so every replica can export
+// the bands of its peers too.
+func newPriorityBandListSource(registry bandOccupancy, scope string) *crossReplicaSource {
+	return &crossReplicaSource{
+		spec: fwkdl.CrossReplicaSpec{
+			StateKey: fwkdl.StateKey(priorityBandListStateKeyPrefix + scope),
+			Read: func(string) fwkdl.Cloneable {
+				return &bandList{Priorities: registry.AllOrderedPriorityLevels()}
+			},
+			Aggregate: aggregateBandList,
+		},
+		ids: func() []string { return []string{bandListID} },
+	}
+}
+
+func aggregateBandList(values []any) any {
+	seen, union := map[int]bool{}, &bandList{}
+	for _, v := range values {
+		if l, ok := v.(*bandList); ok {
+			for _, priority := range l.Priorities {
+				if !seen[priority] {
+					seen[priority] = true
+					union.Priorities = append(union.Priorities, priority)
+				}
+			}
+		}
+	}
+	return union
 }

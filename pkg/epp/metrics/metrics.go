@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -192,6 +191,9 @@ func Reset() {
 	llmdFlowControlRequestQueueDuration.Reset()
 	llmdFlowControlQueueSize.Reset()
 	llmdFlowControlQueueBytes.Reset()
+	flowControlWaits.Lock()
+	flowControlWaits.totals = map[string]map[int]FlowControlWaitTotals{}
+	flowControlWaits.Unlock()
 	llmdFlowControlReplicasQueueSize.Reset()
 	llmdFlowControlReplicasRecentWait.Reset()
 	llmdFlowControlReplicasLastDispatch.Reset()
@@ -598,46 +600,50 @@ func RecordFlowControlRequestQueueDuration(
 		inferencePool,
 		modelName, targetModelName,
 	), duration.Seconds())
+	addFlowControlWait(priority, outcome, duration)
 }
 
-// FlowControlWaitTotals are the total queue time and count of dispatched requests.
+// FlowControlWaitTotals are the total queue time and count of finalized requests, and when the
+// last one was recorded.
 type FlowControlWaitTotals struct {
 	Sum   float64
 	Count uint64
+	Last  time.Time
+}
+
+// flowControlWaits accumulates FlowControlWaitTotals per outcome and priority as requests are recorded.
+var flowControlWaits = struct {
+	sync.Mutex
+	totals map[string]map[int]FlowControlWaitTotals
+}{totals: map[string]map[int]FlowControlWaitTotals{}}
+
+func addFlowControlWait(priority, outcome string, duration time.Duration) {
+	p, err := strconv.Atoi(priority)
+	if err != nil {
+		return
+	}
+	flowControlWaits.Lock()
+	defer flowControlWaits.Unlock()
+	byPriority := flowControlWaits.totals[outcome]
+	if byPriority == nil {
+		byPriority = map[int]FlowControlWaitTotals{}
+		flowControlWaits.totals[outcome] = byPriority
+	}
+	t := byPriority[p]
+	t.Sum += duration.Seconds()
+	t.Count++
+	t.Last = time.Now()
+	byPriority[p] = t
 }
 
 // FlowControlWaitTotalsByPriority returns, per priority, the queue time and count of the requests with
-// outcome this process finalized since it started, read back from
-// llm_d_epp_flow_control_request_queue_duration_seconds.
+// outcome this process recorded since it started.
 func FlowControlWaitTotalsByPriority(outcome string) map[int]FlowControlWaitTotals {
-	ch := make(chan prometheus.Metric)
-	go func() {
-		llmdFlowControlRequestQueueDuration.Collect(ch)
-		close(ch)
-	}()
-	totals := map[int]FlowControlWaitTotals{}
-	for m := range ch {
-		var out dto.Metric
-		if m.Write(&out) != nil || out.GetHistogram() == nil {
-			continue
-		}
-		priority, matched, ok := 0, false, true
-		for _, label := range out.GetLabel() {
-			switch label.GetName() {
-			case "priority":
-				p, err := strconv.Atoi(label.GetValue())
-				priority, ok = p, err == nil
-			case "outcome":
-				matched = label.GetValue() == outcome
-			}
-		}
-		if !ok || !matched {
-			continue
-		}
-		t := totals[priority]
-		t.Sum += out.GetHistogram().GetSampleSum()
-		t.Count += out.GetHistogram().GetSampleCount()
-		totals[priority] = t
+	flowControlWaits.Lock()
+	defer flowControlWaits.Unlock()
+	totals := make(map[int]FlowControlWaitTotals, len(flowControlWaits.totals[outcome]))
+	for p, t := range flowControlWaits.totals[outcome] {
+		totals[p] = t
 	}
 	return totals
 }
