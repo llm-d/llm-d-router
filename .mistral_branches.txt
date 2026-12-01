@@ -33,3 +33,4 @@ mk/261013-least-loaded-pool-saturation                # least-loaded pool aggreg
 nzt/native-sidecar                                   # native v2/v3 P/D sidecar (https://github.com/mistralai/llm-d-router-public/pull/59)
 
 codex/ciclone-runner-overlay                        # run all composed workflows on Ciclone workers
+selim/add-inflight-request-utilization-filter        # Add a new condition on the utilization filter (Same as `active-requests` but coming from metrics)
