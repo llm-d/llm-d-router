@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -362,16 +363,19 @@ func TestVLLMGRPCPassthroughWithoutPrefillOrEncoder(t *testing.T) {
 	client := newVLLMGRPCClient(t, sidecarAddr)
 
 	// Decoder-only passthrough without P/D, EC, or x-llm-d-kv-cache-source
-	// streams the request body unread, matching TestServer_DecoderOnlyPassthroughLeavesBodyUnread
-	// (coordinator ingress strips client transfer params in coordinator deployments).
+	// forwards a frame without the caller's P/D flags as read. A rebuilt frame
+	// would drop kv.ec_transfer_params, so the decoder still seeing it shows the
+	// frame was not rebuilt.
 	passthroughKV, err := structpb.NewStruct(map[string]any{"custom_key": "kept_on_passthrough"})
+	require.NoError(t, err)
+	passthroughEC, err := structpb.NewStruct(map[string]any{"ec_key": "kept_on_passthrough"})
 	require.NoError(t, err)
 	req := &vllmpb.GenerateRequest{
 		RequestId: "passthrough-1",
 		Model:     "llama",
 		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 10, 20}}},
 		Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 32, MinNewTokens: 8},
-		Kv:        &vllmpb.KVCacheParameters{CacheSalt: "salt-pass", KvTransferParams: passthroughKV},
+		Kv:        &vllmpb.KVCacheParameters{CacheSalt: "salt-pass", KvTransferParams: passthroughKV, EcTransferParams: passthroughEC},
 		Media: []*vllmpb.MediaItem{
 			{
 				Modality: vllmpb.Modality_MODALITY_IMAGE,
@@ -402,6 +406,7 @@ func TestVLLMGRPCPassthroughWithoutPrefillOrEncoder(t *testing.T) {
 		assert.Equal(t, uint32(32), c.Request.GetStopping().GetMaxNewTokens())
 		assert.Equal(t, uint32(8), c.Request.GetStopping().GetMinNewTokens())
 		assert.Equal(t, "kept_on_passthrough", c.Request.GetKv().GetKvTransferParams().AsMap()["custom_key"])
+		assert.Equal(t, map[string]any{"ec_key": "kept_on_passthrough"}, c.Request.GetKv().GetEcTransferParams().AsMap())
 		require.Len(t, c.Request.GetMedia(), 1)
 		assert.Equal(t, []byte("passthrough-pixels"), c.Request.GetMedia()[0].GetRawBytes())
 	}
@@ -465,7 +470,7 @@ func TestVLLMGRPCDecoderOnlyDropsCallerPDFlags(t *testing.T) {
 		}
 	}
 
-	onlyFlags, err := structpb.NewStruct(map[string]any{"do_remote_prefill": true})
+	onlyFlags, err := structpb.NewStruct(map[string]any{"do_remote_decode": true})
 	require.NoError(t, err)
 	_, err = client.Generate(t.Context(), &vllmpb.GenerateRequest{
 		Model:  "m",
@@ -477,6 +482,17 @@ func TestVLLMGRPCDecoderOnlyDropsCallerPDFlags(t *testing.T) {
 	require.Len(t, calls, 3)
 	assert.Nil(t, calls[2].Request.GetKv().GetKvTransferParams())
 	assert.Equal(t, "s", calls[2].Request.GetKv().GetCacheSalt())
+
+	// A value the rebuild cannot encode is refused as caller input.
+	withNaN, err := structpb.NewStruct(map[string]any{"do_remote_prefill": true, "custom_key": math.NaN()})
+	require.NoError(t, err)
+	_, err = client.Generate(t.Context(), &vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: req.Prompt,
+		Kv:     &vllmpb.KVCacheParameters{KvTransferParams: withNaN},
+	})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	assert.Len(t, decodeBackend.Calls(), 3)
 }
 
 func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {

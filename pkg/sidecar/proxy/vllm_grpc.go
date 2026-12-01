@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -93,13 +94,15 @@ func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Reque
 		grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
 		return r, false
 	}
-	_, hasPrefill := params[reqcommon.FieldDoRemotePrefill]
-	_, hasDecode := params[reqcommon.FieldDoRemoteDecode]
-	if !hasPrefill && !hasDecode {
+	if !deletePDFlags(params) {
 		return cloneRequestWithBody(r.Context(), r, frame), true
 	}
-	delete(params, reqcommon.FieldDoRemotePrefill)
-	delete(params, reqcommon.FieldDoRemoteDecode)
+	// A value the rebuild cannot encode, such as NaN, is caller input.
+	if _, err := protoscan.SizeStruct(params); err != nil {
+		log.FromContext(r.Context()).V(logging.DEBUG).Info("invalid kv_transfer_params value in gRPC request", "error", err)
+		grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
+		return r, false
+	}
 	segs, ok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		Media:            vllmwire.MediaAll,
 		KVTransferParams: params,
