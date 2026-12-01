@@ -160,16 +160,6 @@ func (e *forceStreamUpstreamError) Error() string {
 	return fmt.Sprintf("force-stream: upstream streamed an error (HTTP %d)", e.status)
 }
 
-// sseDataPrefix and sseDoneMarker delimit the SSE frames the upstream streams.
-// Each data line carries one JSON object; the stream ends with data: [DONE].
-// sseDataPrefix drops the trailing space reqcommon.SSEDataPrefix carries so it
-// matches both "data:" and "data: " framings (ssePayload trims the remainder); it
-// is derived from the shared constant so the two cannot diverge.
-var (
-	sseDataPrefix = bytes.TrimRight([]byte(reqcommon.SSEDataPrefix), " ")
-	sseDoneMarker = []byte(reqcommon.SSEDoneMarker)
-)
-
 // EnableForceStream turns on force-streaming for every step in steps that
 // supports it (decode and conditional-decode), sharing one budget built from the
 // pipeline's force_stream_buffer_size and force_stream_max_request_size. An
@@ -499,10 +489,9 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		return fmt.Errorf("%s: %w", leg.step, err)
 	}
 
-	// The client asked for a non-streaming reply, so no include_usage was injected.
-	writer, finalize := parityResponseWriter(reqCtx, parity, false)
-	copyUpstreamHeaders(writer.Header(), upstreamHeader)
-	return writeForcedResponse(ctx, logger, leg.step, reqCtx, writer, finalize, reassembler)
+	applyForcedUsage(reqCtx, parity, reassembler.usageBlock())
+	copyUpstreamHeaders(reqCtx.ResponseWriter.Header(), upstreamHeader)
+	return writeForcedResponse(ctx, logger, leg.step, reqCtx, reassembler)
 }
 
 // thinkingTypeDisabled is the Anthropic Messages thinking.type that turns
@@ -710,11 +699,17 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 	scanner.Buffer(make([]byte, 0, initialScanBuf(frameCap)), frameCap)
 	sawDone := false
 	for scanner.Scan() {
-		payload, ok := ssePayload(scanner.Bytes())
+		payload, ok := reqcommon.SSEDataPayload(scanner.Bytes())
 		if !ok {
 			continue
 		}
-		if bytes.Equal(payload, sseDoneMarker) {
+		// A data line carrying only whitespace is no frame, and a parse of it
+		// would read as a protocol error rather than a skip.
+		payload = bytes.TrimSpace(payload)
+		if len(payload) == 0 {
+			continue
+		}
+		if reqcommon.SSEIsDone(payload) {
 			sawDone = true
 			break
 		}
@@ -767,25 +762,20 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 	return nil
 }
 
-// writeForcedResponse marshals the reassembled reply and writes it as one
-// non-streaming JSON response through w, the step's response writer, so
-// the forced reply gets the same usage rewrite as the pass-through; finalize
-// flushes what w buffered. A marshal failure returns a plain error before any
-// write, so the server answers a clean 502.
-func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext, w http.ResponseWriter, finalize func() error, reassembler *sseReassembler) error {
-	payload, err := json.Marshal(reassembler.result())
+// writeForcedResponse encodes the reassembled reply and writes it to the client as
+// one non-streaming JSON response. An encoding failure returns a plain error
+// before any write, so the server answers a clean 502.
+func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext, reassembler *sseReassembler) error {
+	payload, err := reassembler.encodeReply()
 	if err != nil {
 		return fmt.Errorf("%s: force-stream marshal response: %w", step, err)
 	}
 
+	w := reqCtx.ResponseWriter
 	w.Header().Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 	w.WriteHeader(http.StatusOK)
-	_, err = w.Write(payload)
-	if err == nil {
-		err = finalize()
-	}
-	if err != nil {
+	if _, err = w.Write(payload); err != nil {
 		// The status is committed, so nothing else can be written; the client did
 		// not receive the reply, so it is a failure, not a forced success. A
 		// client that already left is a routine cancellation, logged quietly like
@@ -868,19 +858,4 @@ func upstreamErrorStatus(frame map[string]any) int {
 		return reqcommon.AnthropicErrorStatus(errType)
 	}
 	return http.StatusInternalServerError
-}
-
-// ssePayload extracts the JSON payload of an SSE data line, trimming the data:
-// prefix and surrounding whitespace (including the trailing CR a CRLF stream
-// leaves). ok is false for any other line (event:, id:, comments, blanks) and
-// for a data line with an empty payload.
-func ssePayload(line []byte) ([]byte, bool) {
-	if !bytes.HasPrefix(line, sseDataPrefix) {
-		return nil, false
-	}
-	payload := bytes.TrimSpace(line[len(sseDataPrefix):])
-	if len(payload) == 0 {
-		return nil, false
-	}
-	return payload, true
 }
