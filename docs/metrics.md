@@ -492,6 +492,14 @@ decisions.
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
+### Configuration reload
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_config_reload_total` | Counter | `result` | Reload activity by result. Values are `success`, `invalid`, `unsupported`, `read_error`, and `watch_error`. |
+| `llm_d_epp_config_active_generation` | Gauge | None | Active scheduler generation. Starts at 1 when file watching is enabled and increases on each successful reload. |
+| `llm_d_epp_config_last_reload_success_timestamp_seconds` | Gauge | None | Unix timestamp of the last successful reload. Starts at 0. |
+
 ### Data layer
 
 These metrics are owned by the EPP data-layer runtime. `source_type` is the data-source plugin

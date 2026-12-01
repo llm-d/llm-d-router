@@ -335,12 +335,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		setupLog.Error(err, "Failed to validate flags")
 		return err
 	}
-	if opts.WatchConfigFile {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-	}
-
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.cancelServing()
 
@@ -635,8 +629,12 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	readinessCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
 	readinessCheckers = append(readinessCheckers, r.dlRuntime)
 	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, supporters, readinessCheckers)
-	if err := r.startConfigWatcher(ctx, opts); err != nil {
-		return nil, nil, err
+	if opts.WatchConfigFile {
+		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
+			return r.runConfigWatcher(ctx, opts)
+		}))); err != nil {
+			return nil, nil, err
+		}
 	}
 	return mgr, ds, nil
 }
@@ -934,7 +932,11 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 		configBytes = []byte(opts.ConfigText)
 	} else if opts.ConfigFile != "" { // if config was specified through a file
 		var err error
-		configBytes, err = os.ReadFile(opts.ConfigFile)
+		if opts.WatchConfigFile {
+			configBytes, err = config.ReadWatchedConfigFile(opts.ConfigFile)
+		} else {
+			configBytes, err = os.ReadFile(opts.ConfigFile)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to load config from a file '%s' - %w", opts.ConfigFile, err)
 		}
@@ -1394,11 +1396,6 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
-	if opts.WatchConfigFile {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.cancelServing()
 
@@ -1530,8 +1527,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	})
 
 	g := newRunnableGroup()
-	if err := r.startConfigWatcher(ctx, opts); err != nil {
-		return err
+	if opts.WatchConfigFile {
+		g.Add("config-watcher", func(ctx context.Context) error {
+			return r.runConfigWatcher(ctx, opts)
+		})
 	}
 	g.Add("discovery", func(ctx context.Context) error {
 		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))

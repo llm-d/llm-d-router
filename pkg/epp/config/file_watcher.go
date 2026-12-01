@@ -19,6 +19,8 @@ package config
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -31,8 +33,9 @@ import (
 )
 
 const (
-	configWatchDebounce = 250 * time.Millisecond
-	configWatchPoll     = 30 * time.Second
+	configWatchDebounce  = 250 * time.Millisecond
+	configWatchPoll      = 30 * time.Second
+	maxWatchedConfigSize = 1 << 20 // 1 MiB
 )
 
 // FileAttempt contains a file read or watch error.
@@ -104,6 +107,7 @@ func (w *FileWatcher) Run(ctx context.Context) {
 		}
 	}()
 
+	configName := filepath.Base(w.path)
 	events := w.watchEvents
 	errors := w.watchErrors
 	for {
@@ -113,6 +117,10 @@ func (w *FileWatcher) Run(ctx context.Context) {
 		case event, ok := <-events:
 			if !ok {
 				events = nil
+				continue
+			}
+			name := filepath.Base(event.Name)
+			if (name != configName && name != "..data") || event.Op&^fsnotify.Chmod == 0 {
 				continue
 			}
 			logger.V(logging.DEBUG).Info("config file watch event", "event", event.String())
@@ -139,7 +147,7 @@ func (w *FileWatcher) Run(ctx context.Context) {
 }
 
 func (w *FileWatcher) read(logger logr.Logger) {
-	content, err := os.ReadFile(w.path)
+	content, err := ReadWatchedConfigFile(w.path)
 	if err != nil {
 		w.handler(FileAttempt{Err: err})
 		return
@@ -151,4 +159,22 @@ func (w *FileWatcher) read(logger logr.Logger) {
 	}
 	w.lastHash = hash
 	w.handler(FileAttempt{Content: content, Hash: hash})
+}
+
+// ReadWatchedConfigFile reads a config file subject to the watch size limit.
+func ReadWatchedConfigFile(path string) ([]byte, error) {
+	file, err := os.Open(path) //#nosec G304 -- The operator supplies this path through --config-file.
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	content, err := io.ReadAll(io.LimitReader(file, maxWatchedConfigSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(content) > maxWatchedConfigSize {
+		return nil, fmt.Errorf("config file %q exceeds 1 MiB limit", path)
+	}
+	return content, nil
 }

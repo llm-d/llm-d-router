@@ -177,7 +177,7 @@ func ensureSchedulingLayerWithRegistration(
 	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
-	allowRegistration bool,
+	registerDefaults bool,
 ) error {
 	if len(cfg.SchedulingProfiles) == 0 {
 		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
@@ -201,7 +201,7 @@ func ensureSchedulingLayerWithRegistration(
 			}
 		}
 		if !hasHandler {
-			if !allowRegistration {
+			if !registerDefaults {
 				return errors.New("no startup profile handler is available")
 			}
 			if err := registerDefaultPlugin(cfg, handle, single.SingleProfileHandlerType); err != nil {
@@ -227,7 +227,7 @@ func ensureSchedulingLayerWithRegistration(
 
 		if !hasPicker {
 			if defaultPicker == "" {
-				name, err := defaultPickerName(cfg, handle, allPlugins, allowRegistration)
+				name, err := defaultPickerName(cfg, handle, allPlugins, registerDefaults)
 				if err != nil {
 					return err
 				}
@@ -245,8 +245,8 @@ func ensureSchedulingLayerWithRegistration(
 
 // defaultPickerName returns the picker appended to profiles that list none:
 // the first max-score-picker in configuration order, else the first picker in
-// configuration order, else a max-score-picker registered with default parameters.
-func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin, allowRegistration bool) (string, error) {
+// configuration order, else the system default max-score-picker.
+func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin, registerDefaults bool) (string, error) {
 	firstPicker := ""
 	for _, spec := range cfg.Plugins {
 		if _, ok := allPlugins[spec.Name].(fwksched.Picker); !ok {
@@ -262,7 +262,7 @@ func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.H
 	if firstPicker != "" {
 		return firstPicker, nil
 	}
-	if !allowRegistration {
+	if !registerDefaults {
 		if _, ok := allPlugins[maxscore.MaxScorePickerType].(fwksched.Picker); ok {
 			return maxscore.MaxScorePickerType, nil
 		}
@@ -346,7 +346,7 @@ func ensureSaturationDetectorWithRegistration(
 	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
-	allowRegistration bool,
+	registerDefaults bool,
 ) error {
 	if cfg.FlowControl == nil {
 		cfg.FlowControl = &configapiv1.FlowControlConfig{}
@@ -362,7 +362,7 @@ func ensureSaturationDetectorWithRegistration(
 		sdConfig.PluginRef = utilization.UtilizationDetectorType
 	}
 
-	if allowRegistration && sdConfig.PluginRef == utilization.UtilizationDetectorType {
+	if registerDefaults && sdConfig.PluginRef == utilization.UtilizationDetectorType {
 		if _, ok := allPlugins[sdConfig.PluginRef]; !ok {
 			if err := registerDefaultPlugin(cfg, handle, utilization.UtilizationDetectorType); err != nil {
 				return err

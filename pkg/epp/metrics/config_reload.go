@@ -27,20 +27,17 @@ import (
 
 var (
 	configReloadTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "llm_d",
-		Subsystem: "epp",
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
 		Name:      "config_reload_total",
 		Help:      metricsutil.HelpMsgWithStability("Configuration reload activity by result.", compbasemetrics.ALPHA),
 	}, []string{"result"})
 	configActiveGeneration = prometheus.NewGauge(prometheus.GaugeOpts{
-		Namespace: "llm_d",
-		Subsystem: "epp",
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
 		Name:      "config_active_generation",
 		Help:      metricsutil.HelpMsgWithStability("Active configuration generation.", compbasemetrics.ALPHA),
 	})
 	configLastReloadSuccess = prometheus.NewGauge(prometheus.GaugeOpts{
-		Namespace: "llm_d",
-		Subsystem: "epp",
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
 		Name:      "config_last_reload_success_timestamp_seconds",
 		Help:      metricsutil.HelpMsgWithStability("Unix timestamp of the last successful configuration reload.", compbasemetrics.ALPHA),
 	})

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,6 +145,46 @@ func TestFileWatcherIgnoresDuplicateContent(t *testing.T) {
 	case <-attempts:
 		t.Fatal("duplicate content triggered a reload")
 	case <-time.After(2 * configWatchDebounce):
+	}
+}
+
+func TestFileWatcherIgnoresUnrelatedEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("one"), 0o600))
+	watcher, attempts := newTestFileWatcher(t, path, "startup")
+	watchEvents := make(chan fsnotify.Event, 3)
+	watcher.watchEvents = watchEvents
+	watcher.poll = time.Hour
+	watcher.debounce = 10 * time.Millisecond
+	runTestFileWatcher(t, watcher)
+	requireFileContent(t, attempts, "one", time.Second)
+
+	require.NoError(t, os.WriteFile(path, []byte("two"), 0o600))
+	watchEvents <- fsnotify.Event{Name: filepath.Join(dir, "endpoints.yaml"), Op: fsnotify.Write}
+	watchEvents <- fsnotify.Event{Name: path, Op: fsnotify.Chmod}
+	select {
+	case <-attempts:
+		t.Fatal("unrelated event triggered a reload")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	watchEvents <- fsnotify.Event{Name: path, Op: fsnotify.Write | fsnotify.Chmod}
+	requireFileContent(t, attempts, "two", time.Second)
+}
+
+func TestFileWatcherRejectsOversizedConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("x", (1<<20)+1)), 0o600))
+	watcher, attempts := newTestFileWatcher(t, path, "startup")
+	runTestFileWatcher(t, watcher)
+
+	select {
+	case attempt := <-attempts:
+		require.ErrorContains(t, attempt.Err, "exceeds")
+		require.False(t, attempt.WatchError)
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not report an oversized config file")
 	}
 }
 

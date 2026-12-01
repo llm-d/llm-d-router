@@ -1,5 +1,4 @@
 /*
-Copyright 2025 The Kubernetes Authors.
 Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,14 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"reflect"
 
 	"github.com/go-logr/logr"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
@@ -43,33 +40,33 @@ func BuildSchedulerForReload(
 	startupProfiles []configapiv1.SchedulingProfile,
 	handle fwkplugin.Handle,
 	extraGates ...string,
-) (*scheduling.Scheduler, error) {
+) (*scheduling.Scheduler, *scheduling.SchedulerConfig, error) {
 	if len(configBytes) == 0 {
-		return nil, errors.New("configuration file is empty")
+		return nil, nil, errors.New("configuration file is empty")
 	}
 	candidate, _, err := LoadRawConfig(configBytes, logr.Discard(), extraGates...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if err := validateStaticReloadConfig(candidate, startupSource); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := applySchedulingDefaultsForReload(candidate, startupProfiles, handle); err != nil {
-		return nil, fmt.Errorf("scheduling defaults: %w", err)
+		return nil, nil, fmt.Errorf("scheduling defaults: %w", err)
 	}
 	if err := ensureSaturationDetectorWithRegistration(candidate, handle, handle.GetAllPluginsWithNames(), false); err != nil {
-		return nil, fmt.Errorf("saturation detector defaults: %w", err)
+		return nil, nil, fmt.Errorf("saturation detector defaults: %w", err)
 	}
-	if err := validateReloadProfileChanges(candidate.SchedulingProfiles, startupProfiles, handle); err != nil {
-		return nil, err
+	if err := validateReloadProfileChanges(candidate.SchedulingProfiles, startupProfiles); err != nil {
+		return nil, nil, err
 	}
 
 	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, handle)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return scheduling.NewSchedulerWithConfig(schedulerConfig), nil
+	return scheduling.NewSchedulerWithConfig(schedulerConfig), schedulerConfig, nil
 }
 
 func validateStaticReloadConfig(candidate, startupSource *configapiv1.EndpointPickerConfig) error {
@@ -90,7 +87,7 @@ func validateStaticReloadConfig(candidate, startupSource *configapiv1.EndpointPi
 	return nil
 }
 
-func validateReloadProfileChanges(candidateProfiles, startupProfiles []configapiv1.SchedulingProfile, handle fwkplugin.Handle) error {
+func validateReloadProfileChanges(candidateProfiles, startupProfiles []configapiv1.SchedulingProfile) error {
 	wantNames := make(map[string]struct{}, len(startupProfiles))
 	for _, profile := range startupProfiles {
 		wantNames[profile.Name] = struct{}{}
@@ -101,17 +98,6 @@ func validateReloadProfileChanges(candidateProfiles, startupProfiles []configapi
 			return fmt.Errorf("schedulingProfiles[%d] has duplicate name '%s'", i, profile.Name)
 		}
 		candidateNames[profile.Name] = struct{}{}
-		for _, pluginRef := range profile.Plugins {
-			if pluginRef.Weight == nil {
-				continue
-			}
-			if _, ok := handle.Plugin(pluginRef.PluginRef).(fwksched.Scorer); !ok {
-				continue
-			}
-			if math.IsNaN(*pluginRef.Weight) || math.IsInf(*pluginRef.Weight, 0) {
-				return fmt.Errorf("weight for plugin %q in profile %q must be finite", pluginRef.PluginRef, profile.Name)
-			}
-		}
 	}
 	if len(candidateNames) != len(wantNames) {
 		return fmt.Errorf("%w: scheduling profile names changed", ErrUnsupportedReload)
@@ -129,31 +115,6 @@ func applySchedulingDefaultsForReload(cfg *configapiv1.EndpointPickerConfig, sta
 		cfg.SchedulingProfiles = make([]configapiv1.SchedulingProfile, len(startupProfiles))
 		for i := range startupProfiles {
 			cfg.SchedulingProfiles[i] = *startupProfiles[i].DeepCopy()
-		}
-	}
-	// Picker defaults must remain stable across reloads when multiple pickers exist.
-	startupPickers := make(map[string]string, len(startupProfiles))
-	for _, profile := range startupProfiles {
-		for _, pluginRef := range profile.Plugins {
-			if _, ok := handle.Plugin(pluginRef.PluginRef).(fwksched.Picker); ok {
-				startupPickers[profile.Name] = pluginRef.PluginRef
-				break
-			}
-		}
-	}
-	for i := range cfg.SchedulingProfiles {
-		profile := &cfg.SchedulingProfiles[i]
-		hasPicker := false
-		for _, pluginRef := range profile.Plugins {
-			if _, ok := handle.Plugin(pluginRef.PluginRef).(fwksched.Picker); ok {
-				hasPicker = true
-				break
-			}
-		}
-		if !hasPicker {
-			if picker, ok := startupPickers[profile.Name]; ok {
-				profile.Plugins = append(profile.Plugins, configapiv1.SchedulingPlugin{PluginRef: picker})
-			}
 		}
 	}
 	return ensureSchedulingLayerWithRegistration(cfg, handle, handle.GetAllPluginsWithNames(), false)

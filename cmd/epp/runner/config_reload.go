@@ -46,11 +46,10 @@ func (r *Runner) newRuntimeScheduler(opts *runserver.Options, initial *schedulin
 	return reloadable
 }
 
-func (r *Runner) startConfigWatcher(ctx context.Context, opts *runserver.Options) error {
-	if r.reloadableScheduler == nil {
+func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) error {
+	if ctx.Err() != nil {
 		return nil
 	}
-
 	reloadable := r.reloadableScheduler
 	profiles := append([]configapiv1.SchedulingProfile(nil), r.rawConfig.SchedulingProfiles...)
 	logger := log.FromContext(ctx).WithName("config-reloader").WithValues("path", opts.ConfigFile)
@@ -67,7 +66,7 @@ func (r *Runner) startConfigWatcher(ctx context.Context, opts *runserver.Options
 		}
 
 		hash := hex.EncodeToString(attempt.Hash[:6])
-		candidate, buildErr := loader.BuildSchedulerForReload(attempt.Content, r.startupSourceConfig, profiles, r.PluginHandle, opts.FeatureGates...)
+		candidate, schedulerConfig, buildErr := loader.BuildSchedulerForReload(attempt.Content, r.startupSourceConfig, profiles, r.PluginHandle, opts.FeatureGates...)
 		if buildErr != nil {
 			result := "invalid"
 			if errors.Is(buildErr, loader.ErrUnsupportedReload) {
@@ -84,12 +83,13 @@ func (r *Runner) startConfigWatcher(ctx context.Context, opts *runserver.Options
 		generation := reloadable.Replace(candidate)
 		metrics.RecordConfigReload("success")
 		metrics.RecordConfigReloadSuccess(generation)
-		logger.Info("config reload completed", "result", "success", "generation", generation, "duration", time.Since(started), "contentHash", hash)
+		logger.Info("config reload completed", "result", "success", "generation", generation,
+			"duration", time.Since(started), "contentHash", hash, "scheduler-config", schedulerConfig)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to watch config file: %w", err)
 	}
-	go watcher.Run(ctx)
 	logger.Info("watching config file for scheduling profile changes")
+	watcher.Run(ctx)
 	return nil
 }

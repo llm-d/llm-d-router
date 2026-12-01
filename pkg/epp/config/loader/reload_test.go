@@ -1,5 +1,4 @@
 /*
-Copyright 2025 The Kubernetes Authors.
 Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,6 +30,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
@@ -56,33 +56,34 @@ func TestBuildSchedulerForReload(t *testing.T) {
 
 	t.Run("profile change", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "weight: 50", "weight: 25", 1)
-		scheduler, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
+		scheduler, schedulerConfig, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
 		require.NoError(t, err)
 		require.NotNil(t, scheduler)
+		require.NotNil(t, schedulerConfig)
 	})
 
 	t.Run("static change", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "blockSize: 32", "blockSize: 64", 1)
-		_, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, _, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("profile rename", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "name: default", "name: renamed", 1)
-		_, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, _, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("explicit profile removed", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "schedulingProfiles:\n- name: default\n  plugins:\n  - pluginRef: testScorer\n    weight: 50\n  - pluginRef: maxScorePicker\n", "", 1)
 		require.NotEqual(t, successSchedulerConfigText, candidate)
-		_, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, _, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("duplicate profile name", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "dataLayer:\n", "- name: default\n  plugins:\n  - pluginRef: maxScorePicker\ndataLayer:\n", 1)
-		_, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, _, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
 		require.ErrorContains(t, err, "duplicate name")
 	})
 
@@ -91,12 +92,12 @@ func TestBuildSchedulerForReload(t *testing.T) {
 		largeSource, largeProfiles, largeHandle := reloadStartup(t, startupText)
 
 		candidate := strings.Replace(startupText, "blockSize: 9007199254740992", "blockSize: 9007199254740993", 1)
-		_, err := BuildSchedulerForReload([]byte(candidate), largeSource, largeProfiles, largeHandle)
+		_, _, err := BuildSchedulerForReload([]byte(candidate), largeSource, largeProfiles, largeHandle)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("empty file", func(t *testing.T) {
-		_, err := BuildSchedulerForReload(nil, startupSource, startupProfiles, handle)
+		_, _, err := BuildSchedulerForReload(nil, startupSource, startupProfiles, handle)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrUnsupportedReload)
 	})
@@ -106,7 +107,7 @@ func TestBuildSchedulerForReload(t *testing.T) {
 		require.NotEqual(t, successSchedulerConfigText, startupText)
 		weightedSource, weightedProfiles, weightedHandle := reloadStartup(t, startupText)
 
-		_, err := BuildSchedulerForReload([]byte(startupText), weightedSource, weightedProfiles, weightedHandle)
+		_, _, err := BuildSchedulerForReload([]byte(startupText), weightedSource, weightedProfiles, weightedHandle)
 		require.NoError(t, err)
 	})
 }
@@ -128,7 +129,7 @@ func TestBuildSchedulerForReloadRetainsSaturationFilter(t *testing.T) {
 
 	candidate := strings.Replace(startupText, "weight: 50", "weight: 25", 1)
 	require.NotEqual(t, startupText, candidate)
-	scheduler, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
+	scheduler, _, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
 	require.NoError(t, err)
 
 	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, nil, nil)
@@ -161,22 +162,40 @@ func TestApplySchedulingDefaultsForReloadKeepsImplicitProfileOrder(t *testing.T)
 	}
 }
 
-func TestApplySchedulingDefaultsForReloadKeepsStartupPicker(t *testing.T) {
+func TestApplySchedulingDefaultsForReloadRestoresDefaultPicker(t *testing.T) {
 	handle := testutils.NewTestHandle(context.Background())
 	handle.AddPlugin("picker-a", &mockPicker{mockPlugin{t: fwkplugin.TypedName{Name: "picker-a", Type: testPickerType}}})
-	handle.AddPlugin("picker-b", &mockPicker{mockPlugin{t: fwkplugin.TypedName{Name: "picker-b", Type: testPickerType}}})
+	handle.AddPlugin("picker-b", &mockPicker{mockPlugin{t: fwkplugin.TypedName{Name: "picker-b", Type: maxscore.MaxScorePickerType}}})
 	handle.AddPlugin("handler", single.NewSingleProfileHandler())
 	startupProfiles := []configapiv1.SchedulingProfile{{
-		Name: "default", Plugins: []configapiv1.SchedulingPlugin{{PluginRef: "picker-b"}},
+		Name: "default", Plugins: []configapiv1.SchedulingPlugin{{PluginRef: "picker-a"}},
 	}}
 
-	candidate := &configapiv1.EndpointPickerConfig{SchedulingProfiles: []configapiv1.SchedulingProfile{{Name: "default"}}}
+	candidate := &configapiv1.EndpointPickerConfig{
+		Plugins: []configapiv1.PluginSpec{
+			{Name: "picker-a", Type: testPickerType},
+			{Name: "picker-b", Type: maxscore.MaxScorePickerType},
+		},
+		SchedulingProfiles: []configapiv1.SchedulingProfile{{Name: "default"}},
+	}
 	require.NoError(t, applySchedulingDefaultsForReload(candidate, startupProfiles, handle))
 	require.Equal(t, []configapiv1.SchedulingPlugin{{PluginRef: "picker-b"}}, candidate.SchedulingProfiles[0].Plugins)
 
-	candidate = &configapiv1.EndpointPickerConfig{SchedulingProfiles: []configapiv1.SchedulingProfile{{
+	candidate.SchedulingProfiles = []configapiv1.SchedulingProfile{{
 		Name: "default", Plugins: []configapiv1.SchedulingPlugin{{PluginRef: "picker-a"}},
-	}}}
+	}}
 	require.NoError(t, applySchedulingDefaultsForReload(candidate, startupProfiles, handle))
 	require.Equal(t, []configapiv1.SchedulingPlugin{{PluginRef: "picker-a"}}, candidate.SchedulingProfiles[0].Plugins)
+}
+
+func TestApplySchedulingDefaultsForReloadReusesInjectedPicker(t *testing.T) {
+	handle := testutils.NewTestHandle(context.Background())
+	const picker = maxscore.MaxScorePickerType
+	handle.AddPlugin(picker, &mockPicker{mockPlugin{t: fwkplugin.TypedName{Name: picker, Type: picker}}})
+	handle.AddPlugin("handler", single.NewSingleProfileHandler())
+	candidate := &configapiv1.EndpointPickerConfig{SchedulingProfiles: []configapiv1.SchedulingProfile{{Name: "default"}}}
+
+	require.NoError(t, applySchedulingDefaultsForReload(candidate, nil, handle))
+	require.Equal(t, []configapiv1.SchedulingPlugin{{PluginRef: picker}}, candidate.SchedulingProfiles[0].Plugins)
+	require.Empty(t, candidate.Plugins)
 }
