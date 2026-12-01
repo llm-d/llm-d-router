@@ -204,6 +204,32 @@ func TestOverlayAttributes_ReadThroughAndWriteIsolation(t *testing.T) {
 	assert.Equal(t, "from-base", gotA.(*dummy).Text)
 }
 
+func TestOverlayAttributes_PutTypedNilClone(t *testing.T) {
+	base := NewAttributes()
+	base.Put(keyA, &dummy{"from-base"})
+
+	overlay := NewOverlayAttributes(base)
+
+	var typedNil *DynamicAttribute
+	overlay.Put(keyA, typedNil)
+	overlay.Put(keyB, typedNil)
+
+	assert.Nil(t, overlay.(*overlayAttributes).state.Load(), "Put with nil Clone() must not allocate overlay state")
+
+	gotA, ok := overlay.Get(keyA)
+	require.True(t, ok)
+	assert.Equal(t, "from-base", gotA.(*dummy).Text)
+
+	_, ok = overlay.Get(keyB)
+	assert.False(t, ok)
+
+	assert.ElementsMatch(t, []fwkplugin.DataKey{keyA}, overlay.Keys())
+
+	clonedA, ok := overlay.Clone().Get(keyA)
+	require.True(t, ok)
+	assert.Equal(t, "from-base", clonedA.(*dummy).Text)
+}
+
 func TestOverlayAttributes_ShadowingAndKeysDeduplication(t *testing.T) {
 	keyC := fwkplugin.NewDataKey("c", "test-producer")
 	base := NewAttributes()
