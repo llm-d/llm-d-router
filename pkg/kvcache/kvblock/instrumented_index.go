@@ -27,19 +27,32 @@ type instrumentedIndex struct {
 	next Index
 }
 
-// instrumentedWalker carries the KeyWalker capability of the wrapped index.
+// instrumentedWalker carries the wrapped index's KeyWalker capability.
 type instrumentedWalker struct {
 	*instrumentedIndex
 	walker KeyWalker
 }
 
+// instrumentedWalkerResolver adds ordinal resolution when the wrapped index
+// resolves ordinals, so the decorator's capability set matches the wrapped
+// index's exactly: a walker without a resolver keeps the matcher on the
+// materialized lookup path instead of walking against a nil resolver.
+type instrumentedWalkerResolver struct {
+	instrumentedWalker
+	OrdinalResolver
+}
+
 // NewInstrumentedIndex wraps an Index and emits metrics for Add, Evict,
-// Lookup, and WalkKeys. The wrapper is a KeyWalker exactly when next is one.
+// Lookup, and WalkKeys. The wrapper is a KeyWalker exactly when next is one,
+// and an OrdinalResolver exactly when next is one.
 // Read metrics count and time Lookup and WalkKeys calls; contiguous-chain
 // hit metrics are recorded by the kvcache matcher.
 func NewInstrumentedIndex(next Index) Index {
 	m := &instrumentedIndex{next: next}
 	if walker, ok := next.(KeyWalker); ok {
+		if resolver, ok := next.(OrdinalResolver); ok {
+			return &instrumentedWalkerResolver{instrumentedWalker{instrumentedIndex: m, walker: walker}, resolver}
+		}
 		return &instrumentedWalker{instrumentedIndex: m, walker: walker}
 	}
 	return m
@@ -75,7 +88,7 @@ func (m *instrumentedIndex) Lookup(
 
 // WalkKeys forwards the walk as a lookup request.
 func (m *instrumentedWalker) WalkKeys(ctx context.Context, requestKeys []BlockHash,
-	visit func(pos int, found bool, entries []EntryRef) bool,
+	visit func(pos int, found bool, entries []WalkEntry) bool,
 ) error {
 	defer observeLookup(ctx, time.Now())
 
