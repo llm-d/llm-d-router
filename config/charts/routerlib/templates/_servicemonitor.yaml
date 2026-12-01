@@ -1,6 +1,7 @@
 {{- define "llm-d-epp.service-monitor" -}}
 {{- $monitoringProviderName := include "llm-d-router.monitoring.provider.name" . | lower -}}
 {{- if and .Values.router.monitoring.prometheus.enabled (eq $monitoringProviderName "prometheusoperator") }}
+---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -20,9 +21,10 @@ spec:
     authorization:
       credentials:
         key: token
-        name: {{ .Values.router.monitoring.prometheus.auth.secretName }}
+        name: {{ include "llm-d-router.metricsReaderSecretName" . }}
     {{- end }}
-  jobLabel: {{ include "llm-d-router.name" . }}
+  {{- /* jobLabel names a Service label whose value becomes the scrape job; the selector requires it on every Service. */}}
+  jobLabel: app.kubernetes.io/name
   namespaceSelector:
     matchNames:
     - {{ .Release.Namespace }}

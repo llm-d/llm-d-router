@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -17,20 +18,6 @@ limitations under the License.
 package request
 
 import "strings"
-
-// GetHeader returns the value for key from headers, with case-insensitive lookup.
-func GetHeader(headers map[string]string, key string) string {
-	if v, ok := headers[key]; ok {
-		return v
-	}
-	lower := strings.ToLower(key)
-	for k, v := range headers {
-		if strings.ToLower(k) == lower {
-			return v
-		}
-	}
-	return ""
-}
 
 // GetRequestPath extracts the request path from headers with fallback priority.
 // Query parameters are stripped because the path is used only for parser routing.

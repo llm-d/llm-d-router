@@ -14,7 +14,7 @@ We provide two charts depending on your deployment mode, both leveraging a share
 
 ## Prerequisites
 
-Before installing the charts, ensure that the **Gateway API Inference Extension CRDs** are installed in your cluster. Refer to the [getting started guide](https://github.com/llm-d/llm-d-router/tree/main/deploy) for installation instructions.
+Before installing the charts, ensure that the **Gateway API Inference Extension CRDs** are installed in your cluster. Refer to [Infrastructure Setup](https://github.com/llm-d/llm-d-router/blob/main/DEVELOPMENT.md#infrastructure-setup) for installation instructions.
 
 ---
 
@@ -52,6 +52,47 @@ helm install my-standalone-router ./config/charts/llm-d-router-standalone \
   --set router.proxy.mode=service \
   --set router.proxy.replicas=3
 ```
+
+#### Several Standalone Routers in One Umbrella Chart
+An umbrella chart can declare `llm-d-router-standalone` once per model under different aliases. The instances share the release name, which is the default base of every resource name, so they would render the same objects. Each instance sets `router.fullnameOverride` to a distinct value, used as the base of its resource names in place of the release name: with the values below, the first instance creates `qwen-epp`, `qwen-envoy` and so on, the second `gemma-epp`, `gemma-envoy`.
+
+Each instance also sets `router.inferencePool.create=false`. The `InferencePool` keeps the release name, so two instances creating one would collide.
+
+Changing `router.fullnameOverride` on an installed release renames its resources: Helm deletes the old objects and creates new ones, which interrupts traffic.
+
+```yaml
+# Chart.yaml
+dependencies:
+  - name: llm-d-router-standalone
+    alias: router-qwen
+    version: <chart-version>
+    repository: oci://ghcr.io/llm-d/charts
+  - name: llm-d-router-standalone
+    alias: router-gemma
+    version: <chart-version>
+    repository: oci://ghcr.io/llm-d/charts
+```
+
+```yaml
+# values.yaml
+router-qwen:
+  router:
+    fullnameOverride: qwen
+    inferencePool:
+      create: false
+    modelServers:
+      matchLabels:
+        app: qwen
+router-gemma:
+  router:
+    fullnameOverride: gemma
+    inferencePool:
+      create: false
+    modelServers:
+      matchLabels:
+        app: gemma
+```
+
 ---
 
 ### 2. Gateway Mode (`llm-d-router-gateway`)
@@ -102,36 +143,202 @@ Since both charts use `routerlib` under the hood, all configurations and customi
 
 ### 1. EPP Core Configuration
 
-Core settings for the Endpoint Picker Proxy (EPP) container and pod, including scaling, images, command-line flags, custom environment variables, resources, and custom plugins configuration (`pluginsCustomConfig`).
+Core settings for the Endpoint Picker Proxy (EPP) container and pod, including scaling, images, command-line flags, custom environment variables, resources, and plugins configuration.
 
 > [!NOTE]
 > **High Availability (HA) Modes**:
 > When EPP is scaled (`router.epp.replicas > 1`):
 > *   **Active-Passive Mode (Default)**: The chart automatically enables the `--ha-enable-leader-election` flag. Only one leader replica active-routes traffic, coordinates lease status, and maintains absolute routing state, while other replicas act as warm standbys.
-> *   **Active-Active Mode**: You can explicitly disable leader-election by passing `ha-enable-leader-election: false` under `router.epp.flags`. In this mode, all replicas process traffic concurrently.
->     *   *Warning*: In active-active mode, you **must only use active-active compatible plugins**—specifically plugins that pull real-time metrics/state dynamically from the backend model servers (such as the precise prefix cache, queue, and KV-cache utilization scorers). Avoid plugins that rely on local in-memory routing state, as this state is not synchronized across replicas.
+> *   **Active-Active Mode**: Set `router.epp.haMode: all-active` to disable leader election and let all replicas process traffic. Setting `router.epp.crossReplica.enabled: true` also selects this mode. The existing `router.epp.flags.ha-enable-leader-election: false` setting remains supported.
+>     *   **Plugin compatibility**: Stateless plugins and plugins that read backend metrics can run independently. The optional Redis syncer shares in-flight load and a capped recent window of approximate prefix-cache hashes across replicas (when `syncCrossReplicaState` is left at its default `true` on both producers; set `syncCrossReplicaState: false` to keep either local).
+>
+> Setting `router.epp.flags.ha-enable-leader-election: true` also enables leader
+> election for a single replica. The chart grants the EPP ServiceAccount the
+> namespace-scoped lease permissions required by this flag.
+
+#### Active-active with Redis synchronization (Alpha)
+
+Choose this option when EPP throughput needs to scale across replicas and routing
+uses in-flight load. Provision **Redis 7.4 or newer separately** and create any
+password Secret in the release namespace. The chart does not deploy Redis;
+whether to offer an optional Redis subchart is an open question. The syncer uses
+unencrypted TCP and optional password authentication for the default Redis user;
+Redis services requiring TLS or an ACL username are unsupported.
+
+```yaml
+router:
+  epp:
+    replicas: 3
+    pluginsConfigFile: payload-agnostic.yaml
+    crossReplica:
+      enabled: true
+      redis:
+        address: redis.example:6379
+        passwordSecretRef:
+          name: redis-auth
+          key: password
+```
+
+The chart appends `redis-syncer` to the selected EPP config and sets
+`dataLayer.crossReplica`. It passes `--ha-enable-leader-election=false` and
+`--allow-experimental-plugins=true`, and defaults to a rolling update with zero
+unavailable replicas. Fixed `replicas` and `autoscaling` are both supported.
+
+In standalone Envoy service mode, active-active configuration creates a separate
+`<release>-epp-discovery` headless Service. Envoy resolves Ready EPP pod addresses
+and balances requests across them, including replicas discovered after scale-up.
+The chart enables EPP's gRPC health service for Envoy's active health checks;
+`router.epp.flags.health-checking` cannot be set to `false` in this mode.
+An upgrade of an existing standalone Envoy service release with multiple replicas
+and leader election disabled, or with autoscaling enabled, fails if
+`health-checking: false` is set. Remove that flag or set it to `true` before upgrading.
+The EPP ClusterIP Service is retained so enabling discovery can upgrade an
+existing release without changing its immutable Service address. This discovery
+path applies to Envoy; Agentgateway uses the EPP ClusterIP Service.
+
+The example selects `active-request-scorer` through `payload-agnostic.yaml` so
+routing consumes shared in-flight load. The unmodified default and
+optimized-baseline profiles do not consume in-flight load, so enabling Redis
+with either profile does not publish or use shared load. Select a consumer such
+as `active-request-scorer` in the scheduling profile to activate the
+`inflight-load-producer`, and keep its `syncCrossReplicaState` enabled. The chart
+preserves the selected profile and prints this prerequisite in the Helm notes.
+
+Automatic configuration supports `llm-d.ai/v1` built-in, structured
+`pluginsConfig`, and selected raw `pluginsCustomConfig` files. Only the selected
+file receives synchronization settings. An existing `redis-syncer` plugin or
+`dataLayer.crossReplica` section conflicts with this option. To manage these
+manually, leave `crossReplica.enabled` false, select `haMode: all-active`, and
+configure the plugin and experimental flag yourself.
+
+`passwordSecretRef` exposes the Secret key as `EPP_REDIS_PASSWORD` and sets the
+plugin's `passwordEnv`. Omit the reference for Redis without authentication.
+Plaintext `redis.password` values are rejected. The Secret must already exist;
+its value is never placed in the ConfigMap. Restart EPP pods after changing an
+environment-based password. Manual plugin configurations can use `passwordFile`
+with `router.epp.volumes` and `router.epp.volumeMounts` instead.
+
+Load sharing is eventually consistent and does not provide an atomic
+cluster-wide admission quota. See [Scaling Modes](../../docs/operations.md#scaling-modes-active-active-vs-active-passive)
+for state coverage and [Redis Syncer](../../pkg/epp/framework/plugins/datalayer/cross_plugin/redis/README.md)
+for timing and failure behavior.
+
+#### Multi-replica EPP and Helm `--wait`
+
+In active-passive mode only the elected leader passes its readiness probe; standby
+replicas answer the `readiness` gRPC service with `NOT_SERVING` on purpose, so they
+never become Service endpoints. That is deliberate, but it means the EPP Deployment
+settles at `readyReplicas: 1` out of `replicas: N`.
+
+With the default `Recreate` strategy, Kubernetes forces `maxUnavailable` to `0`, so
+the Deployment reports `Available=False` / `MinimumReplicasUnavailable` and never
+becomes available. Anything that gates on Deployment availability blocks:
+
+```console
+$ helm install my-release . --set router.epp.replicas=2 --wait --timeout 4m
+Error: INSTALLATION FAILED: resource Deployment/.../my-release-epp not ready.
+status: InProgress, message: Available: 1/2
+```
+
+With Flux, the `HelmRelease` stays `pending-upgrade` until its timeout and then
+rolls back, and while it is pending no further EPP configuration change can start
+a new upgrade.
+
+Pick whichever of these fits your tooling:
+
+**1. Let Helm treat the standbys as expected-unavailable** (Helm 3 and Flux only)
+
+```yaml
+router:
+  epp:
+    replicas: 2
+    deploymentStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxUnavailable: 1   # must cover the standby replicas, i.e. >= replicas - 1
+        maxSurge: 0
+```
+
+Helm 3 computes readiness as `readyReplicas >= replicas - maxUnavailable`, so the
+release converges as soon as the leader is ready. Standbys remain `NotReady` and
+stay out of the Service, so no traffic reaches them before they are elected.
+
+> [!IMPORTANT]
+> This does **not** help Helm 4, which uses `kstatus`. `kstatus` compares
+> `availableReplicas` against `spec.replicas` directly and ignores `maxUnavailable`,
+> so a multi-replica EPP still reports `Available: 1/2` there. Use option 2 on Helm 4.
+>
+> Moving off `Recreate` also changes upgrade behaviour: during a rollout the old
+> leader holds the lease until it is terminated, so a new replica cannot become
+> ready until the lease expires. Keep `maxSurge: 0` so the rollout does not stall
+> waiting on a surge replica that can never be elected.
+
+**2. Do not gate on Deployment availability**
+
+Install without `--wait` (Flux: `spec.install.disableWait` and
+`spec.upgrade.disableWait`), then gate on what actually indicates a serving EPP --
+an elected leader and a Ready Service endpoint:
+
+```bash
+kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
+  endpoints/<release>-epp -n <namespace> --timeout=5m
+```
+
 
 #### EPP Core Configuration Parameters
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
-| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllmgrpc-parser, vllmhttp-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
-| `router.epp.replicas` | Number of EPP replicas. Set > 1 to enable multi-replica EPP. | `1` |
-| `router.epp.extProcPort` | Port EPP uses for external processing gRPC communication. | `9002` |
+| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser, vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
+| `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
+| `router.epp.metricsDataSource.path` | URL path on model server pods that serves Prometheus metrics. | `/metrics` |
+| `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
+| `router.epp.metricsDataSource.insecureSkipVerify` | Skip TLS certificate verification when `router.epp.metricsDataSource.scheme` is `https`. | `true` |
+| `router.epp.replicas` | Number of EPP replicas. Set > 1 to enable multi-replica EPP. Ignored when `router.epp.autoscaling.enabled` is `true`. | `1` |
+| `router.epp.haMode` | `leader-elected` or `all-active`. Empty preserves automatic election for fixed replicas > 1, except when cross-replica sync is enabled. Explicit modes must agree with the leader-election flag and cannot be combined with priority routing or GKE preferred backends. | `""` |
+| `router.epp.crossReplica.enabled` | Configure the Alpha Redis syncer, select all-active mode, and allow experimental plugins. | `false` |
+| `router.epp.crossReplica.syncInterval` | Endpoint publication tick interval. A full publication cycle can take longer. | `200ms` |
+| `router.epp.crossReplica.publishTimeout` | Timeout shared by contributors for one endpoint publication or deletion. Must be positive. | `1s` |
+| `router.epp.crossReplica.redis.address` | External Redis `host:port`; required when synchronization is enabled. | `""` |
+| `router.epp.crossReplica.redis.db` | Redis database number. Use a separate database or server for unrelated routing pools. | `0` |
+| `router.epp.crossReplica.redis.stateTTL` | Expiration of each replica's endpoint state in Redis. Must exceed the observed successful per-endpoint refresh interval with margin for Redis latency; minimum `1ms`. | `2s` |
+| `router.epp.crossReplica.redis.coordinationTTL` | Request-level coordination value expiration; minimum `1ms`. | `180s` |
+| `router.epp.crossReplica.redis.passwordSecretRef` | Existing Secret reference with `name` and `key`, exposed through the plugin's `passwordEnv`. | `{}` |
+| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for `haMode: all-active`, cross-replica sync, or autoscaling; otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
+| `router.epp.minReadySeconds` | `spec.minReadySeconds` for the EPP Deployment: how long a newly Ready pod must stay Ready before it counts as available, which also paces rollouts. Unset leaves the Kubernetes default of `0`. Must be a whole number from `0` to `599`: the Deployment's `progressDeadlineSeconds` (the Kubernetes default of `600`; the chart does not set it) has to exceed it, so the render fails on other values. | `null` |
+| `router.epp.autoscaling.enabled` | Enable Horizontal Pod Autoscaler (HPA v2) for the EPP Deployment. Requires active-active mode (`router.epp.flags.ha-enable-leader-election` must not be `true`). See [Horizontal Pod Autoscaling (HPA)](../../docs/operations.md#horizontal-pod-autoscaling-hpa). | `false` |
+| `router.epp.autoscaling.minReplicas` | Minimum number of EPP replicas for the HPA. | `1` |
+| `router.epp.autoscaling.maxReplicas` | Maximum number of EPP replicas for the HPA. Must be greater than or equal to `minReplicas`. | `5` |
+| `router.epp.autoscaling.targetCPUUtilizationPercentage` | Target average CPU utilization percentage across EPP pods (1-100). | `80` |
+| `router.epp.autoscaling.targetMemoryUtilizationPercentage` | Target average memory utilization percentage across EPP pods (1-100). | `""` |
+| `router.epp.autoscaling.behavior` | Scaling behavior policies for HPA scale-up and scale-down. | `{}` |
+| `router.epp.autoscaling.metrics` | Custom HPA v2 metrics override; replaces auto-generated CPU and memory metrics. Target percentage fields remain range-validated if defined. | `[]` |
+| `router.epp.extProcPort` | Port used by the EPP listener and its chart-managed gRPC clients. An explicit `router.epp.flags.grpc-port` takes precedence. | `9002` |
 | `router.epp.image.registry` | EPP container image registry. | `ghcr.io/llm-d` |
-| `router.epp.image.repository` | EPP container image repository. | `llm-d-router-endpoint-picker-dev` |
-| `router.epp.image.tag` | EPP container image tag. | `main` |
+| `router.epp.image.repository` | EPP container image repository. | `llm-d-router-endpoint-picker` |
+| `router.epp.image.tag` | EPP container image tag. Ignored when `digest` is set. | `main` |
+| `router.epp.image.digest` | Pins the EPP image by digest, e.g. `sha256:<64 hex characters>`. When set, the image renders as `registry/repository@digest` and the tag is dropped (CRI-O rejects references with both). An invalid digest fails the render. | `""` |
 | `router.epp.image.pullPolicy` | EPP container image pull policy. | `Always` |
 | `router.epp.env` | Extra environment variables for EPP container. | `[]` |
 | `router.epp.extraContainerPorts` | Extra ports to expose on the EPP container. | `[]` |
 | `router.extraServicePorts` | Extra ports to expose on the EPP Service. | `[]` |
 | `router.clusterDomain` | Kubernetes cluster DNS domain used to build in-cluster Service FQDNs. | `cluster.local` |
+| `router.imagePullSecrets` | Secrets holding credentials for pulling images from private registries. | `[]` |
 | `router.epp.flags` | Map of command-line flags passed directly to the EPP binary. | `{}` |
+| `router.epp.nodeSelector` | Node selector for EPP pods. | `{}` |
 | `router.epp.affinity` | Affinity rules for EPP pods. | `{}` |
 | `router.epp.tolerations` | Tolerations for EPP pods. | `[]` |
-| `router.epp.resources` | EPP container resource requests and limits. | `requests.cpu: "8"`, `requests.memory: 8Gi`, `limits.memory: 16Gi` |
+| `router.epp.topologySpreadConstraints` | Topology spread constraints for EPP pods. Each entry needs a `labelSelector` matching the EPP pod labels. | `[]` |
+| `router.epp.priorityClassName` | PriorityClass for EPP pods. | `""` |
+| `router.epp.podLabels` | Extra labels added to the EPP pod template. | `{}` |
+| `router.epp.podSecurityContext` | Pod-level `securityContext` for EPP pods, inherited by the EPP, proxy sidecar, and sidecar-mode latency predictor containers. | `{}` |
+| `router.epp.securityContext` | Container-level `securityContext` for the EPP container. | `{}` |
+| `router.epp.podDisruptionBudget` | PodDisruptionBudget for EPP pods: `{enabled, minAvailable | maxUnavailable}` (exactly one disruption field). Disabled while unset. Integer `minAvailable` requires at least 2 effective replicas: `replicas` (or `autoscaling.minReplicas` when autoscaled), `preferredReplicas` + `defaultReplicas` with GKE `preferredBackends`, or `primaryReplicas` + `standbyReplicas` with `priorityRouting`. A single-replica budget blocks all voluntary disruptions, including node drains. In sidecar proxy mode this budget governs the shared pod. | `{}` |
+| `router.epp.lifecycle` | Container lifecycle for the EPP container, rendered verbatim. Unset or null keeps the default preStop sleep of 5 seconds rendered on Kubernetes >= 1.30; an empty map (`{}`) disables the hook and renders no lifecycle. | `null` |
+| `router.epp.resources` | EPP container resource requests and limits. `limits.memory` also sets the EPP's `GOMEMLIMIT`, unless `router.epp.env` sets `GOMEMLIMIT`. | `requests.cpu: "8"`, `requests.memory: 8Gi`, `limits.memory: 16Gi` |
 | `router.epp.pluginsConfigFile` | EPP plugins configuration file name. | `default-plugins.yaml` |
-| `router.epp.pluginsCustomConfig` | Inline custom YAML configuration for EPP plugins. | `{}` |
+| `router.epp.pluginsConfig` | Structured EPP configuration rendered into `pluginsConfigFile`. | `{}` |
+| `router.epp.pluginsCustomConfig` | Additional raw ConfigMap entries keyed by file name. | `{}` |
 | `router.epp.volumes` | Extra volumes for EPP pod. | `[]` |
 | `router.epp.volumeMounts` | Extra volume mounts for EPP container. | `[]` |
 
@@ -173,7 +380,7 @@ router:
     pluginsConfigFile: "custom-plugins.yaml"
     pluginsCustomConfig:
       custom-plugins.yaml: |
-        apiVersion: inference.networking.x-k8s.io/v1alpha1
+        apiVersion: llm-d.ai/v1
         kind: EndpointPickerConfig
         plugins:
         - type: queue-scorer
@@ -206,6 +413,53 @@ router:
       emptyDir: {}
 ```
 
+#### Structured Plugins Configuration
+
+Use `router.epp.pluginsConfig` to share an EPP configuration across Helm values files.
+It provides the complete contents of `pluginsConfigFile`; it does not inherit plugins
+from the chart's built-in configurations. An empty map leaves the built-in files unchanged.
+
+For example, `base-values.yaml` defines the plugins and scheduling profiles:
+
+```yaml
+router:
+  modelServers:
+    matchLabels:
+      app: vllm
+  epp:
+    pluginsConfigFile: custom-plugins.yaml
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig
+      plugins:
+        - type: queue-scorer
+      schedulingProfiles:
+        - name: default
+          plugins:
+            - pluginRef: queue-scorer
+```
+
+An overlay, `feature-gates.yaml`, sets the feature gates:
+
+```yaml
+router:
+  epp:
+    pluginsConfig:
+      featureGates:
+        - flowControl
+```
+
+```shell
+helm template router config/charts/llm-d-router-gateway \
+  -f base-values.yaml -f feature-gates.yaml
+```
+
+Helm merges maps across values files and replaces lists as a whole. The overlay
+preserves the base plugins and profiles, but replaces any base `featureGates` list.
+YAML comments are not retained in the rendered structured configuration.
+`pluginsCustomConfig` can provide other raw configuration files alongside it.
+Defining the same filename through both settings is an error.
+
 ---
 
 ### 2. Model Server Configuration
@@ -221,6 +475,7 @@ Configuration for the backend model servers that EPP routes traffic to. These se
 | `router.modelServers.protocol` | Protocol used by model servers. Options: `[http, grpc]`. | `http` |
 | `router.modelServers.targetPorts` | Port(s) EPP routes traffic to on the model servers. | `[{number: 8000}]` |
 | `router.modelServers.targetPortNumber` | Legacy fallback port number for GKE health check policies. | `8000` |
+| `router.modelServers.grpcServiceName` | Optional service name passed to `grpc.health.v1.Health/Check` in GKE `HealthCheckPolicy` when `protocol=grpc`. Empty omits `grpcServiceName` to query overall server health. | `""` |
 
 #### Complete Model Server Example
 
@@ -234,6 +489,31 @@ router:
     protocol: grpc
     targetPorts:
       - number: 50051
+```
+
+#### Data-parallel ranks
+
+A model server with several data-parallel ranks has one of two port layouts. [Data-parallel ranks behind one port](../../docs/data-parallel-ranks.md) describes both.
+
+One port for each rank: list the ports in rank order.
+
+```yaml
+router:
+  modelServers:
+    matchLabels:
+      app: my-model-server
+    targetPorts:
+      - number: 8000 # rank 0
+      - number: 8001 # rank 1
+```
+
+Several ranks behind one port: keep one target port. The rank count is an annotation on the model server pods, which the chart does not deploy.
+
+```yaml
+# Pod template of the model server
+metadata:
+  annotations:
+    llm-d.ai/data-parallel-size-local: "2"
 ```
 
 ---
@@ -288,6 +568,36 @@ Configures metrics scraping via Prometheus (compatible with Google Managed Prome
 | `router.tracing.sampling.sampler` | Trace sampler type. | `parentbased_traceidratio` |
 | `router.tracing.sampling.samplerArg` | Sampler argument (e.g., sampling ratio `"0.1"`). | `"0.1"` |
 
+With `prometheusoperator`, the ServiceMonitor takes the scrape `job` from the EPP Services'
+`app.kubernetes.io/name` label, `<release>-epp`. All EPP replicas of a release share that job,
+including the per-replica Services of GKE preferred backends; the `service` and `instance`
+labels tell the replicas apart.
+
+When tracing is enabled, EPP request-associated spans carry `llm_d.epp.fairness.id` and
+`llm_d.epp.fairness.source` together. The value is the fairness identity the EPP resolved
+for the request, and the source records which branch resolved it: `header` for the
+`x-llm-d-inference-fairness-id` header or its deprecated alias
+`x-gateway-inference-fairness-id`, `derived_root` when the agent-lineage plugin derives a
+program root, `agent_identity` when the agent-identity plugin supplies the client's session
+identifier, or `default` for the `default-flow` sentinel. Source
+`header` identifies the resolution branch, not producer authentication. Requests that fail
+before the identity resolves keep the value set at ingress: the fairness header value, or
+`default-flow` with source `default` when the header is absent, even if the agent-identity
+plugin would have supplied one. Span values are not subject to the `fairness_id`
+metric-label cardinality cap. On sampled traces the EPP also hands the pair to the P/D
+sidecar, so sidecar spans carry it too; see
+[Sidecar Tracing](../../docs/disaggregation.md#sidecar-tracing).
+
+The `request_orchestration` span also records the admission decision. Admission runs from the
+admission controller (Flow Control when enabled) through endpoint candidate lookup, screening
+and the Admitter plugins. `llm_d.epp.admission.decision` is `admitted` or `rejected`, absent when
+the request failed before admission, and not changed by a later scheduling failure or eviction.
+A rejection adds `llm_d.epp.admission.reason`: the `x-llm-d-request-dropped-reason` value, such
+as `rejected-ttl-expired`, or the EPP error code when none is set. An Admitter plugin that denies
+without an error code is recorded as `admitter:` plus its plugin type. When Flow Control dispatched
+the request, `llm_d.epp.admission.queue_duration_ms` holds the time behind the
+`x-llm-d-flow-queue-duration-ms` response header, in fractional milliseconds.
+
 #### Complete Monitoring & Tracing Example
 
 ```yaml
@@ -316,24 +626,29 @@ router:
 
 Runs a tokenizer sidecar that EPP queries to tokenize incoming requests, enabling precise, token-count-aware routing policies (e.g., precise prefix-cache matching).
 
-The sidecar runs vLLM's `vllm launch render <modelName>` and exposes `/v1/completions/render` and `/v1/chat/completions/render` over loopback HTTP. Wire EPP to it via `router.epp.pluginsCustomConfig` with `type: token-producer` and `vllm:`.
+The sidecar runs vLLM's `vllm launch render <modelName>` (Python) or `vllm-rs render <modelName>` (Rust) and exposes `/v1/completions/render` and `/v1/chat/completions/render` over loopback HTTP. Wire EPP to it via `router.epp.pluginsCustomConfig` with `type: token-producer` and `vllm:`.
 
 #### Tokenizer Sidecar Parameters
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
 | `router.tokenizer.enabled` | Enable the vLLM `/render` tokenizer sidecar in the EPP deployment. | `false` |
-| `router.tokenizer.modelName` | **REQUIRED** when enabled. Model name passed as the first positional arg to the sidecar's `vllm launch render` command. | `""` |
+| `router.tokenizer.flavor` | Renderer backend: `"python"` runs `vllm launch render`; `"rust"` runs `vllm-rs render` (requires an image containing `vllm-rs`). | `"python"` |
+| `router.tokenizer.modelName` | **REQUIRED** when enabled. Model name passed as the first positional arg to the sidecar's render command. | `""` |
 | `router.tokenizer.image.registry` | Tokenizer container image registry. | `docker.io` |
 | `router.tokenizer.image.repository` | Tokenizer container image repository. | `vllm/vllm-openai-cpu` |
-| `router.tokenizer.image.tag` | Tokenizer container image tag. | `v0.19.1` |
+| `router.tokenizer.image.tag` | Tokenizer container image tag. Ignored when `digest` is set. | `v0.31.0` |
+| `router.tokenizer.image.digest` | Pins the tokenizer image by digest; same rules as `router.epp.image.digest`. | `""` |
 | `router.tokenizer.image.pullPolicy` | Tokenizer container image pull policy. | `IfNotPresent` |
 | `router.tokenizer.port` | Container port the sidecar listens on. | `8000` |
-| `router.tokenizer.command` | Override container command. Empty renders `["vllm", "launch", "render"]`. | `[]` |
+| `router.tokenizer.command` | Override container command. Empty renders `["vllm", "launch", "render"]` for `"python"` flavor or `["vllm-rs", "render"]` for `"rust"` flavor. | `[]` |
 | `router.tokenizer.args` | Override container args. Empty renders `["<modelName>", "--port=<port>"]`. | `[]` |
+| `router.tokenizer.extraArgs` | Extra args appended to the tokenizer container after the default or overridden args. | `[]` |
+| `router.tokenizer.initContainers` | Pod-level init containers rendered when the tokenizer is enabled. | `[]` |
 | `router.tokenizer.env` | Extra environment variables (e.g., HuggingFace token). | `[HF_TOKEN]` |
 | `router.tokenizer.resources` | Tokenizer container resource requests and limits. | `requests.cpu: "4"`, `requests.memory: 8Gi` |
 | `router.tokenizer.volumeMounts` | Extra volume mounts for the tokenizer container. | `[]` |
+| `router.tokenizer.volumes` | Pod-level volumes rendered alongside `model-cache` when the tokenizer is enabled. | `[]` |
 | `router.tokenizer.readinessProbe` | Readiness probe spec. | `httpGet /health on the render-http named port` |
 
 #### Complete Tokenizer Render Sidecar Example
@@ -351,7 +666,7 @@ router:
     image:
       registry: docker.io
       repository: vllm/vllm-openai-cpu
-      tag: v0.19.1
+      tag: v0.31.0
     env:
       - name: HF_TOKEN
         valueFrom:
@@ -372,82 +687,35 @@ router:
         name: model-cache-volume
 ```
 
-#### UDS Tokenizer Backend (deprecated)
-
-The `llm-d-uds-tokenizer` sidecar (gRPC over a Unix Domain Socket) is no longer
-templated by this chart; the render backend above supersedes it. If you still
-need it during migration, set it up in two steps.
-
-**Step 1 — inject the sidecar into the EPP deployment.** The chart does not
-render it, so patch it in yourself (e.g. via kustomize). The EPP container must
-mount the shared socket volume so it can reach the tokenizer:
-
-```yaml
-spec:
-  template:
-    spec:
-      containers:
-        # Existing EPP container — add the shared socket mount.
-        - name: epp
-          volumeMounts:
-            - name: tokenizer-uds
-              mountPath: /tmp/tokenizer
-        # The deprecated sidecar.
-        - name: tokenizer-uds
-          image: ghcr.io/llm-d/llm-d-uds-tokenizer:vllm-v0.19.1
-          env:
-            - name: TOKENIZERS_DIR
-              value: /tokenizers
-            - name: HF_HOME
-              value: /tokenizers
-            # Required for gated/private tokenizers on HuggingFace.
-            - name: HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: llm-d-hf-token
-                  key: HF_TOKEN
-          volumeMounts:
-            - name: tokenizers
-              mountPath: /tokenizers
-            - name: tokenizer-uds
-              mountPath: /tmp/tokenizer
-      volumes:
-        - name: tokenizers
-          emptyDir: {}
-        - name: tokenizer-uds
-          emptyDir: {}
-```
-
-**Step 2 — point EPP at the socket.** Configure the tokenizer plugin via
-`router.epp.pluginsCustomConfig` (the chart writes this into the EPP config
-mounted at `/config`). Select the deprecated UDS backend with
-`udsTokenizerConfig`:
-
-```yaml
-router:
-  epp:
-    pluginsCustomConfig:
-      custom-plugins.yaml: |
-        plugins:
-          - type: token-producer
-            parameters:
-              modelName: "Qwen/Qwen3-32B"
-              udsTokenizerConfig:
-                socketFile: /tmp/tokenizer/tokenizer-uds.socket
-```
 ---
 
-### 6. Sidecar Latency Predictor Configuration (`router.latencyPredictor.*`)
+### 6. Latency Predictor Configuration (`router.latencyPredictor.*`)
 
-Enables latency predictor containers inside the EPP deployment to feed metrics to a latency scorer plugin, allowing EPP to route traffic based on real-time predicted latencies.
+Runs a latency training server and one or more prediction servers that feed a latency scorer plugin, allowing EPP to route traffic based on real-time predicted latencies. EPP posts training samples to the training server and fetches predictions from the prediction servers; the prediction servers pull refreshed models from the training server over HTTP.
+
+`router.latencyPredictor.mode` selects where the servers run:
+
+*   `sidecar`: the training server and `predictionServers.count` prediction containers run inside the EPP pod and EPP reaches them over loopback.
+*   `service`: the training server runs as a single-replica Deployment and the prediction servers as a Deployment with `predictionServers.count` replicas. Each Deployment has one ClusterIP Service, so all prediction replicas share a single Service. EPP reaches them through the two Service FQDNs, so the prediction pods scale independently of the EPP pod and the Service spreads EPP connections across them.
 
 #### Latency Predictor Parameters
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
 | `router.latencyPredictor.enabled` | Enable latency-based routing (requires extra Borg/training setup). | `false` |
-| `router.latencyPredictor.trainingServer.image` | Latency training server image configuration. | |
-| `router.latencyPredictor.predictionServers.image` | Latency prediction server image configuration. | |
+| `router.latencyPredictor.mode` | `sidecar` runs the servers in the EPP pod; `service` runs them as their own Deployments and Services. | `sidecar` |
+| `router.latencyPredictor.podSecurityContext` | Pod-level `securityContext` for the training and prediction pods in `service` mode. | `{}` |
+| `router.latencyPredictor.affinity` | Affinity for the training and prediction pods in `service` mode. Empty uses `router.epp.affinity`. | `{}` |
+| `router.latencyPredictor.tolerations` | Tolerations for the training and prediction pods in `service` mode. Empty uses `router.epp.tolerations`. | `[]` |
+| `router.latencyPredictor.trainingServer.image` | Latency training server image configuration (`registry`, `repository`, `tag`, `digest`, `pullPolicy`). `digest` follows the same rules as `router.epp.image.digest`. | |
+| `router.latencyPredictor.predictionServers.image` | Latency prediction server image configuration (`registry`, `repository`, `tag`, `digest`, `pullPolicy`). `digest` follows the same rules as `router.epp.image.digest`. | |
+| `router.latencyPredictor.predictionServers.count` | Number of prediction servers: containers in the EPP pod in `sidecar` mode, pods in `service` mode. | `1` |
+| `router.latencyPredictor.trainingServer.securityContext` | Container-level `securityContext` for the training server container. | `{}` |
+| `router.latencyPredictor.predictionServers.securityContext` | Container-level `securityContext` for each prediction server container. | `{}` |
+| `router.latencyPredictor.trainingServer.command` | Training server container command. Empty uses the image default. | `[]` |
+| `router.latencyPredictor.trainingServer.args` | Training server container arguments. Empty uses the image default. | `[]` |
+| `router.latencyPredictor.predictionServers.command` | Prediction server container command. | `["uvicorn"]` |
+| `router.latencyPredictor.predictionServers.args` | Prediction server container arguments. `$(PREDICT_PORT)` expands to the port of each replica. | `["prediction.prediction_server:app", "--host", "0.0.0.0", "--port", "$(PREDICT_PORT)", "--workers", "$(UVICORN_WORKERS)"]` |
 | `router.latencyPredictor.eppEnv` | EPP tuning variables for Latency Predictor. | |
 
 #### Complete Latency Predictor Example
@@ -458,19 +726,57 @@ router:
     enabled: true
     trainingServer:
       image:
-        registry: my-company-docker.pkg.dev/k8s-staging-images
-        repository: latency-training-server
-        tag: latest
+        registry: ghcr.io/llm-d
+        repository: llm-d-latency-predictor-training-server
+        tag: "0.9.0"
     predictionServers:
       image:
-        registry: my-company-docker.pkg.dev/k8s-staging-images
-        repository: latency-prediction-server
-        tag: latest
+        registry: ghcr.io/llm-d
+        repository: llm-d-latency-predictor-prediction-server
+        tag: "0.9.0"
     eppEnv:
       LATENCY_MAX_SAMPLE_SIZE: "20000"
       LATENCY_MAX_CONCURRENT_DISPATCHES: "48"
       LATENCY_COALESCE_WINDOW_MS: "2"
 ```
+
+Images with a different uvicorn module path need `args`. For the Gateway API Inference Extension `v1.5.0` prediction server:
+
+```yaml
+router:
+  latencyPredictor:
+    predictionServers:
+      args: ["prediction_server:app", "--host", "0.0.0.0", "--port", "$(PREDICT_PORT)", "--workers", "$(UVICORN_WORKERS)"]
+```
+
+#### Latency Predictor as Separate Services
+
+```bash
+helm install vllm-qwen3-32b ./config/charts/llm-d-router-gateway \
+  --set router.modelServers.matchLabels.app=vllm-qwen3-32b \
+  --set router.latencyPredictor.enabled=true \
+  --set router.latencyPredictor.mode=service \
+  --set router.latencyPredictor.predictionServers.count=3
+```
+
+---
+
+### 7. RBAC
+
+The EPP caches pods, InferencePools, InferenceObjectives and InferenceModelRewrites, and holds its leader-election lease, in the release namespace only, so those permissions are namespaced `Role`s. Objects rendered by the charts, with names in Kind order (one name applies to both objects). `<name>` is `<release[:40]>-epp`, the release name truncated to 40 characters plus `-epp`; `<release>` is the full release name, or `router.fullnameOverride` when it is set in the standalone chart; `<ns>` is the release namespace.
+
+| Name | Kind | Rendered when | Grants |
+|---|---|---|---|
+| `<name>-sa` | Role, RoleBinding | always | `pods` get/list/watch |
+| `<name>-non-sa` | Role, RoleBinding | gateway chart always; standalone chart unless `router.inferencePool.create=false` | `inferencepools`, `inferenceobjectives`, `inferencemodelrewrites` get/list/watch |
+| `<name>-leader-election`, `<name>-leader-election-binding` | Role, RoleBinding | `router.epp.haMode=leader-elected`; or `haMode` is empty and either `router.epp.flags.ha-enable-leader-election` is a boolean true value (`1`, `t`, `T`, `true`, `TRUE`, `True`) or that flag is unset, `router.epp.replicas` > 1, `router.epp.autoscaling.enabled` is false, and no GKE preferred backends or priority routing. Never for `haMode=all-active` or `router.epp.crossReplica.enabled`; a conflicting `ha-enable-leader-election` flag fails the render | `leases` (all verbs), `events` create/patch |
+| `<release>-<ns>-epp` (if either is over 40 characters: `<release[:40]>-<ns[:40]>-<8-char hash>-epp`) | ClusterRole, ClusterRoleBinding | `router.monitoring.prometheus.auth.enabled` is true (the default) | `tokenreviews` and `subjectaccessreviews` create; `/metrics` get only when `router.monitoring.prometheus.enabled=true` and `router.monitoring.provider.name=prometheusoperator` |
+| `<ns>-<release>-metrics-reader`, `<ns>-<release>-metrics-reader-role-binding` | ClusterRole, ClusterRoleBinding | `router.monitoring.prometheus.enabled`, `router.monitoring.prometheus.auth.enabled` and `router.monitoring.provider.name=gmp` (gateway chart also needs `provider.name=gke`) | `/metrics` get (GMP) |
+| `<release>-metrics-reader-secret-read`, `gmp-system:collector:<ns>-<release>-metrics-reader-secret-read` (`gke-gmp-system:` prefix when `router.monitoring.provider.gmp.autopilot=true`) | Role, RoleBinding | `router.monitoring.prometheus.enabled`, `router.monitoring.prometheus.auth.enabled` and `router.monitoring.provider.name=gmp` (gateway chart also needs `provider.name=gke`) | one named Secret get/list/watch, bound to the GMP `collector` ServiceAccount |
+
+Chart defaults render the ClusterRole above (`prometheus.auth.enabled` defaults to true), so a default install needs cluster-scoped permissions. Metrics authentication needs a ClusterRole: `TokenReview` and `SubjectAccessReview` are cluster-scoped, as is the `/metrics` non-resource URL, and a `Role` cannot grant them (see [Kubernetes RBAC](https://kubernetes.io/docs/reference/access-authn-authz/rbac/)).
+
+**Namespace-only install:** set `router.monitoring.prometheus.auth.enabled=false`. The chart then renders no ClusterRole or ClusterRoleBinding and passes `--metrics-endpoint-auth=false`. Metrics are served unauthenticated, so restrict access with a NetworkPolicy. Prometheus Operator can still scrape through the ServiceMonitor; GMP PodMonitoring needs the authenticated path.
 
 ---
 
@@ -491,6 +797,13 @@ Configures routing policies, target Gateway interfaces, and priority objectives 
 | `provider.name` | Name of Gateway implementation. Options: `[none, gke, istio]`. | `none` |
 | `provider.istio.destinationRule.host` | Custom host value for Istio DestinationRule. | `""` |
 | `provider.istio.destinationRule.trafficPolicy.connectionPool` | Connection pool settings for Istio DestinationRule. | `{}` |
+| `provider.gke.backendTimeoutSec` | `timeoutSec` of the `GCPBackendPolicy`. Raise it above the longest time EPP can hold a request in its flow-control queue. | `300` |
+| `provider.gke.preferredBackends.enabled` | Enable Preferred Backends high availability routing for GKE. | `false` |
+| `provider.gke.preferredBackends.preferredReplicas` | Replica count for primary active pod ordinals pinned to PREFERRED tier. | `1` |
+| `provider.gke.preferredBackends.defaultReplicas` | Replica count for standby backup pod ordinals pinned to DEFAULT tier. | `1` |
+| `provider.gke.preferredBackends.balancingMode` | Load balancing calculation mode (`RATE`, `UTILIZATION`, `CONNECTION`). | `RATE` |
+| `provider.gke.preferredBackends.maxRatePerEndpoint` | Maximum requests per second per pod instance before spilling over. | `100` |
+| `provider.gke.preferredBackends.capacityScalerPercent` | Effective capacity ceiling percentage (`0` to `100`). | `100` |
 | `httpRoute.create` | Deploy an `HTTPRoute` resource as part of the gateway chart. | `false` |
 | `httpRoute.inferenceGatewayName` | Target Gateway name for the `HTTPRoute`. | `inference-gateway` |
 | `httpRoute.inferenceGatewayNamespace` | Target Gateway namespace for the `HTTPRoute`. | `""` |
@@ -501,6 +814,14 @@ Configures routing policies, target Gateway interfaces, and priority objectives 
 ```yaml
 provider:
   name: gke # Use GKE gateway implementation
+  gke:
+    preferredBackends:
+      enabled: true
+      preferredReplicas: 1
+      defaultReplicas: 1
+      balancingMode: RATE
+      maxRatePerEndpoint: 100
+      capacityScalerPercent: 100
   
 httpRoute:
   create: true
@@ -513,7 +834,7 @@ httpRoute:
 
 ### Standalone Mode Configuration
 
-Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that intercepts and routes client traffic directly to model servers (exclusive to `llm-d-router-standalone`). The proxy runs as a sidecar in the EPP pod by default, or as a separate horizontally scalable service when `router.proxy.mode=service` (Envoy only).
+Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that intercepts and routes client traffic directly to model servers (exclusive to `llm-d-router-standalone`). The proxy runs as a sidecar in the EPP pod by default, or as a separate horizontally scalable service when `router.proxy.mode=service`.
 
 #### Proxy Sidecar Parameters
 
@@ -521,11 +842,36 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | :--- | :--- | :--- |
 | `router.proxy.enabled` | Enable the proxy (Envoy or Agentgateway) in front of EPP. | `false` |
 | `router.proxy.proxyType` | Type of proxy. Options: `[envoy, agentgateway]`. | `envoy` |
-| `router.proxy.mode` | Proxy deployment mode. `sidecar` runs the proxy in the EPP pod; `service` runs it as its own horizontally scalable Deployment and Service reaching EPP over the EPP Service (Envoy only). | `sidecar` |
-| `router.proxy.replicas` | Replica count for the proxy Deployment when `mode=service`. | `2` |
-| `router.proxy.failOpen` | Whether the proxy passes traffic through (fail-open) when EPP is unreachable. | `true` |
+| `router.proxy.mode` | Proxy deployment mode. `sidecar` runs the proxy in the EPP pod; `service` runs it as its own horizontally scalable Deployment and Service reaching EPP over the EPP Service. | `sidecar` |
+| `router.proxy.replicas` | Replica count for the proxy Deployment when `mode=service`. Ignored when `router.proxy.autoscaling.enabled` is `true`. | `2` |
+| `router.proxy.terminationGracePeriodSeconds` | Grace period (seconds) before SIGKILL on the proxy pod. Applies in service mode only: in sidecar mode the proxy shares the EPP pod, so `router.epp.terminationGracePeriodSeconds` controls the grace period for both containers. Gives Envoy's 60s draining window time to complete and allows in-flight connections to drain. | `70` |
+| `router.proxy.deploymentStrategy` | Overrides the proxy Deployment's `spec.strategy` when `mode=service`. Unset leaves the Kubernetes default (`RollingUpdate` with 25% `maxUnavailable`, which can drop serving proxies before their replacements are Ready). Ignored in sidecar mode, where `router.epp.deploymentStrategy` governs the shared pod. | `null` |
+| `router.proxy.minReadySeconds` | `spec.minReadySeconds` for the proxy Deployment when `mode=service`, same semantics and `0`-`599` range as `router.epp.minReadySeconds`. Ignored in sidecar mode. | `null` |
+| `router.proxy.nodeSelector` | Node selector for the proxy Deployment when `mode=service`. In sidecar mode the proxy shares the EPP pod. | `{}` |
+| `router.proxy.affinity` | Affinity rules for the proxy Deployment when `mode=service`. | `{}` |
+| `router.proxy.tolerations` | Tolerations for the proxy Deployment when `mode=service`. | `[]` |
+| `router.proxy.topologySpreadConstraints` | Topology spread constraints for the proxy Deployment when `mode=service`. Each entry needs a `labelSelector` matching `llm-d-router-proxy: <release>-proxy`. | `[]` |
+| `router.proxy.priorityClassName` | PriorityClass for the proxy Deployment when `mode=service`. | `""` |
+| `router.proxy.podLabels` | Extra labels added to the proxy pod template when `mode=service`. | `{}` |
+| `router.proxy.podAnnotations` | Annotations added to the proxy pod template when `mode=service`. | `{}` |
+| `router.proxy.podSecurityContext` | Pod-level `securityContext` for the proxy Deployment when `mode=service`. | `{}` |
+| `router.proxy.podDisruptionBudget` | PodDisruptionBudget for the service-mode proxy Deployment: `{enabled, minAvailable | maxUnavailable}`. Ignored in sidecar mode (the EPP budget governs the shared pod). Same single-replica rule as `router.epp.podDisruptionBudget`. | `{}` |
+| `router.proxy.lifecycle` | Container lifecycle for the proxy container, rendered verbatim in both sidecar and service mode. Unset or null keeps the default preStop sleep of 5 seconds rendered on Kubernetes >= 1.30; an empty map (`{}`) disables the hook and renders no lifecycle. For preStop drains that outlast the default window, raise the grace period: `router.epp.terminationGracePeriodSeconds` in sidecar mode, `router.proxy.terminationGracePeriodSeconds` in service mode. | `null` |
+| `router.proxy.autoscaling.enabled` | Enable Horizontal Pod Autoscaler (HPA v2) for the proxy Deployment when `mode=service`. See [Standalone Proxy Autoscaling (Service Mode)](../../docs/operations.md#standalone-proxy-autoscaling-service-mode). | `false` |
+| `router.proxy.autoscaling.minReplicas` | Minimum number of proxy replicas for the HPA. | `1` |
+| `router.proxy.autoscaling.maxReplicas` | Maximum number of proxy replicas for the HPA. Must be greater than or equal to `minReplicas`. | `5` |
+| `router.proxy.autoscaling.targetCPUUtilizationPercentage` | Target average CPU utilization percentage across proxy pods (1-100). | `80` |
+| `router.proxy.autoscaling.targetMemoryUtilizationPercentage` | Target average memory utilization percentage across proxy pods (1-100). | `""` |
+| `router.proxy.autoscaling.behavior` | Scaling behavior policies for proxy HPA scale-up and scale-down. | `{}` |
+| `router.proxy.autoscaling.metrics` | Custom HPA v2 metrics override for the proxy; replaces auto-generated CPU and memory metrics. Target percentage fields remain range-validated if defined. | `[]` |
+| `router.proxy.failOpen` | Whether the proxy passes traffic through (fail-open) when EPP is unreachable. Requests EPP did not schedule are load-balanced across the model servers through a headless Service (`<release>-epp-model-servers`) selecting `router.modelServers.matchLabels` on the first `router.modelServers.targetPorts` entry, without endpoint picking. Applies to `proxyType=envoy` only; Agentgateway exposes no fail-open setting and rejects requests (fails closed) when EPP is unreachable. | `true` |
+| `router.proxy.extProcMessageTimeout` | Envoy `ext_proc` `message_timeout`: how long Envoy waits for each EPP response. Raise it above the longest time EPP can hold a request in its flow-control queue. Applies to `proxyType=envoy` only. | `1000s` |
+| `router.proxy.tracing.enabled` | Enable OpenTelemetry tracing in Envoy. Envoy creates a span per request on the main listener and propagates the trace context on the ext_proc gRPC stream to EPP, so EPP spans (`router.tracing.enabled`) join the request trace. Applies to `proxyType=envoy` only. | `false` |
+| `router.proxy.tracing.collectorEndpoint` | OTLP gRPC collector endpoint (`host:port`, scheme optional, port defaults to `4317`) for Envoy spans. Falls back to `router.tracing.otelExporterEndpoint` when empty. | `""` |
+| `router.proxy.tracing.serviceName` | `service.name` reported on Envoy spans. | `envoy-proxy` |
+| `router.proxy.tracing.samplingPercentage` | Percentage of requests without an incoming sampling decision that Envoy traces (`random_sampling`). | `10` |
 | `router.proxy.name` | Name of the sidecar container. | `""` |
-| `router.proxy.image` | Sidecar container image. | `""` |
+| `router.proxy.image` | Sidecar container image, as a full reference. To pin by digest, write `repository@sha256:...` without a tag. | `""` |
 | `router.proxy.imagePullPolicy` | Sidecar container image pull policy. | `IfNotPresent` |
 | `router.proxy.command` | Sidecar container command. | `""` |
 | `router.proxy.args` | Sidecar container arguments. | `[]` |

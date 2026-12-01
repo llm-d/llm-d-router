@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,9 +20,11 @@ package config
 import (
 	"fmt"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
@@ -33,6 +36,29 @@ type Config struct {
 	DataConfig         *datalayer.Config
 	FlowControlConfig  *flowcontrol.Config
 	ParserRegistry     *handlers.ParserRegistry
+	// PropagatePriority mirrors requestHandler.propagatePriority: when true the
+	// director injects the resolved priority into the outbound request body.
+	PropagatePriority bool
+	// ComposeFairnessIDs mirrors requestHandler.composeFairnessIDs: when true the
+	// director composes the fairness-ID header with the agent identity into
+	// "<tenant>/<session>".
+	ComposeFairnessIDs bool
+	// RequestStreamUsage mirrors requestHandler.requestStreamUsage: when true
+	// the director asks for usage in OpenAI chat completions and completions
+	// streams whose client did not.
+	RequestStreamUsage bool
+	// ForwardInputControlHeaders mirrors requestHandler.forwardInputControlHeaders:
+	// when true the EPP passes the client's input-control headers to the chosen
+	// endpoint (a multi-cluster hub's cluster EPPs).
+	ForwardInputControlHeaders bool
+	// BodyFieldsSanitizationPolicy mirrors
+	// requestHandler.bodyFieldsSanitizationPolicy: "strip" (default), "reject",
+	// or "trustCaller".
+	BodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+	// DataProducerPhases places the producers listed in
+	// requestHandler.dataProducers, keyed by plugin name, in
+	// DataProducerPhaseRequestHandling. Producers not listed are absent.
+	DataProducerPhases map[string]fwkrh.DataProducerPhase
 }
 
 func (c *Config) String() string {

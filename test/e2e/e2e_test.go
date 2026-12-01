@@ -1,41 +1,80 @@
+/*
+Copyright 2025 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package e2e
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
-	testutils "github.com/llm-d/llm-d-router/test/utils"
+	infextv1a2 "github.com/llm-d/llm-d-router/apix/v1alpha2"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
+	"github.com/llm-d/llm-d-router/test/e2e/utils/metrics"
+	"github.com/llm-d/llm-d-router/test/e2e/utils/standalone"
 )
 
 const (
 	// epdDeploymentDir references the Kustomize directory for the non-disaggregated
 	// EPD scenario — single deployment, no routing sidecar, vLLM on port 8000
-	epdDeploymentDir = "../../deploy/environments/dev/epd"
+	epdDeploymentDir = "artifacts/environments/dev/epd"
 	// pdDisaggDir references the Kustomize directory for the deployment
 	// running vLLM with P/D (connector type is configurable via ${CONNECTOR_TYPE})
-	pdDisaggDir = "../../deploy/environments/dev/p-d"
+	pdDisaggDir = "artifacts/environments/dev/p-d"
 	// ePdDisaggDir references the Kustomize directory for the deployment
 	// running vLLM with E/PD (Encode/Prefill-Decode)
-	ePdDisaggDir = "../../deploy/environments/dev/e-pd"
+	ePdDisaggDir = "artifacts/environments/dev/e-pd"
 	// ePDDisaggDir references the Kustomize directory for the deployment
 	// running vLLM with E/P/D (Encode/Prefill/Decode)
-	ePDDisaggDir = "../../deploy/environments/dev/e-p-d"
+	ePDDisaggDir = "artifacts/environments/dev/e-p-d"
+
+	// encodeOnlyDir is the single-component kustomize path for encode-only pods.
+	encodeOnlyDir = "artifacts/components/vllm-encode"
+	// prefillOnlyDir is the single-component kustomize path for prefill-only pods.
+	prefillOnlyDir = "artifacts/components/vllm-prefill"
 
 	simplePrompt = "Hello my name is Andrew, I have a doctorate in Rocket Science, and I like interplanetary space exploration"
 	extraPrompt  = "Why is the sky sometimes blue and sometimes red close to sunset?"
+
+	// echoOutputTokens is the shared cap for the request bodies whose own output
+	// limit would otherwise sit below their prompt length. The decode simulator
+	// runs in echo mode, which returns the prompt as the response and rejects
+	// such a request. Bodies that set no limit, and bodies whose limit already
+	// clears their prompt, keep what they have. One value above every prompt in
+	// the suite keeps the cap off each spec's critical path; echo stops at the
+	// prompt, so a generous cap does not lengthen any response.
+	echoOutputTokens = 512
 
 	// testImageURL and testImageURL2 are architecture diagrams stored in docs/images/ and served via GitHub raw content.
 	testImageURL  = "https://vllm-public-assets.s3.us-west-2.amazonaws.com/multimodal_asset/cat_snow.jpg"
 	testImageURL2 = "https://vllm-public-assets.s3.us-west-2.amazonaws.com/multimodal_asset/flycatcher.jpeg"
 	// testVideoURL is a publicly accessible video used in multimodal e2e tests.
 	testVideoURL = "https://www.bogotobogo.com/python/OpenCV_Python/images/mean_shift_tracking/slow_traffic_small.mp4"
+	// testVideoURL2 is a second distinct URL string used to exercise multi-video
+	// fan-out. The router deduplicates by exact URL string, so a query-string
+	// variant is sufficient; the simulator never fetches the URL, so
+	// reachability of the query variant does not matter.
+	testVideoURL2 = testVideoURL + "?v=2"
 	// testImageEmbeds is a small dummy base64-encoded tensor used to test image_embeds requests.
 	// The actual bytes are not processed by the simulator; only routing behaviour is validated.
 	testImageEmbeds = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
@@ -57,72 +96,143 @@ var (
 	doubleEmbedding = []string{"First sentence to embed.", "Second sentence to embed."}
 )
 
-var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
-	ginkgo.When("Running simple non-PD configuration", func() {
+var _ = ginkgo.Describe("Run end to end tests", func() {
+	ginkgo.When("Running simple non-PD configuration", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should run successfully", func() {
-			infPoolObjects = createInferencePool(1, true)
+			createModelServersDecode(1)
 
-			modelServers := createModelServersDecode(1)
-
-			epp := createEndPointPicker(simpleConfig)
+			standalone.Create(standaloneConfig(), simpleConfig, 1, 8000)
 
 			generateAndCheckLoad(5)
+		})
 
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
+		ginkgo.It("should keep routing through healthy EPP with fail-open enabled", func() {
+			createModelServersDecode(1)
+
+			cfg := standaloneConfig()
+			cfg.FailOpen = ptr.To(true)
+			cfg.HealthCheckInterval = "1s"
+			standalone.Create(cfg, simpleConfig, 1, 8000)
+
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
+			labelFilter := fmt.Sprintf(`model_name=%q`, simModelName)
+			routedRequest := func() int {
+				before := metrics.GetCounterMetric(metricsURL, "llm_d_epp_request_total", labelFilter)
+				runCompletion(simplePrompt, simModelName)
+				return metrics.GetCounterMetric(metricsURL, "llm_d_epp_request_total", labelFilter) - before
+			}
+
+			gomega.Eventually(routedRequest, readyTimeout, time.Second).Should(gomega.Equal(1))
+			ginkgo.By("Checking successful requests continue to reach EPP across the health-check window")
+			// Cover three consecutive failures at the configured 1s health-check interval.
+			gomega.Consistently(routedRequest, 5*time.Second, time.Second).Should(gomega.Equal(1),
+				"successful requests must be scheduled by EPP instead of taking the fail-open fallback")
 		})
 
 		ginkgo.It("should report metrics", func() {
 			numTargetPorts := 1
-			infPoolObjects = createInferencePool(numTargetPorts, true)
-			temp := strings.Split(infPoolObjects[0], "/")
-			infPoolName := temp[1]
 
-			modelServers := createModelServersDecode(1)
+			createModelServersDecode(1)
 
-			epp := createEndPointPicker(simpleConfig)
+			router := standalone.Create(standaloneConfig(), simpleConfig, 1, 8000)
 
-			verifyMetrics(infPoolName, numTargetPorts)
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
+			verifyMetrics(router.PoolName, numTargetPorts)
 		})
-	})
 
-	ginkgo.When("Running leader election", func() {
+		ginkgo.It("should rewrite the body model name when x-llm-d-model-name-rewrite is set", func() {
+			createModelServersDecode(1)
+
+			standalone.Create(standaloneConfig(), simpleConfig, 1, 8000)
+
+			ginkgo.By("Sending a completion with no rewrite header: body model name is forwarded unchanged")
+			respModel := runCompletionWithModelRewrite(simplePrompt, simModelName, "")
+			gomega.Expect(respModel).Should(gomega.Equal(simModelName))
+
+			ginkgo.By("Sending a completion with the rewrite header: request body is rewritten to the target, response is rewritten back to the client-facing name")
+			respModel = runCompletionWithModelRewrite(simplePrompt, "client-facing-name", simModelName)
+			gomega.Expect(respModel).Should(gomega.Equal("client-facing-name"))
+		})
+	}))
+
+	ginkgo.When("Rolling out a new model version with an InferenceModelRewrite", ginkgo.Ordered, testWrapper(func() {
+		ginkgo.It("should shift traffic to the new version as the target weights change", func() {
+			v1Model := simModelName + "-v1"
+			v2Model := simModelName + "-v2"
+			createModelServerVersion(v1Model)
+			createModelServerVersion(v2Model)
+
+			router := standalone.Create(standaloneConfig(), modelRolloutConfig, 1, 8000)
+			nsName := getNamespace()
+
+			podModels := map[string]string{}
+			for _, model := range []string{v1Model, v2Model} {
+				pods := k8s.GetPodNames(testConfig, map[string]string{modelLabel: model}, nsName)
+				gomega.Expect(pods).Should(gomega.HaveLen(1))
+				podModels[pods[0]] = model
+			}
+
+			rewrite := &infextv1a2.InferenceModelRewrite{
+				ObjectMeta: metav1.ObjectMeta{Name: simModelName + "-rollout", Namespace: nsName},
+				Spec: infextv1a2.InferenceModelRewriteSpec{
+					PoolRef: &infextv1a2.PoolObjectReference{Name: infextv1a2.ObjectName(router.PoolName)},
+					Rules: []infextv1a2.InferenceModelRewriteRule{{
+						Matches: []infextv1a2.Match{{Model: &infextv1a2.ModelMatch{Value: simModelName}}},
+					}},
+				},
+			}
+			ginkgo.DeferCleanup(func() {
+				if ginkgo.CurrentSpecReport().Failed() && keepClusterOnFailure {
+					return
+				}
+				gomega.Expect(client.IgnoreNotFound(testConfig.K8sClient.Delete(testConfig.Context, rewrite))).To(gomega.Succeed())
+			})
+
+			target := func(model string, weight int32) infextv1a2.TargetModel {
+				return infextv1a2.TargetModel{ModelRewrite: model, Weight: ptr.To(weight)}
+			}
+			for _, targets := range [][]infextv1a2.TargetModel{
+				{target(v1Model, 100)},
+				{target(v1Model, 90), target(v2Model, 10)},
+				{target(v1Model, 50), target(v2Model, 50)},
+				{target(v2Model, 100)},
+			} {
+				rewrite.Spec.Rules[0].Targets = targets
+				if rewrite.ResourceVersion == "" {
+					gomega.Expect(testConfig.K8sClient.Create(testConfig.Context, rewrite)).To(gomega.Succeed())
+				} else {
+					gomega.Expect(testConfig.K8sClient.Update(testConfig.Context, rewrite)).To(gomega.Succeed())
+				}
+				expectRolloutSplit(podModels, targets)
+			}
+		})
+	}))
+
+	ginkgo.When("Running leader election", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("Should elect one leader and have other pods as not ready", func() {
 			numOfPods := 3
-			numTargetPorts := 1
 
-			infPoolObjects = createInferencePool(numTargetPorts, true)
+			createModelServersDecode(1)
 
-			modelServers := createModelServersDecode(1)
-
-			epp := createEndPointPickerHelper(simpleConfig, numOfPods, true, false)
+			router := standalone.Create(standaloneConfig(), simpleConfig, numOfPods, 8000)
+			nsName := getNamespace()
 
 			ginkgo.By("Verifying that exactly one EPP pod is ready")
-			waitForReadyLeader(numOfPods)
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
+			standalone.WaitForReadyLeader(standaloneConfig(), numOfPods, nsName, router.Selector)
 		})
 
 		ginkgo.It("Should successfully failover and serve traffic after the leader pod is deleted", func() {
 			numOfPods := 3
 			numTargetPorts := 1
 
-			infPoolObjects = createInferencePool(numTargetPorts, true)
-			temp := strings.Split(infPoolObjects[0], "/")
-			infPoolName := temp[1]
+			createModelServersDecode(1)
 
-			modelServers := createModelServersDecode(1)
-
-			epp := createEndPointPickerHelper(simpleConfig, numOfPods, true, false)
+			router := standalone.Create(standaloneConfig(), simpleConfig, numOfPods, 8000)
+			nsName := getNamespace()
 
 			ginkgo.By("STEP 1: Verifying initial leader is working correctly before failover")
-			leaderPod := waitForReadyLeader(numOfPods)
+			leaderPod := standalone.WaitForReadyLeader(standaloneConfig(), numOfPods, nsName, router.Selector)
 			generateAndCheckLoad(5)
-			verifyMetrics(infPoolName, numTargetPorts)
+			verifyMetrics(router.PoolName, numTargetPorts)
 
 			ginkgo.By("Found initial leader pod: " + leaderPod.Name)
 
@@ -134,39 +244,30 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			// to be back to 3, and for one of the other pods to become the new leader.
 			var newLeaderPod *corev1.Pod
 			gomega.Eventually(func(g gomega.Gomega) {
-				newLeaderPod = waitForReadyLeader(numOfPods)
+				newLeaderPod = standalone.WaitForReadyLeader(standaloneConfig(), numOfPods, nsName, router.Selector)
 				g.Expect(newLeaderPod.Name).NotTo(gomega.Equal(leaderPod.Name), "The new leader should not be the same as the old deleted leader")
 			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 			ginkgo.By("Found new leader pod: " + newLeaderPod.Name)
 
 			ginkgo.By("STEP 4: Verifying the new leader is working correctly after failover")
+			router.WaitForRouting()
 			generateAndCheckLoad(5)
-			verifyMetrics(infPoolName, numTargetPorts)
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
-
+			verifyMetrics(router.PoolName, numTargetPorts)
 		})
-	})
+	}))
 
-	ginkgo.When("Running a PD configuration with nixlv2 connector(deprecated pd-profile-handler)", ginkgo.Label(metricsTestLabel, deprecatedPDTestLabel), func() {
+	ginkgo.When("Running a PD configuration with nixlv2 connector and metrics validation", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should run successfully", func() {
-			infPoolObjects = createInferencePool(1, true)
-
 			prefillReplicas := 1
 			decodeReplicas := 4
-			modelServers := createModelServersPDNixlV2(prefillReplicas, decodeReplicas)
+			createModelServersPDNixlV2(prefillReplicas, decodeReplicas)
 
-			epp := createEndPointPicker(deprecatedPdConfig)
+			standalone.Create(standaloneConfig(), pdConfig, 1, 8000)
+			nsName := getNamespace()
 
-			metricsURL := fmt.Sprintf("http://localhost:%s/metrics", metricsPort)
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
 
-			if k8sContext != "" {
-				// Use port-forward to access the EPP pod's metrics endpoint.
-				startEPPMetricsPortForward()
-			}
-
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 			gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
 
@@ -201,45 +302,32 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			gomega.Expect(podHdr).Should(gomega.Equal(podHdrChat))
 
 			// Metrics Validation
-			labelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypePrefillDecode, simModelName)
-			prefillDecodeCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_pd_decision_total", labelFilter)
-			prefillDecodeCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_pd_decision_total", labelFilter)
-
-			labelFilter2 := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypeDecodeOnly, simModelName)
-			decodeOnlyCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_pd_decision_total", labelFilter2)
-			decodeOnlyCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_pd_decision_total", labelFilter2)
-
-			gomega.Expect(prefillDecodeCount).Should(gomega.Equal(4))
-			gomega.Expect(prefillDecodeCountllmDEpp).Should(gomega.Equal(4))
-			gomega.Expect(decodeOnlyCount).Should(gomega.Equal(2))
-			gomega.Expect(decodeOnlyCountllmDEpp).Should(gomega.Equal(2))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
+			labelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathPrefillDecode, simModelName)
+			labelFilter2 := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathDecodeOnly, simModelName)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", labelFilter)).To(gomega.Equal(4))
+				g.Expect(metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", labelFilter2)).To(gomega.Equal(2))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 		})
-	})
+	}))
 
 	for _, tc := range []struct {
 		name   string
 		config string
-		label  string
 	}{
-		{"deprecated pd-profile-handler", deprecatedPdConfig, deprecatedPDTestLabel},
-		{"disagg-profile-handler", pdConfig, disaggTestLabel},
+		{"disagg-profile-handler", pdConfig},
 	} {
 		config := tc.config // capture for closure
-		label := tc.label
-		ginkgo.When("Running a PD configuration with shared-storage connector using "+tc.name, ginkgo.Label(sharedStorageTestLabel, label), func() {
+		ginkgo.When("Running a PD configuration with shared-storage connector using "+tc.name, ginkgo.Ordered, testWrapper(func() {
 			ginkgo.It("should run regular (non-streaming) requests successfully", func() {
-				infPoolObjects = createInferencePool(1, true)
-
 				prefillReplicas := 1
 				decodeReplicas := 2
-				modelServers := createModelServersPDSharedStorage(decodeReplicas)
+				createModelServersPDSharedStorage(decodeReplicas)
 
-				epp := createEndPointPicker(config)
+				standalone.Create(standaloneConfig(), config, 1, 8000)
+				nsName := getNamespace()
 
-				prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+				prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 				gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 				gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
 
@@ -263,21 +351,17 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 				gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
 				gomega.Expect(podHdr).Should(gomega.Equal(podHdrCompletion))
-
-				testutils.DeleteObjects(testConfig, epp)
-				testutils.DeleteObjects(testConfig, modelServers)
 			})
 
 			ginkgo.It("should run streaming requests successfully", func() {
-				infPoolObjects = createInferencePool(1, true)
-
 				prefillReplicas := 1
 				decodeReplicas := 2
-				modelServers := createModelServersPDSharedStorage(decodeReplicas)
+				createModelServersPDSharedStorage(decodeReplicas)
 
-				epp := createEndPointPicker(config)
+				standalone.Create(standaloneConfig(), config, 1, 8000)
+				nsName := getNamespace()
 
-				prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+				prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 				gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 				gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
 
@@ -295,9 +379,6 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				nsHdr, podHdr = runStreamingCompletion(extraPrompt, simModelName)
 				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 				gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
-
-				testutils.DeleteObjects(testConfig, epp)
-				testutils.DeleteObjects(testConfig, modelServers)
 			})
 
 			ginkgo.It("should handle decode-first success scenario with cache_hit_threshold", func() {
@@ -305,20 +386,20 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				// When cache_hit_threshold is set and the decode succeeds (cache hit),
 				// the request should complete without falling back to P/D.
 				// IMPORTANT: The prefill pod should NOT process any requests in this scenario.
-				infPoolObjects = createInferencePool(1, true)
 
 				prefillReplicas := 1
 				decodeReplicas := 2
-				modelServers := createModelServersPDSharedStorage(decodeReplicas)
+				createModelServersPDSharedStorage(decodeReplicas)
 
-				epp := createEndPointPicker(config)
+				standalone.Create(standaloneConfig(), config, 1, 8000)
+				nsName := getNamespace()
 
-				prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+				prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 				gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 				gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
 
 				// Get prefill request count BEFORE the test
-				prefillCountBefore := getPodRequestCount(prefillPods[0])
+				prefillCountBefore := metrics.GetPodRequestCount(testConfig, nsName, prefillPods[0])
 				ginkgo.By(fmt.Sprintf("Prefill request count before decode-first test: %d", prefillCountBefore))
 
 				// Test decode-first success: cache_hit_threshold is set, but simulator returns "stop"
@@ -335,16 +416,13 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				gomega.Expect(finishReason).ShouldNot(gomega.Equal("cache_threshold"))
 
 				// Get prefill request count AFTER the test
-				prefillCountAfter := getPodRequestCount(prefillPods[0])
+				prefillCountAfter := metrics.GetPodRequestCount(testConfig, nsName, prefillPods[0])
 				ginkgo.By(fmt.Sprintf("Prefill request count after decode-first test: %d", prefillCountAfter))
 
 				// VERIFY: Prefill pod should NOT have processed any new requests
 				// (decode-first succeeded, so no P/D fallback occurred)
 				gomega.Expect(prefillCountAfter).Should(gomega.Equal(prefillCountBefore),
 					"Prefill pod should NOT process requests when cache threshold is met (decode-first success)")
-
-				testutils.DeleteObjects(testConfig, epp)
-				testutils.DeleteObjects(testConfig, modelServers)
 			})
 
 			ginkgo.It("should handle decode-first fallback to P/D when cache threshold not met", func() {
@@ -352,20 +430,20 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				// When cache_hit_threshold is set and the decode returns cache_threshold finish_reason,
 				// the sidecar should fall back to P/D disaggregation.
 				// IMPORTANT: The prefill pod SHOULD process requests in this scenario.
-				infPoolObjects = createInferencePool(1, true)
 
 				prefillReplicas := 1
 				decodeReplicas := 2
-				modelServers := createModelServersPDSharedStorage(decodeReplicas)
+				createModelServersPDSharedStorage(decodeReplicas)
 
-				epp := createEndPointPicker(config)
+				standalone.Create(standaloneConfig(), config, 1, 8000)
+				nsName := getNamespace()
 
-				prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+				prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 				gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 				gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
 
 				// Get prefill request count BEFORE the test
-				prefillCountBefore := getPodRequestCount(prefillPods[0])
+				prefillCountBefore := metrics.GetPodRequestCount(testConfig, nsName, prefillPods[0])
 				ginkgo.By(fmt.Sprintf("Prefill request count before P/D fallback test: %d", prefillCountBefore))
 
 				// Test decode-first fallback: cache_hit_threshold is set AND X-Cache-Threshold header
@@ -384,7 +462,7 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				gomega.Expect(finishReason).Should(gomega.Equal("cache_threshold"))
 
 				// Get prefill request count AFTER the test
-				prefillCountAfter := getPodRequestCount(prefillPods[0])
+				prefillCountAfter := metrics.GetPodRequestCount(testConfig, nsName, prefillPods[0])
 				ginkgo.By(fmt.Sprintf("Prefill request count after P/D fallback test: %d", prefillCountAfter))
 
 				// VERIFY: Prefill pod SHOULD have processed 2 new requests (1 regular + 1 streaming)
@@ -393,24 +471,20 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 					"Prefill pod SHOULD process requests when cache threshold is NOT met (P/D fallback)")
 				gomega.Expect(prefillCountAfter-prefillCountBefore).Should(gomega.Equal(2),
 					"Prefill pod should have processed exactly 2 requests (1 regular + 1 streaming)")
-
-				testutils.DeleteObjects(testConfig, epp)
-				testutils.DeleteObjects(testConfig, modelServers)
 			})
-		})
+		}))
 	}
 
-	ginkgo.When("Running a PD configuration with mooncake connector (disagg-profile-handler)", func() {
+	ginkgo.When("Running a PD configuration with mooncake connector (disagg-profile-handler)", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should run regular (non-streaming) requests successfully", func() {
-			infPoolObjects = createInferencePool(1, true)
-
 			prefillReplicas := 1
 			decodeReplicas := 2
-			modelServers := createModelServersPDMooncake(decodeReplicas)
+			createModelServersPDMooncake(decodeReplicas)
 
-			epp := createEndPointPicker(pdConfig)
+			standalone.Create(standaloneConfig(), pdConfig, 1, 8000)
+			nsName := getNamespace()
 
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 			gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
 
@@ -421,21 +495,17 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			nsHdr, podHdr, _ = runChatCompletion(simplePrompt, simModelName)
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
 		})
 
 		ginkgo.It("should run streaming requests successfully", func() {
-			infPoolObjects = createInferencePool(1, true)
-
 			prefillReplicas := 1
 			decodeReplicas := 2
-			modelServers := createModelServersPDMooncake(decodeReplicas)
+			createModelServersPDMooncake(decodeReplicas)
 
-			epp := createEndPointPicker(pdConfig)
+			standalone.Create(standaloneConfig(), pdConfig, 1, 8000)
+			nsName := getNamespace()
 
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 			gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
 
@@ -446,31 +516,21 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			nsHdr, podHdr = runStreamingChatCompletion(simplePrompt)
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
 		})
-	})
+	}))
 
-	ginkgo.When("Running a PD configuration with disagg-profile-handler and metrics validation", ginkgo.Label(metricsTestLabel, disaggTestLabel), func() {
-
+	ginkgo.When("Running a PD configuration with disagg-profile-handler and metrics validation", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should run successfully", func() {
-			infPoolObjects = createInferencePool(1, true)
-
 			prefillReplicas := 1
 			decodeReplicas := 4
-			modelServers := createModelServersPDSharedStorage(decodeReplicas)
+			createModelServersPDSharedStorage(decodeReplicas)
 
-			epp := createEndPointPicker(pdConfig)
+			standalone.Create(standaloneConfig(), pdConfig, 1, 8000)
+			nsName := getNamespace()
 
-			metricsURL := fmt.Sprintf("http://localhost:%s/metrics", metricsPort)
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
 
-			if k8sContext != "" {
-				// Use port-forward to access the EPP pod's metrics endpoint.
-				startEPPMetricsPortForward()
-			}
-
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 			gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
 
@@ -505,33 +565,23 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			gomega.Expect(podHdr).Should(gomega.Equal(podHdrChat))
 
 			// Metrics Validation
-			labelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypePrefillDecode, simModelName)
-			prefillDecodeCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", labelFilter)
-			prefillDecodeCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", labelFilter)
-
-			labelFilter2 := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypeDecodeOnly, simModelName)
-			decodeOnlyCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", labelFilter2)
-			decodeOnlyCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", labelFilter2)
-
-			gomega.Expect(prefillDecodeCount).Should(gomega.Equal(4))
-			gomega.Expect(prefillDecodeCountllmDEpp).Should(gomega.Equal(4))
-			gomega.Expect(decodeOnlyCount).Should(gomega.Equal(2))
-			gomega.Expect(decodeOnlyCountllmDEpp).Should(gomega.Equal(2))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
+			labelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathPrefillDecode, simModelName)
+			labelFilter2 := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathDecodeOnly, simModelName)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", labelFilter)).To(gomega.Equal(4))
+				g.Expect(metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", labelFilter2)).To(gomega.Equal(2))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 		})
-	})
+	}))
 
-	ginkgo.When("Running simple non-PD configuration with disagg-profile-handler", func() {
+	ginkgo.When("Running simple non-PD configuration with disagg-profile-handler", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should run successfully", func() {
-			infPoolObjects = createInferencePool(1, true)
+			createModelServersDecode(1)
 
-			modelServers := createModelServersDecode(1)
+			standalone.Create(standaloneConfig(), decodeOnlyConfig, 1, 8000)
+			nsName := getNamespace()
 
-			epp := createEndPointPicker(decodeOnlyConfig)
-
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(decodePods).Should(gomega.HaveLen(1))
 
@@ -542,29 +592,22 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			nsHdr, podHdr, _ = runChatCompletion(simplePrompt, simModelName)
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
 		})
-	})
+	}))
 
-	ginkgo.When("Running an E/PD (Encode/Prefill-Decode) configuration", ginkgo.Label(extendedTestLabel), func() {
+	ginkgo.When("Running an E/PD (Encode/Prefill-Decode) configuration", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should route multimodal requests through encode and decode pods", func() {
-			infPoolObjects = createInferencePool(1, true)
-
 			encodeReplicas := 2
 			decodeReplicas := 1
-			modelServers := createModelServersEpDDisagg(encodeReplicas, decodeReplicas)
+			createModelServersEpDDisagg(encodeReplicas, decodeReplicas)
 
-			epp := createEndPointPicker(epdEncodeDecodeConfig)
+			standalone.Create(standaloneConfig(), epdEncodeDecodeConfig, 1, 8000)
+			nsName := getNamespace()
 
-			metricsURL := fmt.Sprintf("http://localhost:%s/metrics", metricsPort)
-			if k8sContext != "" {
-				startEPPMetricsPortForward()
-			}
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
 
-			encodePods := getPodNames(encodeSelector)
-			prefillDecodePods := getPodNames(prefillDecodeSelector)
+			encodePods := k8s.GetPodNames(testConfig, encodeSelector, nsName)
+			prefillDecodePods := k8s.GetPodNames(testConfig, prefillDecodeSelector, nsName)
 			gomega.Expect(encodePods).Should(gomega.HaveLen(encodeReplicas))
 			gomega.Expect(prefillDecodePods).Should(gomega.HaveLen(decodeReplicas))
 
@@ -573,29 +616,38 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.BeElementOf(prefillDecodePods))
 
-			// Multimodal request: triggers encode stage, decode handled by prefill-decode pod
-			nsHdr, podHdr = runChatCompletionWithImages(testImageURL)
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(prefillDecodePods))
-
-			nsHdr, podHdr = runChatCompletionWithImages(testImageURL)
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(prefillDecodePods))
-
-			// Multi-image request: two images in one request, triggers encode stage
-			nsHdr, podHdr = runChatCompletionWithImages(testImageURL, testImageURL2)
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(prefillDecodePods))
-
-			// Video request: video_url triggers encode stage, decode handled by prefill-decode pod
-			nsHdr, podHdr = runChatCompletionWithVideo()
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(prefillDecodePods))
-
-			// Audio request: input_audio triggers encode stage, decode handled by prefill-decode pod
-			nsHdr, podHdr = runChatCompletionWithAudio()
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(prefillDecodePods))
+			// Each entry drives one encode-stage multimodal request. The metric
+			// assertion at the bottom of the block uses len(mmRequests) as its
+			// expected count, so adding a row here bumps the assertion for free.
+			mmRequests := []func() (string, string){
+				// Two single-image requests; the second may hit prefix cache.
+				func() (string, string) { return runChatCompletionWithImages(testImageURL) },
+				func() (string, string) { return runChatCompletionWithImages(testImageURL) },
+				// Multi-image request: two images in one request.
+				func() (string, string) { return runChatCompletionWithImages(testImageURL, testImageURL2) },
+				// Video request: video_url triggers encode stage.
+				func() (string, string) { return runChatCompletionWithVideos() },
+				// Audio request: input_audio triggers encode stage.
+				func() (string, string) { return runChatCompletionWithAudios() },
+				// Multi-audio request: two input_audio blocks in a single request.
+				func() (string, string) { return runChatCompletionWithAudios(testAudioData, testAudioData) },
+				// Multi-video request: two distinct video URLs so the router's URL
+				// dedup does not collapse them, exercising per-item fan-out.
+				func() (string, string) { return runChatCompletionWithVideos(testVideoURL, testVideoURL2) },
+				// Mixed-media request: image + audio + video combined.
+				func() (string, string) {
+					return runChatCompletionWithMixedMedia(
+						[]string{testImageURL},
+						[]string{testAudioData},
+						[]string{testVideoURL},
+					)
+				},
+			}
+			for _, req := range mmRequests {
+				nsHdr, podHdr = req()
+				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
+				gomega.Expect(podHdr).Should(gomega.BeElementOf(prefillDecodePods))
+			}
 
 			// image_embeds request: pre-encoded tensor, encode stage skipped, routes to prefill-decode pod
 			nsHdr, podHdr = runChatCompletionWithImageEmbeds()
@@ -603,43 +655,31 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			gomega.Expect(podHdr).Should(gomega.BeElementOf(prefillDecodePods))
 
 			// Metrics: text + image_embeds requests recorded as decode-only (encode skipped)
-			decodeOnlyFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypeDecodeOnly, simModelName)
-			decodeOnlyCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", decodeOnlyFilter)
-			decodeOnlyCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", decodeOnlyFilter)
-			gomega.Expect(decodeOnlyCount).Should(gomega.Equal(2))
-			gomega.Expect(decodeOnlyCountllmDEpp).Should(gomega.Equal(2))
-
-			// Metrics: encode-decode decisions recorded (2 single-image + 1 multi-image + 1 video + 1 audio)
-			labelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypeEncodeDecode, simModelName)
-			encodeDecodeCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", labelFilter)
-			encodeDecodeCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", labelFilter)
-			gomega.Expect(encodeDecodeCount).Should(gomega.Equal(5))
-			gomega.Expect(encodeDecodeCountllmDEpp).Should(gomega.Equal(5))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
+			decodeOnlyFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathDecodeOnly, simModelName)
+			// Metrics: encode-decode decisions recorded, one per entry in mmRequests.
+			labelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathEncodeDecode, simModelName)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", decodeOnlyFilter)).To(gomega.Equal(2))
+				g.Expect(metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", labelFilter)).To(gomega.Equal(len(mmRequests)))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 		})
-	})
+	}))
 
-	ginkgo.When("Running an E/P/D (encode/prefill/decode) configuration", ginkgo.Label(extendedTestLabel), func() {
+	ginkgo.When("Running an E/P/D (encode/prefill/decode) configuration", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should route multimodal requests through encode, prefill, and decode pods", func() {
-			infPoolObjects = createInferencePool(1, true)
-
 			encodeReplicas := 2
 			prefillReplicas := 1
 			decodeReplicas := 1
-			modelServers := createModelServersEPDDisagg(encodeReplicas, prefillReplicas, decodeReplicas)
+			createModelServersEPDDisagg(encodeReplicas, prefillReplicas, decodeReplicas)
 
-			epp := createEndPointPicker(epdConfig)
+			standalone.Create(standaloneConfig(), epdConfig, 1, 8000)
+			nsName := getNamespace()
 
-			metricsURL := fmt.Sprintf("http://localhost:%s/metrics", metricsPort)
-			if k8sContext != "" {
-				startEPPMetricsPortForward()
-			}
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
 
-			encodePods := getPodNames(encodeSelector)
-			prefillPods := getPodNames(prefillSelector)
-			decodePods := getPodNames(decodeSelector)
+			encodePods := k8s.GetPodNames(testConfig, encodeSelector, nsName)
+			prefillPods := k8s.GetPodNames(testConfig, prefillSelector, nsName)
+			decodePods := k8s.GetPodNames(testConfig, decodeSelector, nsName)
 			gomega.Expect(encodePods).Should(gomega.HaveLen(encodeReplicas))
 			gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
 			gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
@@ -649,25 +689,26 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
 
-			// First multimodal request: encode + prefill + decode
-			nsHdr, podHdr = runChatCompletionWithImages(testImageURL)
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
-
-			// Second multimodal request with same image (prefix cache may skip prefill)
-			nsHdr, podHdr = runChatCompletionWithImages(testImageURL)
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
-
-			// Multi-image request: two images in one request, encode + prefill + decode
-			nsHdr, podHdr = runChatCompletionWithImages(testImageURL, testImageURL2)
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
-
-			// Video request: video_url triggers encode stage, decode handled by decode pod
-			nsHdr, podHdr = runChatCompletionWithVideo()
-			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-			gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
+			// Each entry drives one multimodal request that reaches encode + decode.
+			// The commented-out metric assertion at the bottom uses len(mmRequests)
+			// as its expected count, so adding a row here bumps that assertion for free.
+			mmRequests := []func() (string, string){
+				// First image: unique content, encode-prefill-decode.
+				func() (string, string) { return runChatCompletionWithImages(testImageURL) },
+				// Same image again: prefix cache may hit, producing encode-decode.
+				func() (string, string) { return runChatCompletionWithImages(testImageURL) },
+				// Multi-image request.
+				func() (string, string) { return runChatCompletionWithImages(testImageURL, testImageURL2) },
+				// Video request.
+				func() (string, string) { return runChatCompletionWithVideos() },
+				// Audio request.
+				func() (string, string) { return runChatCompletionWithAudios() },
+			}
+			for _, req := range mmRequests {
+				nsHdr, podHdr = req()
+				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
+				gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
+			}
 
 			// image_embeds request: pre-encoded tensor, encode stage skipped, routes to decode pod
 			nsHdr, podHdr = runChatCompletionWithImageEmbeds()
@@ -675,54 +716,42 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			gomega.Expect(podHdr).Should(gomega.BeElementOf(decodePods))
 
 			// Metrics: text + image_embeds requests recorded as decode-only or prefill-decode (encode skipped)
-			pdLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypePrefillDecode, simModelName)
-			doLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypeDecodeOnly, simModelName)
-			pdCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", pdLabelFilter)
-			pdCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", pdLabelFilter)
-			doCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", doLabelFilter)
-			doCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", doLabelFilter)
-			gomega.Expect(pdCount + doCount).Should(gomega.Equal(2))
-			gomega.Expect(pdCountllmDEpp + doCountllmDEpp).Should(gomega.Equal(2))
+			pdLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathPrefillDecode, simModelName)
+			doLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathDecodeOnly, simModelName)
+			gomega.Eventually(func(g gomega.Gomega) {
+				pdCount := metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", pdLabelFilter)
+				doCount := metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", doLabelFilter)
+				g.Expect(pdCount + doCount).To(gomega.Equal(2))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 
-			// re-enable it after https://github.com/llm-d/llm-d-router/issues/1253 gets fixed
-			// Metrics: 4 multimodal requests each produce either encode-prefill-decode or encode-decode
-			// (encode-decode occurs if the prefix cache hits on the second same-image request).
-			// The 3 requests with unique content (1st image, multi-image, video) always produce encode-prefill-decode.
-			// epdLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypeEncodePrefillDecode, simModelName)
-			// edLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypeEncodeDecode, simModelName)
-			// epdCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", epdLabelFilter)
-			// epdCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", epdLabelFilter)
-			// edCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", edLabelFilter)
-			// edCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", edLabelFilter)
-			// gomega.Expect(epdCount).Should(gomega.BeNumerically(">=", 3))
-			// gomega.Expect(epdCountllmDEpp).Should(gomega.BeNumerically(">=", 3))
-			// gomega.Expect(epdCount + edCount).Should(gomega.Equal(4))
-			// gomega.Expect(epdCountllmDEpp + edCountllmDEpp).Should(gomega.Equal(4))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
+			// TODO(#1253): re-enable the multimodal decision-counter assertions
+			// below once the router reports EPD decisions correctly. Each entry
+			// in mmRequests contributes one encode-prefill-decode or encode-decode
+			// decision (encode-decode when the prefix cache hits on the second
+			// same-image request).
+			// epdLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathEncodePrefillDecode, simModelName)
+			// edLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathEncodeDecode, simModelName)
+			// epdCount := metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", epdLabelFilter)
+			// edCount := metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", edLabelFilter)
+			// gomega.Expect(epdCount + edCount).Should(gomega.Equal(len(mmRequests)))
 		})
-	})
+	}))
 
-	ginkgo.When("Running an EPD (no disaggregation) configuration", ginkgo.Label(extendedTestLabel), func() {
+	ginkgo.When("Running an EPD (no disaggregation) configuration", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should route text and multimodal requests to the single deployment", func() {
-			infPoolObjects = createInferencePool(1, true)
-
 			// Single deployment labeled encode-prefill-decode: matches encode-filter, prefill-filter,
 			// and decode-filter, so all EPD stages are handled by the same deployment.
 			replicas := 1
-			modelServers := createModelServersEPDUnified(replicas)
+			createModelServersEPDUnified(replicas)
 
 			// Using epdConfig instead of decodeOnlyConfig to validate the EPD logic path within
 			// a single pod; multimodal stages will resolve to this same deployment.
-			epp := createEndPointPicker(epdConfig)
+			standalone.Create(standaloneConfig(), epdConfig, 1, 8000)
+			nsName := getNamespace()
 
-			metricsURL := fmt.Sprintf("http://localhost:%s/metrics", metricsPort)
-			if k8sContext != "" {
-				startEPPMetricsPortForward()
-			}
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
 
-			epdPods := getPodNames(epdSingleSelector)
+			epdPods := k8s.GetPodNames(testConfig, epdSingleSelector, nsName)
 			gomega.Expect(epdPods).Should(gomega.HaveLen(replicas))
 
 			// Text completion: encode skipped, routes to decode profile -> single deployment
@@ -736,14 +765,13 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			gomega.Expect(podHdr).Should(gomega.Equal(epdPods[0]))
 
 			// Metrics: text requests recorded as decode-only or prefill-decode (encode skipped)
-			pdLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypePrefillDecode, simModelName)
-			doLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, disagg.DecisionTypeDecodeOnly, simModelName)
-			pdCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", pdLabelFilter)
-			pdCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", pdLabelFilter)
-			doCount := getCounterMetric(metricsURL, "llm_d_inference_scheduler_disagg_decision_total", doLabelFilter)
-			doCountllmDEpp := getCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", doLabelFilter)
-			gomega.Expect(pdCount + doCount).Should(gomega.Equal(2))
-			gomega.Expect(pdCountllmDEpp + doCountllmDEpp).Should(gomega.Equal(2))
+			pdLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathPrefillDecode, simModelName)
+			doLabelFilter := fmt.Sprintf(`decision_type=%q,model_name="%s"`, metricsutil.DisaggPathDecodeOnly, simModelName)
+			gomega.Eventually(func(g gomega.Gomega) {
+				pdCount := metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", pdLabelFilter)
+				doCount := metrics.GetCounterMetric(metricsURL, "llm_d_epp_disagg_decision_total", doLabelFilter)
+				g.Expect(pdCount + doCount).To(gomega.Equal(2))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 
 			// Multimodal request: encode and decode profiles both resolve to the same single deployment
 			nsHdr, podHdr = runChatCompletionWithImages(testImageURL)
@@ -756,7 +784,12 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			gomega.Expect(podHdr).Should(gomega.Equal(epdPods[0]))
 
 			// Video request: all stages handled by single deployment
-			nsHdr, podHdr = runChatCompletionWithVideo()
+			nsHdr, podHdr = runChatCompletionWithVideos()
+			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
+			gomega.Expect(podHdr).Should(gomega.Equal(epdPods[0]))
+
+			// Audio request: all stages handled by single deployment
+			nsHdr, podHdr = runChatCompletionWithAudios()
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.Equal(epdPods[0]))
 
@@ -764,22 +797,16 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			nsHdr, podHdr = runChatCompletionWithImageEmbeds()
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.Equal(epdPods[0]))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
 		})
-	})
+	}))
 
-	ginkgo.When("Running simple non-PD KV enabled configuration", ginkgo.Label(extendedTestLabel), func() {
+	ginkgo.When("Running simple non-PD KV enabled configuration", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should run successfully", func() {
-			infPoolObjects = createInferencePool(1, true)
+			createModelServersDecodeKV(1)
+			standalone.Create(standaloneConfig(), kvConfig(), 1, 8000)
+			nsName := getNamespace()
 
-			epp := createEndPointPicker(kvConfig)
-
-			modelServers := createModelServersDecodeKV(1)
-			time.Sleep(5 * time.Second) // wait for model server(s) to become ready
-
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(decodePods).Should(gomega.HaveLen(1))
 
@@ -788,22 +815,16 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 				gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
 			}
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
 		})
-	})
+	}))
 
-	ginkgo.When("Running KV configuration with external tokenizer DataProducer plugin", ginkgo.Label(extendedTestLabel), func() {
+	ginkgo.When("Running KV configuration with external tokenizer DataProducer plugin", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should run successfully", func() {
-			infPoolObjects = createInferencePool(1, true)
+			createModelServersDecodeKV(1)
+			standalone.Create(standaloneConfig(), kvExternalTokenizerConfig(), 1, 8000)
+			nsName := getNamespace()
 
-			epp := createEndPointPicker(kvExternalTokenizerConfig)
-
-			modelServers := createModelServersDecodeKV(1)
-			time.Sleep(5 * time.Second) // wait for model server(s) to become ready
-
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(decodePods).Should(gomega.HaveLen(1))
 
@@ -823,21 +844,17 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 				gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
 			}
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
 		})
-	})
+	}))
 
-	ginkgo.When("Scaling up and down the model servers", ginkgo.Label(extendedTestLabel), func() {
+	ginkgo.When("Scaling up and down the model servers", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should distribute inference requests across all model servers", func() {
-			infPoolObjects = createInferencePool(1, true)
-
 			modelServers := createModelServersDecode(1)
 
-			epp := createEndPointPicker(scaleConfig)
+			standalone.Create(standaloneConfig(), scaleConfig, 1, 8000)
+			nsName := getNamespace()
 
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(decodePods).Should(gomega.HaveLen(1))
 
@@ -848,9 +865,9 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
 			}
 
-			scaleDeployment(modelServers, 1)
+			k8s.ScaleDeployment(testConfig, nsName, modelServers, 1)
 
-			scaledUpPrefillPods, scaledUpDecodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			scaledUpPrefillPods, scaledUpDecodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(scaledUpPrefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(scaledUpDecodePods).Should(gomega.HaveLen(2))
 
@@ -866,9 +883,9 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 			}
 			gomega.Expect(scaledPodHdr).ShouldNot(gomega.Equal(podHdr))
 
-			scaleDeployment(modelServers, -1)
+			k8s.ScaleDeployment(testConfig, nsName, modelServers, -1)
 
-			scaledDownPrefillPods, scaledDownDecodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			scaledDownPrefillPods, scaledDownDecodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(scaledDownPrefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(scaledDownDecodePods).Should(gomega.HaveLen(1))
 			gomega.Expect(scaledDownDecodePods[0]).Should(gomega.BeElementOf(scaledUpDecodePods))
@@ -879,21 +896,17 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 				gomega.Expect(podHdr).Should(gomega.Equal(scaledDownDecodePods[0]))
 			}
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
 		})
-	})
+	}))
 
-	ginkgo.When("Running a vLLM Data Parallel configuration", ginkgo.Label(extendedTestLabel), func() {
+	ginkgo.When("Running a vLLM Data Parallel configuration", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should schedule inference on all ranks", func() {
-			infPoolObjects = createInferencePool(2, true)
+			createModelServersDecodeDP(1)
 
-			modelServers := createModelServersDecodeDP(1)
+			standalone.Create(standaloneConfig(), dataParallelConfig, 1, 8000, 8001)
+			nsName := getNamespace()
 
-			epp := createEndPointPicker(dataParallelConfig)
-
-			prefillPods, decodePods := getModelServerPods(podSelector, prefillSelector, decodeSelector)
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(prefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(decodePods).Should(gomega.HaveLen(1))
 
@@ -928,33 +941,6 @@ var _ = ginkgo.Describe("Run end to end tests", ginkgo.Ordered, func() {
 				}
 			}
 			gomega.Expect(parallelPortHdr).ShouldNot(gomega.Equal(portHdr))
-
-			testutils.DeleteObjects(testConfig, epp)
-			testutils.DeleteObjects(testConfig, modelServers)
 		})
-	})
+	}))
 })
-
-func waitForReadyLeader(numOfPods int) *corev1.Pod {
-	var leaderPod *corev1.Pod
-	gomega.Eventually(func(g gomega.Gomega) {
-		podList := &corev1.PodList{}
-		err := testConfig.K8sClient.List(testConfig.Context, podList, client.InNamespace(testConfig.NsName), client.MatchingLabels{"app": eppName})
-		g.Expect(err).NotTo(gomega.HaveOccurred())
-
-		// The deployment should have 3 replicas for leader election.
-		g.Expect(podList.Items).To(gomega.HaveLen(numOfPods))
-
-		readyPods := 0
-		for _, pod := range podList.Items {
-			for _, cond := range pod.Status.Conditions {
-				if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-					readyPods++
-					leaderPod = &pod
-				}
-			}
-		}
-		g.Expect(readyPods).To(gomega.Equal(1), "Expected exactly one pod to be ready")
-	}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
-	return leaderPod
-}

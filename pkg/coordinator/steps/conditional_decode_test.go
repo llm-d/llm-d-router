@@ -1,0 +1,614 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package steps
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+)
+
+const (
+	testChatCompletionsPath  = reqcommon.PathChatCompletions
+	testModelName            = "test-model"
+	testImageHash            = "hash-a"
+	testImageJPEGContentType = "image/jpeg"
+)
+
+func TestConditionalDecodeStep_CacheHit(t *testing.T) {
+	var receivedPath string
+	var receivedBody map[string]any
+	var receivedPreferHeader string
+	var receivedPhaseHeader string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPath = r.URL.Path
+		receivedPreferHeader = r.Header.Get("Prefer")
+		receivedPhaseHeader = r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &receivedBody)
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "cached response"}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
+	step, err := NewConditionalDecodeStep(gwClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": testModelName, "stream": false, "messages": []any{}},
+		TokenIDs:       []uint32{1, 2345, 6789},
+		ResponseWriter: recorder,
+	}
+
+	err = step.Execute(context.Background(), reqCtx)
+	if !errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("expected ErrPipelineDone, got %v", err)
+	}
+
+	if receivedPath != testChatCompletionsPath {
+		t.Fatalf("expected path %s, got %s", testChatCompletionsPath, receivedPath)
+	}
+	if receivedPhaseHeader != gateway.PhaseDecode {
+		t.Fatalf("expected x-llm-d-epp-profile: %s, got %q", gateway.PhaseDecode, receivedPhaseHeader)
+	}
+	if receivedBody["model"] != testModelName {
+		t.Fatalf("expected model %s in request body, got %v", testModelName, receivedBody["model"])
+	}
+	if receivedPreferHeader != "if-available" {
+		t.Fatalf("expected Prefer: if-available header, got %q", receivedPreferHeader)
+	}
+
+	// Verify no tokens field (dead field, never consumed downstream)
+	if _, ok := receivedBody["tokens"]; ok {
+		t.Fatal("chat/completions conditional-decode request should not have a tokens field")
+	}
+
+	result := recorder.Result()
+	if result.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", result.StatusCode)
+	}
+
+	respBody, _ := io.ReadAll(result.Body)
+	if !strings.Contains(string(respBody), "cached response") {
+		t.Fatalf("expected 'cached response' in body, got: %s", string(respBody))
+	}
+}
+
+// Generate forwards the body as-is because it already carries token_ids.
+func TestConditionalDecodeStep_GenerateFormat_PassesBodyThrough(t *testing.T) {
+	var receivedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &receivedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   reqcommon.PathVLLMGenerate,
+		Body:           map[string]any{"model": testModelName, "token_ids": []int{1, 2345}},
+		TokenIDs:       []uint32{1, 2345},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	err = step.Execute(context.Background(), reqCtx)
+	if !errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("expected ErrPipelineDone, got %v", err)
+	}
+	if _, ok := receivedBody["tokens"]; ok {
+		t.Fatalf("expected no tokens field, got %v", receivedBody["tokens"])
+	}
+	if _, ok := receivedBody["prompt"]; ok {
+		t.Fatalf("expected no prompt field, got %v", receivedBody["prompt"])
+	}
+	if tokenIDs, _ := receivedBody["token_ids"].([]any); len(tokenIDs) != 2 {
+		t.Fatalf("expected client token_ids to pass through, got %v", receivedBody["token_ids"])
+	}
+}
+
+// Responses, like chat completions, forwards the client's body as-is.
+func TestConditionalDecodeStep_ResponsesFormat_PassesBodyThrough(t *testing.T) {
+	var receivedBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != reqcommon.PathResponses {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &receivedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"output": []map[string]any{}})
+	}))
+	defer srv.Close()
+
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-responses",
+		OriginalPath:   reqcommon.PathResponses,
+		Body:           map[string]any{"model": testModelName, "input": "hello"},
+		TokenIDs:       []uint32{1, 2345, 6789},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	err = step.Execute(context.Background(), reqCtx)
+	if !errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("expected ErrPipelineDone, got %v", err)
+	}
+	if _, ok := receivedBody["tokens"]; ok {
+		t.Fatalf("expected no tokens field, got %v", receivedBody["tokens"])
+	}
+	if receivedBody["input"] != "hello" {
+		t.Fatalf("expected client input to pass through, got %v", receivedBody["input"])
+	}
+}
+
+func TestConditionalDecodeStep_MessagesFormat_PassesBodyThrough(t *testing.T) {
+	var receivedBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != reqcommon.PathMessages {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &receivedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "message", "content": []map[string]any{}})
+	}))
+	defer srv.Close()
+
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-messages",
+		OriginalPath: reqcommon.PathMessages,
+		Body: map[string]any{
+			"model":      testModelName,
+			"max_tokens": 10,
+			"messages":   []any{map[string]any{"role": "user", "content": "hello"}},
+		},
+		TokenIDs:       []uint32{1, 2345, 6789},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	err = step.Execute(context.Background(), reqCtx)
+	if !errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("expected ErrPipelineDone, got %v", err)
+	}
+	if _, ok := receivedBody["prompt"]; ok {
+		t.Fatalf("expected no prompt field, got %v", receivedBody["prompt"])
+	}
+	if receivedBody["max_tokens"] != float64(10) {
+		t.Fatalf("expected the client's Messages body to pass through, got %v", receivedBody)
+	}
+}
+
+// Completions rewrites prompt to the rendered token IDs when render supplied
+// them, mirroring decode's TestDecodeStep_CompletionsFormat_RewritesPromptAndTopLevelKV
+// coverage for the analogous branch in conditional_decode.go's prepareBody.
+func TestConditionalDecodeStep_CompletionsFormat_RewritesPrompt(t *testing.T) {
+	var receivedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &receivedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   reqcommon.PathCompletions,
+		Body:           map[string]any{"model": testModelName, "prompt": "Hello"},
+		TokenIDs:       []uint32{1, 2345},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	err = step.Execute(context.Background(), reqCtx)
+	if !errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("expected ErrPipelineDone, got %v", err)
+	}
+	if tokenIDs, _ := receivedBody["prompt"].([]any); len(tokenIDs) != 2 {
+		t.Fatalf("expected prompt rewritten to rendered token_ids, got %v", receivedBody["prompt"])
+	}
+}
+
+// TestConditionalDecodeStep_UnreachableFormat_ReturnsError verifies that a
+// request path for a format prepareBody's switch does not handle explicitly
+// (APITypeSGLangGenerate) fails through its default case, reporting an error
+// instead of forwarding an unprepared body.
+func TestConditionalDecodeStep_UnreachableFormat_ReturnsError(t *testing.T) {
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathSGLangGenerate,
+		Body:         map[string]any{"model": testModelName},
+	}
+	if _, err := step.(*ConditionalDecodeStep).prepareBody(reqCtx); err == nil {
+		t.Fatal("expected an error for an unreachable request format")
+	}
+}
+
+// With forward_prompt_token_ids set, chat-shaped probes carry the rendered IDs
+// in kv_transfer_params.prompt_token_ids; multimodal, unrendered and
+// non-chat requests, and probes with the parameter unset, carry none.
+func TestConditionalDecodeStep_PromptTokenIDsInKVParams(t *testing.T) {
+	for _, tc := range promptTokenIDsCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), tc.params)
+			require.NoError(t, err)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath:      tc.path,
+				TokenIDs:          tc.tokens,
+				MultimodalEntries: tc.entries,
+				Body:              map[string]any{"model": testModelName},
+			}
+			maps.Copy(reqCtx.Body, tc.extra)
+			body, err := step.(*ConditionalDecodeStep).prepareBody(reqCtx)
+			require.NoError(t, err)
+			kvParams, _ := body[reqcommon.FieldKVTransferParams].(map[string]any)
+			got, ok := kvParams[reqcommon.FieldPromptTokenIDs]
+			require.Equal(t, tc.want, ok, "prompt_token_ids present (body %v)", body)
+			if tc.want {
+				require.Equal(t, tc.tokens, got)
+			}
+			_, onClientBody := reqCtx.Body[reqcommon.FieldKVTransferParams]
+			require.False(t, onClientBody, "prepareBody must not write to reqCtx.Body")
+		})
+	}
+}
+
+func TestConditionalDecodeStep_ForwardPromptTokenIDs_RejectsNonBool(t *testing.T) {
+	_, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), map[string]any{ParamForwardPromptTokenIDs: "yes"})
+	require.Error(t, err)
+}
+
+func TestConditionalDecodeStep_CacheHit_Streaming(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		flusher := w.(http.Flusher)
+
+		events := []string{
+			`data: {"choices":[{"delta":{"content":"Hello"}}]}`,
+			`data: {"choices":[{"delta":{"content":" world"}}]}`,
+			`data: [DONE]`,
+		}
+		for _, event := range events {
+			fmt.Fprintf(w, "%s\n\n", event)
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
+	step, _ := NewConditionalDecodeStep(gwClient, nil)
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": "test", "stream": true},
+		ResponseWriter: recorder,
+	}
+
+	err := step.Execute(context.Background(), reqCtx)
+	if !errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("expected ErrPipelineDone, got %v", err)
+	}
+
+	result := recorder.Result()
+	if result.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("expected text/event-stream, got %s", result.Header.Get("Content-Type"))
+	}
+
+	respBody, _ := io.ReadAll(result.Body)
+	body := string(respBody)
+	if !strings.Contains(body, `"content":"Hello"`) {
+		t.Fatalf("expected Hello event, got: %s", body)
+	}
+	if !strings.Contains(body, "[DONE]") {
+		t.Fatalf("expected [DONE] event, got: %s", body)
+	}
+}
+
+func TestConditionalDecodeStep_CacheMiss_412(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		_, _ = w.Write([]byte("no cache available"))
+	}))
+	defer srv.Close()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
+	step, _ := NewConditionalDecodeStep(gwClient, nil)
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": "test"},
+		ResponseWriter: recorder,
+	}
+
+	err := step.Execute(context.Background(), reqCtx)
+	if err != nil {
+		t.Fatalf("expected nil error on cache miss, got %v", err)
+	}
+
+	result := recorder.Result()
+	if result.StatusCode != http.StatusOK {
+		t.Fatalf("expected recorder default 200 (nothing written), got %d", result.StatusCode)
+	}
+	respBody, _ := io.ReadAll(result.Body)
+	if len(respBody) != 0 {
+		t.Fatalf("expected empty response body on cache miss, got: %s", string(respBody))
+	}
+}
+
+func TestConditionalDecodeStep_ServerError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("internal error"))
+	}))
+	defer srv.Close()
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
+	step, _ := NewConditionalDecodeStep(gwClient, nil)
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": "test"},
+		ResponseWriter: recorder,
+	}
+
+	err := step.Execute(context.Background(), reqCtx)
+	var streamed *pipeline.UpstreamStreamedError
+	if !errors.As(err, &streamed) {
+		t.Fatalf("expected *pipeline.UpstreamStreamedError, got %T (%v)", err, err)
+	}
+	if streamed.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected StatusCode=500 on the streamed error, got %d", streamed.StatusCode)
+	}
+
+	result := recorder.Result()
+	if result.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 forwarded, got %d", result.StatusCode)
+	}
+
+	respBody, _ := io.ReadAll(result.Body)
+	if !strings.Contains(string(respBody), "internal error") {
+		t.Fatalf("expected error body forwarded, got: %s", string(respBody))
+	}
+
+	// A 5xx worker response must attribute to error, not served: the response
+	// was forwarded, but the outcome is not a hit.
+	require.InDelta(t, 1.0,
+		probeCount(t, reg, coordmetrics.ProbeResultError), 1e-9,
+		"probe counter must record the 5xx under result=error",
+	)
+	require.InDelta(t, 0.0,
+		probeCount(t, reg, coordmetrics.ProbeResultServed), 1e-9,
+		"served label must not be incremented for a 5xx worker response",
+	)
+}
+
+// TestConditionalDecodeStep_TransportError checks that a round-trip failure
+// (no response received) lands on the probe counter under
+// result="transport_error" and not under any of the response-based buckets.
+// The upstream gateway URL points at a listener that was closed before the
+// step runs, so the round trip fails at TCP connect and never reaches
+// ModifyResponse.
+func TestConditionalDecodeStep_TransportError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srvURL := srv.URL
+	srv.Close()
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: srvURL})
+	step, err := NewConditionalDecodeStep(gwClient, nil)
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": testModelName},
+		ResponseWriter: recorder,
+	}
+
+	err = step.Execute(context.Background(), reqCtx)
+	var streamed *pipeline.UpstreamStreamedError
+	if !errors.As(err, &streamed) {
+		t.Fatalf("expected *pipeline.UpstreamStreamedError, got %T (%v)", err, err)
+	}
+	if streamed.Cause == nil {
+		t.Fatalf("expected Cause set on the streamed error, got nil")
+	}
+	if got := recorder.Result().StatusCode; got != http.StatusBadGateway {
+		t.Fatalf("expected 502 forwarded, got %d", got)
+	}
+
+	require.InDelta(t, 1.0,
+		probeCount(t, reg, coordmetrics.ProbeResultTransportError), 1e-9,
+		"transport_error must count round-trip failures",
+	)
+	for _, other := range []string{
+		coordmetrics.ProbeResultServed,
+		coordmetrics.ProbeResultDeferred,
+		coordmetrics.ProbeResultError,
+	} {
+		require.InDelta(t, 0.0,
+			probeCount(t, reg, other), 1e-9,
+			"response-based bucket %q must not increment on transport failure", other,
+		)
+	}
+}
+
+// The client leaves while the worker is silent: the context error, not
+// ErrPipelineDone, and no probe result.
+func TestConditionalDecodeStep_ClientCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// The worker never answers; release lets srv.Close finish.
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		cancel()
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
+	step, err := NewConditionalDecodeStep(gwClient, nil)
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": testModelName},
+		ResponseWriter: recorder,
+	}
+
+	err = step.Execute(ctx, reqCtx)
+	require.ErrorIs(t, err, context.Canceled, "a cancelled probe must not read as a cache hit")
+	for _, result := range []string{
+		coordmetrics.ProbeResultServed,
+		coordmetrics.ProbeResultDeferred,
+		coordmetrics.ProbeResultError,
+		coordmetrics.ProbeResultTransportError,
+	} {
+		require.InDelta(t, 0.0, probeCount(t, reg, result), 1e-9, "no probe result for %q on client cancel", result)
+	}
+}
+
+// TestConditionalDecodeStep_NilClientTransport builds a step around a
+// gateway.Client whose Transport() returns nil. gateway.NewWithTransport
+// documents that as valid and leaves the default-transport fallback to
+// http.Client; the timedRoundTripper wrapper must reproduce the same fallback
+// so the step does not panic.
+func TestConditionalDecodeStep_NilClientTransport(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+		})
+	}))
+	defer srv.Close()
+
+	gwClient := gateway.NewWithTransport(nil, srv.URL)
+	step, err := NewConditionalDecodeStep(gwClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": testModelName},
+		ResponseWriter: recorder,
+	}
+
+	if err := step.Execute(context.Background(), reqCtx); !errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("expected ErrPipelineDone on cache hit, got %v", err)
+	}
+	if got := recorder.Result().StatusCode; got != http.StatusOK {
+		t.Fatalf("expected 200, got %d", got)
+	}
+}
+
+// probeCount reads conditional_decode_probes_total for the given result label.
+// Absent series is 0.
+func probeCount(t *testing.T, reg *prometheus.Registry, result string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() != "llm_d_coordinator_conditional_decode_probes_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "result" && l.GetValue() == result {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}

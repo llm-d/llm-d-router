@@ -22,7 +22,7 @@ candidates (no-op).
 The `prefix-cache-scorer` plugin scores endpoints by prefix cache hit ratio. It works with
 any picker, but the choice of picker creates a trade-off:
 
-- **With `max-picker`** (the default): the scorer consistently picks the single
+- **With `max-score-picker`** (the default): the scorer consistently picks the single
   highest-scoring endpoint, which maximizes cache hits but causes **hot-spotting** — many
   concurrent requests with similar prompts all land on the same endpoint, overloading it and
   degrading TTFT.
@@ -61,21 +61,68 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
   `maxTTFTPenaltyMs`, break stickiness and keep all endpoints (0 = always stick). The
   per-endpoint TTFT is estimated from in-flight tokens as
   `inFlightTokens / peakPrefillThroughput * 1000` (ms) when `ttftSource` is
-  `prefillThroughput` (default), or comes from the latency predictor when `ttftSource`
-  is `latencyPredictor`
-- If no endpoints have the TTFT source attribute (`LatencyPredictionInfo` or `InFlightLoad`),
-  the TTFT load gate is skipped. If no endpoints have `PrefixCacheMatchInfo`, all prefix
-  scores default to 0 and no endpoints pass the affinity threshold, so all are kept (no-op)
+  `prefillThroughput` (default); when `ttftEstimate` is `backlog` the numerator
+  is `inFlightTokens`, and when `ttftEstimate` is `full` it becomes
+  `inFlightTokens + uncachedRequestTokens`. The TTFT comes
+  from the latency predictor when `ttftSource` is `latencyPredictor`
+- If either the sticky or non-sticky set has no endpoint with the TTFT source attribute
+  (`LatencyPredictionInfo` or `InFlightLoad`, plus `UncachedRequestTokens` when
+  `ttftEstimate` is `full`), the TTFT load gate is skipped and all
+  endpoints are kept; the `missing_signal` outcome is recorded. If no endpoints have
+  `PrefixCacheMatchInfo`, all prefix scores default to 0 and no endpoints pass the affinity
+  threshold, so all are kept (no-op)
+
+## Composition requirements
+
+The filter narrows the candidate set or leaves it unchanged; the routing decision is made
+by the scorers and picker that run after it. When the TTFT load gate breaks stickiness, the
+filter keeps all endpoints, and the request moves off the sticky set only if downstream
+scoring prefers the less-loaded endpoints. Nothing tells the scorers that a break happened;
+they apply the same weights to whatever candidates arrive.
+
+Scorers running after this filter must not include a separately weighted prefix-affinity
+scorer. Each scorer's output is clamped to [0, 1] before weighting, so the other scorers can
+favor a non-sticky endpoint by at most the sum of their weights (loadWeightSum), while a
+prefix-affinity scorer penalizes it by its weight (prefixWeight) times the prefix cache
+score difference. The break can therefore move a request only to endpoints whose prefix
+cache score is within loadWeightSum / prefixWeight of the sticky endpoint's. A prefix weight
+at or above loadWeightSum lets a zero-match endpoint at best tie a fully matched sticky one;
+at or above loadWeightSum / affinityThreshold no zero-match endpoint can beat any sticky
+endpoint outright (at exact equality a tie, resolved at random, remains possible). The break
+still moves requests to partially warm endpoints inside the bound, so a weighted
+`prefix-cache-scorer` with `max-score-picker` attenuates the gate in proportion to the prefix
+weight, up to full inertness for cold endpoints. Breaks are counted by
+`llm_d_epp_prefix_cache_affinity_filter_decisions_total` with `outcome="load_override"`. A
+break that changed no routing decision shows as that counter climbing while the sticky
+endpoint's queue depth and TTFT hold; there is no counter for a break that left the request
+on the same endpoint.
+
+Excluding a weighted prefix scorer does not remove affinity from the post-break decision.
+The recommended load scorers count uncached tokens (the endpoint's uncached tokens in flight
+plus the tokens of this request the endpoint has not cached), so cache warmth lowers a
+request's cost on a warm endpoint in the same units as the load it is compared against.
+
+Recommended compositions pair the filter with a single load scorer and `max-score-picker`:
+`token-load-scorer` for prefill-bound workloads, `active-request-scorer` for decode-bound
+workloads. `weighted-random-picker` spreads requests across the sticky set rather than
+concentrating them on the top-scored endpoint; the picker choice does not affect the
+scorer requirement. The
+[optimized-baseline guide](https://github.com/llm-d/llm-d/tree/main/guides/optimized-baseline)
+ships the prefill-bound composition, and the
+[Sticky Until Saturated post](https://llm-d.ai/blog/sticky-until-saturated-token-aware-routing)
+documents the strategy and its calibration.
 
 ## Config
 
 | Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
+| ----------- | ------ | ---------- | --------- | ------------- |
 | `affinityThreshold` | `float64` | No | `0.80` | Prefix cache score threshold for stickiness |
 | `explorationProbability` | `float64` | No | `0` | Probability of skipping the gate |
 | `maxTTFTPenaltyMs` | `float64` | No | `18000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
+| `p2pSourceProducerName` | `string` | No | (empty) | Name of the `p2p-source-producer` whose decision is paired with this filter's outcome per request; empty disables the pairing |
+| `ttftEstimate` | `string` | No | `backlog` | TTFT estimation method with `prefillThroughput` source: `backlog` or `full` |
 
 The `peakPrefillThroughput` default of `15928` tokens/sec is calibrated for Qwen 32B on
 2x H100 80GB (TP=2) with vLLM 0.19, measured as the prefill throughput of a single
@@ -83,13 +130,24 @@ unloaded chunk of `max_num_batched_tokens` (8192) tokens. It is hardware-, model
 serving-stack-specific; retune it for a different deployment, or set `ttftSource`
 to `latencyPredictor` to source TTFT from the latency predictor instead.
 
+With `ttftEstimate: backlog`, the TTFT estimate omits the request's own prefill, so
+`maxTTFTPenaltyMs` has to account for the extra prefill the request would run on a
+non-sticky endpoint. With `ttftEstimate: full`, each endpoint's estimate adds the
+request's uncached tokens on that endpoint, so the non-sticky endpoint's estimate already
+contains that extra prefill. A `backlog`-tuned `maxTTFTPenaltyMs` under `full` might break
+stickiness later than intended. With `full`, set `maxTTFTPenaltyMs` lower than a
+`backlog`-tuned value.
+
 ## Dependencies
 
 - Reads `PrefixCacheMatchInfo` from endpoint attributes (from `prefix-cache-scorer`)
 - Reads `InFlightLoad` for the TTFT load gate when `ttftSource` is `prefillThroughput` (from `in-flight-load-producer`)
+- Reads `UncachedRequestTokens` for the TTFT load gate when `ttftEstimate` is `full` (from `in-flight-load-producer`)
 - Reads `LatencyPredictionInfo` for the TTFT load gate when `ttftSource` is `latencyPredictor` (from `predicted-latency-producer`)
+- Reads `P2PSourceDecision` in `PreRequest` when `p2pSourceProducerName` is set (from `p2p-source-producer`; optional)
 
 **Configuration Example:**
+
 ```yaml
 plugins:
   - type: prefix-cache-affinity-filter
@@ -104,3 +162,13 @@ schedulingProfiles:
     plugins:
       - pluginRef: prefix-affinity
 ```
+
+## Metrics
+
+- `llm_d_epp_prefix_cache_affinity_filter_decisions_total`: one count per `Filter` call, labelled
+  by `outcome`.
+- `llm_d_epp_prefix_cache_affinity_filter_p2p_decisions_total`: with `p2pSourceProducerName` set,
+  each filtered request's outcome paired with the `p2p-source-producer`'s decision.
+
+See [Prefix-cache affinity filter and P2P](../../../../../../../docs/metrics.md#prefix-cache-affinity-filter-and-p2p)
+for the paired counter's labels.

@@ -23,58 +23,95 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
-func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, prefillPodHostPort string) {
-	s.logger.V(4).Info("running Shared Storage protocol", "url", prefillPodHostPort)
+const finishReasonCacheThreshold = "cache_threshold"
 
-	original, completionRequest, ok := s.readJSONBody(r, w)
+func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
+	logger := log.FromContext(r.Context())
+	logger.V(logging.DEBUG).Info("running Shared Storage protocol", "url", prefillPodHostPort)
+
+	original, body, ok := s.readJSONBody(r, w)
 	if !ok {
 		return
 	}
+	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
+	defer toolFields.report(r.Context())
 
 	// If "cache_hit_threshold" is present in the request, we try to decode first. The decode node must meet the cache hit threshold in order to execute.
 	// If the decode node is below the threshold, it won't process the request and return a "cache_threshold" finish reason. In that case,
 	// we fall back to P/D disaggregation: perform prefill and then decode.
 	// For more information refer to the RFC https://github.com/vllm-project/vllm/issues/24256
-	if cacheHitThreshold, hasCacheHitThreshold := completionRequest[requestFieldCacheHitThreshold]; hasCacheHitThreshold {
-		s.logger.V(4).Info("cache_hit_threshold field found in the request, trying to decode first", requestFieldCacheHitThreshold, cacheHitThreshold)
+	if _, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]; hasCacheHitThreshold {
+		logger.V(logging.DEBUG).Info("cache_hit_threshold field found in the request, trying to decode first")
 		decodeReq := cloneRequestWithBody(r.Context(), r, original)
-		needsPrefill, err := s.tryDecode(w, decodeReq, completionRequest)
+		attemptStart := time.Now()
+		attemptWriter, attemptStatus := captureResponseStatus(w)
+		attemptReturned := false
+		defer recordDecodeAbort(r.Context(), &attemptReturned, attemptStart)
+		_, _ = toolFields.compareValidatedDispatched(original)
+		needsPrefill, err := s.tryDecode(attemptWriter, decodeReq, body)
+		attemptReturned = true
+		// An attempt that falls back to prefill is not sampled; the decode after
+		// prefill is this request's decode stage.
+		if !needsPrefill {
+			observeStageDuration(r.Context(), routing.StageDecode, time.Since(attemptStart))
+			if err != nil || attemptStatus.failed() {
+				observeStageError(r.Context(), routing.StageDecode)
+			}
+		}
 		if err != nil {
 			return
 		}
 		if !needsPrefill {
-			s.logger.V(4).Info("decode succeeded without prefill")
+			logger.V(logging.DEBUG).Info("decode succeeded without prefill")
 			return
 		}
-		s.logger.V(4).Info("decode failed due to failing to meet the cache hit threshold", requestFieldCacheHitThreshold, cacheHitThreshold)
+		logger.V(logging.DEBUG).Info("decode failed due to failing to meet the cache hit threshold")
 	}
 
 	// we clone the completion request to avoid modifying the original request
-	prefillRequest := maps.Clone(completionRequest)
-	if err := s.prefill(w, r, prefillPodHostPort, prefillRequest); err != nil {
-		s.logger.Error(err, "prefill failed")
+	prefillRequest := maps.Clone(body)
+	if err := s.prefill(w, r, prefillPodHostPort, prefillRequest, apiType, toolFields); err != nil {
+		logger.Error(err, "prefill failed")
 		return
 	}
 
-	s.logger.V(4).Info("forwarding to decoder after prefill")
-	completionRequest[requestFieldCacheHitThreshold] = 0
-	decodeRequestBody, err := json.Marshal(completionRequest)
+	logger.V(logging.DEBUG).Info("forwarding to decoder after prefill")
+	body[reqcommon.FieldCacheHitThreshold] = 0
+	decodeRequestBody, err := json.Marshal(body)
 	if err != nil {
-		if err := errorJSONInvalid(err, w); err != nil {
-			s.logger.Error(err, "failed to send Invalid JSON error response to client")
+		if err := errorJSONInvalid(w, r, err); err != nil {
+			logger.Error(err, "failed to send Invalid JSON error response to client")
 		}
 		return
 	}
 
 	decodeReq := cloneRequestWithBody(r.Context(), r, decodeRequestBody)
-	s.decoderProxy.ServeHTTP(w, decodeReq)
+	decodeStart := time.Now()
+	decodeWriter, decodeStatus := captureResponseStatus(w)
+	decodeReturned := false
+	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
+	_, _ = toolFields.compareValidatedDispatched(decodeRequestBody)
+	s.decoderProxy.ServeHTTP(decodeWriter, decodeReq)
+	decodeReturned = true
+	observeStageDuration(r.Context(), routing.StageDecode, time.Since(decodeStart))
+	if decodeStatus.failed() {
+		observeStageError(r.Context(), routing.StageDecode)
+	}
 }
 
 // tryDecode attempts to decode and returns whether prefill is needed.
-func (s *Server) tryDecode(w http.ResponseWriter, r *http.Request, completionRequest map[string]any) (bool, error) {
-	if isStreaming, _ := completionRequest[requestFieldStream].(bool); isStreaming {
+func (s *Server) tryDecode(w http.ResponseWriter, r *http.Request, body map[string]any) (bool, error) {
+	if isStreaming, _ := body[reqcommon.FieldStream].(bool); isStreaming {
 		if flusher, ok := w.(flushableResponseWriter); ok {
 			bw := newResponseWriterWithBuffer(flusher)
 			return s.tryDecodeStreaming(bw, r)
@@ -86,18 +123,19 @@ func (s *Server) tryDecode(w http.ResponseWriter, r *http.Request, completionReq
 // tryDecodeBuffered handles non-streaming decode attempts.
 // It buffers the entire response before inspecting it.
 func (s *Server) tryDecodeBuffered(w http.ResponseWriter, r *http.Request) (bool, error) {
+	logger := log.FromContext(r.Context())
 	dw := &bufferedResponseWriter{}
 	s.decoderProxy.ServeHTTP(dw, r)
 
 	if isHTTPError(dw.statusCode) {
-
+		maps.Copy(w.Header(), dw.headers)
 		w.WriteHeader(dw.statusCode)
 		if dw.buffer.Len() > 0 {
-			w.Write(dw.buffer.Bytes()) //nolint:errcheck
+			WriteAll(w, dw.buffer.Bytes())
 		}
 
 		err := errors.New("decode request failed")
-		s.logger.Error(err, "unexpected status code", "code", dw.statusCode)
+		logger.Error(err, "unexpected status code", "code", dw.statusCode)
 
 		return false, err
 	}
@@ -105,10 +143,10 @@ func (s *Server) tryDecodeBuffered(w http.ResponseWriter, r *http.Request) (bool
 	// Parse response to check finish_reason
 	var response map[string]any
 	if err := json.Unmarshal(dw.buffer.Bytes(), &response); err != nil {
-		s.logger.Error(err, "failed to unmarshal decode response", "response", dw.buffer.String())
+		logger.Error(jsonErrorForLog(err), "failed to unmarshal decode response", logBodyBytesKey, dw.buffer.Len())
 
-		if err := errorInternalServerError(err, w); err != nil {
-			s.logger.Error(err, "failed to send error response to client")
+		if err := errorInternalServerError(w, r, err); err != nil {
+			logger.Error(err, "failed to send error response to client")
 		}
 		return false, err
 	}
@@ -120,7 +158,7 @@ func (s *Server) tryDecodeBuffered(w http.ResponseWriter, r *http.Request) (bool
 
 	// Decode succeeded, write response to client
 	maps.Copy(w.Header(), dw.headers)
-	w.Write(dw.buffer.Bytes()) //nolint:errcheck
+	WriteAll(w, dw.buffer.Bytes())
 
 	return false, nil
 }
@@ -129,10 +167,22 @@ func (s *Server) tryDecodeBuffered(w http.ResponseWriter, r *http.Request) (bool
 // It buffers the initial response to check for cache_threshold, then switches
 // to direct streaming mode if decode succeeds.
 func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request) (bool, error) {
+	logger := log.FromContext(r.Context())
 	// Run ServeHTTP in a goroutine so we can inspect the initial choice to determine if we need to prefill.
 	done := make(chan struct{})
+	// Written by the decode goroutine, read after done is closed.
+	var aborted bool
 	go func() {
 		defer close(done)
+		// net/http only recovers http.ErrAbortHandler on the request goroutine.
+		defer func() {
+			if rec := recover(); rec != nil {
+				if rec != http.ErrAbortHandler {
+					panic(rec)
+				}
+				aborted = true
+			}
+		}()
 		s.decoderProxy.ServeHTTP(w, r)
 	}()
 
@@ -142,65 +192,101 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 	select {
 	case <-w.firstChunkReady():
 	case <-done:
-		s.logger.V(4).Info("request completed without body data")
+		logger.V(logging.DEBUG).Info("request completed without body data")
 	}
 
 	statusCode := w.getStatusCode()
 	if isHTTPError(statusCode) {
-		if err := w.flushBufferAndGoDirect(); err != nil {
-			s.logger.Error(err, "failed to flush buffer to client")
-			return false, err
+		// A status of 0 means the decoder never called WriteHeader or Write.
+		// Flushing that would commit an empty 200. Leave it unwritten so the
+		// abort below drops the connection instead.
+		var flushErr error
+		if statusCode != 0 {
+			flushErr = w.flushBufferAndGoDirect()
+			if flushErr != nil {
+				logger.Error(flushErr, "failed to flush buffer to client")
+			}
+		}
+		// The decode goroutine may still be writing. Wait for it, then replay
+		// the abort here. net/http only recovers http.ErrAbortHandler on the
+		// request goroutine.
+		<-done
+		if aborted {
+			panic(http.ErrAbortHandler)
+		}
+		if flushErr != nil {
+			return false, flushErr
 		}
 		return false, fmt.Errorf("decode request failed with status code: %d", statusCode)
 	}
 
 	// Check buffered SSE content for cache_threshold finish reason.
-	if s.checkBufferedResponseForCacheThreshold(w.buffered()) {
-		s.logger.V(4).Info("finish reason cache_threshold detected, needs prefill")
+	if s.checkBufferedResponseForCacheThreshold(logger, w.buffered()) {
+		logger.V(logging.DEBUG).Info("finish reason cache_threshold detected, needs prefill")
 		return true, nil
 	}
 
 	// No cache_threshold finish reason found, flush buffer and switch to direct mode
 	// to let the rest of the response stream through.
-	s.logger.V(4).Info("first response for request shows success without cache_threshold finish reason")
+	logger.V(logging.DEBUG).Info("first response for request shows success without cache_threshold finish reason")
 	if err := w.flushBufferAndGoDirect(); err != nil {
-		s.logger.Error(err, "failed to flush buffer to client and switch to direct mode")
+		logger.Error(err, "failed to flush buffer to client and switch to direct mode")
 		return false, err
 	}
 	<-done
+	if aborted {
+		// Replay the abort on the request goroutine, where net/http recovers it
+		// and drops the connection.
+		panic(http.ErrAbortHandler)
+	}
 	return false, nil
 }
 
 // hasCacheThresholdFinishReason checks if a parsed response contains cache_threshold finish reason.
 func (s *Server) hasCacheThresholdFinishReason(response map[string]any) bool {
-	choices, ok := response[responseFieldChoices].([]any)
+	if stop, ok := response["stop_reason"].(string); ok && stop == finishReasonCacheThreshold {
+		return true
+	}
+	if delta, ok := response["delta"].(map[string]any); ok {
+		if stop, ok := delta["stop_reason"].(string); ok && stop == finishReasonCacheThreshold {
+			return true
+		}
+	}
+
+	choices, ok := response[reqcommon.FieldChoices].([]any)
 	if !ok || len(choices) == 0 {
 		return false
 	}
 
-	choice, ok := choices[0].(map[string]any)
-	if !ok {
-		return false
+	for _, raw := range choices {
+		choice, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		finishReason, ok := choice[reqcommon.FieldFinishReason].(string)
+		if ok && finishReason == finishReasonCacheThreshold {
+			return true
+		}
 	}
-
-	finishReason, ok := choice[responseFieldFinishReason].(string)
-	return ok && finishReason == finishReasonCacheThreshold
+	return false
 }
 
 // checkBufferedResponseForCacheThreshold checks the buffered SSE response for cache_threshold finish reason.
 // This is only called for streaming responses, so data is always in SSE format.
-func (s *Server) checkBufferedResponseForCacheThreshold(data string) bool {
+func (s *Server) checkBufferedResponseForCacheThreshold(logger logr.Logger, data string) bool {
 	// Parse SSE format: "data: {...json...}\n\ndata: {...json...}\n\n"
 	for _, line := range strings.Split(data, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || line == "data: [DONE]" || !strings.HasPrefix(line, "data: ") {
+		if line == "" {
 			continue
 		}
-
-		jsonData := strings.TrimPrefix(line, "data: ")
+		jsonData, ok := reqcommon.SSEDataPayload([]byte(line))
+		if !ok || len(jsonData) == 0 || reqcommon.SSEIsDone(jsonData) {
+			continue
+		}
 		var response map[string]any
-		if err := json.Unmarshal([]byte(jsonData), &response); err != nil {
-			s.logger.V(4).Info("skipping malformed SSE chunk", "chunk", jsonData)
+		if err := json.Unmarshal(jsonData, &response); err != nil {
+			logger.V(logging.DEBUG).Info("skipping malformed SSE chunk", "chunk", string(jsonData))
 			continue
 		}
 
@@ -212,43 +298,65 @@ func (s *Server) checkBufferedResponseForCacheThreshold(data string) bool {
 }
 
 // prefill routes a request to a prefill node
-func (s *Server) prefill(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, completionRequest map[string]any) error {
+func (s *Server) prefill(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, body map[string]any, apiType reqcommon.APIType, toolFields *toolCallingRequest) error {
+	logger := log.FromContext(r.Context())
 	// Prepare prefill request
-	completionRequest[requestFieldMaxTokens] = 1
-	completionRequest[requestFieldMaxCompletionTokens] = 1
-	completionRequest[requestFieldCacheHitThreshold] = 0
+	reqcommon.CapSingleToken(body, apiType)
+	body[reqcommon.FieldCacheHitThreshold] = 0
 
-	pbody, err := json.Marshal(completionRequest)
+	pbody, err := json.Marshal(body)
 	if err != nil {
-		if err := errorJSONInvalid(err, w); err != nil {
-			s.logger.Error(err, "failed to send Invalid JSON error response to client")
+		if err := errorJSONInvalid(w, r, err); err != nil {
+			logger.Error(err, "failed to send Invalid JSON error response to client")
 		}
 		return err
 	}
 	preq := cloneRequestWithBody(r.Context(), r, pbody)
+	setPrefillDPRank(preq)
 
 	prefillHandler, err := s.prefillerProxyHandler(prefillPodHostPort)
 	if err != nil {
-		if err := errorBadGateway(err, w); err != nil {
-			s.logger.Error(err, "failed to send Bad Gateway error response to client")
+		logger.Error(err, "failed to create prefill handler")
+		if err := errorBadGateway(w, r); err != nil {
+			logger.Error(err, "failed to send Bad Gateway error response to client")
 		}
 		return err
 	}
 
 	// send prefill request
-	s.logger.V(4).Info("sending prefill request", "to", prefillPodHostPort)
+	logger.V(logging.DEBUG).Info("sending prefill request", "to", prefillPodHostPort)
 	pw := &bufferedResponseWriter{}
-	prefillHandler.ServeHTTP(pw, preq)
+	prefillStart := time.Now()
+	_, _ = toolFields.compareValidatedDispatched(pbody)
+	prefillErr := servePrefill(prefillHandler, pw, preq)
+	observeStageDuration(r.Context(), routing.StagePrefill, time.Since(prefillStart))
+
+	if prefillErr != nil {
+		// The reverse proxy also aborts the prefill body copy when the client
+		// disconnects, which is not a prefill failure.
+		if preq.Context().Err() != nil {
+			logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+			return prefillErr
+		}
+		observeStageError(r.Context(), routing.StagePrefill)
+		logger.Error(prefillErr, "prefill request failed", "status", pw.statusCode)
+		if err := errorBadGateway(w, r); err != nil {
+			logger.Error(err, "failed to send Bad Gateway error response to client")
+		}
+		return prefillErr
+	}
 
 	if isHTTPError(pw.statusCode) {
-		s.logger.Error(nil, "prefill request failed", "code", pw.statusCode)
+		observeStageError(r.Context(), routing.StagePrefill)
+		logger.Error(nil, "prefill request failed", "code", pw.statusCode)
+		maps.Copy(w.Header(), pw.headers)
 		w.WriteHeader(pw.statusCode)
 		if pw.buffer.Len() > 0 {
-			w.Write(pw.buffer.Bytes()) //nolint:errcheck
+			WriteAll(w, pw.buffer.Bytes())
 		}
 		return fmt.Errorf("prefill request failed with status code: %d", pw.statusCode)
 	}
 
-	s.logger.V(4).Info("prefill completed successfully")
+	logger.V(logging.DEBUG).Info("prefill completed successfully")
 	return nil
 }

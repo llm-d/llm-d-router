@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -20,8 +21,9 @@ import (
 	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
-	configapi "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -30,6 +32,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
@@ -43,17 +47,17 @@ const DefaultScorerWeight = 1.0
 
 var defaultScorerWeight = DefaultScorerWeight
 
-func loadDefaultConfig() *configapi.EndpointPickerConfig {
+func loadDefaultConfig() *configapiv1.EndpointPickerConfig {
 	queueScorerWeight := 2.0
 	kvCacheUtilizationScorerWeight := 2.0
 	prefixCacheScorerWeight := 3.0
-	return &configapi.EndpointPickerConfig{
+	return &configapiv1.EndpointPickerConfig{
 		TypeMeta: metav1.TypeMeta{
-			APIVersion: configapi.GroupVersion.String(),
+			APIVersion: configapiv1.GroupVersion.String(),
 			Kind:       "EndpointPickerConfig",
 		},
 		FeatureGates: []string{}, // Data layer is now enabled by default (no feature gate needed)
-		Plugins: []configapi.PluginSpec{
+		Plugins: []configapiv1.PluginSpec{
 			{
 				Type: queuedepth.QueueScorerType,
 			},
@@ -70,10 +74,10 @@ func loadDefaultConfig() *configapi.EndpointPickerConfig {
 				Type: extractormetrics.MetricsExtractorType,
 			},
 		},
-		SchedulingProfiles: []configapi.SchedulingProfile{
+		SchedulingProfiles: []configapiv1.SchedulingProfile{
 			{
 				Name: "default",
-				Plugins: []configapi.SchedulingPlugin{
+				Plugins: []configapiv1.SchedulingPlugin{
 					{
 						PluginRef: queuedepth.QueueScorerType,
 						Weight:    &queueScorerWeight,
@@ -89,11 +93,11 @@ func loadDefaultConfig() *configapi.EndpointPickerConfig {
 				},
 			},
 		},
-		DataLayer: &configapi.DataLayerConfig{
-			Sources: []configapi.DataLayerSource{
+		DataLayer: &configapiv1.DataLayerConfig{
+			Sources: []configapiv1.DataLayerSource{
 				{
 					PluginRef: sourcemetrics.MetricsDataSourceType,
-					Extractors: []configapi.DataLayerExtractor{
+					Extractors: []configapiv1.DataLayerExtractor{
 						{PluginRef: extractormetrics.MetricsExtractorType},
 					},
 				},
@@ -105,7 +109,7 @@ func loadDefaultConfig() *configapi.EndpointPickerConfig {
 // applyStaticDefaults sanitizes the configuration object before plugin instantiation.
 // It handles "Static" defaults: simple structural changes to the API object that do not require access to the plugin
 // registry.
-func applyStaticDefaults(cfg *configapi.EndpointPickerConfig) {
+func applyStaticDefaults(cfg *configapiv1.EndpointPickerConfig) {
 	for idx, pluginConfig := range cfg.Plugins {
 		if pluginConfig.Name == "" {
 			cfg.Plugins[idx].Name = pluginConfig.Type
@@ -113,14 +117,14 @@ func applyStaticDefaults(cfg *configapi.EndpointPickerConfig) {
 	}
 
 	if cfg.FeatureGates == nil {
-		cfg.FeatureGates = configapi.FeatureGates{}
+		cfg.FeatureGates = configapiv1.FeatureGates{}
 	}
 }
 
 // applySystemDefaults injects required components that were omitted from the config.
 // It handles "System" defaults: logic that requires inspecting instantiated plugins (via the handle) to ensure the
 // system graph is complete.
-func applySystemDefaults(cfg *configapi.EndpointPickerConfig, handle fwkplugin.Handle) error {
+func applySystemDefaults(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle) error {
 	allPlugins := handle.GetAllPluginsWithNames()
 	if err := ensureSchedulingLayer(cfg, handle, allPlugins); err != nil {
 		return fmt.Errorf("failed to apply scheduling system defaults: %w", err)
@@ -140,24 +144,41 @@ func applySystemDefaults(cfg *configapi.EndpointPickerConfig, handle fwkplugin.H
 	return nil
 }
 
+// defaultProfileName names the profile ensureSchedulingLayer creates when the
+// config defines none.
+const defaultProfileName = "default"
+
+// SchedulingProfileNames returns the profile names the config ends up with
+// after InstantiateAndConfigure applies defaults.
+func SchedulingProfileNames(cfg *configapiv1.EndpointPickerConfig) sets.Set[string] {
+	if len(cfg.SchedulingProfiles) == 0 {
+		return sets.New(defaultProfileName)
+	}
+	names := sets.New[string]()
+	for _, profile := range cfg.SchedulingProfiles {
+		names.Insert(profile.Name)
+	}
+	return names
+}
+
 // ensureSchedulingLayer guarantees that the scheduling subsystem is structurally complete.
 // It ensures a valid profile exists and injects missing architectural components (like Pickers and ProfileHandlers) if
 // they are not explicitly configured.
 func ensureSchedulingLayer(
-	cfg *configapi.EndpointPickerConfig,
+	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
 	if len(cfg.SchedulingProfiles) == 0 {
-		defaultProfile := configapi.SchedulingProfile{Name: "default"}
+		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
 		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins found.
 		for name, p := range allPlugins {
 			switch p.(type) {
 			case fwksched.Filter, fwksched.Scorer, fwksched.Picker:
-				defaultProfile.Plugins = append(defaultProfile.Plugins, configapi.SchedulingPlugin{PluginRef: name})
+				defaultProfile.Plugins = append(defaultProfile.Plugins, configapiv1.SchedulingPlugin{PluginRef: name})
 			}
 		}
-		cfg.SchedulingProfiles = []configapi.SchedulingProfile{defaultProfile}
+		cfg.SchedulingProfiles = []configapiv1.SchedulingProfile{defaultProfile}
 	}
 
 	// If there is only 1 profile and no handler is explicitly configured, use the SingleProfileHandler.
@@ -176,22 +197,7 @@ func ensureSchedulingLayer(
 		}
 	}
 
-	// Find or Create a default MaxScorePicker to reuse across profiles.
-	var maxScorePickerName string
-	for name, p := range allPlugins {
-		if _, ok := p.(fwksched.Picker); ok {
-			maxScorePickerName = name
-			break
-		}
-	}
-
-	if maxScorePickerName == "" {
-		if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType); err != nil {
-			return err
-		}
-		maxScorePickerName = maxscore.MaxScorePickerType
-	}
-
+	var defaultPicker string
 	for i, prof := range cfg.SchedulingProfiles {
 		hasPicker := false
 		for j, pluginRef := range prof.Plugins {
@@ -207,9 +213,16 @@ func ensureSchedulingLayer(
 		}
 
 		if !hasPicker {
+			if defaultPicker == "" {
+				name, err := defaultPickerName(cfg, handle, allPlugins)
+				if err != nil {
+					return err
+				}
+				defaultPicker = name
+			}
 			cfg.SchedulingProfiles[i].Plugins = append(
 				cfg.SchedulingProfiles[i].Plugins,
-				configapi.SchedulingPlugin{PluginRef: maxScorePickerName},
+				configapiv1.SchedulingPlugin{PluginRef: defaultPicker},
 			)
 		}
 	}
@@ -217,8 +230,33 @@ func ensureSchedulingLayer(
 	return nil
 }
 
+// defaultPickerName returns the picker appended to profiles that list none:
+// the first max-score-picker in configuration order, else the first picker in
+// configuration order, else a max-score-picker registered with default parameters.
+func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) (string, error) {
+	firstPicker := ""
+	for _, spec := range cfg.Plugins {
+		if _, ok := allPlugins[spec.Name].(fwksched.Picker); !ok {
+			continue
+		}
+		if spec.Type == maxscore.MaxScorePickerType {
+			return spec.Name, nil
+		}
+		if firstPicker == "" {
+			firstPicker = spec.Name
+		}
+	}
+	if firstPicker != "" {
+		return firstPicker, nil
+	}
+	if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType); err != nil {
+		return "", err
+	}
+	return maxscore.MaxScorePickerType, nil
+}
+
 // ensureFlowControlLayer guarantees that the flow control subsystem is structurally complete.
-func ensureFlowControlLayer(cfg *configapi.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) error {
+func ensureFlowControlLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) error {
 	if _, ok := allPlugins[registry.DefaultOrderingPolicyRef]; !ok {
 		if err := registerDefaultPlugin(cfg, handle, registry.DefaultOrderingPolicyRef); err != nil {
 			return err
@@ -234,24 +272,35 @@ func ensureFlowControlLayer(cfg *configapi.EndpointPickerConfig, handle fwkplugi
 			return err
 		}
 	}
+	if _, ok := allPlugins[registry.DefaultBandSelectionPolicyRef]; !ok {
+		if err := registerDefaultPlugin(cfg, handle, registry.DefaultBandSelectionPolicyRef); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // ensureParsers guarantees that at least one parser is configured.
-// If no parsers are configured, the openAI parser is configured by default.
+// If no parsers are configured, the openAI, anthropic, vllmHTTP and systemone
+// parsers are configured by default, followed by the passthrough parser so a
+// path claimed by none of them is forwarded without interpretation instead of
+// rejected. The passthrough parser is last because the registry stops at the
+// first parser claiming no paths.
 func ensureParsers(
-	cfg *configapi.EndpointPickerConfig,
+	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
 	if cfg.RequestHandler == nil {
-		cfg.RequestHandler = &configapi.RequestHandlerConfig{}
+		cfg.RequestHandler = &configapiv1.RequestHandlerConfig{}
 	}
 	if len(cfg.RequestHandler.Parsers) == 0 {
-		cfg.RequestHandler.Parsers = []configapi.ParserConfig{
+		cfg.RequestHandler.Parsers = []configapiv1.ParserConfig{
 			{PluginRef: openai.OpenAIParserType},
 			{PluginRef: anthropic.AnthropicParserType},
 			{PluginRef: vllmhttp.VllmHTTPParserType},
+			{PluginRef: systemone.SystemOneParserType},
+			{PluginRef: passthrough.PassthroughParserType},
 		}
 	}
 	for _, pc := range cfg.RequestHandler.Parsers {
@@ -267,16 +316,16 @@ func ensureParsers(
 // ensureSaturationDetector guarantees that saturation detector is configured.
 // If the saturation detector is not set, the utilization detector is configured by default.
 func ensureSaturationDetector(
-	cfg *configapi.EndpointPickerConfig,
+	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
 	if cfg.FlowControl == nil {
-		cfg.FlowControl = &configapi.FlowControlConfig{}
+		cfg.FlowControl = &configapiv1.FlowControlConfig{}
 	}
 	sdConfig := cfg.FlowControl.SaturationDetector
 	if sdConfig == nil {
-		sdConfig = &configapi.SaturationDetectorConfig{
+		sdConfig = &configapiv1.SaturationDetectorConfig{
 			PluginRef: utilization.UtilizationDetectorType,
 		}
 		cfg.FlowControl.SaturationDetector = sdConfig
@@ -292,17 +341,38 @@ func ensureSaturationDetector(
 			}
 		}
 	}
+
+	if sd, ok := allPlugins[sdConfig.PluginRef]; ok {
+		if _, isFilter := sd.(fwksched.Filter); isFilter {
+			injectFilterIntoProfiles(cfg.SchedulingProfiles, sdConfig.PluginRef)
+		}
+	}
 	return nil
+}
+
+func injectFilterIntoProfiles(profiles []configapiv1.SchedulingProfile, pluginRef string) {
+	for i := range profiles {
+		found := false
+		for _, p := range profiles[i].Plugins {
+			if p.PluginRef == pluginRef {
+				found = true
+				break
+			}
+		}
+		if !found {
+			profiles[i].Plugins = append(profiles[i].Plugins, configapiv1.SchedulingPlugin{PluginRef: pluginRef})
+		}
+	}
 }
 
 // ensureDataLayer additively injects the default metrics source and extractor unless opted out.
 // Unlike other ensureXxx functions, it checks for explicit opt-out via InjectDefaults and avoids
 // double-injection when the metrics source is already present in a user-supplied config.
-func ensureDataLayer(cfg *configapi.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) error {
+func ensureDataLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) error {
 	if cfg.DataLayer != nil && cfg.DataLayer.InjectDefaults != nil && !*cfg.DataLayer.InjectDefaults {
 		return nil
 	}
-	if cfg.DataLayer != nil && hasSourceOfType(cfg.DataLayer, sourcemetrics.MetricsDataSourceType) {
+	if cfg.DataLayer != nil && hasSourceOfType(cfg.DataLayer, handle, sourcemetrics.MetricsDataSourceType) {
 		return nil
 	}
 
@@ -318,11 +388,11 @@ func ensureDataLayer(cfg *configapi.EndpointPickerConfig, handle fwkplugin.Handl
 	}
 
 	if cfg.DataLayer == nil {
-		cfg.DataLayer = &configapi.DataLayerConfig{}
+		cfg.DataLayer = &configapiv1.DataLayerConfig{}
 	}
-	cfg.DataLayer.Sources = append(cfg.DataLayer.Sources, configapi.DataLayerSource{
+	cfg.DataLayer.Sources = append(cfg.DataLayer.Sources, configapiv1.DataLayerSource{
 		PluginRef: sourcemetrics.MetricsDataSourceType,
-		Extractors: []configapi.DataLayerExtractor{{
+		Extractors: []configapiv1.DataLayerExtractor{{
 			PluginRef: extractormetrics.MetricsExtractorType,
 		}},
 	})
@@ -330,9 +400,9 @@ func ensureDataLayer(cfg *configapi.EndpointPickerConfig, handle fwkplugin.Handl
 	return nil
 }
 
-func hasSourceOfType(dl *configapi.DataLayerConfig, pluginType string) bool {
+func hasSourceOfType(dl *configapiv1.DataLayerConfig, handle fwkplugin.Handle, pluginType string) bool {
 	for _, s := range dl.Sources {
-		if s.PluginRef == pluginType {
+		if p := handle.Plugin(s.PluginRef); p != nil && p.TypedName().Type == pluginType {
 			return true
 		}
 	}
@@ -342,7 +412,7 @@ func hasSourceOfType(dl *configapi.DataLayerConfig, pluginType string) bool {
 // registerDefaultPlugin instantiates a plugin with empty configuration (defaults) and adds it to both the handle and
 // the config spec.
 func registerDefaultPlugin(
-	cfg *configapi.EndpointPickerConfig,
+	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	pluginType string,
 ) error {
@@ -358,7 +428,7 @@ func registerDefaultPlugin(
 	}
 
 	handle.AddPlugin(name, plugin)
-	cfg.Plugins = append(cfg.Plugins, configapi.PluginSpec{
+	cfg.Plugins = append(cfg.Plugins, configapiv1.PluginSpec{
 		Name: name,
 		Type: pluginType,
 	})

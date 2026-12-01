@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -20,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -30,11 +32,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 var (
 	ErrSourceTypeCollision    = errors.New("source type registered across variants")
 	ErrDuplicateExtractorType = errors.New("duplicate extractor type configured for the same source")
+	ErrNoDefaultProducer      = errors.New("no default producer found for missing data key")
+	ErrUnresolvedDataKeys     = errors.New("required data keys remain unproduced after default producer resolution")
 )
 
 type sourceVariant string
@@ -47,12 +52,18 @@ const (
 
 // Runtime manages data sources, extractors, their mapping, and endpoint lifecycle.
 type Runtime struct {
-	pollingInterval time.Duration // used for polling sources
+	pollingInterval time.Duration
 
 	dispatchers  *pollingDispatchers
 	notification *notificationManager
 	endpoint     *endpointManager
 	extractors   *extractorMap
+
+	crossReplicaPub *crossReplicaPublisher
+
+	notificationSyncMu sync.RWMutex
+	// notificationSyncs remains nil until Start has registered every source.
+	notificationSyncs []*notificationInitialSync
 
 	pendingMu            sync.Mutex
 	pendingRegistrations []fwkdl.PendingRegistration // code-registered (source-type, extractor) pairs, resolved by Configure()
@@ -66,10 +77,10 @@ const (
 )
 
 // NewRuntime creates a new Runtime with the given polling interval.
-// If duration is <= 0, uses the defaultRefreshInterval.
+// If duration is <= defaultRefreshInterval, uses defaultRefreshInterval.
 func NewRuntime(pollingInterval time.Duration) *Runtime {
 	interval := defaultRefreshInterval
-	if pollingInterval > 0 {
+	if pollingInterval > defaultRefreshInterval {
 		interval = pollingInterval
 	}
 	return &Runtime{
@@ -98,9 +109,26 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	}
 	logger.Info("Configuring datalayer runtime", "numSources", numSources)
 
-	// boundTypes tracks (srcName, extractor type) pairs that already have a bound
-	// extractor. Pending registrations consult this so code-registered defaults
-	// yield to user-config extractors of the same Type.
+	// Lower the base tick to the smallest source interval so that no
+	// source is forced to run slower than its configured cadence.
+	if cfg != nil {
+		for _, srcCfg := range cfg.Sources {
+			if disp, ok := srcCfg.Plugin.(fwkdl.PollingDispatcher); ok {
+				if iv := disp.Interval(); iv > 0 && iv < r.pollingInterval {
+					r.pollingInterval = iv
+				}
+			}
+		}
+		if r.pollingInterval < defaultRefreshInterval {
+			r.pollingInterval = defaultRefreshInterval
+		}
+	}
+
+	// boundTypes tracks (srcName, extractor type) pairs bound by user config.
+	// Pending registrations consult this so code-registered defaults yield to
+	// user-config extractors of the same Type. Registrations from other plugins
+	// are not recorded here: same-Type plugin instances are distinct extractors
+	// (name-qualified data keys) and each must be wired.
 	boundTypes := make(map[string]map[string]struct{})
 	markBound := func(srcName, extType string) {
 		if boundTypes[srcName] == nil {
@@ -118,6 +146,21 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 			logger.V(logging.DEFAULT).Info("Processing source", "source", srcName, "numExtractors", len(srcCfg.Extractors))
 			if err := r.validateSourceExtractors(src, srcCfg.Extractors); err != nil {
 				return err
+			}
+
+			if disp, ok := src.(fwkdl.PollingDispatcher); ok {
+				period, err := periodTicks(disp.Interval(), r.pollingInterval)
+				if err != nil {
+					return fmt.Errorf("source %s: %w", srcName, err)
+				}
+				if requested := disp.Interval(); requested > 0 {
+					effective := time.Duration(period) * r.pollingInterval
+					if effective != requested {
+						logger.Info("source interval rounded to nearest base-tick multiple",
+							"source", srcName, "requested", requested, "effective", effective)
+					}
+				}
+				src = newIntervalDispatcher(disp, period)
 			}
 
 			if err := r.registerSource(src, gvk); err != nil {
@@ -200,7 +243,10 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 		} else {
 			r.extractors.Append(srcName, pending.Extractor)
 		}
-		markBound(srcName, extType)
+	}
+
+	if cfg != nil {
+		r.crossReplicaPub = newCrossReplicaPublisher(cfg.Syncer, r.extractors, cfg.SyncInterval, cfg.PublishTimeout)
 	}
 
 	logger.Info("Datalayer runtime configured",
@@ -225,7 +271,6 @@ func (r *Runtime) Register(reg fwkdl.PendingRegistration) error {
 // registerSource dispatches src to the matching variant manager. g enforces
 // per-Configure-call GVK uniqueness for NotificationSources. src may be a
 // PollingDispatcher (not a DataSource), so the parameter is plugin.Plugin.
-//
 // A source that implements more than one variant interface is rejected: type-
 // switch order would otherwise silently bind it to the first match, hiding the
 // ambiguity until a notification or endpoint event mismatched its handler.
@@ -349,9 +394,30 @@ func (r *Runtime) findSourceByType(sourceType string, gvkFilter *schema.GroupVer
 }
 
 // Start is called to enable the Runtime to start processing data collection. It wires
-// Kubernetes notifications into the manager.
+// Kubernetes notifications into the manager, starts cross-replica syncing and starts
+// the background work of polling sources that have any.
 func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
-	return r.notification.ForEach(func(srcName string, src fwkdl.NotificationSource) error {
+	r.notificationSyncMu.Lock()
+	r.notificationSyncs = nil
+	r.notificationSyncMu.Unlock()
+
+	if err := r.StartCrossReplicaSync(ctx); err != nil {
+		return err
+	}
+
+	for _, d := range r.dispatchers.Dispatchers() {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = id.PollingDispatcher
+		}
+		if s, ok := d.(fwkdl.StartablePollingSource); ok {
+			if err := s.Start(ctx); err != nil {
+				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
+			}
+		}
+	}
+
+	notificationSyncs := make([]*notificationInitialSync, 0, r.notification.Count())
+	err := r.notification.ForEach(func(srcName string, src fwkdl.NotificationSource) error {
 		var extractors []fwkdl.NotificationExtractor
 		if rawExts, ok := r.extractors.Get(srcName); ok {
 			extractors = make([]fwkdl.NotificationExtractor, len(rawExts))
@@ -359,64 +425,151 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 				extractors[i] = e.(fwkdl.NotificationExtractor)
 			}
 		}
-		if err := BindNotificationSource(src, extractors, mgr); err != nil {
+		initialSync, err := bindNotificationSource(src, extractors, mgr)
+		if err != nil {
 			return fmt.Errorf("failed to bind notification source %s: %w", src.TypedName(), err)
 		}
+		notificationSyncs = append(notificationSyncs, initialSync)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	r.notificationSyncMu.Lock()
+	r.notificationSyncs = notificationSyncs
+	r.notificationSyncMu.Unlock()
+	return nil
+}
+
+// CheckReady reports readiness after Start has registered every notification
+// source and each source has processed its initial Kubernetes events.
+func (r *Runtime) CheckReady() error {
+	r.notificationSyncMu.RLock()
+	defer r.notificationSyncMu.RUnlock()
+
+	if r.notificationSyncs == nil {
+		return errors.New("notification sources have not been initialized")
+	}
+	for _, initialSync := range r.notificationSyncs {
+		if !initialSync.hasSynced() {
+			return fmt.Errorf("notification source %s has not processed its initial events", initialSync.tracker.Name())
+		}
+	}
+	return nil
+}
+
+func (*Runtime) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "datalayer", Name: "runtime"}
+}
+
+// StartCrossReplicaSync starts the configured cross-replica syncer, when it
+// implements CrossReplicaStarter, and the shared cross-replica publishing loop.
+func (r *Runtime) StartCrossReplicaSync(ctx context.Context) error {
+	if r.crossReplicaPub == nil {
+		return nil
+	}
+	if starter, ok := r.crossReplicaPub.syncer.(fwkdl.CrossReplicaStarter); ok {
+		if err := starter.Start(ctx); err != nil {
+			return fmt.Errorf("failed to start cross-replica syncer: %w", err)
+		}
+	}
+	r.crossReplicaPub.start(ctx)
+	return nil
 }
 
 // NewEndpoint sets up data polling on the provided endpoint.
 func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.EndpointMetadata) fwkdl.Endpoint {
 	logger, _ := logr.FromContext(ctx)
-	logger = logger.WithValues("endpoint", endpointMetadata.GetNamespacedName())
+	logger = logger.WithValues("endpoint", endpointMetadata.GetID())
 
 	endpoint := fwkdl.NewEndpoint(endpointMetadata, nil)
 
 	dispatchers := make([]fwkdl.PollingDispatcher, 0, r.dispatchers.Count())
 	for _, d := range r.dispatchers.Dispatchers() {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = newIntervalDispatcher(id.PollingDispatcher, id.period)
+		}
 		dispatchers = append(dispatchers, d)
+	}
+	key := endpointMetadata.GetID()
+	// The collector is registered before the cross-replica publisher: a
+	// ReleaseEndpoint of the same endpoint holds the collector until it has
+	// deleted the registration, so an overlapping NewEndpoint is rejected here
+	// and never re-registers the endpoint with the publisher mid-release.
+	var collector *Collector
+	if len(dispatchers) > 0 {
+		collector = NewCollector()
+		if !r.collectors.Register(key, collector) {
+			logger.V(logging.DEFAULT).Info("collector already running for endpoint", "endpoint", key)
+			return nil
+		}
+		ticker := NewTimeTicker(r.pollingInterval)
+		if err := collector.Start(ctx, ticker, endpoint, dispatchers); err != nil {
+			logger.Error(err, "failed to start collector for endpoint", "endpoint", key)
+			r.collectors.Remove(key)
+			return nil
+		}
+	}
+	if r.crossReplicaPub != nil && !r.crossReplicaPub.registerEndpoint(key) {
+		logger.V(logging.DEFAULT).Info("endpoint already registered for cross-replica publishing", "endpoint", key)
+		if collector != nil {
+			r.collectors.Remove(key)
+			collector.Stop()
+		}
+		return nil
 	}
 	if len(dispatchers) == 0 {
 		logger.Info("No polling sources configured, creating endpoint without collector")
-		r.dispatchEndpointEvent(ctx, logger, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint})
-		return endpoint
-	}
-
-	collector := NewCollector()
-
-	key := endpointMetadata.GetNamespacedName()
-	if !r.collectors.Register(key, collector) {
-		logger.V(logging.DEFAULT).Info("collector already running for endpoint", "endpoint", key)
-		return nil
-	}
-
-	ticker := NewTimeTicker(r.pollingInterval)
-	if err := collector.Start(ctx, ticker, endpoint, dispatchers); err != nil {
-		logger.Error(err, "failed to start collector for endpoint", "endpoint", key)
-		r.collectors.Remove(key)
-		return nil
 	}
 
 	r.dispatchEndpointEvent(ctx, logger, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint})
+
 	return endpoint
 }
 
 // ReleaseEndpoint terminates polling for data on the given endpoint.
 func (r *Runtime) ReleaseEndpoint(ep fwkdl.Endpoint) {
-	r.dispatchEndpointEvent(context.Background(), r.logger, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: ep})
-
-	key := ep.GetMetadata().GetNamespacedName()
+	key := ep.GetMetadata().GetID()
+	if r.crossReplicaPub != nil {
+		gen := r.crossReplicaPub.beginDelete(r.logger, key)
+		// Deferred so a panic below cannot leave key draining, which would
+		// block every later registration of the same key.
+		defer r.crossReplicaPub.finishDelete(key, gen)
+		_, err := r.crossReplicaPub.delete(context.Background(), key)
+		if err != nil {
+			r.logger.Error(err, "failed to delete cross-replica state", "endpoint", key)
+		}
+	}
 	if collector, ok := r.collectors.Remove(key); ok {
 		collector.Stop()
 	}
+	r.dispatchEndpointEvent(context.Background(), r.logger, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: ep})
 }
 
 // UpdateEndpoint dispatches an add/update lifecycle event for an existing endpoint.
 func (r *Runtime) UpdateEndpoint(ctx context.Context, ep fwkdl.Endpoint) {
 	logger, _ := logr.FromContext(ctx)
-	logger = logger.WithValues("endpoint", ep.GetMetadata().GetNamespacedName())
+	logger = logger.WithValues("endpoint", ep.GetMetadata().GetID())
 	r.dispatchEndpointEvent(ctx, logger, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep})
+}
+
+// runRecoveredExtractor invokes one extractor under panic recovery, mirroring
+// the http source's runExtractor: a panic is converted into an error carrying
+// the stack in the log, so the caller's existing failure handling (counting,
+// logging, and on the notification path retry via the reconciler) applies
+// uniformly. Notification events are one-shot, so unlike the polling path a
+// swallowed panic would permanently lose the event; returning the wrapped
+// error keeps panics retryable exactly like ordinary extract failures.
+func runRecoveredExtractor(logger logr.Logger, sourceType, extractorType string, extract func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(fmt.Errorf("%v", r), "extractor panicked",
+				"source", sourceType, "extractor", extractorType, "stack", string(debug.Stack()))
+			err = fmt.Errorf("extractor panicked: %v", r)
+		}
+	}()
+	return extract()
 }
 
 // dispatchEndpointEvent routes an endpoint lifecycle event to all registered
@@ -441,8 +594,14 @@ func (r *Runtime) dispatchEndpointEvent(ctx context.Context, logger logr.Logger,
 		}
 		for _, ext := range exts {
 			if epExt, ok := ext.(fwkdl.EndpointExtractor); ok {
-				if err := epExt.Extract(ctx, *processed); err != nil {
+				if err := runRecoveredExtractor(logger, src.TypedName().Type, ext.TypedName().Type, func() error {
+					return epExt.Extract(ctx, *processed)
+				}); err != nil {
+					metrics.RecordDataLayerExtractError(src.TypedName().Type, ext.TypedName().Type)
 					logger.Error(err, "endpoint extractor failed", "extractor", ext.TypedName())
+				}
+				if r.crossReplicaPub != nil {
+					r.crossReplicaPub.handleEndpointEvent(ctx, *processed, ext)
 				}
 			}
 		}
@@ -532,3 +691,4 @@ func findUnique(sourceType string, hits ...sourceHit) (sourceHit, error) {
 
 var _ EndpointFactory = (*Runtime)(nil)
 var _ fwkdl.Registrar = (*Runtime)(nil)
+var _ fwkplugin.ReadinessChecker = (*Runtime)(nil)

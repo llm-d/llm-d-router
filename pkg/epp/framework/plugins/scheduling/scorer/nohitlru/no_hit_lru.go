@@ -1,16 +1,34 @@
+/*
+Copyright 2025 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package nohitlru
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requestcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
@@ -21,17 +39,11 @@ const (
 
 	// defaultLRUSize is the maximum number of endpoints we'll consider in the cache
 	defaultLRUSize = 1024
-
-	// defaultPrefillProfile is the name of the prefill profile
-	//
-	// This is currently hardcoded until we have a defined proper config interface.
-	// (See also https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/2104/	)
-	defaultPrefillProfile = "prefill"
 )
 
 // compile-time type assertions
 var _ scheduling.Scorer = &NoHitLRU{}
-var _ requestcontrol.PreRequest = &NoHitLRU{}
+var _ fwkrh.PreRequest = &NoHitLRU{}
 var _ plugin.ConsumerPlugin = &NoHitLRU{}
 var _ plugin.StateDumper = &NoHitLRU{}
 
@@ -169,13 +181,13 @@ func (s *NoHitLRU) isColdRequest(ctx context.Context, endpoints []scheduling.End
 	logger := log.FromContext(ctx).V(logging.DEBUG)
 
 	for _, ep := range endpoints {
-		attr, ok := ep.Get(s.dk.String())
+		attr, ok := ep.Get(s.dk)
 		if !ok {
 			continue
 		}
 		info, ok := attr.(*attrprefix.PrefixCacheMatchInfo)
 		if ok && info.MatchBlocks() > 0 {
-			logger.Info("Cache hit detected on endpoint", "endpoint", ep.GetMetadata().NamespacedName)
+			logger.Info("Cache hit detected on endpoint", "endpoint", ep.GetMetadata().ID)
 			return false
 		}
 	}
@@ -210,7 +222,7 @@ func (s *NoHitLRU) getLRUPositions() map[string]int {
 // (usedPods) and those that have never received cold requests (neverUsedPods).
 func (s *NoHitLRU) partitionPodsByUsage(endpoints []scheduling.Endpoint, lruPosition map[string]int) (usedEndpoints, neverUsedEndpoints []scheduling.Endpoint) {
 	for _, endpoint := range endpoints {
-		endpointName := endpoint.GetMetadata().NamespacedName.String()
+		endpointName := endpoint.GetMetadata().ID.String()
 		if _, exists := lruPosition[endpointName]; exists {
 			usedEndpoints = append(usedEndpoints, endpoint)
 		} else {
@@ -234,25 +246,24 @@ func (s *NoHitLRU) scoreNeverUsedPods(scoredPods map[scheduling.Endpoint]float64
 	}
 }
 
-// scoreUsedPods assigns scores to endpoints based on their LRU position.
+// scoreUsedPods assigns scores to endpoints based on their relative LRU order among usedPods.
 // Pods that were least recently used for cold requests receive higher scores.
 func (s *NoHitLRU) scoreUsedPods(scoredEndpoints map[scheduling.Endpoint]float64, usedPods []scheduling.Endpoint, lruPosition map[string]int, neverUsedCount, totalEndpoints int) {
 	// Avoid possibility of dividing by zero.
 	if totalEndpoints <= 1 {
 		return
 	}
-	for _, endpoint := range usedPods {
-		endpointName := endpoint.GetMetadata().NamespacedName.String()
-		lruPos := lruPosition[endpointName]
+	// The LRU also holds endpoints that are not candidates here (other
+	// profiles, filtered or removed pods), so rank by order among usedPods.
+	slices.SortFunc(usedPods, func(a, b scheduling.Endpoint) int {
+		return cmp.Compare(lruPosition[a.GetMetadata().ID.String()], lruPosition[b.GetMetadata().ID.String()])
+	})
+	for i, endpoint := range usedPods {
 		// LRU keys are oldest to newest so rank 0 = oldest
 		// The never used endpoint count is added to the rank so that
 		// a never-used endpoint will always have the highest score.
-		rank := neverUsedCount + lruPos
-		score := 1.0 - float64(rank)/float64(totalEndpoints-1)
-		if score < 0 {
-			score = 0
-		}
-		scoredEndpoints[endpoint] = score
+		rank := neverUsedCount + i
+		scoredEndpoints[endpoint] = 1.0 - float64(rank)/float64(totalEndpoints-1)
 	}
 }
 
@@ -304,12 +315,12 @@ func (s *NoHitLRU) Score(ctx context.Context, request *scheduling.InferenceReque
 
 // PreRequest is called before a request is sent to the target endpoint.
 // For cold requests, it updates the LRU cache to track which endpoints have been used recently.
-func (s *NoHitLRU) PreRequest(ctx context.Context, request *scheduling.InferenceRequest, schedulingResult *scheduling.SchedulingResult) {
+func (s *NoHitLRU) PreRequest(ctx context.Context, request *scheduling.InferenceRequest, schedulingResult *scheduling.SchedulingResult) error {
 	logger := log.FromContext(ctx).V(logging.DEBUG)
 
 	if schedulingResult == nil || len(schedulingResult.ProfileResults) == 0 {
 		logger.Info("No scheduling result available")
-		return
+		return nil
 	}
 
 	// Read the cold request state we stored in Score
@@ -319,27 +330,28 @@ func (s *NoHitLRU) PreRequest(ctx context.Context, request *scheduling.Inference
 
 	if err != nil {
 		logger.Info("No cold request state found, treating as non-cold request", "error", err)
-		return
+		return nil
 	}
 
 	if !coldState.isCold {
 		logger.Info("Not a cold request, skipping LRU update")
-		return
+		return nil
 	}
 
 	if targetProfile, ok := schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]; ok && targetProfile != nil && len(targetProfile.TargetEndpoints) != 0 {
 		s.moveTargetPodToFront(ctx, request, targetProfile, schedulingResult.PrimaryProfileName)
 	}
-	if targetProfile, ok := schedulingResult.ProfileResults[defaultPrefillProfile]; ok && targetProfile != nil && len(targetProfile.TargetEndpoints) != 0 {
-		s.moveTargetPodToFront(ctx, request, targetProfile, defaultPrefillProfile)
+	if targetProfile := schedulingResult.PrefillProfile(); targetProfile != nil && len(targetProfile.TargetEndpoints) != 0 {
+		s.moveTargetPodToFront(ctx, request, targetProfile, schedulingResult.PrefillProfileName)
 	}
+	return nil
 }
 
 func (s *NoHitLRU) moveTargetPodToFront(ctx context.Context, request *scheduling.InferenceRequest, targetProfile *scheduling.ProfileRunResult, profileName string) {
 	logger := log.FromContext(ctx).V(logging.DEBUG)
 
 	targetPod := targetProfile.TargetEndpoints[0]
-	endpointName := targetPod.GetMetadata().NamespacedName.String()
+	endpointName := targetPod.GetMetadata().ID.String()
 
 	// Move the endpoint to the front of the LRU.
 	var present struct{} // dummy value

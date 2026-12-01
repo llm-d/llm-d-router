@@ -21,10 +21,11 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	configapi "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -32,7 +33,7 @@ import (
 // buildFlowControlConfig resolves all flow-control policy plugins
 // and returns the Config.
 func buildFlowControlConfig(
-	apiConfig *configapi.FlowControlConfig,
+	apiConfig *configapiv1.FlowControlConfig,
 	handle fwkplugin.Handle,
 ) (*flowcontrol.Config, error) {
 	defaults, err := buildPriorityBandPolicyDefaults(handle)
@@ -59,7 +60,44 @@ func buildFlowControlConfig(
 		return nil, fmt.Errorf("failed to resolve usage limit policy: %w", err)
 	}
 
-	return flowcontrol.NewConfig(ctrlCfg, registryConfig, usageLimitPolicy), nil
+	bandSelectionRef := registry.DefaultBandSelectionPolicyRef
+	if apiConfig != nil && apiConfig.BandSelectionPolicyPluginRef != "" {
+		bandSelectionRef = apiConfig.BandSelectionPolicyPluginRef
+	}
+	bandSelectionPolicy, err := resolvePlugin[fwkfc.BandSelectionPolicy](handle, bandSelectionRef)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve band selection policy: %w", err)
+	}
+
+	cfg := flowcontrol.NewConfig(ctrlCfg, registryConfig, usageLimitPolicy, bandSelectionPolicy)
+	if apiConfig != nil && apiConfig.CrossReplica != nil {
+		cfg.CrossReplica, err = buildFlowControlCrossReplica(apiConfig.CrossReplica, handle)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return cfg, nil
+}
+
+func buildFlowControlCrossReplica(raw *configapiv1.CrossReplicaConfig, handle fwkplugin.Handle) (controller.CrossReplicaConfig, error) {
+	var cfg controller.CrossReplicaConfig
+	if ref := raw.SyncerPluginRef; ref != "" {
+		syncer, err := resolvePlugin[fwkdl.CrossReplicaSyncer](handle, ref)
+		if err != nil {
+			return cfg, fmt.Errorf("failed to resolve flowControl.crossReplica syncer: %w", err)
+		}
+		cfg.Syncer = syncer
+	}
+	if raw.SyncInterval != nil {
+		cfg.SyncInterval = raw.SyncInterval.Duration
+	}
+	if timeout := raw.PublishTimeout; timeout != nil {
+		if timeout.Duration <= 0 {
+			return cfg, fmt.Errorf("flowControl.crossReplica.publishTimeout must be positive, got %s", timeout.Duration)
+		}
+		cfg.PublishTimeout = timeout.Duration
+	}
+	return cfg, nil
 }
 
 func buildPriorityBandPolicyDefaults(handle fwkplugin.Handle) (registry.PriorityBandPolicyDefaults, error) {
@@ -81,7 +119,7 @@ func buildPriorityBandPolicyDefaults(handle fwkplugin.Handle) (registry.Priority
 // buildRegistryConfig translates the API flow-control configuration into a
 // registry.Config, resolving per-band policy overrides via the handle.
 func buildRegistryConfig(
-	apiConfig *configapi.FlowControlConfig,
+	apiConfig *configapiv1.FlowControlConfig,
 	defaults registry.PriorityBandPolicyDefaults,
 	handle fwkplugin.Handle,
 ) (*registry.Config, error) {
@@ -142,10 +180,14 @@ func buildRegistryConfig(
 func buildPriorityBand(
 	defaults registry.PriorityBandPolicyDefaults,
 	handle fwkplugin.Handle,
-	band *configapi.PriorityBandConfig,
+	band *configapiv1.PriorityBandConfig,
 	label string,
 ) (*registry.PriorityBandConfig, error) {
-	bandOpts := make([]registry.PriorityBandConfigOption, 0, 4)
+	bandOpts := make([]registry.PriorityBandConfigOption, 0, 7)
+
+	if band.DefaultRequestTTL != nil {
+		bandOpts = append(bandOpts, registry.WithBandDefaultRequestTTL(band.DefaultRequestTTL.Duration))
+	}
 
 	maxBytes, err := resolveQuantity(band.MaxBytes, label+" MaxBytes")
 	if err != nil {
@@ -162,6 +204,18 @@ func buildPriorityBand(
 	if maxRequests > 0 {
 		bandOpts = append(bandOpts, registry.WithBandMaxRequests(maxRequests))
 	}
+
+	maxBytesPerFlow, err := resolveQuantity(band.MaxBytesPerFlow, label+" MaxBytesPerFlow")
+	if err != nil {
+		return nil, err
+	}
+	bandOpts = append(bandOpts, registry.WithBandMaxBytesPerFlow(maxBytesPerFlow))
+
+	maxRequestsPerFlow, err := resolveQuantity(band.MaxRequestsPerFlow, label+" MaxRequestsPerFlow")
+	if err != nil {
+		return nil, err
+	}
+	bandOpts = append(bandOpts, registry.WithBandMaxRequestsPerFlow(maxRequestsPerFlow))
 
 	if band.OrderingPolicyRef != "" {
 		policy, err := resolvePlugin[fwkfc.OrderingPolicy](handle, band.OrderingPolicyRef)

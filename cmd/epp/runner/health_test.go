@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,16 +19,30 @@ package runner
 
 import (
 	"context"
+	"errors"
+	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
@@ -58,15 +73,42 @@ func (m *mockSupporter) Claims() fwkrh.Claims {
 	}
 }
 
+type mockReadinessChecker struct {
+	name string
+	err  error
+}
+
+func (m *mockReadinessChecker) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "mock", Name: m.name}
+}
+
+func (m *mockReadinessChecker) CheckReady() error { return m.err }
+
+type mockPlugin struct{}
+
+func (*mockPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "mock", Name: "ordinary"}
+}
+
+func TestPluginReadinessCheckers(t *testing.T) {
+	want := &mockReadinessChecker{name: "readiness"}
+	got := pluginReadinessCheckers([]fwkplugin.Plugin{&mockPlugin{}, want})
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("pluginReadinessCheckers() = %v, want [%v]", got, want)
+	}
+}
+
 func TestHealthServer_Check(t *testing.T) {
 	tests := []struct {
 		name                  string
 		leaderElectionEnabled bool
 		isLeader              bool
+		draining              bool
 		hasSynced             bool
 		pool                  *datalayer.EndpointPool
 		poolErr               error
 		supporters            []appProtocolSupporter
+		readinessCheckers     []fwkplugin.ReadinessChecker
 		service               string
 		wantStatus            healthPb.HealthCheckResponse_ServingStatus
 	}{
@@ -103,10 +145,66 @@ func TestHealthServer_Check(t *testing.T) {
 			wantStatus:            healthPb.HealthCheckResponse_SERVING,
 		},
 		{
+			name:                  "LeaderElectionDisabled_PluginNotReady",
+			leaderElectionEnabled: false,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			readinessCheckers: []fwkplugin.ReadinessChecker{
+				&mockReadinessChecker{name: "unready", err: errors.New("initial sync pending")},
+			},
+			wantStatus: healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
+			name:                  "LeaderElectionDisabled_Liveness_IgnoresPluginReadiness",
+			leaderElectionEnabled: false,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			readinessCheckers: []fwkplugin.ReadinessChecker{
+				&mockReadinessChecker{name: "unready", err: errors.New("initial sync pending")},
+			},
+			service:    LivenessCheckService,
+			wantStatus: healthPb.HealthCheckResponse_SERVING,
+		},
+		{
 			name:                  "LeaderElectionEnabled_Liveness_AlwaysServing",
 			leaderElectionEnabled: true,
 			service:               LivenessCheckService,
 			wantStatus:            healthPb.HealthCheckResponse_SERVING,
+		},
+		{
+			name:                  "LeaderElectionEnabled_Readiness_AllPluginsReady",
+			leaderElectionEnabled: true,
+			isLeader:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			readinessCheckers: []fwkplugin.ReadinessChecker{
+				&mockReadinessChecker{name: "first"},
+				&mockReadinessChecker{name: "second"},
+			},
+			service:    ReadinessCheckService,
+			wantStatus: healthPb.HealthCheckResponse_SERVING,
+		},
+		{
+			name:                  "LeaderElectionEnabled_Readiness_OnePluginNotReady",
+			leaderElectionEnabled: true,
+			isLeader:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			readinessCheckers: []fwkplugin.ReadinessChecker{
+				&mockReadinessChecker{name: "ready"},
+				&mockReadinessChecker{name: "unready", err: errors.New("backend unavailable")},
+			},
+			service:    ReadinessCheckService,
+			wantStatus: healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
+			name:                  "LeaderElectionEnabled_Liveness_IgnoresPluginReadiness",
+			leaderElectionEnabled: true,
+			readinessCheckers: []fwkplugin.ReadinessChecker{
+				&mockReadinessChecker{name: "unready", err: errors.New("initial sync pending")},
+			},
+			service:    LivenessCheckService,
+			wantStatus: healthPb.HealthCheckResponse_SERVING,
 		},
 		{
 			name:                  "LeaderElectionEnabled_Readiness_Live_Leader_ProtocolMatches",
@@ -154,6 +252,18 @@ func TestHealthServer_Check(t *testing.T) {
 			wantStatus:            healthPb.HealthCheckResponse_SERVING,
 		},
 		{
+			name:                  "LeaderElectionEnabled_EmptyService_ReflectsPluginReadiness",
+			leaderElectionEnabled: true,
+			isLeader:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			readinessCheckers: []fwkplugin.ReadinessChecker{
+				&mockReadinessChecker{name: "unready", err: errors.New("initial sync pending")},
+			},
+			service:    "",
+			wantStatus: healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
 			name:                  "LeaderElectionEnabled_ExtProc_ReflectsReadiness_Serving",
 			leaderElectionEnabled: true,
 			isLeader:              true,
@@ -163,10 +273,101 @@ func TestHealthServer_Check(t *testing.T) {
 			wantStatus:            healthPb.HealthCheckResponse_SERVING,
 		},
 		{
+			name:                  "LeaderElectionEnabled_ExtProc_ReflectsPluginReadiness",
+			leaderElectionEnabled: true,
+			isLeader:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			readinessCheckers: []fwkplugin.ReadinessChecker{
+				&mockReadinessChecker{name: "unready", err: errors.New("initial sync pending")},
+			},
+			service:    extProcPb.ExternalProcessor_ServiceDesc.ServiceName,
+			wantStatus: healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
 			name:                  "LeaderElectionEnabled_UnknownService",
 			leaderElectionEnabled: true,
 			service:               "unknown",
 			wantStatus:            healthPb.HealthCheckResponse_SERVICE_UNKNOWN,
+		},
+		{
+			// Graceful drain: an otherwise-Ready leader reports NotServing on
+			// readiness so Kubernetes drains it from the Service endpoints.
+			name:                  "LeaderElectionEnabled_Draining_Readiness_NotServing",
+			leaderElectionEnabled: true,
+			isLeader:              true,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               ReadinessCheckService,
+			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
+			// Liveness must stay Serving while draining so we are not restarted
+			// mid-drain.
+			name:                  "LeaderElectionEnabled_Draining_Liveness_StillServing",
+			leaderElectionEnabled: true,
+			isLeader:              true,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               LivenessCheckService,
+			wantStatus:            healthPb.HealthCheckResponse_SERVING,
+		},
+		{
+			// In all-active mode (no leader election), liveness must stay Serving
+			// during drain so kubelet does not restart the pod mid-drain.
+			name:                  "LeaderElectionDisabled_Draining_Liveness_StillServing",
+			leaderElectionEnabled: false,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               LivenessCheckService,
+			wantStatus:            healthPb.HealthCheckResponse_SERVING,
+		},
+		{
+			// In all-active mode, readiness should still fail while draining so
+			// traffic is removed from the endpoint during graceful shutdown.
+			name:                  "LeaderElectionDisabled_Draining_Readiness_NotServing",
+			leaderElectionEnabled: false,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               ReadinessCheckService,
+			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
+			// Empty service name is used by load balancers and should report
+			// non-liveness drain state in all-active mode.
+			name:                  "LeaderElectionDisabled_Draining_EmptyService_NotServing",
+			leaderElectionEnabled: false,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               "",
+			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
+			// The ext_proc service check is what Envoy's cluster health check hits.
+			name:                  "LeaderElectionEnabled_Draining_ExtProc_NotServing",
+			leaderElectionEnabled: true,
+			isLeader:              true,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               extProcPb.ExternalProcessor_ServiceDesc.ServiceName,
+			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
+			// The empty service name is used by load balancers for overall health.
+			name:                  "LeaderElectionEnabled_Draining_EmptyService_NotServing",
+			leaderElectionEnabled: true,
+			isLeader:              true,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               "",
+			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
 		},
 		{
 			name:                  "MultipleSupporters_AllMatch",
@@ -202,6 +403,8 @@ func TestHealthServer_Check(t *testing.T) {
 			}
 			var isLeader atomic.Bool
 			isLeader.Store(tt.isLeader)
+			var draining atomic.Bool
+			draining.Store(tt.draining)
 
 			s := &healthServer{
 				logger:                logger,
@@ -209,6 +412,8 @@ func TestHealthServer_Check(t *testing.T) {
 				isLeader:              &isLeader,
 				leaderElectionEnabled: tt.leaderElectionEnabled,
 				supporters:            tt.supporters,
+				readinessCheckers:     tt.readinessCheckers,
+				draining:              &draining,
 			}
 
 			resp, err := s.Check(context.Background(), &healthPb.HealthCheckRequest{Service: tt.service})
@@ -220,4 +425,126 @@ func TestHealthServer_Check(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHealthServer_StandbyLogging(t *testing.T) {
+	for _, service := range []string{ReadinessCheckService, "", extProcPb.ExternalProcessor_ServiceDesc.ServiceName} {
+		t.Run(service, func(t *testing.T) {
+			for _, tt := range []struct {
+				name          string
+				notSynced     bool
+				protocol      v1.AppProtocol
+				pluginErr     error
+				draining      bool
+				verbosity     int
+				wantErrorLogs int
+				wantInfoLogs  int
+			}{
+				{name: "healthy standby at trace", verbosity: logutil.TRACE, wantInfoLogs: 1},
+				{name: "healthy standby below trace", verbosity: logutil.DEBUG},
+				{name: "datastore not synced", notSynced: true, wantErrorLogs: 1},
+				{name: "plugin not ready", pluginErr: errors.New("initial sync pending"), wantErrorLogs: 1},
+				{name: "protocol mismatch", protocol: v1.AppProtocolH2C, wantErrorLogs: 2},
+				{name: "draining", draining: true, wantErrorLogs: 1},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					var errorLines []string
+					var infoLines []string
+					capture := funcr.New(func(prefix, args string) {
+						if strings.Contains(args, `"error"=`) {
+							errorLines = append(errorLines, prefix+" "+args)
+						} else {
+							infoLines = append(infoLines, prefix+" "+args)
+						}
+					}, funcr.Options{Verbosity: tt.verbosity})
+					var isLeader, draining atomic.Bool
+					draining.Store(tt.draining)
+					s := &healthServer{
+						logger: capture,
+						datastore: &mockDatastore{
+							hasSynced: !tt.notSynced,
+							pool:      &datalayer.EndpointPool{AppProtocol: tt.protocol},
+						},
+						isLeader:              &isLeader,
+						leaderElectionEnabled: true,
+						supporters:            []appProtocolSupporter{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}}},
+						readinessCheckers:     []fwkplugin.ReadinessChecker{&mockReadinessChecker{name: "test", err: tt.pluginErr}},
+						draining:              &draining,
+					}
+
+					resp, err := s.Check(context.Background(), &healthPb.HealthCheckRequest{Service: service})
+					if err != nil {
+						t.Fatalf("Check failed: %v", err)
+					}
+					if resp.Status != healthPb.HealthCheckResponse_NOT_SERVING {
+						t.Errorf("Check() status = %v, want NOT_SERVING", resp.Status)
+					}
+					if len(errorLines) != tt.wantErrorLogs {
+						t.Errorf("got %d error logs, want %d: %v", len(errorLines), tt.wantErrorLogs, errorLines)
+					}
+					if len(infoLines) != tt.wantInfoLogs {
+						t.Errorf("got %d info logs, want %d: %v", len(infoLines), tt.wantInfoLogs, infoLines)
+					}
+				})
+			}
+		})
+	}
+}
+
+// Envoy health-checks on a reused connection and sends keepalive pings every 15s with no
+// active stream, so the server must accept pings that frequent without sending GOAWAY.
+func TestHealthServerKeepsIdleConnectionAtEnvoyKeepaliveInterval(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		// An in-memory listener keeps all I/O inside the bubble; goroutines blocked on a real
+		// socket would stop the fake clock from advancing.
+		lis := bufconn.Listen(1 << 16)
+		var isLeader atomic.Bool
+		isLeader.Store(true)
+		srv := newHealthGRPCServer(testr.New(t), &mockDatastore{}, &isLeader, nil, false, nil, nil)
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			_ = srv.Serve(lis)
+		}()
+		defer func() {
+			srv.Stop()
+			<-serveDone
+		}()
+
+		// Envoy's interval; a 10s client interval would sit on the server's 10s MinTime and could strike.
+		conn, err := grpc.NewClient("passthrough:///pipe",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return lis.DialContext(ctx)
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 15 * time.Second, Timeout: 3 * time.Second, PermitWithoutStream: true}))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer checkCancel()
+		if _, err := healthPb.NewHealthClient(conn).Check(checkCtx, &healthPb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
+			t.Fatalf("Check failed: %v (code %v)", err, status.Code(err))
+		}
+		// grpc-go updates the picker before the connectivity state manager, so a fast
+		// loopback Check can return while GetState still reports CONNECTING.
+		for state := conn.GetState(); state != connectivity.Ready; state = conn.GetState() {
+			if !conn.WaitForStateChange(checkCtx, state) {
+				t.Fatalf("connection state after Check = %v, want Ready", conn.GetState())
+			}
+		}
+
+		// With the default enforcement policy the server sends GOAWAY after the third ping (about 45s).
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 70*time.Second)
+		defer waitCancel()
+		start := time.Now()
+		if conn.WaitForStateChange(waitCtx, connectivity.Ready) {
+			t.Fatalf("idle connection left Ready after %v (state %v): server rejected 15s keepalive pings with GOAWAY too_many_pings",
+				time.Since(start).Round(time.Second), conn.GetState())
+		}
+	})
 }

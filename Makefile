@@ -33,17 +33,34 @@ SIDECAR_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(SIDECAR_IMAGE_NAME)
 SIDECAR_TAG ?= dev
 export SIDECAR_IMAGE ?= $(SIDECAR_IMAGE_TAG_BASE):$(SIDECAR_TAG)
 
-VLLM_SIMULATOR_TAG ?= v0.9.2
+VLLM_SIMULATOR_TAG ?= v1.2.0
 VLLM_SIMULATOR_TAG_BASE ?= $(IMAGE_REGISTRY)/$(VLLM_SIMULATOR_IMAGE_NAME)
 export VLLM_IMAGE ?= $(VLLM_SIMULATOR_TAG_BASE):$(VLLM_SIMULATOR_TAG)
 
 # CPU-only vLLM image that exposes `vllm launch render` for the token-producer
-# plugin's HTTP backend.
-export VLLM_RENDER_IMAGE ?= vllm/vllm-openai-cpu:v0.21.0
+# plugin's HTTP backend. The dev renderer manifest overrides the image's command
+# with that CLI, so this image cannot be swapped for the simulator there. The
+# e2e suites render through the simulator instead and override this per target.
+# The tag must serve every render route the plugin calls, including
+# /v1/messages/render and /v1/responses/render; tags below v0.30.0 answer 404
+# there and the plugin falls back to the deprecated chat-completions
+# conversion. v0.32.0 serves the routes but cannot run model inference on a
+# Triton-less CPU build (vllm-project/vllm#61131), so it is not usable for the
+# serving manifests that share this tag.
+export VLLM_RENDER_IMAGE ?= vllm/vllm-openai-cpu:v0.31.0
+export VLLM_RENDER_PORT ?= 8082
+export VLLM_RENDER_URL ?= http://vllm-render:$(VLLM_RENDER_PORT)
 
-BUILDER_TAG ?= dev
+# A locally edited Dockerfile.builder hashes to a tag that
+# was never published, so image-build-builder misses the pull and falls back
+# to a local build instead of running against a stale published image.
+BUILDER_TAG ?= $(shell git hash-object Dockerfile.builder 2>/dev/null || echo dev)
 BUILDER_TAG_BASE ?= $(IMAGE_REGISTRY)/$(BUILDER_IMAGE_NAME)
 export BUILDER_IMAGE ?= $(BUILDER_TAG_BASE):$(BUILDER_TAG)
+# Set BUILDER_PULL=false to skip pulling the published tag, for testing
+# local Dockerfile.builder changes or working offline. A local image under
+# the current tag is still reused ahead of both the pull and a build.
+BUILDER_PULL ?= true
 
 NAMESPACE ?= hc4ai-operator
 LINT_NEW_ONLY ?= false # Set to true to only lint new code, false to lint all code (default matches CI behavior)
@@ -117,22 +134,18 @@ BUILDER_SOCK_FLAGS = $(DOCKER_GROUP_PARAM) \
 	-e CONTAINER_RUNTIME=docker
 endif
 
+E2E_NUM_PROCS ?= 5
+
 # Env vars forwarded into the e2e test container.
 # Add new image vars here so they are automatically passed through.
 # Should we pass ALL env vars here?
 E2E_ENV_VARS = EPP_IMAGE VLLM_IMAGE SIDECAR_IMAGE VLLM_RENDER_IMAGE \
                E2E_KEEP_CLUSTER_ON_FAILURE E2E_PORT E2E_METRICS_PORT K8S_CONTEXT READY_TIMEOUT \
-               E2E_LABEL_FILTER LOAD_VLLM_RENDER_IMAGE HF_TOKEN
+               EXISTS_TIMEOUT E2E_NUM_PROCS LOAD_VLLM_RENDER_IMAGE HF_TOKEN
 BUILDER_E2E_ENV_FLAGS = $(foreach v,$(E2E_ENV_VARS),$(if $($(v)),-e '$(v)=$($(v))'))
 ifneq ($(filter command line environment,$(origin NAMESPACE)),)
 BUILDER_E2E_ENV_FLAGS += -e NAMESPACE=$(NAMESPACE)
 endif
-
-# GAIE e2e test variables (for test-e2e-gaie target).
-# GAIE_E2E_MANIFEST_PATH: path to the model server manifest inside the builder container
-# (/app/... prefix). Defaults to the sim-deployment in testdata. Override to use a GPU manifest.
-GAIE_E2E_MANIFEST_PATH ?=
-GAIE_E2E_IMAGE         ?= $(EPP_IMAGE)
 
 # When K8S_CONTEXT is set, mount the host kubeconfig so the e2e suite can call
 # config.GetConfigWithContext(K8S_CONTEXT) against an existing cluster instead of
@@ -163,8 +176,18 @@ LDFLAGS ?= -s -w
 BASE_IMAGE ?=
 
 # test packages
-epp_TEST_PACKAGES = $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | tr '\n' ' ')
+epp_TEST_PACKAGES = $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | grep -v ./pkg/coordinator/ | grep -v ./cmd/coordinator | tr '\n' ' ')
 sidecar_TEST_PACKAGES = ./pkg/sidecar/...
+# framework is intentionally absent from the worktree coverage-compare baseline
+# block (epp+sidecar only); CI's baseline cache unions all coverage/*.out, so
+# framework enters the CI baseline once this is on main. The PR run reports
+# coverage/framework.out as a new component.
+# The EPP harness is excluded: it is envtest-driven and exercised (though not
+# measured) by make test-integration-hermetic, so unit coverage would report 0%.
+framework_TEST_PACKAGES = $$(go list ./test/framework/... | grep -vE '/test/framework/epp/harness($$|/)' | tr '\n' ' ')
+# Separate from framework so the mostly Ginkgo-driven package does not move
+# that component's coverage.
+testutils_TEST_PACKAGES = ./test/utils/...
 
 # Internal variables for generic targets
 epp_IMAGE = $(EPP_IMAGE)
@@ -215,7 +238,17 @@ check-latest-tags-strict: ## Check ':latest' image tags in YAML (strict; fails o
 
 .PHONY: presubmit
 presubmit: LINT_NEW_ONLY=true
-presubmit: git-branch-check signed-commits-check go-mod-check format lint vulncheck check-latest-tags-strict
+presubmit: git-branch-check signed-commits-check go-mod-check format lint lint-security vulncheck check-latest-tags-strict verify-boilerplate verify-telemetry verify-review-playbook
+
+.PHONY: update-telemetry verify-telemetry test-telemetry
+update-telemetry: image-build-builder ## Generate trace attributes, spans, scheduler metrics, and catalogs.
+	$(BUILDER_RUN) 'bash hack/telemetry.sh update'
+
+verify-telemetry: image-build-builder ## Check the telemetry registry and generated files.
+	$(BUILDER_RUN) 'bash hack/telemetry.sh verify'
+
+test-telemetry: image-build-builder ## Test telemetry generation and drift detection.
+	$(BUILDER_RUN) 'bash hack/test-telemetry.sh && go test ./pkg/common/observability/semconv ./pkg/epp/scheduling ./pkg/epp/metrics'
 
 .PHONY: git-branch-check
 git-branch-check:
@@ -241,9 +274,13 @@ go-mod-check: image-build-builder
 tidy:
 	go mod tidy
 
+.PHONY: mod-download
+mod-download: image-build-builder ## Download every module in the build list into the module cache
+	$(BUILDER_RUN) 'go mod download'
+
 .PHONY: clean
 clean: ## Clean build artifacts, tools and caches
-	rm -rf bin build $(BUILDER_STAMP)
+	rm -rf bin build
 	-$(BUILDER_RUN) 'go clean -testcache -cache'
 
 .PHONY: format
@@ -257,17 +294,25 @@ lint: image-build-builder ## Run lint (use LINT_NEW_ONLY=true to only check new 
 	@printf "\033[33;1m==== Running linting ====\033[0m\n"
 	$(BUILDER_RUN) 'GOFLAGS=-buildvcs=false golangci-lint run $(LINT_ARGS) && typos'
 
+# Set to 0 to report findings without failing.
+SECURITY_LINT_EXIT_CODE ?= 1
+
+.PHONY: lint-security
+lint-security: image-build-builder ## Run security linters and write gosec.sarif
+	@printf "\033[33;1m==== Running security linting ====\033[0m\n"
+	$(BUILDER_RUN) 'GOFLAGS=-buildvcs=false golangci-lint run --config=./.golangci-security.yml --issues-exit-code=$(SECURITY_LINT_EXIT_CODE)'
+
 .PHONY: test
 test: test-unit test-e2e ## Run all tests (unit and e2e)
 
 .PHONY: test-unit
-test-unit: test-unit-epp test-unit-sidecar ## Run unit tests
+test-unit: test-unit-epp test-unit-sidecar test-unit-framework test-unit-testutils ## Run unit tests
 
 .PHONY: test-unit-%
 test-unit-%: image-build-builder
 	@mkdir -p $(COVERAGE_DIR)
 	@printf "\033[33;1m==== Running $* Unit Tests ====\033[0m\n"
-	$(BUILDER_RUN) "go test -v -race -coverprofile=$(COVERAGE_DIR)/$*.out -covermode=atomic $($*_TEST_PACKAGES)"
+	$(BUILDER_RUN) "go test -v -race -coverprofile=$(COVERAGE_DIR)/$*.out -covermode=atomic $($*_TEST_PACKAGES) && sed -i -E '/(\\.pb\\.go|\\/zz_generated[^/]*\\.go):/d' $(COVERAGE_DIR)/$*.out"
 	$(BUILDER_RUN) 'go tool cover -func=$(COVERAGE_DIR)/$*.out | tail -1'
 
 .PHONY: test-filter
@@ -298,38 +343,33 @@ test-integration-hermetic: image-build-builder ## Run hermetic integration tests
 	$(BUILDER_RUN) 'CGO_ENABLED=1 KUBEBUILDER_ASSETS="$$(setup-envtest use $$ENVTEST_K8S_VERSION --bin-dir $$ENVTEST_ASSETS_DIR -p path)" go test -v -race $(if $(PATTERN),-run "$(PATTERN)",) -coverprofile=$(COVERAGE_DIR)/integration-hermetic.out -covermode=atomic ./test/integration/...'
 	$(BUILDER_RUN) 'go tool cover -func=$(COVERAGE_DIR)/integration-hermetic.out | tail -1'
 
-.PHONY: test-e2e-gaie-run
-test-e2e-gaie-run: image-pull ## Ensure images are present, then run GAIE e2e tests
-	@printf "\033[33;1m==== Running GAIE End to End Tests ====\033[0m\n"
-	$(CONTAINER_RUNTIME) run $(BUILDER_RUN_FLAGS) $(BUILDER_E2E_FLAGS) \
-		-e EPP_IMAGE=$(GAIE_E2E_IMAGE) \
-		-e USE_KIND=true \
-		$(BUILDER_IMAGE) ./test/scripts/test-e2e-gaie.sh
 
-.PHONY: test-e2e-gaie
-test-e2e-gaie: image-build-builder image-build ## Build images and run GAIE e2e tests
-	$(MAKE) test-e2e-gaie-run
-
-.PHONY: test-e2e-router-run
-test-e2e-router-run: image-pull ## Ensure images are present, then run router e2e tests
+# The simulator serves every /render route the token-producer plugin calls, so
+# the e2e suites render through it and no real-vLLM image is pulled or loaded.
+# Set on the target so image-pull inherits it.
+test-e2e-run: export VLLM_RENDER_IMAGE = $(VLLM_IMAGE)
+.PHONY: test-e2e-run
+test-e2e-run: image-pull ## Ensure images are present, then run e2e tests
 	@printf "\033[33;1m==== Running End to End Tests ====\033[0m\n"
 	$(CONTAINER_RUNTIME) run $(BUILDER_RUN_FLAGS) $(BUILDER_E2E_FLAGS) \
 		$(BUILDER_IMAGE) ./test/scripts/test-e2e-router.sh
 
-.PHONY: test-e2e-router
-test-e2e-router: image-build-builder image-build ## Build images and run router e2e tests
-	$(MAKE) test-e2e-router-run
-
 .PHONY: test-e2e
-test-e2e: test-e2e-gaie test-e2e-router ## Run all end-to-end tests sequentially
+test-e2e: image-build-builder image-build ## Build images and run e2e tests
+	$(MAKE) test-e2e-run
 
 
 .PHONY: bench-tokenizer
-bench-tokenizer: image-build-builder ## Run external tokenizer + scorer benchmark (requires kind cluster with EPP deployed)
-	@printf "\033[33;1m==== Running External Tokenizer Benchmark ====\033[0m\n"
-	@printf "Ensure the kind cluster is running with the external tokenizer config.\n"
-	@printf "Run 'EXTERNAL_TOKENIZER_ENABLED=true KV_CACHE_ENABLED=true make env-dev-kind' first.\n\n"
+bench-tokenizer: image-build-builder ## Run tokenizer + scorer benchmark (requires kind cluster with EPP deployed)
+	@printf "\033[33;1m==== Running Tokenizer Benchmark ====\033[0m\n"
+	@printf "Ensure the kind cluster is running with the KV cache config.\n"
+	@printf "Run 'KV_CACHE_ENABLED=true VLLM_EXTRA_ARGS_D=\"--max-model-len=131072 --kv-cache-size=8192\" make env-dev-kind' first.\n\n"
 	$(BUILDER_RUN_CLUSTER) 'go test -bench=. -benchmem -count=5 -timeout=5m ./test/profiling/tokenizerbench/'
+
+.PHONY: bench-smoke
+bench-smoke: image-build-builder ## Smoke-run the flowcontrol benchmarks once (-race -short -benchtime=1x) to catch runtime rot
+	@printf "\033[33;1m==== Running Flow Control Benchmark Smoke ====\033[0m\n"
+	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/flowcontrol/benchmark/...'
 
 .PHONY: post-deploy-test
 post-deploy-test: ## Run post deployment tests
@@ -340,11 +380,19 @@ post-deploy-test: ## Run post deployment tests
 verify-manifests: kubectl-validate ## Validate deployment manifests.
 	KUBECTL_VALIDATE="$(KUBECTL_VALIDATE)" hack/verify-manifests.sh
 
+.PHONY: verify-boilerplate
+verify-boilerplate: ## Check that .go and .sh files carry a copyright notice.
+	hack/copyright.sh verify
+
+.PHONY: verify-review-playbook
+verify-review-playbook: image-build-builder ## Check that docs/review/ is valid and docs/review_playbook.md is in sync.
+	$(BUILDER_RUN) 'python3 hack/render_playbook.py --check'
+
 ##@ Helm
 
 .PHONY: verify-helm-charts
-verify-helm-charts: helm-install kubectl-validate ## Render and validate Helm charts.
-	HELM="$(HELM)" KUBECTL_VALIDATE="$(KUBECTL_VALIDATE)" hack/verify-helm.sh $(MODE)
+verify-helm-charts: helm-install kubectl-validate yq ## Render and validate Helm charts.
+	HELM="$(HELM)" YQ="$(YQ)" KUBECTL_VALIDATE="$(KUBECTL_VALIDATE)" hack/verify-helm.sh $(MODE)
 
 .PHONY: helm-push
 helm-push: yq helm-install ## Package and push a specified Helm chart. Usage: make helm-push CHART=<chart_name>
@@ -384,7 +432,7 @@ COVERAGE_LABEL     ?= main
 BASE_REF           ?= main
 
 .PHONY: test-coverage
-test-coverage: test-unit-epp test-unit-sidecar ## Run all unit tests with coverage (alias for test-unit)
+test-coverage: test-unit ## Run all unit tests with coverage (alias for test-unit)
 
 .PHONY: test-coverage-integration
 test-coverage-integration: test-integration ## Run integration tests with coverage (alias for test-integration)
@@ -454,19 +502,17 @@ image-build-%: check-container-tool ## Build Container image using $(CONTAINER_R
 		$(if $(BASE_IMAGE),--build-arg BASE_IMAGE="$(BASE_IMAGE)") \
 		-t $($*_IMAGE) -f Dockerfile.$* .
 
-BUILDER_STAMP = build/.builder.stamp
-
 .PHONY: image-build-builder
-image-build-builder: check-container-tool ## Build builder image if missing locally, stamp missing, or Dockerfile.builder newer than stamp
+image-build-builder: check-container-tool ## Use local builder image, else pull the published tag, else build locally
 	@mkdir -p $(GO_MOD_CACHE_VOL) $(GO_BUILD_CACHE_VOL)
-	@if ! $(CONTAINER_RUNTIME) image inspect $(BUILDER_IMAGE) >/dev/null 2>&1 || \
-	    [ ! -f $(BUILDER_STAMP) ] || \
-	    [ Dockerfile.builder -nt $(BUILDER_STAMP) ]; then \
-		printf "\033[33;1m==== Building image $(BUILDER_IMAGE) ====\033[0m\n"; \
-		$(CONTAINER_RUNTIME) build -f Dockerfile.builder -t $(BUILDER_IMAGE) .; \
-		mkdir -p $(dir $(BUILDER_STAMP)); \
-		touch $(BUILDER_STAMP); \
-	fi
+	@if $(CONTAINER_RUNTIME) image inspect $(BUILDER_IMAGE) >/dev/null 2>&1; then \
+		exit 0; \
+	fi; \
+	if [ "$(BUILDER_PULL)" = "true" ] && $(CONTAINER_RUNTIME) pull --platform linux/$(TARGETARCH) $(BUILDER_IMAGE) >/dev/null 2>&1; then \
+		exit 0; \
+	fi; \
+	printf "\033[33;1m==== Building image $(BUILDER_IMAGE) ====\033[0m\n"; \
+	$(CONTAINER_RUNTIME) build -f Dockerfile.builder -t $(BUILDER_IMAGE) .
 
 .PHONY: image-push
 image-push: image-push-epp image-push-sidecar ## Push container images to registry using $(CONTAINER_RUNTIME)
@@ -519,6 +565,10 @@ print-namespace: ## Print the current namespace
 .PHONY: print-project-name
 print-project-name: ## Print the current project name
 	@echo "$(PROJECT_NAME)"
+
+.PHONY: print-builder-tag
+print-builder-tag: ## Print the builder image tag (content hash of Dockerfile.builder)
+	@echo "$(BUILDER_TAG)"
 
 ##@ Deprecated aliases for backwards compatibility
 .PHONY: install-docker

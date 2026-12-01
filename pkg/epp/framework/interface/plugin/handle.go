@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,8 +20,10 @@ package plugin
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 // Handle provides plugins a set of standard data and tools to work with
@@ -36,6 +39,24 @@ type Handle interface {
 	// Metrics returns a recorder plugins can use to register metrics. It may return
 	// nil when no recorder is configured.
 	Metrics() MetricsRecorder
+
+	// CrossReplicaSyncer returns the configured cross-replica syncer plugin. It
+	// returns nil when cross-replica synchronization is not configured.
+	CrossReplicaSyncer() Plugin
+
+	// SetCrossReplicaSyncer makes the configured cross-replica syncer available
+	// to plugins through the handle.
+	SetCrossReplicaSyncer(Plugin)
+
+	// RefreshMetricsInterval returns the base polling tick configured by
+	// --refresh-metrics-interval, after the minimum-interval clamp. Data sources
+	// that set their own interval may poll less often than this. Zero when unset.
+	RefreshMetricsInterval() time.Duration
+
+	// SchedulingProfileNames returns the names of the configured scheduling
+	// profiles, so plugin factories can validate parameters that name a
+	// profile. It is empty when the profiles are not known.
+	SchedulingProfileNames() sets.Set[string]
 }
 
 // HandlePlugins defines a set of APIs to work with instantiated plugins
@@ -60,8 +81,11 @@ type PodListFunc func() []types.NamespacedName
 type eppHandle struct {
 	ctx context.Context
 	HandlePlugins
-	podList         PodListFunc
-	metricsRecorder MetricsRecorder
+	podList                PodListFunc
+	metricsRecorder        MetricsRecorder
+	crossReplicaSyncer     Plugin
+	refreshMetricsInterval time.Duration
+	schedulingProfileNames sets.Set[string]
 }
 
 // Context returns a context the plugins can use, if they need one
@@ -111,6 +135,26 @@ func (h *eppHandle) Metrics() MetricsRecorder {
 	return h.metricsRecorder
 }
 
+// CrossReplicaSyncer returns the configured cross-replica syncer plugin.
+func (h *eppHandle) CrossReplicaSyncer() Plugin {
+	return h.crossReplicaSyncer
+}
+
+// SetCrossReplicaSyncer sets the configured cross-replica syncer plugin.
+func (h *eppHandle) SetCrossReplicaSyncer(syncer Plugin) {
+	h.crossReplicaSyncer = syncer
+}
+
+// RefreshMetricsInterval returns the data-layer polling cadence.
+func (h *eppHandle) RefreshMetricsInterval() time.Duration {
+	return h.refreshMetricsInterval
+}
+
+// SchedulingProfileNames returns the configured scheduling profile names.
+func (h *eppHandle) SchedulingProfileNames() sets.Set[string] {
+	return h.schedulingProfileNames
+}
+
 // HandleOption configures an eppHandle constructed via NewEppHandle.
 type HandleOption func(*eppHandle)
 
@@ -121,6 +165,22 @@ func WithMetricsRecorder(recorder MetricsRecorder) HandleOption {
 		if recorder != nil {
 			h.metricsRecorder = recorder
 		}
+	}
+}
+
+// WithRefreshMetricsInterval sets the base polling tick advertised to plugins
+// via Handle.RefreshMetricsInterval.
+func WithRefreshMetricsInterval(interval time.Duration) HandleOption {
+	return func(h *eppHandle) {
+		h.refreshMetricsInterval = interval
+	}
+}
+
+// WithSchedulingProfileNames sets the scheduling profile names advertised to
+// plugins via Handle.SchedulingProfileNames.
+func WithSchedulingProfileNames(names sets.Set[string]) HandleOption {
+	return func(h *eppHandle) {
+		h.schedulingProfileNames = names
 	}
 }
 
@@ -151,4 +211,14 @@ func PluginByType[P Plugin](handlePlugins HandlePlugins, name string) (P, error)
 		return zero, fmt.Errorf("the plugin with the name '%s' is not an instance of %T", name, zero)
 	}
 	return plugin, nil
+}
+
+// ValidateProfileName returns an error when name is set and the handle knows
+// the configured scheduling profiles but none of them is named name.
+func ValidateProfileName(handle Handle, name string) error {
+	profiles := handle.SchedulingProfileNames()
+	if name == "" || profiles.Len() == 0 || profiles.Has(name) {
+		return nil
+	}
+	return fmt.Errorf("scheduling profile '%s' is not defined", name)
 }

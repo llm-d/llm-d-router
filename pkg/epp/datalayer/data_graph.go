@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -22,19 +23,42 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requestcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/util"
 )
+
+// ValidateOption configures ValidateAndOrderDataDependencies.
+type ValidateOption func(*validateOptions)
+
+type validateOptions struct {
+	producerPhases map[string]fwkrh.DataProducerPhase
+}
+
+// WithDataProducerPhases places each DataProducer, keyed by plugin name, in
+// its phase. A DataProducer absent from phases runs in
+// DataProducerPhaseScheduling.
+func WithDataProducerPhases(phases map[string]fwkrh.DataProducerPhase) ValidateOption {
+	return func(o *validateOptions) {
+		o.producerPhases = phases
+	}
+}
 
 // ValidateAndOrderDataDependencies validates that the data dependencies among the given plugins are acyclic
 // and returns a topologically sorted order of plugin names based on their data dependencies.
 // Further, it validates that the plugins are ordered in a way that respects the layer execution order.
-func ValidateAndOrderDataDependencies(plugins []plugin.Plugin) ([]string, error) {
+func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateOption) ([]string, error) {
+	var options validateOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	pluginMap := make(map[string]plugin.Plugin)
 	for _, p := range plugins {
 		pluginMap[p.TypedName().String()] = p
@@ -49,12 +73,26 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin) ([]string, error)
 			consumers[name] = consumer
 		}
 	}
-	dag, err := buildDAG(producers, consumers)
+	// Build the attribute registry from producer declarations, then check
+	// every consumer against it. This is the value-safety complement to PR
+	// 2190's key-safety: it catches typos in consumed DataKeys and value-
+	// type mismatches between producer and consumer declarations before
+	// the DAG is built. Run before buildDAG so its errors surface first.
+	reg, err := fwkdl.BuildRegistry(plugins)
+	if err != nil {
+		return nil, err
+	}
+	for _, consumer := range consumers {
+		if err := reg.ValidateConsumer(consumer); err != nil {
+			return nil, err
+		}
+	}
+	dag, err := buildDAG(producers, consumers, options.producerPhases)
 	if err != nil {
 		return nil, err
 	}
 	// Topologically sort the DAG to determine the order of plugin execution.
-	pluginNames, err := topologicalSort(dag)
+	pluginNames, err := util.TopologicalSort(dag)
 	if err != nil {
 		return nil, err
 	}
@@ -66,11 +104,30 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin) ([]string, error)
 // that are consumed (Required) but not produced, and auto-instantiates the
 // default DataProducer for each using nil parameters. Resolution is transitive:
 // a producer created here may itself consume keys with registered defaults, so
-// creation repeats until no required key is missing or no further producer can
-// be added. defaultProducerRegistry maps a data key to its default producer type;
+// creation repeats until no required key is missing.
+//
+// Each round instantiates at least one default producer this call has not tried
+// before, so the number of rounds is bounded by the number of distinct producers
+// in defaultProducerRegistry. If a round resolves nothing while Required keys are
+// still unproduced, the function returns ErrUnresolvedDataKeys naming those keys.
+//
+// Dependency cycles between the resulting plugins are rejected by
+// ValidateAndOrderDataDependencies, which topologically sorts the full plugin set
+// after this call. A cycle among default producers resolves here and fails there.
+//
+// defaultProducerRegistry maps a data key to its default producer type;
 // factoryRegistry maps a plugin type to its factory function.
 func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map[string]string, factoryRegistry map[string]plugin.FactoryFunc, handle plugin.Handle) error {
 	logger := log.FromContext(ctx)
+
+	// Default producers this call has already instantiated. handle.Plugin() alone is
+	// not a sufficient guard: a factory may register its plugin under a name other
+	// than the registry type it was asked for, leaving the lookup below nil and the
+	// same producer created on every round.
+	attempted := make(map[string]bool)
+
+	configured := handle.GetAllPlugins()
+	defaulted := make(map[string]defaultedKey)
 
 	for {
 		producedKeys := producedKeySet(handle)
@@ -94,12 +151,14 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 		for key, consumerName := range missingKeys {
 			defaultProducerNameOrType, ok := defaultProducerRegistry[key]
 			if !ok {
-				return fmt.Errorf("no default producer found for missing data key: %v, which is consumed by: %v", key, consumerName)
+				return fmt.Errorf("%w %v, consumed by %v", ErrNoDefaultProducer, key, consumerName)
 			}
-			if handle.Plugin(defaultProducerNameOrType) != nil {
+			defaulted[key] = defaultedKey{producer: defaultProducerNameOrType, consumer: consumerName}
+			if handle.Plugin(defaultProducerNameOrType) != nil || attempted[defaultProducerNameOrType] {
 				// Already created. This can happen when a producer produces multiple data keys.
 				continue
 			}
+			attempted[defaultProducerNameOrType] = true
 			factory, ok := factoryRegistry[defaultProducerNameOrType]
 			if !ok {
 				return fmt.Errorf("factory not found for default producer: %v, this is required by datakey: %v, which is consumed by: %v", defaultProducerNameOrType, key, consumerName)
@@ -119,10 +178,17 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 				"consumer", consumerName)
 			created++
 		}
-		// No progress despite missing keys (every default already present): stop
-		// to avoid looping on a producer-name mismatch.
+		// Nothing was created while required keys remain: every default still needed is
+		// already registered or was tried earlier in this call, so further rounds would
+		// repeat this one.
 		if created == 0 {
-			break
+			unresolved := make([]string, 0, len(missingKeys))
+			for key, consumerName := range missingKeys {
+				unresolved = append(unresolved, fmt.Sprintf("%v (required by %v, default producer %q)",
+					key, consumerName, defaultProducerRegistry[key]))
+			}
+			slices.Sort(unresolved) // map iteration order is random; keep the message stable
+			return fmt.Errorf("%w: %v", ErrUnresolvedDataKeys, strings.Join(unresolved, "; "))
 		}
 	}
 
@@ -139,7 +205,55 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 		}
 	}
 
+	// Warn about configured producers whose key no other plugin reads while a consumer of
+	// the same data type reads an auto-created default. A default key's producer name is
+	// its registry type, so the configured key with that producer name equals the default
+	// key only when the data types match.
+	for _, p := range configured {
+		producer, ok := p.(plugin.ProducerPlugin)
+		if !ok {
+			continue
+		}
+		for key := range producer.Produces() {
+			if consumedByOther(handle, p, key) {
+				continue
+			}
+			for defaultKey, d := range defaulted {
+				if key.WithNonEmptyProducerName(d.producer).String() == defaultKey {
+					logger.Info("Warning: configured producer's data key has no consumer, a consumer of the same data type reads an auto-created default producer",
+						"producer", p.TypedName().String(), "dataKey", key.String(),
+						"defaultProducer", d.producer, "consumer", d.consumer)
+				}
+			}
+		}
+	}
+
 	return nil
+}
+
+// defaultedKey records the default producer that serves a missing data key and a consumer of that key.
+type defaultedKey struct {
+	producer string
+	consumer string
+}
+
+// consumedByOther reports whether a plugin other than p declares key as Required or Optional.
+func consumedByOther(handle plugin.Handle, p plugin.Plugin, key plugin.DataKey) bool {
+	for _, other := range handle.GetAllPlugins() {
+		if other.TypedName() == p.TypedName() {
+			continue
+		}
+		if consumer, ok := other.(plugin.ConsumerPlugin); ok {
+			deps := consumer.Consumes()
+			if _, ok := deps.Required[key]; ok {
+				return true
+			}
+			if _, ok := deps.Optional[key]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // producedKeySet returns the set of data-key strings produced by the plugins
@@ -158,13 +272,26 @@ func producedKeySet(handle plugin.Handle) map[string]bool {
 
 // Define constants for layer execution order. Lower value means earlier execution.
 const (
-	FlowControlLayer    = 0
-	RequestControlLayer = 1
-	SchedulingLayer     = 2
+	// RequestHeaderLayer holds RequestHeaderProcessors, which run after request
+	// assembly and before flow control admission.
+	RequestHeaderLayer = 0
+	FlowControlLayer   = 1
+	// RequestHandlingProducerLayer holds DataProducers in DataProducerPhaseRequestHandling.
+	RequestHandlingProducerLayer = 2
+	// ScreenerLayer holds screeners, which run between the two DataProducer phases.
+	ScreenerLayer       = 3
+	RequestControlLayer = 4
+	SchedulingLayer     = 5
 	DefaultLayer        = -1 // For plugins that don't fit into a known layer
 )
 
-func pluginToLayerExecutionOrder(plugin plugin.Plugin) int {
+func pluginToLayerExecutionOrder(plugin plugin.Plugin, producerPhases map[string]fwkrh.DataProducerPhase) int {
+	// A RequestHeaderProcessor publishes its attributes before flow control,
+	// ahead of any later extension point it also implements.
+	if _, ok := plugin.(fwkrh.RequestHeaderProcessor); ok {
+		return RequestHeaderLayer
+	}
+
 	// Flow control plugins
 	if _, ok := plugin.(fwkfc.FairnessPolicy); ok {
 		return FlowControlLayer
@@ -174,16 +301,24 @@ func pluginToLayerExecutionOrder(plugin plugin.Plugin) int {
 	}
 
 	// Request control plugins
-	if _, ok := plugin.(fwkrc.DataProducer); ok {
+	if _, ok := plugin.(fwkrh.DataProducer); ok {
+		if producerPhases[plugin.TypedName().Name] == fwkrh.DataProducerPhaseRequestHandling {
+			return RequestHandlingProducerLayer
+		}
 		return RequestControlLayer
 	}
-	if _, ok := plugin.(fwkrc.Admitter); ok {
+	// A screener reads data in Screen, ahead of any other request control
+	// extension point it implements.
+	if _, ok := plugin.(fwkrh.Screener); ok {
+		return ScreenerLayer
+	}
+	if _, ok := plugin.(fwkrh.Admitter); ok {
 		return RequestControlLayer
 	}
-	if _, ok := plugin.(fwkrc.PreRequest); ok {
+	if _, ok := plugin.(fwkrh.PreRequest); ok {
 		return RequestControlLayer
 	}
-	if _, ok := plugin.(fwkrc.ResponseHeaderProcessor); ok {
+	if _, ok := plugin.(fwkrh.ResponseHeaderProcessor); ok {
 		return RequestControlLayer
 	}
 
@@ -207,7 +342,8 @@ func pluginToLayerExecutionOrder(plugin plugin.Plugin) int {
 
 // buildDAG builds a dependency graph among data preparation plugins based on their
 // produced and consumed data keys.
-func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]plugin.ConsumerPlugin) (map[string][]string, error) {
+func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]plugin.ConsumerPlugin,
+	producerPhases map[string]fwkrh.DataProducerPhase) (map[string][]string, error) {
 	dag := make(map[string][]string)
 	// Create dependency graph as a DAG.
 	for _, producer := range producers {
@@ -222,15 +358,29 @@ func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]p
 				continue
 			}
 			dependencies := consumer.Consumes()
-			if producer.Produces() != nil && dependencies.Required != nil {
+			if producer.Produces() != nil {
 				for producedKey, producedData := range producer.Produces() {
-					if consumedData, ok := dependencies.Required[producedKey]; ok {
-						// Check types are same.
-						if reflect.TypeOf(producedData) != reflect.TypeOf(consumedData) {
+					consumedData, ok := dependencies.Required[producedKey]
+					if !ok {
+						consumedData, ok = dependencies.Optional[producedKey]
+					}
+					if ok {
+						// Check types are same. A nil witness declares no type, matching the
+						// datalayer Registry, so a consumer that accepts several value types
+						// (e.g. any string kind) can still depend on a typed producer.
+						producedType := plugin.UnwrapDataType(producedData)
+						consumedType := plugin.UnwrapDataType(consumedData)
+						if producedType != nil && consumedType != nil && reflect.TypeOf(producedType) != reflect.TypeOf(consumedType) {
 							return nil, errors.New("data type mismatch between produced and consumed data for key: " + producedKey.String())
 						}
-						if pluginToLayerExecutionOrder(producer) > pluginToLayerExecutionOrder(consumer) {
-							return nil, errors.New("invalid plugin layer execution order: producer " + pName + " needs to be executed before consumer " + cName)
+						producerLayer := pluginToLayerExecutionOrder(producer, producerPhases)
+						consumerLayer := pluginToLayerExecutionOrder(consumer, producerPhases)
+						if producerLayer > consumerLayer {
+							msg := "invalid plugin layer execution order: producer " + pName + " needs to be executed before consumer " + cName
+							if _, ok := producer.(fwkrh.DataProducer); ok && (consumerLayer == RequestHandlingProducerLayer || consumerLayer == ScreenerLayer) {
+								msg += "; run the producer in the " + string(fwkrh.DataProducerPhaseRequestHandling) + " phase"
+							}
+							return nil, errors.New(msg)
 						}
 						// Consumer depends on producer, so add an edge from consumer to producer.
 						dag[cName] = append(dag[cName], pName)
@@ -241,60 +391,4 @@ func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]p
 		}
 	}
 	return dag, nil
-}
-
-// TopologicalSort performs Kahn's Algorithm on a DAG.
-// It returns the sorted order or an error if a cycle is detected.
-func topologicalSort(graph map[string][]string) ([]string, error) {
-	// 1. Initialize in-degree map
-	inDegree := make(map[string]int)
-
-	// Ensure all nodes are present in the inDegree map, even those with no dependencies
-	for u, neighbors := range graph {
-		if _, ok := inDegree[u]; !ok {
-			inDegree[u] = 0
-		}
-		for _, v := range neighbors {
-			inDegree[v]++ // Increment in-degree for the destination node
-		}
-	}
-
-	// 2. Initialize the queue with nodes having 0 in-degree
-	var queue []string
-	for node, degree := range inDegree {
-		if degree == 0 {
-			queue = append(queue, node)
-		}
-	}
-
-	var result []string
-
-	// 3. Process the queue
-	for len(queue) > 0 {
-		// Dequeue
-		u := queue[0]
-		queue = queue[1:]
-
-		result = append(result, u)
-
-		// Decrease in-degree of neighbors
-		if neighbors, ok := graph[u]; ok {
-			for _, v := range neighbors {
-				inDegree[v]--
-				if inDegree[v] == 0 {
-					queue = append(queue, v)
-				}
-			}
-		}
-	}
-
-	// 4. Check for cycles
-	// If the result size != total nodes, there is a cycle
-	if len(result) != len(inDegree) {
-		return nil, errors.New("cycle detected: graph is not a DAG")
-	}
-
-	// Reverse to get the correct order since edges point from consumer to producer
-	slices.Reverse(result)
-	return result, nil
 }

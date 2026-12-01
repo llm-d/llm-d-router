@@ -1,9 +1,28 @@
 # Ignore transient failures on gnu.org (it sometimes refuses connections)
 exclude = [
-  "^https://www.gnu.org/software/make/?$",
+  "^https://www.gnu.org/software/make(/.*)?$",
   "^https://www.envoyproxy.io/",
-  "^https://gateway-api-inference-extension.sigs.k8s.io/guides/serving-multiple-inference-pools-latest/",
-  "^https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/main/site-src/guides/metrics-and-observability.md"
+  "^https://llm-d\\.slack\\.com/",
+  "^https://meet\\.google\\.com/",
+  "^https://docs\\.google\\.com/",
+  "^https://drive\\.google\\.com/",
+  "^https://app\\.fossa\\.com/"
+]
+
+# .github/copilot-instructions.md is a symlink to ../AGENTS.md (as is
+# ./CLAUDE.md). GitHub dereferences the symlink for display so relative
+# links resolve from AGENTS.md at the repo root; lychee reads the raw
+# path and breaks on otherwise-correct links. Skip the duplicate.
+# RELEASE-NOTES.md records the PR that introduced each change, and those links
+# are correct when the notes are assembled from the merged PR bodies at tag
+# time. A merged PR can be deleted afterwards, so a 404 there says nothing
+# about whether the entry is accurate. The file also grows with every release
+# and every entry is a GitHub URL, so re-checking all of them on each markdown
+# change adds an increasing request volume to GitHub from CI, which hits rate
+# limits and 502 responses.
+exclude_path = [
+  ".github/copilot-instructions.md",
+  "RELEASE-NOTES.md",
 ]
 
 # Per-request timeout in seconds. Sized for slow upstream docs sites
@@ -11,16 +30,24 @@ exclude = [
 # spurious timeouts on otherwise-reachable links.
 timeout = 60
 
-# Retry settings. Lychee retries on connection errors and timeouts.
-# Worst-case per dead link with these values:
-#   timeout * (max_retries + 1) + max_retries * retry_wait_time
-#   = 60 * 3 + 2 * 2 = 184s.
+# Retry settings. Lychee 0.24.2 (GHA 2.9.0) retries timeouts and connection reset or
+# abort errors with exponential backoff. It does not retry 5xx responses,
+# so those fail on the first response
+# (https://github.com/lycheeverse/lychee/issues/2319). Worst-case per
+# dead link with these values:
+#   timeout * (max_retries + 1) + retry_wait_time * (2^max_retries - 1)
+#   = 60 * 5 + 5 * 15 = 375s.
 # Lychee runs link checks concurrently (default 128 parallel), so total
 # wall-clock is bounded by the slowest single link, not the sum across
-# all links. Two retries is enough to ride out brief connection resets
-# or 503s without piling extra waits on a truly-dead host.
-max_retries = 2
-retry_wait_time = 2
+# all links. Four retries give slow hosts more time to recover.
+max_retries = 4
+retry_wait_time = 5
 
-# Accept non-200 status codes (429: rate limits)
-accept = [200, 429]
+# Accept non-200 status codes (429: rate limits, 503: transient server-side
+# unavailability). Lychee 0.24.2 does not retry 5xx responses
+# (https://github.com/lycheeverse/lychee/issues/2319), so a single 503 from
+# github.com throttling anonymous bulk requests fails the check. Dead links
+# return 404, which is still rejected. 5xx retry landed upstream in
+# https://github.com/lycheeverse/lychee/pull/2324; once a lychee release
+# past 0.24.2 ships and lychee-action is upgraded to pin it, drop 503 here.
+accept = [200, 429, 503]

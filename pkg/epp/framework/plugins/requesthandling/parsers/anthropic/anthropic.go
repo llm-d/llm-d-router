@@ -1,5 +1,5 @@
 /*
-Copyright 2025 The Kubernetes Authors.
+Copyright 2025 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -17,17 +17,22 @@ limitations under the License.
 package anthropic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	usagecommon "github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 )
 
 const (
@@ -35,15 +40,13 @@ const (
 
 	messagesAPI    = "messages"
 	countTokensAPI = "messages/count_tokens"
-
-	streamingRespPrefix = "data: "
-
-	contentType     = "content-type"
-	eventStreamType = "text/event-stream"
 )
 
 // compile-time type validation
-var _ fwkrh.Parser = &AnthropicParser{}
+var (
+	_ fwkrh.Parser            = &AnthropicParser{}
+	_ fwkrh.ModelNameRewriter = &AnthropicParser{}
+)
 
 type AnthropicParser struct {
 	typedName fwkplugin.TypedName
@@ -64,7 +67,7 @@ func (p *AnthropicParser) TypedName() fwkplugin.TypedName {
 
 func (p *AnthropicParser) Claims() fwkrh.Claims {
 	return fwkrh.Claims{
-		Paths:     []string{messagesAPI, countTokensAPI},
+		Paths:     []string{messagesAPI, countTokensAPI, messagesAPI + "/render"},
 		Protocols: []v1.AppProtocol{v1.AppProtocolH2C, v1.AppProtocolHTTP},
 	}
 }
@@ -80,59 +83,75 @@ func (p *AnthropicParser) WithName(name string) *AnthropicParser {
 
 func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
-
-	// The count_tokens endpoint returns only a token count and gains nothing from
-	// structured parsing or response interception; forward the body unchanged.
-	if strings.HasSuffix(path, "/"+countTokensAPI) {
-		return &fwkrh.ParseResult{
-			Body:                   &fwkrh.InferenceRequestBody{Payload: fwkrh.RawPayload(body)},
-			SkipResponseProcessing: true,
-		}, nil
+	if request.MatchPathSuffix(path, messagesAPI+"/render") {
+		return parserutil.ParseRenderRequest(body)
 	}
 
-	if !strings.HasSuffix(path, "/"+messagesAPI) {
+	countTokens := request.MatchPathSuffix(path, countTokensAPI)
+	if !countTokens && !request.MatchPathSuffix(path, messagesAPI) {
 		return nil, fmt.Errorf("unsupported API endpoint: %s", path)
 	}
 
-	bodyMap := make(map[string]any)
-	if err := json.Unmarshal(body, &bodyMap); err != nil {
+	bodyMap, err := parserutil.UnmarshalEnvelope(body, "system")
+	if err != nil {
 		return nil, fmt.Errorf("error unmarshaling request body: %w", err)
 	}
 
-	var messagesReq fwkrh.MessagesRequest
+	result := &request.InferenceRequestBody{
+		Payload: request.PayloadMap(bodyMap),
+		RawBody: body,
+	}
+	if n, ok := reqcommon.OutputTokenLimit(bodyMap, reqcommon.APITypeMessages); ok {
+		result.MaxOutputTokens = ptr.To(int64(n))
+	}
+	if model, ok := bodyMap["model"].(string); ok {
+		result.Model = model
+	}
+
+	// count_tokens delegates token counting to the server and passes its response
+	// through, so only the envelope is read: Messages stays nil, while the model
+	// still resolves and rewrites.
+	if countTokens {
+		return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: true}, nil
+	}
+
+	var messagesReq request.MessagesRequest
 	if err := json.Unmarshal(body, &messagesReq); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) && typeErr.Field != "" {
+			err = &fwkrh.RequestFieldError{Field: typeErr.Field, Err: err}
+		}
 		return nil, fmt.Errorf("error parsing messages request: %w", err)
 	}
 	if len(messagesReq.Messages) == 0 {
 		return nil, errors.New("invalid messages request: must have at least one message")
 	}
-
-	result := &fwkrh.InferenceRequestBody{
-		Messages:        &messagesReq,
-		Payload:         fwkrh.PayloadMap(bodyMap),
-		MaxOutputTokens: fwkrh.MaxOutputTokensFromPayload(bodyMap, "max_tokens"),
+	result.Messages = &messagesReq
+	stream, err := reqcommon.StreamRequested(bodyMap)
+	if err != nil {
+		return nil, fmt.Errorf("invalid messages stream field: %w", err)
 	}
-	if stream, ok := bodyMap["stream"].(bool); ok && stream {
-		result.Stream = true
-	}
+	result.Stream = stream
 
-	return &fwkrh.ParseResult{Body: result, SkipResponseProcessing: false}, nil
+	return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: false}, nil
+}
+
+// RewriteModelName writes the resolved model into the request payload map.
+func (p *AnthropicParser) RewriteModelName(payload request.MarshalablePayload, model string) (request.MarshalablePayload, error) {
+	m, ok := payload.(request.PayloadMap)
+	if !ok {
+		return payload, nil
+	}
+	m["model"] = model
+	return m, nil
 }
 
 func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers map[string]string, _ bool) (*fwkrh.ParsedResponse, error) {
 	if len(body) == 0 {
 		return nil, nil //nolint:nilnil
 	}
-
-	isStream := false
-	for k, v := range headers {
-		if strings.ToLower(k) == contentType && strings.Contains(strings.ToLower(v), eventStreamType) {
-			isStream = true
-			break
-		}
-	}
-	if isStream {
-		return p.parseStreamResponse(body)
+	if isEventStream(headers) {
+		return parseStreamResponse(body), nil
 	}
 
 	usage, err := extractUsage(body)
@@ -142,59 +161,112 @@ func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers 
 	return &fwkrh.ParsedResponse{Usage: usage}, nil
 }
 
-func extractUsage(responseBytes []byte) (*fwkrh.Usage, error) {
+func isEventStream(headers map[string]string) bool {
+	for k, v := range headers {
+		if !strings.EqualFold(k, reqcommon.HeaderContentType) {
+			continue
+		}
+		mediaType, _, _ := strings.Cut(v, ";")
+		if strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractUsage(responseBytes []byte) (*request.Usage, error) {
 	var responseBody map[string]any
 	if err := json.Unmarshal(responseBytes, &responseBody); err != nil {
 		return nil, err
 	}
 
-	usg, ok := responseBody["usage"].(map[string]any)
+	usg, ok := responseBody[reqcommon.FieldUsage].(map[string]any)
 	if !ok {
 		return nil, nil //nolint:nilnil
 	}
 
-	usage := fwkrh.Usage{}
-	if v, ok := usg["input_tokens"].(float64); ok {
-		usage.PromptTokens = int(v)
-	}
-	if v, ok := usg["output_tokens"].(float64); ok {
-		usage.CompletionTokens = int(v)
-	}
+	var tokens inputTokens
+	tokens.add(usg)
+	var usage request.Usage
+	tokens.apply(&usage)
+	usage.CompletionTokens, _ = usagecommon.Count(usg[reqcommon.FieldOutputTokens])
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-
-	if v, ok := usg["cache_read_input_tokens"].(float64); ok {
-		usage.PromptTokenDetails = &fwkrh.PromptTokenDetails{
-			CachedTokens: int(v),
-		}
-	}
 
 	return &usage, nil
 }
 
+// inputTokens accumulates the three Messages API input counts across the events
+// of one chunk. input_tokens counts only the tokens that were neither read from
+// nor written to the prompt cache, so the prompt the server processed is
+// input_tokens + cache_read_input_tokens + cache_creation_input_tokens.
+//
+// Each bucket is updated only by a positive value so a later event that omits
+// or zeroes a bucket keeps the count an earlier event reported.
+type inputTokens struct {
+	input         int
+	cacheRead     int
+	cacheCreation int
+	hasRead       bool
+}
+
+func (t *inputTokens) add(usg map[string]any) {
+	if input, _ := usagecommon.Count(usg[reqcommon.FieldInputTokens]); input > 0 {
+		t.input = input
+	}
+	if read, ok := usagecommon.Count(usg[reqcommon.FieldCacheReadInputTokens]); ok {
+		t.hasRead = true
+		if read > 0 {
+			t.cacheRead = read
+		}
+	}
+	if creation, _ := usagecommon.Count(usg[reqcommon.FieldCacheCreationInputTokens]); creation > 0 {
+		t.cacheCreation = creation
+	}
+}
+
+func (t inputTokens) apply(usage *request.Usage) {
+	if total := t.input + t.cacheRead + t.cacheCreation; total > 0 {
+		usage.PromptTokens = total
+	}
+	// An explicit zero records a cache miss in PromptTokenDetails. The metrics
+	// layer only records request_cached_tokens when PromptTokenDetails is set,
+	// so dropping the zero leaves the misses out of the histogram and inflates
+	// the reported hit rate.
+	if t.hasRead {
+		usage.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: t.cacheRead}
+	}
+}
+
+// parseStreamResponse reads the usage of one stream chunk. message_start and
+// message_delta often arrive in separate chunks, and message_delta may omit the
+// cache buckets, so the chunk also reports its buckets in DisjointInputTokens
+// for the caller to fold across chunks.
+//
 // Anthropic SSE streaming format:
 //
 //	event: message_start
 //	data: {"type":"message_start","message":{"usage":{"input_tokens":25},...}}
 //
 //	event: message_delta
-//	data: {"type":"message_delta","delta":{...},"usage":{"output_tokens":15}}
+//	data: {"type":"message_delta","delta":{...},"usage":{"input_tokens":30,"output_tokens":15}}
 //
 //	event: message_stop
 //	data: {"type":"message_stop"}
-func (p *AnthropicParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
-	usage := extractUsageStreaming(string(chunk))
-	return &fwkrh.ParsedResponse{Usage: usage}, nil
-}
-
-func extractUsageStreaming(responseText string) *fwkrh.Usage {
-	var result *fwkrh.Usage
-
-	lines := strings.Split(responseText, "\n")
-	for _, line := range lines {
-		if !strings.HasPrefix(line, streamingRespPrefix) {
+func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
+	resp := &fwkrh.ParsedResponse{}
+	var tokens inputTokens
+	completion := 0
+	hasUsage := false
+	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
+		content, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if !ok {
 			continue
 		}
-		content := strings.TrimPrefix(line, streamingRespPrefix)
+		resp.StreamedEvents++
+		// Safe because only message_start/message_delta carry usage, both with a literal "usage" key.
+		if !bytes.Contains(content, []byte(reqcommon.FieldUsage)) {
+			continue
+		}
 
 		var event struct {
 			Type    string `json:"type"`
@@ -203,40 +275,37 @@ func extractUsageStreaming(responseText string) *fwkrh.Usage {
 			} `json:"message"`
 			Usage map[string]any `json:"usage"`
 		}
-		if err := json.Unmarshal([]byte(content), &event); err != nil {
+		if err := json.Unmarshal(content, &event); err != nil {
 			continue
 		}
 
 		switch event.Type {
-		case "message_start":
+		case reqcommon.MessageEventStart:
 			if event.Message.Usage != nil {
-				if result == nil {
-					result = &fwkrh.Usage{}
-				}
-				if v, ok := event.Message.Usage["input_tokens"].(float64); ok {
-					result.PromptTokens = int(v)
-				}
-				if v, ok := event.Message.Usage["cache_read_input_tokens"].(float64); ok {
-					result.PromptTokenDetails = &fwkrh.PromptTokenDetails{
-						CachedTokens: int(v),
-					}
-				}
+				hasUsage = true
+				tokens = inputTokens{}
+				tokens.add(event.Message.Usage)
 			}
-		case "message_delta":
+		case reqcommon.MessageEventDelta:
 			if event.Usage != nil {
-				if result == nil {
-					result = &fwkrh.Usage{}
-				}
-				if v, ok := event.Usage["output_tokens"].(float64); ok {
-					result.CompletionTokens = int(v)
-				}
+				hasUsage = true
+				tokens.add(event.Usage)
+				completion, _ = usagecommon.Count(event.Usage[reqcommon.FieldOutputTokens])
 			}
 		}
 	}
-
-	if result != nil {
-		result.TotalTokens = result.PromptTokens + result.CompletionTokens
+	if !hasUsage {
+		return resp
 	}
 
-	return result
+	usage := &request.Usage{CompletionTokens: completion}
+	tokens.apply(usage)
+	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	resp.Usage = usage
+	resp.DisjointInputTokens = &fwkrh.DisjointInputTokens{
+		Uncached:      tokens.input,
+		CacheRead:     tokens.cacheRead,
+		CacheCreation: tokens.cacheCreation,
+	}
+	return resp
 }

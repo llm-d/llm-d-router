@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -20,34 +21,23 @@ package epp
 import (
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/testing/protocmp"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/apimachinery/pkg/util/yaml"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
-
-	"github.com/llm-d/llm-d-router/apix/v1alpha2"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
-	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
-	integration "github.com/llm-d/llm-d-router/test/integration"
+	fwkepp "github.com/llm-d/llm-d-router/test/framework/epp"
+	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
 )
 
 const (
@@ -59,79 +49,24 @@ const (
 	inferenceObjectiveWithPriority4 = "inference-objective-with-priority-4"
 )
 
-// repoRootPath is the on-disk path to this repository. Hermetic tests use local
-// llm-d CRDs and fixtures so API group migrations are exercised before CI.
-var repoRootPath string
-
-func TestMain(m *testing.M) {
-	ctrl.SetLogger(logger)
-
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		panic("failed to locate hermetic test source file")
-	}
-	repoRootPath = filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
-
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}",
-		"sigs.k8s.io/gateway-api-inference-extension").Output()
-	if err != nil {
-		panic(fmt.Sprintf("failed to locate gateway-api-inference-extension module: %v", err))
-	}
-	gaieModulePath := strings.TrimSpace(string(out))
-	crdPaths := []string{
-		filepath.Join(gaieModulePath, "config", "crd", "bases"),
-		filepath.Join(repoRootPath, "config", "crd", "bases"),
-	}
-
-	// 1. EnvTest Setup (API Server + Etcd)
-	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     crdPaths,
-		ErrorIfCRDPathMissing: true,
-	}
-	cfg, err := testEnv.Start()
-	if err != nil {
-		panic(fmt.Sprintf("failed to start test environment: %v", err))
-	}
-
-	// 2. Client & Scheme Registration
-	utilruntime.Must(clientgoscheme.AddToScheme(testScheme))
-	utilruntime.Must(v1alpha2.Install(testScheme))
-	utilruntime.Must(v1.Install(testScheme))
-	k8sClient, err = client.New(cfg, client.Options{Scheme: testScheme})
-	if err != nil {
-		panic(err)
-	}
-
-	// 3. Global Metric Registration
-	// Necessary because we cannot parallelize tests using the global registry.
-	metrics.Register()
-
-	// 4. Pre-parse Base Resources
-	// We load the YAML once here to avoid unnecessary I/O in every test case.
-	baseResources = loadBaseResources()
-
-	code := m.Run()
-
-	_ = testEnv.Stop()
-	os.Exit(code)
-}
+func TestMain(m *testing.M) { os.Exit(eppharness.Run(m)) }
 
 func TestFullDuplexStreamed_KubeInferenceObjectiveRequest(t *testing.T) {
 	// executionModes defines the permutations of EPP deployment modes to test.
 	executionModes := []struct {
 		name               string
-		mode               runMode
-		standaloneStrategy standaloneStrategy
+		mode               eppharness.RunMode
+		standaloneStrategy eppharness.StandaloneStrategy
 	}{
-		{name: "Standard", mode: modeStandard},
-		{name: "Standalone-NoCRD", mode: modeStandalone, standaloneStrategy: strategyNoCRD},
-		{name: "Standalone-WithCRD", mode: modeStandalone, standaloneStrategy: strategyWithCRD},
+		{name: "Standard", mode: eppharness.ModeStandard},
+		{name: "Standalone-NoCRD", mode: eppharness.ModeStandalone, standaloneStrategy: eppharness.StrategyNoCRD},
+		{name: "Standalone-WithCRD", mode: eppharness.ModeStandalone, standaloneStrategy: eppharness.StrategyWithCRD},
 	}
 
 	for _, executionMode := range executionModes {
 		t.Run(executionMode.name, func(t *testing.T) {
 			// Determine if we are running in the standalone mode without CRDs
-			isNoCRD := executionMode.mode == modeStandalone && executionMode.standaloneStrategy == strategyNoCRD
+			isNoCRD := executionMode.mode == eppharness.ModeStandalone && executionMode.standaloneStrategy == eppharness.StrategyNoCRD
 
 			// Helper function to override priority to 0 when in NoCRD mode
 			prio := func(p int) int {
@@ -144,27 +79,28 @@ func TestFullDuplexStreamed_KubeInferenceObjectiveRequest(t *testing.T) {
 			hermeticTests := []testCase{
 				{
 					name:     "select lora despite higher kv cache (affinity)",
-					requests: integration.ReqLLM(logger, "test3", modelSQLLora, modelSQLLoraTarget),
-					pods: []PodState{
-						P(0, 10, 0.2, "foo", "bar"),
-						P(1, 10, 0.4, "foo", modelSQLLoraTarget), // Winner (Affinity overrides KV)
-						P(2, 10, 0.3, "foo"),
+					requests: fwkepp.ReqLLM(eppharness.Logger(), "test3", modelSQLLora, modelSQLLoraTarget),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 10, 0.2, "foo", "bar"),
+						eppharness.P(1, 10, 0.4, "foo", modelSQLLoraTarget), // Winner (Affinity overrides KV)
+						eppharness.P(2, 10, 0.3, "foo"),
 					},
-					wantResponses: ExpectRouteTo("192.168.1.2:8000", modelSQLLoraTarget, "test3"),
+					wantResponses: ExpectRouteTo("192.168.1.2:8000", modelSQLLoraTarget, "test3", prio(2)),
 					wantMetrics: map[string]string{
-						"inference_objective_request_total": cleanMetric(metricReqTotal(modelSQLLora, modelSQLLoraTarget, prio(2))),
+						"llm_d_epp_request_total": eppharness.CleanMetric(eppharness.MetricReqTotal(modelSQLLora, modelSQLLoraTarget, prio(2))),
 					},
 				},
 				{
 					name: "passthrough parser success",
 					configText: `
-apiVersion: inference.networking.x-k8s.io/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - type: queue-scorer
   - type: kv-cache-utilization-scorer
   - type: passthrough-parser
   - type: mock-metrics-source
+  - type: core-metrics-extractor
 schedulingProfiles:
   - name: default
     plugins:
@@ -174,10 +110,11 @@ requestHandler:
   parsers:
   - pluginRef: passthrough-parser
 dataLayer:
+  injectDefaults: false
   sources:
   - pluginRef: mock-metrics-source
 `,
-					requests: integration.ReqRaw(
+					requests: fwkepp.ReqRaw(
 						map[string]string{
 							"hi":                         "mom",
 							reqcommon.RequestIDHeaderKey: "test-request-id",
@@ -185,49 +122,49 @@ dataLayer:
 						},
 						"passthrough-parser",
 					),
-					pods: []PodState{
-						P(0, 3, 0.2),
-						P(1, 0, 0.1), // Winner
-						P(2, 10, 0.2),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 3, 0.2),
+						eppharness.P(1, 0, 0.1), // Winner
+						eppharness.P(2, 10, 0.2),
 					},
 					wantResponses: ExpectPassthroughRouteTo("192.168.1.2:8000", []byte("passthrough-parser")),
 					wantMetrics: map[string]string{
-						"inference_objective_request_total": cleanMetric(metricReqTotal("", "", prio(2))),
-						"inference_pool_ready_pods":         cleanMetric(metricReadyPods(3)),
+						"llm_d_epp_request_total":   eppharness.CleanMetric(eppharness.MetricReqTotal("", "", prio(2))),
+						"llm_d_epp_ready_endpoints": eppharness.CleanMetric(eppharness.MetricReadyPods(3)),
 					},
 				},
 				{
 					name:     "do not shed requests by default",
-					requests: integration.ReqLLM(logger, "test4", modelSQLLora, modelSQLLoraTarget),
-					pods: []PodState{
-						P(0, 6, 0.2, "foo", "bar", modelSQLLoraTarget), // Winner (Lowest saturated)
-						P(1, 0, 0.85, "foo"),
-						P(2, 10, 0.9, "foo"),
+					requests: fwkepp.ReqLLM(eppharness.Logger(), "test4", modelSQLLora, modelSQLLoraTarget),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 6, 0.2, "foo", "bar", modelSQLLoraTarget), // Winner (Lowest saturated)
+						eppharness.P(1, 0, 0.85, "foo"),
+						eppharness.P(2, 10, 0.9, "foo"),
 					},
-					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelSQLLoraTarget, "test4"),
+					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelSQLLoraTarget, "test4", prio(2)),
 					wantMetrics: map[string]string{
-						"inference_objective_request_total": cleanMetric(metricReqTotal(modelSQLLora, modelSQLLoraTarget, prio(2))),
+						"llm_d_epp_request_total": eppharness.CleanMetric(eppharness.MetricReqTotal(modelSQLLora, modelSQLLoraTarget, prio(2))),
 					},
 				},
 
 				// --- Error Handling & Edge Cases ----
 				{
 					name: "invalid json body",
-					requests: integration.ReqRaw(
+					requests: fwkepp.ReqRaw(
 						map[string]string{"hi": "mom"},
 						"no healthy upstream",
 					),
-					pods: []PodState{
-						P(0, 0, 0.2, "foo", "bar"),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 0, 0.2, "foo", "bar"),
 					},
 					wantResponses: ExpectReject(
 						envoyTypePb.StatusCode_BadRequest,
-						"inference error: BadRequest - error unmarshaling request bodyMap: invalid character 'o' in literal null (expecting 'u')",
+						"error extracting request body: invalid character 'o' in literal null (expecting 'u')",
 					),
 				},
 				{
 					name: "split body across chunks",
-					requests: integration.ReqRaw(
+					requests: fwkepp.ReqRaw(
 						map[string]string{
 							"hi":                         "mom",
 							metadata.ObjectiveKey:        modelSheddable,
@@ -237,30 +174,69 @@ dataLayer:
 						`{"max_tokens":100,"model":"sql-lo`,
 						`ra-sheddable","prompt":"test6","temperature":0}`,
 					),
-					pods: []PodState{
-						P(0, 4, 0.2, "foo", "bar", modelSheddableTarget),
-						P(1, 4, 0.85, "foo", modelSheddableTarget),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 4, 0.2, "foo", "bar", modelSheddableTarget),
+						eppharness.P(1, 4, 0.85, "foo", modelSheddableTarget),
 					},
-					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelSheddableTarget, "test6"),
+					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelSheddableTarget, "test6", prio(0)),
 					wantMetrics: map[string]string{
-						"inference_objective_request_total": cleanMetric(metricReqTotal(modelSheddable, modelSheddableTarget, prio(0))),
+						"llm_d_epp_request_total": eppharness.CleanMetric(eppharness.MetricReqTotal(modelSheddable, modelSheddableTarget, prio(0))),
 					},
 				},
 				{
-					name:     "no backend pods available",
-					requests: integration.ReqHeaderOnly(map[string]string{"content-type": "application/json"}),
-					pods:     nil,
-					wantResponses: ExpectReject(envoyTypePb.StatusCode_InternalServerError,
-						"inference error: Internal - no pods available in datastore"),
+					name: "images edits: multipart body split across chunks, routed unchanged",
+					requests: fwkepp.ReqRaw(
+						map[string]string{
+							":path":                      "/v1/images/edits",
+							"content-type":               "multipart/form-data; boundary=" + imagesEditsBoundary,
+							reqcommon.RequestIDHeaderKey: "test-request-id",
+						},
+						imagesEditsBody[:40],
+						imagesEditsBody[40:],
+					),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 3, 0.2),
+						eppharness.P(1, 0, 0.1), // Winner (Low Queue, Low KV)
+						eppharness.P(2, 10, 0.2),
+					},
+					wantResponses: expectImagesEditsRouteTo("192.168.1.2:8000"),
+				},
+				{
+					name: "images edits: non-multipart content-type rejected",
+					requests: fwkepp.ReqRaw(
+						map[string]string{
+							":path":        "/v1/images/edits",
+							"content-type": "application/json",
+						},
+						`{"model":"my-model","prompt":"edit"}`,
+					),
+					wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
+						"images edits request must have a multipart/form-data content-type"),
+				},
+				{
+					name:               "no backend pods available",
+					requests:           fwkepp.ReqHeaderOnly(map[string]string{"content-type": "application/json"}),
+					pods:               nil,
+					wantResponses:      ExpectRejectNoEndpoints(),
+					ignoreErrorMessage: true,
 				},
 				{
 					name: "request missing model field",
-					requests: integration.ReqRaw(
+					requests: fwkepp.ReqRaw(
 						map[string]string{"content-type": "application/json"},
 						`{"prompt":"hello world"}`,
 					),
 					wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-						"inference error: BadRequest - model not found in request body"),
+						"model not found in request body"),
+				},
+				{
+					name: "messages API rejection uses the Anthropic envelope",
+					requests: fwkepp.ReqRaw(
+						map[string]string{":path": "/v1/messages", "content-type": "application/json"},
+						`{"model":"my-model","max_tokens":8}`,
+					),
+					wantResponses: ExpectRejectAnthropic(envoyTypePb.StatusCode_BadRequest,
+						"no parser registered matching path suffix for: /v1/messages"),
 				},
 
 				// --- Subsetting & Metadata ---
@@ -269,38 +245,38 @@ dataLayer:
 					// Only pods in the subset list are eligible.
 					requests: ReqSubset("test2", modelSQLLora, modelSQLLoraTarget,
 						"192.168.1.1:8000", "192.168.1.2:8000", "192.168.1.3:8000"),
-					pods: []PodState{
-						P(0, 0, 0.2, "foo"),
-						P(1, 0, 0.1, "foo", modelSQLLoraTarget), // Winner (Low Queue + Matches Subset)
-						P(2, 10, 0.2, "foo"),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 0, 0.2, "foo"),
+						eppharness.P(1, 0, 0.1, "foo", modelSQLLoraTarget), // Winner (Low Queue + Matches Subset)
+						eppharness.P(2, 10, 0.2, "foo"),
 					},
-					wantResponses: ExpectRouteTo("192.168.1.2:8000", modelSQLLoraTarget, "test2"),
+					wantResponses: ExpectRouteTo("192.168.1.2:8000", modelSQLLoraTarget, "test2", prio(2)),
 				},
 				{
 					name:     "subsetting: partial match",
 					requests: ReqSubset("test2", modelSQLLora, modelSQLLoraTarget, "192.168.1.3:8000"),
-					pods: []PodState{
-						P(0, 0, 0.2, "foo"),
-						P(1, 0, 0.1, "foo", modelSQLLoraTarget),
-						P(2, 10, 0.2, "foo"), // Winner (Matches Subset, despite load)
+					pods: []eppharness.PodState{
+						eppharness.P(0, 0, 0.2, "foo"),
+						eppharness.P(1, 0, 0.1, "foo", modelSQLLoraTarget),
+						eppharness.P(2, 10, 0.2, "foo"), // Winner (Matches Subset, despite load)
 					},
-					wantResponses: ExpectRouteTo("192.168.1.3:8000", modelSQLLoraTarget, "test2"),
+					wantResponses: ExpectRouteTo("192.168.1.3:8000", modelSQLLoraTarget, "test2", prio(2)),
 				},
 				{
 					name:     "subsetting: no pods match",
 					requests: ReqSubset("test2", modelSQLLora, modelSQLLoraTarget, "192.168.1.99:8000"),
-					pods: []PodState{
-						P(0, 0, 0.2, "foo"),
-						P(1, 0, 0.1, "foo", modelSQLLoraTarget),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 0, 0.2, "foo"),
+						eppharness.P(1, 0, 0.1, "foo", modelSQLLoraTarget),
 					},
-					wantResponses: ExpectReject(envoyTypePb.StatusCode_ServiceUnavailable,
-						"inference error: ServiceUnavailable - failed to find endpoint candidates for serving the request"),
+					wantResponses:      ExpectRejectNoEndpoints(),
+					ignoreErrorMessage: true,
 				},
 
 				// --- Request Modification (Passthrough & Rewrite) ---
 				{
 					name: "passthrough: model not in objectives",
-					requests: integration.ReqRaw(
+					requests: fwkepp.ReqRaw(
 						map[string]string{
 							"hi":                         "mom",
 							metadata.ObjectiveKey:        modelDirect,
@@ -310,34 +286,46 @@ dataLayer:
 						`{"max_tokens":100,"model":"direct-`,
 						`model","prompt":"test6","temperature":0}`,
 					),
-					pods: []PodState{
-						P(0, 4, 0.2, "foo", "bar", modelSheddableTarget),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 4, 0.2, "foo", "bar", modelSheddableTarget),
 					},
-					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelDirect, "test6"),
+					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelDirect, "test6", prio(2)),
 					wantMetrics: map[string]string{
-						"inference_objective_request_total": cleanMetric(metricReqTotal(modelDirect, modelDirect, prio(2))),
+						"llm_d_epp_request_total": eppharness.CleanMetric(eppharness.MetricReqTotal(modelDirect, modelDirect, prio(2))),
 					},
 				},
 				{
 					name:     "rewrite request model",
-					requests: integration.ReqLLM(logger, "test-rewrite", modelToBeWritten, modelToBeWritten),
-					pods: []PodState{
-						P(0, 0, 0.1, "foo", modelAfterRewrite),
+					requests: fwkepp.ReqLLM(eppharness.Logger(), "test-rewrite", modelToBeWritten, modelToBeWritten),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 0, 0.1, "foo", modelAfterRewrite),
 					},
-					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelAfterRewrite, "test-rewrite"),
+					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelAfterRewrite, "test-rewrite", prio(0)),
 					wantMetrics: map[string]string{
-						"inference_objective_request_total": cleanMetric(metricReqTotal(modelToBeWritten, modelAfterRewrite, prio(0))),
+						"llm_d_epp_request_total": eppharness.CleanMetric(eppharness.MetricReqTotal(modelToBeWritten, modelAfterRewrite, prio(0))),
 					},
 					requiresCRDs: true,
 				},
 				{
 					name: "protocol: simple GET (header only)",
-					requests: integration.ReqHeaderOnly(map[string]string{
+					requests: fwkepp.ReqHeaderOnly(map[string]string{
 						"content-type": "text/event-stream",
 						"status":       "200",
 					}),
-					pods:          []PodState{P(0, 0, 0, "foo")},
+					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
 					wantResponses: nil,
+				},
+				{
+					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
+					name: "protocol: websocket upgrade routed at header time",
+					requests: fwkepp.ReqRaw(map[string]string{
+						":method":                    "GET",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+						"connection":                 "Upgrade",
+						"upgrade":                    "websocket",
+					}),
+					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
+					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000"),
 				},
 
 				// --- Response Processing (Buffering & Streaming) ---
@@ -348,7 +336,7 @@ dataLayer:
 						`{"max_tokens":100,"model":"sql-lo`,
 						`ra-sheddable","prompt":"test6","temperature":0}`,
 					),
-					pods: []PodState{P(0, 4, 0.2, modelSheddableTarget)},
+					pods: []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					wantResponses: ExpectBufferResp(
 						fmt.Sprintf(`{"max_tokens":100,"model":%q,"prompt":"test6","temperature":0}`, modelSheddable),
 						"application/json"),
@@ -359,7 +347,7 @@ dataLayer:
 						map[string]string{"content-type": "application/json"},
 						"no healthy upstream",
 					),
-					pods:          []PodState{P(0, 4, 0.2, modelSheddableTarget)},
+					pods:          []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					wantResponses: ExpectBufferResp("no healthy upstream", "application/json"),
 				},
 				{
@@ -369,7 +357,7 @@ dataLayer:
 						`{"max_tokens":100,"model":"sql-lora-sheddable","prompt":"test6","temperature":0}`,
 						"",
 					),
-					pods: []PodState{P(0, 4, 0.2, modelSheddableTarget)},
+					pods: []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					wantResponses: ExpectBufferResp(
 						fmt.Sprintf(`{"max_tokens":100,"model":%q,"prompt":"test6","temperature":0}`, modelSheddable),
 						"application/json"),
@@ -384,7 +372,7 @@ dataLayer:
 						`data: {"usage":{"prompt_tokens":7,"total_tokens":17,"completion_tokens":10}}`+"\n"+`data: [DONE]`,
 						"", // EndOfStream
 					),
-					pods:         []PodState{P(0, 4, 0.2, modelSheddableTarget)},
+					pods:         []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					waitForModel: modelSheddable,
 					wantResponses: ExpectStreamResp(
 						`data: {}`,
@@ -392,34 +380,7 @@ dataLayer:
 						"",
 					),
 					// Labels are empty because we skipped the Request phase.
-					wantMetrics: map[string]string{
-						"inference_objective_input_tokens": cleanMetric(`
-              # HELP inference_objective_input_tokens [ALPHA] [Deprecated: Use llm_d_epp_request_input_tokens] Inference objective input token count distribution for requests in each model.
-              # TYPE inference_objective_input_tokens histogram
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="1"} 0
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="8"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="16"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="32"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="64"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="128"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="256"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="512"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="1024"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="2048"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="4096"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="8192"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="16384"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="32778"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="65536"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="131072"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="262144"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="524288"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="1.048576e+06"} 1
-              inference_objective_input_tokens_bucket{model_name="",target_model_name="",le="+Inf"} 1
-              inference_objective_input_tokens_sum{model_name="",target_model_name=""} 7
-              inference_objective_input_tokens_count{model_name="",target_model_name=""} 1
-              `),
-					},
+					wantMetrics: map[string]string{},
 				},
 			}
 			tests := append(commonTestCases(prio), hermeticTests...)
@@ -432,26 +393,26 @@ dataLayer:
 
 					ctx := t.Context()
 
-					var h *TestHarness
-					var harnessOpts []HarnessOption
+					var h *eppharness.TestHarness
+					var harnessOpts []eppharness.HarnessOption
 
 					if len(tc.wantSpans) > 0 {
-						harnessOpts = append(harnessOpts, WithTracing())
+						harnessOpts = append(harnessOpts, eppharness.WithTracing())
 					}
 
-					if executionMode.mode == modeStandalone {
-						harnessOpts = append(harnessOpts, WithStandaloneMode(executionMode.standaloneStrategy))
+					if executionMode.mode == eppharness.ModeStandalone {
+						harnessOpts = append(harnessOpts, eppharness.WithStandaloneMode(executionMode.standaloneStrategy))
 					} else {
-						harnessOpts = append(harnessOpts, WithStandardMode())
+						harnessOpts = append(harnessOpts, eppharness.WithStandardMode())
 					}
 
 					if tc.configText != "" {
-						harnessOpts = append(harnessOpts, WithConfigText(tc.configText))
+						harnessOpts = append(harnessOpts, eppharness.WithConfigText(tc.configText))
 					}
 
-					h = NewTestHarness(ctx, t, harnessOpts...)
+					h = eppharness.NewTestHarness(ctx, t, harnessOpts...)
 
-					if executionMode.mode == modeStandard || executionMode.standaloneStrategy == strategyWithCRD {
+					if executionMode.mode == eppharness.ModeStandard || executionMode.standaloneStrategy == eppharness.StrategyWithCRD {
 						h = h.WithBaseResources()
 					}
 
@@ -467,14 +428,24 @@ dataLayer:
 						h.WaitForReadyPodsMetric(len(tc.pods))
 					}
 
-					responses, err := integration.StreamedRequest(t, h.Client, tc.requests, len(tc.wantResponses))
+					responses, err := fwkepp.StreamedRequest(t, h.Client, tc.requests, len(tc.wantResponses))
 					require.NoError(t, err)
+
+					if len(tc.wantSpans) > 0 {
+						setHeaders := responses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders()
+						require.NotEmpty(t, headerValue(setHeaders, "traceparent"), "expected traceparent when tracing is enabled")
+						require.NotEmpty(t, headerValue(setHeaders, tracing.FairnessIDHandoffHeader), "expected the attribution handoff on a sampled trace")
+						removeW3CTraceContextHeaders(responses)
+						asUntracedAttributionHandoff(responses[0])
+					}
 
 					if diff := cmp.Diff(tc.wantResponses, responses,
 						protocmp.Transform(),
 						protocmp.SortRepeated(func(a, b *configPb.HeaderValueOption) bool {
 							return a.GetHeader().GetKey() < b.GetHeader().GetKey()
 						}),
+						protocmp.SortRepeated(func(a, b string) bool { return a < b }),
+						errorBodyOption(tc.ignoreErrorMessage),
 					); diff != "" {
 						t.Errorf("Response mismatch (-want +got): %v", diff)
 					}
@@ -507,25 +478,106 @@ dataLayer:
 	}
 }
 
-// loadBaseResources parses the YAML manifest once at startup.
-func loadBaseResources() []*unstructured.Unstructured {
-	path := filepath.Join(repoRootPath, "test", "testdata", "inferencepool-with-model-hermetic.yaml")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		panic(fmt.Sprintf("failed to read manifest %s: %v", path, err))
-	}
+const imagesEditsBoundary = "imagesEditsBoundary"
 
-	var objs []*unstructured.Unstructured
-	decoder := yaml.NewYAMLOrJSONDecoder(strings.NewReader(string(data)), 4096)
-	for {
-		u := &unstructured.Unstructured{}
-		if err := decoder.Decode(u); err != nil {
-			if err.Error() == "EOF" {
-				break
+// imagesEditsBody is a multipart /v1/images/edits request carrying form fields and a file part.
+var imagesEditsBody = strings.Join([]string{
+	"--" + imagesEditsBoundary,
+	`Content-Disposition: form-data; name="model"`,
+	"",
+	modelMyModel,
+	"--" + imagesEditsBoundary,
+	`Content-Disposition: form-data; name="prompt"`,
+	"",
+	"make the sky blue",
+	"--" + imagesEditsBoundary,
+	`Content-Disposition: form-data; name="image"; filename="cat.png"`,
+	"Content-Type: image/png",
+	"",
+	"raw-png-bytes",
+	"--" + imagesEditsBoundary + "--",
+	"",
+}, "\r\n")
+
+// expectImagesEditsRouteTo asserts the multipart request is routed to endpoint with its body
+// forwarded unchanged: multipart payloads are raw bytes, so no model rewrite is applied.
+func expectImagesEditsRouteTo(endpoint string) []*extProcPb.ProcessingResponse {
+	return fwkepp.NewRequestBufferedResponse(
+		endpoint,
+		[]byte(imagesEditsBody),
+		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+			Key: ":path", RawValue: []byte("/v1/images/edits"),
+		}},
+		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+			Key: "content-type", RawValue: []byte("multipart/form-data; boundary=" + imagesEditsBoundary),
+		}},
+		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+			Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
+		}},
+	)
+}
+
+// removeW3CTraceContextHeaders rewrites traced responses into the untraced shape
+// the shared expectations use, where EPP removes the trace headers instead of
+// setting them.
+func removeW3CTraceContextHeaders(responses []*extProcPb.ProcessingResponse) {
+	for _, resp := range responses {
+		if mutation := resp.GetRequestHeaders().GetResponse().GetHeaderMutation(); mutation != nil {
+			for _, h := range mutation.GetSetHeaders() {
+				if isW3CTraceContextHeader(h.GetHeader().GetKey()) {
+					mutation.RemoveHeaders = append(mutation.RemoveHeaders, h.GetHeader().GetKey())
+				}
 			}
-			panic(fmt.Sprintf("failed to decode YAML: %v", err))
+			mutation.SetHeaders = filterOutW3CTraceContextHeaders(mutation.GetSetHeaders())
 		}
-		objs = append(objs, u)
+		if mutation := resp.GetResponseHeaders().GetResponse().GetHeaderMutation(); mutation != nil {
+			mutation.SetHeaders = filterOutW3CTraceContextHeaders(mutation.GetSetHeaders())
+		}
+		if mutation := resp.GetImmediateResponse().GetHeaders(); mutation != nil {
+			mutation.SetHeaders = filterOutW3CTraceContextHeaders(mutation.GetSetHeaders())
+		}
 	}
-	return objs
+}
+
+// asUntracedAttributionHandoff rewrites a sampled response's attribution handoff into
+// the untraced shape the shared expectations use: removed rather than set. The
+// handoff values are asserted in TestTraceContextDownstreamPropagation.
+func asUntracedAttributionHandoff(resp *extProcPb.ProcessingResponse) {
+	mutation := resp.GetRequestHeaders().GetResponse().GetHeaderMutation()
+	if mutation == nil {
+		return
+	}
+	kept := make([]*configPb.HeaderValueOption, 0, len(mutation.GetSetHeaders()))
+	for _, h := range mutation.GetSetHeaders() {
+		switch h.GetHeader().GetKey() {
+		case tracing.FairnessIDHandoffHeader, tracing.FairnessSourceHandoffHeader:
+		default:
+			kept = append(kept, h)
+		}
+	}
+	mutation.SetHeaders = kept
+	mutation.RemoveHeaders = append(mutation.RemoveHeaders, tracing.FairnessIDHandoffHeader, tracing.FairnessSourceHandoffHeader)
+}
+
+func filterOutW3CTraceContextHeaders(headers []*configPb.HeaderValueOption) []*configPb.HeaderValueOption {
+	if len(headers) == 0 {
+		return headers
+	}
+	filtered := make([]*configPb.HeaderValueOption, 0, len(headers))
+	for _, h := range headers {
+		if isW3CTraceContextHeader(h.GetHeader().GetKey()) {
+			continue
+		}
+		filtered = append(filtered, h)
+	}
+	return filtered
+}
+
+func isW3CTraceContextHeader(key string) bool {
+	switch strings.ToLower(key) {
+	case "traceparent", "tracestate", "baggage":
+		return true
+	default:
+		return false
+	}
 }

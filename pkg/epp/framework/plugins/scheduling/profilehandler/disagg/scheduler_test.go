@@ -1,8 +1,26 @@
+/*
+Copyright 2025 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package disagg_test
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/testr"
 	"github.com/google/go-cmp/cmp"
@@ -12,8 +30,12 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log" // Import config for thresholds
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
@@ -37,39 +59,40 @@ const (
 // completionsBody builds a completions request body whose tokenized prompt carries
 // len(prompt)/averageCharactersPerToken token IDs, which the decider reads as
 // the input token count.
-func completionsBody(prompt string) *fwkrh.InferenceRequestBody {
-	return &fwkrh.InferenceRequestBody{
-		Completions:     &fwkrh.CompletionsRequest{Prompt: fwkrh.Prompt{Raw: prompt}},
-		TokenizedPrompt: &fwkrh.TokenizedPrompt{PerPromptTokens: [][]uint32{make([]uint32, len(prompt)/averageCharactersPerToken)}},
+func completionsBody(prompt string) *fwkrequest.InferenceRequestBody {
+	return &fwkrequest.InferenceRequestBody{
+		Completions:      &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: prompt}},
+		TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, len(prompt)/averageCharactersPerToken)}}},
 	}
 }
 
 // Tests the scheduler expected behavior.
 func TestPDSchedule(t *testing.T) {
+	scrapedAt := time.Now()
 	endpoint1 := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{
-			NamespacedName: k8stypes.NamespacedName{Name: "endpoint1"},
-			Address:        "1.2.3.4",
-			Labels:         map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
+			ID:      k8stypes.NamespacedName{Name: "endpoint1"},
+			Address: "1.2.3.4",
+			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0},
+		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
 		fwkdl.NewAttributes(),
 	)
 	endpoint2 := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{
-			NamespacedName: k8stypes.NamespacedName{Name: "endpoint2"},
-			Address:        "5.6.7.8",
-			Labels:         map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
+			ID:      k8stypes.NamespacedName{Name: "endpoint2"},
+			Address: "5.6.7.8",
+			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0},
+		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
 		fwkdl.NewAttributes(),
 	)
 	noRoleEndpoint1 := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{
-			NamespacedName: k8stypes.NamespacedName{Name: "noRoleEndpoint1"},
-			Address:        "1.1.1.1",
+			ID:      k8stypes.NamespacedName{Name: "noRoleEndpoint1"},
+			Address: "1.1.1.1",
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 2},
+		&fwkdl.Metrics{WaitingQueueSize: 2, UpdateTime: scrapedAt},
 		fwkdl.NewAttributes(),
 	)
 
@@ -92,6 +115,7 @@ func TestPDSchedule(t *testing.T) {
 		},
 
 		PrimaryProfileName: decode,
+		PrefillProfileName: prefill,
 	}
 
 	decodeResult := &fwksched.SchedulingResult{
@@ -105,6 +129,7 @@ func TestPDSchedule(t *testing.T) {
 			},
 		},
 		PrimaryProfileName: decode,
+		PrefillProfileName: prefill,
 	}
 
 	tests := []struct {
@@ -126,14 +151,40 @@ func TestPDSchedule(t *testing.T) {
 			err:   true,
 		},
 		{
-			name: "one decode endpoint, long prompt",
+			name: "one decode endpoint, long prompt, no prefill endpoint available",
 			req: &fwksched.InferenceRequest{
 				RequestID:   uuid.NewString(),
 				TargetModel: "critical",
 				Body:        completionsBody("12345678901"),
 			},
-			// endpoint2 will be picked because it is the only endpoint with Decode role
+			// The long, uncached prompt makes the decider pick the prefill profile,
+			// but no Prefill-role endpoint is present: the request must fail rather
+			// than silently complete decode-only.
+			input: []fwksched.Endpoint{endpoint2},
+			err:   true,
+		},
+		{
+			name: "one decode endpoint, long prompt, embeddings path, no prefill endpoint available",
+			req: &fwksched.InferenceRequest{
+				RequestID:   uuid.NewString(),
+				TargetModel: "critical",
+				Body:        completionsBody("12345678901"),
+				Headers:     map[string]string{":path": reqcommon.PathEmbeddings},
+			},
+			// The sidecar has no P/D route for embeddings, so the request
+			// completes decode-only instead of failing for a missing prefill pod.
 			input:   []fwksched.Endpoint{endpoint2},
+			wantRes: decodeResult,
+		},
+		{
+			name: "1P1D - long prompt, embeddings path",
+			req: &fwksched.InferenceRequest{
+				RequestID:   uuid.NewString(),
+				TargetModel: "critical",
+				Body:        completionsBody("12345678906"),
+				Headers:     map[string]string{":path": reqcommon.PathEmbeddings},
+			},
+			input:   []fwksched.Endpoint{endpoint1, endpoint2},
 			wantRes: decodeResult,
 		},
 		{
@@ -198,6 +249,7 @@ func TestPDSchedule(t *testing.T) {
 					},
 				},
 				PrimaryProfileName: decode,
+				PrefillProfileName: prefill,
 			},
 		},
 		{
@@ -224,6 +276,7 @@ func TestPDSchedule(t *testing.T) {
 			//  initialize scheduler with config
 			prefixScorer, err := prefix.New(ctx, prefix.PrefixCacheScorerPluginType, "")
 			assert.NoError(t, err, "Prefix plugin creation returned unexpected error")
+			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{prefixScorer})
 
 			prefillSchedulerProfile := scheduling.NewSchedulerProfile().
 				WithFilters(bylabel.NewPrefillRole()).
@@ -252,32 +305,128 @@ func TestPDSchedule(t *testing.T) {
 
 			inputTokens := len(test.req.Body.Completions.Prompt.Raw) / averageCharactersPerToken
 			for _, pod := range test.input {
-				pod.Put(attrprefix.PrefixCacheMatchInfoDataKey.String(), attrprefix.NewPrefixCacheMatchInfo(0, inputTokens, 1))
+				pod.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(0, inputTokens, 1))
 			}
 			got, err := scheduler.Schedule(ctx, test.req, test.input)
 
 			if test.err != (err != nil) {
 				t.Errorf("Unexpected error, got %v, want %v", err, test.err)
 			}
+			if test.err {
+				var typedErr errcommon.Error
+				if !errors.As(err, &typedErr) {
+					t.Fatalf("Schedule error is not an errcommon.Error: %v", err)
+				}
+				assert.Equal(t, errcommon.ServiceUnavailable, typedErr.Code)
+				assert.Equal(t, string(errcommon.RequestDroppedReasonNoEndpoints), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+			}
 
-			if diff := cmp.Diff(test.wantRes, got, cmpopts.IgnoreUnexported(fwkdl.Attributes{}), cmpopts.IgnoreFields(fwksched.ScoredEndpoint{}, "Score")); diff != "" {
+			if diff := cmp.Diff(test.wantRes, got, cmpopts.IgnoreUnexported(fwkdl.Attributes{}), cmpopts.IgnoreFields(fwksched.ScoredEndpoint{}, "Score"),
+				cmpopts.IgnoreFields(fwksched.ProfileRunResult{}, "ScoredCandidates")); diff != "" {
 				t.Errorf("Unexpected output (-want +got): %v", diff)
 			}
 			if test.wantRes2 != nil { // Checking the prefix match in the decode pod.
 				// update number of cached tokens for the following schedule call
 				for _, pod := range test.input {
-					pod.Put(attrprefix.PrefixCacheMatchInfoDataKey.String(), attrprefix.NewPrefixCacheMatchInfo(inputTokens, inputTokens, 1))
+					pod.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(inputTokens, inputTokens, 1))
 				}
 
-				got, err = scheduler.Schedule(ctx, test.req, test.input)
+				// Fresh request for the second schedule call so per-request
+				// memoization from the first call doesn't leak. Production
+				// models each schedule call as its own *InferenceRequest.
+				nextReq := &fwksched.InferenceRequest{
+					RequestID:   uuid.NewString(),
+					TargetModel: test.req.TargetModel,
+					Body:        test.req.Body,
+					Headers:     test.req.Headers,
+				}
+				got, err = scheduler.Schedule(ctx, nextReq, test.input)
 				if test.err != (err != nil) {
 					t.Errorf("Unexpected error in schedule call, got %v, want %v", err, test.err)
 				}
 
-				if diff := cmp.Diff(test.wantRes2, got, cmpopts.IgnoreUnexported(fwkdl.Attributes{}), cmpopts.IgnoreFields(fwksched.ScoredEndpoint{}, "Score")); diff != "" {
+				if diff := cmp.Diff(test.wantRes2, got, cmpopts.IgnoreUnexported(fwkdl.Attributes{}), cmpopts.IgnoreFields(fwksched.ScoredEndpoint{}, "Score"),
+					cmpopts.IgnoreFields(fwksched.ProfileRunResult{}, "ScoredCandidates")); diff != "" {
 					t.Errorf("Unexpected output in subsequent schedule call (-want +got): %v", diff)
 				}
 			}
 		})
+	}
+}
+
+func TestPDSchedule_PrefillFirst(t *testing.T) {
+	ctx := context.Background()
+	scrapedAt := time.Now()
+
+	endpoint1 := fwksched.NewEndpoint(
+		&fwkdl.EndpointMetadata{
+			ID:      k8stypes.NamespacedName{Name: "endpoint1"},
+			Address: "1.2.3.4",
+			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
+		},
+		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		fwkdl.NewAttributes(),
+	)
+	endpoint2 := fwksched.NewEndpoint(
+		&fwkdl.EndpointMetadata{
+			ID:      k8stypes.NamespacedName{Name: "endpoint2"},
+			Address: "5.6.7.8",
+			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
+		},
+		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		fwkdl.NewAttributes(),
+	)
+
+	prefillDecodeResult := &fwksched.SchedulingResult{
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			decode: {
+				TargetEndpoints: []fwksched.Endpoint{
+					&fwksched.ScoredEndpoint{
+						Endpoint: endpoint2,
+					},
+				},
+			},
+			prefill: {
+				TargetEndpoints: []fwksched.Endpoint{
+					&fwksched.ScoredEndpoint{
+						Endpoint: endpoint1,
+					},
+				},
+			},
+		},
+		PrimaryProfileName: decode,
+		PrefillProfileName: prefill,
+	}
+
+	prefillSchedulerProfile := scheduling.NewSchedulerProfile().
+		WithFilters(bylabel.NewPrefillRole()).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+
+	decodeSchedulerProfile := scheduling.NewSchedulerProfile().
+		WithFilters(bylabel.NewDecodeRole()).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+
+	profileHandle := disagg.NewDisaggProfileHandler(decode, prefill, "",
+		nil, nil).WithStageOrder(disagg.StageOrderPrefillFirst)
+
+	schedulerConfig := scheduling.NewSchedulerConfig(profileHandle, map[string]fwksched.SchedulerProfile{
+		prefill: prefillSchedulerProfile,
+		decode:  decodeSchedulerProfile,
+	})
+	scheduler := scheduling.NewSchedulerWithConfig(schedulerConfig)
+
+	req := &fwksched.InferenceRequest{
+		RequestID:   uuid.NewString(),
+		TargetModel: "critical",
+		Body:        completionsBody("12345678906"),
+	}
+	input := []fwksched.Endpoint{endpoint1, endpoint2}
+
+	got, err := scheduler.Schedule(ctx, req, input)
+	assert.NoError(t, err)
+
+	if diff := cmp.Diff(prefillDecodeResult, got, cmpopts.IgnoreUnexported(fwkdl.Attributes{}), cmpopts.IgnoreFields(fwksched.ScoredEndpoint{}, "Score"),
+		cmpopts.IgnoreFields(fwksched.ProfileRunResult{}, "ScoredCandidates")); diff != "" {
+		t.Errorf("Unexpected output (-want +got): %v", diff)
 	}
 }

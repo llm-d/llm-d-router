@@ -15,11 +15,12 @@
 # limitations under the License.
 
 SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
-GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-v1.5.1}"
+GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-v1.6.2}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
-GIE_VERSION="${GIE_VERSION:-v1.5.0}"
+GIE_VERSION="${GIE_VERSION:-v1.6.2}"
 HELM="${HELM:-${SCRIPT_ROOT}/bin/helm}"
 KUBECTL_VALIDATE="${KUBECTL_VALIDATE:-${SCRIPT_ROOT}/bin/kubectl-validate}"
+YQ="${YQ:-${SCRIPT_ROOT}/bin/yq}"
 TEMP_DIR=$(mktemp -d)
 
 make kubectl-validate
@@ -62,9 +63,21 @@ declare -A test_cases_llm_d_router_gateway
 
 # llm_d_router_gateway Helm Chart test cases
 test_cases_llm_d_router_gateway["basic"]="--set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
+test_cases_llm_d_router_gateway["active-active-redis-hpa"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
+test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["vllm-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["vllm-grpc-override-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=GRPC --set router.modelServers.grpcServiceName=vllm.grpc.engine.VllmEngine --set router.epp.parsers[0]=vllmgrpc-parser --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["vllm-grpc-empty-service-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.grpcServiceName= --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["sglang-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["pdb"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
 test_cases_llm_d_router_gateway["multiple-replicas"]="--set router.replicas=3 --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["latency-predictor"]="--set router.latencyPredictor.enabled=true --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["latency-predictor-service"]="--set router.latencyPredictor.enabled=true --set router.latencyPredictor.mode=service --set router.latencyPredictor.predictionServers.count=3 --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
+test_cases_llm_d_router_gateway["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
+test_cases_llm_d_router_gateway["image-digest"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.enabled=true --set router.latencyPredictor.trainingServer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.predictionServers.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 # Run the install command in case this script runs from a different bash
 # source (such as in the verify-all script)
@@ -104,19 +117,254 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
     fi
   fi
 
+  if [ "${key}" == "vllm-grpc-gke" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    gke_yaml="${output_dir}/llm-d-router-gateway/templates/gke.yaml"
+    if ! grep -q "pluginRef: vllminference-parser" "${epp_yaml}" || ! grep -q "pluginRef: vllmgrpc-parser" "${epp_yaml}" || ! grep -q "pluginRef: passthrough-parser" "${epp_yaml}"; then
+      echo "Validation failed: vllminference-parser, vllmgrpc-parser, and passthrough-parser not found in rendered output for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q 'appProtocol: "kubernetes.io/h2c"' "${epp_yaml}"; then
+      echo "Validation failed: h2c appProtocol not found in InferencePool for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q "type: GRPC" "${gke_yaml}" || grep -q "grpcServiceName:" "${gke_yaml}"; then
+      echo "Validation failed: default vLLM gRPC HealthCheckPolicy did not omit grpcServiceName for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "vllm-grpc-override-gke" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    gke_yaml="${output_dir}/llm-d-router-gateway/templates/gke.yaml"
+    if ! grep -q "pluginRef: vllmgrpc-parser" "${epp_yaml}" || grep -q "pluginRef: vllminference-parser" "${epp_yaml}"; then
+      echo "Validation failed: explicit router.epp.parsers override not respected for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q 'appProtocol: "kubernetes.io/h2c"' "${epp_yaml}"; then
+      echo "Validation failed: uppercase protocol=GRPC did not set h2c appProtocol for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q 'grpcServiceName: "vllm.grpc.engine.VllmEngine"' "${gke_yaml}"; then
+      echo "Validation failed: explicit router.modelServers.grpcServiceName override not respected for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "vllm-grpc-empty-service-gke" ]; then
+    gke_yaml="${output_dir}/llm-d-router-gateway/templates/gke.yaml"
+    if ! grep -q "type: GRPC" "${gke_yaml}" || grep -q "grpcServiceName:" "${gke_yaml}"; then
+      echo "Validation failed: empty router.modelServers.grpcServiceName did not omit grpcServiceName on GRPC HealthCheckPolicy for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "sglang-grpc-gke" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    gke_yaml="${output_dir}/llm-d-router-gateway/templates/gke.yaml"
+    if ! grep -q "pluginRef: sglanggrpc-parser" "${epp_yaml}" || ! grep -q "pluginRef: passthrough-parser" "${epp_yaml}"; then
+      echo "Validation failed: sglanggrpc-parser and passthrough-parser not found in rendered output for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q 'appProtocol: "kubernetes.io/h2c"' "${epp_yaml}"; then
+      echo "Validation failed: h2c appProtocol not found in InferencePool for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q "type: GRPC" "${gke_yaml}" || grep -q "grpcServiceName:" "${gke_yaml}"; then
+      echo "Validation failed: default SGLang gRPC HealthCheckPolicy did not omit grpcServiceName for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "pdb" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    if ! grep -q "kind: PodDisruptionBudget" "${epp_yaml}"; then
+      echo "Validation failed: PodDisruptionBudget not found in rendered output for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q "minAvailable: 1" "${epp_yaml}"; then
+      echo "Validation failed: PodDisruptionBudget minAvailable not rendered for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "latency-predictor-service" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    for resource in Deployment/release-name-latency-training Service/release-name-latency-training \
+                    Deployment/release-name-latency-prediction Service/release-name-latency-prediction; do
+      # Match kind and metadata.name inside the same YAML document.
+      if ! awk -v kind="${resource%%/*}" -v name="${resource#*/}" '
+        /^---/ { if (k && n) found = 1; k = 0; n = 0; next }
+        $0 == "kind: " kind { k = 1 }
+        $0 == "  name: " name { n = 1 }
+        END { if (k && n) found = 1; exit !found }' "${epp_yaml}"; then
+        echo "Validation failed: ${resource} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
+    if ! grep -q 'value: "http://release-name-latency-prediction.default.svc.cluster.local:8001"' "${epp_yaml}"; then
+      echo "Validation failed: EPP PREDICTION_SERVER_URL does not point at the prediction Service for test: ${key}"
+      exit 1
+    fi
+    if grep -q "localhost:8001" "${epp_yaml}"; then
+      echo "Validation failed: sidecar prediction URL rendered in service mode for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "tokenizer-rust" ]; then
+    if ! grep -q "vllm-rs" "${output_dir}/llm-d-router-gateway/templates/epp.yaml"; then
+      echo "Validation failed: vllm-rs not found in rendered output for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "tokenizer-python" ]; then
+    if ! grep -q "vllm" "${output_dir}/llm-d-router-gateway/templates/epp.yaml" || ! grep -q "launch" "${output_dir}/llm-d-router-gateway/templates/epp.yaml"; then
+      echo "Validation failed: vllm launch not found in rendered output for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "image-digest" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    for image in ghcr.io/llm-d/llm-d-router-endpoint-picker docker.io/vllm/vllm-openai-cpu \
+                 ghcr.io/llm-d/llm-d-latency-predictor-training-server ghcr.io/llm-d/llm-d-latency-predictor-prediction-server; do
+      if ! grep -q "image: ${image}@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$" "${epp_yaml}"; then
+        echo "Validation failed: ${image} not pinned by digest for test: ${key}"
+        exit 1
+      fi
+    done
+    if grep -E -q "image: [^ ]+:[^ /@]+@sha256:" "${epp_yaml}"; then
+      echo "Validation failed: an image renders with both a tag and a digest for test: ${key}"
+      exit 1
+    fi
+  fi
+
   echo "Test case ${key} passed validation."
 done
+
+echo "Verifying an invalid image digest fails the render..."
+for bad_digest in "sha256:abc" "sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef" "not-a-digest"; do
+  if ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set router.epp.image.digest="${bad_digest}" > /dev/null 2>&1; then
+    echo "Invalid router.epp.image.digest ${bad_digest} rendered without an error"
+    exit 1
+  fi
+done
+
+echo "Verifying latency predictor service mode keeps EPP config checksum and scheduling..."
+lp_service_args="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.latencyPredictor.enabled=true --set router.latencyPredictor.mode=service"
+epp_checksum() {
+  ${HELM} template lp ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway ${lp_service_args} "$@" \
+    | awk '/^kind: Deployment/{d=1} /^---/{d=0} d && /^  name: lp-epp$/{e=1} e && /checksum\/config:/{print $2; exit}'
+}
+lp_base_checksum=$(epp_checksum)
+if [ -z "${lp_base_checksum}" ] || [ "${lp_base_checksum}" != "$(epp_checksum --set router.latencyPredictor.predictionServers.config.UVICORN_WORKERS=4)" ]; then
+  echo "Latency predictor service mode: a prediction-server-only config change altered the EPP config checksum"
+  exit 1
+fi
+lp_tolerations_render="${TEMP_DIR}/latency-predictor-service-tolerations.yaml"
+${HELM} template lp ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway ${lp_service_args} \
+  --set 'router.epp.tolerations[0].key=dedicated' --set 'router.epp.tolerations[0].operator=Exists' > "${lp_tolerations_render}"
+if [ "$(grep -c -- '- key: dedicated' "${lp_tolerations_render}")" -ne 3 ]; then
+  echo "Latency predictor service mode: predictor Deployments did not inherit router.epp.tolerations"
+  exit 1
+fi
+
+echo "Verifying GKE Gateway monitoring defaults to Prometheus Operator..."
+gke_monitoring_render_output="${TEMP_DIR}/llm-d-router-gateway-gke-monitoring-render.yaml"
+gke_monitoring_render_command="${HELM} template gke-monitoring ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false > ${gke_monitoring_render_output}"
+echo "Executing: ${gke_monitoring_render_command}"
+eval "${gke_monitoring_render_command}"
+if ! grep -q -- '^kind: ServiceMonitor$' "${gke_monitoring_render_output}"; then
+  echo "GKE Gateway monitoring did not render a ServiceMonitor when the monitoring provider was unset"
+  exit 1
+fi
+if grep -q -- '^kind: PodMonitoring$' "${gke_monitoring_render_output}"; then
+  echo "GKE Gateway monitoring unexpectedly rendered PodMonitoring when the monitoring provider was unset"
+  exit 1
+fi
+if grep -Eq -- '^kind: ClusterRole(Binding)?$' "${gke_monitoring_render_output}"; then
+  echo "GKE Gateway monitoring unexpectedly rendered cluster RBAC when Prometheus authentication was disabled"
+  exit 1
+fi
+
+echo "Verifying the EPP ServiceMonitor scrapes every metrics Service of a release under one job..."
+servicemonitor_job_render_output="${TEMP_DIR}/llm-d-router-gateway-servicemonitor-job-render.yaml"
+servicemonitor_job_render_command="${HELM} template sm-job ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set provider.gke.preferredBackends.enabled=true --set provider.gke.preferredBackends.preferredReplicas=2 --set provider.gke.preferredBackends.defaultReplicas=2 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false > ${servicemonitor_job_render_output}"
+echo "Executing: ${servicemonitor_job_render_command}"
+eval "${servicemonitor_job_render_command}"
+metrics_services='select(.kind == "Service" and (.spec.ports | any_c(.name == "http-metrics")))'
+job_label=$("${YQ}" -N 'select(.kind == "ServiceMonitor") | .spec.jobLabel' "${servicemonitor_job_render_output}")
+metrics_service_count=$("${YQ}" -N "${metrics_services} | .metadata.name" "${servicemonitor_job_render_output}" | wc -l | tr -d ' ')
+if [ "${metrics_service_count}" -ne 4 ]; then
+  echo "GKE preferred backends with 2 preferred and 2 default replicas rendered ${metrics_service_count} EPP metrics Services, expected 4"
+  exit 1
+fi
+expected_job="sm-job-epp"
+job_values=$(JOB_LABEL="${job_label}" "${YQ}" -N "${metrics_services} | .metadata.labels[strenv(JOB_LABEL)]" "${servicemonitor_job_render_output}" | sort -u | tr '\n' ' ')
+if [ "${job_values}" != "${expected_job} " ]; then
+  echo "ServiceMonitor jobLabel '${job_label}' must give all EPP metrics Services of the release the job ${expected_job}, got: ${job_values}"
+  exit 1
+fi
+
+echo "Verifying Prometheus authentication renders cluster RBAC..."
+prometheus_auth_render_output="${TEMP_DIR}/llm-d-router-gateway-prometheus-auth-render.yaml"
+prometheus_auth_render_command="${HELM} template prometheus-auth ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=true > ${prometheus_auth_render_output}"
+echo "Executing: ${prometheus_auth_render_command}"
+eval "${prometheus_auth_render_command}"
+if ! grep -q -- '^kind: ClusterRole$' "${prometheus_auth_render_output}"; then
+  echo "Prometheus authentication did not render a ClusterRole"
+  exit 1
+fi
+if ! grep -q -- '^kind: ClusterRoleBinding$' "${prometheus_auth_render_output}"; then
+  echo "Prometheus authentication did not render a ClusterRoleBinding"
+  exit 1
+fi
+
+echo "Verifying explicit GMP monitoring renders PodMonitoring..."
+gmp_monitoring_render_output="${TEMP_DIR}/llm-d-router-gateway-gmp-monitoring-render.yaml"
+gmp_monitoring_render_command="${HELM} template gmp-monitoring ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.monitoring.provider.name=gmp --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=true > ${gmp_monitoring_render_output}"
+echo "Executing: ${gmp_monitoring_render_command}"
+eval "${gmp_monitoring_render_command}"
+if ! grep -q -- '^kind: PodMonitoring$' "${gmp_monitoring_render_output}"; then
+  echo "Explicit GMP monitoring did not render PodMonitoring"
+  exit 1
+fi
+if grep -q -- '^kind: ServiceMonitor$' "${gmp_monitoring_render_output}"; then
+  echo "Explicit GMP monitoring unexpectedly rendered ServiceMonitor"
+  exit 1
+fi
 
 declare -A test_cases_llm_d_router_standalone
 
 # llm_d_router_standalone Helm Chart test cases
 test_cases_llm_d_router_standalone["basic"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["pdb"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
+test_cases_llm_d_router_standalone["pdb-proxy-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.podDisruptionBudget.enabled=true --set router.proxy.podDisruptionBudget.maxUnavailable=1"
+test_cases_llm_d_router_standalone["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
+test_cases_llm_d_router_standalone["active-active-redis-hpa"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
 test_cases_llm_d_router_standalone["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["latency-predictor"]="--set router.latencyPredictor.enabled=true --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["latency-predictor-service"]="--set router.latencyPredictor.enabled=true --set router.latencyPredictor.mode=service --set router.latencyPredictor.predictionServers.count=3 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["llm-d-router-gateway"]="--set router.inferencePool.create=true --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_standalone["agentgateway"]="--set router.proxy.proxyType=agentgateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.modelServers.targetPorts[0].number=8000'"
 test_cases_llm_d_router_standalone["proxy-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.replicas=3"
+test_cases_llm_d_router_standalone["proxy-service-scheduling"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.nodeSelector.pool=router --set router.proxy.nodeSelector.pool=router --set-json router.proxy.tolerations=[{\"key\":\"dedicated\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}] --set-json router.proxy.affinity={\"podAntiAffinity\":{\"preferredDuringSchedulingIgnoredDuringExecution\":[{\"weight\":100,\"podAffinityTerm\":{\"topologyKey\":\"kubernetes.io/hostname\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-proxy\":\"release-name-proxy\"}}}}]}}"
+test_cases_llm_d_router_standalone["proxy-service-pod-settings"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.podAnnotations.team=router --set router.proxy.podSecurityContext.runAsUser=65532"
+test_cases_llm_d_router_standalone["proxy-service-rollout"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.minReadySeconds=30 --set router.proxy.minReadySeconds=10 --set router.proxy.deploymentStrategy.type=RollingUpdate --set router.proxy.deploymentStrategy.rollingUpdate.maxUnavailable=0 --set router.proxy.deploymentStrategy.rollingUpdate.maxSurge=1"
+test_cases_llm_d_router_standalone["pod-placement"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.priorityClassName=router-critical --set router.proxy.priorityClassName=router-critical --set router.epp.podLabels.team=router --set router.proxy.podLabels.team=router --set-json router.epp.topologySpreadConstraints=[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-standalone\":\"release-name-epp\"}}}] --set-json router.proxy.topologySpreadConstraints=[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-proxy\":\"release-name-proxy\"}}}]"
+test_cases_llm_d_router_standalone["pod-placement-statefulset"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.podLabels.team=router"
+test_cases_llm_d_router_standalone["proxy-service-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service"
+test_cases_llm_d_router_standalone["lifecycle-override"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.lifecycle.preStop.exec.command[0]=/epp-drain --set router.proxy.lifecycle.preStop.exec.command[0]=/proxy-drain"
+test_cases_llm_d_router_standalone["lifecycle-override-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.lifecycle.preStop.exec.command[0]=/proxy-drain"
+test_cases_llm_d_router_standalone["proxy-autoscaling"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.autoscaling.enabled=true --set router.proxy.autoscaling.minReplicas=2 --set router.proxy.autoscaling.maxReplicas=6 --set router.proxy.autoscaling.targetCPUUtilizationPercentage=70"
+test_cases_llm_d_router_standalone["agentgateway-service"]="--set router.proxy.proxyType=agentgateway --set router.proxy.mode=service --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.modelServers.targetPorts[0].number=8000'"
 test_cases_llm_d_router_standalone["triton"]="--set router.modelServers.type=triton --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["vllm-grpc"]="--set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.targetPorts[0].number=50051 --set router.epp.metricsDataSource.port=8000 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["sglang-grpc"]="--set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
+test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
 echo "Processing dependencies for llm-d-router-standalone chart..."
@@ -144,7 +392,451 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     echo "Kubectl validation failed for test: ${key}"
     exit 1
   fi
+  if [ "${key}" == "tokenizer-rust" ]; then
+    if ! grep -q "vllm-rs" "${output_dir}/llm-d-router-standalone/templates/epp.yaml"; then
+      echo "Validation failed: vllm-rs not found in rendered output for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "tokenizer-python" ]; then
+    if ! grep -q "vllm" "${output_dir}/llm-d-router-standalone/templates/epp.yaml" || ! grep -q "launch" "${output_dir}/llm-d-router-standalone/templates/epp.yaml"; then
+      echo "Validation failed: vllm launch not found in rendered output for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "vllm-grpc" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if ! grep -q "pluginRef: vllminference-parser" "${epp_yaml}" || ! grep -q "pluginRef: vllmgrpc-parser" "${epp_yaml}" || ! grep -q "pluginRef: passthrough-parser" "${epp_yaml}"; then
+      echo "Validation failed: vllminference-parser, vllmgrpc-parser, and passthrough-parser not found in rendered output for test: ${key}"
+      exit 1
+    fi
+    if [ "$(grep -c 'http2_protocol_options: {}' "${epp_yaml}")" -lt 2 ]; then
+      echo "Validation failed: standalone Envoy model-server clusters missing http2_protocol_options for test: ${key}"
+      exit 1
+    fi
+    if ! awk '
+      /^---/ { svc=0; ms=0 }
+      /^kind: Service$/ { svc=1 }
+      svc && /^  name: .*-model-servers$/ { ms=1 }
+      ms && /appProtocol: kubernetes\.io\/h2c/ { found=1 }
+      END { exit !found }
+    ' "${epp_yaml}"; then
+      echo "Validation failed: standalone fallback Service missing h2c appProtocol for test: ${key}"
+      exit 1
+    fi
+    if ! grep -Eq "^[[:space:]]+port: 8000$" "${epp_yaml}"; then
+      echo "Validation failed: metricsDataSource.port not rendered in standalone EPP config for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "sglang-grpc" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if ! grep -q "pluginRef: sglanggrpc-parser" "${epp_yaml}" || ! grep -q "pluginRef: passthrough-parser" "${epp_yaml}"; then
+      echo "Validation failed: sglanggrpc-parser and passthrough-parser not found in rendered output for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "pdb" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if ! grep -q "kind: PodDisruptionBudget" "${epp_yaml}"; then
+      echo "Validation failed: PodDisruptionBudget not found in rendered output for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q "minAvailable: 1" "${epp_yaml}"; then
+      echo "Validation failed: PodDisruptionBudget minAvailable not rendered for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "pdb-proxy-service" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if ! grep -q "kind: PodDisruptionBudget" "${epp_yaml}"; then
+      echo "Validation failed: proxy PodDisruptionBudget not found in service-mode render for test: ${key}"
+      exit 1
+    fi
+    if ! grep -q "maxUnavailable: 1" "${epp_yaml}"; then
+      echo "Validation failed: proxy PodDisruptionBudget maxUnavailable not rendered for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "lifecycle-override" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    for hook in /epp-drain /proxy-drain; do
+      if ! grep -q -- "${hook}" "${epp_yaml}"; then
+        echo "Validation failed: lifecycle hook ${hook} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
+    if grep -q "seconds: 5" "${epp_yaml}"; then
+      echo "Validation failed: default preStop sleep rendered alongside a lifecycle override for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "lifecycle-override-service" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if ! grep -q -- "/proxy-drain" "${epp_yaml}"; then
+      echo "Validation failed: proxy lifecycle override not found in service-mode render for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "proxy-service-scheduling" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if [ "$(grep -c "pool: router" "${epp_yaml}")" -ne 2 ] || ! grep -q "key: dedicated" "${epp_yaml}" || ! grep -q "podAntiAffinity:" "${epp_yaml}"; then
+      echo "Validation failed: EPP and proxy nodeSelector, or proxy tolerations or affinity, not rendered for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "proxy-service-pod-settings" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if ! grep -q "team: router" "${epp_yaml}" || ! grep -q "runAsUser: 65532" "${epp_yaml}"; then
+      echo "Validation failed: proxy podAnnotations or podSecurityContext not rendered for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "proxy-service-rollout" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    # Select each Deployment and assert its own rollout settings: the combined
+    # YAML would pass with the EPP and proxy values swapped between them.
+    epp_min_ready="$("${YQ}" 'select(.kind == "Deployment" and .metadata.name == "release-name-epp") | .spec.minReadySeconds' "${epp_yaml}")"
+    proxy_min_ready="$("${YQ}" 'select(.kind == "Deployment" and .metadata.name == "release-name-proxy") | .spec.minReadySeconds' "${epp_yaml}")"
+    proxy_max_surge="$("${YQ}" 'select(.kind == "Deployment" and .metadata.name == "release-name-proxy") | .spec.strategy.rollingUpdate.maxSurge' "${epp_yaml}")"
+    proxy_max_unavailable="$("${YQ}" 'select(.kind == "Deployment" and .metadata.name == "release-name-proxy") | .spec.strategy.rollingUpdate.maxUnavailable' "${epp_yaml}")"
+    if [ "${epp_min_ready}" != "30" ] || [ "${proxy_min_ready}" != "10" ] || [ "${proxy_max_surge}" != "1" ] || [ "${proxy_max_unavailable}" != "0" ]; then
+      echo "Validation failed: rollout settings not rendered on their own Deployments for test: ${key} (epp minReadySeconds=${epp_min_ready}, proxy minReadySeconds=${proxy_min_ready}, proxy rollingUpdate ${proxy_max_surge}/${proxy_max_unavailable})"
+      exit 1
+    fi
+    # The strategy override must reach the proxy Deployment only; the EPP
+    # Deployment keeps its own default (Recreate with a single replica).
+    epp_strategy_type="$("${YQ}" 'select(.kind == "Deployment" and .metadata.name == "release-name-epp") | .spec.strategy.type' "${epp_yaml}")"
+    if [ "${epp_strategy_type}" != "Recreate" ]; then
+      echo "Validation failed: proxy deploymentStrategy leaked into the EPP Deployment for test: ${key} (strategy=${epp_strategy_type})"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "pod-placement" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if [ "$(grep -c 'priorityClassName: "router-critical"' "${epp_yaml}")" -ne 2 ] || [ "$(grep -c "team: router" "${epp_yaml}")" -ne 2 ] || [ "$(grep -c "topologySpreadConstraints:" "${epp_yaml}")" -ne 2 ]; then
+      echo "Validation failed: EPP and proxy priorityClassName, podLabels or topologySpreadConstraints not rendered for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "pod-placement-statefulset" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if ! grep -q "kind: StatefulSet" "${epp_yaml}" || ! grep -q "team: router" "${epp_yaml}"; then
+      echo "Validation failed: router.epp.podLabels not rendered on the EPP StatefulSet for test: ${key}"
+      exit 1
+    fi
+  fi
+  if [ "${key}" == "proxy-autoscaling" ]; then
+    if ! grep -q "name: release-name-proxy" "${output_dir}/llm-d-router-standalone/templates/epp.yaml" || ! grep -q "kind: HorizontalPodAutoscaler" "${output_dir}/llm-d-router-standalone/templates/epp.yaml"; then
+      echo "Validation failed: proxy HorizontalPodAutoscaler not found in rendered output for test: ${key}"
+      exit 1
+    fi
+  fi
   echo "Test case ${key} passed validation."
+done
+
+echo "Verifying PodDisruptionBudget validations..."
+verify_pdb_validation_failure() {
+  local description="$1"
+  shift
+  local output
+  if output=$("${HELM}" template pdb-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+      --namespace pdb-test --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set router.inferencePool.create=false "$@" 2>&1); then
+    echo "PDB validation failed to reject: ${description}"
+    exit 1
+  fi
+  if ! grep -q "podDisruptionBudget" <<<"${output}"; then
+    echo "PDB validation rejected ${description} without naming the values path: ${output}"
+    exit 1
+  fi
+}
+verify_pdb_render() {
+  local chart="$1"
+  shift
+  local output
+  if ! output=$("${HELM}" template pdb-validation "${SCRIPT_ROOT}/config/charts/${chart}" \
+      --namespace pdb-test --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set router.inferencePool.create=false --set router.epp.podDisruptionBudget.enabled=true \
+      --set router.epp.podDisruptionBudget.minAvailable=1 "$@" 2>&1); then
+    echo "${chart}: PDB rendering failed for $*: ${output}"
+    exit 1
+  fi
+  if ! grep -q "^kind: PodDisruptionBudget$" <<<"${output}" || \
+     ! grep -q "^  minAvailable: 1$" <<<"${output}"; then
+    echo "${chart}: PDB missing or incorrect minAvailable for $*: ${output}"
+    exit 1
+  fi
+}
+verify_pdb_validation_failure "minAvailable and maxUnavailable together" \
+  --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true \
+  --set router.epp.podDisruptionBudget.minAvailable=1 --set router.epp.podDisruptionBudget.maxUnavailable=1
+verify_pdb_validation_failure "enabled without a disruption field" \
+  --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true
+verify_pdb_validation_failure "minAvailable with a single replica" \
+  --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1
+verify_pdb_render llm-d-router-gateway \
+  --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+verify_pdb_render llm-d-router-standalone \
+  --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
+echo "PodDisruptionBudget validation checks passed."
+
+echo "Verifying leader-election RBAC..."
+verify_leader_election_rbac() {
+  local chart="$1" expected="$2"
+  shift 2
+  local output="${TEMP_DIR}/${chart}-leader-election.yaml"
+  local args=()
+  if [ "${chart}" == "llm-d-router-standalone" ]; then
+    args+=(--set router.inferencePool.create=false)
+  fi
+  if ! "${HELM}" template leader-election "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --namespace election-test --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    "${args[@]}" "$@" > "${output}"; then
+    echo "Leader-election rendering failed for ${chart}: $*"
+    exit 1
+  fi
+  local name actual
+  for name in leader-election-epp-leader-election leader-election-epp-leader-election-binding; do
+    if grep -q -- "^  name: ${name}$" "${output}"; then
+      actual=true
+    else
+      actual=false
+    fi
+    if [ "${actual}" != "${expected}" ]; then
+      echo "${chart}: expected ${name} present=${expected}, got ${actual}; flags: $*"
+      exit 1
+    fi
+  done
+  if [ "${expected}" == "true" ]; then
+    if ! grep -Fq -- 'resources: [ "leases" ]' "${output}"; then
+      echo "${chart}: leader-election Role is missing lease permissions"
+      exit 1
+    fi
+  fi
+}
+
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  verify_leader_election_rbac "${chart}" false
+  verify_leader_election_rbac "${chart}" true --set router.epp.replicas=2
+  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=2 --set router.epp.flags.ha-enable-leader-election=false
+  verify_leader_election_rbac "${chart}" true --set router.epp.replicas=1 --set router.epp.flags.ha-enable-leader-election=true
+  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=1 --set router.epp.flags.ha-enable-leader-election=false
+  for value in true True TRUE t T 1; do
+    verify_leader_election_rbac "${chart}" true --set-string "router.epp.flags.ha-enable-leader-election=${value}"
+  done
+  for value in false False FALSE f F 0; do
+    verify_leader_election_rbac "${chart}" false --set-string "router.epp.flags.ha-enable-leader-election=${value}"
+  done
+  if [ "${chart}" == "llm-d-router-gateway" ]; then
+    mode_flags=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+  else
+    mode_flags=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.inferencePool.create=false)
+  fi
+  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=2 "${mode_flags[@]}"
+  verify_leader_election_rbac "${chart}" true --set router.epp.replicas=2 "${mode_flags[@]}" --set router.epp.flags.ha-enable-leader-election=true
+  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=2 "${mode_flags[@]}" --set router.epp.flags.ha-enable-leader-election=false
+  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=2 --set router.epp.autoscaling.enabled=true
+  echo "Leader-election RBAC checks passed for ${chart}."
+done
+
+echo "Verifying EPP autoscaling (HPA) rendering and validations..."
+hpa_out="${TEMP_DIR}/hpa-render.yaml"
+hpa_deploy="${TEMP_DIR}/hpa-deployment.yaml"
+render() {
+  "${HELM}" template hpa "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=test-app \
+    --set router.epp.autoscaling.enabled=true "${extra_args[@]}" "$@"
+}
+# Renders the chart and extracts the EPP Deployment document into ${hpa_deploy}.
+render_ok() {
+  render "$@" > "${hpa_out}" || { echo "${chart}: render failed: $*"; exit 1; }
+  awk 'BEGIN{RS="---"} (/\nkind: Deployment/ || /^kind: Deployment/) && /name: hpa-epp/ {print}' "${hpa_out}" > "${hpa_deploy}"
+  [ -s "${hpa_deploy}" ] || { echo "${chart}: EPP Deployment not rendered: $*"; exit 1; }
+}
+expect_fail() {
+  if render "$@" >/dev/null 2>&1; then echo "${chart}: expected failure for $*"; exit 1; fi
+}
+require() { grep -q -- "$1" "$2" || { echo "${chart}: expected '$1' in $2"; exit 1; }; }
+forbid() { ! grep -q -- "$1" "$2" || { echo "${chart}: unexpected '$1' in $2"; exit 1; }; }
+
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  extra_args=()
+  if [ "${chart}" == "llm-d-router-gateway" ]; then
+    mode_flags=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+  else
+    extra_args+=(--set router.inferencePool.create=false)
+    mode_flags=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
+  fi
+
+  render_ok --set router.epp.autoscaling.enabled=false
+  require '^  replicas: 1$' "${hpa_deploy}"
+  forbid 'kind: HorizontalPodAutoscaler' "${hpa_out}"
+
+  render_ok
+  require 'kind: HorizontalPodAutoscaler' "${hpa_out}"
+  require 'minReplicas: 1' "${hpa_out}"
+  require 'maxReplicas: 5' "${hpa_out}"
+  require 'averageUtilization: 80' "${hpa_out}"
+  forbid '^  replicas:' "${hpa_deploy}"
+  require 'maxUnavailable: 0' "${hpa_deploy}"
+  require 'maxSurge: 1' "${hpa_deploy}"
+  forbid 'ha-enable-leader-election' "${hpa_deploy}"
+
+  render_ok --set router.epp.deploymentStrategy.type=Recreate
+  require 'type: Recreate' "${hpa_deploy}"
+  forbid 'maxSurge:' "${hpa_deploy}"
+
+  render_ok --set router.epp.autoscaling.minReplicas=3 --set router.epp.autoscaling.maxReplicas=3
+  require 'minReplicas: 3' "${hpa_out}"
+  require 'maxReplicas: 3' "${hpa_out}"
+
+  render_ok --set router.epp.autoscaling.behavior.scaleDown.stabilizationWindowSeconds=300
+  require 'stabilizationWindowSeconds: 300' "${hpa_out}"
+
+  expect_fail "${mode_flags[@]}"
+  expect_fail --set router.epp.flags.ha-enable-leader-election=true
+  expect_fail --set router.epp.autoscaling.minReplicas=5 --set router.epp.autoscaling.maxReplicas=2
+  for v in 0 -1; do
+    expect_fail --set router.epp.autoscaling.minReplicas="${v}"
+    expect_fail --set router.epp.autoscaling.maxReplicas="${v}"
+  done
+  for v in 0 101; do
+    expect_fail --set router.epp.autoscaling.targetCPUUtilizationPercentage="${v}"
+    expect_fail --set router.epp.autoscaling.targetMemoryUtilizationPercentage="${v}"
+  done
+
+  echo "EPP autoscaling checks passed for ${chart}."
+done
+
+echo "Verifying metrics authentication RBAC..."
+verify_metrics_auth_rbac() {
+  local chart="$1" expected_delegation="$2" expected_metrics_reader="$3"
+  shift 3
+  local output="${TEMP_DIR}/${chart}-metrics-auth.yaml"
+  local args=()
+  if [ "${chart}" == "llm-d-router-standalone" ]; then
+    args+=(--set router.inferencePool.create=false)
+  fi
+  if ! "${HELM}" template metrics-auth "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --namespace metrics-test --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    "${args[@]}" "$@" > "${output}"; then
+    echo "Metrics authentication rendering failed for ${chart}: $*"
+    exit 1
+  fi
+  local resource actual
+  for resource in tokenreviews subjectaccessreviews; do
+    if grep -q -- "^    - ${resource}$" "${output}"; then
+      actual=true
+    else
+      actual=false
+    fi
+    if [ "${actual}" != "${expected_delegation}" ]; then
+      echo "${chart}: expected ${resource} rule present=${expected_delegation}, got ${actual}; flags: $*"
+      exit 1
+    fi
+  done
+  # The EPP ClusterRole quotes the path; the GMP metrics reader ClusterRole does not.
+  if grep -q -- '^    - "/metrics"$' "${output}"; then
+    actual=true
+  else
+    actual=false
+  fi
+  if [ "${actual}" != "${expected_metrics_reader}" ]; then
+    echo "${chart}: expected EPP /metrics rule present=${expected_metrics_reader}, got ${actual}; flags: $*"
+    exit 1
+  fi
+}
+
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  verify_metrics_auth_rbac "${chart}" true false
+  verify_metrics_auth_rbac "${chart}" true true --set router.monitoring.prometheus.enabled=true
+  verify_metrics_auth_rbac "${chart}" false false --set router.monitoring.prometheus.auth.enabled=false
+  verify_metrics_auth_rbac "${chart}" false false --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false
+  verify_metrics_auth_rbac "${chart}" true false --set router.monitoring.prometheus.enabled=true --set router.monitoring.provider.name=gmp
+  echo "Metrics authentication RBAC checks passed for ${chart}."
+done
+
+echo "Verifying cluster RBAC names..."
+render_cluster_rbac_name() {
+  local chart="$1" release="$2" namespace="$3"
+  local output="${TEMP_DIR}/${chart}-cluster-rbac-name.yaml"
+  local args=()
+  if [ "${chart}" == "llm-d-router-standalone" ]; then
+    args+=(--set router.inferencePool.create=false)
+  fi
+  if ! "${HELM}" template "${release}" "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --namespace "${namespace}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.monitoring.prometheus.auth.enabled=true "${args[@]}" > "${output}"; then
+    echo "Cluster RBAC rendering failed for ${chart}: ${release}/${namespace}"
+    exit 1
+  fi
+  cluster_rbac_name=$("${YQ}" 'select(.kind == "ClusterRole" and .metadata.name == "*-epp") | .metadata.name' "${output}")
+  local binding_name role_ref
+  binding_name=$("${YQ}" 'select(.kind == "ClusterRoleBinding" and .metadata.name == "*-epp") | .metadata.name' "${output}")
+  role_ref=$("${YQ}" 'select(.kind == "ClusterRoleBinding" and .metadata.name == "*-epp") | .roleRef.name' "${output}")
+  if [ -z "${cluster_rbac_name}" ] || [ "${binding_name}" != "${cluster_rbac_name}" ] || [ "${role_ref}" != "${cluster_rbac_name}" ]; then
+    echo "${chart}: ClusterRole '${cluster_rbac_name}', binding '${binding_name}' and roleRef '${role_ref}' must match for ${release}/${namespace}"
+    exit 1
+  fi
+}
+
+long_release=$(printf 'r%.0s' {1..40})
+long_namespace=$(printf 'n%.0s' {1..40})
+shared_prefix=llm-d-nightly-tiered-prefix-cache-gke-gpu
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  render_cluster_rbac_name "${chart}" short default
+  if [ "${cluster_rbac_name}" != "short-default-epp" ]; then
+    echo "${chart}: expected short-default-epp, got ${cluster_rbac_name}"
+    exit 1
+  fi
+
+  render_cluster_rbac_name "${chart}" "${long_release}" "${long_namespace}"
+
+  render_cluster_rbac_name "${chart}" tiered-prefix-cache "${shared_prefix}"
+  first_name="${cluster_rbac_name}"
+  render_cluster_rbac_name "${chart}" tiered-prefix-cache "${shared_prefix}-sglang"
+  if [ "${cluster_rbac_name}" == "${first_name}" ]; then
+    echo "${chart}: namespaces sharing their first 40 characters got the same ClusterRole name ${first_name}"
+    exit 1
+  fi
+done
+
+echo "Verifying metrics reader token Secret names..."
+render_metrics_reader_secret() {
+  local chart="$1" release="$2"
+  shift 2
+  local output="${TEMP_DIR}/${chart}-metrics-reader-secret.yaml"
+  local args=()
+  if [ "${chart}" == "llm-d-router-standalone" ]; then
+    args+=(--set router.inferencePool.create=false)
+  fi
+  if ! "${HELM}" template "${release}" "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --namespace metrics-test --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.monitoring.prometheus.enabled=true "${args[@]}" "$@" > "${output}"; then
+    echo "Metrics reader Secret rendering failed for ${chart}: ${release} $*"
+    exit 1
+  fi
+  local credentials_name
+  metrics_reader_secret=$("${YQ}" -N 'select(.kind == "Secret" and .type == "kubernetes.io/service-account-token") | .metadata.name' "${output}")
+  credentials_name=$("${YQ}" -N 'select(.kind == "ServiceMonitor") | .spec.endpoints[].authorization.credentials.name' "${output}")
+  if [ -z "${metrics_reader_secret}" ] || [ "${credentials_name}" != "${metrics_reader_secret}" ]; then
+    echo "${chart}: ServiceMonitor credentials '${credentials_name}' must name the token Secret '${metrics_reader_secret}' for ${release}; flags: $*"
+    exit 1
+  fi
+}
+
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  render_metrics_reader_secret "${chart}" alpha
+  if [ "${metrics_reader_secret}" != "alpha-metrics-reader-secret" ]; then
+    echo "${chart}: expected token Secret alpha-metrics-reader-secret, got ${metrics_reader_secret}"
+    exit 1
+  fi
+  render_metrics_reader_secret "${chart}" alpha --set router.monitoring.prometheus.auth.secretName=custom-reader
+  if [ "${metrics_reader_secret}" != "custom-reader" ]; then
+    echo "${chart}: expected the secretName override custom-reader, got ${metrics_reader_secret}"
+    exit 1
+  fi
 done
 
 echo "Running llm-d-router-standalone negative validation tests..."
@@ -159,6 +851,13 @@ invalid_proxy_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-route
 echo "Executing: ${invalid_proxy_command}"
 if eval "${invalid_proxy_command}"; then
   echo "Helm template unexpectedly succeeded for invalid proxyType"
+  exit 1
+fi
+
+invalid_latency_predictor_mode_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.latencyPredictor.mode=bogus >/dev/null"
+echo "Executing: ${invalid_latency_predictor_mode_command}"
+if eval "${invalid_latency_predictor_mode_command}"; then
+  echo "Helm template unexpectedly succeeded for invalid latencyPredictor.mode"
   exit 1
 fi
 
@@ -190,19 +889,42 @@ if eval "${mismatched_agentgateway_listener_target_port_command}"; then
   exit 1
 fi
 
-unsupported_proxy_service_agentgateway_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.proxyType=agentgateway --set router.proxy.agentgateway.service.name=llm-instance-gateway --set 'router.proxy.agentgateway.service.ports[0]=8000' --set 'router.modelServers.targetPorts[0].number=8000' >/dev/null"
-echo "Executing: ${unsupported_proxy_service_agentgateway_command}"
-if eval "${unsupported_proxy_service_agentgateway_command}"; then
-  echo "Helm template unexpectedly succeeded for proxy mode=service with proxyType=agentgateway"
-  exit 1
-fi
-
 invalid_failopen_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.failOpen=notabool >/dev/null"
 echo "Executing: ${invalid_failopen_command}"
 if eval "${invalid_failopen_command}"; then
   echo "Helm template unexpectedly succeeded for non-boolean router.proxy.failOpen"
   exit 1
 fi
+
+invalid_priority_routing_enabled_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set-string router.proxy.priorityRouting.enabled=false >/dev/null"
+echo "Executing: ${invalid_priority_routing_enabled_command}"
+if eval "${invalid_priority_routing_enabled_command}"; then
+  echo "Helm template unexpectedly succeeded for non-boolean router.proxy.priorityRouting.enabled"
+  exit 1
+fi
+
+invalid_priority_routing_health_checking_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set-string router.epp.flags.health-checking=false >/dev/null"
+echo "Executing: ${invalid_priority_routing_health_checking_command}"
+if eval "${invalid_priority_routing_health_checking_command}"; then
+  echo "Helm template unexpectedly succeeded for non-boolean router.epp.flags.health-checking with priority routing"
+  exit 1
+fi
+
+invalid_tokenizer_flavor_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.flavor=invalid >/dev/null"
+echo "Executing: ${invalid_tokenizer_flavor_command}"
+if eval "${invalid_tokenizer_flavor_command}"; then
+  echo "Helm template unexpectedly succeeded for invalid router.tokenizer.flavor"
+  exit 1
+fi
+
+for label_path in router.epp.podLabels.llm-d-router-standalone router.proxy.podLabels.llm-d-router-proxy; do
+  invalid_pod_labels_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set ${label_path}=override"
+  echo "Executing: ${invalid_pod_labels_command}"
+  if eval "${invalid_pod_labels_command}"; then
+    echo "Helm template unexpectedly succeeded for chart-owned label ${label_path}"
+    exit 1
+  fi
+done
 
 echo "Verifying llm-d-router-standalone extra flags render as --flag=value..."
 flag_render_output="${TEMP_DIR}/llm-d-router-standalone-flag-render.yaml"
@@ -211,6 +933,212 @@ echo "Executing: ${flag_render_command}"
 eval "${flag_render_command}"
 if ! grep -q -- '--secure-serving=false' "${flag_render_output}"; then
   echo "Helm template did not render extra flags as --flag=value"
+  exit 1
+fi
+
+echo "Verifying router.epp.metricsDataSource.insecureSkipVerify renders the configured value..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  for skip_verify_case in "default:true" "true:true" "false:false"; do
+    skip_verify_set="${skip_verify_case%%:*}"
+    skip_verify_want="${skip_verify_case##*:}"
+    skip_verify_args=""
+    if [ "${skip_verify_set}" != "default" ]; then
+      skip_verify_args="--set router.epp.metricsDataSource.insecureSkipVerify=${skip_verify_set}"
+    fi
+    skip_verify_render_output="${TEMP_DIR}/${chart}-insecure-skip-verify-${skip_verify_set}-render.yaml"
+    skip_verify_render_command="${HELM} template ${SCRIPT_ROOT}/config/charts/${chart} --set router.modelServers.matchLabels.app=llm-instance-gateway ${skip_verify_args} > ${skip_verify_render_output}"
+    echo "Executing: ${skip_verify_render_command}"
+    eval "${skip_verify_render_command}"
+    if ! grep -Eq -- "^[[:space:]]+insecureSkipVerify: ${skip_verify_want}$" "${skip_verify_render_output}"; then
+      echo "${chart} did not render insecureSkipVerify: ${skip_verify_want} for router.epp.metricsDataSource.insecureSkipVerify=${skip_verify_set}"
+      exit 1
+    fi
+  done
+done
+
+echo "Verifying router.epp.metricsDataSource.port renders and validates the configured value..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  for metrics_port_case in "default:absent" "null:absent" "8000:8000"; do
+    metrics_port_set="${metrics_port_case%%:*}"
+    metrics_port_want="${metrics_port_case##*:}"
+    metrics_port_args=""
+    if [ "${metrics_port_set}" != "default" ]; then
+      metrics_port_args="--set router.epp.metricsDataSource.port=${metrics_port_set}"
+    fi
+    metrics_port_render_output="${TEMP_DIR}/${chart}-metrics-port-${metrics_port_set}-render.yaml"
+    ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway ${metrics_port_args} > "${metrics_port_render_output}" || exit 1
+    if [ "${metrics_port_want}" = "absent" ]; then
+      if awk '/- type: metrics-data-source/{m=1; next} m && /^    - /{m=0} m && /^[[:space:]]+port:/{found=1} END{exit !found}' "${metrics_port_render_output}"; then
+        echo "${chart} unexpectedly rendered metrics-data-source port for router.epp.metricsDataSource.port=${metrics_port_set}"
+        exit 1
+      fi
+    elif ! awk -v want="${metrics_port_want}" '/- type: metrics-data-source/{m=1; next} m && /^    - /{m=0} m && $1 == "port:" && $2 == want {found=1} END{exit !found}' "${metrics_port_render_output}"; then
+      echo "${chart} did not render port: ${metrics_port_want} under metrics-data-source for router.epp.metricsDataSource.port=${metrics_port_set}"
+      exit 1
+    fi
+  done
+  for bad_metrics_port in 0 -1 65536 abc; do
+    if ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway --set "router.epp.metricsDataSource.port=${bad_metrics_port}" >/dev/null 2>&1; then
+      echo "${chart} accepted invalid router.epp.metricsDataSource.port=${bad_metrics_port}"
+      exit 1
+    fi
+  done
+done
+
+echo "Verifying router.modelServers.type and protocol case normalization..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  for engine_case in \
+    "vLLM:GRPC:absent:vllminference-parser,vllmgrpc-parser,passthrough-parser" \
+    "SGLang:GRPC:sglang:sglanggrpc-parser,passthrough-parser" \
+    "Triton:HTTP:triton:passthrough-parser"; do
+    IFS=: read -r engine_set protocol_set engine_want parsers_want <<< "${engine_case}"
+    engine_render_output="${TEMP_DIR}/${chart}-model-server-type-${engine_set}-${protocol_set}-render.yaml"
+    ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" \
+      --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set "router.modelServers.type=${engine_set}" \
+      --set "router.modelServers.protocol=${protocol_set}" > "${engine_render_output}" || exit 1
+    engine_config=$("${YQ}" -N 'select(.kind == "ConfigMap" and (.data | has("default-plugins.yaml"))) | .data."default-plugins.yaml"' "${engine_render_output}")
+    extractor_count=$(printf '%s\n' "${engine_config}" | "${YQ}" '[.plugins[] | select(.type == "core-metrics-extractor")] | length')
+    if [ "${extractor_count}" != "1" ]; then
+      echo "${chart} (${engine_set}/${protocol_set}): expected 1 core-metrics-extractor plugin, got ${extractor_count}"
+      exit 1
+    fi
+    default_engine=$(printf '%s\n' "${engine_config}" | "${YQ}" '.plugins[] | select(.type == "core-metrics-extractor") | .parameters.defaultEngine // "absent"')
+    if [ "${default_engine}" != "${engine_want}" ]; then
+      echo "${chart} (${engine_set}/${protocol_set}): expected core-metrics-extractor defaultEngine=${engine_want}, got ${default_engine}"
+      exit 1
+    fi
+    rendered_parsers=$(printf '%s\n' "${engine_config}" | "${YQ}" '.requestHandler.parsers // [] | map(.pluginRef) | join(",")')
+    if [ "${rendered_parsers}" != "${parsers_want}" ]; then
+      echo "${chart} (${engine_set}/${protocol_set}): expected requestHandler.parsers=${parsers_want}, got ${rendered_parsers}"
+      exit 1
+    fi
+  done
+done
+
+echo "Verifying GOMEMLIMIT follows router.epp.resources.limits.memory..."
+# Each case is name:GOMEMLIMIT entries:limits.memory references.
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  for gomemlimit_case in "default:1:1" "no-limit:0:0" "user-env:1:0"; do
+    IFS=: read -r gomemlimit_set gomemlimit_want_env gomemlimit_want_ref <<< "${gomemlimit_case}"
+    case "${gomemlimit_set}" in
+      default) gomemlimit_args="" ;;
+      no-limit) gomemlimit_args="--set router.epp.resources.limits.memory=null" ;;
+      user-env) gomemlimit_args="--set 'router.epp.env[0].name=GOMEMLIMIT' --set-string 'router.epp.env[0].value=1GiB'" ;;
+    esac
+    gomemlimit_render_output="${TEMP_DIR}/${chart}-gomemlimit-${gomemlimit_set}-render.yaml"
+    gomemlimit_render_command="${HELM} template ${SCRIPT_ROOT}/config/charts/${chart} --set router.modelServers.matchLabels.app=llm-instance-gateway ${gomemlimit_args} > ${gomemlimit_render_output}"
+    echo "Executing: ${gomemlimit_render_command}"
+    eval "${gomemlimit_render_command}"
+    gomemlimit_env=$(grep -c -- '- name: GOMEMLIMIT$' "${gomemlimit_render_output}" || true)
+    gomemlimit_ref=$(grep -c -- 'resource: limits.memory$' "${gomemlimit_render_output}" || true)
+    if [ "${gomemlimit_env}" != "${gomemlimit_want_env}" ] || [ "${gomemlimit_ref}" != "${gomemlimit_want_ref}" ]; then
+      echo "${chart} (${gomemlimit_set}): expected ${gomemlimit_want_env} GOMEMLIMIT and ${gomemlimit_want_ref} limits.memory reference, got ${gomemlimit_env} and ${gomemlimit_ref}"
+      exit 1
+    fi
+  done
+done
+
+echo "Verifying namespace-only install renders no cluster RBAC..."
+declare -A ns_only
+ns_only[llm-d-router-gateway:no-auth]="--set router.monitoring.prometheus.auth.enabled=false"
+ns_only[llm-d-router-gateway:prometheus-no-auth]="--set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false"
+ns_only[llm-d-router-standalone:default-pool-no-auth]="--set router.monitoring.prometheus.auth.enabled=false"
+ns_only[llm-d-router-standalone:no-auth]="--set router.inferencePool.create=false --set router.monitoring.prometheus.auth.enabled=false"
+ns_only[llm-d-router-standalone:prometheus-no-auth]="--set router.inferencePool.create=false --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false"
+ns_only[llm-d-router-standalone:gmp-no-auth]="--set router.inferencePool.create=false --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false --set router.monitoring.provider.name=gmp"
+ns_only[llm-d-router-gateway:gmp-no-auth]="--set provider.name=gke --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false --set router.monitoring.provider.name=gmp"
+for key in "${!ns_only[@]}"; do
+  out="${TEMP_DIR}/ns-only-${key//:/-}.yaml"
+  read -ra extra <<< "${ns_only[$key]}"
+  ${HELM} template ns-only "${SCRIPT_ROOT}/config/charts/${key%%:*}" --set router.modelServers.matchLabels.app=llm-instance-gateway "${extra[@]}" > "${out}" || exit 1
+  if grep -Eq -- '^kind: ClusterRole(Binding)?$' "${out}"; then
+    echo "Namespace-only case ${key} rendered cluster RBAC"
+    exit 1
+  fi
+done
+# Chart defaults keep metrics auth on, so they must render the cluster RBAC the README documents.
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  out="${TEMP_DIR}/default-rbac-${chart}.yaml"
+  ${HELM} template default-rbac ${SCRIPT_ROOT}/config/charts/${chart} --set router.modelServers.matchLabels.app=llm-instance-gateway > "${out}" || exit 1
+  for k in ClusterRole ClusterRoleBinding; do
+    if ! grep -Eq -- "^kind: ${k}\$" "${out}"; then
+      echo "Default render of ${chart} is missing ${k}; update the RBAC table in config/charts/README.md"
+      exit 1
+    fi
+  done
+done
+
+if ! HELM="${HELM}" bash "${SCRIPT_ROOT}/hack/verify-plugins-config.sh"; then
+  echo "Structured plugins configuration validation failed"
+  exit 1
+fi
+
+if ! HELM="${HELM}" bash "${SCRIPT_ROOT}/hack/verify-cross-replica-config.sh"; then
+  echo "Cross-replica configuration validation failed"
+  exit 1
+fi
+
+echo "Verifying standalone proxy sidecar preStop delays..."
+proxy_pre_stop=$(printf '          lifecycle:\n            preStop:\n              sleep:\n                seconds: 5')
+for proxy_type in envoy agentgateway; do
+  for kube_version in 1.29.9 1.30.0; do
+    proxy_sidecar_render_output="${TEMP_DIR}/proxy-sidecar-${proxy_type}-${kube_version}.yaml"
+    if ! "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+      --kube-version "${kube_version}" --set router.proxy.mode=sidecar \
+      --set router.proxy.proxyType="${proxy_type}" \
+      --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set router.inferencePool.create=false \
+      --set 'router.modelServers.targetPorts[0].number=8000' > "${proxy_sidecar_render_output}"; then
+      echo "Proxy sidecar rendering failed for ${proxy_type} on Kubernetes ${kube_version}"
+      exit 1
+    fi
+    if ! "${KUBECTL_VALIDATE}" "${proxy_sidecar_render_output}" --local-crds "${TEMP_DIR}"; then
+      echo "Proxy sidecar validation failed for ${proxy_type} on Kubernetes ${kube_version}"
+      exit 1
+    fi
+    for container_name in "${proxy_type}-proxy" epp; do
+      container_spec=$(awk -v name="${container_name}" '
+        $0 == "        - name: " name { in_container = 1; next }
+        in_container && /^        - name:/ { exit }
+        in_container { print }
+      ' "${proxy_sidecar_render_output}")
+      if [ -z "${container_spec}" ]; then
+        echo "Container ${container_name} not found in proxy sidecar render"
+        exit 1
+      fi
+      if [ "${kube_version}" == "1.30.0" ]; then
+        if [ "$(grep -A3 -- '^          lifecycle:$' <<< "${container_spec}")" != "${proxy_pre_stop}" ]; then
+          echo "Expected a five-second preStop sleep for ${container_name} on Kubernetes ${kube_version}"
+          exit 1
+        fi
+      elif grep -q -- '^          lifecycle:$' <<< "${container_spec}"; then
+        echo "Unexpected lifecycle hook for ${container_name} on Kubernetes ${kube_version}"
+        exit 1
+      fi
+    done
+  done
+done
+
+echo "Verifying the agentgateway sidecar mounts the release-scoped proxy ConfigMap..."
+agentgateway_sidecar_render_output="${TEMP_DIR}/agentgateway-sidecar-proxy-config.yaml"
+if ! "${HELM}" template agentgateway-scoped "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+  --set router.proxy.mode=sidecar \
+  --set router.proxy.proxyType=agentgateway \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway \
+  --set router.inferencePool.create=false \
+  --set 'router.modelServers.targetPorts[0].number=8000' > "${agentgateway_sidecar_render_output}"; then
+  echo "Agentgateway sidecar rendering failed"
+  exit 1
+fi
+rendered_agentgateway_config_map=$("${YQ}" -N 'select(.kind == "ConfigMap" and .metadata.name == "agentgateway-scoped-agentgateway") | .metadata.name' "${agentgateway_sidecar_render_output}")
+if [ "${rendered_agentgateway_config_map}" != "agentgateway-scoped-agentgateway" ]; then
+  echo "Agentgateway sidecar did not render the release-scoped proxy ConfigMap"
+  exit 1
+fi
+mounted_agentgateway_config_map=$("${YQ}" -N 'select(.kind == "Deployment" and (.metadata.name | test("-epp$"))) | .spec.template.spec.volumes[] | select(.name == "agentgateway-config-template") | .configMap.name' "${agentgateway_sidecar_render_output}")
+if [ "${mounted_agentgateway_config_map}" != "agentgateway-scoped-agentgateway" ]; then
+  echo "Agentgateway sidecar mounts ConfigMap ${mounted_agentgateway_config_map}, want agentgateway-scoped-agentgateway"
   exit 1
 fi
 
@@ -294,3 +1222,554 @@ if ! grep -q -- 'llm-d-router-proxy: proxy-svc-proxy' "${proxy_service_render_ou
   echo "Proxy service mode did not render the dedicated proxy selector label"
   exit 1
 fi
+# Fail-open (the service-mode default) adds a fallback route to the model servers
+# for requests EPP did not schedule, via a headless Service selecting the pool.
+if ! grep -q -- 'cluster: inference_pool_fallback' "${proxy_service_render_output}"; then
+  echo "Proxy service mode with fail-open did not render the fallback route"
+  exit 1
+fi
+if ! grep -q -- 'present_match: true' "${proxy_service_render_output}"; then
+  echo "Proxy service mode with fail-open did not gate original_destination_cluster on the destination header"
+  exit 1
+fi
+if ! grep -q -- 'address: proxy-svc-epp-model-servers.proxy-ns.svc.cluster.local' "${proxy_service_render_output}"; then
+  echo "Proxy service mode with fail-open did not point the fallback cluster at the model-server Service FQDN"
+  exit 1
+fi
+fallback_service=$(awk '/^kind: Service$/{svc=1} /^---/{svc=0} svc' "${proxy_service_render_output}" | grep -A12 -- 'name: proxy-svc-epp-model-servers$' || true)
+if ! grep -q -- 'clusterIP: None' <<<"${fallback_service}" || ! grep -q -- 'app: llm-instance-gateway' <<<"${fallback_service}" || ! grep -q -- 'port: 8000' <<<"${fallback_service}"; then
+  echo "Proxy service mode with fail-open did not render the headless model-server Service"
+  exit 1
+fi
+# Only EPP may set the destination header; client-supplied values are removed before routing.
+if ! grep -q -- 'remove: x-gateway-destination-endpoint' "${proxy_service_render_output}"; then
+  echo "Proxy service mode did not strip client-supplied x-gateway-destination-endpoint headers"
+  exit 1
+fi
+# The fallback route skips EPP, so it removes the client routing and screening headers EPP would remove.
+fallback_route=$(grep -A30 -- 'cluster: inference_pool_fallback$' "${proxy_service_render_output}" | head -30)
+for header in x-llm-d-prefiller-host-port x-prefiller-host-port x-llm-d-encoder-hosts-ports x-encoder-hosts-ports \
+  x-data-parallel-host-port x-llm-d-kv-cache-source-host-port x-kv-cache-source-host-port x-llm-d-pin-host-port; do
+  if ! grep -q -- "- ${header}$" <<<"${fallback_route}"; then
+    echo "Fail-open fallback route does not remove client-supplied ${header}"
+    exit 1
+  fi
+done
+# Fail-open must not leave the ext_proc cluster in panic mode: with no healthy EPP host the
+# ext_proc stream has to fail before the body is sent, or the request loses its body.
+ext_proc_cluster=$(awk '/- name: ext_proc$/{c=1} c' "${proxy_service_render_output}" | head -40)
+if ! grep -A1 -- 'healthy_panic_threshold:' <<<"${ext_proc_cluster}" | grep -q -- 'value: 0$'; then
+  echo "Proxy service mode with fail-open did not disable panic mode on the ext_proc cluster"
+  exit 1
+fi
+
+echo "Verifying Envoy active health checks require EPP's gRPC health service..."
+for proxy_mode in sidecar service; do
+  for fail_open in true false; do
+    health_checking_render_output="${TEMP_DIR}/envoy-health-checking-${proxy_mode}-${fail_open}.yaml"
+    if ! "${HELM}" template health-checking "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+      --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+      --set router.proxy.mode="${proxy_mode}" --set router.proxy.failOpen="${fail_open}" > "${health_checking_render_output}"; then
+      echo "Envoy Helm render failed in ${proxy_mode} mode with failOpen=${fail_open}"
+      exit 1
+    fi
+    if ! grep -q -- '--health-checking=true' "${health_checking_render_output}"; then
+      echo "Envoy did not enable EPP's gRPC health service in ${proxy_mode} mode with failOpen=${fail_open}"
+      exit 1
+    fi
+
+    for flag_type in --set --set-string; do
+      if health_checking_error=$("${HELM}" template health-checking "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+        --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+        --set router.proxy.mode="${proxy_mode}" --set router.proxy.failOpen="${fail_open}" \
+        "${flag_type}" router.epp.flags.health-checking=false 2>&1); then
+        echo "Envoy accepted ${flag_type} router.epp.flags.health-checking=false in ${proxy_mode} mode with failOpen=${fail_open}"
+        exit 1
+      fi
+      if ! grep -q -- 'router.epp.flags.health-checking' <<<"${health_checking_error}"; then
+        echo "Unexpected Helm validation error: ${health_checking_error}"
+        exit 1
+      fi
+    done
+  done
+done
+
+for proxy_setting in router.proxy.enabled=false router.proxy.proxyType=agentgateway; do
+  health_checking_render_output="${TEMP_DIR}/no-envoy-health-checking.yaml"
+  if ! "${HELM}" template health-checking "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+    --set "${proxy_setting}" \
+    --set router.epp.flags.health-checking=false > "${health_checking_render_output}"; then
+    echo "Helm render rejected disabled health checking with ${proxy_setting}"
+    exit 1
+  fi
+  if grep -q -- '--health-checking=true' "${health_checking_render_output}"; then
+    echo "Unexpectedly enabled EPP health checking with ${proxy_setting}"
+    exit 1
+  fi
+done
+
+echo "Verifying Envoy health-checks the EPP gRPC health port only where ext_proc resolves to EPP pods..."
+# name | extra helm flags | health_check_config count | health port | plaintext health transport_socket_match_criteria | EPP --drain-timeout value or absent
+while IFS='|' read -r hc_case hc_flags hc_count hc_port hc_tls hc_drain; do
+  hc_render_output="${TEMP_DIR}/envoy-epp-health-port-${hc_case}.yaml"
+  read -r -a hc_flag_args <<<"${hc_flags}"
+  if ! "${HELM}" template hc "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+    "${hc_flag_args[@]}" > "${hc_render_output}"; then
+    echo "Envoy Helm render failed for EPP health port case ${hc_case}"
+    exit 1
+  fi
+  hc_found=$(grep -c -- 'health_check_config:' "${hc_render_output}" || true)
+  if [[ "${hc_found}" != "${hc_count}" ]]; then
+    echo "EPP health port case ${hc_case}: expected ${hc_count} ext_proc health_check_config, got ${hc_found}"
+    exit 1
+  fi
+  if [[ "${hc_count}" != 0 ]]; then
+    hc_port_found=$(grep -A1 -- 'health_check_config:' "${hc_render_output}" | grep -c -- "port_value: ${hc_port}" || true)
+    if [[ "${hc_port_found}" != "${hc_count}" ]]; then
+      echo "EPP health port case ${hc_case}: expected ${hc_count} health_check_config on port ${hc_port}, got ${hc_port_found}"
+      exit 1
+    fi
+  fi
+  if [[ "${hc_tls}" == present ]] && ! { grep -A1 -- 'transport_socket_match_criteria:' "${hc_render_output}" | grep -q -- 'health: plaintext' \
+    && grep -A6 -- 'name: plaintext-health' "${hc_render_output}" | grep -q -- 'envoy.transport_sockets.raw_buffer'; }; then
+    echo "EPP health port case ${hc_case}: plaintext health check transport socket match missing with EPP TLS on"
+    exit 1
+  fi
+  if [[ "${hc_tls}" == present ]] && grep -q -- 'tls_options:' "${hc_render_output}"; then
+    echo "EPP health port case ${hc_case}: health check tls_options rendered for the plaintext health port"
+    exit 1
+  fi
+  if [[ "${hc_tls}" == absent ]] && grep -q -- 'transport_socket_match_criteria' "${hc_render_output}"; then
+    echo "EPP health port case ${hc_case}: transport_socket_match_criteria rendered with EPP TLS off"
+    exit 1
+  fi
+  if [[ "${hc_case}" == service-clusterip ]] && ! grep -A1 -- 'tls_options:' "${hc_render_output}" | grep -q -- 'alpn_protocols: \["h2"\]'; then
+    echo "EPP health port case ${hc_case}: health check tls_options missing with EPP TLS on"
+    exit 1
+  fi
+  hc_drain_found=$(grep -c -- '--drain-timeout=' "${hc_render_output}" || true)
+  if [[ "${hc_drain}" == absent && "${hc_drain_found}" != 0 ]]; then
+    echo "EPP health port case ${hc_case}: expected no EPP --drain-timeout arg, got ${hc_drain_found}"
+    exit 1
+  fi
+  if [[ "${hc_drain}" != absent ]] && { [[ "${hc_drain_found}" != 1 ]] || ! grep -q -- "--drain-timeout=${hc_drain}\"" "${hc_render_output}"; }; then
+    echo "EPP health port case ${hc_case}: expected one EPP --drain-timeout=${hc_drain} arg, got ${hc_drain_found} --drain-timeout args"
+    exit 1
+  fi
+done <<'EOF_HC_CASES'
+sidecar|--set router.proxy.mode=sidecar|1|9003|present|45s
+service-priority|--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true|2|9003|present|45s
+service-discovery|--set router.proxy.mode=service --set router.epp.replicas=2 --set router.epp.haMode=all-active|1|9003|present|45s
+service-clusterip|--set router.proxy.mode=service|0|9003|absent|absent
+service-priority-plaintext|--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.grpcHealthPort=9100 --set-string router.epp.flags.secure-serving=false|2|9100|absent|45s
+service-priority-drain-override|--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.flags.drain-timeout=60s|2|9003|present|60s
+EOF_HC_CASES
+
+echo "Verifying llm-d-router-standalone fail-open fallback follows router.proxy.failOpen and targetPorts..."
+fail_closed_render_output="${TEMP_DIR}/llm-d-router-standalone-proxy-fail-closed-render.yaml"
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false > "${fail_closed_render_output}"
+if grep -q -- 'inference_pool_fallback\|proxy-svc-epp-model-servers' "${fail_closed_render_output}"; then
+  echo "Fail-open fallback rendered with router.proxy.failOpen=false"
+  exit 1
+fi
+if ! grep -q -- 'remove: x-gateway-destination-endpoint' "${fail_closed_render_output}"; then
+  echo "Destination header strip missing with router.proxy.failOpen=false"
+  exit 1
+fi
+if grep -q -- 'healthy_panic_threshold' "${fail_closed_render_output}"; then
+  echo "ext_proc panic mode changed with router.proxy.failOpen=false"
+  exit 1
+fi
+priority_render_output="${TEMP_DIR}/llm-d-router-standalone-proxy-priority-failopen-render.yaml"
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.replicas=2 > "${priority_render_output}"
+if ! grep -A1 -- 'healthy_panic_threshold:' "${priority_render_output}" | grep -q -- 'value: 0$'; then
+  echo "Priority routing with fail-open did not disable panic mode on the ext_proc cluster"
+  exit 1
+fi
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.replicas=2 --set router.proxy.failOpen=false > "${priority_render_output}"
+if ! grep -A1 -- 'healthy_panic_threshold:' "${priority_render_output}" | grep -q -- 'value: 10$'; then
+  echo "Priority routing with fail-open off did not keep router.proxy.priorityRouting.healthyPanicThreshold"
+  exit 1
+fi
+fallback_port_render_output="${TEMP_DIR}/llm-d-router-standalone-proxy-fallback-port-render.yaml"
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.modelServers.targetPorts[0].number=8200' --set 'router.modelServers.targetPorts[1].number=8201' > "${fallback_port_render_output}"
+if ! grep -q -- 'port_value: 8200' "${fallback_port_render_output}" || ! grep -q -- 'targetPort: 8200' "${fallback_port_render_output}"; then
+  echo "Fail-open fallback did not use the first router.modelServers.targetPorts entry"
+  exit 1
+fi
+agentgateway_fallback_output="${TEMP_DIR}/llm-d-router-standalone-agentgateway-fallback-render.yaml"
+${HELM} template ag-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace ag-ns --set router.proxy.proxyType=agentgateway --set router.proxy.mode=service --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.modelServers.targetPorts[0].number=8000' > "${agentgateway_fallback_output}"
+if grep -q -- 'ag-svc-epp-model-servers' "${agentgateway_fallback_output}"; then
+  echo "Envoy fail-open fallback Service unexpectedly rendered for agentgateway"
+  exit 1
+fi
+# Sidecar mode defaults to fail-open too, so it gets the fallback route and Service.
+fallback_sidecar_output="${TEMP_DIR}/llm-d-router-standalone-fallback-sidecar-render.yaml"
+${HELM} template proxy-sc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=sidecar > "${fallback_sidecar_output}"
+if ! grep -q -- 'cluster: inference_pool_fallback' "${fallback_sidecar_output}" || ! grep -q -- 'name: proxy-sc-epp-model-servers$' "${fallback_sidecar_output}"; then
+  echo "Sidecar mode with default fail-open did not render the fallback route and Service"
+  exit 1
+fi
+# The fallback Service selects every pool label, and the cluster FQDN follows router.clusterDomain.
+fallback_selector_output="${TEMP_DIR}/llm-d-router-standalone-fallback-selector-render.yaml"
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.modelServers.matchLabels.tier=decode --set router.inferencePool.create=false --set router.clusterDomain=example.internal > "${fallback_selector_output}"
+fallback_selector=$(awk '/^kind: Service$/{svc=1} /^---/{svc=0} svc' "${fallback_selector_output}" | grep -A12 -- 'name: proxy-svc-epp-model-servers$' || true)
+if ! grep -q -- 'app: llm-instance-gateway' <<<"${fallback_selector}" || ! grep -q -- 'tier: decode' <<<"${fallback_selector}"; then
+  echo "Fail-open fallback Service did not select every router.modelServers.matchLabels entry"
+  exit 1
+fi
+if ! grep -q -- 'address: proxy-svc-epp-model-servers.proxy-ns.svc.example.internal' "${fallback_selector_output}"; then
+  echo "Fail-open fallback cluster did not use router.clusterDomain"
+  exit 1
+fi
+# Priority routing keeps the fallback: it applies when every EPP replica is unreachable.
+fallback_priority_output="${TEMP_DIR}/llm-d-router-standalone-fallback-priority-render.yaml"
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.replicas=2 > "${fallback_priority_output}"
+if ! grep -q -- 'cluster: inference_pool_fallback' "${fallback_priority_output}"; then
+  echo "Priority routing did not render the fail-open fallback route"
+  exit 1
+fi
+# The gateway chart has no standalone proxy, so it renders neither the fallback nor the header strip.
+fallback_gateway_output="${TEMP_DIR}/llm-d-router-gateway-fallback-render.yaml"
+${HELM} template gw ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --namespace gw-ns --set router.modelServers.matchLabels.app=llm-instance-gateway > "${fallback_gateway_output}"
+if grep -q -- 'inference_pool_fallback\|gw-epp-model-servers\|early_header_mutation' "${fallback_gateway_output}"; then
+  echo "Gateway chart unexpectedly rendered the standalone fail-open fallback"
+  exit 1
+fi
+
+echo "Verifying llm-d-router-standalone agentgateway in service mode reaches EPP over the Service..."
+agentgateway_service_mode_output="${TEMP_DIR}/llm-d-router-standalone-agentgateway-service-render.yaml"
+agentgateway_service_mode_command="${HELM} template ag-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace ag-ns --set router.proxy.proxyType=agentgateway --set router.proxy.mode=service --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.modelServers.targetPorts[0].number=8000' > ${agentgateway_service_mode_output}"
+echo "Executing: ${agentgateway_service_mode_command}"
+eval "${agentgateway_service_mode_command}"
+if ! grep -q -- 'name: ag-svc-proxy' "${agentgateway_service_mode_output}"; then
+  echo "Agentgateway service mode did not render the separate proxy Deployment/Service named ag-svc-proxy"
+  exit 1
+fi
+# The agentgateway container lives only in the standalone proxy Deployment, not the EPP pod.
+agentgateway_container_count=$(grep -c -- '- name: agentgateway-proxy$' "${agentgateway_service_mode_output}")
+if [ "${agentgateway_container_count}" -ne 1 ]; then
+  echo "Agentgateway service mode rendered ${agentgateway_container_count} agentgateway-proxy containers, expected exactly 1 (in the proxy Deployment)"
+  exit 1
+fi
+# endpointPicker must target the EPP Service FQDN, not loopback.
+if ! grep -q -- 'host: "ag-svc-epp.ag-ns.svc.cluster.local:9002"' "${agentgateway_service_mode_output}"; then
+  echo "Agentgateway service mode did not point endpointPicker.host at the EPP Service FQDN"
+  exit 1
+fi
+if grep -q -- 'host: "127.0.0.1:9002"' "${agentgateway_service_mode_output}"; then
+  echo "Agentgateway service mode still points endpointPicker.host at loopback"
+  exit 1
+fi
+# The agentgateway config must be mounted in the proxy Deployment.
+if ! grep -q -- 'agentgateway-config-template' "${agentgateway_service_mode_output}"; then
+  echo "Agentgateway service mode did not mount the agentgateway config in the proxy Deployment"
+  exit 1
+fi
+
+echo "Verifying llm-d-router-standalone Envoy tracing follows router.proxy.tracing..."
+for proxy_mode in sidecar service; do
+  envoy_tracing_off_output="${TEMP_DIR}/llm-d-router-standalone-envoy-tracing-off-${proxy_mode}-render.yaml"
+  ${HELM} template proxy-trace ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace trace-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=${proxy_mode} > "${envoy_tracing_off_output}"
+  if grep -q -- 'envoy.tracers.opentelemetry\|otel_collector' "${envoy_tracing_off_output}"; then
+    echo "Envoy tracing rendered in ${proxy_mode} mode without router.proxy.tracing.enabled"
+    exit 1
+  fi
+  envoy_tracing_output="${TEMP_DIR}/llm-d-router-standalone-envoy-tracing-${proxy_mode}-render.yaml"
+  ${HELM} template proxy-trace ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace trace-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=${proxy_mode} --set router.proxy.tracing.enabled=true --set router.tracing.otelExporterEndpoint=http://otel-collector.obs.svc:4317 > "${envoy_tracing_output}"
+  for expected in 'name: envoy.tracers.opentelemetry' 'cluster_name: otel_collector' '- name: otel_collector' 'address: "otel-collector.obs.svc"' 'value: 10$' 'service_name: "envoy-proxy"'; do
+    if ! grep -q -- "${expected}" "${envoy_tracing_output}"; then
+      echo "Envoy tracing in ${proxy_mode} mode did not render '${expected}'"
+      exit 1
+    fi
+  done
+done
+envoy_tracing_override_output="${TEMP_DIR}/llm-d-router-standalone-envoy-tracing-override-render.yaml"
+${HELM} template proxy-trace ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace trace-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.tracing.enabled=true --set router.proxy.tracing.collectorEndpoint=collector.example:4318 --set router.proxy.tracing.serviceName=edge --set router.proxy.tracing.samplingPercentage=50 > "${envoy_tracing_override_output}"
+for expected in 'address: "collector.example"' 'port_value: 4318' 'service_name: "edge"' 'value: 50$'; do
+  if ! grep -q -- "${expected}" "${envoy_tracing_override_output}"; then
+    echo "Envoy tracing overrides did not render '${expected}'"
+    exit 1
+  fi
+done
+if ${HELM} template proxy-trace ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.tracing.enabled=true --set router.tracing.otelExporterEndpoint= >/dev/null 2>&1; then
+  echo "Helm template unexpectedly succeeded for Envoy tracing without a collector endpoint"
+  exit 1
+fi
+envoy_tracing_agentgateway_output="${TEMP_DIR}/llm-d-router-standalone-envoy-tracing-agentgateway-render.yaml"
+${HELM} template ag-trace ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.proxy.proxyType=agentgateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.tracing.enabled=true > "${envoy_tracing_agentgateway_output}"
+if grep -q -- 'envoy.tracers.opentelemetry\|otel_collector' "${envoy_tracing_agentgateway_output}"; then
+  echo "Envoy tracing unexpectedly rendered for agentgateway"
+  exit 1
+fi
+
+echo "Verifying standalone proxy autoscaling (HPA) rendering and validations..."
+proxy_hpa_out="${TEMP_DIR}/proxy-hpa-render.yaml"
+proxy_hpa_deploy="${TEMP_DIR}/proxy-hpa-deployment.yaml"
+render_proxy() {
+  "${HELM}" template proxy-hpa "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    --set router.modelServers.matchLabels.app=test-app \
+    --set router.inferencePool.create=false \
+    --set router.proxy.mode=service \
+    --set router.proxy.autoscaling.enabled=true "$@"
+}
+render_proxy_ok() {
+  render_proxy "$@" > "${proxy_hpa_out}" || { echo "llm-d-router-standalone: proxy render failed: $*"; exit 1; }
+  awk 'BEGIN{RS="---"} (/\nkind: Deployment/ || /^kind: Deployment/) && /name: proxy-hpa-proxy/ {print}' "${proxy_hpa_out}" > "${proxy_hpa_deploy}"
+  [ -s "${proxy_hpa_deploy}" ] || { echo "llm-d-router-standalone: Proxy Deployment not rendered: $*"; exit 1; }
+}
+expect_proxy_fail() {
+  if render_proxy "$@" >/dev/null 2>&1; then echo "llm-d-router-standalone: expected proxy failure for $*"; exit 1; fi
+}
+
+render_proxy_ok --set router.proxy.autoscaling.enabled=false
+require '^  replicas: 2$' "${proxy_hpa_deploy}"
+forbid 'kind: HorizontalPodAutoscaler' "${proxy_hpa_out}"
+
+render_proxy_ok
+require 'name: proxy-hpa-proxy' "${proxy_hpa_out}"
+require 'kind: HorizontalPodAutoscaler' "${proxy_hpa_out}"
+require 'minReplicas: 1' "${proxy_hpa_out}"
+require 'maxReplicas: 5' "${proxy_hpa_out}"
+require 'averageUtilization: 80' "${proxy_hpa_out}"
+forbid '^  replicas:' "${proxy_hpa_deploy}"
+require 'terminationGracePeriodSeconds: 70' "${proxy_hpa_deploy}"
+
+render_proxy_ok --set router.proxy.autoscaling.minReplicas=3 --set router.proxy.autoscaling.maxReplicas=3
+require 'minReplicas: 3' "${proxy_hpa_out}"
+require 'maxReplicas: 3' "${proxy_hpa_out}"
+
+render_proxy_ok --set router.proxy.autoscaling.behavior.scaleDown.stabilizationWindowSeconds=300
+require 'stabilizationWindowSeconds: 300' "${proxy_hpa_out}"
+
+render_proxy_ok --set router.proxy.autoscaling.targetMemoryUtilizationPercentage=75
+require 'averageUtilization: 75' "${proxy_hpa_out}"
+
+render_proxy_ok --set router.proxy.autoscaling.targetCPUUtilizationPercentage=null --set 'router.proxy.autoscaling.metrics[0].type=Resource' --set 'router.proxy.autoscaling.metrics[0].resource.name=cpu' --set 'router.proxy.autoscaling.metrics[0].resource.target.type=Utilization' --set 'router.proxy.autoscaling.metrics[0].resource.target.averageUtilization=60'
+require 'averageUtilization: 60' "${proxy_hpa_out}"
+
+# Negative validations
+expect_proxy_fail --set router.proxy.mode=sidecar
+expect_proxy_fail --set router.proxy.enabled=false
+expect_proxy_fail --set router.proxy.autoscaling.minReplicas=5 --set router.proxy.autoscaling.maxReplicas=2
+for v in 0 -1; do
+  expect_proxy_fail --set router.proxy.autoscaling.minReplicas="${v}"
+  expect_proxy_fail --set router.proxy.autoscaling.maxReplicas="${v}"
+done
+for v in 0 101; do
+  expect_proxy_fail --set router.proxy.autoscaling.targetCPUUtilizationPercentage="${v}"
+  expect_proxy_fail --set router.proxy.autoscaling.targetMemoryUtilizationPercentage="${v}"
+done
+
+echo "Proxy autoscaling checks passed for llm-d-router-standalone."
+
+echo "Verifying llm-d-router-standalone proxy preset args..."
+arg_rendered() { if [ -z "$3" ]; then grep -q -- "- \"$2\"\$" "$1"; else grep -A1 -- "- \"$2\"\$" "$1" | grep -q -- "- \"$3\"\$"; fi; }
+envoy_default_output="${TEMP_DIR}/llm-d-router-standalone-envoy-default-render.yaml"
+${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false > "${envoy_default_output}" || exit 1
+envoy_explicit_args_output="${TEMP_DIR}/llm-d-router-standalone-envoy-explicit-args-render.yaml"
+${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.proxy.args={--concurrency,4,-c,/etc/envoy/envoy.yaml}' > "${envoy_explicit_args_output}" || exit 1
+# name:file:flag:value:want (1 = rendered, 0 = absent; empty value = flag alone)
+for c in "sidecar:${envoy_default_output}:--concurrency:8:1" "sidecar-cpuset:${envoy_default_output}:--cpuset-threads::0" \
+         "service:${proxy_service_render_output}:--concurrency:8:1" \
+         "agentgateway:${agentgateway_render_output}:--concurrency:8:0" "agentgateway-preset:${agentgateway_render_output}:-f:/config/config.yaml:1" \
+         "explicit:${envoy_explicit_args_output}:--concurrency:4:1" "explicit-preset:${envoy_explicit_args_output}:--concurrency:8:0"; do
+  IFS=: read -r name file flag value want <<< "${c}"
+  if arg_rendered "${file}" "${flag}" "${value}"; then got=1; else got=0; fi
+  if [ "${got}" != "${want}" ]; then
+    echo "Proxy args for ${name}: ${flag} ${value} rendered=${got}, want ${want}"
+    exit 1
+  fi
+done
+
+echo "Verifying llm-d-router-standalone Envoy ext_proc HTTP/2 keepalive..."
+# #4203: without PING keepalive a killed EPP hangs in-flight streamed responses until message_timeout.
+for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_output}"; do
+  IFS=: read -r name file <<< "${c}"
+  got=$(${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"' "${file}" | ${YQ} '.static_resources.clusters[] | select(.name == "ext_proc") | .typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".explicit_http_config.http2_protocol_options.connection_keepalive | (.interval // "null") + ":" + (.timeout // "null")')
+  if [ "${got}" != "15s:3s" ]; then
+    echo "Envoy ext_proc connection_keepalive for ${name}: got ${got}, want 15s:3s"
+    exit 1
+  fi
+done
+
+echo "Verifying Envoy ext_proc message_timeout and GKE GCPBackendPolicy timeoutSec overrides..."
+envoy_timeout_output="${TEMP_DIR}/llm-d-router-standalone-envoy-timeout-render.yaml"
+${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.proxy.extProcMessageTimeout=2400s > "${envoy_timeout_output}" || exit 1
+if ! grep -q -- 'message_timeout: 2400s$' "${envoy_timeout_output}"; then
+  echo "Standalone Envoy override did not render message_timeout: 2400s"
+  exit 1
+fi
+for pb in false true; do
+  gke_timeout_output="${TEMP_DIR}/llm-d-router-gateway-gke-timeout-${pb}.yaml"
+  ${HELM} template gke-timeout ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set provider.gke.preferredBackends.enabled=${pb} --set provider.gke.backendTimeoutSec=2400 --set router.modelServers.matchLabels.app=llm-instance-gateway > "${gke_timeout_output}" || exit 1
+  if "${YQ}" -N 'select(.kind == "GCPBackendPolicy") | .spec.default.timeoutSec' "${gke_timeout_output}" | grep -qv '^2400$'; then
+    echo "GCPBackendPolicy timeoutSec override missed policies (preferredBackends=${pb})"
+    exit 1
+  fi
+done
+
+echo "Verifying standalone Envoy access log formats..."
+if ! "${YQ}" -e '
+  select(.kind == "ConfigMap" and (.data | has("envoy.yaml")))
+  | .data."envoy.yaml" | from_yaml
+  | .static_resources.listeners[] | select(.name == "vllm")
+  | .access_log[0].typed_config.log_format as $listener
+  | (.filter_chains[].filters[] | select(.name == "envoy.filters.network.http_connection_manager")
+     | .typed_config.access_log[0].typed_config.log_format) as $http
+  | ($listener.json_format | sort_keys(..) | to_json) as $fields_json
+  | select(
+      $listener.omit_empty_values == true and $http.omit_empty_values == true
+      and $fields_json == ($http.json_format | sort_keys(..) | to_json)
+      and ($fields_json | contains("...") | not)
+      and $listener.json_format.status == "%RESPONSE_CODE%"
+      and $listener.json_format.details == "%RESPONSE_CODE_DETAILS%"
+      and $listener.json_format.cluster == "%UPSTREAM_CLUSTER%"
+    )
+' "${envoy_default_output}" >/dev/null; then
+  echo "Expected matching Envoy JSON access log fields and omit_empty_values on both logs" >&2
+  exit 1
+fi
+
+echo "Verifying llm-d-router-standalone as two aliased dependencies of one umbrella chart..."
+umbrella_dir="${TEMP_DIR}/umbrella"
+mkdir -p "${umbrella_dir}"
+standalone_chart_dir="$(cd "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" && pwd)"
+cat > "${umbrella_dir}/Chart.yaml" <<UMBRELLA
+apiVersion: v2
+name: umbrella
+version: 0.0.0
+dependencies:
+  - name: llm-d-router-standalone
+    alias: router-qwen
+    version: 0.0.0
+    repository: file://${standalone_chart_dir}
+  - name: llm-d-router-standalone
+    alias: router-gemma
+    version: 0.0.0
+    repository: file://${standalone_chart_dir}
+UMBRELLA
+cat > "${umbrella_dir}/values.yaml" <<'UMBRELLA'
+router-qwen:
+  router:
+    fullnameOverride: qwen
+    inferencePool:
+      create: false
+    modelServers:
+      matchLabels:
+        app: qwen
+router-gemma:
+  router:
+    fullnameOverride: gemma
+    inferencePool:
+      create: false
+    modelServers:
+      matchLabels:
+        app: gemma
+UMBRELLA
+${HELM} dependency update "${umbrella_dir}" >/dev/null || { echo "Helm dependency update failed for the umbrella chart"; exit 1; }
+umbrella_output_dir="${SCRIPT_ROOT}/bin/llm-d-router-standalone-umbrella-aliases"
+rm -rf "${umbrella_output_dir}"
+${HELM} template umbrella "${umbrella_dir}" --namespace umbrella-ns --output-dir="${umbrella_output_dir}" >/dev/null || { echo "Helm template failed for the umbrella chart"; exit 1; }
+${KUBECTL_VALIDATE} "${umbrella_output_dir}" --local-crds "${TEMP_DIR}" || { echo "Kubectl validation failed for the umbrella chart"; exit 1; }
+# kubectl-validate has no ServiceMonitor schema, so monitoring is enabled only in this unvalidated render.
+umbrella_render="${TEMP_DIR}/umbrella-render.yaml"
+${HELM} template umbrella "${umbrella_dir}" --namespace umbrella-ns --set router-qwen.router.monitoring.prometheus.enabled=true --set router-gemma.router.monitoring.prometheus.enabled=true > "${umbrella_render}" || { echo "Helm template failed for the umbrella chart with monitoring"; exit 1; }
+umbrella_duplicates=$(${YQ} -N 'select(.kind) | .kind + "/" + .metadata.name' "${umbrella_render}" | sort | uniq -d)
+if [ -n "${umbrella_duplicates}" ]; then
+  echo "Umbrella chart rendered duplicate resources:"
+  echo "${umbrella_duplicates}"
+  exit 1
+fi
+for base in qwen gemma; do
+  proxy_container=$(${YQ} -N "select(.kind == \"Deployment\" and .metadata.name == \"${base}-epp\") | .spec.template.spec.containers[] | select(.name == \"envoy-proxy\") | (.args | length | tostring) + \":\" + (.ports | length | tostring)" "${umbrella_render}")
+  case "${proxy_container}" in
+    ""|0:*|*:0) echo "Umbrella instance ${base}: Deployment ${base}-epp has no envoy-proxy container with args and ports (got '${proxy_container}')"; exit 1 ;;
+  esac
+  for resource in "ConfigMap/${base}-envoy" "Service/${base}-epp-model-servers" "Secret/${base}-metrics-reader-secret"; do
+    if ! ${YQ} -N 'select(.kind) | .kind + "/" + .metadata.name' "${umbrella_render}" | grep -qx -- "${resource}"; then
+      echo "Umbrella instance ${base}: ${resource} not rendered"
+      exit 1
+    fi
+  done
+done
+
+echo "Verifying llm-d-router-standalone keeps its proxy presets when published under a suffixed name..."
+suffixed_chart_dir="${TEMP_DIR}/suffixed/llm-d-router-standalone"
+mkdir -p "$(dirname "${suffixed_chart_dir}")"
+cp -r "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" "${suffixed_chart_dir}"
+${YQ} -i '.name = .name + "-dev"' "${suffixed_chart_dir}/Chart.yaml"
+suffixed_render="${TEMP_DIR}/suffixed-render.yaml"
+${HELM} template suffixed "${suffixed_chart_dir}" --namespace suffixed-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false > "${suffixed_render}" || { echo "Helm template failed for the suffixed chart"; exit 1; }
+if ! arg_rendered "${suffixed_render}" --concurrency 8; then
+  echo "Suffixed chart did not render the Envoy preset args"
+  exit 1
+fi
+for resource in "ConfigMap/suffixed-envoy" "Service/suffixed-epp-model-servers"; do
+  if ! ${YQ} -N 'select(.kind) | .kind + "/" + .metadata.name' "${suffixed_render}" | grep -qx -- "${resource}"; then
+    echo "Suffixed chart: ${resource} not rendered"
+    exit 1
+  fi
+done
+
+echo "Verifying a whitespace-only router.fullnameOverride falls back to the release name..."
+blank_override_render="${TEMP_DIR}/blank-override-render.yaml"
+${HELM} template blank ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set-string 'router.fullnameOverride= ' > "${blank_override_render}" || { echo "Helm template failed with a whitespace-only fullnameOverride"; exit 1; }
+if ! ${YQ} -N 'select(.kind == "Deployment") | .metadata.name' "${blank_override_render}" | grep -qx -- "blank-epp"; then
+  echo "Whitespace-only router.fullnameOverride did not fall back to the release name"
+  exit 1
+fi
+
+echo "Verifying the configured EPP ext_proc port across chart modes..."
+for mode in gateway envoy-sidecar envoy-service envoy-priority agentgateway legacy-flag; do
+  chart=llm-d-router-standalone
+  port=9102
+  args=(--set router.epp.extProcPort=9102)
+  case "${mode}" in
+    gateway)
+      chart=llm-d-router-gateway
+      ;;
+    envoy-service)
+      args+=(--set router.proxy.mode=service)
+      ;;
+    envoy-priority)
+      args+=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
+      ;;
+    agentgateway)
+      args+=(--set router.proxy.proxyType=agentgateway)
+      ;;
+    legacy-flag)
+      port=9202
+      args+=(--set router.epp.flags.grpc-port=9202)
+      ;;
+  esac
+  if [ "${chart}" = llm-d-router-standalone ]; then
+    args+=(--set router.inferencePool.create=false)
+  fi
+  ext_proc_render_output="${TEMP_DIR}/ext-proc-port-${mode}.yaml"
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    "${args[@]}" > "${ext_proc_render_output}" || exit 1
+
+  if [ "$(grep -c -- '--grpc-port=' "${ext_proc_render_output}")" != 1 ] ||
+     ! grep -q -- "--grpc-port=${port}" "${ext_proc_render_output}" ||
+     ! grep -q -- "containerPort: ${port}$" "${ext_proc_render_output}" ||
+     ! grep -q -- "port: ${port}$" "${ext_proc_render_output}"; then
+    echo "${mode}: expected the EPP argument, container port and Service port to agree on ${port}"
+    exit 1
+  fi
+
+  if [ "${mode}" = gateway ]; then
+    expected="number: ${port}$"
+  elif [ "${mode}" = agentgateway ]; then
+    expected="host: .*:${port}\"$"
+  else
+    expected="port_value: ${port}$"
+  fi
+  if ! grep -q -- "${expected}" "${ext_proc_render_output}"; then
+    echo "${mode}: expected the ext_proc client to use port ${port}"
+    exit 1
+  fi
+done

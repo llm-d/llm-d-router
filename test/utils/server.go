@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,6 +19,7 @@ package utils
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -34,23 +36,23 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
+	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
-	testutil "github.com/llm-d/llm-d-router/pkg/epp/util/testing"
+	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
 )
 
 const bufSize = 1024 * 1024
 
-var testListener *bufconn.Listener
-
-func PrepareForTestStreamingServer(t *testing.T, objectives []*v1alpha2.InferenceObjective, pods []*corev1.Pod, poolName string, namespace string,
+func PrepareForTestStreamingServer(t *testing.T, objectives []*apixv1.InferenceObjective, pods []*corev1.Pod, poolName string, namespace string,
 	poolPort int32) (context.Context, context.CancelFunc, datastore.Datastore) {
-	ctx, cancel := context.WithCancel(context.Background())
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
 
 	epf := datalayer.NewTestRuntime(t, time.Second)
-	ds := datastore.NewDatastore(ctx, epf, 0)
+	ds := datastore.NewDatastore(ctx, epf)
 
 	initObjs := make([]client.Object, 0, len(objectives)+len(pods))
 	for _, objective := range objectives {
@@ -59,60 +61,62 @@ func PrepareForTestStreamingServer(t *testing.T, objectives []*v1alpha2.Inferenc
 	}
 	for _, pod := range pods {
 		initObjs = append(initObjs, pod)
-		ds.PodUpdateOrAddIfNotExist(ctx, pod)
+		if err := ds.PodUpdateOrAddIfNotExist(ctx, pod); err != nil {
+			t.Fatalf("failed to add pod %s to datastore: %v", pod.Name, err)
+		}
 	}
 
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = v1alpha2.Install(scheme)
+	_ = apixv1.Install(scheme)
 	_ = v1.Install(scheme)
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(initObjs...).
 		Build()
-	pool := testutil.MakeInferencePool(poolName).Namespace(namespace).ObjRef()
+	pool := fwkgaie.MakeInferencePool(poolName).Namespace(namespace).ObjRef()
 	pool.Spec.TargetPorts = []v1.Port{{Number: v1.PortNumber(poolPort)}}
-	_ = ds.PoolSet(context.Background(), fakeClient, poolutil.InferencePoolToEndpointPool(pool))
+	_ = ds.PoolSet(ctx, fakeClient, poolutil.InferencePoolToEndpointPool(pool))
 
 	return ctx, cancel, ds
 }
 
 func SetupTestStreamingServer(ctx context.Context, t *testing.T, streamingServer pb.ExternalProcessorServer) (*bufconn.Listener, chan error) {
-	testListener = bufconn.Listen(bufSize)
+	t.Helper()
+	listener := bufconn.Listen(bufSize)
 
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		err := LaunchTestGRPCServer(ctx, streamingServer, testListener)
-		if err != nil {
-			t.Error("Error launching listener", err)
-		}
-		errChan <- err
+		defer close(done)
+		errChan <- LaunchTestGRPCServer(ctx, streamingServer, listener)
 	}()
+	// Wait for the server goroutine when the test returns before reading errChan. ctx must derive from
+	// t.Context(), which is canceled before cleanups run.
+	t.Cleanup(func() { <-done })
 
-	time.Sleep(2 * time.Second)
-	return testListener, errChan
+	return listener, errChan
 }
 
-func testDialer(context.Context, string) (net.Conn, error) {
-	return testListener.Dial()
-}
-
-func GetStreamingServerClient(ctx context.Context, t *testing.T) (pb.ExternalProcessor_ProcessClient, *grpc.ClientConn) {
+func GetStreamingServerClient(ctx context.Context, t *testing.T, listener *bufconn.Listener) (pb.ExternalProcessor_ProcessClient, *grpc.ClientConn) {
+	t.Helper()
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(testDialer),
+		grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(dialCtx)
+		}),
 	}
 	conn, err := grpc.NewClient("passthrough://bufconn", opts...)
 	if err != nil {
-		t.Error(err)
-		return nil, nil
+		t.Fatal(err)
 	}
 
 	extProcClient := pb.NewExternalProcessorClient(conn)
 	process, err := extProcClient.Process(ctx)
 	if err != nil {
-		t.Error(err)
-		return nil, nil
+		_ = conn.Close()
+		t.Fatal(err)
 	}
 
 	return process, conn
@@ -131,7 +135,11 @@ func LaunchTestGRPCServer(ctx context.Context, s pb.ExternalProcessorServer, lis
 		grpcServer.GracefulStop()
 	}()
 
-	return grpcServer.Serve(listener)
+	err := grpcServer.Serve(listener)
+	if errors.Is(err, grpc.ErrServerStopped) && ctx.Err() != nil {
+		return nil
+	}
+	return err
 }
 
 func CheckEnvoyGRPCHeaders(t *testing.T, response *pb.CommonResponse, expectedHeaders map[string]string) bool {

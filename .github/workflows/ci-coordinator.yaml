@@ -1,0 +1,304 @@
+name: CI - Coordinator Test
+
+# Runs coordinator unit tests and e2e tests. Path filter excludes paths not
+# exercised by the coordinator. The e2e-images and e2e-tests matrix jobs are
+# each followed by a *-status job that aggregates the matrix result, since
+# GitHub required status checks cannot reference individual matrix jobs.
+on:
+  push:
+    branches:
+      - main
+      - 'release-*'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      src: ${{ steps.filter.outputs.src }}
+      base_sha: ${{ steps.base.outputs.pinned_base_sha }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Resolve base commit
+        id: base
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          mode: resolve
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            src:
+              - '**/*.go'
+              - Dockerfile.*
+              - Makefile*
+              - go.mod
+              - go.sum
+              - scripts/**
+              - hack/**
+              - test/**
+              - config/coordinator/**
+              - .github/actions/docker-build-and-push/action.yml
+              - .github/actions/e2e-runner-setup/action.yml
+              - .github/actions/merge-pr-onto-base/action.yml
+              - .github/scripts/merge-pr-onto-base.sh
+              - .github/workflows/ci-coordinator.yaml
+              - '!Dockerfile.sidecar'
+              - '!cmd/pd-sidecar/**'
+              - '!pkg/sidecar/**'
+              - '!test/sidecar/**'
+              - '!pkg/generator/**'
+              - '!test/e2e/*'
+              - '!test/e2e/utils/**'
+              - '!test/integration/**'
+              - '!test/profiling/**'
+              - '!Makefile'
+
+  unit-tests:
+    needs: check-changes
+    if: ${{ needs.check-changes.outputs.src == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+
+      - name: Create Go cache dirs
+        id: go-cache
+        run: |
+          mkdir -p "$HOME/.cache/llm-d-gomodcache" "$HOME/.cache/llm-d-gobuildcache"
+          echo "mod=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_OUTPUT"
+          echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
+          echo "goversion=$(sed -n 's/^FROM golang:\([^ ]*\).*/\1/p' Dockerfile.builder)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go modules
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.go-cache.outputs.mod }}
+          key: gomod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+
+      - name: Restore Go build cache
+        id: go-build-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: gobuild-coord-unit-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-coord-unit-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-
+
+      - name: Run coordinator unit tests
+        shell: bash
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make -f Makefile.coord.mk test-unit
+
+      - name: Save Go build cache (main branch only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: gobuild-coord-unit-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
+
+  e2e-images:
+    needs: check-changes
+    if: ${{ needs.check-changes.outputs.src == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: builder
+            source: build
+            docker-file: Dockerfile.builder
+            image-name: llm-d-builder
+            archive: llm-d-builder
+          - name: coordinator
+            source: build
+            docker-file: Dockerfile.coordinator
+            image-name: llm-d-coordinator
+            archive: llm-d-coordinator
+          - name: epp
+            source: build
+            docker-file: Dockerfile.epp
+            image-name: llm-d-router-endpoint-picker
+            archive: llm-d-router-endpoint-picker
+          - name: simulator
+            source: pull
+            image: ghcr.io/llm-d/llm-d-inference-sim:v1.2.0
+            archive: llm-d-inference-sim
+    name: e2e-images (${{ matrix.image.name }})
+    steps:
+      - name: Checkout source
+        if: ${{ matrix.image.source == 'build' }}
+        uses: actions/checkout@v7
+
+      - name: Merge PR onto live base branch
+        if: ${{ matrix.image.source == 'build' }}
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+          on-attempt-mismatch: use-cached
+
+      # $(BUILDER_IMAGE) in the Makefile resolves to the content hash tag. The
+      # e2e artifact has to match or test-e2e-coordinator-run pulls a tag with
+      # nothing built.
+      - name: Compute builder tag
+        if: ${{ matrix.image.name == 'builder' }}
+        id: builder-tag
+        run: echo "tag=$(make -f Makefile.coord.mk print-builder-tag)" >> "$GITHUB_OUTPUT"
+
+      - name: Build ${{ matrix.image.name }} image
+        if: ${{ matrix.image.source == 'build' }}
+        uses: ./.github/actions/docker-build-and-push
+        with:
+          docker-file: ${{ matrix.image.docker-file }}
+          image-name: ${{ matrix.image.image-name }}
+          tag: ${{ matrix.image.name == 'builder' && steps.builder-tag.outputs.tag || 'dev' }}
+          registry: ghcr.io/llm-d
+          push: 'false'
+          buildx-outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.image.archive }}.tar
+          commit-sha: ${{ github.sha }}
+          build-ref: ${{ github.head_ref || github.ref_name }}
+
+      - name: Pull ${{ matrix.image.name }} image
+        if: ${{ matrix.image.source == 'pull' }}
+        run: |
+          docker pull --platform linux/amd64 "${{ matrix.image.image }}"
+          docker save "${{ matrix.image.image }}" -o "${{ runner.temp }}/${{ matrix.image.archive }}.tar"
+
+      - name: Upload ${{ matrix.image.name }} image
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-coord-image-${{ matrix.image.name }}
+          path: ${{ runner.temp }}/${{ matrix.image.archive }}.tar
+          retention-days: 1
+          compression-level: 0
+
+  e2e-images-status:
+    needs: e2e-images
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check e2e-images result
+        run: |
+          result="${{ needs.e2e-images.result }}"
+          if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+            echo "::error::e2e-images failed for at least one matrix image"
+            exit 1
+          fi
+
+  e2e-tests:
+    needs:
+      - check-changes
+      - e2e-images
+    if: ${{ needs.check-changes.outputs.src == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - topology: single-EPP
+            gateway: envoy
+            target: test-e2e-coordinator-run
+          - topology: 3-EPP
+            gateway: envoy
+            target: test-e2e-coordinator-3epp-run
+          - topology: single-EPP
+            gateway: agentgateway
+            target: test-e2e-coordinator-run
+    name: e2e-tests (${{ matrix.topology }}, ${{ matrix.gateway }})
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+          on-attempt-mismatch: use-cached
+
+      - name: Set up e2e runner
+        id: e2e-setup
+        uses: ./.github/actions/e2e-runner-setup
+        with:
+          cache-job: e2e-coordinator
+
+      - name: Download builder image
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-coord-image-builder
+          path: ${{ runner.temp }}/e2e-images
+
+      - name: Download coordinator image
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-coord-image-coordinator
+          path: ${{ runner.temp }}/e2e-images
+
+      - name: Download EPP image
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-coord-image-epp
+          path: ${{ runner.temp }}/e2e-images
+
+      - name: Download simulator image
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-coord-image-simulator
+          path: ${{ runner.temp }}/e2e-images
+
+      - name: Load e2e images
+        shell: bash
+        run: |
+          for image in "${RUNNER_TEMP}"/e2e-images/*.tar; do
+            docker load --input "$image"
+          done
+
+      - name: Run coordinator e2e tests
+        shell: bash
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.e2e-setup.outputs.go-mod-cache }}
+          GO_BUILD_CACHE_VOL: ${{ steps.e2e-setup.outputs.go-build-cache }}
+          E2E_GATEWAY: ${{ matrix.gateway }}
+        run: make -f Makefile.coord.mk ${{ matrix.target }}
+
+      - name: Save Go build cache (main branch only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && matrix.topology == 'single-EPP' && matrix.gateway == 'envoy' && steps.e2e-setup.outputs.go-build-cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.e2e-setup.outputs.go-build-cache }}
+          key: gobuild-e2e-coordinator-${{ runner.os }}-go${{ steps.e2e-setup.outputs.go-version }}-${{ github.sha }}
+
+  e2e-tests-status:
+    needs: e2e-tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check e2e-tests result
+        run: |
+          result="${{ needs.e2e-tests.result }}"
+          if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+            echo "::error::e2e-tests failed for at least one topology"
+            exit 1
+          fi

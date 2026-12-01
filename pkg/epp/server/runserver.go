@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,7 +20,10 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"net"
+	"path/filepath"
 	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -29,6 +33,7 @@ import (
 	_ "google.golang.org/grpc/encoding/gzip" // Register gzip compressor for gRPC.
 	"google.golang.org/grpc/health"
 	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -42,6 +47,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -49,7 +55,12 @@ import (
 
 // ExtProcServerRunner provides methods to manage an external process server.
 type ExtProcServerRunner struct {
-	GrpcPort                         int
+	GrpcPort uint16
+	// GrpcListener is an optional pre-bound listener for the ext_proc server.
+	// When set, GrpcPort is ignored. Reserving the port in advance of this
+	// runnable starting closes the window in which another process can take a
+	// port that was selected but not yet bound.
+	GrpcListener                     net.Listener
 	GKNN                             common.GKNN
 	ControllerCfg                    ControllerConfig
 	Datastore                        datastore.Datastore
@@ -57,6 +68,9 @@ type ExtProcServerRunner struct {
 	HealthChecking                   bool
 	CertPath                         string
 	EnableCertReload                 bool
+	TLSMinVersion                    uint16
+	TLSCipherSuites                  []uint16
+	ClientCAs                        *x509.CertPool
 	RefreshPrometheusMetricsInterval time.Duration
 	MetricsStalenessThreshold        time.Duration
 	Director                         *requestcontrol.Director
@@ -65,11 +79,80 @@ type ExtProcServerRunner struct {
 	PriorityBandControlPlane         contracts.PriorityBandControlPlane
 	GRPCMaxRecvMsgSize               int
 	GRPCMaxSendMsgSize               int
+	MaxRequestBodySize               int
 	EnableGRPCStreamMetrics          bool
+	EmitEndpointScores               bool
+	TraceBaggageKeys                 []string
+	EnableToolCallingTelemetry       bool
+
+	// EvictChannelLookup, when set, enables the ext_proc server to terminate in-flight requests
+	// selected for eviction by flow control. See docs/flow-control-eviction.md.
+	EvictChannelLookup handlers.EvictChannelLookup
+
+	// Responders, when set, let EPP answer a request itself instead of routing it to a model
+	// server. Each is asked in turn before an endpoint is selected, and the first one to
+	// return a response ends the exchange.
+	Responders []fwkrh.Responder
+	// ForwardInputControlHeaders passes the client's input-control headers to the
+	// chosen endpoint. A multi-cluster hub sets it: its endpoints are cluster EPPs
+	// that apply the objective and fairness ID in their own flow control.
+	ForwardInputControlHeaders bool
+
+	// keepaliveTime and keepaliveTimeout are overridden only by tests.
+	keepaliveTime    time.Duration
+	keepaliveTimeout time.Duration
+}
+
+// NewExtProcServerRunner builds a runner from the runtime options plus the dependencies the
+// caller has already constructed. It is the single place that maps *Options onto
+// ExtProcServerRunner: adding an option here reaches every ext_proc server, instead of only
+// whichever call site the author happened to edit.
+//
+// GrpcListener and EvictChannelLookup stay the caller's job -- both are optional and only
+// some call sites have one.
+func NewExtProcServerRunner(
+	opts *Options,
+	gknn common.GKNN,
+	controllerCfg ControllerConfig,
+	ds datastore.Datastore,
+	director *requestcontrol.Director,
+	parserRegistry *handlers.ParserRegistry,
+	saturationDetector fwkfc.SaturationDetector,
+	priorityBandControlPlane contracts.PriorityBandControlPlane,
+) *ExtProcServerRunner {
+	return &ExtProcServerRunner{
+		GrpcPort:                         opts.GRPCPort,
+		GKNN:                             gknn,
+		ControllerCfg:                    controllerCfg,
+		Datastore:                        ds,
+		SecureServing:                    opts.SecureServing,
+		HealthChecking:                   opts.HealthChecking,
+		CertPath:                         opts.CertPath,
+		EnableCertReload:                 opts.EnableCertReload,
+		TLSMinVersion:                    opts.TLSMinVersionValue(),
+		TLSCipherSuites:                  opts.TLSCipherSuiteValues(),
+		ClientCAs:                        opts.ClientCAPool(),
+		RefreshPrometheusMetricsInterval: opts.RefreshPrometheusMetricsInterval,
+		MetricsStalenessThreshold:        opts.MetricsStalenessThreshold,
+		Director:                         director,
+		ParserRegistry:                   parserRegistry,
+		SaturationDetector:               saturationDetector,
+		PriorityBandControlPlane:         priorityBandControlPlane,
+		GRPCMaxRecvMsgSize:               opts.GRPCMaxRecvMsgSize,
+		GRPCMaxSendMsgSize:               opts.GRPCMaxSendMsgSize,
+		MaxRequestBodySize:               opts.MaxRequestBodySize,
+		EnableGRPCStreamMetrics:          opts.EnableGRPCStreamMetrics,
+		EmitEndpointScores:               opts.EmitEndpointScores,
+		TraceBaggageKeys:                 opts.TraceBaggageKeys,
+		EnableToolCallingTelemetry:       opts.EnableToolCallingTelemetry,
+		keepaliveTime:                    grpcKeepaliveTime,
+		keepaliveTimeout:                 grpcKeepaliveTimeout,
+	}
 }
 
 // NewDefaultExtProcServerRunner creates a runner with default values.
-// Note: Dependencies like Datastore, Scheduler, SD need to be set separately.
+// Note: Dependencies like Datastore, Director, ParserRegistry, SaturationDetector, and
+// PriorityBandControlPlane need to be set separately, hence the nil arguments below.
 func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 	opts := NewOptions()
 	if opts.PoolNamespace == "" {
@@ -83,33 +166,26 @@ func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 			Kind:  "InferencePool",
 		},
 	}
-	return &ExtProcServerRunner{
-		GrpcPort:           opts.GRPCPort,
-		GRPCMaxRecvMsgSize: opts.GRPCMaxRecvMsgSize,
-		GRPCMaxSendMsgSize: opts.GRPCMaxSendMsgSize,
-		GKNN:               gknn,
-		ControllerCfg: ControllerConfig{
-			startCrdReconcilers:       true,
-			hasInferenceObjective:     true,
-			hasInferenceModelRewrites: true,
-			InferenceObjectiveGV:      inferenceAPIGV,
-			InferenceModelRewriteGV:   inferenceAPIGV,
-		},
-		SecureServing:                    opts.SecureServing,
-		HealthChecking:                   opts.HealthChecking,
-		RefreshPrometheusMetricsInterval: opts.RefreshPrometheusMetricsInterval,
-		MetricsStalenessThreshold:        opts.MetricsStalenessThreshold,
-		// Dependencies can be assigned later.
-	}
+	return NewExtProcServerRunner(opts, gknn, ControllerConfig{
+		startCrdReconcilers:       true,
+		hasInferenceObjective:     true,
+		hasInferenceModelRewrites: true,
+		InferenceObjectiveGV:      inferenceAPIGV,
+		InferenceModelRewriteGV:   inferenceAPIGV,
+	}, nil, nil, nil, nil, nil)
 }
 
 // SetupWithManager sets up the runner with the given manager.
 func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
 	// Create the controllers and register them with the manager
+	// When PopulateNonLeaderDatastore is set the reconcilers run on every
+	// replica (not just the leader) so non-leaders keep a populated datastore.
+	runOnNonLeaders := r.ControllerCfg.PopulateNonLeaderDatastore
 	if r.ControllerCfg.startCrdReconcilers {
 		if err := (&controller.InferencePoolReconciler{
-			Datastore: r.Datastore,
-			Reader:    mgr.GetClient(),
+			Datastore:       r.Datastore,
+			Reader:          mgr.GetClient(),
+			RunOnNonLeaders: runOnNonLeaders,
 		}).SetupWithManager(mgr); err != nil {
 			return fmt.Errorf("failed setting up InferencePoolReconciler - %w", err)
 		}
@@ -120,15 +196,19 @@ func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
 				Reader:                   mgr.GetClient(),
 				PoolGKNN:                 r.GKNN,
 				PriorityBandControlPlane: r.PriorityBandControlPlane,
+				RunOnNonLeaders:          runOnNonLeaders,
+				PrimaryV1:                r.ControllerCfg.hasV1InferenceObjective,
+				WatchV1Alpha2:            r.ControllerCfg.SecondaryObjectiveGV == inferenceAPIGV,
 			}).SetupWithManager(mgr); err != nil {
 				return fmt.Errorf("failed setting up InferenceObjectiveReconciler - %w", err)
 			}
 		}
 		if r.ControllerCfg.hasInferenceModelRewrites {
 			if err := (&controller.InferenceModelRewriteReconciler{
-				Datastore: r.Datastore,
-				Reader:    mgr.GetClient(),
-				PoolGKNN:  r.GKNN,
+				Datastore:       r.Datastore,
+				Reader:          mgr.GetClient(),
+				PoolGKNN:        r.GKNN,
+				RunOnNonLeaders: runOnNonLeaders,
 			}).SetupWithManager(mgr); err != nil {
 				return fmt.Errorf("failed setting up InferenceModelRewriteReconciler - %w", err)
 			}
@@ -136,12 +216,36 @@ func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	if err := (&controller.PodReconciler{
-		Datastore: r.Datastore,
-		Reader:    mgr.GetClient(),
+		Datastore:       r.Datastore,
+		Reader:          mgr.GetClient(),
+		RunOnNonLeaders: runOnNonLeaders,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("failed setting up PodReconciler - %w", err)
 	}
 	return nil
+}
+
+// Keepalive closes dead ext_proc connections so their streams end and release in-flight load.
+const (
+	grpcKeepaliveTime    = 30 * time.Second // ping the proxy after this long without activity
+	grpcKeepaliveTimeout = 20 * time.Second // close the connection if the ping is not acknowledged
+	grpcKeepaliveMinTime = 10 * time.Second // fastest client ping rate the server accepts
+)
+
+func keepaliveServerOptions(pingAfter, ackTimeout time.Duration) []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: pingAfter, Timeout: ackTimeout}),
+		KeepaliveEnforcementPolicy(),
+	}
+}
+
+// KeepaliveEnforcementPolicy accepts the proxy's HTTP/2 keepalive pings, including on idle
+// connections. The default policy drops clients that ping more often than every 5 minutes.
+func KeepaliveEnforcementPolicy() grpc.ServerOption {
+	return grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime:             grpcKeepaliveMinTime,
+		PermitWithoutStream: true,
+	})
 }
 
 // AsRunnable returns a Runnable that can be used to start the ext-proc gRPC server.
@@ -156,33 +260,42 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			var cert tls.Certificate
 			var err error
 			if r.CertPath != "" {
-				cert, err = tls.LoadX509KeyPair(r.CertPath+"/tls.crt", r.CertPath+"/tls.key")
+				certFile, keyFile := filepath.Join(r.CertPath, "tls.crt"), filepath.Join(r.CertPath, "tls.key")
+				cert, err = tls.LoadX509KeyPair(certFile, keyFile)
+				if err != nil {
+					return fmt.Errorf("load key pair from cert %q and key %q: %w", certFile, keyFile, err)
+				}
 			} else {
-				// Create tls based credential.
 				cert, err = tlsutil.CreateSelfSignedTLSCertificate(logger)
-			}
-			if err != nil {
-				return fmt.Errorf("failed to create self signed certificate - %w", err)
+				if err != nil {
+					return fmt.Errorf("create self-signed certificate: %w", err)
+				}
 			}
 
 			if r.CertPath != "" && r.EnableCertReload {
 				reloader, err := common.NewCertReloader(ctx, r.CertPath, &cert)
 				if err != nil {
-					return fmt.Errorf("failed to create cert reloader: %w", err)
+					return fmt.Errorf("start certificate reloader: %w", err)
 				}
-				creds = credentials.NewTLS(&tls.Config{
+				tlsCfg := &tls.Config{
 					GetCertificate: func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 						return reloader.Get(), nil
 					},
 					NextProtos: []string{"h2"},
-				})
+				}
+				r.applyTLSOverrides(tlsCfg)
+				creds = credentials.NewTLS(tlsCfg)
 			} else {
-				creds = credentials.NewTLS(&tls.Config{
+				tlsCfg := &tls.Config{
 					Certificates: []tls.Certificate{cert},
 					NextProtos:   []string{"h2"},
-				})
+				}
+				r.applyTLSOverrides(tlsCfg)
+				creds = credentials.NewTLS(tlsCfg)
 			}
 		}
+
+		logger.Info("server TLS", "tls", r.SecureServing, "cert_path", r.CertPath, "client_ca", r.ClientCAs != nil)
 
 		var grpcOpts []grpc.ServerOption
 		if creds != nil {
@@ -198,6 +311,7 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			metrics.RegisterGRPCStreamMetrics()
 			grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(streamMetricsInterceptor))
 		}
+		grpcOpts = append(grpcOpts, keepaliveServerOptions(r.keepaliveTime, r.keepaliveTimeout)...)
 		// Note: gzip compressor is registered via blank import above.
 
 		srv = grpc.NewServer(grpcOpts...)
@@ -207,6 +321,15 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			poolCap = 4 * 1024 * 1024 // gRPC default 4MB
 		}
 		extProcServer := handlers.NewStreamingServer(r.Datastore, r.Director, r.ParserRegistry, poolCap)
+		extProcServer.SetEmitEndpointScores(r.EmitEndpointScores)
+		extProcServer.SetTraceBaggageKeys(r.TraceBaggageKeys)
+		extProcServer.SetToolCallingTelemetryEnabled(r.EnableToolCallingTelemetry)
+		extProcServer.SetMaxRequestBodySize(r.MaxRequestBodySize)
+		extProcServer.SetResponders(r.Responders)
+		extProcServer.SetForwardInputControlHeaders(r.ForwardInputControlHeaders)
+		if r.EvictChannelLookup != nil {
+			extProcServer.SetEvictChannelLookup(r.EvictChannelLookup)
+		}
 		extProcPb.RegisterExternalProcessorServer(srv, extProcServer)
 
 		if r.HealthChecking {
@@ -220,6 +343,26 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		}
 
 		// Forward to the gRPC runnable.
+		if r.GrpcListener != nil {
+			return runnable.GRPCServerOnListener("ext-proc", srv, r.GrpcListener).Start(ctx)
+		}
 		return runnable.GRPCServer("ext-proc", srv, r.GrpcPort).Start(ctx)
 	}))
+}
+
+// applyTLSOverrides sets MinVersion, CipherSuites and client certificate
+// verification on cfg. MinVersion is a literal so gosec/CodeQL can resolve it
+// statically; the configured value applies only as an upgrade.
+func (r *ExtProcServerRunner) applyTLSOverrides(cfg *tls.Config) {
+	cfg.MinVersion = tls.VersionTLS12
+	if r.TLSMinVersion > tls.VersionTLS12 {
+		cfg.MinVersion = r.TLSMinVersion
+	}
+	if len(r.TLSCipherSuites) > 0 {
+		cfg.CipherSuites = r.TLSCipherSuites
+	}
+	if r.ClientCAs != nil {
+		cfg.ClientCAs = r.ClientCAs
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
 }

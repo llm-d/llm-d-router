@@ -1,5 +1,20 @@
 #!/bin/bash
 
+# Copyright 2025 The llm-d Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
 # This shell script deploys a Kubernetes  cluster with an
 # KGateway-based Gateway API implementation fully configured. It deploys the
 # vllm, which it exposes with a Gateway -> HTTPRoute -> InferencePool.
@@ -83,7 +98,7 @@ export PD_ENABLED="\"${PD_ENABLED:-false}\""
 # Token length threshold to trigger P/D logic
 export PD_PROMPT_LEN_THRESHOLD="\"${PD_PROMPT_LEN_THRESHOLD:-10}\""
 
-export EPP_CONFIG="${EPP_CONFIG:-deploy/config/epp-prefix-cache-tracking-config.yaml}"
+export EPP_CONFIG="${EPP_CONFIG:-test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml}"
 
 # Redis deployment name
 export REDIS_DEPLOYMENT_NAME="${REDIS_DEPLOYMENT_NAME:-lookup-server}"
@@ -135,6 +150,11 @@ export VLLM_DEPLOYMENT_NAME="${VLLM_HELM_RELEASE_NAME}-${MODEL_NAME_SAFE}"
 # Deployment
 # ------------------------------------------------------------------------------
 
+if [[ "$CLEAN" != "true" && ( ! -f "${EPP_CONFIG}" || ! -r "${EPP_CONFIG}" ) ]]; then
+  echo "ERROR: EPP_CONFIG is not a readable file: ${EPP_CONFIG}" >&2
+  exit 1
+fi
+
 kubectl create namespace ${NAMESPACE} 2>/dev/null || true
 
 # Hack to better deal with kgateway on OpenShift
@@ -153,7 +173,7 @@ if [[ "$CLEAN" == "true" ]]; then
   # Delete the ConfigMAp created for the EPP configuration
   kubectl -n "${NAMESPACE}" delete --ignore-not-found=true ConfigMap epp-config
   # Delete inference schedulare and gateway resources.
-  kubectl kustomize deploy/environments/dev/kubernetes-kgateway | envsubst | kubectl -n "${NAMESPACE}" delete --ignore-not-found=true -f -
+  kubectl kustomize test/e2e/artifacts/environments/dev/kubernetes-kgateway | envsubst | kubectl -n "${NAMESPACE}" delete --ignore-not-found=true -f -
   # Delete vllm resources.
   helm uninstall vllm --namespace ${NAMESPACE} --ignore-not-found
   exit 0
@@ -193,7 +213,7 @@ helm upgrade --install "$VLLM_HELM_RELEASE_NAME" "$VLLM_CHART_DIR" \
 
 echo "INFO: Deploying Gateway Environment in namespace ${NAMESPACE}, ${POOL_NAME}"
 kubectl -n "${NAMESPACE}" create configmap epp-config --from-file=epp-config.yaml=<(envsubst < "${EPP_CONFIG}") --dry-run=client -o yaml | kubectl apply -f -
-kubectl kustomize deploy/environments/dev/kubernetes-kgateway | envsubst | kubectl -n "${NAMESPACE}" apply -f -
+kubectl kustomize test/e2e/artifacts/environments/dev/kubernetes-kgateway | envsubst | kubectl -n "${NAMESPACE}" apply -f -
 echo "INFO: Waiting for resources in namespace ${NAMESPACE} to become ready"
 # Wait for gateway resources
 kubectl -n "${NAMESPACE}" wait deployment/${EPP_NAME} --for=condition=Available --timeout=60s

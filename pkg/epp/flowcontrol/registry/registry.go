@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -20,28 +21,37 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
-	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/framework/plugins/queue"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/queue"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-// propagateStatsDeltaFunc defines the callback function used to propagate statistics changes (deltas) up the hierarchy
-// (Queue -> Shard -> Registry).
-// Implementations MUST be non-blocking (relying on atomics).
-type propagateStatsDeltaFunc func(priority int, lenDelta, byteSizeDelta int64)
-
-// bandStats holds the aggregated atomic statistics for a single priority band across all shards.
-type bandStats struct {
+// occupancyStats holds lock-free aggregated occupancy counters for one aggregation scope: a single priority band, or
+// the registry-wide totals. Each managedQueue applies its measured mutation deltas to its band's counters and the
+// registry totals directly, via pointers captured at construction.
+// The counters never go negative: deltas are measured from queue-reported stats (see managedQueue), and per-queue
+// stats are non-negative by construction. Readers rely on this to cast to uint64.
+type occupancyStats struct {
 	byteSize atomic.Int64
 	len      atomic.Int64
+}
+
+// add applies a measured mutation delta to both counters.
+func (s *occupancyStats) add(lenDelta, byteSizeDelta int64) {
+	s.len.Add(lenDelta)
+	s.byteSize.Add(byteSizeDelta)
 }
 
 // flowState tracks the lifecycle and usage of a specific flow instance.
@@ -49,7 +59,7 @@ type flowState struct {
 	leasedState
 	key flowcontrol.FlowKey
 
-	// initialized ensures that the heavy-weight infrastructure provisioning (creating queues on shards) happens exactly
+	// initialized ensures that the heavy-weight infrastructure provisioning (creating queues) happens exactly
 	// once per flowState instance.
 	// This prevents race conditions where multiple concurrent requests might attempt to provision the same flow
 	// simultaneously.
@@ -67,8 +77,8 @@ type priorityBandState struct {
 
 // FlowRegistry is the concrete implementation of the contracts.FlowRegistry interface.
 //
-// The FlowRegistry manages the mapping between abstract FlowKeys and the concrete managed queues distributed across
-// internal shards. It serves as the single source of truth for flow control configuration and lifecycle management.
+// The FlowRegistry manages the mapping between abstract FlowKeys and their concrete managed queues. It serves as the
+// single source of truth for flow control configuration and lifecycle management.
 //
 // # Concurrency Model
 //
@@ -93,29 +103,24 @@ type FlowRegistry struct {
 	// priorityBandStates tracks dynamically provisioned bands, keyed by priority (int)
 	priorityBandStates sync.Map // stores `int` -> *priorityBandState
 
-	// Globally aggregated statistics, updated atomically via lock-free propagation.
-	totalByteSize atomic.Int64
-	totalLen      atomic.Int64
-
-	// perPriorityBandStats tracks aggregated stats per priority.
-	// Key: int (priority), Value: *bandStats
-	// We use sync.Map here to allow for lock-free reads on the hot path (Stats) while allowing dynamic provisioning to
-	// add new keys safely.
-	perPriorityBandStats sync.Map
+	// totals aggregates occupancy across all priority bands, updated lock-free by every managedQueue.
+	totals occupancyStats
 
 	// priorityBands is the primary container for all managed queues.
-	// We use sync.Map to allow lock-free lookups on the hot path (Stats/Propagation) while enabling safe dynamic addition
-	// of new priority bands.
+	// We use sync.Map to allow lock-free lookups on the hot path (CapacitySnapshot) while enabling safe dynamic
+	// addition of new priority bands.
 	// Key: int (priority), Value: *priorityBand
 	priorityBands sync.Map
+
+	// orderedPriorityLevels is a sorted list of active priority levels, published copy-on-write.
+	// Writers (band provisioning and removal, serialized by fr.mu) build a fresh slice and swap the
+	// pointer; a published slice is never mutated. Readers load the pointer and iterate the shared
+	// slice directly, with no lock and no per-call copy on the dispatch hot path.
+	orderedPriorityLevels atomic.Pointer[[]int]
 
 	// --- Administrative state (protected by `mu`) ---
 
 	mu sync.RWMutex
-
-	// orderedPriorityLevels is a sorted list of active priority levels.
-	// It is updated dynamically when new bands are provisioned.
-	orderedPriorityLevels []int
 
 	// initialPriorities tracks priority bands provisioned at startup.
 	// These are never removed by control-plane sync or garbage collection.
@@ -159,6 +164,7 @@ func NewFlowRegistry(config *Config, logger logr.Logger, opts ...RegistryOption)
 		desiredPriorities:    make(map[int]struct{}),
 		priorityBandUpdateCh: make(chan map[int]struct{}, 1),
 	}
+	fr.orderedPriorityLevels.Store(&[]int{})
 
 	for _, opt := range opts {
 		opt(fr)
@@ -169,12 +175,11 @@ func NewFlowRegistry(config *Config, logger logr.Logger, opts ...RegistryOption)
 
 	for prio, bandConfig := range cfg.PriorityBands {
 		fr.initialPriorities[prio] = struct{}{}
-		fr.perPriorityBandStats.LoadOrStore(prio, &bandStats{})
 		fr.initPriorityBand(bandConfig)
 	}
 
 	fr.logger.V(logging.DEFAULT).Info("FlowRegistry initialized successfully",
-		"orderedPriorities", fr.orderedPriorityLevels)
+		"orderedPriorities", fr.AllOrderedPriorityLevels())
 	return fr
 }
 
@@ -311,7 +316,8 @@ func (fr *FlowRegistry) WithConnection(key flowcontrol.FlowKey, fn func(conn con
 			fr.clock,
 		)
 	}
-	defer state.unpin(fr.clock.Now())
+	// Read the clock when the lease is released, not when the defer is set up.
+	defer func() { state.unpin(fr.clock.Now()) }()
 
 	// 2. Flow provisioning: Ensure physical resources exist.
 	// We use sync.Once to ensure we only pay the initialization cost exactly once per flowState object.
@@ -322,7 +328,9 @@ func (fr *FlowRegistry) WithConnection(key flowcontrol.FlowKey, fn func(conn con
 	if state.initErr != nil {
 		// If provisioning failed, this state object is invalid.
 		// We remove it from the map so that subsequent requests will attempt to create a fresh state object.
-		fr.flowStates.Delete(key)
+		// Another holder of this state may already have removed it and a newer state may have taken its
+		// place, so remove only this one.
+		fr.flowStates.CompareAndDelete(key, state)
 
 		// Release the band lease if we created the flow.
 		if isNewFlow {
@@ -339,22 +347,21 @@ func (fr *FlowRegistry) WithConnection(key flowcontrol.FlowKey, fn func(conn con
 	return fn(&connection{registry: fr, key: key})
 }
 
-// ensureFlowInfrastructure guarantees that the Priority Band exists and that the flow's queues are synchronized across
-// all active shards.
+// ensureFlowInfrastructure guarantees that the Priority Band exists and that the flow's queue is synchronized.
 //
 // NOTE: The caller (WithConnection) must already hold a lease on the priority band to prevent GC during this operation.
 func (fr *FlowRegistry) ensureFlowInfrastructure(key flowcontrol.FlowKey) error {
 	// buildFlowComponents validates that the priority band exists (returning ErrPriorityBandNotFound if not)
 	// under the same read lock it uses to read the topology, so a single acquisition covers both.
 	fr.mu.RLock()
-	components, err := fr.buildFlowComponents(key)
+	policy, q, err := fr.buildFlowComponents(key)
 	fr.mu.RUnlock()
 
 	if err != nil {
 		return err
 	}
 
-	fr.synchronizeFlow(key, components.policy, components.queue)
+	fr.synchronizeFlow(key, policy, q)
 
 	fr.logger.V(logging.DEBUG).Info("Provisioned flow infrastructure", "flowKey", key)
 	return nil
@@ -375,8 +382,6 @@ func (fr *FlowRegistry) provisionPriorityBandLocked(priority int) {
 	newBand := *template
 	newBand.Priority = priority
 	fr.config.PriorityBands[priority] = &newBand
-
-	fr.perPriorityBandStats.LoadOrStore(priority, &bandStats{})
 
 	fr.priorityBandStates.LoadOrStore(priority, &priorityBandState{
 		priority: priority,
@@ -414,37 +419,51 @@ func (fr *FlowRegistry) isBandProtectedLocked(priority int) bool {
 	return desired
 }
 
-// --- `contracts.FlowRegistryObserver` Implementation ---
+// --- Statistics ---
 
-// Stats returns globally aggregated statistics for the entire `FlowRegistry`.
-//
-// Statistics are aggregated using high-performance, lock-free atomic updates.
-// The returned stats represent a near-consistent snapshot of the system's state.
-func (fr *FlowRegistry) Stats() contracts.AggregateStats {
-	fr.mu.RLock()
-	defer fr.mu.RUnlock()
-
-	// Casts from `int64` to `uint64` are safe because the non-negativity invariant is strictly enforced at the
-	// `managedQueue` level.
-	stats := contracts.AggregateStats{
-		TotalCapacityBytes:    fr.config.MaxBytes,
-		TotalCapacityRequests: fr.config.MaxRequests,
-		TotalByteSize:         uint64(fr.totalByteSize.Load()),
-		TotalLen:              uint64(fr.totalLen.Load()),
-		PerPriorityBandStats:  make(map[int]contracts.PriorityBandStats, len(fr.config.PriorityBands)),
+// CapacitySnapshot implements the contract's admission-path capacity read. Capacities are read without a lock
+// because band configuration and the global limits are immutable once published.
+func (fr *FlowRegistry) CapacitySnapshot(priority int) (contracts.CapacitySnapshot, error) {
+	val, ok := fr.priorityBands.Load(priority)
+	if !ok {
+		return contracts.CapacitySnapshot{}, fmt.Errorf("failed to get capacity snapshot for priority %d: %w",
+			priority, contracts.ErrPriorityBandNotFound)
 	}
+	band := val.(*priorityBand)
+	return contracts.CapacitySnapshot{
+		Band:               band.capacityDimension(),
+		Global:             fr.globalCapacityDimension(),
+		MaxBytesPerFlow:    band.config.MaxBytesPerFlow,
+		MaxRequestsPerFlow: band.config.MaxRequestsPerFlow,
+	}, nil
+}
 
-	fr.perPriorityBandStats.Range(func(key, value any) bool {
-		priority := key.(int)
-		bandStats := value.(*bandStats)
-		bandCfg := fr.config.PriorityBands[priority]
-		stats.PerPriorityBandStats[priority] = contracts.PriorityBandStats{
-			Priority:         priority,
-			CapacityBytes:    bandCfg.MaxBytes,
-			CapacityRequests: bandCfg.MaxRequests,
-			ByteSize:         uint64(bandStats.byteSize.Load()),
-			Len:              uint64(bandStats.len.Load()),
-		}
+// globalCapacityDimension returns the registry-wide occupancy against the configured global limits.
+func (fr *FlowRegistry) globalCapacityDimension() contracts.CapacityDimension {
+	return contracts.CapacityDimension{
+		Len:              clamp.Uint64(fr.totals.len.Load()),
+		ByteSize:         clamp.Uint64(fr.totals.byteSize.Load()),
+		CapacityRequests: fr.config.MaxRequests,
+		CapacityBytes:    fr.config.MaxBytes,
+	}
+}
+
+// AggregateStats is a near-consistent snapshot of occupancy and configured capacities, globally and per priority
+// band.
+type AggregateStats struct {
+	Global          contracts.CapacityDimension
+	PerPriorityBand map[int]contracts.CapacityDimension
+}
+
+// Stats returns an AggregateStats snapshot. It ranges over all bands and allocates the result, so it serves tests
+// and debugging; per-request paths read CapacitySnapshot instead.
+func (fr *FlowRegistry) Stats() AggregateStats {
+	stats := AggregateStats{
+		Global:          fr.globalCapacityDimension(),
+		PerPriorityBand: make(map[int]contracts.CapacityDimension),
+	}
+	fr.priorityBands.Range(func(key, value any) bool {
+		stats.PerPriorityBand[key.(int)] = value.(*priorityBand).capacityDimension()
 		return true
 	})
 	return stats
@@ -473,10 +492,21 @@ func (fr *FlowRegistry) gcFlows() {
 		}
 
 		fr.cleanupFlowResources(keysToClean)
+
+		// Prune the flows' metric series. Fairness IDs come from client input, so without pruning the
+		// per-flow metric vectors grow monotonically with every fairness ID ever observed. Done after
+		// cleanupFlowResources, on a separate goroutine: DeletePartialMatch scans whole metric vectors,
+		// which must not run under the registry write lock or on the Processor loop that runs GC.
+		go func() {
+			defer utilruntime.HandleCrashWithLogger(fr.logger)
+			for _, key := range keysToClean {
+				metrics.DeleteFlowControlFlowSeries(key.ID, strconv.Itoa(key.Priority))
+			}
+		}()
 	}
 }
 
-// cleanupFlowResources removes queue resources from the shards for the specified flows.
+// cleanupFlowResources removes queue resources for the specified flows.
 func (fr *FlowRegistry) cleanupFlowResources(keys []flowcontrol.FlowKey) {
 	fr.mu.Lock() // Exclusive lock to prevent race with ensureFlowInfrastructure.
 	defer fr.mu.Unlock()
@@ -508,7 +538,7 @@ func (fr *FlowRegistry) gcPriorityBands() {
 	}
 }
 
-// cleanupPriorityBandResources removes priority band configuration and resources from the registry and all shards.
+// cleanupPriorityBandResources removes priority band configuration and resources from the registry.
 func (fr *FlowRegistry) cleanupPriorityBandResources(priorities []int) {
 	fr.mu.Lock()
 	defer fr.mu.Unlock()
@@ -533,50 +563,25 @@ func (fr *FlowRegistry) cleanupPriorityBandResourcesLocked(priority int) {
 	}
 
 	delete(fr.config.PriorityBands, priority)
-	fr.perPriorityBandStats.Delete(priority)
 	fr.priorityBands.Delete(priority)
 
-	fr.orderedPriorityLevels = slices.DeleteFunc(fr.orderedPriorityLevels, func(p int) bool { return p == priority })
+	// Copy-on-write: the published slice is shared with lock-free readers and must not be mutated.
+	updated := slices.DeleteFunc(slices.Clone(*fr.orderedPriorityLevels.Load()), func(p int) bool { return p == priority })
+	fr.orderedPriorityLevels.Store(&updated)
 
 	fr.logger.V(logging.DEFAULT).Info("Successfully deleted priority band", "priority", priority)
 }
 
 // --- Internal Helpers ---
 
-// flowComponents holds the plugin instances created for a single flow on a single shard.
-type flowComponents struct {
-	policy flowcontrol.OrderingPolicy
-	queue  contracts.SafeQueue
-}
-
-// buildFlowComponents instantiates the necessary plugin components for a new flow instance.
-// It creates a distinct instance of each component to ensure state isolation.
-func (fr *FlowRegistry) buildFlowComponents(key flowcontrol.FlowKey) (*flowComponents, error) {
+// buildFlowComponents instantiates the plugin components (ordering policy and queue) for a new flow instance.
+// It creates a distinct queue instance to ensure state isolation.
+func (fr *FlowRegistry) buildFlowComponents(
+	key flowcontrol.FlowKey,
+) (flowcontrol.OrderingPolicy, contracts.SafeQueue, error) {
 	bandConfig, ok := fr.config.PriorityBands[key.Priority]
 	if !ok {
-		return nil, fmt.Errorf("priority band %d not found: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+		return nil, nil, fmt.Errorf("priority band %d not found: %w", key.Priority, contracts.ErrPriorityBandNotFound)
 	}
-
-	q, err := queue.NewQueueFromName(bandConfig.Queue, bandConfig.OrderingPolicy)
-	if err != nil {
-		return nil, fmt.Errorf("failed to instantiate queue %q for flow %s: %w",
-			bandConfig.Queue, key, err)
-	}
-	components := &flowComponents{policy: bandConfig.OrderingPolicy, queue: q}
-
-	return components, nil
-}
-
-// propagateStatsDelta is the top-level, lock-free aggregator for all statistics.
-func (fr *FlowRegistry) propagateStatsDelta(priority int, lenDelta, byteSizeDelta int64) {
-	if _, ok := fr.priorityBands.Load(priority); ok {
-
-		if val, ok := fr.perPriorityBandStats.Load(priority); ok {
-			stats := val.(*bandStats)
-			stats.len.Add(lenDelta)
-			stats.byteSize.Add(byteSizeDelta)
-		}
-		fr.totalLen.Add(lenDelta)
-		fr.totalByteSize.Add(byteSizeDelta)
-	}
+	return bandConfig.OrderingPolicy, queue.New(bandConfig.OrderingPolicy), nil
 }

@@ -11,7 +11,6 @@ Documentation for developing the llm-d Router.
   - [Kind Development Environment](#kind-development-environment)
     - [Accessing the Gateway](#accessing-the-gateway)
     - [Prometheus Monitoring](#prometheus-monitoring)
-    - [Grafana Dashboard](#grafana-dashboard)
     - [Development Cycle](#development-cycle)
     - [Debugging](#debugging)
     - [Inference Disaggregation Modes](#inference-disaggregation-modes)
@@ -32,7 +31,6 @@ Documentation for developing the llm-d Router.
     - [Filtered Tests](#filtered-tests)
     - [End-to-End Tests](#end-to-end-tests)
     - [Coverage](#coverage)
-  - [Tokenization Architecture](#tokenization-architecture)
   - [Kubernetes Development Environment](#kubernetes-development-environment)
     - [Infrastructure Setup](#infrastructure-setup)
     - [RBAC and Permissions](#rbac-and-permissions)
@@ -86,8 +84,8 @@ Creates a new `kind` cluster (or reuses an existing one) in the `default` namesp
 > [!NOTE]
 > You can pre-pull external images to avoid slow downloads:
 > ```
-> docker pull ghcr.io/llm-d/llm-d-inference-sim:v0.9.2
-> docker pull vllm/vllm-openai-cpu:v0.21.0
+> docker pull ghcr.io/llm-d/llm-d-inference-sim:v1.2.0
+> docker pull vllm/vllm-openai-cpu:v0.31.0
 > ```
 
 ### Accessing the Gateway
@@ -171,21 +169,14 @@ Prometheus will be accessible at `http://localhost:30090`. To use a different ho
 PROM_ENABLED=true KIND_PROM_HOST_PORT=30091 make env-dev-kind
 ```
 
-### Grafana Dashboard
-
-The bundled [Inference Gateway dashboard] covers EPP metrics across the inference
-pool, inference objective, and flow control layers.
-
-Add a Prometheus datasource at `http://localhost:30090`, then import the JSON via
-**Dashboards > New > Import**. See the
-[Grafana installation docs](https://grafana.com/docs/grafana/latest/setup-grafana/installation/)
-for setup.
-
-[Inference Gateway dashboard]:deploy/grafana/inference_gateway.json
+Grafana dashboards for the llm-d Router live in the
+[llm-d monorepo](https://github.com/llm-d/llm-d/tree/main/guides/recipes/observability/grafana/dashboards).
+See [Observability Setup](https://github.com/llm-d/llm-d/blob/main/docs/operations/observability/setup.md)
+for install and import instructions.
 
 > [!NOTE]
-> For significant customization beyond the standard deployment, use the `deploy/components`
-> directory with `kubectl kustomize`. The `deploy/environments/kind` deployment is a useful
+> For significant customization beyond the standard deployment, use the `test/e2e/artifacts/components`
+> directory with `kubectl kustomize`. The `test/e2e/artifacts/environments/kind` deployment is a useful
 > reference.
 
 ### Development Cycle
@@ -316,8 +307,12 @@ Data parallel and KV cache are orthogonal options that can be combined with any 
 | `VLLM_EXTRA_ARGS_P` | _(empty)_ | Additional flags appended to the Prefill vLLM container args. Use `--flag=value` format. Example: `--gpu-memory-utilization=0.9` |
 | `VLLM_EXTRA_ARGS_D` | _(empty)_ | Additional flags appended to the Decode vLLM container args. Use `--flag=value` format. Example: `--tensor-parallel-size=2` |
 
+A `VLLM_EXTRA_ARGS_*` value can hold several plain `--flag` or `--flag=value` tokens separated by spaces, and each
+token becomes a separate argument. A value that contains JSON or quotes is passed as one argument, so it cannot be
+combined with other flags in the same variable.
+
 For technical details, refer to [docs/disaggregation.md](docs/disaggregation.md) and
-[deploy/environments/dev/README.md](deploy/environments/dev/README.md).
+[test/e2e/artifacts/environments/dev/README.md](test/e2e/artifacts/environments/dev/README.md).
 
 #### 1. EPD — No Disaggregation (default)
 
@@ -440,7 +435,7 @@ DISAGG_E=true DISAGG_P=true VLLM_DATA_PARALLEL_SIZE=2 KV_CACHE_ENABLED=true make
 
 ### Simulator vs Real vLLM
 
-The `deploy/components/` directory contains all reusable Kustomize components:
+The `test/e2e/artifacts/components/` directory contains all reusable Kustomize components:
 
 **vLLM workload components** — the base pods, split into three atomic building blocks:
 - `vllm-encode/` — Encoder pod (multimodal, `--mm-encoder-only`)
@@ -448,7 +443,7 @@ The `deploy/components/` directory contains all reusable Kustomize components:
 - `vllm-decode/` — Decode pod with routing sidecar
 
 **Deployment overlays** — applied on top of the base components:
-- `overlays/simulator/` — adds `--mode=${VLLM_SIM_MODE}`, vllm renderer sidecar, KV cache args, and `--zmq-endpoint` on Decode. Included by default in all dev scenario overlays.
+- `overlays/simulator/` — adds `--mode=${VLLM_SIM_MODE}`, KV cache args, and `--zmq-endpoint` on Decode. Included by default in all dev scenario overlays.
 - `overlays/real-vllm/` — adds `--kv-events-config` on Decode, `--ec-transfer-config` on Encode, and a shared PVC for encoder embeddings.
 
 **Infrastructure components** — shared cluster infrastructure:
@@ -486,13 +481,13 @@ DISAGG_P=true VLLM_DATA_PARALLEL_SIZE=2 make env-dev-kind
 > [!NOTE]
 > The section will be updated soon
 
-The `deploy/components/overlays/real-vllm/` component is ready to use. It provides
+The `test/e2e/artifacts/components/overlays/real-vllm/` component is ready to use. It provides
 all the real vLLM-specific configuration (KV events, EC transfer, shared PVC). To use
 it, create a scenario overlay that includes it instead of the simulator overlay.
 For example, to deploy P/D with real vLLM:
 
 ```yaml
-# deploy/environments/prod/p-d/kustomization.yaml
+# test/e2e/artifacts/environments/prod/p-d/kustomization.yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -511,7 +506,7 @@ Then deploy with:
 
 ```bash
 VLLM_IMAGE=vllm/vllm-openai:v0.21.0 \
-  kubectl kustomize deploy/environments/prod/p-d \
+  kubectl kustomize test/e2e/artifacts/environments/prod/p-d \
   | envsubst | kubectl apply -f -
 ```
 
@@ -524,12 +519,12 @@ a shared PVC (`ec-cache-pvc`) for encoder embeddings transfer.
 
 | Component | What it adds | When to use |
 |---|---|---|
-| `overlays/simulator/` | `--mode=${VLLM_SIM_MODE}`, vLLM renderer, KV cache args, `--zmq-endpoint` on Decode | Dev/test with simulator image |
+| `overlays/simulator/` | `--mode=${VLLM_SIM_MODE}`, KV cache args, `--zmq-endpoint` on Decode | Dev/test with simulator image |
 | `overlays/real-vllm/` | `--kv-events-config` on Decode (per-pod ZMQ publisher), `--ec-transfer-config` on Encode, ec-cache PVC | Production with real vLLM image |
 
 | Variable | Default | Description |
 |---|---|---|
-| `VLLM_IMAGE` | `ghcr.io/llm-d/llm-d-inference-sim:v0.9.2` | vLLM container image to deploy. Can be a simulator or a real vLLM image (e.g., `vllm/vllm-openai:v0.16.0`). Defaults to the simulator image. |
+| `VLLM_IMAGE` | `ghcr.io/llm-d/llm-d-inference-sim:v1.2.0` | vLLM container image to deploy. Can be a simulator or a real vLLM image (e.g., `vllm/vllm-openai:v0.16.0`). Defaults to the simulator image. |
 | `VLLM_SIM_MODE` | `echo` | Simulator response mode. `echo` returns the input prompt as the response (useful for routing validation). `random` returns random sentences from a pre-defined bank. Only applies when using the simulator overlay. |
 
 ### Cleanup
@@ -623,10 +618,10 @@ kubectl --context kind-e2e-tests get pods
 | `VLLM_EXTRA_ARGS_E` | _(empty)_ | Additional flags for the Encoder vLLM container (e.g. `--mm-processor-kwargs={}`) |
 | `VLLM_EXTRA_ARGS_P` | _(empty)_ | Additional flags for the Prefill vLLM container (e.g. `--gpu-memory-utilization=0.9`) |
 | `VLLM_EXTRA_ARGS_D` | _(empty)_ | Additional flags for the Decode vLLM container (e.g. `--tensor-parallel-size=2`) |
-| `VLLM_IMAGE` | `ghcr.io/llm-d/llm-d-inference-sim:v0.9.2` | vLLM container image to deploy. Can be a simulator or a real vLLM image (e.g., `vllm/vllm-openai:v0.16.0`) |
+| `VLLM_IMAGE` | `ghcr.io/llm-d/llm-d-inference-sim:v1.2.0` | vLLM container image to deploy. Can be a simulator or a real vLLM image (e.g., `vllm/vllm-openai:v0.16.0`) |
 | `VLLM_SIM_MODE` | `echo` | Simulator response mode. Supported values: `echo` (returns the input prompt as the response), `random` (returns a random sentence from a pre-defined bank) |
 | `SIDECAR_IMAGE` | `ghcr.io/llm-d/llm-d-router-disagg-sidecar:dev` | Routing sidecar image loaded into the Kind cluster |
-| `VLLM_RENDER_IMAGE` | `vllm/vllm-openai-cpu:v0.21.0` | vLLM renderer image loaded into the Kind cluster |
+| `VLLM_RENDER_IMAGE` | `vllm/vllm-openai-cpu:v0.31.0` | vLLM renderer image loaded into the Kind cluster. The e2e targets set it to `VLLM_IMAGE`, since the simulator serves every `/render` route the token-producer plugin calls. Pass it on the make command line (`make test-e2e-run VLLM_RENDER_IMAGE=...`) to render against real vLLM; an environment variable does not override a target-specific assignment |
 
 ### Coverage
 
@@ -699,15 +694,17 @@ helm upgrade -i --namespace kgateway-system --version $KGTW_VERSION \
   --set inferenceExtension.enabled=true
 ```
 
-For more details, see the Gateway API Inference Extension
-[getting started guide](https://gateway-api-inference-extension.sigs.k8s.io/guides/).
+For more details, see the
+[Gateway API Inference Extension documentation](https://gateway-api-inference-extension.sigs.k8s.io/).
 
 ### RBAC and Permissions
 
-EPP is namespace-scoped. Its `Role` grants `get/watch/list` on `inferencepools` and `pods`,
-plus `create` on `tokenreviews`/`subjectaccessreviews` for metrics auth
-(`--metrics-endpoint-auth=true`, the default). To disable metrics auth and avoid the
-cluster-scoped RBAC requirement, use `--metrics-endpoint-auth=false`.
+The development environment grants EPP a `Role` with `get/watch/list` on pods and the inference CRDs. It has no
+`ClusterRole`, and `create` rules for `tokenreviews`/`subjectaccessreviews` in a `Role` have no effect, so metrics
+auth cannot work there. The `kubernetes-kgateway` overlay sets the EPP `args` without `--metrics-endpoint-auth` or
+`--ha-enable-leader-election`, so `make env-dev-kubernetes` needs no extra environment variables.
+Add `--metrics-endpoint-auth=false` to the EPP args to scrape `/metrics`.
+For Helm installs see [RBAC](config/charts/README.md#7-rbac).
 
 ### Developer Setup
 
@@ -879,8 +876,8 @@ helm uninstall kgateway -n kgateway-system
 helm uninstall kgateway-crds -n kgateway-system
 ```
 
-For more details, see the Gateway API Inference Extension
-[getting started guide](https://gateway-api-inference-extension.sigs.k8s.io/guides/).
+For more details, see the
+[Gateway API Inference Extension documentation](https://gateway-api-inference-extension.sigs.k8s.io/).
 
 ## Logging
 
@@ -989,9 +986,9 @@ N and N+1, providing users with a two release grace period to adjust before the 
 Please use the [template](.github/PULL_REQUEST_TEMPLATE.md) provided when creating a PR.
 If using coding agents, please ensure that the agent uses the PR template format as well.
 The template contains a `release-notes` section which must be filled for any change that has
-user facing impact.
+user facing impact; a required check validates it on the PR.
 
-For additional information and context, please refer to the [llm-d contributing guide](https://github.com/llm-d/llm-d/blob/main/CONTRIBUTING.md)
+For additional information and context, please refer to the [llm-d contributing guide](https://github.com/llm-d/llm-d/blob/main/CONTRIBUTING.md), the compiled human [review playbook](docs/review_playbook.md), and the source review bundle in [docs/review/](docs/review/index.md).
 
 ### Presubmit
 
@@ -1001,5 +998,4 @@ Before opening a PR, run:
 make presubmit
 ```
 
-This runs the same lint, vet, and test checks as the CI pipeline. Fixing failures locally
-saves a round-trip through GitHub Actions.
+This runs the same lint, vet, test, and review-playbook checks as the CI pipeline (`make verify-review-playbook` verifies `docs/review_playbook.md` against `docs/review/`). Fixing failures locally saves a round-trip through GitHub Actions.

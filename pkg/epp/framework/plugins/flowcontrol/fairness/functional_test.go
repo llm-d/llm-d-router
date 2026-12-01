@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -28,6 +29,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare"
 )
 
 // TestFairnessPolicyConformance is the main conformance test suite for FairnessPolicy implementations.
@@ -37,8 +39,9 @@ func TestFairnessPolicyConformance(t *testing.T) {
 	t.Parallel()
 
 	policies := map[string]fwkplugin.FactoryFunc{
-		globalstrict.GlobalStrictFairnessPolicyType: globalstrict.GlobalStrictFairnessPolicyFactory,
-		roundrobin.RoundRobinFairnessPolicyType:     roundrobin.RoundRobinFairnessPolicyFactory,
+		globalstrict.GlobalStrictFairnessPolicyType:           globalstrict.GlobalStrictFairnessPolicyFactory,
+		roundrobin.RoundRobinFairnessPolicyType:               roundrobin.RoundRobinFairnessPolicyFactory,
+		weightedfairshare.WeightedFairShareFairnessPolicyType: weightedfairshare.WeightedFairShareFairnessPolicyFactory,
 	}
 
 	for name, f := range policies {

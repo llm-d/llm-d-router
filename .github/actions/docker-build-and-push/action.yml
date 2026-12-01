@@ -33,6 +33,18 @@ inputs:
     required: false
     description: Git commit SHA to embed via COMMIT_SHA build arg
     default: ''
+  build-ref:
+    required: false
+    description: Human-readable build ref embedded via BUILD_REF build arg. Falls back to tag when unset.
+    default: ''
+  additional-tags:
+    required: false
+    description: Additional image tags to push
+    default: ''
+outputs:
+  digest:
+    description: Digest of the pushed image index
+    value: ${{ steps.build.outputs.digest }}
 runs:
   using: "composite"
   steps:
@@ -48,19 +60,32 @@ runs:
         password: ${{ inputs.github-token }}
 
     - name: Build image
+      id: build
       uses: docker/build-push-action@v6
       with:
+        # Build from the job's checkout. Without a context the action uses the
+        # Git context for github.ref, which for a pull request is the merge ref
+        # resolved again at build time, so a re-run or a late approval builds a
+        # different tree than the checked-out manifests deploy.
+        context: .
         file: ${{ inputs.docker-file }}
         push: ${{ inputs.push == 'true' }}
+        # SBOM attestations turn the image into a manifest list which the
+        # docker exporter used by the no-push scan pass cannot write.
+        sbom: ${{ inputs.push == 'true' }}
         outputs: ${{ inputs.buildx-outputs }}
         platforms: ${{ inputs.push != 'true' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
         tags: |
           ${{ inputs.registry }}/${{ inputs.image-name }}:${{ inputs.tag }}
           ${{ inputs.push == 'true' && inputs.prerelease != 'true' && format('{0}/{1}:latest', inputs.registry, inputs.image-name) || '' }}
           ${{ inputs.commit-sha != '' && format('{0}/{1}:{2}', inputs.registry, inputs.image-name, inputs.commit-sha) || '' }}
+          ${{ inputs.additional-tags }}
         build-args: |
           LDFLAGS=-s -w
           COMMIT_SHA=${{ inputs.commit-sha || 'unknown' }}
-          BUILD_REF=${{ inputs.tag || 'unknown' }}
+          BUILD_REF=${{ inputs.build-ref || inputs.tag || 'unknown' }}
         cache-from: type=gha,scope=${{ inputs.image-name }}
-        cache-to: type=gha,mode=max,scope=${{ inputs.image-name }}
+        # Export layer caches only on main pushes and registry pushes so PR
+        # builds read main's cached layers without uploading blobs per push
+        # and evicting the 10 GB repository cache.
+        cache-to: ${{ (inputs.push == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && format('type=gha,mode=max,scope={0}', inputs.image-name) || '' }}

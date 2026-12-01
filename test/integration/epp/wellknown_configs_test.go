@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -17,9 +17,13 @@ limitations under the License.
 package epp
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
-	configapi "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
 )
 
 // wellKnownConfigs are configs in the llm-d well-lit path guides.
@@ -27,11 +31,11 @@ import (
 // Failed tests indicate EPP regression, or that the config needs to be updated.
 var wellKnownConfigs = map[string]struct {
 	yaml            string
-	expectedPlugins []configapi.PluginSpec
+	expectedPlugins []configapiv1.PluginSpec
 }{
 	"optimized-baseline": {
 		yaml: `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - type: queue-scorer
@@ -50,7 +54,7 @@ schedulingProfiles:
   - pluginRef: no-hit-lru-scorer
     weight: 2
 `,
-		expectedPlugins: []configapi.PluginSpec{
+		expectedPlugins: []configapiv1.PluginSpec{
 			{Name: "queue-scorer", Type: "queue-scorer"},
 			{Name: "kv-cache-utilization-scorer", Type: "kv-cache-utilization-scorer"},
 			{Name: "no-hit-lru-scorer", Type: "no-hit-lru-scorer"},
@@ -63,7 +67,7 @@ schedulingProfiles:
 	},
 	"tiered-prefix-cache-cpu": {
 		yaml: `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - type: token-producer
@@ -92,7 +96,7 @@ schedulingProfiles:
   - pluginRef: cpu-prefix-cache-scorer
     weight: 1.0
 `,
-		expectedPlugins: []configapi.PluginSpec{
+		expectedPlugins: []configapiv1.PluginSpec{
 			{Name: "token-producer", Type: "token-producer"},
 			{Name: "approx-prefix-cache-producer", Type: "approx-prefix-cache-producer"}, // this one is auto configured.
 			{Name: "cpu-prefix-cache-producer", Type: "approx-prefix-cache-producer"},    // this one is configured manually.
@@ -104,14 +108,14 @@ schedulingProfiles:
 	},
 	"pd-disaggregation": {
 		yaml: `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-- type: disagg-headers-handler
-- type: always-disagg-pd-decider
 - type: disagg-profile-handler
   parameters:
-    deciderPluginName: always-disagg-pd-decider
+    deciders:
+      prefill: always-disagg-pd-decider
+- type: always-disagg-pd-decider
 - type: prefill-filter
 - type: decode-filter
 - type: prefix-cache-scorer
@@ -139,12 +143,11 @@ schedulingProfiles:
     weight: 3
   - pluginRef: max-score-picker
 `,
-		expectedPlugins: []configapi.PluginSpec{
-			{Name: "disagg-headers-handler", Type: "disagg-headers-handler"},
+		expectedPlugins: []configapiv1.PluginSpec{
 			{Name: "always-disagg-pd-decider", Type: "always-disagg-pd-decider"},
 			{Name: "disagg-profile-handler", Type: "disagg-profile-handler"},
-			{Name: "prefill-filter", Type: "by-label"},
-			{Name: "decode-filter", Type: "by-label"},
+			{Name: "prefill-filter", Type: "prefill-filter"},
+			{Name: "decode-filter", Type: "decode-filter"},
 			{Name: "prefix-cache-scorer", Type: "prefix-cache-scorer"},
 			// The producer is auto created because the prefix-cache-scorer consumes its data.
 			{Name: "approx-prefix-cache-producer", Type: "approx-prefix-cache-producer"},
@@ -158,14 +161,14 @@ schedulingProfiles:
 	},
 	"wide-ep-lws": {
 		yaml: `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-- type: disagg-headers-handler
-- type: always-disagg-pd-decider
 - type: disagg-profile-handler
   parameters:
-    deciderPluginName: always-disagg-pd-decider
+    deciders:
+      prefill: always-disagg-pd-decider
+- type: always-disagg-pd-decider
 - type: prefill-filter
 - type: decode-filter
 - type: prefix-cache-scorer
@@ -192,12 +195,11 @@ schedulingProfiles:
   - pluginRef: prefix-cache-scorer
   - pluginRef: max-score-picker
 `,
-		expectedPlugins: []configapi.PluginSpec{
-			{Name: "disagg-headers-handler", Type: "disagg-headers-handler"},
+		expectedPlugins: []configapiv1.PluginSpec{
 			{Name: "always-disagg-pd-decider", Type: "always-disagg-pd-decider"},
 			{Name: "disagg-profile-handler", Type: "disagg-profile-handler"},
-			{Name: "prefill-filter", Type: "by-label"},
-			{Name: "decode-filter", Type: "by-label"},
+			{Name: "prefill-filter", Type: "prefill-filter"},
+			{Name: "decode-filter", Type: "decode-filter"},
 			{Name: "prefix-cache-scorer", Type: "prefix-cache-scorer"},
 			// The producer is auto created because the prefix-cache-scorer consumes its data.
 			{Name: "approx-prefix-cache-producer", Type: "approx-prefix-cache-producer"},
@@ -211,18 +213,20 @@ schedulingProfiles:
 	},
 	"wide-ep-lws-experimental-dp-aware": {
 		yaml: `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - type: token-producer
 - type: prefix-based-pd-decider
-- type: prefill-header-handler
 - type: prefill-filter
 - type: decode-filter
 - type: prefix-cache-scorer
 - type: active-request-scorer
 - type: queue-scorer
-- type: pd-profile-handler
+- type: disagg-profile-handler
+  parameters:
+    deciders:
+      prefill: prefix-based-pd-decider
 schedulingProfiles:
 - name: prefill
   plugins:
@@ -241,22 +245,21 @@ schedulingProfiles:
   - pluginRef: queue-scorer
     weight: 1
 `,
-		expectedPlugins: []configapi.PluginSpec{
+		expectedPlugins: []configapiv1.PluginSpec{
 			{Name: "token-producer", Type: "token-producer"},
-			{Name: "prefill-header-handler", Type: "disagg-headers-handler"},
-			{Name: "prefill-filter", Type: "by-label"},
-			{Name: "decode-filter", Type: "by-label"},
+			{Name: "prefill-filter", Type: "prefill-filter"},
+			{Name: "decode-filter", Type: "decode-filter"},
 			{Name: "prefix-cache-scorer", Type: "prefix-cache-scorer"},
 			// The producer is auto created because the prefix-cache-scorer consumes its data.
 			{Name: "approx-prefix-cache-producer", Type: "approx-prefix-cache-producer"},
 			{Name: "active-request-scorer", Type: "active-request-scorer"},
 			{Name: "queue-scorer", Type: "queue-scorer"},
-			{Name: "pd-profile-handler", Type: "pd-profile-handler"},
+			{Name: "disagg-profile-handler", Type: "disagg-profile-handler"},
 		},
 	},
 	"flow-control": {
 		yaml: `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 featureGates:
 - flowControl
@@ -300,7 +303,7 @@ flowControl:
     fairnessPolicyRef: round-robin-fairness-policy
     orderingPolicyRef: fcfs-ordering-policy
 `,
-		expectedPlugins: []configapi.PluginSpec{
+		expectedPlugins: []configapiv1.PluginSpec{
 			{Name: "queue-scorer", Type: "queue-scorer"},
 			{Name: "kv-cache-utilization-scorer", Type: "kv-cache-utilization-scorer"},
 			{Name: "prefix-cache-scorer", Type: "prefix-cache-scorer"},
@@ -315,7 +318,7 @@ flowControl:
 	},
 	"predicted-latency-slo": {
 		yaml: `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - type: queue-scorer
@@ -345,14 +348,13 @@ plugins:
 schedulingProfiles:
 - name: default
   plugins:
-  - pluginRef: predicted-latency-producer
   - pluginRef: strict-affinity-filter
   - pluginRef: slo-headroom-tier-filter
   - pluginRef: loose-affinity-filter
   - pluginRef: latency-scorer
   - pluginRef: weighted-random-picker
 `,
-		expectedPlugins: []configapi.PluginSpec{
+		expectedPlugins: []configapiv1.PluginSpec{
 			{Name: "queue-scorer", Type: "queue-scorer"},
 			{Name: "kv-cache-utilization-scorer", Type: "kv-cache-utilization-scorer"},
 			{Name: "prefix-cache-scorer", Type: "prefix-cache-scorer"},
@@ -373,7 +375,7 @@ schedulingProfiles:
 	},
 	"payload-agnostic": {
 		yaml: `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - type: passthrough-parser
@@ -390,7 +392,7 @@ schedulingProfiles:
   - pluginRef: session-affinity-scorer
     weight: 1
 `,
-		expectedPlugins: []configapi.PluginSpec{
+		expectedPlugins: []configapiv1.PluginSpec{
 			{Name: "passthrough-parser", Type: "passthrough-parser"},
 			{Name: "active-request-scorer", Type: "active-request-scorer"},
 			{Name: "session-affinity-scorer", Type: "session-affinity-scorer"},
@@ -401,7 +403,7 @@ schedulingProfiles:
 func TestWellKnownConfigs(t *testing.T) {
 	for name, tc := range wellKnownConfigs {
 		t.Run(name, func(t *testing.T) {
-			runner := NewTestHarness(t.Context(), t, WithConfigText(tc.yaml)).Runner
+			runner := eppharness.NewTestHarness(t.Context(), t, eppharness.WithConfigText(tc.yaml)).Runner
 
 			t.Logf("All plugins: %v", runner.PluginHandle.GetAllPluginsWithNames())
 			// Validate that the expected plugins exist in runner.PluginHandle.
@@ -421,5 +423,24 @@ func TestWellKnownConfigs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestMockMetricsSourceConfigsOptOut guards against reintroducing the flake fixed by opting
+// mock-metrics-source testdata configs out of default metrics-source injection: any config
+// declaring mock-metrics-source must also set dataLayer.injectDefaults: false.
+func TestMockMetricsSourceConfigsOptOut(t *testing.T) {
+	paths, err := filepath.Glob("testdata/*.yaml")
+	if err != nil {
+		t.Fatalf("failed to glob testdata configs: %v", err)
+	}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", path, err)
+		}
+		if strings.Contains(string(data), eppharness.MockDataSourceType) && !strings.Contains(string(data), "injectDefaults: false") {
+			t.Errorf("%s configures %s without dataLayer.injectDefaults: false", path, eppharness.MockDataSourceType)
+		}
 	}
 }

@@ -1,0 +1,313 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package metrics
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	compbasemetrics "k8s.io/component-base/metrics"
+
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+)
+
+// Request family. Recorded by the inbound request handler; observes every
+// client request the coordinator accepts, including bodies that fail
+// pre-parse validation (413, unreadable body, invalid JSON).
+var (
+	buildInfo = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "info",
+			Help:      metricsutil.HelpMsgWithStability("General information of the current build of the coordinator.", compbasemetrics.ALPHA),
+		},
+		[]string{metricsutil.BuildInfoLabelCommit, metricsutil.BuildInfoLabelBuildRef},
+	)
+
+	requestTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of inbound client requests, including malformed ones.", compbasemetrics.ALPHA),
+		},
+		modelLabel,
+	)
+
+	requestErrorTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_error_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of failed client requests.", compbasemetrics.ALPHA),
+		},
+		withLabel(modelLabel, "error_code"),
+	)
+
+	requestDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("End-to-end request latency distribution in seconds.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		modelLabel,
+	)
+
+	requestSize = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_size_bytes",
+			Help:      metricsutil.HelpMsgWithStability("Incoming request body size distribution in bytes.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.RequestSizeBuckets,
+		},
+		modelLabel,
+	)
+
+	requestInputTokens = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_input_tokens",
+			Help:      metricsutil.HelpMsgWithStability("Prompt token count distribution per client request, measured after render.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.TokenCountBuckets,
+		},
+		modelLabel,
+	)
+
+	requestRunning = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_running",
+			Help:      metricsutil.HelpMsgWithStability("Requests currently being processed by the coordinator.", compbasemetrics.ALPHA),
+		},
+		modelLabel,
+	)
+
+	bodyFieldsSanitizedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "body_fields_sanitized_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.", compbasemetrics.ALPHA),
+		},
+		[]string{"component", "route", "action"},
+	)
+)
+
+// Pipeline step family. Recorded by the pipeline executor around every
+// step it runs; captures each stage's total wall time (local work plus all
+// backend calls the stage makes) and the failures attributable to it.
+var (
+	stepDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "step_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Per-step wall-time latency distribution in seconds.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		stepLabel,
+	)
+
+	stepErrorTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "step_errors_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of pipeline-step failures.", compbasemetrics.ALPHA),
+		},
+		withLabel(stepLabel, "error_code"),
+	)
+
+	stepRerunTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "step_reruns_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of re-runs that a pipeline step requested after a retryable upstream failure.", compbasemetrics.ALPHA),
+		},
+		stepLabel,
+	)
+
+	stepRunning = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "step_running",
+			Help:      metricsutil.HelpMsgWithStability("Requests currently executing each pipeline step. For decode this stays high while the response streams.", compbasemetrics.ALPHA),
+		},
+		stepLabel,
+	)
+)
+
+// Upstream call family. Recorded once per outbound HTTP call by the step
+// that makes it: encode contributes one observation per multimodal entry
+// and replace-media-urls one per URL, so this counter exceeds the number of
+// step executions by the fan-out factor. Failures roll up into
+// step_errors_total, so there is no upstream_request_error_total.
+var (
+	upstreamRequestTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "upstream_request_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of outbound calls to upstream services, one per call.", compbasemetrics.ALPHA),
+		},
+		upstreamLabel,
+	)
+
+	upstreamRequestDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "upstream_request_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Latency distribution of a single outbound call to an upstream service.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		upstreamLabel,
+	)
+)
+
+// Execution path and conditional-decode probe outcome. execution_path_total
+// records which set of disaggregation phases actually ran for each client
+// request; conditional_decode_probes_total records how the decode worker
+// answered the conditional-decode probe (served the request inline vs
+// deferred to the full pipeline). The coordinator sees only the probe
+// status, not the reason behind it.
+var (
+	executionPathTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "execution_path_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of client requests by the set of disaggregation phases actually executed.", compbasemetrics.ALPHA),
+		},
+		withLabel(modelLabel, "path"),
+	)
+
+	conditionalDecodeProbesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "conditional_decode_probes_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of conditional-decode probes by the worker's answer: served inline (2xx/3xx), deferred (HTTP 412) to the full pipeline, error (any other 4xx/5xx), or transport_error (no response received).", compbasemetrics.ALPHA),
+		},
+		[]string{"result"},
+	)
+)
+
+// Force-stream family. Recorded by the decode and conditional-decode steps when
+// force-streaming is enabled: they stream the upstream response and reassemble
+// it into one non-streaming reply. The gauge tracks bytes reserved against the
+// shared buffer budget by in-flight forced requests, so an operator can see how
+// close they run to the limit; the counter records each candidate's outcome, as
+// the Help string defines.
+var (
+	forceStreamBufferedBytes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "force_stream_buffered_bytes",
+			Help:      metricsutil.HelpMsgWithStability("Bytes currently reserved against the force-stream buffer budget by in-flight forced requests, by step; the steps share one budget.", compbasemetrics.ALPHA),
+		},
+		stepLabel,
+	)
+
+	forceStreamTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "force_stream_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Total number of force-stream candidate requests by model, step and outcome: "+
+					"forced (reassembled from a streamed upstream into one reply and written to the client), "+
+					"fallback_budget (budget full), "+
+					"fallback_unbounded (the reply estimate exceeds the per-request cap: a declared token limit too large for it, or an n whose per-choice overhead alone exceeds it), "+
+					"fallback_unsupported (declined before any upstream call: the request declares a field the reassembler drops, the engine would not serve it as a stream, "+
+					"or, on the decode step, the kv-sglang connector, whose decode server cannot recompute a prompt on fallback), "+
+					"fallback_lossy_frame (a streamed frame carried a field the reassembler drops, such as reasoning from a server-side parser, so the request is re-sent after one upstream attempt; "+
+					"with a one-shot KV handoff the decode pod recomputes the prompt), "+
+					"fallback_oversize (Responses completed frame larger than the reservation plus the request body), "+
+					"fallback_unreadable (upstream 200 but a stream it could not parse), "+
+					"error_ceiling (buffered reply exceeded its reserved budget, usually a short byte estimate), "+
+					"error_upstream (upstream 4xx/5xx, or an error frame streamed after the 200, forwarded to the client), "+
+					"or error_transport (no upstream response). "+
+					"The fallback outcomes and error_ceiling take the non-forced pass-through; when the forced attempt already "+
+					"consumed a one-shot KV block handoff, the pass-through drops it and decode recomputes the prompt; "+
+					"error_upstream and error_transport are also classified generically by step_errors_total. "+
+					"A conditional-decode probe the worker defers (HTTP 412) records no outcome; decode records the request's.",
+				compbasemetrics.ALPHA),
+		},
+		forceStreamLabels,
+	)
+)
+
+// Per-request pipeline amplification, orchestration cost, media processing,
+// and outbound response size. Recorded once per client request except
+// media_download_duration_seconds, which is one observation per download
+// attempt.
+var (
+	encodeSubrequests = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "encode_subrequests",
+			Help:      metricsutil.HelpMsgWithStability("Number of Encode subrequests produced by one client request. Observed once per pipeline execution after fan-out is known; 0 when Encode does not run or is skipped. Unit: subrequests.", compbasemetrics.ALPHA),
+			Buckets:   CountBuckets,
+		},
+		routeLabel,
+	)
+
+	orchestrationOverhead = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "orchestration_overhead_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Coordinator wall time outside request parsing and pipeline step execution. Observed once per client request as max(0, total-parse-sum(steps)). Unit: seconds.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		routeLabel,
+	)
+
+	mediaItems = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "media_items",
+			Help:      metricsutil.HelpMsgWithStability("Number of media items of one type found in one client request. Observed once per type after the request's media inventory is known. Unit: items.", compbasemetrics.ALPHA),
+			Buckets:   CountBuckets,
+		},
+		mediaTypeLabel,
+	)
+
+	mediaDownloadDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "media_download_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Duration of one outbound media download attempt. Observed at the end of each HTTP fetch, including failed and cancelled attempts. Requests rejected before the dial (invalid URL, disallowed scheme, or host not in allowed_domains) and data URIs are not downloads. Unit: seconds.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		resultLabel,
+	)
+
+	responseSize = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "response_size_bytes",
+			Help:      metricsutil.HelpMsgWithStability("Total bytes written to the client for one request, including partial writes on cancellation or disconnect. Observed once per client request. Unit: bytes.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.ResponseSizeBuckets,
+		},
+		streamLabel,
+	)
+)
+
+// Prompt-token parity. Recorded by the decode step, and by conditional-decode
+// on a served hit, when the worker's usage reports a prompt token count
+// different from the number of token IDs the render step produced. A hit is
+// counted in upstream_request_total under upstream="conditional-decode", so
+// the rate's denominator is upstream_request_total{upstream="decode"} plus
+// conditional_decode_probes_total{result="served"}.
+var promptTokenMismatchTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Subsystem: LLMDRouterCoordinatorSubsystem,
+		Name:      "prompt_token_mismatch_total",
+		Help:      metricsutil.HelpMsgWithStability("Total number of decode responses, including served conditional-decode hits, whose prompt token count differed from the rendered token count.", compbasemetrics.ALPHA),
+	},
+	parityLabels,
+)

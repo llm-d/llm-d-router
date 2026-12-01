@@ -1,0 +1,340 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package steps
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/go-logr/logr"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"golang.org/x/sync/errgroup"
+)
+
+const EncodeStepName = "encode"
+
+func init() {
+	pipeline.Register(EncodeStepName, NewEncodeStep)
+}
+
+type EncodeStep struct {
+	useOpenAIFormat bool
+	maxParallel     int
+	gwClient        *gateway.Client
+	ec              ec.Connector
+}
+
+func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
+	if gwClient == nil {
+		return nil, errors.New("encode: gateway client is required")
+	}
+	useOpenAI, err := parseUseOpenAIFormat(params)
+	if err != nil {
+		return nil, fmt.Errorf("encode: %w", err)
+	}
+	maxParallel := 8
+	if v, ok, err := paramInt(params, "max_parallel"); err != nil {
+		return nil, err
+	} else if ok {
+		if v <= 0 {
+			return nil, fmt.Errorf("max_parallel must be positive, got %d", v)
+		}
+		maxParallel = v
+	}
+	ecConn, err := buildECConnector(params)
+	if err != nil {
+		return nil, fmt.Errorf("encode: %w", err)
+	}
+	return &EncodeStep{
+		useOpenAIFormat: useOpenAI,
+		maxParallel:     maxParallel,
+		gwClient:        gwClient,
+		ec:              ecConn,
+	}, nil
+}
+
+func (s *EncodeStep) Name() string { return EncodeStepName }
+
+func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
+	switch g := reqCtx.GRPC.(type) {
+	case *pipeline.VLLMGRPCRequest:
+		return s.executeVLLMGRPC(ctx, reqCtx, g)
+	case *pipeline.SGLangGRPCRequest:
+		return nil
+	}
+	if len(reqCtx.MultimodalEntries) == 0 {
+		return nil
+	}
+
+	logger := log.FromContext(ctx).WithName(EncodeStepName)
+
+	// On the generate path the prefill worker runs the encoder inline from
+	// kwargs_data, whatever the modality, so the encode fanout and EC handoff
+	// would be redundant and would ship the preprocessed tensor a second time
+	// (see https://github.com/vllm-project/vllm/issues/46722).
+	if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate {
+		logger.V(logutil.DEFAULT).Info("skipping encode for generate request")
+		return nil
+	}
+
+	format := resolveFormat(s.useOpenAIFormat, reqCtx.OriginalPath)
+	var partsByMod map[reqcommon.Modality][]mediaPart
+	if format != reqcommon.APITypeVLLMGenerate || reqCtx.MMPayload != "" {
+		partsByMod = clientMediaParts(reqCtx)
+	}
+
+	// Each entry's position among the entries sharing its modality, resolved up
+	// front so every sub-request carries its own coordinate into partsByMod.
+	localIdx := modalityLocalIndexes(reqCtx.MultimodalEntries)
+
+	// Pair every entry with its part before sending any sub-request: building
+	// inside the fanout let a sibling's response error win the errgroup race.
+	// Bodies stay unmarshaled until sent; each references a media part already
+	// in reqCtx.Body, so holding all of them adds no copy of the media bytes.
+	bodies := make([]map[string]any, len(reqCtx.MultimodalEntries))
+	for i, entry := range reqCtx.MultimodalEntries {
+		body, err := s.buildEncodeBody(reqCtx, entry, localIdx[i], format, partsByMod)
+		if err != nil {
+			// No failure here is a bad request: entries and parts got out of
+			// line upstream, a format reached this fan-out that should never
+			// carry media, or mm_payload none met a model whose placeholder
+			// span is not one repeated token. Fail rather than send the encoder
+			// a request known to be wrong; the wrapped err says which it was.
+			err = fmt.Errorf("encode[%d]: %w", i, err)
+			logger.Error(err, "encode fanout build body",
+				"index", i, "modality", entry.Modality, "local_index", localIdx[i])
+			return err
+		}
+		bodies[i] = body
+	}
+
+	// A repeated non-empty hash needs one encoder response; empty hashes are independent.
+	requestIndices := make([]int, 0, len(reqCtx.MultimodalEntries))
+	seenHashes := make(map[string]struct{}, len(reqCtx.MultimodalEntries))
+	for i, entry := range reqCtx.MultimodalEntries {
+		if entry.Hash != "" {
+			if _, seen := seenHashes[entry.Hash]; seen {
+				continue
+			}
+			seenHashes[entry.Hash] = struct{}{}
+		}
+		requestIndices = append(requestIndices, i)
+	}
+
+	reqCtx.EncodeFanout = len(requestIndices)
+	results := make([]map[string]any, len(requestIndices))
+	responseHeaders := make([]http.Header, len(requestIndices))
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(s.maxParallel)
+	for resultIndex, entryIndex := range requestIndices {
+		g.Go(func() error {
+			result, headers, err := s.executeOne(gCtx, logger, reqCtx, entryIndex, bodies[entryIndex], format)
+			results[resultIndex] = result
+			responseHeaders[resultIndex] = headers
+			return err
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		// Headers from successful siblings are discarded so a failed encode
+		// step cannot publish a partial aggregate.
+		return err
+	}
+
+	for _, r := range results {
+		s.ec.MergeEncodeResponse(ctx, reqCtx, r)
+	}
+	reqCtx.CaptureResponseHeaders(responseHeaders...)
+
+	logger.V(logutil.DEFAULT).Info("all sub-requests complete", "count", len(results))
+	return nil
+}
+
+func (s *EncodeStep) executeOne(
+	ctx context.Context,
+	logger logr.Logger,
+	reqCtx *pipeline.RequestContext,
+	index int,
+	body map[string]any,
+	format reqcommon.APIType,
+) (map[string]any, http.Header, error) {
+	logger = logger.WithValues("index", index)
+
+	bodyBytes, err := json.Marshal(body)
+	if err != nil {
+		err = fmt.Errorf("encode[%d]: marshal: %w", index, err)
+		logger.Error(err, "encode fanout marshal")
+		return nil, nil, err
+	}
+
+	path := format.Path()
+	logger.V(logutil.DEFAULT).Info("sending sub-request", "path", path)
+	resp, err := postToGateway(ctx, logger, s.gwClient, gatewayRequest{
+		logMsg:   "sub-request body",
+		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
+		upstream: coordmetrics.UpstreamEncode,
+		path:     path,
+		body:     bodyBytes,
+		headers:  gatewayHeaders(reqCtx, gateway.PhaseEncode),
+	})
+	if err != nil {
+		// A cancelled fan-out is reported once by the handler.
+		if !pipeline.IsClientCancellation(ctx, err) {
+			var upstream *pipeline.UpstreamError
+			if errors.As(err, &upstream) {
+				logger.Error(err, "encode fanout status", "status", upstream.StatusCode)
+			} else {
+				logger.Error(err, "encode fanout request", "path", path)
+			}
+		}
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+
+	var encResp encodeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&encResp); err != nil {
+		err = fmt.Errorf("encode[%d]: decode response: %w", index, err)
+		if !pipeline.IsClientCancellation(ctx, err) {
+			logger.Error(err, "encode fanout decode")
+		}
+		return nil, nil, err
+	}
+	return coerceParamsMap(logger, encResp.ECTransferParams, "ec_transfer_params"), resp.Header, nil
+}
+
+// buildEncodeTokenIDs builds the encode sub-request prompt: BOS plus the
+// entry's placeholder span as it sits in the full prompt, so the encoder
+// preprocesses the same token sequence the prefiller expands.
+func (s *EncodeStep) buildEncodeTokenIDs(fullTokenIDs []uint32, entry pipeline.MultimodalEntry) ([]uint32, error) {
+	bos := uint32(1)
+	if len(fullTokenIDs) > 0 {
+		bos = fullTokenIDs[0]
+	}
+	// The render response's spans reach here unvalidated, so reject negative
+	// values before delegating bounds-safe slicing to vllmwire.SliceEncoderSpan.
+	span := entry.Placeholder
+	if span.Offset < 0 || span.Length < 0 {
+		return nil, fmt.Errorf("placeholder (offset %d, length %d) exceeds %d token_ids",
+			span.Offset, span.Length, len(fullTokenIDs))
+	}
+	return vllmwire.SliceEncoderSpan(fullTokenIDs, bos, uint64(span.Offset), uint64(span.Length), true)
+}
+
+// buildEncodeBody builds one fanout sub-request. localIdx is the entry's
+// position among the entries sharing its modality, resolved by Execute.
+func (s *EncodeStep) buildEncodeBody(reqCtx *pipeline.RequestContext, entry pipeline.MultimodalEntry, localIdx int, format reqcommon.APIType, partsByMod map[reqcommon.Modality][]mediaPart) (map[string]any, error) {
+	mod := entry.Modality
+	switch format {
+	case reqcommon.APITypeChatCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:
+		// Neither failure below is ErrBadRequest: replace-media-urls builds the
+		// entries from this same walk and rejects a part with no payload as it
+		// goes (see collectMediaRefs), so a client request cannot reach either
+		// guard. Both mean entries and parts got out of line inside the
+		// coordinator, which should surface as a 5xx.
+		parts := partsByMod[mod]
+		if localIdx < 0 || localIdx >= len(parts) {
+			return nil, fmt.Errorf("no %s media part at index %d, request has %d", mod, localIdx, len(parts))
+		}
+		part := parts[localIdx].part
+		if !mediaPartCarriesPayload(part) {
+			return nil, fmt.Errorf("%s media part at index %d carries no media", mod, localIdx)
+		}
+		// The part goes out unreshaped, so the options each API keeps beside
+		// the URL (Responses' detail sibling, chat's nested image_url fields,
+		// an input_audio format) come along without per-format copying.
+		return reqcommon.NewEncoderPrimingBody(reqCtx.Body, part, format), nil
+	case reqcommon.APITypeVLLMGenerate:
+		if reqCtx.MMPayload != "" {
+			return s.buildEncodeContentPartsBody(reqCtx, entry, localIdx, partsByMod)
+		}
+		// The features body carries no image: the encoder preprocesses
+		// nothing, so the client's mm_processor_kwargs and media_io_kwargs
+		// have no effect here. Render already applied them and returned the
+		// result as entry.Hash and entry.KwargsData.
+		tokenIDs, err := s.buildEncodeTokenIDs(reqCtx.TokenIDs, entry)
+		if err != nil {
+			return nil, err
+		}
+		body := map[string]any{
+			"model":     reqCtx.Model,
+			"token_ids": tokenIDs,
+			"features": map[string]any{
+				"mm_hashes":       map[reqcommon.Modality][]string{mod: {entry.Hash}},
+				"mm_placeholders": map[reqcommon.Modality][]any{mod: {map[string]any{"offset": 1, "length": entry.Placeholder.Length}}},
+				"kwargs_data":     singleEntryKwargs(mod, entry.KwargsData),
+			},
+		}
+		reqcommon.CapSingleToken(body, format)
+		return body, nil
+	default:
+		// resolveFormat can also return APITypeCompletions, but a completions
+		// request never carries media: render's executeCompletions never
+		// populates MultimodalEntries, so this fan-out never runs for one. That
+		// leaves APITypeCompletions and any future format value as cases that
+		// should not reach here; treat them as a programming error instead of
+		// silently sending a generate-shaped body to the wrong endpoint.
+		return nil, fmt.Errorf("unsupported request format %v", format)
+	}
+}
+
+// buildEncodeContentPartsBody builds a generate sub-request for an entry render
+// returned without kwargs_data: the encoder processes the client's media from
+// content_parts, and the prompt is BOS plus one unexpanded placeholder token.
+func (s *EncodeStep) buildEncodeContentPartsBody(reqCtx *pipeline.RequestContext, entry pipeline.MultimodalEntry, localIdx int, partsByMod map[reqcommon.Modality][]mediaPart) (map[string]any, error) {
+	part, err := generateContentPart(entry, localIdx, partsByMod)
+	if err != nil {
+		return nil, err
+	}
+	// The prompt collapses the span to one token, which the worker re-expands
+	// to the span length; a span that mixes tokens would make the encoder cache
+	// an embedding under the render hash for a prompt the worker never builds.
+	if err := checkUniformSpan(reqCtx.TokenIDs, entry.Placeholder); err != nil {
+		return nil, err
+	}
+	collapsed := entry
+	collapsed.Placeholder.Length = 1
+	tokenIDs, err := s.buildEncodeTokenIDs(reqCtx.TokenIDs, collapsed)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"model":         reqCtx.Model,
+		"token_ids":     tokenIDs,
+		"content_parts": []map[string]any{part},
+	}
+	reqcommon.CapSingleToken(body, reqcommon.APITypeVLLMGenerate)
+	return body, nil
+}
+
+type encodeResponse struct {
+	// ECTransferParams is decoded as any (not map[string]any) so a non-object
+	// value does not fail the decode; coerceParamsMap coerces it.
+	ECTransferParams any `json:"ec_transfer_params"`
+}

@@ -1,0 +1,466 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
+	"google.golang.org/grpc/codes"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
+)
+
+func startTestSidecar(t *testing.T, cfg Config) string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	srv := NewProxy(cfg)
+	srv.allowlistValidator = &AllowlistValidator{enabled: false}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Start(ctx)
+	}()
+	select {
+	case <-srv.readyCh:
+	case err := <-done:
+		require.NoError(t, err, "sidecar exited before ready")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for sidecar listener")
+	}
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return "http://" + srv.addr.String()
+}
+
+func TestPlaintextH2CPassthroughStreamsFramesAndTrailers(t *testing.T) {
+	frame1, err := grpcframe.FramePayload([]byte("chunk-1"))
+	require.NoError(t, err)
+	frame2, err := grpcframe.FramePayload([]byte("chunk-2"))
+	require.NoError(t, err)
+
+	var backendSawProtoMajor atomic.Int32
+	decoder := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendSawProtoMajor.Store(int32(r.ProtoMajor))
+		_, _ = io.Copy(io.Discard, r.Body)
+		if grpcframe.IsContentType(r.Header.Get(reqcommon.HeaderContentType)) {
+			w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(frame1)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = w.Write(frame2)
+			w.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, grpcframe.StatusOK)
+			return
+		}
+		w.Header().Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	decodeURL, err := url.Parse(decoder.URL)
+	require.NoError(t, err)
+
+	baseURL := startTestSidecar(t, Config{
+		Port:          "0",
+		DecoderURL:    decodeURL,
+		SecureServing: false,
+	})
+
+	reqPayload, err := grpcframe.FramePayload([]byte("ping"))
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/sglang.api.v1.SglangService/HealthCheck", bytes.NewReader(reqPayload))
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+
+	resp, err := grpctest.NewH2CClient().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, 2, resp.ProtoMajor)
+	assert.Equal(t, int32(2), backendSawProtoMajor.Load())
+	got1, err := grpcframe.ReadFrame(resp.Body, 64)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("chunk-1"), got1)
+	got2, err := grpcframe.ReadFrame(resp.Body, 64)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("chunk-2"), got2)
+	_, err = grpcframe.ReadFrame(resp.Body, 64)
+	require.ErrorIs(t, err, io.EOF)
+	// The backend sent grpc-status as a trailer; it must arrive as one.
+	status, ok := grpcframe.Status(resp.Trailer)
+	require.True(t, ok)
+	assert.Equal(t, grpcframe.StatusOK, status)
+
+	// Verify HTTP/1.1 JSON requests on the same sidecar continue using HTTP/1.1 to the backend.
+	jsonReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/v1/models", nil)
+	require.NoError(t, err)
+	jsonResp, err := http.DefaultClient.Do(jsonReq)
+	require.NoError(t, err)
+	_ = jsonResp.Body.Close()
+	assert.Equal(t, http.StatusOK, jsonResp.StatusCode)
+	assert.Equal(t, int32(1), backendSawProtoMajor.Load())
+}
+
+func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
+	tests := []struct {
+		name        string
+		writeError  func(w http.ResponseWriter)
+		wantCode    string
+		wantMessage string
+		wantBody    []byte
+		// wantInTrailer selects where the status must arrive: a trailers-only
+		// response carries it in the HTTP/2 HEADERS frame, a mid-stream error
+		// in the trailing HEADERS frame. The relay must not move it.
+		wantInTrailer bool
+	}{
+		{
+			name: "trailers-only gRPC error",
+			writeError: func(w http.ResponseWriter) {
+				grpcframe.WriteError(w, codes.InvalidArgument, "invalid input_ids")
+			},
+			wantCode:    "3",
+			wantMessage: "invalid input_ids",
+		},
+		{
+			name: "mid-stream gRPC trailer error",
+			writeError: func(w http.ResponseWriter) {
+				frame, _ := grpcframe.FramePayload([]byte("partial"))
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(frame)
+				w.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, "14")
+				w.Header().Set(http.TrailerPrefix+grpcframe.HeaderMessage, "prefill unavailable")
+			},
+			wantCode:      "14",
+			wantMessage:   "prefill unavailable",
+			wantBody:      func() []byte { b, _ := grpcframe.FramePayload([]byte("partial")); return b }(),
+			wantInTrailer: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+
+			decodeStarted := make(chan struct{})
+			prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-decodeStarted:
+				case <-r.Context().Done():
+					return
+				}
+				tt.writeError(w)
+			}))
+			decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				close(decodeStarted)
+				<-r.Context().Done()
+			}))
+
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			decodeURL, err := url.Parse(decode.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: decodeURL})
+			s.allowlistValidator = &AllowlistValidator{enabled: false}
+			s.decoderProxy = s.createDecoderProxyHandler(decodeURL, false)
+
+			// Serve runConcurrentPD over a real h2c listener so HTTP/2 headers and trailers are exercised end-to-end.
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			protocols := new(http.Protocols)
+			protocols.SetUnencryptedHTTP2(true)
+			body, err := grpcframe.FramePayload([]byte("req"))
+			require.NoError(t, err)
+			front := &http.Server{
+				Protocols: protocols,
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					s.runConcurrentPD(w, r, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
+				}),
+			}
+			go func() { _ = front.Serve(ln) }()
+			t.Cleanup(func() { _ = front.Close() })
+
+			before := snapshotStageMetrics(t)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ln.Addr().String()+"/sglang.api.v1.SglangService/Generate", bytes.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+
+			resp, err := grpctest.NewH2CClient().Do(req)
+			require.NoError(t, err)
+			respBody, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+
+			require.NoError(t, ctx.Err(), "decode must be cancelled before the client deadline")
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			if len(tt.wantBody) > 0 {
+				assert.Equal(t, tt.wantBody, respBody)
+			} else {
+				assert.Empty(t, respBody)
+			}
+
+			statusIn, statusNotIn := resp.Header, resp.Trailer
+			if tt.wantInTrailer {
+				statusIn, statusNotIn = resp.Trailer, resp.Header
+			}
+			gotStatus, ok := grpcframe.Status(statusIn)
+			gotMsg := statusIn.Get(grpcframe.HeaderMessage)
+			require.True(t, ok, "expected grpc-status where the backend sent it (trailer=%v)", tt.wantInTrailer)
+			_, moved := grpcframe.Status(statusNotIn)
+			assert.False(t, moved, "grpc-status must not be duplicated or moved")
+			assert.Equal(t, tt.wantCode, gotStatus)
+			assert.Equal(t, tt.wantMessage, gotMsg)
+
+			require.Eventually(t, func() bool {
+				delta := snapshotStageMetrics(t).delta(before)
+				return delta.prefillCount == 1 && delta.prefillErrors == 1
+			}, time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestRunConcurrentPDDecodeGRPCErrorCancelsPrefill(t *testing.T) {
+	prefillStarted := make(chan struct{})
+	var prefillCancelled atomic.Bool
+	prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		close(prefillStarted)
+		<-r.Context().Done()
+		prefillCancelled.Store(true)
+	}))
+	prefillURL, err := url.Parse(prefill.URL)
+	require.NoError(t, err)
+
+	decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		<-prefillStarted
+		grpcframe.WriteError(w, codes.Internal, "decode engine failure")
+	}))
+	decodeURL, err := url.Parse(decode.URL)
+	require.NoError(t, err)
+
+	s := NewProxy(Config{Port: "0", DecoderURL: decodeURL})
+	s.allowlistValidator = &AllowlistValidator{enabled: false}
+	s.decoderProxy = s.createDecoderProxyHandler(decodeURL, false)
+
+	body, err := grpcframe.FramePayload([]byte("req"))
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/sglang.api.v1.SglangService/Generate", bytes.NewReader(body))
+	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+
+	before := snapshotStageMetrics(t)
+	rec := httptest.NewRecorder()
+	s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
+
+	require.Eventually(t, prefillCancelled.Load, concurrentPDTestWait, 10*time.Millisecond, "prefill was not cancelled after decode gRPC error")
+	var delta stageMetrics
+	require.Eventually(t, func() bool {
+		delta = snapshotStageMetrics(t).delta(before)
+		return delta.prefillCount == 1
+	}, concurrentPDTestWait, 10*time.Millisecond)
+	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, delta)
+}
+
+// TestCloneRequestWithBodyRetriesH2CRefusedStream verifies that a request built
+// with cloneRequestWithBody can be retried by Go's HTTP/2 transport when the
+// upstream rejects the first stream with RST_STREAM(REFUSED_STREAM) and GOAWAY.
+func TestCloneRequestWithBodyRetriesH2CRefusedStream(t *testing.T) {
+	reqFrame, err := grpcframe.FramePayload([]byte("cloned-grpc-body"))
+	require.NoError(t, err)
+	respFrame, err := grpcframe.FramePayload([]byte("retry-ok"))
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var receivedBody atomic.Value
+	var refusedCount atomic.Int32
+	var servedCount atomic.Int32
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	retrySrv := &http.Server{
+		Protocols:         h2cProtocols,
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				http.Error(w, readErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			receivedBody.Store(body)
+			servedCount.Add(1)
+			w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(respFrame)
+			w.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, grpcframe.StatusOK)
+		}),
+	}
+	retryLn := newChanListener(ln.Addr())
+	go func() { _ = retrySrv.Serve(retryLn) }()
+	t.Cleanup(func() {
+		_ = retryLn.Close()
+		_ = retrySrv.Close()
+	})
+
+	// First connection rejects the first stream with REFUSED_STREAM and sends
+	// GOAWAY so Go's HTTP/2 transport opens a second connection and replays the
+	// request via Request.GetBody; subsequent connections are handed to retrySrv.
+	testCtx := t.Context()
+	go func() {
+		first := true
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			if first {
+				first = false
+				go refuseFirstH2CStream(testCtx, conn, &refusedCount)
+				continue
+			}
+			if !retryLn.push(conn) {
+				_ = conn.Close()
+			}
+		}
+	}()
+
+	s := NewProxy(Config{Port: "0", KVConnector: constants.KVConnectorMooncake})
+	handler, err := s.prefillerProxyHandler(ln.Addr().String())
+	require.NoError(t, err)
+
+	inbound := httptest.NewRequest(http.MethodPost, "/vllm.grpc.engine.VllmEngine/Generate", bytes.NewReader([]byte("unused")))
+	inbound.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	cloned := cloneRequestWithBody(testCtx, inbound, reqFrame)
+
+	w := &bufferedResponseWriter{}
+	handler.ServeHTTP(w, cloned)
+
+	assert.Equal(t, int32(1), refusedCount.Load(), "expected first stream to be refused with REFUSED_STREAM")
+	assert.Equal(t, int32(1), servedCount.Load(), "expected transport to retry the request on a new connection")
+	assert.Equal(t, http.StatusOK, w.statusCode)
+	assert.Equal(t, reqFrame, receivedBody.Load())
+	assert.Equal(t, respFrame, w.bodyBytes())
+	gotStatus, ok := grpcframe.Status(w.Header())
+	require.True(t, ok, "expected grpc-status trailer")
+	assert.Equal(t, grpcframe.StatusOK, gotStatus)
+}
+
+// refuseFirstH2CStream performs a minimal h2c server handshake, waits for the
+// client's first HEADERS frame, and replies with RST_STREAM(REFUSED_STREAM)
+// followed by GOAWAY(NO_ERROR) so the client retries on a fresh connection.
+func refuseFirstH2CStream(ctx context.Context, conn net.Conn, refusedCount *atomic.Int32) {
+	defer func() { _ = conn.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(conn, preface); err != nil {
+		return
+	}
+	fr := http2.NewFramer(conn, conn)
+	if err := fr.WriteSettings(); err != nil {
+		return
+	}
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			return
+		}
+		switch f := f.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				_ = fr.WriteSettingsAck()
+			}
+		case *http2.HeadersFrame:
+			refusedCount.Add(1)
+			_ = fr.WriteRSTStream(f.StreamID, http2.ErrCodeRefusedStream)
+			_ = fr.WriteGoAway(0, http2.ErrCodeNo, nil)
+			// Keep the connection open until the client closes it so the client
+			// always reads RST_STREAM and GOAWAY before EOF/RST.
+			_, _ = io.Copy(io.Discard, conn)
+			return
+		}
+	}
+}
+
+type chanListener struct {
+	addr   net.Addr
+	conns  chan net.Conn
+	closed chan struct{}
+}
+
+func newChanListener(addr net.Addr) *chanListener {
+	return &chanListener{
+		addr:   addr,
+		conns:  make(chan net.Conn, 4),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *chanListener) push(c net.Conn) bool {
+	select {
+	case l.conns <- c:
+		return true
+	case <-l.closed:
+		return false
+	}
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *chanListener) Close() error {
+	select {
+	case <-l.closed:
+	default:
+		close(l.closed)
+	}
+	return nil
+}
+
+func (l *chanListener) Addr() net.Addr { return l.addr }

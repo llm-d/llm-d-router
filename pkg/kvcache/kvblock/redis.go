@@ -1,0 +1,446 @@
+/*
+Copyright 2025 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package kvblock
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/redis/go-redis/v9"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+)
+
+// RedisIndexConfig holds the configuration for the RedisIndex.
+type RedisIndexConfig struct {
+	Address string `json:"address,omitempty"` // Redis server address
+}
+
+func DefaultRedisIndexConfig() *RedisIndexConfig {
+	return &RedisIndexConfig{
+		Address: "redis://127.0.0.1:6379",
+	}
+}
+
+// NewRedisIndex creates a new RedisIndex instance.
+func NewRedisIndex(config *RedisIndexConfig) (Index, error) {
+	if config == nil {
+		config = DefaultRedisIndexConfig()
+	}
+
+	// Default to the redis:// prefix for backward compatibility.
+	needsPrefix := !strings.HasPrefix(config.Address, "redis://") &&
+		!strings.HasPrefix(config.Address, "rediss://") &&
+		!strings.HasPrefix(config.Address, "unix://")
+	if needsPrefix {
+		config.Address = "redis://" + config.Address
+	}
+
+	redisOpt, err := redis.ParseURL(config.Address)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse redis URL: %w", err)
+	}
+
+	redisClient := redis.NewClient(redisOpt)
+	if err := redisClient.Ping(context.Background()).Err(); err != nil {
+		return nil, fmt.Errorf("failed to connect to redis: %w", err)
+	}
+
+	return &RedisIndex{
+		RedisClient: redisClient,
+	}, nil
+}
+
+// RedisIndex implements the Index interface
+// using Redis as the backend for KV block indexing.
+type RedisIndex struct {
+	RedisClient *redis.Client
+}
+
+var _ Index = &RedisIndex{}
+
+// pruneEngineKeyScript atomically deletes each engine key mapping whose
+// associated request key hashes are all empty. This prevents a TOCTOU race
+// where a concurrent Add could insert into a request key between checking and
+// deleting. KEYS holds one group per engine key: the engine key
+// ("engine:<hash>") followed by its request key hashes. ARGV[i] is the number
+// of request keys in group i. Returns the number of engine keys pruned.
+var pruneEngineKeyScript = redis.NewScript(`
+	local pruned = 0
+	local idx = 1
+	for i = 1, #ARGV do
+		local n = tonumber(ARGV[i])
+		local allEmpty = true
+		for j = idx + 1, idx + n do
+			if redis.call('HLEN', KEYS[j]) > 0 then
+				allEmpty = false
+				break
+			end
+		end
+		if allEmpty then
+			redis.call('DEL', KEYS[idx])
+			pruned = pruned + 1
+		end
+		idx = idx + n + 1
+	end
+	return pruned
+`)
+
+// Lookup receives a list of keys and a set of pod identifiers,
+// and retrieves the filtered pods associated with those keys.
+// The filtering is done based on the pod identifiers provided.
+// If the podIdentifierSet is empty, all pods are returned.
+//
+// It returns:
+// 1. A map where the keys are those in (1) and the values are pod-identifiers.
+// 2. An error if any occurred during the operation.
+func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
+	podIdentifierSet sets.Set[string],
+) (map[BlockHash][]PodEntry, error) {
+	if len(requestKeys) == 0 {
+		return make(map[BlockHash][]PodEntry), nil
+	}
+
+	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Lookup")
+	podsPerKey := make(map[BlockHash][]PodEntry)
+
+	// pipeline for single RTT
+	pipe := r.RedisClient.Pipeline()
+	results := make([]*redis.StringSliceCmd, len(requestKeys))
+
+	// queue an HKeys command for each key in the pipeline
+	for i, key := range requestKeys {
+		// HKeys gets all field names
+		results[i] = pipe.HKeys(ctx, key.String())
+	}
+
+	_, execErr := pipe.Exec(ctx)
+	if execErr != nil && isPipelineFailure(results) {
+		// At least one command failed with something other than a per-key
+		// type conflict: the pipeline round-trip itself broke (for example
+		// the connection dropped), not just one key. There is no partial
+		// result worth salvaging.
+		return nil, fmt.Errorf("redis pipeline execution failed: %w", execErr)
+	}
+
+	filterPods := len(podIdentifierSet) > 0 // predicate for filtering
+
+	for idx, cmd := range results {
+		key := requestKeys[idx]
+
+		// cmd.Result() returns the slice of strings (pod IDs) which is the first layer in the mapping
+		pods, cmdErr := cmd.Result()
+		if cmdErr != nil {
+			if !errors.Is(cmdErr, redis.Nil) {
+				logger.Error(cmdErr, "failed to get pods for key", "key", key)
+			}
+
+			return podsPerKey, nil // early stop since prefix-chain breaks here
+		}
+
+		var filteredPods []PodEntry
+		for _, p := range pods {
+			pod, ok := decodeRedisPodField(p)
+			if !ok {
+				continue
+			}
+			if !filterPods || podIdentifierSet.Has(pod.PodIdentifier) {
+				filteredPods = append(filteredPods, pod)
+			}
+		}
+
+		if len(filteredPods) == 0 {
+			logger.V(logging.TRACE).Info("no pods found for key, cutting search", "key", key)
+			return podsPerKey, nil // early stop since prefix-chain breaks here
+		}
+
+		podsPerKey[key] = filteredPods
+	}
+
+	return podsPerKey, nil
+}
+
+// isPipelineFailure reports whether a non-nil pipe.Exec error is a
+// transport/server-level failure rather than per-key type conflicts. A
+// connection, timeout, or server-wide failure fails at least one command
+// with an error other than WRONGTYPE; a key-type collision (for example a
+// stale key of the wrong type sharing the request-key namespace) only ever
+// produces WRONGTYPE, even when it is the only key in the batch.
+func isPipelineFailure(results []*redis.StringSliceCmd) bool {
+	for _, cmd := range results {
+		if err := cmd.Err(); err != nil && !redis.HasErrorPrefix(err, "WRONGTYPE") {
+			return true
+		}
+	}
+	return false
+}
+
+// Add adds a set of keys and their associated pod entries to the index backend.
+// If engineKeys is nil, only requestKey -> PodEntry mappings are created (no engineKey -> requestKey mapping).
+// This is used for speculative entries where engine keys are not yet known.
+// When engineKeys is non-nil, the mapping type is inferred from the ratio of array lengths.
+func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
+	if len(requestKeys) == 0 || len(entries) == 0 {
+		return fmt.Errorf("no keys or entries provided for adding to index")
+	}
+
+	// MULTI/EXEC applies the mappings and the pod entries together, so
+	// pruneEngineKeyScript cannot run between them and delete a mapping whose
+	// pod entries this call has not written yet.
+	pipe := r.RedisClient.TxPipeline()
+
+	// Build engine->request mappings when engine keys are provided.
+	// The ratio of array lengths determines the mapping type:
+	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
+	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
+	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
+	if engineKeys != nil {
+		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		for ek, rks := range mappings {
+			for j, rk := range rks {
+				pipe.ZAdd(ctx, redisEngineKey(ek), redis.Z{Score: float64(j), Member: rk.String()})
+			}
+		}
+	}
+
+	// Store requestKey -> PodEntry mappings for all request keys.
+	for _, requestKey := range requestKeys {
+		redisKey := requestKey.String()
+		for _, entry := range entries {
+			field, err := encodeRedisPodField(entry)
+			if err != nil {
+				return err
+			}
+			pipe.HSet(ctx, redisKey, field, "")
+		}
+	}
+
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("failed to add entries to Redis: %w", err)
+	}
+
+	return nil
+}
+
+// Evict removes keys and their associated pod entries from the index backend.
+// keyType indicates whether the keys are EngineKeys (each resolved independently
+// via the engine→request mapping) or RequestKeys (used directly).
+// It is not transactional: a failed call may leave the request keys partially
+// evicted and every engine key mapping in place. Nothing is rolled back.
+func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHash, entries []PodEntry) error {
+	if len(keys) == 0 || len(entries) == 0 {
+		return fmt.Errorf("no keys or entries provided for eviction from index")
+	}
+
+	switch keyType {
+	case EngineKey:
+		groups, err := r.getRequestKeys(ctx, keys)
+		if err != nil {
+			return err
+		}
+
+		// scriptKeys and groupSizes carry the per-engine-key layout that
+		// pruneEngineKeyScript expects. Engine keys with no mapping are skipped.
+		var allRks []BlockHash
+		var scriptKeys []string
+		var groupSizes []interface{}
+		for i, rks := range groups {
+			if len(rks) == 0 {
+				continue
+			}
+			scriptKeys = append(scriptKeys, redisEngineKey(keys[i]))
+			groupSizes = append(groupSizes, len(rks))
+			for _, rk := range rks {
+				scriptKeys = append(scriptKeys, rk.String())
+			}
+			allRks = append(allRks, rks...)
+		}
+
+		if len(allRks) == 0 {
+			return nil
+		}
+		if err := r.evictPodsFromRequestKeys(ctx, allRks, entries); err != nil {
+			return err
+		}
+		if err := pruneEngineKeyScript.Run(ctx, r.RedisClient, scriptKeys, groupSizes...).Err(); err != nil && !errors.Is(err, redis.Nil) {
+			return fmt.Errorf("failed to prune engine key mappings: %w", err)
+		}
+		return nil
+	case RequestKey:
+		return r.evictPodsFromRequestKeys(ctx, keys, entries)
+	default:
+		return fmt.Errorf("unknown key type: %d", keyType)
+	}
+}
+
+// evictPodsFromRequestKeys removes the given pod entries from the request keys
+// in one pipeline.
+func (r *RedisIndex) evictPodsFromRequestKeys(ctx context.Context, requestKeys []BlockHash, entries []PodEntry) error {
+	fields := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		field, err := encodeRedisPodField(entry)
+		if err != nil {
+			return err
+		}
+		fields = append(fields, field)
+	}
+
+	pipe := r.RedisClient.Pipeline()
+	for _, requestKey := range requestKeys {
+		pipe.HDel(ctx, requestKey.String(), fields...)
+	}
+
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("failed to evict entries from Redis: %w", err)
+	}
+
+	// HDEL deletes the hash once no fields remain, so emptied request keys
+	// need no separate cleanup: https://redis.io/docs/latest/commands/hdel/
+	return nil
+}
+
+func encodeRedisPodField(entry PodEntry) (string, error) {
+	value, err := json.Marshal(entry)
+	if err != nil {
+		return "", fmt.Errorf("failed to encode pod entry for Redis: %w", err)
+	}
+	return string(value), nil
+}
+
+func decodeRedisPodField(field string) (PodEntry, bool) {
+	var entry PodEntry
+	if err := json.Unmarshal([]byte(field), &entry); err != nil {
+		return PodEntry{}, false
+	}
+
+	return entry, true
+}
+
+// getRequestKeys returns the request keys mapped to each engine key, aligned
+// with engineKeys. An engine key with no mapping yields an empty slice.
+func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	pipe := r.RedisClient.Pipeline()
+	cmds := make([]*redis.StringSliceCmd, len(engineKeys))
+	for i, key := range engineKeys {
+		cmds[i] = pipe.ZRange(ctx, redisEngineKey(key), 0, -1)
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, fmt.Errorf("failed to resolve engine keys: %w", err)
+	}
+
+	groups := make([][]BlockHash, len(engineKeys))
+	for i, cmd := range cmds {
+		vals, err := cmd.Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return nil, fmt.Errorf("failed to resolve engine key %s: %w", engineKeys[i], err)
+		}
+		rks := make([]BlockHash, 0, len(vals))
+		for _, val := range vals {
+			hash, err := strconv.ParseUint(val, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid hash format: %s", val)
+			}
+			rks = append(rks, BlockHash(hash))
+		}
+		groups[i] = rks
+	}
+	return groups, nil
+}
+
+// GetRequestKey returns the last request key (highest score) associated with the given engineKey.
+func (r *RedisIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
+	vals, err := r.RedisClient.ZRangeArgs(ctx, redis.ZRangeArgs{
+		Key:   redisEngineKey(engineKey),
+		Start: 0,
+		Stop:  0,
+		Rev:   true,
+	}).Result()
+	if err != nil {
+		return EmptyBlockHash, err
+	}
+	if len(vals) == 0 {
+		return EmptyBlockHash, fmt.Errorf("engine key not found: %s", engineKey.String())
+	}
+
+	hash, err := strconv.ParseUint(vals[0], 10, 64)
+	if err != nil {
+		return EmptyBlockHash, fmt.Errorf("invalid hash format: %s", vals[0])
+	}
+	if BlockHash(hash) == EmptyBlockHash {
+		return EmptyBlockHash, fmt.Errorf("engine key %s ends inside a canonical block", engineKey.String())
+	}
+	return BlockHash(hash), nil
+}
+
+func redisEngineKey(engineKey BlockHash) string {
+	return "engine:" + engineKey.String()
+}
+
+// Clear removes every hash field for the pod across all request-key hashes and
+// device tiers. Each field is a JSON-encoded PodEntry, so matching decodes the
+// field and compares PodIdentifier — catching every tier, group, and speculative
+// variant. It pages the keyspace with SCAN (skipping non-hash keys) and HDELs
+// the pod's fields. O(keyspace), but Clear is rare and
+// off the Lookup/Add hot path. Because it deletes from the shared store, it is
+// correct for multi-replica deployments with no cross-process coordination.
+func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
+	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear")
+
+	const scanBatch int64 = 1024
+	removed := 0
+	var cursor uint64
+	for {
+		keys, next, err := r.RedisClient.ScanType(ctx, cursor, "*", scanBatch, "hash").Result()
+		if err != nil {
+			return fmt.Errorf("clear scan failed: %w", err)
+		}
+		for _, key := range keys {
+			fields, err := r.RedisClient.HKeys(ctx, key).Result()
+			if err != nil {
+				return fmt.Errorf("clear hkeys failed for %s: %w", key, err)
+			}
+
+			var stale []string
+			for _, field := range fields {
+				if entry, ok := decodeRedisPodField(field); ok && entry.PodIdentifier == podIdentifier {
+					stale = append(stale, field)
+				}
+			}
+			if len(stale) == 0 {
+				continue
+			}
+
+			if err := r.RedisClient.HDel(ctx, key, stale...).Err(); err != nil {
+				return fmt.Errorf("clear hdel failed for %s: %w", key, err)
+			}
+			removed += len(stale)
+		}
+
+		if cursor = next; cursor == 0 {
+			break
+		}
+	}
+
+	logger.Info("cleared pod from index", "pod", podIdentifier, "removed", removed)
+	return nil
+}

@@ -4,16 +4,17 @@
 
 - [Overview](#overview)
 - [Core Goals](#core-goals)
-- [Filters, Scorers, and Scrapers](#filters-scorers-and-scrapers)
+- [Filters, Scorers, and the Data Layer](#filters-scorers-and-the-data-layer)
   - [Core Design Principles](#core-design-principles)
   - [Routing Flow](#routing-flow)
 - [Configuration](#configuration)
+  - [API versions](#api-versions)
   - [`Plugins` Configuration](#plugins-configuration)
   - [`SchedulingProfiles` Configuration](#schedulingprofiles-configuration)
   - [Available plugins](#available-plugins)
-- [Metric Scraping](#metric-scraping)
-- [Disaggregated Encode/Prefill/Decode (E/P/D)](#disaggregated-encodeprefilldecodesepd-epd)
-- [InferencePool & InferenceModel Design](#inferencepool--inferencemodel-design)
+- [Metric Scraping and the Data Layer](#metric-scraping-and-the-data-layer)
+- [Disaggregated Encode/Prefill/Decode (E/P/D)](#disaggregated-encodeprefilldecode-epd)
+- [InferencePool, InferenceObjective & InferenceModelRewrite Design](#inferencepool-inferenceobjective--inferencemodelrewrite-design)
   - [Current Assumptions](#current-assumptions)
 - [References](#references)
 
@@ -26,12 +27,12 @@
 
 The design enables:
 
-- Support for **multiple base models** within a shared cluster (see [serving multiple inference pools](https://gateway-api-inference-extension.sigs.k8s.io/guides/serving-multiple-inference-pools-latest/))
+- Support for **multiple base models** within a shared cluster (see [InferencePool, InferenceObjective & InferenceModelRewrite Design](#inferencepool-inferenceobjective--inferencemodelrewrite-design))
 - Efficient routing based on **KV cache locality**, **session affinity**, **load**, and
 **model metadata**
 - Disaggregated **Prefill/Decode (P/D)** execution
   - We have introduced experimental **Encode/Prefill/Decode (E/P/D and all its permutations)** execution. For a detailed explanation, see [Disaggregated Inference Serving](./disaggregation.md)
-- Pluggable **filters**, **scorers**, and **scrapers** for extensible scheduling
+- Pluggable **filters** and **scorers**, backed by a pluggable **data layer**, for extensible scheduling
 
 ---
 
@@ -42,12 +43,12 @@ The design enables:
   - KV cache reuse
   - Load balancing
 - Support multi-model deployments on heterogeneous hardware
-- Enable runtime extensibility with pluggable logic (filters, scorers, scrapers)
+- Enable runtime extensibility with pluggable logic (filters, scorers, data layer)
 - Community-aligned implementation using GIE and Envoy + External Processing (EPP)
 
 ---
 
-## Filters, Scorers, and Scrapers
+## Filters, Scorers, and the Data Layer
 
 ### Core Design Principles
 
@@ -58,6 +59,82 @@ The design enables:
 
 ### Routing Flow
 
+See the upstream [Request Scheduler](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/scheduling.md) doc for the canonical scheduling model.
+
+#### Request Control
+
+A configured `Responder` may answer a `GET` request locally before this flow starts. A local
+response skips flow-control, endpoint selection, screening, data production, admission
+plugins, and scheduling.
+
+Request control runs once per request before any scheduling profiles:
+
+1. Request headers are processed and flow-control admission completes
+2. Endpoint candidates are located
+3. Request handling data producers prepare per-request data using the located candidates
+4. Global `Screener` plugins perform preliminary filtering of located endpoints
+   - Each screener receives an independent copy of the same endpoint set, and their returned subsets are intersected
+   - Most endpoint-selection plugins should implement a scheduling `Filter`, not a `Screener`
+   - Use a `Screener` only for mandatory constraints that must apply to every scheduling profile
+5. The remaining data producers prepare per-request data using the filtered candidate set
+6. Admission plugins may reject the request
+7. The scheduler runs the configured scheduling profiles using the filtered candidate set
+
+A data producer runs in exactly one of steps 3 and 5. `requestHandler.dataProducers` lists the
+producers that run during request handling, in step 3:
+
+```yaml
+requestHandler:
+  dataProducers:
+  - pluginRef: token-producer
+```
+
+A producer not listed also runs in step 3 when a screener or a listed producer consumes its data,
+Required or Optional, directly or through other producers. This includes producers created
+automatically. Every other producer runs in step 5. Producers in step 3 see every located candidate,
+so their per-endpoint work grows with the candidates the screeners remove.
+
+For example, `disaggregatedset-rollout-screener` with `revisionGating.affinity.prefixCache` consumes
+`PrefixCacheMatchInfo`, so `approx-prefix-cache-producer` and the `token-producer` it consumes run in
+step 3 with no `dataProducers` entry; see its
+[producer setup](../pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/README.md#producer-setup).
+
+Before request control starts, the EPP drops client copies of router-owned body fields:
+
+- On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
+  `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
+  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, and `input_ids`. A
+  worker uses client token IDs in place of the chat template.
+- On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
+  `/generate`) it keeps the token IDs and drops `kv_transfer_params` and
+  `ec_transfer_params`.
+
+`kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
+or encoder outputs from. A vLLM worker also reads both fields from `vllm_xargs`,
+`sampling_params.extra_args`, and `sampling_params.vllm_xargs`. On each route, the EPP
+handles those copies as it handles the top-level fields.
+
+EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
+the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
+behavior (`strip` by default):
+
+```yaml
+requestHandler:
+  # "strip" (default): remove caller-supplied router-owned body fields.
+  # "reject": return HTTP 400 for a text request that carries one of the fields.
+  # "trustCaller": keep the fields. Use this only for an EPP that clients cannot
+  # reach directly, such as an EPP behind the Coordinator.
+  bodyFieldsSanitizationPolicy: reject
+```
+
+The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that carries
+one of the fields gets HTTP 400 under both `strip` and `reject`. The EPP does not
+inspect native gRPC requests (`vllm.Inference`, `sglang.api.v1`).
+
+#### Scheduling
+
+Each scheduling profile runs the following stages. Multiple profiles may run for one request, such as separate prefill and decode profiles.
+
 1. **Filtering**
    - Pods in an `InferencePool` go through a sequential chain of filters
    - Pods may be excluded based on criteria like model compatibility, resource usage, or custom logic
@@ -65,17 +142,19 @@ The design enables:
 2. **Scoring**
    - Filtered pods are scored using a weighted set of scorers
    - Scorers currently run sequentially (future: parallel execution)
-   - Scorers access a shared datastore populated by scrapers
+   - Scorers access a shared datastore populated by the data layer
 
 3. **Pod Selection**
    - The highest-scored pod is selected
-   - If multiple pods share the same score, one is selected at random
+   - If multiple pods share the top score, `max-score-picker` (the default) rotates among them round-robin
 
 ---
 
 ## Configuration
 
 The llm-d Endpoint Picker relies on a YAML-based configuration—provided either as a file or an in-line parameter—to determine which lifecycle hooks (plugins) are active.
+
+See the upstream [Configuration](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/configuration.md) doc for the canonical schema.
 
 Specifically, this configuration establishes the following components:
 
@@ -86,7 +165,7 @@ Specifically, this configuration establishes the following components:
 The configuration text has the following form:
 
 ```yaml
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - ....
@@ -97,6 +176,48 @@ schedulingProfiles:
 ```
 
 The first two lines of the configuration are constant and must appear as is.
+
+### API versions
+
+The EPP accepts two configuration API versions:
+
+| `apiVersion` | Status |
+|---|---|
+| `llm-d.ai/v1` | Current. |
+| `llm-d.ai/v1alpha1` | Deprecated, reported on startup. Support ends in a later release. |
+
+The deprecated version is read as `v1` and yields the same configuration as the equivalent `v1` document. The field placements that differ are all under `dataLayer`:
+
+| `v1alpha1` | `v1` |
+|---|---|
+| `crossReplicaSyncerPluginRef` | `crossReplica.syncerPluginRef` |
+| `crossReplicaSyncInterval` | `crossReplica.syncInterval` |
+| `crossReplicaPublishTimeout` | `crossReplica.publishTimeout` |
+| `discovery.pluginRef` | `discovery.endpoints.pluginRef` |
+
+Moving a configuration to `v1` means changing the `apiVersion` line, and, where these fields are set, writing them in their `v1` placement:
+
+```yaml
+# v1alpha1
+dataLayer:
+  discovery:
+    pluginRef: my-discovery
+  crossReplicaSyncerPluginRef: my-syncer
+  crossReplicaSyncInterval: 500ms
+  crossReplicaPublishTimeout: 2s
+
+# v1
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: my-discovery
+  crossReplica:
+    syncerPluginRef: my-syncer
+    syncInterval: 500ms
+    publishTimeout: 2s
+```
+
+All other fields keep their names, defaults, and meaning.
 
 ### `Plugins` Configuration
 
@@ -138,23 +259,25 @@ in this section has the following form:
 The fields in a schedulingProfile entry are:
 
 - **name**: specifies the scheduling profile's name.
-- **plugins**: specifies the set of plugins to be used when this scheduling profile is chosen for a request.
+- **plugins**: references plugins that implement `Filter`, `Scorer`, or `Picker` to run when this scheduling profile is chosen for a request.
 - **pluginRef**: reference to the name of the plugin instance to be used
 - **weight**: weight to be used if the referenced plugin is a scorer.
+
+Exactly one profile handler chooses which scheduling profiles run for each request. The EPP fails
+to start when the configuration lists more than one profile handler, or defines more than one
+scheduling profile without one. `single-profile-handler` supports exactly one profile; for more
+profiles, configure `disagg-profile-handler` or `header-profile-handler`.
 
 A complete configuration might look like this:
 
 ```yaml
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - type: precise-prefix-cache-producer
   parameters:
-    indexerConfig:
-      tokenProcessorConfig:
-        blockSize: 5
-      kvBlockIndexConfig:
-        maxPrefixBlocksToMatch: 256
+    tokenProcessorConfig:
+      blockSizeTokens: 5
 - type: prefix-cache-scorer
   parameters:
     prefixMatchInfoProducerName: precise-prefix-cache-producer
@@ -170,9 +293,32 @@ schedulingProfiles:
     weight: 50
 ```
 
-If the configuration is in a file, the EPP command line argument `--configFile` should be used
+If the configuration is in a file, the EPP command line argument `--config-file` should be used
  to specify the full path of the file in question. If the configuration is passed as in-line
- text the EPP command line argument `--configText` should be used.
+ text the EPP command line argument `--config-text` should be used.
+
+To check a configuration before deploying it, add `--validate-config`. The EPP then runs the same
+ configuration checks as a real start (plugin types and parameters, scheduling profiles, data
+ dependencies, plugin stability and the data layer setup), logs the result and exits with code 0
+ when the configuration is valid or 1 when it is not. It does not connect to Kubernetes or start
+ any server, so it runs anywhere the EPP binary does, such as a laptop or a CI job. It checks the
+ configuration only, not whether the services that plugins connect to are reachable.
+
+Pass the same flags as the real start, since validation checks them as well. A configuration
+ without a discovery plugin runs in Kubernetes mode, which needs `--pool-name` or
+ `--endpoint-selector` and rejects `--objectives-file`:
+
+```bash
+epp --validate-config --config-file epp-config.yaml --pool-name my-pool
+```
+
+Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
+ `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
+ `--objectives-file` is loaded and checked too.
+
+Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
+ comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These
+ entries are applied after the configuration's own `featureGates` list, so they override it.
 
 ### Default plugins
 
@@ -184,15 +330,28 @@ Scheduling:
 - When `schedulingProfiles` is omitted, a single `default` profile is created and populated with the
   listed plugins that are filters, scorers, or pickers.
 - When there is exactly one profile (including the auto-created `default`) and no handler is configured, `single-profile-handler` is added.
-- `max-score-picker` is added when no picker is configured, and appended to any profile that lacks one.
+- A profile that lacks a picker gets the first `max-score-picker` in `plugins`, or the first picker in
+  `plugins` when none is a `max-score-picker`. When no picker is configured, `max-score-picker` is added.
 - A scorer's `weight` defaults to `1.0` when omitted.
 
 RequestHandler:
-- When no parsers are configured, `openai-parser`, `anthropic-parser`, and `vllmhttp-parser` are used.
+- When no parsers are configured, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, and
+  `systemone-parser` are used, followed by `passthrough-parser`, which forwards requests on paths
+  none of them claims without interpreting their payloads.
 
 FlowControl:
-- `fcfs-ordering-policy`, `global-strict-fairness-policy`, and `static-usage-limit-policy` are configured when absent.
+- The flow control admission layer itself is off by default; enable it with
+  `featureGates: ["flowControl"]` in the configuration, or with
+  `--feature-gates=flowControl=true` on the command line.
+- `fcfs-ordering-policy`, `global-strict-fairness-policy`, `static-usage-limit-policy`, and
+  `strict-band-selection-policy` are configured when absent.
 - `utilization-detector` is configured as the saturation detector when none is set.
+- When the saturation detector implements the scheduling filter interface, as `utilization-detector`
+  does, it is also appended as a filter to every scheduling profile that does not list it, whether or
+  not the `flowControl` feature gate is enabled. With default parameters, `utilization-detector`
+  removes endpoints whose metrics are missing or older than 200ms, whose waiting queue, less the
+  requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 0.8 or
+  more. When that would remove every endpoint, it keeps them all.
 
 DataLayer:
 - `metrics-data-source` and `core-metrics-extractor` are injected and wired together. Skipped when
@@ -203,6 +362,9 @@ DataProducer:
 - When a plugin needs data from a producer but none is configured, the default producer for that data
   is created automatically. Defaults: `token-producer`, `approx-prefix-cache-producer`,
   `mm-embeddings-cache-producer`, `inflight-load-producer`, `predicted-latency-producer`, `session-id-producer`.
+  Creation is transitive, since an auto-created producer can itself require a data key with a default,
+  and is bounded by the number of distinct default producers. Startup fails if a required data key is
+  still unproduced when creation stops.
 
 ### Available plugins
 
@@ -210,11 +372,28 @@ To learn more about the available plugins, check the plugins [README.md](../pkg/
 
 ---
 
-## Metric Scraping
+## Metric Scraping and the Data Layer
 
-- Scrapers collect metrics (e.g., memory usage, active adapters)
-- Data is injected into the shared datastore for scorers
-- Scoring can rely on numerical metrics or metadata (model ID, adapter tags)
+The data layer follows a Source -> Extract -> Attribute lifecycle:
+
+- Data sources collect per-endpoint data. Some poll pods periodically, for metrics (e.g., memory
+  usage, active adapters) or served models and LoRA adapters (via `/v1/models`); others react to
+  endpoint or Kubernetes object change notifications
+- Extractors populate per-endpoint attributes in the shared datastore for scorers
+- Screeners and scoring can rely on numerical metrics or metadata (model ID, adapter tags)
+
+The `models-responder` uses the per-endpoint model attributes for both its pool-wide
+OpenAI-compatible `GET /v1/models` response and its request-control screening. The public
+response does not expose endpoint identity. Inference screening uses the endpoint attributes
+before profile selection.
+
+Polling sources share one Collector goroutine per endpoint. The base tick is
+`--refresh-metrics-interval` (default 50ms). Each polling source plugin accepts an
+`interval` parameter (e.g. `"1s"`) that is rounded to the nearest multiple of the base tick;
+when omitted, the source runs on every base tick. The runtime converts each source's
+interval to base-tick multiples and schedules dispatches accordingly.
+
+See the upstream [Data Layer](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/datalayer.md) doc for the canonical model.
 
 ---
 
@@ -243,7 +422,12 @@ The **vLLM sidecar** handles orchestration between Encode, Prefill and Decode st
 
 ---
 
-## Chunked Decode (Experimental)
+## Chunked Decode (Experimental, Deprecated)
+
+> [!WARNING]
+> Chunked decode is deprecated and will be removed after the two-release deprecation period.
+> Deployments that set `--decode-chunk-size` still get chunked decode and log a deprecation
+> warning at startup.
 
 Chunked decode is an experimental feature of the pd-sidecar that splits the decode stage into a
 sequence of shorter decode calls, each capped at a configurable token budget.
@@ -275,19 +459,32 @@ chunk continues seamlessly from where the previous one left off.
 
 ### Configuration
 
-Enable chunked decode via the pd-sidecar flag:
+Chunked decode is enabled with the deprecated pd-sidecar flag:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--decode-chunk-size` | `0` (disabled) | Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
+| `--decode-chunk-size` | `0` (disabled) | Deprecated. Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
 
 > [!NOTE]
-> If the request's `max_tokens` / `max_completion_tokens` is less than or equal to `--decode-chunk-size`,
-> the sidecar falls back to a single regular decode call without chunking.
+> The sidecar falls back to a single regular decode call without chunking in any of these cases:
+>
+> - the request's `max_tokens` / `max_completion_tokens` is less than or equal to `--decode-chunk-size`.
+> - the request sets `echo: true`, because the decoder would echo the accumulated assistant text on
+>   every chunk.
+> - the request sets `n` greater than 1, because each chunk would continue the text of the first
+>   choice for every choice.
+> - the request declares a non-empty `tools` array and does not set `tool_choice: none`, because a
+>   tool call cannot be reassembled across chunk boundaries.
+> - the request sets `structured_outputs`, or a `response_format` whose `type` is not `text`, because
+>   vLLM applies the constraint to each chunk's output separately.
 
 ---
 
-## InferencePool & InferenceModel Design
+## InferencePool, InferenceObjective & InferenceModelRewrite Design
+
+An `InferenceObjective` sets request priority within a pool.
+An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
+with weighted targets for A/B tests and canary rollouts.
 
 ### Current Assumptions
 
@@ -297,13 +494,26 @@ Enable chunked decode via the pd-sidecar flag:
   Multiple models are supported via multiple `InferencePools`.
 
 > [!NOTE]
-> The `InferenceModel` CRD is in the process of being significantly changed in IGW.
-> Once finalized, these changes would be reflected in llm-d as well.
+> The llm-d Router repository defines `InferenceObjective` in `apix/v1` and
+> `InferenceModelRewrite` in `apix/v1alpha2`.
+> The Gateway API Inference Extension (GIE) defines the `InferencePool` API.
 
 ---
 
 ## References
 
-- [GIE Spec](../README.md#relation-to-gie-igw)
+- [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension)
 - [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)
 - [EPP Container Sizing Guide](./operations.md)
+- [Inference API Routing](./api-routing.md)
+
+### Canonical llm-d architecture (upstream)
+
+- [Router overview](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/README.md)
+- [Proxy](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/proxy.md)
+- [Endpoint Picker (EPP)](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/epp.md)
+- [Configuration](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/configuration.md)
+- [Request Scheduler](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/scheduling.md)
+- [Request Handler](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/request-handling.md)
+- [Flow Control](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/flow-control.md)
+- [Data Layer](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/datalayer.md)

@@ -1,0 +1,279 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+
+	"github.com/llm-d/llm-d-router/pkg/coordinator/common/httplog"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+)
+
+// Client is an HTTP client configured for persistent connections to the Inference Gateway.
+type Client struct {
+	httpClient *http.Client
+	baseURL    string
+}
+
+// New creates a Client from a GatewayConfig, constructing an http.Transport
+// with the configured connection pool and timeout settings.
+func New(cfg config.GatewayConfig) *Client {
+	return NewWithTransport(newTransport(cfg), cfg.Address)
+}
+
+// newTransport builds the connection pool for gateway traffic. Proxy is left
+// nil so in-cluster destinations are never routed through HTTP(S)_PROXY.
+func newTransport(cfg config.GatewayConfig) *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
+		IdleConnTimeout:       cfg.IdleConnTimeout,
+		ResponseHeaderTimeout: cfg.Timeout,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
+// NewWithTransport creates a Client using the provided transport and base URL.
+// A nil transport is valid; http.Client will fall back to http.DefaultTransport.
+func NewWithTransport(transport *http.Transport, baseURL string) *Client {
+	// A typed-nil *http.Transport assigned to the RoundTripper interface field
+	// yields a non-nil interface, which would defeat http.Client's own
+	// c.Transport != nil check and the wrapper's nil-guard below. Normalize
+	// to a plain nil interface so both paths pick up http.DefaultTransport.
+	var rt http.RoundTripper
+	if transport != nil {
+		baseRT := http.RoundTripper(transport)
+		if !strings.HasPrefix(baseURL, "https://") && transport.Protocols == nil {
+			baseRT = grpcframe.NewH2CAwareTransport(transport)
+		}
+		// otelhttp injects W3C trace context on every outbound request, so the
+		// gateway, EPP, and sidecar spans join the trace that started here.
+		// Transport() hands this wrapper to the decode and passthrough reverse
+		// proxies, which inject for the same reason. The default span name
+		// stays fixed per method: the passthrough forwards arbitrary paths.
+		rt = otelhttp.NewTransport(baseRT)
+	}
+	return &Client{
+		httpClient: &http.Client{Transport: rt},
+		baseURL:    baseURL,
+	}
+}
+
+// Request sends an HTTP request to the gateway at the given path. The returned
+// response body is always readable; it is buffered into memory only at TRACE,
+// where it is logged and re-wrapped, and otherwise handed back as the unread
+// stream. The caller owns closing the body.
+func (c *Client) Request(ctx context.Context, method, path string, body []byte, headers map[string]string) (*http.Response, error) {
+	url := c.baseURL + path
+
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("creating request: %w", err)
+	}
+
+	req.Header.Set(ContentTypeHeader, reqcommon.ContentTypeJSON)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	logger := log.FromContext(ctx).WithName("gateway")
+	if body != nil {
+		if v := logger.V(logutil.TRACE); v.Enabled() {
+			v.Info("request body", "method", method, "path", path, "headers", httplog.RedactedHeaders(req.Header), logutil.HTTPBodyKey, RedactBody(body))
+		}
+	}
+
+	resp, err := c.httpClient.Do(req) //#nosec -- baseURL is operator-configured (cfg.Address); path is a fixed APIType constant, never request-derived
+	if err != nil {
+		return nil, fmt.Errorf("sending request to gateway: %w", err)
+	}
+
+	// Buffer the body only to log it at TRACE; otherwise hand the caller the
+	// unread stream so large prefill/encode responses are not held in memory.
+	if v := logger.V(logutil.TRACE); v.Enabled() {
+		respBody, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var replay io.Reader = bytes.NewReader(respBody)
+		if readErr == nil {
+			v.Info("response body", "status", resp.StatusCode, logutil.HTTPBodyKey, RedactBody(respBody))
+		} else {
+			v.Info("response body", "status", resp.StatusCode, "error", readErr, logutil.HTTPBodyKey, RedactBody(respBody))
+			// Replay the failure too, so TRACE does not change what the caller sees.
+			replay = &readThenFail{Reader: replay, err: readErr}
+		}
+		resp.Body = io.NopCloser(replay)
+	}
+
+	return resp, nil
+}
+
+// readThenFail yields Reader's bytes and then err in place of io.EOF.
+type readThenFail struct {
+	io.Reader
+	err error
+}
+
+func (r *readThenFail) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		return n, r.err
+	}
+	return n, err
+}
+
+// Post is a convenience method for POST requests.
+func (c *Client) Post(ctx context.Context, path string, body []byte, headers map[string]string) (*http.Response, error) {
+	return c.Request(ctx, http.MethodPost, path, body, headers)
+}
+
+// StreamGRPC sends a gRPC POST request to the gateway and returns the
+// streaming response without buffering the body, regardless of log verbosity.
+// The body is sent as the concatenation of segments, which are not joined, so
+// a large segment can be shared between requests.
+func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
+	url := c.baseURL + path
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating gRPC request: %w", err)
+	}
+	bodyLen := grpcframe.SetSegmentedBody(req, segments)
+	req.Header.Set(ContentTypeHeader, grpcframe.MediaType)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	logger := log.FromContext(ctx).WithName("gateway")
+	if v := logger.V(logutil.DEBUG); v.Enabled() {
+		v.Info("gRPC request", "path", path, "bodyLen", bodyLen, "headers", httplog.RedactedHeaders(req.Header))
+	}
+
+	resp, err := c.httpClient.Do(req) //#nosec -- baseURL is operator-configured (cfg.Address); path is validated upstream
+	if err != nil {
+		return nil, fmt.Errorf("sending gRPC request to gateway: %w", err)
+	}
+	return resp, nil
+}
+
+// BaseURL returns the gateway base URL (e.g. "http://inference-gateway:80").
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
+// Transport returns the underlying HTTP transport for reuse by reverse proxies.
+func (c *Client) Transport() http.RoundTripper {
+	return c.httpClient.Transport
+}
+
+// Log-redaction limits, applied when a request/response body is logged at TRACE.
+const (
+	// maxRedactStringLen is the longest JSON string value kept verbatim; longer
+	// values are replaced with a marker so tensor blobs, base64, and URLs do not
+	// drown out the structural fields.
+	maxRedactStringLen = 50
+	// maxRedactRawBodyLen bounds a non-JSON body logged verbatim.
+	maxRedactRawBodyLen = 200
+	// maxRedactElems caps how many array elements are kept before a count marker.
+	maxRedactElems = 10
+	// maxRedactDepth caps redactStrings recursion so a deeply nested adversarial
+	// body cannot drive it toward the 500-level encoding/json limit on a trace log.
+	maxRedactDepth = 32
+)
+
+// RedactBody parses JSON and redacts oversized string values (see
+// maxRedactStringLen); a body that is not valid JSON is returned verbatim, or
+// truncated at maxRedactRawBodyLen. It is exported for the decode reverse-proxy
+// path, which bypasses Client.Request and so redacts its own body before logging.
+func RedactBody(data []byte) any {
+	var v any
+	if err := json.Unmarshal(data, &v); err != nil {
+		if len(data) > maxRedactRawBodyLen {
+			return string(data[:maxRedactRawBodyLen]) + "..."
+		}
+		return string(data)
+	}
+	return redactStrings(v)
+}
+
+func redactStrings(v any) any {
+	return redactStringsDepth(v, 0)
+}
+
+func redactStringsDepth(v any, depth int) any {
+	if depth >= maxRedactDepth {
+		return "[truncated]"
+	}
+	switch val := v.(type) {
+	case string:
+		if len(val) > maxRedactStringLen {
+			if strings.HasPrefix(val, "data:") {
+				return "[base64]"
+			}
+			if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
+				return "[url]"
+			}
+			return "..."
+		}
+		return val
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[k] = redactStringsDepth(item, depth+1)
+		}
+		return out
+	case []any:
+		if len(val) > maxRedactElems {
+			out := make([]any, maxRedactElems+1)
+			for i := 0; i < maxRedactElems; i++ {
+				out[i] = redactStringsDepth(val[i], depth+1)
+			}
+			out[maxRedactElems] = fmt.Sprintf("... +%d more", len(val)-maxRedactElems)
+			return out
+		}
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = redactStringsDepth(item, depth+1)
+		}
+		return out
+	default:
+		return v
+	}
+}

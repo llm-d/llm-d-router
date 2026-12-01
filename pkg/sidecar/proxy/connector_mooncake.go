@@ -22,122 +22,219 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
+	"strconv"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
-
-	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-const mooncakeBootstrapTimeout = 5 * time.Second // set to same value as the other timeout on vllm
+// Mooncake transfer fields
+const requestFieldRemoteBootstrapAddr = "remote_bootstrap_addr"
 
-const mooncakeDataParallelRankHeader = "X-data-parallel-rank" // to send rank id in header to prefill
+const (
+	mooncakeBootstrapTimeout         = 5 * time.Second // set to same value as the other timeout on vllm
+	mooncakeBootstrapRefreshCooldown = 5 * time.Second // minimum interval between miss-triggered bootstrap refreshes
+)
 
-func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string) {
-	s.logger.V(4).Info("running Mooncake protocol", "url", prefillPodHostPort)
+func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
+	logger := log.FromContext(r.Context())
+	logger.V(logging.DEBUG).Info("running Mooncake protocol", "url", prefillPodHostPort)
 
-	body, err := io.ReadAll(r.Body)
+	original, requestData, ok := s.readJSONBody(r, w)
+	if !ok {
+		return
+	}
+	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
+
+	dpRank, prefillKV, decodeKV, err := s.prepareMooncakeKVParams(r.Context(), prefillPodHostPort)
 	if err != nil {
-		if err := errorJSONInvalid(fmt.Errorf("failed to read request body: %w", err), w); err != nil {
-			s.logger.Error(err, "failed to send error response to client")
+		logger.Error(jsonErrorForLog(err), "failed to query mooncake engine ID", "prefill", prefillPodHostPort)
+		if err := errorBadGateway(w, r); err != nil {
+			logger.Error(err, "failed to send error response to client")
 		}
 		return
 	}
 
-	var requestData map[string]any
-	if err := json.Unmarshal(body, &requestData); err != nil {
-		if err := errorJSONInvalid(err, w); err != nil {
-			s.logger.Error(err, "failed to send error response to client")
-		}
-		return
-	}
+	// Build prefill request body
+	prefillData := maps.Clone(requestData)
+	prefillData[reqcommon.FieldKVTransferParams] = prefillKV
+	// The EPP may forward the rendered prompt as kv_transfer_params.prompt_token_ids;
+	// both hops replace kv_transfer_params, so carry the IDs or both pods re-tokenize.
+	promptTokenIDs := s.clientPromptTokenIDs(requestData)
+	setPromptTokenIDs(prefillKV, promptTokenIDs)
+	// update fields from original body; return asap.
+	reqcommon.CapSingleToken(prefillData, apiType)
 
-	bootstrapAddr := fmt.Sprintf("http://%s:%d", extractHost(prefillPodHostPort), s.config.MooncakeBootstrapPort)
-
-	engineMap, err := s.getMooncakeEngineMap(r.Context(), prefillPodHostPort, bootstrapAddr)
+	prefillBody, err := json.Marshal(prefillData)
 	if err != nil {
-		s.logger.Error(err, "failed to query mooncake engine ID", "bootstrap_addr", bootstrapAddr)
-		if err := errorBadGateway(err, w); err != nil {
-			s.logger.Error(err, "failed to send error response to client")
+		if err := errorJSONInvalid(w, r, err); err != nil {
+			logger.Error(err, "failed to send error response to client")
 		}
 		return
 	}
-	// golang map randomnize key(rankid) order to spread prefill load for multi-ranks.
-	var dpRank, engineID string
-	for dpRank, engineID = range engineMap {
-		break
+
+	// Guarded: stringifying the body allocates a copy per request even when
+	// TRACE is disabled.
+	if trace := logger.V(logging.TRACE); trace.Enabled() {
+		trace.Info("Prefill request", logBodyBytesKey, len(prefillBody))
 	}
 
+	// Build decode request body
+	decodeData := maps.Clone(requestData)
+	decodeData[reqcommon.FieldKVTransferParams] = decodeKV
+	setPromptTokenIDs(decodeKV, promptTokenIDs)
+
+	decodeBody, err := json.Marshal(decodeData)
+	if err != nil {
+		if err := errorJSONInvalid(w, r, err); err != nil {
+			logger.Error(err, "failed to send error response to client")
+		}
+		return
+	}
+
+	if trace := logger.V(logging.TRACE); trace.Enabled() {
+		trace.Info("Decode request", logBodyBytesKey, len(decodeBody))
+	}
+
+	streaming, _ := requestData[reqcommon.FieldStream].(bool)
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, streaming, func(prefillReq, _ *http.Request) {
+		// Route prefill to the same DP rank whose engine_id was given to decode, so the
+		// KV it produces lands on the engine decode pulls from. No-op for a single rank.
+		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
+	}, toolFields)
+}
+
+func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort string) (dpRank string, prefillKV, decodeKV map[string]any, err error) {
+	bootstrapAddr := "http://" + net.JoinHostPort(routing.ExtractHost(prefillPodHostPort), strconv.Itoa(s.config.MooncakeBootstrapPort))
+	engineMap, fromCache, err := s.getMooncakeEngineMap(ctx, prefillPodHostPort, bootstrapAddr)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	// Use the prefill rank the EPP picked. Refresh once when a cached map lacks
+	// an explicit rank, and fail if it is still absent. When no rank is set,
+	// Go map iteration spreads prefill load across multi-rank pods.
+	dpRank, _ = ctx.Value(prefillDPRankKey).(string)
+	var engineID string
+	if dpRank == "" {
+		for dpRank, engineID = range engineMap {
+			break
+		}
+	} else {
+		var ok bool
+		engineID, ok = engineMap[dpRank]
+		if !ok && fromCache {
+			refreshedMap, refreshed, refreshErr := s.refreshMooncakeEngineMap(ctx, prefillPodHostPort, bootstrapAddr)
+			if refreshErr != nil {
+				return "", nil, nil, refreshErr
+			}
+			if refreshed {
+				engineID, ok = refreshedMap[dpRank]
+			}
+		}
+		if !ok {
+			return "", nil, nil, fmt.Errorf("mooncake prefill %s has no engine_id for dp_rank %q", prefillPodHostPort, dpRank)
+		}
+	}
 	transferID := "xfer-" + newUUID()
-	s.logger.V(5).Info("mooncake protocol info",
+	log.FromContext(ctx).V(logging.TRACE).Info("mooncake protocol info",
 		"transfer_id", transferID,
 		"bootstrap_addr", bootstrapAddr,
 		"dp_rank", dpRank,
 		"engine_id", engineID)
 
-	// Build prefill request body
-	prefillData := make(map[string]any)
-	for k, v := range requestData {
-		prefillData[k] = v
+	prefillKV = map[string]any{
+		reqcommon.FieldDoRemotePrefill: false,
+		reqcommon.FieldDoRemoteDecode:  true,
+		requestFieldTransferID:         transferID,
 	}
-	prefillData[requestFieldKVTransferParams] = map[string]any{
-		requestFieldDoRemotePrefill: false,
-		requestFieldDoRemoteDecode:  true,
-		requestFieldTransferID:      transferID,
-	}
-	// update fields from original body
-	prefillData[requestFieldStream] = false // return asap.
-	delete(prefillData, requestFieldStreamOptions)
-	prefillData[requestFieldMaxTokens] = 1
-	if _, ok := prefillData[requestFieldMaxCompletionTokens]; ok {
-		prefillData[requestFieldMaxCompletionTokens] = 1
-	}
-
-	prefillBody, err := json.Marshal(prefillData)
-	if err != nil {
-		if err := errorJSONInvalid(err, w); err != nil {
-			s.logger.Error(err, "failed to send error response to client")
-		}
-		return
-	}
-
-	s.logger.V(5).Info("Prefill request", "body", string(prefillBody))
-
-	// Build decode request body
-	decodeData := make(map[string]any)
-	for k, v := range requestData {
-		decodeData[k] = v
-	}
-	decodeData[requestFieldKVTransferParams] = map[string]any{
-		requestFieldDoRemotePrefill:     true,
-		requestFieldDoRemoteDecode:      false,
+	decodeKV = map[string]any{
+		reqcommon.FieldDoRemotePrefill:  true,
+		reqcommon.FieldDoRemoteDecode:   false,
 		requestFieldTransferID:          transferID,
 		requestFieldRemoteBootstrapAddr: bootstrapAddr,
-		requestFieldRemoteEngineID:      engineID,
+		reqcommon.FieldRemoteEngineID:   engineID,
 	}
-
-	decodeBody, err := json.Marshal(decodeData)
-	if err != nil {
-		if err := errorJSONInvalid(err, w); err != nil {
-			s.logger.Error(err, "failed to send error response to client")
-		}
-		return
-	}
-
-	s.logger.V(5).Info("Decode request", "body", string(decodeBody))
-
-	s.handleMooncakeConcurrentRequests(w, r, prefillBody, decodeBody, prefillPodHostPort, dpRank)
+	return dpRank, prefillKV, decodeKV, nil
 }
 
-// getMooncakeEngineMap returns the dp_rank -> engine_id mapping for the given prefill, querying the bootstrap server on first use and caching it.
-func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, error) {
+// getMooncakeEngineMap returns the dp_rank -> engine_id mapping for the given
+// prefill and reports whether the mapping came from the cache.
+func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, bool, error) {
 	if m, ok := s.mooncakeEngineIDs.Get(prefillHostPort); ok {
-		return m, nil
+		return m, true, nil
 	}
+	m, err := s.fetchMooncakeEngineMapCoalesced(ctx, prefillHostPort, bootstrapAddr, false)
+	return m, false, err
+}
 
+// refreshMooncakeEngineMap re-queries the bootstrap server for a cached prefill
+// whose map lacked an explicit rank. Concurrent refreshes coalesce per prefill
+// host:port, and repeated misses within mooncakeRefreshCooldown skip querying.
+func (s *Server) refreshMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, bool, error) {
+	if s.mooncakeRefreshOnCooldown(prefillHostPort) {
+		return nil, false, nil
+	}
+	m, err := s.fetchMooncakeEngineMapCoalesced(ctx, prefillHostPort, bootstrapAddr, true)
+	if err != nil {
+		return nil, false, err
+	}
+	return m, true, nil
+}
+
+func (s *Server) mooncakeRefreshOnCooldown(prefillHostPort string) bool {
+	if s.mooncakeRefreshAt == nil || s.mooncakeRefreshCooldown <= 0 {
+		return false
+	}
+	last, ok := s.mooncakeRefreshAt.Get(prefillHostPort)
+	return ok && time.Since(last) < s.mooncakeRefreshCooldown
+}
+
+// fetchMooncakeEngineMapCoalesced deduplicates concurrent bootstrap fetches per
+// prefill host:port. It detaches cancellation from the initiating request so a
+// cancelled caller does not abort a shared fetch while still returning on ctx.Done().
+func (s *Server) fetchMooncakeEngineMapCoalesced(ctx context.Context, prefillHostPort, bootstrapAddr string, isRefresh bool) (map[string]string, error) {
+	if s.mooncakeRefreshGroup == nil {
+		if isRefresh && s.mooncakeRefreshAt != nil {
+			defer func() {
+				s.mooncakeRefreshAt.Add(prefillHostPort, time.Now())
+			}()
+		}
+		return s.fetchMooncakeEngineMap(ctx, prefillHostPort, bootstrapAddr)
+	}
+	ch := s.mooncakeRefreshGroup.DoChan(prefillHostPort, func() (any, error) {
+		if isRefresh && s.mooncakeRefreshOnCooldown(prefillHostPort) {
+			if m, ok := s.mooncakeEngineIDs.Get(prefillHostPort); ok {
+				return m, nil
+			}
+		}
+		if isRefresh && s.mooncakeRefreshAt != nil {
+			defer func() {
+				s.mooncakeRefreshAt.Add(prefillHostPort, time.Now())
+			}()
+		}
+		return s.fetchMooncakeEngineMap(context.WithoutCancel(ctx), prefillHostPort, bootstrapAddr)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(map[string]string), nil
+	}
+}
+
+// fetchMooncakeEngineMap queries the bootstrap server for the dp_rank -> engine_id
+// mapping and stores the refreshed map in the cache on success.
+func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, mooncakeBootstrapTimeout)
 	defer cancel()
 
@@ -149,7 +246,7 @@ func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, boot
 	if err != nil {
 		return nil, fmt.Errorf("failed to query bootstrap endpoint: %w", err)
 	}
-	defer resp.Body.Close() //nolint:errcheck
+	defer resp.Body.Close()
 
 	if isHTTPError(resp.StatusCode) {
 		return nil, fmt.Errorf("bootstrap endpoint returned status %d", resp.StatusCode)
@@ -179,102 +276,4 @@ func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, boot
 	// add the full map into LRU
 	s.mooncakeEngineIDs.Add(prefillHostPort, engineMap)
 	return engineMap, nil
-}
-
-func (s *Server) handleMooncakeConcurrentRequests(w http.ResponseWriter, r *http.Request, prefillBody, decodeBody []byte, prefillHost, dpRank string) {
-	tracer := tracing.Tracer(tracerScope)
-	ctx := r.Context()
-
-	// WithoutCancel for prefill so it isn't aborted when the decode response finishes first
-	prefillReq := cloneRequestWithBody(context.WithoutCancel(ctx), r, prefillBody)
-	decodeReq := cloneRequestWithBody(ctx, r, decodeBody)
-
-	// Route prefill to the same DP rank whose engine_id was given to decode, so the
-	// KV it produces lands on the engine decode pulls from. No-op for a single rank.
-	prefillReq.Header.Set(mooncakeDataParallelRankHeader, dpRank)
-
-	// Prefill runs in a goroutine: only populates KV cache, response is discarded.
-	// Decode runs on the main thread: writes the actual response back to the client via w.
-	ctx, prefillSpan := tracer.Start(ctx, "llm_d.pd_proxy.prefill",
-		trace.WithSpanKind(trace.SpanKindInternal),
-	)
-	prefillSpan.SetAttributes(
-		attribute.String("llm_d.pd_proxy.prefill_target", prefillHost),
-		attribute.String("llm_d.pd_proxy.connector", KVConnectorMooncake),
-		attribute.Bool("llm_d.pd_proxy.prefill.async", true),
-	)
-	prefillStart := time.Now()
-
-	prefillHandler, err := s.prefillerProxyHandler(prefillHost)
-	if err != nil {
-		prefillSpan.SetStatus(codes.Error, "failed to create prefill handler")
-		prefillSpan.End()
-		if err := errorBadGateway(err, w); err != nil {
-			s.logger.Error(err, "failed to send error response to client")
-		}
-		return
-	}
-
-	go func() {
-		defer prefillSpan.End()
-		defer func() {
-			if rec := recover(); rec != nil && rec != http.ErrAbortHandler {
-				s.logger.Error(fmt.Errorf("panic: %v", rec), "panic in prefill request")
-			}
-		}()
-		// buffered writer captures response for status check only, not sent to client
-		pw := &bufferedResponseWriter{}
-		prefillHandler.ServeHTTP(pw, prefillReq)
-		prefillDuration := time.Since(prefillStart)
-		prefillSpan.SetAttributes(
-			attribute.Int("llm_d.pd_proxy.prefill.status_code", pw.statusCode),
-			attribute.Float64("llm_d.pd_proxy.prefill.duration_ms", float64(prefillDuration.Milliseconds())),
-		)
-		if isHTTPError(pw.statusCode) {
-			prefillSpan.SetStatus(codes.Error, "prefill request failed")
-		}
-		s.logger.V(5).Info("mooncake prefill request completed", "status", pw.statusCode)
-	}()
-
-	// Decode Stage
-	ctx, decodeSpan := tracer.Start(ctx, "llm_d.pd_proxy.decode",
-		trace.WithSpanKind(trace.SpanKindInternal),
-	)
-	defer decodeSpan.End()
-
-	decodeSpan.SetAttributes(
-		attribute.String("llm_d.pd_proxy.connector", KVConnectorMooncake),
-		attribute.Bool("llm_d.pd_proxy.decode.concurrent_with_prefill", true),
-	)
-	decodeStart := time.Now()
-
-	decodeReq = decodeReq.WithContext(ctx)
-	s.decoderProxy.ServeHTTP(w, decodeReq)
-
-	decodeDuration := time.Since(decodeStart)
-	decodeSpan.SetAttributes(
-		attribute.Float64("llm_d.pd_proxy.decode.duration_ms", float64(decodeDuration.Milliseconds())),
-		attribute.String("llm_d.pd_proxy.decode.target", s.config.DecoderURL.Host),
-	)
-
-	// Calculate end-to-end P/D timing metrics for concurrent P/D.
-	// True TTFT captures time from gateway request start to decode start.
-	// In Mooncake's concurrent mode, prefill duration is tracked in the async prefill span.
-	if currentSpan := trace.SpanFromContext(ctx); currentSpan.SpanContext().IsValid() {
-		var totalDuration time.Duration
-		var trueTTFT time.Duration
-		if requestStartValue := ctx.Value(requestStartTimeKey); requestStartValue != nil {
-			if requestStart, ok := requestStartValue.(time.Time); ok {
-				totalDuration = time.Since(requestStart)
-				trueTTFT = decodeStart.Sub(requestStart)
-			}
-		}
-
-		currentSpan.SetAttributes(
-			attribute.Float64("llm_d.pd_proxy.total_duration_ms", float64(totalDuration.Milliseconds())),
-			attribute.Float64("llm_d.pd_proxy.true_ttft_ms", float64(trueTTFT.Milliseconds())),
-			attribute.Float64("llm_d.pd_proxy.decode_duration_ms", float64(decodeDuration.Milliseconds())),
-			attribute.Bool("llm_d.pd_proxy.concurrent_pd", true),
-		)
-	}
 }

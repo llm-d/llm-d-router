@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -33,6 +34,7 @@ import (
 	testclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
@@ -40,14 +42,21 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 const (
-	testTTL         = 1 * time.Minute
-	testShortTTL    = 20 * time.Millisecond
-	testCleanupTick = 10 * time.Millisecond
-	testWaitTimeout = 1 * time.Second
+	testTTL = 1 * time.Minute
+	// testNoEndpointTTL matches testTTL so that harness defaults leave the two regimes indistinguishable; tests that
+	// exercise the split set processor.noEndpointRequestTTL explicitly.
+	testNoEndpointTTL = 1 * time.Minute
+	testShortTTL      = 20 * time.Millisecond
+	testCleanupTick   = 10 * time.Millisecond
+	testWaitTimeout   = 1 * time.Second
 )
 
 var testFlow = flowcontrol.FlowKey{ID: "flow-a", Priority: 10}
@@ -60,7 +69,9 @@ func TestMain(m *testing.M) {
 
 type mockSaturationDetector struct {
 	flowcontrol.SaturationDetector
-	SaturationFunc func(ctx context.Context, candidatePods []fwkdl.Endpoint) float64
+	SaturationFunc      func(ctx context.Context, candidatePods []fwkdl.Endpoint) float64
+	ReserveDispatchFunc func(requestID string) bool
+	ReleaseDispatchFunc func(requestID string) bool
 }
 
 func (m *mockSaturationDetector) Saturation(ctx context.Context, candidatePods []fwkdl.Endpoint) float64 {
@@ -70,7 +81,21 @@ func (m *mockSaturationDetector) Saturation(ctx context.Context, candidatePods [
 	return 0.0
 }
 
-// testHarness provides a unified, mock-based testing environment for the ShardProcessor. It centralizes all mock state
+func (m *mockSaturationDetector) ReserveDispatch(requestID string) bool {
+	if m.ReserveDispatchFunc != nil {
+		return m.ReserveDispatchFunc(requestID)
+	}
+	return false
+}
+
+func (m *mockSaturationDetector) ReleaseDispatch(requestID string) bool {
+	if m.ReleaseDispatchFunc != nil {
+		return m.ReleaseDispatchFunc(requestID)
+	}
+	return false
+}
+
+// testHarness provides a unified, mock-based testing environment for the Processor. It centralizes all mock state
 // and provides helper methods for setting up tests and managing the processor's lifecycle.
 type testHarness struct {
 	t *testing.T
@@ -115,20 +140,18 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration) *testHarn
 	}
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 
-	// Wire up the harness to provide the mock implementations for the shard's dependencies.
+	// Wire up the harness to provide the mock implementations for the processor's dependencies.
 	h.ManagedQueueFunc = h.managedQueue
 	h.AllOrderedPriorityLevelsFunc = h.allOrderedPriorityLevels
 	h.PriorityBandAccessorFunc = h.priorityBandAccessor
 	h.FairnessPolicyFunc = h.fairnessPolicy
 
-	// Provide a default stats implementation that is effectively infinite.
-	h.StatsFunc = func() contracts.AggregateStats {
-		return contracts.AggregateStats{
-			TotalCapacityBytes: 1e9,
-			PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-				testFlow.Priority: {CapacityBytes: 1e9},
-			},
-		}
+	// Provide a default capacity snapshot that is effectively infinite.
+	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+		return contracts.CapacitySnapshot{
+			Global: contracts.CapacityDimension{CapacityBytes: 1e9},
+			Band:   contracts.CapacityDimension{CapacityBytes: 1e9},
+		}, nil
 	}
 
 	h.processor = NewProcessor(
@@ -139,11 +162,14 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration) *testHarn
 		h.saturationDetector,
 		h.endpointCandidates,
 		usagelimits.DefaultPolicy(),
+		bandselection.DefaultPolicy(),
 		h.clock,
+		testNoEndpointTTL,
 		expiryCleanupInterval,
 		100,
-		h.logger)
-	require.NotNil(t, h.processor, "NewShardProcessor should not return nil")
+		h.logger,
+		nil)
+	require.NotNil(t, h.processor, "NewProcessor should not return nil")
 
 	t.Cleanup(func() { h.Stop() })
 
@@ -193,7 +219,7 @@ func (h *testHarness) waitForFinalization(item *FlowItem) (types.QueueOutcome, e
 func (h *testHarness) newTestItem(id string, key flowcontrol.FlowKey, ttl time.Duration) *FlowItem {
 	h.t.Helper()
 	req := fwkfcmocks.NewMockFlowControlRequest(100, id, key)
-	return NewItem(req, ttl, h.clock.Now())
+	return NewItem(context.Background(), req, ttl, h.clock.Now(), h.clock, logr.Discard())
 }
 
 // addQueue centrally registers a new mock queue for a given flow, ensuring all harness components are aware of it.
@@ -209,7 +235,7 @@ func (h *testHarness) addQueue(key flowcontrol.FlowKey) *mocks.MockManagedQueue 
 
 // --- Mock Interface Implementations ---
 
-// managedQueue provides the mock implementation for the `RegistryShard` interface.
+// managedQueue provides the mock implementation for the `registry data-plane` interface.
 func (h *testHarness) managedQueue(key flowcontrol.FlowKey) (contracts.ManagedQueue, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -219,7 +245,7 @@ func (h *testHarness) managedQueue(key flowcontrol.FlowKey) (contracts.ManagedQu
 	return nil, fmt.Errorf("test setup error: no queue for %q", key)
 }
 
-// allOrderedPriorityLevels provides the mock implementation for the `RegistryShard` interface.
+// allOrderedPriorityLevels provides the mock implementation for the `registry data-plane` interface.
 func (h *testHarness) allOrderedPriorityLevels() []int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -234,7 +260,7 @@ func (h *testHarness) allOrderedPriorityLevels() []int {
 	return prios
 }
 
-// priorityBandAccessor provides the mock implementation for the `RegistryShard` interface. It acts as a factory for a
+// priorityBandAccessor provides the mock implementation for the `registry data-plane` interface. It acts as a factory for a
 // fully-configured, stateless mock that is safe for concurrent use.
 func (h *testHarness) priorityBandAccessor(p int) (flowcontrol.PriorityBandAccessor, error) {
 	band := &fwkfcmocks.MockPriorityBandAccessor{PriorityV: p}
@@ -261,7 +287,7 @@ func (h *testHarness) priorityBandAccessor(p int) (flowcontrol.PriorityBandAcces
 	return band, nil
 }
 
-// fairnessPolicy provides the mock implementation for the RegistryShard interface.
+// fairnessPolicy provides the mock implementation for the registry data-plane interface.
 func (h *testHarness) fairnessPolicy(p int) (flowcontrol.FairnessPolicy, error) {
 	policy := &fwkfcmocks.MockFairnessPolicy{}
 	// If the test provided a custom implementation, use it.
@@ -288,8 +314,8 @@ func (h *testHarness) fairnessPolicy(p int) (flowcontrol.FairnessPolicy, error) 
 	return policy, nil
 }
 
-// TestShardProcessor contains all tests for the `ShardProcessor`.
-func TestShardProcessor(t *testing.T) {
+// TestProcessor contains all tests for the `Processor`.
+func TestProcessor(t *testing.T) {
 	t.Parallel()
 
 	// Integration tests use the processor's main `Run` loop to verify the complete end-to-end lifecycle of a request, from
@@ -315,16 +341,34 @@ func TestShardProcessor(t *testing.T) {
 			require.NoError(t, err, "A successful dispatch should not produce an error")
 		})
 
+		t.Run("should evict item that expires in the enqueue buffer", func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, testCleanupTick)
+			item := h.newTestItem("req-expired-before-enqueue", testFlow, testShortTTL)
+			q := h.addQueue(testFlow)
+
+			h.Start()
+			require.NoError(t, h.processor.Submit(item), "precondition: Submit should not fail")
+			h.clock.Step(testShortTTL)
+			h.Go()
+
+			outcome, err := h.waitForFinalization(item)
+			assert.Equal(t, types.QueueOutcomeEvictedTTL, outcome)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, types.ErrTTLExpired)
+			assert.Zero(t, q.Len(), "expired item must not enter the managed queue")
+		})
+
 		t.Run("should reject item when at capacity", func(t *testing.T) {
 			t.Parallel()
 			// --- ARRANGE ---
 			h := newTestHarness(t, testCleanupTick)
 			item := h.newTestItem("req-capacity-reject", testFlow, testTTL)
 			h.addQueue(testFlow)
-			h.StatsFunc = func() contracts.AggregateStats {
-				return contracts.AggregateStats{PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-					testFlow.Priority: {CapacityBytes: 50}, // 50 is less than item size of 100
-				}}
+			h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+				return contracts.CapacitySnapshot{
+					Band: contracts.CapacityDimension{CapacityBytes: 50}, // 50 is less than item size of 100
+				}, nil
 			}
 
 			// --- ACT ---
@@ -359,7 +403,9 @@ func TestShardProcessor(t *testing.T) {
 			outcome, err := h.waitForFinalization(item)
 			assert.Equal(t, types.QueueOutcomeRejectedOther, outcome, "The final outcome should be RejectedOther")
 			require.Error(t, err, "A rejection from a registry failure should produce an error")
-			assert.ErrorIs(t, err, registryErr, "The underlying registry error should be preserved")
+			assert.ErrorContains(t, err, registryErr.Error(),
+				"The registry error text should be preserved; the error itself is flattened so registry sentinels "+
+					"cannot be misread by the fallback retry")
 		})
 
 		t.Run("should reject item if enqueued during shutdown", func(t *testing.T) {
@@ -585,20 +631,24 @@ func TestShardProcessor(t *testing.T) {
 						assert.Equal(t, types.QueueOutcomeRejectedOther, item.FinalState().Outcome,
 							"Outcome should be RejectedOther")
 						require.Error(t, item.FinalState().Err, "An error should be returned")
-						assert.ErrorIs(t, item.FinalState().Err, testErr, "The underlying error should be preserved")
+						assert.ErrorContains(t, item.FinalState().Err, testErr.Error(),
+							"The registry error text should be preserved; the error itself is flattened")
 					},
 				},
 				{
-					name: "should reject item on registry priority band lookup failure",
+					name: "should reject item on registry capacity lookup failure",
 					setupHarness: func(h *testHarness) {
 						h.addQueue(testFlow)
-						h.PriorityBandAccessorFunc = func(int) (flowcontrol.PriorityBandAccessor, error) { return nil, testErr }
+						h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+							return contracts.CapacitySnapshot{}, testErr
+						}
 					},
 					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
 						assert.Equal(t, types.QueueOutcomeRejectedOther, item.FinalState().Outcome,
 							"Outcome should be RejectedOther")
 						require.Error(t, item.FinalState().Err, "An error should be returned")
-						assert.ErrorIs(t, item.FinalState().Err, testErr, "The underlying error should be preserved")
+						assert.ErrorContains(t, item.FinalState().Err, testErr.Error(),
+							"The registry error text should be preserved; the error itself is flattened")
 					},
 				},
 				{
@@ -620,12 +670,12 @@ func TestShardProcessor(t *testing.T) {
 						h.addQueue(testFlow)
 						// Pool scaled to zero: the queue acts as a scale-from-zero waiting room.
 						h.endpointCandidates.Candidates = nil
-						// Prime poolEmpty via a dispatch cycle, mirroring the Run loop's periodic dispatch.
+						// Prime the regime via a dispatch cycle, mirroring the Run loop's periodic dispatch.
 						h.processor.dispatchCycle(context.Background())
-						h.StatsFunc = func() contracts.AggregateStats {
-							return contracts.AggregateStats{PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-								testFlow.Priority: {CapacityBytes: 50}, // 50 is less than item size of 100
-							}}
+						h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+							return contracts.CapacitySnapshot{
+								Band: contracts.CapacityDimension{CapacityBytes: 50}, // 50 is less than item size of 100
+							}, nil
 						}
 					},
 					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
@@ -642,10 +692,10 @@ func TestShardProcessor(t *testing.T) {
 						h.addQueue(testFlow)
 						// Non-empty pool (harness default): a capacity rejection is backpressure, not unavailability.
 						h.processor.dispatchCycle(context.Background())
-						h.StatsFunc = func() contracts.AggregateStats {
-							return contracts.AggregateStats{PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-								testFlow.Priority: {CapacityBytes: 50}, // 50 is less than item size of 100
-							}}
+						h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+							return contracts.CapacitySnapshot{
+								Band: contracts.CapacityDimension{CapacityBytes: 50}, // 50 is less than item size of 100
+							}, nil
 						}
 					},
 					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
@@ -673,7 +723,7 @@ func TestShardProcessor(t *testing.T) {
 					item: func() *FlowItem {
 						// Create a pre-finalized item.
 						item := newTestHarness(t, 0).newTestItem("req-finalized", testFlow, testTTL)
-						item.FinalizeWithOutcome(types.QueueOutcomeDispatched, nil)
+						item.FinalizeWithError(nil)
 						return item
 					}(),
 					assert: func(t *testing.T, h *testHarness, item *FlowItem) {
@@ -702,217 +752,241 @@ func TestShardProcessor(t *testing.T) {
 		t.Run("hasCapacity", func(t *testing.T) {
 			t.Parallel()
 			testCases := []struct {
-				name         string
-				itemByteSize uint64
-				stats        contracts.AggregateStats
-				expectHasCap bool
+				name            string
+				itemByteSize    uint64
+				flowLen         int
+				flowByteSize    uint64
+				snapshot        contracts.CapacitySnapshot
+				expectHasCap    bool
+				expectFlowLimit bool
 			}{
 				{
-					name:         "should deny item if shard byte capacity exceeded",
+					name:         "should deny item if global byte capacity exceeded",
 					itemByteSize: 1,
-					stats:        contracts.AggregateStats{TotalByteSize: 100, TotalCapacityBytes: 100},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{ByteSize: 100, CapacityBytes: 100},
+					},
 					expectHasCap: false,
 				},
 				{
-					name:         "should deny item if shard request capacity exceeded",
+					name:         "should deny item if global request capacity exceeded",
 					itemByteSize: 0,
-					stats: contracts.AggregateStats{
-						TotalCapacityRequests: 10, TotalLen: 10,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityRequests: 100, Len: 0},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityRequests: 10, Len: 10},
+						Band:   contracts.CapacityDimension{CapacityRequests: 100, Len: 0},
 					},
 					expectHasCap: false,
 				},
 				{
 					name:         "should deny item if band byte capacity exceeded",
 					itemByteSize: 1,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 200, TotalByteSize: 100,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {ByteSize: 50, CapacityBytes: 50},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 100},
+						Band:   contracts.CapacityDimension{ByteSize: 50, CapacityBytes: 50},
 					},
 					expectHasCap: false,
 				},
 				{
 					name:         "should deny item if band request capacity exceeded",
 					itemByteSize: 0,
-					stats: contracts.AggregateStats{
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityRequests: 5, Len: 5},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Band: contracts.CapacityDimension{CapacityRequests: 5, Len: 5},
 					},
 					expectHasCap: false,
 				},
 				{
-					name:         "should deny item if band stats are missing",
-					itemByteSize: 1,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 200, TotalByteSize: 100,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{}, // Missing stats for priority 10
-					},
-					expectHasCap: false,
-				},
-				{
-					name:         "should allow item if both shard and band have byte capacity",
+					name:         "should allow item if both global and band have byte capacity",
 					itemByteSize: 10,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 200, TotalByteSize: 100,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {ByteSize: 50, CapacityBytes: 100},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 100},
+						Band:   contracts.CapacityDimension{ByteSize: 50, CapacityBytes: 100},
 					},
 					expectHasCap: true,
 				},
 				{
-					name:         "should allow item if both shard and band have request capacity",
+					name:         "should allow item if both global and band have request capacity",
 					itemByteSize: 0,
-					stats: contracts.AggregateStats{
-						TotalCapacityRequests: 10, TotalLen: 5,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityRequests: 8, Len: 3},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityRequests: 10, Len: 5},
+						Band:   contracts.CapacityDimension{CapacityRequests: 8, Len: 3},
 					},
 					expectHasCap: true,
 				},
 				{
 					name:         "should ignore zero-valued capacity limits",
 					itemByteSize: 0,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 0, TotalByteSize: 999,
-						TotalCapacityRequests: 0, TotalLen: 999,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityBytes: 0, ByteSize: 999, CapacityRequests: 0, Len: 999},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 0, ByteSize: 999, CapacityRequests: 0, Len: 999},
+						Band:   contracts.CapacityDimension{CapacityBytes: 0, ByteSize: 999, CapacityRequests: 0, Len: 999},
 					},
 					expectHasCap: true,
 				},
 				// --- Mixed dimension tests ---
 				{
-					name:         "should deny if shard bytes ok but band requests exceeded",
+					name:         "should deny if global bytes ok but band requests exceeded",
 					itemByteSize: 10,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 200, TotalByteSize: 50,
-						TotalCapacityRequests: 100, TotalLen: 5,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityBytes: 100, ByteSize: 20, CapacityRequests: 5, Len: 5},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 50, CapacityRequests: 100, Len: 5},
+						Band:   contracts.CapacityDimension{CapacityBytes: 100, ByteSize: 20, CapacityRequests: 5, Len: 5},
 					},
 					expectHasCap: false,
 				},
 				{
-					name:         "should deny if shard requests ok but band bytes exceeded",
+					name:         "should deny if global requests ok but band bytes exceeded",
 					itemByteSize: 10,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 200, TotalByteSize: 50,
-						TotalCapacityRequests: 100, TotalLen: 5,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityBytes: 20, ByteSize: 20, CapacityRequests: 100, Len: 3},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 50, CapacityRequests: 100, Len: 5},
+						Band:   contracts.CapacityDimension{CapacityBytes: 20, ByteSize: 20, CapacityRequests: 100, Len: 3},
 					},
 					expectHasCap: false,
 				},
 				{
 					name:         "should allow if all four checks pass",
 					itemByteSize: 10,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 200, TotalByteSize: 50,
-						TotalCapacityRequests: 100, TotalLen: 10,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityBytes: 100, ByteSize: 20, CapacityRequests: 50, Len: 5},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 50, CapacityRequests: 100, Len: 10},
+						Band:   contracts.CapacityDimension{CapacityBytes: 100, ByteSize: 20, CapacityRequests: 50, Len: 5},
 					},
 					expectHasCap: true,
 				},
 				// --- Boundary value tests ---
 				{
-					name:         "should allow when shard bytes exactly at capacity after add",
+					name:         "should allow when global bytes exactly at capacity after add",
 					itemByteSize: 10,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 110, TotalByteSize: 100,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityBytes: 60, ByteSize: 50},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 110, ByteSize: 100},
+						Band:   contracts.CapacityDimension{CapacityBytes: 60, ByteSize: 50},
 					},
 					expectHasCap: true,
 				},
 				{
-					name:         "should deny when shard bytes one over capacity after add",
+					name:         "should deny when global bytes one over capacity after add",
 					itemByteSize: 11,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 110, TotalByteSize: 100,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityBytes: 200, ByteSize: 50},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 110, ByteSize: 100},
+						Band:   contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 50},
 					},
 					expectHasCap: false,
 				},
 				{
-					name:         "should allow when shard requests exactly at capacity after add",
+					name:         "should allow when global requests exactly at capacity after add",
 					itemByteSize: 0,
-					stats: contracts.AggregateStats{
-						TotalCapacityRequests: 10, TotalLen: 9,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityRequests: 10, Len: 5},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityRequests: 10, Len: 9},
+						Band:   contracts.CapacityDimension{CapacityRequests: 10, Len: 5},
 					},
 					expectHasCap: true,
 				},
 				{
-					name:         "should deny when shard requests one over capacity after add",
+					name:         "should deny when global requests one over capacity after add",
 					itemByteSize: 0,
-					stats: contracts.AggregateStats{
-						TotalCapacityRequests: 10, TotalLen: 10,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityRequests: 100, Len: 5},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityRequests: 10, Len: 10},
+						Band:   contracts.CapacityDimension{CapacityRequests: 100, Len: 5},
 					},
 					expectHasCap: false,
 				},
 				{
 					name:         "should allow when band bytes exactly at capacity after add",
 					itemByteSize: 10,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 500, TotalByteSize: 100,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityBytes: 60, ByteSize: 50},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 500, ByteSize: 100},
+						Band:   contracts.CapacityDimension{CapacityBytes: 60, ByteSize: 50},
 					},
 					expectHasCap: true,
 				},
 				{
 					name:         "should deny when band bytes one over capacity after add",
 					itemByteSize: 11,
-					stats: contracts.AggregateStats{
-						TotalCapacityBytes: 500, TotalByteSize: 100,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityBytes: 60, ByteSize: 50},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityBytes: 500, ByteSize: 100},
+						Band:   contracts.CapacityDimension{CapacityBytes: 60, ByteSize: 50},
 					},
 					expectHasCap: false,
 				},
 				{
 					name:         "should allow when band requests exactly at capacity after add",
 					itemByteSize: 0,
-					stats: contracts.AggregateStats{
-						TotalCapacityRequests: 100, TotalLen: 10,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityRequests: 6, Len: 5},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityRequests: 100, Len: 10},
+						Band:   contracts.CapacityDimension{CapacityRequests: 6, Len: 5},
 					},
 					expectHasCap: true,
 				},
 				{
 					name:         "should deny when band requests one over capacity after add",
 					itemByteSize: 0,
-					stats: contracts.AggregateStats{
-						TotalCapacityRequests: 100, TotalLen: 10,
-						PerPriorityBandStats: map[int]contracts.PriorityBandStats{
-							testFlow.Priority: {CapacityRequests: 5, Len: 5},
-						},
+					snapshot: contracts.CapacitySnapshot{
+						Global: contracts.CapacityDimension{CapacityRequests: 100, Len: 10},
+						Band:   contracts.CapacityDimension{CapacityRequests: 5, Len: 5},
 					},
 					expectHasCap: false,
+				},
+				{
+					name:         "should report the flow limit when it alone refuses the item",
+					itemByteSize: 1,
+					flowLen:      2,
+					snapshot: contracts.CapacitySnapshot{
+						Band:               contracts.CapacityDimension{CapacityRequests: 10, Len: 2},
+						MaxRequestsPerFlow: 2,
+					},
+					expectFlowLimit: true,
+				},
+				{
+					name:         "should report the per-flow byte limit when it alone refuses the item",
+					itemByteSize: 5,
+					flowByteSize: 6,
+					snapshot: contracts.CapacitySnapshot{
+						Band:            contracts.CapacityDimension{CapacityBytes: 100, ByteSize: 6},
+						MaxBytesPerFlow: 10,
+					},
+					expectFlowLimit: true,
+				},
+				{
+					name:         "should report band request capacity when the flow is also at its limit",
+					itemByteSize: 1,
+					flowLen:      2,
+					snapshot: contracts.CapacitySnapshot{
+						Band:               contracts.CapacityDimension{CapacityRequests: 2, Len: 2},
+						MaxRequestsPerFlow: 2,
+					},
+				},
+				{
+					name:         "should report band byte capacity when the flow is also at its limit",
+					itemByteSize: 1,
+					flowLen:      2,
+					snapshot: contracts.CapacitySnapshot{
+						Band:               contracts.CapacityDimension{CapacityBytes: 2, ByteSize: 2},
+						MaxRequestsPerFlow: 2,
+					},
+				},
+				{
+					name:         "should report global request capacity when the flow is also at its limit",
+					itemByteSize: 1,
+					flowLen:      2,
+					snapshot: contracts.CapacitySnapshot{
+						Global:             contracts.CapacityDimension{CapacityRequests: 2, Len: 2},
+						MaxRequestsPerFlow: 2,
+					},
+				},
+				{
+					name:         "should report global byte capacity when the flow is also at its limit",
+					itemByteSize: 1,
+					flowLen:      2,
+					snapshot: contracts.CapacitySnapshot{
+						Global:             contracts.CapacityDimension{CapacityBytes: 2, ByteSize: 2},
+						MaxRequestsPerFlow: 2,
+					},
+				},
+				{
+					name:         "should allow when the flow is one below its limit",
+					itemByteSize: 1,
+					flowLen:      1,
+					snapshot: contracts.CapacitySnapshot{
+						Band:               contracts.CapacityDimension{CapacityRequests: 10, Len: 1},
+						MaxRequestsPerFlow: 2,
+					},
+					expectHasCap: true,
 				},
 			}
 
@@ -920,11 +994,25 @@ func TestShardProcessor(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Parallel()
 					h := newTestHarness(t, testCleanupTick)
-					h.StatsFunc = func() contracts.AggregateStats { return tc.stats }
-					hasCap, _ := h.processor.hasCapacity(testFlow.Priority, tc.itemByteSize)
+					h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) { return tc.snapshot, nil }
+					flowQueue := &fwkfcmocks.MockFlowQueueAccessor{FlowKeyV: testFlow, LenV: tc.flowLen, ByteSizeV: tc.flowByteSize}
+					hasCap, flowLimit, _, err := h.processor.hasCapacity(flowQueue, tc.itemByteSize)
+					require.NoError(t, err, "hasCapacity should not fail when the snapshot read succeeds")
 					assert.Equal(t, tc.expectHasCap, hasCap, "Capacity check result should match expected value")
+					assert.Equal(t, tc.expectFlowLimit, flowLimit, "Flow-limit attribution should match expected value")
 				})
 			}
+
+			t.Run("should propagate the error when the priority band is not configured", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+				h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+					return contracts.CapacitySnapshot{}, contracts.ErrPriorityBandNotFound
+				}
+				hasCap, _, _, err := h.processor.hasCapacity(&fwkfcmocks.MockFlowQueueAccessor{FlowKeyV: testFlow}, 1)
+				require.ErrorIs(t, err, contracts.ErrPriorityBandNotFound, "The lookup error should be propagated")
+				assert.False(t, hasCap, "A failed capacity read should never report available capacity")
+			})
 		})
 
 		t.Run("dispatchCycle", func(t *testing.T) {
@@ -1100,6 +1188,564 @@ func TestShardProcessor(t *testing.T) {
 				}
 				assert.Equal(t, 0, qLow.Len(), "Low-priority queue should be empty")
 			})
+
+			t.Run("should honor the band selection policy", func(t *testing.T) {
+				t.Parallel()
+
+				keyHigh := flowcontrol.FlowKey{ID: "flow-high", Priority: 20}
+				keyLow := flowcontrol.FlowKey{ID: "flow-low", Priority: 10}
+
+				// setup stocks both bands and returns the item queued in each.
+				setup := func(h *testHarness) (high, low *FlowItem) {
+					qHigh := h.addQueue(keyHigh)
+					qLow := h.addQueue(keyLow)
+					high = h.newTestItem("item-high", keyHigh, testTTL)
+					low = h.newTestItem("item-low", keyLow, testTTL)
+					require.NoError(t, qHigh.Add(high))
+					require.NoError(t, qLow.Add(low))
+					return high, low
+				}
+
+				t.Run("should dispatch in the ranked order", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					high, low := setup(h)
+
+					policy := &fakeBandSelectionPolicy{order: []int{1, 0}}
+					h.processor.bandSelectionPolicy = policy
+
+					require.True(t, h.processor.dispatchCycle(context.Background()))
+
+					assert.Equal(t, types.QueueOutcomeDispatched, low.FinalState().Outcome,
+						"the band ranked first should dispatch")
+					assert.Nil(t, high.FinalState(), "the band ranked second should not be reached")
+				})
+
+				t.Run("should report the dispatched priority", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					setup(h)
+
+					policy := &fakeBandSelectionPolicy{order: []int{1, 0}}
+					h.processor.bandSelectionPolicy = policy
+
+					require.True(t, h.processor.dispatchCycle(context.Background()))
+
+					assert.Equal(t, []int{keyLow.Priority}, policy.dispatched,
+						"RecordDispatch should report the priority that actually dispatched")
+				})
+
+				t.Run("should not record a dispatch on an empty cycle", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					h.addQueue(keyHigh) // Provision the band but queue nothing.
+
+					policy := &fakeBandSelectionPolicy{}
+					h.processor.bandSelectionPolicy = policy
+
+					require.False(t, h.processor.dispatchCycle(context.Background()))
+
+					assert.Empty(t, policy.dispatched, "a cycle that dispatches nothing must not record one")
+				})
+
+				t.Run("should not record a dispatch for an already-finalized item", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					qHigh := h.addQueue(keyHigh)
+					zombie := h.newTestItem("zombie", keyHigh, testTTL)
+					require.NoError(t, qHigh.Add(zombie))
+					zombie.Finalize(context.Canceled)
+
+					policy := &fakeBandSelectionPolicy{}
+					h.processor.bandSelectionPolicy = policy
+
+					require.False(t, h.processor.dispatchCycle(context.Background()))
+
+					assert.Empty(t, policy.dispatched, "a cycle that only removes a finalized item must not record a dispatch")
+					assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeEvictedContextCancelled].Load(),
+						"removing an already-finalized item during dispatch must record its drop")
+				})
+
+				t.Run("should keep the higher band first in line when its head item is already finalized", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					qHigh := h.addQueue(keyHigh)
+					qLow := h.addQueue(keyLow)
+
+					zombieHigh := h.newTestItem("zombie-high", keyHigh, testTTL)
+					liveHigh := h.newTestItem("live-high", keyHigh, testTTL)
+					liveLow := h.newTestItem("live-low", keyLow, testTTL)
+					require.NoError(t, qHigh.Add(zombieHigh))
+					require.NoError(t, qHigh.Add(liveHigh))
+					require.NoError(t, qLow.Add(liveLow))
+					zombieHigh.Finalize(context.Canceled)
+
+					policy := &fakeBandSelectionPolicy{}
+					h.processor.bandSelectionPolicy = policy
+
+					require.False(t, h.processor.dispatchCycle(context.Background()))
+					assert.Nil(t, liveHigh.FinalState(), "first cycle only removes the finalized head item")
+					assert.Nil(t, liveLow.FinalState(), "lower band must not dispatch ahead of live items in the higher band")
+					assert.Empty(t, policy.dispatched, "a non-dispatched removal must not record a dispatch")
+					assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeEvictedContextCancelled].Load())
+
+					require.True(t, h.processor.dispatchCycle(context.Background()))
+					require.NotNil(t, liveHigh.FinalState())
+					assert.Equal(t, types.QueueOutcomeDispatched, liveHigh.FinalState().Outcome,
+						"next cycle should dispatch the live item queued behind the finalized one in the higher band")
+					assert.Nil(t, liveLow.FinalState(), "lower band must remain queued while the higher band dispatches")
+					assert.Equal(t, []int{keyHigh.Priority}, policy.dispatched,
+						"RecordDispatch should charge only the band that actually dispatched")
+				})
+
+				t.Run("should not record a dispatch or drop when Remove fails", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					qHigh := h.addQueue(keyHigh)
+					item := h.newTestItem("swept", keyHigh, testTTL)
+					require.NoError(t, qHigh.Add(item))
+
+					h.ManagedQueueFunc = func(flowcontrol.FlowKey) (contracts.ManagedQueue, error) {
+						return &mocks.MockManagedQueue{
+							RemoveFunc: func(flowcontrol.QueueItemHandle) (flowcontrol.QueueItemAccessor, error) {
+								return nil, errors.New("already swept")
+							},
+						}, nil
+					}
+
+					policy := &fakeBandSelectionPolicy{}
+					h.processor.bandSelectionPolicy = policy
+
+					require.False(t, h.processor.dispatchCycle(context.Background()))
+
+					assert.Empty(t, policy.dispatched, "a swept-item Remove failure must not record a dispatch")
+					for outcome := range h.processor.dropCounts {
+						assert.Zero(t, h.processor.dropCounts[outcome].Load(),
+							"a swept-item Remove failure must not double-count a drop")
+					}
+				})
+
+				t.Run("should not record a dispatch when the item is finalized during reserve", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					qHigh := h.addQueue(keyHigh)
+					item := h.newTestItem("raced", keyHigh, testTTL)
+					require.NoError(t, qHigh.Add(item))
+
+					h.saturationDetector.ReserveDispatchFunc = func(string) bool {
+						item.Finalize(context.Canceled)
+						return true
+					}
+					var released []string
+					h.saturationDetector.ReleaseDispatchFunc = func(requestID string) bool {
+						released = append(released, requestID)
+						return true
+					}
+
+					policy := &fakeBandSelectionPolicy{}
+					h.processor.bandSelectionPolicy = policy
+
+					require.False(t, h.processor.dispatchCycle(context.Background()))
+
+					assert.Empty(t, policy.dispatched, "a lost dispatch race must not record a dispatch")
+					assert.Equal(t, []string{"raced"}, released)
+					assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeEvictedContextCancelled].Load())
+				})
+
+				t.Run("should skip a gated band wherever it is ranked", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					high, low := setup(h)
+
+					h.saturationDetector.SaturationFunc = func(_ context.Context, _ []fwkdl.Endpoint) float64 {
+						return 0.6
+					}
+					// Monotone ceilings that gate the low band only: 0.6 < 1.0 but 0.6 >= 0.5.
+					h.processor.usageLimitPolicy = usagelimits.NewPolicyFunc("test-ceilings",
+						func(_ context.Context, _ float64, priorities []int, ceilings []float64) {
+							for i, priority := range priorities {
+								if priority == keyLow.Priority {
+									ceilings[i] = 0.5
+									continue
+								}
+								ceilings[i] = 1.0
+							}
+						})
+
+					// Rank the gated band first; it must be skipped rather than ending the cycle.
+					policy := &fakeBandSelectionPolicy{order: []int{1, 0}}
+					h.processor.bandSelectionPolicy = policy
+
+					require.True(t, h.processor.dispatchCycle(context.Background()))
+
+					assert.Equal(t, types.QueueOutcomeDispatched, high.FinalState().Outcome,
+						"the ungated band should dispatch even when ranked behind a gated one")
+					assert.Nil(t, low.FinalState(), "the gated band must not dispatch")
+					assert.Equal(t, []int{keyHigh.Priority}, policy.dispatched)
+				})
+
+				t.Run("should fall back to strict order when the policy ranks nothing", func(t *testing.T) {
+					t.Parallel()
+					h := newTestHarness(t, testCleanupTick)
+					high, low := setup(h)
+
+					// A policy that leaves the pre-filled buffer alone gets strict highest-first order.
+					h.processor.bandSelectionPolicy = &fakeBandSelectionPolicy{}
+
+					require.True(t, h.processor.dispatchCycle(context.Background()))
+
+					assert.Equal(t, types.QueueOutcomeDispatched, high.FinalState().Outcome,
+						"an unwritten order buffer should dispatch the highest priority band")
+					assert.Nil(t, low.FinalState(), "the lower band should not be reached")
+				})
+			})
+		})
+
+		t.Run("partitionEndpoints", func(t *testing.T) {
+			t.Parallel()
+
+			makeEndpoint := func(labels map[string]string) fwkdl.Endpoint {
+				return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Labels: labels}, nil)
+			}
+
+			t.Run("should classify endpoints by role label", func(t *testing.T) {
+				t.Parallel()
+				endpoints := []fwkdl.Endpoint{
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}),
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncodePrefill}),
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleDecode}),
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefillDecode}),
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncodePrefillDecode}),
+				}
+
+				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				assert.Len(t, prefill, 2, "prefill should contain RolePrefill and RoleEncodePrefill")
+				assert.Len(t, decode, 1, "decode should contain RoleDecode")
+				assert.Len(t, interleaved, 2, "interleaved should contain RolePrefillDecode and RoleEncodePrefillDecode")
+			})
+
+			t.Run("should default unlabeled endpoints to decode", func(t *testing.T) {
+				t.Parallel()
+				endpoints := []fwkdl.Endpoint{
+					makeEndpoint(nil),                                 // no labels map
+					makeEndpoint(map[string]string{}),                 // empty labels
+					makeEndpoint(map[string]string{"other": "value"}), // unrelated label
+					fwkdl.NewEndpoint(nil, nil),                       // nil metadata gets defaulted by NewEndpoint
+				}
+
+				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				assert.Empty(t, prefill)
+				assert.Len(t, decode, 4, "all unlabeled endpoints should land in decode")
+				assert.Empty(t, interleaved)
+			})
+
+			t.Run("should exclude unrecognized role from all buckets", func(t *testing.T) {
+				t.Parallel()
+				endpoints := []fwkdl.Endpoint{
+					makeEndpoint(map[string]string{bylabel.RoleLabel: "unknown-role"}),
+				}
+
+				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				assert.Empty(t, prefill)
+				assert.Empty(t, decode)
+				assert.Empty(t, interleaved)
+			})
+
+			t.Run("should exclude encode-only endpoints from all buckets", func(t *testing.T) {
+				t.Parallel()
+				endpoints := []fwkdl.Endpoint{
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncode}),
+				}
+
+				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				assert.Empty(t, prefill)
+				assert.Empty(t, decode)
+				assert.Empty(t, interleaved)
+			})
+
+			t.Run("should skip nil endpoints", func(t *testing.T) {
+				t.Parallel()
+				endpoints := []fwkdl.Endpoint{
+					nil,
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}),
+				}
+
+				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				assert.Len(t, prefill, 1)
+				assert.Empty(t, decode)
+				assert.Empty(t, interleaved)
+			})
+
+			t.Run("should return empty slices for empty input", func(t *testing.T) {
+				t.Parallel()
+				prefill, decode, interleaved := partitionEndpoints(nil)
+				assert.Empty(t, prefill)
+				assert.Empty(t, decode)
+				assert.Empty(t, interleaved)
+			})
+		})
+
+		t.Run("stage-aware saturation gating", func(t *testing.T) {
+			t.Parallel()
+
+			makeEndpoint := func(role string) fwkdl.Endpoint {
+				return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+					Labels: map[string]string{bylabel.RoleLabel: role},
+				}, nil)
+			}
+
+			t.Run("should gate on highest stage saturation", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+
+				q := h.addQueue(testFlow)
+				require.NoError(t, q.Add(h.newTestItem("item-1", testFlow, testTTL)))
+
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{
+					makeEndpoint(bylabel.RolePrefill),
+					makeEndpoint(bylabel.RoleDecode),
+				}
+
+				h.saturationDetector.SaturationFunc = func(_ context.Context, endpoints []fwkdl.Endpoint) float64 {
+					for _, ep := range endpoints {
+						if ep.GetMetadata().Labels[bylabel.RoleLabel] != bylabel.RolePrefill {
+							// Any mixed or decode set reads healthy: the flat average is
+							// diluted by idle decode workers.
+							return 0.3
+						}
+					}
+					return 1.5 // homogeneous prefill subset: stage saturated
+				}
+
+				dispatched := h.processor.dispatchCycle(context.Background())
+				assert.False(t, dispatched, "should block when any stage is saturated")
+			})
+
+			t.Run("should not gate when all stages are healthy", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+
+				q := h.addQueue(testFlow)
+				require.NoError(t, q.Add(h.newTestItem("item-1", testFlow, testTTL)))
+
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{
+					makeEndpoint(bylabel.RolePrefill),
+					makeEndpoint(bylabel.RoleDecode),
+				}
+
+				h.saturationDetector.SaturationFunc = func(_ context.Context, _ []fwkdl.Endpoint) float64 {
+					return 0.3
+				}
+
+				dispatched := h.processor.dispatchCycle(context.Background())
+				assert.True(t, dispatched, "should dispatch when all stages are healthy")
+			})
+
+			t.Run("should skip empty partitions", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+
+				q := h.addQueue(testFlow)
+				require.NoError(t, q.Add(h.newTestItem("item-1", testFlow, testTTL)))
+
+				// Only decode endpoints, no prefill. Empty prefill partition should
+				// be skipped, not treated as saturated (detector returns 1.0 for empty slices).
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{
+					makeEndpoint(bylabel.RoleDecode),
+				}
+
+				h.saturationDetector.SaturationFunc = func(_ context.Context, endpoints []fwkdl.Endpoint) float64 {
+					if len(endpoints) == 0 {
+						return 1.0 // Would block if not skipped.
+					}
+					return 0.2
+				}
+
+				dispatched := h.processor.dispatchCycle(context.Background())
+				assert.True(t, dispatched, "should dispatch when only non-empty partitions are healthy")
+			})
+
+			t.Run("should drop unpartitioned detector series once stages are evaluated", func(t *testing.T) {
+				t.Parallel()
+				metrics.Register()
+				h := newTestHarness(t, testCleanupTick)
+				const detector = "unpartitioned-series-test"
+
+				h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+					metrics.RecordFlowControlDetectorSaturation(detector, flowcontrol.SaturationStageFromContext(ctx), 1.0)
+					return 1.0
+				}
+
+				// Empty pool: the detector is evaluated without a stage.
+				h.endpointCandidates.Candidates = nil
+				h.processor.dispatchCycle(context.Background())
+
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{makeEndpoint(bylabel.RoleDecode)}
+				h.processor.dispatchCycle(context.Background())
+
+				families, err := ctrlmetrics.Registry.Gather()
+				require.NoError(t, err)
+				var stages []string
+				for _, mf := range families {
+					if mf.GetName() != "llm_d_epp_flow_control_detector_saturation" {
+						continue
+					}
+					for _, m := range mf.GetMetric() {
+						labels := map[string]string{}
+						for _, lp := range m.GetLabel() {
+							labels[lp.GetName()] = lp.GetValue()
+						}
+						if labels["detector"] == detector {
+							stages = append(stages, labels["stage"])
+						}
+					}
+				}
+				// Only this test writes to "unpartitioned-series-test", so asserting
+				// absence of "" is race-free across parallel tests.
+				assert.NotContains(t, stages, "", "unpartitioned series should have been deleted")
+			})
+
+			t.Run("should drop unpartitioned stale-endpoints series once stages are evaluated", func(t *testing.T) {
+				t.Parallel()
+				metrics.Register()
+				h := newTestHarness(t, testCleanupTick)
+				const detector = "unpartitioned-stale-test"
+
+				h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+					metrics.RecordFlowControlStaleEndpoints(detector, flowcontrol.SaturationStageFromContext(ctx), 1)
+					return 1.0
+				}
+
+				// Empty pool: the detector is evaluated without a stage.
+				h.endpointCandidates.Candidates = nil
+				h.processor.dispatchCycle(context.Background())
+
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{makeEndpoint(bylabel.RoleDecode)}
+				h.processor.dispatchCycle(context.Background())
+
+				families, err := ctrlmetrics.Registry.Gather()
+				require.NoError(t, err)
+				var stages []string
+				for _, mf := range families {
+					if mf.GetName() != "llm_d_epp_flow_control_stale_endpoints" {
+						continue
+					}
+					for _, m := range mf.GetMetric() {
+						labels := map[string]string{}
+						for _, lp := range m.GetLabel() {
+							labels[lp.GetName()] = lp.GetValue()
+						}
+						if labels["detector"] == detector {
+							stages = append(stages, labels["stage"])
+						}
+					}
+				}
+				assert.NotContains(t, stages, "", "unpartitioned series should have been deleted")
+			})
+
+			t.Run("should drop unpartitioned detector capacity series once stages are evaluated", func(t *testing.T) {
+				t.Parallel()
+				metrics.Register()
+				h := newTestHarness(t, testCleanupTick)
+				const detector = "unpartitioned-capacity-test"
+
+				h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+					metrics.RecordFlowControlDetectorCapacity(detector, flowcontrol.SaturationStageFromContext(ctx), "requests", 1)
+					return 1.0
+				}
+
+				// Empty pool: the detector is evaluated without a stage.
+				h.endpointCandidates.Candidates = nil
+				h.processor.dispatchCycle(context.Background())
+
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{makeEndpoint(bylabel.RoleDecode)}
+				h.processor.dispatchCycle(context.Background())
+
+				assert.NotContains(t, capacityStages(t, detector), "", "unpartitioned series should have been deleted")
+			})
+
+			t.Run("should drop a stage's detector capacity series once the stage empties", func(t *testing.T) {
+				t.Parallel()
+				metrics.Register()
+				h := newTestHarness(t, testCleanupTick)
+				const detector = "emptied-stage-capacity-test"
+
+				h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+					metrics.RecordFlowControlDetectorCapacity(detector, flowcontrol.SaturationStageFromContext(ctx), "requests", 1)
+					return 1.0
+				}
+
+				// Both stages record a series, then prefill empties.
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{
+					makeEndpoint(bylabel.RolePrefill),
+					makeEndpoint(bylabel.RoleDecode),
+				}
+				h.processor.dispatchCycle(context.Background())
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{makeEndpoint(bylabel.RoleDecode)}
+				h.processor.dispatchCycle(context.Background())
+
+				// Stage cleanup deletes the stage for every detector, so a parallel test's empty
+				// partition can remove this detector's series too; asserting absence is race-free.
+				assert.NotContains(t, capacityStages(t, detector), flowcontrol.SaturationStagePrefill,
+					"the emptied prefill stage's series should have been deleted")
+			})
+
+			t.Run("should include interleaved endpoints in both stage pools", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+
+				q := h.addQueue(testFlow)
+				require.NoError(t, q.Add(h.newTestItem("item-1", testFlow, testTTL)))
+
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{
+					makeEndpoint(bylabel.RolePrefill),
+					makeEndpoint(bylabel.RoleDecode),
+					makeEndpoint(bylabel.RolePrefillDecode), // interleaved
+				}
+
+				// Track which endpoints each Saturation call receives.
+				var calls [][]string
+				var stages []string
+				h.saturationDetector.SaturationFunc = func(ctx context.Context, endpoints []fwkdl.Endpoint) float64 {
+					roles := make([]string, 0, len(endpoints))
+					for _, ep := range endpoints {
+						roles = append(roles, ep.GetMetadata().Labels[bylabel.RoleLabel])
+					}
+					calls = append(calls, roles)
+					stages = append(stages, flowcontrol.SaturationStageFromContext(ctx))
+					return 0.2
+				}
+
+				h.processor.dispatchCycle(context.Background())
+
+				require.Len(t, calls, 2, "detector should be called once per stage")
+				assert.Equal(t, []string{"prefill", "decode"}, stages, "each call should name its stage in the context")
+				// Prefill pool: prefill + interleaved
+				assert.ElementsMatch(t, []string{bylabel.RolePrefill, bylabel.RolePrefillDecode}, calls[0])
+				// Decode pool: decode + interleaved
+				assert.ElementsMatch(t, []string{bylabel.RoleDecode, bylabel.RolePrefillDecode}, calls[1])
+			})
+
+			t.Run("should behave like monolithic when no role labels exist", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+
+				q := h.addQueue(testFlow)
+				require.NoError(t, q.Add(h.newTestItem("item-1", testFlow, testTTL)))
+
+				// Unlabeled endpoints all land in decode, behaving like the pre-change single-pool path.
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{
+					fwkdl.NewEndpoint(nil, nil),
+					fwkdl.NewEndpoint(nil, nil),
+				}
+
+				h.saturationDetector.SaturationFunc = func(_ context.Context, _ []fwkdl.Endpoint) float64 {
+					return 0.4
+				}
+
+				dispatched := h.processor.dispatchCycle(context.Background())
+				assert.True(t, dispatched, "monolithic deployment should dispatch normally")
+			})
 		})
 
 		t.Run("dispatchItem", func(t *testing.T) {
@@ -1129,8 +1775,9 @@ func TestShardProcessor(t *testing.T) {
 						h := newTestHarness(t, testCleanupTick)
 						tc.setupMocks(h)
 						item := h.newTestItem("req-dispatch-fail", testFlow, testTTL)
-						err := h.processor.dispatchItem(item)
+						dispatched, err := h.processor.dispatchItem(item)
 						require.Error(t, err, "dispatchItem should return an error")
+						assert.False(t, dispatched)
 						assert.ErrorIs(t, err, tc.expectedErr, "The underlying registry error should be preserved")
 					})
 				}
@@ -1141,7 +1788,7 @@ func TestShardProcessor(t *testing.T) {
 				// --- ARRANGE ---
 				h := newTestHarness(t, testCleanupTick)
 				item := h.newTestItem("req-already-finalized", testFlow, testTTL)
-				item.FinalizeWithOutcome(types.QueueOutcomeRejectedOther, errors.New("already done"))
+				item.FinalizeWithError(fmt.Errorf("%w: already done", types.ErrRejected))
 
 				h.ManagedQueueFunc = func(flowcontrol.FlowKey) (contracts.ManagedQueue, error) {
 					return &mocks.MockManagedQueue{
@@ -1152,10 +1799,11 @@ func TestShardProcessor(t *testing.T) {
 				}
 
 				// --- ACT ---
-				err := h.processor.dispatchItem(item)
+				dispatched, err := h.processor.dispatchItem(item)
 
 				// --- ASSERT ---
 				require.NoError(t, err, "dispatchItem should return no error for an already finalized item")
+				assert.False(t, dispatched, "dispatchItem should report non-dispatch for an already finalized item")
 
 				// Check the final state of the item itself - it should not have changed.
 				finalState := item.FinalState()
@@ -1164,6 +1812,54 @@ func TestShardProcessor(t *testing.T) {
 					"The item's final outcome should be RejectedOther")
 				assert.ErrorContains(t, finalState.Err, "already done",
 					"The error should be the one from the first Finalize call")
+			})
+
+			t.Run("should reserve before finalizing dispatch", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+				item := h.newTestItem("req-reserved", testFlow, testTTL)
+				q := h.addQueue(testFlow)
+				require.NoError(t, q.Add(item))
+
+				var reserved bool
+				h.saturationDetector.ReserveDispatchFunc = func(requestID string) bool {
+					require.Equal(t, "req-reserved", requestID)
+					require.Nil(t, item.FinalState(), "reservation must precede dispatch finalization")
+					reserved = true
+					return true
+				}
+
+				dispatched, err := h.processor.dispatchItem(item)
+				require.NoError(t, err)
+				require.True(t, dispatched)
+				require.True(t, reserved)
+				require.Equal(t, types.QueueOutcomeDispatched, item.FinalState().Outcome)
+			})
+
+			t.Run("should release the reservation when the item is finalized during reserve", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+				item := h.newTestItem("req-finalized-during-reserve", testFlow, testTTL)
+				q := h.addQueue(testFlow)
+				require.NoError(t, q.Add(item))
+
+				h.saturationDetector.ReserveDispatchFunc = func(string) bool {
+					item.FinalizeWithError(fmt.Errorf("%w: finalized during reserve", types.ErrRejected))
+					return true
+				}
+				var released []string
+				h.saturationDetector.ReleaseDispatchFunc = func(requestID string) bool {
+					released = append(released, requestID)
+					return true
+				}
+
+				dispatched, err := h.processor.dispatchItem(item)
+				require.NoError(t, err)
+				assert.False(t, dispatched)
+				assert.Equal(t, types.QueueOutcomeRejectedOther, item.FinalState().Outcome,
+					"The outcome set during reserve should be preserved")
+				assert.Equal(t, []string{"req-finalized-during-reserve"}, released,
+					"The reservation should be released exactly once")
 			})
 		})
 
@@ -1191,6 +1887,10 @@ func TestShardProcessor(t *testing.T) {
 				assert.Equal(t, types.QueueOutcomeEvictedContextCancelled, finalState.Outcome,
 					"Outcome should be EvictedContextCancelled")
 				assert.ErrorIs(t, finalState.Err, types.ErrContextCancelled, "Error should be ErrContextCancelled")
+
+				// Verify the sweep path recorded the drop.
+				assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeEvictedContextCancelled].Load(),
+					"Drop should be recorded for EvictedContextCancelled")
 			})
 
 			t.Run("should not sweep items not finalized", func(t *testing.T) {
@@ -1446,4 +2146,517 @@ func TestShardProcessor(t *testing.T) {
 			})
 		})
 	})
+}
+
+// TestProcessor_DropSummary verifies the periodic drop-count accounting introduced in #2101.
+func TestProcessor_DropSummary(t *testing.T) {
+	t.Parallel()
+
+	// Verify that the dropCounts array is large enough to hold every QueueOutcome value.
+	// If new outcomes are added in the future, this check will catch them at compile time.
+	var _ = [types.NumQueueOutcomes]struct{}{}
+
+	t.Run("capacity rejection increments counter", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+
+		// Force capacity-full: band has 1 slot already used, CapacityRequests=1.
+		h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+			return contracts.CapacitySnapshot{
+				Global: contracts.CapacityDimension{CapacityBytes: 1e9},
+				Band:   contracts.CapacityDimension{CapacityRequests: 1, Len: 1},
+			}, nil
+		}
+
+		item := h.newTestItem("req-cap", testFlow, testTTL)
+		h.processor.enqueue(item)
+
+		outcome, _ := h.waitForFinalization(item)
+		require.Equal(t, types.QueueOutcomeRejectedCapacity, outcome)
+
+		count := h.processor.dropCounts[types.QueueOutcomeRejectedCapacity].Load()
+		assert.Equal(t, uint64(1), count, "RejectedCapacity counter should be 1 after one capacity rejection")
+	})
+
+	t.Run("counters reset after flush", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+
+		// Force capacity-full.
+		h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+			return contracts.CapacitySnapshot{
+				Global: contracts.CapacityDimension{CapacityBytes: 1e9},
+				Band:   contracts.CapacityDimension{CapacityRequests: 1, Len: 1},
+			}, nil
+		}
+
+		item := h.newTestItem("req-flush", testFlow, testTTL)
+		h.processor.enqueue(item)
+		h.waitForFinalization(item) //nolint:errcheck
+
+		require.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeRejectedCapacity].Load())
+
+		// Flushing should zero out all counters.
+		h.processor.flushDropSummary()
+		assert.Equal(t, uint64(0), h.processor.dropCounts[types.QueueOutcomeRejectedCapacity].Load(),
+			"Counter should be 0 after flush")
+	})
+
+	t.Run("multiple outcome types are counted independently", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+
+		// Reject via capacity: band has 1 slot already used, CapacityRequests=1.
+		h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+			return contracts.CapacitySnapshot{
+				Global: contracts.CapacityDimension{CapacityBytes: 1e9},
+				Band:   contracts.CapacityDimension{CapacityRequests: 1, Len: 1},
+			}, nil
+		}
+		for i := range 2 {
+			item := h.newTestItem(fmt.Sprintf("req-multi-cap-%d", i), testFlow, testTTL)
+			h.processor.enqueue(item)
+			h.waitForFinalization(item) //nolint:errcheck
+		}
+
+		// Reject via configuration error (RejectedOther): fail the capacity lookup.
+		h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+			return contracts.CapacitySnapshot{}, errors.New("forced capacity lookup failure")
+		}
+		item := h.newTestItem("req-multi-other", testFlow, testTTL)
+		h.processor.enqueue(item)
+		h.waitForFinalization(item) //nolint:errcheck
+
+		assert.Equal(t, uint64(2), h.processor.dropCounts[types.QueueOutcomeRejectedCapacity].Load(),
+			"RejectedCapacity counter should be 2")
+		assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeRejectedOther].Load(),
+			"RejectedOther counter should be 1")
+	})
+
+	t.Run("shutdown eviction counts unfinalized queued items exactly once", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		mockQueue := h.addQueue(testFlow)
+
+		item := h.newTestItem("req-evict-shutdown", testFlow, testTTL)
+		require.NoError(t, mockQueue.Add(item))
+		require.Nil(t, item.FinalState(), "item must not be finalized before evictAll")
+
+		// evictAll runs on shutdown to drain all queues.
+		h.processor.evictAll()
+
+		h.waitForFinalization(item) //nolint:errcheck
+
+		assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeEvictedOther].Load(),
+			"evictAll should count the unfinalized queued item exactly once")
+	})
+}
+
+// TestProcessor_QueueWaitBudget verifies that the queue-wait budget tracks the unavailability regime: the saturation
+// budget while the pool has endpoints, the no-endpoint budget while it does not, re-evaluated as the request waits
+// rather than fixed at admission.
+func TestProcessor_QueueWaitBudget(t *testing.T) {
+	t.Parallel()
+
+	const (
+		saturationTTL = 100 * time.Millisecond
+		noEndpointTTL = 2 * time.Second
+	)
+
+	t.Run("budget in force", func(t *testing.T) {
+		t.Parallel()
+
+		base := time.Now()
+		testCases := []struct {
+			name string
+			// itemTTL and noEndpointTTL default to the constants above when zero; use disabled to request an explicit
+			// zero, which is what disables eviction in that regime.
+			itemTTL       time.Duration
+			noEndpointTTL time.Duration
+			poolEmpty     bool
+			// regimeAfter is how long after enqueue the regime last changed; zero means it never has.
+			regimeAfter time.Duration
+			elapsed     time.Duration
+			wantExpired bool
+		}{
+			{
+				name:        "SaturatedPool_HoldsWithinSaturationBudget",
+				elapsed:     saturationTTL - time.Millisecond,
+				wantExpired: false,
+			},
+			{
+				name:        "SaturatedPool_ShedsAtSaturationBudget",
+				elapsed:     saturationTTL,
+				wantExpired: true,
+			},
+			{
+				name:        "EmptyPool_HoldsPastSaturationBudget",
+				poolEmpty:   true,
+				elapsed:     noEndpointTTL - time.Millisecond,
+				wantExpired: false,
+			},
+			{
+				name:        "EmptyPool_ShedsAtNoEndpointBudget",
+				poolEmpty:   true,
+				elapsed:     noEndpointTTL,
+				wantExpired: true,
+			},
+			{
+				name:          "EmptyPool_ZeroBudgetWaitsIndefinitely",
+				noEndpointTTL: -1, // Sentinel for an explicit zero; see the field comment.
+				poolEmpty:     true,
+				elapsed:       time.Hour,
+				wantExpired:   false,
+			},
+			{
+				name:        "SaturatedPool_ZeroBudgetWaitsIndefinitely",
+				itemTTL:     -1, // Sentinel for an explicit zero; see the field comment.
+				elapsed:     time.Hour,
+				wantExpired: false,
+			},
+			{
+				// The pool comes up long after the saturation budget would have elapsed. Charging against an already
+				// spent budget would shed the request the instant it became dispatchable.
+				name:        "PoolCameUp_StartsFreshSaturationBudget",
+				regimeAfter: noEndpointTTL / 2,
+				elapsed:     noEndpointTTL/2 + saturationTTL - time.Millisecond,
+				wantExpired: false,
+			},
+			{
+				name:        "PoolCameUp_ShedsAfterFreshSaturationBudget",
+				regimeAfter: noEndpointTTL / 2,
+				elapsed:     noEndpointTTL/2 + saturationTTL,
+				wantExpired: true,
+			},
+			{
+				// A regime change before the request arrived must not extend its budget.
+				name:        "RegimeChangeBeforeEnqueue_DoesNotExtendBudget",
+				regimeAfter: -saturationTTL,
+				elapsed:     saturationTTL,
+				wantExpired: true,
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				itemTTL := saturationTTL
+				if tc.itemTTL != 0 {
+					itemTTL = max(tc.itemTTL, 0)
+				}
+				noEndpoint := noEndpointTTL
+				if tc.noEndpointTTL != 0 {
+					noEndpoint = max(tc.noEndpointTTL, 0)
+				}
+				var regimeSince time.Time
+				if tc.regimeAfter != 0 {
+					regimeSince = base.Add(tc.regimeAfter)
+				}
+
+				item := NewItem(context.Background(), fwkfcmocks.NewMockFlowControlRequest(100, "req-budget", testFlow), itemTTL, base, nil, logr.Discard())
+				regime := &regimeSample{empty: tc.poolEmpty, since: regimeSince}
+				expired := isExpired(item, base.Add(tc.elapsed), regime, noEndpoint)
+
+				assert.Equal(t, tc.wantExpired, expired, "the budget in force decides whether the request is shed")
+			})
+		}
+	})
+
+	t.Run("expiry error carries the regime sentinels", func(t *testing.T) {
+		t.Parallel()
+
+		saturated := expiryError(false)
+		assert.ErrorIs(t, saturated, types.ErrEvicted, "saturation expiry should classify as an eviction")
+		assert.ErrorIs(t, saturated, types.ErrTTLExpired, "saturation expiry should carry the TTL sentinel")
+		assert.NotErrorIs(t, saturated, types.ErrNoEndpoints, "saturation expiry must not claim unavailability")
+
+		empty := expiryError(true)
+		assert.ErrorIs(t, empty, types.ErrEvicted, "no-endpoint expiry should classify as an eviction")
+		assert.ErrorIs(t, empty, types.ErrTTLExpired, "no-endpoint expiry should carry the TTL sentinel")
+		assert.ErrorIs(t, empty, types.ErrNoEndpoints, "no-endpoint expiry should carry the no-endpoints sentinel")
+	})
+
+	t.Run("sweep holds a queued request across a scale-from-zero", func(t *testing.T) {
+		t.Parallel()
+		// --- ARRANGE ---
+		h := newTestHarness(t, testCleanupTick)
+		h.processor.noEndpointRequestTTL = noEndpointTTL
+		h.processor.regime.Store(&regimeSample{empty: true})
+
+		item := h.newTestItem("req-cold-start", testFlow, testShortTTL)
+		q := h.addQueue(testFlow)
+		require.NoError(t, q.Add(item), "Failed to add item to queue")
+
+		// --- ACT & ASSERT ---
+		// Well past the saturation budget, but the pool is empty, so the cold-start budget governs.
+		h.clock.Step(2 * testShortTTL)
+		h.processor.sweepFinalizedItems()
+		assert.Nil(t, item.FinalState(), "an empty pool must not shed against the saturation budget")
+		assert.Equal(t, 1, q.Len(), "the item should still be queued")
+
+		// The pool comes up. The request only now became dispatchable, so it gets a fresh saturation budget.
+		h.processor.regime.Store(&regimeSample{empty: false, since: h.clock.Now()})
+		h.processor.sweepFinalizedItems()
+		assert.Nil(t, item.FinalState(), "a request must not be shed the moment it becomes dispatchable")
+
+		h.clock.Step(testShortTTL)
+		h.processor.sweepFinalizedItems()
+		require.NotNil(t, item.FinalState(), "the fresh saturation budget should have elapsed")
+		assert.Equal(t, types.QueueOutcomeEvictedTTL, item.FinalState().Outcome,
+			"a shed under a non-empty pool is backpressure, not unavailability")
+		assert.Equal(t, 0, q.Len(), "the evicted item should be swept from the queue")
+	})
+
+	t.Run("sweep sheds an empty-pool request as unavailability", func(t *testing.T) {
+		t.Parallel()
+		// --- ARRANGE ---
+		h := newTestHarness(t, testCleanupTick)
+		h.processor.noEndpointRequestTTL = testShortTTL
+		h.processor.regime.Store(&regimeSample{empty: true})
+
+		// The saturation budget is long; only the no-endpoint budget can shed this request.
+		item := h.newTestItem("req-no-endpoints", testFlow, testTTL)
+		q := h.addQueue(testFlow)
+		require.NoError(t, q.Add(item), "Failed to add item to queue")
+
+		// --- ACT ---
+		h.clock.Step(testShortTTL)
+		h.processor.sweepFinalizedItems()
+
+		// --- ASSERT ---
+		require.NotNil(t, item.FinalState(), "the no-endpoint budget should have elapsed")
+		finalState := item.FinalState()
+		assert.Equal(t, types.QueueOutcomeEvictedNoEndpoints, finalState.Outcome,
+			"Outcome should be EvictedNoEndpoints")
+		assert.ErrorIs(t, finalState.Err, types.ErrEvicted, "Error should wrap ErrEvicted")
+		assert.ErrorIs(t, finalState.Err, types.ErrTTLExpired, "Error should wrap ErrTTLExpired")
+		assert.ErrorIs(t, finalState.Err, types.ErrNoEndpoints, "Error should wrap ErrNoEndpoints")
+		assert.Equal(t, 0, q.Len(), "the evicted item should be swept from the queue")
+		assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeEvictedNoEndpoints].Load(),
+			"Drop should be recorded for EvictedNoEndpoints")
+	})
+
+	t.Run("dispatch cycle timestamps the regime change", func(t *testing.T) {
+		t.Parallel()
+		// --- ARRANGE ---
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+		ctx := context.Background()
+
+		// --- ACT & ASSERT ---
+		// The harness pool is non-empty; the first cycle establishes the regime without recording a change.
+		h.processor.dispatchCycle(ctx)
+		assert.False(t, h.processor.regime.Load().empty, "the harness pool starts non-empty")
+		assert.Zero(t, h.processor.regime.Load().since, "settling on the initial regime is not a change")
+
+		// The pool scales to zero.
+		h.clock.Step(testShortTTL)
+		h.endpointCandidates.Candidates = nil
+		h.processor.dispatchCycle(ctx)
+		require.True(t, h.processor.regime.Load().empty, "the pool should now read as empty")
+		scaledDown := h.processor.regime.Load().since
+		assert.Equal(t, h.clock.Now(), scaledDown, "the regime change should be timestamped")
+
+		// A cycle that does not change the regime leaves the timestamp alone, so the budget keeps running.
+		h.clock.Step(testShortTTL)
+		h.processor.dispatchCycle(ctx)
+		assert.Equal(t, scaledDown, h.processor.regime.Load().since,
+			"an unchanged regime must not restart the budget")
+	})
+}
+
+func TestProcessor_RetryAfterHintOnCapacityRejection(t *testing.T) {
+	t.Parallel()
+
+	t.Run("contended_drain_projects_retry_after", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		q := h.addQueue(testFlow)
+		ctx := t.Context()
+
+		h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+			n := uint64(q.Len())
+			return contracts.CapacitySnapshot{
+				Band:   contracts.CapacityDimension{Len: n, CapacityRequests: 1, CapacityBytes: 1e9},
+				Global: contracts.CapacityDimension{Len: n, CapacityRequests: 10, CapacityBytes: 1e9},
+			}, nil
+		}
+
+		// Seed three contended dispatches spaced 3s, 1s, 1s:
+		// EWMA updates 3.0 -> 2.4 -> 1.98s (ceil = 2s), whereas omitting recordDispatch
+		// folds all three busy windows into a 5s retained stall.
+		for i, gap := range []time.Duration{3 * time.Second, 1 * time.Second, 1 * time.Second} {
+			h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.0 }
+			h.processor.enqueue(h.newTestItem(fmt.Sprintf("req-seed-%d", i), testFlow, testTTL))
+			assert.False(t, h.processor.dispatchCycle(ctx))
+
+			h.clock.Step(gap)
+			h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 0.0 }
+			assert.True(t, h.processor.dispatchCycle(ctx))
+		}
+
+		// Re-saturate, park a filler, and reject an overflow item.
+		h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.0 }
+		h.processor.enqueue(h.newTestItem("req-filler", testFlow, testTTL))
+		assert.False(t, h.processor.dispatchCycle(ctx))
+
+		overflow := h.newTestItem("req-overflow", testFlow, testTTL)
+		h.processor.enqueue(overflow)
+
+		state := overflow.FinalState()
+		require.NotNil(t, state)
+		assert.Equal(t, types.QueueOutcomeRejectedCapacity, state.Outcome)
+		assert.ErrorIs(t, state.Err, types.ErrRejected)
+		assert.ErrorIs(t, state.Err, types.ErrQueueAtCapacity)
+		var capErr *types.QueueCapacityError
+		require.ErrorAs(t, state.Err, &capErr)
+		assert.Equal(t, 2*time.Second, capErr.RetryAfterHint)
+	})
+
+	t.Run("pass_through_dispatch_produces_zero_hint", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		q := h.addQueue(testFlow)
+		ctx := t.Context()
+
+		h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+			n := uint64(q.Len())
+			return contracts.CapacitySnapshot{
+				Band:   contracts.CapacityDimension{Len: n, CapacityRequests: 1, CapacityBytes: 1e9},
+				Global: contracts.CapacityDimension{Len: n, CapacityRequests: 10, CapacityBytes: 1e9},
+			}, nil
+		}
+
+		// Enqueue into an idle unsaturated band so the item dispatches in the same cycle.
+		h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 0.0 }
+		h.processor.enqueue(h.newTestItem("req-passthrough-1", testFlow, testTTL))
+		assert.True(t, h.processor.dispatchCycle(ctx))
+		h.clock.Step(3 * time.Second)
+		h.processor.enqueue(h.newTestItem("req-passthrough-2", testFlow, testTTL))
+		assert.True(t, h.processor.dispatchCycle(ctx))
+
+		// Saturate, park a filler, and reject an overflow item immediately: pass-throughs left no estimate.
+		h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.0 }
+		h.processor.enqueue(h.newTestItem("req-filler", testFlow, testTTL))
+		assert.False(t, h.processor.dispatchCycle(ctx))
+
+		overflow := h.newTestItem("req-overflow", testFlow, testTTL)
+		h.processor.enqueue(overflow)
+
+		state := overflow.FinalState()
+		require.NotNil(t, state)
+		assert.Equal(t, types.QueueOutcomeRejectedCapacity, state.Outcome)
+		var capErr *types.QueueCapacityError
+		require.ErrorAs(t, state.Err, &capErr)
+		assert.Zero(t, capErr.RetryAfterHint)
+	})
+
+	t.Run("per_flow_limit_omits_queue_capacity_error", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		q := h.addQueue(testFlow)
+		ctx := t.Context()
+
+		h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+			n := uint64(q.Len())
+			return contracts.CapacitySnapshot{
+				Band:               contracts.CapacityDimension{Len: n, CapacityRequests: 10, CapacityBytes: 1e9},
+				Global:             contracts.CapacityDimension{Len: n, CapacityRequests: 10, CapacityBytes: 1e9},
+				MaxRequestsPerFlow: 1,
+			}, nil
+		}
+
+		h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.0 }
+		h.processor.enqueue(h.newTestItem("req-filler", testFlow, testTTL))
+		assert.False(t, h.processor.dispatchCycle(ctx))
+
+		h.clock.Step(5 * time.Second)
+		overflow := h.newTestItem("req-flow-limit", testFlow, testTTL)
+		h.processor.enqueue(overflow)
+
+		state := overflow.FinalState()
+		require.NotNil(t, state)
+		assert.Equal(t, types.QueueOutcomeRejectedCapacity, state.Outcome)
+		assert.ErrorIs(t, state.Err, types.ErrFlowAtCapacity)
+		var capErr *types.QueueCapacityError
+		assert.NotErrorAs(t, state.Err, &capErr)
+	})
+
+	t.Run("oversized_item_produces_zero_hint", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+		ctx := t.Context()
+
+		oversized := h.newTestItem("req-oversized", testFlow, testTTL)
+		capBytes := oversized.OriginalRequest().ByteSize() - 1
+		h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+			return contracts.CapacitySnapshot{
+				Band:   contracts.CapacityDimension{Len: 1, ByteSize: capBytes, CapacityBytes: capBytes},
+				Global: contracts.CapacityDimension{Len: 1, ByteSize: capBytes, CapacityBytes: 1e9},
+			}, nil
+		}
+		h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.0 }
+		h.processor.dispatchCycle(ctx)
+		h.clock.Step(5 * time.Second)
+
+		h.processor.enqueue(oversized)
+
+		state := oversized.FinalState()
+		require.NotNil(t, state)
+		assert.Equal(t, types.QueueOutcomeRejectedCapacity, state.Outcome)
+		var capErr *types.QueueCapacityError
+		require.ErrorAs(t, state.Err, &capErr)
+		assert.Zero(t, capErr.RetryAfterHint)
+	})
+}
+
+// fakeBandSelectionPolicy ranks bands in a fixed order and records the priorities reported back to it.
+// An empty order leaves the framework's pre-filled identity permutation in place.
+type fakeBandSelectionPolicy struct {
+	order      []int
+	dispatched []int
+}
+
+func (f *fakeBandSelectionPolicy) TypedName() plugin.TypedName {
+	return plugin.TypedName{Type: "fake-band-selection-policy", Name: "fake"}
+}
+
+func (f *fakeBandSelectionPolicy) Rank(_ context.Context, _ flowcontrol.BandSelectionParameters, order []int) {
+	if len(f.order) != len(order) {
+		return
+	}
+	copy(order, f.order)
+}
+
+func (f *fakeBandSelectionPolicy) RecordDispatch(_ context.Context, priority int) {
+	f.dispatched = append(f.dispatched, priority)
+}
+
+// capacityStages returns the stage label of every llm_d_epp_flow_control_detector_capacity
+// series recorded for detector.
+func capacityStages(t *testing.T, detector string) []string {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var stages []string
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_detector_capacity" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["detector"] == detector {
+				stages = append(stages, labels["stage"])
+			}
+		}
+	}
+	return stages
 }

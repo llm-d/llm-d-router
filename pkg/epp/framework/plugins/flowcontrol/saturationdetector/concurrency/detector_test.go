@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -20,20 +21,27 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requestcontrol"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requestcontrol/dataproducer/inflightload"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
+
+const cleanEndpoint = "clean-endpoint"
 
 // localRegistry is a thread-safe storage for simulated endpoint load.
 type localRegistry struct {
@@ -109,6 +117,11 @@ func TestConcurrencyDetectorFactory(t *testing.T) {
 			name:       "invalid headroom",
 			configJSON: []byte(`{"headroom": -0.5}`),
 			wantError:  true,
+		},
+		{
+			name:       "valid hybrid mode",
+			configJSON: []byte(`{"concurrencyMode": "hybrid", "maxConcurrency": 10, "maxTokenConcurrency": 100}`),
+			wantError:  false,
 		},
 		{
 			name:       "invalid mode",
@@ -188,13 +201,20 @@ func TestDetector_Configuration(t *testing.T) {
 		driveLoad(ctx, reg, detector, endpointName, 1)
 
 		t.Run("fallback to clean endpoint", func(t *testing.T) {
-			cleanEndpoint := "clean-endpoint"
 			kept = detector.Filter(ctx, nil, []fwksched.Endpoint{
 				newStubSchedulingEndpoint(reg, endpointName),
 				newStubSchedulingEndpoint(reg, cleanEndpoint),
 			})
 			require.Len(t, kept, 1, "Filter should drop the overloaded endpoint")
-			require.Equal(t, cleanEndpoint, kept[0].GetMetadata().NamespacedName.Name)
+			require.Equal(t, cleanEndpoint, kept[0].GetMetadata().ID.Name)
+		})
+
+		t.Run("fail open when all endpoints overloaded", func(t *testing.T) {
+			kept = detector.Filter(ctx, nil, []fwksched.Endpoint{
+				newStubSchedulingEndpoint(reg, endpointName),
+			})
+			require.Len(t, kept, 1, "Filter should fail open and return all endpoints when all are overloaded")
+			require.Equal(t, endpointName, kept[0].GetMetadata().ID.Name)
 		})
 	})
 }
@@ -294,6 +314,55 @@ func TestDetector_Saturation(t *testing.T) {
 	}
 }
 
+func TestDetector_DispatchReservations(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	reg := newLocalRegistry()
+	endpoint := newFakeEndpoint(reg, "endpoint-a")
+
+	t.Run("request mode counts pending dispatches idempotently", func(t *testing.T) {
+		t.Parallel()
+		detector := newDetector("test", config{mode: modeRequests, maxConcurrency: 8}, logr.Discard())
+
+		for i := range 6 {
+			require.True(t, detector.ReserveDispatch(fmt.Sprintf("req-%d", i)))
+		}
+		require.False(t, detector.ReserveDispatch("req-0"), "duplicate reservation must be ignored")
+		require.InDelta(t, 0.75, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+
+		require.True(t, detector.ReleaseDispatch("req-0"))
+		require.False(t, detector.ReleaseDispatch("req-0"), "duplicate release must be ignored")
+		require.False(t, detector.ReleaseDispatch("unknown"), "unknown release must be ignored")
+		require.InDelta(t, 0.625, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+	})
+
+	t.Run("hybrid mode uses pending request saturation as a lower bound", func(t *testing.T) {
+		t.Parallel()
+		detector := newDetector("test", config{
+			mode:                modeHybrid,
+			maxConcurrency:      8,
+			maxTokenConcurrency: 80_000,
+		}, logr.Discard())
+
+		for i := range 6 {
+			detector.ReserveDispatch(fmt.Sprintf("hybrid-%d", i))
+		}
+		require.InDelta(t, 0.75, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+	})
+
+	t.Run("token mode is unchanged", func(t *testing.T) {
+		t.Parallel()
+		detector := newDetector("test", config{
+			mode:                modeTokens,
+			maxTokenConcurrency: 80_000,
+		}, logr.Discard())
+
+		detector.ReserveDispatch("token-only")
+		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+	})
+}
+
 // TestDetector_Lifecycle verifies the full state transition cycle.
 func TestDetector_Lifecycle(t *testing.T) {
 	t.Parallel()
@@ -313,7 +382,7 @@ func TestDetector_Lifecycle(t *testing.T) {
 
 	// 3. Decrement (Available)
 	targetEndpoint := newStubSchedulingEndpoint(reg, endpointName)
-	simulateResponseBody(ctx, reg, nil, &requestcontrol.Response{EndOfStream: true}, targetEndpoint.metadata)
+	simulateResponseBody(ctx, reg, nil, &fwkrh.Response{EndOfStream: true}, targetEndpoint.metadata)
 	require.InDelta(t, 0.0, detector.Saturation(ctx, candidates), 1e-6, "expected 0.0 after completion")
 
 	// 4. Increment again -> Delete -> Verify Reset
@@ -429,9 +498,12 @@ func TestDetector_TokenFilter(t *testing.T) {
 	reg := newLocalRegistry()
 	detector := newDetector("test-detector", config, logr.Discard())
 	endpointName := "token-filter-endpoint"
-	endpoints := []fwksched.Endpoint{newStubSchedulingEndpoint(reg, endpointName)}
+	endpoints := []fwksched.Endpoint{
+		newStubSchedulingEndpoint(reg, endpointName),
+		newStubSchedulingEndpoint(reg, cleanEndpoint),
+	}
 
-	// Drive 110 tokens (just below 120 burst limit) -> endpoint should pass filter.
+	// Drive 110 tokens (just below 120 burst limit) -> both endpoints should pass filter.
 	// 4 input -> 10 total tokens per request * 11 requests = 110 tokens.
 	reqs := make([]*fwksched.InferenceRequest, 0, 11)
 	for i := range 11 {
@@ -440,14 +512,135 @@ func TestDetector_TokenFilter(t *testing.T) {
 	driveTokenLoad(ctx, reg, detector, endpointName, reqs)
 
 	kept := detector.Filter(ctx, nil, endpoints)
-	require.Len(t, kept, 1, "endpoint should pass filter below burst limit")
+	require.Len(t, kept, 2, "endpoint should pass filter below burst limit")
 
-	// Add one more request to reach 120 tokens -> filtered out
+	// Add one more request to reach 120 tokens -> endpointName filtered out, cleanEndpoint kept.
 	driveTokenLoad(ctx, reg, detector, endpointName, []*fwksched.InferenceRequest{
 		makeTokenRequest("r12", 4),
 	})
 	kept = detector.Filter(ctx, nil, endpoints)
-	require.Len(t, kept, 0, "endpoint should be filtered at burst limit")
+	require.Len(t, kept, 1, "overloaded endpoint should be filtered at burst limit when clean endpoint available")
+	require.Equal(t, cleanEndpoint, kept[0].GetMetadata().ID.Name)
+
+	// When all endpoints are at burst limit -> fail open returns all endpoints.
+	kept = detector.Filter(ctx, nil, []fwksched.Endpoint{newStubSchedulingEndpoint(reg, endpointName)})
+	require.Len(t, kept, 1, "filter should fail open when all endpoints exceed burst limit")
+}
+
+// TestDetector_TokenFilterIncomingTokens verifies that the token limit applies to the endpoint's load
+// plus the uncached tokens the current request would add to it.
+func TestDetector_TokenFilterIncomingTokens(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	reg := newLocalRegistry()
+	// Burst limit = 100 * 1.2 = 120 tokens.
+	detector := newDetector("test-detector", config{mode: modeTokens, maxTokenConcurrency: 100, headroom: 0.2}, logr.Discard())
+	endpointName := "incoming-endpoint"
+	reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) { load.Tokens = 110 })
+	endpoint := newStubSchedulingEndpoint(reg, endpointName)
+	candidates := []fwksched.Endpoint{endpoint, newStubSchedulingEndpoint(reg, cleanEndpoint)}
+
+	endpoint.incomingTokens = 9
+	require.Len(t, detector.Filter(ctx, nil, candidates), 2, "projected load below the limit passes")
+
+	endpoint.incomingTokens = 10
+	require.Len(t, detector.Filter(ctx, nil, candidates), 2, "projected load equal to the limit passes")
+
+	endpoint.incomingTokens = 11
+	kept := detector.Filter(ctx, nil, candidates)
+	require.Len(t, kept, 1, "projected load above the limit is filtered")
+	require.Equal(t, cleanEndpoint, kept[0].GetMetadata().ID.Name)
+
+	untokenized := &fwksched.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{}}
+	require.Len(t, detector.Filter(ctx, untokenized, candidates), 1,
+		"the published cost is counted whether or not the prompt is tokenized")
+}
+
+// TestDetector_TokenFilterOversizedRequest verifies that a request larger than the token limit is
+// kept off loaded endpoints and still placed on an endpoint with no in-flight tokens.
+func TestDetector_TokenFilterOversizedRequest(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	for _, mode := range []concurrencyMode{modeTokens, modeHybrid} {
+		reg := newLocalRegistry()
+		detector := newDetector("test-detector",
+			config{mode: mode, maxConcurrency: 10, maxTokenConcurrency: 100, failClosed: true}, logr.Discard())
+		loadedName := "loaded-endpoint"
+		reg.update(fullEndpointName(loadedName), func(load *attrconcurrency.InFlightLoad) {
+			load.Requests = 1
+			load.Tokens = 1
+		})
+		loaded := newStubSchedulingEndpoint(reg, loadedName)
+		loaded.incomingTokens = 120
+		idle := newStubSchedulingEndpoint(reg, cleanEndpoint)
+		idle.incomingTokens = 120
+
+		kept := detector.Filter(ctx, nil, []fwksched.Endpoint{loaded, idle})
+		require.Len(t, kept, 1, "mode %s: only the idle endpoint takes a request above the limit", mode)
+		require.Equal(t, cleanEndpoint, kept[0].GetMetadata().ID.Name)
+
+		require.Empty(t, detector.Filter(ctx, nil, []fwksched.Endpoint{loaded}),
+			"mode %s: a loaded endpoint does not take a request above the limit", mode)
+	}
+}
+
+// TestDetector_HybridFilterIncomingTokens verifies that hybrid mode projects tokens and keeps the
+// request limit on current load.
+func TestDetector_HybridFilterIncomingTokens(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	reg := newLocalRegistry()
+	detector := newDetector("test-detector", config{mode: modeHybrid, maxConcurrency: 10, maxTokenConcurrency: 100}, logr.Discard())
+	endpointName := "hybrid-incoming-endpoint"
+	reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) {
+		load.Requests = 5
+		load.Tokens = 50
+	})
+	endpoint := newStubSchedulingEndpoint(reg, endpointName)
+	candidates := []fwksched.Endpoint{endpoint, newStubSchedulingEndpoint(reg, cleanEndpoint)}
+
+	endpoint.incomingTokens = 50
+	require.Len(t, detector.Filter(ctx, nil, candidates), 2, "tokens fill the limit exactly")
+
+	endpoint.incomingTokens = 51
+	require.Len(t, detector.Filter(ctx, nil, candidates), 1, "tokens exceed the limit")
+
+	endpoint.incomingTokens = 0
+	reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) { load.Requests = 10 })
+	require.Len(t, detector.Filter(ctx, nil, candidates), 1, "request limit reached")
+}
+
+// TestDetector_FilterFailClosed verifies that with FailOpen false the filter returns no endpoints
+// when every candidate is over its limit.
+func TestDetector_FilterFailClosed(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := buildConfig(&apiConfig{MaxConcurrency: ptr.To(int64(2)), FailOpen: ptr.To(false)})
+	require.NoError(t, err)
+	require.True(t, cfg.failClosed)
+
+	defaults, err := buildConfig(&apiConfig{})
+	require.NoError(t, err)
+	require.False(t, defaults.failClosed, "the filter fails open by default")
+
+	ctx := t.Context()
+	reg := newLocalRegistry()
+	detector := newDetector("test-detector", *cfg, logr.Discard())
+	endpointName := "busy-endpoint"
+	reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) { load.Requests = 2 })
+
+	kept := detector.Filter(ctx, nil, []fwksched.Endpoint{
+		newStubSchedulingEndpoint(reg, endpointName),
+		newStubSchedulingEndpoint(reg, cleanEndpoint),
+	})
+	require.Len(t, kept, 1, "a clean endpoint is still kept")
+	require.Equal(t, cleanEndpoint, kept[0].GetMetadata().ID.Name)
+
+	kept = detector.Filter(ctx, nil, []fwksched.Endpoint{newStubSchedulingEndpoint(reg, endpointName)})
+	require.Empty(t, kept, "no endpoint is returned when every candidate is over its limit")
 }
 
 // TestDetector_TokenLifecycle verifies token accounting.
@@ -466,7 +659,7 @@ func TestDetector_TokenLifecycle(t *testing.T) {
 	simulatePreRequest(ctx, reg, req1, makeSchedulingResult(reg, endpointName))
 	require.InDelta(t, 0.1, detector.Saturation(ctx, candidates), 1e-6)
 
-	eos := &requestcontrol.Response{EndOfStream: true}
+	eos := &fwkrh.Response{EndOfStream: true}
 	simulateResponseBody(ctx, reg, req1, eos, targetEndpoint.metadata)
 	require.InDelta(t, 0.0, detector.Saturation(ctx, candidates), 1e-6)
 }
@@ -490,48 +683,196 @@ func TestDetector_TokenDeleteEndpoint(t *testing.T) {
 	require.InDelta(t, 0.0, detector.Saturation(ctx, candidates), 1e-6, "expected clean state after DeleteEndpoint")
 }
 
-// TestDetector_ConcurrencyStress performs race condition check.
+// TestDetector_HybridSaturation verifies hybrid mode evaluates each endpoint as the more
+// saturated of its request and token dimensions and averages the result across endpoints.
+func TestDetector_HybridSaturation(t *testing.T) {
+	t.Parallel()
+
+	config := config{
+		mode:                modeHybrid,
+		maxConcurrency:      10,
+		maxTokenConcurrency: 100,
+	}
+
+	type endpointLoad struct {
+		requests int64
+		tokens   int64
+	}
+
+	tests := []struct {
+		name           string
+		endpoints      map[string]endpointLoad
+		wantSaturation float64
+	}{
+		{name: "empty", endpoints: map[string]endpointLoad{"endpoint-a": {0, 0}}, wantSaturation: 0.0},
+		// Single endpoint: saturation is the more saturated of its two dimensions.
+		{name: "tokens_dominate", endpoints: map[string]endpointLoad{"endpoint-a": {2, 80}}, wantSaturation: 0.8},   // max(0.2, 0.8)
+		{name: "requests_dominate", endpoints: map[string]endpointLoad{"endpoint-a": {9, 10}}, wantSaturation: 0.9}, // max(0.9, 0.1)
+		{name: "request_dimension_saturates_first", endpoints: map[string]endpointLoad{"endpoint-a": {10, 5}}, wantSaturation: 1.0},
+		{name: "token_dimension_saturates_first", endpoints: map[string]endpointLoad{"endpoint-a": {1, 100}}, wantSaturation: 1.0},
+		// Distinct endpoints saturated on different dimensions each report 1.0, so the pool
+		// averages to 1.0.
+		{
+			name:           "endpoints_saturated_on_different_dimensions",
+			endpoints:      map[string]endpointLoad{"endpoint-a": {10, 0}, "endpoint-b": {0, 100}},
+			wantSaturation: 1.0,
+		},
+		// One saturated endpoint and one idle endpoint average to the midpoint.
+		{
+			name:           "per_endpoint_average",
+			endpoints:      map[string]endpointLoad{"endpoint-a": {10, 0}, "endpoint-b": {0, 0}},
+			wantSaturation: 0.5, // mean(1.0, 0.0)
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newLocalRegistry()
+			ctx := context.Background()
+			detector := newDetector("test-detector", config, logr.Discard())
+
+			candidates := make([]datalayer.Endpoint, 0, len(tc.endpoints))
+			for name, l := range tc.endpoints {
+				reg.update(fullEndpointName(name), func(load *attrconcurrency.InFlightLoad) {
+					load.Requests = l.requests
+					load.Tokens = l.tokens
+				})
+				candidates = append(candidates, newFakeEndpoint(reg, name))
+			}
+
+			got := detector.Saturation(ctx, candidates)
+			require.InDelta(t, tc.wantSaturation, got, 1e-6, "hybrid saturation mismatch")
+		})
+	}
+}
+
+// TestDetector_HybridFilter verifies hybrid mode drops an endpoint when either dimension hits its limit,
+// and fails open when all endpoints hit their limits.
+func TestDetector_HybridFilter(t *testing.T) {
+	t.Parallel()
+
+	// headroom 0.0 -> limits are exactly maxConcurrency (10) and maxTokenConcurrency (100).
+	config := config{
+		mode:                modeHybrid,
+		maxConcurrency:      10,
+		maxTokenConcurrency: 100,
+	}
+	ctx := context.Background()
+
+	tests := []struct {
+		name     string
+		requests int64
+		tokens   int64
+		wantKept int
+	}{
+		{name: "below_both_limits", requests: 5, tokens: 50, wantKept: 2},
+		{name: "request_limit_reached", requests: 10, tokens: 50, wantKept: 1},
+		{name: "token_limit_reached", requests: 5, tokens: 100, wantKept: 1},
+		{name: "both_over", requests: 20, tokens: 200, wantKept: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newLocalRegistry()
+			detector := newDetector("test-detector", config, logr.Discard())
+			endpointName := "endpoint-a"
+			reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) {
+				load.Requests = tc.requests
+				load.Tokens = tc.tokens
+			})
+
+			kept := detector.Filter(ctx, nil, []fwksched.Endpoint{
+				newStubSchedulingEndpoint(reg, endpointName),
+				newStubSchedulingEndpoint(reg, cleanEndpoint),
+			})
+			require.Len(t, kept, tc.wantKept, "hybrid filter mismatch")
+		})
+	}
+
+	t.Run("all_over_fail_open", func(t *testing.T) {
+		t.Parallel()
+		reg := newLocalRegistry()
+		detector := newDetector("test-detector", config, logr.Discard())
+		endpointA := "endpoint-a"
+		endpointB := "endpoint-b"
+		reg.update(fullEndpointName(endpointA), func(load *attrconcurrency.InFlightLoad) {
+			load.Requests = 10
+			load.Tokens = 50
+		})
+		reg.update(fullEndpointName(endpointB), func(load *attrconcurrency.InFlightLoad) {
+			load.Requests = 5
+			load.Tokens = 100
+		})
+
+		kept := detector.Filter(ctx, nil, []fwksched.Endpoint{
+			newStubSchedulingEndpoint(reg, endpointA),
+			newStubSchedulingEndpoint(reg, endpointB),
+		})
+		require.Len(t, kept, 2, "hybrid filter should fail open when all endpoints exceed limits")
+	})
+}
+
+// TestDetector_ConcurrencyStress races ReserveDispatch and ReleaseDispatch for
+// the same request IDs across goroutines while other goroutines read Saturation.
+// Each ID must be reserved and released exactly once, and pendingDispatches must
+// stay consistent with the reservation set.
 func TestDetector_ConcurrencyStress(t *testing.T) {
 	t.Parallel()
 
-	reg := newLocalRegistry()
-	ctx := context.Background()
-	endpointName := "stress-endpoint"
-	fullID := fullEndpointName(endpointName)
+	const (
+		numIDs      = 200
+		contenders  = 8 // goroutines racing for each ID
+		readers     = 4
+		readsPerRun = 500
+	)
+	ctx := t.Context()
+	detector := newDetector("stress", config{mode: modeRequests, maxConcurrency: numIDs}, logr.Discard())
+	endpoints := []datalayer.Endpoint{newFakeEndpoint(newLocalRegistry(), "stress-endpoint")}
+	id := func(i int) string { return fmt.Sprintf("req-%d", i) }
 
-	warmUpRes := makeSchedulingResult(reg, endpointName)
-	warmUpEndpoint := newStubSchedulingEndpoint(reg, endpointName)
-	simulatePreRequest(ctx, reg, nil, warmUpRes)
-	simulateResponseBody(ctx, reg, nil, &requestcontrol.Response{EndOfStream: true}, warmUpEndpoint.metadata)
-
-	const numGoroutines = 50
-	const opsPerRoutine = 1000
-
-	var wg sync.WaitGroup
-	wg.Add(numGoroutines * 2)
-
-	for range numGoroutines {
-		go func() {
-			defer wg.Done()
-			res := makeSchedulingResult(reg, endpointName)
-			for range opsPerRoutine {
-				simulatePreRequest(ctx, reg, nil, res)
-			}
-		}()
+	// race runs op for every ID on each contender while readers call Saturation,
+	// and returns how many op calls reported success.
+	race := func(op func(string) bool, ids func(int) bool) (succeeded int64, outOfRange bool) {
+		var wins atomic.Int64
+		var badRead atomic.Bool
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range contenders {
+			wg.Go(func() {
+				<-start
+				for i := range numIDs {
+					if ids(i) && op(id(i)) {
+						wins.Add(1)
+					}
+				}
+			})
+		}
+		for range readers {
+			wg.Go(func() {
+				<-start
+				for range readsPerRun {
+					if s := detector.Saturation(ctx, endpoints); s < 0 || s > 1 {
+						badRead.Store(true)
+					}
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		return wins.Load(), badRead.Load()
 	}
 
-	for range numGoroutines {
-		go func() {
-			defer wg.Done()
-			targetEndpoint := newStubSchedulingEndpoint(reg, endpointName)
-			for range opsPerRoutine {
-				simulateResponseBody(ctx, reg, nil, &requestcontrol.Response{EndOfStream: true}, targetEndpoint.metadata)
-			}
-		}()
-	}
+	reserved, outOfRange := race(detector.ReserveDispatch, func(int) bool { return true })
+	require.Equal(t, int64(numIDs), reserved, "each ID must be reserved exactly once")
+	require.False(t, outOfRange, "Saturation left [0, 1] during reservations")
+	require.InDelta(t, 1.0, detector.Saturation(ctx, endpoints), 1e-9)
 
-	wg.Wait()
-	require.Equal(t, int64(0), reg.get(fullID).Requests)
+	released, outOfRange := race(detector.ReleaseDispatch, func(i int) bool { return i%2 == 0 })
+	require.Equal(t, int64(numIDs/2), released, "each ID must be released exactly once")
+	require.False(t, outOfRange, "Saturation left [0, 1] during releases")
+	require.InDelta(t, 0.5, detector.Saturation(ctx, endpoints), 1e-9)
 }
 
 // TestDetector_NilMetadataEndpoint verifies that endpoints with nil metadata
@@ -565,25 +906,25 @@ func TestDetector_NilMetadataEndpoint(t *testing.T) {
 // --- Test Helpers & Mocks ---
 
 func simulatePreRequest(_ context.Context, reg *localRegistry, req *fwksched.InferenceRequest, result *fwksched.SchedulingResult) {
-	endpointName := result.ProfileResults[result.PrimaryProfileName].TargetEndpoints[0].GetMetadata().NamespacedName.Name
+	endpointName := result.ProfileResults[result.PrimaryProfileName].TargetEndpoints[0].GetMetadata().ID.Name
 	id := fullEndpointName(endpointName)
 	reg.update(id, func(load *attrconcurrency.InFlightLoad) {
 		load.Requests++
 		if req != nil {
-			load.Tokens += inflightload.NewSimpleTokenEstimator().Estimate(req)
+			load.Tokens += simulatedTokenLoad(req)
 		}
 	})
 }
 
-func simulateResponseBody(_ context.Context, reg *localRegistry, req *fwksched.InferenceRequest, resp *requestcontrol.Response, metadata *datalayer.EndpointMetadata) {
+func simulateResponseBody(_ context.Context, reg *localRegistry, req *fwksched.InferenceRequest, resp *fwkrh.Response, metadata *datalayer.EndpointMetadata) {
 	if metadata == nil || resp == nil || !resp.EndOfStream {
 		return
 	}
-	id := metadata.NamespacedName.String()
+	id := metadata.ID.String()
 	reg.update(id, func(load *attrconcurrency.InFlightLoad) {
 		load.Requests--
 		if req != nil {
-			load.Tokens -= inflightload.NewSimpleTokenEstimator().Estimate(req)
+			load.Tokens -= simulatedTokenLoad(req)
 		}
 	})
 }
@@ -602,9 +943,8 @@ func driveLoad(_ context.Context, reg *localRegistry, _ *detector, endpointName 
 func driveTokenLoad(_ context.Context, reg *localRegistry, _ *detector, endpointName string, requests []*fwksched.InferenceRequest) {
 	id := fullEndpointName(endpointName)
 	var total int64
-	estimator := inflightload.NewSimpleTokenEstimator()
 	for _, r := range requests {
-		total += estimator.Estimate(r)
+		total += simulatedTokenLoad(r)
 	}
 	reg.update(id, func(load *attrconcurrency.InFlightLoad) {
 		load.Tokens += total
@@ -642,20 +982,22 @@ func (e *liveEndpoint) UpdateMetrics(*datalayer.Metrics)             {}
 func (e *liveEndpoint) String() string                               { return e.id }
 
 // liveEndpoint also implements AttributeMap.
-func (e *liveEndpoint) Get(key string) (datalayer.Cloneable, bool) {
-	if key == attrconcurrency.InFlightLoadDataKey.String() {
+func (e *liveEndpoint) Get(key fwkplugin.DataKey) (datalayer.Cloneable, bool) {
+	if key == attrconcurrency.InFlightLoadDataKey {
 		return e.reg.get(e.id), true
 	}
 	return nil, false
 }
-func (e *liveEndpoint) Put(string, datalayer.Cloneable) {}
-func (e *liveEndpoint) Keys() []string                  { return []string{attrconcurrency.InFlightLoadDataKey.String()} }
-func (e *liveEndpoint) Clone() datalayer.AttributeMap   { return e }
+func (e *liveEndpoint) Put(fwkplugin.DataKey, datalayer.Cloneable) {}
+func (e *liveEndpoint) Keys() []fwkplugin.DataKey {
+	return []fwkplugin.DataKey{attrconcurrency.InFlightLoadDataKey}
+}
+func (e *liveEndpoint) Clone() datalayer.AttributeMap { return e }
 
 func newFakeEndpoint(reg *localRegistry, name string) datalayer.Endpoint {
 	id := fullEndpointName(name)
 	return &liveEndpoint{
-		metadata: &datalayer.EndpointMetadata{NamespacedName: types.NamespacedName{Name: name, Namespace: "default"}},
+		metadata: &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: name, Namespace: "default"}},
 		reg:      reg,
 		id:       id,
 	}
@@ -667,37 +1009,56 @@ type liveSchedulingEndpoint struct {
 	metadata *datalayer.EndpointMetadata
 	reg      *localRegistry
 	id       string
+	// incomingTokens is the uncached-token cost the current request would add to this endpoint.
+	incomingTokens int64
 }
 
 func newStubSchedulingEndpoint(reg *localRegistry, name string) *liveSchedulingEndpoint {
 	return &liveSchedulingEndpoint{
-		metadata: &datalayer.EndpointMetadata{NamespacedName: types.NamespacedName{Name: name, Namespace: "default"}},
+		metadata: &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: name, Namespace: "default"}},
 		reg:      reg,
 		id:       fullEndpointName(name),
 	}
 }
 
 func (f *liveSchedulingEndpoint) GetMetadata() *datalayer.EndpointMetadata { return f.metadata }
-func (f *liveSchedulingEndpoint) Get(key string) (datalayer.Cloneable, bool) {
-	if key == attrconcurrency.InFlightLoadDataKey.String() {
+func (f *liveSchedulingEndpoint) Get(key fwkplugin.DataKey) (datalayer.Cloneable, bool) {
+	switch key {
+	case attrconcurrency.InFlightLoadDataKey:
 		return f.reg.get(f.id), true
+	case attrconcurrency.UncachedRequestTokensDataKey:
+		return &attrconcurrency.UncachedRequestTokens{Tokens: f.incomingTokens}, true
 	}
 	return nil, false
 }
-func (f *liveSchedulingEndpoint) Put(string, datalayer.Cloneable) {}
-func (f *liveSchedulingEndpoint) Keys() []string {
-	return []string{attrconcurrency.InFlightLoadDataKey.String()}
+func (f *liveSchedulingEndpoint) Put(fwkplugin.DataKey, datalayer.Cloneable) {}
+func (f *liveSchedulingEndpoint) Keys() []fwkplugin.DataKey {
+	return []fwkplugin.DataKey{attrconcurrency.InFlightLoadDataKey, attrconcurrency.UncachedRequestTokensDataKey}
 }
 func (f *liveSchedulingEndpoint) String() string                { return f.id }
 func (f *liveSchedulingEndpoint) Clone() datalayer.AttributeMap { return f }
 
+// simulatedTokenLoad models the per-request token contribution these saturation
+// tests rely on: input tokens plus a fixed 3:2 output allowance (1 input -> 3
+// total, 4 input -> 10 total). It is deliberately local so the saturation math
+// stays independent of the production in-flight token estimator's policy, which
+// derives output tokens from the outlen-bucket attribute rather than a fixed ratio.
+func simulatedTokenLoad(req *fwksched.InferenceRequest) int64 {
+	if req == nil || req.Body == nil || req.Body.TokenizedRequest == nil {
+		return 0
+	}
+	input := int64(req.Body.TokenizedRequest.TokenCount())
+	// round(input * 1.5) via integer half-up, matching the numbers these tests assert.
+	return input + (input*3+1)/2
+}
+
 // makeTokenRequest builds a request with inputTokens tokenized input tokens.
-// The estimator then derives total tokens as inputTokens * (1 + OutputRatio).
+// simulatedTokenLoad then derives total tokens as inputTokens + round(inputTokens * 1.5).
 func makeTokenRequest(requestID string, inputTokens int) *fwksched.InferenceRequest {
 	return &fwksched.InferenceRequest{
 		RequestID: requestID,
-		Body: &fwkrh.InferenceRequestBody{
-			TokenizedPrompt: &fwkrh.TokenizedPrompt{PerPromptTokens: [][]uint32{make([]uint32, inputTokens)}},
+		Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, inputTokens)}}},
 		},
 	}
 }
@@ -706,16 +1067,16 @@ func makeTokenRequest(requestID string, inputTokens int) *fwksched.InferenceRequ
 // has not been populated yet.
 type nilMetadataEndpoint struct{}
 
-func (e *nilMetadataEndpoint) GetMetadata() *datalayer.EndpointMetadata     { return nil }
-func (e *nilMetadataEndpoint) UpdateMetadata(m *datalayer.EndpointMetadata) {}
-func (e *nilMetadataEndpoint) GetAttributes() datalayer.AttributeMap        { return e }
-func (e *nilMetadataEndpoint) GetMetrics() *datalayer.Metrics               { return nil }
-func (e *nilMetadataEndpoint) UpdateMetrics(*datalayer.Metrics)             {}
-func (e *nilMetadataEndpoint) String() string                               { return "nil-metadata" }
-func (e *nilMetadataEndpoint) Get(string) (datalayer.Cloneable, bool)       { return nil, false }
-func (e *nilMetadataEndpoint) Put(string, datalayer.Cloneable)              {}
-func (e *nilMetadataEndpoint) Keys() []string                               { return nil }
-func (e *nilMetadataEndpoint) Clone() datalayer.AttributeMap                { return e }
+func (e *nilMetadataEndpoint) GetMetadata() *datalayer.EndpointMetadata          { return nil }
+func (e *nilMetadataEndpoint) UpdateMetadata(m *datalayer.EndpointMetadata)      {}
+func (e *nilMetadataEndpoint) GetAttributes() datalayer.AttributeMap             { return e }
+func (e *nilMetadataEndpoint) GetMetrics() *datalayer.Metrics                    { return nil }
+func (e *nilMetadataEndpoint) UpdateMetrics(*datalayer.Metrics)                  {}
+func (e *nilMetadataEndpoint) String() string                                    { return "nil-metadata" }
+func (e *nilMetadataEndpoint) Get(fwkplugin.DataKey) (datalayer.Cloneable, bool) { return nil, false }
+func (e *nilMetadataEndpoint) Put(fwkplugin.DataKey, datalayer.Cloneable)        {}
+func (e *nilMetadataEndpoint) Keys() []fwkplugin.DataKey                         { return nil }
+func (e *nilMetadataEndpoint) Clone() datalayer.AttributeMap                     { return e }
 
 func TestDetector_NilEndpointInList(t *testing.T) {
 	t.Parallel()
@@ -731,4 +1092,296 @@ func TestDetector_NilEndpointInList(t *testing.T) {
 		filtered := d.Filter(t.Context(), nil, []fwksched.Endpoint{nil})
 		require.Empty(t, filtered, "nil endpoint should be skipped by filter")
 	})
+}
+
+// TestDetector_EndpointOverrides covers per-endpoint capacities selected by pod labels: config
+// validation, selector precedence, and their effect on saturation and filtering.
+func TestDetector_EndpointOverrides(t *testing.T) {
+	t.Parallel()
+
+	t.Run("config validation", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			params  string
+			wantErr string
+		}{
+			{
+				name:   "matchLabels with both limits",
+				params: `{"endpointOverrides":[{"matchLabels":{"gpu":"big"},"maxConcurrency":30,"maxTokenConcurrency":3000}]}`,
+			},
+			{
+				name:   "matchExpressions with one limit",
+				params: `{"endpointOverrides":[{"matchExpressions":[{"key":"gpu","operator":"In","values":["big","huge"]}],"maxConcurrency":30}]}`,
+			},
+			{
+				name:    "selector required",
+				params:  `{"endpointOverrides":[{"maxConcurrency":30}]}`,
+				wantErr: "matchLabels or matchExpressions is required",
+			},
+			{
+				name:    "limit required",
+				params:  `{"endpointOverrides":[{"matchLabels":{"gpu":"big"}}]}`,
+				wantErr: "maxConcurrency or maxTokenConcurrency is required",
+			},
+			{
+				name:    "non-positive limit",
+				params:  `{"endpointOverrides":[{"matchLabels":{"gpu":"big"},"maxConcurrency":0}]}`,
+				wantErr: "maxConcurrency must be strictly positive",
+			},
+			{
+				name:    "non-positive token limit",
+				params:  `{"endpointOverrides":[{"matchLabels":{"gpu":"big"},"maxTokenConcurrency":0}]}`,
+				wantErr: "maxTokenConcurrency must be strictly positive",
+			},
+			{
+				name:    "token limit only in requests mode",
+				params:  `{"endpointOverrides":[{"matchLabels":{"gpu":"big"},"maxTokenConcurrency":3000}]}`,
+				wantErr: `maxTokenConcurrency has no effect in "requests" mode`,
+			},
+			{
+				name:    "request limit only in tokens mode",
+				params:  `{"concurrencyMode":"tokens","endpointOverrides":[{"matchLabels":{"gpu":"big"},"maxConcurrency":30}]}`,
+				wantErr: `maxConcurrency has no effect in "tokens" mode`,
+			},
+			{
+				name:   "one limit in hybrid mode",
+				params: `{"concurrencyMode":"hybrid","endpointOverrides":[{"matchLabels":{"gpu":"big"},"maxTokenConcurrency":3000}]}`,
+			},
+			{
+				name:    "invalid expression operator",
+				params:  `{"endpointOverrides":[{"matchExpressions":[{"key":"gpu","operator":"Near","values":["big"]}],"maxConcurrency":30}]}`,
+				wantErr: "invalid selector",
+			},
+			{
+				name:    "unknown field",
+				params:  `{"endpointOverrides":[{"matchLabels":{"gpu":"big"},"maxRequests":30}]}`,
+				wantErr: "unknown field",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				handle := fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName { return nil })
+				_, err := ConcurrencyDetectorFactory("test", fwkplugin.StrictDecoder([]byte(tc.params)), handle)
+				if tc.wantErr == "" {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorContains(t, err, tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("unset limit keeps the pool value", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := buildConfig(&apiConfig{
+			MaxConcurrency:      ptr.To[int64](10),
+			MaxTokenConcurrency: ptr.To[int64](1000),
+			EndpointOverrides: []apiEndpointOverride{{
+				LabelSelector:  metav1.LabelSelector{MatchLabels: map[string]string{"gpu": "big"}},
+				MaxConcurrency: ptr.To[int64](30),
+			}},
+		})
+		require.NoError(t, err)
+		require.Len(t, cfg.endpointOverrides, 1)
+		require.EqualValues(t, 30, cfg.endpointOverrides[0].maxConcurrency)
+		require.EqualValues(t, 1000, cfg.endpointOverrides[0].maxTokenConcurrency)
+	})
+
+	// Two hardware classes: "big" endpoints take 30 requests, every other endpoint takes 10.
+	cfg, err := buildConfig(&apiConfig{
+		MaxConcurrency:      ptr.To[int64](10),
+		MaxTokenConcurrency: ptr.To[int64](1000),
+		EndpointOverrides: []apiEndpointOverride{
+			{
+				LabelSelector:       metav1.LabelSelector{MatchLabels: map[string]string{"gpu": "big"}},
+				MaxConcurrency:      ptr.To[int64](30),
+				MaxTokenConcurrency: ptr.To[int64](3000),
+			},
+			// Also matches "big" endpoints; never selected because the first match applies.
+			{
+				LabelSelector:  metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "gpu", Operator: metav1.LabelSelectorOpExists}}},
+				MaxConcurrency: ptr.To[int64](1),
+			},
+		},
+	})
+	require.NoError(t, err)
+	bigLabels := map[string]string{"gpu": "big"}
+
+	t.Run("saturation sums per-endpoint capacity", func(t *testing.T) {
+		t.Parallel()
+		reg := newLocalRegistry()
+		ctx := t.Context()
+		d := newDetector("overrides", *cfg, logr.Discard())
+		small := newFakeEndpoint(reg, "small")
+		big := newFakeEndpoint(reg, "big")
+		big.GetMetadata().Labels = bigLabels
+
+		driveLoad(ctx, reg, d, "small", 5)
+		driveLoad(ctx, reg, d, "big", 15)
+		// 20 in flight over a capacity of 10 + 30.
+		require.InDelta(t, 0.5, d.Saturation(ctx, []datalayer.Endpoint{small, big}), 1e-9)
+
+		// Without the override the pool reads as 20 / 20.
+		plain := newDetector("plain", config{mode: modeRequests, maxConcurrency: 10, maxTokenConcurrency: 1000}, logr.Discard())
+		require.InDelta(t, 1.0, plain.Saturation(ctx, []datalayer.Endpoint{small, big}), 1e-9)
+	})
+
+	t.Run("hybrid saturation uses per-endpoint ratios", func(t *testing.T) {
+		t.Parallel()
+		hybrid := *cfg
+		hybrid.mode = modeHybrid
+		// Hybrid is the larger of the per-endpoint average and the aggregate ratio. With
+		// capacities 10 and 30 the two differ, and each case lets a different term win.
+		for _, tc := range []struct {
+			name       string
+			small, big int
+			want       float64
+		}{
+			// Average (1.0 + 0) / 2 = 0.5; aggregate 10 / 40 = 0.25.
+			{name: "small endpoint full", small: 10, big: 0, want: 0.5},
+			// Average (0 + 1.0) / 2 = 0.5; aggregate 30 / 40 = 0.75.
+			{name: "big endpoint full", small: 0, big: 30, want: 0.75},
+			// Average (0.5 + 0.5) / 2 = 0.5; aggregate 20 / 40 = 0.5.
+			{name: "both half full", small: 5, big: 15, want: 0.5},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				reg := newLocalRegistry()
+				ctx := t.Context()
+				d := newDetector("overrides-hybrid", hybrid, logr.Discard())
+				small := newFakeEndpoint(reg, "small")
+				big := newFakeEndpoint(reg, "big")
+				big.GetMetadata().Labels = bigLabels
+
+				driveLoad(ctx, reg, d, "small", tc.small)
+				driveLoad(ctx, reg, d, "big", tc.big)
+				require.InDelta(t, tc.want, d.Saturation(ctx, []datalayer.Endpoint{small, big}), 1e-9)
+			})
+		}
+	})
+
+	t.Run("hybrid saturation includes the aggregate token ratio", func(t *testing.T) {
+		t.Parallel()
+		reg := newLocalRegistry()
+		ctx := t.Context()
+		hybrid := *cfg
+		hybrid.mode = modeHybrid
+		d := newDetector("overrides-hybrid-tokens", hybrid, logr.Discard())
+		small := newFakeEndpoint(reg, "small")
+		big := newFakeEndpoint(reg, "big")
+		big.GetMetadata().Labels = bigLabels
+
+		// Three requests of 400 input tokens load 1000 tokens each: the big endpoint is
+		// full on tokens (3000 / 3000) and nearly idle on requests (3 / 30). The
+		// per-endpoint average is (0 + 1.0) / 2 = 0.5, the aggregate request ratio is
+		// 3 / 40, and the aggregate token ratio is 3000 / 4000.
+		reqs := make([]*fwksched.InferenceRequest, 3)
+		for i := range reqs {
+			reqs[i] = makeTokenRequest(fmt.Sprintf("t-%d", i), 400)
+		}
+		driveTokenLoad(ctx, reg, d, "big", reqs)
+		require.InDelta(t, 0.75, d.Saturation(ctx, []datalayer.Endpoint{small, big}), 1e-9)
+	})
+
+	t.Run("filter applies the matched limit", func(t *testing.T) {
+		t.Parallel()
+		reg := newLocalRegistry()
+		ctx := t.Context()
+		d := newDetector("overrides-filter", *cfg, logr.Discard())
+		small := newStubSchedulingEndpoint(reg, "small")
+		big := newStubSchedulingEndpoint(reg, "big")
+		big.metadata.Labels = bigLabels
+
+		driveLoad(ctx, reg, d, "small", 10)
+		driveLoad(ctx, reg, d, "big", 10)
+		kept := d.Filter(ctx, nil, []fwksched.Endpoint{small, big})
+		require.Len(t, kept, 1, "the small endpoint is at its limit, the big one has room")
+		require.Equal(t, "big", kept[0].GetMetadata().ID.Name)
+
+		driveLoad(ctx, reg, d, "big", 20)
+		kept = d.Filter(ctx, nil, []fwksched.Endpoint{small, big})
+		require.Len(t, kept, 2, "both at their limits: fail open returns every endpoint")
+	})
+
+	t.Run("token filter applies the matched limit", func(t *testing.T) {
+		t.Parallel()
+		reg := newLocalRegistry()
+		ctx := t.Context()
+		tokens := *cfg
+		tokens.mode = modeTokens
+		d := newDetector("overrides-tokens", tokens, logr.Discard())
+		small := newStubSchedulingEndpoint(reg, "small")
+		big := newStubSchedulingEndpoint(reg, "big")
+		big.metadata.Labels = bigLabels
+		// 1 input token loads 3 tokens, so 500 requests put 1500 tokens on each endpoint.
+		reqs := make([]*fwksched.InferenceRequest, 500)
+		for i := range reqs {
+			reqs[i] = makeTokenRequest(fmt.Sprintf("r-%d", i), 1)
+		}
+		driveTokenLoad(ctx, reg, d, "small", reqs)
+		driveTokenLoad(ctx, reg, d, "big", reqs)
+
+		kept := d.Filter(ctx, nil, []fwksched.Endpoint{small, big})
+		require.Len(t, kept, 1, "1500 tokens exceed the 1000 pool limit but fit the 3000 override")
+		require.Equal(t, "big", kept[0].GetMetadata().ID.Name)
+	})
+
+	t.Run("nil metadata uses the pool value", func(t *testing.T) {
+		t.Parallel()
+		d := newDetector("overrides-nil", *cfg, logr.Discard())
+		req, tok := d.capacityFor(nil)
+		require.EqualValues(t, 10, req)
+		require.EqualValues(t, 1000, tok)
+	})
+
+	t.Run("capacity gauge reports the evaluated sum per stage", func(t *testing.T) {
+		t.Parallel()
+		eppmetrics.Register()
+		reg := newLocalRegistry()
+		// A unique detector name isolates this test's gauge series from parallel tests.
+		const detectorName = "overrides-capacity-gauge"
+		d := newDetector(detectorName, *cfg, logr.Discard())
+		small := newFakeEndpoint(reg, "small")
+		big := newFakeEndpoint(reg, "big")
+		big.GetMetadata().Labels = bigLabels
+
+		d.Saturation(flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStageDecode), []datalayer.Endpoint{small, big})
+		require.Equal(t, 40.0, capacityGaugeValue(t, detectorName, flowcontrol.SaturationStageDecode, "requests"))
+		require.Equal(t, -1.0, capacityGaugeValue(t, detectorName, flowcontrol.SaturationStageDecode, "tokens"),
+			"requests mode does not export the token unit")
+
+		d.Saturation(t.Context(), nil)
+		require.Equal(t, 0.0, capacityGaugeValue(t, detectorName, "", "requests"), "an empty pool reports zero capacity")
+
+		hybrid := *cfg
+		hybrid.mode = modeHybrid
+		hd := newDetector(detectorName+"-hybrid", hybrid, logr.Discard())
+		hd.Saturation(flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStageDecode), []datalayer.Endpoint{small, big})
+		require.Equal(t, 40.0, capacityGaugeValue(t, detectorName+"-hybrid", flowcontrol.SaturationStageDecode, "requests"))
+		require.Equal(t, 4000.0, capacityGaugeValue(t, detectorName+"-hybrid", flowcontrol.SaturationStageDecode, "tokens"))
+	})
+}
+
+// capacityGaugeValue reads the llm_d_epp_flow_control_detector_capacity series for the given
+// detector, stage and unit. It returns -1 when the series is absent.
+func capacityGaugeValue(t *testing.T, detectorName, stage, unit string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != "llm_d_epp_flow_control_detector_capacity" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			got := map[string]string{}
+			for _, l := range m.GetLabel() {
+				got[l.GetName()] = l.GetValue()
+			}
+			if got["detector"] == detectorName && got["stage"] == stage && got["unit"] == unit {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1 // Series absent.
 }

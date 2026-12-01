@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,19 +20,21 @@ package loader
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/go-logr/logr"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/apimachinery/pkg/util/sets"
 
-	configapi "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	configapiv1alpha1 "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
@@ -43,30 +46,19 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/util"
 )
 
 var (
-	scheme                       = runtime.NewScheme()
-	registeredFeatureGatesMu     sync.RWMutex
-	registeredFeatureGates       = make(map[string]bool)
-	deprecatedSchemeGroupVersion = schema.GroupVersion{Group: "inference.networking.x-k8s.io", Version: "v1alpha1"} // TODO: deprecated should be clean up
+	scheme                   = runtime.NewScheme()
+	registeredFeatureGatesMu sync.RWMutex
+	registeredFeatureGates   = make(map[string]bool)
 )
 
 func init() {
-	// Support deprecated pseudo config CRD
-	var builder runtime.SchemeBuilder
-	(&builder).Register(func(scheme *runtime.Scheme) error {
-		scheme.AddKnownTypes(deprecatedSchemeGroupVersion,
-			&configapi.EndpointPickerConfig{},
-		)
-		// AddToGroupVersion allows the serialization of client types like ListOptions.
-		v1.AddToGroupVersion(scheme, deprecatedSchemeGroupVersion)
-		return nil
-	})
-
-	utilruntime.Must(configapi.Install(scheme))
-	utilruntime.Must((&builder).AddToScheme(scheme))
-
+	utilruntime.Must(configapiv1.Install(scheme))
+	// TODO: remove together with the v1alpha1 types.
+	utilruntime.Must(configapiv1alpha1.Install(scheme))
 }
 
 // RegisterFeatureGate registers a feature gate name for validation purposes.
@@ -78,46 +70,13 @@ func RegisterFeatureGate(gate string, isEnabledByDefault bool) {
 
 // LoadRawConfig parses the raw configuration bytes, applies initial defaults, and extracts feature gates.
 // It does not instantiate plugins.
-func LoadRawConfig(configBytes []byte, logger logr.Logger) (*configapi.EndpointPickerConfig, map[string]bool, error) {
-	var rawConfig *configapi.EndpointPickerConfig
+func LoadRawConfig(configBytes []byte, logger logr.Logger, extraGates ...string) (*configapiv1.EndpointPickerConfig, map[string]bool, error) {
+	var rawConfig *configapiv1.EndpointPickerConfig
 	var err error
 	if len(configBytes) != 0 {
-		rawConfig, err = decodeRawConfig(configBytes)
+		rawConfig, err = decodeRawConfig(logger, configBytes)
 		if err != nil {
 			return nil, nil, err
-		}
-
-		if rawConfig.GroupVersionKind().GroupVersion() == deprecatedSchemeGroupVersion {
-			logger.Info("DEPRECATION: apiVersion inference.networking.x-k8s.io/v1alpha1/EndpointPickerConfig is deprecated",
-				"replacement", "llm-d.ai/v1alpha1/EndpointPickerConfig")
-		}
-
-		//nolint:staticcheck // SA1019: rawConfig.SaturationDetector is deprecated: use flowControl.saturationDetector instead.
-		// If both are set, the new field is used. Tracked in https://github.com/llm-d/llm-d-router/issues/1308 (staticcheck)
-		if rawConfig.SaturationDetector != nil {
-			logger.Info("DEPRECATION: top-level saturationDetector is deprecated, use flowControl.saturationDetector instead. If both are set, the new field is used.")
-			if rawConfig.FlowControl == nil {
-				rawConfig.FlowControl = &configapi.FlowControlConfig{}
-			}
-			if rawConfig.FlowControl.SaturationDetector == nil {
-				//nolint:staticcheck // SA1019: rawConfig.SaturationDetector is deprecated: use flowControl.saturationDetector instead.
-				// If both are set, the new field is used. Tracked in https://github.com/llm-d/llm-d-router/issues/1308 (staticcheck)
-				rawConfig.FlowControl.SaturationDetector = rawConfig.SaturationDetector
-			}
-		}
-
-		//nolint:staticcheck // SA1019: rawConfig.Parser is deprecated: use requestHandler.parsers instead.
-		// If both are set, the new field is used. Tracked in https://github.com/llm-d/llm-d-router/issues/1308 (staticcheck)
-		if rawConfig.Parser != nil {
-			logger.Info("DEPRECATION: top-level parser is deprecated, use requestHandler.parsers instead. If both are set, the new field is used.")
-			if rawConfig.RequestHandler == nil {
-				rawConfig.RequestHandler = &configapi.RequestHandlerConfig{}
-			}
-			if len(rawConfig.RequestHandler.Parsers) == 0 {
-				//nolint:staticcheck // SA1019: rawConfig.Parser is deprecated: use requestHandler.parsers instead.
-				// If both are set, the new field is used. Tracked in https://github.com/llm-d/llm-d-router/issues/1308 (staticcheck)
-				rawConfig.RequestHandler.Parsers = []configapi.ParserConfig{*rawConfig.Parser}
-			}
 		}
 
 		logger.Info("Loaded raw configuration", "config", rawConfig.String())
@@ -128,6 +87,16 @@ func LoadRawConfig(configBytes []byte, logger logr.Logger) (*configapi.EndpointP
 	}
 
 	applyStaticDefaults(rawConfig)
+
+	// Appended after the config's own entries because loadFeatureConfig is last-wins,
+	// so flag-supplied gates override file-supplied ones. This mutates rawConfig rather
+	// than only the returned map: InstantiateAndConfigure and validateConfig each
+	// re-derive gates from rawConfig.FeatureGates, and applying a gate to only one of
+	// the three leaves the EPP inconsistent.
+	if len(extraGates) > 0 {
+		rawConfig.FeatureGates = append(rawConfig.FeatureGates, extraGates...)
+		logger.Info("Applied feature gates from flags", "gates", extraGates)
+	}
 
 	// We validate gates early because they might dictate downstream loading logic.
 	if err := validateFeatureGates(rawConfig.FeatureGates); err != nil {
@@ -145,12 +114,15 @@ func LoadRawConfig(configBytes []byte, logger logr.Logger) (*configapi.EndpointP
 // InstantiateAndConfigure performs the heavy lifting of plugin instantiation, system architecture injection, and
 // scheduler construction.
 func InstantiateAndConfigure(
-	rawConfig *configapi.EndpointPickerConfig,
+	rawConfig *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	logger logr.Logger,
 ) (*config.Config, error) {
+	if err := validatePlugins(rawConfig.Plugins); err != nil {
+		return nil, fmt.Errorf("configuration validation failed: %w", err)
+	}
 
-	if err := instantiatePlugins(rawConfig.Plugins, handle); err != nil {
+	if err := instantiatePlugins(rawConfig.Plugins, handle, logger); err != nil {
 		return nil, fmt.Errorf("plugin instantiation failed: %w", err)
 	}
 
@@ -168,17 +140,17 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("scheduler config build failed: %w", err)
 	}
 
-	featureGates, err := loadFeatureConfig(rawConfig.FeatureGates)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load feature gates: %w", err)
-	}
-
 	dataConfig, err := buildDataLayerConfig(rawConfig.DataLayer, handle)
 	if err != nil {
 		return nil, fmt.Errorf("data layer config build failed: %w", err)
 	}
 	if len(dataConfig.Sources) == 0 {
 		logger.Info("No data sources configured; metrics collection is disabled")
+	}
+
+	featureGates, err := loadFeatureConfig(rawConfig.FeatureGates)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load feature gates: %w", err)
 	}
 
 	var flowControlConfig *flowcontrol.Config
@@ -188,11 +160,18 @@ func InstantiateAndConfigure(
 		if err != nil {
 			return nil, fmt.Errorf("failed to load flow control config: %w", err)
 		}
+	} else if flowControlSettingsConfigured(rawConfig.FlowControl) {
+		logger.Info("WARNING: the flowControl config section is set but the flowControl feature gate is disabled; its settings (other than saturationDetector) are ignored")
 	}
 
 	parserRegistry, err := buildParserRegistry(rawConfig.RequestHandler.Parsers, handle, logger)
 	if err != nil {
 		return nil, fmt.Errorf("parser registry build failed: %w", err)
+	}
+
+	dataProducerPhases, err := buildDataProducerPhases(rawConfig.RequestHandler.DataProducers, handle)
+	if err != nil {
+		return nil, fmt.Errorf("data producer phases build failed: %w", err)
 	}
 
 	plugin, ok := handle.GetAllPluginsWithNames()[rawConfig.FlowControl.SaturationDetector.PluginRef]
@@ -204,39 +183,76 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("plugin '%s' is not a fwkfc.SaturationDetector", rawConfig.FlowControl.SaturationDetector.PluginRef)
 	}
 
+	sanitizationPolicy := reqcommon.BodyFieldsSanitizationPolicy(rawConfig.RequestHandler.BodyFieldsSanitizationPolicy)
+	if err := sanitizationPolicy.Validate(); err != nil {
+		return nil, fmt.Errorf("requestHandler.bodyFieldsSanitizationPolicy: %w", err)
+	}
+
 	return &config.Config{
-		SchedulerConfig:    schedulerConfig,
-		SaturationDetector: saturationDetector,
-		DataConfig:         dataConfig,
-		FlowControlConfig:  flowControlConfig,
-		ParserRegistry:     parserRegistry,
+		SchedulerConfig:              schedulerConfig,
+		SaturationDetector:           saturationDetector,
+		DataConfig:                   dataConfig,
+		FlowControlConfig:            flowControlConfig,
+		ParserRegistry:               parserRegistry,
+		PropagatePriority:            rawConfig.RequestHandler.PropagatePriority,
+		ComposeFairnessIDs:           rawConfig.RequestHandler.ComposeFairnessIDs,
+		RequestStreamUsage:           rawConfig.RequestHandler.RequestStreamUsage,
+		ForwardInputControlHeaders:   rawConfig.RequestHandler.ForwardInputControlHeaders,
+		BodyFieldsSanitizationPolicy: sanitizationPolicy.Effective(),
+		DataProducerPhases:           dataProducerPhases,
 	}, nil
 }
 
-func decodeRawConfig(configBytes []byte) (*configapi.EndpointPickerConfig, error) {
-	cfg := &configapi.EndpointPickerConfig{}
-	codecs := serializer.NewCodecFactory(scheme, serializer.EnableStrict)
-	if err := runtime.DecodeInto(codecs.UniversalDecoder(), configBytes, cfg); err != nil {
-		return nil, fmt.Errorf("failed to decode configuration JSON/YAML: %w", err)
+// flowControlSettingsConfigured reports whether the flowControl config section carries settings
+// beyond the saturation detector. The saturation detector is honored by the legacy admission path
+// even when the flowControl feature gate is disabled, so it alone does not indicate ignored
+// configuration.
+func flowControlSettingsConfigured(fc *configapiv1.FlowControlConfig) bool {
+	if fc == nil {
+		return false
 	}
-	return cfg, nil
+	return fc.MaxBytes != nil || fc.MaxRequests != nil || fc.DefaultRequestTTL != nil ||
+		fc.NoEndpointRequestTTL != nil || fc.DefaultPriorityBand != nil ||
+		fc.DefaultNegativePriorityBand != nil || len(fc.PriorityBands) > 0 ||
+		fc.UsageLimitPolicyPluginRef != "" || fc.BandSelectionPolicyPluginRef != "" ||
+		fc.CrossReplica != nil
 }
 
-func instantiatePlugins(configuredPlugins []configapi.PluginSpec, handle fwkplugin.Handle) error {
-	pluginNames := sets.New[string]()
-	for _, spec := range configuredPlugins {
-		if spec.Type == "" {
-			return fmt.Errorf("plugin '%s' is missing a type", spec.Name)
-		}
-		if pluginNames.Has(spec.Name) {
-			return fmt.Errorf("duplicate plugin name '%s'", spec.Name)
-		}
-		pluginNames.Insert(spec.Name)
+// decodeRawConfig decodes a configuration in any accepted apiVersion and returns
+// it as v1, which is the only version the rest of the EPP reads. Configurations
+// in an older apiVersion are converted and logged as deprecated.
+func decodeRawConfig(logger logr.Logger, configBytes []byte) (*configapiv1.EndpointPickerConfig, error) {
+	codecs := serializer.NewCodecFactory(scheme, serializer.EnableStrict)
+	obj, gvk, err := codecs.UniversalDeserializer().Decode(configBytes, nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode configuration JSON/YAML: %w", err)
+	}
 
-		factory, ok := fwkplugin.Registry[spec.Type]
-		if !ok {
-			return fmt.Errorf("plugin type '%s' is not registered", spec.Type)
+	switch cfg := obj.(type) {
+	case *configapiv1.EndpointPickerConfig:
+		return cfg, nil
+	case *configapiv1alpha1.EndpointPickerConfig:
+		logger.Info("DEPRECATION: apiVersion "+gvk.GroupVersion().String()+"/EndpointPickerConfig is deprecated and is removed in a later release",
+			"replacement", configapiv1.GroupVersion.String()+"/EndpointPickerConfig")
+		return convertV1alpha1ToV1(logger, cfg), nil
+	default:
+		return nil, fmt.Errorf("unsupported configuration type %T for apiVersion %s", obj, gvk.GroupVersion())
+	}
+}
+
+func instantiatePlugins(configuredPlugins []configapiv1.PluginSpec, handle fwkplugin.Handle, logger logr.Logger) error {
+	orderedPlugins, err := buildPluginDAG(configuredPlugins, handle)
+	if err != nil {
+		return fmt.Errorf("failed to build plugin dependency graph: %w", err)
+	}
+
+	for _, spec := range orderedPlugins {
+
+		if meta, ok := fwkplugin.RegistryMetadata[spec.Type]; ok && meta.Deprecated {
+			logger.Info("DEPRECATION warning: plugin is deprecated", "plugin", spec.Name, "type", spec.Type)
 		}
+
+		factory := fwkplugin.Registry[spec.Type]
 		plugin, err := factory(spec.Name, fwkplugin.StrictDecoder(spec.Parameters), handle)
 		if err != nil {
 			return fmt.Errorf("failed to create plugin '%s' (type: %s): %w", spec.Name, spec.Type, err)
@@ -248,15 +264,95 @@ func instantiatePlugins(configuredPlugins []configapi.PluginSpec, handle fwkplug
 	return nil
 }
 
+func buildPluginDAG(configuredPlugins []configapiv1.PluginSpec, handle fwkplugin.Handle) ([]configapiv1.PluginSpec, error) {
+	graph := map[string][]string{}
+	pluginMap := map[string]configapiv1.PluginSpec{}
+	orderedPlugins := []configapiv1.PluginSpec{}
+
+	for _, spec := range configuredPlugins {
+		if parserFunc, ok := fwkplugin.PluginsWithPluginDependencies[spec.Type]; !ok {
+			// Add plugins that don't have dependencies to the graph
+			graph[spec.Name] = []string{}
+		} else {
+			// Ignore extra fields.
+			configStruct, err := parserFunc(fwkplugin.StrictDecoder(spec.Parameters), handle)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse plugin parameters for %s (type: %s): %w", spec.Name, spec.Type, err)
+			}
+			graph[spec.Name] = findPluginDependencies(configStruct)
+		}
+		pluginMap[spec.Name] = spec
+	}
+
+	sortedGraph, err := util.TopologicalSort(graph)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, pluginName := range sortedGraph {
+		if spec, ok := pluginMap[pluginName]; ok {
+			orderedPlugins = append(orderedPlugins, spec)
+		} else {
+			return nil, fmt.Errorf("a plugin has a dependency on the unregistered plugin %s", pluginName)
+		}
+	}
+
+	return orderedPlugins, nil
+}
+
+func findPluginDependencies(params any) []string {
+	dependencies := []string{}
+
+	theType := reflect.TypeOf(params)
+	theValue := reflect.ValueOf(params)
+	if theType.Kind() == reflect.Pointer {
+		theType = theType.Elem()
+		theValue = theValue.Elem()
+	}
+	if theType.Kind() == reflect.Struct {
+		for idx := range theValue.NumField() {
+			field := theType.Field(idx)
+			value := theValue.Field(idx)
+			if (value.Kind() == reflect.Pointer && value.IsNil()) || !field.IsExported() {
+				continue
+			}
+			if (value.Kind() == reflect.Pointer && field.Type.Elem().Kind() != reflect.String) || value.Kind() == reflect.Struct {
+				dependencies = append(dependencies, findPluginDependencies(value.Interface())...)
+			} else {
+				_, ok := field.Tag.Lookup("pluginRef")
+				if ok {
+					switch {
+					case (value.Kind() == reflect.Slice || value.Kind() == reflect.Array) && field.Type.Elem().Kind() == reflect.String:
+						for idx := range value.Len() {
+							if dependency := value.Index(idx).String(); len(dependency) != 0 {
+								dependencies = append(dependencies, dependency)
+							}
+						}
+					case value.Kind() == reflect.String:
+						if dependency := value.String(); len(dependency) != 0 {
+							dependencies = append(dependencies, dependency)
+						}
+					case value.Kind() == reflect.Pointer && field.Type.Elem().Kind() == reflect.String:
+						if dependency := value.Elem().String(); len(dependency) != 0 {
+							dependencies = append(dependencies, dependency)
+						}
+					}
+				}
+			}
+		}
+	}
+	return dependencies
+}
+
 func buildSchedulerConfig(
-	configProfiles []configapi.SchedulingProfile,
+	configProfiles []configapiv1.SchedulingProfile,
 	handle fwkplugin.Handle,
 ) (*scheduling.SchedulerConfig, error) {
 
 	profiles := make(map[string]fwksched.SchedulerProfile)
 
 	for _, cfgProfile := range configProfiles {
-		fwProfile := scheduling.NewSchedulerProfile()
+		fwProfile := scheduling.NewSchedulerProfile().WithName(cfgProfile.Name)
 
 		for _, pluginRef := range cfgProfile.Plugins {
 			plugin := handle.Plugin(pluginRef.PluginRef)
@@ -304,7 +400,7 @@ func buildSchedulerConfig(
 	return scheduling.NewSchedulerConfig(profileHandler, profiles), nil
 }
 
-func loadFeatureConfig(gates configapi.FeatureGates) (map[string]bool, error) {
+func loadFeatureConfig(gates configapiv1.FeatureGates) (map[string]bool, error) {
 	registeredFeatureGatesMu.RLock()
 	defer registeredFeatureGatesMu.RUnlock()
 	config := make(map[string]bool, len(registeredFeatureGates))
@@ -326,7 +422,26 @@ func loadFeatureConfig(gates configapi.FeatureGates) (map[string]bool, error) {
 	return config, nil
 }
 
-func buildParserRegistry(rawParserConfigs []configapi.ParserConfig, handle fwkplugin.Handle, logger logr.Logger) (*handlers.ParserRegistry, error) {
+// buildDataProducerPhases places each DataProducer listed in
+// requestHandler.dataProducers in fwkrh.DataProducerPhaseRequestHandling,
+// keyed by plugin name. datalayer.ResolveDataProducerPhases places the rest.
+func buildDataProducerPhases(rawConfigs []configapiv1.DataProducerConfig, handle fwkplugin.Handle) (map[string]fwkrh.DataProducerPhase, error) {
+	phases := make(map[string]fwkrh.DataProducerPhase, len(rawConfigs))
+	allPlugins := handle.GetAllPluginsWithNames()
+	for _, dp := range rawConfigs {
+		plugin, ok := allPlugins[dp.PluginRef]
+		if !ok {
+			return nil, fmt.Errorf("the configured data producer %q is not loaded", dp.PluginRef)
+		}
+		if _, ok := plugin.(fwkrh.DataProducer); !ok {
+			return nil, fmt.Errorf("the plugin %q is not a data producer plugin", dp.PluginRef)
+		}
+		phases[dp.PluginRef] = fwkrh.DataProducerPhaseRequestHandling
+	}
+	return phases, nil
+}
+
+func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwkplugin.Handle, logger logr.Logger) (*handlers.ParserRegistry, error) {
 	if len(rawParserConfigs) == 0 {
 		return nil, errors.New("no parsers configured")
 	}
@@ -346,13 +461,32 @@ func buildParserRegistry(rawParserConfigs []configapi.ParserConfig, handle fwkpl
 	return handlers.NewParserRegistry(parsers, logger), nil
 }
 
-func buildDataLayerConfig(rawDataConfig *configapi.DataLayerConfig, handle fwkplugin.Handle) (*datalayer.Config, error) {
+func buildDataLayerConfig(rawDataConfig *configapiv1.DataLayerConfig, handle fwkplugin.Handle) (*datalayer.Config, error) {
 	cfg := datalayer.Config{
 		Sources: []datalayer.DataSourceConfig{},
 	}
 
 	if rawDataConfig == nil { // metrics data collection not enabled and no additional configuration
 		return &cfg, nil
+	}
+
+	if cr := rawDataConfig.CrossReplica; cr != nil {
+		if ref := cr.SyncerPluginRef; ref != "" {
+			syncer, ok := handle.Plugin(ref).(fwkdl.CrossReplicaSyncer)
+			if !ok {
+				return nil, fmt.Errorf("the plugin %s is not a fwkdl.CrossReplicaSyncer", ref)
+			}
+			cfg.Syncer = syncer
+		}
+		if iv := cr.SyncInterval; iv != nil {
+			cfg.SyncInterval = iv.Duration
+		}
+		if timeout := cr.PublishTimeout; timeout != nil {
+			if timeout.Duration <= 0 {
+				return nil, fmt.Errorf("crossReplica.publishTimeout must be positive, got %s", timeout.Duration)
+			}
+			cfg.PublishTimeout = timeout.Duration
+		}
 	}
 
 	for _, source := range rawDataConfig.Sources {
@@ -373,5 +507,31 @@ func buildDataLayerConfig(rawDataConfig *configapi.DataLayerConfig, handle fwkpl
 			return nil, fmt.Errorf("the plugin %s is not a fwkdl.DataSource", source.PluginRef)
 		}
 	}
+	if err := checkCoordination(cfg.Syncer, handle); err != nil {
+		return nil, err
+	}
+	handle.SetCrossReplicaSyncer(cfg.Syncer)
 	return &cfg, nil
+}
+
+// checkCoordination rejects a syncer that cannot serve GetOrSet when a
+// configured plugin requires it, so the mismatch fails startup instead of
+// every coordinated request.
+func checkCoordination(syncer fwkdl.CrossReplicaSyncer, handle fwkplugin.Handle) error {
+	checker, ok := syncer.(fwkdl.CoordinationChecker)
+	if !ok {
+		return nil
+	}
+	unsupported := checker.CheckCoordination()
+	if unsupported == nil {
+		return nil
+	}
+	plugins := handle.GetAllPluginsWithNames()
+	for _, name := range slices.Sorted(maps.Keys(plugins)) {
+		if consumer, ok := plugins[name].(fwkdl.CoordinationConsumer); ok && consumer.RequiresCoordination() {
+			return fmt.Errorf("plugin %s requires request-level coordination, which cross-replica syncer %s does not provide: %w",
+				name, syncer.TypedName().Name, unsupported)
+		}
+	}
+	return nil
 }

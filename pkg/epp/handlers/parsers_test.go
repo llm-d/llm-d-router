@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,6 +23,10 @@ import (
 	"github.com/go-logr/logr"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 )
 
 // testParser is a simple mock parser for testing routing logic.
@@ -108,6 +112,40 @@ func TestParserRegistry(t *testing.T) {
 	}
 }
 
+func TestParserRegistryVideoPaths(t *testing.T) {
+	registry := NewParserRegistry([]fwkrh.Parser{
+		openai.NewOpenAIParser(),
+		anthropic.NewAnthropicParser(),
+		vllmhttp.NewVllmHTTPParser(),
+		passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+	for _, tc := range []struct {
+		path, want string
+	}{
+		{"/v1/videos", openai.OpenAIParserType},
+		{"/v1/videos/sync", openai.OpenAIParserType},
+		{"/openai/v1/videos", openai.OpenAIParserType},
+		{"/v1/videos/", openai.OpenAIParserType},
+		{"/v1/images/edits", openai.OpenAIParserType},
+		{"/v1/audio/transcriptions", openai.OpenAIParserType},
+		{"/v1/audio/translations", openai.OpenAIParserType},
+		{"/openai/v1/audio/transcriptions", openai.OpenAIParserType},
+		{"/v1/messages", anthropic.AnthropicParserType},
+		{"/inference/v1/generate", vllmhttp.VllmHTTPParserType},
+		{"/v1/videos/video-123/content", passthrough.PassthroughParserType},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			parser, err := registry.Resolve(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := parser.TypedName().Type; got != tc.want {
+				t.Errorf("Resolve(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestParserRegistryPriority(t *testing.T) {
 	// Both plugins claim `v1/chat/completions`
 	openai := &testParser{name: "openai", paths: []string{"v1/chat/completions"}}
@@ -169,6 +207,43 @@ func TestParserRegistryWithPassthrough(t *testing.T) {
 			}
 			if parser.TypedName().Name != tt.wantParser {
 				t.Errorf("Resolve(%q) resolved parser = %q, want %q", tt.requestPath, parser.TypedName().Name, tt.wantParser)
+			}
+		})
+	}
+}
+
+func TestParserRegistryLongestSuffixWins(t *testing.T) {
+	sglang := &testParser{name: "sglang", paths: []string{"generate"}}
+	vllm := &testParser{name: "vllm", paths: []string{"inference/v1/generate"}}
+
+	// SGLang registered first — vLLM must still win on /inference/v1/generate.
+	registry := NewParserRegistry([]fwkrh.Parser{sglang, vllm}, logr.Discard())
+
+	tests := []struct {
+		name        string
+		requestPath string
+		wantParser  string
+	}{
+		{
+			name:        "longer suffix wins regardless of registration order",
+			requestPath: "/inference/v1/generate",
+			wantParser:  "vllm",
+		},
+		{
+			name:        "short suffix still matches its own path",
+			requestPath: "/generate",
+			wantParser:  "sglang",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser, err := registry.Resolve(tt.requestPath)
+			if err != nil {
+				t.Fatalf("Resolve(%q) unexpected error: %v", tt.requestPath, err)
+			}
+			if parser.TypedName().Name != tt.wantParser {
+				t.Errorf("Resolve(%q) = %q, want %q", tt.requestPath, parser.TypedName().Name, tt.wantParser)
 			}
 		})
 	}

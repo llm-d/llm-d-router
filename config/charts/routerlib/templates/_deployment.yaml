@@ -1,44 +1,36 @@
-{{- define "llm-d-epp.deployment" -}}
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: {{ include "llm-d-router.name" . }}
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "llm-d-router.labels" . | nindent 4 }}
-    {{- include "llm-d-router.modeLabels" . | nindent 4 }}
-spec:
-  replicas: {{ .Values.router.epp.replicas | default 1 }}
-  strategy:
-    # The current recommended EPP deployment pattern is to have a single active replica. This ensures
-    # optimal performance of the stateful operations such prefix cache aware scorer.
-    # The Recreate strategy the old replica is killed immediately, and allow the new replica(s) to
-    # quickly take over. This is particularly important in the high availability set up with leader
-    # election, as the rolling update strategy would prevent the old leader being killed because
-    # otherwise the maxUnavailable would be 100%.
-    type: Recreate
-  selector:
-    matchLabels:
-      {{- include "llm-d-router.selectorLabels" . | nindent 6 }}
-  template:
-    metadata:
-      labels:
-        {{- include "llm-d-router.selectorLabels" . | nindent 8 }}
-        {{- include "llm-d-router.modeLabels" . | nindent 8 }}
-    spec:
+{{- define "llm-d-epp.deployment-pod-spec" -}}
       {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict }}
       {{- $proxyType := include "llm-d-router.proxyType" . | trim }}
       {{- $proxyMode := include "llm-d-router.proxyMode" . | trim }}
       {{- $proxySidecar := and $proxy.enabled (eq $proxyMode "sidecar") }}
-      {{- $proxyConfigMap := index $proxy "configMap" | default dict }}
-      {{- $proxyConfigMapName := index $proxyConfigMap "name" | default "" }}
-      {{- $eppFlags := deepCopy (.Values.router.epp.flags | default dict) }}
+      {{- $proxyConfigMapName := include "llm-d-router.proxyConfigMapName" . }}
+      {{- $eppFlags := include "llm-d-router.epp.flags" . | fromYaml }}
+      {{- $extProcPort := include "llm-d-router.epp.extProcPort" . }}
       {{- if and (eq $proxyType "agentgateway") (not (hasKey $eppFlags "secure-serving")) }}
         {{- $_ := set $eppFlags "secure-serving" false }}
       {{- end }}
+      {{- /* Outlast Envoy's health-check ejection of a draining EPP: 3 failed checks at 10s by default. */}}
+      {{- if and (include "llm-d-router.proxy.eppHealthPortCheck" .) (not (hasKey $eppFlags "drain-timeout")) }}
+        {{- $_ := set $eppFlags "drain-timeout" "45s" }}
+      {{- end }}
       serviceAccountName: {{ include "llm-d-router.name" . }}
+      {{- with .Values.router.epp.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.router.epp.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.router.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml .Values.router.imagePullSecrets | nindent 8 }}
+      {{- end }}
       # Conservatively, this timeout should mirror the longest grace period of the pods within the pool
-      terminationGracePeriodSeconds: 130
+      terminationGracePeriodSeconds: {{ .Values.router.epp.terminationGracePeriodSeconds | default 130 }}
+      {{- if and .Values.router.tokenizer.enabled .Values.router.tokenizer.initContainers }}
+      initContainers:
+        {{- toYaml .Values.router.tokenizer.initContainers | nindent 8 }}
+      {{- end }}
       containers:
       {{- if $proxySidecar }}
         - name: {{ $proxy.name }}
@@ -74,6 +66,16 @@ spec:
           startupProbe:
           {{- toYaml . | nindent 12 }}
         {{- end }}
+        {{- if kindIs "map" $proxy.lifecycle }}
+          lifecycle:
+          {{- toYaml $proxy.lifecycle | nindent 12 }}
+        {{- else if semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version }}
+          # Give endpoint removal time to propagate before SIGTERM.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+        {{- end }}
         {{- with $proxy.securityContext }}
           securityContext:
           {{- toYaml . | nindent 12 }}
@@ -95,13 +97,14 @@ spec:
         {{- end }}
         {{- end }}
         - name: epp
-          image: {{ .Values.router.epp.image.registry }}/{{ .Values.router.epp.image.repository }}:{{ .Values.router.epp.image.tag }}
+          image: {{ include "llm-d-router.image" (dict "image" .Values.router.epp.image "path" "router.epp.image") }}
           imagePullPolicy: {{ .Values.router.epp.image.pullPolicy | default "IfNotPresent" }}
           args:
           {{- /* 1. Determine Mode Logic */ -}}
           {{- $useInferencePool := ne .Values.router.inferencePool.create false }}
           {{- /* 2. Determine Model Server Type */ -}}
-          {{- $modelServerType := .Values.router.modelServers.type | default "vllm" }}
+          {{- $modelServers := .Values.router.modelServers | default dict }}
+          {{- $modelServerType := $modelServers.type | default "vllm" }}
           {{- /* 3. Mode Specific Flags */ -}}
           {{- if not $useInferencePool }}
               - --endpoint-selector
@@ -129,12 +132,15 @@ spec:
               - "json"
               - --config-file
               - "/config/{{ .Values.router.epp.pluginsConfigFile }}"
-          {{- if gt (.Values.router.epp.replicas | int) 1 }}
-              - --ha-enable-leader-election
-          {{- end }}
           {{- $grpcHealthPort := .Values.router.epp.grpcHealthPort | default 9003 }}
               - --grpc-health-port
               - "{{ $grpcHealthPort }}"
+          {{- if include "llm-d-router.epp.healthCheckingRequired" . }}
+              - --health-checking=true
+          {{- end }}
+          {{- if and (ne $extProcPort "9002") (not (hasKey $eppFlags "grpc-port")) }}
+              - --grpc-port={{ $extProcPort }}
+          {{- end }}
               # Pass additional flags via the router.epp.flags field in values.yaml.
               # Render them as --flag=value so boolean values are parsed correctly.
           {{- range $key, $value := $eppFlags }}
@@ -148,13 +154,17 @@ spec:
           {{- if not .Values.router.monitoring.prometheus.auth.enabled }}
               - --metrics-endpoint-auth=false
           {{- end }}
+          {{- with .Values.router.epp.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with .Values.router.epp.resources }}
           resources:
             {{ toYaml . | nindent 12 }}
           {{- end }}
           ports:
             - name: grpc
-              containerPort: 9002
+              containerPort: {{ $extProcPort }}
             - name: grpc-health
               containerPort: {{ $grpcHealthPort }}
             - name: metrics
@@ -162,29 +172,36 @@ spec:
         {{- if .Values.router.epp.extraContainerPorts }}
             {{- toYaml .Values.router.epp.extraContainerPorts | nindent 12 }}
         {{- end }}
-          livenessProbe:
-          {{- if gt (.Values.router.epp.replicas | int) 1 }}
+          # Startup gets its own budget so liveness cannot restart the
+          # container while it is still initializing.
+          startupProbe:
             grpc:
               port: {{ $grpcHealthPort }}
               service: liveness
-          {{- else }}
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 5
+          livenessProbe:
             grpc:
               port: {{ $grpcHealthPort }}
-              service: inference-extension
-          {{- end }}
-            initialDelaySeconds: 5
+              service: liveness
             periodSeconds: 10
           readinessProbe:
-          {{- if gt (.Values.router.epp.replicas | int) 1 }}
             grpc:
               port: {{ $grpcHealthPort }}
               service: readiness
-          {{- else }}
-            grpc:
-              port: {{ $grpcHealthPort }}
-              service: inference-extension
-          {{- end }}
             periodSeconds: 2
+          {{- if kindIs "map" .Values.router.epp.lifecycle }}
+          lifecycle:
+            {{- toYaml .Values.router.epp.lifecycle | nindent 12 }}
+          {{- else if semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version }}
+          # Give endpoint removal time to propagate before SIGTERM.
+          # Kubelet performs the delay without a shell in the distroless EPP image.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          {{- end }}
           env:
             - name: NAMESPACE
               valueFrom:
@@ -194,6 +211,29 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+        {{- $eppEnvNames := list }}
+        {{- range .Values.router.epp.env }}
+        {{- $eppEnvNames = append $eppEnvNames .name }}
+        {{- end }}
+        {{- if and (dig "limits" "memory" "" (.Values.router.epp.resources | default dict)) (not (has "GOMEMLIMIT" $eppEnvNames)) }}
+            # Without a soft limit the Go GC lets garbage grow to twice the live heap,
+            # which can pass the container limit and get the EPP OOM-killed.
+            - name: GOMEMLIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+                  divisor: "1"
+        {{- end }}
+        {{- $crossReplica := .Values.router.epp.crossReplica | default dict }}
+        {{- if $crossReplica.enabled }}
+        {{- with ($crossReplica.redis | default dict).passwordSecretRef }}
+            - name: {{ include "llm-d-router.crossReplica.passwordEnv" $ }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name | quote }}
+                  key: {{ .key | quote }}
+        {{- end }}
+        {{- end }}
         {{- include "llm-d-router.latencyPredictor.env" . | nindent 12 }}
         {{- if .Values.router.tracing.enabled }}
             - name: OTEL_SERVICE_NAME
@@ -231,12 +271,16 @@ spec:
         {{- if .Values.router.tokenizer.enabled }}
         {{- $tokenizer := .Values.router.tokenizer }}
         {{- $renderPort := $tokenizer.port | default 8000 | int }}
+        {{- $flavor := $tokenizer.flavor | default "python" | lower }}
         - name: vllm-render
-          image: {{ $tokenizer.image.registry }}/{{ $tokenizer.image.repository }}:{{ $tokenizer.image.tag }}
+          image: {{ include "llm-d-router.image" (dict "image" $tokenizer.image "path" "router.tokenizer.image") }}
           imagePullPolicy: {{ $tokenizer.image.pullPolicy | default "IfNotPresent" }}
           command:
           {{- if $tokenizer.command }}
           {{- toYaml $tokenizer.command | nindent 12 }}
+          {{- else if eq $flavor "rust" }}
+            - vllm-rs
+            - render
           {{- else }}
             - vllm
             - launch
@@ -248,6 +292,9 @@ spec:
           {{- else }}
             - {{ $tokenizer.modelName | quote }}
             - {{ printf "--port=%d" $renderPort | quote }}
+          {{- end }}
+          {{- with $tokenizer.extraArgs }}
+          {{- toYaml . | nindent 12 }}
           {{- end }}
           ports:
             - name: render-http
@@ -279,6 +326,9 @@ spec:
       {{- if .Values.router.tokenizer.enabled }}
         - name: model-cache
           emptyDir: {}
+        {{- with .Values.router.tokenizer.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
       {{- if and $proxySidecar (eq $proxyType "agentgateway") $proxyConfigMapName }}
         - name: agentgateway-config-template
@@ -297,6 +347,10 @@ spec:
           configMap:
             name: {{ include "llm-d-router.name" . }}
       {{- include "llm-d-router.latencyPredictor.volumes" . | nindent 8 }}
+      {{- with .Values.router.epp.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- if .Values.router.epp.affinity }}
       affinity:
         {{- toYaml .Values.router.epp.affinity | nindent 8 }}
@@ -305,5 +359,105 @@ spec:
       tolerations:
         {{- toYaml .Values.router.epp.tolerations | nindent 8 }}
       {{- end }}
+      {{- with .Values.router.epp.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+
+{{- define "llm-d-epp.deployment" -}}
+{{- $stsReplicas := include "llm-d-router.epp.statefulSetReplicas" . -}}
+{{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
+{{- if $stsReplicas }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "llm-d-router.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.modeLabels" . | nindent 4 }}
+spec:
+  replicas: {{ $stsReplicas | int }}
+  serviceName: {{ if $isPriorityRouting }}{{ printf "%s-headless" (include "llm-d-router.name" .) }}{{ else }}{{ include "llm-d-router.name" . }}{{ end }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "llm-d-router.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "llm-d-router.selectorLabels" . | nindent 8 }}
+        {{- include "llm-d-router.modeLabels" . | nindent 8 }}
+        {{- with .Values.router.epp.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- include "llm-d-epp.podAnnotations" . | nindent 8 }}
+    spec:
+{{ include "llm-d-epp.deployment-pod-spec" . }}
 ---
+{{- else }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "llm-d-router.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.modeLabels" . | nindent 4 }}
+spec:
+  {{- $autoscaling := .Values.router.epp.autoscaling | default dict }}
+  {{- if not $autoscaling.enabled }}
+  replicas: {{ .Values.router.epp.replicas | default 1 }}
+  {{- end }}
+  strategy:
+    {{- with .Values.router.epp.deploymentStrategy }}
+    {{- toYaml . | nindent 4 }}
+    {{- else }}
+    {{- if eq (include "llm-d-router.epp.allActive" .) "true" }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+    {{- else }}
+    # The current recommended EPP deployment pattern is to have a single active replica. This ensures
+    # optimal performance of the stateful operations such prefix cache aware scorer.
+    # The Recreate strategy the old replica is killed immediately, and allow the new replica(s) to
+    # quickly take over. This is particularly important in the high availability set up with leader
+    # election, as the rolling update strategy would prevent the old leader being killed because
+    # otherwise the maxUnavailable would be 100%.
+    #
+    # With replicas > 1 this also means the Deployment never reports Available=True,
+    # because standby replicas stay NotReady by design. Set router.epp.deploymentStrategy
+    # if that blocks your tooling; see "Multi-replica EPP and Helm --wait" in the chart README.
+    type: Recreate
+    {{- end }}
+    {{- end }}
+  {{- $eppMinReadySeconds := .Values.router.epp.minReadySeconds }}
+  {{- /* "invalid" = unset or explicit null, the two forms that mean "keep the
+       Kubernetes default"; every other value, however falsy, is validated. */ -}}
+  {{- if not (kindIs "invalid" $eppMinReadySeconds) }}
+  {{- if not (regexMatch "^(0|[1-9][0-9]?|[1-5][0-9]{2})$" (toString $eppMinReadySeconds)) }}
+  {{- fail "router.epp.minReadySeconds must be a whole number from 0 to 599: the Deployment's progressDeadlineSeconds (the Kubernetes default of 600; the chart does not set it) has to exceed it, and the API server rejects anything else" }}
+  {{- end }}
+  minReadySeconds: {{ $eppMinReadySeconds }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "llm-d-router.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "llm-d-router.selectorLabels" . | nindent 8 }}
+        {{- include "llm-d-router.modeLabels" . | nindent 8 }}
+        {{- with .Values.router.epp.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- include "llm-d-epp.podAnnotations" . | nindent 8 }}
+    spec:
+{{ include "llm-d-epp.deployment-pod-spec" . }}
+---
+{{- end }}
 {{- end }}

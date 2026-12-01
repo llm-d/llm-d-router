@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -44,6 +45,9 @@ func StaticPolicyFactory(name string, rawConfig *json.Decoder, _ plugin.Handle) 
 			return nil, fmt.Errorf("failed to parse static usage limit policy config: %w", err)
 		}
 		if cfg.Threshold != nil {
+			if *cfg.Threshold <= 0.0 || *cfg.Threshold > 1.0 {
+				return nil, fmt.Errorf("threshold must be in (0.0, 1.0], got %f", *cfg.Threshold)
+			}
 			threshold = *cfg.Threshold
 		}
 	}
@@ -56,19 +60,29 @@ func DefaultPolicy() flowcontrol.UsageLimitPolicy {
 	return NewConstPolicy(StaticUsageLimitPolicyType, 1.0)
 }
 
-// NewConstPolicy implements a UsageLimitPolicy that returns a fixed threshold for all priorities.
+// NewConstPolicy implements a UsageLimitPolicy that applies a fixed threshold to all priorities.
+// An empty name defaults to StaticUsageLimitPolicyType.
 func NewConstPolicy(usageLimitName string, threshold float64) flowcontrol.UsageLimitPolicy {
-	return NewPolicyFunc(usageLimitName, func(_ context.Context, _ float64, priorities []int) []float64 {
-		result := make([]float64, len(priorities))
-		for i := range result {
-			result[i] = threshold
-		}
-		return result
-	})
+	if usageLimitName == "" {
+		usageLimitName = StaticUsageLimitPolicyType
+	}
+	return &usageLimitPolicyFunc{
+		typeName: StaticUsageLimitPolicyType,
+		name:     usageLimitName,
+		f: func(_ context.Context, _ float64, _ []int, ceilings []float64) {
+			for i := range ceilings {
+				ceilings[i] = threshold
+			}
+		},
+	}
 }
 
-// NewPolicyFunc implements a UsageLimitPolicy with a single func.
-func NewPolicyFunc(usageLimitName string, f func(ctx context.Context, saturation float64, priorities []int) (ceilings []float64)) flowcontrol.UsageLimitPolicy {
+// NewPolicyFunc implements a UsageLimitPolicy with a single func. The policy is not a registered
+// plugin type, so its type is derived from its name.
+func NewPolicyFunc(
+	usageLimitName string,
+	f func(ctx context.Context, saturation float64, priorities []int, ceilings []float64),
+) flowcontrol.UsageLimitPolicy {
 	return &usageLimitPolicyFunc{
 		typeName: fmt.Sprint(usageLimitName, "-type"),
 		name:     usageLimitName,
@@ -79,7 +93,7 @@ func NewPolicyFunc(usageLimitName string, f func(ctx context.Context, saturation
 type usageLimitPolicyFunc struct {
 	typeName string
 	name     string
-	f        func(ctx context.Context, saturation float64, priorities []int) (ceilings []float64)
+	f        func(ctx context.Context, saturation float64, priorities []int, ceilings []float64)
 }
 
 func (u usageLimitPolicyFunc) TypedName() plugin.TypedName {
@@ -89,6 +103,6 @@ func (u usageLimitPolicyFunc) TypedName() plugin.TypedName {
 	}
 }
 
-func (u usageLimitPolicyFunc) ComputeLimit(ctx context.Context, saturation float64, priorities []int) (ceilings []float64) {
-	return u.f(ctx, saturation, priorities)
+func (u usageLimitPolicyFunc) ComputeLimit(ctx context.Context, saturation float64, priorities []int, ceilings []float64) {
+	u.f(ctx, saturation, priorities, ceilings)
 }

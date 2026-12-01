@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -21,4 +22,5 @@ import (
 )
 
 // PrometheusMetricMap is the parsed metric-families map produced by parseMetrics.
+// Its families can be shared across scrapes and endpoints, so readers must not modify them.
 type PrometheusMetricMap = map[string]*dto.MetricFamily

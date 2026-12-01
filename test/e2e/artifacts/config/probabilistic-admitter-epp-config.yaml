@@ -1,0 +1,27 @@
+# EPP configuration for the probabilistic-admitter plugin.
+#
+# The probabilistic-admitter handles all saturation-based admission decisions
+# at the admission extension point. To let it own admission exclusively, the
+# system-level utilization-detector is configured with effectively infinite
+# thresholds (queueDepthThreshold: 999999999, kvCacheUtilThreshold: 1.0).
+# This prevents the flow control dispatch gate from queueing requests before
+# the admitter can evaluate them.
+#
+# Note: If these utilization-detector thresholds are raised, requests will
+# undergo flow control queueing before reaching the probabilistic-admitter.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: probabilistic-admitter
+- type: random-picker  # feel free to plug in other scorers/pickers here
+- type: utilization-detector
+  parameters:
+    queueDepthThreshold: 999999999
+    kvCacheUtilThreshold: 1.0
+flowControl:
+  saturationDetector:
+    pluginRef: utilization-detector
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: random-picker

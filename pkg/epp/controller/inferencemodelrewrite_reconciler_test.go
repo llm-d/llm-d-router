@@ -1,5 +1,5 @@
 /*
-Copyright 2025 The Kubernetes Authors.
+Copyright 2025 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -38,11 +38,11 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
-	testutil "github.com/llm-d/llm-d-router/pkg/epp/util/testing"
+	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
 )
 
 var (
-	poolForRewrite = testutil.MakeInferencePool("test-pool1").Namespace("ns1").ObjRef()
+	poolForRewrite = fwkgaie.MakeInferencePool("test-pool1").Namespace("ns1").ObjRef()
 	rewrite1       = &v1alpha2.InferenceModelRewrite{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "rewrite1",
@@ -188,7 +188,7 @@ func TestInferenceModelRewriteReconciler(t *testing.T) {
 					WithScheme(scheme).
 					WithObjects(initObjs...).
 					Build()
-				ds := datastore.NewDatastore(t.Context(), epf, 0)
+				ds := datastore.NewDatastore(t.Context(), epf)
 				for _, r := range test.rewritesInStore {
 					ds.ModelRewriteSet(r)
 				}

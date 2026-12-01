@@ -1,5 +1,5 @@
 /*
-Copyright 2025 The Kubernetes Authors.
+Copyright 2025 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,15 +19,54 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
+
+func TestAnthropicParser_RequestFieldErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		body      string
+		wantField string
+	}{
+		{name: "tools type", body: `{"messages":[{"role":"user","content":"hello"}],"tools":{}}`, wantField: "tools"},
+		{name: "nested tool name type", body: `{"messages":[{"role":"user","content":"hello"}],"tools":[{"name":123}]}`, wantField: "tools"},
+		{name: "message role type", body: `{"messages":[{"role":123}],"tools":[]}`, wantField: "messages"},
+		{name: "missing messages", body: `{"tools":[]}`},
+		{name: "malformed JSON", body: `{"tools":[`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewAnthropicParser().ParseRequest(context.Background(), []byte(tt.body), map[string]string{":path": reqcommon.PathMessages})
+			require.Error(t, err)
+			var fieldErr *fwkrh.RequestFieldError
+			require.Equal(t, tt.wantField != "", errors.As(err, &fieldErr))
+			if tt.wantField != "" {
+				field, _, _ := strings.Cut(fieldErr.Field, ".")
+				require.Equal(t, tt.wantField, field)
+				require.ErrorIs(t, err, fieldErr.Err)
+			}
+		})
+	}
+}
+
+func TestAnthropicParser_NoPriorityRewrite(t *testing.T) {
+	// The Anthropic messages schema has no priority field and ignores extra keys.
+	var parser any = NewAnthropicParser()
+	_, ok := parser.(fwkrh.PriorityRewriter)
+	assert.False(t, ok, "anthropic-parser must not advertise PriorityRewriter")
+}
 
 func TestNewAnthropicParser(t *testing.T) {
 	parser := NewAnthropicParser()
@@ -49,9 +88,20 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 		name    string
 		headers map[string]string
 		body    map[string]any
-		want    *fwkrh.InferenceRequestBody
+		want    *request.InferenceRequestBody
 		wantErr bool
 	}{
+		{
+			name:    "stream flag that is not a boolean is rejected",
+			headers: map[string]string{":path": "/v1/messages"},
+			body: map[string]any{
+				"model":      "claude-sonnet-4-6",
+				"max_tokens": float64(1024),
+				"messages":   []any{map[string]any{"role": "user", "content": "Hello"}},
+				"stream":     "true",
+			},
+			wantErr: true,
+		},
 		{
 			name:    "simple text messages",
 			headers: map[string]string{":path": "/v1/messages"},
@@ -62,16 +112,16 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "Hello, Claude"},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{Raw: "Hello, Claude"}},
+				Messages: &request.MessagesRequest{
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
 					},
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"messages": []any{
 						map[string]any{"role": "user", "content": "Hello, Claude"},
 					},
@@ -93,20 +143,20 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{
-							Structured: []fwkrh.AnthropicContentBlock{
+				Messages: &request.MessagesRequest{
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{
+							Structured: []request.AnthropicContentBlock{
 								{Type: "text", Text: "Describe this image"},
 							},
 						}},
 					},
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"messages": []any{
 						map[string]any{
 							"role": "user",
@@ -129,17 +179,17 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "Hello"},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					System: fwkrh.AnthropicContent{Raw: "You are a helpful assistant."},
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{Raw: "Hello"}},
+				Messages: &request.MessagesRequest{
+					System: request.AnthropicContent{Raw: "You are a helpful assistant."},
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
 					},
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"system":     "You are a helpful assistant.",
 					"messages": []any{
 						map[string]any{"role": "user", "content": "Hello"},
@@ -160,21 +210,21 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "Hello"},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					System: fwkrh.AnthropicContent{
-						Structured: []fwkrh.AnthropicContentBlock{
+				Messages: &request.MessagesRequest{
+					System: request.AnthropicContent{
+						Structured: []request.AnthropicContentBlock{
 							{Type: "text", Text: "You are a helpful assistant."},
 						},
 					},
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{Raw: "Hello"}},
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
 					},
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"system": []any{
 						map[string]any{"type": "text", "text": "You are a helpful assistant."},
 					},
@@ -207,28 +257,25 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{
-							Structured: []fwkrh.AnthropicContentBlock{
+				Messages: &request.MessagesRequest{
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{
+							Structured: []request.AnthropicContentBlock{
 								{
 									Type: "image",
-									Source: &fwkrh.AnthropicImageSource{
-										Type:      "base64",
-										MediaType: "image/png",
-										Data:      "iVBORw0KGgo=",
-									},
+									// The test body is built from a map, so json.Marshal writes its keys sorted.
+									Source: json.RawMessage(`{"data":"iVBORw0KGgo=","media_type":"image/png","type":"base64"}`),
 								},
 								{Type: "text", Text: "What is in this image?"},
 							},
 						}},
 					},
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"messages": []any{
 						map[string]any{
 							"role": "user",
@@ -264,22 +311,22 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "What's the weather?"},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					Tools: []any{
-						map[string]any{
-							"name":        "get_weather",
-							"description": "Get the weather",
+				Messages: &request.MessagesRequest{
+					Tools: []request.AnthropicTool{
+						{
+							Name:        "get_weather",
+							Description: "Get the weather",
 						},
 					},
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{Raw: "What's the weather?"}},
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{Raw: "What's the weather?"}},
 					},
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"tools": []any{
 						map[string]any{
 							"name":        "get_weather",
@@ -303,16 +350,16 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "Hello"},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{Raw: "Hello"}},
+				Messages: &request.MessagesRequest{
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
 					},
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"stream":     true,
 					"messages": []any{
 						map[string]any{"role": "user", "content": "Hello"},
@@ -332,17 +379,17 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "Hello"},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{Raw: "Hello"}},
+				Messages: &request.MessagesRequest{
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
 					},
 					CacheSalt: "test-salt-123",
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"cache_salt": "test-salt-123",
 					"messages": []any{
 						map[string]any{"role": "user", "content": "Hello"},
@@ -360,18 +407,44 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "Hello"},
 				},
 			},
-			want: &fwkrh.InferenceRequestBody{
+			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &fwkrh.MessagesRequest{
-					Messages: []fwkrh.AnthropicMessage{
-						{Role: "user", Content: fwkrh.AnthropicContent{Raw: "Hello"}},
+				Messages: &request.MessagesRequest{
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
 					},
 				},
-				Payload: fwkrh.PayloadMap{
+				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
-					"max_tokens": float64(1024),
+					"max_tokens": json.Number("1024"),
 					"messages": []any{
 						map[string]any{"role": "user", "content": "Hello"},
+					},
+				},
+			},
+		},
+		{
+			name:    "trailing slash on messages path",
+			headers: map[string]string{":path": "/v1/messages/"},
+			body: map[string]any{
+				"model":      "claude-sonnet-4-6",
+				"max_tokens": float64(1024),
+				"messages": []any{
+					map[string]any{"role": "user", "content": "Hello, Claude"},
+				},
+			},
+			want: &request.InferenceRequestBody{
+				MaxOutputTokens: ptr.To(int64(1024)),
+				Messages: &request.MessagesRequest{
+					Messages: []request.AnthropicMessage{
+						{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
+					},
+				},
+				Payload: request.PayloadMap{
+					"model":      "claude-sonnet-4-6",
+					"max_tokens": json.Number("1024"),
+					"messages": []any{
+						map[string]any{"role": "user", "content": "Hello, Claude"},
 					},
 				},
 			},
@@ -446,6 +519,20 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 				t.Errorf("ParseRequest() got.SkipResponseProcessing = %v, want false", got.SkipResponseProcessing)
 			}
 
+			tt.want.RawBody = bodyBytes
+			payload, _ := tt.want.Payload.AsMap()
+			for key, value := range payload {
+				raw, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if key == "system" || raw[0] == '{' || raw[0] == '[' {
+					payload[key] = json.RawMessage(raw)
+				}
+			}
+			// Model is extracted from the request body's "model" field.
+			tt.want.Model, _ = tt.body["model"].(string)
+
 			if diff := cmp.Diff(tt.want, got.Body); diff != "" {
 				t.Errorf("ParseRequest() mismatch (-want +got):\n%s", diff)
 			}
@@ -475,7 +562,7 @@ func TestAnthropicParser_ParseResponse(t *testing.T) {
 				}
 			}`),
 			want: &fwkrh.ParsedResponse{
-				Usage: &fwkrh.Usage{
+				Usage: &request.Usage{
 					PromptTokens:     25,
 					CompletionTokens: 15,
 					TotalTokens:      40,
@@ -483,7 +570,7 @@ func TestAnthropicParser_ParseResponse(t *testing.T) {
 			},
 		},
 		{
-			name: "usage with cache tokens",
+			name: "usage with cache read tokens",
 			body: []byte(`{
 				"id": "msg_123",
 				"type": "message",
@@ -494,13 +581,129 @@ func TestAnthropicParser_ParseResponse(t *testing.T) {
 				}
 			}`),
 			want: &fwkrh.ParsedResponse{
-				Usage: &fwkrh.Usage{
+				Usage: &request.Usage{
+					PromptTokens:     180,
+					CompletionTokens: 50,
+					TotalTokens:      230,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 80,
+					},
+				},
+			},
+		},
+		{
+			name: "usage reported as strings by a non-conforming provider",
+			body: []byte(`{
+				"id": "msg_123",
+				"type": "message",
+				"role": "assistant",
+				"content": [{"type": "text", "text": "Hello"}],
+				"usage": {
+					"input_tokens": "100",
+					"output_tokens": "50",
+					"cache_read_input_tokens": "80"
+				}
+			}`),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     180,
+					CompletionTokens: 50,
+					TotalTokens:      230,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 80,
+					},
+				},
+			},
+		},
+		{
+			name: "cache read reported as a string zero records a miss",
+			body: []byte(`{
+				"id": "msg_123",
+				"type": "message",
+				"role": "assistant",
+				"content": [{"type": "text", "text": "Hello"}],
+				"usage": {
+					"input_tokens": 25,
+					"output_tokens": 15,
+					"cache_read_input_tokens": "0"
+				}
+			}`),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     25,
+					CompletionTokens: 15,
+					TotalTokens:      40,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 0,
+					},
+				},
+			},
+		},
+		{
+			name: "usage with cache read and cache creation tokens",
+			body: []byte(`{
+				"id": "msg_123",
+				"type": "message",
+				"usage": {
+					"input_tokens": 50,
+					"output_tokens": 10,
+					"cache_read_input_tokens": 100000,
+					"cache_creation_input_tokens": 248
+				}
+			}`),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     100298,
+					CompletionTokens: 10,
+					TotalTokens:      100308,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 100000,
+					},
+				},
+			},
+		},
+		{
+			// An explicit zero is a cache miss and has to reach the metrics layer
+			// as a zero observation, not as a missing count.
+			name: "usage with an explicit zero cache read tokens",
+			body: []byte(`{
+				"id": "msg_123",
+				"type": "message",
+				"usage": {
+					"input_tokens": 100,
+					"output_tokens": 50,
+					"cache_read_input_tokens": 0
+				}
+			}`),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
 					PromptTokens:     100,
 					CompletionTokens: 50,
 					TotalTokens:      150,
-					PromptTokenDetails: &fwkrh.PromptTokenDetails{
-						CachedTokens: 80,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 0,
 					},
+				},
+			},
+		},
+		{
+			// The cache fields are optional, so an absent field must stay absent
+			// rather than becoming a zero observation.
+			name: "usage without cache read tokens",
+			body: []byte(`{
+				"id": "msg_123",
+				"type": "message",
+				"usage": {
+					"input_tokens": 100,
+					"output_tokens": 50,
+					"cache_creation_input_tokens": 20
+				}
+			}`),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     120,
+					CompletionTokens: 50,
+					TotalTokens:      170,
 				},
 			},
 		},
@@ -548,20 +751,48 @@ func TestAnthropicParser_ParseResponse_Streaming(t *testing.T) {
 			name:  "message_start with input tokens",
 			chunk: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_123\",\"usage\":{\"input_tokens\":25}}}"),
 			want: &fwkrh.ParsedResponse{
-				Usage: &fwkrh.Usage{
+				Usage: &request.Usage{
 					PromptTokens: 25,
 					TotalTokens:  25,
 				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 25},
+				StreamedEvents:      1,
 			},
 		},
 		{
 			name:  "message_delta with output tokens",
 			chunk: []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}"),
 			want: &fwkrh.ParsedResponse{
-				Usage: &fwkrh.Usage{
+				Usage: &request.Usage{
 					CompletionTokens: 15,
 					TotalTokens:      15,
 				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{},
+				StreamedEvents:      1,
+			},
+		},
+		{
+			name:  "message_start with string input tokens",
+			chunk: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_123\",\"usage\":{\"input_tokens\":\"25\"}}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens: 25,
+					TotalTokens:  25,
+				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 25},
+				StreamedEvents:      1,
+			},
+		},
+		{
+			name:  "message_start with a spaceless data line",
+			chunk: []byte("data:{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25}}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens: 25,
+					TotalTokens:  25,
+				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 25},
+				StreamedEvents:      1,
 			},
 		},
 		{
@@ -570,11 +801,13 @@ func TestAnthropicParser_ParseResponse_Streaming(t *testing.T) {
 				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n" +
 				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}"),
 			want: &fwkrh.ParsedResponse{
-				Usage: &fwkrh.Usage{
+				Usage: &request.Usage{
 					PromptTokens:     25,
 					CompletionTokens: 15,
 					TotalTokens:      40,
 				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 25},
+				StreamedEvents:      3,
 			},
 		},
 		{
@@ -582,35 +815,144 @@ func TestAnthropicParser_ParseResponse_Streaming(t *testing.T) {
 			chunk: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":80}}}\n\n" +
 				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":50}}"),
 			want: &fwkrh.ParsedResponse{
-				Usage: &fwkrh.Usage{
-					PromptTokens:     100,
+				Usage: &request.Usage{
+					PromptTokens:     180,
 					CompletionTokens: 50,
-					TotalTokens:      150,
-					PromptTokenDetails: &fwkrh.PromptTokenDetails{
+					TotalTokens:      230,
+					PromptTokenDetails: &request.PromptTokenDetails{
 						CachedTokens: 80,
 					},
 				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 100, CacheRead: 80},
+				StreamedEvents:      2,
+			},
+		},
+		{
+			name: "message_delta input tokens supersede message_start",
+			chunk: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2679,\"output_tokens\":3}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":10682,\"output_tokens\":510}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     10682,
+					CompletionTokens: 510,
+					TotalTokens:      11192,
+				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 10682},
+				StreamedEvents:      2,
+			},
+		},
+		{
+			name: "message_delta placeholder zero keeps the earlier cache read",
+			chunk: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":30,\"cache_read_input_tokens\":2000}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":30,\"output_tokens\":15,\"cache_read_input_tokens\":0}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     2030,
+					CompletionTokens: 15,
+					TotalTokens:      2045,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 2000,
+					},
+				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 30, CacheRead: 2000},
+				StreamedEvents:      2,
+			},
+		},
+		{
+			name: "message_delta omitting cache fields keeps the earlier cache read and creation",
+			chunk: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":30,\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":100}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":30,\"output_tokens\":15}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     2130,
+					CompletionTokens: 15,
+					TotalTokens:      2145,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 2000,
+					},
+				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 30, CacheRead: 2000, CacheCreation: 100},
+				StreamedEvents:      2,
+			},
+		},
+		{
+			name: "message_delta explicit zero cache read with no earlier read",
+			chunk: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":30,\"cache_read_input_tokens\":0}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":30,\"output_tokens\":15,\"cache_read_input_tokens\":0}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     30,
+					CompletionTokens: 15,
+					TotalTokens:      45,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 0,
+					},
+				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 30},
+				StreamedEvents:      2,
+			},
+		},
+		{
+			name:  "message_delta explicit zero cache read with output tokens only",
+			chunk: []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15,\"cache_read_input_tokens\":0}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     0,
+					CompletionTokens: 15,
+					TotalTokens:      15,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 0,
+					},
+				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{},
+				StreamedEvents:      1,
+			},
+		},
+		{
+			name:  "message_delta cache tokens",
+			chunk: []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":100000,\"cache_creation_input_tokens\":248,\"output_tokens\":10}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage: &request.Usage{
+					PromptTokens:     100298,
+					CompletionTokens: 10,
+					TotalTokens:      100308,
+					PromptTokenDetails: &request.PromptTokenDetails{
+						CachedTokens: 100000,
+					},
+				},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 50, CacheRead: 100000, CacheCreation: 248},
+				StreamedEvents:      1,
 			},
 		},
 		{
 			name:  "content delta without usage",
 			chunk: []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}"),
 			want: &fwkrh.ParsedResponse{
-				Usage: nil,
+				Usage:          nil,
+				StreamedEvents: 1,
+			},
+		},
+		{
+			name:  "content delta with usage text but no usage object",
+			chunk: []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"usage\"}}"),
+			want: &fwkrh.ParsedResponse{
+				Usage:          nil,
+				StreamedEvents: 1,
 			},
 		},
 		{
 			name:  "message_stop without usage",
 			chunk: []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}"),
 			want: &fwkrh.ParsedResponse{
-				Usage: nil,
+				Usage:          nil,
+				StreamedEvents: 1,
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parser.ParseResponse(context.Background(), tt.chunk, map[string]string{contentType: eventStreamType}, true)
+			got, err := parser.ParseResponse(context.Background(), tt.chunk, map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}, true)
 			if err != nil {
 				t.Fatalf("ParseResponse() error = %v", err)
 			}
@@ -621,11 +963,132 @@ func TestAnthropicParser_ParseResponse_Streaming(t *testing.T) {
 	}
 }
 
+func BenchmarkAnthropicParser_ParseResponse_Streaming(b *testing.B) {
+	tests := []struct {
+		name  string
+		chunk []byte
+	}{
+		{
+			name:  "without_usage",
+			chunk: []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}"),
+		},
+		{
+			name:  "with_usage",
+			chunk: []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}"),
+		},
+	}
+
+	for _, tt := range tests {
+		b.Run(tt.name, func(b *testing.B) {
+			parser := NewAnthropicParser()
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := parser.ParseResponse(ctx, tt.chunk, sseHeaders, false); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+var sseHeaders = map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
+
+func sseEvent(event, data string) string {
+	return "event: " + event + "\ndata: " + data + "\n\n"
+}
+
+// Each chunk reports only the usage of its own events, so a message_delta in a
+// later chunk carries none of the cache buckets message_start reported.
+func TestAnthropicParser_ParseResponse_StreamChunksAreIndependent(t *testing.T) {
+	start := sseEvent("message_start", `{"type":"message_start","message":{"usage":{"input_tokens":30,"cache_read_input_tokens":2000,"cache_creation_input_tokens":100,"output_tokens":1}}}`)
+	blockDelta := sseEvent("content_block_delta", `{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}`)
+	delta := sseEvent("message_delta", `{"type":"message_delta","usage":{"output_tokens":15,"cache_read_input_tokens":0}}`)
+	stop := sseEvent("message_stop", `{"type":"message_stop"}`)
+
+	tests := []struct {
+		name  string
+		chunk string
+		want  *fwkrh.ParsedResponse
+	}{
+		{
+			name:  "message_start",
+			chunk: start,
+			want: &fwkrh.ParsedResponse{
+				Usage:               &request.Usage{PromptTokens: 2130, TotalTokens: 2130, PromptTokenDetails: &request.PromptTokenDetails{CachedTokens: 2000}},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 30, CacheRead: 2000, CacheCreation: 100},
+				StreamedEvents:      1,
+			},
+		},
+		{
+			name:  "content_block_delta",
+			chunk: blockDelta,
+			want:  &fwkrh.ParsedResponse{StreamedEvents: 1},
+		},
+		{
+			name:  "message_delta and message_stop",
+			chunk: delta + stop,
+			want: &fwkrh.ParsedResponse{
+				Usage:               &request.Usage{CompletionTokens: 15, TotalTokens: 15, PromptTokenDetails: &request.PromptTokenDetails{}},
+				DisjointInputTokens: &fwkrh.DisjointInputTokens{},
+				StreamedEvents:      2,
+			},
+		},
+		{
+			name:  "message_stop",
+			chunk: stop,
+			want:  &fwkrh.ParsedResponse{StreamedEvents: 1},
+		},
+		{
+			name:  "message_start without usage",
+			chunk: sseEvent("message_start", `{"type":"message_start","message":{"id":"msg_2"}}`),
+			want:  &fwkrh.ParsedResponse{StreamedEvents: 1},
+		},
+	}
+	parser := NewAnthropicParser()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseResponse(t.Context(), []byte(tt.chunk), sseHeaders, false)
+			require.NoError(t, err)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("ParseResponse() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	got, err := parser.ParseResponse(t.Context(), nil, sseHeaders, true)
+	require.NoError(t, err)
+	assert.Nil(t, got, "an empty final frame reports nothing")
+}
+
+func TestAnthropicParser_ParseResponse_ContentTypeBoundaries(t *testing.T) {
+	start := sseEvent("message_start", `{"type":"message_start","message":{"usage":{"input_tokens":30}}}`)
+
+	t.Run("event stream parameter in a JSON media type", func(t *testing.T) {
+		got, err := NewAnthropicParser().ParseResponse(t.Context(),
+			[]byte(`{"usage":{"input_tokens":3,"output_tokens":2}}`),
+			map[string]string{reqcommon.HeaderContentType: "application/json; note=text/event-stream"}, true)
+		require.NoError(t, err)
+		assert.Equal(t, &fwkrh.ParsedResponse{Usage: &request.Usage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5}}, got)
+	})
+
+	t.Run("mixed case header and media type with parameters", func(t *testing.T) {
+		got, err := NewAnthropicParser().ParseResponse(t.Context(), []byte(start),
+			map[string]string{"Content-Type": "Text/Event-Stream; charset=utf-8"}, true)
+		require.NoError(t, err)
+		assert.Equal(t, &fwkrh.ParsedResponse{
+			Usage:               &request.Usage{PromptTokens: 30, TotalTokens: 30},
+			DisjointInputTokens: &fwkrh.DisjointInputTokens{Uncached: 30},
+			StreamedEvents:      1,
+		}, got)
+	})
+}
+
 func TestAnthropicParser_Claims(t *testing.T) {
 	parser := NewAnthropicParser()
 	got := parser.Claims()
 	want := fwkrh.Claims{
-		Paths:     []string{messagesAPI, countTokensAPI},
+		Paths:     []string{messagesAPI, countTokensAPI, messagesAPI + "/render"},
 		Protocols: []v1.AppProtocol{v1.AppProtocolH2C, v1.AppProtocolHTTP},
 	}
 
@@ -641,42 +1104,86 @@ func TestAnthropicParser_ParseRequest_CountTokens(t *testing.T) {
 		name    string
 		headers map[string]string
 		body    []byte
+		want    *request.InferenceRequestBody
+		wantErr bool
 	}{
 		{
-			name:    "valid count_tokens body forwarded as raw payload",
+			name:    "model resolved for rewriting",
 			headers: map[string]string{":path": "/v1/messages/count_tokens"},
 			body: []byte(`{"model":"test-model",` +
 				`"system":"You are a helpful assistant.",` +
 				`"messages":[{"role":"user","content":"Hello"}]}`),
+			want: &request.InferenceRequestBody{
+				Model: "test-model",
+				Payload: request.PayloadMap{
+					"model":    "test-model",
+					"system":   json.RawMessage(`"You are a helpful assistant."`),
+					"messages": json.RawMessage(`[{"role":"user","content":"Hello"}]`),
+				},
+			},
 		},
 		{
-			name:    "empty body still forwarded",
-			headers: map[string]string{":path": "/v1/messages/count_tokens"},
-			body:    []byte{},
-		},
-		{
-			name:    "non-JSON body still forwarded",
-			headers: map[string]string{":path": "/v1/messages/count_tokens"},
-			body:    []byte("not-json"),
+			name:    "trailing slash",
+			headers: map[string]string{":path": "/v1/messages/count_tokens/"},
+			body:    []byte(`{"model":"test-model"}`),
+			want: &request.InferenceRequestBody{
+				Model:   "test-model",
+				Payload: request.PayloadMap{"model": "test-model"},
+			},
 		},
 		{
 			name:    "path read from x-original-path header",
 			headers: map[string]string{"x-original-path": "/v1/messages/count_tokens"},
-			body:    []byte(`{}`),
+			body:    []byte(`{"model":"test-model"}`),
+			want: &request.InferenceRequestBody{
+				Model:   "test-model",
+				Payload: request.PayloadMap{"model": "test-model"},
+			},
+		},
+		{
+			// A body that resolves no model reaches the director, which rejects it
+			// once the payload is marshalable, as it does on /v1/messages.
+			name:    "null body resolves no model",
+			headers: map[string]string{":path": "/v1/messages/count_tokens"},
+			body:    []byte(`null`),
+			want:    &request.InferenceRequestBody{Payload: request.PayloadMap{}},
+		},
+		{
+			name:    "body without model",
+			headers: map[string]string{":path": "/v1/messages/count_tokens"},
+			body:    []byte(`{"messages":[{"role":"user","content":"Hello"}]}`),
+			want: &request.InferenceRequestBody{
+				Payload: request.PayloadMap{"messages": json.RawMessage(`[{"role":"user","content":"Hello"}]`)},
+			},
+		},
+		{
+			name:    "empty body",
+			headers: map[string]string{":path": "/v1/messages/count_tokens"},
+			body:    []byte{},
+			wantErr: true,
+		},
+		{
+			name:    "non-JSON body",
+			headers: map[string]string{":path": "/v1/messages/count_tokens"},
+			body:    []byte("not-json"),
+			wantErr: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := parser.ParseRequest(context.Background(), tt.body, tt.headers)
-			if err != nil {
-				t.Fatalf("ParseRequest() error = %v", err)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseRequest() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
 			}
 			if !got.SkipResponseProcessing {
 				t.Errorf("ParseRequest() SkipResponseProcessing = false, want true")
 			}
-			want := &fwkrh.InferenceRequestBody{Payload: fwkrh.RawPayload(tt.body)}
-			if diff := cmp.Diff(want, got.Body); diff != "" {
+			tt.want.RawBody = tt.body
+			if diff := cmp.Diff(tt.want, got.Body); diff != "" {
 				t.Errorf("ParseRequest() body mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -697,6 +1204,11 @@ func TestAnthropicParser_ParseRequest_MaxOutputTokens(t *testing.T) {
 			name: "max_tokens present",
 			body: map[string]any{"model": "claude-sonnet-4-6", "max_tokens": float64(1024), "messages": msgs},
 			want: ptr.To(int64(1024)),
+		},
+		{
+			name: "max_tokens written as a decimal float",
+			body: map[string]any{"model": "claude-sonnet-4-6", "max_tokens": json.Number("1000.0"), "messages": msgs},
+			want: ptr.To(int64(1000)),
 		},
 		{
 			name: "max_tokens absent",
@@ -720,4 +1232,124 @@ func TestAnthropicParser_ParseRequest_MaxOutputTokens(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestParseRequest_ToolBlocks verifies tool_use, tool_result, and thinking
+// blocks survive parsing with their raw JSON (input order preserved) intact.
+func TestParseRequest_ToolBlocks(t *testing.T) {
+	parser := NewAnthropicParser()
+	body := `{
+		"model": "claude-sonnet-4-6",
+		"max_tokens": 1024,
+		"tools": [{
+			"name": "get_weather",
+			"description": "Get the weather",
+			"input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+		}],
+		"messages": [
+			{"role": "user", "content": "Weather in Zurich?"},
+			{"role": "assistant", "content": [
+				{"type": "thinking", "thinking": "need the tool"},
+				{"type": "tool_use", "id": "toolu_01", "name": "get_weather", "input": {"city": "Zurich"}}
+			]},
+			{"role": "user", "content": [
+				{"type": "tool_result", "tool_use_id": "toolu_01", "content": [
+					{"type": "text", "text": "Sunny"}
+				]}
+			]}
+		]
+	}`
+
+	got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": "/v1/messages"})
+	require.NoError(t, err)
+	require.NotNil(t, got.Body.Messages)
+
+	msgs := got.Body.Messages.Messages
+	require.Len(t, msgs, 3)
+
+	assistant := msgs[1].Content.Structured
+	require.Len(t, assistant, 2)
+	assert.Equal(t, "thinking", assistant[0].Type)
+	assert.Equal(t, "need the tool", assistant[0].Thinking)
+	assert.Equal(t, "tool_use", assistant[1].Type)
+	assert.Equal(t, "toolu_01", assistant[1].ID)
+	assert.Equal(t, "get_weather", assistant[1].Name)
+	assert.JSONEq(t, `{"city": "Zurich"}`, string(assistant[1].Input))
+	assert.Equal(t, `{"city": "Zurich"}`, string(assistant[1].Input), "input must keep wire bytes")
+
+	toolResult := msgs[2].Content.Structured
+	require.Len(t, toolResult, 1)
+	assert.Equal(t, "tool_result", toolResult[0].Type)
+	assert.Equal(t, "toolu_01", toolResult[0].ToolUseID)
+	assert.Equal(t, "Sunny", toolResult[0].ToolResultContent().Structured[0].Text)
+
+	tools := got.Body.Messages.Tools
+	require.Len(t, tools, 1)
+	assert.Equal(t, "get_weather", tools[0].Name)
+	assert.Equal(t, `{"type": "object", "properties": {"city": {"type": "string"}}}`, string(tools[0].InputSchema),
+		"input_schema must keep wire bytes for order-faithful re-serialization")
+}
+
+// Regression test for search_result blocks rejected with a 400: their "source"
+// is a URL string, not the object an image block uses. Block-level decoding is
+// covered in requesthandling's TestAnthropicContent_UnmarshalJSON.
+func TestParseRequest_SearchResultBlocks(t *testing.T) {
+	parser := NewAnthropicParser()
+	body := `{
+		"model": "claude-sonnet-4-6",
+		"max_tokens": 1024,
+		"messages": [
+			{"role": "user", "content": [
+				{"type": "search_result", "source": "https://example.com/notes", "title": "Notes",
+				 "content": [{"type": "text", "text": "The code word is alpha."}]},
+				{"type": "text", "text": "Reply with the code word."}
+			]},
+			{"role": "assistant", "content": [
+				{"type": "tool_use", "id": "toolu_01", "name": "search", "input": {"q": "weather"}}
+			]},
+			{"role": "user", "content": [
+				{"type": "tool_result", "tool_use_id": "toolu_01", "content": [
+					{"type": "search_result", "source": "https://example.com/report", "title": "Report",
+					 "content": [{"type": "text", "text": "Sunny"}]}
+				]}
+			]}
+		]
+	}`
+
+	got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": "/v1/messages"})
+	require.NoError(t, err)
+	require.NotNil(t, got.Body.Messages)
+	assert.Equal(t, `"https://example.com/notes"`, string(got.Body.Messages.Messages[0].Content.Structured[0].Source))
+}
+
+// Regression test for server tool result blocks rejected with a 400: their
+// "content" is an object, not the string or array a tool_result carries.
+// Block-level decoding is covered in requesthandling's TestAnthropicContent_UnmarshalJSON.
+func TestParseRequest_ServerToolResultObjectContent(t *testing.T) {
+	parser := NewAnthropicParser()
+	body := `{
+		"model": "claude-sonnet-4-6",
+		"max_tokens": 1024,
+		"messages": [
+			{"role": "user", "content": "Search and run it."},
+			{"role": "assistant", "content": [
+				{"type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search", "input": {"query": "weather"}},
+				{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_01",
+				 "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+				{"type": "server_tool_use", "id": "srvtoolu_02", "name": "bash_code_execution", "input": {"command": "ls"}},
+				{"type": "bash_code_execution_tool_result", "tool_use_id": "srvtoolu_02",
+				 "content": {"type": "bash_code_execution_result", "stdout": "data.csv", "stderr": "", "return_code": 0, "content": []}},
+				{"type": "text", "text": "Done."}
+			]},
+			{"role": "user", "content": "Thanks."}
+		]
+	}`
+
+	got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": "/v1/messages"})
+	require.NoError(t, err)
+	require.NotNil(t, got.Body.Messages)
+	blocks := got.Body.Messages.Messages[1].Content.Structured
+	require.Len(t, blocks, 5)
+	assert.JSONEq(t, `{"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}`, string(blocks[1].Content))
+	assert.JSONEq(t, `{"type": "bash_code_execution_result", "stdout": "data.csv", "stderr": "", "return_code": 0, "content": []}`, string(blocks[3].Content))
 }

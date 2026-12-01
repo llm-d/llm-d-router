@@ -1,0 +1,356 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package request
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"strconv"
+)
+
+// CapSingleToken rewrites body into a synthetic, non-streaming,
+// single-output-token prefill or encode request. It returns the map
+// the caps were written into: sampling_params for the vLLM generate API, body itself
+// otherwise. The vLLM generate API also expects transfer params in that map, so a
+// caller adding them needs no second lookup.
+//
+// The caps to rewrite come from APIType.tokenLimitFields, so each API's output
+// caps are named in one place. min_tokens is a floor rather than a cap, so it is
+// stripped instead of capped: it defaults to 0 in vLLM, so removing it keeps
+// min_tokens <= max_tokens=1 without raising the floor above the cap (vLLM's
+// SamplingParams rejects min_tokens > max_tokens).
+//
+// n is stripped so the leg runs one sequence: vLLM splits n > 1 into child
+// requests but returns kv_transfer_params for only one of them, and the other
+// children hold their KV blocks until the lease expires.
+//
+// A Messages body with thinking enabled loses its thinking object: the API
+// requires budget_tokens below max_tokens, so the budget cannot stand next to a
+// cap of 1, and the leg has no thinking to budget. vLLM applies an enabled
+// thinking only as a sampling budget, so the prompt the leg prefills is the one
+// the decode leg sends. A disabled thinking stays: it selects a reasoning effort
+// that can change the rendered prompt.
+//
+// A Responses body also pins store to false: the field defaults to true in the
+// Responses schema, so a synthetic leg would ask the worker to retain its
+// output. vLLM retains one only when VLLM_ENABLE_RESPONSES_API_STORE is set and
+// otherwise clears the field, so the pin matters on a store-enabled deployment.
+// The other APIs define no store field, so setting it there would put an
+// unknown field on the wire.
+//
+// body is rewritten in place, so the caller passes its own copy. A one-level
+// copy is enough: the generate sampling_params is always replaced with a map
+// body owns, so the rewrite never reaches a nested map the body was cloned from.
+func CapSingleToken(body map[string]any, apiType APIType) map[string]any {
+	limits := body
+	if apiType == APITypeVLLMGenerate {
+		sp, _ := body[FieldSamplingParams].(map[string]any)
+		limits = maps.Clone(sp)
+		if limits == nil {
+			limits = make(map[string]any, 1)
+		}
+		body[FieldSamplingParams] = limits
+	}
+	for _, field := range apiType.tokenLimitFields() {
+		limits[field] = 1
+	}
+	delete(limits, FieldMinTokens)
+	delete(limits, FieldN)
+	if apiType == APITypeMessages {
+		if thinking, _ := FieldValue(body, FieldThinking); thinkingType(thinking) == ThinkingTypeEnabled {
+			delete(body, FieldThinking)
+		}
+	}
+
+	body[FieldStream] = false
+	delete(body, FieldStreamOptions)
+	if apiType == APITypeResponses {
+		body[FieldStore] = false
+	}
+	return limits
+}
+
+// thinkingType returns the type of a decoded thinking object, or "" when the
+// value is not an object or carries no string type.
+func thinkingType(thinking any) string {
+	obj, ok := thinking.(map[string]any)
+	if !ok {
+		return ""
+	}
+	t, _ := obj[FieldType].(string)
+	return t
+}
+
+// samplingLimitsMap returns the map that holds a request's output caps and
+// sampling fields: sampling_params for the vLLM generate API, body itself
+// otherwise. ok is false only for a vLLM generate body with no sampling_params
+// object, so its caps cannot be read.
+func samplingLimitsMap(body map[string]any, apiType APIType) (map[string]any, bool) {
+	if apiType == APITypeVLLMGenerate {
+		sp, ok := body[FieldSamplingParams].(map[string]any)
+		return sp, ok
+	}
+	return body, true
+}
+
+// OutputTokenLimit reports the output token cap the body carries, reading the
+// same fields CapSingleToken writes. ok is false when no field names a usable,
+// non-negative integer cap, which a caller sizing a response buffer treats as
+// an unbounded response. The first field in APIType.tokenLimitFields order that
+// resolves to such a value wins.
+func OutputTokenLimit(body map[string]any, apiType APIType) (int, bool) {
+	limits, ok := samplingLimitsMap(body, apiType)
+	if !ok {
+		return 0, false
+	}
+	for _, field := range apiType.tokenLimitFields() {
+		v, set := FieldValue(limits, field)
+		if !set {
+			continue
+		}
+		if n, err := NonNegativeInt(v); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// OutputChoiceCount reports how many independent completions the request asks
+// for (the n field), read from the same map as OutputTokenLimit. It returns 1
+// when n is absent, unreadable, or below 1, since the server then produces a
+// single completion. A caller sizing a response buffer multiplies the
+// per-completion estimate by this count: the server streams n completions and
+// buffers them together.
+func OutputChoiceCount(body map[string]any, apiType APIType) int {
+	limits, ok := samplingLimitsMap(body, apiType)
+	if !ok {
+		return 1
+	}
+	v, set := FieldValue(limits, FieldN)
+	if !set {
+		return 1
+	}
+	if n, err := NonNegativeInt(v); err == nil && n >= 1 {
+		return n
+	}
+	return 1
+}
+
+// NonNegativeInt coerces a JSON-decoded number into a non-negative int. A client
+// body decodes a number as float64, a body decoded with UseNumber as
+// json.Number, and a body built in-process may hold a Go integer. A value that
+// is negative, non-integral, or outside int range is an error rather than a
+// truncation.
+func NonNegativeInt(v any) (int, error) {
+	switch n := v.(type) {
+	case float64:
+		return nonNegativeFloatToInt(n, v)
+	case json.Number:
+		// Int64 reads an integer literal exactly, but JSON also writes integers
+		// as 100.0 or 1e3, which ParseInt rejects and a float64 decode would
+		// accept; the fallback keeps the two branches reading the same values.
+		if i, err := n.Int64(); err == nil {
+			return nonNegativeInt64(i)
+		}
+		f, err := n.Float64()
+		if err != nil {
+			return 0, err
+		}
+		return nonNegativeFloatToInt(f, v)
+	case int:
+		return nonNegativeInt64(int64(n))
+	case int64:
+		return nonNegativeInt64(n)
+	default:
+		return 0, fmt.Errorf("expected number, got %T", v)
+	}
+}
+
+func nonNegativeInt64(i int64) (int, error) {
+	if i < 0 || i > math.MaxInt {
+		return 0, fmt.Errorf("expected non-negative integer, got %d", i)
+	}
+	return int(i), nil
+}
+
+func nonNegativeFloatToInt(f float64, v any) (int, error) {
+	// float64 cannot represent MaxInt exactly (on 64-bit it rounds up to 2^63),
+	// and converting a value at or past that bound to int is platform-defined,
+	// so the bound is the first float64 past MaxInt.
+	if f < 0 || f != math.Trunc(f) || f >= float64(1<<(strconv.IntSize-1)) {
+		return 0, fmt.Errorf("expected non-negative integer, got %v", v)
+	}
+	return int(f), nil
+}
+
+// StreamRequested reports the client's stream flag. A null stream is unset.
+// Non-null, non-boolean values are rejected because a model server may coerce
+// them to true while the router treats them as non-streaming.
+func StreamRequested(body map[string]any) (bool, error) {
+	v, set := FieldValue(body, FieldStream)
+	if !set {
+		return false, nil
+	}
+	stream, isBool := v.(bool)
+	if !isBool {
+		return false, errors.New("stream must be a boolean")
+	}
+	return stream, nil
+}
+
+// RejectStatefulResponsesFields reports an error naming the first field it
+// finds that depends on state the router does not keep: previous_response_id
+// and conversation reference a prior turn, background asks for an async job
+// the router cannot poll, and file_id is part of the Responses file
+// hydration API, referring to a file the router never stored.
+//
+// store is absent from that list: it asks the worker to retain a response
+// object rather than to resolve one the router never kept, so a request
+// carrying it is served rather than refused.
+//
+// body may hold its values decoded or as json.RawMessage, so a caller that
+// decodes only the fields it reads passes its body as-is. An input that reads
+// as neither an array nor a string is refused: the file_id walk cannot run on
+// it, so reporting no file_id would pass on a request whose input was never
+// inspected.
+func RejectStatefulResponsesFields(body map[string]any) error {
+	for _, field := range []string{FieldPreviousResponseID, FieldConversation} {
+		if _, set := FieldValue(body, field); set {
+			return fmt.Errorf("field %q is not supported by the router", field)
+		}
+	}
+	if backgroundRequested(body) {
+		return fmt.Errorf("field %q is not supported by the router", FieldBackground)
+	}
+	items, readable := arrayFromAny(body[FieldInput])
+	if !readable {
+		return fmt.Errorf("field %q could not be read as a JSON array or string", FieldInput)
+	}
+	if ReferencesFile(items) {
+		return fmt.Errorf("field %q is not supported by the router", FieldFileID)
+	}
+	return nil
+}
+
+// FieldValue resolves body[field], reporting whether the client set it. An
+// explicit null is not set: SDKs serialize an unset optional that way, and
+// refusing it would name a field the client believes it omitted. Bytes that do
+// not decode report set with a nil value, so a field that cannot be read is
+// refused rather than passed on.
+//
+// A body decoded selectively (the coordinator decodes only an allow-list of
+// fields and leaves the rest as json.RawMessage, so they forward byte-for-byte)
+// needs this to read a non-inspected field: the raw bytes are unmarshaled here on
+// demand. A plain type assertion on body[field] would see json.RawMessage and miss
+// the value.
+func FieldValue(body map[string]any, field string) (any, bool) {
+	v, ok := body[field]
+	if !ok {
+		return nil, false
+	}
+	if raw, isRaw := v.(json.RawMessage); isRaw {
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, true
+		}
+	}
+	return v, v != nil
+}
+
+// backgroundRequested reports whether body asks for a background response. An
+// absent field, an explicit null and a JSON bool false do not ask; any other
+// value does. vLLM coerces background through pydantic, so a value this package
+// cannot read as false could arrive there as true, and refusing all of them
+// avoids reimplementing that coercion.
+func backgroundRequested(body map[string]any) bool {
+	v, set := FieldValue(body, FieldBackground)
+	if !set {
+		return false
+	}
+	background, isBool := v.(bool)
+	return !isBool || background
+}
+
+// arrayFromAny coerces a JSON-decoded value, or the json.RawMessage a caller
+// that decodes selectively leaves behind, into a []any. An absent value and a
+// string both yield a nil slice the caller walks as empty; anything else reports
+// false so the caller refuses an input it could not inspect. UseNumber keeps that
+// refusal off bodies the model server parses: a number outside float64 range
+// fails a default []any decode while leaving the document valid.
+func arrayFromAny(v any) ([]any, bool) {
+	switch t := v.(type) {
+	case nil, string:
+		return nil, true
+	case []any:
+		return t, true
+	case json.RawMessage:
+		dec := json.NewDecoder(bytes.NewReader(t))
+		dec.UseNumber()
+		var decoded []any
+		if dec.Decode(&decoded) == nil {
+			return decoded, true
+		}
+		var text string
+		return nil, json.Unmarshal(t, &text) == nil
+	}
+	return nil, false
+}
+
+// fileHydrationPartTypes are the content part types whose FieldFileID names a
+// Files API upload. A file_id on any other object names no upload the router
+// would have to hydrate: an annotation on a replayed assistant turn carries one
+// under a type this map does not hold, so the walk passes over it.
+var fileHydrationPartTypes = map[string]bool{
+	PartTypeInputImage:         true,
+	PartTypeInputFile:          true,
+	PartTypeComputerScreenshot: true,
+}
+
+// ReferencesFile reports whether v nests a content part naming a Files API
+// upload. The depth varies: a message content part, a computer_call_output's
+// output object, and a function_call_output's output array all carry one.
+//
+// A file_id of null names no upload. The input schema declares the field
+// nullable on an input_image and an input_file, and a computer_screenshot
+// replayed from a prior response carries one, so refusing it would name a field
+// the client believes it omitted. Values reach this walk fully decoded, so a
+// JSON null arrives as a nil.
+func ReferencesFile(v any) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		if partType, _ := t[FieldType].(string); fileHydrationPartTypes[partType] {
+			if fileID, ok := t[FieldFileID]; ok && fileID != nil {
+				return true
+			}
+		}
+		for _, nested := range t {
+			if ReferencesFile(nested) {
+				return true
+			}
+		}
+	case []any:
+		for _, nested := range t {
+			if ReferencesFile(nested) {
+				return true
+			}
+		}
+	}
+	return false
+}

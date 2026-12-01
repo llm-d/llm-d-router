@@ -1,0 +1,394 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package server
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"sync/atomic"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	otelsemconv "go.opentelemetry.io/otel/semconv/v1.41.0"
+	"go.opentelemetry.io/otel/trace"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+)
+
+var serverLog = ctrl.Log.WithName("server")
+
+var (
+	loggedRequestHeaders  = []string{"Content-Type", reqcommon.RequestIDHeaderKey, reqcommon.EPPProfileHeaderKey, "Prefer"}
+	loggedResponseHeaders = []string{"Content-Type", reqcommon.RequestIDHeaderKey}
+)
+
+func pickHeaders(h http.Header, names []string) map[string]string {
+	out := make(map[string]string, len(names))
+	for _, n := range names {
+		v := h.Get(n)
+		if v == "" {
+			continue
+		}
+		if n == reqcommon.RequestIDHeaderKey && !validRequestID.MatchString(v) {
+			v = "<redacted>"
+		}
+		out[n] = v
+	}
+	return out
+}
+
+func logRequestResponse(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log := serverLog.V(logutil.DEBUG)
+		if !log.Enabled() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		log.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"headers", pickHeaders(r.Header, loggedRequestHeaders))
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		log.Info("response",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", ww.Status(),
+			"headers", pickHeaders(ww.Header(), loggedResponseHeaders))
+	})
+}
+
+// Probe routes, kept out of tracing by otelHandler.
+const (
+	pathHealthz = "/healthz"
+	pathReadyz  = "/readyz"
+)
+
+// otelHandler runs next under a server span whose parent is the W3C trace
+// context carried by the incoming request. It is installed unconditionally:
+// with span export disabled the spans are non-recording, and extraction still
+// has to happen so the context reaches outbound calls.
+//
+// Probe routes are skipped: the kubelet polls them for the life of the pod
+// and they reach no other service.
+//
+// The span starts under the method alone and routeSpanName renames it once a
+// route matches. Naming it after the raw path would give every passthrough
+// path and every async request ID its own span name.
+func otelHandler(next http.Handler) http.Handler {
+	return otelhttp.NewHandler(next, "coordinator",
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.Method
+		}),
+		otelhttp.WithFilter(func(r *http.Request) bool {
+			return r.URL == nil || (r.URL.Path != pathHealthz && r.URL.Path != pathReadyz)
+		}),
+	)
+}
+
+func isServedInferencePath(cleanPath string) bool {
+	if reqcommon.DetectAPIType(cleanPath).Path() == cleanPath {
+		return true
+	}
+	_, ok := lookupGRPCRoute(cleanPath)
+	return ok
+}
+
+// canonicalizeInferencePath rewrites a POST whose path, cleaned by path.Clean,
+// is an inference API path and a POST route of routes, so a trailing slash,
+// repeated slashes, dot segments or an encoded slash reach that route, its
+// request checks, and the pipeline. Any other request reaches next as sent. The
+// request is copied, as http.StripPrefix does, so middleware outside this one
+// keeps the client's path.
+func canonicalizeInferencePath(routes chi.Routes) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				next.ServeHTTP(w, r)
+				return
+			}
+			c := path.Clean(r.URL.Path)
+			if (c == r.URL.Path && r.URL.RawPath == "") || !isServedInferencePath(c) ||
+				!routes.Match(chi.NewRouteContext(), http.MethodPost, c) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			r2 := new(http.Request)
+			*r2 = *r
+			r2.URL = new(url.URL)
+			*r2.URL = *r.URL
+			r2.URL.Path = c
+			r2.URL.RawPath = ""
+			next.ServeHTTP(w, r2)
+		})
+	}
+}
+
+// routeSpanName names the server span after the matched route template and
+// records it as http.route. otelhttp cannot do this itself: chi sets
+// Request.Pattern on its own copy of the request, and resets the route
+// context once the request finishes, so the pattern is only readable from
+// middleware inside the router. Passthrough requests match no route and keep
+// the method-only name.
+func routeSpanName(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		span := trace.SpanFromContext(r.Context())
+		if !span.IsRecording() {
+			return
+		}
+		if pattern := chi.RouteContext(r.Context()).RoutePattern(); pattern != "" {
+			span.SetName(r.Method + " " + pattern)
+			span.SetAttributes(otelsemconv.HTTPRoute(pattern))
+		}
+	})
+}
+
+// RouteRegistrar is implemented by pipeline steps that serve auxiliary HTTP
+// endpoints from the coordinator listener, beyond the built-in inference
+// routes (for example, result retrieval for a queueing step). RegisterRoutes
+// is called once per implementing step at server construction, after the
+// built-in routes are registered. chi keeps the last handler registered for
+// a pattern, so a step registering a path the server already owns would
+// silently take over that route: steps must use paths of their own.
+type RouteRegistrar interface {
+	RegisterRoutes(r chi.Router)
+}
+
+// Option configures optional Server settings at construction time.
+type Option func(*Server)
+
+// WithWorkerProtocol sets the worker protocol ("http" or "grpc") used by the
+// server when deciding whether HTTP POST /inference/v1/generate translates to
+// vllm.Inference gRPC worker legs.
+func WithWorkerProtocol(protocol string) Option {
+	return func(s *Server) {
+		s.workerProtocol = protocol
+	}
+}
+
+type Server struct {
+	httpServer                   *http.Server
+	pipeline                     *pipeline.Pipeline
+	workerProtocol               string
+	maxRequestBodySize           int64
+	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+	passthrough                  *passthroughHandler
+	secureServing                bool
+	certPath                     string
+	tls                          tlsProfile
+	draining                     atomic.Bool
+}
+
+func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client, opts ...Option) (*Server, error) {
+	maxBodySize := cfg.MaxRequestBodySize
+	if maxBodySize == 0 {
+		// Zero means unset; Viper fills this from the config default in
+		// production. Direct callers (e.g. tests) that leave it unset get
+		// the same default.
+		maxBodySize = config.DefaultMaxRequestBodySize
+	}
+	if maxBodySize < 0 {
+		return nil, fmt.Errorf("server: MaxRequestBodySize must be positive, got %d", maxBodySize)
+	}
+	if maxBodySize > (math.MaxInt64-1)/config.BytesPerMB {
+		// maxRequestBodySize*1024*1024+1 is used as the io.LimitReader sentinel;
+		// an MB value that overflows int64 when converted to bytes would cause
+		// LimitReader to receive a negative limit and return immediate EOF.
+		return nil, fmt.Errorf("server: MaxRequestBodySize must be at most %d MB, got %d", int64((math.MaxInt64-1)/config.BytesPerMB), maxBodySize)
+	}
+	if err := cfg.BodyFieldsSanitizationPolicy.Validate(); err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	sanitizationPolicy := cfg.BodyFieldsSanitizationPolicy.Effective()
+	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := parseTLSProfile(cfg.TLSMinVersion, cfg.TLSCipherSuites)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		pipeline:                     p,
+		workerProtocol:               config.WorkerProtocolHTTP,
+		maxRequestBodySize:           maxBodySize,
+		bodyFieldsSanitizationPolicy: sanitizationPolicy,
+		passthrough:                  passthrough,
+		secureServing:                cfg.SecureServing,
+		certPath:                     cfg.CertPath,
+		tls:                          profile,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if err := config.ValidateWorkerProtocol(s.workerProtocol); err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	if s.workerProtocol == "" {
+		s.workerProtocol = config.WorkerProtocolHTTP
+	}
+
+	r := chi.NewRouter()
+	// Outside Recoverer, so a request whose handler panicked is still renamed.
+	r.Use(routeSpanName)
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP) //nolint:staticcheck // coordinator runs behind a trusted gateway that sets the forwarded-IP headers
+	r.Use(middleware.Recoverer)
+	r.Use(logRequestResponse)
+	// After logRequestResponse, so the log keeps the path the client sent.
+	r.Use(canonicalizeInferencePath(r))
+
+	r.Post(reqcommon.PathChatCompletions, s.handleInference)
+	r.Post(reqcommon.PathCompletions, s.handleInference)
+	r.Post(reqcommon.PathResponses, s.handleInference)
+	r.Post(reqcommon.PathMessages, s.handleInference)
+	r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
+	// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	for _, gr := range grpcRoutes {
+		scan := gr.scan
+		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
+			s.serveGRPC(w, req, scan)
+		})
+	}
+	r.Get(pathHealthz, s.handleHealth)
+	r.Get(pathReadyz, s.handleReady)
+	r.NotFound(s.passthrough.ServeHTTP)
+
+	for _, step := range p.Steps() {
+		if rr, ok := step.(RouteRegistrar); ok {
+			rr.RegisterRoutes(r)
+		}
+	}
+
+	s.httpServer = &http.Server{
+		Addr:        cfg.ListenAddr,
+		Handler:     s.closeWhenDraining(otelHandler(r)),
+		ReadTimeout: cfg.ReadTimeout,
+	}
+	if !cfg.SecureServing {
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		s.httpServer.Protocols = protocols
+	}
+
+	return s, nil
+}
+
+// ListenAndServe binds cfg.ListenAddr and serves until shutdown. The address
+// is bound before any TLS setup, so it is held for the lifetime of the
+// server rather than only from the point TLS setup completes. With secure
+// serving enabled the listener speaks TLS; ctx bounds the certificate
+// reloader.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	l, err := net.Listen("tcp", s.httpServer.Addr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, l)
+}
+
+// Serve accepts on the already bound listener l instead of binding
+// cfg.ListenAddr itself. With secure serving enabled the listener speaks
+// TLS; ctx bounds the certificate reloader. l is closed when Serve returns.
+func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	if !s.secureServing {
+		return s.httpServer.Serve(l)
+	}
+	// http.Server.ServeTLS returns without closing l when its HTTP/2 setup
+	// rejects the configured cipher suites. Every other path closes l inside
+	// http.Server.Serve, so this close is usually the second one and its
+	// error is always net.ErrClosed.
+	defer func() { _ = l.Close() }()
+	tlsConfig, err := s.listenerTLSConfig(ctx)
+	if err != nil {
+		return err
+	}
+	s.httpServer.TLSConfig = tlsConfig
+	return s.httpServer.ServeTLS(l, "", "")
+}
+
+// StartDrain makes /readyz return 503 and closes each connection after its
+// next response while the listener keeps accepting. Idle connections stay
+// open so a request already written by a pooled client is served instead of
+// reset; Shutdown closes the ones that stay idle.
+func (s *Server) StartDrain() {
+	s.draining.Store(true)
+}
+
+// closeWhenDraining sets Connection: close on every response during a drain.
+// net/http's HTTP/2 server turns that header into a GOAWAY.
+func (s *Server) closeWhenDraining(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dw := &drainResponseWriter{ResponseWriter: w, draining: &s.draining}
+		next.ServeHTTP(dw, r)
+		dw.WriteHeader(http.StatusOK)
+	})
+}
+
+type drainResponseWriter struct {
+	http.ResponseWriter
+	draining    *atomic.Bool
+	wroteHeader bool
+}
+
+func (w *drainResponseWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	// Non-101 informational responses leave final headers uncommitted and must not carry Connection: close.
+	w.wroteHeader = status >= http.StatusOK || status == http.StatusSwitchingProtocols
+	if w.wroteHeader && status != http.StatusSwitchingProtocols && w.draining.Load() {
+		w.Header().Set("Connection", "close")
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *drainResponseWriter) Write(p []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *drainResponseWriter) Flush() {
+	_ = w.FlushError()
+}
+
+func (w *drainResponseWriter) FlushError() error {
+	w.WriteHeader(http.StatusOK)
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.httpServer.Shutdown(ctx)
+}

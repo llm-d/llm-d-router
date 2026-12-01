@@ -12,6 +12,8 @@ on:
     branches:
       - main
     types: [ opened, synchronize, reopened ]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -19,7 +21,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Cancelling a push run to main drops its gosec SARIF upload for that
+  # commit, leaving the code scanning dashboard pinned to whichever earlier
+  # commit's run last completed. Superseded PR pushes still cancel.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   check-changes:
@@ -32,9 +37,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       src: ${{ steps.filter.outputs.src }}
+      base_sha: ${{ steps.base.outputs.pinned_base_sha }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
+      - name: Resolve base commit
+        id: base
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          mode: resolve
       - uses: dorny/paths-filter@v4
         id: filter
         with:
@@ -46,10 +57,16 @@ jobs:
               - go.mod
               - go.sum
               - .golangci.yml
+              - .golangci-security.yml
               - .typos.toml
               - scripts/**
               - hack/**
+              - pkg/common/observability/semconv/registry/**
+              - docs/telemetry.md
+              - docs/metrics.md
               - test/**
+              - .github/actions/merge-pr-onto-base/action.yml
+              - .github/scripts/merge-pr-onto-base.*
               - .github/workflows/ci-lint.yaml
 
   lint:
@@ -57,12 +74,22 @@ jobs:
     if: ${{ needs.check-changes.outputs.src == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      sarif_uploaded: ${{ steps.upload-sarif-artifact.outputs.artifact-id != '' }}
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
 
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -76,18 +103,36 @@ jobs:
           mkdir -p "$HOME/.cache/llm-d-gomodcache" "$HOME/.cache/llm-d-gobuildcache"
           echo "mod=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_OUTPUT"
           echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
+          echo "goversion=$(sed -n 's/^FROM golang:\([^ ]*\).*/\1/p' Dockerfile.builder)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Go modules and build cache
-        uses: actions/cache@v6
+      - name: Restore Go modules
+        uses: actions/cache/restore@v6
         with:
-          path: |
-            ${{ steps.go-cache.outputs.mod }}
-            ${{ steps.go-cache.outputs.build }}
-          key: go-cache-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          path: ${{ steps.go-cache.outputs.mod }}
+          key: gomod-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            go-cache-${{ runner.os }}-
+            gomod-${{ runner.os }}-
+
+      - name: Restore Go build cache
+        id: go-build-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: gobuild-lint-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-lint-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-
+
+      - name: Test merge-pr-onto-base script
+        run: bash .github/scripts/merge-pr-onto-base.test.sh
+
+      - name: Verify telemetry generation and contracts
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make verify-telemetry test-telemetry
 
       - name: Run make build
+        id: build
         env:
           GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
           GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
@@ -103,3 +148,125 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.3.0
           govulncheck ./...
+
+      # A lint or govulncheck failure would otherwise skip gosec, leaving the
+      # SARIF upload below with no file for that commit. Gated on the build
+      # because gosec on a tree that does not compile yields no findings and
+      # uploading that SARIF would close the open alerts in the gosec category.
+      - name: Run make lint-security
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make lint-security
+
+      # On runs that skip the Code Scanning upload below (fork PRs, merge_group),
+      # this artifact is the only way to reach the findings.
+      - name: Upload gosec SARIF artifact
+        id: upload-sarif-artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: gosec-sarif
+          path: gosec.sarif
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Save Go build cache (main branch only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: gobuild-lint-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
+
+  # Separated from lint so security-events: write is never granted to a job that
+  # checks out PR code. Fork PRs run with a read-only GITHUB_TOKEN that cannot
+  # upload SARIF. merge_group is excluded because its ephemeral gh-readonly-queue
+  # branch can be deleted before upload processing completes ("ref not found").
+  upload-gosec-sarif:
+    needs: lint
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.lint.result != 'cancelled' &&
+        needs.lint.result != 'skipped' &&
+        needs.lint.outputs.sarif_uploaded == 'true' &&
+        github.event_name != 'merge_group' &&
+        github.event_name != 'pull_request_target' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Download gosec SARIF artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: gosec-sarif
+
+      # Pinned to a commit SHA rather than a tag, unlike other actions in this
+      # workflow, per GitHub's guidance for actions that write security data.
+      - name: Upload gosec SARIF
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          sarif_file: gosec.sarif
+          category: gosec
+          ref: ${{ github.ref }}
+          sha: ${{ github.sha }}
+
+  # The configs under test/testdata/plugins/stable/ are the written-down form of the
+  # backwards-compatibility promise made when a plugin is promoted to Stable. Editing
+  # one to make TestStablePluginConfigs pass would silently retract that promise, so
+  # within a major version they may only be added to, never changed or removed.
+  frozen-stable-configs:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          # The diff below needs the merge base with the target branch.
+          fetch-depth: 0
+
+      # Independent single job with no cross-job artifacts; unpinned resolution is safe.
+      - name: Merge PR onto live base branch
+        id: merge-base
+        uses: ./.github/actions/merge-pr-onto-base
+
+      - name: Fail on modified or deleted frozen plugin configs
+        env:
+          BASE_SHA: ${{ steps.merge-base.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+
+          # Added files (status A) are how a newly promoted plugin lands here, so
+          # only modifications, deletions and renames are rejected.
+          # Diffs migrating pre-v1.0 fixtures from deprecated v1alpha1 to v1 are allowed;
+          # any other modification, deletion, or rename is rejected.
+          changed=$(git diff --name-only --diff-filter=MDR "$BASE_SHA...HEAD" \
+            -- 'test/testdata/plugins/stable/v*' \
+            ':!test/testdata/plugins/stable/v1/data-parallel-profile-handler.yaml' || true)
+
+          disallowed=""
+          for f in $changed; do
+            if git diff -U0 -I '^[[:space:]]*apiVersion:' "$BASE_SHA...HEAD" -- "$f" | grep -q '^[+-][^+-]'; then
+              disallowed="$disallowed $f"
+            fi
+          done
+
+          if [ -n "$disallowed" ]; then
+            echo "::error::This PR changes frozen stable plugin configs:"
+            echo "$disallowed"
+            echo
+            echo "Files under test/testdata/plugins/stable/v*/ record the config surface a"
+            echo "Stable plugin promised to keep working for the whole major version, so they"
+            echo "may only be added to. If TestStablePluginConfigs is failing, the plugin"
+            echo "changed incompatibly: fix the plugin or drop it back to Beta. A change that"
+            echo "cannot be made compatibly belongs in the next major version's directory."
+            exit 1
+          fi
+
+          echo "No frozen stable plugin configs were changed."

@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -94,7 +95,13 @@ func (p *Plugin) Filter(ctx context.Context, _ *fwksched.InferenceRequest, endpo
 
 	var positive, negative, noPrediction []fwksched.Endpoint
 	for _, ep := range endpoints {
-		raw, ok := ep.Get(p.latencyPredictionInfoDataKey.String())
+		// A prediction for a never-scraped endpoint was computed from zero-value
+		// metrics, so it says nothing about the endpoint's load.
+		if !ep.GetMetrics().Updated() {
+			noPrediction = append(noPrediction, ep)
+			continue
+		}
+		raw, ok := ep.Get(p.latencyPredictionInfoDataKey)
 		if !ok {
 			noPrediction = append(noPrediction, ep)
 			continue
@@ -122,7 +129,7 @@ func (p *Plugin) Filter(ctx context.Context, _ *fwksched.InferenceRequest, endpo
 
 	switch {
 	case len(positive) > 0 && len(negative) > 0:
-		if rand.Float64() < p.config.EpsilonExploreNeg {
+		if rand.Float64() < p.config.EpsilonExploreNeg { //#nosec G404 -- exploration sampling, not security-sensitive
 			logger.V(logutil.DEBUG).Info("SLOHeadroomTierFilter: epsilon explore, selecting negative tier",
 				"positive", len(positive), "negative", len(negative))
 			return negative

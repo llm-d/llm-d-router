@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -49,9 +50,10 @@ var (
 		},
 	}
 	expected = &EndpointMetadata{
-		NamespacedName: types.NamespacedName{Name: name, Namespace: namespace},
-		Address:        podip,
-		Labels:         labels,
+		ID:      types.NamespacedName{Name: name, Namespace: namespace},
+		Address: podip,
+		Labels:  labels,
+		ZMQPort: 6001,
 	}
 )
 
@@ -68,16 +70,21 @@ func TestEndpointMetadataClone(t *testing.T) {
 
 func TestEndpointMetadataEqual(t *testing.T) {
 	base := &EndpointMetadata{
-		NamespacedName: types.NamespacedName{Name: "pod-a-rank-0", Namespace: "default"},
-		PodName:        "pod-a",
-		Address:        "10.0.0.1",
-		Port:           "8000",
-		MetricsHost:    "10.0.0.1:9000",
-		Labels:         map[string]string{"app": "vllm"},
-		RankIndex:      1,
+		ID:          types.NamespacedName{Name: "pod-a-rank-0", Namespace: "default"},
+		Name:        "pod-a",
+		Address:     "10.0.0.1",
+		Port:        "8000",
+		MetricsHost: "10.0.0.1:9000",
+		Labels:      map[string]string{"app": "vllm"},
+		RankIndex:   1,
+		ZMQPort:     6001,
 	}
 
 	assert.True(t, base.Equal(base.Clone()))
+
+	byHeader := base.Clone()
+	byHeader.RankByHeader = true
+	assert.True(t, byHeader.Clone().RankByHeader, "Clone keeps RankByHeader")
 
 	var nilMetadata *EndpointMetadata
 	assert.True(t, nilMetadata.Equal(nil))
@@ -95,13 +102,13 @@ func TestEndpointMetadataEqual(t *testing.T) {
 		{
 			name: "namespaced name",
 			mutate: func(meta *EndpointMetadata) {
-				meta.NamespacedName.Name = "pod-b-rank-0"
+				meta.ID.Name = "pod-b-rank-0"
 			},
 		},
 		{
-			name: "pod name",
+			name: "endpoint name",
 			mutate: func(meta *EndpointMetadata) {
-				meta.PodName = "pod-b"
+				meta.Name = "pod-b"
 			},
 		},
 		{
@@ -134,6 +141,18 @@ func TestEndpointMetadataEqual(t *testing.T) {
 				meta.RankIndex = 2
 			},
 		},
+		{
+			name: "zmq port",
+			mutate: func(meta *EndpointMetadata) {
+				meta.ZMQPort = 7002
+			},
+		},
+		{
+			name: "rank by header",
+			mutate: func(meta *EndpointMetadata) {
+				meta.RankByHeader = true
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -147,11 +166,11 @@ func TestEndpointMetadataEqual(t *testing.T) {
 
 func TestEndpointMetadataString(t *testing.T) {
 	endpointMetadata := EndpointMetadata{
-		NamespacedName: types.NamespacedName{
+		ID: types.NamespacedName{
 			Name:      pod.Name,
 			Namespace: pod.Namespace,
 		},
-		PodName:     pod.Name,
+		Name:        pod.Name,
 		Address:     pod.Status.PodIP,
 		Port:        "8000",
 		MetricsHost: "127.0.0.1:8000",

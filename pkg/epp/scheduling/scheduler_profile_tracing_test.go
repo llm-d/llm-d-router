@@ -1,5 +1,5 @@
 /*
-Copyright 2025 The Kubernetes Authors.
+Copyright 2025 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -27,6 +27,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -66,9 +68,145 @@ func newTestEndpoints(names ...string) []fwksched.Endpoint {
 	endpoints := make([]fwksched.Endpoint, len(names))
 	for i, name := range names {
 		endpoints[i] = fwksched.NewEndpoint(
-			&fwkdl.EndpointMetadata{NamespacedName: k8stypes.NamespacedName{Name: name}}, nil, nil)
+			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, nil, nil)
 	}
 	return endpoints
+}
+
+type allProfilesTraceHandler struct{}
+
+func (*allProfilesTraceHandler) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "all-profiles-trace-handler"}
+}
+
+func (*allProfilesTraceHandler) Pick(_ context.Context, _ *fwksched.InferenceRequest,
+	profiles map[string]fwksched.SchedulerProfile,
+	profileResults map[string]*fwksched.ProfileRunResult,
+) map[string]fwksched.SchedulerProfile {
+	if len(profileResults) == 0 {
+		return profiles
+	}
+	return nil
+}
+
+func (*allProfilesTraceHandler) ProcessResults(_ context.Context, _ *fwksched.InferenceRequest,
+	profileResults map[string]*fwksched.ProfileRunResult,
+) (*fwksched.SchedulingResult, error) {
+	return &fwksched.SchedulingResult{
+		ProfileResults:     profileResults,
+		PrimaryProfileName: "decode",
+	}, nil
+}
+
+type panicTraceFilter struct{}
+
+func (*panicTraceFilter) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "panic-trace-filter"}
+}
+
+func (*panicTraceFilter) Filter(_ context.Context, _ *fwksched.InferenceRequest,
+	_ []fwksched.Endpoint,
+) []fwksched.Endpoint {
+	panic("filter panic")
+}
+
+func TestScheduleNestsFilterSpansUnderNamedProfiles(t *testing.T) {
+	recorder := setupSpanRecorder(t)
+	endpoints := newTestEndpoints("pod1")
+
+	newProfile := func(name string) *SchedulerProfile {
+		plugin := &testPlugin{
+			typedName: fwkplugin.TypedName{Type: "test-plugin", Name: name},
+			FilterRes: []k8stypes.NamespacedName{{Name: "pod1"}},
+			PickRes:   k8stypes.NamespacedName{Name: "pod1"},
+		}
+		return NewSchedulerProfile().WithFilters(plugin).WithPicker(plugin)
+	}
+
+	scheduler := NewSchedulerWithConfig(NewSchedulerConfig(
+		&allProfilesTraceHandler{},
+		map[string]fwksched.SchedulerProfile{
+			"decode":  newProfile("decode"),
+			"prefill": newProfile("prefill"),
+		},
+	))
+
+	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
+	_, err := scheduler.Schedule(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
+	root.End()
+	if err != nil {
+		t.Fatalf("Schedule returned error: %v", err)
+	}
+
+	profileSpans := findSpans(recorder.Ended(), "run_scheduler_profile")
+	if len(profileSpans) != 2 {
+		t.Fatalf("got %d run_scheduler_profile spans, want 2", len(profileSpans))
+	}
+	profileNameBySpanID := make(map[trace.SpanID]string, len(profileSpans))
+	for _, profileSpan := range profileSpans {
+		profileName := spanAttributes(profileSpan)[semconv.LLMDEPPProfileNameKey].AsString()
+		profileNameBySpanID[profileSpan.SpanContext().SpanID()] = profileName
+	}
+
+	filterSpans := findSpans(recorder.Ended(), "filter_endpoints")
+	if len(filterSpans) != 2 {
+		t.Fatalf("got %d filter_endpoints spans, want 2", len(filterSpans))
+	}
+	seenProfiles := make(map[string]bool, len(filterSpans))
+	for _, filterSpan := range filterSpans {
+		profileName, ok := profileNameBySpanID[filterSpan.Parent().SpanID()]
+		if !ok {
+			t.Errorf("filter_endpoints parent %v is not a run_scheduler_profile span", filterSpan.Parent().SpanID())
+			continue
+		}
+		seenProfiles[profileName] = true
+	}
+	for _, profileName := range []string{"decode", "prefill"} {
+		if !seenProfiles[profileName] {
+			t.Errorf("no filter_endpoints span attributed to profile %q", profileName)
+		}
+	}
+}
+
+func TestScheduleEndsProfileSpanWhenFilterPanics(t *testing.T) {
+	recorder := setupSpanRecorder(t)
+	endpoints := newTestEndpoints("pod1")
+	picker := &testPlugin{
+		typedName: fwkplugin.TypedName{Type: "test-picker"},
+		PickRes:   k8stypes.NamespacedName{Name: "pod1"},
+	}
+	profile := NewSchedulerProfile().WithFilters(&panicTraceFilter{}).WithPicker(picker)
+	scheduler := NewSchedulerWithConfig(NewSchedulerConfig(
+		&allProfilesTraceHandler{},
+		map[string]fwksched.SchedulerProfile{"decode": profile},
+	))
+
+	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
+	recovered := func() (value any) {
+		defer func() { value = recover() }()
+		_, _ = scheduler.Schedule(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
+		return nil
+	}()
+	root.End()
+	if recovered != "filter panic" {
+		t.Fatalf("recovered panic = %v, want filter panic", recovered)
+	}
+
+	profileSpans := findSpans(recorder.Ended(), "run_scheduler_profile")
+	if len(profileSpans) != 1 {
+		t.Fatalf("got %d run_scheduler_profile spans after panic, want 1", len(profileSpans))
+	}
+	filterSpans := findSpans(recorder.Ended(), "filter_endpoints")
+	if len(filterSpans) != 1 {
+		t.Fatalf("got %d filter_endpoints spans after panic, want 1", len(filterSpans))
+	}
+	if filterSpans[0].Parent().SpanID() != profileSpans[0].SpanContext().SpanID() {
+		t.Errorf("filter_endpoints parent = %v, want profile span %v",
+			filterSpans[0].Parent().SpanID(), profileSpans[0].SpanContext().SpanID())
+	}
+	if got := spanAttributes(profileSpans[0])[semconv.LLMDEPPProfileNameKey].AsString(); got != "decode" {
+		t.Errorf("profile name = %q, want decode", got)
+	}
 }
 
 func TestRunFilterPluginsSingleSpan(t *testing.T) {
@@ -82,7 +220,7 @@ func TestRunFilterPluginsSingleSpan(t *testing.T) {
 	endpoints := newTestEndpoints("pod1", "pod2", "pod3")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	result := profile.runFilterPlugins(ctx, &fwksched.InferenceRequest{TargetModel: "m1", RequestID: "r1"}, endpoints)
+	result := profile.runFilterPlugins(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
 	root.End()
 
 	if len(result) != 2 {
@@ -102,17 +240,17 @@ func TestRunFilterPluginsSingleSpan(t *testing.T) {
 	}
 
 	attrs := spanAttributes(span)
-	if got := attrs["llm_d.epp.filter.candidate_endpoints"].AsInt64(); got != 3 {
+	if got := attrs[semconv.LLMDEPPFilterCandidateEndpointsKey].AsInt64(); got != 3 {
 		t.Errorf("candidate_endpoints = %d, want 3", got)
 	}
-	if got := attrs["llm_d.epp.filter.filtered_endpoints"].AsInt64(); got != 2 {
+	if got := attrs[semconv.LLMDEPPFilterFilteredEndpointsKey].AsInt64(); got != 2 {
 		t.Errorf("filtered_endpoints = %d, want 2", got)
 	}
-	if got := attrs["gen_ai.request.model"].AsString(); got != "m1" {
-		t.Errorf("gen_ai.request.model = %q, want %q", got, "m1")
+	if got := attrs[semconv.GenAIRequestModelKey].AsString(); got != "m1" {
+		t.Errorf("%s = %q, want %q", semconv.GenAIRequestModelKey, got, "m1")
 	}
-	if got := attrs["gen_ai.request.id"].AsString(); got != "r1" {
-		t.Errorf("gen_ai.request.id = %q, want %q", got, "r1")
+	if got := attrs[semconv.GenAIRequestIDKey].AsString(); got != "r1" {
+		t.Errorf("%s = %q, want %q", semconv.GenAIRequestIDKey, got, "r1")
 	}
 }
 
@@ -144,10 +282,10 @@ func TestRunFilterPluginsChainEmitsOneSpan(t *testing.T) {
 		t.Fatalf("got %d filter_endpoints spans, want 1 for the whole chain", len(spans))
 	}
 	attrs := spanAttributes(spans[0])
-	if got := attrs["llm_d.epp.filter.candidate_endpoints"].AsInt64(); got != 3 {
+	if got := attrs[semconv.LLMDEPPFilterCandidateEndpointsKey].AsInt64(); got != 3 {
 		t.Errorf("candidate_endpoints = %d, want 3", got)
 	}
-	if got := attrs["llm_d.epp.filter.filtered_endpoints"].AsInt64(); got != 1 {
+	if got := attrs[semconv.LLMDEPPFilterFilteredEndpointsKey].AsInt64(); got != 1 {
 		t.Errorf("filtered_endpoints = %d, want 1", got)
 	}
 }
@@ -177,7 +315,7 @@ func TestRunFilterPluginsDrainBreakStillEndsSpan(t *testing.T) {
 	if len(spans) != 1 {
 		t.Fatalf("got %d filter_endpoints spans, want 1 (span must end on drain)", len(spans))
 	}
-	if got := spanAttributes(spans[0])["llm_d.epp.filter.filtered_endpoints"].AsInt64(); got != 0 {
+	if got := spanAttributes(spans[0])[semconv.LLMDEPPFilterFilteredEndpointsKey].AsInt64(); got != 0 {
 		t.Errorf("filtered_endpoints = %d, want 0", got)
 	}
 	if never.FilterCallCount != 0 {
@@ -238,10 +376,10 @@ func TestRunFilterPluginsOmitsEmptyGenAI(t *testing.T) {
 		t.Fatalf("got %d filter_endpoints spans, want 1", len(spans))
 	}
 	attrs := spanAttributes(spans[0])
-	if _, ok := attrs["gen_ai.request.model"]; ok {
-		t.Error("gen_ai.request.model set for empty TargetModel")
+	if _, ok := attrs[semconv.GenAIRequestModelKey]; ok {
+		t.Errorf("%s set for empty TargetModel", semconv.GenAIRequestModelKey)
 	}
-	if _, ok := attrs["gen_ai.request.id"]; ok {
-		t.Error("gen_ai.request.id set for empty RequestID")
+	if _, ok := attrs[semconv.GenAIRequestIDKey]; ok {
+		t.Errorf("%s set without x-request-id", semconv.GenAIRequestIDKey)
 	}
 }

@@ -1,3 +1,19 @@
+/*
+Copyright 2025 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package nohitlru_test
 
 import (
@@ -7,9 +23,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -23,8 +41,9 @@ import (
 var _ plugin.Handle = &fakeHandle{}
 
 type fakeHandle struct {
-	ctx     context.Context
-	plugins map[string]plugin.Plugin
+	ctx                context.Context
+	plugins            map[string]plugin.Plugin
+	crossReplicaSyncer plugin.Plugin
 }
 
 func newFakeHandle(ctx context.Context) *fakeHandle {
@@ -63,6 +82,18 @@ func (h *fakeHandle) Metrics() plugin.MetricsRecorder {
 	return nil
 }
 
+func (h *fakeHandle) CrossReplicaSyncer() plugin.Plugin {
+	return h.crossReplicaSyncer
+}
+
+func (h *fakeHandle) SetCrossReplicaSyncer(syncer plugin.Plugin) {
+	h.crossReplicaSyncer = syncer
+}
+
+func (h *fakeHandle) RefreshMetricsInterval() time.Duration {
+	return 0
+}
+
 type stubPlugin struct {
 	name plugin.TypedName
 }
@@ -74,7 +105,7 @@ func (p *stubPlugin) TypedName() plugin.TypedName {
 // newCold returns an endpoint without any prefix-cache match info (cold).
 func newCold(name string) scheduling.Endpoint {
 	return scheduling.NewEndpoint(
-		&fwkdl.EndpointMetadata{NamespacedName: k8stypes.NamespacedName{Name: name}},
+		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}},
 		&fwkdl.Metrics{},
 		nil,
 	)
@@ -83,7 +114,7 @@ func newCold(name string) scheduling.Endpoint {
 // newColdNS returns a cold endpoint in the "default" namespace.
 func newColdNS(name string) scheduling.Endpoint {
 	return scheduling.NewEndpoint(
-		&fwkdl.EndpointMetadata{NamespacedName: k8stypes.NamespacedName{Name: name, Namespace: "default"}},
+		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name, Namespace: "default"}},
 		&fwkdl.Metrics{},
 		nil,
 	)
@@ -92,7 +123,7 @@ func newColdNS(name string) scheduling.Endpoint {
 // newWarm returns an endpoint with prefix-cache match info indicating a cache hit.
 func newWarm(name string) scheduling.Endpoint {
 	ep := newCold(name)
-	ep.Put(attrprefix.PrefixCacheMatchInfoDataKey.String(), attrprefix.NewPrefixCacheMatchInfo(5, 10, 1))
+	ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(5, 10, 1))
 	return ep
 }
 
@@ -243,7 +274,7 @@ func TestNoHitLRUBasicFunctionality(t *testing.T) {
 
 	for endpoint, score := range scores {
 		if score < 0 || score > 1 {
-			t.Errorf("Invalid score %f for endpoint %s", score, endpoint.GetMetadata().NamespacedName.String())
+			t.Errorf("Invalid score %f for endpoint %s", score, endpoint.GetMetadata().ID.String())
 		}
 	}
 
@@ -283,11 +314,11 @@ func TestNoHitLRUPreferLeastRecentlyUsedAfterColdRequests(t *testing.T) {
 	// The NamespacedName matches the cold endpoints, so LRU tracking is shared.
 	warmEndpoints := func() []scheduling.Endpoint {
 		w := scheduling.NewEndpoint(
-			&fwkdl.EndpointMetadata{NamespacedName: k8stypes.NamespacedName{Name: "pod-a", Namespace: "default"}},
+			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-a", Namespace: "default"}},
 			&fwkdl.Metrics{},
 			nil,
 		)
-		w.Put(attrprefix.PrefixCacheMatchInfoDataKey.String(), attrprefix.NewPrefixCacheMatchInfo(5, 10, 1))
+		w.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(5, 10, 1))
 		return []scheduling.Endpoint{w, endpointB, endpointC}
 	}
 
@@ -316,10 +347,10 @@ func TestNoHitLRUPreferLeastRecentlyUsedAfterColdRequests(t *testing.T) {
 			}
 		}
 
-		if highestEndpoint.GetMetadata().NamespacedName.String() != expectedEndpoint.GetMetadata().NamespacedName.String() {
+		if highestEndpoint.GetMetadata().ID.String() != expectedEndpoint.GetMetadata().ID.String() {
 			t.Fatalf("expected %s to have highest score for LRU behavior, but %s had highest score (%f). All scores: %+v",
-				expectedEndpoint.GetMetadata().NamespacedName.String(),
-				highestEndpoint.GetMetadata().NamespacedName.String(),
+				expectedEndpoint.GetMetadata().ID.String(),
+				highestEndpoint.GetMetadata().ID.String(),
 				highestScore,
 				scores)
 		}
@@ -328,7 +359,7 @@ func TestNoHitLRUPreferLeastRecentlyUsedAfterColdRequests(t *testing.T) {
 	t.Run("initial cold request seeds cache", func(_ *testing.T) {
 		coldReqA := &scheduling.InferenceRequest{RequestID: "cold-1"}
 		scorer.Score(ctx, coldReqA, endpoints)
-		scorer.PreRequest(ctx, coldReqA, requestToEndpoint(endpointA))
+		_ = scorer.PreRequest(ctx, coldReqA, requestToEndpoint(endpointA))
 		assertHighestScoredPod(endpointB, "after-endpointA-used")
 	})
 
@@ -354,7 +385,7 @@ func TestNoHitLRUPreferLeastRecentlyUsedAfterColdRequests(t *testing.T) {
 				t.Fatalf("expected neutral score for warm request, got %f", score)
 			}
 		}
-		scorer.PreRequest(ctx, warmReq, requestToEndpoint(endpointB))
+		_ = scorer.PreRequest(ctx, warmReq, requestToEndpoint(endpointB))
 		postWarmReq := &scheduling.InferenceRequest{RequestID: "cold-after-warm"}
 		postWarmScores := scorer.Score(ctx, postWarmReq, endpoints)
 		if postWarmScores[endpointB] <= postWarmScores[endpointA] {
@@ -365,14 +396,14 @@ func TestNoHitLRUPreferLeastRecentlyUsedAfterColdRequests(t *testing.T) {
 	t.Run("second cold request rotates to endpointB", func(_ *testing.T) {
 		coldReqB := &scheduling.InferenceRequest{RequestID: "cold-2"}
 		scorer.Score(ctx, coldReqB, endpoints)
-		scorer.PreRequest(ctx, coldReqB, requestToEndpoint(endpointB))
+		_ = scorer.PreRequest(ctx, coldReqB, requestToEndpoint(endpointB))
 		assertHighestScoredPod(endpointC, "after-endpointB-used")
 	})
 
 	t.Run("third cold request rotates back to endpointA", func(_ *testing.T) {
 		coldReqC := &scheduling.InferenceRequest{RequestID: "cold-3"}
 		scorer.Score(ctx, coldReqC, endpoints)
-		scorer.PreRequest(ctx, coldReqC, requestToEndpoint(endpointC))
+		_ = scorer.PreRequest(ctx, coldReqC, requestToEndpoint(endpointC))
 		assertHighestScoredPod(endpointA, "after-endpointC-used")
 	})
 }
@@ -431,6 +462,7 @@ func TestNoHitLRUPrefillDecodeTracking(t *testing.T) {
 
 		pdResult := &scheduling.SchedulingResult{
 			PrimaryProfileName: "decode",
+			PrefillProfileName: "prefill",
 			ProfileResults: map[string]*scheduling.ProfileRunResult{
 				"prefill": {
 					TargetEndpoints: []scheduling.Endpoint{prefillEndpointA},
@@ -440,7 +472,7 @@ func TestNoHitLRUPrefillDecodeTracking(t *testing.T) {
 				},
 			},
 		}
-		scorer.PreRequest(ctx, req1, pdResult)
+		_ = scorer.PreRequest(ctx, req1, pdResult)
 
 		req2 := &scheduling.InferenceRequest{RequestID: "pd-request-2"}
 		prefillScores := scorer.Score(ctx, req2, prefillEndpoints)
@@ -468,7 +500,7 @@ func TestNoHitLRUPrefillDecodeTracking(t *testing.T) {
 				},
 			},
 		}
-		scorer.PreRequest(ctx, req, result)
+		_ = scorer.PreRequest(ctx, req, result)
 
 		req2 := &scheduling.InferenceRequest{RequestID: "non-pd-request-2"}
 		scores := scorer.Score(ctx, req2, decodeEndpoints)
@@ -482,7 +514,7 @@ func TestNoHitLRUPrefillDecodeTracking(t *testing.T) {
 		req := &scheduling.InferenceRequest{RequestID: "nil-result"}
 		scorer := nohitlru.NewNoHitLRU(ctx, nohitlru.NoHitLRUType, nil)
 		scorer.Score(ctx, req, decodeEndpoints)
-		scorer.PreRequest(ctx, req, nil)
+		_ = scorer.PreRequest(ctx, req, nil)
 	})
 
 	t.Run("empty profile results - graceful handling", func(_ *testing.T) {
@@ -494,7 +526,54 @@ func TestNoHitLRUPrefillDecodeTracking(t *testing.T) {
 			PrimaryProfileName: "decode",
 			ProfileResults:     map[string]*scheduling.ProfileRunResult{},
 		}
-		scorer.PreRequest(ctx, req, result)
+		_ = scorer.PreRequest(ctx, req, result)
+	})
+}
+
+func TestNoHitLRURanksUsedEndpointsAmongCandidates(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+
+	t.Run("LRU tracks endpoints that are not candidates", func(t *testing.T) {
+		scorer := nohitlru.NewNoHitLRU(ctx, nohitlru.NoHitLRUType, nil)
+		endpointA := newColdNS("pod-a")
+		endpointB := newColdNS("pod-b")
+		endpointC := newColdNS("pod-c")
+		// pod-old-1 and pod-old-2 served cold requests before they left the pool.
+		seeds := []scheduling.Endpoint{newColdNS("pod-old-1"), newColdNS("pod-old-2"), endpointA, endpointB, endpointC}
+		for i, endpoint := range seeds {
+			seedCold(ctx, scorer, endpoint, fmt.Sprintf("seed-%d", i))
+		}
+
+		got := scorer.Score(ctx, &scheduling.InferenceRequest{RequestID: "cold"}, []scheduling.Endpoint{endpointA, endpointB, endpointC})
+		want := map[scheduling.Endpoint]float64{endpointA: 1.0, endpointB: 0.5, endpointC: 0.0}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("Unexpected scores (-want +got): %v", diff)
+		}
+	})
+
+	t.Run("prefill and decode profiles share the LRU", func(t *testing.T) {
+		scorer := nohitlru.NewNoHitLRU(ctx, nohitlru.NoHitLRUType, nil)
+		prefillA := newColdNS("prefill-a")
+		prefillB := newColdNS("prefill-b")
+		decodeA := newColdNS("decode-a")
+		decodeB := newColdNS("decode-b")
+		for i, pair := range [][]scheduling.Endpoint{{prefillA, decodeA}, {prefillB, decodeB}} {
+			req := &scheduling.InferenceRequest{RequestID: fmt.Sprintf("pd-%d", i)}
+			scorer.Score(ctx, req, pair)
+			_ = scorer.PreRequest(ctx, req, &scheduling.SchedulingResult{
+				PrimaryProfileName: "decode",
+				ProfileResults: map[string]*scheduling.ProfileRunResult{
+					"prefill": {TargetEndpoints: []scheduling.Endpoint{pair[0]}},
+					"decode":  {TargetEndpoints: []scheduling.Endpoint{pair[1]}},
+				},
+			})
+		}
+
+		got := scorer.Score(ctx, &scheduling.InferenceRequest{RequestID: "prefill-cold"}, []scheduling.Endpoint{prefillA, prefillB})
+		want := map[scheduling.Endpoint]float64{prefillA: 1.0, prefillB: 0.0}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("Unexpected prefill scores (-want +got): %v", diff)
+		}
 	})
 }
 
@@ -511,7 +590,7 @@ type dumpedLRUState struct {
 func seedCold(ctx context.Context, scorer *nohitlru.NoHitLRU, target scheduling.Endpoint, id string) {
 	req := &scheduling.InferenceRequest{RequestID: id}
 	scorer.Score(ctx, req, []scheduling.Endpoint{target})
-	scorer.PreRequest(ctx, req, &scheduling.SchedulingResult{
+	_ = scorer.PreRequest(ctx, req, &scheduling.SchedulingResult{
 		PrimaryProfileName: "p",
 		ProfileResults: map[string]*scheduling.ProfileRunResult{
 			"p": {TargetEndpoints: []scheduling.Endpoint{target}},
@@ -627,4 +706,8 @@ func TestDumpStateConcurrentWithPreRequest(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func (h *fakeHandle) SchedulingProfileNames() sets.Set[string] {
+	return nil
 }

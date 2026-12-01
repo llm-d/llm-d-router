@@ -1,0 +1,601 @@
+# Coordinator configuration.
+#
+# Every parameter that the coordinator and its pipeline steps recognise is
+# listed below. Required values are uncommented; optional values are shown
+# commented with their defaults so an operator can copy-and-edit instead of
+# reading source. Lines tagged "env: ..." can also be set via environment
+# variable; the env var overrides the YAML value.
+
+# log_level controls global log verbosity. Higher = more output.
+#   1 = warning, 2 = info, 3 = verbose, 4 = debug, 5 = trace.
+# The CLI flag -v overrides this when set.
+#
+# Do not enable level 5 (trace) in production. Trace logs request and response
+# bodies (with redaction) through the gateway client (encode and prefill steps),
+# including kv_transfer_params and ec_transfer_params coordination fields such as
+# bootstrap_host, bootstrap_room, and remote_host.
+# A compromised log store would expose them.
+log_level: 2
+
+# tracing exports the coordinator's own OpenTelemetry spans: one per request,
+# one for the pipeline, one per step, and one per outbound gateway call.
+# Health and readiness probes are never traced. Default false.
+# Trace context is extracted from incoming requests and injected into gateway
+# calls either way, so leaving this off keeps client and EPP spans in one trace
+# and only omits the coordinator's spans from it.
+# The exporter, sampler, and collector endpoint come from the standard OTEL_*
+# environment variables. Set OTEL_EXPORTER_OTLP_ENDPOINT to the collector; the
+# default is localhost:4317. Without OTEL_TRACES_SAMPLER, 10% of root traces
+# are sampled (parentbased_traceidratio, 0.1).
+# The --tracing CLI flag overrides this field.
+# env: COORDINATOR_TRACING
+# tracing: false
+
+# -------------------------------------------------------------------------------
+# server: listener for incoming OpenAI-compatible requests. Serves TLS unless
+# secure_serving is false.
+# -------------------------------------------------------------------------------
+server:
+  # listen_addr is the address:port the coordinator binds to.
+  listen_addr: ":8080"
+
+  # metrics_port is the port for the Prometheus /metrics endpoint. Default 9090.
+  # Non-positive disables the endpoint entirely. The --metrics-port CLI flag
+  # overrides this.
+  # env: COORDINATOR_SERVER_METRICS_PORT
+  # metrics_port: 9090
+
+  # metrics_cert_dir is the directory containing tls.crt and tls.key for the
+  # metrics endpoint. Empty serves metrics over HTTP. If set, missing or invalid
+  # files stop the coordinator. The metrics listener does not fall back to HTTP.
+  # The --metrics-cert-dir CLI flag overrides this field.
+  # env: COORDINATOR_SERVER_METRICS_CERT_DIR
+  # metrics_cert_dir: ""
+
+  # secure_serving serves the inference listener over TLS. Default true.
+  # The --secure-serving CLI flag overrides this field.
+  # env: COORDINATOR_SERVER_SECURE_SERVING
+  # secure_serving: true
+
+  # cert_path is the directory containing tls.crt and tls.key for the inference
+  # listener. Empty generates a self-signed certificate, which is only suitable
+  # for testing. Certificate changes are picked up without a restart.
+  # The --cert-path CLI flag overrides this field.
+  # env: COORDINATOR_SERVER_CERT_PATH
+  # cert_path: ""
+
+  # tls_min_version is the minimum TLS version the inference listener accepts,
+  # for example VersionTLS12 or VersionTLS13. Empty uses VersionTLS12.
+  # The --tls-min-version CLI flag overrides this field.
+  # env: COORDINATOR_SERVER_TLS_MIN_VERSION
+  # tls_min_version: ""
+
+  # tls_cipher_suites are the cipher suites the inference listener accepts, by
+  # Go crypto/tls name. Empty uses the crypto/tls default. Only effective for
+  # TLS 1.2 and below; TLS 1.3 cipher suites are not configurable. Insecure
+  # suites are rejected. Unless tls_min_version is VersionTLS13, the list must
+  # include TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 or
+  # TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, which HTTP/2 requires.
+  # The --tls-cipher-suites CLI flag overrides this field.
+  # env: COORDINATOR_SERVER_TLS_CIPHER_SUITES
+  # tls_cipher_suites: []
+
+  # read_timeout caps how long the server waits for the full request body.
+  # Long enough for HD images inlined as data URLs (~hundreds of KB).
+  read_timeout: 30s
+
+  # drain_timeout is how long the coordinator keeps serving after SIGTERM before
+  # shutdown_timeout starts. During the window /readyz returns 503 and each
+  # connection is closed after its next response, so clients holding pooled
+  # keep-alive connections reconnect to another replica. 0 disables the window.
+  # Set it to cover the time endpoint removal takes to reach clients and proxies.
+  # env: COORDINATOR_SERVER_DRAIN_TIMEOUT
+  # drain_timeout: 0s
+
+  # Kubernetes terminationGracePeriodSeconds must exceed any preStop hook plus
+  # drain_timeout plus shutdown_timeout; inference requests still in flight are
+  # force-closed once the grace period expires.
+  shutdown_timeout: 25s
+
+  # max_request_body_size caps the request body in megabytes. The default is
+  # sized for multimodal requests that inline images as data: URIs, which land
+  # in the body verbatim and are not subject to replace-media-urls.max_download_size.
+  # Deployments that also accept inline audio or video need much more: base64
+  # inflates by 4/3, so a 100 MB video inlines as ~133 MB in the body.
+  # A text-only deployment can set a much smaller value. Megabytes; default 64.
+  # env: COORDINATOR_SERVER_MAX_REQUEST_BODY_SIZE
+  # max_request_body_size: 64
+
+  # body_fields_sanitization_policy controls how the coordinator handles
+  # caller-supplied router-owned body fields (prompt_token_ids,
+  # prompt_render_fingerprint, render_fingerprint, kv_transfer_params,
+  # ec_transfer_params, and input_ids):
+  #   - strip (default): strips these fields on external text routes and strips
+  #     kv_transfer_params and ec_transfer_params on token routes.
+  #   - reject: returns HTTP 400 on external text routes carrying any of these
+  #     fields, and strips transfer fields on token routes.
+  #   - trustCaller: preserves caller-supplied fields (use only behind a
+  #     trusted ingress component that sanitizes external client requests).
+  # env: COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY
+  # body_fields_sanitization_policy: strip
+
+# ---------------------------------------------------------------------------
+# gateway: outbound HTTP client used by encode/prefill/decode to reach the
+# Inference Gateway.
+# ---------------------------------------------------------------------------
+gateway:
+  # address is the base URL of the Inference Gateway (no trailing slash).
+  # Every path-bearing call (e.g. /v1/chat/completions) is appended to this.
+  address: "http://inference-gateway:80"
+
+  # max_idle_conns_per_host caps the size of the keep-alive pool. Encode
+  # fan-out can open many concurrent connections; raise if you see
+  # connection churn under multi-image load.
+  max_idle_conns_per_host: 200
+
+  # idle_conn_timeout is how long an idle keep-alive connection survives
+  # before the transport closes it.
+  idle_conn_timeout: 90s
+
+  # timeout is the response-header timeout per outbound request. Body
+  # streaming is not bounded by this.
+  timeout: 60s
+
+# ---------------------------------------------------------------------------
+# pipeline: ordered list of steps that process every request.
+# ---------------------------------------------------------------------------
+pipeline:
+  # kv_connector picks the protocol used to coordinate KV-cache transfer
+  # between prefill and decode pods.
+  #   kv-nixl           - NIXL P2P RDMA
+  #   kv-shared-storage - shared filesystem / object store (default)
+  #   kv-sglang         - SGLang-style KV bootstrap
+  #   kv-offloading     - vLLM OffloadingConnector P2P tier
+  kv_connector: kv-shared-storage
+
+  # ec_connector picks the protocol used to ship encoded multimodal embedding
+  # tensors from encoder pods to prefill pods.
+  #   ec-nixl           - NIXL P2P RDMA
+  #   ec-shared-storage - shared filesystem (default for non-RDMA clusters)
+  ec_connector: ec-shared-storage
+
+  # use_openai_format selects the wire format for the encode and prefill steps.
+  #   true (default) - forward on the client's original path
+  #                    (/v1/chat/completions, /v1/completions, /v1/responses,
+  #                    /v1/messages).
+  #   false          - rewrite to the internal /inference/v1/generate
+  #                    token-array (tokens-in) format.
+  # false requires a render step in the pipeline (render produces the token
+  # IDs the tokens-in format sends); the coordinator fails to start otherwise.
+  # A step may override this in its own params.
+  # env: COORDINATOR_PIPELINE_USE_OPENAI_FORMAT
+  use_openai_format: true
+
+  # worker_protocol selects the upstream protocol for HTTP /inference/v1/generate.
+  #   http (default) - forward HTTP JSON to /inference/v1/generate on workers.
+  #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference gRPC.
+  # With grpc, the coordinator accepts use_openai_format: false without a render
+  # step because callers supply token IDs or text directly.
+  # Native gRPC paths always use gRPC upstream regardless of this setting.
+  # env: COORDINATOR_PIPELINE_WORKER_PROTOCOL
+  # worker_protocol: http
+
+  # Carries selected response headers from each upstream phase into every
+  # later phase. Only listed headers are forwarded. This allows EPP-stamped
+  # scheduling metadata to constrain later roles in a disaggregated pipeline.
+  # Client-supplied values for listed headers are discarded until an upstream
+  # phase returns a replacement value. When this setting is omitted, it
+  # defaults to x-llm-d-disagg-revision. Declaring the setting replaces that
+  # default; use an empty list to disable response-header forwarding.
+  # forward_response_headers:
+  #   - x-llm-d-disagg-revision
+  #   - x-disagg-slice
+
+  # force_stream opts a non-streaming client request into streaming
+  # upstream, reassembling the streamed reply into one non-streaming
+  # response. It applies to the decode step and to the conditional-decode
+  # step's served probes; the two share the budget below. Off by default
+  # (streaming and non-streaming replies can carry different fields). A
+  # forced request reserves from the budget and falls back to the
+  # pass-through when it is full.
+  # With kv_connector: kv-sglang, decode forces no request: an SGLang decode
+  # server has no local-prefill path, so a fallback could not recompute the
+  # prompt, and every request takes the pass-through, counted
+  # fallback_unsupported.
+  # Warning: when the model server adds a field the reassembler drops by
+  # default (a reasoning parser that emits reasoning the request did not ask
+  # for), every forced request falls back after one upstream attempt,
+  # counted fallback_lossy_frame; with a one-shot KV handoff (kv-nixl,
+  # kv-offloading) each decode fallback also recomputes the prompt. Leave
+  # force_stream off for such a model.
+  # Setting these keys under decode or conditional-decode params fails
+  # config load. The two sizes below are validated with force_stream off
+  # too, so an invalid size fails config load either way.
+  # env: COORDINATOR_PIPELINE_FORCE_STREAM
+  # force_stream: true
+
+  # force_stream_buffer_size caps the wire bytes concurrent forced requests
+  # may reserve at once (human-readable, default 1GiB). Peak heap runs
+  # higher, so this is not an RSS cap.
+  # env: COORDINATOR_PIPELINE_FORCE_STREAM_BUFFER_SIZE
+  # force_stream_buffer_size: 1GiB
+
+  # force_stream_max_request_size caps the bytes one forced request may
+  # reserve for its generated reply (human-readable, default 256KiB, capped
+  # to the buffer size). It must exceed the fixed 2KiB reply-envelope
+  # overhead, or no output could be buffered; a smaller value fails config
+  # load. A Responses request also reserves its own body size from the
+  # buffer, outside this cap, since its reply echoes the request fields.
+  # env: COORDINATOR_PIPELINE_FORCE_STREAM_MAX_REQUEST_SIZE
+  # force_stream_max_request_size: 256KiB
+
+  # max_step_reruns sets how many times one request can run a failed step
+  # again. The default 0 disables re-runs. The pipeline runs steps again
+  # before a response byte reaches the client when a vllm.Inference gRPC
+  # prefill or decode leg returns UNAVAILABLE, or when an sglang.api.v1 gRPC
+  # prefill or decode leg sends a GenerateStreamItem.error with retryable=true.
+  # On vLLM, a failed decode runs prefill and decode again, and a failed
+  # prefill runs encode and prefill again. On SGLang, the coordinator cancels
+  # the peer leg and runs prefill and decode again with a new bootstrap_room.
+  # After the last re-run, the client gets the error. A gateway that sheds load
+  # can also return UNAVAILABLE on vLLM routes, and each re-run then adds load.
+  # env: COORDINATOR_PIPELINE_MAX_STEP_RERUNS
+  # max_step_reruns: 0
+
+  steps:
+    # -------------------------------------------------------------------
+    # async-broker: optional, and when enabled it must run first. Bridges
+    # the coordinator to the llm-d-async broker. A request that carries the
+    # mode header (default x-llm-d-async-mode: passthrough | enqueue | wait) opts
+    # into async serving: passthrough labels it (quota classification,
+    # objective and fairness headers) and lets the pipeline continue;
+    # enqueue answers 202 with the request id; wait holds the connection
+    # until the result lands or the wait cap expires. Without the mode
+    # header the step is a no-op. It also serves GET/DELETE
+    # /v1/requests/{id}.
+    # All params and their defaults are documented in
+    # pkg/coordinator/steps/asyncbroker/config.go.
+    # -------------------------------------------------------------------
+    # - type: async-broker
+    #   params:
+    #     # The Redis holding the async processor's queues. Required.
+    #     redis_url: "redis://redis:6379"
+    #     # Routes select the broker queue and tier per (model, tenant);
+    #     # first match wins, empty fields match anything.
+    #     routes:
+    #       - model: "my-model"
+    #         queue: "team-a-queue"
+    #         tier: "interactive"
+    #     # Objectives stamped on passthrough requests by tier, selected
+    #     # by quota classification (reserved vs overflow).
+    #     objectives:
+    #       interactive:
+    #         reserved: "interactive-reserved"
+    #         overflow: "interactive-overflow"
+    #     # Reserved concurrency per tenant; tenants without an entry are
+    #     # always classified reserved. Counters are shared with the AP's
+    #     # redis-quota gate.
+    #     quota:
+    #       limits:
+    #         team-a: 8
+    #     # wait_cap_seconds bounds held wait connections, ending the hold
+    #     # with the 202 response. Holds otherwise run to the request
+    #     # deadline.
+    #     # wait_cap_seconds: 55
+    #     # fetch_grace_seconds is the mailbox TTL applied after a delivered
+    #     # fetch or wait. Zero deletes the result on a delivered fetch; a
+    #     # wait delivery keeps it for 5s.
+    #     # fetch_grace_seconds: 60
+
+    # -------------------------------------------------------------------
+    # replace-media-urls: an optional step executed prior to request
+    # content processing. Downloads http(s) URLs from image_url, audio_url and
+    # video_url content parts (base64-inlining them as data: URIs), validates
+    # inline input_audio items, and seeds MultimodalEntries for every recognized
+    # media part. All modalities feed the encode step's fanout, so the encoder
+    # pod must accept audio/video content-part types.
+    # -------------------------------------------------------------------
+    - type: replace-media-urls
+      params:
+        # download_timeout caps each individual media download.
+        download_timeout: 10s
+
+        # max_concurrent_downloads bounds the errgroup that fans out
+        # downloads. Useful when a single request references many media items.
+        max_concurrent_downloads: 10
+
+        # max_multimodal_entries rejects requests with more than N media parts
+        # (image_url + audio_url + video_url + input_audio combined) BEFORE any
+        # download happens. Cheapest admission gate, and the only thing bounding
+        # how many bytes one request can pull into memory, so raise a
+        # per-modality cap below only together with this.
+        #
+        # 0 (or omitted) = unlimited, which lets a request body of a few KB name
+        # hundreds of URLs and turn each one into a download.
+        # max_multimodal_entries: 8
+
+        # max_download_size caps the megabytes read per media download. A response
+        # whose Content-Length or body exceeds the cap is rejected as a client
+        # error (4xx). This is the global default; each modality below may
+        # override it. Default 10 MB.
+        #
+        # Peak memory is per REQUEST, not per concurrent download: every payload
+        # is retained until the step returns, and max_concurrent_downloads
+        # throttles how fast bytes arrive, not how many are held. Base64 inflates
+        # by 4/3, so this step holds (media parts) x (that modality's cap) x 4/3,
+        # plus up to max_concurrent_downloads x cap x 7/3 for in-flight downloads
+        # holding the raw bytes and their encoded copy at once. That is only a
+        # floor for the pod: the payloads stay on the request body, and render,
+        # prefill, decode and each concurrent encode sub-request serialize their
+        # own copy. So 8 parts x 10 MB is ~107 MB here, while 8 parts at
+        # max_video_download_size: 200 is ~2.1 GB here and multiples of that
+        # across the pipeline.
+        #
+        # What each cap covers differs by modality:
+        #
+        #   image  http(s) downloads only; an image data: URI is bounded by
+        #          server.max_request_body_size instead, unless
+        #          max_image_download_size is set.
+        #   audio  http(s) downloads, audio_url data: URIs, and input_audio
+        #          inline payloads.
+        #   video  http(s) downloads and video_url data: URIs.
+        #
+        # Inline payloads are bounded on base64 length, before any decode, so an
+        # oversized item is rejected without being allocated. For those,
+        # server.max_request_body_size usually binds lower: its 64 MB default
+        # stops a raw payload at 48 MB whatever these caps say, so raising a cap
+        # for inline media means raising it to the encoded size too (60 MB of
+        # audio needs 80 MB of body; 200 MB of video needs 267 MB).
+        # max_download_size: 10
+
+        # max_image_download_size overrides max_download_size for image_url
+        # items. Same units (MB), same overflow validation. Setting it also
+        # bounds image data: URIs, which the global max_download_size never does;
+        # leaving it unset is what keeps a config that sets only
+        # max_download_size accepting the bodies it accepts today.
+        # max_image_download_size: 10
+
+        # max_audio_download_size overrides max_download_size for audio_url
+        # items. Audio codec decoders historically carry more CVEs than image
+        # decoders, so keep this tight until the audio decode path has had an
+        # end-to-end security review. Inline audio also needs
+        # server.max_request_body_size raised; see max_download_size.
+        # max_audio_download_size: 60
+
+        # max_video_download_size overrides max_download_size for video_url
+        # items. Videos routinely need 100+ MB per clip, so leave it commented
+        # out only if the deployment does not accept video. The codec-CVE caveat
+        # on max_audio_download_size applies here too.
+        # max_video_download_size: 200
+
+        # allowed_{image,audio,video}_content_types below each REPLACE the
+        # built-in allowlist for that modality when set to a non-empty list; an
+        # empty list accepts any content type, matching allowed_domains's
+        # "empty means unrestricted" convention.
+        #
+        # Write the key with a value or leave it out entirely. A bare key is a
+        # null value, not an empty list (the shape a template renders from an
+        # unset variable), and so is an ENTRY naming no type -- empty,
+        # whitespace, or only MIME parameters. Both are refused at startup:
+        # either would otherwise reject every request, the opposite of the empty
+        # list above.
+
+        # allowed_image_content_types overrides the built-in image MIME
+        # allowlist. A non-empty list accepts ONLY these types, for image_url
+        # data URIs AND for the Content-Type an http(s) image_url origin
+        # returns; an empty list accepts any type.
+        #
+        # Leaving it unset differs from listing the defaults: the built-in
+        # default is enforced on data URIs only, since plenty of origins serve a
+        # valid image unlabeled, while setting the param reads as a deliberate
+        # lockdown and covers both paths.
+        # Default: image/jpeg, image/png, image/gif, image/webp.
+        # allowed_image_content_types:
+        #   - image/jpeg
+        #   - image/png
+
+        # allowed_audio_content_types overrides the built-in audio MIME
+        # allowlist. Applies to audio_url data URIs, to the Content-Type an
+        # http(s) audio_url origin returns, and to input_audio parts. Unlike
+        # image, the download path is checked whether or not this param is set.
+        #
+        # While unset, an unlabeled download is accepted: S3, GCS and presigned
+        # URLs serve every object as application/octet-stream unless its type was
+        # set at upload, and refusing those buys nothing against an origin that
+        # is lying. What the check still refuses is an origin that honestly
+        # returns something else, such as an HTML error page. Setting the param
+        # is read literally, so add application/octet-stream to keep taking
+        # unlabeled origins, or set an empty list to accept anything.
+        # Default: audio/wav, audio/x-wav, audio/mpeg, audio/mp3, audio/flac,
+        # audio/x-flac, audio/ogg, audio/opus, audio/webm.
+        #
+        # An input_audio part names a format, checked against one canonical MIME
+        # per format (audioFormatMIME in
+        # pkg/coordinator/steps/replace_media_urls.go), so a list omitting that
+        # MIME rejects the format: audio/mp3 alone does not admit "mp3",
+        # audio/mpeg does. The aliases (audio/x-wav, audio/mp3, audio/x-flac)
+        # only ever match a data URI or a download's Content-Type.
+        # allowed_audio_content_types:
+        #   - audio/wav
+        #   - audio/mpeg
+
+        # allowed_video_content_types overrides the built-in video MIME
+        # allowlist. Applies to video_url data URIs and to the Content-Type an
+        # http(s) video_url origin returns, on the same terms as audio above.
+        # Default: video/mp4, video/webm, video/quicktime, video/mpeg, video/ogg.
+        # allowed_video_content_types:
+        #   - video/mp4
+
+        # allow_private_networks permits downloads whose resolved IP falls in
+        # an RFC1918 private range (10/8, 172.16/12, 192.168/16). Loopback,
+        # link-local (including the 169.254.169.254 cloud metadata endpoint),
+        # CGNAT, and unique-local addresses stay blocked regardless. Enable
+        # only when media origins are inside the cluster network.
+        # Default false.
+        # allow_private_networks: false
+
+        # allowed_domains restricts downloads to an explicit set of hostnames.
+        # When omitted or empty, any host that passes the IP checks above is
+        # allowed. This is an ADDITIONAL filter, not a replacement: a host in
+        # this list is still subject to the IP blocks, so listing "localhost"
+        # or an internal hostname does NOT make it reachable unless the
+        # resolved IP is also permitted (see allow_private_networks).
+        #
+        # An empty entry is refused at startup, as for the content-type
+        # allowlists above: the list would be non-empty and match no host, so
+        # every download would be refused by a line written to permit one.
+        # allowed_domains:
+        #   - images.example.com
+
+    # -------------------------------------------------------------------
+    # render: tokenizes the request via the rendering service and (for
+    # chat-completions multimodal) populates each MultimodalEntry's Hash,
+    # KwargsData, and Placeholder offset/length.
+    # -------------------------------------------------------------------
+    - type: render
+      params:
+        # address is the base URL of the rendering service. Required.
+        address: "http://rendering-service:8080"
+
+        # timeout caps a single render HTTP call.
+        timeout: 30s
+
+        # max_idle_conns_per_host caps the size of the keep-alive pool to the
+        # rendering service.
+        max_idle_conns_per_host: 100
+
+        # idle_conn_timeout is how long an idle keep-alive connection survives
+        # before the transport closes it.
+        idle_conn_timeout: 90s
+
+        # max_total_tokens rejects requests whose tokenized prompt exceeds
+        # the limit. Counts both text and image-placeholder tokens. Enforced
+        # in the chat-completions, responses, messages, completions string,
+        # and completions token-array paths. 0 (or omitted) = unlimited.
+        # max_total_tokens: 32768
+
+        # max_total_placeholder_tokens rejects requests whose summed image
+        # placeholder length exceeds the limit. Only meaningful for
+        # multimodal chat-completions, responses, and messages requests.
+        # 0 (or omitted) = unlimited.
+        # max_total_placeholder_tokens: 4096
+
+        # mm_payload selects what the rendering service returns for multimodal
+        # entries. tensors: the processed tensors (kwargs_data). none: only
+        # token ids, hashes and placeholders. Generate-format encode requests
+        # (use_openai_format: false) then carry the client's media as
+        # content_parts, and the prefill request carries features whose
+        # mm_metadata comes from the render response or is rebuilt from the
+        # encode response's EC descriptors when every entry has metadata and
+        # EC coverage, else the client's media as content_parts. A renderer
+        # that ignores the field returns the tensors, and the request takes
+        # the tensors path. A body that sets mm_processor_kwargs or
+        # media_io_kwargs is rendered with the tensors either way: the
+        # content_parts path preprocesses media at the deployment defaults.
+        # none requires every placeholder span to be one repeated token
+        # (Qwen-VL images); models that interleave other tokens in the span
+        # (Gemma3, Pixtral, Idefics3, Qwen3-VL video) fail the request.
+        # Default tensors.
+        # mm_payload: none
+
+    # -------------------------------------------------------------------
+    # conditional-decode: optional shortcut for text-only chats. When
+    # the request has no multimodal entries, the coordinator probes the
+    # decode worker first. If the EPP's gate does not require remote
+    # prefill (the prompt is short, or little of it is uncached), the
+    # worker serves the request aggregated, computing any missing prefill
+    # itself, and encode/prefill are skipped. Otherwise the probe is
+    # deferred with HTTP 412 and the pipeline continues through
+    # encode/prefill/decode as normal. Uncomment to enable.
+    # -------------------------------------------------------------------
+    # - type: conditional-decode
+    #   params:
+    #     prompt_token_parity: warn   # off | warn | error; a served probe is
+    #                                 # checked like a decode response (see decode)
+    #     forward_prompt_token_ids: false   # same as on the decode step
+
+    # -------------------------------------------------------------------
+    # encode: fans out one POST per multimodal entry to the encoder pods,
+    # collects the EC handoff descriptors, and merges them into
+    # RequestContext.ECTransferParams.
+    # -------------------------------------------------------------------
+    - type: encode
+      params:
+        # max_parallel bounds the per-request errgroup. Each goroutine
+        # holds an in-flight encoder request (~1 MB per HD image on the
+        # /inference/v1/generate path) - keep modest if your encoder pods
+        # are GPU-bound or memory-tight.
+        max_parallel: 8
+
+        # use_openai_format=true sends the original chat-completions body
+        # to the encoder (encoder re-preprocesses from image_url, ~16 KB
+        # per HD image). false sends features.kwargs_data with the
+        # pre-preprocessed tensor (~1 MB per HD image, no encoder CPU
+        # cost). Inherits from gateway.use_openai_format if omitted.
+        # use_openai_format: true
+
+        # ec_connector overrides pipeline.ec_connector for this step only.
+        # Rarely needed.
+        # ec_connector: ec-nixl
+
+    # -------------------------------------------------------------------
+    # prefill: forwards the request (now annotated with EC and KV hints)
+    # to a prefill pod selected by the EPP.
+    # -------------------------------------------------------------------
+    - type: prefill
+      # params:
+      #   use_openai_format mirrors gateway.use_openai_format but lets the
+      #   step override per-pipeline if you want a different wire format
+      #   for the text-only fast path.
+      #   use_openai_format: true
+      #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
+      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #   forward_prompt_token_ids: false   # same as on the decode step;
+      #                                     # rejected with
+      #                                     # use_openai_format: false
+
+    # -------------------------------------------------------------------
+    # decode: streams the completion back to the client. Last step.
+    # -------------------------------------------------------------------
+    - type: decode
+      # params:
+      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #
+      #   prompt_token_parity compares the prompt token count the decode
+      #   worker reports in its usage block with the number of token IDs the
+      #   render step produced. It needs a render step ahead of it: without
+      #   rendered token IDs there is nothing to compare and the parameter
+      #   does nothing. The same
+      #   parameter exists on conditional-decode, whose served probes
+      #   are checked the same way. A difference
+      #   means decode rendered a different prompt than prefill did: the
+      #   worker ignored forwarded token IDs, or the render service and the
+      #   worker disagree (tokenizer, chat template, processor version,
+      #   chat_template_kwargs). Prefill's KV cache then does not match and
+      #   decode recomputes the prompt; the request still succeeds. Streamed
+      #   chat and completions legs are asked for include_usage when the
+      #   client did not, and that trailing frame is dropped from the
+      #   client's stream; a client that set continuous_usage_stats is left
+      #   alone and not checked. On Messages the cached part of the prompt
+      #   (cache_read_input_tokens, cache_creation_input_tokens) counts
+      #   toward the prompt. The response is never changed otherwise.
+      #     off   - no check
+      #     warn  - count (prompt_token_mismatch_total) and log   (default)
+      #     error - also record a decode step error
+      #   prompt_token_parity: warn
+      #
+      #   forward_prompt_token_ids sends the token IDs the render step
+      #   produced in kv_transfer_params.prompt_token_ids on text-only chat
+      #   completions, Responses and Messages requests. The decode worker
+      #   builds its input from them and skips chat templating and
+      #   tokenization. Requires vLLM v0.27.0 or later and a render step;
+      #   earlier versions ignore the field. Requests with multimodal content,
+      #   echo, or (chat completions) return_prompt_text set are sent without
+      #   the IDs and rendered from messages. The worker also renders the
+      #   prompt itself, and prompt_token_parity can report
+      #   ids_forwarded="true" mismatches, on Harmony models (such as gpt-oss)
+      #   behind /v1/responses and on the vLLM Rust frontend, neither of which
+      #   reads the field. An EPP that runs the forward-prompt-token-ids
+      #   plugin on the same profile removes the IDs unless the plugin sets
+      #   trustCallerTokenIDs: true.
+      #   forward_prompt_token_ids: false

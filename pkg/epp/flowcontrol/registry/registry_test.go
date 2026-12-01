@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,20 +20,25 @@ package registry
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	testclock "k8s.io/utils/clock/testing"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
-	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/framework/plugins/queue"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // --- Test Harness ---
@@ -94,7 +100,7 @@ func newRegistryTestHarness(t *testing.T, opts harnessOptions) *registryTestHarn
 	}
 }
 
-// assertFlowExists synchronously checks if a flow's queue exists on the first shard.
+// assertFlowExists synchronously checks if a flow's queue exists.
 func (h *registryTestHarness) assertFlowExists(key flowcontrol.FlowKey, msgAndArgs ...any) {
 	h.t.Helper()
 	_, err := h.fr.ManagedQueue(key)
@@ -165,38 +171,20 @@ func TestFlowRegistry_WithConnection_AndHandle(t *testing.T) {
 	t.Run("ShouldFail_WhenJITFails", func(t *testing.T) {
 		t.Parallel()
 
-		defaults := newTestPriorityBandPolicyDefaults()
-		badQueueName := queue.RegisteredQueueName("non-existent-queue")
-		badBand, err := NewPriorityBandConfig(highPriority, defaults, WithQueue(badQueueName))
-		require.NoError(t, err)
+		h := newRegistryTestHarness(t, harnessOptions{})
+		// Priority 999 has no configured band, so flow provisioning fails at JIT registration.
+		key := flowcontrol.FlowKey{ID: "test-flow", Priority: 999}
 
-		// Create a Config that uses a mock checker to bypass the strict validation.
-		// The default checker would reject "non-existent-policy", but our mock says it's fine.
-		// This allows us to instantiate the Registry with a latent configuration bomb.
-		cfg, err := NewConfig(
-			defaults,
-			WithPriorityBand(badBand),
-			withCapabilityChecker(&mockCapabilityChecker{
-				checkCompatibilityFunc: func(flowcontrol.OrderingPolicy, queue.RegisteredQueueName) error {
-					return nil // Approve everything.
-				},
-			}),
-		)
-		require.NoError(t, err)
-
-		h := newRegistryTestHarness(t, harnessOptions{config: cfg})
-		key := flowcontrol.FlowKey{ID: "test-flow", Priority: highPriority}
-
-		err = h.fr.WithConnection(key, func(conn contracts.ActiveFlowConnection) error {
+		err := h.fr.WithConnection(key, func(conn contracts.ActiveFlowConnection) error {
 			t.Fatal("Callback must not be executed when the flow fails to register JIT")
 			return nil
 		})
 
 		require.Error(t, err, "WithConnection must return an error for a failed flow JIT registration")
-		assert.ErrorContains(t, err, "no SafeQueue registered", "The returned error must propagate the reason")
+		assert.ErrorIs(t, err, contracts.ErrPriorityBandNotFound, "The returned error must propagate the reason")
 	})
 
-	t.Run("Handle_Shards_ShouldReturnAllActiveShardsAndBeACopy", func(t *testing.T) {
+	t.Run("Handle_GetDataPlane_ShouldReturnNonNil", func(t *testing.T) {
 		t.Parallel()
 		// Create a registry
 		h := newRegistryTestHarness(t, harnessOptions{})
@@ -211,6 +199,52 @@ func TestFlowRegistry_WithConnection_AndHandle(t *testing.T) {
 			return nil
 		})
 		require.NoError(t, err)
+	})
+
+	t.Run("Handle_DefaultRequestTTL_ShouldReturnBandConfiguration", func(t *testing.T) {
+		t.Parallel()
+		testCases := []struct {
+			name    string
+			options []PriorityBandConfigOption
+			wantTTL time.Duration
+			wantSet bool
+		}{
+			{
+				name:    "Configured",
+				options: []PriorityBandConfigOption{WithBandDefaultRequestTTL(5 * time.Second)},
+				wantTTL: 5 * time.Second,
+				wantSet: true,
+			},
+			{
+				name: "Omitted",
+			},
+			{
+				name:    "ExplicitZero",
+				options: []PriorityBandConfigOption{WithBandDefaultRequestTTL(0)},
+				wantSet: true,
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				defaults := newTestPriorityBandPolicyDefaults()
+				configuredBand, err := NewPriorityBandConfig(highPriority, defaults, tc.options...)
+				require.NoError(t, err)
+				cfg, err := NewConfig(defaults, WithPriorityBand(configuredBand))
+				require.NoError(t, err)
+				h := newRegistryTestHarness(t, harnessOptions{config: cfg})
+				key := flowcontrol.FlowKey{ID: "ttl-flow", Priority: highPriority}
+
+				err = h.fr.WithConnection(key, func(conn contracts.ActiveFlowConnection) error {
+					ttl, set := conn.DefaultRequestTTL()
+					assert.Equal(t, tc.wantSet, set)
+					assert.Equal(t, tc.wantTTL, ttl)
+					return nil
+				})
+				require.NoError(t, err)
+			})
+		}
 	})
 }
 
@@ -235,19 +269,19 @@ func TestFlowRegistry_Stats(t *testing.T) {
 	// Although the production `Stats()` method provides a 'fuzzy snapshot' under high contention, our test validates it
 	// in a quiescent state, so these assertions can and must be exact.
 	globalStats := h.fr.Stats()
-	assert.Equal(t, uint64(2), globalStats.TotalLen, "Global TotalLen should be the sum of all items")
-	assert.Equal(t, uint64(40), globalStats.TotalByteSize, "Global TotalByteSize should be the sum of all item sizes")
+	assert.Equal(t, uint64(2), globalStats.Global.Len, "Global TotalLen should be the sum of all items")
+	assert.Equal(t, uint64(40), globalStats.Global.ByteSize, "Global TotalByteSize should be the sum of all item sizes")
 
 	// Verify per-band stats are correctly propagated, not just global totals.
-	highBandStats, ok := globalStats.PerPriorityBandStats[highPriority]
-	require.True(t, ok, "PerPriorityBandStats should contain the high-priority band")
+	highBandStats, ok := globalStats.PerPriorityBand[highPriority]
+	require.True(t, ok, "PerPriorityBand should contain the high-priority band")
 	assert.Equal(t, uint64(1), highBandStats.Len,
 		"High-priority band should track 1 item")
 	assert.Equal(t, uint64(10), highBandStats.ByteSize,
 		"High-priority band should track 10 bytes")
 
-	lowBandStats, ok := globalStats.PerPriorityBandStats[lowPriority]
-	require.True(t, ok, "PerPriorityBandStats should contain the low-priority band")
+	lowBandStats, ok := globalStats.PerPriorityBand[lowPriority]
+	require.True(t, ok, "PerPriorityBand should contain the low-priority band")
 	assert.Equal(t, uint64(1), lowBandStats.Len,
 		"Low-priority band should track 1 item")
 	assert.Equal(t, uint64(30), lowBandStats.ByteSize,
@@ -401,7 +435,7 @@ func TestFlowRegistry_DynamicProvisioning(t *testing.T) {
 		assert.True(t, existsInConfig, "Dynamic priority must be added to global config definition")
 
 		stats := h.fr.Stats()
-		_, existsInStats := stats.PerPriorityBandStats[dynamicPrio]
+		_, existsInStats := stats.PerPriorityBand[dynamicPrio]
 		assert.True(t, existsInStats, "Dynamic priority must appear in global stats")
 
 		_, err = h.fr.ManagedQueue(key)
@@ -774,10 +808,6 @@ func TestFlowRegistry_deletePriorityBand(t *testing.T) {
 		h.fr.mu.RUnlock()
 		assert.False(t, exists, "Band should be removed from registry config")
 
-		// Verify band removed from stats
-		_, exists = h.fr.perPriorityBandStats.Load(dynamicPrio)
-		assert.False(t, exists, "Band should be removed from stats tracking")
-
 		// Verify band removed from registry
 		_, ok = h.fr.priorityBands.Load(dynamicPrio)
 		assert.False(t, ok, "Band should be removed from registry")
@@ -788,10 +818,7 @@ func TestFlowRegistry_deletePriorityBand(t *testing.T) {
 		assert.False(t, ok, "Band should be removed from config")
 
 		// Verify removed from ordered list
-		h.fr.mu.RLock()
-		orderedList := h.fr.orderedPriorityLevels
-		h.fr.mu.RUnlock()
-		for _, p := range orderedList {
+		for _, p := range h.fr.AllOrderedPriorityLevels() {
 			assert.NotEqual(t, dynamicPrio, p, "Band priority should be removed from ordered list in registry")
 		}
 	})
@@ -1001,12 +1028,12 @@ func TestFlowRegistry_PriorityBandGarbageCollection(t *testing.T) {
 		assert.False(t, exists3, "Band 3 should be collected")
 	})
 
-	t.Run("ShouldCollectBand_AcrossMultipleShards", func(t *testing.T) {
+	t.Run("ShouldCollectBand_AfterFlowIdle", func(t *testing.T) {
 		t.Parallel()
-		h := newRegistryTestHarness(t, harnessOptions{})
+		h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
 		key := flowcontrol.FlowKey{ID: "test-flow", Priority: dynamicPrio}
 
-		// Create flow on all shards
+		// Create flow
 		h.openConnectionOnFlow(key)
 		// Verify band exists
 		_, ok := h.fr.priorityBands.Load(dynamicPrio)
@@ -1088,33 +1115,24 @@ func TestFlowRegistry_PriorityBandGarbageCollection(t *testing.T) {
 		t.Parallel()
 		h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
 
+		// Priority dynamicPrio has no configured band, so flow provisioning fails after the band
+		// lease is optimistically acquired - exercising the lease-rollback path.
 		key := flowcontrol.FlowKey{ID: "jit-fail-flow", Priority: dynamicPrio}
 
-		// Manually create the priority band
-		err := h.fr.ensurePriorityBand(dynamicPrio)
-		require.NoError(t, err)
-
-		// Corrupt the config to make buildFlowComponents fail
-		// We set an invalid queue name AFTER the band is created but BEFORE the first flow tries to use it
-		h.fr.mu.Lock()
-		h.fr.config.PriorityBands[dynamicPrio].Queue = "NonExistentQueue"
-		h.fr.mu.Unlock()
-
-		// Attempt to open connection - JIT should fail during buildFlowComponents
-		err = h.fr.WithConnection(key, func(conn contracts.ActiveFlowConnection) error {
+		err := h.fr.WithConnection(key, func(conn contracts.ActiveFlowConnection) error {
 			t.Fatal("Should not reach callback when JIT fails")
 			return nil
 		})
+		require.Error(t, err, "WithConnection should fail when flow provisioning fails")
+		require.ErrorIs(t, err, contracts.ErrPriorityBandNotFound, "Error should identify the missing band")
 
-		require.Error(t, err, "WithConnection should fail when buildFlowComponents fails")
-		require.Contains(t, err.Error(), "NonExistentQueue", "Error should mention the invalid queue")
+		// The flow state must be cleaned up so a later connection can retry.
+		_, exists := h.fr.flowStates.Load(key)
+		assert.False(t, exists, "Flow state should be removed after JIT failure")
 
-		// Verify the flow was cleaned up
-		h.assertFlowDoesNotExist(key, "Flow should not exist after JIT failure")
-
-		// Verify band lease was released - band should have zero leaseCount
+		// The band lease acquired before provisioning must be released.
 		val, ok := h.fr.priorityBandStates.Load(dynamicPrio)
-		require.True(t, ok, "Band state should still exist")
+		require.True(t, ok, "Band lease state should still exist")
 		state := val.(*priorityBandState)
 
 		state.mu.Lock()
@@ -1122,6 +1140,51 @@ func TestFlowRegistry_PriorityBandGarbageCollection(t *testing.T) {
 		state.mu.Unlock()
 
 		assert.Equal(t, 0, leaseCount, "Band lease should be released after JIT failure")
+	})
+
+	t.Run("ShouldKeepBandLeaseCount_WhenBandAppearsDuringFailedProvisioning", func(t *testing.T) {
+		t.Parallel()
+		key := flowcontrol.FlowKey{ID: "racing-flow", Priority: dynamicPrio}
+
+		// Connections that saw the band missing race one that provisions the flow after the band
+		// appears. A failed connection must remove only its own flow state: removing the newer one
+		// orphans the band lease it holds.
+		for trial := range 500 {
+			h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					<-start
+					for range 20 {
+						if h.fr.WithConnection(key, func(contracts.ActiveFlowConnection) error { return nil }) == nil {
+							return
+						}
+					}
+				})
+			}
+			wg.Go(func() {
+				<-start
+				require.NoError(t, h.fr.ensurePriorityBand(dynamicPrio))
+			})
+			close(start)
+			wg.Wait()
+
+			flows := 0
+			h.fr.flowStates.Range(func(k, _ any) bool {
+				if k.(flowcontrol.FlowKey).Priority == dynamicPrio {
+					flows++
+				}
+				return true
+			})
+			val, ok := h.fr.priorityBandStates.Load(dynamicPrio)
+			require.True(t, ok, "Band lease state should exist")
+			state := val.(*priorityBandState)
+			state.mu.Lock()
+			leaseCount := state.leaseCount
+			state.mu.Unlock()
+			require.Equal(t, flows, leaseCount, "trial %d: band lease count must equal the flows in the registry", trial)
+		}
 	})
 
 	t.Run("ShouldMaintainBandLeaseCount_MatchingActiveFlowCount", func(t *testing.T) {
@@ -1324,20 +1387,9 @@ func TestFlowRegistry_FlowErrorScoping(t *testing.T) {
 	t.Parallel()
 	defaults := newTestPriorityBandPolicyDefaults()
 
-	// Create a registry with a capability checker that passes validation but using a queue name that doesn't exist.
-	failQueueName := queue.RegisteredQueueName("NonExistentQueue")
-	mockChecker := &mockCapabilityChecker{
-		checkCompatibilityFunc: func(p flowcontrol.OrderingPolicy, q queue.RegisteredQueueName) error {
-			return nil // Bypass validation.
-		},
-	}
-
-	// Set the failing queue as the default band so the priority provisioned
-	// below inherits it and flow initialization fails.
-	failingBand, err := NewPriorityBandConfig(0, defaults, WithQueue(failQueueName))
-	require.NoError(t, err)
-
-	cfg, err := NewConfig(defaults, withCapabilityChecker(mockChecker), WithDefaultPriorityBand(failingBand))
+	// Priority 100 has no configured band, so every flow provisioning attempt fails with
+	// ErrPriorityBandNotFound. That failure must be scoped to all concurrent waiters.
+	cfg, err := NewConfig(defaults)
 	require.NoError(t, err)
 
 	registry := NewFlowRegistry(cfg, logr.Discard())
@@ -1346,7 +1398,6 @@ func TestFlowRegistry_FlowErrorScoping(t *testing.T) {
 		Priority: 100,
 		ID:       "flow-should-fail",
 	}
-	registry.ApplyDesiredPriorities(map[int]struct{}{100: {}})
 
 	// Simulate contention:
 	// We acquire the registry RLock while flow infrastructure is provisioned.
@@ -1388,4 +1439,136 @@ func TestFlowRegistry_FlowErrorScoping(t *testing.T) {
 	// Assertion: all requests should fail.
 	assert.Equal(t, int32(concurrency), errorCount.Load(), "All requests should fail flow provisioning")
 	assert.Equal(t, int32(0), successCount.Load(), "No request should succeed if flow provisioning failed")
+}
+
+// countSeriesWithFairnessID gathers the global metrics registry and counts series carrying the
+// given fairness_id label value, across all metric families.
+func countSeriesWithFairnessID(t *testing.T, fairnessID string) int {
+	t.Helper()
+	families, err := crmetrics.Registry.Gather()
+	require.NoError(t, err, "gathering the metrics registry must succeed")
+	n := 0
+	for _, mf := range families {
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "fairness_id" && lp.GetValue() == fairnessID {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+// Metric series are labeled by the flow's client-derived fairness ID, so they must not outlive the
+// flow: gcFlows prunes them via metrics.DeleteFlowControlFlowSeries once the flow is collected.
+func TestFlowRegistry_GarbageCollection_PrunesMetricSeries(t *testing.T) {
+	// Not parallel: reads the process-global metrics registry. The unique fairness ID keeps the
+	// assertions isolated from series recorded by other tests.
+	eppmetrics.Register()
+	h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
+	const flowID = "gc-metric-prune-flow"
+	key := flowcontrol.FlowKey{ID: flowID, Priority: highPriority}
+
+	h.openConnectionOnFlow(key)
+	eppmetrics.RecordFlowControlRequestEnqueueDuration(
+		flowID, strconv.Itoa(highPriority), "Dispatched", time.Millisecond)
+	require.Positive(t, countSeriesWithFairnessID(t, flowID), "Setup: series must exist before GC")
+
+	h.fakeClock.Step(h.config.FlowGCTimeout + time.Second)
+	h.fr.ExecuteGCCycle()
+
+	h.assertFlowDoesNotExist(key, "Setup: idle flow must have been collected")
+	require.Eventually(t, func() bool { return countSeriesWithFairnessID(t, flowID) == 0 },
+		5*time.Second, 10*time.Millisecond,
+		"GC must prune every metric series labeled with the collected flow's fairness ID")
+}
+
+// The GC cycle runs on the Processor loop, so it must not wait for the prune: DeletePartialMatch
+// scans whole metric vectors and blocks while a scrape holds a vector's read lock.
+func TestFlowRegistry_GarbageCollection_DoesNotWaitForMetricPrune(t *testing.T) {
+	// Not parallel: stalls a collection of the process-global metrics registry.
+	eppmetrics.Register()
+	h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
+	flowIDs := []string{"gc-prune-off-loop-a", "gc-prune-off-loop-b"}
+	for _, id := range flowIDs {
+		h.openConnectionOnFlow(flowcontrol.FlowKey{ID: id, Priority: highPriority})
+		eppmetrics.RecordFlowControlRequestEnqueueDuration(
+			id, strconv.Itoa(highPriority), "Dispatched", time.Millisecond)
+	}
+
+	// Stall a scrape inside the vector that holds the two series. A vector keeps its read lock
+	// while it sends its series, and one of the two is still unsent when the other arrives.
+	collector, ok := crmetrics.Registry.(prometheus.Collector)
+	require.True(t, ok, "Setup: the metrics registry must be a collector")
+	scrape := make(chan prometheus.Metric)
+	go func() {
+		defer close(scrape)
+		collector.Collect(scrape)
+	}()
+	finishScrape := func() {
+		for range scrape {
+		}
+	}
+	t.Cleanup(finishScrape)
+	stalled := false
+	for m := range scrape {
+		var out dto.Metric
+		if m.Write(&out) != nil {
+			continue
+		}
+		if slices.ContainsFunc(out.GetLabel(), func(lp *dto.LabelPair) bool {
+			return lp.GetName() == "fairness_id" && slices.Contains(flowIDs, lp.GetValue())
+		}) {
+			stalled = true
+			break
+		}
+	}
+	require.True(t, stalled, "Setup: the scrape must reach a series of the test flows")
+
+	h.fakeClock.Step(h.config.FlowGCTimeout + time.Second)
+	gcDone := make(chan struct{})
+	go func() {
+		defer close(gcDone)
+		h.fr.ExecuteGCCycle()
+	}()
+	select {
+	case <-gcDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "ExecuteGCCycle waited for the metric prune")
+	}
+
+	finishScrape()
+	require.Eventually(t, func() bool {
+		return countSeriesWithFairnessID(t, flowIDs[0])+countSeriesWithFairnessID(t, flowIDs[1]) == 0
+	}, 5*time.Second, 10*time.Millisecond, "The prune must still delete the collected flows' series")
+}
+
+// TestFlowRegistry_FlowIdleTimeStartsWhenConnectionCloses checks that a flow is
+// aged from the moment its last connection closes. WithConnection reads the clock
+// in a defer, and reading it at acquisition time made a long request look idle for
+// its whole duration, so the flow could be collected right after it ended.
+func TestFlowRegistry_FlowIdleTimeStartsWhenConnectionCloses(t *testing.T) {
+	t.Parallel()
+	h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
+	key := flowcontrol.FlowKey{ID: "idle-timestamp-flow", Priority: highPriority}
+
+	err := h.fr.WithConnection(key, func(conn contracts.ActiveFlowConnection) error {
+		// The connection stays open for most of the GC timeout.
+		h.fakeClock.Step(h.config.FlowGCTimeout - time.Minute)
+		return nil
+	})
+	require.NoError(t, err)
+	h.assertFlowExists(key, "Flow should exist while its connection is open")
+
+	// Two minutes of real idle time are not enough to collect the flow, even though
+	// six minutes have passed since the connection was acquired.
+	h.fakeClock.Step(2 * time.Minute)
+	h.fr.ExecuteGCCycle()
+	h.assertFlowExists(key, "Flow should survive until it has been idle for the GC timeout")
+
+	// Once the idle time passes the timeout the flow is collected.
+	h.fakeClock.Step(h.config.FlowGCTimeout)
+	h.fr.ExecuteGCCycle()
+	h.assertFlowDoesNotExist(key, "Flow should be collected after the idle timeout")
 }

@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,6 +19,7 @@ package datalayer
 
 import (
 	"context"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -71,13 +73,28 @@ type NotificationExtractor interface {
 //   - Dispatch runs bound extractors in AppendExtractor-insertion order.
 //   - Each Poll and each Extract step runs under its own timeout.
 //   - Non-nil return = poll failure; per-extractor failures record
-//     DataLayerExtractErrorsTotal and do NOT surface as the return error.
+//     LlmdDataLayerExtractErrorsTotal and do NOT surface as the return error.
 //   - AppendExtractor is a pure append; duplicate-Type detection is the caller's
 //     responsibility (see runtime.Configure).
+//   - Interval returns the desired scrape period. Zero means every base tick.
 type PollingDispatcher interface {
 	plugin.Plugin
 	Dispatch(ctx context.Context, ep Endpoint) error
 	AppendExtractor(ext plugin.Plugin) error
+	Interval() time.Duration
+}
+
+// StartablePollingSource is an optional interface for a PollingDispatcher with
+// background work (e.g. a client certificate watcher). The runtime calls Start
+// once, synchronously, during startup.
+//
+// Contract:
+//   - Start must not block. Long-running work must be started in a goroutine
+//     that runs until ctx is done; blocking here stalls EPP startup.
+//   - A non-nil return fails startup.
+type StartablePollingSource interface {
+	PollingDispatcher
+	Start(ctx context.Context) error
 }
 
 // EventType identifies the type of mutation that triggered a notification.

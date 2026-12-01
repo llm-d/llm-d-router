@@ -1,0 +1,227 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package server
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"slices"
+	"strings"
+
+	"github.com/go-logr/logr"
+	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+)
+
+// passthroughHandler is the chi NotFound catch-all: any path the coordinator
+// does not register (e.g. /v1/models, /v1/messages/count_tokens, /v1/embeddings)
+// is reverse-proxied to the gateway with x-llm-d-epp-profile: decode, so EPP dispatches
+// it to a decode pod. Method, body, query, and forwarded headers are preserved;
+// X-Request-Id is validated and replaced with a UUID if malformed, and
+// coordinator-owned headers are stripped from the request and the response,
+// as on the registered paths.
+type passthroughHandler struct {
+	gatewayURL          *url.URL
+	transport           http.RoundTripper
+	maxRequestBodySize  int64
+	markUnsanitizedBody bool
+}
+
+// newPassthroughHandler resolves and validates the gateway target once, at
+// server construction, so a misconfigured gateway URL fails startup rather
+// than the first passthrough request. maxRequestBodySize is the same MB
+// bound New() applies to /v1/chat/completions et al; the passthrough enforces
+// it via http.MaxBytesReader so unregistered paths cannot bypass the cap.
+func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, markUnsanitizedBody bool) (*passthroughHandler, error) {
+	if gwClient == nil {
+		return nil, errors.New("server: gateway client is required")
+	}
+	gatewayURL, err := url.Parse(gwClient.BaseURL())
+	if err != nil {
+		return nil, fmt.Errorf("server: parse gateway URL %q: %w", gwClient.BaseURL(), err)
+	}
+	if gatewayURL.Host == "" {
+		return nil, fmt.Errorf("server: gateway URL %q is missing a host", gwClient.BaseURL())
+	}
+	return &passthroughHandler{
+		gatewayURL:          gatewayURL,
+		transport:           gwClient.Transport(),
+		maxRequestBodySize:  maxRequestBodySize,
+		markUnsanitizedBody: markUnsanitizedBody,
+	}, nil
+}
+
+func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
+	clientRequestID := requestID
+	requestIDReplaced := !validRequestID.MatchString(requestID)
+	if requestIDReplaced {
+		requestID = uuid.New().String()
+	}
+
+	logger := ctrl.Log.WithName("passthrough").WithValues(reqcommon.RequestIDHeaderKey, requestID)
+	if requestIDReplaced && clientRequestID != "" {
+		// Log the rejected length, never the raw value, to avoid reflecting
+		// attacker-controlled content into the log.
+		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
+	}
+	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
+
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
+
+	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, h.markUnsanitizedBody)
+	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
+}
+
+var forwardedHeaderKeys = []struct {
+	canonical string
+	lower     string
+}{
+	{canonical: "Forwarded", lower: "forwarded"},
+	{canonical: "X-Forwarded-Host", lower: "x-forwarded-host"},
+	{canonical: "X-Forwarded-Proto", lower: "x-forwarded-proto"},
+}
+
+// newPassthroughProxy builds the reverse proxy that streams to the gateway.
+// The rewrite routes the outbound scheme/host to the gateway, strips the
+// coordinator-owned headers, and stamps the decode profile and sanitized
+// request id. Transport errors return 502; a failure after the upstream
+// response has started can only surface through ErrorLog, so it is wired to
+// the request-scoped logger.
+func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string, markUnsanitizedBody bool) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			nominated := pipeline.ConnectionTokens(pr.In.Header)
+			if !nominated["x-forwarded-for"] {
+				if vals := pr.In.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+					pr.Out.Header["X-Forwarded-For"] = slices.Clone(vals)
+				}
+			}
+
+			if clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
+				if prior := pr.Out.Header["X-Forwarded-For"]; len(prior) > 0 {
+					clientIP = strings.Join(prior, ", ") + ", " + clientIP
+				}
+				pr.Out.Header.Set("X-Forwarded-For", clientIP)
+			}
+
+			for _, h := range forwardedHeaderKeys {
+				if !nominated[h.lower] {
+					if vals := pr.In.Header.Values(h.canonical); len(vals) > 0 {
+						pr.Out.Header[h.canonical] = slices.Clone(vals)
+					}
+				}
+			}
+
+			pr.Out.URL.Scheme = gatewayURL.Scheme
+			pr.Out.URL.Host = gatewayURL.Host
+			pr.Out.Host = gatewayURL.Host
+
+			pipeline.StripInternalHeaders(pr.Out.Header)
+			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
+			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
+			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
+			if markUnsanitizedBody {
+				pr.Out.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
+			}
+		},
+		// A plugin on the decode profile can stamp coordinator-owned headers on
+		// the response.
+		ModifyResponse: func(resp *http.Response) error {
+			pipeline.StripInternalHeaders(resp.Header)
+			return nil
+		},
+		FlushInterval: -1,
+		Transport:     transport,
+		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			isGRPC := grpcframe.IsContentType(req.Header.Get(reqcommon.HeaderContentType))
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
+				switch {
+				case isGRPC:
+					grpcframe.WriteError(w, codes.ResourceExhausted, "request body too large")
+				case isOpenAIPassthroughPath(req.URL.Path):
+					rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusRequestEntityTooLarge, "request body too large")
+				default:
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+				}
+				return
+			}
+			// A request whose context already ended (client disconnected, or a
+			// client-set deadline expired) is a routine lifecycle event, not a
+			// backend fault. Check req.Context().Err() rather than err's identity:
+			// Transport.RoundTrip's ResponseHeaderTimeout returns net/http's
+			// errTimeout, which satisfies errors.Is(err, context.DeadlineExceeded)
+			// by stdlib design and would otherwise misclassify a hung backend as
+			// a client cancellation.
+			if ctxErr := req.Context().Err(); ctxErr != nil {
+				logger.V(logutil.VERBOSE).Info("passthrough proxy: client cancelled", "error", ctxErr)
+			} else {
+				logger.Error(err, "passthrough proxy error")
+			}
+			switch {
+			case isGRPC:
+				grpcframe.WriteError(w, codes.Unavailable, reqcommon.InternalErrorMessage(requestID))
+			case isOpenAIPassthroughPath(req.URL.Path):
+				rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+			default:
+				w.WriteHeader(http.StatusBadGateway)
+			}
+		},
+	}
+}
+
+// Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.
+func isOpenAIPassthroughPath(path string) bool {
+	switch path {
+	case reqcommon.PathChatCompletions, reqcommon.PathCompletions, reqcommon.PathResponses,
+		reqcommon.PathConversations, reqcommon.PathModels, reqcommon.PathEmbeddings, reqcommon.PathAudioSpeech,
+		reqcommon.PathAudioGenerate, reqcommon.PathImagesGenerations, reqcommon.PathImagesEdits,
+		reqcommon.PathVideos, reqcommon.PathVideosSync:
+		return true
+	default:
+		return false
+	}
+}
+
+// passthroughErrorLogWriter adapts httputil.ReverseProxy's *log.Logger sink to
+// logr. The stdlib proxy writes here when a read fails after the response has
+// started, which is the only signal that the client received a truncated body.
+type passthroughErrorLogWriter struct {
+	logger logr.Logger
+}
+
+func (w *passthroughErrorLogWriter) Write(p []byte) (int, error) {
+	w.logger.Error(errors.New(strings.TrimSpace(string(p))), "passthrough proxy streaming error: client received a partial response")
+	return len(p), nil
+}

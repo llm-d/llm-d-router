@@ -1,4 +1,20 @@
 /*
+Copyright 2025 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+/*
 Copyright 2025 The llm-d Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,12 +34,16 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -35,18 +55,15 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/utils/set"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
 const (
 	inferencePoolResource = "inferencepools"
 	resyncPeriod          = 30 * time.Second
 )
-
-// InferencePool API group to version mapping
-var inferencePoolGroupToVersion = map[string]string{
-	routing.InferencePoolAPIGroup:   "v1",
-	"inference.networking.x-k8s.io": "v1alpha2", // TODO: deprecated should be clean up
-}
 
 // AllowlistValidator manages allowed prefill targets based on InferencePool resources
 type AllowlistValidator struct {
@@ -58,14 +75,18 @@ type AllowlistValidator struct {
 
 	gvr schema.GroupVersionResource // detected GVR
 
-	// allowedTargets maps hostport -> bool for allowed prefill targets
+	// allowedTargets holds the allowed host:port targets, allowedHosts their
+	// hosts for a P2P tier source that dials a port outside the pool target
+	// ports. Both are guarded by allowedTargetsMu.
 	allowedTargets   set.Set[string]
+	allowedHosts     set.Set[string]
 	allowedTargetsMu sync.RWMutex
 
 	// watchers for cleanup
 	poolInformer   cache.SharedInformer
 	podInformers   map[string]cache.SharedInformer
 	podStopChans   map[string]chan struct{} // individual stop channels for pod informers
+	poolPorts      map[string][]string      // target ports per pool
 	podInformersMu sync.RWMutex
 	stopCh         chan struct{}
 }
@@ -78,16 +99,13 @@ func NewAllowlistValidator(enabled bool, poolGroup, namespace, poolName string) 
 		}, nil
 	}
 
-	// Determine version based on poolGroup
-	version, exists := inferencePoolGroupToVersion[poolGroup]
-	if !exists {
-		return nil, fmt.Errorf("unsupported poolGroup: %s, "+
-			"must be one of %v", poolGroup, getSupportedPoolGroups())
+	if poolGroup != routing.InferencePoolAPIGroup {
+		return nil, fmt.Errorf("pool-group must be %q, got %q", routing.InferencePoolAPIGroup, poolGroup)
 	}
 
 	gvr := schema.GroupVersionResource{
-		Group:    poolGroup,
-		Version:  version,
+		Group:    routing.InferencePoolAPIGroup,
+		Version:  "v1",
 		Resource: inferencePoolResource,
 	}
 
@@ -113,18 +131,12 @@ func NewAllowlistValidator(enabled bool, poolGroup, namespace, poolName string) 
 		poolName:       poolName,
 		gvr:            gvr,
 		allowedTargets: set.New[string](),
+		allowedHosts:   set.New[string](),
 		podInformers:   make(map[string]cache.SharedInformer),
 		podStopChans:   make(map[string]chan struct{}),
+		poolPorts:      make(map[string][]string),
 		stopCh:         make(chan struct{}),
 	}, nil
-}
-
-func getSupportedPoolGroups() []string {
-	groups := make([]string, 0, len(inferencePoolGroupToVersion))
-	for group := range inferencePoolGroupToVersion {
-		groups = append(groups, group)
-	}
-	return groups
 }
 
 // Start begins watching InferencePool resources and managing the allowlist
@@ -133,6 +145,21 @@ func (av *AllowlistValidator) Start(ctx context.Context) error {
 		return nil
 	}
 
+	av.podInformersMu.Lock()
+	select {
+	case <-av.stopCh:
+		av.podInformersMu.Unlock()
+		return errors.New("allowlist validator has already been stopped")
+	default:
+	}
+	if av.poolInformer != nil {
+		av.podInformersMu.Unlock()
+		return errors.New("allowlist validator has already been started")
+	}
+	if err := ctx.Err(); err != nil {
+		av.podInformersMu.Unlock()
+		return err
+	}
 	av.logger = log.FromContext(ctx).WithName("allowlist-validator")
 	av.logger.Info("starting SSRF protection allowlist validator",
 		"namespace", av.namespace, "poolName", av.poolName, "gvr", av.gvr.String())
@@ -162,9 +189,23 @@ func (av *AllowlistValidator) Start(ctx context.Context) error {
 
 	// Start the informer
 	go av.poolInformer.Run(av.stopCh)
+	av.podInformersMu.Unlock()
 
 	// Wait for cache sync
-	if !cache.WaitForCacheSync(av.stopCh, av.poolInformer.HasSynced) {
+	syncCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-av.stopCh:
+			cancel()
+		case <-syncCtx.Done():
+		}
+	}()
+	if !cache.WaitForCacheSync(syncCtx.Done(), av.poolInformer.HasSynced) {
+		av.Stop()
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("failed to sync InferencePool cache: %w", err)
+		}
 		return fmt.Errorf("failed to sync InferencePool cache within timeout (check RBAC permissions for inferencepools.%s and that pool '%s' exists)", av.gvr.String(), av.poolName)
 	}
 
@@ -178,18 +219,25 @@ func (av *AllowlistValidator) Stop() {
 		return
 	}
 
+	av.podInformersMu.Lock()
+	defer av.podInformersMu.Unlock()
+	select {
+	case <-av.stopCh:
+		return
+	default:
+	}
+
 	av.logger.Info("stopping allowlist validator")
 
 	// Stop all pod informers first
-	av.podInformersMu.Lock()
 	for poolName, stopCh := range av.podStopChans {
-		av.logger.V(4).Info("stopping pod informer", "pool", poolName)
+		av.logger.V(logging.DEBUG).Info("stopping pod informer", "pool", poolName)
 		close(stopCh)
 	}
 	// Clear the maps
 	av.podStopChans = make(map[string]chan struct{})
 	av.podInformers = make(map[string]cache.SharedInformer)
-	av.podInformersMu.Unlock()
+	av.poolPorts = make(map[string][]string)
 
 	// Stop the main pool informer
 	close(av.stopCh)
@@ -202,14 +250,29 @@ func (av *AllowlistValidator) IsAllowed(hostPort string) bool {
 		return true
 	}
 
-	// Clean up the hostPort input
-	hostPort = extractHost(hostPort)
+	hostPort, _ = strings.CutPrefix(hostPort, "http://")
 
 	av.allowedTargetsMu.RLock()
 	defer av.allowedTargetsMu.RUnlock()
 
 	allowed := av.allowedTargets.Has(hostPort)
-	av.logger.V(4).Info("allowlist check", "hostPort", hostPort, "allowed", allowed)
+	av.logger.V(logging.DEBUG).Info("allowlist check", "hostPort", hostPort, "allowed", allowed)
+	return allowed
+}
+
+// IsAllowedHost reports whether host is the IP or name of a pod selected by an
+// InferencePool. A pull over the OffloadingConnector P2P tier dials a tier
+// port that is not a pool target port, so the source is checked by host alone.
+func (av *AllowlistValidator) IsAllowedHost(host string) bool {
+	if !av.enabled {
+		return true
+	}
+
+	av.allowedTargetsMu.RLock()
+	allowed := av.allowedHosts.Has(host)
+	av.allowedTargetsMu.RUnlock()
+
+	av.logger.V(logging.DEBUG).Info("allowlist host check", "host", host, "allowed", allowed)
 	return allowed
 }
 
@@ -220,17 +283,28 @@ func (av *AllowlistValidator) onInferencePoolAdd(obj interface{}) {
 	av.updatePodsForPool(pool)
 }
 
-// onInferencePoolUpdate handles updated InferencePool resources
-func (av *AllowlistValidator) onInferencePoolUpdate(_, newObj interface{}) {
+// onInferencePoolUpdate handles updated InferencePool resources. The informer
+// also calls it on every resync with the pool unchanged, and a status update
+// leaves the spec as it was. Neither changes the selector or target ports, and
+// restarting the pod informer for them would rebuild the allowlist from a
+// partly relisted pod cache, denying pool pods until the relist completes.
+func (av *AllowlistValidator) onInferencePoolUpdate(oldObj, newObj interface{}) {
 	pool := newObj.(*unstructured.Unstructured)
+	if oldPool, ok := oldObj.(*unstructured.Unstructured); ok && reflect.DeepEqual(oldPool.Object["spec"], pool.Object["spec"]) {
+		return
+	}
 	av.logger.Info("InferencePool updated", "name", pool.GetName())
 	av.updatePodsForPool(pool)
 }
 
 // onInferencePoolDelete handles deleted InferencePool resources
 func (av *AllowlistValidator) onInferencePoolDelete(obj interface{}) {
-	pool := obj.(*unstructured.Unstructured)
-	poolName := pool.GetName()
+	name, err := cache.DeletionHandlingObjectToName(obj)
+	if err != nil {
+		av.logger.Error(err, "failed to process InferencePool deletion", "objectType", fmt.Sprintf("%T", obj))
+		return
+	}
+	poolName := name.Name
 	av.logger.Info("InferencePool deleted", "name", poolName)
 
 	// Stop watching pods for this pool
@@ -240,6 +314,7 @@ func (av *AllowlistValidator) onInferencePoolDelete(obj interface{}) {
 		delete(av.podStopChans, poolName)
 	}
 	delete(av.podInformers, poolName)
+	delete(av.poolPorts, poolName)
 	av.podInformersMu.Unlock()
 
 	// Remove targets associated with this pool (simplified - removes all and rebuilds)
@@ -256,7 +331,13 @@ func (av *AllowlistValidator) updatePodsForPool(poolObj *unstructured.Unstructur
 		return
 	}
 
-	av.createPodInformer(poolName, selector)
+	ports, err := av.poolTargetPorts(poolObj)
+	if err != nil {
+		av.logger.Error(err, "failed to extract target ports from InferencePool", "name", poolName)
+		return
+	}
+
+	av.createPodInformer(poolName, selector, ports)
 }
 
 func (av *AllowlistValidator) poolSelector(poolObj *unstructured.Unstructured) (labels.Selector, error) {
@@ -265,25 +346,55 @@ func (av *AllowlistValidator) poolSelector(poolObj *unstructured.Unstructured) (
 		return nil, fmt.Errorf("missing or invalid spec field (found=%t): %w", found, err)
 	}
 
-	// GA API (inference.networking.k8s.io) uses spec.selector.matchLabels;
-	// deprecated alpha API (inference.networking.x-k8s.io) uses a flat spec.selector map.
-	selectorPath := []string{"selector", "matchLabels"}
-	if av.gvr.Group != routing.InferencePoolAPIGroup {
-		selectorPath = []string{"selector"}
-	}
-
-	selectorData, found, err := unstructured.NestedStringMap(spec, selectorPath...)
+	selectorData, found, err := unstructured.NestedStringMap(spec, "selector", "matchLabels")
 	if err != nil || !found {
-		return nil, fmt.Errorf("missing or invalid selector field at %v (found=%t): %w", selectorPath, found, err)
+		return nil, fmt.Errorf("missing or invalid spec.selector.matchLabels field (found=%t): %w", found, err)
 	}
 
 	return labels.Set(selectorData).AsSelector(), nil
 }
 
+func (av *AllowlistValidator) poolTargetPorts(poolObj *unstructured.Unstructured) ([]string, error) {
+	// GA API uses spec.targetPorts[].number; deprecated alpha API uses spec.targetPortNumber.
+	if av.gvr.Group != routing.InferencePoolAPIGroup {
+		port, found, err := unstructured.NestedInt64(poolObj.Object, "spec", "targetPortNumber")
+		if err != nil || !found {
+			return nil, fmt.Errorf("missing or invalid spec.targetPortNumber (found=%t): %w", found, err)
+		}
+		return []string{strconv.FormatInt(port, 10)}, nil
+	}
+
+	targetPorts, found, err := unstructured.NestedSlice(poolObj.Object, "spec", "targetPorts")
+	if err != nil || !found || len(targetPorts) == 0 {
+		return nil, fmt.Errorf("missing or invalid spec.targetPorts (found=%t): %w", found, err)
+	}
+	// One malformed entry skips the whole pool, as with an unreadable selector. The CRD schema
+	// requires every number in 1-65535, so this only fires against a CRD without that validation.
+	ports := make([]string, 0, len(targetPorts))
+	for i, tp := range targetPorts {
+		tpMap, ok := tp.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("invalid spec.targetPorts[%d]", i)
+		}
+		port, found, err := unstructured.NestedInt64(tpMap, "number")
+		if err != nil || !found {
+			return nil, fmt.Errorf("missing or invalid spec.targetPorts[%d].number (found=%t): %w", i, found, err)
+		}
+		ports = append(ports, strconv.FormatInt(port, 10))
+	}
+	return ports, nil
+}
+
 // createPodInformer creates a new pod informer for the given selector
-func (av *AllowlistValidator) createPodInformer(poolName string, selector labels.Selector) {
+func (av *AllowlistValidator) createPodInformer(poolName string, selector labels.Selector, ports []string) {
 	av.podInformersMu.Lock()
 	defer av.podInformersMu.Unlock()
+
+	select {
+	case <-av.stopCh:
+		return
+	default:
+	}
 
 	// Stop existing informer if it exists
 	if _, exists := av.podInformers[poolName]; exists {
@@ -296,7 +407,7 @@ func (av *AllowlistValidator) createPodInformer(poolName string, selector labels
 
 	// Create new pod informer
 	podLW := &cache.ListWatch{
-		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) { //nolint:staticcheck // SA1019
 			options.LabelSelector = selector.String()
 			return av.dynamicClient.Resource(schema.GroupVersionResource{
 				Group:    "",
@@ -304,7 +415,7 @@ func (av *AllowlistValidator) createPodInformer(poolName string, selector labels
 				Resource: "pods",
 			}).Namespace(av.namespace).List(context.TODO(), options)
 		},
-		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) { //nolint:staticcheck // SA1019
 			options.LabelSelector = selector.String()
 			return av.dynamicClient.Resource(schema.GroupVersionResource{
 				Group:    "",
@@ -328,31 +439,52 @@ func (av *AllowlistValidator) createPodInformer(poolName string, selector labels
 
 	av.podInformers[poolName] = podInformer
 	av.podStopChans[poolName] = podStopCh
+	av.poolPorts[poolName] = ports
 
 	// Start the informer with its own stop channel
 	go podInformer.Run(podStopCh)
+
+	// The pods of a replaced informer stay allowed until a rebuild, and a
+	// selector that matches no pods delivers no events, so rebuild once the
+	// new informer has listed its pods.
+	go func() {
+		if cache.WaitForCacheSync(podStopCh, podInformer.HasSynced) {
+			av.rebuildAllowlist()
+		}
+	}()
 }
 
 // onPodAdd handles new pods matching our selectors
 func (av *AllowlistValidator) onPodAdd(obj interface{}) {
 	pod := obj.(*unstructured.Unstructured)
 	podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
-	av.logger.V(4).Info("Pod added", "name", pod.GetName(), "ip", podIP)
+	av.logger.V(logging.DEBUG).Info("Pod added", "name", pod.GetName(), "ip", podIP)
 	av.rebuildAllowlist()
 }
 
-// onPodUpdate handles updated pods
-func (av *AllowlistValidator) onPodUpdate(_, newObj interface{}) {
+// onPodUpdate handles updated pods. The informer also calls it for every pod
+// on each resync. The allowlist reads only the pod's name, which an update
+// cannot change, and its IP, so an update that keeps the IP is skipped.
+func (av *AllowlistValidator) onPodUpdate(oldObj, newObj interface{}) {
 	pod := newObj.(*unstructured.Unstructured)
 	podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
-	av.logger.V(4).Info("Pod updated", "name", pod.GetName(), "ip", podIP)
+	if oldPod, ok := oldObj.(*unstructured.Unstructured); ok {
+		if oldIP, _, _ := unstructured.NestedString(oldPod.Object, "status", "podIP"); oldIP == podIP {
+			return
+		}
+	}
+	av.logger.V(logging.DEBUG).Info("Pod updated", "name", pod.GetName(), "ip", podIP)
 	av.rebuildAllowlist()
 }
 
 // onPodDelete handles deleted pods
 func (av *AllowlistValidator) onPodDelete(obj interface{}) {
-	pod := obj.(*unstructured.Unstructured)
-	av.logger.V(4).Info("Pod deleted", "name", pod.GetName())
+	name, err := cache.DeletionHandlingObjectToName(obj)
+	if err != nil {
+		av.logger.Error(err, "failed to process Pod deletion", "objectType", fmt.Sprintf("%T", obj))
+		return
+	}
+	av.logger.V(logging.DEBUG).Info("Pod deleted", "name", name.Name)
 	av.rebuildAllowlist()
 }
 
@@ -363,6 +495,7 @@ func (av *AllowlistValidator) rebuildAllowlist() {
 
 	// Clear existing allowlist
 	av.allowedTargets = set.New[string]()
+	av.allowedHosts = set.New[string]()
 
 	av.podInformersMu.RLock()
 	defer av.podInformersMu.RUnlock()
@@ -378,25 +511,27 @@ func (av *AllowlistValidator) rebuildAllowlist() {
 			// Only include pods with valid IPs
 			if podIP != "" {
 				// Add both IP and hostname variants
-				av.addPodToAllowlist(pod, poolName)
+				av.addPodToAllowlist(pod, poolName, av.poolPorts[poolName])
 			}
 		}
 	}
 
-	av.logger.Info("rebuilt allowlist", "targetCount", len(av.allowedTargets), "targets", av.allowedTargets)
+	av.logger.V(logging.TRACE).Info("rebuilt allowlist", "targetCount", len(av.allowedTargets), "targets", av.allowedTargets)
 }
 
-// addPodToAllowlist adds a pod's endpoints to the allowlist
-func (av *AllowlistValidator) addPodToAllowlist(pod *unstructured.Unstructured, poolName string) {
+// addPodToAllowlist adds a host:port entry for each of the pod's addresses on each pool target port
+func (av *AllowlistValidator) addPodToAllowlist(pod *unstructured.Unstructured, poolName string, ports []string) {
 	podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
-	if podIP != "" {
-		av.allowedTargets.Insert(podIP)
-	}
-
 	podName := pod.GetName()
-	if podName != "" {
-		av.allowedTargets.Insert(podName)
+	for _, host := range []string{podIP, podName} {
+		if host == "" {
+			continue
+		}
+		av.allowedHosts.Insert(host)
+		for _, port := range ports {
+			av.allowedTargets.Insert(net.JoinHostPort(host, port))
+		}
 	}
 
-	av.logger.V(5).Info("added pod to allowlist", "pod", podName, "ip", podIP, "pool", poolName)
+	av.logger.V(logging.TRACE).Info("added pod to allowlist", "pod", podName, "ip", podIP, "ports", ports, "pool", poolName)
 }

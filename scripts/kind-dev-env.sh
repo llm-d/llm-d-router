@@ -1,5 +1,20 @@
 #!/bin/bash
 
+# Copyright 2025 The llm-d Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
 # This shell script deploys a kind cluster with an Istio-based Gateway API
 # implementation fully configured. It deploys the vllm simulator, which it
 # exposes with a Gateway -> HTTPRoute -> InferencePool. The Gateway is
@@ -23,7 +38,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${IMAGE_REGISTRY:=ghcr.io/llm-d}"
 
 # Set a default VLLM_SIMULATOR_TAG if not provided
-export VLLM_SIMULATOR_TAG="${VLLM_SIMULATOR_TAG:-v0.9.2}"
+export VLLM_SIMULATOR_TAG="${VLLM_SIMULATOR_TAG:-v1.2.0}"
 
 # VLLM_IMAGE: the vLLM container image to deploy. Can be a simulator or real vLLM image
 # (e.g., vllm/vllm-openai:v0.16.0 for production). Defaults to the simulator image.
@@ -64,7 +79,10 @@ export SIDECAR_IMAGE
 
 # Set a default VLLM_RENDER_IMAGE if not provided (CPU-only vLLM image that
 # runs `vllm launch render` for the token-producer plugin's HTTP backend).
-export VLLM_RENDER_IMAGE="${VLLM_RENDER_IMAGE:-vllm/vllm-openai-cpu:v0.21.0}"
+export VLLM_RENDER_IMAGE="${VLLM_RENDER_IMAGE:-vllm/vllm-openai-cpu:v0.31.0}"
+export VLLM_RENDER_PORT="${VLLM_RENDER_PORT:-8082}"
+export VLLM_RENDER_URL="${VLLM_RENDER_URL:-http://vllm-render:${VLLM_RENDER_PORT}}"
+export VLLM_RENDER_MAX_MODEL_LEN="${VLLM_RENDER_MAX_MODEL_LEN:-131072}"
 
 # Set the inference pool name for the deployment
 export POOL_NAME="${POOL_NAME:-${MODEL_NAME_SAFE}-inference-pool}"
@@ -103,9 +121,6 @@ fi
 
 # By default we are not setting up for KV cache
 export KV_CACHE_ENABLED="${KV_CACHE_ENABLED:-false}"
-
-# By default we are not setting up for external tokenizer
-export EXTERNAL_TOKENIZER_ENABLED="${EXTERNAL_TOKENIZER_ENABLED:-false}"
 
 # Replica counts for E (Encode), P (Prefill), and D (Decode)
 export VLLM_REPLICA_COUNT_E="${VLLM_REPLICA_COUNT_E:-1}"
@@ -156,18 +171,16 @@ fi
 
 # Determine EPP config file based on disaggregation flags
 # KV cache and data parallel are independent options that work with any mode
-if [ "${EXTERNAL_TOKENIZER_ENABLED}" == "true" ]; then
-  DEFAULT_EPP_CONFIG="deploy/config/sim-epp-external-tokenizer-config.yaml"
-elif [ "${KV_CACHE_ENABLED}" == "true" ]; then
-  DEFAULT_EPP_CONFIG="deploy/config/sim-epp-kvcache-config.yaml"
+if [ "${KV_CACHE_ENABLED}" == "true" ]; then
+  DEFAULT_EPP_CONFIG="test/e2e/artifacts/config/sim-epp-kvcache-config.yaml"
 elif [ "${DISAGG_E}" == "true" ] && [ "${DISAGG_P}" == "true" ]; then
-  DEFAULT_EPP_CONFIG="deploy/config/sim-e-p-d-epp-config.yaml"
+  DEFAULT_EPP_CONFIG="test/e2e/artifacts/config/sim-e-p-d-epp-config.yaml"
 elif [ "${DISAGG_E}" == "true" ]; then
-  DEFAULT_EPP_CONFIG="deploy/config/sim-e-pd-epp-config.yaml"
+  DEFAULT_EPP_CONFIG="test/e2e/artifacts/config/sim-e-pd-epp-config.yaml"
 elif [ "${DISAGG_P}" == "true" ]; then
-  DEFAULT_EPP_CONFIG="deploy/config/sim-pd-epp-config.yaml"
+  DEFAULT_EPP_CONFIG="test/e2e/artifacts/config/sim-pd-epp-config.yaml"
 else
-  DEFAULT_EPP_CONFIG="deploy/config/sim-epp-config.yaml"
+  DEFAULT_EPP_CONFIG="test/e2e/artifacts/config/sim-epp-config.yaml"
 fi
 
 export EPP_CONFIG="${EPP_CONFIG:-${DEFAULT_EPP_CONFIG}}"
@@ -229,7 +242,7 @@ if [ "${PROM_ENABLED}" == "true" ] && [ -r /proc/sys/fs/inotify/max_user_instanc
 fi
 
 # TARGET_PORTS is substituted directly into the `targetPorts: ${TARGET_PORTS}` field
-# in deploy/components/inference-gateway/inference-pools.yaml. Each item must be
+# in test/e2e/artifacts/components/inference-gateway/inference-pools.yaml. Each item must be
 # indented with exactly 2 spaces to match the indentation of that field. If the
 # field is ever reindented in inference-pools.yaml, update the indentation here too.
 NEW_LINE=$'\n'
@@ -377,16 +390,16 @@ apply_crds() {
     return 1
 }
 
-apply_crds ""               deploy/components/crds-gateway-api
-apply_crds ""               deploy/components/crds-gie
+apply_crds ""               test/e2e/artifacts/components/crds-gateway-api
+apply_crds ""               test/e2e/artifacts/components/crds-gie
 apply_crds ""               config/crd
-apply_crds "--enable-helm"  deploy/components/crds-istio
+apply_crds "--enable-helm"  test/e2e/artifacts/components/crds-istio
 
 # ------------------------------------------------------------------------------
 # Development Environment
 # ------------------------------------------------------------------------------
 
-ENV_BASE="deploy/environments/dev"
+ENV_BASE="test/e2e/artifacts/environments/dev"
 
 if [ "${DISAGG_E}" == "true" ] && [ "${DISAGG_P}" == "true" ]; then
   KUSTOMIZE_DIR="${ENV_BASE}/e-p-d"
@@ -403,7 +416,7 @@ TEMP_FILE=$(mktemp)
 trap "rm -f \"${TEMP_FILE}\"" EXIT
 
 kubectl --context ${KUBE_CONTEXT} delete configmap epp-config --ignore-not-found
-envsubst '$MODEL_NAME' < ${EPP_CONFIG} > ${TEMP_FILE}
+envsubst '${MODEL_NAME} ${VLLM_RENDER_URL}' < ${EPP_CONFIG} > ${TEMP_FILE}
 kubectl --context ${KUBE_CONTEXT} create configmap epp-config --from-file=epp-config.yaml=${TEMP_FILE}
 
 # The replica count is changed in some end to end tests
@@ -412,9 +425,9 @@ export EPP_REPLICA_COUNT=1
 export ENABLE_LEADER_ELECTION=false
 
 # Deploy Istio base (shared infrastructure)
-kubectl kustomize --enable-helm deploy/environments/dev/base-kind-istio \
+kubectl kustomize --enable-helm test/e2e/artifacts/environments/dev/base-kind-istio \
   | envsubst '${POOL_NAME} ${MODEL_NAME} ${MODEL_NAME_SAFE} ${EPP_NAME} ${EPP_IMAGE} ${VLLM_IMAGE} \
-  ${SIDECAR_IMAGE} ${VLLM_RENDER_IMAGE} ${TARGET_PORTS} ${NAMESPACE} ${METRICS_ENDPOINT_AUTH} \
+  ${SIDECAR_IMAGE} ${VLLM_RENDER_IMAGE} ${VLLM_RENDER_PORT} ${VLLM_RENDER_URL} ${VLLM_RENDER_MAX_MODEL_LEN} ${TARGET_PORTS} ${NAMESPACE} ${METRICS_ENDPOINT_AUTH} \
   ${EPP_REPLICA_COUNT} ${VLLM_REPLICA_COUNT_E} ${VLLM_REPLICA_COUNT_P} ${VLLM_REPLICA_COUNT_D} \
   ${VLLM_DATA_PARALLEL_SIZE} ${ENABLE_LEADER_ELECTION}' \
   | kubectl --context ${KUBE_CONTEXT} apply -f -
@@ -422,10 +435,29 @@ kubectl kustomize --enable-helm deploy/environments/dev/base-kind-istio \
 # Deploy scenario-specific vLLM components
 kubectl kustomize --enable-helm ${KUSTOMIZE_DIR} \
   | envsubst '${POOL_NAME} ${MODEL_NAME} ${MODEL_NAME_SAFE} ${EPP_NAME} ${EPP_IMAGE} ${VLLM_IMAGE} \
-  ${SIDECAR_IMAGE} ${VLLM_RENDER_IMAGE} ${TARGET_PORTS} ${NAMESPACE} \
+  ${SIDECAR_IMAGE} ${VLLM_RENDER_IMAGE} ${VLLM_RENDER_PORT} ${VLLM_RENDER_URL} ${TARGET_PORTS} ${NAMESPACE} \
   ${VLLM_REPLICA_COUNT_E} ${VLLM_REPLICA_COUNT_P} ${VLLM_REPLICA_COUNT_D} ${VLLM_DATA_PARALLEL_SIZE} \
   ${KV_CONNECTOR_TYPE} ${EC_CONNECTOR_TYPE} ${CONNECTOR_TYPE} ${KV_CACHE_ENABLED} ${HF_TOKEN} ${VLLM_SIM_MODE} \
-  ${DECODE_ROLE} ${VLLM_EXTRA_ARGS_E} ${VLLM_EXTRA_ARGS_P} ${VLLM_EXTRA_ARGS_D}' \
+  ${DECODE_ROLE}' \
+  | awk '
+    # kustomize drops the quotes around the "${VLLM_EXTRA_ARGS_*}" items, so a plain multi-flag value
+    # is split here; any other value is substituted unchanged, as envsubst would.
+    /^[[:space:]]*-[[:space:]]+"?[$][{]VLLM_EXTRA_ARGS_[EPD][}]"?[[:space:]]*$/ {
+      match($0, /VLLM_EXTRA_ARGS_[EPD]/); name = substr($0, RSTART, RLENGTH); v = ENVIRON[name]
+      # An unquoted item with an empty value would render as a null arg, so it is dropped.
+      if (v ~ /^[[:space:]]*$/ && $0 !~ /"/) next
+      tok = "--[A-Za-z0-9_=.,/:+@%-]+"
+      if (v ~ ("^[[:blank:]]*" tok "([[:blank:]]+" tok ")+[[:blank:]]*$") && v !~ /:[[:blank:]]/) {
+        match($0, /^[[:space:]]*/); indent = substr($0, 1, RLENGTH)
+        n = split(v, flags, /[[:blank:]]+/)
+        for (i = 1; i <= n; i++) if (flags[i] != "") print indent "- \"" flags[i] "\""
+        next
+      }
+      i = index($0, "${" name "}")
+      $0 = substr($0, 1, i - 1) v substr($0, i + length(name) + 3)
+    }
+    { print }
+  ' \
   | awk '
     /^[[:space:]]*-[[:space:]]+".*"[[:space:]]*$/ {
       match($0, /^[[:space:]]*/); indent = substr($0, 1, RLENGTH)
@@ -488,7 +520,7 @@ if [ "${PROM_ENABLED}" == "true" ]; then
     --kube-context ${KUBE_CONTEXT} \
     --wait --timeout 300s
 
-  kubectl kustomize deploy/components/monitoring \
+  kubectl kustomize test/e2e/artifacts/components/monitoring \
     | envsubst '${EPP_NAME} ${POOL_NAME}' \
     | kubectl --context ${KUBE_CONTEXT} apply -f -
 

@@ -19,38 +19,53 @@ package proxy
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
-	logging "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
 // fanoutEncoderPrimer sends concurrent encoder requests for each multimodal
 // item, discarding the responses (status check only). Used by the
 // `ec-example` connector to prime the encoder cache before forwarding the
-// original request to the P/D connector.
-func (s *Server) fanoutEncoderPrimer(ctx context.Context, originalRequest map[string]any, encoderHostPorts []string, requestID string) error {
-	items := s.mmItemsForFanout(originalRequest, requestID)
+// original request to the P/D connector. The returned item count is 0 when
+// there was no multimodal input to encode, so callers can tell a genuine
+// no-op apart from an encoder invocation.
+func (s *Server) fanoutEncoderPrimer(ctx context.Context, originalRequest map[string]any, encoderHostPorts []string, requestID string, apiType reqcommon.APIType) (int, error) {
+	items := s.mmItemsForFanout(ctx, originalRequest, requestID, apiType)
 	if len(items) == 0 {
-		s.logger.V(logging.DEBUG).Info("no multimodal items, skipping encoder", "requestID", requestID)
-		return nil
+		log.FromContext(ctx).V(logging.DEBUG).Info("no multimodal items, skipping encoder", "requestID", requestID)
+		return 0, nil
 	}
-	return s.fanoutEncoder(ctx, originalRequest, items, encoderHostPorts, requestID, nil)
+	return len(items), s.fanoutEncoder(ctx, originalRequest, items, encoderHostPorts, requestID, apiType, nil, nil)
 }
 
 // handleECSharedStorage handles an Encoder-Prefiller-Decoder disaggregation request
-func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, prefillEndPoint string, encodeEndPoints []string) {
-	s.logger.V(logging.DEBUG).Info("running EPD protocol", "prefiller", prefillEndPoint, "encoderCount", len(encodeEndPoints))
+func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, prefillEndPoint string, encodeEndPoints []string, p2p p2pRouting, apiType reqcommon.APIType) {
+	if isVLLMGRPCRequest(r) {
+		s.handleECSharedStorageVLLMGRPC(w, r, prefillEndPoint, encodeEndPoints, p2p)
+		return
+	}
+	logger := log.FromContext(r.Context())
+	logger.V(logging.DEBUG).Info("running EPD protocol", "prefiller", prefillEndPoint, "encoderCount", len(encodeEndPoints))
 
-	_, completionRequest, ok := s.readJSONBody(r, w)
+	original, body, ok := s.readJSONBody(r, w)
 	if !ok {
 		return
 	}
+	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
+	r = r.WithContext(context.WithValue(r.Context(), toolCallingBaselineKey, toolFields))
 
 	// Generate unique request UUID
 	reqUUID, err := uuid.NewUUID()
 	if err != nil {
-		if err := errorBadGateway(err, w); err != nil {
-			s.logger.Error(err, "failed to send error response to client")
+		logger.Error(err, "failed to generate request ID")
+		if err := errorBadGateway(w, r); err != nil {
+			logger.Error(err, "failed to send error response to client")
 		}
 		return
 	}
@@ -58,14 +73,20 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 
 	// Step 1: Process through Encoder cluster (if has MM input)
 	if len(encodeEndPoints) > 0 {
-		if err := s.fanoutEncoderPrimer(r.Context(), completionRequest, encodeEndPoints, requestID); err != nil {
-			s.logger.Error(err, "encoder processing failed", "requestID", requestID)
-			if err := errorBadGateway(err, w); err != nil {
-				s.logger.Error(err, "failed to send error response to client")
+		encodeStart := time.Now()
+		total, err := s.fanoutEncoderPrimer(r.Context(), body, encodeEndPoints, requestID, apiType)
+		if err != nil {
+			observeStageError(r.Context(), routing.StageEncode)
+			logger.Error(jsonErrorForLog(err), "encoder processing failed", "requestID", requestID)
+			if err := errorBadGateway(w, r); err != nil {
+				logger.Error(err, "failed to send error response to client")
 			}
 			return
 		}
+		if total > 0 {
+			observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
+		}
 	}
 
-	s.runPDPipeline(w, r, completionRequest, prefillEndPoint, requestID)
+	s.runPDPipeline(w, r, body, prefillEndPoint, requestID, p2p, apiType)
 }

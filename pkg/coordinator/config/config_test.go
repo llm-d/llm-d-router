@@ -1,0 +1,324 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/llm-d/llm-d-router/pkg/common/request"
+)
+
+// writeConfig writes body to a temp file and returns its path.
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "coordinator.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("writing fixture: %v", err)
+	}
+	return path
+}
+
+func TestLoadDefaults(t *testing.T) {
+	// An empty file: every assertion below comes from SetDefault, not YAML.
+	cfg, err := Load(writeConfig(t, ""))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	checks := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"log_level", cfg.LogLevel, 2},
+		{"server.listen_addr", cfg.Server.ListenAddr, ":8080"},
+		{"server.metrics_port", cfg.Server.MetricsPort, 9090},
+		{"server.metrics_cert_dir", cfg.Server.MetricsCertDir, ""},
+		{"server.secure_serving", cfg.Server.SecureServing, true},
+		{"server.cert_path", cfg.Server.CertPath, ""},
+		{"server.tls_min_version", cfg.Server.TLSMinVersion, ""},
+		{"server.read_timeout", cfg.Server.ReadTimeout, 30 * time.Second},
+		{"server.shutdown_timeout", cfg.Server.ShutdownTimeout, 25 * time.Second},
+		{"server.drain_timeout", cfg.Server.DrainTimeout, time.Duration(0)},
+		{"server.max_request_body_size", cfg.Server.MaxRequestBodySize, int64(DefaultMaxRequestBodySize)},
+		{"server.body_fields_sanitization_policy", cfg.Server.BodyFieldsSanitizationPolicy, request.BodyFieldsSanitizationPolicyStrip},
+		{"gateway.max_idle_conns_per_host", cfg.Gateway.MaxIdleConnsPerHost, 100},
+		{"gateway.idle_conn_timeout", cfg.Gateway.IdleConnTimeout, 90 * time.Second},
+		{"gateway.timeout", cfg.Gateway.Timeout, 60 * time.Second},
+		{"pipeline.worker_protocol", cfg.Pipeline.WorkerProtocol, "http"},
+		{"pipeline.use_openai_format", cfg.Pipeline.UseOpenAIFormat, true},
+		{"pipeline.max_step_reruns", cfg.Pipeline.MaxStepReruns, 0},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
+		}
+	}
+
+	if got := cfg.Pipeline.ForwardResponseHeaders; len(got) != 1 || got[0] != "x-llm-d-disagg-revision" {
+		t.Errorf("pipeline.forward_response_headers = %v, want default revision header", got)
+	}
+
+	if len(cfg.Server.TLSCipherSuites) != 0 {
+		t.Errorf("server.tls_cipher_suites = %v, want empty", cfg.Server.TLSCipherSuites)
+	}
+
+	if len(cfg.DeprecatedKeys) != 0 {
+		t.Errorf("DeprecatedKeys = %v, want empty", cfg.DeprecatedKeys)
+	}
+}
+
+func TestLoadDeprecatedWriteTimeout(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		env  bool
+	}{
+		{name: "file", body: "server:\n  write_timeout: 600s\n"},
+		{name: "env", body: "", env: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.env {
+				t.Setenv("COORDINATOR_SERVER_WRITE_TIMEOUT", "600s")
+			}
+			cfg, err := Load(writeConfig(t, tt.body))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if want := []string{"server.write_timeout"}; !slices.Equal(cfg.DeprecatedKeys, want) {
+				t.Errorf("DeprecatedKeys = %v, want %v", cfg.DeprecatedKeys, want)
+			}
+		})
+	}
+}
+
+func TestLoadEnvOverride(t *testing.T) {
+	const body = "log_level: 2\npipeline:\n  use_openai_format: true\n"
+
+	tests := []struct {
+		name   string
+		envKey string
+		envVal string
+		check  func(*Config) (got, want any)
+	}{
+		{
+			name:   "server.body_fields_sanitization_policy",
+			envKey: "COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY",
+			envVal: "reject",
+			check: func(c *Config) (any, any) {
+				return c.Server.BodyFieldsSanitizationPolicy, request.BodyFieldsSanitizationPolicyReject
+			},
+		},
+		{
+			name:   "top-level scalar",
+			envKey: "COORDINATOR_LOG_LEVEL",
+			envVal: "5",
+			check:  func(c *Config) (any, any) { return c.LogLevel, 5 },
+		},
+		{
+			// Nested keys reach viper only because Load installs a "." -> "_"
+			// env key replacer; config/coordinator/coordinator.yaml documents this var.
+			name:   "nested bool",
+			envKey: "COORDINATOR_PIPELINE_USE_OPENAI_FORMAT",
+			envVal: "false",
+			check:  func(c *Config) (any, any) { return c.Pipeline.UseOpenAIFormat, false },
+		},
+		{
+			name:   "worker protocol",
+			envKey: "COORDINATOR_PIPELINE_WORKER_PROTOCOL",
+			envVal: "grpc",
+			check:  func(c *Config) (any, any) { return c.Pipeline.WorkerProtocol, "grpc" },
+		},
+		{
+			name:   "force stream",
+			envKey: "COORDINATOR_PIPELINE_FORCE_STREAM",
+			envVal: "true",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStream, true },
+		},
+		{
+			name:   "force stream buffer size",
+			envKey: "COORDINATOR_PIPELINE_FORCE_STREAM_BUFFER_SIZE",
+			envVal: "512MiB",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStreamBufferSize, "512MiB" },
+		},
+		{
+			name:   "force stream max request size",
+			envKey: "COORDINATOR_PIPELINE_FORCE_STREAM_MAX_REQUEST_SIZE",
+			envVal: "128KiB",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStreamMaxRequestSize, "128KiB" },
+		},
+		{
+			name:   "max step re-runs",
+			envKey: "COORDINATOR_PIPELINE_MAX_STEP_RERUNS",
+			envVal: "2",
+			check:  func(c *Config) (any, any) { return c.Pipeline.MaxStepReruns, 2 },
+		},
+		{
+			name:   "metrics certificate path",
+			envKey: "COORDINATOR_SERVER_METRICS_CERT_DIR",
+			envVal: "/etc/coordinator-metrics",
+			check:  func(c *Config) (any, any) { return c.Server.MetricsCertDir, "/etc/coordinator-metrics" },
+		},
+		{
+			name:   "secure serving",
+			envKey: "COORDINATOR_SERVER_SECURE_SERVING",
+			envVal: "false",
+			check:  func(c *Config) (any, any) { return c.Server.SecureServing, false },
+		},
+		{
+			name:   "inference listener certificate path",
+			envKey: "COORDINATOR_SERVER_CERT_PATH",
+			envVal: "/etc/coordinator-tls",
+			check:  func(c *Config) (any, any) { return c.Server.CertPath, "/etc/coordinator-tls" },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(tt.envKey, tt.envVal)
+			cfg, err := Load(writeConfig(t, body))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if got, want := tt.check(cfg); got != want {
+				t.Errorf("%s override: got %v, want %v", tt.envKey, got, want)
+			}
+		})
+	}
+}
+
+func TestLoadMetricsCertDir(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "server:\n  metrics_cert_dir: /etc/coordinator-metrics\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if got, want := cfg.Server.MetricsCertDir, "/etc/coordinator-metrics"; got != want {
+		t.Errorf("server.metrics_cert_dir = %q, want %q", got, want)
+	}
+}
+
+func TestLoadInferenceListenerTLS(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "server:\n  secure_serving: false\n  cert_path: /etc/coordinator-tls\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Server.SecureServing {
+		t.Error("server.secure_serving = true, want false")
+	}
+	if got, want := cfg.Server.CertPath, "/etc/coordinator-tls"; got != want {
+		t.Errorf("server.cert_path = %q, want %q", got, want)
+	}
+}
+
+func TestLoadEnvOverrideCipherSuites(t *testing.T) {
+	t.Setenv("COORDINATOR_SERVER_TLS_CIPHER_SUITES", "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384")
+
+	cfg, err := Load(writeConfig(t, "log_level: 2\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := []string{"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"}
+	if !slices.Equal(cfg.Server.TLSCipherSuites, want) {
+		t.Errorf("server.tls_cipher_suites = %v, want %v", cfg.Server.TLSCipherSuites, want)
+	}
+}
+
+func TestLoadStepParams(t *testing.T) {
+	const body = `log_level: 2
+pipeline:
+  forward_response_headers:
+    - x-llm-d-disagg-revision
+    - x-disagg-slice
+  steps:
+    - type: replace-media-urls
+      params:
+        download_timeout: 10s
+        max_concurrent_downloads: 10
+        allow_private_networks: true
+        allowed_domains:
+          - images.example.com
+    - type: prefill
+`
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if len(cfg.Pipeline.Steps) != 2 {
+		t.Fatalf("got %d steps, want 2", len(cfg.Pipeline.Steps))
+	}
+	if got := cfg.Pipeline.ForwardResponseHeaders; len(got) != 2 || got[0] != "x-llm-d-disagg-revision" || got[1] != "x-disagg-slice" {
+		t.Fatalf("pipeline.forward_response_headers = %v, want revision and slice headers", got)
+	}
+
+	first := cfg.Pipeline.Steps[0]
+	if first.Type != "replace-media-urls" {
+		t.Errorf("step[0].type = %q, want replace-media-urls", first.Type)
+	}
+	// Params is map[string]any, so each value keeps the type YAML decoded it
+	// to; steps assert these at decode time. Pin the representative shapes.
+	if v, ok := first.Params["download_timeout"].(string); !ok || v != "10s" {
+		t.Errorf("download_timeout = %#v, want string \"10s\"", first.Params["download_timeout"])
+	}
+	if v, ok := first.Params["max_concurrent_downloads"].(int); !ok || v != 10 {
+		t.Errorf("max_concurrent_downloads = %#v, want int 10", first.Params["max_concurrent_downloads"])
+	}
+	if v, ok := first.Params["allow_private_networks"].(bool); !ok || v != true {
+		t.Errorf("allow_private_networks = %#v, want bool true", first.Params["allow_private_networks"])
+	}
+	if _, ok := first.Params["allowed_domains"].([]any); !ok {
+		t.Errorf("allowed_domains = %#v, want []any", first.Params["allowed_domains"])
+	}
+
+	// A step with no params block decodes to a nil/empty map, not an error.
+	if cfg.Pipeline.Steps[1].Type != "prefill" {
+		t.Errorf("step[1].type = %q, want prefill", cfg.Pipeline.Steps[1].Type)
+	}
+	if len(cfg.Pipeline.Steps[1].Params) != 0 {
+		t.Errorf("step[1].params = %#v, want empty", cfg.Pipeline.Steps[1].Params)
+	}
+}
+
+func TestLoadExplicitEmptyForwardResponseHeaders(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "pipeline:\n  forward_response_headers: []\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.Pipeline.ForwardResponseHeaders) != 0 {
+		t.Fatalf("pipeline.forward_response_headers = %v, want explicitly disabled", cfg.Pipeline.ForwardResponseHeaders)
+	}
+}
+
+func TestLoadMaxStepReruns(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "pipeline:\n  max_step_reruns: 1\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if got := cfg.Pipeline.MaxStepReruns; got != 1 {
+		t.Fatalf("pipeline.max_step_reruns = %d, want 1", got)
+	}
+}
+
+func TestLoadMissingFile(t *testing.T) {
+	if _, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yaml")); err == nil {
+		t.Fatal("Load() of missing file: got nil error, want failure")
+	}
+}

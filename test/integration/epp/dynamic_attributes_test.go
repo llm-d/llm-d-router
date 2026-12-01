@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -26,12 +26,13 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
-	integration "github.com/llm-d/llm-d-router/test/integration"
+	fwkepp "github.com/llm-d/llm-d-router/test/framework/epp"
+	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
 )
 
 func TestDynamicAttributes_Concurrency(t *testing.T) {
 	configText := `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 featureGates:
 - flowControl
@@ -47,10 +48,12 @@ plugins:
     concurrencyMode: requests
     headroom: 0.0
 - type: mock-metrics-source
+- type: core-metrics-extractor
 requestHandler:
   parsers:
   - pluginRef: passthrough-parser
 dataLayer:
+  injectDefaults: false
   sources:
   - pluginRef: mock-metrics-source
 schedulingProfiles:
@@ -73,22 +76,22 @@ flowControl:
 `
 
 	ctx := t.Context()
-	h := NewTestHarness(ctx, t, WithConfigText(configText), WithStandardMode())
+	h := eppharness.NewTestHarness(ctx, t, eppharness.WithConfigText(configText), eppharness.WithStandardMode())
 	h = h.WithBaseResources()
 
 	// Add one pod. We need it to support modelMyModelTarget.
-	pods := []PodState{
-		P(0, 0, 0.0, modelMyModelTarget),
+	pods := []eppharness.PodState{
+		eppharness.P(0, 0, 0.0, modelMyModelTarget),
 	}
 	h.WithPods(pods).WaitForSync(len(pods), modelMyModel)
 	h.WaitForReadyPodsMetric(len(pods))
 
 	// Stream 1: Request 1
-	client1, err := extProcPb.NewExternalProcessorClient(h.grpcConn).Process(ctx)
+	client1, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(ctx)
 	require.NoError(t, err)
 
 	// Send Request 1 Headers
-	req1Headers := integration.ReqRaw(
+	req1Headers := fwkepp.ReqRaw(
 		map[string]string{
 			"hi":                         "mom",
 			metadata.ObjectiveKey:        modelMyModel,
@@ -126,11 +129,11 @@ flowControl:
 	// Load should be 1.
 
 	// Stream 2: Request 2
-	client2, err := extProcPb.NewExternalProcessorClient(h.grpcConn).Process(ctx)
+	client2, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(ctx)
 	require.NoError(t, err)
 
 	// Send Request 2 Headers
-	req2Headers := integration.ReqRaw(
+	req2Headers := fwkepp.ReqRaw(
 		map[string]string{
 			"hi":                         "mom",
 			metadata.ObjectiveKey:        modelMyModel,

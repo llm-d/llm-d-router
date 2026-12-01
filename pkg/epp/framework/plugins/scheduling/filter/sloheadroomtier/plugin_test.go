@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,6 +20,7 @@ package sloheadroomtier
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,13 +33,25 @@ import (
 
 func makeEndpoint(name string, ttftHeadroom, tpotHeadroom float64, hasPrediction bool) fwksched.Endpoint {
 	meta := &fwkdl.EndpointMetadata{
-		NamespacedName: types.NamespacedName{Name: name, Namespace: "default"},
+		ID: types.NamespacedName{Name: name, Namespace: "default"},
 	}
-	ep := fwksched.NewEndpoint(meta, &fwkdl.Metrics{}, fwkdl.NewAttributes())
+	ep := fwksched.NewEndpoint(meta, &fwkdl.Metrics{UpdateTime: time.Now()}, fwkdl.NewAttributes())
 	if hasPrediction {
-		ep.Put(attrlatency.LatencyPredictionInfoDataKey.String(), attrlatency.NewLatencyPredictionInfo(
+		ep.Put(attrlatency.LatencyPredictionInfoDataKey, attrlatency.NewLatencyPredictionInfo(
 			ttftHeadroom >= 0, tpotHeadroom >= 0, ttftHeadroom, tpotHeadroom, 100, 10, 0))
 	}
+	return ep
+}
+
+// makeNeverScrapedEndpoint returns an endpoint whose metrics were never scraped,
+// carrying a prediction with the given headroom.
+func makeNeverScrapedEndpoint(name string, ttftHeadroom, tpotHeadroom float64) fwksched.Endpoint {
+	meta := &fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: name, Namespace: "default"},
+	}
+	ep := fwksched.NewEndpoint(meta, fwkdl.NewMetrics(), fwkdl.NewAttributes())
+	ep.Put(attrlatency.LatencyPredictionInfoDataKey, attrlatency.NewLatencyPredictionInfo(
+		ttftHeadroom >= 0, tpotHeadroom >= 0, ttftHeadroom, tpotHeadroom, 100, 10, 0))
 	return ep
 }
 
@@ -95,7 +109,7 @@ func TestFilter_BothTiers_SelectPositive(t *testing.T) {
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 2, len(result), "should select positive tier")
-	assert.Equal(t, "pos1", result[0].GetMetadata().NamespacedName.Name)
+	assert.Equal(t, "pos1", result[0].GetMetadata().ID.Name)
 }
 
 func TestFilter_BothTiers_EpsilonExploreNeg(t *testing.T) {
@@ -106,7 +120,7 @@ func TestFilter_BothTiers_EpsilonExploreNeg(t *testing.T) {
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 1, len(result), "should select negative tier")
-	assert.Equal(t, "neg1", result[0].GetMetadata().NamespacedName.Name)
+	assert.Equal(t, "neg1", result[0].GetMetadata().ID.Name)
 }
 
 func TestFilter_NoPredictionGoesToNegative(t *testing.T) {
@@ -118,7 +132,7 @@ func TestFilter_NoPredictionGoesToNegative(t *testing.T) {
 	result := p.Filter(context.Background(), nil, endpoints)
 	// nopred goes to negative, epsilon selects negative
 	assert.Equal(t, 1, len(result))
-	assert.Equal(t, "nopred", result[0].GetMetadata().NamespacedName.Name)
+	assert.Equal(t, "nopred", result[0].GetMetadata().ID.Name)
 }
 
 // Note: Deficit bucketing tests are in the slo-deficit-bucket-filter package.
@@ -133,4 +147,22 @@ func TestFactory_InvalidEpsilon(t *testing.T) {
 	_, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"epsilonExploreNeg": 1.5}`)), nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "epsilonExploreNeg must be in [0, 1]")
+}
+
+func TestFilter_NeverScrapedPredictionIsNotTrusted(t *testing.T) {
+	p := newTestPlugin(Config{EpsilonExploreNeg: 0})
+	endpoints := []fwksched.Endpoint{
+		makeEndpoint("busy1", -100, -50, true),
+		makeEndpoint("busy2", -200, -80, true),
+		makeNeverScrapedEndpoint("never-scraped", 100, 50),
+	}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Equal(t, 3, len(result), "a prediction made from never-scraped metrics should not form the positive tier on its own")
+
+	onlyNeverScraped := []fwksched.Endpoint{
+		makeNeverScrapedEndpoint("a", 100, 50),
+		makeNeverScrapedEndpoint("b", -100, -50),
+	}
+	result = p.Filter(context.Background(), nil, onlyNeverScraped)
+	assert.Equal(t, 2, len(result), "with no scraped endpoint, every endpoint should be kept")
 }

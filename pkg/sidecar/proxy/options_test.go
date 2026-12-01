@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +31,8 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
 func writeTempYAML(t *testing.T, name, content string) string {
@@ -43,38 +46,38 @@ func createConfigWithValidYAML(t *testing.T) string {
 	t.Helper()
 	return writeTempYAML(t, "valid.yaml", fmt.Sprintf(`
 port: 8100
-vllm-port: 8001
+model-server-port: 8001
 data-parallel-size: 5
 kv-connector: %q
-connector: %q
 ec-connector: %q
 enable-ssrf-protection: true
 enable-prefiller-sampling: true
+enable-p2p-pull: true
+forward-prompt-token-ids: true
 enable-tls:
 - prefiller
 - decoder
-prefiller-use-tls: false
 tls-insecure-skip-verify:
 - prefiller
-decoder-tls-insecure-skip-verify: true
-secure-proxy: false
+secure-serving: false
 cert-path: "/etc/certificates-file"
 inference-pool: "file-ns/inference-pool-file"
 pool-group: "pool-group-file"
 max-idle-conns-per-host: 300
 prefill-max-retries: 3
 prefill-retry-backoff: "500ms"
+prefill-timeout: "5s"
 decode-chunk-size: 128
 mooncake-bootstrap-port: 9000
 tracing: true
-`, KVConnectorSGLang, KVConnectorNIXLV2, ECExampleConnector))
+`, constants.KVConnectorNIXLV2, constants.ECExampleConnector))
 }
 
 func createConfigWithUnknownKeys(t *testing.T) string {
 	t.Helper()
 	return writeTempYAML(t, "valid.yaml", `
 port: 8100
-vllm-port: 8001
+model-server-port: 8001
 unknown-key: 1001
 `)
 }
@@ -91,29 +94,28 @@ func TestSidecarConfiguration(t *testing.T) {
 	// --- inline YAML for testing ---
 	inlineYAML := fmt.Sprintf(`{
 		port: 8011,
-		vllm-port: 8021,
+		model-server-port: 8021,
 		data-parallel-size: 3,
 		kv-connector: %s,
-		connector: %s,
 		ec-connector: %s,
 		enable-ssrf-protection: true,
 		enable-prefiller-sampling: true,
+		enable-p2p-pull: true,
+		forward-prompt-token-ids: true,
 		enable-tls: ['prefiller', 'decoder'],
-		prefiller-use-tls: false,
-		decoder-use-tls: true,
 		tls-insecure-skip-verify: ['decoder'],
-		prefiller-tls-insecure-skip-verify: true,
-		secure-proxy: false,
+		secure-serving: false,
 		cert-path: '/etc/certificates-inline',
 		inference-pool: inline-ns/inference-pool-inline,
 		pool-group: pool-group-inline,
 		max-idle-conns-per-host: 200,
 		prefill-max-retries: 2,
 		prefill-retry-backoff: '300ms',
+		prefill-timeout: '150ms',
 		decode-chunk-size: 256,
 		mooncake-bootstrap-port: 9001,
 		tracing: true
-	}`, KVConnectorSGLang, KVConnectorNIXLV2, ECExampleConnector)
+	}`, constants.KVConnectorNIXLV2, constants.ECExampleConnector)
 	invalidInlineYAML := "{port: 8200, invalid-yaml}"
 
 	// -- file YAML for testing ---
@@ -135,25 +137,26 @@ func TestSidecarConfiguration(t *testing.T) {
 			},
 			expected: func(o *Options) {
 				o.Port = "8011"
-				o.vllmPort = "8021"
+				o.modelServerPort = "8021"
 				o.DataParallelSize = 3
 				o.MaxIdleConnsPerHost = 200
 				o.MooncakeBootstrapPort = 9001
 
-				o.KVConnector = KVConnectorSGLang
-				o.connector = KVConnectorNIXLV2
-				o.ECConnector = ECExampleConnector
+				o.KVConnector = constants.KVConnectorNIXLV2
+				o.ECConnector = constants.ECExampleConnector
 
 				o.EnableSSRFProtection = true
 				o.EnablePrefillerSampling = true
+				o.EnableP2PPull = true
+				o.ForwardPromptTokenIDs = true
 
 				o.enableTLS = []string{prefillStage, decodeStage}
 				o.UseTLSForPrefiller = true
 				o.UseTLSForDecoder = true
 				o.UseTLSForEncoder = false
 
-				o.tlsInsecureSkipVerify = []string{prefillStage, decodeStage}
-				o.InsecureSkipVerifyForPrefiller = true
+				o.tlsInsecureSkipVerify = []string{decodeStage}
+				o.InsecureSkipVerifyForPrefiller = false
 				o.InsecureSkipVerifyForDecoder = true
 				o.InsecureSkipVerifyForEncoder = false
 
@@ -167,6 +170,7 @@ func TestSidecarConfiguration(t *testing.T) {
 
 				o.PrefillMaxRetries = 2
 				o.PrefillRetryBackoff = 300 * time.Millisecond
+				o.PrefillTimeout = 150 * time.Millisecond
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
@@ -183,25 +187,27 @@ func TestSidecarConfiguration(t *testing.T) {
 			},
 			expected: func(o *Options) {
 				o.Port = "8100"
-				o.vllmPort = "8001"
+				o.modelServerPort = "8001"
 				o.DataParallelSize = 5
 				o.MaxIdleConnsPerHost = 300
 				o.MooncakeBootstrapPort = 9000
 
-				o.KVConnector = KVConnectorSGLang
-				o.ECConnector = ECExampleConnector
+				o.KVConnector = constants.KVConnectorNIXLV2
+				o.ECConnector = constants.ECExampleConnector
 
 				o.EnableSSRFProtection = true
 				o.EnablePrefillerSampling = true
+				o.EnableP2PPull = true
+				o.ForwardPromptTokenIDs = true
 
 				o.enableTLS = []string{prefillStage, decodeStage}
 				o.UseTLSForPrefiller = true
 				o.UseTLSForDecoder = true
 				o.UseTLSForEncoder = false
 
-				o.tlsInsecureSkipVerify = []string{prefillStage, decodeStage}
+				o.tlsInsecureSkipVerify = []string{prefillStage}
 				o.InsecureSkipVerifyForPrefiller = true
-				o.InsecureSkipVerifyForDecoder = true
+				o.InsecureSkipVerifyForDecoder = false
 				o.InsecureSkipVerifyForEncoder = false
 
 				o.SecureServing = false
@@ -214,6 +220,7 @@ func TestSidecarConfiguration(t *testing.T) {
 
 				o.PrefillMaxRetries = 3
 				o.PrefillRetryBackoff = 500 * time.Millisecond
+				o.PrefillTimeout = 5 * time.Second
 
 				o.DecodeChunkSize = 128
 				o.Tracing = true
@@ -227,10 +234,10 @@ func TestSidecarConfiguration(t *testing.T) {
 			name: "flags override inline YAML",
 			inputFlags: map[string]any{
 				port:                    "8111",
-				vllmPort:                "8222",
+				modelServerPort:         "8222",
 				dataParallelSize:        2,
-				kvConnector:             KVConnectorSGLang,
-				ecConnector:             ECExampleConnector,
+				kvConnector:             constants.KVConnectorNIXLV2,
+				ecConnector:             constants.ECExampleConnector,
 				enableSSRFProtection:    true,
 				enablePrefillerSampling: true,
 				enableTLS:               &[]string{prefillStage},
@@ -239,20 +246,23 @@ func TestSidecarConfiguration(t *testing.T) {
 				certPath:                "/etc/certificates",
 				inferencePool:           "ns/inference-pool",
 				poolGroup:               "pool-group",
+				enableP2PPull:           false, // overrides enable-p2p-pull: true in the inline YAML
 				inlineConfiguration:     &inlineYAML,
 			},
 			expected: func(o *Options) {
 				o.Port = "8111"
-				o.vllmPort = "8222"
+				o.modelServerPort = "8222"
 				o.DataParallelSize = 2
 				o.MaxIdleConnsPerHost = 200
 				o.MooncakeBootstrapPort = 9001
 
-				o.KVConnector = KVConnectorSGLang
-				o.ECConnector = ECExampleConnector
+				o.KVConnector = constants.KVConnectorNIXLV2
+				o.ECConnector = constants.ECExampleConnector
 
 				o.EnableSSRFProtection = true
 				o.EnablePrefillerSampling = true
+				o.EnableP2PPull = false
+				o.ForwardPromptTokenIDs = true // from forward-prompt-token-ids: true in the inline YAML
 
 				o.enableTLS = []string{prefillStage}
 				o.UseTLSForPrefiller = true
@@ -274,6 +284,7 @@ func TestSidecarConfiguration(t *testing.T) {
 
 				o.PrefillMaxRetries = 2
 				o.PrefillRetryBackoff = 300 * time.Millisecond
+				o.PrefillTimeout = 150 * time.Millisecond
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
@@ -286,12 +297,12 @@ func TestSidecarConfiguration(t *testing.T) {
 		{
 			name: "flags set ECConnectorNIXL",
 			inputFlags: map[string]any{
-				ecConnector: ECConnectorNIXL,
+				ecConnector: constants.ECConnectorNIXL,
 			},
 			expected: func(o *Options) {
-				// Complete() migrates the default connector (KVConnectorNIXLV2) into KVConnector.
-				o.KVConnector = KVConnectorNIXLV2
-				o.ECConnector = ECConnectorNIXL
+				o.modelServerPort = defaultModelServerPort
+				o.KVConnector = constants.KVConnectorNIXLV2
+				o.ECConnector = constants.ECConnectorNIXL
 			},
 			expectedError: nil,
 		},
@@ -299,12 +310,13 @@ func TestSidecarConfiguration(t *testing.T) {
 			name: "flags override file YAML",
 			inputFlags: map[string]any{
 				port:                      "8111",
-				vllmPort:                  "8222",
+				modelServerPort:           "8222",
 				dataParallelSize:          2,
-				kvConnector:               KVConnectorSGLang,
-				ecConnector:               ECExampleConnector,
+				kvConnector:               constants.KVConnectorNIXLV2,
+				ecConnector:               constants.ECExampleConnector,
 				enableSSRFProtection:      true,
 				enablePrefillerSampling:   true,
+				forwardPromptTokenIDs:     false, // overrides forward-prompt-token-ids: true in the file YAML
 				enableTLS:                 &[]string{prefillStage},
 				tlsInsecureSkipVerify:     &[]string{prefillStage},
 				secureServing:             false,
@@ -317,16 +329,18 @@ func TestSidecarConfiguration(t *testing.T) {
 			},
 			expected: func(o *Options) {
 				o.Port = "8111"
-				o.vllmPort = "8222"
+				o.modelServerPort = "8222"
 				o.DataParallelSize = 2
 				o.MaxIdleConnsPerHost = 400
 				o.MooncakeBootstrapPort = 9002
 
-				o.KVConnector = KVConnectorSGLang
-				o.ECConnector = ECExampleConnector
+				o.KVConnector = constants.KVConnectorNIXLV2
+				o.ECConnector = constants.ECExampleConnector
 
 				o.EnableSSRFProtection = true
 				o.EnablePrefillerSampling = true
+				o.EnableP2PPull = true
+				o.ForwardPromptTokenIDs = false
 
 				o.enableTLS = []string{prefillStage}
 				o.UseTLSForPrefiller = true
@@ -348,6 +362,7 @@ func TestSidecarConfiguration(t *testing.T) {
 
 				o.PrefillMaxRetries = 3
 				o.PrefillRetryBackoff = 500 * time.Millisecond
+				o.PrefillTimeout = 5 * time.Second
 
 				o.DecodeChunkSize = 128
 				o.Tracing = true
@@ -375,6 +390,13 @@ func TestSidecarConfiguration(t *testing.T) {
 			name: "unknown keys in YAML",
 			inputFlags: map[string]any{
 				configurationFile: unknownKeysYAMLPath,
+			},
+			expectedError: errors.New("failed to unmarshal sidecar configuration"),
+		},
+		{
+			name: "removed connector key in YAML is rejected",
+			inputFlags: map[string]any{
+				inlineConfiguration: "{port: 8011, connector: nixlv2}",
 			},
 			expectedError: errors.New("failed to unmarshal sidecar configuration"),
 		},
@@ -418,6 +440,53 @@ func TestSidecarConfiguration(t *testing.T) {
 	}
 }
 
+func TestDecodeChunkSizeFlagDeprecated(t *testing.T) {
+	_, fs := newTestOptions(t)
+
+	decodeChunkSizeFlag := fs.Lookup(decodeChunkSize)
+	require.NotNil(t, decodeChunkSizeFlag)
+	require.Contains(t, decodeChunkSizeFlag.Usage, "Deprecated")
+	require.False(t, decodeChunkSizeFlag.Hidden, "a deprecated flag without a replacement stays visible in help")
+}
+
+func TestSecureServingFlag(t *testing.T) {
+	_, fs := newTestOptions(t)
+
+	require.NotNil(t, fs.Lookup(secureServing))
+	require.NotNil(t, fs.Lookup(secureProxy))
+	require.Equal(t, "use --secure-serving instead", fs.Lookup(secureProxy).Deprecated)
+}
+
+func TestDeprecatedSecureProxyFlag(t *testing.T) {
+	opts, fs := newTestOptions(t)
+	setFlag(t, fs, secureProxy, false)
+	require.NoError(t, fs.Parse(nil))
+
+	require.NoError(t, opts.Complete())
+	require.False(t, opts.SecureServing)
+}
+
+func TestDeprecatedSecureProxyYAML(t *testing.T) {
+	opts, fs := newTestOptions(t)
+	yaml := "{secure-proxy: false}"
+	setFlag(t, fs, inlineConfiguration, &yaml)
+	require.NoError(t, fs.Parse(nil))
+
+	require.NoError(t, opts.Complete())
+	require.False(t, opts.SecureServing)
+}
+
+func TestSecureServingFlagBeatsYAML(t *testing.T) {
+	opts, fs := newTestOptions(t)
+	yaml := "{secure-serving: true}"
+	setFlag(t, fs, inlineConfiguration, &yaml)
+	setFlag(t, fs, secureProxy, false)
+	require.NoError(t, fs.Parse(nil))
+
+	require.NoError(t, opts.Complete())
+	require.False(t, opts.SecureServing)
+}
+
 func newTestOptions(t *testing.T) (*Options, *pflag.FlagSet) {
 	t.Helper()
 
@@ -448,7 +517,7 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 	}
 
 	assertEqual(port, expected.Port, actual.Port)
-	assertEqual(vllmPort, expected.vllmPort, actual.vllmPort)
+	assertEqual(modelServerPort, expected.modelServerPort, actual.modelServerPort)
 	assertEqual(dataParallelSize, expected.DataParallelSize, actual.DataParallelSize)
 	assertEqual(maxIdleConnsPerHost, expected.MaxIdleConnsPerHost, actual.MaxIdleConnsPerHost)
 
@@ -457,13 +526,15 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 
 	assertEqual(enableSSRFProtection, expected.EnableSSRFProtection, actual.EnableSSRFProtection)
 	assertEqual(enablePrefillerSampling, expected.EnablePrefillerSampling, actual.EnablePrefillerSampling)
+	assertEqual(enableP2PPull, expected.EnableP2PPull, actual.EnableP2PPull)
+	assertEqual(forwardPromptTokenIDs, expected.ForwardPromptTokenIDs, actual.ForwardPromptTokenIDs)
 
-	assertEqual(prefillerUseTLS, expected.UseTLSForPrefiller, actual.UseTLSForPrefiller)
-	assertEqual(decoderUseTLS, expected.UseTLSForDecoder, actual.UseTLSForDecoder)
-	assertEqual(encoderUseTLS, expected.UseTLSForEncoder, actual.UseTLSForEncoder)
+	assertEqual("UseTLSForPrefiller", expected.UseTLSForPrefiller, actual.UseTLSForPrefiller)
+	assertEqual("UseTLSForDecoder", expected.UseTLSForDecoder, actual.UseTLSForDecoder)
+	assertEqual("UseTLSForEncoder", expected.UseTLSForEncoder, actual.UseTLSForEncoder)
 
-	assertEqual(prefillerTLSInsecureSkipVerify, expected.InsecureSkipVerifyForPrefiller, actual.InsecureSkipVerifyForPrefiller)
-	assertEqual(decoderTLSInsecureSkipVerify, expected.InsecureSkipVerifyForDecoder, actual.InsecureSkipVerifyForDecoder)
+	assertEqual("InsecureSkipVerifyForPrefiller", expected.InsecureSkipVerifyForPrefiller, actual.InsecureSkipVerifyForPrefiller)
+	assertEqual("InsecureSkipVerifyForDecoder", expected.InsecureSkipVerifyForDecoder, actual.InsecureSkipVerifyForDecoder)
 	assertEqual("InsecureSkipVerifyForEncoder", expected.InsecureSkipVerifyForEncoder, actual.InsecureSkipVerifyForEncoder)
 
 	assertSlice(enableTLS, expected.enableTLS, actual.enableTLS)
@@ -479,6 +550,7 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 
 	assertEqual(prefillMaxRetries, expected.PrefillMaxRetries, actual.PrefillMaxRetries)
 	assertEqual(prefillRetryBackoff, expected.PrefillRetryBackoff, actual.PrefillRetryBackoff)
+	assertEqual(prefillTimeout, expected.PrefillTimeout, actual.PrefillTimeout)
 
 	assertEqual(decodeChunkSize, expected.DecodeChunkSize, actual.DecodeChunkSize)
 	assertEqual(tracingFlag, expected.Tracing, actual.Tracing)
@@ -486,7 +558,7 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 	assertEqual(inlineConfiguration, expected.inlineConfiguration, actual.inlineConfiguration)
 	assertEqual(configurationFile, expected.fileConfiguration, actual.fileConfiguration)
 
-	assertEqual("decoderURL", calculateURL(t, expected.UseTLSForDecoder, expected.vllmPort), actual.DecoderURL)
+	assertEqual("decoderURL", calculateURL(t, expected.UseTLSForDecoder, expected.modelServerPort), actual.DecoderURL)
 }
 
 // setEnv sets environment variables for testing and ensures they are cleaned up after the test finishes
@@ -595,23 +667,130 @@ func TestNewOptionsWithEnvVars(t *testing.T) {
 	}
 }
 
+func TestToolCallingTelemetryOption(t *testing.T) {
+	opts := NewOptions()
+	require.False(t, opts.EnableToolCallingTelemetry)
+	enabled := true
+	opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled})
+	require.True(t, opts.EnableToolCallingTelemetry)
+
+	opts = NewOptions()
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--enable-tool-calling-telemetry=false"}))
+	opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled})
+	require.False(t, opts.EnableToolCallingTelemetry)
+
+	opts = NewOptions()
+	fs = pflag.NewFlagSet(t.Name()+"-enabled", pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--enable-tool-calling-telemetry"}))
+	require.True(t, opts.EnableToolCallingTelemetry)
+}
+
+func TestECMooncakeOptions(t *testing.T) {
+	t.Run("defaults to vLLM's ec_port and POD_IP", func(t *testing.T) {
+		t.Setenv("POD_IP", "10.0.0.9")
+		opts := NewOptions()
+		opts.ECConnector = constants.ECConnectorMooncake
+		require.NoError(t, opts.Complete())
+		require.NoError(t, opts.Validate())
+		require.Equal(t, defaultECMooncakePort, opts.ECMooncakePort)
+		require.Equal(t, "10.0.0.9", opts.ECMooncakePodIP)
+	})
+
+	t.Run("env var overrides default port", func(t *testing.T) {
+		t.Setenv(envECMooncakePort, "19019")
+		opts := NewOptions()
+		require.Equal(t, 19019, opts.ECMooncakePort)
+	})
+
+	t.Run("rejects out-of-range port", func(t *testing.T) {
+		opts := NewOptions()
+		opts.ECConnector = constants.ECConnectorMooncake
+		opts.ECMooncakePort = 70000
+		require.NoError(t, opts.Complete())
+		require.ErrorContains(t, opts.Validate(), "--ec-mooncake-port must be between 1 and 65535")
+	})
+
+	t.Run("rejects data-parallel-size > 1", func(t *testing.T) {
+		opts := NewOptions()
+		opts.ECConnector = constants.ECConnectorMooncake
+		opts.DataParallelSize = 2
+		require.NoError(t, opts.Complete())
+		require.ErrorContains(t, opts.Validate(), "does not support --data-parallel-size > 1")
+	})
+
+	t.Run("YAML sets port and local host", func(t *testing.T) {
+		opts := NewOptions()
+		opts.mergeYAMLConfiguration(yamlConfiguration{ECMooncakePort: 19019, ECMooncakePodIP: "decode.local"})
+		require.Equal(t, 19019, opts.ECMooncakePort)
+		require.Equal(t, "decode.local", opts.ECMooncakePodIP)
+	})
+}
+
+func TestValidateOffloadingDP(t *testing.T) {
+	t.Run("allows offloading with data-parallel-size > 1", func(t *testing.T) {
+		opts := NewOptions()
+		opts.KVConnector = constants.KVConnectorOffloading
+		opts.DataParallelSize = 2
+		require.NoError(t, opts.Complete())
+		require.NoError(t, opts.Validate())
+	})
+
+	t.Run("allows offloading with data-parallel-size 1", func(t *testing.T) {
+		opts := NewOptions()
+		opts.KVConnector = constants.KVConnectorOffloading
+		opts.DataParallelSize = 1
+		require.NoError(t, opts.Complete())
+		require.NoError(t, opts.Validate())
+	})
+}
+
+func TestValidateEnableP2PPull(t *testing.T) {
+	t.Run("rejects enable-p2p-pull with non-NIXLv2 connector", func(t *testing.T) {
+		opts := NewOptions()
+		opts.KVConnector = constants.KVConnectorSharedStorage
+		opts.EnableP2PPull = true
+		require.NoError(t, opts.Complete())
+		require.ErrorContains(t, opts.Validate(), "--enable-p2p-pull requires --kv-connector=nixlv2")
+	})
+
+	t.Run("rejects enable-p2p-pull with offloading connector", func(t *testing.T) {
+		opts := NewOptions()
+		opts.KVConnector = constants.KVConnectorOffloading
+		opts.EnableP2PPull = true
+		require.NoError(t, opts.Complete())
+		require.ErrorContains(t, opts.Validate(), "--enable-p2p-pull requires --kv-connector=nixlv2")
+	})
+
+	t.Run("allows enable-p2p-pull with NIXLv2 connector", func(t *testing.T) {
+		opts := NewOptions()
+		opts.KVConnector = constants.KVConnectorNIXLV2
+		opts.EnableP2PPull = true
+		require.NoError(t, opts.Complete())
+		require.NoError(t, opts.Validate())
+	})
+}
+
 func TestValidateConnector(t *testing.T) {
 	tests := []struct {
 		name      string
 		connector string
 		wantErr   bool
 	}{
-		{"valid nixlv2", KVConnectorNIXLV2, false},
-		{"valid shared-storage", KVConnectorSharedStorage, false},
-		{"valid sglang", KVConnectorSGLang, false},
-		{"valid mooncake", KVConnectorMooncake, false},
+		{"valid nixlv2", constants.KVConnectorNIXLV2, false},
+		{"valid shared-storage", constants.KVConnectorSharedStorage, false},
+		{"valid sglang", constants.KVConnectorSGLang, false},
+		{"valid mooncake", constants.KVConnectorMooncake, false},
+		{"valid offloading", constants.KVConnectorOffloading, false},
 		{"invalid connector", "invalid", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := NewOptions()
-			opts.connector = tt.connector
+			opts.KVConnector = tt.connector
 			_ = opts.Complete() // Complete must be called before Validate
 			err := opts.Validate()
 			if (err != nil) != tt.wantErr {
@@ -672,6 +851,143 @@ func TestValidateSSRFProtection(t *testing.T) {
 			err := opts.Validate()
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateDataParallelSize(t *testing.T) {
+	tests := []struct {
+		name             string
+		dataParallelSize int
+		wantErr          bool
+	}{
+		{"default valid", 1, false},
+		{"positive valid", 2, false},
+		{"zero invalid", 0, true},
+		{"negative invalid", -5, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.DataParallelSize = tt.dataParallelSize
+			_ = opts.Complete()
+			err := opts.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidatePrefillTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		wantErr bool
+	}{
+		{"zero disables it", 0, false},
+		{"positive valid", 5 * time.Second, false},
+		{"negative invalid", -time.Second, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.PrefillTimeout = tt.timeout
+			_ = opts.Complete()
+			err := opts.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateDataParallelPortRange(t *testing.T) {
+	tests := []struct {
+		name             string
+		port             string
+		modelServerPort  string
+		dataParallelSize int
+		wantErr          bool
+	}{
+		{"derived ports valid", "65534", "65534", 2, false},
+		{"derived sidecar port too high", "65535", "8000", 2, true},
+		{"derived vLLM port too high", "8000", "65535", 2, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.Port = tt.port
+			opts.modelServerPort = tt.modelServerPort
+			opts.DataParallelSize = tt.dataParallelSize
+			_ = opts.Complete()
+			err := opts.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidatePorts(t *testing.T) {
+	tests := []struct {
+		name            string
+		port            string
+		modelServerPort string
+		wantErr         string
+	}{
+		{"valid ports", "8000", "8001", ""},
+		{"invalid port format", "abc", "8001", `--port must be a valid integer, got "abc"`},
+		{"invalid model server port format", "8000", "xyz", `--model-server-port must be a valid integer, got "xyz"`},
+		{"port too low", "0", "8001", "--port start port 0 is out of valid range [1, 65535]"},
+		{"port too high", "65536", "8001", "--port start port 65536 is out of valid range [1, 65535]"},
+		{"model server port too low", "8000", "0", "--model-server-port start port 0 is out of valid range [1, 65535]"},
+		{"model server port too high", "8000", "65536", "--model-server-port start port 65536 is out of valid range [1, 65535]"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.Port = tt.port
+			opts.modelServerPort = tt.modelServerPort
+			_ = opts.Complete()
+			err := opts.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidatePortRange(t *testing.T) {
+	tests := []struct {
+		name      string
+		startPort int
+		rangeSize int
+		wantErr   string
+	}{
+		{"valid range", 1, 65534, ""},
+		{"zero range size", 1, 0, "invalid port range"},
+		{"range size at maximum", 1, 65535, "invalid port range"},
+		{"range size too large", 1, 65536, "invalid port range"},
+		{"start port too low", 0, 1, "start port 0 is out of valid range [1, 65535]"},
+		{"start port too high", 65536, 1, "start port 65536 is out of valid range [1, 65535]"},
+		{"end port too high", 65535, 2, "port range [65535, 65536] exceeds maximum port value"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validatePortRange(tt.startPort, tt.rangeSize)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tt.wantErr)
 			}
 		})
 	}
@@ -749,7 +1065,7 @@ func TestValidateWideEPHosts(t *testing.T) {
 		{
 			name:    "2P2D DP16 valid (2 pods, local 8)",
 			flag:    "--moriio-decode-hosts",
-			hosts:   []string{"10.0.1.1", "10.0.1.2"},
+			hosts:   []string{testDecodeHostIP, testDecodeHostIP2},
 			dpSize:  16,
 			dpLocal: 8,
 			wantErr: "",
@@ -765,7 +1081,7 @@ func TestValidateWideEPHosts(t *testing.T) {
 		{
 			name:    "single host is degenerate, tolerated",
 			flag:    "--moriio-remote-hosts",
-			hosts:   []string{"10.0.0.1"},
+			hosts:   []string{testPrefillHostIP1},
 			dpSize:  8,
 			dpLocal: 0,
 			wantErr: "",
@@ -773,7 +1089,7 @@ func TestValidateWideEPHosts(t *testing.T) {
 		{
 			name:    "multi-pod missing dp-size-local",
 			flag:    "--moriio-remote-hosts",
-			hosts:   []string{"10.0.0.1", "10.0.0.2"},
+			hosts:   []string{testPrefillHostIP1, testPrefillHostIP2},
 			dpSize:  16,
 			dpLocal: 0,
 			wantErr: "requires dp-size-local > 0",
@@ -781,7 +1097,7 @@ func TestValidateWideEPHosts(t *testing.T) {
 		{
 			name:    "dp-size not divisible by dp-size-local",
 			flag:    "--moriio-decode-hosts",
-			hosts:   []string{"10.0.1.1", "10.0.1.2"},
+			hosts:   []string{testDecodeHostIP, testDecodeHostIP2},
 			dpSize:  15,
 			dpLocal: 8,
 			wantErr: "must be divisible",
@@ -789,7 +1105,7 @@ func TestValidateWideEPHosts(t *testing.T) {
 		{
 			name:    "host count does not match pod count",
 			flag:    "--moriio-remote-hosts",
-			hosts:   []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"},
+			hosts:   []string{testPrefillHostIP1, testPrefillHostIP2, "10.0.0.3"},
 			dpSize:  16,
 			dpLocal: 8,
 			wantErr: "dp-size/dp-size-local = 2",
@@ -811,7 +1127,7 @@ func TestValidateWideEPHosts(t *testing.T) {
 }
 
 // TestCompleteWideEPValidation drives the Wide-EP validation through
-// Options.Complete() to confirm BOTH host-list legs are checked and a valid
+// Options.Complete() to confirm BOTH host lists are checked and a valid
 // 2P2D config passes end-to-end.
 func TestCompleteWideEPValidation(t *testing.T) {
 	// Skip when MoRI-IO feature is dormant since all test cases set MoRI-IO
@@ -828,9 +1144,9 @@ func TestCompleteWideEPValidation(t *testing.T) {
 		wantErr     string
 	}{
 		{
-			name:        "valid 2P2D DP16 both legs",
-			remoteHosts: []string{"10.0.0.1", "10.0.0.2"},
-			decodeHosts: []string{"10.0.1.1", "10.0.1.2"},
+			name:        "valid 2P2D DP16 both lists",
+			remoteHosts: []string{testLocalHostname, testLocalHostname},
+			decodeHosts: []string{testLocalHostname, testLocalHostname},
 			dpSize:      16,
 			dpLocal:     8,
 			wantErr:     "",
@@ -844,17 +1160,17 @@ func TestCompleteWideEPValidation(t *testing.T) {
 			wantErr:     "",
 		},
 		{
-			name:        "remote-hosts leg invalid",
-			remoteHosts: []string{"10.0.0.1", "10.0.0.2"},
+			name:        "remote-hosts list invalid",
+			remoteHosts: []string{testPrefillHostIP1, testPrefillHostIP2},
 			decodeHosts: nil,
 			dpSize:      16,
 			dpLocal:     0,
 			wantErr:     "--moriio-remote-hosts",
 		},
 		{
-			name:        "decode-hosts leg invalid",
+			name:        "decode-hosts list invalid",
 			remoteHosts: nil,
-			decodeHosts: []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"},
+			decodeHosts: []string{testDecodeHostIP, testDecodeHostIP2, testDecodeHostIP3},
 			dpSize:      16,
 			dpLocal:     8,
 			wantErr:     "--moriio-decode-hosts",
@@ -889,7 +1205,7 @@ func TestCompleteMoRIIOWriteModeGuards(t *testing.T) {
 		t.Run("dormant feature rejects write-mode", func(t *testing.T) {
 			opts := NewOptions()
 			opts.MoRIIOWriteMode = true
-			opts.MoRIIODecodePodIP = "10.0.1.1"
+			opts.MoRIIODecodePodIP = testDecodeHostIP
 			err := opts.Complete()
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "not yet enabled")
@@ -903,7 +1219,7 @@ func TestCompleteMoRIIOWriteModeGuards(t *testing.T) {
 		})
 		t.Run("dormant feature rejects remote-hosts", func(t *testing.T) {
 			opts := NewOptions()
-			opts.MoRIIORemoteHosts = []string{"10.0.0.1", "10.0.0.2"}
+			opts.MoRIIORemoteHosts = []string{testPrefillHostIP1, testPrefillHostIP2}
 			opts.MoRIIODPSize = 16
 			opts.MoRIIODPSizeLocal = 8
 			err := opts.Complete()
@@ -930,7 +1246,7 @@ func TestCompleteMoRIIOWriteModeGuards(t *testing.T) {
 	t.Run("write-mode with pod IP passes", func(t *testing.T) {
 		opts := NewOptions()
 		opts.MoRIIOWriteMode = true
-		opts.MoRIIODecodePodIP = "10.0.1.1"
+		opts.MoRIIODecodePodIP = testDecodeHostIP
 		require.NoError(t, opts.Complete())
 	})
 
@@ -942,16 +1258,95 @@ func TestCompleteMoRIIOWriteModeGuards(t *testing.T) {
 	})
 }
 
+func TestModelServerPort(t *testing.T) {
+	tests := []struct {
+		name  string
+		flags []string
+		want  string
+	}{
+		{"default", nil, "http://localhost:8200"},
+		{"CLI", []string{"--model-server-port=9000"}, "http://localhost:9000"},
+		{"inline YAML", []string{"--configuration={model-server-port: 8203}"}, "http://localhost:8203"},
+		{"file YAML", []string{"--configuration-file=" + writeTempYAML(t, "port.yaml", "model-server-port: 8203")}, "http://localhost:8203"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			require.NoError(t, fs.Parse(tt.flags))
+			require.NoError(t, opts.Complete())
+			require.NoError(t, opts.Validate())
+			require.Equal(t, tt.want, opts.DecoderURL.String())
+		})
+	}
+}
+
+func TestModelServerPortFlagBeatsYAML(t *testing.T) {
+	for _, value := range []string{"9000", "8200"} {
+		t.Run(value, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			require.NoError(t, fs.Parse([]string{
+				"--model-server-port=" + value,
+				"--configuration={model-server-port: 8203}",
+			}))
+			require.NoError(t, opts.Complete())
+			require.NoError(t, opts.Validate())
+			require.Equal(t, "http://localhost:"+value, opts.DecoderURL.String())
+		})
+	}
+}
+
+func TestModelServerPortRejectsLegacyFlag(t *testing.T) {
+	_, fs := newTestOptions(t)
+	require.ErrorContains(t, fs.Parse([]string{"--vllm-port=9001"}), "unknown flag: --vllm-port")
+}
+
+func TestModelServerPortRejectsLegacyYAML(t *testing.T) {
+	tests := []struct {
+		name  string
+		flags []string
+	}{
+		{"inline", []string{"--configuration={vllm-port: 9001}"}},
+		{"file", []string{"--configuration-file=" + writeTempYAML(t, "legacy.yaml", "vllm-port: 9001")}},
+		{"mixed keys", []string{"--configuration={model-server-port: 8203, vllm-port: 9001}"}},
+		{"zero value", []string{"--configuration={vllm-port: 0}"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			require.NoError(t, fs.Parse(tt.flags))
+			require.ErrorContains(t, opts.Complete(), "vllm-port")
+		})
+	}
+}
+
+func TestMetricsCertDirYAML(t *testing.T) {
+	opts, testPFlagSet := newTestOptions(t)
+	yaml := "{metrics-cert-dir: /etc/metrics-certs}"
+	setFlag(t, testPFlagSet, inlineConfiguration, &yaml)
+	require.NoError(t, testPFlagSet.Parse(nil))
+
+	require.NoError(t, opts.Complete())
+	require.Equal(t, "/etc/metrics-certs", opts.MetricsCertDir)
+}
+
+// A CLI flag overrides the metrics-cert-dir YAML key.
+func TestMetricsCertDirFlagBeatsYAML(t *testing.T) {
+	opts, testPFlagSet := newTestOptions(t)
+	yaml := "{metrics-cert-dir: /etc/metrics-certs}"
+	setFlag(t, testPFlagSet, inlineConfiguration, &yaml)
+	setFlag(t, testPFlagSet, metricsCertDir, "/etc/cli-flag-certs")
+	require.NoError(t, testPFlagSet.Parse(nil))
+
+	require.NoError(t, opts.Complete())
+	require.Equal(t, "/etc/cli-flag-certs", opts.MetricsCertDir)
+}
+
 func TestCompleteTLSConfiguration(t *testing.T) {
 	tests := []struct {
 		name                         string
 		enableTLS                    []string
 		tlsInsecureSkipVerify        []string
-		deprecatedPrefillerUseTLS    bool
-		deprecatedDecoderUseTLS      bool
-		deprecatedPrefillerInsecure  bool
-		deprecatedDecoderInsecure    bool
-		vllmPort                     string
+		modelServerPort              string
 		expectedDecoderURL           string
 		expectedUseTLSForPrefiller   bool
 		expectedUseTLSForDecoder     bool
@@ -962,7 +1357,7 @@ func TestCompleteTLSConfiguration(t *testing.T) {
 			name:                         "no TLS configuration",
 			enableTLS:                    []string{},
 			tlsInsecureSkipVerify:        []string{},
-			vllmPort:                     "8001",
+			modelServerPort:              "8001",
 			expectedDecoderURL:           "http://localhost:8001",
 			expectedUseTLSForPrefiller:   false,
 			expectedUseTLSForDecoder:     false,
@@ -973,7 +1368,7 @@ func TestCompleteTLSConfiguration(t *testing.T) {
 			name:                         "prefiller TLS only",
 			enableTLS:                    []string{"prefiller"},
 			tlsInsecureSkipVerify:        []string{},
-			vllmPort:                     "8001",
+			modelServerPort:              "8001",
 			expectedDecoderURL:           "http://localhost:8001",
 			expectedUseTLSForPrefiller:   true,
 			expectedUseTLSForDecoder:     false,
@@ -984,7 +1379,7 @@ func TestCompleteTLSConfiguration(t *testing.T) {
 			name:                         "decoder TLS only",
 			enableTLS:                    []string{"decoder"},
 			tlsInsecureSkipVerify:        []string{},
-			vllmPort:                     "8001",
+			modelServerPort:              "8001",
 			expectedDecoderURL:           "https://localhost:8001",
 			expectedUseTLSForPrefiller:   false,
 			expectedUseTLSForDecoder:     true,
@@ -995,7 +1390,7 @@ func TestCompleteTLSConfiguration(t *testing.T) {
 			name:                         "both stages TLS",
 			enableTLS:                    []string{"prefiller", "decoder"},
 			tlsInsecureSkipVerify:        []string{},
-			vllmPort:                     "9000",
+			modelServerPort:              "9000",
 			expectedDecoderURL:           "https://localhost:9000",
 			expectedUseTLSForPrefiller:   true,
 			expectedUseTLSForDecoder:     true,
@@ -1006,39 +1401,11 @@ func TestCompleteTLSConfiguration(t *testing.T) {
 			name:                         "TLS with insecure skip verify",
 			enableTLS:                    []string{"prefiller", "decoder"},
 			tlsInsecureSkipVerify:        []string{"prefiller", "decoder"},
-			vllmPort:                     "8001",
+			modelServerPort:              "8001",
 			expectedDecoderURL:           "https://localhost:8001",
 			expectedUseTLSForPrefiller:   true,
 			expectedUseTLSForDecoder:     true,
 			expectedInsecureForPrefiller: true,
-			expectedInsecureForDecoder:   true,
-		},
-		{
-			name:                         "deprecated flags migration",
-			enableTLS:                    []string{},
-			tlsInsecureSkipVerify:        []string{},
-			deprecatedPrefillerUseTLS:    true,
-			deprecatedDecoderUseTLS:      true,
-			deprecatedPrefillerInsecure:  true,
-			deprecatedDecoderInsecure:    true,
-			vllmPort:                     "8001",
-			expectedDecoderURL:           "https://localhost:8001",
-			expectedUseTLSForPrefiller:   true,
-			expectedUseTLSForDecoder:     true,
-			expectedInsecureForPrefiller: true,
-			expectedInsecureForDecoder:   true,
-		},
-		{
-			name:                         "mixed deprecated and new flags",
-			enableTLS:                    []string{"prefiller"},
-			tlsInsecureSkipVerify:        []string{},
-			deprecatedDecoderUseTLS:      true,
-			deprecatedDecoderInsecure:    true,
-			vllmPort:                     "8001",
-			expectedDecoderURL:           "https://localhost:8001",
-			expectedUseTLSForPrefiller:   true,
-			expectedUseTLSForDecoder:     true,
-			expectedInsecureForPrefiller: false,
 			expectedInsecureForDecoder:   true,
 		},
 	}
@@ -1048,11 +1415,7 @@ func TestCompleteTLSConfiguration(t *testing.T) {
 			opts := NewOptions()
 			opts.enableTLS = tt.enableTLS
 			opts.tlsInsecureSkipVerify = tt.tlsInsecureSkipVerify
-			opts.prefillerUseTLS = tt.deprecatedPrefillerUseTLS
-			opts.decoderUseTLS = tt.deprecatedDecoderUseTLS
-			opts.prefillerInsecureSkipVerify = tt.deprecatedPrefillerInsecure
-			opts.decoderInsecureSkipVerify = tt.deprecatedDecoderInsecure
-			opts.vllmPort = tt.vllmPort
+			opts.modelServerPort = tt.modelServerPort
 
 			err := opts.Complete()
 			if err != nil {
@@ -1078,4 +1441,408 @@ func TestCompleteTLSConfiguration(t *testing.T) {
 
 		})
 	}
+}
+
+func TestCompleteTLSServingProfile(t *testing.T) {
+	tests := []struct {
+		name                 string
+		flags                []string
+		expectedMinVersion   uint16
+		expectedCipherSuites []uint16
+		expectedError        string
+	}{
+		{
+			name: "valid profile",
+			flags: []string{
+				"--tls-min-version=VersionTLS13",
+				"--tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+			},
+			expectedMinVersion: tls.VersionTLS13,
+			expectedCipherSuites: []uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			},
+		},
+		{
+			name:          "invalid minimum version",
+			flags:         []string{"--tls-min-version=VersionTLS14"},
+			expectedError: `invalid tls-min-version "VersionTLS14"`,
+		},
+		{
+			name:          "TLS 1.0 below the floor",
+			flags:         []string{"--tls-min-version=VersionTLS10"},
+			expectedError: `below the TLS 1.2 minimum`,
+		},
+		{
+			name:          "TLS 1.1 below the floor",
+			flags:         []string{"--tls-min-version=VersionTLS11"},
+			expectedError: `below the TLS 1.2 minimum`,
+		},
+		{
+			name:               "VersionTLS12",
+			flags:              []string{"--tls-min-version=VersionTLS12"},
+			expectedMinVersion: tls.VersionTLS12,
+		},
+		{
+			name:          "TLS1.2 is not a version name",
+			flags:         []string{"--tls-min-version=TLS1.2"},
+			expectedError: "unknown TLS version",
+		},
+		{
+			name:          "lowercase versiontls12",
+			flags:         []string{"--tls-min-version=versiontls12"},
+			expectedError: "unknown TLS version",
+		},
+		{
+			name:                 "single cipher",
+			flags:                []string{"--tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+			expectedCipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		},
+		{
+			name:                 "leading space cipher",
+			flags:                []string{"--tls-cipher-suites= TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+			expectedCipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		},
+		{
+			name:  "space after comma",
+			flags: []string{"--tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
+			expectedCipherSuites: []uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			},
+		},
+		{
+			name:                 "trailing comma",
+			flags:                []string{"--tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,"},
+			expectedCipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		},
+		{
+			// Stays nil so tls.Config falls back to its defaults; a non-nil empty slice would disable every TLS 1.2 suite.
+			name:  "only empty elements",
+			flags: []string{"--tls-cipher-suites=,"},
+		},
+		{
+			name:  "unset",
+			flags: []string{},
+		},
+		{
+			name:                 "legacy CHACHA20 alias",
+			flags:                []string{"--tls-cipher-suites=TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305"},
+			expectedCipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+		},
+		{
+			name:          "invalid cipher suite",
+			flags:         []string{"--tls-cipher-suites=FAKE_CIPHER_SUITE"},
+			expectedError: `invalid tls-cipher-suites: Cipher suite FAKE_CIPHER_SUITE not supported or doesn't exist`,
+		},
+		{
+			name:          "insecure cipher suite",
+			flags:         []string{"--tls-cipher-suites=TLS_RSA_WITH_RC4_128_SHA"},
+			expectedError: `invalid tls-cipher-suites: insecure cipher suite "TLS_RSA_WITH_RC4_128_SHA"`,
+		},
+		{
+			name:          "insecure cipher suite among secure ones",
+			flags:         []string{"--tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"},
+			expectedError: `invalid tls-cipher-suites: insecure cipher suite "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts, flagSet := newTestOptions(t)
+			require.NoError(t, flagSet.Parse(tt.flags))
+
+			err := opts.Complete()
+			if tt.expectedError != "" {
+				require.ErrorContains(t, err, tt.expectedError)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.expectedMinVersion, opts.TLSMinVersion)
+			require.Equal(t, tt.expectedCipherSuites, opts.TLSCipherSuites)
+		})
+	}
+}
+
+func TestCompleteTLSServingProfileFromYAML(t *testing.T) {
+	opts, flagSet := newTestOptions(t)
+	require.NoError(t, flagSet.Parse([]string{
+		`--configuration={tls-min-version: VersionTLS12, tls-cipher-suites: [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]}`,
+	}))
+
+	require.NoError(t, opts.Complete())
+	require.Equal(t, uint16(tls.VersionTLS12), opts.TLSMinVersion)
+	require.Equal(t, []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}, opts.TLSCipherSuites)
+}
+
+func TestCompleteTLSServingProfileFromYAMLSpacePadded(t *testing.T) {
+	opts, flagSet := newTestOptions(t)
+	require.NoError(t, flagSet.Parse([]string{
+		`--configuration={tls-cipher-suites: [" TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]}`,
+	}))
+
+	require.NoError(t, opts.Complete())
+	require.Equal(t, []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}, opts.TLSCipherSuites)
+}
+
+// TestResolveHostsToIPs tests the DNS resolution helper function that
+// automatically converts hostnames to IP addresses at startup, enabling
+// LWS-compatible pod addressing (DNS names instead of hardcoded IPs).
+func TestResolveHostsToIPs(t *testing.T) {
+	t.Run("empty list returns empty", func(t *testing.T) {
+		result, err := resolveHostsToIPs(nil)
+		require.NoError(t, err)
+		require.Empty(t, result)
+
+		result, err = resolveHostsToIPs([]string{})
+		require.NoError(t, err)
+		require.Empty(t, result)
+	})
+
+	t.Run("raw IPv4 addresses are passed through", func(t *testing.T) {
+		hosts := []string{testPrefillHostIP1}
+		result, err := resolveHostsToIPs(hosts)
+		require.NoError(t, err)
+		require.Equal(t, []string{testPrefillHostIP1}, result)
+	})
+
+	t.Run("raw IPv6 addresses are passed through", func(t *testing.T) {
+		hosts := []string{testLoopbackIPv6}
+		result, err := resolveHostsToIPs(hosts)
+		require.NoError(t, err)
+		require.Equal(t, []string{testLoopbackIPv6}, result)
+	})
+
+	t.Run("localhost resolves to IP", func(t *testing.T) {
+		hosts := []string{testLocalHostname}
+		result, err := resolveHostsToIPs(hosts)
+		require.NoError(t, err)
+		require.Len(t, result, 1)
+		// localhost should resolve to 127.0.0.1 or ::1
+		require.True(t, result[0] == testLoopbackIP || result[0] == testLoopbackIPv6,
+			"expected localhost to resolve to 127.0.0.1 or ::1, got %s", result[0])
+	})
+
+	t.Run("mixed IPs and hostnames both work", func(t *testing.T) {
+		hosts := []string{testPrefillHostIP1, testLocalHostname}
+		result, err := resolveHostsToIPs(hosts)
+		require.NoError(t, err)
+		require.Len(t, result, 2)
+		require.Equal(t, testPrefillHostIP1, result[0])
+		// localhost resolves to 127.0.0.1 or ::1
+		require.True(t, result[1] == testLoopbackIP || result[1] == testLoopbackIPv6)
+	})
+
+	t.Run("multiple DNS names resolve correctly", func(t *testing.T) {
+		hosts := []string{testLocalHostname, testLocalHostname}
+		result, err := resolveHostsToIPs(hosts)
+		require.NoError(t, err)
+		require.Len(t, result, 2)
+		for _, h := range result {
+			require.True(t, h == testLoopbackIP || h == testLoopbackIPv6,
+				"expected resolved IP, got %s", h)
+		}
+	})
+
+	t.Run("unresolvable hostname errors", func(t *testing.T) {
+		hosts := []string{"this-hostname-does-not-exist-12345.invalid"}
+		_, err := resolveHostsToIPs(hosts)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "failed to resolve")
+	})
+}
+
+// TestCompleteAutomaticDNSResolution tests that DNS hostnames in
+// --moriio-remote-hosts and --moriio-decode-hosts are automatically resolved
+// to IPs at startup, aligning with LWS (LeaderWorkerSet) patterns.
+func TestCompleteAutomaticDNSResolution(t *testing.T) {
+	if !MoRIIOFeatureEnabled {
+		t.Skip("MoRI-IO feature is dormant; skipping DNS resolution tests")
+	}
+
+	t.Run("raw IP addresses are passed through", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 16
+		opts.MoRIIODPSizeLocal = 8
+		opts.MoRIIORemoteHosts = []string{testPrefillHostIP1, testPrefillHostIP2}
+		opts.MoRIIODecodeHosts = []string{testDecodeHostIP, testDecodeHostIP2}
+		require.NoError(t, opts.Complete())
+		// IPs should be passed through unchanged
+		require.Equal(t, []string{testPrefillHostIP1, testPrefillHostIP2}, opts.MoRIIORemoteHosts)
+		require.Equal(t, []string{testDecodeHostIP, testDecodeHostIP2}, opts.MoRIIODecodeHosts)
+	})
+
+	t.Run("localhost automatically resolves to IP", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 8
+		opts.MoRIIODPSizeLocal = 8
+		opts.MoRIIORemoteHosts = []string{testLocalHostname}
+		opts.MoRIIODecodeHosts = []string{testLocalHostname}
+		require.NoError(t, opts.Complete())
+		// localhost should be automatically resolved to an IP
+		require.True(t, opts.MoRIIORemoteHosts[0] == testLoopbackIP || opts.MoRIIORemoteHosts[0] == testLoopbackIPv6)
+		require.True(t, opts.MoRIIODecodeHosts[0] == testLoopbackIP || opts.MoRIIODecodeHosts[0] == testLoopbackIPv6)
+	})
+
+	t.Run("unresolvable hostname errors", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 8
+		opts.MoRIIORemoteHosts = []string{"unresolvable-host-xyz.invalid"}
+		err := opts.Complete()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "resolving --moriio-remote-hosts")
+	})
+
+	t.Run("local-pod-ip raw IP is passed through", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 8
+		opts.MoRIIODPSizeLocal = 8
+		require.NoError(t, opts.Complete())
+		require.Equal(t, testDecodeHostIP, opts.MoRIIODecodePodIP)
+	})
+
+	t.Run("local-pod-ip DNS name resolves to IP", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testLocalHostname
+		opts.MoRIIODPSize = 8
+		opts.MoRIIODPSizeLocal = 8
+		require.NoError(t, opts.Complete())
+		require.True(t, opts.MoRIIODecodePodIP == testLoopbackIP || opts.MoRIIODecodePodIP == testLoopbackIPv6)
+	})
+
+	t.Run("local-pod-ip unresolvable hostname errors", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = "unresolvable-host-xyz.invalid"
+		opts.MoRIIODPSize = 8
+		err := opts.Complete()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "resolving --moriio-local-pod-ip")
+	})
+}
+
+// TestWideEPScenarios tests both 1P1D and 2P2D Wide-EP configurations to ensure
+// automatic DNS resolution works correctly in both single-pod and multi-pod scenarios.
+func TestWideEPScenarios(t *testing.T) {
+	if !MoRIIOFeatureEnabled {
+		t.Skip("MoRI-IO feature is dormant; skipping Wide-EP scenario tests")
+	}
+
+	// Scenario 1: 1P1D (DP=EP=8, TP=1, intra-node single pod)
+	// This is the simplest Wide-EP case: all 8 DP ranks on a single pod pair.
+	t.Run("1P1D DP=8 intra-node (no remote hosts)", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testPrefillHostIP1
+		opts.MoRIIODPSize = 8
+		opts.MoRIIOTPSize = 1
+		// No remote hosts needed for single-pod 1P1D
+		opts.MoRIIORemoteHosts = nil
+		opts.MoRIIODecodeHosts = nil
+		opts.MoRIIODPSizeLocal = 0 // Not needed for single pod
+
+		require.NoError(t, opts.Complete())
+		// Verify config is set correctly for 1P1D
+		require.Equal(t, 8, opts.MoRIIODPSize)
+		require.Equal(t, 1, opts.MoRIIOTPSize)
+		require.Empty(t, opts.MoRIIORemoteHosts)
+		require.Empty(t, opts.MoRIIODecodeHosts)
+	})
+
+	// Scenario 2: 2P2D (DP=EP=16, TP=1, inter-node multi-pod)
+	// Two prefill pods + two decode pods, each with 8 DP ranks.
+	// Both raw IPs and DNS names are supported.
+	t.Run("2P2D DP=16 inter-node with IPs (static deployment)", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 16
+		opts.MoRIIOTPSize = 1
+		opts.MoRIIODPSizeLocal = 8
+		// Raw IPs work for static IP deployments
+		opts.MoRIIORemoteHosts = []string{testPrefillHostIP1, testPrefillHostIP2}
+		opts.MoRIIODecodeHosts = []string{testDecodeHostIP, testDecodeHostIP2}
+
+		require.NoError(t, opts.Complete())
+		// IPs should be passed through unchanged
+		require.Equal(t, []string{testPrefillHostIP1, testPrefillHostIP2}, opts.MoRIIORemoteHosts)
+		require.Equal(t, []string{testDecodeHostIP, testDecodeHostIP2}, opts.MoRIIODecodeHosts)
+	})
+
+	t.Run("2P2D DP=16 inter-node with DNS names (LWS pattern)", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 16
+		opts.MoRIIOTPSize = 1
+		opts.MoRIIODPSizeLocal = 8
+		// Use localhost as a resolvable DNS name for testing
+		opts.MoRIIORemoteHosts = []string{testLocalHostname, testLocalHostname}
+		opts.MoRIIODecodeHosts = []string{testLocalHostname, testLocalHostname}
+
+		require.NoError(t, opts.Complete())
+		// DNS names should be resolved to IPs
+		require.Len(t, opts.MoRIIORemoteHosts, 2)
+		require.Len(t, opts.MoRIIODecodeHosts, 2)
+		// All entries should now be IPs (127.0.0.1 or ::1)
+		for _, h := range opts.MoRIIORemoteHosts {
+			require.True(t, h == testLoopbackIP || h == testLoopbackIPv6,
+				"expected resolved IP, got %s", h)
+		}
+		for _, h := range opts.MoRIIODecodeHosts {
+			require.True(t, h == testLoopbackIP || h == testLoopbackIPv6,
+				"expected resolved IP, got %s", h)
+		}
+	})
+
+	// Validation tests for multi-pod configuration invariants
+	t.Run("2P2D validation: dp-size must be divisible by dp-size-local", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 15 // Not divisible by 8
+		opts.MoRIIODPSizeLocal = 8
+		opts.MoRIIORemoteHosts = []string{testPrefillHostIP1, testPrefillHostIP2}
+
+		err := opts.Complete()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "must be divisible")
+	})
+
+	t.Run("2P2D validation: host count must match pod count", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 16
+		opts.MoRIIODPSizeLocal = 8
+		// 3 hosts but dp-size/dp-size-local = 2 pods
+		opts.MoRIIORemoteHosts = []string{testPrefillHostIP1, testPrefillHostIP2, "10.0.0.3"}
+
+		err := opts.Complete()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "count of hosts must match")
+	})
+
+	t.Run("2P2D validation: dp-size-local required for multi-host", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MoRIIOWriteMode = true
+		opts.MoRIIODecodePodIP = testDecodeHostIP
+		opts.MoRIIODPSize = 16
+		opts.MoRIIODPSizeLocal = 0 // Missing!
+		opts.MoRIIORemoteHosts = []string{testPrefillHostIP1, testPrefillHostIP2}
+
+		err := opts.Complete()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "dp-size-local")
+	})
 }

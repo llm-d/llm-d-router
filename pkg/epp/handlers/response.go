@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -17,7 +18,11 @@ limitations under the License.
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"strconv"
+	"strings"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -25,9 +30,15 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	envoy "github.com/llm-d/llm-d-router/pkg/common/envoy"
+	"github.com/llm-d/llm-d-router/pkg/common/envoy"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
@@ -46,53 +57,461 @@ import (
 // body as a single "stream" event.
 func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *RequestContext, responseBytes []byte, endOfStream bool) *RequestContext {
 	logger := log.FromContext(ctx)
-	logger.V(logutil.DEBUG).Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
+	// The Enabled() guard is intentional: passing arguments to a disabled logger
+	// still boxes them into a heap-allocated slice, and this runs per chunk.
+	if debug := logger.V(logutil.DEBUG); debug.Enabled() {
+		debug.Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
+	}
 
-	fairnessID, priority := extractFairnessAndPriority(reqCtx)
+	reqCtx.responseSize += len(responseBytes)
 
-	reqCtx.ResponseSize += len(responseBytes)
-
-	if reqCtx.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		reqCtx.FirstTokenTimestamp = time.Now()
+	if reqCtx.firstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+		reqCtx.firstTokenTimestamp = time.Now()
 	}
 
 	if reqCtx.modelServerStreaming && len(responseBytes) > 0 {
 		now := time.Now()
-		if !reqCtx.LastChunkReceivedTimestamp.IsZero() {
-			itl := now.Sub(reqCtx.LastChunkReceivedTimestamp).Seconds()
-			metrics.RecordInterTokenLatency(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, itl)
+		if !reqCtx.lastChunkReceivedTimestamp.IsZero() {
+			itl := now.Sub(reqCtx.lastChunkReceivedTimestamp).Seconds()
+			if itl >= 0 && reqCtx.itlObserver == nil {
+				fairnessID, priority := extractFairnessAndPriority(reqCtx)
+				reqCtx.itlObserver = metrics.InterTokenLatencyObserver(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority)
+			}
+			metrics.ObserveInterTokenLatency(ctx, reqCtx.itlObserver, itl)
 		}
-		reqCtx.LastChunkReceivedTimestamp = now
+		reqCtx.lastChunkReceivedTimestamp = now
 	}
 
+	// Oversized SSE lines use the selected parser's usage field.
+	parser, err := s.getOrResolveParser(reqCtx)
 	var parsedResp *fwkrh.ParsedResponse
-	parser, err := s.getOrResolveParser(ctx, reqCtx)
+	parseBytes := responseBytes
+	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
+	if isEventStream(contentType) {
+		parseBytes = completeSSELines(ctx, reqCtx, responseBytes, endOfStream)
+	} else if grpcframe.IsContentType(contentType) {
+		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
+	}
 	if err != nil {
 		logger.Error(err, "parsing response: failed to resolve parser")
-	} else {
+	} else if len(parseBytes) > 0 || endOfStream {
 		before := time.Now()
-		parsedResp, err = parser.ParseResponse(ctx, responseBytes, reqCtx.Response.Headers, endOfStream)
-		metrics.RecordPluginProcessingLatency(fwkrh.ResponseParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+		parsedResp, err = parser.ParseResponse(ctx, parseBytes, reqCtx.Response.Headers, endOfStream)
+		elapsed := time.Since(before).Seconds()
+		if reqCtx.responseParserLatencyObserver == nil {
+			name := parser.TypedName()
+			reqCtx.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
+		}
+		reqCtx.responseParserLatencyObserver.Observe(elapsed)
 		if err != nil {
 			logger.Error(err, "parsing response")
 		}
 	}
+	if parsedResp != nil {
+		reqCtx.StreamedEvents += parsedResp.StreamedEvents
+	}
 	if parsedResp != nil && parsedResp.Usage != nil {
-		reqCtx.Usage = *parsedResp.Usage
-		metrics.RecordInputTokens(reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, reqCtx.Usage.PromptTokens)
-		metrics.RecordOutputTokens(reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, reqCtx.Usage.CompletionTokens)
-		if reqCtx.Usage.PromptTokenDetails != nil {
-			metrics.RecordPromptCachedTokens(reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, reqCtx.Usage.PromptTokenDetails.CachedTokens)
+		mergeUsage(&reqCtx.Usage, *parsedResp.Usage)
+		if parsedResp.DisjointInputTokens != nil {
+			mergeDisjointInput(&reqCtx.Usage, &reqCtx.disjointInput, *parsedResp.DisjointInputTokens)
 		}
 	}
+	// Usage salvaged from dropped oversized SSE lines is merged after the parser
+	// so a dropped line that follows a parsed usage line in the same chunk still
+	// wins, matching the parsers' "last usage event in a chunk wins" rule.
+	if reqCtx.salvagedUsage != nil {
+		mergeUsage(&reqCtx.Usage, *reqCtx.salvagedUsage)
+		reqCtx.salvagedUsage = nil
+	}
+	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" {
+		reqCtx.Completion = parsedResp.Completion
+	}
 	if endOfStream {
-		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.ResponseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
-		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.ResponseCompleteTimestamp)
-		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, reqCtx.ResponseSize)
-		metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.FirstTokenTimestamp)
-		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.FirstTokenTimestamp, reqCtx.ResponseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		fairnessID, priority := extractFairnessAndPriority(reqCtx)
+		// Recorded once here rather than per chunk: a server reporting cumulative
+		// usage on more than one chunk would otherwise be observed once per chunk.
+		// A stream that ends without reaching end of stream records no token counts,
+		// since the abnormal-termination path calls the director directly.
+		metrics.RecordInputTokens(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.Usage.PromptTokens)
+		metrics.RecordOutputTokens(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.Usage.CompletionTokens)
+		if reqCtx.Usage.PromptTokenDetails != nil {
+			metrics.RecordPromptCachedTokens(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.Usage.PromptTokenDetails.CachedTokens)
+		}
+		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp)
+		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.responseSize)
+		metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
+		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+	}
+	// Plugins treat their first body call as the first response byte, so a
+	// frame without bytes reaches them only when it ends the stream.
+	if !endOfStream && len(responseBytes) == 0 {
+		return reqCtx
 	}
 	return s.director.HandleResponseBody(ctx, reqCtx, endOfStream)
+}
+
+// maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
+// because response.completed repeats the request's instructions and tools plus all output.
+const maxSSELineBytes = 4 << 20
+
+// isEventStream reports whether a content-type header value is text/event-stream.
+func isEventStream(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream)
+}
+
+// completeSSELines returns only whole lines, carrying a partial last line to the next chunk.
+// A line longer than maxSSELineBytes is dropped up to its newline, its usage salvaged.
+func completeSSELines(ctx context.Context, reqCtx *RequestContext, chunk []byte, endOfStream bool) []byte {
+	if reqCtx.sseLineDiscarding {
+		lineEnd := bytes.IndexByte(chunk, '\n')
+		if lineEnd < 0 {
+			salvageDroppedSSELine(ctx, reqCtx, chunk, endOfStream)
+			return nil
+		}
+		reqCtx.sseLineDiscarding = false
+		salvageDroppedSSELine(ctx, reqCtx, chunk[:lineEnd], true)
+		chunk = chunk[lineEnd+1:]
+	}
+	lineEnd := bytes.LastIndexByte(chunk, '\n')
+	if lineEnd < 0 {
+		if len(reqCtx.sseLineCarry)+len(chunk) > maxSSELineBytes {
+			// This chunk has no newline, so every byte still belongs to the
+			// dropped line. The newline that ends it arrives in a later chunk
+			// and finishes the salvage there.
+			salvageDroppedSSELine(ctx, reqCtx, reqCtx.sseLineCarry, false)
+			salvageDroppedSSELine(ctx, reqCtx, chunk, endOfStream)
+			dropSSELine(ctx, reqCtx, endOfStream)
+			return nil
+		}
+		// Appending to the carry grows it in place, keeping a line spread over many chunks linear.
+		reqCtx.sseLineCarry = append(reqCtx.sseLineCarry, chunk...)
+		if endOfStream {
+			carry := reqCtx.sseLineCarry
+			reqCtx.sseLineCarry = nil
+			return carry
+		}
+		return nil
+	}
+	data := chunk[:lineEnd+1]
+	if len(reqCtx.sseLineCarry) > 0 {
+		data = append(reqCtx.sseLineCarry, data...)
+	}
+	reqCtx.sseLineCarry = nil
+	tail := chunk[lineEnd+1:]
+	// Drop oversized lines in data before salvaging the tail. The tail and the
+	// oversized lines inside data share one salvager, and the tail is fed first;
+	// running dropOversizedLines first lets each salvager see exactly one line
+	// instead of flushing a following oversized line into the still-open tail
+	// scan and losing both usages.
+	kept := dropOversizedLines(ctx, reqCtx, data)
+	switch {
+	case len(tail) > maxSSELineBytes:
+		salvageDroppedSSELine(ctx, reqCtx, tail, endOfStream)
+		dropSSELine(ctx, reqCtx, endOfStream)
+	case endOfStream:
+		kept = append(kept, tail...)
+	case len(tail) > 0:
+		reqCtx.sseLineCarry = bytes.Clone(tail)
+	}
+	return kept
+}
+
+// dropOversizedLines removes the lines of data longer than maxSSELineBytes, copying only when one is dropped.
+// Each dropped line's usage is salvaged first.
+func dropOversizedLines(ctx context.Context, reqCtx *RequestContext, data []byte) []byte {
+	if len(data) <= maxSSELineBytes {
+		return data
+	}
+	var kept []byte
+	dropped := false
+	for start := 0; start < len(data); {
+		end := len(data)
+		if i := bytes.IndexByte(data[start:], '\n'); i >= 0 {
+			end = start + i + 1
+		}
+		line := data[start:end]
+		if len(bytes.TrimSuffix(line, []byte("\n"))) > maxSSELineBytes {
+			salvageDroppedSSELine(ctx, reqCtx, line, true)
+			if !dropped {
+				logSSELineDrop(ctx)
+				kept = append(kept, data[:start]...)
+				dropped = true
+			}
+		} else if dropped {
+			kept = append(kept, line...)
+		}
+		start = end
+	}
+	if !dropped {
+		return data
+	}
+	return kept
+}
+
+// dropSSELine drops the line being read and, mid-stream, skips the rest of it up to its newline.
+func dropSSELine(ctx context.Context, reqCtx *RequestContext, endOfStream bool) {
+	logSSELineDrop(ctx)
+	reqCtx.sseLineCarry = nil
+	reqCtx.sseLineDiscarding = !endOfStream
+}
+
+func logSSELineDrop(ctx context.Context) {
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropping oversized SSE line from response parsing", "limit", maxSSELineBytes)
+}
+
+// maxUsageFrameBytes caps the partial line held back while a requested usage
+// frame is removed. A usage-only frame is a few hundred bytes, so a longer line
+// is forwarded as it arrives rather than when its end does.
+const maxUsageFrameBytes = 64 << 10
+
+// dropRequestedUsageFrame returns the part of a streamed response chunk the
+// client receives. When the director requested usage the client did not ask
+// for, the usage-only frame the model server adds is removed.
+func (r *RequestContext) dropRequestedUsageFrame(chunk []byte, endOfStream bool) []byte {
+	if !r.StreamUsageRequested || !isEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
+		return chunk
+	}
+	return r.usageFrames.filter(chunk, endOfStream)
+}
+
+// usageFrameFilter removes the usage-only frame from a chat or completions
+// event stream, together with the blank line that ends its event. ext_proc
+// chunks split SSE lines at any byte, so a partial last line is held until the
+// rest of it arrives.
+type usageFrameFilter struct {
+	// carry is the partial last line of the previous chunk, not yet forwarded.
+	carry []byte
+	// passing is set while the rest of a line forwarded without a check arrives.
+	passing bool
+	// dropBlank is set after a dropped frame until the next line.
+	dropBlank bool
+}
+
+// filter returns the bytes of chunk to forward, copying only to drop a line or
+// to hold a partial one.
+func (f *usageFrameFilter) filter(chunk []byte, endOfStream bool) []byte {
+	data := chunk
+	hadCarry := len(f.carry) > 0
+	if hadCarry {
+		data = append(f.carry, data...)
+		f.carry = nil
+	}
+	var kept []byte
+	dropped := false
+	pos := 0
+	for pos < len(data) {
+		rest := data[pos:]
+		n := bytes.IndexByte(rest, '\n') + 1
+		whole := n > 0
+		if !whole {
+			if !endOfStream && !f.passing && len(rest) <= maxUsageFrameBytes {
+				if pos == 0 && hadCarry {
+					// data grew from the hold, so retaining it keeps the spare
+					// capacity and the next chunk appends in place.
+					f.carry = data
+				} else {
+					f.carry = bytes.Clone(rest)
+				}
+				break
+			}
+			n = len(rest)
+		}
+		line := rest[:n]
+		// An oversized partial line is forwarded before its end arrives, so it
+		// cannot be dropped; checking it would scan and parse truncated JSON.
+		var drop bool
+		if !whole && !endOfStream {
+			f.dropBlank = false
+		} else {
+			drop = f.drop(line)
+		}
+		if !whole {
+			f.passing = !endOfStream
+		}
+		if drop && !dropped {
+			kept = append(make([]byte, 0, len(data)), data[:pos]...)
+			dropped = true
+		} else if !drop && dropped {
+			kept = append(kept, line...)
+		}
+		pos += n
+	}
+	if dropped {
+		return kept
+	}
+	return data[:pos]
+}
+
+// drop reports whether line is removed: the usage-only frame, or the blank
+// line right after one.
+func (f *usageFrameFilter) drop(line []byte) bool {
+	if f.passing {
+		f.passing = false
+		return false
+	}
+	if f.dropBlank {
+		f.dropBlank = false
+		if len(bytes.TrimRight(line, "\r\n")) == 0 {
+			return true
+		}
+	}
+	if usage.UsageOnlyFrame(line) {
+		f.dropBlank = true
+		return true
+	}
+	return false
+}
+
+// maxGRPCFrameBytes caps one buffered gRPC message payload during response parsing.
+const maxGRPCFrameBytes = 4 << 20
+
+// completeGRPCFrames returns contiguous complete gRPC frames from chunk, carrying any
+// trailing partial frame to the next chunk. Frames whose payload exceeds maxGRPCFrameBytes
+// are skipped by exact byte length without buffering so later frames stay aligned.
+func completeGRPCFrames(ctx context.Context, reqCtx *RequestContext, chunk []byte, endOfStream bool) []byte {
+	if reqCtx.grpcStreamCorrupted {
+		return nil
+	}
+	if reqCtx.grpcFrameSkipRemaining > 0 {
+		if uint64(len(chunk)) < reqCtx.grpcFrameSkipRemaining {
+			reqCtx.grpcFrameSkipRemaining -= uint64(len(chunk))
+			if endOfStream {
+				reqCtx.grpcFrameSkipRemaining = 0
+			}
+			return nil
+		}
+		chunk = chunk[reqCtx.grpcFrameSkipRemaining:]
+		reqCtx.grpcFrameSkipRemaining = 0
+	}
+
+	hadCarry := len(reqCtx.grpcFrameCarry) > 0
+	data := chunk
+	if hadCarry {
+		reqCtx.grpcFrameCarry = append(reqCtx.grpcFrameCarry, chunk...)
+		data = reqCtx.grpcFrameCarry
+		reqCtx.grpcFrameCarry = nil
+	}
+
+	var kept []byte
+	copied := false
+	offset := 0
+	for offset < len(data) {
+		rem := data[offset:]
+		if len(rem) < grpcframe.HeaderLen {
+			kept, offset = finishPartialGRPCFrame(reqCtx, rem, kept, offset, len(data), offset == 0 && hadCarry, copied, endOfStream)
+			break
+		}
+		if rem[0] != 0 {
+			reqCtx.grpcStreamCorrupted = true
+			if copied {
+				kept = append(kept, rem...)
+			} else {
+				offset = len(data)
+			}
+			break
+		}
+		msgLen := binary.BigEndian.Uint32(rem[1:grpcframe.HeaderLen])
+		frameLen := uint64(grpcframe.HeaderLen) + uint64(msgLen)
+		if msgLen > maxGRPCFrameBytes {
+			log.FromContext(ctx).V(logutil.DEFAULT).Info("dropping oversized gRPC frame from response parsing", "limit", maxGRPCFrameBytes)
+			if !copied {
+				kept = append(kept, data[:offset]...)
+				copied = true
+			}
+			if uint64(len(rem)) < frameLen {
+				if !endOfStream {
+					reqCtx.grpcFrameSkipRemaining = frameLen - uint64(len(rem))
+				}
+				break
+			}
+			payload := rem[grpcframe.HeaderLen : grpcframe.HeaderLen+msgLen]
+			offset += grpcframe.HeaderLen + len(payload)
+			continue
+		}
+		if uint64(len(rem)) < frameLen {
+			kept, offset = finishPartialGRPCFrame(reqCtx, rem, kept, offset, len(data), offset == 0 && hadCarry, copied, endOfStream)
+			break
+		}
+		payload := rem[grpcframe.HeaderLen : grpcframe.HeaderLen+msgLen]
+		step := grpcframe.HeaderLen + len(payload)
+		if copied {
+			kept = append(kept, rem[:step]...)
+		}
+		offset += step
+	}
+	if copied {
+		return kept
+	}
+	return data[:offset]
+}
+
+func finishPartialGRPCFrame(
+	reqCtx *RequestContext,
+	rem, kept []byte,
+	offset, dataLen int,
+	reuseCarry, copied, endOfStream bool,
+) ([]byte, int) {
+	switch {
+	case endOfStream && copied:
+		return append(kept, rem...), offset
+	case endOfStream:
+		return kept, dataLen
+	case reuseCarry:
+		reqCtx.grpcFrameCarry = rem
+	default:
+		reqCtx.grpcFrameCarry = bytes.Clone(rem)
+	}
+	return kept, offset
+}
+
+// mergeUsage folds a parsed usage block into the usage accumulated for the request.
+// Anthropic streaming reports usage on message_start and again on message_delta, and a
+// block may carry only some of the fields, so a zero is read as "not reported" and
+// leaves the accumulated value alone. Parsers that emit usage once with every field
+// populated are unaffected.
+func mergeUsage(dst *fwkrequest.Usage, src fwkrequest.Usage) {
+	if src.PromptTokens != 0 {
+		dst.PromptTokens = src.PromptTokens
+	}
+	if src.CompletionTokens != 0 {
+		dst.CompletionTokens = src.CompletionTokens
+	}
+	// Each response chunk is parsed into a fresh Usage, so a later frame that
+	// serializes a placeholder zero would otherwise replace a cache count an
+	// earlier chunk reported. A zero only fills in a count that is still unknown.
+	if src.PromptTokenDetails != nil &&
+		(src.PromptTokenDetails.CachedTokens != 0 || dst.PromptTokenDetails == nil) {
+		dst.PromptTokenDetails = src.PromptTokenDetails
+	}
+	// A block reporting both halves of the usage owns the total it came with; a partial
+	// block carries a total covering only its own fields, so derive it from the merge.
+	if src.PromptTokens != 0 && src.CompletionTokens != 0 && src.TotalTokens != 0 {
+		dst.TotalTokens = src.TotalTokens
+		return
+	}
+	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+}
+
+// mergeDisjointInput folds the input buckets of one chunk into acc and derives the
+// prompt and total from them. A chunk's PromptTokens and TotalTokens cover only the
+// buckets that chunk reported, so mergeUsage alone undercounts when message_delta
+// omits the cache buckets message_start reported in an earlier chunk.
+func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, src fwkrh.DisjointInputTokens) {
+	if src.Uncached > 0 {
+		acc.Uncached = src.Uncached
+	}
+	if src.CacheRead > 0 {
+		acc.CacheRead = src.CacheRead
+	}
+	if src.CacheCreation > 0 {
+		acc.CacheCreation = src.CacheCreation
+	}
+	if prompt := acc.Uncached + acc.CacheRead + acc.CacheCreation; prompt > 0 {
+		dst.PromptTokens = prompt
+	}
+	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
 }
 
 func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *RequestContext, resp *extProcPb.ProcessingRequest_ResponseHeaders) *RequestContext {
@@ -102,14 +521,20 @@ func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *Req
 	return s.director.HandleResponseHeader(ctx, reqCtx)
 }
 
+// generateResponseHeaderResponse re-sets the response headers after the
+// response plugins ran. The failed-stage marker the plugins read is left out,
+// and removed from the upstream set when the response carried one, so the
+// client never sees it.
 func (s *StreamingServer) generateResponseHeaderResponse(reqCtx *RequestContext) *extProcPb.ProcessingResponse {
+	mutation := &extProcPb.HeaderMutation{SetHeaders: s.generateResponseHeaders(reqCtx)}
+	if _, ok := reqCtx.Response.Headers[routing.FailedStageHeader]; ok {
+		mutation.RemoveHeaders = []string{routing.FailedStageHeader}
+	}
 	return &extProcPb.ProcessingResponse{
 		Response: &extProcPb.ProcessingResponse_ResponseHeaders{
 			ResponseHeaders: &extProcPb.HeadersResponse{
 				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: s.generateResponseHeaders(reqCtx),
-					},
+					HeaderMutation: mutation,
 				},
 			},
 		},
@@ -149,9 +574,22 @@ func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*con
 		},
 	}
 
-	// Include any non-system-owned headers.
+	// Stamp the flow control queue duration ahead of the streamed body so it reaches the client before the
+	// first token. Absent when flow control did not process the request; zero means a dispatch with no
+	// measurable queueing.
+	if reqCtx.FlowControlAdmitted {
+		headers = append(headers, &configPb.HeaderValueOption{
+			Header: &configPb.HeaderValue{
+				Key:      metadata.FlowQueueDurationHeaderKey,
+				RawValue: []byte(strconv.FormatInt(reqCtx.FlowControlQueueDuration.Milliseconds(), 10)),
+			},
+		})
+	}
+
+	// Include any non-system-owned headers. The failed-stage marker is
+	// internal; generateResponseHeaderResponse removes it.
 	for key, value := range reqCtx.Response.Headers {
-		if request.IsSystemOwnedHeader(key) {
+		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
 			continue
 		}
 		headers = append(headers, &configPb.HeaderValueOption{

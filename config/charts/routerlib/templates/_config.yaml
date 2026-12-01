@@ -1,22 +1,34 @@
 {{- define "llm-d-epp.config" -}}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ include "llm-d-router.name" . }}
-  namespace: {{ .Release.Namespace }}
-data:
+{{ include "llm-d-epp.router-config" . }}{{ include "llm-d-epp.latency-predictor-config" . }}
+{{- end -}}
+
+{{- define "llm-d-epp.plugins-config-data" -}}
+{{- $pluginsConfig := .Values.router.epp.pluginsConfig | default dict }}
+{{- if not (kindIs "map" $pluginsConfig) }}
+{{- fail "router.epp.pluginsConfig must be a map" }}
+{{- end }}
+{{- $pluginsConfigFile := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" }}
+{{- $pluginsCustomConfig := .Values.router.epp.pluginsCustomConfig | default dict }}
+{{- if and $pluginsConfig (hasKey $pluginsCustomConfig $pluginsConfigFile) }}
+{{- fail (printf "router.epp.pluginsConfig and router.epp.pluginsCustomConfig cannot both define %q" $pluginsConfigFile) }}
+{{- end }}
+  {{- if and (not (hasKey $pluginsCustomConfig "default-plugins.yaml")) (or (not $pluginsConfig) (ne $pluginsConfigFile "default-plugins.yaml")) }}
   default-plugins.yaml: |
-    {{- $modelServerProtocol := .Values.router.modelServers.protocol | default "http" }}
-    {{- $modelServerType := .Values.router.modelServers.type | default "vllm" }}
+    {{- $modelServers := .Values.router.modelServers | default dict }}
+    {{- $modelServerProtocol := lower ($modelServers.protocol | default "http") }}
+    {{- $modelServerType := lower ($modelServers.type | default "vllm") }}
     {{- $parsers := list }}
-    {{- if and (eq (lower $modelServerType) "vllm") (eq (lower $modelServerProtocol) "grpc") }}
-      {{- $parsers = append $parsers "vllmgrpc-parser" }}
-    {{- else if .Values.router.epp.parsers }}
+    {{- if .Values.router.epp.parsers }}
       {{- $parsers = .Values.router.epp.parsers }}
-    {{- else if eq (lower $modelServerType) "triton" }}
+    {{- else if and (eq $modelServerType "vllm") (eq $modelServerProtocol "grpc") }}
+      {{- /* passthrough-parser claims no paths and terminates registration. Keep it last. */}}
+      {{- $parsers = list "vllminference-parser" "vllmgrpc-parser" "passthrough-parser" }}
+    {{- else if and (eq $modelServerType "sglang") (eq $modelServerProtocol "grpc") }}
+      {{- $parsers = list "sglanggrpc-parser" "passthrough-parser" }}
+    {{- else if eq $modelServerType "triton" }}
       {{- $parsers = append $parsers "passthrough-parser" }}
     {{- end }}
-    apiVersion: llm-d.ai/v1alpha1
+    apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
     - type: queue-scorer
@@ -24,11 +36,23 @@ data:
     - type: prefix-cache-scorer
     - type: metrics-data-source
       parameters:
-        scheme: {{ .Values.router.epp.metricsDataSource.scheme | default "http" | quote }}
-        path: {{ .Values.router.epp.metricsDataSource.path | default "/metrics" | quote }}
-        insecureSkipVerify: {{ .Values.router.epp.metricsDataSource.insecureSkipVerify | default true }}
+        {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+        scheme: {{ $metricsDataSource.scheme | default "http" | quote }}
+        path: {{ $metricsDataSource.path | default "/metrics" | quote }}
+        {{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
+        {{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
+        {{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
+        {{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric, got %q" $metricsPortStr) }}
+        {{- end }}
+        {{- $metricsPort := int $metricsPortStr }}
+        {{- if or (lt $metricsPort 1) (gt $metricsPort 65535) }}
+        {{- fail (printf ".Values.router.epp.metricsDataSource.port must be between 1 and 65535, got %d" $metricsPort) }}
+        {{- end }}
+        port: {{ $metricsPort }}
+        {{- end }}
+        {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
+        insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
     - type: core-metrics-extractor
-      {{- $modelServerType := .Values.router.modelServers.type | default "vllm" }}
       {{- if ne $modelServerType "vllm" }}
       parameters:
         defaultEngine: {{ $modelServerType | quote }}
@@ -63,7 +87,6 @@ data:
     {{- if .Values.router.latencyPredictor.enabled }}
     - name: default
       plugins:
-      - pluginRef: predicted-latency-producer
       - pluginRef: strict-affinity-filter
       - pluginRef: slo-headroom-tier-filter
       - pluginRef: loose-affinity-filter
@@ -86,6 +109,8 @@ data:
       - pluginRef: {{ $p }}
       {{- end }}
     {{- end }}
+  {{- end }}
+  {{- if and (not (hasKey $pluginsCustomConfig "payload-agnostic.yaml")) (or (not $pluginsConfig) (ne $pluginsConfigFile "payload-agnostic.yaml")) }}
   payload-agnostic.yaml: |
     # Request-format agnostic routing. Use this when the request format is
     # unknown or unsupported, so the EPP cannot rely on scorers that read the
@@ -94,7 +119,7 @@ data:
     #   - active-request-scorer  : prefers the least busy endpoint
     #   - session-affinity-scorer: keeps a session pinned to the same endpoint
     # Select it by setting router.epp.pluginsConfigFile: payload-agnostic.yaml
-    apiVersion: llm-d.ai/v1alpha1
+    apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
     - type: passthrough-parser
@@ -110,22 +135,57 @@ data:
         weight: 1
       - pluginRef: session-affinity-scorer
         weight: 1
-  {{- if .Values.router.epp.pluginsCustomConfig }}
-  {{- .Values.router.epp.pluginsCustomConfig | toYaml | nindent 2 }}
+  {{- end }}
+  {{- if $pluginsConfig }}
+  {{ $pluginsConfigFile | quote }}: |
+  {{- $pluginsConfig | toYaml | nindent 4 }}
+  {{- end }}
+  {{- if $pluginsCustomConfig }}
+  {{- $pluginsCustomConfig | toYaml | nindent 2 }}
   {{- end }}
   
+{{- end -}}
+
+{{- define "llm-d-epp.router-config" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "llm-d-router.name" . }}
+  namespace: {{ .Release.Namespace }}
+data:
+{{- $data := include "llm-d-epp.plugins-config-data" . }}
+{{- if (.Values.router.epp.crossReplica | default dict).enabled }}
+  {{- $files := printf "%s\n" $data | fromYaml }}
+  {{- $filename := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" }}
+  {{- if not (hasKey $files $filename) }}
+    {{- fail "router.epp.crossReplica.enabled requires the selected pluginsConfigFile in the chart ConfigMap" }}
+  {{- end }}
+  {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
+  {{- $_ := set $files $filename $config }}
+  {{- $files | toYaml | nindent 2 }}
+{{- else }}
+{{- $data }}
+{{- end }}
 ---
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict }}
 {{- if and $proxy.enabled $proxy.configMap }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ $proxy.configMap.name }}
+  name: {{ include "llm-d-router.proxyConfigMapName" . }}
   namespace: {{ .Release.Namespace }}
 data:
   {{- include "llm-d-router.proxyConfigMapData" . | nindent 2 }}
 {{- end }}
 ---
+{{- end -}}
+
+{{/*
+Latency predictor ConfigMaps. Kept apart from llm-d-epp.router-config so the
+EPP pod checksum can leave them out when the predictors run as their own
+Deployments.
+*/}}
+{{- define "llm-d-epp.latency-predictor-config" -}}
 {{- if .Values.router.latencyPredictor.enabled }}
 apiVersion: v1
 kind: ConfigMap

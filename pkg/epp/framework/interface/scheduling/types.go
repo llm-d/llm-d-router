@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -21,20 +22,14 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"time"
 
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
 const nilString = "<nil>"
-
-type Modality = fwkrh.Modality
-
-const ModalityImage = fwkrh.ModalityImage
-
-type TokenizedPrompt = fwkrh.TokenizedPrompt
-
-type MultiModalFeature = fwkrh.MultiModalFeature
 
 // RequestObjectives represents the scheduling objectives parsed from the InferenceObjectiveSpec, to be used in scheduling decisions.
 type RequestObjectives struct {
@@ -43,13 +38,17 @@ type RequestObjectives struct {
 
 // InferenceRequest is a structured representation of the fields we parse out of the InferenceRequest body.
 type InferenceRequest struct {
-	// RequestID is the Envoy generated Id for the request being processed
+	// RequestID is assigned by the EPP and unique per request. Use it to key per-request state.
 	RequestID string
 	// TargetModel is the final target model after traffic split.
 	TargetModel string
 	// Data contains the request-body fields that we parse out as user input.
-	Body *fwkrh.InferenceRequestBody
-	// Headers is a map of the request headers.
+	Body *fwkrequest.InferenceRequestBody
+	// Headers is a map of the request headers. Edits made before the request is
+	// forwarded apply to it, except to EPP-owned headers: a header set in the
+	// map is forwarded with its value, and a client header deleted from the map
+	// is removed. Envoy never removes a pseudo-header or host, so deleting one
+	// forwards the client's value.
 	Headers map[string]string
 	// Request Objective
 	Objectives RequestObjectives
@@ -61,6 +60,8 @@ type InferenceRequest struct {
 	PriorityClass string
 	// RequestSizeBytes is the size of the raw request body in bytes when available.
 	RequestSizeBytes int
+	// ReceivedTimestamp is when the EPP received the request.
+	ReceivedTimestamp time.Time
 	// SchedulingResult captures the scheduling decisions made during the cycle.
 	SchedulingResult *SchedulingResult
 
@@ -68,6 +69,11 @@ type InferenceRequest struct {
 	// Access via PutAttribute, GetAttribute, AttributeKeys, and ReadRequestAttribute.
 	// A nil pointer is valid; the store is lazily allocated on first write.
 	attributes *sync.Map
+
+	// scope confines attribute access to the keys one plugin declares. Nil on
+	// the request the framework owns, which reaches the store unconfined; set
+	// on the shallow copy WithAttributeScope hands to a plugin.
+	scope AttributeScope
 }
 
 func (r *InferenceRequest) String() string {
@@ -80,12 +86,15 @@ func (r *InferenceRequest) String() string {
 }
 
 type Endpoint interface {
+	// GetMetadata and GetMetrics return snapshots that may be shared with the
+	// datastore and with concurrent requests. Callers must treat them as
+	// read-only and Clone before modifying.
 	GetMetadata() *fwkdl.EndpointMetadata
 	GetMetrics() *fwkdl.Metrics
 	String() string
-	Get(string) (fwkdl.Cloneable, bool)
-	Put(string, fwkdl.Cloneable)
-	Keys() []string
+	Get(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	Put(fwkplugin.DataKey, fwkdl.Cloneable)
+	Keys() []fwkplugin.DataKey
 	Clone() fwkdl.AttributeMap
 }
 
@@ -109,20 +118,44 @@ func (ep *endpoint) Clone() fwkdl.AttributeMap {
 	return ep.AttributeMap.Clone()
 }
 
+// Peek returns an uncloned attribute view when the embedded map supports it.
+// Callers must not mutate the result. Falls back to Get otherwise.
+func (ep *endpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	if p, ok := ep.AttributeMap.(peeker); ok {
+		return p.Peek(key)
+	}
+	return ep.Get(key)
+}
+
 type endpoint struct {
 	*fwkdl.EndpointMetadata
 	*fwkdl.Metrics
 	fwkdl.AttributeMap
 }
 
+// NewEndpoint builds a scheduling endpoint that copies its inputs, so later
+// mutations of meta or metrics do not affect the endpoint.
 func NewEndpoint(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metrics, attr fwkdl.AttributeMap) Endpoint {
+	return NewEndpointFromSnapshot(meta.Clone(), metrics.Clone(), attr)
+}
+
+// NewEndpointFromSnapshot builds a scheduling endpoint that shares meta and
+// metrics with the caller. The caller must pass immutable snapshots and must
+// not mutate them after the call. The datastore replaces both wholesale, so
+// request-path callers use this to avoid a per-request copy. Attributes are
+// cloned because data producers write per-request values into the scheduling
+// endpoint.
+func NewEndpointFromSnapshot(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metrics, attr fwkdl.AttributeMap) Endpoint {
 	if attr == nil {
 		attr = fwkdl.NewAttributes()
 	}
 
 	return &endpoint{
-		EndpointMetadata: meta.Clone(),
-		Metrics:          metrics.Clone(),
+		EndpointMetadata: meta,
+		Metrics:          metrics,
 		AttributeMap:     attr.Clone(),
 	}
 }
@@ -165,15 +198,70 @@ type ScoredEndpoint struct {
 	Score float64
 }
 
+// EndpointScores implements logr.Marshaler to render scored endpoints as a map
+// of namespaced name to score. The map is built only when the log line is
+// actually written.
+type EndpointScores []*ScoredEndpoint
+
+func (s EndpointScores) MarshalLog() interface{} {
+	scores := make(map[string]float64, len(s))
+	for _, ep := range s {
+		scores[ep.GetMetadata().GetNamespacedName().String()] = ep.Score
+	}
+	return scores
+}
+
 // ProfileRunResult captures the profile run result.
 type ProfileRunResult struct {
 	TargetEndpoints []Endpoint
+	// ScoredCandidates carries the weighted score of every endpoint the profile
+	// scored, including candidates the picker did not select. TargetEndpoints is
+	// a subset of these, so the two are not parallel. Ordering is unspecified;
+	// consumers key by endpoint.
+	ScoredCandidates []ScoredEndpoint
 }
+
+// DefaultPrefillProfile is the prefill profile name a profile handler runs when
+// it does not name one.
+const DefaultPrefillProfile = "prefill"
 
 // SchedulingResult captures the result of the scheduling cycle.
 type SchedulingResult struct {
 	ProfileResults     map[string]*ProfileRunResult
 	PrimaryProfileName string
+	// PrefillProfileName names the profile that picked the prefill stage, when
+	// the profile handler ran one. The prefill profile name is configurable, so
+	// consumers read it here instead of looking up a fixed name.
+	PrefillProfileName string
+}
+
+// PrimaryEndpoint returns the first endpoint the primary profile picked, as
+// stored, or nil when the result is nil, has no primary profile name, or the
+// primary profile picked none.
+func (r *SchedulingResult) PrimaryEndpoint() Endpoint {
+	if r == nil || r.PrimaryProfileName == "" {
+		return nil
+	}
+	return r.ProfileResults[r.PrimaryProfileName].FirstEndpoint()
+}
+
+// PrefillProfile returns the profile result that picked the prefill stage, or
+// nil when the result is nil, has no prefill profile name, or that profile
+// picked none.
+func (r *SchedulingResult) PrefillProfile() *ProfileRunResult {
+	if r == nil || r.PrefillProfileName == "" {
+		return nil
+	}
+	return r.ProfileResults[r.PrefillProfileName]
+}
+
+// FirstEndpoint returns the first endpoint the profile picked, as stored, or
+// nil when the result is nil or the profile picked none.
+func (r *ProfileRunResult) FirstEndpoint() Endpoint {
+	if r == nil || len(r.TargetEndpoints) == 0 {
+		return nil
+	}
+	return r.TargetEndpoints[0]
 }
 
 type SchedulerProfile interface {

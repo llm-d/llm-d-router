@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,27 +19,30 @@ package sessionaffinity_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
-	sessionaffinity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
 func TestSessionAffinity_Filter(t *testing.T) {
 	endpointA := scheduling.NewEndpoint(
-		&fwkdl.EndpointMetadata{NamespacedName: k8stypes.NamespacedName{Name: "pod-a"}},
+		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-a"}},
 		&fwkdl.Metrics{},
 		nil,
 	)
 	endpointB := scheduling.NewEndpoint(
-		&fwkdl.EndpointMetadata{NamespacedName: k8stypes.NamespacedName{Name: "pod-b"}},
+		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-b"}},
 		&fwkdl.Metrics{},
 		nil,
 	)
@@ -47,7 +50,7 @@ func TestSessionAffinity_Filter(t *testing.T) {
 	inputEndpoints := []scheduling.Endpoint{endpointA, endpointB}
 
 	// valid session token for endpointB
-	validSessionTokenForEndpointB := base64.StdEncoding.EncodeToString([]byte(endpointB.GetMetadata().NamespacedName.String()))
+	validSessionTokenForEndpointB := base64.StdEncoding.EncodeToString([]byte(endpointB.GetMetadata().ID.String()))
 	// valid token whose pod is not among the candidates
 	tokenForMissingPod := base64.StdEncoding.EncodeToString([]byte("pod-missing"))
 
@@ -130,7 +133,7 @@ func TestSessionAffinity_Filter(t *testing.T) {
 
 			gotPods := make([]string, len(got))
 			for idx, endpoint := range got {
-				gotPods[idx] = endpoint.GetMetadata().NamespacedName.Name
+				gotPods[idx] = endpoint.GetMetadata().ID.Name
 			}
 
 			assert.ElementsMatch(t, test.wantPods, gotPods, "filtered endpoints should match expected endpoints")
@@ -141,44 +144,44 @@ func TestSessionAffinity_Filter(t *testing.T) {
 
 func TestSessionAffinity_ResponseHeader(t *testing.T) {
 	targetEndpoint := &fwkdl.EndpointMetadata{
-		NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "pod1"},
-		Address:        "1.2.3.4",
+		ID:      k8stypes.NamespacedName{Namespace: "default", Name: "pod1"},
+		Address: "1.2.3.4",
 	}
 
 	// expected token to be set in response header
-	wantToken := base64.StdEncoding.EncodeToString([]byte(targetEndpoint.NamespacedName.String()))
+	wantToken := base64.StdEncoding.EncodeToString([]byte(targetEndpoint.ID.String()))
 
 	tests := []struct {
 		name            string
 		sessionHeader   string
 		profileName     string
-		initialResponse *requestcontrol.Response
+		initialResponse *fwkrh.Response
 		targetPod       *fwkdl.EndpointMetadata
 		request         *scheduling.InferenceRequest
 		wantHeaders     map[string]string
 	}{
 		{
 			name:            "standard case with existing headers map",
-			initialResponse: &requestcontrol.Response{RequestID: "req-1", Headers: make(map[string]string)},
+			initialResponse: &fwkrh.Response{RequestID: "req-1", Headers: make(map[string]string)},
 			targetPod:       targetEndpoint,
 			wantHeaders:     map[string]string{"x-session-token": wantToken},
 		},
 		{
 			name:            "response with nil headers map",
-			initialResponse: &requestcontrol.Response{RequestID: "req-2", Headers: nil},
+			initialResponse: &fwkrh.Response{RequestID: "req-2", Headers: nil},
 			targetPod:       targetEndpoint,
 			wantHeaders:     map[string]string{"x-session-token": wantToken},
 		},
 		{
 			name:            "custom header carries the token",
 			sessionHeader:   "x-custom-session",
-			initialResponse: &requestcontrol.Response{RequestID: "req-custom", Headers: make(map[string]string)},
+			initialResponse: &fwkrh.Response{RequestID: "req-custom", Headers: make(map[string]string)},
 			targetPod:       targetEndpoint,
 			wantHeaders:     map[string]string{"x-custom-session": wantToken},
 		},
 		{
 			name:            "nil targetPod should do nothing",
-			initialResponse: &requestcontrol.Response{RequestID: "req-3", Headers: make(map[string]string)},
+			initialResponse: &fwkrh.Response{RequestID: "req-3", Headers: make(map[string]string)},
 			targetPod:       nil,
 			wantHeaders:     map[string]string{},
 		},
@@ -191,7 +194,7 @@ func TestSessionAffinity_ResponseHeader(t *testing.T) {
 			name:            "prefill profile lookup",
 			sessionHeader:   "x-session-token-prefill",
 			profileName:     "prefill",
-			initialResponse: &requestcontrol.Response{RequestID: "req-prefill", Headers: make(map[string]string)},
+			initialResponse: &fwkrh.Response{RequestID: "req-prefill", Headers: make(map[string]string)},
 			targetPod:       targetEndpoint, // passed targetPod is decode pod, should be ignored
 			request: &scheduling.InferenceRequest{
 				RequestID: "req-prefill",
@@ -200,7 +203,7 @@ func TestSessionAffinity_ResponseHeader(t *testing.T) {
 						"prefill": {
 							TargetEndpoints: []scheduling.Endpoint{
 								scheduling.NewEndpoint(
-									&fwkdl.EndpointMetadata{NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "prefill-pod"}},
+									&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: "prefill-pod"}},
 									&fwkdl.Metrics{},
 									nil,
 								),
@@ -215,7 +218,7 @@ func TestSessionAffinity_ResponseHeader(t *testing.T) {
 			name:            "profile set but absent from results (decode-only) writes no header",
 			sessionHeader:   "x-session-token-prefill",
 			profileName:     "prefill",
-			initialResponse: &requestcontrol.Response{RequestID: "req-decode-only", Headers: make(map[string]string)},
+			initialResponse: &fwkrh.Response{RequestID: "req-decode-only", Headers: make(map[string]string)},
 			targetPod:       targetEndpoint,
 			request: &scheduling.InferenceRequest{
 				RequestID: "req-decode-only",
@@ -229,7 +232,7 @@ func TestSessionAffinity_ResponseHeader(t *testing.T) {
 			name:            "profile set but TargetEndpoints empty writes no header",
 			sessionHeader:   "x-session-token-prefill",
 			profileName:     "prefill",
-			initialResponse: &requestcontrol.Response{RequestID: "req-empty-ep", Headers: make(map[string]string)},
+			initialResponse: &fwkrh.Response{RequestID: "req-empty-ep", Headers: make(map[string]string)},
 			targetPod:       targetEndpoint,
 			request: &scheduling.InferenceRequest{
 				RequestID: "req-empty-ep",
@@ -245,7 +248,7 @@ func TestSessionAffinity_ResponseHeader(t *testing.T) {
 			name:            "profile set but nil SchedulingResult writes no header",
 			sessionHeader:   "x-session-token-prefill",
 			profileName:     "prefill",
-			initialResponse: &requestcontrol.Response{RequestID: "req-nil-sr", Headers: make(map[string]string)},
+			initialResponse: &fwkrh.Response{RequestID: "req-nil-sr", Headers: make(map[string]string)},
 			targetPod:       targetEndpoint,
 			request:         &scheduling.InferenceRequest{RequestID: "req-nil-sr"},
 			wantHeaders:     map[string]string{},
@@ -254,7 +257,7 @@ func TestSessionAffinity_ResponseHeader(t *testing.T) {
 			name:            "profile set but nil request writes no header",
 			sessionHeader:   "x-session-token-prefill",
 			profileName:     "prefill",
-			initialResponse: &requestcontrol.Response{RequestID: "req-nil-req", Headers: make(map[string]string)},
+			initialResponse: &fwkrh.Response{RequestID: "req-nil-req", Headers: make(map[string]string)},
 			targetPod:       targetEndpoint,
 			request:         nil,
 			wantHeaders:     map[string]string{},
@@ -274,6 +277,77 @@ func TestSessionAffinity_ResponseHeader(t *testing.T) {
 
 			if diff := cmp.Diff(test.wantHeaders, test.initialResponse.Headers); diff != "" {
 				t.Errorf("Unexpected output (-want +got): %v", diff)
+			}
+		})
+	}
+}
+
+func TestSessionAffinity_FactoryProfileName(t *testing.T) {
+	tests := []struct {
+		name      string
+		profiles  sets.Set[string]
+		params    string
+		expectErr bool
+	}{
+		{name: "defined profile", profiles: sets.New("prefill", "decode"), params: `{"profileName":"prefill"}`},
+		{name: "defined profile with session_id", profiles: sets.New("prefill", "decode"), params: `{"strategy":"session_id","profileName":"prefill"}`},
+		{name: "undefined profile rejected", profiles: sets.New("prefill", "decode"), params: `{"profileName":"prefil"}`, expectErr: true},
+		{name: "undefined profile with session_id rejected", profiles: sets.New("prefill", "decode"), params: `{"strategy":"session_id","profileName":"prefil"}`, expectErr: true},
+		{name: "profileName omitted", profiles: sets.New("prefill", "decode"), params: `{}`},
+		{name: "profiles unknown to the handle", params: `{"profileName":"prefil"}`},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			handle := utils.NewTestHandleWithSchedulingProfiles(utils.NewTestContext(t), test.profiles)
+			_, err := sessionaffinity.Factory("test", plugin.StrictDecoder(json.RawMessage(test.params)), handle)
+			if test.expectErr {
+				assert.ErrorContains(t, err, "scheduling profile 'prefil' is not defined")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestSessionAffinity_FactoryValidation(t *testing.T) {
+	tests := []struct {
+		name      string
+		params    string
+		expectErr bool
+	}{
+		{name: "empty params default to encoded_endpoint_header", params: "", expectErr: false},
+		{name: "explicit encoded_endpoint_header", params: `{"strategy":"encoded_endpoint_header"}`, expectErr: false},
+		{name: "session_id with defaults", params: `{"strategy":"session_id"}`, expectErr: false},
+		{name: "session_id with attribute source", params: `{"strategy":"session_id","sessionIdConfig":{"sources":[{"attribute":"agent-identity"}]}}`, expectErr: false},
+		{name: "session_id header then attribute fallback sources", params: `{"strategy":"session_id","sessionIdConfig":{"sources":[{"header":"x-session-id"},{"attribute":"agent-identity"}]}}`, expectErr: false},
+		{name: "session_id empty sources defaults, valid", params: `{"strategy":"session_id","sessionIdConfig":{"sources":[]}}`, expectErr: false},
+		{name: "session_id zero ttl defaults, valid", params: `{"strategy":"session_id","sessionIdConfig":{"evictionTtlSeconds":0}}`, expectErr: false},
+		{name: "unknown strategy rejected", params: `{"strategy":"bogus"}`, expectErr: true},
+		{name: "session_id source with both header and attribute rejected", params: `{"strategy":"session_id","sessionIdConfig":{"sources":[{"header":"h","attribute":"a"}]}}`, expectErr: true},
+		{name: "session_id negative ttl rejected", params: `{"strategy":"session_id","sessionIdConfig":{"evictionTtlSeconds":-1}}`, expectErr: true},
+		{name: "session_id negative sweep rejected", params: `{"strategy":"session_id","sessionIdConfig":{"evictionSweepSeconds":-1}}`, expectErr: true},
+	}
+
+	handle := utils.NewTestHandle(utils.NewTestContext(t))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var raw json.RawMessage
+			if test.params != "" {
+				raw = json.RawMessage(test.params)
+			}
+			p, err := sessionaffinity.Factory("test", plugin.StrictDecoder(raw), handle)
+			if test.expectErr {
+				if err == nil {
+					t.Fatalf("expected error, got plugin %v", p)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if p == nil {
+				t.Fatal("expected a plugin instance")
 			}
 		})
 	}

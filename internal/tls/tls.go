@@ -25,13 +25,58 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
+	cliflag "k8s.io/component-base/cli/flag"
 )
 
+// ParseTLSVersion resolves a crypto/tls version name. Empty returns 0.
+// Versions below TLS 1.2 are rejected.
+func ParseTLSVersion(s string) (uint16, error) {
+	if s == "" {
+		return 0, nil
+	}
+	v, err := cliflag.TLSVersion(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid tls-min-version %q: unknown TLS version %q; supported values: VersionTLS12, VersionTLS13", s, s)
+	}
+	if v < tls.VersionTLS12 {
+		return 0, fmt.Errorf("tls-min-version %q is below the TLS 1.2 minimum; supported values: VersionTLS12, VersionTLS13", s)
+	}
+	return v, nil
+}
+
+// ParseCipherSuites resolves crypto/tls cipher suite names, skipping blank
+// entries. A list with no names returns nil so tls.Config keeps its defaults.
+// Insecure suites are rejected.
+func ParseCipherSuites(names []string) ([]uint16, error) {
+	insecure := cliflag.InsecureTLSCiphers()
+	trimmed := make([]string, 0, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := insecure[name]; ok {
+			return nil, fmt.Errorf("invalid tls-cipher-suites: insecure cipher suite %q", name)
+		}
+		trimmed = append(trimmed, name)
+	}
+	suites, err := cliflag.TLSCipherSuites(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid tls-cipher-suites: %w", err)
+	}
+	return suites, nil
+}
+
 // CreateSelfSignedTLSCertificate creates a self-signed cert the server can use to serve TLS.
+// The certificate carries no subject alternative names, so clients cannot verify it. The log
+// line is the only signal a caller gets.
 func CreateSelfSignedTLSCertificate(logger logr.Logger) (tls.Certificate, error) {
+	logger.Info("creating self-signed TLS certificate")
+
 	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
 	if err != nil {
@@ -42,7 +87,7 @@ func CreateSelfSignedTLSCertificate(logger logr.Logger) (tls.Certificate, error)
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
-			Organization: []string{"Inference Ext"},
+			Organization: []string{"llm-d"},
 		},
 		NotBefore:             notBefore,
 		NotAfter:              now.Add(time.Hour * 24 * 365 * 10).UTC(), // 10 years

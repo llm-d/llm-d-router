@@ -1,3 +1,19 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package programaware
 
 import (
@@ -10,7 +26,8 @@ import (
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
-	fwkrc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -24,61 +41,67 @@ const (
 type lasState struct {
 	mu              sync.Mutex
 	attainedService float64
-	// decayAnchor is the wall-clock anchor for time-based decay; updated on AddService and Decay.
+	// decayAnchor marks the instant up to which time-based decay has been folded into
+	// attainedService. Decay is applied lazily by Service and AddService, so an idle program's
+	// service ages out in wall-clock time without the program ever being visited by Pick, and it
+	// accrues continuously, including while requests are in flight.
 	decayAnchor time.Time
 }
 
-func (s *lasState) Service() float64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.attainedService
-}
-
-func (s *lasState) AddService(cost float64) float64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.attainedService += cost
-	s.decayAnchor = time.Now()
-	return s.attainedService
-}
-
-// Decay applies time-based decay when halfLifeSeconds > 0; otherwise it
-// applies factor once per call.
-func (s *lasState) Decay(now time.Time, halfLifeSeconds, factor float64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if halfLifeSeconds > 0 {
-		if s.decayAnchor.IsZero() {
-			s.decayAnchor = now
-			return
-		}
-		elapsed := now.Sub(s.decayAnchor).Seconds()
-		if elapsed <= 0 {
-			return
-		}
-		s.attainedService *= math.Pow(0.5, elapsed/halfLifeSeconds)
+// decayLocked folds in the decay accrued since decayAnchor and advances the anchor to now.
+// halfLifeSeconds of 0 disables decay. The caller must hold mu.
+func (s *lasState) decayLocked(now time.Time, halfLifeSeconds float64) {
+	if s.decayAnchor.IsZero() {
 		s.decayAnchor = now
 		return
 	}
-	s.attainedService *= factor
+	elapsed := now.Sub(s.decayAnchor).Seconds()
+	if elapsed <= 0 {
+		return
+	}
+	if halfLifeSeconds > 0 {
+		s.attainedService *= math.Exp2(-elapsed / halfLifeSeconds)
+	}
+	s.decayAnchor = now
 }
 
-var attainedServiceTokens = prometheus.NewGaugeVec(
-	prometheus.GaugeOpts{
-		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
-		Name:      "program_aware_attained_service_tokens",
-		Help:      metricsutil.HelpMsgWithStability("Time-decayed attained service (weighted tokens consumed) per program.", compbasemetrics.ALPHA),
-	},
-	[]string{"program_id"},
-)
+// Service returns the attained service with decay up to now applied. Folding the decay in writes
+// the decayed value back and advances the anchor, so Service mutates lasState.
+func (s *lasState) Service(now time.Time, halfLifeSeconds float64) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.decayLocked(now, halfLifeSeconds)
+	return s.attainedService
+}
+
+// AddService folds in pending decay, then accumulates cost, and returns the new total.
+func (s *lasState) AddService(cost float64, now time.Time, halfLifeSeconds float64) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.decayLocked(now, halfLifeSeconds)
+	s.attainedService += cost
+	return s.attainedService
+}
+
+func newAttainedServiceCollector(labels prometheus.Labels) *prometheus.GaugeVec {
+	return prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem:   eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:        "program_aware_attained_service_tokens",
+			Help:        metricsutil.HelpMsgWithStability("Time-decayed attained service (weighted tokens consumed) per program.", compbasemetrics.ALPHA),
+			ConstLabels: labels,
+		},
+		[]string{"program_id"},
+	)
+}
 
 var _ Strategy = &LASStrategy{}
 
 type LASStrategy struct {
-	weightService   float64
-	weightHeadWait  float64
-	decayFactor     float64
-	halfLifeSeconds float64
+	weightService         float64
+	weightHeadWait        float64
+	halfLifeSeconds       float64
+	attainedServiceTokens *prometheus.GaugeVec
 
 	state sync.Map // key: program ID (string), value: *lasState
 }
@@ -113,22 +136,14 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
 	now := time.Now()
 
 	for id, qi := range queues {
-		if qi.Metrics == nil {
+		// Empty entries can appear transiently (a queue drained between iteration and scoring); they
+		// carry nothing to score, and skipping them before getOrCreateState avoids resurrecting state
+		// for a program the eviction sweep is concurrently removing.
+		if qi.Metrics == nil || qi.Len == 0 {
 			continue
 		}
 
-		st := s.getOrCreateState(id)
-
-		if qi.Len == 0 {
-			// Skip decay while a request is in flight to preserve the
-			// upcoming OnCompleted accumulation.
-			if qi.Metrics.InFlight() == 0 {
-				st.Decay(now, s.halfLifeSeconds, s.decayFactor)
-			}
-			continue
-		}
-
-		service := st.Service()
+		service := s.getOrCreateState(id).Service(now, s.halfLifeSeconds)
 		var headWaitMs float64
 		if head := qi.Queue.Peek(); head != nil {
 			headWaitMs = float64(time.Since(head.EnqueueTime()).Milliseconds())
@@ -171,23 +186,35 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
 
 func (s *LASStrategy) OnPreRequest(_ *ProgramMetrics, _ *fwksched.InferenceRequest) {}
 
-func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.InferenceRequest, response *fwkrc.Response) {
+func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.InferenceRequest, response *fwkrh.Response) {
 	if request == nil || response == nil {
 		return
 	}
 	promptTokens := int64(response.Usage.PromptTokens)
 	completionTokens := int64(response.Usage.CompletionTokens)
+	if completionTokens <= 0 && response.StreamedEvents > 0 {
+		completionTokens = int64(response.StreamedEvents)
+		// The token producer runs after flow control, so the plugin cannot declare
+		// TokenizedPrompt as a dependency. At end of stream the body carries its count when one ran.
+		if promptTokens <= 0 && request.Body != nil {
+			promptTokens = int64(request.Body.TokenizedRequest.TokenCount())
+		}
+	}
 	cost := float64(weightInputToken*promptTokens + weightOutputToken*completionTokens)
 	id := programIDFor(request)
-	service := s.getOrCreateState(id).AddService(cost)
-	attainedServiceTokens.WithLabelValues(id).Set(service)
+	service := s.getOrCreateState(id).AddService(cost, time.Now(), s.halfLifeSeconds)
+	setProgramGauge(s.attainedServiceTokens, id, service)
 }
 
 func (s *LASStrategy) EvictProgram(id string) {
 	s.state.Delete(id)
-	attainedServiceTokens.DeleteLabelValues(id)
+	if s.attainedServiceTokens != nil {
+		s.attainedServiceTokens.DeleteLabelValues(id)
+	}
 }
 
 func (s *LASStrategy) Collectors() []prometheus.Collector {
-	return []prometheus.Collector{attainedServiceTokens}
+	return []prometheus.Collector{s.attainedServiceTokens}
 }
+
+func (s *LASStrategy) Consumes() plugin.DataDependencies { return plugin.DataDependencies{} }

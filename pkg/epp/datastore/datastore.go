@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -21,11 +22,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -34,16 +37,22 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 )
 
 var (
 	errPoolNotSynced = errors.New("InferencePool is not initialized in data store")
-	AllPodsPredicate = func(_ fwkdl.Endpoint) bool { return true }
+	// errRegistrationDropped reports an endpoint that could not be tracked: its collector is
+	// still registered from an earlier registration (an upsert overlapping an in-flight delete)
+	// or failed to start. Callers match it with errors.Is to decide whether to retry.
+	errRegistrationDropped = errors.New("endpoint registration dropped: collector already registered or failed to start")
+	AllPodsPredicate       = func(_ fwkdl.Endpoint) bool { return true }
 )
 
 const (
@@ -52,10 +61,15 @@ const (
 	// Example: "8000,8001,8002"
 	activePortsAnnotation = "llm-d.ai/active-ports"
 
-	// legacyGAIEActivePortsAnnotation is the legacy GAIE active ports annotation key, kept for backward compatibility.
-	//
-	// Deprecated: use activePortsAnnotation instead; this may be removed in a future release.
-	legacyGAIEActivePortsAnnotation = "inference.networking.k8s.io/active-ports"
+	// dataParallelSizeLocalAnnotation sets the number of data-parallel ranks a pod serves
+	// behind its single target port. The pod then becomes one endpoint per rank, each with
+	// its rank in RankIndex and with RankByHeader set.
+	// Example: "4"
+	dataParallelSizeLocalAnnotation = "llm-d.ai/data-parallel-size-local"
+
+	// maxDataParallelSizeLocal is the largest rank count of a pod. Each rank is an endpoint
+	// with its own metrics collector, so a mistyped value must not create thousands of them.
+	maxDataParallelSizeLocal = 64
 )
 
 // The datastore is a local cache of relevant data for the given InferencePool (currently all pulled from k8s-api)
@@ -69,12 +83,18 @@ type Datastore interface {
 	PoolHasSynced() bool
 	PoolLabelsMatch(podLabels map[string]string) bool
 	WithEndpointPool(pool *datalayer.EndpointPool) Datastore
+	// WithDataParallelStartRankLabel names the pod label holding the pod's index in a
+	// data-parallel group that spans pods. A rank endpoint's RankIndex is
+	// index*ranksPerPort + localRank. Empty means every pod starts at rank 0.
+	WithDataParallelStartRankLabel(label string) Datastore
 
 	// InferenceObjective operations
-	ObjectiveSet(infObjective *v1alpha2.InferenceObjective)
-	ObjectiveGet(objectiveName string) *v1alpha2.InferenceObjective
+	ObjectiveSet(infObjective *apixv1.InferenceObjective)
+	// ObjectiveGet and ObjectiveGetAll return the stored objectives, which are
+	// shared with concurrent readers and must not be modified.
+	ObjectiveGet(objectiveName string) *apixv1.InferenceObjective
 	ObjectiveDelete(namespacedName types.NamespacedName)
-	ObjectiveGetAll() []*v1alpha2.InferenceObjective
+	ObjectiveGetAll() []*apixv1.InferenceObjective
 
 	// InferenceModelRewrite operations
 	ModelRewriteSet(infModelRewrite *v1alpha2.InferenceModelRewrite)
@@ -87,15 +107,20 @@ type Datastore interface {
 
 	// PodList lists pods matching the given predicate.
 	PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint
-	PodUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod) bool
+	// PodUpdateOrAddIfNotExist stores or updates the endpoints for the given pod. It returns an
+	// error when an endpoint registration was dropped (see upsertEndpoint); the pod is then not
+	// tracked by the datastore and the caller must retry (e.g. by requeuing the reconcile).
+	PodUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod) error
 	PodDelete(podName string)
 
 	// EndpointUpsert adds or updates an endpoint from a non-Kubernetes discovery source.
+	// A dropped registration is logged; the endpoint stays untracked until the discovery
+	// source re-emits it.
 	EndpointUpsert(ctx context.Context, meta *fwkdl.EndpointMetadata)
 	// EndpointDelete removes the endpoint with the given namespaced name.
 	EndpointDelete(id types.NamespacedName)
 
-	// Clears the store state, happens when the pool gets deleted.
+	// Clears the pool and its endpoints, happens when the pool gets deleted.
 	Clear()
 }
 
@@ -103,18 +128,16 @@ type Datastore interface {
 var _ Datastore = &datastore{}
 
 // NewDatastore creates a new data store.
-// TODO: modelServerMetricsPort is being deprecated
-func NewDatastore(parentCtx context.Context, epFactory datalayer.EndpointFactory, modelServerMetricsPort int32) Datastore {
+func NewDatastore(parentCtx context.Context, epFactory datalayer.EndpointFactory) Datastore {
 	// Initialize with defaults
 	return &datastore{
-		parentCtx:              parentCtx,
-		pool:                   nil,
-		mu:                     sync.RWMutex{},
-		objectives:             make(map[string]*v1alpha2.InferenceObjective),
-		modelRewrites:          newModelRewriteStore(),
-		pods:                   &sync.Map{},
-		modelServerMetricsPort: modelServerMetricsPort,
-		epf:                    epFactory,
+		parentCtx:     parentCtx,
+		pool:          nil,
+		mu:            sync.RWMutex{},
+		objectives:    make(map[string]*apixv1.InferenceObjective),
+		modelRewrites: newModelRewriteStore(),
+		pods:          &sync.Map{},
+		epf:           epFactory,
 	}
 }
 
@@ -125,15 +148,28 @@ type datastore struct {
 	mu   sync.RWMutex
 	pool *datalayer.EndpointPool
 	// key: InferenceObjective name, value: *InferenceObjective
-	objectives map[string]*v1alpha2.InferenceObjective
+	objectives map[string]*apixv1.InferenceObjective
 	// modelRewrites store for InferenceModelRewrite objects.
 	modelRewrites *modelRewriteStore
 	// key: types.NamespacedName, value: fwkdl.Endpoint
 	pods *sync.Map
-	// modelServerMetricsPort metrics port from EPP command line argument
-	// used only if there is only one inference engine per pod
-	modelServerMetricsPort int32 // TODO: deprecating
-	epf                    datalayer.EndpointFactory
+	epf  datalayer.EndpointFactory
+	// podsVersion is bumped on every pods mutation. PodList compares it against
+	// snapshotVersion to decide whether podsSnapshot must be rebuilt, so concurrent
+	// readers between mutations share one rebuild instead of each re-ranging pods.
+	podsVersion atomic.Uint64
+	// snapshotMu guards podsSnapshot and snapshotVersion.
+	snapshotMu      sync.RWMutex
+	snapshotVersion uint64
+	podsSnapshot    []fwkdl.Endpoint
+	// needsResync forces the next PoolSet to run podResyncAll even when the pool is unchanged.
+	// PoolSet stores the pool before resyncing, so without this flag a PoolSet retried after a
+	// resync failure would compare the incoming pool against the already-stored identical pool
+	// and skip the resync. Guarded by mu.
+	needsResync bool
+	// startRankLabel names the pod label holding the pod's index in its data-parallel group.
+	// Set once at startup.
+	startRankLabel string
 }
 
 func (ds *datastore) WithEndpointPool(pool *datalayer.EndpointPool) Datastore {
@@ -141,18 +177,45 @@ func (ds *datastore) WithEndpointPool(pool *datalayer.EndpointPool) Datastore {
 	return ds
 }
 
+func (ds *datastore) WithDataParallelStartRankLabel(label string) Datastore {
+	ds.startRankLabel = label
+	return ds
+}
+
+// dataParallelStartRank returns the global data-parallel rank of the pod's first rank
+// endpoint, for a pod serving ranksPerPort ranks.
+func (ds *datastore) dataParallelStartRank(pod *corev1.Pod, ranksPerPort int) (int, error) {
+	if ds.startRankLabel == "" {
+		return 0, nil
+	}
+	value, ok := pod.GetLabels()[ds.startRankLabel]
+	if !ok {
+		return 0, fmt.Errorf("pod has no %q label", ds.startRankLabel)
+	}
+	index, err := strconv.Atoi(value)
+	if err != nil || index < 0 {
+		return 0, fmt.Errorf("pod label %q is %q, not a non-negative integer", ds.startRankLabel, value)
+	}
+	if ranksPerPort > 0 && index > (math.MaxInt-(ranksPerPort-1))/ranksPerPort {
+		return 0, fmt.Errorf("pod label %q is %q, which overflows int with %d ranks per port", ds.startRankLabel, value, ranksPerPort)
+	}
+	return index * ranksPerPort, nil
+}
 func (ds *datastore) Clear() {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	ds.pool = nil
-	ds.objectives = make(map[string]*v1alpha2.InferenceObjective)
-	ds.modelRewrites = newModelRewriteStore()
-	// stop all pods go routines before clearing the pods map.
-	ds.pods.Range(func(_, v any) bool {
-		ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
+	// Objectives and rewrites stay: their reconcilers own their lifecycle.
+	// Upserts store without ds.mu and can add an endpoint during this loop, so each entry is
+	// deleted and released together. An entry the loop does not visit stays for the next
+	// PoolSet resync.
+	ds.pods.Range(func(k, _ any) bool {
+		if v, ok := ds.pods.LoadAndDelete(k); ok {
+			ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
+		}
 		return true
 	})
-	ds.pods.Clear()
+	ds.podsVersion.Add(1)
 }
 
 // /// Pool APIs ///
@@ -171,7 +234,7 @@ func (ds *datastore) PoolSet(ctx context.Context, reader client.Reader, endpoint
 	selectorChanged := oldEndpointPool == nil || !selectorEqual(oldEndpointPool.Selector, endpointPool.Selector)
 	targetPortsChanged := oldEndpointPool != nil && !slices.Equal(oldEndpointPool.TargetPorts, endpointPool.TargetPorts)
 
-	if selectorChanged || targetPortsChanged {
+	if selectorChanged || targetPortsChanged || ds.needsResync {
 		logger.V(logutil.DEFAULT).Info("Updating endpoints", "selector", endpointPool.Selector, "targetPortsChanged", targetPortsChanged)
 		// A full resync is required to address the following cases:
 		// 1) At startup, the pod events may get processed before the pool is synced with the datastore,
@@ -182,8 +245,10 @@ func (ds *datastore) PoolSet(ctx context.Context, reader client.Reader, endpoint
 		// 3) If the targetPorts changed, we need to resync to remove orphaned rank endpoints that no longer
 		//    exist in the new targetPorts configuration.
 		if err := ds.podResyncAll(ctx, reader); err != nil {
+			ds.needsResync = true
 			return fmt.Errorf("failed to update pods according to the pool selector - %w", err)
 		}
+		ds.needsResync = false
 	}
 
 	return nil
@@ -214,13 +279,13 @@ func (ds *datastore) PoolLabelsMatch(podLabels map[string]string) bool {
 }
 
 // /// InferenceObjective APIs ///
-func (ds *datastore) ObjectiveSet(infObjective *v1alpha2.InferenceObjective) {
+func (ds *datastore) ObjectiveSet(infObjective *apixv1.InferenceObjective) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	ds.objectives[infObjective.Name] = infObjective
 }
 
-func (ds *datastore) ObjectiveGet(objectiveName string) *v1alpha2.InferenceObjective {
+func (ds *datastore) ObjectiveGet(objectiveName string) *apixv1.InferenceObjective {
 	ds.mu.RLock()
 	defer ds.mu.RUnlock()
 	return ds.objectives[objectiveName]
@@ -232,10 +297,10 @@ func (ds *datastore) ObjectiveDelete(namespacedName types.NamespacedName) {
 	delete(ds.objectives, namespacedName.Name)
 }
 
-func (ds *datastore) ObjectiveGetAll() []*v1alpha2.InferenceObjective {
+func (ds *datastore) ObjectiveGetAll() []*apixv1.InferenceObjective {
 	ds.mu.RLock()
 	defer ds.mu.RUnlock()
-	res := make([]*v1alpha2.InferenceObjective, 0, len(ds.objectives))
+	res := make([]*apixv1.InferenceObjective, 0, len(ds.objectives))
 	for _, v := range ds.objectives {
 		res = append(res, v)
 	}
@@ -243,6 +308,9 @@ func (ds *datastore) ObjectiveGetAll() []*v1alpha2.InferenceObjective {
 }
 
 func (ds *datastore) ModelRewriteSet(infModelRewrite *v1alpha2.InferenceModelRewrite) {
+	// Configured model names always emit their real metric label; only
+	// unconfigured request-supplied names are subject to the cardinality cap.
+	metrics.PreAdmitModelLabels(configuredModelNames(infModelRewrite)...)
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	ds.modelRewrites.set(infModelRewrite)
@@ -270,20 +338,46 @@ func (ds *datastore) ModelRewriteGetAll() []*v1alpha2.InferenceModelRewrite {
 // TODO: add a flag for callers to specify the staleness threshold for metrics.
 // ref: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/1046#discussion_r2246351694
 func (ds *datastore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
-	res := []fwkdl.Endpoint{}
-
-	ds.pods.Range(func(k, v any) bool {
-		ep := v.(fwkdl.Endpoint)
+	snapshot := ds.podsSnapshotCurrent()
+	res := make([]fwkdl.Endpoint, 0, len(snapshot))
+	for _, ep := range snapshot {
 		if predicate(ep) {
 			res = append(res, ep)
 		}
-		return true
-	})
-
+	}
 	return res
 }
 
-func (ds *datastore) PodUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod) bool {
+// podsSnapshotCurrent returns a slice of all tracked endpoints, rebuilding it from
+// ds.pods only when a mutation has happened since the last rebuild. The returned
+// slice is shared with concurrent callers and must not be modified.
+func (ds *datastore) podsSnapshotCurrent() []fwkdl.Endpoint {
+	ds.snapshotMu.RLock()
+	if ds.snapshotVersion == ds.podsVersion.Load() {
+		snapshot := ds.podsSnapshot
+		ds.snapshotMu.RUnlock()
+		return snapshot
+	}
+	ds.snapshotMu.RUnlock()
+
+	ds.snapshotMu.Lock()
+	defer ds.snapshotMu.Unlock()
+	version := ds.podsVersion.Load()
+	if ds.snapshotVersion == version {
+		return ds.podsSnapshot
+	}
+
+	snapshot := []fwkdl.Endpoint{}
+	ds.pods.Range(func(_, v any) bool {
+		snapshot = append(snapshot, v.(fwkdl.Endpoint))
+		return true
+	})
+	ds.podsSnapshot = snapshot
+	ds.snapshotVersion = version
+	return snapshot
+}
+
+func (ds *datastore) PodUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod) error {
 	// Take a reference to pool under read lock to avoid racing with PoolSet().
 	// This is safe because PoolSet() replaces the entire pool struct rather than
 	// updating it in-place.
@@ -291,44 +385,53 @@ func (ds *datastore) PodUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
 	pool := ds.pool
 	ds.mu.RUnlock()
 
+	if pool == nil {
+		// Without the pool's target ports the pod cannot be mapped to endpoints; the resync
+		// triggered when the pool syncs picks the pod up.
+		log.FromContext(ctx).V(logutil.DEBUG).Info("Skipping pod upsert, InferencePool not synced", "name", pod.Name)
+		return nil
+	}
 	return ds.podUpdateOrAddIfNotExist(ctx, pod, pool)
 }
 
 // podUpdateOrAddIfNotExist is the lock-free inner implementation.
-// Callers must ensure pool is a consistent snapshot (either read under lock
+// Callers must ensure pool is a non-nil consistent snapshot (either read under lock
 // or already held, as in podResyncAll which runs under ds.mu.Lock via PoolSet).
-func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod, pool *datalayer.EndpointPool) bool {
+// It returns a joined error covering every endpoint of the pod whose registration was dropped.
+func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod, pool *datalayer.EndpointPool) error {
 	if pool == nil {
-		return true
+		return nil
 	}
 
 	labels := make(map[string]string, len(pod.GetLabels()))
 	maps.Copy(labels, pod.GetLabels())
 
-	modelServerMetricsPort := 0
-	if len(pool.TargetPorts) == 1 {
-		modelServerMetricsPort = int(ds.modelServerMetricsPort)
-	}
 	pods := []*fwkdl.EndpointMetadata{}
 	activePorts := extractActivePorts(pod, pool.TargetPorts)
-	for idx, port := range pool.TargetPorts {
+	ranksPerPort, startRank, err := ds.podRanks(pod, pool)
+	if err != nil {
+		// The pod's ranks cannot be addressed; drop all of its endpoints.
+		log.FromContext(ctx).Error(err, "Pod will not receive traffic", "pod", pod.Name, "namespace", pod.Namespace)
+		activePorts = sets.New[int]()
+	}
+	for portIdx, port := range pool.TargetPorts {
 		if !activePorts.Has(port) {
 			continue
 		}
-		metricsPort := modelServerMetricsPort
-		if metricsPort == 0 {
-			metricsPort = port
+		for _, idx := range rankIndexes(portIdx, ranksPerPort) {
+			meta := &fwkdl.EndpointMetadata{
+				ID:          createEndpointNamespacedName(pod, idx),
+				Name:        pod.Name,
+				Address:     pod.Status.PodIP,
+				NodeAddress: pod.Status.HostIP,
+				Port:        strconv.Itoa(port),
+				MetricsHost: net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(port)),
+				Labels:      labels,
+				RankIndex:   startRank + idx,
+			}
+			meta.RankByHeader = ranksPerPort > 1
+			pods = append(pods, meta)
 		}
-		pods = append(pods,
-			&fwkdl.EndpointMetadata{
-				NamespacedName: createEndpointNamespacedName(pod, idx),
-				PodName:        pod.Name,
-				Address:        pod.Status.PodIP,
-				Port:           strconv.Itoa(port),
-				MetricsHost:    net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(metricsPort)),
-				Labels:         labels,
-				RankIndex:      idx,
-			})
 	}
 
 	if len(pods) == 0 {
@@ -337,36 +440,52 @@ func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
 			"pod", pod.Name, "namespace", pod.Namespace, "targetPorts", pool.TargetPorts)
 	}
 
-	result := true
+	added := false
+	var errs []error
 	existingEpSet := sets.Set[types.NamespacedName]{}
 	for _, endpointMetadata := range pods {
-		existingEpSet.Insert(endpointMetadata.NamespacedName)
-		if ds.upsertEndpoint(ctx, endpointMetadata) {
-			result = false
+		existingEpSet.Insert(endpointMetadata.ID)
+		created, err := ds.upsertEndpoint(ctx, endpointMetadata)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if created {
+			added = true
+		}
+	}
+	logger := log.FromContext(ctx)
+	if len(errs) == 0 {
+		if added {
+			logger.V(logutil.DEFAULT).Info("Pod added", "name", pod.Name)
+		} else {
+			logger.V(logutil.DEFAULT).Info("Pod already exists", "name", pod.Name)
 		}
 	}
 
-	// remove endpoints that are no longer active in the pool
-	for idx, port := range pool.TargetPorts {
-		if activePorts.Has(port) {
+	// Remove the pod's endpoints that were not created above: inactive ports, and ranks
+	// beyond a lowered rank count. The names of a pod's endpoints are known, so this looks
+	// them up and does not scan the endpoints of the other pods.
+	for idx := range max(len(pool.TargetPorts), maxDataParallelSizeLocal) {
+		id := createEndpointNamespacedName(pod, idx)
+		if existingEpSet.Has(id) {
 			continue
 		}
-
-		namespacedName := createEndpointNamespacedName(pod, idx)
-		if ep, ok := ds.pods.Load(namespacedName); ok {
-			ds.pods.Delete(namespacedName)
+		if ep, ok := ds.pods.LoadAndDelete(id); ok {
+			ds.podsVersion.Add(1)
 			ds.epf.ReleaseEndpoint(ep.(fwkdl.Endpoint))
 		}
 	}
 
-	return result
+	return errors.Join(errs...)
 }
 
 func (ds *datastore) PodDelete(podName string) {
 	ds.pods.Range(func(k, v any) bool {
 		ep := v.(fwkdl.Endpoint)
-		if ep.GetMetadata().PodName == podName {
+		if ep.GetMetadata().Name == podName {
 			ds.pods.Delete(k)
+			ds.podsVersion.Add(1)
 			ds.epf.ReleaseEndpoint(ep)
 		}
 		return true
@@ -374,39 +493,52 @@ func (ds *datastore) PodDelete(podName string) {
 }
 
 func (ds *datastore) EndpointUpsert(ctx context.Context, meta *fwkdl.EndpointMetadata) {
-	ds.upsertEndpoint(ctx, meta)
+	if _, err := ds.upsertEndpoint(ctx, meta); err != nil {
+		log.FromContext(ctx).Error(err, "failed to register endpoint", "endpoint", meta.ID)
+	}
 }
 
 func (ds *datastore) EndpointDelete(id types.NamespacedName) {
 	if v, ok := ds.pods.LoadAndDelete(id); ok {
+		ds.podsVersion.Add(1)
 		ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
 	}
 }
 
 // upsertEndpoint stores or updates a single endpoint in the pods map.
-// Returns true if the endpoint was newly created, false if it already existed
-// or if NewEndpoint returned nil (duplicate-start race).
+// Returns true if the endpoint was newly created, false if it already existed.
 // Shared by EndpointUpsert and podUpdateOrAddIfNotExist.
-func (ds *datastore) upsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMetadata) bool {
-	existing, ok := ds.pods.Load(meta.NamespacedName)
-	if !ok {
+//
+// It returns an error wrapping errRegistrationDropped when the endpoint cannot be tracked:
+// NewEndpoint returns nil when a collector is still registered for this endpoint or the
+// collector failed to start. When a concurrent upsert has stored an entry for the key, this
+// call's metadata is applied through the update path; when no entry exists (the upsert
+// overlapped an in-flight delete that removed the entry before deregistering the collector,
+// or the collector failed to start), the endpoint is untracked and the caller must retry.
+func (ds *datastore) upsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMetadata) (bool, error) {
+	for {
+		if existing, ok := ds.pods.Load(meta.ID); ok {
+			ep := existing.(fwkdl.Endpoint)
+			if ep.GetMetadata().Equal(meta) {
+				return false, nil
+			}
+			ep.UpdateMetadata(meta)
+			ds.epf.UpdateEndpoint(ctx, ep)
+			return false, nil
+		}
 		ep := ds.epf.NewEndpoint(ds.parentCtx, meta)
 		if ep == nil {
-			// NewEndpoint returns nil when a collector is already running for this
-			// endpoint (duplicate reconcile race). The existing entry in ds.pods
-			// is still valid; skip re-registering it.
-			return false
+			if _, ok := ds.pods.Load(meta.ID); ok {
+				// A concurrent upsert won the registration; apply this call's metadata through
+				// the update path above.
+				continue
+			}
+			return false, fmt.Errorf("endpoint %s: %w", meta.ID, errRegistrationDropped)
 		}
-		ds.pods.Store(meta.NamespacedName, ep)
-		return true
+		ds.pods.Store(meta.ID, ep)
+		ds.podsVersion.Add(1)
+		return true, nil
 	}
-	ep := existing.(fwkdl.Endpoint)
-	if ep.GetMetadata().Equal(meta) {
-		return false
-	}
-	ep.UpdateMetadata(meta)
-	ds.epf.UpdateEndpoint(ctx, ep)
-	return false
 }
 
 func (ds *datastore) podResyncAll(ctx context.Context, reader client.Reader) error {
@@ -422,35 +554,41 @@ func (ds *datastore) podResyncAll(ctx context.Context, reader client.Reader) err
 	// Track active endpoints by their full name (including rank suffix).
 	// This ensures orphaned rank endpoints are removed when targetPorts shrinks.
 	activeEndpoints := sets.New[types.NamespacedName]()
+	var errs []error
 	for _, pod := range podList.Items {
 		if !podutil.IsPodReady(&pod) {
 			continue
 		}
-		namespacedName := types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}
 		// Calculate expected endpoint names based on current targetPorts.
-		for idx := range ds.pool.TargetPorts {
-			activeEndpoints.Insert(createEndpointNamespacedName(&pod, idx))
+		ranksPerPort, _, err := ds.podRanks(&pod, ds.pool)
+		if err != nil {
+			ranksPerPort = 1
 		}
-		if !ds.podUpdateOrAddIfNotExist(ctx, &pod, ds.pool) {
-			logger.V(logutil.DEFAULT).Info("Pod added", "name", namespacedName)
-		} else {
-			logger.V(logutil.DEFAULT).Info("Pod already exists", "name", namespacedName)
+		for portIdx := range ds.pool.TargetPorts {
+			for _, idx := range rankIndexes(portIdx, ranksPerPort) {
+				activeEndpoints.Insert(createEndpointNamespacedName(&pod, idx))
+			}
+		}
+		if err := ds.podUpdateOrAddIfNotExist(ctx, &pod, ds.pool); err != nil {
+			// Propagate so PoolSet fails; needsResync makes the retried PoolSet resync again.
+			errs = append(errs, err)
 		}
 	}
 
 	// Remove endpoints that don't belong to the pool, are not ready, or are orphaned ranks.
 	ds.pods.Range(func(k, v any) bool {
 		ep := v.(fwkdl.Endpoint)
-		endpointName := ep.GetMetadata().NamespacedName
+		endpointName := ep.GetMetadata().ID
 		if !activeEndpoints.Has(endpointName) {
 			logger.V(logutil.VERBOSE).Info("Removing endpoint", "endpoint", endpointName)
 			ds.pods.Delete(k)
+			ds.podsVersion.Add(1)
 			ds.epf.ReleaseEndpoint(ep)
 		}
 		return true
 	})
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // extractActivePorts extracts the active ports from a pod's annotations.
@@ -459,10 +597,7 @@ func extractActivePorts(pod *corev1.Pod, targetPorts []int) sets.Set[int] {
 	annotations := pod.GetAnnotations()
 	portsAnnotation, ok := annotations[activePortsAnnotation]
 	if !ok {
-		portsAnnotation, ok = annotations[legacyGAIEActivePortsAnnotation]
-		if !ok {
-			return allPorts
-		}
+		return allPorts
 	}
 
 	activePorts := sets.New[int]()
@@ -475,6 +610,39 @@ func extractActivePorts(pod *corev1.Pod, targetPorts []int) sets.Set[int] {
 		}
 	}
 	return activePorts
+}
+
+// podRanks returns the number of data-parallel ranks the pod serves behind its target port,
+// from dataParallelSizeLocalAnnotation, and the global data-parallel rank of its first rank.
+// A pod without the annotation has one rank starting at 0.
+func (ds *datastore) podRanks(pod *corev1.Pod, pool *datalayer.EndpointPool) (ranksPerPort, startRank int, err error) {
+	value, ok := pod.GetAnnotations()[dataParallelSizeLocalAnnotation]
+	if !ok {
+		return 1, 0, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || n < 1 || n > maxDataParallelSizeLocal {
+		return 0, 0, fmt.Errorf("pod annotation %q is %q, not an integer from 1 to %d",
+			dataParallelSizeLocalAnnotation, value, maxDataParallelSizeLocal)
+	}
+	if n > 1 && len(pool.TargetPorts) != 1 {
+		return 0, 0, fmt.Errorf("pod serves %d data-parallel ranks per port, which requires exactly one target port, got %d",
+			n, len(pool.TargetPorts))
+	}
+	if n == 1 {
+		return 1, 0, nil
+	}
+	startRank, err = ds.dataParallelStartRank(pod, n)
+	return n, startRank, err
+}
+
+// rankIndexes returns the RankIndex values of the endpoints served on the target port at portIdx.
+func rankIndexes(portIdx, ranksPerPort int) []int {
+	idxs := make([]int, ranksPerPort)
+	for rank := range idxs {
+		idxs[rank] = portIdx*ranksPerPort + rank
+	}
+	return idxs
 }
 
 // createEndpointNamespacedName creates a namespaced name for an endpoint based on pod and rank index.
