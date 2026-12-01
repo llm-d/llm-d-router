@@ -18,6 +18,7 @@ package spacesaving
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -94,6 +95,8 @@ func TestNew_InvalidConfig(t *testing.T) {
 		{"slice_over_window", Config{Window: time.Second, Slice: 2 * time.Second, Slots: 2}},
 		{"window_not_slice_multiple", Config{Window: 10 * time.Second, Slice: 3 * time.Second, Slots: 2}},
 		{"single_slice", Config{Window: time.Second, Slice: time.Second, Slots: 2}},
+		{"slice_count_over_max", Config{Window: (MaxSlices + 1) * time.Second, Slice: time.Second, Slots: 2}},
+		{"extreme_slice_count", Config{Window: math.MaxInt64, Slice: time.Nanosecond, Slots: 2}},
 		{"zero_slots", Config{Window: time.Minute, Slice: time.Second, Slots: 0}},
 	}
 	for _, tt := range tests {
@@ -102,6 +105,11 @@ func TestNew_InvalidConfig(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
+}
+
+func TestNew_MaxSlices(t *testing.T) {
+	w := newWindow(t, Config{Window: MaxSlices * time.Second, Slice: time.Second, Slots: 1})
+	assert.Len(t, w.ring, MaxSlices)
 }
 
 func TestAdd_ExactBelowCapacity(t *testing.T) {
@@ -118,7 +126,7 @@ func TestAdd_ExactBelowCapacity(t *testing.T) {
 
 	snap := w.Snapshot(testOrigin.Add(2*time.Second+50*time.Millisecond), -1)
 	assert.Zero(t, snap.Evictions)
-	assert.Equal(t, len(want), snap.Tracked)
+	assert.Len(t, snap.Entries, len(want))
 	assert.Equal(t, int64(33+63+93), snap.Total)
 	for _, e := range snap.Entries {
 		assert.Equal(t, want[e.ID], e.Weight, "weight of %q", e.ID)
@@ -135,7 +143,6 @@ func TestAdd_IgnoresNonPositiveWeight(t *testing.T) {
 
 	snap := w.Snapshot(testOrigin, -1)
 	assert.Zero(t, snap.Total)
-	assert.Zero(t, snap.Tracked)
 	assert.Empty(t, snap.Entries)
 	checkInvariants(t, w)
 }
@@ -201,14 +208,13 @@ func TestRotation(t *testing.T) {
 	atTen := testOrigin.Add(10 * time.Second)
 	snap := w.Snapshot(atTen, -1)
 	assert.Zero(t, snap.Total)
-	assert.Zero(t, snap.Tracked)
 	assert.Empty(t, snap.Entries)
 
 	w.Add(atTen, "d", 8)
 	// A read at a time before the current epoch does not rewind the ring.
 	snap = w.Snapshot(testOrigin.Add(9*time.Second), -1)
 	assert.Equal(t, int64(8), snap.Total)
-	assert.Equal(t, 1, snap.Tracked)
+	assert.Len(t, snap.Entries, 1)
 	checkInvariants(t, w)
 }
 
@@ -230,13 +236,49 @@ func TestSnapshot_OrderAndLimit(t *testing.T) {
 	snap = w.Snapshot(testOrigin, 0)
 	assert.Empty(t, snap.Entries)
 	assert.Equal(t, int64(25), snap.Total)
-	assert.Equal(t, 5, snap.Tracked)
 
 	snap = w.Snapshot(testOrigin, 2)
 	assert.Equal(t, []Entry{{ID: "z", Weight: 9}, {ID: "v", Weight: 5}}, snap.Entries)
 
 	snap = w.Snapshot(testOrigin, 100)
 	assert.Len(t, snap.Entries, 5)
+}
+
+func TestAtLeast(t *testing.T) {
+	w := newWindow(t, Config{Window: 3 * time.Second, Slice: time.Second, Slots: 2})
+	w.Add(testOrigin, "a", 10)
+	w.Add(testOrigin, "b", 5)
+	// c takes over b's slot: Weight 12, Error 5, so its lower bound is 7.
+	w.Add(testOrigin, "c", 7)
+
+	tests := []struct {
+		name          string
+		minLowerBound int64
+		want          []Entry
+	}{
+		{
+			name:          "boundary_lower_bound_included",
+			minLowerBound: 7,
+			want:          []Entry{{ID: "a", Weight: 10}, {ID: "c", Weight: 12, Error: 5}},
+		},
+		{
+			name:          "weight_above_but_lower_bound_below_excluded",
+			minLowerBound: 10,
+			want:          []Entry{{ID: "a", Weight: 10}},
+		},
+		{
+			name:          "none",
+			minLowerBound: 11,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := w.AtLeast(testOrigin, tt.minLowerBound)
+			assert.ElementsMatch(t, tt.want, snap.Entries)
+			assert.Equal(t, int64(22), snap.Total)
+			assert.Equal(t, uint64(1), snap.Evictions)
+		})
+	}
 }
 
 func TestLookup(t *testing.T) {
@@ -338,7 +380,9 @@ func TestConcurrentAddAndSnapshot(t *testing.T) {
 		perWriter = 1000
 	)
 	w := newWindow(t, Config{Window: time.Minute, Slice: time.Second, Slots: 64})
-	now := testOrigin
+	// Each writer crosses a slice boundary halfway, so rotation interleaves with adds and reads.
+	// Both slices stay inside the window, so every weight remains counted.
+	before, after := testOrigin, testOrigin.Add(time.Second)
 
 	var want int64
 	var wg sync.WaitGroup
@@ -348,6 +392,10 @@ func TestConcurrentAddAndSnapshot(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range perWriter {
+				now := before
+				if i >= perWriter/2 {
+					now = after
+				}
 				w.Add(now, fmt.Sprintf("w%d-%d", g, i), int64(100+g))
 			}
 		}()
@@ -358,12 +406,17 @@ func TestConcurrentAddAndSnapshot(t *testing.T) {
 	reader.Add(1)
 	go func() {
 		defer reader.Done()
-		for {
+		for i := 0; ; i++ {
 			select {
 			case <-done:
 				return
 			default:
+				now := before
+				if i%2 == 1 {
+					now = after
+				}
 				w.Snapshot(now, 10)
+				w.AtLeast(now, 100)
 				w.Lookup(now, "w0-0")
 			}
 		}
@@ -373,8 +426,9 @@ func TestConcurrentAddAndSnapshot(t *testing.T) {
 	close(done)
 	reader.Wait()
 
-	snap := w.Snapshot(now, -1)
+	snap := w.Snapshot(after, -1)
 	assert.Equal(t, want, snap.Total)
+	checkInvariants(t, w)
 }
 
 func TestSnapshot_EmptyWindow(t *testing.T) {
@@ -383,7 +437,6 @@ func TestSnapshot_EmptyWindow(t *testing.T) {
 	snap := w.Snapshot(testOrigin, -1)
 	assert.Empty(t, snap.Entries)
 	assert.Zero(t, snap.Total)
-	assert.Zero(t, snap.Tracked)
 
 	snap = w.Snapshot(testOrigin, 5)
 	assert.Empty(t, snap.Entries)

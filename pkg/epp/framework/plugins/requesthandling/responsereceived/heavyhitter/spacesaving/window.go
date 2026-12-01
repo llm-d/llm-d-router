@@ -22,16 +22,20 @@ package spacesaving
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
+// MaxSlices bounds the slice count Window/Slice, so the ring allocation stays bounded.
+const MaxSlices = 3600
+
 // Config sets the window geometry. Window must be an exact multiple of Slice; the slice count
-// is Window/Slice, and the retained span is between Window-Slice and Window. Slots is the
-// Space-Saving summary size per slice: a key whose weight in a slice exceeds that slice's
-// total divided by Slots is guaranteed a slot there.
+// is Window/Slice, between 2 and MaxSlices, and the retained span is between Window-Slice and
+// Window. Slots is the Space-Saving summary size per slice: a key whose weight in a slice
+// exceeds that slice's total divided by Slots is guaranteed a slot there.
 type Config struct {
 	Window time.Duration
 	Slice  time.Duration
@@ -49,14 +53,12 @@ type Entry struct {
 	Error  int64
 }
 
-// Snapshot is a point-in-time read of the window. Entries holds at most the requested number of
-// heaviest keys, heaviest first with ties by ID ascending. Total is the exact windowed weight of
-// all keys, Tracked the number of keys in the merged view, and Evictions the cumulative slot
+// Snapshot is a point-in-time read of the window. The method that returns it selects and orders
+// Entries. Total is the exact windowed weight of all keys, and Evictions the cumulative slot
 // takeovers since construction.
 type Snapshot struct {
 	Entries   []Entry
 	Total     int64
-	Tracked   int
 	Evictions uint64
 }
 
@@ -110,9 +112,9 @@ func New(cfg Config, origin time.Time) (*Window, error) {
 	case cfg.Slots < 1:
 		return nil, fmt.Errorf("slots must be >= 1, got %d", cfg.Slots)
 	}
-	n := int(cfg.Window / cfg.Slice)
-	if n < 2 {
-		return nil, fmt.Errorf("window %v over slice %v yields %d slices, need at least 2", cfg.Window, cfg.Slice, n)
+	n := cfg.Window / cfg.Slice
+	if n < 2 || n > MaxSlices {
+		return nil, fmt.Errorf("window %v over slice %v yields %d slices, need 2 to %d", cfg.Window, cfg.Slice, n, MaxSlices)
 	}
 	ring := make([]slice, n)
 	for i := range ring {
@@ -182,24 +184,55 @@ func (w *Window) Lookup(now time.Time, id string) (Entry, bool) {
 	return Entry{ID: me.id, Weight: me.weight, Error: me.err}, true
 }
 
-// Snapshot returns the window's state at now. k selects the heaviest entries to return: k < 0
-// returns all, k == 0 returns none, and the totals are reported for every k.
+// Snapshot returns the window's state at now with its k heaviest entries, heaviest first with
+// ties by ID ascending: k < 0 returns all, k == 0 returns none, and the totals are reported for
+// every k. The entries are sorted after the lock is released.
 func (w *Window) Snapshot(now time.Time, k int) Snapshot {
+	w.mu.Lock()
+	w.advance(now)
+	snap := Snapshot{Total: w.total, Evictions: w.evictions}
+	switch {
+	case k < 0:
+		snap.Entries = w.entriesAtLeast(math.MinInt64)
+	case k > 0:
+		snap.Entries = w.topEntries(k)
+	}
+	w.mu.Unlock()
+
+	slices.SortFunc(snap.Entries, func(a, b Entry) int {
+		if a.Weight != b.Weight {
+			return cmp.Compare(b.Weight, a.Weight) // heaviest first
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return snap
+}
+
+// AtLeast returns the window's state at now with every entry whose lower bound Weight - Error
+// is at least minLowerBound, in no particular order. The lock is held for one scan of the
+// merged view, and the entries are not sorted.
+func (w *Window) AtLeast(now time.Time, minLowerBound int64) Snapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.advance(now)
+	return Snapshot{Entries: w.entriesAtLeast(minLowerBound), Total: w.total, Evictions: w.evictions}
+}
 
-	snap := Snapshot{Total: w.total, Tracked: len(w.merged), Evictions: w.evictions}
-	if k <= 0 || len(w.merged) == 0 {
-		if k < 0 {
-			snap.Entries = w.sortEntries(nil)
+// entriesAtLeast copies the merged entries whose lower bound is at least minLowerBound. The
+// caller holds the lock.
+func (w *Window) entriesAtLeast(minLowerBound int64) []Entry {
+	var entries []Entry
+	for _, me := range w.merged {
+		if me.weight-me.err >= minLowerBound {
+			entries = append(entries, Entry{ID: me.id, Weight: me.weight, Error: me.err})
 		}
-		return snap
 	}
-	if k > len(w.merged) {
-		k = len(w.merged)
-	}
+	return entries
+}
 
+// topEntries selects the k heaviest merged entries, unsorted. The caller holds the lock.
+func (w *Window) topEntries(k int) []Entry {
+	k = min(k, len(w.merged))
 	// Bounded min-heap whose root is the lowest-ranked kept entry: the lowest weight, and
 	// among equal weights the highest ID. A candidate replaces the root only when it ranks
 	// higher, so the kept set is the k heaviest.
@@ -216,24 +249,7 @@ func (w *Window) Snapshot(now time.Time, k int) Snapshot {
 			siftLowestDown(top, 0)
 		}
 	}
-	snap.Entries = w.sortEntries(top)
-	return snap
-}
-
-func (w *Window) sortEntries(entries []Entry) []Entry {
-	if entries == nil {
-		entries = make([]Entry, 0, len(w.merged))
-		for _, me := range w.merged {
-			entries = append(entries, Entry{ID: me.id, Weight: me.weight, Error: me.err})
-		}
-	}
-	slices.SortFunc(entries, func(a, b Entry) int {
-		if a.Weight != b.Weight {
-			return cmp.Compare(b.Weight, a.Weight) // heaviest first
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-	return entries
+	return top
 }
 
 // advance rotates the ring to the epoch of now. Slices older than the window are expired
