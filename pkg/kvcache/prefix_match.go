@@ -17,8 +17,10 @@ limitations under the License.
 package kvcache
 
 import (
+	"cmp"
 	"context"
 	"math"
+	"slices"
 	"sync"
 
 	"go.opentelemetry.io/otel/codes"
@@ -153,10 +155,18 @@ func matchWalk(ctx context.Context, walker kvblock.KeyWalker, keys []kvblock.Blo
 // matchLookup feeds the accumulator from a materialized Lookup result, for
 // backends without the walk capability. Lookup returns nothing past the
 // first key the index lacks, so beyond that key only hints extend a chain.
+//
+// A filtered Lookup also ends at a key that only excluded pods hold, which a
+// hint may cover. With hints the lookup is therefore unfiltered, and the
+// accumulator applies the filter.
 func matchLookup(ctx context.Context, index kvblock.Index, keys []kvblock.BlockHash,
 	ts tierScoring, filter sets.Set[string], hints map[string]int,
 ) (map[string]PodMatch, error) {
-	keyToPods, err := index.Lookup(ctx, keys, filter)
+	lookupFilter := filter
+	if len(hints) > 0 {
+		lookupFilter = nil
+	}
+	keyToPods, err := index.Lookup(ctx, keys, lookupFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -388,12 +398,15 @@ type prefixAccumulator struct {
 
 	// hints maps a pod passing filter to the number of leading keys a
 	// speculative hint covers for it, and hintReach is the longest of them.
-	// hintSlots ties each hinted pod to its slot from the first key on;
-	// unbound counts those no entry has tied to a pod ordinal yet. pos is the
-	// position of the next key, pending runs included.
+	// hintSlots ties each hinted pod to its slot from the first key on, in
+	// order of hint length, and hintLive is the first of them whose hint may
+	// reach pos, so a key costs only the hints that cover it. unbound counts
+	// the slots no entry has tied to a pod ordinal yet. pos is the position
+	// of the next key, pending runs included.
 	hints     map[string]int
 	hintReach int
 	hintSlots []hintSlot
+	hintLive  int
 	unbound   int
 	pos       int
 
@@ -421,7 +434,7 @@ var accumulatorPool = sync.Pool{New: func() any { return &prefixAccumulator{} }}
 func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[string]int) *prefixAccumulator {
 	a, _ := accumulatorPool.Get().(*prefixAccumulator)
 	a.weights, a.tailOnly, a.filter = ts.weights, ts.tailOnly, filter
-	a.hints, a.hintReach, a.unbound, a.pos = hints, 0, 0, 0
+	a.hints, a.hintReach, a.hintLive, a.unbound, a.pos = hints, 0, 0, 0, 0
 	for _, length := range hints {
 		a.hintReach = max(a.hintReach, length)
 	}
@@ -591,9 +604,12 @@ func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint3
 // slot its entries created, or to a new one.
 func (a *prefixAccumulator) foldHints() {
 	if a.first {
+		// Hinted pods are distinct, so only the slots entries created can
+		// already belong to one.
+		fromEntries := len(a.slots)
 		for pod, length := range a.hints {
 			h := hintSlot{slot: -1, length: length, bound: true}
-			for i := range a.slots {
+			for i := range a.slots[:fromEntries] {
 				if a.slots[i].pod == pod {
 					h.slot = int32(i) //#nosec G115 -- newSlot keeps slot indexes within int32
 					break
@@ -605,11 +621,13 @@ func (a *prefixAccumulator) foldHints() {
 			}
 			a.hintSlots = append(a.hintSlots, h)
 		}
+		slices.SortFunc(a.hintSlots, func(x, y hintSlot) int { return cmp.Compare(x.length, y.length) })
 	}
-	for i := range a.hintSlots {
-		if h := &a.hintSlots[i]; h.length > a.pos {
-			a.fold(&a.slots[h.slot], SpeculativeTier, speculativeTierOrdinal)
-		}
+	for a.hintLive < len(a.hintSlots) && a.hintSlots[a.hintLive].length <= a.pos {
+		a.hintLive++
+	}
+	for i := a.hintLive; i < len(a.hintSlots); i++ {
+		a.fold(&a.slots[a.hintSlots[i].slot], SpeculativeTier, speculativeTierOrdinal)
 	}
 }
 
@@ -640,12 +658,10 @@ func (a *prefixAccumulator) hinted(pos int) bool {
 // one. Such a key cannot join a run: its pod's entries differ from the
 // previous key's by the speculative one.
 func (a *prefixAccumulator) hintEnds() bool {
-	for i := range a.hintSlots {
-		if a.hintSlots[i].length == a.pos {
-			return true
-		}
+	for a.hintLive < len(a.hintSlots) && a.hintSlots[a.hintLive].length < a.pos {
+		a.hintLive++
 	}
-	return false
+	return a.hintLive < len(a.hintSlots) && a.hintSlots[a.hintLive].length == a.pos
 }
 
 // repeat defers the next key's increments: it holds the previous key's

@@ -124,6 +124,39 @@ func BenchmarkMatchBlockKeysSpeculativeHint(b *testing.B) {
 	}
 }
 
+// BenchmarkMatchBlockKeysSharedPrefixHints measures the matcher when traffic
+// shares its first blocks, such as a chat template: every pod routed to within
+// the TTL is hinted for those blocks of every prompt. The long=1 case adds one
+// pod hinted for the whole prompt.
+func BenchmarkMatchBlockKeysSharedPrefixHints(b *testing.B) {
+	const confirmedPods, hintedPods, sharedBlocks = 8, 128, 2
+	for _, long := range []int{0, 1} {
+		b.Run(fmt.Sprintf("keys=3750/pods=%d/hinted=%d/long=%d", confirmedPods, hintedPods, long), func(b *testing.B) {
+			idx, keys := benchIndex(b, confirmedPods)
+			indexer := benchMatcher(b, idx)
+			hints := kvcache.NewSpeculativeIndex(time.Hour)
+			for p := range hintedPods {
+				hints.Add(keys[:sharedBlocks], fmt.Sprintf("10.9.0.%d:8000", p))
+			}
+			if long > 0 {
+				hints.Add(keys, "10.9.1.0:8000")
+			}
+			indexer.SetSpeculativeIndex(hints)
+			ctx := benchContext()
+			b.ReportAllocs()
+			for b.Loop() {
+				matches, err := indexer.MatchBlockKeys(ctx, keys, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(matches) != confirmedPods+hintedPods+long {
+					b.Fatalf("matched %d pods, want %d", len(matches), confirmedPods+hintedPods+long)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkMatchBlockKeysMaterialized measures the fallback for backends
 // without the walk capability: Lookup plus the same accumulator.
 func BenchmarkMatchBlockKeysMaterialized(b *testing.B) {

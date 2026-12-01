@@ -245,6 +245,19 @@ func TestMatchBlockKeysSpeculativeHints(t *testing.T) {
 			},
 		},
 		{
+			name:     "a hint carries a filtered chain over a key only excluded pods hold",
+			backends: kvcache.DefaultKVCacheBackendConfig(),
+			index: map[kvblock.BlockHash][]kvblock.PodEntry{
+				10: {gpu(podA)}, 20: {gpu(podB)}, 30: {gpu(podA)}, 40: {gpu(podA)},
+			},
+			hints:  map[string]int{podA: 2},
+			filter: sets.New(podA),
+			want: map[string]kvcache.PodMatch{
+				podA: {WeightedScore: 4, MatchedBlocks: 4, ConfirmedBlocks: 1,
+					BlocksByTier: map[string]int{"gpu": 1, kvcache.SpeculativeTier: 2}},
+			},
+		},
+		{
 			name:     "the pod filter drops a hinted pod",
 			backends: kvcache.DefaultKVCacheBackendConfig(),
 			index:    map[kvblock.BlockHash][]kvblock.PodEntry{10: {gpu(podB)}},
@@ -323,7 +336,8 @@ func TestMatchBlockKeysHintAtFullKey(t *testing.T) {
 // several tiers or ranks at a key.
 //
 // The materializing feeder is compared on the entries Lookup returns for the
-// confirmed fixture, since Lookup stops at the first key the index lacks.
+// confirmed fixture, since Lookup stops at the first key the index lacks. The
+// lookup is unfiltered when a hint passes the filter, as in the matcher.
 func TestSpeculativeHintsMatchIndexRows(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	tiers := []string{"gpu", "cpu", "storage", "disk"}
@@ -418,7 +432,14 @@ func TestSpeculativeHintsMatchIndexRows(t *testing.T) {
 				require.NoError(t, err)
 				assertPodMatches(t, matchRows(confirmed), got)
 
-				looked, err := idx.Lookup(ctx, keys, filter)
+				lookupFilter := filter
+				for p := range hints {
+					if filter.Len() == 0 || filter.Has(p) {
+						lookupFilter = nil
+						break
+					}
+				}
+				looked, err := idx.Lookup(ctx, keys, lookupFilter)
 				require.NoError(t, err)
 				got, err = materialized.MatchBlockKeys(ctx, keys, filter)
 				require.NoError(t, err)
