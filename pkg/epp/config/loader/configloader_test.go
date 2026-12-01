@@ -551,9 +551,10 @@ func TestPluginsWithDependencies(t *testing.T) {
 	registerTestPlugins(t)
 
 	tests := []struct {
-		name       string
-		configText string
-		wantErr    bool
+		name        string
+		configText  string
+		wantErr     bool
+		errContains string
 	}{
 		{
 			name:       "pluginsInOrder",
@@ -576,9 +577,10 @@ func TestPluginsWithDependencies(t *testing.T) {
 			configText: cacheAwareAdmitterBeforeDetectorText,
 		},
 		{
-			name:       "cacheAwareAdmitterRefsMissingDetector",
-			configText: cacheAwareAdmitterMissingDetectorText,
-			wantErr:    true,
+			name:        "cacheAwareAdmitterRefsMissingDetector",
+			configText:  cacheAwareAdmitterMissingDetectorText,
+			wantErr:     true,
+			errContains: "nowhere",
 		},
 		{
 			name:       "pluginsRefedByPointer",
@@ -604,6 +606,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			if err != nil {
 				// If we expected failure (and it failed early in Phase 1), success.
 				if tc.wantErr {
+					if tc.errContains != "" {
+						require.ErrorContains(t, err, tc.errContains)
+					}
 					return
 				}
 				require.NoError(t, err, "Setup: LoadRawConfig failed")
@@ -614,6 +619,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			err = instantiatePlugins(rawConfig.Plugins, handle, logger)
 			if tc.wantErr {
 				require.Error(t, err, "Expected instantiatePlugins to fail")
+				if tc.errContains != "" {
+					require.ErrorContains(t, err, tc.errContains)
+				}
 				return
 			}
 			require.NoError(t, err, "Expected instantiatePlugins to succeed")

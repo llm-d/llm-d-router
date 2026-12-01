@@ -19,7 +19,7 @@ A denial uses flow control's saturation status, HTTP `shedStatusCode` (429 by de
 
 The decision is stateless: it depends only on `S` and the request's hit ratios at that moment. There is no hysteresis; the threshold is a plain comparison, so the plugin never rejects while `S` is below `T`, and nothing is lost on an EPP restart.
 
-`S` is evaluated the way flow control evaluates it: per pipeline stage by the `llm-d.ai/role` label (prefill, decode; interleaved endpoints count in both), taking the maximum, so an idle decode tier cannot hide a saturated prefill tier. Endpoints without a role label are decode, so a monolithic pool is one stage. One difference remains: the admitter sees the candidate endpoints after screeners, flow control the pool before them. With screeners configured the two can differ, and `T` should be read against this plugin's `..._saturation` gauge rather than flow control's.
+`S` is evaluated the way flow control evaluates it: per pipeline stage by the `llm-d.ai/role` label (prefill, decode; interleaved endpoints count in both), taking the maximum, so an idle decode tier cannot hide a saturated prefill tier. Endpoints without a role label are decode, so a monolithic pool is one stage. One difference remains: the admitter sees the candidate endpoints after screeners, flow control the pool before them. With screeners configured the two can differ, and `T` should be read against this plugin's `..._saturation` gauge rather than flow control's. A nil request and an empty candidate list do not update that gauge, and an empty list does not call the detector.
 
 ## Placement
 
@@ -37,7 +37,7 @@ Below `T` the admitter changes nothing.
 | `minUncachedTokens` | `0` | Cost floor: a request that adds fewer uncached tokens than this on its cheapest endpoint is never shed, because its prefill is too small to matter for the TTFT or ITL of other requests. A fraction of the model server's prefill chunk (for example a quarter of `max_num_batched_tokens`) is a reasonable value. `0` disables. When set, `UncachedRequestTokens` becomes a required attribute; an endpoint without it is ignored, and a request with the count unknown on every endpoint is not exempted. A value larger than any prompt (for example `1000000000`) exempts everything and so acts as a kill switch without removing the plugin. |
 | `shedStatusCode` | `429` | `429` or `503`. |
 | `prefixMatchInfoProducerName` | approx producer | Producer of `PrefixCacheMatchInfo`. |
-| `inFlightLoadProducerName` | in-flight load producer | Producer of `InFlightLoad` and `UncachedRequestTokens`. Must match the detector's producer. |
+| `inFlightLoadProducerName` | in-flight load producer | Producer of `UncachedRequestTokens` when `minUncachedTokens` is set. The admitter also declares every key the referenced detector consumes, including `InFlightLoad` and `DeferredQueueSize`, under the producer name that detector uses. A `max-saturation-detector` contributes its children's keys. |
 
 ## Example
 
@@ -79,8 +79,8 @@ Admitters are not listed in a scheduling profile; declaring the plugin is enough
 
 | Metric | Labels | Description |
 | --- | --- | --- |
-| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. Priority `>= 0` and a nil request return before a decision is recorded. `not_applicable` is the empty-pool branch; the Director rejects an empty pool before admitters run, so it should stay at zero. |
-| `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call, including priority `>= 0`. A nil request does not update it. |
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. Priority `>= 0` and a nil request return before a decision is recorded. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
 
 ## Relation to `failOpen: false` and to flow control
 

@@ -54,9 +54,9 @@ type Config struct {
 	// Empty uses the approximate prefix cache producer.
 	PrefixMatchInfoProducerName string `json:"prefixMatchInfoProducerName,omitempty"`
 
-	// InFlightLoadProducerName selects the producer of InFlightLoad and
-	// UncachedRequestTokens. It must match the detector's producer. Empty uses
-	// the in-flight load producer.
+	// InFlightLoadProducerName selects the producer of UncachedRequestTokens when
+	// minUncachedTokens is set. Empty uses the in-flight load producer. The
+	// detector's own keys are declared from the detector, under its producer name.
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 }
 

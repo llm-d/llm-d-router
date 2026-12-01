@@ -90,8 +90,8 @@ func recordDecision(pluginName, outcome string) {
 	decisions.WithLabelValues(pluginName, outcome).Inc()
 }
 
-func recordSaturation(pluginName string, saturation float64) {
-	observedSaturation.WithLabelValues(pluginName).Set(saturation)
+func (p *Plugin) recordSaturation(saturation float64) {
+	p.saturationGauge.Set(saturation)
 }
 
 // resetMetrics clears the collectors between tests.

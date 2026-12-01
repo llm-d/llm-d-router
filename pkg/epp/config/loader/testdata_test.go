@@ -155,6 +155,8 @@ plugins:
   type: prefix-cache-aware-admitter
   parameters:
     saturationDetectorRef: nowhere
+    shedThreshold: 0.8
+    minHitRatio: 0.6
 `
 
 // maxSaturationDetectorStageScopedText represents a valid config with a composite saturation

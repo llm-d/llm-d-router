@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -71,8 +72,8 @@ type Plugin struct {
 	errorCode                    string
 	detector                     flowcontrol.SaturationDetector
 	prefixMatchDataKey           fwkplugin.DataKey
-	inFlightLoadDataKey          fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
+	saturationGauge              prometheus.Gauge
 }
 
 // Factory builds the admitter. The referenced detector must already be
@@ -119,8 +120,8 @@ func New(name string, config Config, det flowcontrol.SaturationDetector) (*Plugi
 		errorCode:                    code,
 		detector:                     det,
 		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
-		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		saturationGauge:              observedSaturation.WithLabelValues(name),
 	}, nil
 }
 
@@ -129,22 +130,62 @@ func (p *Plugin) TypedName() fwkplugin.TypedName {
 }
 
 // Consumes declares the endpoint attributes the admitter and its detector read.
-// UncachedRequestTokens is required only when the small-request exemption is
-// on; a missing value never exempts a request (see smallestUncached).
+// Admit runs on endpoints scoped to this declaration, and the detector reads
+// those same endpoints, so a key the detector consumes has to be declared here
+// or the scope rejects the read. UncachedRequestTokens is required only when
+// the small-request exemption is on; a missing value never exempts a request
+// (see smallestUncached).
 func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 	deps := fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			p.prefixMatchDataKey:  attrprefix.PrefixCacheMatchInfo{},
-			p.inFlightLoadDataKey: attrconcurrency.InFlightLoad{},
+			p.prefixMatchDataKey: attrprefix.PrefixCacheMatchInfo{},
 		},
 		Optional: map[fwkplugin.DataKey]any{},
 	}
 	if p.config.MinUncachedTokens > 0 {
 		deps.Required[p.uncachedRequestTokensDataKey] = attrconcurrency.UncachedRequestTokens{}
-	} else {
-		deps.Optional[p.uncachedRequestTokensDataKey] = attrconcurrency.UncachedRequestTokens{}
 	}
+	mergeDetectorDeps(&deps, p.detector, map[flowcontrol.SaturationDetector]struct{}{})
 	return deps
+}
+
+// childDetectors is implemented by a composite saturation detector that does not
+// itself implement ConsumerPlugin. The children carry the data keys.
+type childDetectors interface {
+	ChildDetectors() []flowcontrol.SaturationDetector
+}
+
+// mergeDetectorDeps copies a detector's Consumes declarations into deps. A key
+// the detector requires is required here, and is removed from Optional when the
+// admitter had put it there. Children of a composite are visited first.
+func mergeDetectorDeps(deps *fwkplugin.DataDependencies, det flowcontrol.SaturationDetector, seen map[flowcontrol.SaturationDetector]struct{}) {
+	if det == nil {
+		return
+	}
+	if _, ok := seen[det]; ok {
+		return
+	}
+	seen[det] = struct{}{}
+	if src, ok := det.(childDetectors); ok {
+		for _, child := range src.ChildDetectors() {
+			mergeDetectorDeps(deps, child, seen)
+		}
+	}
+	consumer, ok := det.(fwkplugin.ConsumerPlugin)
+	if !ok {
+		return
+	}
+	child := consumer.Consumes()
+	for key, value := range child.Required {
+		deps.Required[key] = value
+		delete(deps.Optional, key)
+	}
+	for key, value := range child.Optional {
+		if _, required := deps.Required[key]; required {
+			continue
+		}
+		deps.Optional[key] = value
+	}
 }
 
 // shedMessage is the response body of a shed. It is deliberately the generic
@@ -155,7 +196,10 @@ const shedMessage = "pool saturated, request rejected"
 // errcommon.Error carrying the configured status code and the
 // rejected-saturated reason header to deny. See the package documentation.
 //
-// A nil request is admitted without reading saturation. Any other request
+// A nil request is admitted without reading saturation. An empty candidate
+// list is too: the detectors report 1.0 for no endpoints and publish series
+// with an empty stage, which flow control deletes after a real sample. A
+// sheddable request on that list records not_applicable. Any other request
 // updates the saturation gauge. Priority >= 0 is then admitted. That is the
 // same sheddable split the other admitters use: only priority < 0 can be shed.
 // The prefix match and the uncached token count are read from the endpoints.
@@ -163,15 +207,17 @@ func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, 
 	if request == nil {
 		return nil
 	}
+	if len(endpoints) == 0 {
+		if request.Objectives.Priority < 0 {
+			recordDecision(p.typedName.Name, outcomeNotApplicable)
+		}
+		return nil
+	}
 
 	logger := log.FromContext(ctx).V(logutil.DEBUG)
 	saturation := p.poolSaturation(ctx, endpoints)
-	recordSaturation(p.typedName.Name, saturation)
+	p.recordSaturation(saturation)
 	if request.Objectives.Priority >= 0 {
-		return nil
-	}
-	if len(endpoints) == 0 {
-		recordDecision(p.typedName.Name, outcomeNotApplicable)
 		return nil
 	}
 	if saturation < p.config.ShedThreshold {
@@ -341,21 +387,28 @@ func (p *Plugin) poolSaturation(ctx context.Context, endpoints []fwksched.Endpoi
 // Encode-only and unrecognised roles receive no prefill or decode traffic and
 // are left out so they do not dilute either stage.
 func partitionByStage(endpoints []fwksched.Endpoint) (prefill, decode, interleaved []fwkdl.Endpoint) {
-	for _, ep := range endpoints {
+	n := len(endpoints)
+	wrappers := make([]poolEndpoint, n)
+	prefill = make([]fwkdl.Endpoint, 0, n)
+	decode = make([]fwkdl.Endpoint, 0, n)
+	interleaved = make([]fwkdl.Endpoint, 0, n)
+	for i, ep := range endpoints {
 		if ep == nil {
 			continue
 		}
+		wrappers[i].Endpoint = ep
+		wrapped := &wrappers[i]
 		role := ""
 		if meta := ep.GetMetadata(); meta != nil && meta.Labels != nil {
 			role = meta.Labels[bylabel.RoleLabel]
 		}
 		switch role {
 		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
-			prefill = append(prefill, poolEndpoint{ep})
+			prefill = append(prefill, wrapped)
 		case bylabel.RoleDecode, "":
-			decode = append(decode, poolEndpoint{ep})
+			decode = append(decode, wrapped)
 		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
-			interleaved = append(interleaved, poolEndpoint{ep})
+			interleaved = append(interleaved, wrapped)
 		}
 	}
 	return prefill, decode, interleaved
@@ -363,20 +416,26 @@ func partitionByStage(endpoints []fwksched.Endpoint) (prefill, decode, interleav
 
 // poolEndpoint adapts a scheduling endpoint to the datalayer endpoint the
 // detector's Saturation method reads. Updates are not supported and not needed.
+// Pointer receivers share one backing array across the stage slices.
 type poolEndpoint struct {
 	fwksched.Endpoint
 }
 
-func (e poolEndpoint) GetAttributes() fwkdl.AttributeMap      { return e.Endpoint }
-func (e poolEndpoint) UpdateMetadata(*fwkdl.EndpointMetadata) {}
-func (e poolEndpoint) UpdateMetrics(*fwkdl.Metrics)           {}
+var _ fwkdl.Endpoint = (*poolEndpoint)(nil)
+
+func (e *poolEndpoint) GetAttributes() fwkdl.AttributeMap      { return e.Endpoint }
+func (e *poolEndpoint) UpdateMetadata(*fwkdl.EndpointMetadata) {}
+func (e *poolEndpoint) UpdateMetrics(*fwkdl.Metrics)           {}
 
 func asPool(endpoints []fwksched.Endpoint) []fwkdl.Endpoint {
+	wrappers := make([]poolEndpoint, len(endpoints))
 	pool := make([]fwkdl.Endpoint, 0, len(endpoints))
-	for _, ep := range endpoints {
-		if ep != nil {
-			pool = append(pool, poolEndpoint{ep})
+	for i, ep := range endpoints {
+		if ep == nil {
+			continue
 		}
+		wrappers[i].Endpoint = ep
+		pool = append(pool, &wrappers[i])
 	}
 	return pool
 }

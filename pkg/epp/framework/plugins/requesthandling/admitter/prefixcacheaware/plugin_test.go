@@ -20,21 +20,32 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	approxprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
@@ -288,6 +299,9 @@ func TestAdmitDecisions(t *testing.T) {
 				assert.Equal(t, []int{len(tc.endpoints)}, det.poolSizes, "an unlabelled pool is one decode stage, read whole")
 				assert.Equal(t, []string{flowcontrol.SaturationStageDecode}, det.stages)
 				assert.Equal(t, tc.saturation, testutil.ToFloat64(observedSaturation.WithLabelValues("test")))
+			} else {
+				assert.Empty(t, det.stages, "an empty pool does not call the detector")
+				assert.Equal(t, 0.0, testutil.ToFloat64(observedSaturation.WithLabelValues("test")))
 			}
 			assert.Equal(t, 1.0, decisionCount(tc.wantOutcome), "exactly one decision, with outcome %q", tc.wantOutcome)
 			assert.Equal(t, 1, testutil.CollectAndCount(decisions), "no other outcome was recorded")
@@ -482,22 +496,156 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 	require.ErrorContains(t, err, "detector")
 }
 
+// consumingDetector declares the data keys a real detector would.
+type consumingDetector struct {
+	fakeDetector
+	deps fwkplugin.DataDependencies
+}
+
+func (d *consumingDetector) Consumes() fwkplugin.DataDependencies { return d.deps }
+
+// compositeDetector exposes children the way max-saturation-detector does, and
+// declares no keys of its own.
+type compositeDetector struct {
+	fakeDetector
+	children []flowcontrol.SaturationDetector
+}
+
+func (d *compositeDetector) ChildDetectors() []flowcontrol.SaturationDetector { return d.children }
+
 func TestDataDependencies(t *testing.T) {
 	config := validConfig()
 	config.PrefixMatchInfoProducerName = "precise"
 	config.InFlightLoadProducerName = "loads"
+	prefixKey := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("precise")
 	uncachedKey := attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName("loads")
+	detectorLoadKey := attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName("detector-loads")
 
-	deps := mustNew(t, config, &fakeDetector{}).Consumes()
-	assert.Contains(t, deps.Required, attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("precise"))
-	assert.Contains(t, deps.Required, attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName("loads"))
-	assert.Contains(t, deps.Optional, uncachedKey, "exemption off: the token count is optional")
-	assert.NotContains(t, deps.Required, uncachedKey)
+	p, err := New("test", config, &fakeDetector{})
+	require.NoError(t, err)
+	deps := p.Consumes()
+	assert.Contains(t, deps.Required, prefixKey)
+	assert.NotContains(t, deps.Required, uncachedKey, "exemption off: the admitter does not declare the token count")
+	assert.NotContains(t, deps.Optional, uncachedKey)
+	assert.Empty(t, deps.Optional, "a detector with no Consumes adds no keys")
 
 	config.MinUncachedTokens = 100
-	deps = mustNew(t, config, &fakeDetector{}).Consumes()
+	p, err = New("test", config, &fakeDetector{})
+	require.NoError(t, err)
+	deps = p.Consumes()
 	assert.Contains(t, deps.Required, uncachedKey, "exemption on: the token count is required")
 	assert.NotContains(t, deps.Optional, uncachedKey)
+
+	config.MinUncachedTokens = 0
+	det := &consumingDetector{deps: fwkplugin.DataDependencies{
+		Required: map[fwkplugin.DataKey]any{detectorLoadKey: attrconcurrency.InFlightLoad{}},
+		Optional: map[fwkplugin.DataKey]any{uncachedKey: attrconcurrency.UncachedRequestTokens{}},
+	}}
+	p, err = New("test", config, det)
+	require.NoError(t, err)
+	deps = p.Consumes()
+	assert.Contains(t, deps.Required, detectorLoadKey, "the detector's required key is required here")
+	assert.Contains(t, deps.Optional, uncachedKey, "the detector's optional key stays optional")
+
+	config.MinUncachedTokens = 100
+	p, err = New("test", config, det)
+	require.NoError(t, err)
+	deps = p.Consumes()
+	assert.Contains(t, deps.Required, uncachedKey, "the exemption promotes the detector's optional key")
+	assert.NotContains(t, deps.Optional, uncachedKey)
+
+	child := &consumingDetector{deps: fwkplugin.DataDependencies{
+		Optional: map[fwkplugin.DataKey]any{detectorLoadKey: attrconcurrency.InFlightLoad{}},
+	}}
+	p, err = New("test", validConfig(), &compositeDetector{children: []flowcontrol.SaturationDetector{child}})
+	require.NoError(t, err)
+	deps = p.Consumes()
+	assert.Contains(t, deps.Optional, detectorLoadKey, "a composite's children are walked")
+}
+
+// errorCount is a logr sink that counts Error calls.
+type errorCount struct{ n int }
+
+func (c *errorCount) Init(logr.RuntimeInfo)          {}
+func (c *errorCount) Enabled(int) bool               { return true }
+func (c *errorCount) Info(int, string, ...any)       {}
+func (c *errorCount) Error(error, string, ...any)    { c.n++ }
+func (c *errorCount) WithValues(...any) logr.LogSink { return c }
+func (c *errorCount) WithName(string) logr.LogSink   { return c }
+
+// TestAdmitReadsDetectorKeysThroughScope checks that a utilization detector,
+// called from Admit on the scoped endpoints the Director passes in, can still
+// subtract DeferredQueueSize. Waiting 5 of which 5 are deferred, against the
+// default queue threshold of 5, is S = 0.125 from the KV term. A rejected read
+// leaves the queue at 5 and S = 1.0, which sheds the cold request.
+func TestAdmitReadsDetectorKeysThroughScope(t *testing.T) {
+	resetMetrics()
+	det := utilization.NewDetector("util", utilization.Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.8,
+		MetricsStalenessThreshold: time.Hour,
+		StalenessPolicy:           utilization.StalenessSaturated,
+	}, logr.Discard())
+	config := validConfig()
+	config.SaturationDetectorRef = "util"
+	p, err := New("scope", config, det)
+	require.NoError(t, err)
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{p})
+
+	meta := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "pod", Namespace: "default"}}
+	metrics := &fwkdl.Metrics{WaitingQueueSize: 5, KVCacheUsagePercent: 0.1, UpdateTime: time.Now()}
+	ep := fwksched.NewEndpoint(meta, metrics, fwkdl.NewAttributes())
+	for key, value := range det.Consumes().Optional {
+		if _, ok := value.(attrmetrics.ScalarMetricValue); ok {
+			ep.Put(key, attrmetrics.ScalarMetricValue(5))
+		}
+	}
+
+	sink := &errorCount{}
+	_, scoped, _ := datalayer.ScopeInvocation(logr.New(sink), fwkrh.AdmissionExtensionPoint, p, sheddableRequest(), []fwksched.Endpoint{ep})
+	require.NoError(t, p.Admit(context.Background(), sheddableRequest(), scoped))
+	assert.Equal(t, 0, sink.n, "the detector's keys are declared, so the scope rejects nothing")
+	assert.Equal(t, 1.0, testutil.ToFloat64(decisions.WithLabelValues("scope", outcomeAdmittedBelowThreshold)))
+	assert.InDelta(t, 0.125, testutil.ToFloat64(observedSaturation.WithLabelValues("scope")), 1e-9)
+}
+
+// TestConsumesOrdersWithProducers checks that declaring the detector's keys on
+// the admitter still passes the data-graph layer check. The admitter is a
+// request-control plugin, so it may consume producer keys. A composite
+// contributes its children's keys without declaring them itself.
+func TestConsumesOrdersWithProducers(t *testing.T) {
+	handle := fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName { return nil },
+		fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
+	add := func(name string, plugin fwkplugin.Plugin, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		handle.AddPlugin(name, plugin)
+	}
+	plugin, err := tokenizer.PluginFactory(tokenizer.PluginType, nil, handle)
+	add(tokenizer.PluginType, plugin, err)
+	plugin, err = approxprefix.ApproxPrefixCacheFactory(approxprefix.ApproxPrefixCachePluginType, nil, handle)
+	add(approxprefix.ApproxPrefixCachePluginType, plugin, err)
+	plugin, err = inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, nil, handle)
+	add(inflightload.InFlightLoadProducerType, plugin, err)
+	plugin, err = extractormetrics.CoreMetricsExtractorFactory(extractormetrics.MetricsExtractorType, nil, handle)
+	add(extractormetrics.MetricsExtractorType, plugin, err)
+	plugin, err = utilization.UtilizationDetectorFactory(utilization.UtilizationDetectorType, nil, handle)
+	add(utilization.UtilizationDetectorType, plugin, err)
+	plugin, err = concurrency.ConcurrencyDetectorFactory(concurrency.ConcurrencyDetectorType,
+		fwkplugin.StrictDecoder([]byte(`{"concurrencyMode":"hybrid","maxConcurrency":4,"maxTokenConcurrency":1000}`)), handle)
+	add(concurrency.ConcurrencyDetectorType, plugin, err)
+	plugin, err = composite.MaxSaturationDetectorFactory(composite.MaxSaturationDetectorType,
+		fwkplugin.StrictDecoder([]byte(`{"detectors":["utilization-detector","concurrency-detector"]}`)), handle)
+	add(composite.MaxSaturationDetectorType, plugin, err)
+	plugin, err = Factory("shed", fwkplugin.StrictDecoder([]byte(`{
+		"saturationDetectorRef":"max-saturation-detector",
+		"shedThreshold":0.85,
+		"minHitRatio":0.6
+	}`)), handle)
+	add("shed", plugin, err)
+
+	_, err = datalayer.ValidateAndOrderDataDependencies(handle.GetAllPlugins())
+	require.NoError(t, err)
 }
 
 func TestFactory(t *testing.T) {
