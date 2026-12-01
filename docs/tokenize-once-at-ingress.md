@@ -371,7 +371,6 @@ The critical path, in delivery order:
 | 19 | **Coordinator (low priority):** Map HTTP `/generate` to `sglang.api.v1` gRPC behind `worker_protocol: grpc`. | SGLang | `Generate` | `Coord-Tok-Tok` | - | None | [#4253](https://github.com/llm-d/llm-d-router/issues/4253) |
 | 20 | **Coordinator (low priority):** Forward Python `VllmEngine` gRPC streams across P/D stages in Coordinator. | vLLM | `Generate` | `Coord-Tok-Tok` | - | None | [#3981](https://github.com/llm-d/llm-d-router/issues/3981) |
 | 21 | **EPP (low priority):** Read all gRPC frames per response chunk in Python `vllmgrpc-parser`. | vLLM | `Generate` | `Coord-Tok-Tok`, `EPP-Tok-Tok` | - | None | [#3644](https://github.com/llm-d/llm-d-router/issues/3644), [#4189](https://github.com/llm-d/llm-d-router/pull/4189) |
-| 22 | **EPP (low priority):** [Map LoRA adapter fields](#74-skew-detection-parity-and-pool-topology) (`lora_name` on `vllmhttp-parser`) to `TargetModel`. | vLLM | `Generate` | `EPP-Tok-Tok` | - | None | [#3989](https://github.com/llm-d/llm-d-router/issues/3989) |
 
 ---
 
@@ -437,7 +436,7 @@ On mismatch, workers return gRPC `FAILED_PRECONDITION` with `google.rpc.ErrorInf
 
 In `Coord-Text-Tok`, SGLang workers return the decoded text with the output token IDs by default. vLLM workers return the output token IDs (`ResponseOptions.output_token_ids = true`), and the decoded text (`output_text = true`) only for a request with stop strings. Token clients select token-only output with `output_text = false` on vLLM (which rejects `stop_strings` and accepts `stop_token_ids`), and SGLang adds `GenerateRequest.skip_detokenize` for them ([sglang#48580](https://github.com/sgl-project/sglang/issues/48580), [sglang#49297](https://github.com/sgl-project/sglang/pull/49297)). A loaded worker tokenizer on SGLang preserves scheduler grammar constraints, `min_new_tokens`, string `stop`, and EOS tokens, whereas `--skip-tokenizer-init` fits unconstrained passthrough pools only. A vLLM worker with `--skip-tokenizer-init` rejects stop strings and structured outputs, so `Coord-Text-Tok` pools load the worker tokenizer on both engines. SGLang workers also enable `--incremental-streaming-output` so `sglang.api.v1` emits delta token frames rather than cumulative arrays ([#3986](https://github.com/llm-d/llm-d-router/issues/3986)).
 
-On vLLM, EPP namespaces LoRA KV-cache blocks by `TargetModel` ([#3826](https://github.com/llm-d/llm-d-router/pull/3826)), and `vllminference-parser` maps `lora_name` to `TargetModel` ([#4008](https://github.com/llm-d/llm-d-router/pull/4008)). `vllmhttp-parser` does not map `lora_name` to `TargetModel` yet, so HTTP `/inference/v1/generate` LoRA requests miss precise affinity ([#3989](https://github.com/llm-d/llm-d-router/issues/3989)). In `Coord-Text-Tok`, `vllm.Render` accepts runtime-loaded adapter names without sidecar restarts. In `Loopback`, the vLLM frontend sidecar must accept them too. Coordinator sets `GenerateRequest.lora_name` and keeps the base model on `GenerateRequest.model`. SGLang LoRA stays out of initial scope because `sglang-server` refuses `--enable-lora` and `--lora-paths` in Rust mode.
+On vLLM, EPP namespaces LoRA KV-cache blocks by `TargetModel` ([#3826](https://github.com/llm-d/llm-d-router/pull/3826)), and `vllminference-parser` maps `lora_name` to `TargetModel` ([#4008](https://github.com/llm-d/llm-d-router/pull/4008)). On HTTP `/inference/v1/generate`, vLLM reads the adapter from `model`, and `vllmhttp-parser` maps `model` to `TargetModel`. In `Coord-Text-Tok`, `vllm.Render` accepts runtime-loaded adapter names without sidecar restarts. In `Loopback`, the vLLM frontend sidecar must accept them too. Coordinator sets `GenerateRequest.lora_name` and keeps the base model on `GenerateRequest.model`. SGLang LoRA stays out of initial scope because `sglang-server` refuses `--enable-lora` and `--lora-paths` in Rust mode.
 
 - **Status:** ![Partial](images/status-yellow.svg)
 - **Current support**
@@ -452,7 +451,6 @@ On vLLM, EPP namespaces LoRA KV-cache blocks by `TargetModel` ([#3826](https://g
   - Compare the ingress token count with worker prompt token counts on Coordinator gRPC routes ([llm-d-router#3984](https://github.com/llm-d/llm-d-router/issues/3984)).
   - Screen endpoints per request during rollouts by `x-render-fingerprint` gRPC metadata and the digest in each worker's info metric ([llm-d-router#3984](https://github.com/llm-d/llm-d-router/issues/3984)).
   - In `Loopback`, copy `x-render-fingerprint` from the callback call to the worker calls ([llm-d-router#3984](https://github.com/llm-d/llm-d-router/issues/3984)).
-  - Map `lora_name` to `TargetModel` in `vllmhttp-parser` ([llm-d-router#3989](https://github.com/llm-d/llm-d-router/issues/3989)).
 
 ### 7.5 Sidecar Health and Failure Modes
 
