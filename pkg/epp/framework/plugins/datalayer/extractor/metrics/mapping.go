@@ -28,10 +28,12 @@ import (
 // Mapping holds specifications for the well-known metrics defined
 // in the Model Server Protocol.
 type Mapping struct {
-	TotalQueuedRequests  *Spec
-	TotalRunningRequests *Spec
-	KVCacheUtilization   *Spec
-	LoraRequestInfo      *LoRASpec
+	TotalQueuedRequests *Spec
+	// DeferredQueuedRequests is the deferredRequestsSpec of the engine config. Optional.
+	DeferredQueuedRequests *Spec
+	TotalRunningRequests   *Spec
+	KVCacheUtilization     *Spec
+	LoraRequestInfo        *LoRASpec
 	// CacheInfo is used for info-style gauge metrics where block_size and
 	// num_gpu_blocks are exposed as label values.
 	CacheInfo *Spec
@@ -55,11 +57,16 @@ type Mapping struct {
 	// engine has offloaded KV cache to another tier. Optional.
 	CacheOffloadDetection *Spec
 	CustomMetrics         []CustomMetric
+	// RankLabel is the label naming the data-parallel rank of a series. An
+	// endpoint with several ranks behind its port reads only the series of
+	// its own rank. Empty disables the filtering.
+	RankLabel string
 }
 
 // MappingConfig holds configuration used to build a Mapping.
 type MappingConfig struct {
 	Queue                 string
+	Deferred              string
 	Running               string
 	KVUsage               string
 	Lora                  string
@@ -72,6 +79,7 @@ type MappingConfig struct {
 	CacheTotalTokensLabel string
 	CacheOffloadDetection string
 	CustomMetrics         []CustomMetric
+	RankLabel             string
 }
 
 type metricAggregation string
@@ -107,6 +115,9 @@ func (m *Mapping) specs() []namedSpec {
 		namedSpec{"lora", loraSpec, m.LoraRequestInfo != nil},
 		namedSpec{"cacheInfo", m.CacheInfo, m.CacheInfo != nil},
 	)
+	if m.DeferredQueuedRequests != nil {
+		specs = append(specs, namedSpec{"deferred", m.DeferredQueuedRequests, true})
+	}
 	for _, custom := range m.CustomMetrics {
 		specs = append(specs, namedSpec{
 			name:    custom.AttributeKey,
@@ -171,6 +182,10 @@ func NewMappingFromConfig(cfg MappingConfig) (*Mapping, error) {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	deferredSpec, err := parseStringToSpec(cfg.Deferred)
+	if err != nil {
+		errs = append(errs, err)
+	}
 	runningSpec, err := parseStringToSpec(cfg.Running)
 	if err != nil {
 		errs = append(errs, err)
@@ -213,19 +228,21 @@ func NewMappingFromConfig(cfg MappingConfig) (*Mapping, error) {
 		return nil, errors.Join(errs...)
 	}
 	return &Mapping{
-		TotalQueuedRequests:   queueSpec,
-		TotalRunningRequests:  runningSpec,
-		KVCacheUtilization:    kvusageSpec,
-		LoraRequestInfo:       loraSpec,
-		CacheInfo:             cacheInfoSpec,
-		CacheBlockSizeLabel:   cfg.CacheBlockSizeLabel,
-		CacheNumBlocksLabel:   cfg.CacheNumBlocksLabel,
-		CacheBlockSize:        cacheBlockSizeSpec,
-		CacheNumBlocks:        cacheNumBlocksSpec,
-		CacheTotalTokens:      cacheTotalTokensSpec,
-		CacheTotalTokensLabel: cfg.CacheTotalTokensLabel,
-		CacheOffloadDetection: cacheOffloadDetectionSpec,
-		CustomMetrics:         customMetrics,
+		TotalQueuedRequests:    queueSpec,
+		DeferredQueuedRequests: deferredSpec,
+		TotalRunningRequests:   runningSpec,
+		KVCacheUtilization:     kvusageSpec,
+		LoraRequestInfo:        loraSpec,
+		CacheInfo:              cacheInfoSpec,
+		CacheBlockSizeLabel:    cfg.CacheBlockSizeLabel,
+		CacheNumBlocksLabel:    cfg.CacheNumBlocksLabel,
+		CacheBlockSize:         cacheBlockSizeSpec,
+		CacheNumBlocks:         cacheNumBlocksSpec,
+		CacheTotalTokens:       cacheTotalTokensSpec,
+		CacheTotalTokensLabel:  cfg.CacheTotalTokensLabel,
+		CacheOffloadDetection:  cacheOffloadDetectionSpec,
+		CustomMetrics:          customMetrics,
+		RankLabel:              cfg.RankLabel,
 	}, nil
 }
 

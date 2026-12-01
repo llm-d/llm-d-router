@@ -32,6 +32,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 	"google.golang.org/grpc/codes"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -209,7 +210,7 @@ func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
 				Protocols: protocols,
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
-					s.runConcurrentPD(w, r, body, body, prefillURL.Host, constants.KVConnectorSGLang, nil, nil)
+					s.runConcurrentPD(w, r, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
 				}),
 			}
 			go func() { _ = front.Serve(ln) }()
@@ -285,7 +286,7 @@ func TestRunConcurrentPDDecodeGRPCErrorCancelsPrefill(t *testing.T) {
 
 	before := snapshotStageMetrics(t)
 	rec := httptest.NewRecorder()
-	s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, nil, nil)
+	s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
 
 	require.Eventually(t, prefillCancelled.Load, concurrentPDTestWait, 10*time.Millisecond, "prefill was not cancelled after decode gRPC error")
 	var delta stageMetrics
@@ -295,3 +296,171 @@ func TestRunConcurrentPDDecodeGRPCErrorCancelsPrefill(t *testing.T) {
 	}, concurrentPDTestWait, 10*time.Millisecond)
 	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, delta)
 }
+
+// TestCloneRequestWithBodyRetriesH2CRefusedStream verifies that a request built
+// with cloneRequestWithBody can be retried by Go's HTTP/2 transport when the
+// upstream rejects the first stream with RST_STREAM(REFUSED_STREAM) and GOAWAY.
+func TestCloneRequestWithBodyRetriesH2CRefusedStream(t *testing.T) {
+	reqFrame, err := grpcframe.FramePayload([]byte("cloned-grpc-body"))
+	require.NoError(t, err)
+	respFrame, err := grpcframe.FramePayload([]byte("retry-ok"))
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var receivedBody atomic.Value
+	var refusedCount atomic.Int32
+	var servedCount atomic.Int32
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	retrySrv := &http.Server{
+		Protocols:         h2cProtocols,
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				http.Error(w, readErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			receivedBody.Store(body)
+			servedCount.Add(1)
+			w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(respFrame)
+			w.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, grpcframe.StatusOK)
+		}),
+	}
+	retryLn := newChanListener(ln.Addr())
+	go func() { _ = retrySrv.Serve(retryLn) }()
+	t.Cleanup(func() {
+		_ = retryLn.Close()
+		_ = retrySrv.Close()
+	})
+
+	// First connection rejects the first stream with REFUSED_STREAM and sends
+	// GOAWAY so Go's HTTP/2 transport opens a second connection and replays the
+	// request via Request.GetBody; subsequent connections are handed to retrySrv.
+	testCtx := t.Context()
+	go func() {
+		first := true
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			if first {
+				first = false
+				go refuseFirstH2CStream(testCtx, conn, &refusedCount)
+				continue
+			}
+			if !retryLn.push(conn) {
+				_ = conn.Close()
+			}
+		}
+	}()
+
+	s := NewProxy(Config{Port: "0", KVConnector: constants.KVConnectorMooncake})
+	handler, err := s.prefillerProxyHandler(ln.Addr().String())
+	require.NoError(t, err)
+
+	inbound := httptest.NewRequest(http.MethodPost, "/vllm.grpc.engine.VllmEngine/Generate", bytes.NewReader([]byte("unused")))
+	inbound.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	cloned := cloneRequestWithBody(testCtx, inbound, reqFrame)
+
+	w := &bufferedResponseWriter{}
+	handler.ServeHTTP(w, cloned)
+
+	assert.Equal(t, int32(1), refusedCount.Load(), "expected first stream to be refused with REFUSED_STREAM")
+	assert.Equal(t, int32(1), servedCount.Load(), "expected transport to retry the request on a new connection")
+	assert.Equal(t, http.StatusOK, w.statusCode)
+	assert.Equal(t, reqFrame, receivedBody.Load())
+	assert.Equal(t, respFrame, w.bodyBytes())
+	gotStatus, ok := grpcframe.Status(w.Header())
+	require.True(t, ok, "expected grpc-status trailer")
+	assert.Equal(t, grpcframe.StatusOK, gotStatus)
+}
+
+// refuseFirstH2CStream performs a minimal h2c server handshake, waits for the
+// client's first HEADERS frame, and replies with RST_STREAM(REFUSED_STREAM)
+// followed by GOAWAY(NO_ERROR) so the client retries on a fresh connection.
+func refuseFirstH2CStream(ctx context.Context, conn net.Conn, refusedCount *atomic.Int32) {
+	defer func() { _ = conn.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(conn, preface); err != nil {
+		return
+	}
+	fr := http2.NewFramer(conn, conn)
+	if err := fr.WriteSettings(); err != nil {
+		return
+	}
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			return
+		}
+		switch f := f.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				_ = fr.WriteSettingsAck()
+			}
+		case *http2.HeadersFrame:
+			refusedCount.Add(1)
+			_ = fr.WriteRSTStream(f.StreamID, http2.ErrCodeRefusedStream)
+			_ = fr.WriteGoAway(0, http2.ErrCodeNo, nil)
+			// Keep the connection open until the client closes it so the client
+			// always reads RST_STREAM and GOAWAY before EOF/RST.
+			_, _ = io.Copy(io.Discard, conn)
+			return
+		}
+	}
+}
+
+type chanListener struct {
+	addr   net.Addr
+	conns  chan net.Conn
+	closed chan struct{}
+}
+
+func newChanListener(addr net.Addr) *chanListener {
+	return &chanListener{
+		addr:   addr,
+		conns:  make(chan net.Conn, 4),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *chanListener) push(c net.Conn) bool {
+	select {
+	case l.conns <- c:
+		return true
+	case <-l.closed:
+		return false
+	}
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *chanListener) Close() error {
+	select {
+	case <-l.closed:
+	default:
+		close(l.closed)
+	}
+	return nil
+}
+
+func (l *chanListener) Addr() net.Addr { return l.addr }
