@@ -328,7 +328,7 @@ func TestOTLPExporterSendsHeadersFromEnvironment(t *testing.T) {
 // flooding its own log stream.
 func TestInitTracingDefaultsToOTLPCollector(t *testing.T) {
 	clearEnv(t, otlpTransportEnv...)
-	clearEnv(t, "OTEL_TRACES_EXPORTER", "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG")
+	clearEnv(t, "OTEL_TRACES_EXPORTER", "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG", "OTEL_TRACES_ENABLED_SCOPES")
 	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
 
 	lis, err := net.Listen("tcp", "localhost:4317")
