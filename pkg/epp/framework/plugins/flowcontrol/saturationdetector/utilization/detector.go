@@ -22,6 +22,7 @@ limitations under the License.
 package utilization
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -40,6 +41,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -199,11 +201,15 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 	return d.config.MetricsStalenessThreshold
 }
 
+// InFlightLoadProducerName identifies the producer whose live request count replaces a reservation.
+func (d *Detector) InFlightLoadProducerName() string {
+	return cmp.Or(d.config.InFlightLoadProducerName, inflightloadconstants.InFlightLoadProducerType)
+}
+
 // Saturation calculates the saturation level of the pool.
 //
-// It returns an aggregate saturation signal where:
-//
-//	Saturation = Average(PodSaturationScore)
+// With fresh metrics, saturation is the larger of the average pod score and the pool's
+// total queue depth (including dispatch reservations) divided by its queue capacity.
 //
 // For each pod, the score is determined by the most constrained resource (Compute or Memory):
 //
@@ -243,20 +249,15 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		return 1.0
 	}
 
-	var totalScore float64
+	// PreRequest publishes the endpoint load before releasing its reservation. Sampling
+	// reservations first keeps a concurrent handoff visible for this evaluation.
+	pending := d.pendingDispatches.Load()
+	var totalScore, totalQueueRatio float64
 	staleCount := 0
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
 		if podMetrics == nil || time.Since(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
-			if d.config.StalenessPolicy != StalenessIgnore {
-				// Saturated: an endpoint whose metrics are missing or stale scores as fully
-				// saturated. A fleet-wide metrics collection failure therefore halts dispatch
-				// entirely rather than admitting blind; the gauge and the rate-limited log below
-				// exist so operators can tell that stall apart from genuine overload (which
-				// typically scores above 1.0).
-				totalScore += 1.0
-			}
 			staleCount++
 			continue
 		}
@@ -266,10 +267,14 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 
 		// Roofline Analysis: The pod is saturated if either resource is exhausted.
 		totalScore += max(qRatio, kvRatio)
+		totalQueueRatio += qRatio
 	}
 
-	// A released request has no endpoint yet, so it adds one unit of queue depth to the pool.
-	totalScore += float64(d.pendingDispatches.Load()) / float64(d.config.QueueDepthThreshold)
+	if staleCount < len(candidates) {
+		// Placement is unknown. Pending requests increase the pool's queue depth and
+		// can fit below the measured KV score on an endpoint with an empty queue.
+		totalScore = max(totalScore, totalQueueRatio+float64(pending)/float64(d.config.QueueDepthThreshold))
+	}
 
 	metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, staleCount)
 	if staleCount > 0 {
@@ -286,7 +291,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		return totalScore / float64(fresh)
 	}
 
-	return totalScore / float64(len(candidates))
+	return (totalScore + float64(staleCount)) / float64(len(candidates))
 }
 
 // maybeLogStaleEndpoints logs the stale-metrics condition at most once per staleWarnInterval.

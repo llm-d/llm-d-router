@@ -18,7 +18,7 @@ It relies on a "roofline model", evaluating both the queue depth and the KV cach
 
     EndpointScore = max(QueueDepth / QueueThreshold, KVCacheUsage / KVCacheThreshold)
 
-The global pool saturation is the average of the endpoint scores:
+With no pending dispatches, pool saturation is the average of the endpoint scores:
 
     PoolSaturation = Average(EndpointScore)
 
@@ -49,13 +49,17 @@ the last known score for a bounded window) can be added later.
     Credit = max(0, InFlightRequests - (WaitingQueueSize + RunningRequestsSize))
     QueueScore = (WaitingQueueSize - DeferredQueueSize + Credit) / QueueThreshold
 
-`InFlightRequests` is the producer's per-endpoint counter, incremented at dispatch and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
+`InFlightRequests` is the producer's per-endpoint counter, incremented in `PreRequest` and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
 
-The credit starts when `PreRequest` publishes a request to its endpoint. From its release by the Flow Controller until then, a request is counted as one unit of queue depth against the pool (a dispatch reservation), with or without an `inflight-load-producer`:
+**Requests waiting for placement.** Each request released by flow control reserves one unit of queue depth on the EPP replica that released it. The configured in-flight producer releases that reservation when it publishes the request to its endpoints. Without a producer, the director releases it after the `PreRequest` hooks finish, and the next engine scrape updates the queue. An error before placement also releases the reservation.
 
-    PoolScore = (sum of endpoint scores + ReleasedRequests / QueueThreshold) / Endpoints
+For a pool with fresh metrics, the detector compares the observed endpoint scores with the total queue depth including reservations:
 
-With empty queues the pool therefore has at most `QueueThreshold x Endpoints` requests in that window at a time. That bounds the dispatch rate at `QueueThreshold x Endpoints / window`, where the window is the time a request spends between release and `PreRequest`. A pool whose endpoints each complete more than `QueueThreshold` requests within one window is held below its capacity. Set `queueDepthThreshold` above that count for such a pool.
+    PoolScore = max(sum(EndpointScore), sum(QueueScore) + PendingDispatches / QueueThreshold) / Endpoints
+
+The detector reads pending dispatches before it samples the endpoints. A request published during that scan can appear in both readings for one evaluation. Dispatch and optional in-flight eviction use the resulting saturation sample.
+
+Placement is still unknown, so a reservation raises the queue estimate without assigning KV usage to an endpoint. With empty queues, fresh metrics and a dispatch ceiling of 1, one active EPP can have up to `queueDepthThreshold x endpoints` requests awaiting placement for the evaluated stage. For example, four endpoints with a threshold of five allow 20. A fixed 370 ms placement delay then limits sustained dispatch to about 54 requests/s on that replica. Increasing the threshold allows more requests through and permits a longer engine queue. Active EPP replicas keep independent reservations. If every endpoint is stale, the configured staleness policy determines the score.
 
 The correction rests on these assumptions:
 
