@@ -313,6 +313,12 @@ Under `strip` and `reject`, the passthrough forwards the body verbatim and sets
 requests even when EPP sets `requestHandler.bodyFieldsSanitizationPolicy: trustCaller`,
 and EPP removes the header before forwarding to the worker.
 [Caller fields](#caller-fields) describes the EPP setting for pipeline calls.
+A model server serves admin RPCs on its generation port (`vllm.Control`, and `Abort` on
+`sglang.api.v1.SglangService`). The passthrough therefore forwards a gRPC call only for
+a health check (`/grpc.health.v1.Health/Check`, `/grpc.health.v1.Health/Watch`,
+`/sglang.api.v1.SglangService/HealthCheck`, `/vllm.grpc.engine.VllmEngine/HealthCheck`)
+or a method in `server.grpc_allowed_methods`, and answers every other gRPC method with
+`PERMISSION_DENIED`.
 The pipeline can allowlist response headers with `forward_response_headers`;
 values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each
@@ -338,7 +344,10 @@ phase call to the configured gateway, and the EPP picks the pod for that phase.
 ### Caller fields
 
 The coordinator writes `kv_transfer_params` into the prefill and decode requests that it
-sends through the gateway, and `ec_transfer_params` for a multimodal request. With
+sends through the gateway, and `ec_transfer_params` for a multimodal request. On gRPC
+workers it writes the same data as `kv.kv_transfer_params` and `kv.ec_transfer_params`
+on `vllm.Inference`, and as `bootstrap_host`, `bootstrap_port`, and `bootstrap_room` on
+`sglang.api.v1`. With
 `forward_prompt_token_ids`, a request also carries
 `kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
 an external client and drops these fields. Set
