@@ -84,6 +84,7 @@ func TestProcessResponseTrailersDynamicMetadata(t *testing.T) {
 		reqBody        []byte
 		contentType    string
 		respChunk      []byte
+		bodyEOS        bool
 		trailers       []*configPb.HeaderValue
 		wantOnBody     bool
 		wantOnTrailers bool
@@ -128,6 +129,16 @@ func TestProcessResponseTrailersDynamicMetadata(t *testing.T) {
 			respChunk:   []byte(`{"id":"1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}]}`),
 			wantOnBody:  true,
 		},
+		{
+			name:        "sse_stream_body_eos_then_trailers_no_duplicate",
+			stream:      true,
+			path:        reqcommon.PathChatCompletions,
+			reqBody:     []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+			contentType: reqcommon.MediaTypeEventStream,
+			respChunk:   []byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+			bodyEOS:     true,
+			wantOnBody:  true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -148,7 +159,7 @@ func TestProcessResponseTrailersDynamicMetadata(t *testing.T) {
 					}}},
 					{Request: &extProcPb.ProcessingRequest_ResponseBody{ResponseBody: &extProcPb.HttpBody{
 						Body:        tc.respChunk,
-						EndOfStream: false,
+						EndOfStream: tc.bodyEOS,
 					}}},
 					{Request: &extProcPb.ProcessingRequest_ResponseTrailers{ResponseTrailers: &extProcPb.HttpTrailers{
 						Trailers: &configPb.HeaderMap{Headers: tc.trailers},
