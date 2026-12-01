@@ -136,6 +136,25 @@ func WriteAPIError(w http.ResponseWriter, apiType APIType, status int, msg strin
 	return enc.Encode(ErrorEnvelope(apiType, status, msg))
 }
 
+// APIErrorMessage returns the message of an OpenAI or Anthropic error envelope
+// ({"error":{"message":...}}) or of vLLM's flat error ({"object":"error",
+// "message":...}), and "" for any other body.
+func APIErrorMessage(body []byte) string {
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return ""
+	}
+	if errObj, ok := parsed["error"].(map[string]any); ok {
+		msg, _ := errObj["message"].(string)
+		return msg
+	}
+	if object, _ := parsed["object"].(string); object == "error" {
+		msg, _ := parsed["message"].(string)
+		return msg
+	}
+	return ""
+}
+
 // ReadRequestBodyErrorMessage is the client-safe message returned when reading
 // a request body fails, hiding internal transport details.
 const ReadRequestBodyErrorMessage = "failed to read request body"
