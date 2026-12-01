@@ -53,13 +53,13 @@ the last known score for a bounded window) can be added later.
 
 **Requests waiting for placement.** Each request released by flow control reserves one unit of queue depth on the EPP replica that released it. The configured in-flight producer releases that reservation when it publishes the request to its endpoints. Without a producer, the director releases it after the `PreRequest` hooks finish, and the next engine scrape updates the queue. An error before placement also releases the reservation.
 
-For a pool with fresh metrics, the detector compares the observed endpoint scores with the total queue depth including reservations:
-
-    PoolScore = max(sum(EndpointScore), sum(QueueScore) + PendingDispatches / QueueThreshold) / Endpoints
+If a possible destination has a higher KV score than queue score, its queue can grow to that score before its saturation increases. The pool score rises when pending requests exceed this room across fresh endpoints below both scheduling filter limits. When fresh endpoints exist but all reach a filter limit, the filter returns its original list and the detector uses the room on all fresh endpoints.
 
 The detector reads pending dispatches before it samples the endpoints. A request published during that scan can appear in both readings for one evaluation. Dispatch and optional in-flight eviction use the resulting saturation sample.
 
-Placement is still unknown, so a reservation raises the queue estimate without assigning KV usage to an endpoint. With empty queues, fresh metrics and a dispatch ceiling of 1, one active EPP can have up to `queueDepthThreshold x endpoints` requests awaiting placement for the evaluated stage. For example, four endpoints with a threshold of five allow 20. A fixed 370 ms placement delay then limits sustained dispatch to about 54 requests/s on that replica. Increasing the threshold allows more requests through and permits a longer engine queue. Active EPP replicas keep independent reservations. If every endpoint is stale, the configured staleness policy determines the score.
+In a disaggregated pool, the controller evaluates prefill and decode separately and gates on the higher score. Each stage uses the same pending count and its own endpoints. Interleaved endpoints count in both stages. With `stalenessPolicy: ignore`, the denominator is the number of fresh endpoints in that stage.
+
+With empty queues, fresh metrics, KV below its target and a dispatch ceiling of 1, one active EPP can have up to `queueDepthThreshold x endpoints` requests awaiting placement for the evaluated stage. For example, four endpoints with a threshold of five allow 20. A fixed 370 ms placement delay then limits sustained dispatch to about 54 requests/s on that replica. Increasing the threshold allows more requests through and permits a longer engine queue. Active EPP replicas keep independent reservations.
 
 The correction rests on these assumptions:
 
