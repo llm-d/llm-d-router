@@ -440,6 +440,19 @@ func keySetOf(w *recentWindow, endpointID string) map[string]struct{} {
 	return keys
 }
 
+func copyPromptHashes(prompts [][]blockHash) [][]blockHash {
+	if len(prompts) == 0 {
+		return nil
+	}
+	out := make([][]blockHash, len(prompts))
+	for i, p := range prompts {
+		cp := make([]blockHash, len(p))
+		copy(cp, p)
+		out[i] = cp
+	}
+	return out
+}
+
 // Guards the stored-prompt invariant documented on recentWindow.
 func TestRecentWindowNeverModifiesStoredPrompts(t *testing.T) {
 	w := newRecentWindow(12)
@@ -447,7 +460,13 @@ func TestRecentWindowNeverModifiesStoredPrompts(t *testing.T) {
 	for i := range entries {
 		entries[i] = w.record("ep", []blockHash{blockHash(10 * i), blockHash(10*i + 1)})
 	}
-	held := slices.Clone(w.pending["ep"].prompts[w.pending["ep"].start:])
+	buf := w.pending["ep"]
+	held := make([][]blockHash, 0, len(buf.slots)-buf.start)
+	for _, slot := range buf.slots[buf.start:] {
+		if !slot.drop {
+			held = append(held, slot.hashes)
+		}
+	}
 	want := copyPromptHashes(held)
 
 	w.replace("ep", entries[2], []blockHash{70, 71, 72})

@@ -176,15 +176,21 @@ func (w *recentWindow) sequenced(endpointID string) *attrprefix.PrefixHashSet {
 	return set
 }
 
-// keySet returns the promptKey of each prompt buffered for endpointID, encoding
-// through scratch and returning the grown buffer for reuse. The caller owns the
-// map. It is nil when the endpoint has no prompts. Only the outer slice is
-// copied under mu, so encoding does not block other endpoints.
+// keySet returns the promptKey of each live content slot buffered for
+// endpointID, encoding through scratch and returning the grown buffer for
+// reuse. The caller owns the map. It is nil when the endpoint has no prompts.
+// Only the outer slice is copied under mu, so encoding does not block other
+// endpoints.
 func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]struct{}, []byte) {
 	w.mu.Lock()
 	var prompts [][]blockHash
 	if buf := w.pending[endpointID]; buf != nil {
-		prompts = slices.Clone(buf.prompts[buf.start:])
+		prompts = make([][]blockHash, 0, len(buf.slots)-buf.start)
+		for _, slot := range buf.slots[buf.start:] {
+			if !withdrawnSlot(slot) {
+				prompts = append(prompts, slot.hashes)
+			}
+		}
 	}
 	w.mu.Unlock()
 	if len(prompts) == 0 {
