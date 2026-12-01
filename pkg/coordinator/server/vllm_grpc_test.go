@@ -1120,6 +1120,210 @@ func TestVLLMGRPC_PromptTokenParityMismatch(t *testing.T) {
 	require.Equal(t, float64(2), stepErrors(t, reg, steps.DecodeStepName))
 }
 
+// A decode worker uses the token IDs of a request as sent, so the count that it
+// reports must equal the number of IDs that the client sent. The check also
+// keeps the comparison with the prefill worker's count.
+func TestVLLMGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
+	// Each token request below carries the IDs {1, 2, 3}.
+	const (
+		ingressTokens = 3
+		otherTokens   = 7
+
+		nativeUnary  = "native_unary"
+		nativeStream = "native_stream"
+		httpUnary    = "http_unary"
+		httpStream   = "http_stream"
+	)
+	tests := []struct {
+		name      string
+		transport string
+		// textPrompt sends a text prompt, for which the coordinator has no
+		// token count of its own.
+		textPrompt bool
+		parity     string
+		// withPrefill and withProbe add the prefill and conditional-decode
+		// steps in front of decode. probeHit makes the probe a cache hit.
+		withPrefill, withProbe, probeHit bool
+		prefillTokens, decodeTokens      uint32
+		wantMismatches                   float64
+		// wantStep is the step that records the mismatch.
+		wantStep string
+	}{
+		{name: "decode_only_native_unary_match", transport: nativeUnary, decodeTokens: ingressTokens},
+		{name: "decode_only_native_unary_mismatch", transport: nativeUnary, decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
+		// A worker that adds or drops one token, such as a start-of-sequence token.
+		{name: "decode_only_one_extra_token", transport: nativeUnary, decodeTokens: ingressTokens + 1, wantMismatches: 1, wantStep: steps.DecodeStepName},
+		{name: "decode_only_one_token_short", transport: nativeUnary, decodeTokens: ingressTokens - 1, wantMismatches: 1, wantStep: steps.DecodeStepName},
+		{name: "decode_only_native_stream_match", transport: nativeStream, decodeTokens: ingressTokens},
+		{name: "decode_only_native_stream_mismatch", transport: nativeStream, decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
+		{name: "decode_only_http_unary_match", transport: httpUnary, decodeTokens: ingressTokens},
+		{name: "decode_only_http_unary_mismatch", transport: httpUnary, decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
+		{name: "decode_only_http_stream_match", transport: httpStream, decodeTokens: ingressTokens},
+		{name: "decode_only_http_stream_mismatch", transport: httpStream, decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
+		{name: "decode_only_mismatch_with_parity_off", transport: nativeUnary, parity: "off", decodeTokens: otherTokens},
+		{name: "decode_only_text_prompt_has_no_count", transport: httpUnary, textPrompt: true, decodeTokens: otherTokens},
+		{
+			name: "conditional_decode_hit_match", transport: nativeUnary,
+			withPrefill: true, withProbe: true, probeHit: true, decodeTokens: ingressTokens,
+		},
+		{
+			name: "conditional_decode_hit_mismatch", transport: nativeUnary,
+			withPrefill: true, withProbe: true, probeHit: true, decodeTokens: otherTokens,
+			wantMismatches: 1, wantStep: steps.ConditionalDecodeStepName,
+		},
+		{
+			name: "conditional_decode_hit_stream_mismatch", transport: nativeStream,
+			withPrefill: true, withProbe: true, probeHit: true, decodeTokens: otherTokens,
+			wantMismatches: 1, wantStep: steps.ConditionalDecodeStepName,
+		},
+		{
+			name: "conditional_decode_miss_then_decode_mismatch", transport: nativeUnary,
+			withPrefill: true, withProbe: true, prefillTokens: ingressTokens, decodeTokens: otherTokens,
+			wantMismatches: 1, wantStep: steps.DecodeStepName,
+		},
+		{
+			name: "prefill_and_decode_match", transport: nativeUnary,
+			withPrefill: true, prefillTokens: ingressTokens, decodeTokens: ingressTokens,
+		},
+		{
+			name: "prefill_and_decode_agree_and_differ_from_ingress", transport: nativeUnary,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+			wantMismatches: 1, wantStep: steps.DecodeStepName,
+		},
+		{
+			name: "decode_matches_ingress_and_prefill_differs", transport: nativeUnary,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: ingressTokens,
+			wantMismatches: 1, wantStep: steps.DecodeStepName,
+		},
+		{
+			name: "text_prompt_keeps_the_prefill_comparison", transport: httpUnary, textPrompt: true,
+			withPrefill: true, prefillTokens: ingressTokens, decodeTokens: otherTokens,
+			wantMismatches: 1, wantStep: steps.DecodeStepName,
+		},
+		{
+			name: "text_prompt_prefill_and_decode_agree", transport: httpStream, textPrompt: true,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+
+			// A stream reports the prompt in its first frame and the output in
+			// the next one. A unary reply holds both in one message.
+			decodeReply := func(w http.ResponseWriter, r *http.Request) {
+				promptInfo := &vllmpb.PromptInfo{NumPromptTokens: tt.decodeTokens}
+				outputs := &vllmpb.SequenceOutput{
+					Text:       "out",
+					TokenIds:   []uint32{5},
+					FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+				}
+				if r.URL.Path == vllmpb.Inference_GenerateStream_FullMethodName {
+					writeGatewayVLLMFrames(t, w,
+						&vllmpb.GenerateResponse{PromptInfo: promptInfo},
+						&vllmpb.GenerateResponse{Outputs: outputs})
+					return
+				}
+				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{PromptInfo: promptInfo, Outputs: outputs})
+			}
+			gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+				switch {
+				case phase == gateway.PhasePrefill:
+					writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+						PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: tt.prefillTokens},
+						Outputs: &vllmpb.SequenceOutput{
+							FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1},
+						},
+					})
+				case r.Header.Get("Prefer") == "if-available" && !tt.probeHit:
+					grpcframe.WriteError(w, codes.FailedPrecondition, "cache miss")
+				default:
+					decodeReply(w, r)
+				}
+			}))
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+			parity := tt.parity
+			if parity == "" {
+				parity = "error"
+			}
+			var pipelineSteps []pipeline.Step
+			if tt.withProbe {
+				cond, err := steps.NewConditionalDecodeStep(gwClient, map[string]any{steps.ParamPromptTokenParity: parity})
+				require.NoError(t, err)
+				pipelineSteps = append(pipelineSteps, cond)
+			}
+			if tt.withPrefill {
+				prefill, err := steps.NewPrefillStep(gwClient, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
+				require.NoError(t, err)
+				pipelineSteps = append(pipelineSteps, prefill)
+			}
+			decode, err := steps.NewDecodeStep(gwClient, map[string]any{
+				steps.ParamKVConnector:       kv.SharedStorage,
+				steps.ParamPromptTokenParity: parity,
+			})
+			require.NoError(t, err)
+			pipelineSteps = append(pipelineSteps, decode)
+			addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New(pipelineSteps), gwClient,
+				server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+			switch tt.transport {
+			case nativeUnary, nativeStream:
+				require.False(t, tt.textPrompt, "the native cases send token IDs")
+				req := &vllmpb.GenerateRequest{
+					Model:  "llama",
+					Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+				}
+				client := dialVLLMClient(t, addr)
+				if tt.transport == nativeUnary {
+					_, err := client.Generate(testCtx(t), req)
+					require.NoError(t, err)
+					break
+				}
+				stream, err := client.GenerateStream(testCtx(t), req)
+				require.NoError(t, err)
+				for {
+					if _, err := stream.Recv(); err != nil {
+						require.ErrorIs(t, err, io.EOF)
+						break
+					}
+				}
+			case httpUnary, httpStream:
+				body := map[string]any{"model": "llama", "stream": tt.transport == httpStream}
+				if tt.textPrompt {
+					body["prompt"] = "hello"
+				} else {
+					body["token_ids"] = []int{1, 2, 3}
+				}
+				raw, err := json.Marshal(body)
+				require.NoError(t, err)
+				httpReq, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, bytes.NewReader(raw))
+				require.NoError(t, err)
+				resp, err := (&http.Client{}).Do(httpReq)
+				require.NoError(t, err)
+				_, err = io.Copy(io.Discard, resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+			default:
+				t.Fatalf("unknown transport %q", tt.transport)
+			}
+
+			idsForwarded := !tt.textPrompt
+			require.Equal(t, tt.wantMismatches, promptMismatchCount(t, reg, reqcommon.APITypeVLLMGenerate.String(), idsForwarded))
+			require.Zero(t, promptMismatchCount(t, reg, reqcommon.APITypeVLLMGenerate.String(), !idsForwarded))
+			for _, step := range []string{steps.DecodeStepName, steps.ConditionalDecodeStepName, steps.PrefillStepName} {
+				want := 0.0
+				if step == tt.wantStep {
+					want = tt.wantMismatches
+				}
+				require.Equal(t, want, stepErrors(t, reg, step), "step_errors_total of %s", step)
+			}
+		})
+	}
+}
+
 func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 	t.Run("worker_protocol grpc maps HTTP /inference/v1/generate unary and SSE onto vllm.Inference", func(t *testing.T) {
 		var (

@@ -374,6 +374,56 @@ func readUnaryVLLMResponse(
 	return res, nil
 }
 
+// vllmParity compares the prompt token count of a decode worker with the two
+// counts that the coordinator knows for a vllm.Inference request.
+type vllmParity struct {
+	mode string
+	// ingress is the number of token IDs in the client request. A worker uses
+	// the IDs as sent, so it must report this count. It is 0 for a text prompt.
+	ingress int
+	// prefill is the count that the prefill worker reported, or nil.
+	prefill *uint32
+	// idsForwarded reports whether the request carries token IDs.
+	idsForwarded bool
+}
+
+// newVLLMParity returns a check without counts when mode is off, so that no
+// caller scans a response for it.
+func newVLLMParity(mode string, vllmReq *pipeline.VLLMGRPCRequest) vllmParity {
+	if mode == promptTokenParityOff {
+		return vllmParity{mode: mode}
+	}
+	return vllmParity{
+		mode:         mode,
+		ingress:      vllmReq.Req.TokenCount(),
+		prefill:      vllmReq.PrefillPromptTokens,
+		idsForwarded: vllmReq.Req.Prompt == vllmwire.PromptTokenIDs,
+	}
+}
+
+// enabled reports whether a count exists to compare the worker's count with.
+func (p vllmParity) enabled() bool {
+	return p.ingress > 0 || p.prefill != nil
+}
+
+// record records at most one mismatch for the decode worker count got. The
+// ingress count is the reference. A worker that agrees with it is still
+// compared with the prefill worker, whose KV cache the decode worker reads.
+func (p vllmParity) record(logger logr.Logger, step string, reqCtx *pipeline.RequestContext, got int) {
+	if !p.enabled() {
+		return
+	}
+	expected := got
+	switch {
+	case p.ingress > 0 && p.ingress != got:
+		expected = p.ingress
+	case p.prefill != nil:
+		expected = int(*p.prefill)
+	}
+	recordPromptTokenMismatch(logger, p.mode, step, reqCtx.RequestID, reqCtx.Model,
+		reqcommon.APITypeVLLMGenerate, p.idsForwarded, expected, got)
+}
+
 func forwardVLLMDecodeResponse(
 	ctx context.Context,
 	logger logr.Logger,
@@ -401,8 +451,8 @@ func forwardVLLMNativeGRPC(
 	parityMode string,
 ) (relayOutcome, error) {
 	rewriteCached, cachedTokens := resolveCachedTokensUint32(reqCtx.PrefillCachedTokens)
-	checkParity := parityMode != promptTokenParityOff && vllmReq.PrefillPromptTokens != nil
-	idsForwarded := vllmReq.Req.Prompt == vllmwire.PromptTokenIDs
+	parity := newVLLMParity(parityMode, vllmReq)
+	checkParity := parity.enabled()
 	parityChecked := false
 
 	var rewrite frameRewriter
@@ -412,17 +462,7 @@ func forwardVLLMNativeGRPC(
 				if payload, pErr := grpcframe.ParsePayload(frame); pErr == nil {
 					if info, sErr := vllmwire.ScanGenerateResponse(payload); sErr == nil && info.HasPromptInfo {
 						parityChecked = true
-						recordPromptTokenMismatch(
-							logger,
-							parityMode,
-							step,
-							reqCtx.RequestID,
-							reqCtx.Model,
-							reqcommon.APITypeVLLMGenerate,
-							idsForwarded,
-							int(*vllmReq.PrefillPromptTokens),
-							int(info.NumPromptTokens),
-						)
+						parity.record(logger, step, reqCtx, int(info.NumPromptTokens))
 					}
 				}
 			}
@@ -520,18 +560,8 @@ func forwardVLLMAsHTTPUnaryGenerate(
 		return out, &pipeline.UpstreamError{Step: step, StatusCode: grpcStatusToHTTPStatus(st.status)}
 	}
 
-	if parityMode != promptTokenParityOff && vllmReq.PrefillPromptTokens != nil && genResp.GetPromptInfo() != nil {
-		recordPromptTokenMismatch(
-			logger,
-			parityMode,
-			step,
-			reqCtx.RequestID,
-			reqCtx.Model,
-			reqcommon.APITypeVLLMGenerate,
-			vllmReq.Req.Prompt == vllmwire.PromptTokenIDs,
-			int(*vllmReq.PrefillPromptTokens),
-			int(genResp.GetPromptInfo().GetNumPromptTokens()),
-		)
+	if pi := genResp.GetPromptInfo(); pi != nil {
+		newVLLMParity(parityMode, vllmReq).record(logger, step, reqCtx, int(pi.GetNumPromptTokens()))
 	}
 
 	httpResp := buildHTTPGenerateResponse(reqCtx, vllmReq.HTTP, &genResp)
@@ -583,8 +613,7 @@ func forwardVLLMAsHTTPStreamGenerate(
 	outputMode := httpGenerateOutputMode(vllmReq.HTTP)
 	returnPromptIDs := vllmReq.HTTP != nil && vllmReq.HTTP.ReturnTokenIDs
 	includeUsage := vllmReq.HTTP != nil && vllmReq.HTTP.IncludeUsage
-	checkParity := parityMode != promptTokenParityOff && vllmReq.PrefillPromptTokens != nil
-	idsForwarded := vllmReq.Req.Prompt == vllmwire.PromptTokenIDs
+	parity := newVLLMParity(parityMode, vllmReq)
 	parityChecked := false
 
 	var (
@@ -642,19 +671,9 @@ func forwardVLLMAsHTTPStreamGenerate(
 
 		if pi := genResp.GetPromptInfo(); pi != nil {
 			promptTokens = int(pi.GetNumPromptTokens())
-			if checkParity && !parityChecked {
+			if !parityChecked {
 				parityChecked = true
-				recordPromptTokenMismatch(
-					logger,
-					parityMode,
-					step,
-					reqCtx.RequestID,
-					reqCtx.Model,
-					reqcommon.APITypeVLLMGenerate,
-					idsForwarded,
-					int(*vllmReq.PrefillPromptTokens),
-					promptTokens,
-				)
+				parity.record(logger, step, reqCtx, promptTokens)
 			}
 			if lp := buildHTTPPromptLogprobs(pi); lp != nil {
 				pendingPromptLogprobs = lp

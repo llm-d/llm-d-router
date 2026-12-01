@@ -216,7 +216,7 @@ func (r *Request) TokenIDs() ([]uint32, error) {
 	if r.tokenIDsCached {
 		return r.tokenIDs, nil
 	}
-	ids := make([]uint32, 0, r.tokenCount())
+	ids := make([]uint32, 0, r.TokenCount())
 	var err error
 	if ids, err = appendTokenIDs(ids, r.tokenIDsFirst); err != nil {
 		return nil, err
@@ -245,9 +245,9 @@ func appendTokenIDs(dst []uint32, body []byte) ([]uint32, error) {
 	return dst, walkErr
 }
 
-// tokenCount returns the number of prompt token IDs without decoding them.
+// TokenCount returns the number of prompt token IDs without decoding them.
 // It returns 0 when the prompt is not token_ids.
-func (r *Request) tokenCount() int {
+func (r *Request) TokenCount() int {
 	if r.Prompt != PromptTokenIDs {
 		return 0
 	}
