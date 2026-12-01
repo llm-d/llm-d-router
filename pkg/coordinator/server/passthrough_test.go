@@ -438,6 +438,103 @@ func TestPassthrough_GRPCProxyErrorResponses(t *testing.T) {
 	}
 }
 
+func TestPassthrough_RejectsGRPCMethodOutsideAllowlist(t *testing.T) {
+	tests := []struct {
+		name        string
+		path        string
+		contentType string
+	}{
+		{name: "vllm_control_method", path: "/vllm.Control/Shutdown", contentType: grpcframe.MediaType},
+		{name: "sglang_abort", path: "/sglang.api.v1.SglangService/Abort", contentType: grpcframe.MediaType},
+		{name: "proto_subtype", path: "/vllm.Control/LoadLora", contentType: grpcframe.MediaType + "+proto"},
+		{name: "method_that_only_another_deployment_lists", path: "/vllm.Control/ListLoras", contentType: grpcframe.MediaType},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
+			srv, err := New(config.ServerConfig{GRPCAllowedMethods: []string{"/vllm.Control/GetModelInfo"}}, pipeline.New(nil), gw)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
+			req.Header.Set(reqcommon.HeaderContentType, tt.contentType)
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
+			method, _, _, _, _ := cap.get()
+			require.Empty(t, method, "the gateway must not see the request")
+		})
+	}
+}
+
+// newH2CPathRecorder returns a cleartext HTTP/2 server, which is how the
+// passthrough reaches the gateway for a gRPC request, and the path it received.
+func newH2CPathRecorder(t *testing.T) (*httptest.Server, func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var path string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		path = r.URL.Path
+		mu.Unlock()
+	}))
+	srv.Config.Protocols = new(http.Protocols)
+	srv.Config.Protocols.SetUnencryptedHTTP2(true)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return path
+	}
+}
+
+func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+	}{
+		{name: "health_check", path: "/grpc.health.v1.Health/Check"},
+		{name: "sglang_health_check", path: "/sglang.api.v1.SglangService/HealthCheck"},
+		{name: "configured_method", path: "/vllm.Control/GetModelInfo"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, receivedPath := newH2CPathRecorder(t)
+			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
+			srv, err := New(config.ServerConfig{GRPCAllowedMethods: []string{"/vllm.Control/GetModelInfo"}}, pipeline.New(nil), gw)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			doPassthrough(t, srv, req)
+
+			require.Equal(t, tt.path, receivedPath())
+		})
+	}
+}
+
+// The allowlist applies to gRPC calls only. A model server rejects a request
+// with another content type on its gRPC port.
+func TestPassthrough_ForwardsUnregisteredHTTPPathThatLooksLikeAMethod(t *testing.T) {
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+	srv := newTestServerWithGateway(nil, upstream.URL)
+
+	req := httptest.NewRequest(http.MethodPost, "/vllm.Control/Shutdown", strings.NewReader("{}"))
+	req.Header.Set(reqcommon.HeaderContentType, "application/json")
+	doPassthrough(t, srv, req)
+
+	_, path, _, _, _ := cap.get()
+	require.Equal(t, "/vllm.Control/Shutdown", path)
+}
+
+func TestNewRejectsMalformedGRPCAllowedMethod(t *testing.T) {
+	gw := gateway.NewWithTransport(&http.Transport{}, "http://gw:80")
+	_, err := New(config.ServerConfig{GRPCAllowedMethods: []string{"vllm.Control/GetModelInfo"}}, pipeline.New(nil), gw)
+	require.ErrorContains(t, err, "grpc_allowed_methods")
+}
+
 func TestPassthrough_UpstreamErrorsAreForwarded(t *testing.T) {
 	for _, path := range []string{reqcommon.PathModels, "/v1/messages/count_tokens"} {
 		t.Run(path, func(t *testing.T) {

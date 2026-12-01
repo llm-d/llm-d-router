@@ -486,6 +486,34 @@ func RewritePriority(frame []byte, priority int64) ([]byte, error) {
 	return protoscan.ReplaceVarintField(frame, reqPriority, int64Varint(priority), false)
 }
 
+// DropBootstrap returns a new frame without bootstrap_host, bootstrap_port,
+// and bootstrap_room, and reports whether the request carried one of them.
+// When the request carries none, the result is frame itself. frame is a full
+// gRPC frame, as is the result.
+func DropBootstrap(frame []byte) ([]byte, bool, error) {
+	payload, err := grpcframe.ParsePayload(frame)
+	if err != nil {
+		return nil, false, err
+	}
+	if grpcframe.HeaderLen+len(payload) != len(frame) {
+		return nil, false, grpcframe.ErrMalformed
+	}
+	kept, err := protoscan.SizeWithout(payload, reqBootstrapHost, reqBootstrapPort, reqBootstrapRoom)
+	if err != nil {
+		return nil, false, err
+	}
+	if kept == len(payload) {
+		return frame, false, nil
+	}
+	out := make([]byte, grpcframe.HeaderLen, grpcframe.HeaderLen+kept)
+	out, err = protoscan.AppendWithout(out, payload, reqBootstrapHost, reqBootstrapPort, reqBootstrapRoom)
+	if err != nil {
+		return nil, false, err
+	}
+	out, err = grpcframe.FinishFrame(out)
+	return out, true, err
+}
+
 // StreamItem holds the GenerateStreamItem fields that the coordinator and EPP read.
 type StreamItem struct {
 	// HasFrame reports that the item holds a GenerateResponse frame.

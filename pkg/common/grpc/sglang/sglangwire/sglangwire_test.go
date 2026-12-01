@@ -479,6 +479,41 @@ func TestScanRequestFieldsSubmessageMerge(t *testing.T) {
 	})
 }
 
+func TestDropBootstrap(t *testing.T) {
+	spoofed, err := grpcframe.FramePayload(mustMarshal(t, testRequest()))
+	require.NoError(t, err)
+	framed, dropped, err := DropBootstrap(spoofed)
+	require.NoError(t, err)
+	require.True(t, dropped)
+	body, err := grpcframe.ParsePayload(framed)
+	require.NoError(t, err)
+	require.Len(t, framed, grpcframe.HeaderLen+len(body))
+	want := testRequest()
+	want.BootstrapHost, want.BootstrapPort, want.BootstrapRoom = nil, nil, nil
+	var got sglangapiv1.GenerateRequest
+	require.NoError(t, proto.Unmarshal(body, &got))
+	if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
+		t.Fatalf("mismatch (-want +got):\n%s", diff)
+	}
+	require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _, _ = DropBootstrap(spoofed) }))
+
+	// A request without the three fields comes back as the same frame.
+	clean, err := grpcframe.FramePayload(mustMarshal(t, want))
+	require.NoError(t, err)
+	framed, dropped, err = DropBootstrap(clean)
+	require.NoError(t, err)
+	require.False(t, dropped)
+	require.Same(t, &clean[0], &framed[0])
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = DropBootstrap(clean) }))
+
+	malformed, err := grpcframe.FramePayload([]byte{0xff})
+	require.NoError(t, err)
+	_, _, err = DropBootstrap(malformed)
+	require.Error(t, err)
+	_, _, err = DropBootstrap(nil)
+	require.Error(t, err)
+}
+
 func TestRewritePriority(t *testing.T) {
 	clientPrio := int64(99)
 	req := &sglangapiv1.GenerateRequest{

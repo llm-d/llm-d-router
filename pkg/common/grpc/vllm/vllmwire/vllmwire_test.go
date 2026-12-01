@@ -1042,6 +1042,56 @@ func TestRewriteModelAndLoraName(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestDropTransferParams(t *testing.T) {
+	spoofed, err := grpcframe.MarshalProto(sampleGenerateRequest(t))
+	require.NoError(t, err)
+	framed, dropped, err := DropTransferParams(spoofed)
+	require.NoError(t, err)
+	require.True(t, dropped)
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
+	require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(spoofed) }))
+
+	// A kv message that held only transfer params is removed.
+	onlySpoofed, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv: &vllmpb.KVCacheParameters{
+			EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: mustStruct(t, map[string]any{"mm_hash": "abc"})},
+		},
+	})
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(onlySpoofed)
+	require.NoError(t, err)
+	require.True(t, dropped)
+	requireProtoEqual(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+	}, decodeRequestFrame(t, framed))
+
+	// A request without transfer params comes back as the same frame.
+	clean, err := grpcframe.MarshalProto(cleanSample(t))
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(clean)
+	require.NoError(t, err)
+	require.False(t, dropped)
+	require.Same(t, &clean[0], &framed[0])
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(clean) }))
+
+	// Protobuf merges repeated kv messages, so each one loses its transfer params.
+	second := mustMarshal(t, &vllmpb.GenerateRequest{Kv: &vllmpb.KVCacheParameters{
+		KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: mustStruct(t, map[string]any{"do_remote_prefill": true})},
+	}})
+	merged, err := grpcframe.FramePayload(concat(spoofed[grpcframe.HeaderLen:], second))
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(merged)
+	require.NoError(t, err)
+	require.True(t, dropped)
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
+
+	_, _, err = DropTransferParams([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
+	require.ErrorIs(t, err, ErrMalformed)
+	_, _, err = DropTransferParams(nil)
+	require.Error(t, err)
+}
+
 func TestScanGenerateResponse(t *testing.T) {
 	kvStruct := mustStruct(t, map[string]any{
 		"do_remote_prefill": true,
