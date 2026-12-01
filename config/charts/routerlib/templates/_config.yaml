@@ -2,9 +2,25 @@
 {{ include "llm-d-epp.router-config" (dict "root" .) }}{{ include "llm-d-epp.latency-predictor-config" . }}
 {{- end -}}
 
+{{/*
+requestHandler fields that chart values add to the built-in EPP configs.
+*/}}
+{{- define "llm-d-epp.request-handler-settings" -}}
+{{- with .Values.router.epp.bodyFieldsSanitizationPolicy }}
+bodyFieldsSanitizationPolicy: {{ . | quote }}
+{{- end }}
+{{- with .Values.router.epp.grpcAllowedMethods }}
+grpcAllowedMethods:
+{{- range . }}
+- {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{- define "llm-d-epp.plugins-config-data" -}}
 {{- with .root -}}
 {{- $pluginsConfig := .Values.router.epp.pluginsConfig | default dict }}
+{{- $requestHandler := include "llm-d-epp.request-handler-settings" . | trim }}
 {{- if not (kindIs "map" $pluginsConfig) }}
 {{- fail "router.epp.pluginsConfig must be a map" }}
 {{- end }}
@@ -105,11 +121,16 @@
       - pluginRef: prefix-cache-scorer
         weight: 3
     {{- end }}
-    {{- if $parsers }}
+    {{- if or $parsers $requestHandler }}
     requestHandler:
+      {{- if $parsers }}
       parsers:
       {{- range $p := $parsers }}
       - pluginRef: {{ $p }}
+      {{- end }}
+      {{- end }}
+      {{- with $requestHandler }}
+      {{- . | nindent 6 }}
       {{- end }}
     {{- end }}
   {{- end }}
@@ -131,6 +152,9 @@
     requestHandler:
       parsers:
       - pluginRef: passthrough-parser
+      {{- with $requestHandler }}
+      {{- . | nindent 6 }}
+      {{- end }}
     schedulingProfiles:
     - name: default
       plugins:

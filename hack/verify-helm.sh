@@ -1038,6 +1038,94 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   done
 done
 
+echo "Verifying router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy..."
+rh_render() {
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway "$@"
+}
+# Evaluates a yq expression on the requestHandler of a config file in the
+# rendered ConfigMap and prints the result as JSON.
+rh_query() {
+  "${YQ}" -N "select(.kind == \"ConfigMap\" and (.data | has(\"$1\"))) | .data.\"$1\"" "${rh_out}" | "${YQ}" -o=json -I=0 "(.requestHandler // {}) | $2"
+}
+rh_expect() {
+  rh_got=$(rh_query "$1" ".$2")
+  if [ "${rh_got}" != "$3" ]; then
+    echo "${chart}: expected requestHandler.$2=$3 in $1, got ${rh_got}"
+    exit 1
+  fi
+}
+# A key with a null value is still a key, and an EPP that does not know the
+# field rejects it.
+rh_expect_no_key() {
+  if [ "$(rh_query "$1" "has(\"$2\")")" != "false" ]; then
+    echo "${chart}: unexpected requestHandler.$2 key in $1"
+    exit 1
+  fi
+}
+rh_expect_fail() {
+  if rh_render "$@" >/dev/null 2>&1; then
+    echo "${chart}: expected a render failure for $*"
+    exit 1
+  fi
+}
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  rh_out="${TEMP_DIR}/${chart}-request-handler-render.yaml"
+  rh_values=(--set-json 'router.epp.grpcAllowedMethods=["/vllm.Control/GetModelInfo","/vllm.Control/ListLoras"]' --set router.epp.bodyFieldsSanitizationPolicy=trustCaller)
+  rh_methods_want='["/vllm.Control/GetModelInfo","/vllm.Control/ListLoras"]'
+
+  # Without the values, neither field is rendered, so an EPP image that does
+  # not know grpcAllowedMethods still loads the config.
+  rh_render --set router.modelServers.protocol=grpc > "${rh_out}" || exit 1
+  for rh_file in default-plugins.yaml payload-agnostic.yaml; do
+    rh_expect_no_key "${rh_file}" grpcAllowedMethods
+    rh_expect_no_key "${rh_file}" bodyFieldsSanitizationPolicy
+  done
+
+  rh_render --set router.modelServers.protocol=grpc "${rh_values[@]}" > "${rh_out}" || exit 1
+  for rh_file in default-plugins.yaml payload-agnostic.yaml; do
+    rh_expect "${rh_file}" grpcAllowedMethods "${rh_methods_want}"
+    rh_expect "${rh_file}" bodyFieldsSanitizationPolicy '"trustCaller"'
+  done
+  rh_expect default-plugins.yaml 'parsers | map(.pluginRef)' '["vllminference-parser","vllmgrpc-parser","passthrough-parser"]'
+  rh_expect payload-agnostic.yaml 'parsers | map(.pluginRef)' '["passthrough-parser"]'
+
+  # An HTTP pool renders no parser list. The values still render.
+  rh_render "${rh_values[@]}" > "${rh_out}" || exit 1
+  rh_expect default-plugins.yaml grpcAllowedMethods "${rh_methods_want}"
+  rh_expect default-plugins.yaml bodyFieldsSanitizationPolicy '"trustCaller"'
+  rh_expect_no_key default-plugins.yaml parsers
+
+  for rh_policy in strip reject trustCaller; do
+    rh_render --set "router.epp.bodyFieldsSanitizationPolicy=${rh_policy}" > "${rh_out}" || exit 1
+    rh_expect default-plugins.yaml bodyFieldsSanitizationPolicy "\"${rh_policy}\""
+  done
+  for rh_policy in trust TrustCaller true false 0; do
+    rh_expect_fail --set "router.epp.bodyFieldsSanitizationPolicy=${rh_policy}"
+  done
+  for rh_method in vllm.Control/GetModelInfo /vllm.Control /vllm.Control/ /vllm.Control/GetModelInfo/x '/vllm.Control/Get ModelInfo' '/vllm.Control/GetModelInfo?x=1' '/vllm.Control/Get\nModelInfo' '/vllm.Control/Get\tModelInfo'; do
+    rh_expect_fail --set-json "router.epp.grpcAllowedMethods=[\"${rh_method}\"]"
+  done
+  if ! rh_render --set router.epp.grpcAllowedMethods=/vllm.Control/GetModelInfo 2>&1 | grep -q "must be a list"; then
+    echo "${chart}: expected a list type error for string grpcAllowedMethods"
+    exit 1
+  fi
+  rh_expect_fail --set-json 'router.epp.grpcAllowedMethods={"a":"/vllm.Control/GetModelInfo"}'
+
+  # Selecting the built-in payload-agnostic.yaml accepts the values; custom configs fail.
+  rh_render "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml > "${rh_out}" || exit 1
+  rh_expect payload-agnostic.yaml grpcAllowedMethods "${rh_methods_want}"
+  rh_expect payload-agnostic.yaml bodyFieldsSanitizationPolicy '"trustCaller"'
+
+  # The values edit the built-in configs. A selected config that the chart does
+  # not write would ignore them, so the render fails.
+  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfigFile=custom-plugins.yaml \
+    --set-string 'router.epp.pluginsCustomConfig.custom-plugins\.yaml=apiVersion: llm-d.ai/v1'
+  rh_expect_fail "${rh_values[@]}" --set-string 'router.epp.pluginsCustomConfig.default-plugins\.yaml=apiVersion: llm-d.ai/v1'
+  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
+    --set-string 'router.epp.pluginsCustomConfig.payload-agnostic\.yaml=apiVersion: llm-d.ai/v1'
+  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfig.kind=EndpointPickerConfig
+done
+
 echo "Verifying GOMEMLIMIT follows router.epp.resources.limits.memory..."
 # Each case is name:GOMEMLIMIT entries:limits.memory references.
 for chart in llm-d-router-gateway llm-d-router-standalone; do

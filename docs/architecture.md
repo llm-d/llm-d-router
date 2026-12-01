@@ -180,6 +180,10 @@ requestHandler:
   - /vllm.Control/GetModelInfo
 ```
 
+The EPP checks only the requests that pass through it.
+[Restrict access to model server ports](../config/charts/README.md#restrict-access-to-model-server-ports)
+has a `NetworkPolicy` for a direct call to a model server pod.
+
 #### Scheduling
 
 Each scheduling profile runs the following stages. Multiple profiles may run for one request, such as separate prefill and decode profiles.

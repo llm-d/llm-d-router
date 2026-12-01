@@ -416,6 +416,9 @@ requestHandler:
   bodyFieldsSanitizationPolicy: trustCaller
 ```
 
+With a built-in config of the Helm charts, the chart value
+`router.epp.bodyFieldsSanitizationPolicy: trustCaller` writes this setting.
+
 Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
 before the request reaches the worker and logs a one-time warning per distinct
 failure reason on Coordinator-profile transfer drops. When `trustedCallerAuth`
