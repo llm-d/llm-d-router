@@ -101,6 +101,10 @@ runs:
         GOCACHE: ${{ steps.go-cache.outputs.build }}
       run: |
         set -euo pipefail
+        if [[ "${VERSION_PACKAGE}${COMMIT_SHA}${BUILD_REF}" =~ [[:space:]] ]]; then
+          echo "::error::version-package, commit-sha, and build-ref must not contain whitespace" >&2
+          exit 1
+        fi
         stage_dir=$(mktemp -d "${RUNNER_TEMP}/e2e-stage.XXXXXX")
         empty_ctx=$(mktemp -d "${RUNNER_TEMP}/e2e-empty-ctx.XXXXXX")
         mkdir -p "${stage_dir}/workspace/bin"
