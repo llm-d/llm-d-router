@@ -492,6 +492,14 @@ decisions.
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
+### Configuration reload
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_config_reload_total` | Counter | `result` | Reload activity by result. Values are `success`, `invalid`, `unsupported`, `read_error`, and `watch_error`. |
+| `llm_d_epp_config_active_generation` | Gauge | None | Active scheduler generation. Starts at 1 when file watching is enabled and increases on each successful reload. |
+| `llm_d_epp_config_last_reload_success_timestamp_seconds` | Gauge | None | Unix timestamp of the last successful reload. Starts at 0. |
+
 ### Data layer
 
 These metrics are owned by the EPP data-layer runtime. `source_type` is the data-source plugin
@@ -1077,6 +1085,15 @@ This Alpha plugin records revision-match failures and revision-gating state.
     revision's series is removed once it disappears from the observed Pod set.
 *   **Actionability:** Track this alongside rollout progress to confirm traffic shifts toward the
     new revision at the rate expected for the configured gating mode.
+
+### Prefix-cache-aware admitter
+
+The `prefix-cache-aware-admitter` plugin registers these metrics when it is configured. They are Alpha.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`. Priority `>= 0` and a nil request are not counted. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
 
 ### Flow control
 

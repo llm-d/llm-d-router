@@ -74,8 +74,14 @@ func (s *PrefillStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Re
 
 	// The leg body is the client payload bytes, shared with decode and not
 	// copied, between a frame header and the bootstrap fields.
+	// SGLang 1.0 treats an unset bootstrap_host on prefill as having no decode
+	// peer (rejecting max_new_tokens > 1 or selecting TransferBackend.FAKE) and
+	// posts /register_dp_rank to bootstrap_host:bootstrap_port. The coordinator
+	// does not know the chosen prefill pod IP until prefill response headers
+	// return, so send loopback here and stamp the real prefill IP on decode
+	// (tracked in #4831 and sgl-project/sglang#54655).
 	payload := sglangReq.Payload
-	head, tail, err := sglangwire.LegEnvelope(len(payload), &sglangwire.Bootstrap{Port: port, Room: room})
+	head, tail, err := sglangwire.LegEnvelope(len(payload), &sglangwire.Bootstrap{Host: "127.0.0.1", Port: port, Room: room})
 	if err != nil {
 		return fmt.Errorf("prefill: build GenerateRequest: %w", err)
 	}
@@ -119,9 +125,18 @@ func (s *PrefillStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Re
 		return internalUpstreamError(PrefillStepName, reqCtx, cause)
 	}
 
-	reqCtx.KVTransferParams[reqcommon.FieldBootstrapHost] = routing.ExtractHost(prefillEndpoint)
-	reqCtx.KVTransferParams[reqcommon.FieldBootstrapPort] = port
-	reqCtx.KVTransferParams[reqcommon.FieldBootstrapRoom] = room
+	reqCtx.KVTransferParams = map[string]any{
+		reqcommon.FieldBootstrapHost: routing.ExtractHost(prefillEndpoint),
+		reqcommon.FieldBootstrapPort: port,
+		reqcommon.FieldBootstrapRoom: room,
+	}
+	if rawRank := strings.TrimSpace(routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillDataParallelRankHeader)); rawRank != "" && rawRank != routing.NoDataParallelRank {
+		if rank, ok := routing.ParseDataParallelRank(rawRank); ok {
+			reqCtx.KVTransferParams[reqcommon.FieldDisaggPrefillDPRank] = int64(rank)
+		} else {
+			logger.V(logutil.DEFAULT).Info("ignoring malformed prefill data-parallel rank header", "value", rawRank)
+		}
+	}
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
 	reqCtx.CaptureResponseHeaders(resp.Header)
 	sglangReq.PrefillStream = ps
@@ -249,6 +264,9 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 			return errors.New("decode: incomplete SGLang bootstrap parameters")
 		}
 		bootstrap = &sglangwire.Bootstrap{Host: host, Port: port, Room: room}
+		if rank, ok := int64FromParam(kvParams[reqcommon.FieldDisaggPrefillDPRank]); ok && rank >= 0 {
+			bootstrap.DisaggPrefillDPRank = &rank
+		}
 	}
 
 	payload := sglangReq.Payload
