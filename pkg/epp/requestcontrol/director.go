@@ -71,8 +71,15 @@ import (
 const (
 	// dataProducerTimeout is the default per-producer execution timeout. A
 	// producer overrides it by implementing requesthandling.TimeoutAwareProducer.
-	dataProducerTimeout       = 400 * time.Millisecond
-	responseBodyQueueCapacity = 100
+	dataProducerTimeout = 400 * time.Millisecond
+	// preAdmissionDataProducerTimeout caps the execution timeout of a producer
+	// in requesthandling.DataProducerPhasePreAdmission, lowering a longer budget
+	// the producer declares. The phase runs on traffic flow control has not shed
+	// and its timeout path does not join the producer's goroutine, so an
+	// overload burst would otherwise accumulate one abandoned goroutine per
+	// request for as long as the default budget.
+	preAdmissionDataProducerTimeout = 100 * time.Millisecond
+	responseBodyQueueCapacity       = 100
 )
 
 // Datastore defines the interface required by the Director.
@@ -387,6 +394,16 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	logger = logger.WithValues("priority", priority)
 	ctx = log.IntoContext(ctx, logger)
 
+	// A producer whose run fails leaves its keys missing for the later phases
+	// too, so producers requiring them are skipped there.
+	missingKeys := map[string]struct{}{}
+	// Endpoints are located after admission, so the phase passes none.
+	if err := d.runDataProducers(ctx, fwkrh.PreAdmissionDataProducerExtensionPoint, d.requestControlPlugins.preAdmissionDataProducers,
+		reqCtx.SchedulingRequest, nil, missingKeys, preAdmissionDataProducerTimeout); err != nil {
+		// Don't fail the request if DataProducer plugins fail.
+		logger.Error(err, "failed to prepare pre-admission data")
+	}
+
 	admitting = true
 	// Admit may block until flow control admits the request.
 	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
@@ -418,11 +435,8 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 
 	snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
-	// A producer whose RequestHandling run fails leaves its keys missing for the
-	// Scheduling phase too, so producers requiring them are skipped there.
-	missingKeys := map[string]struct{}{}
 	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys, 0); err != nil {
 		// Don't fail the request if DataProducer plugins fail.
 		logger.Error(err, "failed to prepare request handling data")
 	}
@@ -436,7 +450,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 	// Prepare per request data by running DataProducer plugins.
 	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys, 0); err != nil {
 		// Don't fail the request if DataProducer plugins fail.
 		logger.Error(err, "failed to prepare per request data")
 	}
@@ -1221,9 +1235,10 @@ func applyDeclaredOverrides(logger logr.Logger, request *fwksched.InferenceReque
 }
 
 // runDataProducers runs one phase's producers. missing holds the keys of
-// producers that failed or were skipped, across phases.
+// producers that failed or were skipped, across phases. A positive ceiling caps
+// each producer's timeout; zero leaves the producer's own budget in place.
 func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, plugins []fwkrh.DataProducer,
-	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, missing map[string]struct{}) error {
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, missing map[string]struct{}, ceiling time.Duration) error {
 	if len(plugins) == 0 {
 		return nil
 	}
@@ -1248,7 +1263,11 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			markMissing(p)
 			continue
 		}
-		if err := dataProducerPluginsWithTimeout(ctx, extensionPoint, producerTimeout(p), []fwkrh.DataProducer{p}, request, endpoints); err != nil {
+		timeout := producerTimeout(p)
+		if ceiling > 0 && ceiling < timeout {
+			timeout = ceiling
+		}
+		if err := dataProducerPluginsWithTimeout(ctx, extensionPoint, timeout, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
 			errs = append(errs, err)
 			if ctx.Err() != nil {
 				break
@@ -1384,7 +1403,8 @@ func (d *Director) releaseProducerState(ctx context.Context, request *fwksched.I
 			abandoner.RequestAbandoned(ctx, request)
 		}
 	}
-	for _, plugins := range [][]fwkrh.DataProducer{d.requestControlPlugins.requestHandlingDataProducers, d.requestControlPlugins.dataProducerPlugins} {
+	for _, plugins := range [][]fwkrh.DataProducer{d.requestControlPlugins.preAdmissionDataProducers,
+		d.requestControlPlugins.requestHandlingDataProducers, d.requestControlPlugins.dataProducerPlugins} {
 		for _, p := range plugins {
 			release(p)
 		}

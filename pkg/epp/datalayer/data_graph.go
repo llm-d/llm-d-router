@@ -87,6 +87,9 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 			return nil, err
 		}
 	}
+	if err := validatePreAdmissionProducers(plugins, options.producerPhases); err != nil {
+		return nil, err
+	}
 	dag, err := buildDAG(producers, consumers, options.producerPhases)
 	if err != nil {
 		return nil, err
@@ -98,6 +101,37 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 	}
 
 	return pluginNames, nil
+}
+
+// preAdmissionDeniedKeys hold the priority and tenant that flow control uses.
+// The Director copies them onto the request from the attributes a
+// RequestHeaderProcessor produced, before a DataProducerPhasePreAdmission
+// producer runs, so a value such a producer published under one of them would
+// never be read. The resolved band arrives the same way, from a plugin that is
+// not a DataProducer.
+var preAdmissionDeniedKeys = []plugin.DataKey{fwkrh.PriorityKey, fwkrh.TenantKey}
+
+// validatePreAdmissionProducers rejects a producer resolved into
+// DataProducerPhasePreAdmission that has not opted into the phase, or that
+// declares a key the phase cannot honor.
+func validatePreAdmissionProducers(plugins []plugin.Plugin, phases map[string]fwkrh.DataProducerPhase) error {
+	for _, p := range plugins {
+		producer, ok := p.(fwkrh.DataProducer)
+		if !ok || phases[producer.TypedName().Name] != fwkrh.DataProducerPhasePreAdmission {
+			continue
+		}
+		capable, ok := producer.(fwkrh.PreAdmissionCapable)
+		if !ok || !capable.SupportsPreAdmission() {
+			return fmt.Errorf("%w: DataProducer %s", ErrPreAdmissionUnsupported, producer.TypedName().String())
+		}
+		for _, denied := range preAdmissionDeniedKeys {
+			if _, ok := producer.Produces()[denied]; ok {
+				return fmt.Errorf("%w: DataProducer %s produces %s", ErrPreAdmissionDeniedKey,
+					producer.TypedName().String(), denied.String())
+			}
+		}
+	}
+	return nil
 }
 
 // CreateMissingDataProducers inspects the configured plugins, finds data keys
@@ -275,13 +309,17 @@ const (
 	// RequestHeaderLayer holds RequestHeaderProcessors, which run after request
 	// assembly and before flow control admission.
 	RequestHeaderLayer = 0
-	FlowControlLayer   = 1
+	// PreAdmissionProducerLayer holds DataProducers in DataProducerPhasePreAdmission,
+	// which run after RequestHeaderProcessors and before flow control admission.
+	PreAdmissionProducerLayer = 1
+	FlowControlLayer          = 2
 	// RequestHandlingProducerLayer holds DataProducers in DataProducerPhaseRequestHandling.
-	RequestHandlingProducerLayer = 2
-	// ScreenerLayer holds screeners, which run between the two DataProducer phases.
-	ScreenerLayer       = 3
-	RequestControlLayer = 4
-	SchedulingLayer     = 5
+	RequestHandlingProducerLayer = 3
+	// ScreenerLayer holds screeners, which run between the RequestHandling and
+	// Scheduling DataProducer phases.
+	ScreenerLayer       = 4
+	RequestControlLayer = 5
+	SchedulingLayer     = 6
 	DefaultLayer        = -1 // For plugins that don't fit into a known layer
 )
 
@@ -302,7 +340,10 @@ func pluginToLayerExecutionOrder(plugin plugin.Plugin, producerPhases map[string
 
 	// Request control plugins
 	if _, ok := plugin.(fwkrh.DataProducer); ok {
-		if producerPhases[plugin.TypedName().Name] == fwkrh.DataProducerPhaseRequestHandling {
+		switch producerPhases[plugin.TypedName().Name] {
+		case fwkrh.DataProducerPhasePreAdmission:
+			return PreAdmissionProducerLayer
+		case fwkrh.DataProducerPhaseRequestHandling:
 			return RequestHandlingProducerLayer
 		}
 		return RequestControlLayer
@@ -377,8 +418,13 @@ func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]p
 						consumerLayer := pluginToLayerExecutionOrder(consumer, producerPhases)
 						if producerLayer > consumerLayer {
 							msg := "invalid plugin layer execution order: producer " + pName + " needs to be executed before consumer " + cName
-							if _, ok := producer.(fwkrh.DataProducer); ok && (consumerLayer == RequestHandlingProducerLayer || consumerLayer == ScreenerLayer) {
-								msg += "; run the producer in the " + string(fwkrh.DataProducerPhaseRequestHandling) + " phase"
+							if _, ok := producer.(fwkrh.DataProducer); ok {
+								switch consumerLayer {
+								case PreAdmissionProducerLayer, FlowControlLayer:
+									msg += "; run the producer in the " + string(fwkrh.DataProducerPhasePreAdmission) + " phase"
+								case RequestHandlingProducerLayer, ScreenerLayer:
+									msg += "; run the producer in the " + string(fwkrh.DataProducerPhaseRequestHandling) + " phase"
+								}
 							}
 							return nil, errors.New(msg)
 						}

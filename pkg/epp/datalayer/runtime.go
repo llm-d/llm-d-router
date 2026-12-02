@@ -36,10 +36,12 @@ import (
 )
 
 var (
-	ErrSourceTypeCollision    = errors.New("source type registered across variants")
-	ErrDuplicateExtractorType = errors.New("duplicate extractor type configured for the same source")
-	ErrNoDefaultProducer      = errors.New("no default producer found for missing data key")
-	ErrUnresolvedDataKeys     = errors.New("required data keys remain unproduced after default producer resolution")
+	ErrSourceTypeCollision     = errors.New("source type registered across variants")
+	ErrDuplicateExtractorType  = errors.New("duplicate extractor type configured for the same source")
+	ErrNoDefaultProducer       = errors.New("no default producer found for missing data key")
+	ErrUnresolvedDataKeys      = errors.New("required data keys remain unproduced after default producer resolution")
+	ErrPreAdmissionUnsupported = errors.New("data producer resolved into the PreAdmission phase does not support it")
+	ErrPreAdmissionDeniedKey   = errors.New("data producer in the PreAdmission phase declares a key the phase cannot honor")
 )
 
 type sourceVariant string

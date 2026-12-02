@@ -56,8 +56,9 @@ type Config struct {
 	// or "trustCaller".
 	BodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
 	// DataProducerPhases places the producers listed in
-	// requestHandler.dataProducers, keyed by plugin name, in
-	// DataProducerPhaseRequestHandling. Producers not listed are absent.
+	// requestHandler.dataProducers, keyed by plugin name, in the phase their
+	// entry names, defaulting to DataProducerPhaseRequestHandling. Producers not
+	// listed are absent.
 	DataProducerPhases map[string]fwkrh.DataProducerPhase
 }
 

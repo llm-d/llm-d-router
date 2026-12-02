@@ -69,34 +69,56 @@ plugins, and scheduling.
 
 Request control runs once per request before any scheduling profiles:
 
-1. Request headers are processed and flow-control admission completes
-2. Endpoint candidates are located
-3. Request handling data producers prepare per-request data using the located candidates
-4. Global `Screener` plugins perform preliminary filtering of located endpoints
+1. Request headers are processed
+2. Pre-admission data producers prepare per-request data, with no endpoint located
+3. Flow-control admission completes
+4. Endpoint candidates are located
+5. Request handling data producers prepare per-request data using the located candidates
+6. Global `Screener` plugins perform preliminary filtering of located endpoints
    - Each screener receives an independent copy of the same endpoint set, and their returned subsets are intersected
    - Most endpoint-selection plugins should implement a scheduling `Filter`, not a `Screener`
    - Use a `Screener` only for mandatory constraints that must apply to every scheduling profile
-5. The remaining data producers prepare per-request data using the filtered candidate set
-6. Admission plugins may reject the request
-7. The scheduler runs the configured scheduling profiles using the filtered candidate set
+7. The remaining data producers prepare per-request data using the filtered candidate set
+8. Admission plugins may reject the request
+9. The scheduler runs the configured scheduling profiles using the filtered candidate set
 
-A data producer runs in exactly one of steps 3 and 5. `requestHandler.dataProducers` lists the
-producers that run during request handling, in step 3:
+A data producer runs in exactly one of steps 2, 5 and 7. `requestHandler.dataProducers` lists the
+producers whose phase the configuration pins, and defaults an entry without a `phase` to step 5:
 
 ```yaml
 requestHandler:
   dataProducers:
   - pluginRef: token-producer
+  - pluginRef: request-class-producer
+    phase: PreAdmission
 ```
 
-A producer not listed also runs in step 3 when a screener or a listed producer consumes its data,
-Required or Optional, directly or through other producers. This includes producers created
-automatically. Every other producer runs in step 5. Producers in step 3 see every located candidate,
-so their per-endpoint work grows with the candidates the screeners remove.
+A producer not listed also runs in step 5 when a screener or a step 5 producer consumes its data,
+Required or Optional, directly or through other producers, and in step 2 when a `FairnessPolicy` or
+an `OrderingPolicy` does. This includes producers created automatically. A producer reached from
+both runs in step 2. Every other producer runs in step 7. Producers in step 5 see every located
+candidate, so their per-endpoint work grows with the candidates the screeners remove.
+
+Step 2 runs on traffic flow control has not yet shed, and the data it publishes has to survive an
+arbitrary queue wait, so the phase is restricted:
+
+- The producer must implement `PreAdmissionCapable` and report true from its active configuration.
+  Startup fails for a producer resolved into step 2 that does not, which keeps a network-bound
+  backend from being driven by the overload burst admission exists to reject.
+- No endpoint is located yet, so the producer receives an empty endpoint slice. It may publish
+  immutable request data, or a `DynamicRequestAttribute` that reads live state when the request is
+  dispatched, but not a snapshot of per-endpoint state.
+- The request priority and tenant are bound before admission, so a producer in step 2 cannot
+  declare `PriorityKey` or `TenantKey`; startup fails when it does.
+- Each producer's timeout is capped at 100ms, below the 400ms default, and lowers a longer budget
+  declared through `TimeoutAwareProducer`.
+
+A producer that is also a `RequestHeaderProcessor` is never moved into step 2: it publishes its
+attributes in step 1, ahead of the phase.
 
 For example, `disaggregatedset-rollout-screener` with `revisionGating.affinity.prefixCache` consumes
 `PrefixCacheMatchInfo`, so `approx-prefix-cache-producer` and the `token-producer` it consumes run in
-step 3 with no `dataProducers` entry; see its
+step 5 with no `dataProducers` entry; see its
 [producer setup](../pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/README.md#producer-setup).
 
 Before request control starts, the EPP drops client copies of router-owned body fields:

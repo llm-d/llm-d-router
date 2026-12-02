@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -194,5 +195,180 @@ func TestValidateAndOrderDataDependenciesProducerPhases(t *testing.T) {
 		plugins := []fwkplugin.Plugin{screener, prefixCache, tokenizer}
 		_, err := ValidateAndOrderDataDependencies(plugins, WithDataProducerPhases(ResolveDataProducerPhases(plugins, nil)))
 		assert.NoError(t, err)
+	})
+}
+
+// mockPreAdmissionProducer is a DataProducer that answers the
+// DataProducerPhasePreAdmission capability gate.
+type mockPreAdmissionProducer struct {
+	mockDataProducerP
+	supports bool
+}
+
+func (m *mockPreAdmissionProducer) SupportsPreAdmission() bool { return m.supports }
+
+// mockHeaderDataProducer publishes its attribute from RequestHeader and is a
+// DataProducer whose Produce has nothing left to do, like a session tracker.
+type mockHeaderDataProducer struct {
+	mockDataProducerP
+}
+
+func (m *mockHeaderDataProducer) RequestHeader(context.Context, *fwksched.InferenceRequest) error {
+	return nil
+}
+
+var (
+	_ fwkrh.PreAdmissionCapable    = &mockPreAdmissionProducer{}
+	_ fwkrh.DataProducer           = &mockHeaderDataProducer{}
+	_ fwkrh.RequestHeaderProcessor = &mockHeaderDataProducer{}
+)
+
+// mockConsumerOrderingPolicy is an OrderingPolicy that consumes the given keys.
+type mockConsumerOrderingPolicy struct {
+	fwkfcmocks.MockOrderingPolicy
+	consumes map[fwkplugin.DataKey]any
+}
+
+func (m *mockConsumerOrderingPolicy) Consumes() fwkplugin.DataDependencies {
+	return fwkplugin.DataDependencies{Required: m.consumes}
+}
+
+func TestResolveDataProducerPhasesPreAdmission(t *testing.T) {
+	tokens := fwkplugin.NewDataKey("tokens", "mock")
+	class := fwkplugin.NewDataKey("class", "mock")
+	load := fwkplugin.NewDataKey("load", "mock")
+
+	tokenizer := &mockDataProducerP{name: "tokenizer", produces: map[fwkplugin.DataKey]any{tokens: nil}}
+	classifier := &mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil},
+		consumes: map[fwkplugin.DataKey]any{tokens: nil}}
+	inflight := &mockDataProducerP{name: "inflight", produces: map[fwkplugin.DataKey]any{load: nil}}
+	// A producer that publishes from RequestHeader, as the session-state
+	// producer does for the program-aware fairness policy.
+	headerProducer := &mockHeaderDataProducer{mockDataProducerP{name: "session", produces: map[fwkplugin.DataKey]any{class: nil}}}
+
+	fairnessOnClass := func() *MockConsumerFairnessPolicy {
+		return &MockConsumerFairnessPolicy{consumes: map[fwkplugin.DataKey]any{class: nil}}
+	}
+
+	tests := []struct {
+		name     string
+		plugins  []fwkplugin.Plugin
+		explicit map[string]fwkrh.DataProducerPhase
+		want     map[string]fwkrh.DataProducerPhase
+	}{
+		{
+			name:    "fairness policy requirement promotes the producer and its inputs",
+			plugins: []fwkplugin.Plugin{tokenizer, classifier, inflight, fairnessOnClass()},
+			want: map[string]fwkrh.DataProducerPhase{
+				"tokenizer":  fwkrh.DataProducerPhasePreAdmission,
+				"classifier": fwkrh.DataProducerPhasePreAdmission,
+				"inflight":   fwkrh.DataProducerPhaseScheduling,
+			},
+		},
+		{
+			name: "optional fairness policy dependency promotes",
+			plugins: []fwkplugin.Plugin{inflight,
+				&MockConsumerFairnessPolicy{optional: map[fwkplugin.DataKey]any{load: nil}}},
+			want: map[string]fwkrh.DataProducerPhase{"inflight": fwkrh.DataProducerPhasePreAdmission},
+		},
+		{
+			name: "ordering policy requirement promotes",
+			plugins: []fwkplugin.Plugin{inflight,
+				&mockConsumerOrderingPolicy{consumes: map[fwkplugin.DataKey]any{load: nil}}},
+			want: map[string]fwkrh.DataProducerPhase{"inflight": fwkrh.DataProducerPhasePreAdmission},
+		},
+		{
+			name: "a producer both phases consume runs in the earlier one",
+			plugins: []fwkplugin.Plugin{tokenizer, classifier, fairnessOnClass(),
+				&mockScreener{name: "s", consumes: map[fwkplugin.DataKey]any{tokens: nil}}},
+			want: map[string]fwkrh.DataProducerPhase{
+				"tokenizer":  fwkrh.DataProducerPhasePreAdmission,
+				"classifier": fwkrh.DataProducerPhasePreAdmission,
+			},
+		},
+		{
+			name:     "explicit PreAdmission producer promotes its inputs",
+			plugins:  []fwkplugin.Plugin{tokenizer, classifier},
+			explicit: map[string]fwkrh.DataProducerPhase{"classifier": fwkrh.DataProducerPhasePreAdmission},
+			want: map[string]fwkrh.DataProducerPhase{
+				"tokenizer":  fwkrh.DataProducerPhasePreAdmission,
+				"classifier": fwkrh.DataProducerPhasePreAdmission,
+			},
+		},
+		{
+			name:     "explicit RequestHandling is not overridden by a fairness policy",
+			plugins:  []fwkplugin.Plugin{classifier, tokenizer, fairnessOnClass()},
+			explicit: map[string]fwkrh.DataProducerPhase{"classifier": fwkrh.DataProducerPhaseRequestHandling},
+			want: map[string]fwkrh.DataProducerPhase{
+				"classifier": fwkrh.DataProducerPhaseRequestHandling,
+				"tokenizer":  fwkrh.DataProducerPhaseRequestHandling,
+			},
+		},
+		{
+			name:    "a producer that is also a RequestHeaderProcessor is not promoted",
+			plugins: []fwkplugin.Plugin{headerProducer, fairnessOnClass()},
+			want:    map[string]fwkrh.DataProducerPhase{"session": fwkrh.DataProducerPhaseScheduling},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ResolveDataProducerPhases(tt.plugins, tt.explicit))
+		})
+	}
+}
+
+func TestValidatePreAdmissionProducers(t *testing.T) {
+	class := fwkplugin.NewDataKey("class", "mock")
+	preAdmission := map[string]fwkrh.DataProducerPhase{"classifier": fwkrh.DataProducerPhasePreAdmission}
+
+	t.Run("a capable producer serves a fairness policy", func(t *testing.T) {
+		classifier := &mockPreAdmissionProducer{
+			mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil}}, true}
+		fairness := &MockConsumerFairnessPolicy{
+			MockFairnessPolicy: fwkfcmocks.MockFairnessPolicy{TypedNameV: fwkplugin.TypedName{Name: "fairness", Type: "mock-fairness"}},
+			consumes:           map[fwkplugin.DataKey]any{class: nil},
+		}
+		plugins := []fwkplugin.Plugin{fairness, classifier}
+		ordered, err := ValidateAndOrderDataDependencies(plugins,
+			WithDataProducerPhases(ResolveDataProducerPhases(plugins, nil)))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"classifier/mock", "fairness/mock-fairness"}, ordered)
+	})
+
+	t.Run("a producer that does not implement the capability is rejected", func(t *testing.T) {
+		classifier := &mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil}}
+		_, err := ValidateAndOrderDataDependencies([]fwkplugin.Plugin{classifier},
+			WithDataProducerPhases(preAdmission))
+		require.ErrorIs(t, err, ErrPreAdmissionUnsupported)
+		assert.ErrorContains(t, err, "classifier/mock")
+	})
+
+	t.Run("a producer that reports false is rejected", func(t *testing.T) {
+		classifier := &mockPreAdmissionProducer{
+			mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil}}, false}
+		_, err := ValidateAndOrderDataDependencies([]fwkplugin.Plugin{classifier},
+			WithDataProducerPhases(preAdmission))
+		require.ErrorIs(t, err, ErrPreAdmissionUnsupported)
+	})
+
+	t.Run("a producer declaring a key bound before admission is rejected", func(t *testing.T) {
+		for _, denied := range []fwkplugin.DataKey{fwkrh.PriorityKey, fwkrh.TenantKey} {
+			classifier := &mockPreAdmissionProducer{
+				mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil, denied: nil}}, true}
+			_, err := ValidateAndOrderDataDependencies([]fwkplugin.Plugin{classifier},
+				WithDataProducerPhases(preAdmission))
+			require.ErrorIsf(t, err, ErrPreAdmissionDeniedKey, "key %s", denied)
+			assert.ErrorContains(t, err, denied.String())
+		}
+	})
+
+	t.Run("a fairness policy consuming a Scheduling producer fails with a hint", func(t *testing.T) {
+		classifier := &mockPreAdmissionProducer{
+			mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil}}, true}
+		fairness := &MockConsumerFairnessPolicy{consumes: map[fwkplugin.DataKey]any{class: nil}}
+		_, err := ValidateAndOrderDataDependencies([]fwkplugin.Plugin{fairness, classifier},
+			WithDataProducerPhases(map[string]fwkrh.DataProducerPhase{"classifier": fwkrh.DataProducerPhaseScheduling}))
+		assert.ErrorContains(t, err, "producer classifier/mock needs to be executed before consumer")
+		assert.ErrorContains(t, err, "run the producer in the PreAdmission phase")
 	})
 }

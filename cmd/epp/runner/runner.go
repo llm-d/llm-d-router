@@ -1012,7 +1012,10 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	producerPhases := datalayer.ResolveDataProducerPhases(handle.GetAllPlugins(), cfg.DataProducerPhases)
 	r.requestControlConfig.ApplyDataProducerPhases(producerPhases)
 	for name, phase := range producerPhases {
-		if phase == fwkrh.DataProducerPhaseRequestHandling {
+		switch phase {
+		case fwkrh.DataProducerPhasePreAdmission:
+			logger.Info("DataProducer runs before flow control admission", "plugin", name, "phase", phase)
+		case fwkrh.DataProducerPhaseRequestHandling:
 			logger.Info("DataProducer runs before screeners", "plugin", name, "phase", phase)
 		}
 	}

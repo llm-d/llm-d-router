@@ -41,6 +41,10 @@ const (
 // DataProducerPhaseRequestHandling.
 const RequestHandlingDataProducerExtensionPoint = "RequestHandlingDataProducer"
 
+// PreAdmissionDataProducerExtensionPoint names DataProducers that run in
+// DataProducerPhasePreAdmission.
+const PreAdmissionDataProducerExtensionPoint = "PreAdmissionDataProducer"
+
 // ConditionalDecodeHandledAttributeKey is the request-attribute key a
 // PreRequest plugin sets when it has evaluated the "Prefer: if-available"
 // preference for a request. The director consults this after PreRequest
@@ -124,6 +128,14 @@ type DataProducer interface {
 type DataProducerPhase string
 
 const (
+	// DataProducerPhasePreAdmission runs the producer before flow control
+	// admission, so a FairnessPolicy or an OrderingPolicy can consume its data.
+	// No endpoint has been located at that point: the producer receives an empty
+	// endpoint slice, and the data it writes outlives an arbitrary queue wait, so
+	// it may publish only immutable request data or a DynamicRequestAttribute
+	// that reads live state when the request is dispatched. A producer in this
+	// phase must implement PreAdmissionCapable and report true.
+	DataProducerPhasePreAdmission DataProducerPhase = "PreAdmission"
 	// DataProducerPhaseRequestHandling runs the producer during request
 	// handling, on the located endpoints before screeners, so screeners can
 	// consume its data.
@@ -132,6 +144,20 @@ const (
 	// before admission and scheduling.
 	DataProducerPhaseScheduling DataProducerPhase = "Scheduling"
 )
+
+// PreAdmissionCapable is implemented by a DataProducer that may run in
+// DataProducerPhasePreAdmission. The phase runs on traffic flow control has not
+// yet shed, so a producer opts in only when its work is in-memory and
+// endpoint-independent: a network-bound backend would saturate on the overload
+// burst admission exists to reject. The answer comes from the producer's active
+// configuration, so an instance with a local backend may support the phase
+// while an instance of the same type with a remote backend does not.
+//
+// The phase also caps execution time, lowering a longer budget the producer
+// declares through TimeoutAwareProducer.
+type PreAdmissionCapable interface {
+	SupportsPreAdmission() bool
+}
 
 // TimeoutAwareProducer is an optional interface a DataProducer may implement to
 // declare its own execution timeout, overriding the default. A non-positive
