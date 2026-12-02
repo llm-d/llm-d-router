@@ -19,12 +19,14 @@ package p2p
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -38,18 +40,56 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 )
 
+type observingRegistrar struct {
+	inner        fwkdl.Registrar
+	emptyImports *atomic.Int64
+}
+
+func (r *observingRegistrar) Register(reg fwkdl.PendingRegistration) error {
+	epExt, okEp := reg.Extractor.(fwkdl.EndpointExtractor)
+	contrib, okContrib := reg.Extractor.(fwkdl.CrossReplicaContributor)
+	imp, okImp := reg.Extractor.(fwkdl.CrossReplicaImporter)
+	if okEp && okContrib && okImp {
+		reg.Extractor = &observingExtractor{
+			EndpointExtractor:       epExt,
+			CrossReplicaContributor: contrib,
+			importer:                imp,
+			emptyImports:            r.emptyImports,
+		}
+	}
+	return r.inner.Register(reg)
+}
+
+type observingExtractor struct {
+	fwkdl.EndpointExtractor
+	fwkdl.CrossReplicaContributor
+	importer     fwkdl.CrossReplicaImporter
+	emptyImports *atomic.Int64
+}
+
+func (o *observingExtractor) ImportCrossReplica(ctx context.Context, endpointID string, peer any) error {
+	err := o.importer.ImportCrossReplica(ctx, endpointID, peer)
+	if err == nil {
+		if set, ok := peer.(*attrprefix.PrefixHashSet); ok && len(set.Prompts) == 0 {
+			o.emptyImports.Add(1)
+		}
+	}
+	return err
+}
+
 type prefixStandbyNode struct {
-	syncer   *P2PSyncer
-	peers    *staticPeers
-	runtime  *datalayer.Runtime
-	producer fwkplugin.Plugin
-	endpoint fwkdl.Endpoint
-	cancel   context.CancelFunc
+	syncer       *P2PSyncer
+	peers        *staticPeers
+	runtime      *datalayer.Runtime
+	producer     fwkplugin.Plugin
+	endpoint     fwkdl.Endpoint
+	emptyImports *atomic.Int64
+	cancel       context.CancelFunc
 }
 
 func newPrefixStandbyNode(t *testing.T, name string, endpointID types.NamespacedName, stateTTL, refreshInterval, syncInterval time.Duration) *prefixStandbyNode {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 
 	syncer := newP2PSyncer(ctx, "p2p", name, "127.0.0.1:0", "", stateTTL, refreshInterval)
@@ -69,8 +109,12 @@ func newPrefixStandbyNode(t *testing.T, name string, endpointID types.Namespaced
 	)
 	require.NoError(t, err)
 
+	emptyImports := &atomic.Int64{}
 	rt := datalayer.NewRuntime(time.Second)
-	require.NoError(t, producer.(fwkdl.Registrant).RegisterDependencies(rt))
+	require.NoError(t, producer.(fwkdl.Registrant).RegisterDependencies(&observingRegistrar{
+		inner:        rt,
+		emptyImports: emptyImports,
+	}))
 	require.NoError(t, rt.Configure(&datalayer.Config{
 		Syncer:         syncer,
 		SyncInterval:   syncInterval,
@@ -82,32 +126,36 @@ func newPrefixStandbyNode(t *testing.T, name string, endpointID types.Namespaced
 	require.NotNil(t, ep)
 
 	return &prefixStandbyNode{
-		syncer:   syncer,
-		peers:    peers,
-		runtime:  rt,
-		producer: producer,
-		endpoint: ep,
-		cancel:   cancel,
+		syncer:       syncer,
+		peers:        peers,
+		runtime:      rt,
+		producer:     producer,
+		endpoint:     ep,
+		emptyImports: emptyImports,
+		cancel:       cancel,
 	}
 }
 
-func dumpPodBlocks(t *testing.T, dumper fwkplugin.StateDumper, endpointID string) int {
-	t.Helper()
+func dumpPodBlocks(dumper fwkplugin.StateDumper, endpointID string) (int, error) {
 	raw, err := dumper.DumpState()
-	require.NoError(t, err)
+	if err != nil {
+		return 0, err
+	}
 	var state struct {
 		Pods []struct {
 			Pod    string `json:"pod"`
 			Blocks int    `json:"blocks"`
 		} `json:"pods"`
 	}
-	require.NoError(t, json.Unmarshal(raw, &state))
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return 0, err
+	}
 	for _, pod := range state.Pods {
 		if pod.Pod == endpointID {
-			return pod.Blocks
+			return pod.Blocks, nil
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 func TestP2PWarmStandbyPrefixFailover(t *testing.T) {
@@ -145,8 +193,8 @@ func TestP2PWarmStandbyPrefixFailover(t *testing.T) {
 	// Warm the prompt on active only; standby receives zero request traffic.
 	activeSchedEP := fwksched.NewEndpoint(active.endpoint.GetMetadata(), active.endpoint.GetMetrics(), active.endpoint.GetAttributes())
 	warmReq := makeReq()
-	require.NoError(t, active.producer.(fwkrh.DataProducer).Produce(context.Background(), warmReq, []fwksched.Endpoint{activeSchedEP}))
-	require.NoError(t, active.producer.(fwkrh.PreRequest).PreRequest(context.Background(), warmReq, &fwksched.SchedulingResult{
+	require.NoError(t, active.producer.(fwkrh.DataProducer).Produce(t.Context(), warmReq, []fwksched.Endpoint{activeSchedEP}))
+	require.NoError(t, active.producer.(fwkrh.PreRequest).PreRequest(t.Context(), warmReq, &fwksched.SchedulingResult{
 		PrimaryProfileName: "default",
 		ProfileResults: map[string]*fwksched.ProfileRunResult{
 			"default": {TargetEndpoints: []fwksched.Endpoint{activeSchedEP}},
@@ -154,30 +202,42 @@ func TestP2PWarmStandbyPrefixFailover(t *testing.T) {
 	}))
 
 	standbyDumper := standby.producer.(fwkplugin.StateDumper)
-	require.Eventually(t, func() bool {
-		return dumpPodBlocks(t, standbyDumper, epKey) == 2
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		blocks, err := dumpPodBlocks(standbyDumper, epKey)
+		require.NoError(c, err)
+		require.Equal(c, 2, blocks)
 	}, eventually, tick, "standby must import prefix hashes off the request path without serving traffic")
 
 	standbySpec := standby.producer.(fwkdl.CrossReplicaContributor).CrossReplicaState()
 	_, versionWithPeer, ok := standby.syncer.PeerSnapshot(standbySpec, epKey)
 	require.True(t, ok)
 	require.NotZero(t, versionWithPeer)
+	emptyImportsBeforeCancel := standby.emptyImports.Load()
 
-	// Shut down active and wait for its peer state in standby's P2PSyncer to expire.
+	// Shut down active, wait for its peer state in standby's P2PSyncer to expire,
+	// and wait for standby's importWorker to process the empty post-expiry snapshot.
 	active.cancel()
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		peer, version, ok := standby.syncer.PeerSnapshot(standbySpec, epKey)
-		if !ok || version == versionWithPeer {
-			return false
-		}
+		require.True(c, ok)
+		require.NotEqual(c, versionWithPeer, version)
 		set, ok := peer.(*attrprefix.PrefixHashSet)
-		return ok && len(set.Prompts) == 0
+		require.True(c, ok)
+		require.Empty(c, set.Prompts)
 	}, eventually, tick, "expired peer state must transition to an empty snapshot with a new version")
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.Greater(c, standby.emptyImports.Load(), emptyImportsBeforeCancel)
+	}, eventually, tick, "standby importWorker must process the empty post-expiry snapshot")
+
+	blocksAfterEmptyImport, err := dumpPodBlocks(standbyDumper, epKey)
+	require.NoError(t, err)
+	require.Equal(t, 2, blocksAfterEmptyImport, "empty post-expiry import must keep already-imported prefix blocks")
 
 	// Simulate failover: route the follow-up request to standby after stateTTL expiry.
 	standbySchedEP := fwksched.NewEndpoint(standby.endpoint.GetMetadata(), standby.endpoint.GetMetrics(), standby.endpoint.GetAttributes())
 	failoverReq := makeReq()
-	require.NoError(t, standby.producer.(fwkrh.DataProducer).Produce(context.Background(), failoverReq, []fwksched.Endpoint{standbySchedEP}))
+	require.NoError(t, standby.producer.(fwkrh.DataProducer).Produce(t.Context(), failoverReq, []fwksched.Endpoint{standbySchedEP}))
 
 	matchKey := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(approximateprefix.ApproxPrefixCachePluginType)
 	rawMatch, ok := standbySchedEP.Get(matchKey)

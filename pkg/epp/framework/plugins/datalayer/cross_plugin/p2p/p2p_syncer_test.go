@@ -1055,6 +1055,20 @@ func TestPeerSnapshotLifecycle(t *testing.T) {
 	}, eventually, tick)
 	_, v2, _ := b.syncer.PeerSnapshot(spec, testEndpointID)
 	require.Greater(t, v2, v1)
+	aggCallsBeforeNoOpDelete := aggregateCalls.Load()
+
+	// A Deleted envelope from a replica with no stored value for endpointID does
+	// not re-aggregate or bump version.
+	b.syncer.apply(testStateKey, envelope{
+		Replica: "unknown-replica",
+		Pod:     "unknown",
+		Deleted: []string{testEndpointID},
+	}, time.Now())
+	peer, vAfterNoOpDelete, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Equal(t, v2, vAfterNoOpDelete, "no-op peer delete must not bump version")
+	require.Equal(t, int64(9), peer.(*attrconcurrency.InFlightLoad).Requests)
+	require.Equal(t, aggCallsBeforeNoOpDelete, aggregateCalls.Load(), "no-op peer delete must not re-run Aggregate")
 
 	// Expiry transitions to an empty snapshot with ok=true and an incremented version.
 	b.syncer.expire(time.Now().Add(b.syncer.stateTTL + time.Second))

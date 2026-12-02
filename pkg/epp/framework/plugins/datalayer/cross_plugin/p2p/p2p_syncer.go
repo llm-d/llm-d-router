@@ -673,6 +673,9 @@ func (s *P2PSyncer) apply(key fwkdl.StateKey, env envelope, now time.Time) {
 	}
 	for _, endpointID := range env.Deleted {
 		if byReplica, ok := byEndpoint[endpointID]; ok {
+			if _, had := byReplica[env.Replica]; !had {
+				continue
+			}
 			delete(byReplica, env.Replica)
 			if len(byReplica) == 0 {
 				delete(byEndpoint, endpointID)
