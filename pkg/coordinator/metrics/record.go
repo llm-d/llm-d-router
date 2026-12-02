@@ -52,6 +52,12 @@ func RecordRequestDuration(modelName string, d time.Duration) {
 	requestDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
 }
 
+// RecordRequestTTFT observes the time to the first response body byte of one
+// streamed client request.
+func RecordRequestTTFT(modelName string, d time.Duration) {
+	requestTTFT.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
+}
+
 // RecordRequestSize observes a request body size in bytes.
 func RecordRequestSize(modelName string, bytes int) {
 	requestSize.WithLabelValues(boundModel(modelName)).Observe(float64(bytes))
