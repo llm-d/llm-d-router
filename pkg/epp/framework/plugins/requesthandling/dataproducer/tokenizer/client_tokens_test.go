@@ -165,7 +165,28 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 	}
 	image := fwkrequest.ContentBlock{Type: reqcommon.PartTypeImageURL, ImageURL: fwkrequest.ImageBlock{URL: "http://img"}}
 	untypedImage := fwkrequest.ContentBlock{ImageURL: fwkrequest.ImageBlock{URL: "http://img"}}
+	var toolReferenceWithImage fwkrequest.ChatCompletionsRequest
+	require.NoError(t, json.Unmarshal([]byte(
+		`{"messages":[{"role":"tool","content":[{"type":"tool_reference","name":"get_weather","image_url":{"url":"http://img"}}]}]}`),
+		&toolReferenceWithImage))
+	var toolReferenceWithEmbeds fwkrequest.ChatCompletionsRequest
+	require.NoError(t, json.Unmarshal([]byte(
+		`{"messages":[{"role":"tool","content":[{"type":"tool_reference","name":"get_weather","image_embeds":"AAAA"}]}]}`),
+		&toolReferenceWithEmbeds))
+	textWithMedia := func(block fwkrequest.ContentBlock) *fwkrequest.InferenceRequestBody {
+		block.Type = reqcommon.PartTypeText
+		return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{block}}}},
+		}}
+	}
 	tests := map[string]*fwkrequest.InferenceRequestBody{
+		"chat_tool_reference_part_with_image_url_field":  {ChatCompletions: &toolReferenceWithImage},
+		"chat_text_part_with_image_url_field":            textWithMedia(fwkrequest.ContentBlock{ImageURL: fwkrequest.ImageBlock{URL: "http://img"}}),
+		"chat_text_part_with_audio_url_field":            textWithMedia(fwkrequest.ContentBlock{AudioURL: fwkrequest.AudioURLBlock{URL: "http://audio"}}),
+		"chat_text_part_with_input_audio_field":          textWithMedia(fwkrequest.ContentBlock{InputAudio: fwkrequest.AudioBlock{Data: "AAAA"}}),
+		"chat_text_part_with_video_url_field":            textWithMedia(fwkrequest.ContentBlock{VideoURL: fwkrequest.VideoBlock{URL: "http://video"}}),
+		"chat_text_part_with_undecoded_media_key":        textWithMedia(fwkrequest.ContentBlock{UndecodedMediaKey: true}),
+		"chat_tool_reference_part_with_image_embeds_key": {ChatCompletions: &toolReferenceWithEmbeds},
 		"chat image part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
 			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{image}}}},
 		}},
@@ -215,6 +236,9 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 // content still uses the supplied ids.
 func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 	text := []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}}
+	var toolReferenceChat fwkrequest.ChatCompletionsRequest
+	require.NoError(t, json.Unmarshal([]byte(
+		`{"messages":[{"role":"tool","content":[{"type":"tool_reference","name":"get_weather"}]}]}`), &toolReferenceChat))
 	tests := map[string]*fwkrequest.InferenceRequestBody{
 		"chat text part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
 			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: text}}},
@@ -226,6 +250,7 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 				{Type: blockTypeThinking},
 			}}}},
 		}},
+		"chat_tool_reference_part": {ChatCompletions: &toolReferenceChat},
 		"messages text block": {Messages: &fwkrequest.MessagesRequest{
 			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},
@@ -234,6 +259,11 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 		"responses input text": {Responses: &fwkrequest.ResponsesRequest{
 			Input: []any{map[string]any{"role": "user", "content": []any{
 				map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
+			}}},
+		}},
+		"responses_tool_reference_part": {Responses: &fwkrequest.ResponsesRequest{
+			Input: []any{map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": reqcommon.PartTypeToolReference, "name": "get_weather"},
 			}}},
 		}},
 	}

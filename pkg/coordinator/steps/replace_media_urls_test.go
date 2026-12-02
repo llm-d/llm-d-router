@@ -3984,6 +3984,7 @@ func TestMayContainMedia_MatchesModalityContracts(t *testing.T) {
 		reqcommon.PartTypeInputText,
 		reqcommon.PartTypeOutputText,
 		reqcommon.PartTypeRefusal,
+		reqcommon.PartTypeToolReference,
 		reqcommon.PartTypeImageURL,
 		reqcommon.PartTypeAudioURL,
 		reqcommon.PartTypeVideoURL,
