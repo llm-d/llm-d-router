@@ -42,14 +42,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 )
 
-// BenchmarkProcessor_DrainBurstTick measures the CPU time of one full drainBurst tick
-// (maxDispatchesPerTick dispatch steps) against a real FlowRegistry and a real requests-mode
-// concurrency detector whose Saturation scans every endpoint on each step. The pool has capacity
-// for more than maxDispatchesPerTick requests, so every measured tick runs all steps; queue
-// refill and reservation release run with the timer stopped.
+// BenchmarkProcessor_DrainBurstTick measures one drainBurst tick against a real FlowRegistry and a
+// real requests-mode concurrency detector whose Saturation scans every endpoint on each step. Each
+// tick starts with maxDispatchesPerTick queued items and pool capacity for all of them, so a tick
+// ends at the dispatch cap or at burstDrainTimeBudget. Queue refill and reservation release run
+// with the timer stopped.
 //
-// ns/op is the wall time of one tick, which must stay well under the 1ms dispatch tick interval.
-// ns/step divides it by the number of dispatches.
+// ns/op is the wall time of one tick, dispatches/tick is how many items it dispatched, and
+// ns/dispatch divides the total tick time by the total dispatches.
 func BenchmarkProcessor_DrainBurstTick(b *testing.B) {
 	servers := []int{8, 64, 256}
 	if testing.Short() {
@@ -87,13 +87,16 @@ func runDrainBurstTick(b *testing.B, servers int) {
 		b.Fatal(err)
 	}
 
-	ids := make([]string, maxDispatchesPerTick)
-	iters := 0
+	// queued holds the IDs of queued items in FCFS order, so the first n are the ones a tick dispatched.
+	var queued []string
+	next, iters, dispatched := 0, 0, 0
 	for b.Loop() {
 		b.StopTimer()
-		for i := range ids {
-			ids[i] = fmt.Sprintf("iter-%d-req-%d", iters, i)
-			req := fwkfcmocks.NewMockFlowControlRequest(100, ids[i], key)
+		for len(queued) < maxDispatchesPerTick {
+			id := fmt.Sprintf("req-%d", next)
+			next++
+			queued = append(queued, id)
+			req := fwkfcmocks.NewMockFlowControlRequest(100, id, key)
 			p.enqueue(NewItem(context.Background(), req, time.Minute, time.Now(), p.clock, logr.Discard()))
 		}
 		iters++
@@ -102,15 +105,19 @@ func runDrainBurstTick(b *testing.B, servers int) {
 		p.drainBurst(ctx)
 
 		b.StopTimer()
-		if n := q.FlowQueueAccessor().Len(); n != 0 {
-			b.Fatalf("drainBurst left %d of %d items queued", n, maxDispatchesPerTick)
+		n := len(queued) - q.FlowQueueAccessor().Len()
+		if n < 1 {
+			b.Fatal("drainBurst dispatched nothing with capacity available")
 		}
-		for _, id := range ids {
+		dispatched += n
+		for _, id := range queued[:n] {
 			tracker.ReleaseDispatch(id)
 		}
+		queued = queued[n:]
 		b.StartTimer()
 	}
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(iters*maxDispatchesPerTick), "ns/step")
+	b.ReportMetric(float64(dispatched)/float64(iters), "dispatches/tick")
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(dispatched), "ns/dispatch")
 }
 
 func newBenchRegistry(b *testing.B, handle plugin.Handle) contracts.FlowRegistry {

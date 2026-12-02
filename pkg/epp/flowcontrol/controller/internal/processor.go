@@ -45,10 +45,16 @@ import (
 const maxCleanupWorkers = 4
 
 // maxDispatchesPerTick bounds how many dispatch steps a single tick can execute when the
-// saturation detector implements BurstDrainCapable and returns true. Capping each burst
-// keeps ctx.Done(), enqueueChan, priority-band updates, and registry GC responsive while
-// supporting up to 64,000 dispatches/s at the 1ms tick interval.
+// saturation detector implements BurstDrainCapable and returns true, capping burst throughput
+// at 64,000 dispatches/s at the 1ms tick interval.
 const maxDispatchesPerTick = 64
+
+// burstDrainTimeBudget ends a burst once the steps run so far have taken this long, so a burst
+// leaves part of each 1ms tick for ctx.Done(), enqueueChan, priority-band updates, and registry
+// GC. Step cost grows with the number of endpoints the saturation detector scans, so on large
+// pools this budget, not maxDispatchesPerTick, sets the burst size. The step that crosses the
+// budget completes, so a burst can overrun it by one step, and every burst dispatches at least once.
+const burstDrainTimeBudget = 500 * time.Microsecond
 
 type dispatchStepOutcome uint8
 
@@ -515,8 +521,10 @@ func (p *Processor) recordCapacityUtilization() {
 // drainBurst dispatches queued items in a bounded burst within a single dispatch tick when the
 // saturation detector synchronously accounts for local dispatch reservations. It continues past
 // finalized or swept head items within the same maxDispatchesPerTick bound, and stops early on
-// saturation, empty queues, pending arrivals on enqueueChan, or context cancellation.
+// saturation, empty queues, pending arrivals on enqueueChan, context cancellation, or once the
+// burst has run for burstDrainTimeBudget.
 func (p *Processor) drainBurst(ctx context.Context) {
+	start := p.clock.Now()
 	for range maxDispatchesPerTick {
 		if ctx.Err() != nil {
 			return
@@ -525,6 +533,9 @@ func (p *Processor) drainBurst(ctx context.Context) {
 			return
 		}
 		if len(p.enqueueChan) > 0 {
+			return
+		}
+		if p.clock.Since(start) >= burstDrainTimeBudget {
 			return
 		}
 	}

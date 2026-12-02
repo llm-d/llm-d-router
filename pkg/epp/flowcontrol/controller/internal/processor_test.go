@@ -3032,6 +3032,45 @@ func TestProcessor_BurstDrain(t *testing.T) {
 	})
 }
 
+func TestProcessor_BurstDrain_TimeBudget(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		stepCost       time.Duration
+		wantDispatched int
+	}{
+		{name: "free_steps_stop_at_dispatch_cap", stepCost: 0, wantDispatched: maxDispatchesPerTick},
+		{name: "stops_when_budget_is_spent", stepCost: burstDrainTimeBudget / 5, wantDispatched: 5},
+		{name: "completes_step_that_crosses_budget", stepCost: burstDrainTimeBudget * 2 / 3, wantDispatched: 2},
+		{name: "dispatches_once_when_step_exceeds_budget", stepCost: 2 * burstDrainTimeBudget, wantDispatched: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			det := &mockSaturationDetector{
+				SupportsBurstDrainFunc: func() bool { return true },
+			}
+			h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+			det.ReserveDispatchFunc = func(string) bool {
+				h.clock.Step(tc.stepCost)
+				return true
+			}
+			q := h.addQueue(testFlow)
+
+			const total = maxDispatchesPerTick + 5
+			for i := range total {
+				require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+			}
+
+			h.processor.drainBurst(t.Context())
+			assert.Equal(t, total-tc.wantDispatched, q.Len(),
+				"drainBurst must stop at the dispatch cap or after the step that spends the time budget")
+		})
+	}
+}
+
 func TestProcessor_BurstDrain_DetectorGating(t *testing.T) {
 	t.Parallel()
 
