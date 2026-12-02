@@ -1,5 +1,6 @@
 {{ include "llm-d-router.validations.epp" $ }}
 {{ include "llm-d-router.validations.standalone" . }}
+{{ include "llm-d-router.validations.coordinator" . }}
 {{ include "llm-d-epp.config" . }}
 {{ include "llm-d-epp.deployment" . }}
 {{ include "llm-d-epp.hpa" . }}
@@ -9,6 +10,7 @@
 {{ include "llm-d-epp.proxy-service" . }}
 {{ include "llm-d-epp.proxy-fallback-service" . }}
 {{ include "llm-d-epp.proxy-hpa" . }}
+{{ include "llm-d-router.coordinator" . }}
 {{ include "llm-d-epp.pod-disruption-budget" . }}
 {{ include "llm-d-epp.proxy-pod-disruption-budget" . }}
 {{ include "llm-d-router.gke" . }}
