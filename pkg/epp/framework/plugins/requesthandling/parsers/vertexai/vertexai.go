@@ -172,7 +172,10 @@ func (p *VertexAIParser) ParseResponse(ctx context.Context, body []byte, headers
 		if parsed.Usage != nil {
 			result.Usage = parsed.Usage
 		}
-		result.StopReason = fwkrh.MergeStopReason(result.StopReason, parsed.StopReason, parsed.StopReasonTerminalFailure)
+		if !result.StopReasonTerminalFailure {
+			result.StopReason = fwkrh.MergeStopReason(result.StopReason, parsed.StopReason, parsed.StopReasonTerminalFailure)
+			result.StopReasonTerminalFailure = parsed.StopReasonTerminalFailure
+		}
 		result.StreamedEvents += parsed.StreamedEvents
 	}
 	return result, errors.Join(errs...)

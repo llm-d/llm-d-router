@@ -131,6 +131,11 @@ func TestOpenAIStopReasonStreaming(t *testing.T) {
 			name:  "responses_failed",
 			chunk: "event: response.failed\ndata: " + `{"type":"response.failed","response":{"output":[{"type":"function_call"}]}}` + "\n\n",
 			want:  fwkrh.StopReasonUnknown, terminal: true,
+		}, {
+			name: "responses_failed_then_completed_stays_unknown",
+			chunk: "event: response.failed\ndata: " + `{"type":"response.failed","response":{"status":"failed"}}` + "\n\n" +
+				"event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"resp_1"}}` + "\n\n",
+			want: fwkrh.StopReasonUnknown, terminal: true,
 		},
 	}
 

@@ -355,9 +355,10 @@ func TestParseResponseStopReasonAcrossFrames(t *testing.T) {
 	}
 
 	tests := []struct {
-		name string
-		body []byte
-		want fwkrh.StopReason
+		name         string
+		body         []byte
+		want         fwkrh.StopReason
+		wantTerminal bool
 	}{
 		{
 			name: "function_call_then_completed",
@@ -373,7 +374,8 @@ func TestParseResponseStopReasonAcrossFrames(t *testing.T) {
 				frame("event: response.output_item.done\ndata: "+`{"type":"response.output_item.done","item":{"type":"function_call"}}`+"\n\n"),
 				frame("event: response.failed\ndata: "+`{"type":"response.failed","response":{"status":"failed"}}`+"\n\n")...,
 			),
-			want: fwkrh.StopReasonUnknown,
+			want:         fwkrh.StopReasonUnknown,
+			wantTerminal: true,
 		},
 	}
 
@@ -382,6 +384,7 @@ func TestParseResponseStopReasonAcrossFrames(t *testing.T) {
 			got, err := parser.ParseResponse(context.Background(), tt.body, map[string]string{"content-type": "application/grpc"}, true)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, got.StopReason)
+			require.Equal(t, tt.wantTerminal, got.StopReasonTerminalFailure)
 		})
 	}
 }

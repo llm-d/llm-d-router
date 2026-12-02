@@ -549,6 +549,11 @@ func extractStopReasonStreaming(responseBytes []byte) (fwkrh.StopReason, bool) {
 		if err := json.Unmarshal(payload, &streamResponse); err != nil {
 			continue
 		}
+		// Once a terminal failure is observed, later events cannot turn the
+		// response back into a completed tool call.
+		if terminalFailure {
+			continue
+		}
 		if isToolCallItemType(streamResponse.Item.Type) {
 			result = fwkrh.MergeStopReason(result, fwkrh.StopReasonToolCall, false)
 		}
