@@ -19,6 +19,7 @@ package kvevents
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
@@ -138,38 +139,30 @@ func trimFeatures(features []*kvblock.BlockExtraFeatures) []*kvblock.BlockExtraF
 	return nil
 }
 
-// anchorEntry is one anchored engine block and the number of tracked stores of
-// it that no remove has released. It repeats anchorRef's fields so that an
-// entry takes 16 bytes.
-type anchorEntry struct {
-	node   *anchorNode
-	block  int32
-	stores int32
-}
-
-func (e anchorEntry) ref() anchorRef {
-	return anchorRef{node: e.node, block: e.block}
-}
-
 // podAnchors holds one pod's anchors.
 type podAnchors struct {
-	entries map[kvblock.BlockHash]anchorEntry
+	entries map[kvblock.BlockHash]anchorRef
 	// dependents maps an engine block to the request keys that later stores
 	// completed over it. Such a request key is mapped in the index from the
 	// later store's engine keys only, so removing the block has to evict it by
 	// request key.
-	dependents map[kvblock.BlockHash][]kvblock.BlockHash
+	dependents map[kvblock.BlockHash]map[kvblock.BlockHash]struct{}
 }
 
 // partialBlockAnchors maps each engine block of a sub-canonical store to its
 // position on the canonical hash chain, per pod. An anchor depends only on the
 // hash chain, so one entry serves every device tier and KV-cache group holding
-// the block. Its store count follows the dedup filter's reference counts summed
-// over those scopes, and it lives until the count returns to zero or the pod is
-// cleared. An event's tokens stay in memory while any of its blocks is anchored.
+// the block. It lives until the dedup filter releases the block's last
+// reference in any scope of the pod, or the pod is cleared. An event's tokens
+// stay in memory while any of its blocks is anchored.
 type partialBlockAnchors struct {
 	mu   sync.Mutex
 	pods map[string]*podAnchors
+	// podCount is len(pods), read without mu so a table with no anchors, as in
+	// a pool whose engines use the canonical block size, costs its callers no
+	// lock. A pod's events run on one worker, so a caller that reads 0 misses
+	// only another pod's first anchor.
+	podCount atomic.Int32
 }
 
 func newPartialBlockAnchors() *partialBlockAnchors {
@@ -183,72 +176,80 @@ func (a *partialBlockAnchors) lookup(podIdentifier string, engineKey kvblock.Blo
 	if pod == nil {
 		return anchorRef{}, false
 	}
-	entry, ok := pod.entries[engineKey]
-	return entry.ref(), ok
+	ref, ok := pod.entries[engineKey]
+	return ref, ok
 }
 
-// record anchors the engine blocks of node and counts one store for each. A
-// block that is already anchored keeps its anchor: the same engine hash is the
-// same position on the chain. The request key node completes over its head is
-// registered on the head's engine blocks.
+// record anchors the engine blocks of node. A block that is already anchored
+// keeps its anchor: the same engine hash is the same position on the chain.
+// The request key node completes over its head is registered on the head's
+// engine blocks.
 func (a *partialBlockAnchors) record(podIdentifier string, node *anchorNode, canonicalBlockSize int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	pod := a.pods[podIdentifier]
 	if pod == nil {
-		pod = &podAnchors{entries: make(map[kvblock.BlockHash]anchorEntry, len(node.engineKeys))}
+		pod = &podAnchors{entries: make(map[kvblock.BlockHash]anchorRef, len(node.engineKeys))}
 		a.pods[podIdentifier] = pod
+		a.podCount.Add(1)
 	}
 	for i, key := range node.engineKeys {
-		entry, ok := pod.entries[key]
-		if !ok {
-			entry.node, entry.block = node, int32(i) //#nosec G115 -- bounded by the event's block count
+		if _, ok := pod.entries[key]; !ok {
+			pod.entries[key] = anchorRef{node: node, block: int32(i)} //#nosec G115 -- bounded by the event's block count
 		}
-		entry.stores++
-		pod.entries[key] = entry
 	}
 	if node.headBlocks(canonicalBlockSize) == 0 {
 		return
 	}
 	if pod.dependents == nil {
-		pod.dependents = make(map[kvblock.BlockHash][]kvblock.BlockHash)
+		pod.dependents = make(map[kvblock.BlockHash]map[kvblock.BlockHash]struct{})
 	}
 	for _, key := range node.head.engineKeys {
-		if !slices.Contains(pod.dependents[key], node.keys[0]) {
-			pod.dependents[key] = append(pod.dependents[key], node.keys[0])
+		requestKeys := pod.dependents[key]
+		if requestKeys == nil {
+			requestKeys = make(map[kvblock.BlockHash]struct{}, 1)
+			pod.dependents[key] = requestKeys
 		}
+		requestKeys[node.keys[0]] = struct{}{}
 	}
 }
 
-// retain counts one more store for each of engineKeys that is anchored and
-// reports whether any was. It mirrors a store that announces blocks without
-// their tokens.
-func (a *partialBlockAnchors) retain(podIdentifier string, engineKeys []kvblock.BlockHash) bool {
+// hasPod reports whether the pod has any anchor.
+func (a *partialBlockAnchors) hasPod(podIdentifier string) bool {
+	if a.podCount.Load() == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pods[podIdentifier] != nil
+}
+
+// hasAny reports whether any of engineKeys is anchored.
+func (a *partialBlockAnchors) hasAny(podIdentifier string, engineKeys []kvblock.BlockHash) bool {
+	if a.podCount.Load() == 0 {
+		return false
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	pod := a.pods[podIdentifier]
 	if pod == nil {
 		return false
 	}
-	anchored := false
 	for _, key := range engineKeys {
-		if entry, ok := pod.entries[key]; ok {
-			entry.stores++
-			pod.entries[key] = entry
-			anchored = true
+		if _, ok := pod.entries[key]; ok {
+			return true
 		}
 	}
-	return anchored
+	return false
 }
 
-// remove mirrors one BlockRemoved event after the dedup filter. Each hash in
-// removed releases one store of its engine block, except the hashes in
-// untracked, a subsequence of removed that matched no store in the event's
-// scope. The anchor goes with its last store. It returns the request keys that
-// later stores completed over the blocks in evicted, which the caller evicts
-// from the index for the event's scope.
+// remove mirrors one BlockRemoved event after the dedup filter. The anchors of
+// the hashes in released, which no scope of the pod references any longer, are
+// dropped. It returns the request keys that later stores completed over the
+// blocks in evicted, which the caller evicts from the index for the event's
+// scope.
 func (a *partialBlockAnchors) remove(
-	podIdentifier string, modelSeed uint64, removed, untracked, evicted []uint64, canonicalBlockSize int,
+	podIdentifier string, modelSeed uint64, released, evicted []uint64, canonicalBlockSize int,
 ) []kvblock.BlockHash {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -259,62 +260,58 @@ func (a *partialBlockAnchors) remove(
 
 	var dependents []kvblock.BlockHash
 	if len(pod.dependents) > 0 {
+		seen := make(map[kvblock.BlockHash]struct{})
 		for _, hash := range evicted {
-			for _, requestKey := range pod.dependents[namespacedEngineKey(modelSeed, hash)] {
-				if !slices.Contains(dependents, requestKey) {
+			for requestKey := range pod.dependents[namespacedEngineKey(modelSeed, hash)] {
+				if _, ok := seen[requestKey]; !ok {
+					seen[requestKey] = struct{}{}
 					dependents = append(dependents, requestKey)
 				}
 			}
 		}
 	}
 
-	for _, hash := range removed {
-		if len(untracked) > 0 && untracked[0] == hash {
-			untracked = untracked[1:]
-			continue
-		}
+	// The blocks of one event are released together, so remembering the last
+	// node avoids forgetting its head once per block.
+	var lastForgotten *anchorNode
+	for _, hash := range released {
 		key := namespacedEngineKey(modelSeed, hash)
-		entry, ok := pod.entries[key]
+		ref, ok := pod.entries[key]
 		if !ok {
-			continue
-		}
-		if entry.stores > 1 {
-			entry.stores--
-			pod.entries[key] = entry
 			continue
 		}
 		delete(pod.entries, key)
 		delete(pod.dependents, key)
 		// The request key this event completed over its head is mapped from its
 		// first engine blocks and leaves the index with them.
-		if n := entry.node; int(entry.block) < n.headBlocks(canonicalBlockSize) {
+		if n := ref.node; n != lastForgotten && int(ref.block) < n.headBlocks(canonicalBlockSize) {
 			for _, headKey := range n.head.engineKeys {
 				pod.forget(headKey, n.keys[0])
 			}
+			lastForgotten = n
 		}
 	}
 	if len(pod.entries) == 0 {
 		delete(a.pods, podIdentifier)
+		a.podCount.Add(-1)
 	}
 	return dependents
 }
 
 // forget drops requestKey from the dependents of engineKey.
 func (p *podAnchors) forget(engineKey, requestKey kvblock.BlockHash) {
-	keys := p.dependents[engineKey]
-	i := slices.Index(keys, requestKey)
-	if i < 0 {
-		return
-	}
-	if len(keys) == 1 {
+	requestKeys := p.dependents[engineKey]
+	delete(requestKeys, requestKey)
+	if len(requestKeys) == 0 {
 		delete(p.dependents, engineKey)
-		return
 	}
-	p.dependents[engineKey] = slices.Delete(keys, i, i+1)
 }
 
 func (a *partialBlockAnchors) clear(podIdentifier string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.pods, podIdentifier)
+	if _, ok := a.pods[podIdentifier]; ok {
+		delete(a.pods, podIdentifier)
+		a.podCount.Add(-1)
+	}
 }

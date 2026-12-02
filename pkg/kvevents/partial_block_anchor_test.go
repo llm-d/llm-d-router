@@ -329,6 +329,57 @@ func TestSubCanonicalStores_BlockHeldByDeviceTierUpdate(t *testing.T) {
 	assert.Equal(t, total, indexed)
 }
 
+// A device-tier update that precedes the store anchoring its blocks, as on a
+// pool that starts on an index another pool filled, releases no anchor when its
+// tier removes the blocks: the tier that anchored them still holds them.
+func TestSubCanonicalStores_DeviceTierUpdateBeforeTheAnchor(t *testing.T) {
+	first, idx, tp := newTestPool(t, 16)
+	conversation := makeTokens(180)
+	root := radixNodeStore(conversation, 0, 100, 1, trunkHashBase)
+	processStores(t, first, root)
+
+	restarted, err := NewPool(DefaultConfig(), idx, tp, nil)
+	require.NoError(t, err)
+	offloadRemoved := radixNodeRemove(0, 100)
+	offloadRemoved.DeviceTier = "CPU"
+	processStores(t, restarted,
+		&BlockStoredEvent{BlockHashes: root.BlockHashes, BlockSize: 1, DeviceTier: "CPU"},
+		root,
+		offloadRemoved,
+		radixNodeStore(conversation, 100, 180, 1, trunkHashBase),
+	)
+	indexed, total := indexedPrefixBlocks(t, idx, tp, conversation, nil)
+	assert.Equal(t, total, indexed)
+}
+
+// The lock-free pod count follows the pods that hold anchors, so hasPod and
+// hasAny answer for a pod whatever the other pods do.
+func TestPartialBlockAnchors_PodCountFollowsThePods(t *testing.T) {
+	anchors := newPartialBlockAnchors()
+	key := namespacedEngineKey(1, 7)
+	assert.False(t, anchors.hasPod("pod-a"))
+	assert.False(t, anchors.hasAny("pod-a", []kvblock.BlockHash{key}))
+
+	node := &anchorNode{tokens: []uint32{1}, blockSize: 1, engineKeys: []kvblock.BlockHash{key}}
+	anchors.record("pod-a", node, 16)
+	anchors.record("pod-a", node, 16)
+	anchors.record("pod-b", node, 16)
+	assert.True(t, anchors.hasPod("pod-a"))
+	assert.True(t, anchors.hasAny("pod-a", []kvblock.BlockHash{8, key}))
+	assert.False(t, anchors.hasAny("pod-a", []kvblock.BlockHash{8}))
+	assert.EqualValues(t, 2, anchors.podCount.Load())
+
+	anchors.clear("pod-a")
+	anchors.clear("pod-a")
+	assert.False(t, anchors.hasPod("pod-a"))
+	assert.True(t, anchors.hasPod("pod-b"))
+	assert.EqualValues(t, 1, anchors.podCount.Load())
+
+	anchors.remove("pod-b", 1, []uint64{7}, nil, 16)
+	assert.False(t, anchors.hasPod("pod-b"))
+	assert.Zero(t, anchors.podCount.Load())
+}
+
 // A token-less device-tier update holds the anchors of its blocks even when
 // none of them names a request key, such as the trailing pages of a node.
 func TestSubCanonicalStores_UnresolvedDeviceTierUpdateHoldsAnchor(t *testing.T) {

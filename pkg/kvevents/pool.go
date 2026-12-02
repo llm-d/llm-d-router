@@ -1173,11 +1173,10 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 
 			if len(requestKeys) == 0 {
 				resolved := p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier)
-				// An anchor counts the tier holding its block whether or not the
-				// update named a request key, and the tier's remove releases it
-				// only when the dedup filter tracked the store.
-				anchored := len(ev.Tokens) == 0 && p.anchors.retain(podIdentifier, engineKeys)
-				if resolved || anchored {
+				// The dedup filter counts a tier that holds an anchored block
+				// whether or not the update named a request key, since an anchor
+				// lives while any scope references its block.
+				if resolved || (len(ev.Tokens) == 0 && p.anchors.hasAny(podIdentifier, engineKeys)) {
 					p.dedup.trackStore(storeScope, ev.BlockHashes)
 				}
 				continue
@@ -1237,9 +1236,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				groupIdx:         groupIdxOrNoGroup(ev.GroupIdx),
 				dataParallelRank: noDataParallelRank,
 			}
-			hashesToEvict, untracked := p.dedup.filterRemove(removeScope, ev.BlockHashes)
-			dependents := p.anchors.remove(podIdentifier, modelSeed, ev.BlockHashes, untracked, hashesToEvict,
-				p.tokenProcessor.BlockSize())
+			hasAnchors := p.anchors.hasPod(podIdentifier)
+			hashesToEvict, released := p.dedup.filterRemove(removeScope, ev.BlockHashes, hasAnchors)
+			var dependents []kvblock.BlockHash
+			if hasAnchors {
+				dependents = p.anchors.remove(podIdentifier, modelSeed, released, hashesToEvict,
+					p.tokenProcessor.BlockSize())
+			}
 
 			// Observe how many constituent block hashes were forwarded vs.
 			// suppressed (these count block hashes, not BlockRemoved events).

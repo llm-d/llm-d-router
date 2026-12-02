@@ -2395,7 +2395,7 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 		groupIdx:         noGroupIdx,
 		dataParallelRank: noDataParallelRank,
 	}
-	kept, _ := pool.dedup.filterRemove(scope, engineKeys)
+	kept, _ := pool.dedup.filterRemove(scope, engineKeys, false)
 	assert.Equal(t, engineKeys, kept,
 		"a device-tier update that resolved no keys must not be tracked; the remove passes through")
 }
