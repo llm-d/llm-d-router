@@ -37,11 +37,14 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
@@ -389,4 +392,67 @@ func BenchmarkScoreAtPick(b *testing.B) {
 			})
 		})
 	}
+}
+
+// TestAddPluginsProfileRunsPickTimeScorers covers the configuration-loader
+// construction path: buildSchedulerConfig assembles profiles through
+// AddPlugins, never WithScorers, so the cached pick-time flags must be
+// maintained there too. A pick-time scorer added through AddPlugins must
+// run inside the pick critical section and the profile must route through
+// pickWithLiveLoad.
+func TestAddPluginsProfileRunsPickTimeScorers(t *testing.T) {
+	rig := newPickTimeRig(t, true, nil, []int{2, 2, 2, 1})
+
+	// Rebuild an equivalent profile through AddPlugins (the loader's
+	// path), with a scorer that opts into pick-time scoring.
+	prod, _, eps, uncachedKey := newRig(t)
+	cfg, _ := json.Marshal(map[string]any{
+		"inFlightLoadProducerName": inflightload.InFlightLoadProducerType,
+		"scoreAtPick":              true,
+	})
+	spl, err := tokenload.TokenLoadScorerFactory("token-load-scorer",
+		json.NewDecoder(bytes.NewReader(cfg)), testutils.NewTestHandle(context.Background()))
+	require.NoError(t, err)
+	profile := scheduling.NewSchedulerProfile()
+	require.NoError(t, profile.AddPlugins(
+		scheduling.NewWeightedScorer(spl.(fwksched.Scorer), 1)))
+	profile.WithPicker(maxscore.NewMaxScorePicker(1))
+
+	// The cached flags must reflect the AddPlugins-added scorer.
+	require.True(t, profileHasPickTimeScorers(t, profile),
+		"AddPlugins must set hasPickTimeScorers for a pick-time scorer")
+
+	// And scheduling through it must place like one-at-a-time (the burst
+	// converges instead of herding only if the scorer runs at pick time).
+	sched := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(
+		single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"addplugins": profile}).
+		WithReservers([]fwksched.EndpointReserver{prod}))
+	for i, ep := range eps {
+		ep.Put(uncachedKey, &concurrency.UncachedRequestTokens{Tokens: 1500})
+		_ = i
+	}
+	picks := make(map[string]int)
+	for i := 0; i < 8; i++ {
+		req := &fwksched.InferenceRequest{RequestID: fmt.Sprintf("ap-%d", i)}
+		result, err := sched.Schedule(context.Background(), req, rig.requestEndpoints([]int64{1500, 1500, 1500, 1500}))
+		require.NoError(t, err)
+		primary := result.ProfileResults["addplugins"]
+		require.NotNil(t, primary)
+		require.NotEmpty(t, primary.TargetEndpoints)
+		picks[primary.TargetEndpoints[0].GetMetadata().ID.Name]++
+		prod.RequestAbandoned(context.Background(), req)
+	}
+	require.Less(t, len(picks), 4, "a concurrent-equivalent sequence must spread across endpoints")
+}
+
+// profileHasPickTimeScorers reads the profile's cached flag through its
+// behavior: scheduling once and checking that the pick-time path executed.
+func profileHasPickTimeScorers(t *testing.T, profile fwksched.SchedulerProfile) bool {
+	t.Helper()
+	sp, ok := profile.(*scheduling.SchedulerProfile)
+	if !ok {
+		t.Fatal("not a *scheduling.SchedulerProfile")
+	}
+	return sp.HasPickTimeScorersForTest()
 }

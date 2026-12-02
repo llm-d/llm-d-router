@@ -69,12 +69,13 @@ func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 			// so the flag has no effect. Point the operator at the missing
 			// producer instead of letting the herd come back unexplained.
 			if schedulerProfile.hasPickTimeScorers {
-				lockOnReserve = true
 				if len(config.reservers) == 0 {
 					logger.Info("profile has a scorer with scoreAtPick enabled but no EndpointReserver is wired: "+
 						"pick-time scoring will read load that does not change at pick time. "+
 						"Configure the inflight-load-producer so picks can be reserved.",
 						"profile", name)
+				} else {
+					lockOnReserve = true
 				}
 			}
 		}
@@ -185,8 +186,9 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 					// Under the shared pick mutex when any profile runs
 					// pick-time scorers: a concurrent request in that
 					// profile's pickWithLiveLoad must not re-score the live
-					// load before this reservation lands, or the burst race
-					// this PR closes would reopen across profiles (e.g. a
+					// load before this reservation lands, or the
+					// concurrent-burst race would reopen across profiles
+					// (e.g. a
 					// prefill/decode pair where only one side opts into
 					// pick-time scoring). With no pick-time scorers
 					// anywhere there is no locked reader to race with, so

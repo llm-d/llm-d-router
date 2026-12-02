@@ -148,6 +148,11 @@ func (p *SchedulerProfile) AddPlugins(pluginObjects ...plugin.Plugin) error {
 		}
 		if weightedScorer, ok := plugin.(*WeightedScorer); ok {
 			p.scorers = append(p.scorers, weightedScorer)
+			if weightedScorer.scoresAtPick() {
+				p.hasPickTimeScorers = true
+			} else {
+				p.hasPrePickScorers = true
+			}
 			plugin = weightedScorer.Scorer // if we got WeightedScorer, unwrap the plugin
 		} else if scorer, ok := plugin.(fwksched.Scorer); ok { // if we got a Scorer instead of WeightedScorer that's an error.
 			return fmt.Errorf("failed to register scorer '%s' without a weight. follow function documentation to register a scorer", scorer.TypedName())
@@ -243,8 +248,13 @@ func (p *SchedulerProfile) pickWithLiveLoad(ctx context.Context, request *fwksch
 	return result
 }
 
-// hasPickTimeScorers reports whether any of the profile's scorers runs at
-// pick time.
+// HasPickTimeScorersForTest exposes the cached pick-time flag for tests
+// that construct profiles through AddPlugins (the configuration-loader
+// path) and must verify the flag was maintained.
+func (p *SchedulerProfile) HasPickTimeScorersForTest() bool {
+	return p.hasPickTimeScorers
+}
+
 // reserve reserves the picked endpoint through every bound reserver, so that
 // requests scheduled concurrently observe the pick immediately instead of
 // after the dispatch-time (PreRequest) accounting lands.
@@ -326,8 +336,8 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksch
 	for _, endpoint := range endpoints {
 		weightedScorePerEndpoint[endpoint] = float64(0) // initialize weighted score per endpoint with 0 value
 	}
-	// When every configured scorer runs at pick time (the PR's own
-	// example config), there is nothing to score in this phase: skip the
+	// When every configured scorer runs at pick time (the all-pick-time
+	// configuration), there is nothing to score in this phase: skip the
 	// span and the loop instead of entering addScores only to skip every
 	// scorer - the pick-time phase emits the scoring span. Profiles with
 	// no scorers at all still emit the phase span, preserving the

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,6 +34,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
 func reloadStartup(t *testing.T, text string) (*configapiv1.EndpointPickerConfig, []configapiv1.SchedulingProfile, fwkplugin.Handle) {
@@ -198,4 +200,64 @@ func TestApplySchedulingDefaultsForReloadReusesInjectedPicker(t *testing.T) {
 	require.NoError(t, applySchedulingDefaultsForReload(candidate, nil, handle))
 	require.Equal(t, []configapiv1.SchedulingPlugin{{PluginRef: picker}}, candidate.SchedulingProfiles[0].Plugins)
 	require.Empty(t, candidate.Plugins)
+}
+
+// TestBuildSchedulerForReloadPreservesReservers verifies that the reservers
+// passed to BuildSchedulerForReload are wired into the reloaded scheduler:
+// without them, a config reload would silently disable reserve-at-pick and
+// any scoreAtPick scorer would read load that never changes at pick time.
+// The fake reserver records ReserveProfileResult calls; the reloaded
+// scheduler must invoke it when a profile run completes.
+func TestBuildSchedulerForReloadPreservesReservers(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	startupSource, startupProfiles, handle := reloadStartup(t, successSchedulerConfigText)
+
+	reserver := &recordingReserver{reserved: map[string]int{}}
+	scheduler, _, err := BuildSchedulerForReload(
+		[]byte(successSchedulerConfigText), startupSource, startupProfiles, handle, []fwksched.EndpointReserver{reserver})
+	require.NoError(t, err)
+	require.NotNil(t, scheduler)
+
+	// Schedule one request through the reloaded scheduler; the profile
+	// picks an endpoint and the reserver must be called with that result.
+	endpoints := []fwksched.Endpoint{newReloadTestEndpoint("pod-a")}
+	result, err := scheduler.Schedule(context.Background(),
+		&fwksched.InferenceRequest{RequestID: "reload-reserve-1"}, endpoints)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.ProfileResults)
+	require.Equal(t, 1, reserver.total(),
+		"the reloaded scheduler must reserve through the passed reserver")
+}
+
+// recordingReserver is a fwksched.EndpointReserver that records calls.
+type recordingReserver struct {
+	mu       sync.Mutex
+	reserved map[string]int
+}
+
+func (r *recordingReserver) ReserveProfileResult(_ context.Context, requestID, profileName string, result *fwksched.ProfileRunResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reserved[requestID+"|"+profileName]++
+}
+
+func (r *recordingReserver) total() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, v := range r.reserved {
+		n += v
+	}
+	return n
+}
+
+// newReloadTestEndpoint builds a minimal scheduling endpoint for the
+// reload tests' picker.
+func newReloadTestEndpoint(name string) fwksched.Endpoint {
+	return fwksched.NewEndpoint(
+		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: name}},
+		&fwkdl.Metrics{}, fwkdl.NewAttributes())
 }

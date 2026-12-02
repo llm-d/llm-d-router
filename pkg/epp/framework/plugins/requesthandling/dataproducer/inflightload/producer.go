@@ -1039,8 +1039,10 @@ func (p *InFlightLoadProducer) ReserveProfileResult(ctx context.Context, request
 	// covers a profile re-run that picks a DIFFERENT endpoint: the key is
 	// per profile, so the previous pick's entry is found and rolled back
 	// regardless of which pod it reserved. Deleting first makes the
-	// reserve idempotent.
-	p.PluginState.DeleteKey(requestID, fwkplugin.StateKey(reservationKey(profileName)))
+	// reserve idempotent. The key is computed once and reused for the
+	// delete and the write.
+	key := fwkplugin.StateKey(reservationKey(profileName))
+	p.PluginState.DeleteKey(requestID, key)
 
 	requestCtr := p.reservationTracker.inc(eid)
 	tokenCtr := p.reservationTokenTracker.add(eid, tokens)
@@ -1048,7 +1050,7 @@ func (p *InFlightLoadProducer) ReserveProfileResult(ctx context.Context, request
 	entry := &reservationEntry{requestCtr: requestCtr, tokenCtr: tokenCtr}
 	entry.requests.Store(1)
 	entry.tokens.Store(tokens)
-	p.PluginState.Write(requestID, fwkplugin.StateKey(reservationKey(profileName)), entry)
+	p.PluginState.Write(requestID, key, entry)
 	// Bind the request's lifetime so the janitor reclaims reservations from
 	// requests that were scheduled but never dispatched.
 	p.PluginState.BindLiveness(ctx, requestID)
