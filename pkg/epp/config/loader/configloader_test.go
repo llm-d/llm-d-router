@@ -2189,3 +2189,51 @@ func TestAllowExperimentalPluginsFlag(t *testing.T) {
 	err = fwkplugin.ValidatePluginStability(handle, true)
 	require.NoError(t, err)
 }
+
+func TestInstantiatePluginsDeprecationWarning(t *testing.T) {
+	// Not parallel because it modifies global plugin registry.
+	const (
+		deprecatedType = "test-deprecated-plugin"
+		activeType     = "test-active-plugin"
+	)
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, deprecatedType)
+		delete(fwkplugin.RegistryMetadata, deprecatedType)
+		delete(fwkplugin.Registry, activeType)
+		delete(fwkplugin.RegistryMetadata, activeType)
+	})
+	fwkplugin.RegisterDeprecated(deprecatedType, fwkplugin.StabilityBeta,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &mockPlugin{t: fwkplugin.TypedName{Name: name, Type: deprecatedType}}, nil
+		}, "v1.1.0", "v1.3.0", activeType)
+	fwkplugin.Register(activeType, fwkplugin.StabilityBeta,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &mockPlugin{t: fwkplugin.TypedName{Name: name, Type: activeType}}, nil
+		})
+
+	t.Run("deprecated plugin logs replacement and versions", func(t *testing.T) {
+		writer := &strings.Builder{}
+		logger := logging.NewTestLoggerWithWriter(writer)
+		handle := testutils.NewTestHandle(context.Background())
+
+		err := instantiatePlugins([]configapiv1.PluginSpec{{Name: "old-inst", Type: deprecatedType}}, handle, logger)
+		require.NoError(t, err)
+
+		logged := writer.String()
+		require.Contains(t, logged, "DEPRECATION warning: plugin is deprecated")
+		require.Contains(t, logged, deprecatedType)
+		require.Contains(t, logged, activeType)
+		require.Contains(t, logged, "v1.1.0")
+		require.Contains(t, logged, "v1.3.0")
+	})
+
+	t.Run("non-deprecated plugin logs no deprecation warning", func(t *testing.T) {
+		writer := &strings.Builder{}
+		logger := logging.NewTestLoggerWithWriter(writer)
+		handle := testutils.NewTestHandle(context.Background())
+
+		err := instantiatePlugins([]configapiv1.PluginSpec{{Name: "new-inst", Type: activeType}}, handle, logger)
+		require.NoError(t, err)
+		require.NotContains(t, writer.String(), "DEPRECATION")
+	})
+}
