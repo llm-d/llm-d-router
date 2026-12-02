@@ -409,8 +409,7 @@ retryLoop:
 			"timeout", s.config.PrefillTimeout.String())
 		prefillSpan.SetStatus(codes.Error, "prefill request timed out")
 		prefillSpan.End()
-		if err := sendError(w, r, http.StatusGatewayTimeout,
-			"prefill request timed out after "+s.config.PrefillTimeout.String()); err != nil {
+		if err := s.sendPrefillTimeout(w, r); err != nil {
 			logger.Error(err, "failed to send error response to client")
 		}
 		return
@@ -529,6 +528,11 @@ func (s *Server) servePrefillAttempt(h http.Handler, pw *bufferedResponseWriter,
 		preq.Context().Err() == nil &&
 		(err != nil || prefillAttemptFailed(pw))
 	return timedOut, err
+}
+
+// sendPrefillTimeout writes the 504 for a prefill that Config.PrefillTimeout ended.
+func (s *Server) sendPrefillTimeout(w http.ResponseWriter, r *http.Request) error {
+	return sendError(w, r, http.StatusGatewayTimeout, "prefill request timed out after "+s.config.PrefillTimeout.String())
 }
 
 // prefillAttemptFailed reports whether pw holds an error response. The prefill
