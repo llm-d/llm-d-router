@@ -147,31 +147,45 @@ Core settings for the Endpoint Picker Proxy (EPP) container and pod, including s
 
 > [!NOTE]
 > **High Availability (HA) Modes**:
-> When EPP is scaled (`router.epp.replicas > 1`):
-> *   **Active-Passive Mode (Default)**: The chart automatically enables the `--ha-enable-leader-election` flag. Only one leader replica active-routes traffic, coordinates lease status, and maintains absolute routing state, while other replicas act as warm standbys.
-> *   **Active-Active Mode**: Set `router.epp.haMode: all-active` to disable leader election and let all replicas process traffic. Setting `router.epp.crossReplica.enabled: true` also selects this mode. The existing `router.epp.flags.ha-enable-leader-election: false` setting remains supported.
->     *   **Plugin compatibility**: Stateless plugins and plugins that read backend metrics can run independently. The optional Redis syncer shares in-flight load and a capped recent window of approximate prefix-cache hashes across replicas (when `syncCrossReplicaState` is left at its default `true` on both producers; set `syncCrossReplicaState: false` to keep either local).
+> When EPP runs with multiple replicas:
+> *   **Active-Passive (Hot Standby)**: Traffic routes to one active primary EPP while standby replicas wait for failover. Supported mechanisms are standalone Envoy `priorityRouting`, GKE `provider.gke.preferredBackends`, and Kubernetes Lease `leader-elected` (the default when `router.epp.replicas > 1` with `haMode` empty and `crossReplica.enabled` false). Any active-passive mechanism can be combined with `router.epp.crossReplica.enabled: true` (`p2p` or `redis`) to keep standby prefix-cache state warm before failover.
+> *   **Active-Active**: Set `router.epp.haMode: all-active` (or `router.epp.crossReplica.enabled: true` without an active-passive mode) to disable leader election so all replicas serve traffic concurrently. The `router.epp.flags.ha-enable-leader-election: false` flag remains supported.
 >
-> Setting `router.epp.flags.ha-enable-leader-election: true` also enables leader
-> election for a single replica. The chart grants the EPP ServiceAccount the
-> namespace-scoped lease permissions required by this flag.
+> Setting `router.epp.flags.ha-enable-leader-election: true` also enables leader election for a single replica. The chart grants the EPP ServiceAccount the namespace-scoped lease permissions required by this flag. See [High Availability (HA)](../../docs/operations.md#4-high-availability-ha) for mode selection, failover timing, and state coverage.
 
-#### Active-active with Redis synchronization (Alpha)
+#### Cross-replica state synchronization (Alpha)
 
-Choose this option when EPP throughput needs to scale across replicas and routing
-uses in-flight load. Provision **Redis 7.4 or newer separately** and create any
-password Secret in the release namespace. The chart does not deploy Redis;
-whether to offer an optional Redis subchart is an open question. The syncer uses
-unencrypted TCP and optional password authentication for the default Redis user;
-Redis services requiring TLS or an ACL username are unsupported.
+Enable `router.epp.crossReplica.enabled: true` to share `inflight-load-producer` state and a capped recent `approx-prefix-cache-producer` window across EPP replicas. Both active-passive hot-standby topologies (`priorityRouting`, GKE `preferredBackends`, and `leader-elected`) and active-active topologies (`haMode: all-active`, or default when no active-passive mode is set) are supported, alongside fixed `replicas` or `autoscaling` (active-active only).
+
+Choose between two syncer backends via `router.epp.crossReplica.type`:
+
+*   **`p2p` (recommended)**: Uses `p2p-syncer` and `k8s-peer-discovery` with no external store. Use `p2p` unless you already operate Redis 7.4+ (or Valkey 9+) or require `disaggregatedset-rollout-screener` `GetOrSet` coordination. The chart exposes TCP port `router.epp.crossReplica.p2p.port` (default `9005`), injects `POD_IP`, defaults `syncInterval` to `20ms`, and sets `includeNotReady: true` automatically in `leader-elected` mode so the leader streams state to `NotReady` standbys. Isolate the plaintext gRPC port with a Kubernetes `NetworkPolicy`; see [P2P Operational Requirements](../../docs/operations.md#p2p-operational-requirements).
+*   **`redis` (default for backwards compatibility)**: Uses `redis-syncer` with an externally provisioned **Redis 7.4+** (or Valkey 9+) server (`HPEXPIRE` required) and defaults `syncInterval` to `200ms`. The chart does not deploy Redis. Connections use unencrypted TCP to a standalone Redis server with optional password authentication for the default user (`passwordSecretRef`, exposed as `EPP_REDIS_PASSWORD`; plaintext `redis.password` is rejected). TLS, Redis ACL usernames, Sentinel, and Cluster are unsupported.
+
+P2P active-active example:
 
 ```yaml
 router:
   epp:
     replicas: 3
+    haMode: all-active
     pluginsConfigFile: payload-agnostic.yaml
     crossReplica:
       enabled: true
+      type: p2p
+```
+
+Redis active-active example:
+
+```yaml
+router:
+  epp:
+    replicas: 3
+    haMode: all-active
+    pluginsConfigFile: payload-agnostic.yaml
+    crossReplica:
+      enabled: true
+      type: redis
       redis:
         address: redis.example:6379
         passwordSecretRef:
@@ -179,49 +193,30 @@ router:
           key: password
 ```
 
-The chart appends `redis-syncer` to the selected EPP config and sets
-`dataLayer.crossReplica`. It passes `--ha-enable-leader-election=false` and
-`--allow-experimental-plugins=true`, and defaults to a rolling update with zero
-unavailable replicas. Fixed `replicas` and `autoscaling` are both supported.
+The chart appends the selected syncer plugin (and `k8s-peer-discovery` for `p2p`) to the selected `llm-d.ai/v1` EPP config, populates `dataLayer.crossReplica`, and sets `--allow-experimental-plugins=true`. In active-active mode (when no active-passive mode is configured), it also passes `--ha-enable-leader-election=false` and defaults to a `RollingUpdate` strategy with zero unavailable replicas.
 
-In standalone Envoy service mode, active-active configuration creates a separate
-`<release>-epp-discovery` headless Service. Envoy resolves Ready EPP pod addresses
-and balances requests across them, including replicas discovered after scale-up.
-The chart enables EPP's gRPC health service for Envoy's active health checks;
-`router.epp.flags.health-checking` cannot be set to `false` in this mode.
-An upgrade of an existing standalone Envoy service release with multiple replicas
-and leader election disabled, or with autoscaling enabled, fails if
-`health-checking: false` is set. Remove that flag or set it to `true` before upgrading.
-The EPP ClusterIP Service is retained so enabling discovery can upgrade an
-existing release without changing its immutable Service address. This discovery
-path applies to Envoy; Agentgateway uses the EPP ClusterIP Service.
+In standalone Envoy `mode: service`, active-active configuration creates a `<release>-epp-discovery` headless Service so Envoy resolves Ready EPP pod addresses via `STRICT_DNS` and balances requests across them, including replicas added by scale-up. The chart enables EPP's gRPC health service for Envoy's active health checks; `router.epp.flags.health-checking` cannot be `false` in this mode. Upgrading an existing standalone Envoy service release with multiple active replicas or autoscaling fails if `health-checking: false` is set; remove that flag or set it to `true` before upgrading. The EPP `ClusterIP` Service is retained so enabling discovery upgrades an existing release without changing its immutable Service address. Agentgateway uses the EPP `ClusterIP` Service.
 
-The example selects `active-request-scorer` through `payload-agnostic.yaml` so
-routing consumes shared in-flight load. The unmodified default and
-optimized-baseline profiles do not consume in-flight load, so enabling Redis
-with either profile does not publish or use shared load. Select a consumer such
-as `active-request-scorer` in the scheduling profile to activate the
-`inflight-load-producer`, and keep its `syncCrossReplicaState` enabled. The chart
-preserves the selected profile and prints this prerequisite in the Helm notes.
+The unmodified `default-plugins.yaml` and `optimized-baseline` profiles share capped recent approximate prefix-cache windows, while sharing in-flight load requires selecting a consumer such as `active-request-scorer` (or `payload-agnostic.yaml`) in the scheduling profile with `syncCrossReplicaState` left at its default `true`. Automatic configuration supports `llm-d.ai/v1` built-in, structured `pluginsConfig`, and selected raw `pluginsCustomConfig` files, and rejects configs that already define the syncer plugin, `dataLayer.crossReplica`, or (for `p2p`) `dataLayer.discovery.peers`.
 
-Automatic configuration supports `llm-d.ai/v1` built-in, structured
-`pluginsConfig`, and selected raw `pluginsCustomConfig` files. Only the selected
-file receives synchronization settings. An existing `redis-syncer` plugin or
-`dataLayer.crossReplica` section conflicts with this option. To manage these
-manually, leave `crossReplica.enabled` false, select `haMode: all-active`, and
-configure the plugin and experimental flag yourself.
+For `redis`, `passwordSecretRef` exposes the Secret key as `EPP_REDIS_PASSWORD` and sets the plugin's `passwordEnv` without writing credentials to the ConfigMap. Omit `passwordSecretRef` for Redis without authentication, and restart EPP pods after rotating an environment-based password. Manual plugin configurations can use `passwordFile` with `router.epp.volumes` and `router.epp.volumeMounts`.
 
-`passwordSecretRef` exposes the Secret key as `EPP_REDIS_PASSWORD` and sets the
-plugin's `passwordEnv`. Omit the reference for Redis without authentication.
-Plaintext `redis.password` values are rejected. The Secret must already exist;
-its value is never placed in the ConfigMap. Restart EPP pods after changing an
-environment-based password. Manual plugin configurations can use `passwordFile`
-with `router.epp.volumes` and `router.epp.volumeMounts` instead.
+State sync is eventually consistent and does not provide an atomic cluster-wide admission quota. Flow control queues, fairness accounting, and capacity limits stay per replica; see [Operations, Sizing, and High Availability](../../docs/operations.md#4-high-availability-ha), [Peer-to-Peer Syncer](../../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md), and [Redis Syncer](../../pkg/epp/framework/plugins/datalayer/cross_plugin/redis/README.md).
 
-Load sharing is eventually consistent and does not provide an atomic
-cluster-wide admission quota. See [Scaling Modes](../../docs/operations.md#scaling-modes-active-active-vs-active-passive)
-for state coverage and [Redis Syncer](../../pkg/epp/framework/plugins/datalayer/cross_plugin/redis/README.md)
-for timing and failure behavior.
+#### Reference HA Recipes
+
+CI-validated values files under [`examples/ha/`](examples/ha/) cover all three HA modes:
+
+| Recipe | Mode | Chart | Description |
+| :--- | :--- | :--- | :--- |
+| [mode1-hot-standby-priority-routing.yaml](examples/ha/mode1-hot-standby-priority-routing.yaml) | Mode 1 (Hot standby) | `llm-d-router-standalone` | Standalone Envoy `priorityRouting` (1 primary, 1 standby), no state sync. |
+| [mode1-hot-standby-leader-elected.yaml](examples/ha/mode1-hot-standby-leader-elected.yaml) | Mode 1 (Hot standby) | `llm-d-router-gateway` or standalone | Kubernetes Lease `leader-elected` (2 replicas) with Helm `--wait` strategy, no state sync. |
+| [mode2-hot-standby-p2p.yaml](examples/ha/mode2-hot-standby-p2p.yaml) | Mode 2 (Hot standby + P2P) | `llm-d-router-standalone` | Standalone Envoy `priorityRouting` with `p2p-syncer` on port `9005`. |
+| [mode2-hot-standby-leader-elected-p2p.yaml](examples/ha/mode2-hot-standby-leader-elected-p2p.yaml) | Mode 2 (Hot standby + P2P) | `llm-d-router-gateway` or standalone | `leader-elected` with `p2p-syncer` (`includeNotReady: true` wired automatically). |
+| [mode2-hot-standby-gke-preferred-backends-p2p.yaml](examples/ha/mode2-hot-standby-gke-preferred-backends-p2p.yaml) | Mode 2 (Hot standby + P2P) | `llm-d-router-gateway` | GKE `preferredBackends` (`PREFERRED` + `DEFAULT`) with `p2p-syncer`. |
+| [mode2-hot-standby-redis.yaml](examples/ha/mode2-hot-standby-redis.yaml) | Mode 2 (Hot standby + Redis) | `llm-d-router-standalone` | Standalone Envoy `priorityRouting` with external Redis 7.4+ syncer. |
+| [mode3-active-active-p2p.yaml](examples/ha/mode3-active-active-p2p.yaml) | Mode 3 (Active-active + P2P) | `llm-d-router-standalone` | 3 active-active EPP replicas with `p2p-syncer`, `active-request-scorer`, PDB, and zone spread. |
+| [mode3-active-active-redis.yaml](examples/ha/mode3-active-active-redis.yaml) | Mode 3 (Active-active + Redis) | `llm-d-router-standalone` | 3 active-active EPP replicas with external Redis 7.4+, `active-request-scorer`, PDB, and zone spread. |
 
 #### Multi-replica EPP and Helm `--wait`
 
@@ -295,16 +290,20 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
 | `router.epp.metricsDataSource.insecureSkipVerify` | Skip TLS certificate verification when `router.epp.metricsDataSource.scheme` is `https`. | `true` |
 | `router.epp.replicas` | Number of EPP replicas. Set > 1 to enable multi-replica EPP. Ignored when `router.epp.autoscaling.enabled` is `true`. | `1` |
-| `router.epp.haMode` | `leader-elected` or `all-active`. Empty preserves automatic election for fixed replicas > 1, except when cross-replica sync is enabled. Explicit modes must agree with the leader-election flag and cannot be combined with priority routing or GKE preferred backends. | `""` |
-| `router.epp.crossReplica.enabled` | Configure the Alpha Redis syncer, select all-active mode, and allow experimental plugins. | `false` |
-| `router.epp.crossReplica.syncInterval` | Endpoint publication tick interval. A full publication cycle can take longer. | `200ms` |
-| `router.epp.crossReplica.publishTimeout` | Timeout shared by contributors for one endpoint publication or deletion. Must be positive. | `1s` |
-| `router.epp.crossReplica.redis.address` | External Redis `host:port`; required when synchronization is enabled. | `""` |
+| `router.epp.haMode` | `leader-elected` or `all-active`. Empty preserves automatic election for fixed replicas > 1, except when `crossReplica.enabled` is true without an active-passive mode. Explicit modes must agree with the leader-election flag and cannot be combined with priority routing or GKE preferred backends. | `""` |
+| `router.epp.crossReplica.enabled` | Enable Alpha cross-replica state synchronization (`p2p` or `redis`) and allow experimental plugins. Defaults to `all-active` mode unless an active-passive mode (`leader-elected`, `priorityRouting`, or GKE `preferredBackends`) is configured. | `false` |
+| `router.epp.crossReplica.type` | Syncer backend: `redis` (default for backwards compatibility) or `p2p` (recommended unless already operating Redis 7.4+). | `redis` |
+| `router.epp.crossReplica.syncInterval` | Endpoint publication tick interval. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
+| `router.epp.crossReplica.publishTimeout` | Timeout shared by contributors for one endpoint publication or deletion with `redis-syncer` (unused by `p2p-syncer`). Must be positive. | `1s` |
+| `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or metrics port `9090`. Isolate with a NetworkPolicy. | `9005` |
+| `router.epp.crossReplica.p2p.stateTTL` | Expiration of each peer replica's state after its last P2P message; minimum `1ms`. | `2s` |
+| `router.epp.crossReplica.p2p.refreshInterval` | Maximum interval between resends of unchanged values and empty heartbeats in `p2p-syncer`; must be shorter than `stateTTL`. | `100ms` |
+| `router.epp.crossReplica.redis.address` | External Redis `host:port`; required when `crossReplica.enabled` is true and `crossReplica.type` is `redis`. | `""` |
 | `router.epp.crossReplica.redis.db` | Redis database number. Use a separate database or server for unrelated routing pools. | `0` |
 | `router.epp.crossReplica.redis.stateTTL` | Expiration of each replica's endpoint state in Redis. Must exceed the observed successful per-endpoint refresh interval with margin for Redis latency; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.redis.coordinationTTL` | Request-level coordination value expiration; minimum `1ms`. | `180s` |
 | `router.epp.crossReplica.redis.passwordSecretRef` | Existing Secret reference with `name` and `key`, exposed through the plugin's `passwordEnv`. | `{}` |
-| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for `haMode: all-active`, cross-replica sync, or autoscaling; otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
+| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for active-active deployments (`haMode: all-active`, `crossReplica.enabled` without an active-passive mode, or autoscaling); otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
 | `router.epp.minReadySeconds` | `spec.minReadySeconds` for the EPP Deployment: how long a newly Ready pod must stay Ready before it counts as available, which also paces rollouts. Unset leaves the Kubernetes default of `0`. Must be a whole number from `0` to `599`: the Deployment's `progressDeadlineSeconds` (the Kubernetes default of `600`; the chart does not set it) has to exceed it, so the render fails on other values. | `null` |
 | `router.epp.autoscaling.enabled` | Enable Horizontal Pod Autoscaler (HPA v2) for the EPP Deployment. Requires active-active mode (`router.epp.flags.ha-enable-leader-election` must not be `true`). See [Horizontal Pod Autoscaling (HPA)](../../docs/operations.md#horizontal-pod-autoscaling-hpa). | `false` |
 | `router.epp.autoscaling.minReplicas` | Minimum number of EPP replicas for the HPA. | `1` |
@@ -314,6 +313,7 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 | `router.epp.autoscaling.behavior` | Scaling behavior policies for HPA scale-up and scale-down. | `{}` |
 | `router.epp.autoscaling.metrics` | Custom HPA v2 metrics override; replaces auto-generated CPU and memory metrics. Target percentage fields remain range-validated if defined. | `[]` |
 | `router.epp.extProcPort` | Port used by the EPP listener and its chart-managed gRPC clients. An explicit `router.epp.flags.grpc-port` takes precedence. | `9002` |
+| `router.epp.grpcHealthPort` | Plaintext gRPC port serving EPP liveness, readiness, and drain-aware health checks. | `9003` |
 | `router.epp.image.registry` | EPP container image registry. | `ghcr.io/llm-d` |
 | `router.epp.image.repository` | EPP container image repository. | `llm-d-router-endpoint-picker` |
 | `router.epp.image.tag` | EPP container image tag. Ignored when `digest` is set. | `main` |
@@ -771,7 +771,7 @@ The EPP caches pods, InferencePools, InferenceObjectives and InferenceModelRewri
 |---|---|---|---|
 | `<name>-sa` | Role, RoleBinding | always | `pods` get/list/watch |
 | `<name>-non-sa` | Role, RoleBinding | gateway chart always; standalone chart unless `router.inferencePool.create=false` | `inferencepools`, `inferenceobjectives`, `inferencemodelrewrites` get/list/watch |
-| `<name>-leader-election`, `<name>-leader-election-binding` | Role, RoleBinding | `router.epp.haMode=leader-elected`; or `haMode` is empty and either `router.epp.flags.ha-enable-leader-election` is a boolean true value (`1`, `t`, `T`, `true`, `TRUE`, `True`) or that flag is unset, `router.epp.replicas` > 1, `router.epp.autoscaling.enabled` is false, and no GKE preferred backends or priority routing. Never for `haMode=all-active` or `router.epp.crossReplica.enabled`; a conflicting `ha-enable-leader-election` flag fails the render | `leases` (all verbs), `events` create/patch |
+| `<name>-leader-election`, `<name>-leader-election-binding` | Role, RoleBinding | `router.epp.haMode=leader-elected`; or `haMode` is empty and either `router.epp.flags.ha-enable-leader-election` is a boolean true value (`1`, `t`, `T`, `true`, `TRUE`, `True`) or that flag is unset, `router.epp.replicas` > 1, `router.epp.autoscaling.enabled` is false, `router.epp.crossReplica.enabled` is false, and no GKE preferred backends or priority routing. Never for `haMode=all-active`, GKE preferred backends, or priority routing; a conflicting `ha-enable-leader-election` flag fails the render | `leases` (all verbs), `events` create/patch |
 | `<release>-<ns>-epp` (if either is over 40 characters: `<release[:40]>-<ns[:40]>-<8-char hash>-epp`) | ClusterRole, ClusterRoleBinding | `router.monitoring.prometheus.auth.enabled` is true (the default) | `tokenreviews` and `subjectaccessreviews` create; `/metrics` get only when `router.monitoring.prometheus.enabled=true` and `router.monitoring.provider.name=prometheusoperator` |
 | `<ns>-<release>-metrics-reader`, `<ns>-<release>-metrics-reader-role-binding` | ClusterRole, ClusterRoleBinding | `router.monitoring.prometheus.enabled`, `router.monitoring.prometheus.auth.enabled` and `router.monitoring.provider.name=gmp` (gateway chart also needs `provider.name=gke`) | `/metrics` get (GMP) |
 | `<release>-metrics-reader-secret-read`, `gmp-system:collector:<ns>-<release>-metrics-reader-secret-read` (`gke-gmp-system:` prefix when `router.monitoring.provider.gmp.autopilot=true`) | Role, RoleBinding | `router.monitoring.prometheus.enabled`, `router.monitoring.prometheus.auth.enabled` and `router.monitoring.provider.name=gmp` (gateway chart also needs `provider.name=gke`) | one named Secret get/list/watch, bound to the GMP `collector` ServiceAccount |
@@ -868,6 +868,17 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.autoscaling.metrics` | Custom HPA v2 metrics override for the proxy; replaces auto-generated CPU and memory metrics. Target percentage fields remain range-validated if defined. | `[]` |
 | `router.proxy.failOpen` | Whether the proxy passes traffic through (fail-open) when EPP is unreachable. Requests EPP did not schedule are load-balanced across the model servers through a headless Service (`<release>-epp-model-servers`) selecting `router.modelServers.matchLabels` on the first `router.modelServers.targetPorts` entry, without endpoint picking. Applies to `proxyType=envoy` only; Agentgateway exposes no fail-open setting and rejects requests (fails closed) when EPP is unreachable. | `true` |
 | `router.proxy.extProcMessageTimeout` | Envoy `ext_proc` `message_timeout`: how long Envoy waits for each EPP response. Raise it above the longest time EPP can hold a request in its flow-control queue. Applies to `proxyType=envoy` only. | `1000s` |
+| `router.proxy.priorityRouting.enabled` | Enable Envoy Priority Routing for the `ext_proc` cluster (requires `mode=service`). Deploys EPP as a `StatefulSet` with a headless Service and disables leader election. See [Priority Routing](../../docs/operations.md#priority-routing-standalone-service-mode). | `false` |
+| `router.proxy.priorityRouting.primaryReplicas` | Number of active EPP pod ordinals in Priority 0 when `priorityRouting.enabled` is `true`. | `1` |
+| `router.proxy.priorityRouting.standbyReplicas` | Number of standby EPP pod ordinals in Priority 1 when `priorityRouting.enabled` is `true`. | `1` |
+| `router.proxy.priorityRouting.connectTimeout` | Connection timeout for the `ext_proc` cluster when `priorityRouting.enabled` is `true`. | `"0.250s"` |
+| `router.proxy.priorityRouting.dnsRefreshRate` | DNS resolution refresh rate for headless EPP endpoints when `priorityRouting.enabled` is `true`. | `"5s"` |
+| `router.proxy.priorityRouting.healthyPanicThreshold` | Panic threshold percentage during primary ejection. Ignored when `router.proxy.failOpen` is `true`, where the `ext_proc` cluster never enters panic mode. | `10.0` |
+| `router.proxy.healthCheckInterval` | Active gRPC health check probe interval for the Envoy `ext_proc` cluster. | `"10s"` |
+| `router.proxy.healthCheckTimeout` | Active gRPC health check probe timeout for the Envoy `ext_proc` cluster. | `"2s"` |
+| `router.proxy.healthCheckUnhealthyThreshold` | Failed probes required before Envoy marks an EPP endpoint unhealthy. | `3` |
+| `router.proxy.healthCheckHealthyThreshold` | Passing probes required before Envoy marks an EPP endpoint healthy. | `1` |
+| `router.proxy.healthCheckNoTrafficInterval` | Probe interval while the `ext_proc` cluster has not carried traffic (such as after an EPP pod starts). Empty uses `healthCheckInterval`. | `"1s"` |
 | `router.proxy.tracing.enabled` | Enable OpenTelemetry tracing in Envoy. Envoy creates a span per request on the main listener and propagates the trace context on the ext_proc gRPC stream to EPP, so EPP spans (`router.tracing.enabled`) join the request trace. Applies to `proxyType=envoy` only. | `false` |
 | `router.proxy.tracing.collectorEndpoint` | OTLP gRPC collector endpoint (`host:port`, scheme optional, port defaults to `4317`) for Envoy spans. Falls back to `router.tracing.otelExporterEndpoint` when empty. | `""` |
 | `router.proxy.tracing.serviceName` | `service.name` reported on Envoy spans. | `envoy-proxy` |

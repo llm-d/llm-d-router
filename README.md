@@ -45,7 +45,7 @@ See the [Helm chart documentation] for configuration examples.
 ### 2. Gateway Mode (Inference Gateway)
 The recommended mode for production environments, leveraging the official [Gateway API]. In this mode, the EPP acts as a backend for an `InferencePool`, which is referenced by an `HTTPRoute` on a shared `Gateway`. This enables advanced traffic management, multi-cluster load balancing, and shared infrastructure for both inference and traditional workloads.
 
-For more details on the router architecture, routing logic, and different plugins (filters and scorers), see the [Architecture Documentation]. For resource provisioning and container sizing recommendations under heavy or long-context workloads, see the [EPP Container Sizing Guide]. The [OpenTelemetry JSON stdout logs] document describes the log record format used by the EPP and routing sidecar. The [Router trace catalog](docs/telemetry.md) lists custom trace attributes and EPP scheduling spans. The [TLS Documentation] covers the serving and metrics TLS flags of the EPP, the routing sidecar and the coordinator.
+For more details on the router architecture, routing logic, and different plugins (filters and scorers), see the [Architecture Documentation]. For container sizing, high availability modes (hot standby and active-active), and cross-replica state synchronization, see the [Operations, Sizing, and High Availability Guide]. For EPP peer tracking, see the [Peer Discovery Documentation]. The [OpenTelemetry JSON stdout logs] document describes the log record format used by the EPP and routing sidecar. The [Router trace catalog](docs/telemetry.md) lists custom trace attributes and EPP scheduling spans. The [TLS Documentation] covers the serving and metrics TLS flags of the EPP, the routing sidecar and the coordinator.
 
 ---
 
@@ -67,7 +67,8 @@ To ensure clarity across the project, we use the following standard terminology:
 [Kubernetes Gateway API]:https://gateway-api.sigs.k8s.io/
 [Architecture Documentation]:docs/architecture.md
 [Disaggregation Documentation]:docs/disaggregation.md
-[EPP Container Sizing Guide]:docs/operations.md
+[Operations, Sizing, and High Availability Guide]:docs/operations.md
+[Peer Discovery Documentation]:docs/peer-discovery.md
 [TLS Documentation]:docs/tls.md
 [OpenTelemetry JSON stdout logs]:docs/otel-json-stdout.md
 [InferencePool]:https://github.com/kubernetes-sigs/gateway-api-inference-extension
