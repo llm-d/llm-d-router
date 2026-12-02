@@ -109,7 +109,8 @@ server:
   # body_fields_sanitization_policy controls how the coordinator handles
   # caller-supplied router-owned body fields (prompt_token_ids,
   # prompt_render_fingerprint, render_fingerprint, kv_transfer_params,
-  # ec_transfer_params, and input_ids):
+  # ec_transfer_params, input_ids, bootstrap_host, bootstrap_port, and
+  # bootstrap_room):
   #   - strip (default): strips these fields on external text routes and strips
   #     kv_transfer_params and ec_transfer_params on token routes.
   #   - reject: returns HTTP 400 on external text routes carrying any of these

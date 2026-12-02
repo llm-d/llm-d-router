@@ -143,7 +143,8 @@ func TestDirector_SanitizesExternalTextRoutes(t *testing.T) {
 			`,"render_fingerprint":"fp-2"` +
 			`,"kv_transfer_params":{"prompt_token_ids":[4,5],"do_remote_prefill":true}` +
 			`,"ec_transfer_params":{"image":[]}` +
-			`,"input_ids":[6,7]}`)
+			`,"input_ids":[6,7]` +
+			`,"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`)
 
 		t.Run(tc.name+"/default strips before producers and preserves PreRequest KV injection", func(t *testing.T) {
 			metrics.Reset()
@@ -187,6 +188,9 @@ func TestDirector_SanitizesExternalTextRoutes(t *testing.T) {
 				reqcommon.FieldRenderFingerprint,
 				reqcommon.FieldECTransferParams,
 				reqcommon.FieldInputIDs,
+				reqcommon.FieldBootstrapHost,
+				reqcommon.FieldBootstrapPort,
+				reqcommon.FieldBootstrapRoom,
 			} {
 				require.NotContains(t, out, field, "repackaged body must omit client field %s", field)
 			}

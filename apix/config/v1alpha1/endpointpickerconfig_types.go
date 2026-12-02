@@ -399,7 +399,8 @@ type RequestHandlerConfig struct {
 	// +optional
 	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
 	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, input_ids,
+	// bootstrap_host, bootstrap_port, and bootstrap_room).
 	// Valid values are "strip" (default), "reject", and "trustCaller".
 	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 }
