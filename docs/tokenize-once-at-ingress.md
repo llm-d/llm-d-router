@@ -2,7 +2,7 @@
 
 - **Status:** Proposal
 - **Date:** 2026-11-04
-- **Tracking issue:** [llm-d-router#3991](https://github.com/llm-d/llm-d-router/issues/3991)
+- **Tracking issues:** [llm-d-router#3991](https://github.com/llm-d/llm-d-router/issues/3991) (index), [llm-d-router#4837](https://github.com/llm-d/llm-d-router/issues/4837) (passthrough), [llm-d-router#4838](https://github.com/llm-d/llm-d-router/issues/4838) (vLLM `Coord-Text-Tok`), [llm-d-router#4839](https://github.com/llm-d/llm-d-router/issues/4839) (SGLang `Coord-Text-Tok`)
 - **Primary issues:** [llm-d-router#4111](https://github.com/llm-d/llm-d-router/issues/4111), [llm-d-router#4124](https://github.com/llm-d/llm-d-router/issues/4124), [llm-d-router#3993](https://github.com/llm-d/llm-d-router/issues/3993) (completed), [llm-d-router#3901](https://github.com/llm-d/llm-d-router/issues/3901) (completed), [llm-d-router#3617](https://github.com/llm-d/llm-d-router/issues/3617)
 - **Target components:** `llm-d-router` (Coordinator, Endpoint Picker [EPP], prefill/decode [P/D] sidecar), upstream `vllm-project/vllm`, upstream `sgl-project/sglang`
 
