@@ -65,6 +65,7 @@ func newTestPlugin(config Config) *Plugin {
 		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName("test"),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		completionRateDataKey:        attrconcurrency.CompletionRateDataKey.WithNonEmptyProducerName(config.CompletionRateProducerName),
 	}
 }
 
@@ -142,7 +143,7 @@ func TestFilter_ThroughputTTFTWithinThreshold(t *testing.T) {
 
 // makeQueuedEndpoint creates a test endpoint with the EPP's in-flight load and
 // the model server's waiting queue and KV cache usage.
-func makeQueuedEndpoint(name string, prefixMatch int, load attrconcurrency.InFlightLoad, waiting int, kvCacheUsage float64) fwksched.Endpoint {
+func makeQueuedEndpoint(name string, prefixMatch int, load attrconcurrency.InFlightLoad, rate float64, waiting int, kvCacheUsage float64) fwksched.Endpoint {
 	meta := &fwkdl.EndpointMetadata{
 		ID: types.NamespacedName{Name: name, Namespace: "default"},
 	}
@@ -150,6 +151,7 @@ func makeQueuedEndpoint(name string, prefixMatch int, load attrconcurrency.InFli
 	ep := fwksched.NewEndpoint(meta, metrics, fwkdl.NewAttributes())
 	ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(prefixMatch, 100, 16))
 	ep.Put(attrconcurrency.InFlightLoadDataKey, &load)
+	ep.Put(attrconcurrency.CompletionRateDataKey, &attrconcurrency.CompletionRate{CompletionsPerSecond: rate})
 	ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: 0})
 	return ep
 }
@@ -170,39 +172,40 @@ func TestEndpointTTFT_QueueWait(t *testing.T) {
 		name         string
 		config       Config
 		load         attrconcurrency.InFlightLoad
+		rate         float64
 		waiting      int
 		deferred     int
 		kvCacheUsage float64
 		want         float64
 	}{
 		{name: "no queue", config: full,
-			load: attrconcurrency.InFlightLoad{Requests: 64, PendingRequests: 2, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+			load: attrconcurrency.InFlightLoad{Requests: 64, PendingRequests: 2, Tokens: 1000}, rate: 2, want: 1000},
 		{name: "requests beyond the running limit", config: full,
-			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 10 / 2.0 * 1000},
+			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000}, rate: 2, want: 10 / 2.0 * 1000},
 		{name: "queued share of pending tokens left out", config: full,
-			load: attrconcurrency.InFlightLoad{Requests: 68, PendingRequests: 8, Tokens: 1000, CompletionsPerSecond: 2}, want: 500 + 4/2.0*1000},
+			load: attrconcurrency.InFlightLoad{Requests: 68, PendingRequests: 8, Tokens: 1000}, rate: 2, want: 500 + 4/2.0*1000},
 		{name: "queued requests without completions", config: full,
 			load: attrconcurrency.InFlightLoad{Requests: 66, PendingRequests: 4, Tokens: 1000}, want: 500 + 2*30*1000},
 		{name: "scraped waiting ignored below the KV threshold", config: full, waiting: 20,
-			load: attrconcurrency.InFlightLoad{Requests: 10, PendingRequests: 2, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+			load: attrconcurrency.InFlightLoad{Requests: 10, PendingRequests: 2, Tokens: 1000}, rate: 2, want: 1000},
 		{name: "backlog ignores queue", config: backlog,
-			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000}, rate: 2, want: 1000},
 		{name: "no running limit configured", config: noLimit,
-			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+			load: attrconcurrency.InFlightLoad{Requests: 74, PendingRequests: 10, Tokens: 1000}, rate: 2, want: 1000},
 		{name: "KV cache full", config: kv, waiting: 8, kvCacheUsage: 0.97,
-			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 200 + 8/2.0*1000},
+			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000}, rate: 2, want: 200 + 8/2.0*1000},
 		{name: "KV transfer waits left out of the KV queue", config: kv, waiting: 8, deferred: 6, kvCacheUsage: 0.97,
-			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 800 + 2/2.0*1000},
+			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000}, rate: 2, want: 800 + 2/2.0*1000},
 		{name: "KV cache below threshold", config: kv, waiting: 8, kvCacheUsage: 0.90,
-			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000}, rate: 2, want: 1000},
 		{name: "KV threshold not configured", config: noLimit, waiting: 8, kvCacheUsage: 0.97,
-			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 1000},
+			load: attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 10, Tokens: 1000}, rate: 2, want: 1000},
 		{name: "larger of slot queue and KV waiting", config: fullKV, waiting: 3, kvCacheUsage: 0.97,
-			load: attrconcurrency.InFlightLoad{Requests: 69, PendingRequests: 10, Tokens: 1000, CompletionsPerSecond: 2}, want: 500 + 5/2.0*1000},
+			load: attrconcurrency.InFlightLoad{Requests: 69, PendingRequests: 10, Tokens: 1000}, rate: 2, want: 500 + 5/2.0*1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newTestPlugin(tc.config)
-			ep := makeQueuedEndpoint("a", 90, tc.load, tc.waiting, tc.kvCacheUsage)
+			ep := makeQueuedEndpoint("a", 90, tc.load, tc.rate, tc.waiting, tc.kvCacheUsage)
 			if tc.deferred > 0 {
 				ep.Put(attrmetrics.DeferredQueueSizeDataKey, attrmetrics.ScalarMetricValue(tc.deferred))
 			}
@@ -219,8 +222,8 @@ func TestFilter_QueueWaitBreaksStickiness(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 2000, TTFTSource: TTFTSourcePrefillThroughput,
 		PeakPrefillThroughput: 1000, TTFTEstimate: TTFTEstimateFull, MaxNumSeqs: 64})
 	endpoints := []fwksched.Endpoint{
-		makeQueuedEndpoint("a", 90, attrconcurrency.InFlightLoad{Requests: 85, PendingRequests: 21, Tokens: 100, CompletionsPerSecond: 1.6}, 21, 0),
-		makeQueuedEndpoint("b", 10, attrconcurrency.InFlightLoad{}, 0, 0),
+		makeQueuedEndpoint("a", 90, attrconcurrency.InFlightLoad{Requests: 85, PendingRequests: 21, Tokens: 100}, 1.6, 21, 0),
+		makeQueuedEndpoint("b", 10, attrconcurrency.InFlightLoad{}, 0, 0, 0),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 2, len(result), "queue wait should break stickiness")
@@ -231,10 +234,10 @@ func TestFilter_QueueWaitBreaksStickiness(t *testing.T) {
 func TestFilter_EqualQueuesKeepStickiness(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 2000, TTFTSource: TTFTSourcePrefillThroughput,
 		PeakPrefillThroughput: 1000, TTFTEstimate: TTFTEstimateFull, MaxNumSeqs: 8})
-	load := attrconcurrency.InFlightLoad{Requests: 28, PendingRequests: 22, Tokens: 1000, CompletionsPerSecond: 0.5}
+	load := attrconcurrency.InFlightLoad{Requests: 28, PendingRequests: 22, Tokens: 1000}
 	endpoints := []fwksched.Endpoint{
-		makeQueuedEndpoint("a", 90, load, 20, 0),
-		makeQueuedEndpoint("b", 10, load, 20, 0),
+		makeQueuedEndpoint("a", 90, load, 0.5, 20, 0),
+		makeQueuedEndpoint("b", 10, load, 0.5, 20, 0),
 	}
 	result := p.Filter(context.Background(), nil, endpoints)
 	assert.Equal(t, 1, len(result))
@@ -390,6 +393,23 @@ func TestConsumes_ConditionalAttributes(t *testing.T) {
 	assert.True(t, ok)
 	_, ok = consumed.Required[p.uncachedRequestDataKey]
 	assert.True(t, ok)
+	_, ok = consumed.Required[p.completionRateDataKey]
+	assert.False(t, ok, "the completion rate is consumed only with a queue wait")
+
+	// Full estimate with a queue wait: the completion rate is consumed.
+	for _, config := range []Config{
+		{MaxTTFTPenaltyMs: 5000, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000, TTFTEstimate: TTFTEstimateFull, MaxNumSeqs: 64},
+		{MaxTTFTPenaltyMs: 5000, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000, TTFTEstimate: TTFTEstimateFull, QueueWaitKVCacheThreshold: 0.95},
+	} {
+		p = newTestPlugin(config)
+		_, ok = p.Consumes().Required[p.completionRateDataKey]
+		assert.True(t, ok, "config %+v", config)
+	}
+
+	// Backlog estimate: no queue wait, so no completion rate.
+	p = newTestPlugin(Config{MaxTTFTPenaltyMs: 5000, TTFTSource: TTFTSourcePrefillThroughput, PeakPrefillThroughput: 1000, MaxNumSeqs: 64, QueueWaitKVCacheThreshold: 0.95})
+	_, ok = p.Consumes().Required[p.completionRateDataKey]
+	assert.False(t, ok)
 }
 
 func TestFactory_ValidConfig(t *testing.T) {

@@ -77,7 +77,9 @@ The `inflight-load-producer` shares its per-endpoint load when
 `syncCrossReplicaState` is true (the default). Consumers such as
 `active-request-scorer` and `token-load-scorer` can use that shared view.
 The `approx-prefix-cache-producer` shares a capped recent window of prefix
-hashes the same way when `syncCrossReplicaState` is true (the default).
+hashes the same way when `syncCrossReplicaState` is true (the default), and
+the `completion-rate-producer` sums each endpoint's completion rate across
+replicas.
 Configuring a syncer does not change the scheduling profile or synchronize
 flow-control queues or fairness accounting.
 

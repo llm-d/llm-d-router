@@ -22,12 +22,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -146,7 +144,6 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		requestTracker:            newConcurrencyTracker(),
 		tokenTracker:              newConcurrencyTracker(),
 		pendingTracker:            newConcurrencyTracker(),
-		completionTracker:         newCompletionTracker(),
 		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
@@ -182,7 +179,6 @@ type InFlightLoadProducer struct {
 	requestTracker           *concurrencyTracker
 	tokenTracker             *concurrencyTracker
 	pendingTracker           *concurrencyTracker
-	completionTracker        *completionTracker
 	tokenEstimator           TokenEstimator
 	addEstimatedOutputTokens bool
 	PluginState              *fwkplugin.PluginState
@@ -385,10 +381,9 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		SyncDisabled: !p.syncCrossReplicaState,
 		Read: func(endpointID string) datalayer.Cloneable {
 			return &attrconcurrency.InFlightLoad{
-				Requests:             p.requestTracker.get(endpointID),
-				Tokens:               p.tokenTracker.get(endpointID),
-				PendingRequests:      p.pendingTracker.get(endpointID),
-				CompletionsPerSecond: p.completionTracker.rate(endpointID, time.Now()),
+				Requests:        p.requestTracker.get(endpointID),
+				Tokens:          p.tokenTracker.get(endpointID),
+				PendingRequests: p.pendingTracker.get(endpointID),
 			}
 		},
 		Aggregate: func(values []any) any {
@@ -398,7 +393,6 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 					total.Requests += ifl.Requests
 					total.Tokens += ifl.Tokens
 					total.PendingRequests += ifl.PendingRequests
-					total.CompletionsPerSecond += ifl.CompletionsPerSecond
 				}
 			}
 			return total
@@ -437,14 +431,12 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("Cleaned up in-flight load for deleted endpoint", "endpoint", id)
 	case datalayer.EventAddOrUpdate:
 		p.registeredEndpoints.Store(id, event.Endpoint)
-		window := p.completionTracker.add(id)
 		event.Endpoint.GetAttributes().Put(p.dk, &datalayer.DynamicAttribute{
 			Get: func() datalayer.Cloneable {
 				return &attrconcurrency.InFlightLoad{
-					Tokens:               p.GetTokens(id),
-					Requests:             p.GetRequests(id),
-					PendingRequests:      p.pendingTracker.get(id),
-					CompletionsPerSecond: window.rate(time.Now()),
+					Tokens:          p.GetTokens(id),
+					Requests:        p.GetRequests(id),
+					PendingRequests: p.pendingTracker.get(id),
 				}
 			},
 		})
@@ -671,15 +663,7 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// The first response byte means the prefill worker has finished and handed
 	// off. It is the fallback completion signal; with KVEventsSourceRef
 	// the engine's store events usually report completion before it.
-	// The prefill endpoint finishes its part of the request at the first chunk,
-	// unless another profile of the request also uses it. A route that skips
-	// response processing closes the stream at dispatch, so its request is not
-	// counted as a completion.
-	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
 	if resp.StartOfStream {
-		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); observed && ok && !usedByOtherProfile(result, eid) {
-			p.completionTracker.record(eid, time.Now())
-		}
 		p.onPrefillComplete(ctx, request.RequestID, result, signalFirstByte)
 	}
 
@@ -688,9 +672,6 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// firing OnEvicted at most once per entry; entries already released at
 	// StartOfStream are gracefully no-op'd (LoadAndDelete miss / atomic Swap-to-0).
 	if resp.EndOfStream {
-		if observed {
-			p.recordEndOfStreamCompletions(result)
-		}
 		// TTS and image completion counts are not text output-length samples;
 		// they must not train the text UNKNOWN average.
 		if request.Body != nil && !isTextToSpeech(request) && !isImageGeneration(request) &&
@@ -735,52 +716,6 @@ func isImageGeneration(request *fwksched.InferenceRequest) bool {
 	path := fwkrequest.GetRequestPath(request.Headers)
 	return fwkrequest.MatchPathSuffix(path, reqcommon.PathImagesGenerations) ||
 		fwkrequest.MatchPathSuffix(path, reqcommon.PathImagesEdits)
-}
-
-// recordEndOfStreamCompletions records one completion on each endpoint the
-// request was sent to, except the prefill endpoint, which finishes at the first
-// chunk. An endpoint chosen by several profiles is counted once.
-func (p *InFlightLoadProducer) recordEndOfStreamCompletions(result *fwksched.SchedulingResult) {
-	now := time.Now()
-	var buf [4]string
-	recorded := buf[:0]
-	for profileName, profileResult := range result.ProfileResults {
-		if profileName == result.PrefillProfileName {
-			continue
-		}
-		eid, ok := primaryEndpointID(profileResult)
-		if !ok || slices.Contains(recorded, eid) {
-			continue
-		}
-		recorded = append(recorded, eid)
-		p.completionTracker.record(eid, now)
-	}
-}
-
-// usedByOtherProfile reports whether a profile other than prefill sent the
-// request to the endpoint.
-func usedByOtherProfile(result *fwksched.SchedulingResult, endpointID string) bool {
-	for profileName, profileResult := range result.ProfileResults {
-		if profileName == result.PrefillProfileName {
-			continue
-		}
-		if eid, ok := primaryEndpointID(profileResult); ok && eid == endpointID {
-			return true
-		}
-	}
-	return false
-}
-
-// primaryEndpointID returns the ID of the endpoint a profile's request was sent to.
-func primaryEndpointID(profileResult *fwksched.ProfileRunResult) (string, bool) {
-	if profileResult == nil || len(profileResult.TargetEndpoints) == 0 {
-		return "", false
-	}
-	endpoint := profileResult.TargetEndpoints[0]
-	if endpoint == nil || endpoint.GetMetadata() == nil {
-		return "", false
-	}
-	return endpoint.GetMetadata().ID.String(), true
 }
 
 // release surgically deletes a single profile's entry from PluginState,
@@ -924,7 +859,6 @@ func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	p.requestTracker.delete(endpointID)
 	p.tokenTracker.delete(endpointID)
 	p.pendingTracker.delete(endpointID)
-	p.completionTracker.delete(endpointID)
 }
 
 func (p *InFlightLoadProducer) GetTokens(eid string) int64 {
