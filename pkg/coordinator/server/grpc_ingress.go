@@ -238,8 +238,7 @@ func classifyGRPCPipelineError(err error, requestID string) (codes.Code, string)
 	var upstream *pipeline.UpstreamError
 	if errors.As(err, &upstream) && upstream.StatusCode > 0 {
 		if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
-			return grpcframe.UpstreamHTTPStatusToCode(upstream.StatusCode),
-				fmt.Sprintf("%s rejected the request: HTTP %d (request_id: %s)", upstream.Step, upstream.StatusCode, requestID)
+			return grpcframe.UpstreamHTTPStatusToCode(upstream.StatusCode), upstreamRejectionMessage(upstream, requestID)
 		}
 		return grpcframe.UpstreamHTTPStatusToCode(upstream.StatusCode),
 			reqcommon.InternalErrorMessage(requestID)

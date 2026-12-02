@@ -62,6 +62,32 @@ in the request body as `kv_transfer_params.remote_kv_source`, the form vLLM read
 its header is the signal that the body carries it, so the sidecar reads the body
 only then.
 
+When the Prefill Worker serves several data-parallel ranks behind its port (see [Data-parallel ranks behind one port](data-parallel-ranks.md)), EPP also sends
+`x-llm-d-prefiller-data-parallel-rank` with the data-parallel rank it picked on
+the Prefill Worker. The sidecar sends that rank to the Prefill Worker as
+`x-data-parallel-rank`. When only the Decode Worker is a rank endpoint, EPP
+sends `x-llm-d-prefiller-data-parallel-rank: none`, and the sidecar removes
+`x-data-parallel-rank` from the prefill request so the decode rank does not
+reach the Prefill Worker. When neither worker is a rank endpoint, EPP omits the
+header and the sidecar leaves any client or gateway `x-data-parallel-rank`
+header unchanged on both legs. With `--moriio-dp-size` above 1, the sidecar
+picks both ranks itself and ignores the header. With the Mooncake connector,
+when the header is absent or `none`, the sidecar picks a prefill rank from the
+prefill pod's bootstrap map so `x-data-parallel-rank` matches the
+`remote_engine_id` sent to decode. With `--kv-connector=sglang`,
+the sidecar sets `disagg_prefill_dp_rank` on both legs and `routed_dp_rank` on
+prefill from `x-llm-d-prefiller-data-parallel-rank`, and sets `routed_dp_rank` on
+decode from `x-data-parallel-rank` in the JSON body or gRPC `GenerateRequest`.
+When `x-llm-d-prefiller-data-parallel-rank` is absent or `none`, the sidecar
+omits `disagg_prefill_dp_rank` and prefill `routed_dp_rank`. Without
+`disagg_prefill_dp_rank` (and without
+`SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1`), SGLang's prefill
+defaults to rank `bootstrap_room % dp_size`, and its decode reads
+`disagg_prefill_dp_rank` to find the prefill rank.
+
+The sidecar sends no `x-data-parallel-rank` to Encode Workers. The header on
+the client request is the rank of the Decode Worker.
+
 The sidecar strips every spelling before forwarding, and EPP drops any value a
 client supplies, so these headers are internal to the EPP-to-sidecar hop and are
 never read from or passed to a model server.

@@ -17,6 +17,7 @@ limitations under the License.
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -131,17 +133,50 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	// kv_transfer_params tells a model server which pod to pull KV from, so
-	// only the KV connector and the EPP may write it, but not every step
-	// rebuilds the body, so a client copy is dropped once here.
-	_, clientKVTransferParams := parsed[reqcommon.FieldKVTransferParams]
-	delete(parsed, reqcommon.FieldKVTransferParams)
-	parseDuration = time.Since(parseStart)
-	parseDone = true
-
 	if m, ok := parsed["model"].(string); ok && m != "" {
 		model = m
 	}
+
+	// Not every step rebuilds the body, so client copies of router-owned
+	// fields are dropped once here unless the coordinator trusts its caller.
+	var droppedFields []string
+	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		if reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt]) {
+			if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
+				if s.bodyFieldsSanitizationPolicy == reqcommon.BodyFieldsSanitizationPolicyReject {
+					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
+					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+					// Field names only: the values are client-controlled.
+					serverLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
+					rejectInference(serverLog, cw, apiType, http.StatusBadRequest,
+						fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
+					return
+				}
+				droppedFields = reqcommon.StripExternalTextFields(parsed)
+				coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
+			}
+		} else {
+			// A token route keeps the client token IDs. kv_transfer_params and
+			// ec_transfer_params tell a model server which pod to pull KV blocks
+			// or encoder outputs from, so only the connectors and the EPP may
+			// write them. A worker also reads them from vllm_xargs and from
+			// sampling_params.
+			droppedFields = reqcommon.StripTransferParams(parsed)
+		}
+	}
+	if len(droppedFields) > 0 {
+		// OriginalBody must not keep the dropped fields either.
+		sanitizedBody, err := json.Marshal(parsed)
+		if err != nil {
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+			rejectInference(serverLog, cw, apiType, http.StatusInternalServerError, "failed to sanitize request body")
+			return
+		}
+		body = sanitizedBody
+	}
+	parseDuration = time.Since(parseStart)
+	parseDone = true
+
 	stream, err = reqcommon.StreamRequested(parsed)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
@@ -202,7 +237,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if converted.droppedTransferParams {
-			clientKVTransferParams = true
+			droppedFields = append(droppedFields, reqcommon.FieldECTransferParams)
 		}
 		reqCtx.GRPC = &pipeline.VLLMGRPCRequest{
 			Req: converted.req,
@@ -224,9 +259,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		// attacker-controlled content into the log.
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
-	if clientKVTransferParams {
-		// Presence only: the value carries a host, a port and a request id.
-		logger.V(logutil.DEFAULT).Info("dropped client-supplied kv_transfer_params")
+	if len(droppedFields) > 0 {
+		// Field names only: the values are client-controlled, and
+		// kv_transfer_params carries a host, a port and a request id.
+		logger.V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", droppedFields)
 	}
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
@@ -293,18 +329,27 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
-// status (the request was the root cause); any other upstream status, and every
-// other error, is a 502 gateway fault. Upstream response bodies stay in the
-// server log (logged by the caller) and are never sent to the client.
+// status and message (the request was the root cause); any other upstream
+// status, and every other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, fmt.Sprintf("bad request (request_id: %s)", requestID)
 	}
 	var upstream *pipeline.UpstreamError
 	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
-		return upstream.StatusCode, fmt.Sprintf("%s rejected the request: HTTP %d (request_id: %s)", upstream.Step, upstream.StatusCode, requestID)
+		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
 	}
 	return http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)
+}
+
+// upstreamRejectionMessage returns the message of an upstream 4xx's JSON error
+// envelope, which describes the client's own input, or the step and status
+// when the body has none.
+func upstreamRejectionMessage(upstream *pipeline.UpstreamError, requestID string) string {
+	if msg := reqcommon.APIErrorMessage([]byte(upstream.Body)); msg != "" {
+		return fmt.Sprintf("%s (request_id: %s)", msg, requestID)
+	}
+	return fmt.Sprintf("%s rejected the request: HTTP %d (request_id: %s)", upstream.Step, upstream.StatusCode, requestID)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

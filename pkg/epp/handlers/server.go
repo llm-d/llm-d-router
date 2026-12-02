@@ -251,6 +251,9 @@ type RequestContext struct {
 	// usageFrames removes the usage-only frame when StreamUsageRequested is set.
 	usageFrames usageFrameFilter
 
+	// modelRewriter caches model-name needles and a scratch buffer across response chunks.
+	modelRewriter modelNameRewriter
+
 	// grpcFrameCarry holds trailing bytes of an incomplete gRPC frame across response chunks.
 	grpcFrameCarry         []byte
 	grpcFrameSkipRemaining uint64
@@ -1028,7 +1031,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				s.HandleResponseBody(ctx, reqCtx, chunk, endOfStream)
 				chunk = reqCtx.dropRequestedUsageFrame(upstreamChunk, endOfStream)
 				// Rewrite the model name in response body back to the original client-facing name.
-				chunk, _ = rewriteModelName(chunk, reqCtx.TargetModelName, reqCtx.IncomingModelName)
+				chunk, _ = reqCtx.rewriteModelName(chunk)
 				// For streaming response, we send response chunk back to envoy every time we received it.
 				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
 				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
@@ -1055,7 +1058,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// the line dropRequestedUsageFrame still holds is forwarded here.
 			if reqCtx.modelServerStreaming {
 				if held := reqCtx.dropRequestedUsageFrame(nil, true); len(held) > 0 {
-					held, _ = rewriteModelName(held, reqCtx.TargetModelName, reqCtx.IncomingModelName)
+					held, _ = reqCtx.rewriteModelName(held)
 					reqCtx.respBodyResp = generateResponseBodyResponses(held, false, reqCtx.Response.DynamicMetadata)
 				}
 			}
@@ -1131,7 +1134,7 @@ func (s *StreamingServer) finishResponse(ctx context.Context, reqCtx *RequestCon
 	reqCtx = s.HandleResponseBody(ctx, reqCtx, body, true)
 	if !modelStreaming {
 		// Rewrite the model name in response body back to the original client-facing name.
-		body, _ = rewriteModelName(body, reqCtx.TargetModelName, reqCtx.IncomingModelName)
+		body, _ = reqCtx.rewriteModelName(body)
 		// For non-streaming response, we send response back to envoy after receiving all the response body.
 		reqCtx.respBodyResp = generateResponseBodyResponses(body, setEos, reqCtx.Response.DynamicMetadata)
 	}
@@ -1193,29 +1196,85 @@ func (r *RequestContext) clearToolCallingResponseDetectors() {
 	}
 }
 
-// rewriteModelName replaces occurrences of the target (internal) model name with the
-// incoming (client-facing) model name in the response body bytes. This ensures clients
-// see the model name they originally requested, not the internal backend model name.
-// It is a no-op when the names are identical or either is empty.
-// rewriteModelName replaces the target model name with the client-facing incoming model
-// name in body. It reports whether it mutated body, so callers can skip re-sending a copy
-// when nothing changed.
-func rewriteModelName(body []byte, targetModel, incomingModel string) ([]byte, bool) {
-	if targetModel == "" || incomingModel == "" || targetModel == incomingModel {
+// modelNameRewriter precomputes the JSON model-field needles for one request and
+// reuses a scratch buffer across response chunks when target and incoming names differ
+// in length. Returned slices may alias body or the scratch buffer and stay valid until
+// the next rewrite call.
+type modelNameRewriter struct {
+	targetModel   string
+	incomingModel string
+	compactOld    []byte
+	compactNew    []byte
+	spacedOld     []byte
+	spacedNew     []byte
+	buf           []byte
+}
+
+func (r *modelNameRewriter) init(targetModel, incomingModel string) {
+	r.targetModel = targetModel
+	r.incomingModel = incomingModel
+	r.compactOld = []byte(`"model":"` + targetModel + `"`)
+	r.compactNew = []byte(`"model":"` + incomingModel + `"`)
+	r.spacedOld = []byte(`"model": "` + targetModel + `"`)
+	r.spacedNew = []byte(`"model": "` + incomingModel + `"`)
+}
+
+func (r *modelNameRewriter) rewrite(body []byte, targetModel, incomingModel string) ([]byte, bool) {
+	if targetModel == "" || incomingModel == "" || targetModel == incomingModel || len(body) == 0 {
 		return body, false
 	}
-	old := []byte(`"model":"` + targetModel + `"`)
-	new := []byte(`"model":"` + incomingModel + `"`)
-	if bytes.Contains(body, old) {
-		return bytes.ReplaceAll(body, old, new), true
+	if r.targetModel != targetModel || r.incomingModel != incomingModel {
+		r.init(targetModel, incomingModel)
 	}
-	// Also handle the case where JSON has spaces after the colon: "model": "..."
-	old = []byte(`"model": "` + targetModel + `"`)
-	new = []byte(`"model": "` + incomingModel + `"`)
-	if bytes.Contains(body, old) {
-		return bytes.ReplaceAll(body, old, new), true
+	if out, ok := r.replace(body, r.compactOld, r.compactNew); ok {
+		return out, true
+	}
+	if out, ok := r.replace(body, r.spacedOld, r.spacedNew); ok {
+		return out, true
 	}
 	return body, false
+}
+
+func (r *modelNameRewriter) replace(body, from, to []byte) ([]byte, bool) {
+	idx := bytes.Index(body, from)
+	if idx < 0 {
+		return body, false
+	}
+	if len(from) == len(to) {
+		for {
+			copy(body[idx:], to)
+			next := idx + len(from)
+			rel := bytes.Index(body[next:], from)
+			if rel < 0 {
+				return body, true
+			}
+			idx = next + rel
+		}
+	}
+	needed := len(body) + len(to) - len(from)
+	if cap(r.buf) < needed {
+		r.buf = make([]byte, 0, needed)
+	} else {
+		r.buf = r.buf[:0]
+	}
+	start := 0
+	for {
+		r.buf = append(r.buf, body[start:idx]...)
+		r.buf = append(r.buf, to...)
+		start = idx + len(from)
+		rel := bytes.Index(body[start:], from)
+		if rel < 0 {
+			r.buf = append(r.buf, body[start:]...)
+			return r.buf, true
+		}
+		idx = start + rel
+	}
+}
+
+// rewriteModelName replaces the target model name with the client-facing incoming model
+// name in body. It reports whether body changed.
+func (r *RequestContext) rewriteModelName(body []byte) ([]byte, bool) {
+	return r.modelRewriter.rewrite(body, r.TargetModelName, r.IncomingModelName)
 }
 
 // updateStateAndSendIfNeeded checks state and can send multiple responses in a single pass, but only if ordered properly.
