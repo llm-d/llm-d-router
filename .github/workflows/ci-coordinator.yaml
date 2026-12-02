@@ -50,6 +50,7 @@ jobs:
               - test/**
               - config/coordinator/**
               - .github/actions/docker-build-and-push/action.yml
+              - .github/actions/e2e-go-image-build/action.yml
               - .github/actions/e2e-runner-setup/action.yml
               - .github/actions/merge-pr-onto-base/action.yml
               - .github/scripts/merge-pr-onto-base.sh
@@ -133,13 +134,23 @@ jobs:
             image-name: llm-d-builder
             archive: llm-d-builder
           - name: coordinator
-            source: build
+            source: go-build
             docker-file: Dockerfile.coordinator
+            builder-stage: builder
+            go-package: ./cmd/coordinator/...
+            binary-name: coordinator
+            version-package: github.com/llm-d/llm-d-router/version
+            extra-copy-dir: config/coordinator
             image-name: llm-d-coordinator
             archive: llm-d-coordinator
           - name: epp
-            source: build
+            source: go-build
             docker-file: Dockerfile.epp
+            builder-stage: go-builder
+            go-package: cmd/epp/main.go
+            binary-name: epp
+            version-package: github.com/llm-d/llm-d-router/version
+            extra-copy-dir: ''
             image-name: llm-d-router-endpoint-picker
             archive: llm-d-router-endpoint-picker
           - name: simulator
@@ -149,11 +160,11 @@ jobs:
     name: e2e-images (${{ matrix.image.name }})
     steps:
       - name: Checkout source
-        if: ${{ matrix.image.source == 'build' }}
+        if: ${{ matrix.image.source != 'pull' }}
         uses: actions/checkout@v7
 
       - name: Merge PR onto live base branch
-        if: ${{ matrix.image.source == 'build' }}
+        if: ${{ matrix.image.source != 'pull' }}
         uses: ./.github/actions/merge-pr-onto-base
         with:
           base-sha: ${{ needs.check-changes.outputs.base_sha }}
@@ -177,6 +188,23 @@ jobs:
           registry: ghcr.io/llm-d
           push: 'false'
           buildx-outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.image.archive }}.tar
+          commit-sha: ${{ github.sha }}
+          build-ref: ${{ github.head_ref || github.ref_name }}
+
+      - name: Build ${{ matrix.image.name }} Go image
+        if: ${{ matrix.image.source == 'go-build' }}
+        uses: ./.github/actions/e2e-go-image-build
+        with:
+          docker-file: ${{ matrix.image.docker-file }}
+          builder-stage: ${{ matrix.image.builder-stage }}
+          go-package: ${{ matrix.image.go-package }}
+          binary-name: ${{ matrix.image.binary-name }}
+          version-package: ${{ matrix.image.version-package }}
+          extra-copy-dir: ${{ matrix.image.extra-copy-dir }}
+          image-name: ${{ matrix.image.image-name }}
+          tag: dev
+          registry: ghcr.io/llm-d
+          output-tar: ${{ runner.temp }}/${{ matrix.image.archive }}.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
 
