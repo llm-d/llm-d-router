@@ -98,10 +98,17 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 | `request_total` | Counter | Every inbound client request, including malformed ones. |
 | `request_error_total` | Counter | Failed requests; adds label `error_code`. |
 | `request_duration_seconds` | Histogram | End-to-end request latency; `GeneralLatencyBuckets` (5 ms to 1 h). |
+| `request_ttft_seconds` | Histogram | Time to first token of a streamed request; `GeneralLatencyBuckets` (5 ms to 1 h). |
 | `request_size_bytes` | Histogram | Request body size; `RequestSizeBuckets` (64 B to 1 GiB, powers of two). |
 | `request_input_tokens` | Histogram | Prompt token count, recorded after the render step; `TokenCountBuckets` (1 to ~1 M). |
 | `request_running` | Gauge | Requests in flight. |
 | `body_fields_sanitized_total` | Counter | External text requests where the coordinator stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. Uses labels `component`, `route`, and `action`. |
+
+**Key details:**
+*   `request_ttft_seconds` runs from the coordinator receiving the request to the first response body byte it writes to the client, so it covers the body read, every step ahead of decode, and the decode worker's wait for its first token.
+*   It is recorded for a request with `stream: true`, a vLLM gRPC `GenerateStream` call, or an SGLang gRPC `Generate` call with `stream: true`, whose response has a 2xx status. SGLang's `Generate` streams its response on the wire for every request, so the request's `stream` field decides. A non-streamed request, an error response, and a stream that ends before its first body byte record no observation, so its count is below `request_total`.
+*   The first body byte stands for the first token, as it does for `llm_d_epp_request_ttft_seconds`, and the stream is not parsed. A worker that sends a frame ahead of its first generated token is timed at that frame.
+*   It is observed when the request ends, together with `request_duration_seconds`.
 
 ### Pipeline step family
 
@@ -180,21 +187,13 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 | `llm_d_coordinator_execution_path_total` | `llm_d_epp_disagg_decision_total` | Coordinator observes the phases that actually ran on the client request; EPP records the routing decision that was made and adds plugin labels. The coordinator's `path` and the EPP's `decision_type` take the same values. |
 | `llm_d_coordinator_step_*`, `llm_d_coordinator_upstream_request_*`, `llm_d_coordinator_conditional_decode_probes_total`, `llm_d_coordinator_force_stream_*` | None | Unique to coordinator. |
 
-**EPP-only metrics:** Scheduling, flow control, and pool aggregates have no coordinator counterpart. EPP's token counts and TTFT do, but they are per request: the same prompt reaches EPP on more than one request, and decode-request TTFT starts after render, encode, and prefill have finished, so neither describes a client request. Only the coordinator sees a client request as one request. See [Deliberate omissions](#deliberate-omissions) for what it could report and why it does not today.
+**EPP-only metrics:** Scheduling, flow control, and pool aggregates have no coordinator counterpart. EPP's token counts and TTFT do, but they are per request: the same prompt reaches EPP on more than one request, and decode-request TTFT starts after render, encode, and prefill have finished, so neither describes a client request. Only the coordinator sees a client request as one request: its `request_ttft_seconds` and `request_input_tokens` describe that request. See [Deliberate omissions](#deliberate-omissions) for what else it could report and why it does not today.
 
 ## Deliberate omissions
 
 ### Output and cached token counts
 
 The coordinator emits no output or cached token-count metrics. Those values live in the vLLM `usage` block, and reading them means parsing the streamed SSE response. The decode step parses the usage frame only on a disaggregated request, and only to rewrite the cached-token count, in the schema the route documents, to the prefill worker's; every other frame is proxied straight to the client and no count is extracted. A force-streamed request is parsed whole to reassemble it, but its usage block is passed to the client without recording a count. Input tokens are recorded (see [`request_input_tokens`](#request-family)): the renderer returns the token IDs, so the count is in hand after render, with no response parsing and no dependency on EPP.
-
-### Time to first token
-
-The coordinator emits no TTFT metric. Identifying the first token requires parsing the streamed
-response, which the decode step does not do: it proxies bytes straight to the client. EPP measures
-TTFT, but only per request, since each phase reaches it as a separate request, so its decode-step
-`request_ttft_seconds` starts after render, encode, and prefill have already finished. Neither
-component reports the client's full wait for output.
 
 ### Per-request image visibility
 

@@ -30,6 +30,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
@@ -39,9 +40,12 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -1482,6 +1486,102 @@ func TestHandleInference_ErrorPathRecordsResponseBytes(t *testing.T) {
 	}
 	if hs := histogramSum(t, reg, "llm_d_coordinator_response_size_bytes", map[string]string{"stream": coordmetrics.StreamFalse}); hs <= 0 {
 		t.Fatalf("expected error body bytes > 0, got %v", hs)
+	}
+}
+
+// The first chunk is written 2s after the request arrives and the stream ends
+// 3s later, so the sums separate the first chunk from the end of the stream.
+func TestHandleInference_StreamedRequestRecordsTTFTAtFirstChunk(t *testing.T) {
+	step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+		time.Sleep(2 * time.Second)
+		_, _ = rc.ResponseWriter.Write([]byte("data: first\n\n"))
+		time.Sleep(3 * time.Second)
+		_, _ = rc.ResponseWriter.Write([]byte("data: [DONE]\n\n"))
+		return nil
+	}}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		reg := newMetricsRegistry(t)
+		req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m","stream":true}`))
+		srv.handleInference(httptest.NewRecorder(), req)
+
+		labels := map[string]string{"model_name": "m"}
+		require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_ttft_seconds", labels))
+		require.InDelta(t, 2.0, histogramSum(t, reg, "llm_d_coordinator_request_ttft_seconds", labels), 1e-9)
+		require.InDelta(t, 5.0, histogramSum(t, reg, "llm_d_coordinator_request_duration_seconds", labels), 1e-9)
+	})
+}
+
+func TestHandleInference_RecordsNoTTFT(t *testing.T) {
+	tests := []struct {
+		name         string
+		requestBody  string
+		status       int
+		responseBody string
+	}{
+		{name: "non_streamed_request", requestBody: `{"model":"m"}`, status: http.StatusOK, responseBody: `{"choices":[]}`},
+		{name: "streamed_request_answered_with_an_error", requestBody: `{"model":"m","stream":true}`, status: http.StatusServiceUnavailable, responseBody: `{"error":{}}`},
+		{name: "streamed_request_without_body_bytes", requestBody: `{"model":"m","stream":true}`, status: http.StatusOK, responseBody: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+				rc.ResponseWriter.WriteHeader(tc.status)
+				_, _ = rc.ResponseWriter.Write([]byte(tc.responseBody))
+				return nil
+			}}
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(tc.requestBody))
+			rec := httptest.NewRecorder()
+			srv.handleInference(rec, req)
+			require.Equal(t, tc.status, rec.Code)
+
+			metricstest.RequireHistogramAbsent(t, reg, "llm_d_coordinator_request_ttft_seconds", nil)
+		})
+	}
+}
+
+// SglangService/Generate streams its response on the wire whatever the request
+// asks, so its TTFT follows the request's stream field.
+func TestServeGRPC_RecordsTTFTForClientStreams(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		request    proto.Message
+		wantSeries int
+	}{
+		{name: "vllm_generate_stream", path: vllmpb.Inference_GenerateStream_FullMethodName,
+			request: &vllmpb.GenerateRequest{}, wantSeries: 1},
+		{name: "vllm_generate", path: vllmpb.Inference_Generate_FullMethodName,
+			request: &vllmpb.GenerateRequest{}},
+		{name: "sglang_generate_with_stream", path: sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{Stream: proto.Bool(true)}, wantSeries: 1},
+		{name: "sglang_generate_without_stream", path: sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{Stream: proto.Bool(false)}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+				_, _ = rc.ResponseWriter.Write([]byte{0, 0, 0, 0, 0})
+				return nil
+			}}
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+			require.NoError(t, err)
+			body, err := grpcframe.MarshalProto(tc.request)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(body))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			srv.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			require.Equal(t, tc.wantSeries, seriesCount(t, reg, "llm_d_coordinator_request_ttft_seconds"))
+		})
 	}
 }
 
