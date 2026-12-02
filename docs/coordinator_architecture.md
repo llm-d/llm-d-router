@@ -459,7 +459,9 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
 
 The `kv-sglang` `bootstrap_port` advertised to prefill pods defaults to 8998 and can be
-overridden process-wide with the `SGLANG_BOOTSTRAP_PORT` environment variable. The value
+overridden process-wide with the `SGLANG_BOOTSTRAP_PORT` environment variable. Under
+`SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap registry on its API HTTP port
+instead of 8998, so set `SGLANG_BOOTSTRAP_PORT` to match `--port`. The value
 is read once on the first prefill request that uses the connector; a non-integer value is
 rejected in favor of the default and logged at error level.
 
@@ -484,7 +486,10 @@ plugins:
 For multi-rank SGLang prefill pools (port-per-rank on `sglang-server`), set
 `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1` on SGLang prefill pods. That setting
 makes each prefill rank register its `bootstrap_room` on the bootstrap server instead of
-rejecting requests whose room does not match `bootstrap_room % dp_size`. Set
+rejecting requests whose room does not match `bootstrap_room % dp_size`. The coordinator
+sets `bootstrap_host` to `127.0.0.1` on the prefill leg so SGLang accepts the disaggregated
+request and reaches its local bootstrap server on single-node IPv4 pods, then sets the
+real prefill pod IP on decode from `x-llm-d-prefiller-host-port`. Set
 `reportPrefillRank: true` on `header-profile-handler` so the prefill EPP echoes
 `x-llm-d-prefiller-data-parallel-rank`. The coordinator forwards that rank as
 `disagg_prefill_dp_rank` on the decode request so decode skips the bootstrap lookup.

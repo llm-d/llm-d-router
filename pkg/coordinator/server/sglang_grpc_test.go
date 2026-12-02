@@ -299,8 +299,8 @@ func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *tes
 	if prefillProto != 2 || decodeProto != 2 {
 		t.Fatalf("expected HTTP/2 on prefill (%d) and decode (%d)", prefillProto, decodeProto)
 	}
-	if prefillGenReq.GetBootstrapHost() != nil {
-		t.Fatalf("prefill request should not carry bootstrap_host, got %v", prefillGenReq.GetBootstrapHost())
+	if got := prefillGenReq.GetBootstrapHost().GetOne().GetValue(); got != "127.0.0.1" {
+		t.Fatalf("prefill bootstrap_host = %q, want 127.0.0.1", got)
 	}
 	room := prefillGenReq.GetBootstrapRoom().GetOne().GetValue()
 	port := prefillGenReq.GetBootstrapPort().GetOne().GetValue()

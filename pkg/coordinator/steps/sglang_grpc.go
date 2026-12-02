@@ -74,8 +74,14 @@ func (s *PrefillStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Re
 
 	// The leg body is the client payload bytes, shared with decode and not
 	// copied, between a frame header and the bootstrap fields.
+	// SGLang 1.0 treats an unset bootstrap_host on prefill as having no decode
+	// peer (rejecting max_new_tokens > 1 or selecting TransferBackend.FAKE) and
+	// posts /register_dp_rank to bootstrap_host:bootstrap_port. The coordinator
+	// does not know the chosen prefill pod IP until prefill response headers
+	// return, so send loopback here and stamp the real prefill IP on decode
+	// (tracked in #4831 and sgl-project/sglang#54655).
 	payload := sglangReq.Payload
-	head, tail, err := sglangwire.LegEnvelope(len(payload), &sglangwire.Bootstrap{Port: port, Room: room})
+	head, tail, err := sglangwire.LegEnvelope(len(payload), &sglangwire.Bootstrap{Host: "127.0.0.1", Port: port, Room: room})
 	if err != nil {
 		return fmt.Errorf("prefill: build GenerateRequest: %w", err)
 	}
