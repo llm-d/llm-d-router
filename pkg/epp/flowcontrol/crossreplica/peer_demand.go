@@ -85,12 +85,13 @@ func (v *peerDemandView) refresh(ctx context.Context) error {
 			return err
 		}
 		if d, isDemand := value.(*bandDemand); ok && isDemand {
-			queued[priority] = d.Requests + d.Dispatching
+			queued[priority] = saturatingAdd(d.Requests, d.Dispatching)
 		}
 	}
 	v.current.Store(&peerDemandSnapshot{at: v.clock.Now(), queued: queued})
-	for priority, n := range queued {
-		metrics.RecordFlowControlPeerQueuedRequests(strconv.Itoa(priority), v.scope, float64(n))
+	// Every band is recorded, so a band the peers stopped reporting reads 0.
+	for _, priority := range priorities {
+		metrics.RecordFlowControlPeerQueuedRequests(strconv.Itoa(priority), v.scope, float64(queued[priority]))
 	}
 	return nil
 }

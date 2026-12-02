@@ -19,6 +19,7 @@ package crossreplica
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -216,4 +217,12 @@ func TestPublisher_AggregateSumsReplicas(t *testing.T) {
 		&bandDemand{Requests: 5, Bytes: 500, Dispatching: 2}, "ignored"})
 
 	assert.Equal(t, &bandDemand{Requests: 8, Bytes: 800, Dispatching: 3}, got)
+}
+
+func TestPublisher_AggregateSaturates(t *testing.T) {
+	t.Parallel()
+	got := aggregateBandDemand([]any{&bandDemand{Requests: math.MaxUint64, Bytes: math.MaxUint64 - 1, Dispatching: 7},
+		&bandDemand{Requests: 1, Bytes: 2, Dispatching: math.MaxUint64}})
+
+	assert.Equal(t, &bandDemand{Requests: math.MaxUint64, Bytes: math.MaxUint64, Dispatching: math.MaxUint64}, got)
 }

@@ -44,6 +44,17 @@ func TestDispatching_CountsUntilRemoved(t *testing.T) {
 	assert.Zero(t, none.Count(100))
 }
 
+func TestDispatching_IgnoresAnEmptyRequestID(t *testing.T) {
+	t.Parallel()
+	d := NewDispatching()
+	d.Add("", 100)
+	assert.Zero(t, d.Count(100))
+
+	d.Add("a", 100)
+	d.Remove("")
+	assert.Equal(t, uint64(1), d.Count(100))
+}
+
 func TestPublisher_PublishesDispatchingWithTheQueue(t *testing.T) {
 	t.Parallel()
 	syncer := newFakeDemandSyncer()

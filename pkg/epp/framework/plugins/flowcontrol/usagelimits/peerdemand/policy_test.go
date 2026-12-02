@@ -138,7 +138,7 @@ func TestComputeLimitHoldsAfterPeerDemandClears(t *testing.T) {
 			clk := testclock.NewFakePassiveClock(start)
 			peers := &fakePeers{queued: map[int]uint64{60: 3}, interval: 20 * time.Millisecond}
 			p := New("", &ladder{})
-			p.clock = clk
+			p.setClock(clk)
 			p.releaseDelay = tc.releaseDelay
 			p.SetPeerDemand(peers)
 			require.Equal(t, []float64{1.0, 0.9, 0, 0}, compute(p))
@@ -160,7 +160,7 @@ func TestComputeLimitHoldTracksTheHighestPeerBand(t *testing.T) {
 	clk := testclock.NewFakePassiveClock(start)
 	peers := &fakePeers{queued: map[int]uint64{40: 2}, interval: 20 * time.Millisecond}
 	p := New("", &ladder{})
-	p.clock = clk
+	p.setClock(clk)
 	p.SetPeerDemand(peers)
 	require.Equal(t, []float64{1.0, 0.9, 0.8, 0}, compute(p))
 
@@ -170,6 +170,69 @@ func TestComputeLimitHoldTracksTheHighestPeerBand(t *testing.T) {
 	peers.queued = map[int]uint64{}
 	clk.SetTime(start.Add(30 * time.Millisecond))
 	assert.Equal(t, []float64{1.0, 0, 0, 0}, compute(p), "the hold covers the bands below the last peer band seen")
+}
+
+func TestComputeLimitKeepsAHigherHoldWhileALowerBandIsQueued(t *testing.T) {
+	t.Parallel()
+	start := time.Unix(1000, 0)
+	clk := testclock.NewFakePassiveClock(start)
+	peers := &fakePeers{queued: map[int]uint64{80: 1, 60: 1}, interval: 20 * time.Millisecond}
+	p := New("", &ladder{})
+	p.setClock(clk)
+	p.SetPeerDemand(peers)
+	require.Equal(t, []float64{1.0, 0, 0, 0}, compute(p))
+
+	peers.queued = map[int]uint64{60: 1}
+	clk.SetTime(start.Add(30 * time.Millisecond))
+	assert.Equal(t, []float64{1.0, 0, 0, 0}, compute(p), "band 60 stays held until the hold of band 80 expires")
+
+	clk.SetTime(start.Add(40 * time.Millisecond))
+	assert.Equal(t, []float64{1.0, 0.9, 0, 0}, compute(p), "band 60 gates its own tail once the hold of band 80 expires")
+}
+
+func TestComputeLimitHoldOutlivesItsBand(t *testing.T) {
+	t.Parallel()
+	start := time.Unix(1000, 0)
+	clk := testclock.NewFakePassiveClock(start)
+	peers := &fakePeers{queued: map[int]uint64{80: 1}, interval: 20 * time.Millisecond}
+	p := New("", nil)
+	p.setClock(clk)
+	p.SetPeerDemand(peers)
+	require.Equal(t, []float64{1, 0, 0, 0}, compute(p))
+
+	peers.queued = map[int]uint64{}
+	ceilings := []float64{1, 1, 1}
+	p.ComputeLimit(context.Background(), 0.5, []int{60, 40, 0}, ceilings)
+	assert.Equal(t, []float64{0, 0, 0}, ceilings, "the bands below a held band stay gated after it leaves the registry")
+}
+
+// steppedWallClock reports a wall clock that stepped back an hour while elapsed time kept advancing.
+type steppedWallClock struct {
+	start   time.Time
+	elapsed time.Duration
+}
+
+func (c *steppedWallClock) Now() time.Time {
+	if c.elapsed == 0 {
+		return c.start
+	}
+	return c.start.Add(c.elapsed - time.Hour)
+}
+
+func (c *steppedWallClock) Since(time.Time) time.Duration { return c.elapsed }
+
+func TestComputeLimitHoldExpiresOnElapsedTime(t *testing.T) {
+	t.Parallel()
+	clk := &steppedWallClock{start: time.Unix(1000, 0)}
+	peers := &fakePeers{queued: map[int]uint64{60: 3}, interval: 20 * time.Millisecond}
+	p := New("", &ladder{})
+	p.setClock(clk)
+	p.SetPeerDemand(peers)
+	require.Equal(t, []float64{1.0, 0.9, 0, 0}, compute(p))
+
+	peers.queued = map[int]uint64{}
+	clk.elapsed = 40 * time.Millisecond
+	assert.Equal(t, []float64{1.0, 0.9, 0.8, 0.7}, compute(p), "a wall clock step back does not extend the hold")
 }
 
 func ptr[T any](v T) *T { return &v }

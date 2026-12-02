@@ -60,8 +60,11 @@ type Policy struct {
 	peers        atomic.Pointer[peerSource]
 	releaseDelay *time.Duration
 	clock        clock.PassiveClock
-	// heldPriority and heldUntil (Unix nanoseconds) record the last band seen queued on a peer. Concurrent
-	// dispatch cycles store close values, so a torn read holds a neighboring band for at most releaseDelay.
+	// start anchors heldUntil, so the hold expires on elapsed time and a wall clock step cannot extend it.
+	start time.Time
+	// heldPriority and heldUntil (nanoseconds since start) record the highest band seen queued on a peer whose
+	// hold has not expired. Concurrent dispatch cycles store close values, so a torn read holds a neighboring
+	// band for at most releaseDelay.
 	heldPriority atomic.Int64
 	heldUntil    atomic.Int64
 }
@@ -121,7 +124,14 @@ func New(name string, delegate flowcontrol.UsageLimitPolicy) *Policy {
 	if name == "" {
 		name = PolicyType
 	}
-	return &Policy{name: name, delegate: delegate, clock: clock.RealClock{}}
+	p := &Policy{name: name, delegate: delegate}
+	p.setClock(clock.RealClock{})
+	return p
+}
+
+func (p *Policy) setClock(clk clock.PassiveClock) {
+	p.clock = clk
+	p.start = clk.Now()
 }
 
 // TypedName implements plugin.Plugin.
@@ -148,28 +158,28 @@ func (p *Policy) ComputeLimit(ctx context.Context, saturation float64, prioritie
 	if peers == nil {
 		return
 	}
-	now := p.clock.Now().UnixNano()
+	now := int64(p.clock.Since(p.start))
+	held := int(p.heldPriority.Load())
+	holding := now < p.heldUntil.Load()
 	for i := 0; i < len(priorities)-1; i++ {
 		queued, ok := peers.QueuedRequests(priorities[i])
 		if !ok {
 			return
 		}
-		if queued > 0 {
-			p.heldPriority.Store(int64(priorities[i]))
-			p.heldUntil.Store(now + int64(p.delay(peers)))
-			gateBelow(ceilings, i)
-			return
+		if queued == 0 {
+			continue
 		}
-	}
-	if now >= p.heldUntil.Load() {
+		if holding && held > priorities[i] {
+			// The hold of a higher band outlasts that band's queue, so it still gates this one.
+			break
+		}
+		p.heldPriority.Store(int64(priorities[i]))
+		p.heldUntil.Store(now + int64(p.delay(peers)))
+		gateBelow(ceilings, i)
 		return
 	}
-	held := int(p.heldPriority.Load())
-	for i, priority := range priorities {
-		if priority == held {
-			gateBelow(ceilings, i)
-			return
-		}
+	if holding {
+		gateBelowPriority(ceilings, priorities, held)
 	}
 }
 
@@ -184,5 +194,15 @@ func (p *Policy) delay(peers flowcontrol.PeerDemand) time.Duration {
 func gateBelow(ceilings []float64, i int) {
 	for j := i + 1; j < len(ceilings); j++ {
 		ceilings[j] = 0
+	}
+}
+
+// gateBelowPriority sets the ceiling of every band below the priority to 0. The priority need not be one of the
+// bands: a held band can leave the registry before its hold expires.
+func gateBelowPriority(ceilings []float64, priorities []int, priority int) {
+	for i, p := range priorities {
+		if p < priority {
+			ceilings[i] = 0
+		}
 	}
 }

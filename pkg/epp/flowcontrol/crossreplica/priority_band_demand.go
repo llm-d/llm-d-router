@@ -17,6 +17,8 @@ limitations under the License.
 package crossreplica
 
 import (
+	"math"
+	"math/bits"
 	"strconv"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -80,10 +82,20 @@ func aggregateBandDemand(values []any) any {
 	total := &bandDemand{}
 	for _, v := range values {
 		if d, ok := v.(*bandDemand); ok {
-			total.Requests += d.Requests
-			total.Bytes += d.Bytes
-			total.Dispatching += d.Dispatching
+			total.Requests = saturatingAdd(total.Requests, d.Requests)
+			total.Bytes = saturatingAdd(total.Bytes, d.Bytes)
+			total.Dispatching = saturatingAdd(total.Dispatching, d.Dispatching)
 		}
 	}
 	return total
+}
+
+// saturatingAdd returns a+b, or the largest uint64 when the sum overflows. Peer values arrive off the wire, so a
+// wrapped sum could read a loaded band as empty.
+func saturatingAdd(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	if carry != 0 {
+		return math.MaxUint64
+	}
+	return sum
 }

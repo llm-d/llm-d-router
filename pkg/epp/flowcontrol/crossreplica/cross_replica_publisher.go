@@ -44,7 +44,7 @@ type crossReplicaSource struct {
 	// ids lists the IDs to publish in the current cycle.
 	// For a priority band demand source, this is the list of priority values.
 	ids func() []string
-	// afterPublish, when set, runs after each cycle's publish of the source.
+	// afterPublish, when set, runs after each cycle's publish of the source, bounded by the publish timeout.
 	afterPublish func(ctx context.Context) error
 }
 
@@ -143,7 +143,10 @@ func (p *Publisher) publishAll(ctx context.Context) {
 		if src.afterPublish == nil {
 			continue
 		}
-		if err := src.afterPublish(ctx); err != nil {
+		readCtx, cancel := context.WithTimeout(ctx, p.publishTimeout)
+		err := src.afterPublish(readCtx)
+		cancel()
+		if err != nil {
 			p.failureLog.Do(func() {
 				logger.Error(err, "cross-replica read after publish failed", "key", src.spec.StateKey)
 			})

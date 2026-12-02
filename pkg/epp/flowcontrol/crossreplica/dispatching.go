@@ -32,8 +32,11 @@ func NewDispatching() *Dispatching {
 	return &Dispatching{byID: map[string]int{}, counts: map[int]uint64{}}
 }
 
-// Add records a request dispatched from the priority band. A repeated request ID is ignored.
+// Add records a request dispatched from the priority band. An empty or repeated request ID is ignored.
 func (d *Dispatching) Add(requestID string, priority int) {
+	if requestID == "" {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, ok := d.byID[requestID]; ok {
@@ -45,6 +48,9 @@ func (d *Dispatching) Add(requestID string, priority int) {
 
 // Remove forgets a request once its endpoint load is recorded. Unknown request IDs are ignored.
 func (d *Dispatching) Remove(requestID string) {
+	if requestID == "" {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	priority, ok := d.byID[requestID]
