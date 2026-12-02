@@ -208,6 +208,11 @@ EPP contract does not establish parity for them.
 | `vllm.circuitBreaker.consecutiveTimeouts` | `5`      | Consecutive timed-out render calls that open the circuit.                    |
 | `vllm.circuitBreaker.openDuration` | `10s`           | Open duration each time the circuit opens from closed.                       |
 | `vllm.circuitBreaker.maxOpenDuration` | `2m`         | Cap on the open duration, which doubles on each failed probe.                |
+| `vllm.concurrencyLimit`    | unset                   | Alpha. Cap in-flight render calls with a limit that adapts to render latency; see [Render concurrency limit](#render-concurrency-limit). |
+| `vllm.concurrencyLimit.initialLimit` | `20`          | Limit of each render path at startup.                                        |
+| `vllm.concurrencyLimit.minLimit` | `1`               | Lowest limit.                                                                |
+| `vllm.concurrencyLimit.maxLimit` | `1000`            | Highest limit.                                                               |
+| `vllm.concurrencyLimit.targetLatency` | quarter of the path's budget | Render latency above which a call counts as congested.             |
 
 The `estimate` backend tunes multimodal image placeholder estimation (empty uses
 the defaults below):
@@ -328,6 +333,38 @@ vllm:
     consecutiveTimeouts: 5
     openDuration: 10s
     maxOpenDuration: 2m
+```
+
+### Render concurrency limit
+
+Under sustained overload the circuit breaker cycles: while it is open the
+render endpoint drains, the probe succeeds, and full traffic returns until the
+next trip. Set `vllm.concurrencyLimit: {}` to cap the render calls in flight
+instead, so the render endpoint stays busy at its capacity and calls over the
+cap skip rendering immediately. Each render path has its own limit per plugin
+instance, counted after the retry on an alternate discovered endpoint:
+
+- A call that arrives while the limit is in use skips rendering. `Produce`
+  returns without token IDs and without an error, as for an open circuit.
+- A call that times out, or succeeds slower than `targetLatency`, scales the
+  limit down by 10%, to no less than `minLimit`.
+- A call that succeeds within `targetLatency` while at least half the limit is
+  in use raises the limit by `1/limit`, so by about one per limit's worth of
+  calls, to no more than `maxLimit`.
+- Other failures and caller cancellations do not change the limit.
+
+`targetLatency` bounds how long rendered requests queue at the render
+endpoint. The default, a quarter of the render path's budget, leaves room for
+multimodal renders that are slow without load; text-only deployments can set
+it lower. With both features configured, the limit is checked before the
+circuit breaker, which then acts only when the render endpoint is down or
+hung. Warmup and render-mode discovery probes bypass the limit.
+
+```yaml
+vllm:
+  concurrencyLimit:
+    initialLimit: 20
+    targetLatency: 1s
 ```
 
 ## Deployment

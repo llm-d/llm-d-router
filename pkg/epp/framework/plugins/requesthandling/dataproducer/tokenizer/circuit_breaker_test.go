@@ -308,7 +308,7 @@ func TestProduce_RenderCircuitBreaker(t *testing.T) {
 	require.NoError(t, p.Produce(ctx, request, nil))
 	assert.Nil(t, request.Body.TokenizedRequest)
 	assert.Equal(t, int32(2), requests.Load(), "the skipped call does not reach the render endpoint")
-	assert.Equal(t, 1.0, testutil.ToFloat64(renderSkippedTotal.WithLabelValues(PluginType, r.pluginName, chatRenderPath)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(renderSkippedTotal.WithLabelValues(PluginType, r.pluginName, chatRenderPath, renderSkipCircuitOpen)))
 
 	saturated.Store(false)
 	clock.advance(10 * time.Second)

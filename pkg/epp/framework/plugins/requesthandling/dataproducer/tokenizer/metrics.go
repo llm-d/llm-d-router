@@ -43,6 +43,12 @@ const (
 	renderResultError    = "error"
 )
 
+// Values of the reason label on renderSkippedTotal.
+const (
+	renderSkipCircuitOpen      = "circuit_open"
+	renderSkipConcurrencyLimit = "concurrency_limit"
+)
+
 // Values of the reason label on renderFailuresTotal.
 const (
 	renderReasonTimeout     = "timeout"
@@ -106,12 +112,23 @@ var (
 		[]string{"plugin_type", "plugin_name", "path"},
 	)
 
-	// renderSkippedTotal counts render calls skipped by the circuit breaker.
+	// renderSkippedTotal counts render calls skipped by the circuit breaker or
+	// the concurrency limit.
 	renderSkippedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 			Name:      "token_producer_render_skipped_total",
-			Help:      metricsutil.HelpMsgWithStability("Total number of token-producer render calls skipped because the render circuit breaker was open.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Total number of skipped token-producer render calls, by reason.", compbasemetrics.ALPHA),
+		},
+		[]string{"plugin_type", "plugin_name", "path", "reason"},
+	)
+
+	// renderConcurrencyLimit is the adaptive concurrency limit of a render path.
+	renderConcurrencyLimit = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "token_producer_render_concurrency_limit",
+			Help:      metricsutil.HelpMsgWithStability("Current adaptive concurrency limit of token-producer render calls.", compbasemetrics.ALPHA),
 		},
 		[]string{"plugin_type", "plugin_name", "path"},
 	)
@@ -126,6 +143,7 @@ func registerRenderMetrics() {
 		metrics.Registry.MustRegister(renderCircuitOpen)
 		metrics.Registry.MustRegister(renderCircuitOpensTotal)
 		metrics.Registry.MustRegister(renderSkippedTotal)
+		metrics.Registry.MustRegister(renderConcurrencyLimit)
 	})
 }
 
@@ -196,9 +214,25 @@ func (r *vllmHTTPRenderer) admitRender(ctx context.Context, path string, b *rend
 	allowed, generation, transition := b.admit()
 	r.reportCircuitTransition(ctx, path, b, transition)
 	if !allowed {
-		renderSkippedTotal.WithLabelValues(PluginType, r.pluginName, path).Inc()
+		renderSkippedTotal.WithLabelValues(PluginType, r.pluginName, path, renderSkipCircuitOpen).Inc()
 	}
 	return allowed, generation
+}
+
+// acquireRender asks the concurrency limiter of path whether a render call may start.
+func (r *vllmHTTPRenderer) acquireRender(path string, l *renderConcurrencyLimiter) bool {
+	if l.acquire() {
+		return true
+	}
+	renderSkippedTotal.WithLabelValues(PluginType, r.pluginName, path, renderSkipConcurrencyLimit).Inc()
+	return false
+}
+
+// completeRender passes the latency and outcome of a render call to the
+// concurrency limiter of path.
+func (r *vllmHTTPRenderer) completeRender(path string, l *renderConcurrencyLimiter, latency time.Duration, err error) {
+	result, _ := classifyRenderError(err)
+	renderConcurrencyLimit.WithLabelValues(PluginType, r.pluginName, path).Set(float64(l.complete(latency, result)))
 }
 
 // recordRender passes the outcome of an admitted render call to the circuit breaker of path.
