@@ -69,8 +69,46 @@ func TestParseCanonicalTokenIDArrays(t *testing.T) {
 			input: `[]`,
 		},
 		{
-			name:  "whole decimal falls through",
-			input: `[1.0]`,
+			name:      "whole decimal",
+			input:     `[1.0]`,
+			canonical: true,
+			want:      [][]uint32{{1}},
+		},
+		{
+			name:      "whole decimal with trailing zeros",
+			input:     `[12345.000]`,
+			canonical: true,
+			want:      [][]uint32{{12345}},
+		},
+		{
+			name:      "whole decimal mixed with integers",
+			input:     `[1,2.0,3]`,
+			canonical: true,
+			want:      [][]uint32{{1, 2, 3}},
+		},
+		{
+			name:      "nested whole decimals",
+			input:     `[[1.0],[2.0,3]]`,
+			canonical: true,
+			want:      [][]uint32{{1}, {2, 3}},
+		},
+		{
+			name:      "zero whole decimal",
+			input:     `[0.0]`,
+			canonical: true,
+			want:      [][]uint32{{0}},
+		},
+		{
+			name:  "fraction falls through",
+			input: `[1.5]`,
+		},
+		{
+			name:  "empty fraction falls through",
+			input: `[1.]`,
+		},
+		{
+			name:  "fraction with trailing digits falls through",
+			input: `[1.01]`,
 		},
 		{
 			name:  "exponent falls through",
@@ -260,7 +298,10 @@ func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 
 var benchmarkPrompt Prompt
 
-func benchmarkTokenArray(count int, nonCanonicalLast bool) string {
+// benchmarkTokenArray builds a flat token-ID array. A non-empty lastLiteral
+// replaces the final token, so a benchmark can measure one element written in a
+// non-canonical form while the rest of the array stays canonical.
+func benchmarkTokenArray(count int, lastLiteral string) string {
 	var body strings.Builder
 	body.Grow(count*6 + 2)
 	body.WriteByte('[')
@@ -268,8 +309,8 @@ func benchmarkTokenArray(count int, nonCanonicalLast bool) string {
 		if i > 0 {
 			body.WriteByte(',')
 		}
-		if nonCanonicalLast && i == count-1 {
-			body.WriteString("12345.0")
+		if lastLiteral != "" && i == count-1 {
+			body.WriteString(lastLiteral)
 		} else {
 			body.WriteString("12345")
 		}
@@ -321,7 +362,7 @@ func BenchmarkPromptUnmarshalJSONTokenIDs(b *testing.B) {
 			256 * 1024: "256K",
 			1_000_000:  "1M",
 		}[count]
-		tokens := benchmarkTokenArray(count, false)
+		tokens := benchmarkTokenArray(count, "")
 		b.Run("Flat/"+name, func(b *testing.B) {
 			benchmarkPromptUnmarshalJSON(b, tokens)
 		})
@@ -330,7 +371,14 @@ func BenchmarkPromptUnmarshalJSONTokenIDs(b *testing.B) {
 	b.Run("Nested/1M", func(b *testing.B) {
 		benchmarkPromptUnmarshalJSON(b, benchmarkNestedTokenArray(1000, 1000))
 	})
-	b.Run("Fallback/1M", func(b *testing.B) {
-		benchmarkPromptUnmarshalJSON(b, benchmarkTokenArray(1_000_000, true))
+	// A float-serialized token used to push the whole array through the
+	// fallback; it now takes the fast path.
+	b.Run("WholeDecimal/1M", func(b *testing.B) {
+		benchmarkPromptUnmarshalJSON(b, benchmarkTokenArray(1_000_000, "12345.0"))
+	})
+	// Exponent form is still a fallback: it is valid JSON for an integer, but
+	// the fast path does not read it.
+	b.Run("Exponent/1M", func(b *testing.B) {
+		benchmarkPromptUnmarshalJSON(b, benchmarkTokenArray(1_000_000, "1.2345e4"))
 	})
 }
