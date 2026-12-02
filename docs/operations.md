@@ -227,7 +227,7 @@ helm install optimize-baseline ./config/charts/llm-d-router-standalone -f resour
 
 ### Mode 1: Hot Standby (Active-Passive, No State Sync)
 
-In Mode 1, one primary EPP serves traffic while standby replicas stay running with populated datastores (`haPopulateNonLeaderDatastore=true`, enabled by default). Removing state sync eliminates sync lag on the request path.
+In Mode 1, one primary EPP serves traffic while standby replicas stay running with populated datastores (`haPopulateNonLeaderDatastore=true`, enabled by default). Running without state sync avoids background state-sync overhead and extra network or Redis dependencies.
 
 On switchover, in-memory router state starts cold on the new primary: `approx-prefix-cache-producer`, `inflight-load-producer`, `flowControl` queues and fairness accounting, `lora-residency-scorer`, and `session_id` session-affinity bindings are lost. Kubernetes pool objects, model-server `/metrics` scrapes, and ZMQ `precise-prefix-cache-producer` subscriptions stay warm on standbys while `haPopulateNonLeaderDatastore=true` is enabled.
 
@@ -259,10 +259,10 @@ See [Standalone Mode Configuration](../config/charts/README.md#standalone-mode-c
 
 #### GKE Preferred Backends (Gateway Mode)
 
-In GKE Gateway mode (`llm-d-router-gateway`), setting `provider.gke.preferredBackends.enabled: true` deploys EPP as a `StatefulSet` (with leader election disabled) alongside per-ordinal `ClusterIP` Services with zonal NEGs (`cloud.google.com/neg`), a `GCPBackendPolicy`, and a `HealthCheckPolicy` targeting port `9003`.
+In GKE Gateway mode (`llm-d-router-gateway`), setting `provider.gke.preferredBackends.enabled: true` deploys EPP as a `StatefulSet` (with leader election disabled) alongside per-ordinal `ClusterIP` Services with zonal NEGs (`cloud.google.com/neg`), per-ordinal `GCPBackendPolicy` resources, and `HealthCheckPolicy` resources targeting port `9003`.
 
 - Primary ordinals (`preferredReplicas`) serve the `PREFERRED` tier; standby ordinals (`defaultReplicas`) serve the `DEFAULT` tier.
-- When traffic exceeds `capacityScalerPercent` of `maxRatePerEndpoint` (`balancingMode: RATE`), GKE spills excess requests to the `DEFAULT` tier in memory.
+- When traffic exceeds `capacityScalerPercent` of `maxRatePerEndpoint` (`balancingMode: RATE`), GKE spills excess requests to the `DEFAULT` tier.
 - On primary failure or drain, Cloud Load Balancing gRPC health checks on port `9003` shift traffic to the `DEFAULT` tier (`~3s` in `1P1S` drain benchmarks, or zero dropped requests when `preferredReplicas >= 2`).
 
 ```yaml
@@ -386,11 +386,11 @@ For active-active operation without a syncer, omit `crossReplica`, set `router.e
 | `approx-prefix-cache-producer` | Synced (opt-out) | Shares a capped recent window (`maxSyncedTokens`, default `2,000,000` tokens) per decode endpoint when `syncCrossReplicaState` is `true` (default). Imports peer prompts into the local index off the request path; does not snapshot the full local LRU. |
 | `disaggregatedset-rollout-screener` | Synced (`redis-syncer` only) | Coordinates per-request revision selection via `GetOrSet`. Requires `disableCoordination: true` with `p2p-syncer`. |
 | `flowControl` (queues, fairness, caps) | Not synced (publish-only demand) | Queues, fairness accounting, and queue capacity caps stay local to each replica. `flowControl.crossReplica` publishes per-priority-band queue demand only and does not alter dispatch. |
-| `precise-prefix-cache-producer` / `kv-events-source` | Independent ZMQ fan-out or shared KV Redis index | Each replica opens ZMQ `SUB` connections to model servers (warm on standbys when `haPopulateNonLeaderDatastore=true`) or shares a Redis KV-block index via `indexerConfig.redisConfig`. |
+| `precise-prefix-cache-producer` / `kv-events-source` | Independent ZMQ fan-out or shared KV Redis index | Each replica opens ZMQ `SUB` connections to model servers (warm on standbys when `haPopulateNonLeaderDatastore=true`) or shares a Redis KV-block index via `indexerConfig.kvBlockIndexConfig.redisConfig`. |
 | `metrics-data-source` | Independent per replica | Each replica polls model-server `/metrics` independently (warm on standbys when `haPopulateNonLeaderDatastore=true`). |
 | `session-affinity-filter` / `session-affinity-scorer` | Stateless (`encoded_endpoint_header`) or local (`session_id`) | Default `encoded_endpoint_header` stores the target in `x-session-token` and works across replicas. The `session_id` strategy stores bindings in a per-replica map (`300s` TTL). |
 | `lora-affinity-scorer` | Stateless | Reads scraped endpoint adapter metrics directly. |
-| `lora-residency-scorer`, `session-state-producer`, `predicted-latency-producer`, `latency-observer-producer`, `burst-prefix-cache-producer`, `mm-embeddings-cache-producer`, `no-hit-lru-scorer`, `multicluster-rendezvous-filter` | Local only | Maintained per replica in memory; start cold after failover and diverge across active-active replicas. Run `multicluster-rendezvous-filter` with one replica or active-passive mode. |
+| `lora-residency-scorer`, `session-state-producer`, `predicted-latency-producer`, `latency-observer-producer-hub`, `burst-prefix-cache-producer`, `mm-embeddings-cache-producer`, `no-hit-lru-scorer`, `multicluster-rendezvous-filter` | Local only | Maintained per replica in memory; start cold after failover and diverge across active-active replicas. Run `multicluster-rendezvous-filter` with one replica or active-passive mode. |
 
 ### Disambiguation: Redis Roles and P2P Terminology
 
@@ -401,7 +401,7 @@ Redis is used in distinct router subsystems. Provision separate databases or ins
 | Subsystem | Configuration Path | Purpose | Transport and Topology |
 | :--- | :--- | :--- | :--- |
 | Cross-replica EPP state sync | `router.epp.crossReplica.type: redis` (`redis-syncer`) | Shares `inflight-load-producer`, `approx-prefix-cache-producer`, and `disaggregatedset-rollout-screener` `GetOrSet` state across EPP replicas. | Standalone Redis 7.4+ or Valkey 9+ over plaintext TCP; no TLS, ACL username, Sentinel, or Cluster. |
-| Precise KV-block prefix index | `precise-prefix-cache-producer` `indexerConfig.redisConfig` | Shares the exact ZMQ-fed KV-block index across EPP replicas. Independent of `CrossReplicaSyncer`. | Supports `redis://` and `rediss://`. |
+| Precise KV-block prefix index | `precise-prefix-cache-producer` `indexerConfig.kvBlockIndexConfig.redisConfig` | Shares the exact ZMQ-fed KV-block index across EPP replicas. Independent of `CrossReplicaSyncer`. | Supports `redis://` and `rediss://`. |
 | Coordinator async job broker | Coordinator `async-broker` ([Async Broker Step](coordinator_async_broker.md)) | Stores queued async inference jobs and results for the Coordinator. | Standalone Redis only (no Cluster or Sentinel failover). |
 
 #### P2P Subsystems
