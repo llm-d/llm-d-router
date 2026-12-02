@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -405,14 +406,17 @@ func compareEPPToolCallingSnapshotToBody(surface reqcommon.APIType, inbound tool
 func extractTraceContext(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) context.Context {
 	ctx = tracing.ExtractGRPCMetadata(ctx)
 
-	carrier := make(propagation.MapCarrier)
+	headers := make(http.Header)
+	lastValues := make(map[string]string)
 	if req != nil && req.RequestHeaders != nil && req.RequestHeaders.Headers != nil {
 		for _, header := range req.RequestHeaders.Headers.Headers {
-			carrier[strings.ToLower(header.Key)] = envoy.GetHeaderValue(header)
+			value := envoy.GetHeaderValue(header)
+			headers.Add(header.Key, value)
+			lastValues[strings.ToLower(header.Key)] = value
 		}
 	}
-	ctx = otel.GetTextMapPropagator().Extract(ctx, carrier)
-	id, _ := metadata.GetLowerCaseHeaderValue(carrier, metadata.FlowFairnessIDKey)
+	ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(headers))
+	id, _ := metadata.GetLowerCaseHeaderValue(lastValues, metadata.FlowFairnessIDKey)
 	return tracing.BeginRequestAttribution(ctx, id)
 }
 
