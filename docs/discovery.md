@@ -11,6 +11,7 @@
   - [Ordering contract](#ordering-contract)
   - [Wiring to the datastore](#wiring-to-the-datastore)
 - [Selecting a discovery plugin in the EPP config](#selecting-a-discovery-plugin-in-the-epp-config)
+- [gRPC discovery plugin (experimental)](#grpc-discovery-plugin-experimental)
 - [File Discovery plugin](#file-discovery-plugin)
   - [Parameters](#parameters)
   - [Endpoints file format](#endpoints-file-format)
@@ -213,6 +214,38 @@ setup entirely.  When it is absent the EPP uses the default Kubernetes-based
 discovery (backwards compatible).
 
 ---
+
+## gRPC discovery plugin (experimental)
+
+The `grpc-discovery` plugin subscribes to an external server implementing
+`WatchEndpoints` in [the discovery API](../apix/discovery/v1alpha1/discovery.proto).
+Run the server on a loopback IP in the EPP's network namespace. The connection
+uses plaintext gRPC. Add this configuration and start the EPP with
+`--allow-experimental-plugins`:
+
+```yaml
+plugins:
+  - name: pool-endpoints
+    type: grpc-discovery
+    parameters:
+      address: 127.0.0.1:19090
+      namespace: demo
+      poolName: example
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: pool-endpoints
+```
+
+The server sends a full snapshot of the requested pool when each subscription
+starts and whenever its endpoints change. Snapshots on one stream must have
+positive, strictly increasing revisions. An empty snapshot clears the pool.
+Return a gRPC error if the server cannot produce a snapshot so that the EPP
+can keep the last applied candidates.
+
+The plugin becomes ready after applying the first valid snapshot. On reconnect,
+it reconciles the full set of endpoints, including removals. The EPP exposes
+the applied addresses at `GET /v1/endpoints`.
 
 ## File Discovery plugin
 
