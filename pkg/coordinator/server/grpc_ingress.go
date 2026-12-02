@@ -44,8 +44,8 @@ import (
 // an inbound unary-request gRPC Generate call.
 type grpcScanResult struct {
 	req                   pipeline.GRPCRequest
-	stream                bool
-	logStream             bool
+	stream                bool // the response is streamed on the wire
+	clientStream          bool // the client asked for incremental output
 	model                 string
 	hasModel              bool
 	droppedTransferParams bool
@@ -98,6 +98,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	if gr, ok := lookupGRPCRoute(r.URL.Path); ok {
 		stream = gr.stream
 	}
+	clientStream := false
 
 	var model string
 	inflightModel := ""
@@ -113,7 +114,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 		}
 		coordmetrics.IncRequestTotal(model)
 		coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
-		if firstByteAt := cw.FirstByteAt(); stream && !firstByteAt.IsZero() {
+		if firstByteAt := cw.FirstByteAt(); clientStream && !firstByteAt.IsZero() {
 			coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
 		}
 		coordmetrics.RecordRequestSize(model, len(body))
@@ -162,6 +163,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	parseDone = true
 
 	stream = scanned.stream
+	clientStream = scanned.clientStream
 	model = scanned.model
 	if model != inflightModel {
 		coordmetrics.DecRequestRunning(inflightModel)
@@ -207,9 +209,9 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	}
 
 	if scanned.hasModel {
-		logger.V(logutil.DEFAULT).Info("received gRPC request", "path", r.URL.Path, "model", model, "stream", scanned.logStream)
+		logger.V(logutil.DEFAULT).Info("received gRPC request", "path", r.URL.Path, "model", model, "stream", clientStream)
 	} else {
-		logger.V(logutil.DEFAULT).Info("received gRPC request", "path", r.URL.Path, "stream", scanned.logStream)
+		logger.V(logutil.DEFAULT).Info("received gRPC request", "path", r.URL.Path, "stream", clientStream)
 	}
 
 	if err := s.pipeline.Execute(ctx, reqCtx); err != nil {

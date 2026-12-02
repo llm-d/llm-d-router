@@ -105,7 +105,7 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 
 **Key details:**
 *   `request_ttft_seconds` runs from the coordinator receiving the request to the first response body byte it writes to the client, so it covers the body read, every step ahead of decode, and the decode worker's wait for its first token.
-*   It is recorded for a request with `stream: true`, or on a server-streaming gRPC method, whose response has a 2xx status. A non-streamed request, an error response, and a stream that ends before its first body byte record no observation, so its count is below `request_total`.
+*   It is recorded for a request with `stream: true`, a vLLM gRPC `GenerateStream` call, or an SGLang gRPC `Generate` call with `stream: true`, whose response has a 2xx status. SGLang's `Generate` streams its response on the wire for every request, so the request's `stream` field decides. A non-streamed request, an error response, and a stream that ends before its first body byte record no observation, so its count is below `request_total`.
 *   The first body byte stands for the first token, as it does for `llm_d_epp_request_ttft_seconds`, and the stream is not parsed. A worker that sends a frame ahead of its first generated token is timed at that frame.
 *   It is observed when the request ends, together with `request_duration_seconds`.
 

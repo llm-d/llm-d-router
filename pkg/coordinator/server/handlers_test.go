@@ -39,9 +39,11 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -1503,21 +1505,43 @@ func TestHandleInference_RecordsNoTTFT(t *testing.T) {
 	}
 }
 
-func TestServeGRPC_StreamedRequestRecordsTTFT(t *testing.T) {
-	reg := newMetricsRegistry(t)
-	step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
-		_, _ = rc.ResponseWriter.Write([]byte{0, 0, 0, 0, 0})
-		return nil
-	}}
-	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
-	require.NoError(t, err)
+// SglangService/Generate streams its response on the wire whatever the request
+// asks, so its TTFT follows the request's stream field.
+func TestServeGRPC_RecordsTTFTForClientStreams(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		request    proto.Message
+		wantSeries int
+	}{
+		{name: "vllm_generate_stream", path: vllmpb.Inference_GenerateStream_FullMethodName,
+			request: &vllmpb.GenerateRequest{}, wantSeries: 1},
+		{name: "vllm_generate", path: vllmpb.Inference_Generate_FullMethodName,
+			request: &vllmpb.GenerateRequest{}},
+		{name: "sglang_generate_with_stream", path: sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{Stream: proto.Bool(true)}, wantSeries: 1},
+		{name: "sglang_generate_without_stream", path: sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{Stream: proto.Bool(false)}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+				_, _ = rc.ResponseWriter.Write([]byte{0, 0, 0, 0, 0})
+				return nil
+			}}
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+			require.NoError(t, err)
+			body, err := grpcframe.MarshalProto(tc.request)
+			require.NoError(t, err)
 
-	// 5-byte uncompressed empty gRPC message frame.
-	req := httptest.NewRequest(http.MethodPost, vllmpb.Inference_GenerateStream_FullMethodName, bytes.NewReader([]byte{0, 0, 0, 0, 0}))
-	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
-	srv.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), req)
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(body))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			srv.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), req)
 
-	require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_ttft_seconds", nil))
+			require.Equal(t, tc.wantSeries, seriesCount(t, reg, "llm_d_coordinator_request_ttft_seconds"))
+		})
+	}
 }
 
 func TestInferenceRoute(t *testing.T) {
