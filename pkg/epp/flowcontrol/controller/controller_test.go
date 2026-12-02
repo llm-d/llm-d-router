@@ -1656,6 +1656,10 @@ type peerDemandRecordingDetector struct {
 
 func (d *peerDemandRecordingDetector) SetPeerDemand(p flowcontrol.PeerDemand) { d.got <- p }
 
+func (d *peerDemandRecordingDetector) TypedName() plugin.TypedName {
+	return plugin.TypedName{Type: "recording-detector", Name: "recording-detector"}
+}
+
 func TestNewFlowController_GivesPeerDemandToAConsumingDetector(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1695,10 +1699,11 @@ func TestNewFlowController_NoPeerDemandWithoutCrossReplica(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
+	detector := &peerDemandRecordingDetector{SaturationDetector: &mockSaturationDetector{}, got: make(chan flowcontrol.PeerDemand, 1)}
 	policy := &peerDemandRecordingPolicy{UsageLimitPolicy: usagelimits.DefaultPolicy(), got: make(chan flowcontrol.PeerDemand, 1)}
 	NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, Deps{
 		Registry:            &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}},
-		SaturationDetector:  &mockSaturationDetector{},
+		SaturationDetector:  detector,
 		EndpointCandidates:  &mocks.MockEndpointCandidates{},
 		UsageLimitPolicy:    policy,
 		BandSelectionPolicy: bandselection.DefaultPolicy(),
@@ -1707,7 +1712,9 @@ func TestNewFlowController_NoPeerDemandWithoutCrossReplica(t *testing.T) {
 
 	select {
 	case <-policy.got:
-		t.Fatal("peer demand given without a syncer")
+		t.Fatal("the policy was given peer demand without a syncer")
+	case <-detector.got:
+		t.Fatal("the detector was given peer demand without a syncer")
 	case <-time.After(50 * time.Millisecond):
 	}
 }

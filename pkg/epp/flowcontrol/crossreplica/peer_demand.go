@@ -88,7 +88,7 @@ func (v *peerDemandView) refresh(ctx context.Context) error {
 		}
 		if d, isDemand := value.(*bandDemand); ok && isDemand {
 			queued[priority] = saturatingAdd(d.Requests, d.Dispatching)
-			dispatching += d.Dispatching
+			dispatching = saturatingAdd(dispatching, d.Dispatching)
 		}
 	}
 	v.current.Store(&peerDemandSnapshot{at: v.clock.Now(), queued: queued, dispatching: dispatching})

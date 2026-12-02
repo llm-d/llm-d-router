@@ -259,6 +259,10 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		)
 	}
 	d.recordCapacity(stage, reqCapacity, tokCapacity)
+	if d.config.mode == modeTokens {
+		// Token saturation counts no dispatches, so it skips the peer view.
+		return ratio(tokInflight, tokCapacity)
+	}
 	pendingDispatches := d.pendingDispatches.Load()
 	if peers := d.peers.Load(); peers != nil {
 		if dispatching, ok := peers.DispatchingRequests(); ok {
@@ -268,8 +272,6 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 	}
 
 	switch d.config.mode {
-	case modeTokens:
-		return ratio(tokInflight, tokCapacity)
 	case modeHybrid:
 		if endpointCount == 0 {
 			return 1.0

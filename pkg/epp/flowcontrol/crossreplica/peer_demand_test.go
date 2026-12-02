@@ -108,6 +108,18 @@ func TestPeerDemand_DispatchingRequestsSumsPeerBands(t *testing.T) {
 	assert.False(t, ok, "older than the max age")
 }
 
+func TestPeerDemand_DispatchingRequestsSaturatesAcrossBands(t *testing.T) {
+	t.Parallel()
+	p, syncer, _ := newPeerTestPublisher(t)
+	syncer.peer["100"] = &bandDemand{Dispatching: math.MaxUint64}
+	syncer.peer["0"] = &bandDemand{Dispatching: 4}
+
+	require.NoError(t, p.view.refresh(context.Background()))
+	dispatching, ok := p.PeerDemand().DispatchingRequests()
+	assert.True(t, ok)
+	assert.Equal(t, uint64(math.MaxUint64), dispatching)
+}
+
 func TestPeerDemand_AgesOutWithoutRefresh(t *testing.T) {
 	t.Parallel()
 	p, syncer, clk := newPeerTestPublisher(t)
