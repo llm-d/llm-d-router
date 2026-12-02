@@ -22,9 +22,11 @@ import (
 
 // NewWeightedScorer initializes a new WeightedScorer and returns its pointer.
 func NewWeightedScorer(scorer fwksched.Scorer, weight float64) *WeightedScorer {
+	pickTimeScorer, ok := scorer.(fwksched.PickTimeScorer)
 	return &WeightedScorer{
 		Scorer: scorer,
 		weight: weight,
+		atPick: ok && pickTimeScorer.ScoreAtPick(),
 	}
 }
 
@@ -32,6 +34,10 @@ func NewWeightedScorer(scorer fwksched.Scorer, weight float64) *WeightedScorer {
 type WeightedScorer struct {
 	fwksched.Scorer
 	weight float64
+	// atPick is computed once at construction: whether the wrapped scorer
+	// runs at pick time. Cached so the per-request scoring loop does not
+	// repeat the PickTimeScorer interface assertion.
+	atPick bool
 }
 
 // Weight returns the weight of the scorer.
@@ -42,6 +48,5 @@ func (s *WeightedScorer) Weight() float64 {
 // scoresAtPick reports whether the wrapped scorer runs at pick time, inside
 // the profile's pick critical section (see fwksched.PickTimeScorer).
 func (s *WeightedScorer) scoresAtPick() bool {
-	pickTimeScorer, ok := s.Scorer.(fwksched.PickTimeScorer)
-	return ok && pickTimeScorer.ScoreAtPick()
+	return s.atPick
 }

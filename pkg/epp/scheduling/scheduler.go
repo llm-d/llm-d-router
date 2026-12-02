@@ -54,21 +54,34 @@ const (
 func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 	pickMu := &sync.Mutex{}
 	logger := log.FromContext(context.Background())
+	// lockOnReserve is true only when some profile re-reads the live load
+	// inside pickMu (a pick-time scorer): reserves made outside a pick
+	// critical section must then be serialized against that reader too.
+	// The default configuration - no scoreAtPick anywhere - has no locked
+	// reader, so its reserve path stays lock-free.
+	lockOnReserve := false
 	for name, profile := range config.profiles {
 		if schedulerProfile, ok := profile.(*SchedulerProfile); ok {
-			schedulerProfile.bindReservations(name, config.reservers, pickMu)
 			// Defense in depth for a misconfiguration that would otherwise be
 			// silent: a scorer opted into pick-time scoring re-reads the live
 			// load inside the pick critical section, but with no reserver
 			// wired that load never changes at pick time (only at dispatch),
 			// so the flag has no effect. Point the operator at the missing
 			// producer instead of letting the herd come back unexplained.
-			if schedulerProfile.hasPickTimeScorers() && len(config.reservers) == 0 {
-				logger.Info("profile has a scorer with scoreAtPick enabled but no EndpointReserver is wired: "+
-					"pick-time scoring will read load that does not change at pick time. "+
-					"Configure the inflight-load-producer so picks can be reserved.",
-					"profile", name)
+			if schedulerProfile.hasPickTimeScorers {
+				lockOnReserve = true
+				if len(config.reservers) == 0 {
+					logger.Info("profile has a scorer with scoreAtPick enabled but no EndpointReserver is wired: "+
+						"pick-time scoring will read load that does not change at pick time. "+
+						"Configure the inflight-load-producer so picks can be reserved.",
+						"profile", name)
+				}
 			}
+		}
+	}
+	for name, profile := range config.profiles {
+		if schedulerProfile, ok := profile.(*SchedulerProfile); ok {
+			schedulerProfile.bindReservations(name, config.reservers, pickMu, lockOnReserve)
 		}
 	}
 	return &Scheduler{
@@ -76,6 +89,7 @@ func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 		profiles:       config.profiles,
 		reservers:      config.reservers,
 		pickMu:         pickMu,
+		lockOnReserve:  lockOnReserve,
 	}
 }
 
@@ -94,6 +108,13 @@ type Scheduler struct {
 	// live load inside pickWithLiveLoad cannot miss a reservation that a
 	// profile without pick-time scorers is about to write.
 	pickMu *sync.Mutex
+	// lockOnReserve gates the pickMu acquisition around reserves made
+	// outside a profile's pick critical section. It is true only when
+	// reservers are wired AND some profile runs pick-time scorers (the
+	// only readers that need cross-profile serialization); the default
+	// configuration - no scoreAtPick anywhere - reserves without locking,
+	// keeping Profile.Run's hot path lock-free.
+	lockOnReserve bool
 }
 
 // Schedule finds the target pod based on metrics and the requested lora adapter.
@@ -161,17 +182,24 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 				// (ProcessResults, logging) must not delay its visibility to
 				// concurrently-scheduled requests.
 				if !reservesInRun(profile) {
-					// Under the shared pick mutex: a concurrent request in
-					// another profile's pickWithLiveLoad must not re-score
-					// the live load before this reservation lands, or the
-					// burst race this PR closes would reopen across
-					// profiles (e.g. a prefill/decode pair where only one
-					// side opts into pick-time scoring).
-					s.pickMu.Lock()
+					// Under the shared pick mutex when any profile runs
+					// pick-time scorers: a concurrent request in that
+					// profile's pickWithLiveLoad must not re-score the live
+					// load before this reservation lands, or the burst race
+					// this PR closes would reopen across profiles (e.g. a
+					// prefill/decode pair where only one side opts into
+					// pick-time scoring). With no pick-time scorers
+					// anywhere there is no locked reader to race with, so
+					// the default configuration reserves without locking.
+					if s.lockOnReserve {
+						s.pickMu.Lock()
+					}
 					for _, r := range s.reservers {
 						r.ReserveProfileResult(ctx, request.RequestID, name, profileRunResult)
 					}
-					s.pickMu.Unlock()
+					if s.lockOnReserve {
+						s.pickMu.Unlock()
+					}
 				}
 				if verboseEnabled {
 					loggerVerbose.Info("Completed running scheduler profile successfully", "profile", name)

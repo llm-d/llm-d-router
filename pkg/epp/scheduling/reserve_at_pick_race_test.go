@@ -54,8 +54,16 @@ const (
 
 func newProducer(t testing.TB) *inflightload.InFlightLoadProducer {
 	t.Helper()
+	// The handle needs a context carrying a logger. NewTestContext only
+	// accepts *testing.T (it installs a testr logger tied to t); under a
+	// benchmark the TB is a *testing.B, so fall back to a background
+	// context there.
+	handleCtx := context.Background()
+	if tt, ok := t.(*testing.T); ok {
+		handleCtx = testutils.NewTestContext(tt)
+	}
 	pl, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, nil,
-		testutils.NewTestHandle(testutils.NewTestContext(t.(*testing.T))))
+		testutils.NewTestHandle(handleCtx))
 	if err != nil {
 		t.Fatalf("producer factory: %v", err)
 	}

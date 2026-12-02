@@ -74,15 +74,27 @@ type SchedulerProfile struct {
 	// the profiles of a scheduler, because their picks can reserve the same
 	// endpoints.
 	pickMu *sync.Mutex
+	// hasPickTimeScorers and hasPrePickScorers are computed in WithScorers
+	// so the per-request path does not re-assert PickTimeScorer on every
+	// scorer of every request.
+	hasPickTimeScorers bool
+	hasPrePickScorers  bool
+	// lockOnReserve gates pickMu around this profile's reserve when it runs
+	// outside the pick critical section (no pick-time scorers in THIS
+	// profile). True only when some sibling profile runs pick-time scorers,
+	// so mixed configurations stay serialized while the default
+	// configuration reserves without locking.
+	lockOnReserve bool
 }
 
 // bindReservations makes the profile reserve every pick through reservers
 // under the profile name the scheduler knows it by, and run its pick-time
 // critical section under pickMu.
-func (p *SchedulerProfile) bindReservations(name string, reservers []fwksched.EndpointReserver, pickMu *sync.Mutex) {
+func (p *SchedulerProfile) bindReservations(name string, reservers []fwksched.EndpointReserver, pickMu *sync.Mutex, lockOnReserve bool) {
 	p.reservationName = name
 	p.reservers = reservers
 	p.pickMu = pickMu
+	p.lockOnReserve = lockOnReserve
 	p.bound = true
 }
 
@@ -103,6 +115,15 @@ func (p *SchedulerProfile) WithFilters(filters ...fwksched.Filter) *SchedulerPro
 // if the SchedulerProfile has Scorer plugins, this call replaces the existing plugins with the given ones.
 func (p *SchedulerProfile) WithScorers(scorers ...*WeightedScorer) *SchedulerProfile {
 	p.scorers = scorers
+	p.hasPickTimeScorers = false
+	p.hasPrePickScorers = false
+	for _, scorer := range scorers {
+		if scorer.scoresAtPick() {
+			p.hasPickTimeScorers = true
+		} else {
+			p.hasPrePickScorers = true
+		}
+	}
 	return p
 }
 
@@ -179,18 +200,24 @@ func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceR
 	// if we got here, there is at least one endpoint to score
 	weightedScorePerEndpoint := p.runScorerPlugins(ctx, request, endpoints)
 
-	if p.hasPickTimeScorers() {
+	if p.hasPickTimeScorers {
 		return p.pickWithLiveLoad(ctx, request, endpoints, weightedScorePerEndpoint), nil
 	}
 
 	result := p.runPickerPlugin(ctx, request, weightedScorePerEndpoint)
-	// Under the pick mutex even without pick-time scorers, so a concurrent
-	// request in another profile's pickWithLiveLoad cannot re-score before
-	// this reservation lands (the burst race would otherwise reopen across
-	// profiles in mixed configurations).
-	p.pickMu.Lock()
-	p.reserve(ctx, request, result)
-	p.pickMu.Unlock()
+	// Under the pick mutex when any sibling profile runs pick-time scorers,
+	// so a concurrent request in that profile's pickWithLiveLoad cannot
+	// re-score before this reservation lands (the burst race would
+	// otherwise reopen across profiles in mixed configurations). With no
+	// pick-time scorers anywhere there is no locked reader, so the default
+	// configuration reserves without locking.
+	if len(p.reservers) > 0 && p.lockOnReserve {
+		p.pickMu.Lock()
+		p.reserve(ctx, request, result)
+		p.pickMu.Unlock()
+	} else {
+		p.reserve(ctx, request, result)
+	}
 
 	return result, nil
 }
@@ -218,15 +245,6 @@ func (p *SchedulerProfile) pickWithLiveLoad(ctx context.Context, request *fwksch
 
 // hasPickTimeScorers reports whether any of the profile's scorers runs at
 // pick time.
-func (p *SchedulerProfile) hasPickTimeScorers() bool {
-	for _, scorer := range p.scorers {
-		if scorer.scoresAtPick() {
-			return true
-		}
-	}
-	return false
-}
-
 // reserve reserves the picked endpoint through every bound reserver, so that
 // requests scheduled concurrently observe the pick immediately instead of
 // after the dispatch-time (PreRequest) accounting lands.
@@ -308,7 +326,15 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksch
 	for _, endpoint := range endpoints {
 		weightedScorePerEndpoint[endpoint] = float64(0) // initialize weighted score per endpoint with 0 value
 	}
-	p.addScores(ctx, request, endpoints, weightedScorePerEndpoint, false)
+	// When every configured scorer runs at pick time (the PR's own
+	// example config), there is nothing to score in this phase: skip the
+	// span and the loop instead of entering addScores only to skip every
+	// scorer - the pick-time phase emits the scoring span. Profiles with
+	// no scorers at all still emit the phase span, preserving the
+	// telemetry contract.
+	if p.hasPrePickScorers || !p.hasPickTimeScorers {
+		p.addScores(ctx, request, endpoints, weightedScorePerEndpoint, false)
+	}
 	return weightedScorePerEndpoint
 }
 

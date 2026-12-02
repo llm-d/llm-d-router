@@ -553,8 +553,10 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		// Convert this request's pick-time reservation (if any) into the real
 		// in-flight counters: deleting the entry fires OnEvicted, which
 		// decrements the reservation side. A request that never reserved has
-		// no entry, so it cannot decrement anyone else's reservation.
-		p.PluginState.DeleteKey(request.RequestID, fwkplugin.StateKey(reservationKey(eid, profileName)))
+		// no entry, so it cannot decrement anyone else's reservation. The
+		// key is per profile, so this finds the current pick even if the
+		// profile re-ran and picked a different endpoint.
+		p.PluginState.DeleteKey(request.RequestID, fwkplugin.StateKey(reservationKey(profileName)))
 
 		requestGauge := inflightRequests.WithLabelValues(name, namespace, p.typedName.Name, fairnessID, priority)
 		tokenGauge := inflightTokens.WithLabelValues(name, namespace, p.typedName.Name, fairnessID, priority)
@@ -936,23 +938,16 @@ func (p *InFlightLoadProducer) ReserveProfileResult(ctx context.Context, request
 		}
 	}
 
-	// Roll back any displaced reservation for the same request, endpoint
-	// and profile before writing the new one: PluginState.Write does not
-	// fire OnEvicted on a displaced value, so a repeated reservation (which
-	// an out-of-tree profile handler can issue through Schedule's Pick
-	// loop) would otherwise strand the old entry's counter increments and
-	// permanently depress this endpoint's score. Deleting first makes the
+	// Roll back any displaced reservation for this request and profile
+	// before writing the new one: PluginState.Write does not fire
+	// OnEvicted on a displaced value, so a repeated reservation (which an
+	// out-of-tree profile handler can issue through Schedule's Pick loop)
+	// would otherwise strand the old entry's counter increments. This also
+	// covers a profile re-run that picks a DIFFERENT endpoint: the key is
+	// per profile, so the previous pick's entry is found and rolled back
+	// regardless of which pod it reserved. Deleting first makes the
 	// reserve idempotent.
-	p.PluginState.DeleteKey(requestID, fwkplugin.StateKey(reservationKey(eid, profileName)))
-
-	// Roll back any displaced reservation for the same request, endpoint
-	// and profile before writing the new one: PluginState.Write does not
-	// fire OnEvicted on a displaced value, so a repeated reservation (which
-	// an out-of-tree profile handler can issue through Schedule's Pick
-	// loop) would otherwise strand the old entry's counter increments and
-	// permanently depress this endpoint's score. Deleting first makes the
-	// reserve idempotent.
-	p.PluginState.DeleteKey(requestID, fwkplugin.StateKey(reservationKey(eid, profileName)))
+	p.PluginState.DeleteKey(requestID, fwkplugin.StateKey(reservationKey(profileName)))
 
 	requestCtr := p.reservationTracker.inc(eid)
 	tokenCtr := p.reservationTokenTracker.add(eid, tokens)
@@ -960,16 +955,20 @@ func (p *InFlightLoadProducer) ReserveProfileResult(ctx context.Context, request
 	entry := &reservationEntry{requestCtr: requestCtr, tokenCtr: tokenCtr}
 	entry.requests.Store(1)
 	entry.tokens.Store(tokens)
-	p.PluginState.Write(requestID, fwkplugin.StateKey(reservationKey(eid, profileName)), entry)
+	p.PluginState.Write(requestID, fwkplugin.StateKey(reservationKey(profileName)), entry)
 	// Bind the request's lifetime so the janitor reclaims reservations from
 	// requests that were scheduled but never dispatched.
 	p.PluginState.BindLiveness(ctx, requestID)
 }
 
 // reservationKey namespaces a pick-time reservation under the request's
-// plugin state, per endpoint and profile.
-func reservationKey(endpointID, profileName string) string {
-	return endpointID + "|" + profileName + "|reserved"
+// plugin state, per profile. Each profile run picks one primary endpoint
+// per request, so keying by profile alone means a profile re-run that
+// picks a different endpoint still finds and rolls back the previous
+// pick's reservation through the displaced-entry delete in
+// ReserveProfileResult.
+func reservationKey(profileName string) string {
+	return profileName + "|reserved"
 }
 
 // RequestAbandoned implements fwkrh.RequestAbandoned: the director calls it
