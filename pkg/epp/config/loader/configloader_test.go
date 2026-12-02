@@ -49,8 +49,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/prefixcacheaware"
 	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -550,9 +552,10 @@ func TestPluginsWithDependencies(t *testing.T) {
 	registerTestPlugins(t)
 
 	tests := []struct {
-		name       string
-		configText string
-		wantErr    bool
+		name        string
+		configText  string
+		wantErr     bool
+		errContains string
 	}{
 		{
 			name:       "pluginsInOrder",
@@ -569,6 +572,16 @@ func TestPluginsWithDependencies(t *testing.T) {
 		{
 			name:       "maxSaturationDetectorStageScoped",
 			configText: maxSaturationDetectorStageScopedText,
+		},
+		{
+			name:       "cacheAwareAdmitterListedBeforeItsDetector",
+			configText: cacheAwareAdmitterBeforeDetectorText,
+		},
+		{
+			name:        "cacheAwareAdmitterRefsMissingDetector",
+			configText:  cacheAwareAdmitterMissingDetectorText,
+			wantErr:     true,
+			errContains: "nowhere",
 		},
 		{
 			name:       "pluginsRefedByPointer",
@@ -594,6 +607,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			if err != nil {
 				// If we expected failure (and it failed early in Phase 1), success.
 				if tc.wantErr {
+					if tc.errContains != "" {
+						require.ErrorContains(t, err, tc.errContains)
+					}
 					return
 				}
 				require.NoError(t, err, "Setup: LoadRawConfig failed")
@@ -604,6 +620,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			err = instantiatePlugins(rawConfig.Plugins, handle, logger)
 			if tc.wantErr {
 				require.Error(t, err, "Expected instantiatePlugins to fail")
+				if tc.errContains != "" {
+					require.ErrorContains(t, err, tc.errContains)
+				}
 				return
 			}
 			require.NoError(t, err, "Expected instantiatePlugins to succeed")
@@ -1833,6 +1852,10 @@ func registerTestPlugins(t *testing.T) {
 
 	fwkplugin.RegisterWithPluginDependencies(composite.MaxSaturationDetectorType, fwkplugin.StabilityStable,
 		composite.MaxSaturationDetectorFactory, composite.MaxSaturationDetectorConfigParser)
+
+	fwkplugin.Register(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityStable, concurrency.ConcurrencyDetectorFactory)
+	fwkplugin.RegisterWithPluginDependencies(prefixcacheaware.PluginType, fwkplugin.StabilityStable,
+		prefixcacheaware.Factory, prefixcacheaware.ConfigParser)
 
 	fwkplugin.RegisterWithPluginDependencies(testWithDependencies, fwkplugin.StabilityStable,
 		func(name string, decoder *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {

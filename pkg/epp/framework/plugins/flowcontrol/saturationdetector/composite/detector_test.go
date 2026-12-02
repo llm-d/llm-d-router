@@ -243,6 +243,10 @@ func TestNotAConsumerOrSchedulingPlugin(t *testing.T) {
 	assert.False(t, isConsumer, "composite must not declare data dependencies of its own")
 	_, isFilter := p.(fwksched.Filter)
 	assert.False(t, isFilter, "composite must not be auto-injected into scheduling profiles as a filter")
+
+	children := p.(*detector).ChildDetectors()
+	require.Len(t, children, 1)
+	assert.InDelta(t, 0.5, children[0].Saturation(context.Background(), nil), 1e-9)
 }
 
 func TestReservationsReachStageScopedChildren(t *testing.T) {
