@@ -135,6 +135,7 @@ var (
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.BurstDrainCapable          = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -245,4 +246,20 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 		}
 	}
 	return released
+}
+
+// SupportsBurstDrain returns true when at least one child is configured and every child
+// supports burst draining, keeping mixed composites (for example concurrency with utilization)
+// on one dispatch per tick.
+func (d *detector) SupportsBurstDrain() bool {
+	if len(d.children) == 0 {
+		return false
+	}
+	for _, child := range d.children {
+		capable, ok := child.(flowcontrol.BurstDrainCapable)
+		if !ok || !capable.SupportsBurstDrain() {
+			return false
+		}
+	}
+	return true
 }

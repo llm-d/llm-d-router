@@ -1452,3 +1452,49 @@ func capacityGaugeValue(t *testing.T, detectorName, stage, unit string) float64 
 	}
 	return -1 // Series absent.
 }
+
+func TestDetector_SupportsBurstDrain(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		configJSON string
+		want       bool
+	}{
+		{
+			name:       "default_requests_mode",
+			configJSON: `{}`,
+			want:       true,
+		},
+		{
+			name:       "explicit_requests_mode",
+			configJSON: `{"concurrencyMode":"requests"}`,
+			want:       true,
+		},
+		{
+			name:       "tokens_mode",
+			configJSON: `{"concurrencyMode":"tokens"}`,
+			want:       false,
+		},
+		{
+			name:       "hybrid_mode",
+			configJSON: `{"concurrencyMode":"hybrid"}`,
+			want:       false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p, err := ConcurrencyDetectorFactory("test-detector",
+				fwkplugin.StrictDecoder([]byte(tc.configJSON)),
+				fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName { return nil }))
+			require.NoError(t, err)
+
+			capable, ok := p.(flowcontrol.BurstDrainCapable)
+			require.True(t, ok, "concurrency detector must implement BurstDrainCapable")
+			require.Equal(t, tc.want, capable.SupportsBurstDrain())
+		})
+	}
+}

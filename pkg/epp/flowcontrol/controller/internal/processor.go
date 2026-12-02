@@ -44,6 +44,24 @@ import (
 // from overwhelming the Go scheduler with too many goroutines.
 const maxCleanupWorkers = 4
 
+// maxDispatchesPerTick bounds how many dispatch steps a single tick can execute when the
+// saturation detector implements BurstDrainCapable and returns true. Capping each burst
+// keeps ctx.Done(), enqueueChan, priority-band updates, and registry GC responsive while
+// supporting up to 64,000 dispatches/s at the 1ms tick interval.
+const maxDispatchesPerTick = 64
+
+type dispatchStepOutcome uint8
+
+const (
+	// dispatchStepBlocked indicates the pool is saturated or no band yielded an item.
+	dispatchStepBlocked dispatchStepOutcome = iota
+	// dispatchStepProgressed indicates an already-finalized (zombie) or concurrently swept head
+	// item was cleared without dispatching, so the band may still hold live items behind it.
+	dispatchStepProgressed
+	// dispatchStepDispatched indicates an item was dispatched to downstream scheduling.
+	dispatchStepDispatched
+)
+
 // ErrProcessorBusy is a sentinel error returned by the processor's Submit method indicating that the processor's
 // internal buffer is momentarily full and cannot accept new work.
 var ErrProcessorBusy = errors.New("processor is busy")
@@ -74,6 +92,7 @@ type Processor struct {
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
+	burstDrain           bool
 	endpointCandidates   contracts.EndpointCandidates
 	usageLimitPolicy     flowcontrol.UsageLimitPolicy
 	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
@@ -155,6 +174,7 @@ func NewProcessor(
 		registryBackground:   registryBackground,
 		poolName:             poolName,
 		saturationDetector:   saturationDetector,
+		burstDrain:           supportsBurstDrain(saturationDetector),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,
@@ -282,7 +302,11 @@ func (p *Processor) Run(ctx context.Context) {
 			p.enqueue(item)
 			p.dispatchCycle(ctx) // Process immediately when an item arrives
 		case <-dispatchTicker.C():
-			p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+			if p.burstDrain {
+				p.drainBurst(ctx)
+			} else {
+				p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+			}
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
@@ -488,6 +512,29 @@ func (p *Processor) recordCapacityUtilization() {
 	}
 }
 
+// drainBurst dispatches queued items in a bounded burst within a single dispatch tick when the
+// saturation detector synchronously accounts for local dispatch reservations. It continues past
+// finalized or swept head items within the same maxDispatchesPerTick bound, and stops early on
+// saturation, empty queues, pending arrivals on enqueueChan, or context cancellation.
+func (p *Processor) drainBurst(ctx context.Context) {
+	for range maxDispatchesPerTick {
+		if ctx.Err() != nil {
+			return
+		}
+		if p.dispatchStep(ctx) == dispatchStepBlocked {
+			return
+		}
+		if len(p.enqueueChan) > 0 {
+			return
+		}
+	}
+}
+
+func supportsBurstDrain(sd flowcontrol.SaturationDetector) bool {
+	capable, ok := sd.(flowcontrol.BurstDrainCapable)
+	return ok && capable.SupportsBurstDrain()
+}
+
 // dispatchCycle attempts to dispatch a single item by offering priority bands a dispatch opportunity in the
 // order chosen by the BandSelectionPolicy. It applies the configured policies for each band to select an item
 // and then attempts to dispatch it. It returns true if an item was successfully dispatched, and false
@@ -501,6 +548,10 @@ func (p *Processor) recordCapacityUtilization() {
 // priority, so gated bands form a contiguous tail and a skip under strict order only ever reaches further
 // gated bands.
 func (p *Processor) dispatchCycle(ctx context.Context) bool {
+	return p.dispatchStep(ctx) == dispatchStepDispatched
+}
+
+func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	dispatchCycleStart := p.clock.Now()
 	defer func() {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
@@ -614,10 +665,10 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 		if !dispatched {
 			// The band may still hold live items. End the cycle so the next one re-selects from it
 			// before any lower-ranked band is offered the slot.
-			return false
+			return dispatchStepProgressed
 		}
 		p.bandSelectionPolicy.RecordDispatch(ctx, priority)
-		return true
+		return dispatchStepDispatched
 	}
 
 	// The cycle dispatched nothing. When a band is gated, the break is where head-of-line blocking bit, and
@@ -629,7 +680,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
 		}
 	}
-	return false
+	return dispatchStepBlocked
 }
 
 // ceilingsBuffer returns the reusable ceilings buffer sized to n, every element reset to 1.0 (no

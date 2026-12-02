@@ -166,6 +166,22 @@ type DispatchReservationTracker interface {
 	ReleaseDispatch(requestID string) bool
 }
 
+// BurstDrainCapable is an optional interface that a SaturationDetector can implement when its
+// Saturation signal synchronously accounts for local dispatch reservations across every
+// contributing signal.
+//
+// When a detector implements BurstDrainCapable and SupportsBurstDrain returns true, the flow
+// controller drains queued requests in bounded bursts per dispatch tick instead of pacing at
+// one dispatch per tick. SupportsBurstDrain is queried once at processor initialization and
+// must return a constant value for the detector's lifetime.
+type BurstDrainCapable interface {
+	DispatchReservationTracker
+
+	// SupportsBurstDrain reports whether local dispatch reservations synchronously bound
+	// Saturation across every signal the detector evaluates.
+	SupportsBurstDrain() bool
+}
+
 // UsageLimitPolicy computes the usage limit of a priority band dynamically.
 //
 // The goal of this policy is to enable adaptive capacity management by gating lower-priority traffic
