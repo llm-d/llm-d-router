@@ -155,6 +155,9 @@ func InstantiateAndConfigure(
 
 	var flowControlConfig *flowcontrol.Config
 	if featureGates[flowcontrol.FeatureGate] {
+		if err := validateFairAdmission(rawConfig); err != nil {
+			return nil, fmt.Errorf("flow control validation failed: %w", err)
+		}
 		var err error
 		flowControlConfig, err = buildFlowControlConfig(rawConfig.FlowControl, handle)
 		if err != nil {
