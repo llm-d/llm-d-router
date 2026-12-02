@@ -4,6 +4,7 @@
 
 - [Overview](#overview)
 - [Pod readiness in Kubernetes discovery](#pod-readiness-in-kubernetes-discovery)
+- [Kubernetes discovery plugins](#kubernetes-discovery-plugins)
 - [Architecture](#architecture)
 - [The EndpointDiscovery Interface](#the-endpointdiscovery-interface)
   - [EndpointDiscovery](#endpointdiscovery)
@@ -85,6 +86,29 @@ kubelet sets `Ready=True` and the pod joins the pool on the next reconcile.
 
 Note that a gated pod still shows `1/1` in `kubectl get pods`: that column counts
 ready *containers*, while the EPP reads the `Ready` condition.
+
+---
+
+## Kubernetes discovery plugins
+
+Without a `dataLayer.discovery.endpoints` section, the EPP runs one of two
+built-in discovery plugins, selected by its flags:
+
+| Flags | Plugin | Watches |
+|---|---|---|
+| `--pool-name` | `inference-pool-discovery` | The named `InferencePool` and the pods in its namespace |
+| `--endpoint-selector`, `--endpoint-target-ports` | `static-selector-discovery` | The pods in the pool namespace |
+
+Each plugin registers a `k8s-notification-source` per watched kind, so the
+data layer runtime owns the watches on the EPP controller manager and the
+plugin applies the events to the datastore. The `InferenceObjective` and
+`InferenceModelRewrite` reconcilers run only with `inference-pool-discovery`.
+
+With leader election, the `haPopulateNonLeaderDatastore` feature gate
+(enabled by default) runs every notification source on all replicas, so a
+non-leader keeps its datastore populated. This applies to every
+`k8s-notification-source`, including the one `k8s-peer-discovery` registers.
+With the gate disabled, notification sources run only on the leader.
 
 ---
 

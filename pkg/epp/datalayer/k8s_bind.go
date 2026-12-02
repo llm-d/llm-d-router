@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -45,13 +46,14 @@ import (
 
 // BindNotificationSource registers a watcher/reconciler for the source's GVK.
 // The framework core owns the cache and reconciliation; the source only receives
-// deep-copied events via Notify.
+// deep-copied events via Notify. The controller runs only on the elected leader.
 func BindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.NotificationExtractor, mgr ctrl.Manager) error {
-	_, err := bindNotificationSource(src, extractors, mgr)
+	_, err := bindNotificationSource(src, extractors, mgr, true)
 	return err
 }
 
-func bindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.NotificationExtractor, mgr ctrl.Manager) (*notificationInitialSync, error) {
+func bindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.NotificationExtractor, mgr ctrl.Manager,
+	needLeaderElection bool) (*notificationInitialSync, error) {
 	gvk := src.GVK()
 	log := mgr.GetLogger().WithName("notification-controller").WithValues("gvk", gvk.Kind)
 	initialSync := newNotificationInitialSync(src.TypedName().String())
@@ -99,6 +101,7 @@ func bindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.Not
 	err := ctrl.NewControllerManagedBy(mgr).
 		// Naming the controller allows you to see specific metrics/logs for this watch
 		Named(controllerName).
+		WithOptions(controller.Options{NeedLeaderElection: &needLeaderElection}).
 		WatchesRawSource(&notificationInitialSyncSource{
 			SyncingSource: kindSource,
 			initialSync:   initialSync,
