@@ -326,18 +326,27 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
-// status (the request was the root cause); any other upstream status, and every
-// other error, is a 502 gateway fault. Upstream response bodies stay in the
-// server log (logged by the caller) and are never sent to the client.
+// status and message (the request was the root cause); any other upstream
+// status, and every other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, fmt.Sprintf("bad request (request_id: %s)", requestID)
 	}
 	var upstream *pipeline.UpstreamError
 	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
-		return upstream.StatusCode, fmt.Sprintf("%s rejected the request: HTTP %d (request_id: %s)", upstream.Step, upstream.StatusCode, requestID)
+		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
 	}
 	return http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)
+}
+
+// upstreamRejectionMessage returns the message of an upstream 4xx's JSON error
+// envelope, which describes the client's own input, or the step and status
+// when the body has none.
+func upstreamRejectionMessage(upstream *pipeline.UpstreamError, requestID string) string {
+	if msg := reqcommon.APIErrorMessage([]byte(upstream.Body)); msg != "" {
+		return fmt.Sprintf("%s (request_id: %s)", msg, requestID)
+	}
+	return fmt.Sprintf("%s rejected the request: HTTP %d (request_id: %s)", upstream.Step, upstream.StatusCode, requestID)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
