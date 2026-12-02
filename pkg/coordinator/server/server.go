@@ -194,15 +194,16 @@ func WithWorkerProtocol(protocol string) Option {
 }
 
 type Server struct {
-	httpServer         *http.Server
-	pipeline           *pipeline.Pipeline
-	workerProtocol     string
-	maxRequestBodySize int64
-	passthrough        *passthroughHandler
-	secureServing      bool
-	certPath           string
-	tls                tlsProfile
-	draining           atomic.Bool
+	httpServer                   *http.Server
+	pipeline                     *pipeline.Pipeline
+	workerProtocol               string
+	maxRequestBodySize           int64
+	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+	passthrough                  *passthroughHandler
+	secureServing                bool
+	certPath                     string
+	tls                          tlsProfile
+	draining                     atomic.Bool
 }
 
 func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client, opts ...Option) (*Server, error) {
@@ -222,7 +223,11 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		// LimitReader to receive a negative limit and return immediate EOF.
 		return nil, fmt.Errorf("server: MaxRequestBodySize must be at most %d MB, got %d", int64((math.MaxInt64-1)/config.BytesPerMB), maxBodySize)
 	}
-	passthrough, err := newPassthroughHandler(gwClient, maxBodySize)
+	if err := cfg.BodyFieldsSanitizationPolicy.Validate(); err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	sanitizationPolicy := cfg.BodyFieldsSanitizationPolicy.Effective()
+	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller)
 	if err != nil {
 		return nil, err
 	}
@@ -231,13 +236,14 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, err
 	}
 	s := &Server{
-		pipeline:           p,
-		workerProtocol:     config.WorkerProtocolHTTP,
-		maxRequestBodySize: maxBodySize,
-		passthrough:        passthrough,
-		secureServing:      cfg.SecureServing,
-		certPath:           cfg.CertPath,
-		tls:                profile,
+		pipeline:                     p,
+		workerProtocol:               config.WorkerProtocolHTTP,
+		maxRequestBodySize:           maxBodySize,
+		bodyFieldsSanitizationPolicy: sanitizationPolicy,
+		passthrough:                  passthrough,
+		secureServing:                cfg.SecureServing,
+		certPath:                     cfg.CertPath,
+		tls:                          profile,
 	}
 	for _, opt := range opts {
 		if opt != nil {

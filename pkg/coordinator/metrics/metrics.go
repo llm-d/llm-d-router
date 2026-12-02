@@ -179,11 +179,13 @@ func allCollectors() []resettableCollector {
 		requestTotal,
 		requestErrorTotal,
 		requestDuration,
+		requestTTFT,
 		requestSize,
 		requestInputTokens,
 		requestRunning,
 		stepDuration,
 		stepErrorTotal,
+		stepRerunTotal,
 		stepRunning,
 		upstreamRequestTotal,
 		upstreamRequestDuration,
@@ -197,6 +199,7 @@ func allCollectors() []resettableCollector {
 		mediaDownloadDuration,
 		responseSize,
 		promptTokenMismatchTotal,
+		bodyFieldsSanitizedTotal,
 	}
 }
 

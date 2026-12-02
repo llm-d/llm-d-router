@@ -64,6 +64,16 @@ var (
 		modelLabel,
 	)
 
+	requestTTFT = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_ttft_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Time to first token in seconds for streamed client requests, measured from request received to the first response body byte written to the client with a 2xx status.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		modelLabel,
+	)
+
 	requestSize = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,
@@ -92,6 +102,15 @@ var (
 		},
 		modelLabel,
 	)
+
+	bodyFieldsSanitizedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "body_fields_sanitized_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.", compbasemetrics.ALPHA),
+		},
+		[]string{"component", "route", "action"},
+	)
 )
 
 // Pipeline step family. Recorded by the pipeline executor around every
@@ -115,6 +134,15 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Total number of pipeline-step failures.", compbasemetrics.ALPHA),
 		},
 		withLabel(stepLabel, "error_code"),
+	)
+
+	stepRerunTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "step_reruns_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of re-runs that a pipeline step requested after a retryable upstream failure.", compbasemetrics.ALPHA),
+		},
+		stepLabel,
 	)
 
 	stepRunning = prometheus.NewGaugeVec(

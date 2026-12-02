@@ -97,11 +97,11 @@ func sampleGenerateRequest(t testing.TB) *vllmpb.GenerateRequest {
 			Seed:         proto.Int64(42),
 		},
 		Decoding: &vllmpb.DecodingParameters{
-			PresencePenalty:   0.1,
-			FrequencyPenalty:  0.2,
-			RepetitionPenalty: 1.05,
-			AllowedTokenIds:   []uint32{1, 2, 3},
-			StructuredOutput:  &vllmpb.DecodingParameters_JsonObject{JsonObject: true},
+			PresencePenalty:        0.1,
+			FrequencyPenalty:       0.2,
+			RepetitionPenalty:      1.05,
+			AllowedTokenIds:        []uint32{1, 2, 3},
+			LegacyStructuredOutput: &vllmpb.DecodingParameters_JsonObject{JsonObject: true},
 		},
 		Stopping: &vllmpb.StoppingCriteria{
 			MaxNewTokens:        128,
@@ -1052,8 +1052,7 @@ func TestScanGenerateResponse(t *testing.T) {
 			},
 			want: ResponseInfo{
 				HasPromptInfo: true, NumPromptTokens: 64, HasOutputs: true,
-				HasFinishInfo: true, HasFinishReason: true, FinishReason: vllmpb.FinishInfo_LENGTH,
-				NumOutputTokens: 1,
+				HasFinishInfo: true, NumOutputTokens: 1,
 				HasCachedTokens: true, NumCachedTokens: 0, hasKVTransferParams: true, hasECTransferParams: true,
 			},
 		},
@@ -1062,10 +1061,7 @@ func TestScanGenerateResponse(t *testing.T) {
 			resp: &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{
 				FinishInfo: &vllmpb.FinishInfo{NumOutputTokens: 7, FinishReason: vllmpb.FinishInfo_STOP},
 			}},
-			want: ResponseInfo{
-				HasOutputs: true, HasFinishInfo: true, HasFinishReason: true,
-				FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 7,
-			},
+			want: ResponseInfo{HasOutputs: true, HasFinishInfo: true, NumOutputTokens: 7},
 		},
 	}
 

@@ -22,9 +22,11 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr/funcr"
@@ -435,6 +437,26 @@ var _ = Describe("createDecoderProxyHandler", func() {
 		Expect(requestLogged).To(ContainElement(ContainSubstring("failed to connect to vLLM decoder")))
 		Expect(*proxyLogged).To(BeEmpty())
 	})
+
+	It("names the SGLang decoder when the sglang connector is configured", func() {
+		decoder := httptest.NewServer(http.NotFoundHandler())
+		decoderURL, err := url.Parse(decoder.URL)
+		Expect(err).ToNot(HaveOccurred())
+		decoder.Close()
+
+		proxy := NewProxy(Config{Port: "0", DecoderURL: decoderURL, KVConnector: constants.KVConnectorSGLang})
+		logged := captureLogs(proxy, 0)
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader([]byte(`{"model":"m"}`)))
+
+		proxy.createDecoderProxyHandler(decoderURL, false).ServeHTTP(w, r)
+
+		resp := w.Result()
+		Expect(resp.StatusCode).To(Equal(http.StatusServiceUnavailable))
+		Expect(w.Body.String()).To(ContainSubstring("the SGLang service is running"))
+		Expect(w.Body.String()).ToNot(ContainSubstring("vLLM"))
+		Expect(*logged).To(ContainElement(ContainSubstring("failed to connect to SGLang decoder")))
+	})
 })
 
 // httputil.ReverseProxy's default error handler answers a transport failure
@@ -629,5 +651,46 @@ func TestRedirectEncodedInferencePathUsesServedPaths(t *testing.T) {
 				t.Errorf("status = %d, want %d", rr.Code, tt.wantCode)
 			}
 		})
+	}
+}
+
+// A false Content-Length must not size the buffer: math.MaxInt64 overflows it.
+func TestReadBodyIgnoresOversizedContentLength(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"model":"m"}`))
+	r.ContentLength = math.MaxInt64
+
+	raw, err := readBody(r)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{"model":"m"}` {
+		t.Errorf("readBody = %q", raw)
+	}
+}
+
+// GetBody lets the HTTP/2 transport replay the body after a GOAWAY or a
+// REFUSED_STREAM.
+func TestCloneRequestWithBodyReplaysBody(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("inbound"))
+	body := []byte(`{"model":"m"}`)
+
+	cloned := cloneRequestWithBody(t.Context(), r, body)
+
+	if cloned.GetBody == nil {
+		t.Fatal("GetBody is nil")
+	}
+	for i := range 2 {
+		rc, err := cloned.GetBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		replay, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(replay, body) {
+			t.Errorf("replay %d = %q, want %q", i, replay, body)
+		}
 	}
 }

@@ -26,10 +26,10 @@ import (
 // the shared vocabulary. An unrecognized value is unknown.
 func NormalizeStopReason(reason string) fwkrh.StopReason {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "tool_call", "tool_calls", "tool-calls", "tool_use", "function_call":
+	case "tool_calls", "tool_use", "function_call":
 		return fwkrh.StopReasonToolCall
-	case "stop", "end", "length", "end_turn", "stop_sequence", "max_tokens",
-		"pause_turn", "model_context_window_exceeded", "completed":
+	case "stop", "length", "end_turn", "stop_sequence", "max_tokens",
+		"pause_turn", "model_context_window_exceeded":
 		return fwkrh.StopReasonTurnEnded
 	default:
 		return fwkrh.StopReasonUnknown

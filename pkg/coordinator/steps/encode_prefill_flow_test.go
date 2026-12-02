@@ -188,7 +188,7 @@ func TestEncodeToPrefill_ECTransferParamsFlow(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{
 		RequestID: "encode-prefill-flow",
 		Model:     "llama-3",
-		TokenIDs:  []int{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
+		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
 			{Modality: reqcommon.ModalityImage, Hash: "img-hash-1", KwargsData: "dDE=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
 			{Modality: reqcommon.ModalityImage, Hash: "img-hash-2", KwargsData: "dDI=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
@@ -198,8 +198,8 @@ func TestEncodeToPrefill_ECTransferParamsFlow(t *testing.T) {
 
 	// Run encode step
 	encodeStep, _ := NewEncodeStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 
 	err := encodeStep.Execute(context.Background(), reqCtx)
@@ -214,8 +214,8 @@ func TestEncodeToPrefill_ECTransferParamsFlow(t *testing.T) {
 
 	// Run prefill step
 	prefillStep, _ := NewPrefillStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 
 	err = prefillStep.Execute(context.Background(), reqCtx)
@@ -318,7 +318,7 @@ func TestEncodeToPrefill_DeduplicatesRepeatedHashes(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{
 		RequestID: "encode-prefill-duplicate-hash",
 		Model:     "llama-3",
-		TokenIDs:  []int{1, 32000, 32000, 32000, 32000},
+		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000},
 		MultimodalEntries: []pipeline.MultimodalEntry{
 			{Modality: reqcommon.ModalityImage, Hash: "same-hash", KwargsData: "dDE=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
 			{Modality: reqcommon.ModalityImage, Hash: "same-hash", KwargsData: "dDE=", Placeholder: pipeline.PlaceholderRange{Offset: 2, Length: 1}},
@@ -329,8 +329,8 @@ func TestEncodeToPrefill_DeduplicatesRepeatedHashes(t *testing.T) {
 	}
 
 	encodeStep, err := NewEncodeStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -340,8 +340,8 @@ func TestEncodeToPrefill_DeduplicatesRepeatedHashes(t *testing.T) {
 	}
 
 	prefillStep, err := NewPrefillStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -441,7 +441,7 @@ func TestEncodeToPrefill_DeduplicatesRepeatedHashes_OpenAIFormat(t *testing.T) {
 		RequestID:    "encode-prefill-duplicate-hash-openai",
 		Model:        "llama-3",
 		OriginalPath: reqcommon.PathChatCompletions,
-		TokenIDs:     []int{1, 32000, 32000, 32000, 32000},
+		TokenIDs:     []uint32{1, 32000, 32000, 32000, 32000},
 		Body: map[string]any{
 			"messages": []any{
 				map[string]any{"role": reqcommon.RoleUser, "content": []any{
@@ -462,8 +462,8 @@ func TestEncodeToPrefill_DeduplicatesRepeatedHashes_OpenAIFormat(t *testing.T) {
 	}
 
 	encodeStep, err := NewEncodeStep(gwClient, map[string]any{
-		"use_openai_format": true,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -473,8 +473,8 @@ func TestEncodeToPrefill_DeduplicatesRepeatedHashes_OpenAIFormat(t *testing.T) {
 	}
 
 	prefillStep, err := NewPrefillStep(gwClient, map[string]any{
-		"use_openai_format": true,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -550,7 +550,7 @@ func TestEncodeToPrefill_PartialECResponse(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{
 		RequestID: "partial-ec-flow",
 		Model:     "llama-3",
-		TokenIDs:  []int{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
+		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
 			{Modality: reqcommon.ModalityImage, Hash: "img-hash-1", KwargsData: "dDE=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
 			{Modality: reqcommon.ModalityImage, Hash: "img-hash-2", KwargsData: "dDI=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
@@ -559,8 +559,8 @@ func TestEncodeToPrefill_PartialECResponse(t *testing.T) {
 	}
 
 	encodeStep, _ := NewEncodeStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err := encodeStep.Execute(context.Background(), reqCtx); err != nil {
 		t.Fatalf("encode failed: %v", err)
@@ -573,8 +573,8 @@ func TestEncodeToPrefill_PartialECResponse(t *testing.T) {
 	}
 
 	prefillStep, _ := NewPrefillStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err := prefillStep.Execute(context.Background(), reqCtx); err != nil {
 		t.Fatalf("prefill failed: %v", err)
@@ -627,7 +627,7 @@ func TestEncodeToPrefill_MixedModalityECFlow(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{
 		RequestID: "mixed-modality-flow",
 		Model:     "llama-3",
-		TokenIDs:  []int{1, 32000, 32000, 32000, 51000, 51000, 71000, 71000, 71000, 2345},
+		TokenIDs:  []uint32{1, 32000, 32000, 32000, 51000, 51000, 71000, 71000, 71000, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
 			{Modality: reqcommon.ModalityImage, Hash: "img-hash", KwargsData: "aW1n", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
 			{Modality: reqcommon.ModalityAudio, Hash: "aud-hash", KwargsData: "YXVk", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 2}},
@@ -637,8 +637,8 @@ func TestEncodeToPrefill_MixedModalityECFlow(t *testing.T) {
 	}
 
 	encodeStep, err := NewEncodeStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -663,8 +663,8 @@ func TestEncodeToPrefill_MixedModalityECFlow(t *testing.T) {
 	}
 
 	prefillStep, err := NewPrefillStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)

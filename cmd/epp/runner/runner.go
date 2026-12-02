@@ -105,6 +105,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/softreflectiveceiling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/latencyslo"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/prefixcacheaware"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/probabilisticadmitter"
 	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix"
@@ -133,6 +134,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/qoscontract"
 	respondermodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responder/models"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/headercopy"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/latencyreporter"
@@ -145,6 +147,7 @@ import (
 	endpointattributefilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity"
+	rendezvousfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/rendezvous"
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sloheadroomtier"
 	topologyaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/topologyaffinity"
@@ -186,6 +189,9 @@ import (
 	"github.com/llm-d/llm-d-router/version"
 )
 
+// eppComponentName names the EPP in logs, tracing and the startup build message.
+const eppComponentName = "llm-d-epp"
+
 var (
 	setupLog = ctrl.Log.WithName("setup")
 
@@ -196,7 +202,7 @@ var (
 // NewRunner initializes a new EPP Runner and returns its pointer.
 func NewRunner() *Runner {
 	return &Runner{
-		eppExecutableName:    "GIE",
+		eppExecutableName:    eppComponentName,
 		requestControlConfig: requestcontrol.NewConfig(), // default requestcontrol config has empty plugin list
 		customCollectors:     []prometheus.Collector{},
 	}
@@ -216,7 +222,10 @@ type Runner struct {
 	cancelServing context.CancelFunc
 	PluginHandle  fwkplugin.Handle
 	// rawConfig caches the result of parseConfigurationPhaseOne.
-	rawConfig *configapiv1.EndpointPickerConfig
+	rawConfig           *configapiv1.EndpointPickerConfig
+	startupSourceConfig *configapiv1.EndpointPickerConfig
+	startupConfigBytes  []byte
+	reloadableScheduler *scheduling.ReloadableScheduler
 
 	// Populated by setup(); see runWithGracefulShutdown.
 	serverRunner     *runserver.ExtProcServerRunner
@@ -257,7 +266,7 @@ func (r *Runner) WithCustomCollectors(collectors ...prometheus.Collector) *Runne
 func (r *Runner) Run(ctx context.Context) error {
 	// Setup a very basic logger in case command line argument parsing fails
 	// Request handlers log, so a stdout nobody reads must not stall them.
-	logutil.InitSetupLogging("llm-d-epp", logutil.NonBlockingStdout("llm-d-epp"))
+	logutil.InitSetupLogging(eppComponentName, logutil.NonBlockingStdout(eppComponentName))
 	defer logutil.Flush()
 
 	setupLog.Info(r.eppExecutableName+" build", "commit-sha", version.CommitSHA, "build-ref", version.BuildRef)
@@ -291,7 +300,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	tracing.InitTextMapPropagator()
 
 	if opts.Tracing {
-		shutdown, err := tracing.InitTracing(ctx, setupLog, "llm-d-epp")
+		shutdown, err := tracing.InitTracing(ctx, setupLog, eppComponentName)
 		if err != nil {
 			return fmt.Errorf("failed to init tracing %w", err)
 		}
@@ -327,7 +336,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		setupLog.Error(err, "Failed to validate flags")
 		return err
 	}
-
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.cancelServing()
 
@@ -484,6 +492,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "Failed to setup datastore")
 		return nil, nil, err
 	}
+	ds.WithDataParallelStartRankLabel(opts.DataParallelStartRankLabel)
 	eppConfig, err := r.parseConfigurationPhaseTwo(servingCtx, rawConfig, ds, opts.RefreshMetricsInterval)
 	if err != nil {
 		setupLog.Error(err, "Failed to parse configuration")
@@ -493,6 +502,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	// --- Setup Metrics Server ---
 	metricsutil.SetFairnessIDLabelLimit(opts.FairnessIDMetricLabelLimit)
+	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
 	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollector(ds))
 	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
 	metrics.InitFairnessIDResolutionMetrics(gknn.Name)
@@ -546,6 +556,13 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
+	if opts.EnableEndpointsAPI {
+		if err = mgr.AddMetricsServerExtraHandler(runserver.EndpointsAPIPath, runserver.NewEndpointsAPIHandler(ds, ds.PoolHasSynced)); err != nil {
+			setupLog.Error(err, "Failed to setup endpoints API handler")
+			return nil, nil, err
+		}
+	}
+
 	// --- Initialize Core EPP Components ---
 	if r.schedulerConfig == nil {
 		err := errSchedulerConfigMissing
@@ -555,7 +572,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
 
-	scheduler := scheduling.NewSchedulerWithConfig(r.schedulerConfig)
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
 
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
 		setupLog.Error(err, "Plugin stability validation failed")
@@ -569,7 +586,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, priorityBandControlPlane, requestEvictor := r.initAdmissionControl(servingCtx, opts, eppConfig, endpointCandidates)
+	endpointCandidates, admissionController, priorityBandControlPlane, requestEvictor := r.initAdmissionControl(servingCtx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
 
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
 	if requestEvictor != nil {
@@ -579,6 +596,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	serverRunner := runserver.NewExtProcServerRunner(opts, *gknn, controllerCfg, ds, director,
 		r.parserRegistry, eppConfig.SaturationDetector, priorityBandControlPlane)
 	serverRunner.Responders = r.requestControlConfig.Responders()
+	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
 	if requestEvictor != nil {
 		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
 	}
@@ -612,6 +630,13 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	readinessCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
 	readinessCheckers = append(readinessCheckers, r.dlRuntime)
 	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, supporters, readinessCheckers)
+	if opts.WatchConfigFile {
+		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
+			return r.runConfigWatcher(ctx, opts)
+		}))); err != nil {
+			return nil, nil, err
+		}
+	}
 	return mgr, ds, nil
 }
 
@@ -783,6 +808,8 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(forwardtokens.PluginType, fwkplugin.StabilityAlpha, forwardtokens.PluginFactory)
 	// multicluster variants
 	fwkplugin.Register(sessionaffinityfilter.MultiClusterFilterType, fwkplugin.StabilityAlpha, sessionaffinityfilter.MultiClusterFactory)
+	fwkplugin.RegisterWithPluginDependencies(rendezvousfilter.MultiClusterFilterType, fwkplugin.StabilityAlpha,
+		rendezvousfilter.MultiClusterFactory, rendezvousfilter.ConfigParser)
 	fwkplugin.Register(queuedepth.MultiClusterScorerType, fwkplugin.StabilityAlpha, queuedepth.MultiClusterScorerFactory)
 	fwkplugin.Register(kvcacheutilization.MultiClusterScorerType, fwkplugin.StabilityAlpha, kvcacheutilization.MultiClusterScorerFactory)
 	fwkplugin.Register(prefix.MultiClusterScorerType, fwkplugin.StabilityAlpha, prefix.MultiClusterScorerFactory)
@@ -824,6 +851,9 @@ func (r *Runner) registerInTreePlugins() {
 	// Beta
 	fwkplugin.Register(latencyslo.LatencyAdmissionPluginType, fwkplugin.StabilityBeta, latencyslo.LatencyAdmissionFactory)
 	fwkplugin.Register(probabilisticadmitter.Type, fwkplugin.StabilityBeta, probabilisticadmitter.Factory)
+	// Alpha
+	fwkplugin.RegisterWithPluginDependencies(prefixcacheaware.PluginType, fwkplugin.StabilityAlpha,
+		prefixcacheaware.Factory, prefixcacheaware.ConfigParser)
 
 	// Latency scoring and filtering plugins
 	// Beta
@@ -856,7 +886,7 @@ func (r *Runner) registerInTreePlugins() {
 	// Beta
 	fwkplugin.Register(requestattributereporter.RequestAttributeReporterType, fwkplugin.StabilityBeta, requestattributereporter.RequestAttributeReporterPluginFactory)
 	fwkplugin.Register(openai.OpenAIParserType, fwkplugin.StabilityBeta, openai.OpenAIParserPluginFactory)
-	fwkplugin.Register(vllmgrpc.VllmGRPCParserType, fwkplugin.StabilityBeta, vllmgrpc.VllmGRPCParserPluginFactory)
+	fwkplugin.RegisterDeprecated(vllmgrpc.VllmGRPCParserType, fwkplugin.StabilityBeta, vllmgrpc.VllmGRPCParserPluginFactory, "v1.1.0", "v1.3.0", vllminference.VllmInferenceParserType) //nolint:staticcheck // deprecated in v1.1.0 (#4800)
 	fwkplugin.Register(vllminference.VllmInferenceParserType, fwkplugin.StabilityBeta, vllminference.VllmInferenceParserPluginFactory)
 	fwkplugin.Register(passthrough.PassthroughParserType, fwkplugin.StabilityBeta, passthrough.PassthroughParserPluginFactory)
 	fwkplugin.Register(anthropic.AnthropicParserType, fwkplugin.StabilityBeta, anthropic.AnthropicParserPluginFactory)
@@ -886,6 +916,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(agentidentity.PluginType, fwkplugin.StabilityAlpha, agentidentity.PluginFactory)
 	fwkplugin.Register(agentlineage.PluginType, fwkplugin.StabilityAlpha, agentlineage.PluginFactory)
 	fwkplugin.Register(outlenbucket.PluginType, fwkplugin.StabilityAlpha, outlenbucket.PluginFactory)
+	fwkplugin.Register(qoscontract.PluginType, fwkplugin.StabilityAlpha, qoscontract.PluginFactory)
 }
 
 func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver.Options) (*configapiv1.EndpointPickerConfig, error) {
@@ -905,7 +936,11 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 		configBytes = []byte(opts.ConfigText)
 	} else if opts.ConfigFile != "" { // if config was specified through a file
 		var err error
-		configBytes, err = os.ReadFile(opts.ConfigFile)
+		if opts.WatchConfigFile {
+			configBytes, err = config.ReadWatchedConfigFile(opts.ConfigFile)
+		} else {
+			configBytes, err = os.ReadFile(opts.ConfigFile)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to load config from a file '%s' - %w", opts.ConfigFile, err)
 		}
@@ -926,6 +961,9 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 	setupLog.Info("Data layer: ENABLED")
 
 	r.rawConfig = rawConfig
+	// Reload comparisons need a copy without the system defaults added during plugin setup.
+	r.startupSourceConfig = rawConfig.DeepCopy()
+	r.startupConfigBytes = append([]byte(nil), configBytes...)
 	return rawConfig, nil
 }
 
@@ -1006,6 +1044,8 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	r.parserRegistry = cfg.ParserRegistry
 	r.requestControlConfig.WithPropagatePriority(cfg.PropagatePriority)
 	r.requestControlConfig.WithComposeFairnessIDs(cfg.ComposeFairnessIDs)
+	r.requestControlConfig.WithRequestStreamUsage(cfg.RequestStreamUsage)
+	r.requestControlConfig.WithBodyFieldsSanitizationPolicy(cfg.BodyFieldsSanitizationPolicy)
 	logger.Info("loaded configuration from file/text successfully")
 
 	return cfg, nil
@@ -1220,6 +1260,7 @@ func (r *Runner) initAdmissionControl(
 	opts *runserver.Options,
 	eppConfig *config.Config,
 	endpointCandidates contracts.EndpointCandidates,
+	crossReplicaScope string,
 ) (contracts.EndpointCandidates, requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
 	if !r.featureGates[flowcontrol.FeatureGate] {
 		setupLog.Info("Flow Control layer is disabled via the flowControl feature gate, using legacy admission control")
@@ -1237,7 +1278,9 @@ func (r *Runner) initAdmissionControl(
 		EndpointCandidates:  endpointCandidates,
 		UsageLimitPolicy:    eppConfig.FlowControlConfig.UsageLimitPolicy,
 		BandSelectionPolicy: eppConfig.FlowControlConfig.BandSelectionPolicy,
+		CrossReplica:        eppConfig.FlowControlConfig.CrossReplica,
 	}
+	deps.CrossReplica.Scope = crossReplicaScope
 
 	var requestEvictor *fceviction.RequestEvictor
 	if eppConfig.FlowControlConfig.Controller.EnableEviction {
@@ -1426,28 +1469,29 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	}
 	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
 
-	scheduler := scheduling.NewSchedulerWithConfig(r.schedulerConfig)
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
 
 	// Per-request priority comes from --objectives-file; a request whose
 	// objective is not loaded gets Director.defaultPriority.
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
+	gknn := common.GKNN{
+		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
+	}
 	// Static bands from config apply at registry construction; --objectives-file
 	// bands are provisioned here, before the server starts serving.
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates)
+	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
 	provisionObjectiveBands(bandControlPlane, objectivePriorities)
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, poolName)
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
 	}
 
-	gknn := common.GKNN{
-		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
-	}
 	// nil control plane: file-discovery mode has no InferenceObjective reconciler to drive one.
 	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, runserver.NewControllerConfig(false),
 		ds, director, r.parserRegistry, eppConfig.SaturationDetector, nil)
 	serverRunner.Responders = r.requestControlConfig.Responders()
+	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
 	if requestEvictor != nil {
 		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
 	}
@@ -1456,6 +1500,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	}
 
 	metricsutil.SetFairnessIDLabelLimit(opts.FairnessIDMetricLabelLimit)
+	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
 	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollector(ds))
 	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
 	metrics.InitFairnessIDResolutionMetrics(poolName)
@@ -1486,6 +1531,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	})
 
 	g := newRunnableGroup()
+	if opts.WatchConfigFile {
+		g.Add("config-watcher", func(ctx context.Context) error {
+			return r.runConfigWatcher(ctx, opts)
+		})
+	}
 	g.Add("discovery", func(ctx context.Context) error {
 		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
 	})
@@ -1519,7 +1569,18 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return runnable.NoLeaderElection(runnable.GRPCServer("health", healthSrv, opts.GRPCHealthPort)).Start(ctx)
 	})
 	g.Add("metrics", func(ctx context.Context) error {
-		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle)
+		var endpointsAPI http.Handler
+		if opts.EnableEndpointsAPI {
+			endpointsAPI = runserver.NewEndpointsAPIHandler(ds, func() bool {
+				select {
+				case <-disc.Ready():
+					return true
+				default:
+					return false
+				}
+			})
+		}
+		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -1548,7 +1609,8 @@ const metricsShutdownTimeout = 5 * time.Second
 // pkg/epp/metrics.Register), not the prometheus default registry. The handler
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
-func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins) error {
+// endpointsAPI is served at runserver.EndpointsAPIPath when non-nil.
+func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -1557,6 +1619,9 @@ func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fw
 		}
 	}
 	mux.Handle(runserver.PluginStateDebugPath, runserver.NewPluginStateDebugHandler(plugins))
+	if endpointsAPI != nil {
+		mux.Handle(runserver.EndpointsAPIPath, endpointsAPI)
+	}
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

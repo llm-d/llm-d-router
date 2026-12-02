@@ -150,7 +150,7 @@ Core settings for the Endpoint Picker Proxy (EPP) container and pod, including s
 > When EPP is scaled (`router.epp.replicas > 1`):
 > *   **Active-Passive Mode (Default)**: The chart automatically enables the `--ha-enable-leader-election` flag. Only one leader replica active-routes traffic, coordinates lease status, and maintains absolute routing state, while other replicas act as warm standbys.
 > *   **Active-Active Mode**: Set `router.epp.haMode: all-active` to disable leader election and let all replicas process traffic. Setting `router.epp.crossReplica.enabled: true` also selects this mode. The existing `router.epp.flags.ha-enable-leader-election: false` setting remains supported.
->     *   **Plugin compatibility**: Stateless plugins and plugins that read backend metrics can run independently. The optional Redis syncer shares in-flight load between replicas. Approximate prefix-cache state remains local, so this option does not make approximate prefix routing consistent across replicas.
+>     *   **Plugin compatibility**: Stateless plugins and plugins that read backend metrics can run independently. The optional Redis syncer shares in-flight load and a capped recent window of approximate prefix-cache hashes across replicas (when `syncCrossReplicaState` is left at its default `true` on both producers; set `syncCrossReplicaState: false` to keep either local).
 >
 > Setting `router.epp.flags.ha-enable-leader-election: true` also enables leader
 > election for a single replica. The chart grants the EPP ServiceAccount the
@@ -289,7 +289,7 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
-| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser, vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
+| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
 | `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
 | `router.epp.metricsDataSource.path` | URL path on model server pods that serves Prometheus metrics. | `/metrics` |
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
@@ -313,7 +313,7 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 | `router.epp.autoscaling.targetMemoryUtilizationPercentage` | Target average memory utilization percentage across EPP pods (1-100). | `""` |
 | `router.epp.autoscaling.behavior` | Scaling behavior policies for HPA scale-up and scale-down. | `{}` |
 | `router.epp.autoscaling.metrics` | Custom HPA v2 metrics override; replaces auto-generated CPU and memory metrics. Target percentage fields remain range-validated if defined. | `[]` |
-| `router.epp.extProcPort` | Port EPP uses for external processing gRPC communication. | `9002` |
+| `router.epp.extProcPort` | Port used by the EPP listener and its chart-managed gRPC clients. An explicit `router.epp.flags.grpc-port` takes precedence. | `9002` |
 | `router.epp.image.registry` | EPP container image registry. | `ghcr.io/llm-d` |
 | `router.epp.image.repository` | EPP container image repository. | `llm-d-router-endpoint-picker` |
 | `router.epp.image.tag` | EPP container image tag. Ignored when `digest` is set. | `main` |
@@ -357,7 +357,9 @@ router:
       tag: v1.2.3
       pullPolicy: IfNotPresent
     extProcPort: 9002
-    parser: vllmgrpc-parser
+    parsers:
+      - vllminference-parser
+      - passthrough-parser
     flags:
       # Enable debug logging (verbosity 3)
       v: 3
@@ -489,6 +491,31 @@ router:
     protocol: grpc
     targetPorts:
       - number: 50051
+```
+
+#### Data-parallel ranks
+
+A model server with several data-parallel ranks has one of two port layouts. [Data-parallel ranks behind one port](../../docs/data-parallel-ranks.md) describes both.
+
+One port for each rank: list the ports in rank order.
+
+```yaml
+router:
+  modelServers:
+    matchLabels:
+      app: my-model-server
+    targetPorts:
+      - number: 8000 # rank 0
+      - number: 8001 # rank 1
+```
+
+Several ranks behind one port: keep one target port. The rank count is an annotation on the model server pods, which the chart does not deploy.
+
+```yaml
+# Pod template of the model server
+metadata:
+  annotations:
+    llm-d.ai/data-parallel-size-local: "2"
 ```
 
 ---

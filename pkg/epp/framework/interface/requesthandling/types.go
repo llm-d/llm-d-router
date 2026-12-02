@@ -79,6 +79,33 @@ func (r StopReason) OrUnknown() StopReason {
 	return r
 }
 
+// MergeStopReason combines a previously observed reason with a newly observed
+// one. A terminal failure wins because the response did not complete. Otherwise
+// tool_call wins over turn_ended, and both win over unknown, so the result does
+// not depend on event or chunk order.
+func MergeStopReason(current, next StopReason, terminalFailure bool) StopReason {
+	if next == "" {
+		return current
+	}
+	if terminalFailure {
+		return next
+	}
+	switch next {
+	case StopReasonToolCall:
+		return next
+	case StopReasonTurnEnded:
+		if current == StopReasonToolCall {
+			return current
+		}
+		return next
+	default:
+		if current == StopReasonToolCall || current == StopReasonTurnEnded {
+			return current
+		}
+		return StopReasonUnknown
+	}
+}
+
 // Response contains information from the response received to be passed to the Response requesthandling plugins
 type Response struct {
 	// RequestID is the unique identifier for the request; see scheduling.InferenceRequest.RequestID.

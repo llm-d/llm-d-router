@@ -30,6 +30,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
@@ -38,6 +39,11 @@ const (
 	// maxAllocsPerResponse caps allocations per response; a failure is a
 	// regression to investigate, not a number to raise.
 	maxAllocsPerResponse = 65
+	// maxAllocsToSchedulerEndpoints100 caps allocations per toSchedulerEndpoints
+	// call for 100 endpoints regardless of attribute count (201 = 1 slice +
+	// 100 endpoints + 100 copy-on-write attribute overlays); a failure is a
+	// regression to investigate, not a number to raise.
+	maxAllocsToSchedulerEndpoints100 = 205
 )
 
 // newStreamingDirectorFixture builds a Director with one streaming plugin and
@@ -117,6 +123,22 @@ func BenchmarkHandleResponseBody(b *testing.B) {
 	}
 }
 
+func TestToSchedulerEndpointsAllocs(t *testing.T) {
+	director := &Director{}
+	for _, attrs := range []int{0, 8, 16} {
+		endpoints := makeBenchmarkDatastoreEndpoints(100, attrs)
+		t.Run(fmt.Sprintf("endpoints=100/attrs=%d", attrs), func(t *testing.T) {
+			avg := testing.AllocsPerRun(100, func() {
+				_ = director.toSchedulerEndpoints(endpoints)
+			})
+			if avg > maxAllocsToSchedulerEndpoints100 {
+				t.Errorf("toSchedulerEndpoints allocations regressed: got %.0f, ceiling %d",
+					avg, maxAllocsToSchedulerEndpoints100)
+			}
+		})
+	}
+}
+
 // BenchmarkToSchedulerEndpoints measures the per-request construction of the
 // scheduler endpoint snapshot. Director.HandleRequest builds this slice once
 // per request before scheduling, so its cost is paid on every inference
@@ -129,22 +151,24 @@ func BenchmarkHandleResponseBody(b *testing.B) {
 //	benchstat bench.out
 func BenchmarkToSchedulerEndpoints(b *testing.B) {
 	for _, n := range []int{5, 25, 100} {
-		endpoints := makeBenchmarkDatastoreEndpoints(n)
-		director := &Director{}
-		b.Run(fmt.Sprintf("endpoints=%d", n), func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				_ = director.toSchedulerEndpoints(endpoints)
-			}
-		})
+		for _, attrs := range []int{0, 8, 16} {
+			endpoints := makeBenchmarkDatastoreEndpoints(n, attrs)
+			director := &Director{}
+			b.Run(fmt.Sprintf("endpoints=%d/attrs=%d", n, attrs), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					_ = director.toSchedulerEndpoints(endpoints)
+				}
+			})
+		}
 	}
 }
 
 // makeBenchmarkDatastoreEndpoints builds datastore endpoints with the metadata
-// and metrics shapes the request path copies: labels, two model maps, and a
-// populated metrics snapshot.
-func makeBenchmarkDatastoreEndpoints(n int) []fwkdl.Endpoint {
+// and metrics shapes the request path copies: labels, two model maps, a
+// populated metrics snapshot, and attrs scalar metric attributes.
+func makeBenchmarkDatastoreEndpoints(n, attrs int) []fwkdl.Endpoint {
 	endpoints := make([]fwkdl.Endpoint, n)
 	for i := 0; i < n; i++ {
 		endpoints[i] = fwkdl.NewEndpoint(
@@ -162,6 +186,11 @@ func makeBenchmarkDatastoreEndpoints(n int) []fwkdl.Endpoint {
 				RunningRequestsSize: i % 4,
 			},
 		)
+		for j := 0; j < attrs; j++ {
+			endpoints[i].GetAttributes().Put(
+				attrmetrics.ScalarMetricDataKey(fmt.Sprintf("metric_%d", j)),
+				attrmetrics.ScalarMetricValue(float64(j)))
+		}
 	}
 	return endpoints
 }

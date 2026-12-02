@@ -50,6 +50,7 @@ var (
 	_ fwkrh.Parser            = &SGLangHTTPParser{}
 	_ fwkrh.ModelNameRewriter = &SGLangHTTPParser{}
 	_ fwkrh.PriorityRewriter  = &SGLangHTTPParser{}
+	_ fwkrh.SSEUsageSalvager  = &SGLangHTTPParser{}
 )
 
 // SGLangHTTPParser implements fwkrh.Parser for SGLang's native /generate
@@ -252,17 +253,28 @@ func maxOutputTokens(data json.RawMessage) *int64 {
 	return single.MaxNewTokens
 }
 
-// sgLangResponse is the /generate response wire format.
-// Usage lives under meta_info, not under usage like the OpenAI format.
 type sgLangResponse struct {
-	MetaInfo struct {
-		// FinishReason is parsed to identify the last meta_info of a finished stream;
-		// null on intermediate chunks, non-null on the final chunk
-		FinishReason     json.RawMessage `json:"finish_reason"`
-		PromptTokens     *int            `json:"prompt_tokens"`
-		CompletionTokens *int            `json:"completion_tokens"`
-		CachedTokens     *int            `json:"cached_tokens"`
-	} `json:"meta_info"`
+	MetaInfo metaInfo `json:"meta_info"`
+}
+
+type metaInfo struct {
+	FinishReason     json.RawMessage `json:"finish_reason"`
+	PromptTokens     *int            `json:"prompt_tokens"`
+	CompletionTokens *int            `json:"completion_tokens"`
+	CachedTokens     *int            `json:"cached_tokens"`
+}
+
+// SSEUsageSalvage recovers the final token counts from an oversized /generate event.
+func (*SGLangHTTPParser) SSEUsageSalvage() (string, func([]byte) *request.Usage) {
+	return "meta_info", salvageMetaInfo
+}
+
+func salvageMetaInfo(obj []byte) *request.Usage {
+	var meta metaInfo
+	if err := json.Unmarshal(obj, &meta); err != nil || !hasJSONValue(meta.FinishReason) {
+		return nil
+	}
+	return meta.tokenUsage()
 }
 
 // ParseResponse extracts token usage from a /generate response.
@@ -271,64 +283,46 @@ func (p *SGLangHTTPParser) ParseResponse(_ context.Context, body []byte, headers
 		return nil, nil //nolint:nilnil
 	}
 	if isEventStream(headers) {
-		return parseStreamingResponse(body), nil
+		return &fwkrh.ParsedResponse{Usage: extractStreamingUsage(body)}, nil
 	}
-	usage, stopReason, err := parseGenerateResponse(body)
+	usage, err := parseGenerateResponseUsage(body)
 	if err != nil {
 		return nil, err
 	}
-	return &fwkrh.ParsedResponse{Usage: usage, StopReason: stopReason}, nil
+	return &fwkrh.ParsedResponse{Usage: usage}, nil
 }
 
-// parseGenerateResponse reads usage and finish_reason in one decode. With
-// sampling_params.n above 1 the response is an array: samples share one prompt,
-// so completion tokens are summed and the first recognized finish reason wins.
-func parseGenerateResponse(body []byte) (*request.Usage, fwkrh.StopReason, error) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
-		var samples []json.RawMessage
-		if err := json.Unmarshal(body, &samples); err != nil {
-			return nil, "", err
-		}
-		var usage *request.Usage
-		stopReason := fwkrh.StopReason("")
-		sawUnknown := false
-		for _, sample := range samples {
-			var resp sgLangResponse
-			if err := json.Unmarshal(sample, &resp); err != nil {
-				return nil, "", err
-			}
-			if u := metaInfoUsage(resp); u != nil {
-				if usage == nil {
-					usage = u
-				} else {
-					usage.CompletionTokens += u.CompletionTokens
-				}
-			}
-			switch reason := sglangStopReason(resp.MetaInfo.FinishReason); reason {
-			case "":
-			case fwkrh.StopReasonUnknown:
-				sawUnknown = true
-			default:
-				if stopReason == "" {
-					stopReason = reason
-				}
-			}
-		}
-		if stopReason == "" && sawUnknown {
-			stopReason = fwkrh.StopReasonUnknown
-		}
-		if usage != nil {
-			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-		}
-		return usage, stopReason, nil
+// parseGenerateResponseUsage reads usage from a non-streaming /generate
+// response. With sampling_params.n above 1, SGLang returns an array with one
+// object per sample. The samples share one prompt, so prompt and cached tokens
+// are counted once and completion tokens are summed.
+func parseGenerateResponseUsage(body []byte) (*request.Usage, error) {
+	if trimmed := bytes.TrimSpace(body); len(trimmed) == 0 || trimmed[0] != '[' {
+		return parseMetaInfoUsage(body)
 	}
-
-	var resp sgLangResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, "", err
+	var samples []json.RawMessage
+	if err := json.Unmarshal(body, &samples); err != nil {
+		return nil, err
 	}
-	return metaInfoUsage(resp), sglangStopReason(resp.MetaInfo.FinishReason), nil
+	var usage *request.Usage
+	for _, sample := range samples {
+		u, err := parseMetaInfoUsage(sample)
+		if err != nil {
+			return nil, err
+		}
+		if u == nil {
+			continue
+		}
+		if usage == nil {
+			usage = u
+			continue
+		}
+		usage.CompletionTokens += u.CompletionTokens
+	}
+	if usage != nil {
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	}
+	return usage, nil
 }
 
 func isEventStream(headers map[string]string) bool {
@@ -341,80 +335,46 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
-// parseStreamingResponse reads the terminal chunk's usage and finish reason in
-// one pass. Only the final chunk carries a non-null finish_reason.
-func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
+// extractStreamingUsage reads usage from SGLang SSE data lines.
+func extractStreamingUsage(body []byte) *request.Usage {
 	for line := range bytes.SplitSeq(body, []byte("\n")) {
-		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte(reqcommon.SSEDataPrefix))
-		if !ok {
-			continue
-		}
-		data = bytes.TrimSpace(data)
-		if bytes.Equal(data, []byte(reqcommon.SSEDoneMarker)) {
+		data, ok := reqcommon.SSEDataPayload(bytes.TrimSpace(line))
+		if !ok || reqcommon.SSEIsDone(data) {
 			continue
 		}
 		var resp sgLangResponse
 		if err := json.Unmarshal(data, &resp); err != nil {
 			continue
 		}
-		if !hasJSONValue(resp.MetaInfo.FinishReason) {
-			continue
-		}
-		return &fwkrh.ParsedResponse{
-			Usage:      metaInfoUsage(resp),
-			StopReason: sglangStopReason(resp.MetaInfo.FinishReason),
+		if hasJSONValue(resp.MetaInfo.FinishReason) {
+			return resp.MetaInfo.tokenUsage()
 		}
 	}
-	return &fwkrh.ParsedResponse{}
+	return nil
 }
 
-func sglangStopReason(raw json.RawMessage) fwkrh.StopReason {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return ""
+func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
+	var resp sgLangResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, err
 	}
-	if trimmed[0] == '"' {
-		var reason string
-		if err := json.Unmarshal(trimmed, &reason); err == nil {
-			if reason == "" {
-				return ""
-			}
-			return parsers.NormalizeStopReason(reason)
-		}
-		return fwkrh.StopReasonUnknown
-	}
-	var reason struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(trimmed, &reason); err != nil {
-		return fwkrh.StopReasonUnknown
-	}
-	if reason.Type == "" {
-		return ""
-	}
-	return parsers.NormalizeStopReason(reason.Type)
+	return resp.MetaInfo.tokenUsage(), nil
 }
 
-func metaInfoUsage(resp sgLangResponse) *request.Usage {
-	if resp.MetaInfo.PromptTokens == nil && resp.MetaInfo.CompletionTokens == nil {
+func (m metaInfo) tokenUsage() *request.Usage {
+	if m.PromptTokens == nil && m.CompletionTokens == nil {
 		return nil
 	}
-	u := &request.Usage{
-		PromptTokens:     intValue(resp.MetaInfo.PromptTokens),
-		CompletionTokens: intValue(resp.MetaInfo.CompletionTokens),
+	u := &request.Usage{}
+	if m.PromptTokens != nil {
+		u.PromptTokens = *m.PromptTokens
+	}
+	if m.CompletionTokens != nil {
+		u.CompletionTokens = *m.CompletionTokens
 	}
 	u.TotalTokens = u.PromptTokens + u.CompletionTokens
-	if resp.MetaInfo.CachedTokens != nil {
-		u.PromptTokenDetails = &request.PromptTokenDetails{
-			CachedTokens: *resp.MetaInfo.CachedTokens,
-		}
+	if m.CachedTokens != nil {
+		u.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: *m.CachedTokens}
 	}
 	return u
-}
-
-func intValue(value *int) int {
-	if value == nil {
-		return 0
-	}
-	return *value
 }

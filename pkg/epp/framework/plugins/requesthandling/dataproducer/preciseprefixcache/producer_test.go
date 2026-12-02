@@ -23,8 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
-	"github.com/jellydator/ttlcache/v3"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
@@ -93,7 +91,7 @@ func (f *fakeKVBlockIndex) Lookup(_ context.Context, _ []kvblock.BlockHash, _ se
 	return map[kvblock.BlockHash][]kvblock.PodEntry{}, nil
 }
 
-func (f *fakeKVBlockIndex) Add(ctx context.Context, prevKeys, keys []kvblock.BlockHash, entries []kvblock.PodEntry) error {
+func (f *fakeKVBlockIndex) Add(ctx context.Context, prevKeys, keys []kvblock.BlockHash, entries []kvblock.PodEntry, _ ...kvblock.EngineGeometry) error {
 	if f.addFn != nil {
 		return f.addFn(ctx, prevKeys, keys, entries)
 	}
@@ -357,10 +355,7 @@ func TestProduce_MixedCacheFormats(t *testing.T) {
 	}
 	p := newProducerWithIndexer(ctx, indexer)
 	p.blockSizeTokens = 2
-	p.speculativeEnabled = true
-	p.speculativeCache = ttlcache.New[string, *speculativeEntries]()
-	p.speculativeLeases = newSpeculativeLeases(indexer.KVBlockIndex(), logr.Discard())
-	p.speculativeTTL = time.Minute
+	p.speculative = kvcache.NewSpeculativeIndex(time.Minute)
 	request := &scheduling.InferenceRequest{
 		RequestID: "mixed-formats", TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
@@ -390,15 +385,17 @@ func TestProduce_MixedCacheFormats(t *testing.T) {
 	}
 	require.NoError(t, p.PreRequest(ctx, request, &scheduling.SchedulingResult{
 		PrimaryProfileName: "decode",
+		PrefillProfileName: "prefill",
 		ProfileResults: map[string]*scheduling.ProfileRunResult{
-			"decode":                   {TargetEndpoints: []scheduling.Endpoint{endpoints[1]}},
-			experimentalPrefillProfile: {TargetEndpoints: []scheduling.Endpoint{endpoints[2]}},
+			"decode":  {TargetEndpoints: []scheduling.Endpoint{endpoints[1]}},
+			"prefill": {TargetEndpoints: []scheduling.Endpoint{endpoints[2]}},
 		},
 	}))
-	cached := p.speculativeCache.Get(request.RequestID)
-	require.NotNil(t, cached)
-	require.Len(t, cached.Value().perPodKeys, 1)
-	require.Len(t, cached.Value().perPodKeys["10.0.0.3:8080"][0], 4)
+	// Only the prefill endpoint is hinted, with the keys of its own format.
+	prefillKeys, err := indexer.ComputeBlockKeysForFormat(ctx, tokens[:8], "test-model", nil, formats[2])
+	require.NoError(t, err)
+	require.Equal(t, map[string]int{"10.0.0.3:8080": 4}, p.speculative.Match(prefillKeys, nil))
+	require.Equal(t, 4, p.speculative.Len())
 }
 
 // Tokens present → Produce hashes and writes per-endpoint match info.
@@ -1280,6 +1277,22 @@ func TestPluginFactory_RejectsTokenizersPoolConfig(t *testing.T) {
 // lookups. Level-2 attribute validation in datalayer.BuildRegistry and
 // Registry.ValidateConsumer rejects an estimate-backed or missing token-producer
 // at startup, independent of factory instantiation order.
+type stubTokenProducer struct {
+	typedName plugin.TypedName
+	attrs     map[string]string
+}
+
+func (s *stubTokenProducer) TypedName() plugin.TypedName { return s.typedName }
+
+func (s *stubTokenProducer) Produces() map[plugin.DataKey]any {
+	return map[plugin.DataKey]any{
+		tokenproducer.TokenizedPromptDataKey: plugin.ProducedData{
+			Type:       fwkrequest.TokenizedRequest{},
+			Attributes: s.attrs,
+		},
+	}
+}
+
 func TestTokenProducerDependencyValidation(t *testing.T) {
 	newHandle := func(t *testing.T) plugin.Handle {
 		return plugin.NewEppHandle(utils.NewTestContext(t), nil)
@@ -1288,7 +1301,7 @@ func TestTokenProducerDependencyValidation(t *testing.T) {
 		p, err := PluginFactory("precise", nil, handle)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			p.(*Producer).subscribersManager.Shutdown(utils.NewTestContext(t))
+			p.(*Producer).subscribersManager.Shutdown(context.WithoutCancel(handle.Context()))
 		})
 		handle.AddPlugin(p.TypedName().Name, p)
 	}
@@ -1325,6 +1338,40 @@ func TestTokenProducerDependencyValidation(t *testing.T) {
 		require.NoError(t, validateHandle(handle))
 	})
 
+	t.Run("precise with passthrough token-producer: ok", func(t *testing.T) {
+		handle := newHandle(t)
+		addTokenProducer(t, handle, `{"backend":"passthrough"}`)
+		addPrecise(t, handle)
+		require.NoError(t, validateHandle(handle))
+	})
+
+	t.Run("precise with non-vllm exact_tokens producer (e.g. sglang renderer): ok", func(t *testing.T) {
+		handle := newHandle(t)
+		handle.AddPlugin("token-producer", &stubTokenProducer{
+			typedName: plugin.TypedName{Type: tokenproducer.PluginType, Name: "token-producer"},
+			attrs: map[string]string{
+				tokenproducer.AttrBackend:     "sglang",
+				tokenproducer.AttrExactTokens: tokenproducer.ExactTokensTrue,
+			},
+		})
+		addPrecise(t, handle)
+		require.NoError(t, validateHandle(handle))
+	})
+
+	t.Run("precise with producer missing exact_tokens attribute: rejected", func(t *testing.T) {
+		handle := newHandle(t)
+		handle.AddPlugin("token-producer", &stubTokenProducer{
+			typedName: plugin.TypedName{Type: tokenproducer.PluginType, Name: "token-producer"},
+			attrs: map[string]string{
+				tokenproducer.AttrBackend: "sglang",
+			},
+		})
+		addPrecise(t, handle)
+		err := validateHandle(handle)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), `producer does not declare required attribute "exact_tokens"="true"`)
+	})
+
 	t.Run("precise with estimate-backed token-producer: rejected", func(t *testing.T) {
 		handle := newHandle(t)
 		// Empty config selects the zero-config estimate default.
@@ -1332,7 +1379,7 @@ func TestTokenProducerDependencyValidation(t *testing.T) {
 		addPrecise(t, handle)
 		err := validateHandle(handle)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), `producer attribute "backend"="estimate" does not match required "vllm"`)
+		require.Contains(t, err.Error(), `producer attribute "exact_tokens"="false" does not match required "true"`)
 	})
 
 	t.Run("precise with no token-producer at all: rejected", func(t *testing.T) {
@@ -1352,7 +1399,7 @@ func TestTokenProducerDependencyValidation(t *testing.T) {
 		addPrecise(t, handle)
 		err = validateHandle(handle)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), `producer attribute "backend"="estimate" does not match required "vllm"`)
+		require.Contains(t, err.Error(), `producer attribute "exact_tokens"="false" does not match required "true"`)
 	})
 }
 
@@ -1529,14 +1576,16 @@ type fakeSubscriberManager struct {
 	ids             []string
 	sourceEndpoints []string
 	endpoints       []string
+	replayEndpoints []string
 }
 
 func (f *fakeSubscriberManager) EnsureSubscriber(
 	_ context.Context,
-	id, sourceEndpoint, endpoint, _, _, _ string,
+	id, sourceEndpoint, endpoint, replayEndpoint, _, _ string,
 	_ bool,
 ) error {
 	f.ids = append(f.ids, id)
+	f.replayEndpoints = append(f.replayEndpoints, replayEndpoint)
 	f.sourceEndpoints = append(f.sourceEndpoints, sourceEndpoint)
 	f.endpoints = append(f.endpoints, endpoint)
 	return nil
@@ -1548,36 +1597,30 @@ func (f *fakeSubscriberManager) GetActiveSubscribers() ([]string, []string) {
 func (f *fakeSubscriberManager) Shutdown(_ context.Context) {}
 
 func TestDumpState(t *testing.T) {
-	// Start() is intentionally not called: NoTTL entries never expire, and the
-	// enumeration helpers work on an unstarted cache.
-	specCache := ttlcache.New[string, *speculativeEntries]()
-	specCache.Set("req-2", &speculativeEntries{}, ttlcache.NoTTL)
-	specCache.Set("req-1", &speculativeEntries{}, ttlcache.NoTTL)
+	speculative := kvcache.NewSpeculativeIndex(time.Minute)
+	speculative.Add([]kvblock.BlockHash{1, 2}, "10.0.0.1:8080")
 
 	p := &Producer{
 		typedName:          plugin.TypedName{Type: PluginType, Name: "x"},
 		subscribersManager: &fakeSubscriberManager{ids: []string{"ns/pod-b", "ns/pod-a"}},
-		speculativeCache:   specCache,
-		speculativeEnabled: true,
+		speculative:        speculative,
 		blockSizeTokens:    64,
 	}
 
 	payload, err := p.DumpState()
 	require.NoError(t, err)
-	// Subscriber pod identities and live request ids are enumerated for debugging.
+	// Subscriber pod identities are enumerated for debugging.
 	assert.Contains(t, string(payload), "ns/pod-a")
 
 	var state precisePrefixState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	assert.Equal(t, precisePrefixState{
-		Subscribers:             []string{"ns/pod-a", "ns/pod-b"},
-		TotalSubscribers:        2,
-		MaxSubscribers:          maxDumpSubscribers,
-		SpeculativeIndexing:     true,
-		SpeculativeEntries:      []string{"req-1", "req-2"},
-		TotalSpeculativeEntries: 2,
-		MaxSpeculativeEntries:   maxDumpSpeculativeEntries,
-		BlockSizeTokens:         64,
+		Subscribers:         []string{"ns/pod-a", "ns/pod-b"},
+		TotalSubscribers:    2,
+		MaxSubscribers:      maxDumpSubscribers,
+		SpeculativeIndexing: true,
+		SpeculativeBlocks:   2,
+		BlockSizeTokens:     64,
 	}, state)
 }
 
@@ -1587,33 +1630,25 @@ func TestDumpStateEmpty(t *testing.T) {
 	payload, err := p.DumpState()
 	require.NoError(t, err)
 	assert.True(t, json.Valid(payload))
-	// Empty lists serialize as [] not null, matching the documented response shape.
+	// The empty list serializes as [] not null, matching the documented response shape.
 	assert.Contains(t, string(payload), `"subscribers":[]`)
-	assert.Contains(t, string(payload), `"speculativeEntries":[]`)
 
 	var state precisePrefixState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	assert.Equal(t, precisePrefixState{
-		Subscribers:           []string{},
-		SpeculativeEntries:    []string{},
-		MaxSubscribers:        maxDumpSubscribers,
-		MaxSpeculativeEntries: maxDumpSpeculativeEntries,
+		Subscribers:    []string{},
+		MaxSubscribers: maxDumpSubscribers,
 	}, state)
 }
 
 func TestDumpStateCaps(t *testing.T) {
-	specCache := ttlcache.New[string, *speculativeEntries]()
 	ids := make([]string, 0, maxDumpSubscribers+5)
 	for i := 0; i < maxDumpSubscribers+5; i++ {
 		ids = append(ids, fmt.Sprintf("ns/pod-%03d", i))
 	}
-	for i := 0; i < maxDumpSpeculativeEntries+7; i++ {
-		specCache.Set(fmt.Sprintf("req-%04d", i), &speculativeEntries{}, ttlcache.NoTTL)
-	}
 
 	p := &Producer{
 		subscribersManager: &fakeSubscriberManager{ids: ids},
-		speculativeCache:   specCache,
 	}
 
 	payload, err := p.DumpState()
@@ -1621,10 +1656,104 @@ func TestDumpStateCaps(t *testing.T) {
 
 	var state precisePrefixState
 	require.NoError(t, json.Unmarshal(payload, &state))
-	// Lists are capped, but the totals report the full counts so a consumer can
-	// tell the dump is partial from totalX > maxX.
+	// The list is capped, but the total reports the full count so a consumer can
+	// tell the dump is partial from totalSubscribers > maxSubscribers.
 	assert.Len(t, state.Subscribers, maxDumpSubscribers)
 	assert.Equal(t, maxDumpSubscribers+5, state.TotalSubscribers)
-	assert.Len(t, state.SpeculativeEntries, maxDumpSpeculativeEntries)
-	assert.Equal(t, maxDumpSpeculativeEntries+7, state.TotalSpeculativeEntries)
+}
+
+func rankEndpoints() []scheduling.Endpoint {
+	endpoints := make([]scheduling.Endpoint, 0, 2)
+	for rank := range 2 {
+		endpoints = append(endpoints, scheduling.NewEndpoint(
+			&fwkdl.EndpointMetadata{
+				ID:           k8stypes.NamespacedName{Name: fmt.Sprintf("pod-a-rank-%d", rank)},
+				Address:      "10.0.0.1",
+				Port:         "8000",
+				RankIndex:    rank,
+				RankByHeader: true,
+			}, nil, nil))
+	}
+	return endpoints
+}
+
+// With pod discovery each rank publishes on its own subscriber, so rank
+// endpoints sharing a pod's address and port read their own rank's matches.
+func TestProduce_RankEndpointsMatchTheirOwnRank(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	endpoints := rankEndpoints()
+	var gotFilter sets.Set[string]
+	idx := &fakeKVCacheIndexer{
+		computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			return []kvblock.BlockHash{0xCAFE}, nil
+		},
+		matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, podFilter sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+			gotFilter = podFilter
+			return map[string]kvcache.PodMatch{
+				"10.0.0.1:8000/rank-1": {WeightedScore: 1, MatchedBlocks: 1, ConfirmedBlocks: 1, BlocksByTier: map[string]int{"gpu": 1}},
+			}, nil
+		},
+	}
+	p := newProducerWithIndexer(ctx, idx)
+	p.kvEventsConfig = &kvevents.Config{DiscoverPods: true, PodDiscoveryConfig: kvevents.DefaultPodReconcilerConfig()}
+	req := &scheduling.InferenceRequest{
+		RequestID:   "req-rank",
+		TargetModel: "test-model",
+		Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize)}}},
+		},
+	}
+
+	require.NoError(t, p.Produce(ctx, req, endpoints))
+	assert.Equal(t, sets.New("10.0.0.1:8000/rank-0", "10.0.0.1:8000/rank-1"), gotFilter)
+
+	matchBlocks := func(ep scheduling.Endpoint) int {
+		raw, ok := ep.Get(attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("test"))
+		require.True(t, ok)
+		info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
+		require.True(t, ok)
+		return info.MatchBlocks()
+	}
+	assert.Equal(t, 0, matchBlocks(endpoints[0]))
+	assert.Equal(t, 1, matchBlocks(endpoints[1]))
+}
+
+// Without pod discovery the index identifies a pod by the event topic, which
+// carries no rank, so rank endpoints keep the plain address and port.
+func TestProduce_RankEndpointsWithoutPodDiscoveryUseAddressAndPort(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	var gotFilter sets.Set[string]
+	idx := &fakeKVCacheIndexer{
+		computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			return []kvblock.BlockHash{0xCAFE}, nil
+		},
+		matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, podFilter sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+			gotFilter = podFilter
+			return map[string]kvcache.PodMatch{}, nil
+		},
+	}
+	p := newProducerWithIndexer(ctx, idx)
+	req := &scheduling.InferenceRequest{
+		RequestID:   "req-rank-no-discovery",
+		TargetModel: "test-model",
+		Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize)}}},
+		},
+	}
+
+	require.NoError(t, p.Produce(ctx, req, rankEndpoints()))
+	assert.Equal(t, sets.New("10.0.0.1:8000"), gotFilter)
+
+	// Global bound zmqEndpoint leaves DiscoverPods=true in DefaultConfig, yet still
+	// identifies pods from the event topic (plain address:port).
+	p.kvEventsConfig = &kvevents.Config{DiscoverPods: true, ZMQEndpoint: "tcp://127.0.0.1:5557"}
+	require.NoError(t, p.Produce(ctx, req, rankEndpoints()))
+	assert.Equal(t, sets.New("10.0.0.1:8000"), gotFilter)
+
+	// A bound kv-events-source (sharedEvents != nil) subscribes per rank endpoint,
+	// whatever the plugin's own kvEventsConfig says.
+	p.kvEventsConfig = &kvevents.Config{DiscoverPods: false}
+	p.sharedEvents = &kvevents.Pool{}
+	require.NoError(t, p.Produce(ctx, req, rankEndpoints()))
+	assert.Equal(t, sets.New("10.0.0.1:8000/rank-0", "10.0.0.1:8000/rank-1"), gotFilter)
 }

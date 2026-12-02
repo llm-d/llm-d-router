@@ -36,6 +36,7 @@ import (
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	usagecommon "github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -96,9 +97,10 @@ const (
 
 // compile-time type validation
 var (
-	_ fwkrh.Parser            = &OpenAIParser{}
-	_ fwkrh.ModelNameRewriter = &OpenAIParser{}
-	_ fwkrh.PriorityRewriter  = &OpenAIParser{}
+	_ fwkrh.Parser               = &OpenAIParser{}
+	_ fwkrh.ModelNameRewriter    = &OpenAIParser{}
+	_ fwkrh.PriorityRewriter     = &OpenAIParser{}
+	_ fwkrh.StreamUsageRequester = &OpenAIParser{}
 )
 
 // OpenAIParser implements the fwkrh.Parser interface for OpenAI API
@@ -196,13 +198,22 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	if err != nil {
 		return nil, fmt.Errorf("error unmarshaling request bodyMap: %w", err)
 	}
+	if apiType == completionsAPI {
+		if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+			return nil, fmt.Errorf("error extracting request body: %w", err)
+		}
+	}
 
 	extractedBody.Payload = bodyMap
 	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		extractedBody.Model = model
 	}
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
-	extractedBody.Stream = isStreamingRequest(apiType, bodyMap)
+	stream, err := isStreamingRequest(apiType, bodyMap)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
+	}
+	extractedBody.Stream = stream
 	return &fwkrh.ParseResult{Body: extractedBody, JSONValidated: true, SkipResponseProcessing: false}, nil
 }
 
@@ -219,15 +230,18 @@ var envelopeRawFields = map[string][]string{
 	audioSpeechAPI: {reqcommon.FieldInput, reqcommon.FieldInstructions, "ref_audio", "ref_audio_2"},
 }
 
-func isStreamingRequest(apiType string, bodyMap map[string]any) bool {
-	if stream, ok := bodyMap["stream"].(bool); ok && stream {
-		return true
+// isStreamingRequest also reports streaming for a speech request whose
+// stream_format names a streaming format.
+func isStreamingRequest(apiType string, bodyMap map[string]any) (bool, error) {
+	stream, err := reqcommon.StreamRequested(bodyMap)
+	if err != nil {
+		return false, err
 	}
-	if apiType != audioSpeechAPI {
-		return false
+	if stream || apiType != audioSpeechAPI {
+		return stream, nil
 	}
 	streamFormat, _ := bodyMap["stream_format"].(string)
-	return streamFormat == "sse" || streamFormat == "audio"
+	return streamFormat == "sse" || streamFormat == "audio", nil
 }
 
 func tokenInputField(body *request.InferenceRequestBody) string {
@@ -247,6 +261,35 @@ func (p *OpenAIParser) RewriteModelName(payload request.MarshalablePayload, mode
 	}
 	m[reqcommon.FieldModel] = model
 	return m, nil
+}
+
+// RequestStreamUsage sets stream_options.include_usage on a streamed chat
+// completions or completions request that does not ask for usage. The director
+// only calls this when requestHandler.requestStreamUsage is enabled.
+func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
+	m, ok := payload.(request.PayloadMap)
+	if !ok || request.MatchPathSuffix(requestPath, chatCompletionsAPI+"/render") ||
+		request.MatchPathSuffix(requestPath, completionsAPI+"/render") {
+		return payload, false
+	}
+	var apiType reqcommon.APIType
+	api := determineAPITypeFromPath(requestPath)
+	switch api {
+	case chatCompletionsAPI:
+		apiType = reqcommon.APITypeChatCompletions
+	case completionsAPI:
+		apiType = reqcommon.APITypeCompletions
+	default:
+		return payload, false
+	}
+	// A payload whose stream field cannot be read is not streamed, so there is
+	// no usage frame to ask for; the parse rejects the request itself.
+	stream, err := isStreamingRequest(api, m)
+	if err != nil {
+		return payload, false
+	}
+	injected, _ := reqcommon.InjectIncludeUsage(m, stream, apiType)
+	return m, injected
 }
 
 // RewritePriority removes any client-supplied priority from the
@@ -324,6 +367,10 @@ type responseOutputItem struct {
 	Type string `json:"type"`
 }
 
+type responseIncompleteDetails struct {
+	Reason string `json:"reason"`
+}
+
 // completionChoices holds the fields of a completions response that
 // ParsedResponse.Completion is built from.
 type completionChoices struct {
@@ -331,10 +378,8 @@ type completionChoices struct {
 	Choices []responseChoice `json:"choices"`
 }
 
-// stopReasonFromChoices aggregates response choices into one stop reason. A
-// tool call in any choice wins; otherwise a normal termination in any choice
-// yields turn_ended; otherwise unknown. Responses with mixed choices therefore
-// report the signal that matters most for join detection.
+// stopReasonFromChoices aggregates response choices with the shared precedence:
+// tool_call > turn_ended > unknown, independent of choice order.
 func stopReasonFromChoices(choices []responseChoice) fwkrh.StopReason {
 	result := fwkrh.StopReason("")
 	for _, choice := range choices {
@@ -342,55 +387,73 @@ func stopReasonFromChoices(choices []responseChoice) fwkrh.StopReason {
 		if reason == "" {
 			continue
 		}
-		switch parsers.NormalizeStopReason(reason) {
-		case fwkrh.StopReasonToolCall:
-			return fwkrh.StopReasonToolCall
-		case fwkrh.StopReasonTurnEnded:
-			result = fwkrh.StopReasonTurnEnded
-		default:
-			if result == "" {
-				result = fwkrh.StopReasonUnknown
-			}
-		}
+		result = fwkrh.MergeStopReason(result, parsers.NormalizeStopReason(reason), false)
 	}
 	return result
 }
 
+// isToolCallItemType reports whether an OpenAI Responses output item is a
+// client-run tool call the parent may wait on.
+func isToolCallItemType(itemType string) bool {
+	switch itemType {
+	case "function_call", "custom_tool_call", "local_shell_call", "computer_call", "shell_call", "apply_patch_call":
+		return true
+	default:
+		return false
+	}
+}
+
 // responsesStopReason maps a Responses API status and output list into the
-// shared stop-reason vocabulary. A function-call output item means the turn
-// stopped to call a tool; failed, cancelled, and incomplete responses are
-// unknown even when the output list contains a function call.
-func responsesStopReason(status string, output []responseOutputItem) fwkrh.StopReason {
+// shared stop-reason vocabulary. Failed, cancelled, and incomplete responses
+// are terminal and override any tool-call item.
+func responsesStopReason(status string, output []responseOutputItem, incomplete responseIncompleteDetails) (fwkrh.StopReason, bool) {
 	status = strings.ToLower(strings.TrimSpace(status))
 	switch status {
-	case "failed", "cancelled", "incomplete":
-		return fwkrh.StopReasonUnknown
+	case "failed", "cancelled":
+		return fwkrh.StopReasonUnknown, true
+	case "incomplete":
+		return incompleteStopReason(incomplete.Reason), true
 	}
 	for _, item := range output {
-		if item.Type == "function_call" {
-			return fwkrh.StopReasonToolCall
+		if isToolCallItemType(item.Type) {
+			return fwkrh.StopReasonToolCall, false
 		}
 	}
-	if status == "" {
-		return ""
+	switch status {
+	case "":
+		return "", false
+	case "completed":
+		return fwkrh.StopReasonTurnEnded, false
+	default:
+		return parsers.NormalizeStopReason(status), false
 	}
-	return parsers.NormalizeStopReason(status)
+}
+
+func incompleteStopReason(reason string) fwkrh.StopReason {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "max_output_tokens", "model_context_window_exceeded":
+		return fwkrh.StopReasonTurnEnded
+	default:
+		return fwkrh.StopReasonUnknown
+	}
 }
 
 // responsesEventStopReason maps a terminal Responses API stream event. Some
 // providers omit response.status, so the event type is the fallback.
-func responsesEventStopReason(eventType, status string, output []responseOutputItem) fwkrh.StopReason {
+func responsesEventStopReason(eventType, status string, output []responseOutputItem, incomplete responseIncompleteDetails) (fwkrh.StopReason, bool) {
 	switch eventType {
-	case "response.failed", "response.incomplete":
-		return fwkrh.StopReasonUnknown
+	case "response.failed":
+		return fwkrh.StopReasonUnknown, true
+	case "response.incomplete":
+		return incompleteStopReason(incomplete.Reason), true
 	}
-	if reason := responsesStopReason(status, output); reason != "" {
-		return reason
+	if reason, terminal := responsesStopReason(status, output, incomplete); reason != "" {
+		return reason, terminal
 	}
 	if eventType == "response.completed" {
-		return fwkrh.StopReasonTurnEnded
+		return fwkrh.StopReasonTurnEnded, false
 	}
-	return ""
+	return "", false
 }
 
 // completion returns the text of a completions response with exactly one choice
@@ -407,78 +470,117 @@ func (c *completionChoices) completion(bodyLen int) *fwkrh.Completion {
 }
 
 func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
-	// One pass collects the event count, usage, and stop reason. Usage keeps the
-	// last event because continuous-usage streams report cumulative totals, and
-	// the stop reason is the last terminal signal observed.
-	resp := &fwkrh.ParsedResponse{}
-	var usage *request.Usage
-	stopReason := fwkrh.StopReason("")
-	sawToolCall := false
-	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
-		content, ok := bytes.CutPrefix(line, []byte(reqcommon.SSEDataPrefix))
-		if !ok || isStreamTerminator(content) {
+	usage := extractUsageStreaming(chunk)
+	stopReason, terminalFailure := extractStopReasonStreaming(chunk)
+	return &fwkrh.ParsedResponse{
+		Usage:                     usage,
+		StreamedEvents:            countStreamEvents(chunk),
+		StopReason:                stopReason,
+		StopReasonTerminalFailure: terminalFailure,
+	}, nil
+}
+
+var (
+	finishReasonKey   = []byte(`"` + reqcommon.FieldFinishReason + `"`)
+	finishReasonNull  = []byte("null")
+	stopReasonMarkers = [][]byte{
+		[]byte(`"response.completed"`),
+		[]byte(`"response.incomplete"`),
+		[]byte(`"response.failed"`),
+		[]byte(`"function_call"`),
+		[]byte(`"custom_tool_call"`),
+		[]byte(`"local_shell_call"`),
+		[]byte(`"computer_call"`),
+		[]byte(`"shell_call"`),
+		[]byte(`"apply_patch_call"`),
+	}
+)
+
+// hasNonNullFinishReason scans for a finish_reason property whose value is not
+// null. Chat deltas carry "finish_reason":null on every chunk, so a presence
+// check is not enough to avoid decoding the per-token path.
+func hasNonNullFinishReason(payload []byte) bool {
+	rest := payload
+	for {
+		idx := bytes.Index(rest, finishReasonKey)
+		if idx < 0 {
+			return false
+		}
+		rest = trimLeadingJSONSpace(rest[idx+len(finishReasonKey):])
+		if len(rest) == 0 || rest[0] != ':' {
 			continue
 		}
-		resp.StreamedEvents++
+		rest = trimLeadingJSONSpace(rest[1:])
+		return !bytes.HasPrefix(rest, finishReasonNull)
+	}
+}
+
+func mightHaveStopReason(payload []byte) bool {
+	if hasNonNullFinishReason(payload) {
+		return true
+	}
+	for _, marker := range stopReasonMarkers {
+		if bytes.Contains(payload, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractStopReasonStreaming decodes only events that can carry a stop reason.
+func extractStopReasonStreaming(responseBytes []byte) (fwkrh.StopReason, bool) {
+	result := fwkrh.StopReason("")
+	terminalFailure := false
+	for line := range bytes.SplitSeq(responseBytes, []byte("\n")) {
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if !ok || reqcommon.SSEIsDone(payload) || !mightHaveStopReason(payload) {
+			continue
+		}
 		var streamResponse struct {
 			Type     string             `json:"type"`
 			Choices  []responseChoice   `json:"choices"`
 			Item     responseOutputItem `json:"item"`
-			Usage    json.RawMessage    `json:"usage"`
 			Response struct {
-				Usage  json.RawMessage      `json:"usage"`
-				Status string               `json:"status"`
-				Output []responseOutputItem `json:"output"`
+				Status            string                    `json:"status"`
+				Output            []responseOutputItem      `json:"output"`
+				IncompleteDetails responseIncompleteDetails `json:"incomplete_details"`
 			} `json:"response"`
 		}
-		if err := json.Unmarshal(content, &streamResponse); err != nil {
+		if err := json.Unmarshal(payload, &streamResponse); err != nil {
 			continue
 		}
-		if streamResponse.Item.Type == "function_call" {
-			sawToolCall = true
-			stopReason = fwkrh.StopReasonToolCall
+		if isToolCallItemType(streamResponse.Item.Type) {
+			result = fwkrh.MergeStopReason(result, fwkrh.StopReasonToolCall, false)
 		}
 		if candidate := stopReasonFromChoices(streamResponse.Choices); candidate != "" {
-			stopReason = candidate
+			result = fwkrh.MergeStopReason(result, candidate, false)
 		}
 		if isResponsesTerminalEvent(streamResponse.Type) {
-			candidate := responsesEventStopReason(streamResponse.Type, streamResponse.Response.Status, streamResponse.Response.Output)
-			if candidate == fwkrh.StopReasonTurnEnded && sawToolCall && streamResponse.Type == "response.completed" {
-				candidate = fwkrh.StopReasonToolCall
-			}
-			if candidate != "" {
-				stopReason = candidate
-			}
-		}
-		// Standard Chat Completions and vLLM report usage inline.
-		if len(streamResponse.Usage) > 0 {
-			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
-				if streamResponse.Type == "speech.audio.done" {
-					usage = extractRawUsage(streamResponse.Usage)
-				}
-			} else {
-				var parsed *request.Usage
-				if err := json.Unmarshal(streamResponse.Usage, &parsed); err == nil && parsed != nil {
-					usage = parsed
-				}
-			}
-		}
-		// Responses API reports final usage inside the terminal response object.
-		if len(streamResponse.Response.Usage) > 0 && isResponsesTerminalEvent(streamResponse.Type) {
-			if parsed := extractRawUsage(streamResponse.Response.Usage); parsed != nil {
-				usage = parsed
-			}
+			candidate, terminal := responsesEventStopReason(
+				streamResponse.Type,
+				streamResponse.Response.Status,
+				streamResponse.Response.Output,
+				streamResponse.Response.IncompleteDetails,
+			)
+			result = fwkrh.MergeStopReason(result, candidate, terminal)
+			terminalFailure = terminalFailure || terminal
 		}
 	}
-	resp.Usage = usage
-	resp.StopReason = stopReason
-	return resp, nil
+	return result, terminalFailure
 }
 
-// isStreamTerminator reports whether an SSE data payload is the [DONE] terminator, tolerating a
-// trailing \r left by CRLF line splitting.
-func isStreamTerminator(content []byte) bool {
-	return bytes.Equal(bytes.TrimSuffix(content, []byte("\r")), []byte(reqcommon.SSEDoneMarker))
+// countStreamEvents counts the SSE data events in a chunk, excluding the terminator. An event
+// split across two chunks is counted with the half that carries the prefix; a split inside the
+// prefix drops the event and a split inside the terminator counts it, both a one-event error.
+func countStreamEvents(chunk []byte) int {
+	count := 0
+	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if ok && !reqcommon.SSEIsDone(payload) {
+			count++
+		}
+	}
+	return count
 }
 
 func responseMediaType(headers map[string]string) string {
@@ -696,19 +798,22 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		return &request.InferenceRequestBody{ChatCompletions: &chatCompletions}, nil
 
 	case completionsAPI:
-		validationErr := errors.New("invalid completions request: must have prompt field")
+		// Prompt is decoded after UnmarshalEnvelope from exact-case bodyMap["prompt"]
+		// so encoding/json case-insensitive matching cannot let a case-variant key
+		// populate Prompt.TokenIDs when the engine reads exact-case "prompt".
 		var completions struct {
-			request.CompletionsRequest
-			// vLLM accepts prompt_embeds in place of prompt.
-			PromptEmbeds jsonPresent `json:"prompt_embeds"`
+			CacheSalt string          `json:"cache_salt,omitempty"`
+			Echo      json.RawMessage `json:"echo,omitempty"`
 		}
 		if err := json.Unmarshal(rawBody, &completions); err != nil {
-			return nil, requestBodyDecodeError(err, "completions", validationErr)
+			return nil, requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
-		if completions.Prompt.IsEmpty() && !bool(completions.PromptEmbeds) {
-			return nil, validationErr
-		}
-		return &request.InferenceRequestBody{Completions: &completions.CompletionsRequest}, nil
+		return &request.InferenceRequestBody{
+			Completions: &request.CompletionsRequest{
+				CacheSalt: completions.CacheSalt,
+				Echo:      completions.Echo,
+			},
+		}, nil
 
 	case embeddingsAPI:
 		validationErr := errors.New("invalid embeddings request: must have input field")
@@ -875,6 +980,14 @@ func parseImagesEditsRequest(body []byte, headers map[string]string) (*fwkrh.Par
 				return fmt.Errorf("invalid images edits num_inference_steps field: %w", err)
 			}
 			images.NumInferenceSteps = &steps
+		case "layers":
+			if layers, err := strconv.ParseInt(string(value), 10, 64); err == nil {
+				images.Layers = &layers
+			}
+		case "resolution":
+			if resolution, err := strconv.ParseInt(string(value), 10, 64); err == nil {
+				images.Resolution = &resolution
+			}
 		case "stream":
 			stream, err := parseFormBool(value)
 			if err != nil {
@@ -959,11 +1072,20 @@ func parseVideosRequest(body []byte, headers map[string]string) (*fwkrh.ParseRes
 	return &fwkrh.ParseResult{Body: extractedBody, SkipResponseProcessing: false}, nil
 }
 
-// jsonPresent records whether a field holds a non-null value without copying it.
-type jsonPresent bool
+var errInvalidCompletionsPrompt = errors.New("invalid completions request: must have prompt field")
 
-func (p *jsonPresent) UnmarshalJSON(data []byte) error {
-	*p = jsonPresent(!bytes.Equal(data, []byte("null")))
+// decodeCompletionsPrompt populates req.Prompt from the exact-case "prompt"
+// entry of bodyMap (kept raw by UnmarshalEnvelope) and verifies that either
+// prompt or vLLM's prompt_embeds is non-empty.
+func decodeCompletionsPrompt(req *request.CompletionsRequest, bodyMap request.PayloadMap) error {
+	if rawPrompt, ok := bodyMap[reqcommon.FieldPrompt].(json.RawMessage); ok {
+		if err := req.Prompt.UnmarshalJSON(rawPrompt); err != nil {
+			return requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
+		}
+	}
+	if req.Prompt.IsEmpty() && bodyMap["prompt_embeds"] == nil {
+		return errInvalidCompletionsPrompt
+	}
 	return nil
 }
 
@@ -1084,32 +1206,14 @@ func voiceField(raw json.RawMessage) (string, error) {
 	return s, nil
 }
 
-// toInt coerces a JSON-decoded number-ish value into an int. JSON numbers
-// land as float64 after json.Unmarshal into map[string]any; some
-// non-conforming providers emit strings. Anything else is ignored so that
-// usage extraction stays best-effort rather than panicking.
-func toInt(v any) int {
-	switch n := v.(type) {
-	case float64:
-		return int(n)
-	case json.Number:
-		i, _ := n.Int64()
-		return int(i)
-	case string:
-		if f, err := strconv.ParseFloat(n, 64); err == nil {
-			return int(f)
-		}
-	}
-	return 0
-}
-
 // extractResponse reads usage and completion text in one decode. A type
 // mismatch outside "usage" leaves Completion nil and does not fail usage.
 func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	var responseBody struct {
-		Usage  map[string]any       `json:"usage"`
-		Status string               `json:"status"`
-		Output []responseOutputItem `json:"output"`
+		Usage             map[string]any            `json:"usage"`
+		Status            string                    `json:"status"`
+		Output            []responseOutputItem      `json:"output"`
+		IncompleteDetails responseIncompleteDetails `json:"incomplete_details"`
 		completionChoices
 	}
 	var completion *fwkrh.Completion
@@ -1121,24 +1225,19 @@ func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	case !errors.As(err, &typeErr) || typeErr.Field == reqcommon.FieldUsage:
 		return nil, err
 	}
-	reason := fwkrh.StopReason("")
+	stopReason := fwkrh.StopReason("")
+	terminalFailure := false
 	if len(responseBody.Output) > 0 || responseBody.Status != "" {
-		reason = responsesStopReason(responseBody.Status, responseBody.Output)
+		stopReason, terminalFailure = responsesStopReason(responseBody.Status, responseBody.Output, responseBody.IncompleteDetails)
 	} else {
-		reason = stopReasonFromChoices(responseBody.Choices)
+		stopReason = stopReasonFromChoices(responseBody.Choices)
 	}
-	return &fwkrh.ParsedResponse{Usage: usageFromFields(responseBody.Usage), Completion: completion, StopReason: reason}, nil
-}
-
-func extractUsage(responseBytes []byte) (*request.Usage, error) {
-	var responseBody struct {
-		Usage map[string]any `json:"usage"`
-	}
-	err := json.Unmarshal(responseBytes, &responseBody)
-	if err != nil {
-		return nil, err
-	}
-	return usageFromFields(responseBody.Usage), nil
+	return &fwkrh.ParsedResponse{
+		Usage:                     usageFromFields(responseBody.Usage),
+		Completion:                completion,
+		StopReason:                stopReason,
+		StopReasonTerminalFailure: terminalFailure,
+	}, nil
 }
 
 // usageFromFields converts a decoded "usage" object, or returns nil when absent.
@@ -1152,7 +1251,7 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	// Chat/Completions APIs use prompt_tokens. Responses/Conversations APIs use input_tokens.
 	for _, inputTokens := range []string{reqcommon.FieldPromptTokens, reqcommon.FieldInputTokens} {
 		if v, ok := fields[inputTokens]; ok && v != nil {
-			usage.PromptTokens = toInt(v)
+			usage.PromptTokens, _ = usagecommon.Count(v)
 			break
 		}
 	}
@@ -1160,7 +1259,7 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	// Chat/Completions APIs use completion_tokens. Responses/Conversations APIs use output_tokens.
 	for _, outputTokens := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
 		if v, ok := fields[outputTokens]; ok && v != nil {
-			usage.CompletionTokens = toInt(v)
+			usage.CompletionTokens, _ = usagecommon.Count(v)
 			break
 		}
 	}
@@ -1169,8 +1268,9 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	for _, details := range []string{reqcommon.FieldPromptTokensDetails, reqcommon.FieldInputTokensDetails} {
 		if detailsMap, ok := fields[details].(map[string]any); ok {
 			if cachedTokens, ok := detailsMap[reqcommon.FieldCachedTokens]; ok {
+				cached, _ := usagecommon.Count(cachedTokens)
 				usage.PromptTokenDetails = &request.PromptTokenDetails{
-					CachedTokens: toInt(cachedTokens),
+					CachedTokens: cached,
 				}
 			}
 		}
@@ -1178,10 +1278,120 @@ func usageFromFields(fields map[string]any) *request.Usage {
 
 	// total_tokens field name is consistent across all API types.
 	if v, ok := fields[reqcommon.FieldTotalTokens]; ok && v != nil {
-		usage.TotalTokens = toInt(v)
+		usage.TotalTokens, _ = usagecommon.Count(v)
 	}
 
 	return &usage
+}
+
+var (
+	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
+	jsonNull = []byte("null")
+)
+
+// hasUsageObject reports whether payload contains a JSON "usage" property whose
+// value starts with '{'. Scanning for the quoted key checks every occurrence so
+// an earlier "usage":null cannot hide a usage object later on the same line.
+func hasUsageObject(payload []byte) bool {
+	rest := payload
+	for {
+		idx := bytes.Index(rest, usageKey)
+		if idx < 0 {
+			return false
+		}
+		rest = trimLeadingJSONSpace(rest[idx+len(usageKey):])
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = trimLeadingJSONSpace(rest[1:])
+		if len(rest) > 0 && rest[0] == '{' {
+			return true
+		}
+	}
+}
+
+func trimLeadingJSONSpace(b []byte) []byte {
+	i := 0
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return b[i:]
+		}
+	}
+	return nil
+}
+
+// Example message if "stream_options": {"include_usage": "true"} is included in the request:
+// data: {"id":"...","object":"text_completion","created":1739400043,"model":"small-segment-lora-0","choices":[],
+// "usage":{"prompt_tokens":7,"total_tokens":17,"completion_tokens":10}}
+//
+// data: [DONE]
+//
+// Noticed that vLLM returns two entries in one response.
+// We need to strip the `data:` prefix and next Data: [DONE] from the message to fetch response data.
+//
+// If include_usage is not included in the request, `data: [DONE]` is returned separately, which
+// indicates end of streaming.
+//
+// For ResponsesAPI streaming, usage is nested in the response object of the
+// terminal event, which is response.completed, response.incomplete (for example
+// max_output_tokens reached) or response.failed:
+//
+//	event: response.completed
+//	data: {"response":{"usage":{"input_tokens":31,..},...},"type":"response.completed"}
+//
+// It extracts usage from those three events and from "speech.audio.done".
+func extractUsageStreaming(responseBytes []byte) *request.Usage {
+	// Keep the last usage event: a stream with continuous usage stats reports cumulative usage
+	// on every chunk, so a later event in the same body supersedes an earlier one.
+	var result *request.Usage
+	lines := bytes.SplitSeq(responseBytes, []byte("\n"))
+	for line := range lines {
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if !ok {
+			continue
+		}
+		// Skip [DONE] and chunks that carry no usage object (such as "usage":null).
+		if reqcommon.SSEIsDone(payload) || !hasUsageObject(payload) {
+			continue
+		}
+		var streamResponse struct {
+			Usage    json.RawMessage `json:"usage"`
+			Response struct {
+				Usage json.RawMessage `json:"usage"` // Delay JSON decoding until we know we have usage data
+			} `json:"response"`
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(payload, &streamResponse); err != nil {
+			continue
+		}
+		// Standard ChatCompletion / vLLM usage format
+		if len(streamResponse.Usage) > 0 {
+			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
+				if streamResponse.Type == "speech.audio.done" {
+					if bytes.Equal(streamResponse.Usage, jsonNull) {
+						return nil
+					}
+					return extractRawUsage(streamResponse.Usage)
+				}
+				continue
+			}
+			if !bytes.Equal(streamResponse.Usage, jsonNull) {
+				if usage := extractRawUsage(streamResponse.Usage); usage != nil {
+					result = usage
+				}
+			}
+		}
+		// Responses API streaming format
+		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && isResponsesTerminalEvent(streamResponse.Type) {
+			if usage := extractRawUsage(streamResponse.Response.Usage); usage != nil {
+				result = usage
+			}
+		}
+	}
+	return result
 }
 
 // isResponsesTerminalEvent reports whether a Responses API stream event ends
@@ -1197,12 +1407,11 @@ func isResponsesTerminalEvent(eventType string) bool {
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {
-	jsonBytes, _ := json.Marshal(map[string]any{"usage": raw})
-	usage, err := extractUsage(jsonBytes)
-	if err != nil {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil
 	}
-	return usage
+	return usageFromFields(fields)
 }
 
 // parseFormBool parses a boolean form field with the values the model servers'

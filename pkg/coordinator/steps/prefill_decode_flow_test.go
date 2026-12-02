@@ -139,7 +139,7 @@ func TestKVTransferParams_FlowFromPrefillToDecode(t *testing.T) {
 		OriginalPath:       reqcommon.PathChatCompletions,
 		Model:              "llama-3",
 		Stream:             false,
-		TokenIDs:           []int{1, 32000, 32000, 32000, 2345},
+		TokenIDs:           []uint32{1, 32000, 32000, 32000, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
 			{Modality: reqcommon.ModalityImage, Hash: "hash-1", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
 		},
@@ -234,7 +234,7 @@ func TestOffloadingKVRequestID_FlowFromPrefillToDecode(t *testing.T) {
 		RequestID:    "test-offloading-flow",
 		OriginalPath: reqcommon.PathChatCompletions,
 		Model:        "llama-3",
-		TokenIDs:     []int{1, 2345},
+		TokenIDs:     []uint32{1, 2345},
 		Body: map[string]any{
 			"model":    "llama-3",
 			"messages": []any{map[string]any{"role": "user", "content": "hello"}},
@@ -415,7 +415,7 @@ func TestCachedTokens_FlowFromPrefillToDecode(t *testing.T) {
 // With nothing measured on the prefill side, the decode worker's own count is
 // the only one there is, and the client must see it rather than a fabricated
 // zero. A prefill response carrying no usage block at all is what the tokens-in
-// configuration produces: with use_openai_format false, prefill answers on
+// configuration produces: with worker_format tokens, prefill answers on
 // /inference/v1/generate while decode answers on the client's own route.
 func TestCachedTokens_KeepsTheWorkerCountWithoutAPrefillMeasurement(t *testing.T) {
 	const decodeCachedTokens = 500
