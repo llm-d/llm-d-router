@@ -504,9 +504,9 @@ pipeline:
     # decode worker first. If the EPP's gate does not require remote
     # prefill (the prompt is short, or little of it is uncached), the
     # worker serves the request aggregated, computing any missing prefill
-    # itself, and encode/prefill are skipped. Otherwise the probe is
-    # deferred with HTTP 412 and the pipeline continues through
-    # encode/prefill/decode as normal. Uncomment to enable.
+    # itself, and encode/prefill are skipped. Otherwise the router answers
+    # HTTP 204 and the pipeline continues through encode/prefill/decode as
+    # normal. Uncomment to enable.
     # -------------------------------------------------------------------
     # - type: conditional-decode
     #   params:

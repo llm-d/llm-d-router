@@ -186,14 +186,5 @@ func BuildErrResponse(err error, apiType reqcommon.APIType) (*extProcPb.Processi
 		grpcStatus = &extProcPb.GrpcStatus{Status: uint32(grpcCode)}
 	}
 
-	return &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_ImmediateResponse{
-			ImmediateResponse: &extProcPb.ImmediateResponse{
-				Status:     &envoyTypePb.HttpStatus{Code: httpCode},
-				Body:       body,
-				Headers:    &extProcPb.HeaderMutation{SetHeaders: setHeaders},
-				GrpcStatus: grpcStatus,
-			},
-		},
-	}, nil
+	return envoy.BuildImmediateResponse(httpCode, setHeaders, body, grpcStatus), nil
 }
