@@ -531,7 +531,7 @@ func TestHandleInference_BodyKeepsNestedKeyOrder(t *testing.T) {
 	var forwarded []byte
 	step := stubStep{name: "capture", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
 		var err error
-		forwarded, err = json.Marshal(rc.Body)
+		forwarded, err = reqcommon.MarshalRequestBody(rc.Body)
 		return err
 	}}
 	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
@@ -547,6 +547,33 @@ func TestHandleInference_BodyKeepsNestedKeyOrder(t *testing.T) {
 	if string(forwarded) != body {
 		t.Fatalf("forwarded body changed:\n got: %s\nwant: %s", forwarded, body)
 	}
+}
+
+func TestHandleInference_SanitizationPreservesUntouchedRawFields(t *testing.T) {
+	body := `{"kv_transfer_params":{"do_remote_prefill":true},` +
+		`"messages":[{"role":"user","content":"<b>a&b</b>"}],` +
+		`"model":"m","seed":9007199254740993,` +
+		`"tools":{"zebra":{},"apple":{}}}`
+	want := `{"messages":[{"role":"user","content":"<b>a&b</b>"}],` +
+		`"model":"m","seed":9007199254740993,` +
+		`"tools":{"zebra":{},"apple":{}}}`
+	var origBody []byte
+	var marshaled []byte
+	step := stubStep{name: "capture", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+		origBody = append([]byte(nil), rc.OriginalBody...)
+		var err error
+		marshaled, err = reqcommon.MarshalRequestBody(rc.Body)
+		return err
+	}}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.handleInference(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, want, string(origBody))
+	require.Equal(t, want, string(marshaled))
 }
 
 func TestDecodeRequestBody(t *testing.T) {
@@ -574,7 +601,7 @@ func TestDecodeRequestBody_PreservesLargeIntegers(t *testing.T) {
 	body := `{"model":"m","response_format":{"json_schema":{"schema":{"enum":[9007199254740993]}}},"seed":9007199254740993}`
 	parsed, err := decodeRequestBody([]byte(body))
 	require.NoError(t, err)
-	out, err := json.Marshal(parsed)
+	out, err := reqcommon.MarshalRequestBody(parsed)
 	require.NoError(t, err)
 	require.Equal(t, body, string(out))
 }
