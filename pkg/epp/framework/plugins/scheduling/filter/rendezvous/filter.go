@@ -288,7 +288,8 @@ type Filter struct {
 	guard     scheduling.Filter
 	maxAge    float64 // seconds; 0 = no staleness check
 	now       func() time.Time
-	// moved maps a spilled key to its cluster; nil when not remembered.
+	// moved maps a key to the cluster it spilled to, or to a Home entry once it went back home, so
+	// the return outranks a peer's older move. nil when not remembered.
 	moved *ttlcache.Cache[uint64, movedEntry]
 	ttl   time.Duration
 	// adoptedAt is when Filter last copied the peers' moved entries, in Unix nanoseconds.
