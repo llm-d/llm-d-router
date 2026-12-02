@@ -111,10 +111,14 @@ arbitrary queue wait, so the phase is restricted:
 - The request priority and tenant are bound before admission, so a producer in step 2 cannot
   declare `PriorityKey` or `TenantKey`; startup fails when it does.
 - Each producer's timeout is capped at 100ms, below the 400ms default, and lowers a longer budget
-  declared through `TimeoutAwareProducer`.
+  declared through `TimeoutAwareProducer`. Startup reports the producer and both values when it
+  does.
 
-A producer that is also a `RequestHeaderProcessor` is never moved into step 2: it publishes its
-attributes in step 1, ahead of the phase.
+A producer that is also a `RequestHeaderProcessor` belongs in step 1, where it already publishes
+ahead of the phase. The resolver never moves one into step 2, and startup fails for one whose
+configuration entry pins it there: the dependency graph places a `RequestHeaderProcessor` in step
+1 whatever its phase, so another step 1 plugin could otherwise consume a key the producer writes a
+phase later.
 
 For example, `disaggregatedset-rollout-screener` with `revisionGating.affinity.prefixCache` consumes
 `PrefixCacheMatchInfo`, so `approx-prefix-cache-producer` and the `token-producer` it consumes run in

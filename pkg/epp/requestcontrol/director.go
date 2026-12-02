@@ -71,16 +71,17 @@ import (
 const (
 	// dataProducerTimeout is the default per-producer execution timeout. A
 	// producer overrides it by implementing requesthandling.TimeoutAwareProducer.
-	dataProducerTimeout = 400 * time.Millisecond
-	// preAdmissionDataProducerTimeout caps the execution timeout of a producer
-	// in requesthandling.DataProducerPhasePreAdmission, lowering a longer budget
-	// the producer declares. The phase runs on traffic flow control has not shed
-	// and its timeout path does not join the producer's goroutine, so an
-	// overload burst would otherwise accumulate one abandoned goroutine per
-	// request for as long as the default budget.
-	preAdmissionDataProducerTimeout = 100 * time.Millisecond
-	responseBodyQueueCapacity       = 100
+	dataProducerTimeout       = 400 * time.Millisecond
+	responseBodyQueueCapacity = 100
 )
+
+// PreAdmissionDataProducerTimeout caps the execution timeout of a producer in
+// requesthandling.DataProducerPhasePreAdmission, lowering a longer budget the
+// producer declares. The phase runs on traffic flow control has not shed and
+// its timeout path does not join the producer's goroutine, so an overload
+// burst would otherwise accumulate one abandoned goroutine per request for as
+// long as the default budget.
+const PreAdmissionDataProducerTimeout = 100 * time.Millisecond
 
 // Datastore defines the interface required by the Director.
 type Datastore interface {
@@ -399,10 +400,15 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	missingKeys := map[string]struct{}{}
 	// Endpoints are located after admission, so the phase passes none.
 	if err := d.runDataProducers(ctx, fwkrh.PreAdmissionDataProducerExtensionPoint, d.requestControlPlugins.preAdmissionDataProducers,
-		reqCtx.SchedulingRequest, nil, missingKeys, preAdmissionDataProducerTimeout); err != nil {
+		reqCtx.SchedulingRequest, nil, missingKeys, PreAdmissionDataProducerTimeout); err != nil {
 		// Don't fail the request if DataProducer plugins fail.
 		logger.Error(err, "failed to prepare pre-admission data")
 	}
+	// A producer timeout detaches the scheduling headers, and admission reads
+	// reqCtx.Request.Headers for the request TTL. Re-point before Admit so the
+	// queue wait does not run with the two referring to different maps, one of
+	// them still held by an abandoned producer goroutine.
+	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
 
 	admitting = true
 	// Admit may block until flow control admits the request.

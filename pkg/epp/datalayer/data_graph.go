@@ -112,13 +112,22 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 var preAdmissionDeniedKeys = []plugin.DataKey{fwkrh.PriorityKey, fwkrh.TenantKey}
 
 // validatePreAdmissionProducers rejects a producer resolved into
-// DataProducerPhasePreAdmission that has not opted into the phase, or that
-// declares a key the phase cannot honor.
+// DataProducerPhasePreAdmission that has not opted into the phase, that also
+// processes request headers, or that declares a key the phase cannot honor.
 func validatePreAdmissionProducers(plugins []plugin.Plugin, phases map[string]fwkrh.DataProducerPhase) error {
 	for _, p := range plugins {
 		producer, ok := p.(fwkrh.DataProducer)
 		if !ok || phases[producer.TypedName().Name] != fwkrh.DataProducerPhasePreAdmission {
 			continue
+		}
+		// pluginToLayerExecutionOrder places a RequestHeaderProcessor in
+		// RequestHeaderLayer whatever its phase, so the DAG would let another
+		// RequestHeaderProcessor consume a key this one writes a phase later.
+		// ResolveDataProducerPhases never promotes such a producer here, which
+		// leaves an explicitly configured phase as the only way in.
+		if _, ok := producer.(fwkrh.RequestHeaderProcessor); ok {
+			return fmt.Errorf("%w: DataProducer %s; drop the %s phase from its configuration entry and publish the data from RequestHeader, which already runs before flow control",
+				ErrPreAdmissionHeaderProducer, producer.TypedName().String(), fwkrh.DataProducerPhasePreAdmission)
 		}
 		capable, ok := producer.(fwkrh.PreAdmissionCapable)
 		if !ok || !capable.SupportsPreAdmission() {

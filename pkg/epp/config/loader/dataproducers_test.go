@@ -132,6 +132,18 @@ func TestBuildDataProducerPhases(t *testing.T) {
 		"prefix":    fwkrh.DataProducerPhaseRequestHandling,
 	}, phases)
 
+	// An entry written before the phase field existed keeps its phase next to
+	// one that names a phase.
+	phases, err = buildDataProducerPhases([]configapiv1.DataProducerConfig{
+		{PluginRef: "tokenizer", Phase: string(fwkrh.DataProducerPhasePreAdmission)},
+		{PluginRef: "prefix"},
+	}, handle)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]fwkrh.DataProducerPhase{
+		"tokenizer": fwkrh.DataProducerPhasePreAdmission,
+		"prefix":    fwkrh.DataProducerPhaseRequestHandling,
+	}, phases)
+
 	// The Scheduling phase is the resolver's fallback, not a value the
 	// configuration may pin.
 	_, err = buildDataProducerPhases([]configapiv1.DataProducerConfig{

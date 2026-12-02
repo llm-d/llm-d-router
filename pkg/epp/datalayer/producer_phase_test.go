@@ -362,6 +362,21 @@ func TestValidatePreAdmissionProducers(t *testing.T) {
 		}
 	})
 
+	t.Run("a capable producer that also processes request headers is rejected", func(t *testing.T) {
+		// RequestHeaderProcessor keeps the producer in RequestHeaderLayer
+		// whatever its phase, so the DAG would model it a phase earlier than
+		// its Produce runs.
+		classifier := &mockCapableHeaderProducer{
+			mockHeaderDataProducer: mockHeaderDataProducer{
+				mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil}}},
+		}
+		_, err := ValidateAndOrderDataDependencies([]fwkplugin.Plugin{classifier},
+			WithDataProducerPhases(preAdmission))
+		require.ErrorIs(t, err, ErrPreAdmissionHeaderProducer)
+		assert.ErrorContains(t, err, "classifier/mock")
+		assert.ErrorContains(t, err, "publish the data from RequestHeader")
+	})
+
 	t.Run("a fairness policy consuming a Scheduling producer fails with a hint", func(t *testing.T) {
 		classifier := &mockPreAdmissionProducer{
 			mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil}}, true}
@@ -371,4 +386,75 @@ func TestValidatePreAdmissionProducers(t *testing.T) {
 		assert.ErrorContains(t, err, "producer classifier/mock needs to be executed before consumer")
 		assert.ErrorContains(t, err, "run the producer in the PreAdmission phase")
 	})
+}
+
+// mockCapableHeaderProducer opts into DataProducerPhasePreAdmission while also
+// processing request headers, the combination the phase cannot honor.
+type mockCapableHeaderProducer struct {
+	mockHeaderDataProducer
+}
+
+func (m *mockCapableHeaderProducer) SupportsPreAdmission() bool { return true }
+
+var (
+	_ fwkrh.PreAdmissionCapable    = &mockCapableHeaderProducer{}
+	_ fwkrh.RequestHeaderProcessor = &mockCapableHeaderProducer{}
+)
+
+// TestResolveDataProducerPhasesPreAdmissionTransitive verifies that promotion
+// into DataProducerPhasePreAdmission follows a producer chain of any length,
+// not only the producer a flow control plugin names.
+func TestResolveDataProducerPhasesPreAdmissionTransitive(t *testing.T) {
+	keys := []fwkplugin.DataKey{
+		fwkplugin.NewDataKey("tokens", "mock"),
+		fwkplugin.NewDataKey("prefix", "mock"),
+		fwkplugin.NewDataKey("class", "mock"),
+	}
+	capable := func(name string, produces fwkplugin.DataKey, consumes ...fwkplugin.DataKey) *mockPreAdmissionProducer {
+		deps := map[fwkplugin.DataKey]any{}
+		for _, key := range consumes {
+			deps[key] = nil
+		}
+		return &mockPreAdmissionProducer{
+			mockDataProducerP{name: name, produces: map[fwkplugin.DataKey]any{produces: nil}, consumes: deps}, true}
+	}
+	tokenizer := capable("tokenizer", keys[0])
+	prefix := capable("prefix", keys[1], keys[0])
+	classifier := capable("classifier", keys[2], keys[1])
+	fairness := &MockConsumerFairnessPolicy{
+		MockFairnessPolicy: fwkfcmocks.MockFairnessPolicy{TypedNameV: fwkplugin.TypedName{Name: "fairness", Type: "mock-fairness"}},
+		consumes:           map[fwkplugin.DataKey]any{keys[2]: nil},
+	}
+
+	plugins := []fwkplugin.Plugin{tokenizer, prefix, classifier, fairness}
+	phases := ResolveDataProducerPhases(plugins, nil)
+	assert.Equal(t, map[string]fwkrh.DataProducerPhase{
+		"tokenizer":  fwkrh.DataProducerPhasePreAdmission,
+		"prefix":     fwkrh.DataProducerPhasePreAdmission,
+		"classifier": fwkrh.DataProducerPhasePreAdmission,
+	}, phases)
+
+	// Producers of one phase still run in dependency order, not by name.
+	ordered, err := ValidateAndOrderDataDependencies(plugins, WithDataProducerPhases(phases))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"tokenizer/mock", "prefix/mock", "classifier/mock", "fairness/mock-fairness"}, ordered)
+}
+
+// TestValidatePreAdmissionProducerCycle verifies that a dependency cycle among
+// producers a flow control plugin reaches is still rejected at startup.
+func TestValidatePreAdmissionProducerCycle(t *testing.T) {
+	k1 := fwkplugin.NewDataKey("k1", "mock")
+	k2 := fwkplugin.NewDataKey("k2", "mock")
+	first := &mockPreAdmissionProducer{
+		mockDataProducerP{name: "first", produces: map[fwkplugin.DataKey]any{k1: nil},
+			consumes: map[fwkplugin.DataKey]any{k2: nil}}, true}
+	second := &mockPreAdmissionProducer{
+		mockDataProducerP{name: "second", produces: map[fwkplugin.DataKey]any{k2: nil},
+			consumes: map[fwkplugin.DataKey]any{k1: nil}}, true}
+	fairness := &MockConsumerFairnessPolicy{consumes: map[fwkplugin.DataKey]any{k1: nil}}
+
+	plugins := []fwkplugin.Plugin{first, second, fairness}
+	_, err := ValidateAndOrderDataDependencies(plugins,
+		WithDataProducerPhases(ResolveDataProducerPhases(plugins, nil)))
+	assert.ErrorContains(t, err, "cycle detected")
 }

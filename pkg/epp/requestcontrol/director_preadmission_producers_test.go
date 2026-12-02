@@ -167,7 +167,7 @@ func TestDirector_ReleasesPreAdmissionProducerStateOnFlowControlRejection(t *tes
 // lowers a longer budget a producer declares, while the same producer keeps it
 // in the request handling phase.
 func TestDirector_PreAdmissionProducerTimeoutIsCapped(t *testing.T) {
-	declared := 10 * preAdmissionDataProducerTimeout
+	declared := 10 * PreAdmissionDataProducerTimeout
 	preAdmission := &deadlineProducer{name: "capped", produces: fwkplugin.NewDataKey("capped", "deadline"), timeout: declared}
 	requestHandling := &deadlineProducer{name: "uncapped", produces: fwkplugin.NewDataKey("uncapped", "deadline"), timeout: declared}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{preAdmission, requestHandling})
@@ -185,8 +185,8 @@ func TestDirector_PreAdmissionProducerTimeoutIsCapped(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Positive(t, preAdmission.remaining)
-	assert.LessOrEqual(t, preAdmission.remaining, preAdmissionDataProducerTimeout)
-	assert.Greater(t, requestHandling.remaining, preAdmissionDataProducerTimeout)
+	assert.LessOrEqual(t, preAdmission.remaining, PreAdmissionDataProducerTimeout)
+	assert.Greater(t, requestHandling.remaining, PreAdmissionDataProducerTimeout)
 }
 
 // TestConfigApplyDataProducerPhasesPreAdmission verifies that a producer
@@ -202,4 +202,133 @@ func TestConfigApplyDataProducerPhasesPreAdmission(t *testing.T) {
 	assert.Equal(t, []fwkrh.DataProducer{a}, config.preAdmissionDataProducers)
 	assert.Equal(t, []fwkrh.DataProducer{b}, config.requestHandlingDataProducers)
 	assert.Equal(t, []fwkrh.DataProducer{c}, config.dataProducerPlugins)
+}
+
+// admissionObserver reads the request as flow control sees it: the attribute a
+// PreAdmission producer published, and whether the forwarding headers still
+// name the map the scheduling request carries.
+type admissionObserver struct {
+	class          string
+	classPublished bool
+	headersJoined  bool
+	err            error
+}
+
+func (c *admissionObserver) Admit(_ context.Context, reqCtx *handlers.RequestContext, _ int) error {
+	c.class, c.classPublished = fwksched.ReadRequestAttribute[string](reqCtx.SchedulingRequest, preAdmissionClassKey)
+	// Writing through one reference and reading through the other proves the
+	// two name one map, which a producer timeout would otherwise have split.
+	reqCtx.SchedulingRequest.Headers[admissionProbeHeader] = "set"
+	_, c.headersJoined = reqCtx.Request.Headers[admissionProbeHeader]
+	return c.err
+}
+
+var (
+	preAdmissionClassKey = fwkplugin.NewDataKey("class", "classifier")
+	admissionProbeHeader = "x-admission-probe"
+)
+
+// classifyingProducer publishes a request attribute, after an optional delay
+// that outlasts the pre-admission budget.
+type classifyingProducer struct {
+	name  string
+	value string
+	delay time.Duration
+}
+
+func (p *classifyingProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "classifier", Name: p.name}
+}
+
+func (p *classifyingProducer) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{preAdmissionClassKey: ""}
+}
+
+func (p *classifyingProducer) SupportsPreAdmission() bool { return true }
+
+func (p *classifyingProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) error {
+	if p.delay > 0 {
+		select {
+		case <-time.After(p.delay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	request.PutAttribute(preAdmissionClassKey, p.value)
+	return nil
+}
+
+var _ fwkrh.PreAdmissionCapable = &classifyingProducer{}
+
+// TestDirector_PreAdmissionDataIsVisibleToAdmission verifies the contract the
+// phase exists for: an attribute a PreAdmission producer publishes is readable
+// on the request flow control admits.
+func TestDirector_PreAdmissionDataIsVisibleToAdmission(t *testing.T) {
+	producer := &classifyingProducer{name: "classifier", value: "interactive"}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
+
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	observer := &admissionObserver{}
+	dir.admissionController = observer
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithPreAdmissionDataProducers(producer)
+
+	reqCtx, request := requestHandlingTestRequest(t, "pre-admission-visible")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+	_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+
+	require.True(t, observer.classPublished, "flow control must see the attribute the phase published")
+	assert.Equal(t, "interactive", observer.class)
+	assert.True(t, observer.headersJoined, "the forwarding headers must name the scheduling request's map")
+}
+
+// TestDirector_PreAdmissionTimeoutKeepsHeadersJoined verifies that the header
+// clone a timed out producer leaves behind is adopted before admission, which
+// reads the forwarding headers for the request TTL.
+func TestDirector_PreAdmissionTimeoutKeepsHeadersJoined(t *testing.T) {
+	producer := &classifyingProducer{name: "slow", value: "interactive", delay: 2 * PreAdmissionDataProducerTimeout}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
+
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	observer := &admissionObserver{}
+	dir.admissionController = observer
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithPreAdmissionDataProducers(producer)
+
+	reqCtx, request := requestHandlingTestRequest(t, "pre-admission-timeout-headers")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+	_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err, "a timed out producer must not fail the request")
+
+	assert.False(t, observer.classPublished, "the producer did not finish within the capped budget")
+	assert.True(t, observer.headersJoined, "admission must not read a map the abandoned producer still holds")
+}
+
+// TestDirector_PreAdmissionProducerSkippedOnCancelledContext verifies that a
+// request already cancelled when the phase starts runs no producer.
+func TestDirector_PreAdmissionProducerSkippedOnCancelledContext(t *testing.T) {
+	recorder := &phaseRecorder{}
+	producer := &recordingProducer{name: "class", recorder: recorder, produces: fwkplugin.NewDataKey("class", "recording")}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
+
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithPreAdmissionDataProducers(producer)
+
+	reqCtx, request := requestHandlingTestRequest(t, "pre-admission-cancelled")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	// The request's outcome is the mocked scheduler's; the phase's contract is
+	// that it starts nothing.
+	_, _ = dir.HandleRequest(cancelled, reqCtx, parseResult.Body)
+
+	assert.Empty(t, recorder.order, "no producer starts once the request is done")
 }
