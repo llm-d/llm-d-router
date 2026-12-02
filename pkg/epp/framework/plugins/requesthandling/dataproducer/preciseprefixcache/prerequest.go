@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -386,14 +387,14 @@ func responseStatusFailed(headers map[string]string) bool {
 	if len(headers) == 0 {
 		return false
 	}
-	if grpcStatus := headers[grpcframe.HeaderStatus]; grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
+	if grpcStatus := strings.TrimSpace(headers[grpcframe.HeaderStatus]); grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
 		return true
 	}
 	status := headers[reqcommon.PseudoHeaderStatus]
 	if status == "" {
 		status = headers[reqcommon.HeaderStatus]
 	}
-	code, err := strconv.Atoi(status)
+	code, err := strconv.Atoi(strings.TrimSpace(status))
 	return err == nil && code >= 400
 }
 

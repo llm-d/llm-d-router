@@ -98,13 +98,14 @@ func (s *SpeculativeIndex) AddForRequest(requestID string, keys []kvblock.BlockH
 		return
 	}
 
+	copied := append([]kvblock.BlockHash(nil), keys...)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.addLocked(keys, pod)
 	if s.reqCurrent == nil {
 		s.reqCurrent = make(map[string][]speculativeRequest)
 	}
-	copied := append([]kvblock.BlockHash(nil), keys...)
 	s.reqCurrent[requestID] = append(s.reqCurrent[requestID], speculativeRequest{
 		pod:  pod,
 		keys: copied,
@@ -138,6 +139,14 @@ func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string) {
 // is idempotent and safe for unknown or already-expired requestIDs.
 func (s *SpeculativeIndex) Release(requestID string) {
 	if requestID == "" {
+		return
+	}
+
+	s.mu.RLock()
+	_, inCurrent := s.reqCurrent[requestID]
+	_, inPrevious := s.reqPrevious[requestID]
+	s.mu.RUnlock()
+	if !inCurrent && !inPrevious {
 		return
 	}
 

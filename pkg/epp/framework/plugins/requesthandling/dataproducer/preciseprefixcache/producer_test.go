@@ -1794,6 +1794,14 @@ func TestPluginFactory_SpeculativeLifecycleReleaseResponseBodyProcessor(t *testi
 			assert.True(t, isAbandoned)
 			_, isDumper := result.(plugin.StateDumper)
 			assert.True(t, isDumper)
+			_, isExtractor := result.(fwkdl.EndpointExtractor)
+			assert.True(t, isExtractor)
+			_, isRegistrant := result.(fwkdl.Registrant)
+			assert.True(t, isRegistrant)
+			_, isProducerPlugin := result.(plugin.ProducerPlugin)
+			assert.True(t, isProducerPlugin)
+			_, isConsumerPlugin := result.(plugin.ConsumerPlugin)
+			assert.True(t, isConsumerPlugin)
 		})
 	}
 }

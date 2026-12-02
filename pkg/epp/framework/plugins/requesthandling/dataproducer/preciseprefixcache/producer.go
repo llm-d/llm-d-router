@@ -217,7 +217,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 // the producer name on PrefixCacheMatchInfoDataKey, which downstream
 // consumers must match (see prefix-cache-scorer's prefixMatchInfoProducerName).
 // The kvcache indexer, KV-events pool, and any local ZMQ subscriber start
-// in background goroutines bound to ctx.
+// in background goroutines bound to ctx. Callers that want the conditional
+// ResponseBodyProcessor hook for SpeculativeLifecycleRelease should construct
+// the plugin via PluginFactory.
 func New(ctx context.Context, name string, config PluginConfig) (*Producer, error) {
 	if config.TokenProcessorConfig == nil {
 		config.TokenProcessorConfig = kvblock.DefaultTokenProcessorConfig()

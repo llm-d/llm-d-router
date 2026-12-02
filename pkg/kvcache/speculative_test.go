@@ -536,3 +536,37 @@ func TestSpeculativeIndexRelease_MultiPodAndUntrackedCoexistence(t *testing.T) {
 	// Untracked Add on hintPodA key[0] survives; hintPodB is completely withdrawn.
 	assert.Equal(t, map[string]int{hintPodA: 1}, s.Match(keys, nil))
 }
+
+func TestSpeculativeIndexRelease_ConcurrentAddReleaseMatchRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		s := kvcache.NewSpeculativeIndex(50 * time.Millisecond)
+		go s.Run(ctx)
+
+		keys := []kvblock.BlockHash{1, 2, 3, 4}
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := range 20 {
+					reqID := fmt.Sprintf("req-%d-%d", id, i)
+					s.AddForRequest(reqID, keys, hintPodA)
+					_ = s.Match(keys, nil)
+					if i%2 == 0 {
+						s.Release(reqID)
+					} else {
+						s.Release("unknown-req")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+}
