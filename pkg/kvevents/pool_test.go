@@ -110,8 +110,14 @@ func TestNewPoolRejectsNonLocalGlobalSocket(t *testing.T) {
 
 type recordingIndex struct {
 	kvblock.Index
-	getRequestKeyCalls int
-	evictCalls         int
+	getRequestKeyCalls  int
+	getRequestKeysCalls int
+	evictCalls          int
+}
+
+func (i *recordingIndex) GetRequestKeys(ctx context.Context, engineKeys []kvblock.BlockHash) ([][]kvblock.BlockHash, error) {
+	i.getRequestKeysCalls++
+	return i.Index.GetRequestKeys(ctx, engineKeys)
 }
 
 func (i *recordingIndex) GetRequestKey(ctx context.Context, engineKey kvblock.BlockHash) (kvblock.BlockHash, error) {
@@ -2418,6 +2424,145 @@ func TestBlockStoredEvent_TierStoreForUnmappedKeysIndexesTokens(t *testing.T) {
 	for i, key := range requestKeys {
 		require.Len(t, result[key], 1, "block %d not indexed", i)
 		assert.Equal(t, "cpu", result[key][0].DeviceTier)
+	}
+}
+
+// TestBlockStoredEvent_TierStoreForPartlyMappedKeysIndexesTokens checks that a
+// CPU store reaching past the blocks the index maps is indexed from its tokens,
+// so the blocks the index has not seen gain an entry.
+func TestBlockStoredEvent_TierStoreForPartlyMappedKeysIndexesTokens(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(128)
+	engineKeys := makeEngineKeys(2, 820)
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys[:1], Tokens: tokens[:64], DeviceTier: "GPU"},
+		&BlockStoredEvent{BlockHashes: engineKeys, Tokens: tokens, DeviceTier: "CPU"},
+	}}, "pod-a", "test-model")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	assert.Len(t, result[requestKeys[0]], 2, "mapped block: want a gpu and a cpu entry")
+	require.Len(t, result[requestKeys[1]], 1, "unmapped block not indexed")
+	assert.Equal(t, "cpu", result[requestKeys[1]][0].DeviceTier)
+}
+
+// TestBlockStoredEvent_TierStoreResolvesEngineKeysInOneLookup checks that a CPU
+// store of mapped blocks resolves all of its engine keys in one index call.
+func TestBlockStoredEvent_TierStoreResolvesEngineKeysInOneLookup(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	recording := &recordingIndex{Index: idx}
+	pool.index = recording
+	tokens := makeTokens(256)
+	engineKeys := makeEngineKeys(4, 850)
+
+	for _, tier := range []string{"GPU", "CPU"} {
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: engineKeys,
+			Tokens:      tokens,
+			BlockSize:   64,
+			DeviceTier:  tier,
+		}}}, "pod-a", "test-model")
+	}
+
+	assert.Equal(t, 1, recording.getRequestKeysCalls)
+	assert.Zero(t, recording.getRequestKeyCalls)
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		assert.Len(t, result[key], 2, "block %d: want a gpu and a cpu entry", i)
+	}
+}
+
+// TestBlockStoredEvent_TierStoreNeedsWholeCanonicalBlocks stores two canonical
+// blocks of one image on the GPU tier, then replays CPU stores of some of their
+// engine blocks without extra keys. A canonical block gains a CPU entry only
+// from one event that holds all of its tokens, and no CPU store indexes an
+// image-less key.
+func TestBlockStoredEvent_TierStoreNeedsWholeCanonicalBlocks(t *testing.T) {
+	const canonicalBlockSize = 64
+	tests := []struct {
+		name            string
+		engineBlockSize int
+		// gpuBlocks is the number of engine blocks the GPU store holds.
+		gpuBlocks int
+		// cpuStores holds one [first, end) engine block range per CPU event.
+		cpuStores [][2]int
+		// wantCPU lists the canonical blocks that end with a CPU entry.
+		wantCPU []int
+	}{
+		{name: "single_boundary_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{3, 4}}},
+		{name: "one_event_per_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}}},
+		{name: "run_across_a_boundary", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{2, 6}}},
+		{name: "whole_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 4}}, wantCPU: []int{0}},
+		{name: "trailing_partial_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 6}}, wantCPU: []int{0}},
+		{name: "trailing_unmapped_blocks", engineBlockSize: 16, gpuBlocks: 6, cpuStores: [][2]int{{0, 6}}, wantCPU: []int{0}},
+		{name: "leading_partial_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{2, 8}}, wantCPU: []int{1}},
+		{name: "second_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{4, 8}}, wantCPU: []int{1}},
+		{name: "two_canonical_blocks", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 8}}, wantCPU: []int{0, 1}},
+		{name: "engine_block_of_two_canonical_blocks", engineBlockSize: 128, gpuBlocks: 1, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0, 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			pool, idx, tp := newTestPool(t, canonicalBlockSize)
+			tokens := makeTokens(2 * canonicalBlockSize)
+			hashes := makeEngineKeys(len(tokens)/tt.engineBlockSize, 900)
+			extraKeys := make([][]any, len(hashes))
+			for i := range extraKeys {
+				extraKeys[i] = []any{"img-1"}
+			}
+
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes: hashes[:tt.gpuBlocks],
+				Tokens:      tokens[:tt.gpuBlocks*tt.engineBlockSize],
+				BlockSize:   tt.engineBlockSize,
+				ExtraKeys:   extraKeys[:tt.gpuBlocks],
+				DeviceTier:  "GPU",
+			}}}, "pod-a", "test-model")
+			for _, blocks := range tt.cpuStores {
+				var parent uint64
+				if blocks[0] > 0 {
+					parent = hashes[blocks[0]-1]
+				}
+				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+					BlockHashes: hashes[blocks[0]:blocks[1]],
+					Tokens:      tokens[blocks[0]*tt.engineBlockSize : blocks[1]*tt.engineBlockSize],
+					ParentHash:  parent,
+					BlockSize:   tt.engineBlockSize,
+					DeviceTier:  "CPU",
+				}}}, "pod-a", "test-model")
+			}
+
+			image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
+			requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model",
+				[]*kvblock.BlockExtraFeatures{image, image})
+			require.NoError(t, err)
+			require.Len(t, requestKeys, 2)
+			result, err := idx.Lookup(ctx, requestKeys, nil)
+			require.NoError(t, err)
+			for i, key := range requestKeys {
+				tiers := map[string]bool{}
+				for _, e := range result[key] {
+					tiers[e.DeviceTier] = true
+				}
+				wantGPU := (i+1)*canonicalBlockSize <= tt.gpuBlocks*tt.engineBlockSize
+				require.Equal(t, wantGPU, tiers["gpu"], "canonical block %d gpu entry", i)
+				assert.Equal(t, slices.Contains(tt.wantCPU, i), tiers["cpu"], "canonical block %d cpu entry", i)
+			}
+
+			imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+			require.NoError(t, err)
+			result, err = idx.Lookup(ctx, imageless[:1], nil)
+			require.NoError(t, err)
+			assert.Empty(t, result[imageless[0]], "a CPU store indexed an image-less key")
+		})
 	}
 }
 

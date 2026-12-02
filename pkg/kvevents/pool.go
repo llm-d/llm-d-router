@@ -806,22 +806,32 @@ func (p *Pool) handleDeviceTierUpdate(
 	return true
 }
 
-// mappedRequestKeys returns the distinct request keys of engineKeys, or nil
-// unless every engine key resolves to one.
-func (p *Pool) mappedRequestKeys(ctx context.Context, engineKeys []kvblock.BlockHash) []kvblock.BlockHash {
-	seen := make(map[kvblock.BlockHash]struct{}, len(engineKeys))
-	requestKeys := make([]kvblock.BlockHash, 0, len(engineKeys))
-	for _, ek := range engineKeys {
-		rk, err := p.index.GetRequestKey(ctx, ek)
-		if err != nil {
-			return nil
-		}
-		if _, ok := seen[rk]; !ok {
-			seen[rk] = struct{}{}
-			requestKeys = append(requestKeys, rk)
+// mappedRequestKeys returns the request keys the index maps engineKeys to, for
+// the canonical blocks ev holds every token of. An engine block smaller than
+// the canonical block holds part of one, and its request key counts only when
+// ev carries the rest of that block. The result is nil unless those keys
+// account for every whole canonical block in ev's tokens.
+func (p *Pool) mappedRequestKeys(
+	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
+) []kvblock.BlockHash {
+	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
+	if err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
+		return nil
+	}
+	size := engineBlockSize(ev)
+	held := make(map[kvblock.BlockHash]int, len(engineKeys))
+	var requestKeys []kvblock.BlockHash
+	for _, rks := range groups {
+		for _, rk := range rks {
+			before := held[rk]
+			held[rk] = before + size/len(rks)
+			if before < canonicalBlockSize && held[rk] >= canonicalBlockSize {
+				requestKeys = append(requestKeys, rk)
+			}
 		}
 	}
-	if len(requestKeys) == 0 {
+	if len(requestKeys) == 0 || len(requestKeys) != len(ev.Tokens)/canonicalBlockSize {
 		return nil
 	}
 	return requestKeys
@@ -943,9 +953,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// A store from another tier for blocks the index already maps adds
 			// residency to their request keys. Its tokens can arrive without the
 			// extra keys of the first store, and recomputing would remap the blocks.
-			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
-				engineBlockSize(ev) <= format.BlockSize {
-				if requestKeys := p.mappedRequestKeys(ctx, engineKeys); requestKeys != nil {
+			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 {
+				if requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize); requestKeys != nil {
 					if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
 						debugLogger.Error(err, "Failed to add device-tier store to index",
 							"podIdentifier", podIdentifier, "deviceTier", deviceTier)
