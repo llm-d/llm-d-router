@@ -112,6 +112,12 @@ enabled and a request carries both, has a cap that defaults to 1000 distinct val
 apply over the lifetime of the process. Once a cap is reached, new values are reported as `other`.
 A value longer than 256 bytes, or one that is not valid UTF-8, is always reported as `other`.
 `default-flow`, the ID given to requests that have none, keeps its own label unless the limit is 0.
+So does each fairness ID named in the `flowWeights` table of a configured
+`weighted-fair-share-fairness-policy`, except a key named `other` and a key the rule above always
+reports as `other` (longer than 256 bytes or not valid UTF-8). These IDs do not count against
+the cap: each one adds a label value on top of it. The table is matched on the whole fairness ID,
+so a tenant key does not cover composed `<tenant>/<session>` IDs. At startup the EPP logs the
+limit and the number of pinned IDs (`pinnedFairnessIDs`).
 These bounds apply whether or not the `flowControl` feature gate is enabled. When Flow Control is
 enabled, its series for a `fairness_id` are removed when the corresponding flow is garbage collected.
 Composed IDs make the label session-granular for tenant-stamped traffic, so a pool that enables
@@ -139,6 +145,7 @@ lifecycle handled by the router.
 | `llm_d_epp_request_ttft_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `streaming` | Time to first token. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_streaming_tpot_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Time per output token for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_streaming_itl_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Inter-token latency for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
+| `llm_d_epp_body_fields_sanitized_total` | Counter | `component`, `route`, `action` | External text requests where EPP stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. |
 
 Requests answered locally by a responder, such as `GET /v1/models`, are not counted in
 `llm_d_epp_request_total` or `llm_d_epp_request_size_bytes`. A responder error is counted in
@@ -177,10 +184,15 @@ gauge releases each request when it completes or its ext_proc stream closes.
 vLLM includes `usage` in a chat completions or completions stream only when the request sets
 `stream_options.include_usage` or the server runs with `--enable-force-include-usage`. A stream
 without it adds no observation to these metrics, but `llm_d_epp_request_total` and
-`llm_d_epp_request_ttft_seconds` still count it. Run vLLM with `--enable-force-include-usage`
-when these metrics must cover every stream. Clients then receive `usage` in every chat
-completions and completions stream, including a final chunk with an empty `choices` list.
-Messages and Responses streams carry `usage` without either setting.
+`llm_d_epp_request_ttft_seconds` still count it. To cover every stream, set
+`requestHandler.requestStreamUsage: true` in the EndpointPickerConfig. The EPP then adds
+`stream_options.include_usage` to a stream that does not ask for usage and removes the final chunk
+with an empty `choices` list from the response. vLLM sends `system_fingerprint` on that chunk
+instead of the last content chunk when `include_usage` is set, so the client receives the stream
+without `system_fingerprint`. A stream that sets only `stream_options.continuous_usage_stats` is
+forwarded unchanged. Running vLLM with `--enable-force-include-usage` also covers every stream, but
+clients then receive `usage` in every chat completions and completions stream, including that final
+chunk. Messages and Responses streams carry `usage` without either setting.
 
 Per-surface p95 latency uses the histogram buckets:
 
@@ -386,6 +398,14 @@ Forwarded observations confirm successful ext-proc sends to Envoy; application r
 preservation of tool calls remain unverified. These attributes contain no response bodies,
 tool names, or tool arguments, and do not measure model-server tool-parser quality.
 
+### Baggage trace attributes
+
+`--trace-baggage-keys` takes a comma-separated list of W3C Baggage keys. EPP records each listed
+key found in the request's `baggage` header as an attribute on the request span, named after the
+key. The list is empty by default, which records none. Values longer than 256 bytes are cut to
+that length. An attribute EPP sets itself keeps its value when a baggage key has the same name.
+Baggage is set by the client, so list only keys that are safe to export to the tracing backend.
+
 ### Inference pool
 
 These metrics are owned by EPP pool aggregation. They summarize model-server endpoint metrics for
@@ -472,6 +492,14 @@ decisions.
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
+### Configuration reload
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_config_reload_total` | Counter | `result` | Reload activity by result. Values are `success`, `invalid`, `unsupported`, `read_error`, and `watch_error`. |
+| `llm_d_epp_config_active_generation` | Gauge | None | Active scheduler generation. Starts at 1 when file watching is enabled and increases on each successful reload. |
+| `llm_d_epp_config_last_reload_success_timestamp_seconds` | Gauge | None | Unix timestamp of the last successful reload. Starts at 0. |
+
 ### Data layer
 
 These metrics are owned by the EPP data-layer runtime. `source_type` is the data-source plugin
@@ -513,14 +541,15 @@ increment that `rate()` and `increase()` can see, not a series that first appear
 ### Cross-replica state sync
 
 These metrics are emitted only when a cross-replica syncer is configured and at least one
-plugin shares state through it. They describe what this replica publishes to its peers.
-`state_key` is the key a plugin shares state under (for example the in-flight load of one
-`inflight-load-producer` instance); no endpoint or pod labels are emitted.
+plugin or flow control shares state through it. They describe what this replica publishes to its peers.
+`state_key` is the key the state is shared under: for a plugin, for example, the in-flight load of one
+`inflight-load-producer` instance; for flow control, `flowcontrol-priorityband-demand:<namespace>/<name>`,
+whose values are the queued work of each priority band. No endpoint, band, or pod labels are emitted.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_cross_replica_publishes_total` | Counter | `state_key`, `outcome` | Endpoint values handed to the syncer, by outcome. `outcome` is `success`, `error` (the syncer refused the write), or `timeout` (the publish deadline expired, including endpoints left unattempted). One publish cycle adds one count per attempted endpoint and state key; an endpoint removed during the cycle is not attempted. |
-| `llm_d_epp_cross_replica_last_publish_timestamp_seconds` | Gauge | `state_key` | Unix time of the last clean publish cycle: at least one endpoint published and none failed. A cycle with any failure leaves it unchanged. Absent until the first clean cycle. |
+| `llm_d_epp_cross_replica_publishes_total` | Counter | `state_key`, `outcome` | Values handed to the syncer, by outcome. `outcome` is `success`, `error` (the syncer refused the write), or `timeout` (the publish deadline expired, including endpoints left unattempted). One publish cycle adds one count per attempted endpoint, or per priority band for the flow control key; an endpoint removed during the cycle is not attempted. |
+| `llm_d_epp_cross_replica_last_publish_timestamp_seconds` | Gauge | `state_key` | Unix time of the last clean publish cycle: at least one value published and none failed. A cycle with any failure leaves it unchanged. Absent until the first clean cycle. |
 | `llm_d_epp_cross_replica_publish_cycle_duration_seconds` | Histogram | none | Wall-clock time of one publish cycle over every registered endpoint. Buckets run from 0.5 ms to 2.5 s. |
 
 The publish failure log is rate limited to one line every 30 seconds, so during a syncer outage
@@ -557,7 +586,8 @@ on the syncer and is not reported.
 
 These metrics belong to `endpoint-health-filter`. They are registered when the filter is configured
 and updated when the filter observes a change in an endpoint's health. The `reason` label is
-`poll` for failing metric polls and `response` for consecutive failed responses.
+`poll` for failing metric polls, `response` for consecutive failed responses, and `stall` for an
+endpoint that returned no response body bytes while requests waited on it.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
@@ -565,6 +595,25 @@ and updated when the filter observes a change in an endpoint's health. The `reas
 | `llm_d_epp_endpoint_health_ejections_total` | Counter | `plugin_name`, `reason` | Endpoints marked unhealthy. |
 | `llm_d_epp_endpoint_health_readmissions_total` | Counter | `plugin_name`, `reason` | Unhealthy marks cleared. An endpoint is readmitted once no reason marks it. |
 | `llm_d_epp_endpoint_health_fail_open_total` | Counter | `plugin_name` | Scheduling cycles in which every candidate was unhealthy and all were kept. Alert on a non-zero rate. |
+
+### Models responder
+
+These metrics belong to `models-responder`. They are registered when the plugin is configured and
+updated once per inference request it screens.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_models_responder_screen_decisions_total` | Counter | `plugin_name`, `model_name`, `outcome` | Requests screened, by target model and by which endpoints were kept. The outcomes are described in the [plugin README](../pkg/epp/framework/plugins/requesthandling/responder/models/README.md#metrics). |
+
+### Multi-cluster rendezvous
+
+These metrics belong to `multicluster-rendezvous-filter`. They are registered when the plugin is configured on a
+multi-cluster hub and updated once per request it routes; `cluster` is the cluster endpoint's name.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_multicluster_rendezvous_decisions_total` | Counter | `plugin_name`, `cluster`, `decision` | Requests routed, by decision: `home` (hashed cluster), `pin` (tenant's pinned cluster), `kept` (stays on its spill cluster), `spill` (home full or down, the scorers picked this cluster), `failover` (home down or without ready pods, and no cluster had room). |
+| `llm_d_epp_multicluster_rendezvous_moved_entries` | Gauge | `plugin_name` | Conversations kept on a cluster other than their home. |
 
 ### Prefix cache indexer (approximate)
 
@@ -595,8 +644,8 @@ match data but is not instrumented here. Requests that reach no endpoint are not
 | `llm_d_epp_prefix_mm_prompt_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role` | Multimodal prompt tokens the multimodal prediction was measured against. |
 
 For a request disaggregated into prefill and decode stages, the prediction is recorded for the
-`prefill` profile's endpoint and `endpoint_role` is `prefill`, since the sidecar's default `nixlv2`
-KV connector returns the prefiller's cached-token count. For every other request it is recorded for
+endpoint of the prefill profile the scheduling result names, and `endpoint_role` is `prefill`,
+since the sidecar's default `nixlv2` KV connector returns the prefiller's cached-token count. For every other request it is recorded for
 the primary profile's endpoint, and `endpoint_role` is `decode`.
 
 The `modality` label holds the modalities the request carries as a comma-joined sorted list (`none`
@@ -670,7 +719,7 @@ pod's count while the prediction describes the prefill pod. Under those connecto
 the ratios is not index accuracy.
 
 The two maxima are scoped differently from each other for a disaggregated request.
-`llm_d_epp_prefix_best_predicted_cached_tokens` covers the `prefill` profile's scored candidates,
+`llm_d_epp_prefix_best_predicted_cached_tokens` covers the prefill profile's scored candidates,
 while `llm_d_epp_prefix_best_available_cached_tokens` is taken before the role filters run and so
 spans prefill and decode pods together. A decode pod holding the prefix raises the available maximum
 while being unreachable by the prefill decision. Read the ratio between the two maxima as a filtering
@@ -712,14 +761,12 @@ A request records the first outcome in this table that applies to it.
 | `unparsed-body` | The body was kept as raw bytes and cannot carry the source. |
 | `pulled` | The request carries `kv_transfer_params.remote_kv_source` and the source header. |
 
-`endpoint_role` follows the prefix cache prediction metrics: `prefill` for a request with a target in
-the profile named `prefill`, `decode` otherwise when the primary profile has a target, and empty when
-neither has one. The role does not read `prefillProfileName`. On a P/D deployment whose prefill
-profile has another name, both metric families label its requests `decode`, where the P2P metrics
-describe the prefill endpoint and the prefix cache prediction metrics the decode endpoint.
+`endpoint_role` follows the prefix cache prediction metrics: `prefill` for a request whose
+scheduling result names a prefill profile with a target, `decode` otherwise when the primary profile
+has a target, and empty when neither has one. The name comes from the profile handler that ran the
+prefill profile, so a renamed prefill profile is still labelled `prefill`.
 
-On an aggregated deployment, or a P/D deployment whose prefill profile is named `prefill`, the share
-of prompt tokens the router sent to pull is `llm_d_epp_p2p_source_predicted_pulled_tokens_sum`
+The share of prompt tokens the router sent to pull is `llm_d_epp_p2p_source_predicted_pulled_tokens_sum`
 divided by `llm_d_epp_prefix_prompt_tokens_sum` of the prefix producer named in
 `prefixMatchInfoProducerName`, matched on `endpoint_role`. The share vLLM served from a peer is
 `vllm:prompt_tokens_cached_by_source_total{source="p2p"}` divided by `vllm:prompt_tokens_total` on the
@@ -851,9 +898,11 @@ because those requests resolve with `source="header"`.
 The `fairness_id` label uses the shared cap described in [Metrics catalog](#metrics-catalog).
 Scheduling and Flow Control always use the original ID; only the label is folded. Per replica:
 
-- `fairness_id` takes at most cap + 2 values (`default-flow` and `other` on top of the cap).
+- `fairness_id` takes at most cap + 2 values (`default-flow` and `other` on top of the cap), plus
+  at most one for each distinct fairness ID named in a `flowWeights` table.
   `llm_d_epp_fairness_id_resolved_total` has about cap + 3 series, and at most 2 × cap + 5 when
-  the same IDs arrive from both the header and agent identity.
+  the same IDs arrive from both the header and agent identity, plus one for each `flowWeights` ID
+  and source it arrives from.
 - Cap slots are not freed until the EPP restarts. Short-lived agent session IDs can fill the cap,
   after which new header IDs are folded too.
 - A client that sends `default-flow` or `other` as its ID is counted with `source="header"`. A
@@ -918,11 +967,26 @@ These metrics are owned by the `program-aware-fairness` Flow Control policy. The
 Control alone does not emit them. `program_id` is the request's fairness ID and shares the
 `fairness_id` label cap. Programs past the cap are not reported on these gauges.
 
+The `policy` label is the configured plugin instance name.
+
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_program_aware_jains_fairness_index` | Gauge | - | Jain's fairness index across programs. |
-| `llm_d_epp_program_aware_avg_wait_time_milliseconds` | Gauge | `program_id` | Mean wait time. |
-| `llm_d_epp_program_aware_attained_service_tokens` | Gauge | `program_id` | Attained service. |
+| `llm_d_epp_program_aware_jains_fairness_index` | Gauge | `policy` | Jain's fairness index across programs. |
+| `llm_d_epp_program_aware_avg_wait_time_milliseconds` | Gauge | `policy`, `program_id` | Mean wait time. |
+| `llm_d_epp_program_aware_attained_service_tokens` | Gauge | `policy`, `program_id` | Attained service. |
+
+### QoS contract
+
+These metrics are owned by the `qos-contract` RequestHeader plugin and are registered only when
+it is configured. The `team` label takes only the team IDs in the configuration and the `defaultTeam` ID, so the configuration bounds its cardinality. The plugin defaults to
+`mode="report-only"`, where downgrades and rejections are recorded but not applied and each request
+keeps its InferenceObjective priority.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_qos_contract_decisions_total` | Counter | `team`, `class`, `served_class`, `decision`, `reason`, `mode` | `decision` is `within_contract`, `downgraded`, `rejected_concurrency`, `rejected_size` or `rejected_daily`. `reason` is the limit a downgraded or rejected request exceeded (`size`, `daily` or `concurrency`) and is empty within the contract. `served_class` is empty for rejections. |
+| `llm_d_epp_qos_contract_charged_tokens_total` | Counter | `team`, `served_class` | Weighted tokens charged after refunds. |
+| `llm_d_epp_qos_contract_inflight_requests` | Gauge | `team` | Requests counted against the concurrency commit. |
 
 ### Latency by prompt bucket and path
 
@@ -1021,6 +1085,15 @@ This Alpha plugin records revision-match failures and revision-gating state.
     revision's series is removed once it disappears from the observed Pod set.
 *   **Actionability:** Track this alongside rollout progress to confirm traffic shifts toward the
     new revision at the rate expected for the configured gating mode.
+
+### Prefix-cache-aware admitter
+
+The `prefix-cache-aware-admitter` plugin registers these metrics when it is configured. They are Alpha.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`. Priority `>= 0` and a nil request are not counted. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
 
 ### Flow control
 
@@ -1281,6 +1354,13 @@ index and KV-event pool register these metrics in the router pod's EPP registry,
 available from the existing EPP `/metrics` endpoint. Index metrics are unlabeled. KV-event metrics
 use the labels shown below.
 
+The memory backend's own series (`llm_d_epp_kv_cache_index_evictions_by_cause_total`,
+`llm_d_epp_kv_cache_index_truncated_entries_total`, `llm_d_epp_kv_cache_index_clear_duration_seconds`,
+`llm_d_epp_kv_cache_index_resident_keys`, and `llm_d_epp_kv_cache_index_resident_bytes`) are emitted
+by the backend directly and the KV-event pool registers their collectors unconditionally, so they
+report whether or not `enableMetrics` is set; the other index series stay absent until an operator
+opts in.
+
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_kv_cache_index_admissions_total` | Counter | - | Blocks admitted to the index. |
@@ -1302,6 +1382,15 @@ use the labels shown below.
 | `llm_d_epp_kv_cache_events_snapshot_load_duration_seconds` | Histogram | - | Successful snapshot loads, from the request until the batches are queued for indexing. Failed and unavailable snapshots are counted in `llm_d_epp_kv_cache_events_zmq_errors_total` with `operation="snapshot"`. |
 | `llm_d_epp_kv_cache_events_pool_queue_depth` | Gauge | - | Messages queued across event-pool workers. |
 | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
+| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream (`seq > lastSeq + 1`). |
+| `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
+| `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
+| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Replayed and snapshot rebuild batches are excluded. |
+| `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
+| `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
+| `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
+| `llm_d_epp_kv_cache_index_resident_keys` | Gauge | - | Request keys resident in the index; refreshed at the end of each mutating call. |
+| `llm_d_epp_kv_cache_index_resident_bytes` | Gauge | - | Estimated bytes resident in the index's structures; refreshed at the end of each mutating call. |
 
 A vLLM release can publish an event type that the router's vLLM adapter does not know. The adapter
 skips such an event and applies the other events in the same message to the index.
@@ -1388,6 +1477,169 @@ served on the sidecar `/metrics` endpoint; see [P/D sidecar](#pd-sidecar) for en
 | `moriio_dns_reresolve_total` | Counter | - | Successful request-path re-resolutions of a peer DNS name (counted per actual lookup; concurrent lookups coalesced by singleflight count once). |
 | `moriio_dns_ip_changed_total` | Counter | - | Re-resolutions where the peer resolved to a different IP than the cached value (peer pod likely restarted at a new IP). |
 | `moriio_dns_lookup_failures_total` | Counter | - | Failed peer DNS lookups on the request path; the resolver then serves the last-known-good IP (or, on cold start, the raw spec). |
+
+## OpenTelemetry GenAI metrics
+
+[`genai-metrics.yaml`](../config/observability/otel-collector/genai-metrics.yaml) is an
+OpenTelemetry Collector configuration that scrapes EPP `/metrics` and exports the request metrics a
+second time under the
+[GenAI client inference metric names](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md#metrics).
+The `llm_d_epp_*` metrics pass through unchanged, and the EPP emits no GenAI metric names itself.
+The GenAI conventions have Development stability, so names and attributes can change in a later
+convention release.
+
+The EPP is reported as a client of the model server it routes to. Each value is what a caller of
+the router observes, flow-control queueing and scheduling included. A model server that follows the
+conventions reports `gen_ai.server.*` metrics, which keeps the two layers under different names. The
+`service.name` resource attribute is `llm-d-router`, the scrape job name.
+
+With the [disaggregation coordinator](coordinator_architecture.md), a client request reaches the EPP
+once per phase, so a phase's duration and token values cover one stage and do not add up to a client
+request.
+
+| GenAI metric | Type | Source | Measurement |
+|---|---|---|---|
+| `gen_ai.client.inference.duration` | Histogram, `s` | `llm_d_epp_request_duration_seconds` | Request received by the EPP until the last response body chunk. |
+| `gen_ai.client.inference.time_to_first_chunk` | Histogram, `s` | `llm_d_epp_request_ttft_seconds{streaming="true"}` | Request received until the first non-empty response body chunk. Streaming responses only. |
+| `gen_ai.client.inference.time_per_output_chunk` | Histogram, `s` | `llm_d_epp_request_streaming_itl_seconds` | Time between consecutive response body chunks of a stream. One chunk can carry several SSE events, and one event several tokens. |
+| `gen_ai.client.inference.operation.input_tokens` | Histogram, `{token}` | `llm_d_epp_request_input_tokens` | Prompt tokens per request from the response `usage`, cached tokens included. |
+| `gen_ai.client.inference.operation.output_tokens` | Histogram, `{token}` | `llm_d_epp_request_output_tokens` | Completion tokens per request from the response `usage`. |
+| `gen_ai.client.inference.usage.input_tokens` | Counter, `{token}` | Sum of `llm_d_epp_request_input_tokens` | |
+| `gen_ai.client.inference.usage.output_tokens` | Counter, `{token}` | Sum of `llm_d_epp_request_output_tokens` | |
+| `gen_ai.client.inference.usage.cache_read.input_tokens` | Counter, `{token}` | Sum of `llm_d_epp_request_cached_tokens` | Prompt tokens the model server reported as read from its cache. |
+
+| Attribute | Value |
+|---|---|
+| `gen_ai.operation.name` | `chat` for the `chat_completions`, `responses`, and `messages` API surfaces; `text_completion` for `completions`, `vllm_generate`, and `sglang_generate`. Requests with `api_surface="unknown"`, and audio speech requests (`api_surface="audio_speech"`), for which the conventions define no operation name, are not exported. |
+| `gen_ai.provider.name` | The `llm-d.ai/model-server-type` label on the EPP Service, which the chart sets from `router.modelServers.type`. A pool deployed without the chart names its engine in the Collector's `GEN_AI_PROVIDER_NAME` environment variable. With neither, these metrics are not exported, because the conventions require the attribute. |
+| `gen_ai.request.model` | `model_name`, the model in the request body. |
+| `gen_ai.response.model` | `target_model_name`, the model sent to the model server after any InferenceModelRewrite. |
+| `gen_ai.token.modality` | `unknown`, on the usage counters only. The EPP does not split token counts by modality. |
+
+`fairness_id` and `priority` are summed away; the per-tenant view stays on the `llm_d_epp_*`
+series. The mapping differs from the conventions in these points:
+
+- The histograms keep the EPP bucket edges instead of the conventions' advisory boundaries, because
+  a Collector cannot re-bucket a histogram. `metrics.requestITLBuckets` sets the
+  `time_per_output_chunk` edges; see [Streaming latency buckets](#streaming-latency-buckets).
+- `error.type` is not set. A model server error response is counted in
+  `gen_ai.client.inference.duration` without it. Interrupted requests and requests the EPP rejects
+  before dispatch are not recorded.
+- A response without `usage` adds no token observation, where the conventions record `0`.
+- `server.address` and `server.port` are not set on data points. The Prometheus receiver sets them
+  as resource attributes holding the scrape target, which is the EPP.
+
+The configuration needs the Collector contrib distribution, v0.146.0 or later, for its `transform`
+and `filter` processors. It exports over OTLP gRPC to `OTLP_ENDPOINT`, with TLS unless
+`OTLP_INSECURE` is `true`. It watches EndpointSlices in its own namespace and keeps the Services
+carrying the `app.kubernetes.io/name` label the chart puts on every EPP Service, including the GKE
+preferred and backup Services, whose names do not end in `-epp`. It scrapes their `http-metrics`
+port with the Collector's ServiceAccount token. Run the Collector in the router's namespace, or
+override `namespaces.names` in a second config file to scrape several namespaces.
+
+In the router's namespace, the ServiceAccount needs a Role for discovery. While metric
+authentication is enabled, it also needs `get` on the `/metrics` non-resource URL, which only a
+ClusterRole grants; see [Router pod / EPP](#router-pod--epp).
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: genai-collector
+  namespace: llm-d-router
+rules:
+  - apiGroups: [""]
+    resources: [services, pods]
+    verbs: [list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: genai-collector
+  namespace: llm-d-router
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: genai-collector
+subjects:
+  - kind: ServiceAccount
+    name: genai-collector
+    namespace: llm-d-router
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: genai-collector-metrics-reader
+rules:
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: genai-collector-metrics-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: genai-collector-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: genai-collector
+    namespace: llm-d-router
+```
+
+To run the Collector, put the file in a ConfigMap and start one otelcol-contrib Deployment with it:
+
+```bash
+kubectl -n llm-d-router create configmap genai-collector \
+  --from-file=genai-metrics.yaml=config/observability/otel-collector/genai-metrics.yaml
+```
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: genai-collector
+  namespace: llm-d-router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: genai-collector
+  template:
+    metadata:
+      labels:
+        app: genai-collector
+    spec:
+      serviceAccountName: genai-collector
+      containers:
+        - name: otelcol
+          image: otel/opentelemetry-collector-contrib:0.165.0
+          args: ["--config=/etc/otel/genai-metrics.yaml"]
+          env:
+            - name: OTLP_ENDPOINT
+              value: otel-gateway.observability.svc:4317
+            - name: OTLP_INSECURE
+              value: "true"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otel
+      volumes:
+        - name: config
+          configMap:
+            name: genai-collector
+```
+
+`genai-collector` is the ServiceAccount the RBAC above names; create it, and the RBAC, before the Deployment.
+A later `--config` file overrides the same keys in an earlier one and replaces lists, so a second
+file can supply a different scrape target or exporter:
+
+```bash
+otelcol-contrib --config=genai-metrics.yaml --config=overrides.yaml
+```
 
 ## Deprecated series
 

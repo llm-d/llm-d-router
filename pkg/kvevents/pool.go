@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -77,11 +79,17 @@ func isPrefixIndexableSpecKind(kind KVCacheSpecKind) bool {
 	}
 }
 
+// maxCacheKindLabelValues caps the distinct cache_kind label values. The kind
+// is read from the KV event payload, so it can be any byte string.
+const maxCacheKindLabelValues = 32
+
+var cacheKindLimiter = metricsutil.NewBoundedLabel(maxCacheKindLabelValues)
+
 func cacheKindLabel(kind KVCacheSpecKind) string {
 	if kind == "" {
 		return string(KVCacheSpecKindUnknown)
 	}
-	return string(kind)
+	return cacheKindLimiter.Bound(string(kind))
 }
 
 // engineBlockSize returns ev's declared block size. Events without one fall
@@ -524,6 +532,14 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	podID, modelName, batch, err := p.decode(ctx, msg)
 	if err != nil {
+		// Attribute decode drops to the subscriber's pod identifier, or "unknown"
+		// when unset, so CleanupSubscriber removes the series and untrusted
+		// wire topics do not mint unbounded labels.
+		dropPodID := msg.PodIdentifier
+		if dropPodID == "" {
+			dropPodID = "unknown"
+		}
+		metrics.EventsDropped.WithLabelValues(dropPodID, "decode_error").Inc()
 		if tracingActive {
 			span.SetStatus(codes.Error, err.Error())
 		}
@@ -533,6 +549,9 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	if msg.SourceEndpoint != "" {
 		podID = msg.SourceEndpoint
+	}
+	if !msg.replayed && batch.Timestamp > 0 {
+		observeProcessingLag(batch.Timestamp)
 	}
 	if tracingActive {
 		span.SetAttributes(
@@ -787,6 +806,16 @@ func (p *Pool) handleDeviceTierUpdate(
 	return true
 }
 
+func observeProcessingLag(timestamp float64) {
+	sec, nsec := math.Modf(timestamp)
+	eventTime := time.Unix(int64(sec), int64(nsec*float64(time.Second)))
+	lag := time.Since(eventTime).Seconds()
+	if lag < 0 {
+		lag = 0
+	}
+	metrics.EventsProcessingLag.Observe(lag)
+}
+
 // processEventBatch processes a batch of events using type switches.
 func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
@@ -805,8 +834,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			deviceTier := normalizeDeviceTier(ev.DeviceTier)
 
 			// Scope for reference-counting this store against duplicate removes.
-			// Mirrors the index eviction identity (pod, tier, group); DP rank is
-			// the sentinel until PR #370 makes the index DP-aware.
+			// Rank endpoints already include the rank in podIdentifier, so
+			// dataParallelRank stays noDataParallelRank.
 			storeScope := blockScope{
 				podIdentifier:    podIdentifier,
 				deviceTier:       deviceTier,
@@ -1005,9 +1034,14 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			// Index.Add infers the engine->request mapping from the ratio of
-			// len(engineKeys) to len(requestKeys) (1:1, many:1, or 1:many).
+			// len(engineKeys) to len(requestKeys) (1:1, many:1, or 1:many), and
+			// needs the block sizes to place the canonical block boundaries.
 			engineKeys = coveredEngineKeys(ev, engineKeys, len(requestKeys), format.BlockSize)
-			if err := p.index.Add(ctx, engineKeys, requestKeys, podEntries); err != nil {
+			geometry := kvblock.EngineGeometry{
+				BlockSize:          engineBlockSize(ev),
+				CanonicalBlockSize: format.BlockSize,
+			}
+			if err := p.index.Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				continue

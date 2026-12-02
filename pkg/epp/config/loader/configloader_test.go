@@ -34,6 +34,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
@@ -48,8 +49,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/prefixcacheaware"
 	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -549,9 +552,10 @@ func TestPluginsWithDependencies(t *testing.T) {
 	registerTestPlugins(t)
 
 	tests := []struct {
-		name       string
-		configText string
-		wantErr    bool
+		name        string
+		configText  string
+		wantErr     bool
+		errContains string
 	}{
 		{
 			name:       "pluginsInOrder",
@@ -568,6 +572,16 @@ func TestPluginsWithDependencies(t *testing.T) {
 		{
 			name:       "maxSaturationDetectorStageScoped",
 			configText: maxSaturationDetectorStageScopedText,
+		},
+		{
+			name:       "cacheAwareAdmitterListedBeforeItsDetector",
+			configText: cacheAwareAdmitterBeforeDetectorText,
+		},
+		{
+			name:        "cacheAwareAdmitterRefsMissingDetector",
+			configText:  cacheAwareAdmitterMissingDetectorText,
+			wantErr:     true,
+			errContains: "nowhere",
 		},
 		{
 			name:       "pluginsRefedByPointer",
@@ -593,6 +607,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			if err != nil {
 				// If we expected failure (and it failed early in Phase 1), success.
 				if tc.wantErr {
+					if tc.errContains != "" {
+						require.ErrorContains(t, err, tc.errContains)
+					}
 					return
 				}
 				require.NoError(t, err, "Setup: LoadRawConfig failed")
@@ -603,6 +620,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			err = instantiatePlugins(rawConfig.Plugins, handle, logger)
 			if tc.wantErr {
 				require.Error(t, err, "Expected instantiatePlugins to fail")
+				if tc.errContains != "" {
+					require.ErrorContains(t, err, tc.errContains)
+				}
 				return
 			}
 			require.NoError(t, err, "Expected instantiatePlugins to succeed")
@@ -670,6 +690,89 @@ func TestInstantiateAndConfigure(t *testing.T) {
 				require.True(t, rawCfg.RequestHandler.ComposeFairnessIDs)
 				require.True(t, cfg.ComposeFairnessIDs)
 			},
+		},
+		{
+			name:       "Success - requestStreamUsage defaults off",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.False(t, rawCfg.RequestHandler.RequestStreamUsage)
+				require.False(t, cfg.RequestStreamUsage)
+			},
+		},
+		{
+			name:       "Success - requestStreamUsage enabled",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  requestStreamUsage: true\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.True(t, rawCfg.RequestHandler.RequestStreamUsage)
+				require.True(t, cfg.RequestStreamUsage)
+			},
+		},
+		{
+			name:       "Success - forwardInputControlHeaders defaults off",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.False(t, rawCfg.RequestHandler.ForwardInputControlHeaders)
+				require.False(t, cfg.ForwardInputControlHeaders)
+			},
+		},
+		{
+			name:       "Success - forwardInputControlHeaders enabled",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  forwardInputControlHeaders: true\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.True(t, rawCfg.RequestHandler.ForwardInputControlHeaders)
+				require.True(t, cfg.ForwardInputControlHeaders)
+			},
+		},
+		{
+			name:       "Success - bodyFieldsSanitizationPolicy defaults to strip",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Empty(t, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Success - bodyFieldsSanitizationPolicy strip",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: strip\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyStrip, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyStrip, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Success - bodyFieldsSanitizationPolicy reject",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: reject\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyReject, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyReject, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Success - bodyFieldsSanitizationPolicy trustCaller",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: trustCaller\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.NotNil(t, rawCfg.RequestHandler)
+				require.Equal(t, configapiv1.BodyFieldsSanitizationPolicyTrustCaller, rawCfg.RequestHandler.BodyFieldsSanitizationPolicy)
+				require.Equal(t, reqcommon.BodyFieldsSanitizationPolicyTrustCaller, cfg.BodyFieldsSanitizationPolicy)
+			},
+		},
+		{
+			name:       "Error - invalid bodyFieldsSanitizationPolicy",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: allow\n",
+			wantErr:    true,
 		},
 		{
 			name:       "Success - Default Scorer Weight",
@@ -1236,6 +1339,147 @@ schedulingProfiles:
 	}
 }
 
+func TestProfileWithoutPickerGetsDefaultPicker(t *testing.T) {
+	registerTestPlugins(t)
+
+	tests := []struct {
+		name       string
+		configText string
+		wantPicker string
+	}{
+		{
+			name: "only another picker type is configured",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+- name: otherPicker
+  type: test-picker
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: otherPicker
+- name: b
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: "otherPicker",
+		},
+		{
+			name: "configured max-score-picker is reused next to another picker type",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+- name: otherPicker
+  type: test-picker
+- name: myMaxScore
+  type: max-score-picker
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: otherPicker
+- name: b
+  plugins:
+  - pluginRef: myMaxScore
+- name: c
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: "myMaxScore",
+		},
+		{
+			name: "first configured max-score-picker is used",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+- name: firstMaxScore
+  type: max-score-picker
+- name: secondMaxScore
+  type: max-score-picker
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: secondMaxScore
+- name: b
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: "firstMaxScore",
+		},
+		{
+			name: "first configured picker is used when none is a max-score-picker",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+- name: firstPicker
+  type: test-picker
+- name: secondPicker
+  type: test-picker
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: secondPicker
+- name: b
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: "firstPicker",
+		},
+		{
+			name: "no picker is configured",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- type: test-scorer
+schedulingProfiles:
+- name: a
+  plugins:
+  - pluginRef: test-scorer
+- name: b
+  plugins:
+  - pluginRef: test-scorer
+`,
+			wantPicker: maxscore.MaxScorePickerType,
+		},
+	}
+
+	logger := logging.NewTestLogger()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The loader keeps plugins in a map, so repeat to cover its iteration orders.
+			for range 20 {
+				rawConfig, _, err := LoadRawConfig([]byte(tc.configText), logger)
+				require.NoError(t, err)
+				handle := testutils.NewTestHandle(t.Context())
+				_, err = InstantiateAndConfigure(rawConfig, handle, logger)
+				require.NoError(t, err)
+
+				last := rawConfig.SchedulingProfiles[len(rawConfig.SchedulingProfiles)-1]
+				var pickers []string
+				for _, ref := range last.Plugins {
+					if _, ok := handle.Plugin(ref.PluginRef).(fwksched.Picker); ok {
+						pickers = append(pickers, ref.PluginRef)
+					}
+				}
+				require.Equal(t, []string{tc.wantPicker}, pickers, "profile %q", last.Name)
+			}
+		})
+	}
+}
+
 func TestSessionAffinityProfileNameValidation(t *testing.T) {
 	registerTestPlugins(t)
 	fwkplugin.Register(sessionaffinityfilter.SessionAffinityType, fwkplugin.StabilityStable, sessionaffinityfilter.Factory)
@@ -1481,6 +1725,12 @@ type mockSource struct{ mockPlugin }
 // Mock SaturationDetector
 type mockSaturationDetector struct{ mockPlugin }
 
+type mockSaturationFilter struct{ mockSaturationDetector }
+
+func (*mockSaturationFilter) Filter(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) []fwksched.Endpoint {
+	return nil
+}
+
 // compile-time type assertion
 var _ fwkfc.SaturationDetector = &mockSaturationDetector{}
 
@@ -1602,6 +1852,10 @@ func registerTestPlugins(t *testing.T) {
 
 	fwkplugin.RegisterWithPluginDependencies(composite.MaxSaturationDetectorType, fwkplugin.StabilityStable,
 		composite.MaxSaturationDetectorFactory, composite.MaxSaturationDetectorConfigParser)
+
+	fwkplugin.Register(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityStable, concurrency.ConcurrencyDetectorFactory)
+	fwkplugin.RegisterWithPluginDependencies(prefixcacheaware.PluginType, fwkplugin.StabilityStable,
+		prefixcacheaware.Factory, prefixcacheaware.ConfigParser)
 
 	fwkplugin.RegisterWithPluginDependencies(testWithDependencies, fwkplugin.StabilityStable,
 		func(name string, decoder *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {

@@ -47,6 +47,15 @@ func TestToolCallingTelemetryOption(t *testing.T) {
 	require.True(t, opts.EnableToolCallingTelemetry)
 }
 
+func TestTraceBaggageKeysOption(t *testing.T) {
+	opts := NewOptions()
+	require.Empty(t, opts.TraceBaggageKeys)
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--trace-baggage-keys=workload.id,task.id"}))
+	require.Equal(t, []string{"workload.id", "task.id"}, opts.TraceBaggageKeys)
+}
+
 // TestEndpointTargetPorts
 func TestEndpointTargetPorts(t *testing.T) {
 	tests := []struct {
@@ -519,6 +528,36 @@ func TestValidateWithoutPoolNameOrEndpointSelector(t *testing.T) {
 	opts.AddFlags(pflag.NewFlagSet("pool-selector", pflag.ContinueOnError))
 	opts.ConfigFile = testConfigFile
 	require.NoError(t, opts.Validate(), "file discovery runs without pool-name or endpoint-selector")
+}
+
+func TestValidateWatchConfigFile(t *testing.T) {
+	tests := []struct {
+		name       string
+		configFile string
+		configText string
+		wantErr    bool
+	}{
+		{name: "config file", configFile: testConfigFile},
+		{name: "missing config file", wantErr: true},
+		{name: "config text", configText: "fake: config", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.AddFlags(pflag.NewFlagSet(tt.name, pflag.ContinueOnError))
+			opts.PoolName = testPoolName
+			opts.ConfigFile = tt.configFile
+			opts.ConfigText = tt.configText
+			opts.WatchConfigFile = true
+			err := opts.Validate()
+			if tt.wantErr {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "watch-config-file")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestMetricsMTLSFlags(t *testing.T) {

@@ -29,6 +29,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
@@ -129,6 +130,32 @@ func TestPreRequestPairsAffinityOutcomeWithP2PDecision(t *testing.T) {
 				assert.Equal(t, float64(1), testutil.ToFloat64(
 					p2pDecisions.WithLabelValues("test", test.want.role, test.want.affinity, test.want.p2p)))
 			}
+		})
+	}
+}
+
+// The KV-full queue term reads the deferred queue size, optionally, and a paired
+// filter adds its pairing data to the same optional set.
+func TestConsumesDeferredQueueSize(t *testing.T) {
+	const fullGate = `"maxTTFTPenaltyMs": 2000, "ttftSource": "prefillThroughput", "peakPrefillThroughput": 1000, "ttftEstimate": "full"`
+	pairingKey := attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName("p2p")
+	for _, test := range []struct {
+		name         string
+		params       string
+		wantDeferred bool
+		wantPairing  bool
+	}{
+		{name: "unpaired, KV threshold default", params: `{` + fullGate + `}`, wantDeferred: true},
+		{name: "paired, KV threshold default", params: `{` + fullGate + `, "p2pSourceProducerName": "p2p"}`, wantDeferred: true, wantPairing: true},
+		{name: "paired, backlog estimate", params: `{"maxTTFTPenaltyMs": 2000, "ttftSource": "prefillThroughput", "peakPrefillThroughput": 1000, "p2pSourceProducerName": "p2p"}`, wantPairing: true},
+		{name: "unpaired, gate off", params: `{"maxTTFTPenaltyMs": 0, "ttftEstimate": "full"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			optional := factoryPlugin(t, "affinity", test.params).(fwkplugin.ConsumerPlugin).Consumes().Optional
+			_, gotDeferred := optional[attrmetrics.DeferredQueueSizeDataKey]
+			_, gotPairing := optional[pairingKey]
+			assert.Equal(t, test.wantDeferred, gotDeferred, "DeferredQueueSizeDataKey")
+			assert.Equal(t, test.wantPairing, gotPairing, "P2PSourceDecisionDataKey")
 		})
 	}
 }

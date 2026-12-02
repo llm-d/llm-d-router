@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -55,6 +56,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
@@ -430,6 +432,67 @@ func TestGenerateHeaders_Sanitization(t *testing.T) {
 	assert.NotContains(t, gotHeaders, "traceparent")
 }
 
+// A multi-cluster hub forwards the client's input-control headers: its endpoint
+// is a cluster EPP that applies the objective and fairness ID. Every other
+// EPP-owned header is still set or stripped by EPP.
+func TestGenerateRequestHeaderResponse_HubForwardsInputControlHeaders(t *testing.T) {
+	client := map[string]string{
+		"x-user-data":                         "important",
+		metadata.ObjectiveKey:                 "premium",
+		metadata.FlowFairnessIDKey:            "tenant-a",
+		metadata.InferenceTTLHeaderKey:        "30s",
+		reqcommon.RevisionDecisionIDHeaderKey: "rev-7",
+		reqcommon.UnsanitizedBodyHeaderKey:    "true",
+		metadata.DestinationEndpointKey:       "1.1.1.1:666",
+	}
+	inputControl := []string{metadata.ObjectiveKey, metadata.FlowFairnessIDKey,
+		metadata.InferenceTTLHeaderKey, reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.UnsanitizedBodyHeaderKey}
+	mutate := func(forward bool, resolvedTenant string) (map[string]string, []string) {
+		server := &StreamingServer{}
+		server.SetForwardInputControlHeaders(forward)
+		reqCtx := &RequestContext{
+			TargetEndpoint:    "1.2.3.4:8080",
+			Request:           &Request{Headers: maps.Clone(client)},
+			Response:          &Response{},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: resolvedTenant},
+		}
+		mutation := server.generateRequestHeaderResponse(context.Background(), reqCtx).
+			GetRequestHeaders().GetResponse().GetHeaderMutation()
+		set := map[string]string{}
+		for _, h := range mutation.GetSetHeaders() {
+			key := strings.ToLower(h.Header.Key)
+			_, dup := set[key]
+			assert.False(t, dup, "%s set twice", key)
+			set[key] = string(h.Header.RawValue)
+		}
+		return set, mutation.GetRemoveHeaders()
+	}
+
+	t.Run("model-server EPP strips input-control headers", func(t *testing.T) {
+		set, removed := mutate(false, "tenant-a")
+		assert.Equal(t, "important", set["x-user-data"])
+		assert.Equal(t, "1.2.3.4:8080", set[metadata.DestinationEndpointKey])
+		for _, key := range inputControl {
+			assert.NotContains(t, set, key)
+			assert.Contains(t, removed, key)
+		}
+	})
+	t.Run("hub forwards every input-control header", func(t *testing.T) {
+		set, removed := mutate(true, "tenant-a")
+		assert.Equal(t, "important", set["x-user-data"])
+		assert.Equal(t, "1.2.3.4:8080", set[metadata.DestinationEndpointKey], "EPP still owns the destination")
+		for _, key := range inputControl {
+			assert.Equal(t, client[key], set[key], "hub forwards %s", key)
+			assert.NotContains(t, removed, key)
+		}
+	})
+	t.Run("hub forwards the client's tenant, not the one it resolved", func(t *testing.T) {
+		set, _ := mutate(true, "tenant-a/agent-42")
+		assert.Equal(t, "tenant-a", set[metadata.FlowFairnessIDKey])
+	})
+}
+
 // EPP hands the sidecar the fairness identity it resolved, replacing any client
 // copy. Without a sampled trace it sends nothing and removes client copies, so the
 // identity stays off the wire and a client cannot supply its own attribution.
@@ -618,6 +681,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 		routing.KVCacheSourceHeader,
 		routing.LegacyKVCacheSourceHeaders[0],
 		routing.LegacyKVCacheSourceHeaders[1],
+		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 		routing.EndpointPinHeader,
@@ -651,6 +715,30 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 				routing.LegacyPrefillEndpointHeader: "10.0.0.1:8000",
 			},
 			wantRemoved: []string{
+				routing.PrefillDataParallelRankHeader,
+				routing.EncoderEndpointsHeader,
+				routing.LegacyEncoderEndpointsHeader,
+				routing.DataParallelEndpointHeader,
+				routing.KVCachePrefillHeader,
+				routing.KVCacheSourceHeader,
+				routing.LegacyKVCacheSourceHeaders[0],
+				routing.LegacyKVCacheSourceHeaders[1],
+				routing.EndpointPinHeader,
+			},
+		},
+		{
+			name: "prefill rank is set with its prefill target",
+			headers: map[string]string{
+				routing.PrefillEndpointHeader:         "10.0.0.1:8000",
+				routing.LegacyPrefillEndpointHeader:   "10.0.0.1:8000",
+				routing.PrefillDataParallelRankHeader: "1",
+			},
+			wantSet: map[string]string{
+				routing.PrefillEndpointHeader:         "10.0.0.1:8000",
+				routing.LegacyPrefillEndpointHeader:   "10.0.0.1:8000",
+				routing.PrefillDataParallelRankHeader: "1",
+			},
+			wantRemoved: []string{
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
@@ -669,6 +757,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 			wantSet: map[string]string{routing.LegacyPrefillEndpointHeader: "10.0.0.1:8000"},
 			wantRemoved: []string{
 				routing.PrefillEndpointHeader,
+				routing.PrefillDataParallelRankHeader,
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,

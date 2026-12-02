@@ -31,6 +31,7 @@ import (
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -39,13 +40,16 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	uberzap "go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/go-logr/logr"
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -53,6 +57,7 @@ import (
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -167,7 +172,11 @@ data: [DONE]
 	`
 )
 
-type mockDirector struct{ stream bool }
+type mockDirector struct {
+	stream bool
+	// usageRequested marks the request as one whose stream usage the director requested.
+	usageRequested bool
+}
 
 func (m *mockDirector) HandleResponseBody(ctx context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
 	return reqCtx
@@ -186,6 +195,7 @@ func (m *mockDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext
 	if m.stream {
 		reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{Stream: true}}
 	}
+	reqCtx.StreamUsageRequested = m.usageRequested
 	return reqCtx, nil
 }
 
@@ -1034,6 +1044,74 @@ func TestHandleResponseBodyModelStreaming_TokenAccumulation(t *testing.T) {
 	}
 }
 
+// recordingDirector records the end-of-stream flag of every response body call.
+type recordingDirector struct {
+	mockDirector
+	bodyCalls []bool
+}
+
+func (d *recordingDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+	d.bodyCalls = append(d.bodyCalls, endOfStream)
+	return reqCtx
+}
+
+// TestHandleResponseBodySkipsEmptyIntermediateChunks covers body frames that
+// carry no bytes: the plugins see a chunk only when it delivers bytes, so the
+// first chunk they see is the first response byte, and they always see the
+// end of the stream.
+func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
+	type frame struct {
+		body        []byte
+		endOfStream bool
+	}
+	tests := []struct {
+		name          string
+		chunks        []frame
+		wantBodyCalls []bool
+	}{
+		{
+			name: "empty_frames_around_data",
+			chunks: []frame{
+				{body: nil},
+				{body: []byte(streamingBodyWithUsage)},
+				{body: []byte{}},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "only_empty_frames_before_end",
+			chunks: []frame{
+				{body: nil},
+				{body: []byte{}},
+				{body: []byte(streamingBodyWithUsage), endOfStream: true},
+			},
+			wantBodyCalls: []bool{true},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			director := &recordingDirector{}
+			server := &StreamingServer{
+				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				director:       director,
+			}
+			reqCtx := &RequestContext{
+				Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			}
+			reqCtx.modelServerStreaming = true
+
+			for _, chunk := range tc.chunks {
+				server.HandleResponseBody(t.Context(), reqCtx, chunk.body, chunk.endOfStream)
+			}
+
+			assert.Equal(t, tc.wantBodyCalls, director.bodyCalls)
+			assert.Equal(t, 10, reqCtx.Usage.CompletionTokens, "the empty chunks do not change the parsed usage")
+		})
+	}
+}
+
 // Cache read and cache creation counts reported by message_start must survive
 // a later message_delta delivered in a separate HTTP body chunk, including when
 // Envoy sends end of stream as a separate final frame.
@@ -1204,6 +1282,144 @@ func TestHandleResponseBodyModelStreaming_LargeResponsesCompletedSplit(t *testin
 			assert.Equal(t, want.PromptTokens, reqCtx.Usage.PromptTokens)
 			assert.Equal(t, want.CompletionTokens, reqCtx.Usage.CompletionTokens)
 			assert.Equal(t, 2, reqCtx.StreamedEvents)
+		})
+	}
+}
+
+// A chat completions stream as vLLM sends it with include_usage set, and as the
+// client receives it once the usage-only frame is removed.
+const (
+	usageStreamContent = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n" +
+		"data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+	usageStreamFrame = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n"
+	usageStreamDone  = "data: [DONE]\n\n"
+	usageStream      = usageStreamContent + usageStreamFrame + usageStreamDone
+	usageStreamWant  = usageStreamContent + usageStreamDone
+)
+
+// filterChunks runs chunks through one usage frame filter, ending the stream on the last.
+func filterChunks(chunks ...string) string {
+	var f usageFrameFilter
+	var out strings.Builder
+	for i, chunk := range chunks {
+		out.Write(f.filter([]byte(chunk), i == len(chunks)-1))
+	}
+	return out.String()
+}
+
+func TestUsageFrameFilter(t *testing.T) {
+	t.Parallel()
+
+	crlf := strings.ReplaceAll(usageStream, "\n", "\r\n")
+	crlfWant := strings.ReplaceAll(usageStreamWant, "\n", "\r\n")
+	for _, tc := range []struct{ name, stream, want string }{
+		{"LF", usageStream, usageStreamWant},
+		{"CRLF", crlf, crlfWant},
+	} {
+		t.Run(tc.name+" split at every offset", func(t *testing.T) {
+			for i := 0; i <= len(tc.stream); i++ {
+				require.Equal(t, tc.want, filterChunks(tc.stream[:i], tc.stream[i:]), "split at %d", i)
+			}
+		})
+		t.Run(tc.name+" one byte per chunk", func(t *testing.T) {
+			chunks := make([]string, len(tc.stream))
+			for i := range tc.stream {
+				chunks[i] = tc.stream[i : i+1]
+			}
+			require.Equal(t, tc.want, filterChunks(chunks...))
+		})
+	}
+
+	tests := []struct {
+		name   string
+		chunks []string
+		want   string
+	}{
+		{
+			name:   "usage beside choices is the stream's own",
+			chunks: []string{"data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":5}}\n\n" + usageStreamDone},
+			want:   "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":5}}\n\n" + usageStreamDone,
+		},
+		{
+			name:   "unterminated usage frame at end of stream",
+			chunks: []string{usageStreamContent, strings.TrimRight(usageStreamFrame, "\n")},
+			want:   usageStreamContent,
+		},
+		{
+			name:   "line after the frame is kept when it is not blank",
+			chunks: []string{strings.TrimSuffix(usageStreamFrame, "\n") + usageStreamDone},
+			want:   usageStreamDone,
+		},
+		{
+			name:   "stream without a usage frame",
+			chunks: []string{usageStreamContent, usageStreamDone},
+			want:   usageStreamContent + usageStreamDone,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, filterChunks(tc.chunks...))
+		})
+	}
+}
+
+func TestUsageFrameFilterHoldsOnlyAPartialLine(t *testing.T) {
+	t.Parallel()
+
+	var f usageFrameFilter
+	chunk := []byte(usageStreamContent)
+	out := f.filter(chunk, false)
+	require.Equal(t, usageStreamContent, string(out))
+	require.Same(t, &chunk[0], &out[0], "a chunk with nothing to drop is forwarded without a copy")
+
+	require.Empty(t, f.filter([]byte(usageStreamDone[:7]), false), "a partial line waits for its end")
+	require.Equal(t, usageStreamDone, string(f.filter([]byte(usageStreamDone[7:]), false)))
+}
+
+func TestUsageFrameFilterForwardsLongLineEarly(t *testing.T) {
+	t.Parallel()
+
+	var f usageFrameFilter
+	head := "data: " + strings.Repeat("x", maxUsageFrameBytes)
+	require.Equal(t, head, string(f.filter([]byte(head), false)), "a line longer than any usage frame is not held")
+	require.Equal(t, "y", string(f.filter([]byte("y"), false)))
+	require.Equal(t, "z\n\n"+usageStreamDone, string(f.filter([]byte("z\n\n"+usageStreamFrame+usageStreamDone), true)))
+}
+
+// A line held across many chunks must not be re-copied on every chunk: the
+// held buffer keeps its spare capacity, so allocations stay logarithmic in the
+// number of chunks rather than one per chunk.
+func TestUsageFrameFilterHoldsLineWithoutCopyingPerChunk(t *testing.T) {
+	const chunks = 200
+	piece := []byte("xxxxxxxxxxxxxxxxxxxx")
+	allocs := testing.AllocsPerRun(5, func() {
+		var f usageFrameFilter
+		for range chunks {
+			f.filter(piece, false)
+		}
+	})
+	require.Less(t, allocs, float64(chunks/4), "a held line was re-copied on every chunk")
+}
+
+func TestDropRequestedUsageFrame(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		requested   bool
+		contentType string
+		want        string
+	}{
+		{"requested on an event stream", true, "text/event-stream; charset=utf-8", usageStreamWant},
+		{"not requested", false, "text/event-stream", usageStream},
+		{"requested on a JSON reply", true, "application/json", usageStream},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &RequestContext{
+				StreamUsageRequested: tc.requested,
+				Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+			}
+			require.Equal(t, tc.want, string(reqCtx.dropRequestedUsageFrame([]byte(usageStream), true)))
 		})
 	}
 }
@@ -2188,5 +2404,231 @@ func TestHandleResponseBodyCompletion(t *testing.T) {
 				t.Errorf("Completion mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// BenchmarkHandleResponseBody_Streaming measures StreamingServer.HandleResponseBody
+// across a 64-chunk OpenAI SSE stream: 62 content chunks carrying "usage":null,
+// one final usage chunk, and the [DONE] terminator.
+func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+
+	const contentChunks = 62
+	contentChunk := []byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1740002445,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n")
+	usageChunk := []byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1740002445,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[],\"usage\":{\"prompt_tokens\":128,\"completion_tokens\":62,\"total_tokens\":190}}\n\n")
+	doneChunk := []byte("data: [DONE]\n\n")
+
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	ctx := log.IntoContext(context.Background(), logger)
+	server := &StreamingServer{
+		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		director:       &mockDirector{},
+	}
+	reqHeaders := map[string]string{":path": reqcommon.PathChatCompletions}
+	respHeaders := map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
+	schedReq := &fwksched.InferenceRequest{FairnessID: "tenant-a"}
+	received := time.Now().Add(-time.Second)
+
+	runStream := func(priority int) {
+		reqCtx := &RequestContext{
+			IncomingModelName:        "meta-llama/Llama-3.1-8B-Instruct",
+			TargetModelName:          "meta-llama/Llama-3.1-8B-Instruct",
+			Priority:                 priority,
+			RequestReceivedTimestamp: received,
+			apiSurface:               reqcommon.APITypeChatCompletions.Surface(),
+			modelServerStreaming:     true,
+			Request:                  &Request{Headers: reqHeaders},
+			Response:                 &Response{Headers: respHeaders},
+			SchedulingRequest:        schedReq,
+		}
+		for range contentChunks {
+			server.HandleResponseBody(ctx, reqCtx, contentChunk, false)
+		}
+		server.HandleResponseBody(ctx, reqCtx, usageChunk, false)
+		reqCtx.responseCompleteTimestamp = time.Now().Add(time.Millisecond)
+		server.HandleResponseBody(ctx, reqCtx, doneChunk, true)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		priority int
+	}{
+		{name: "priority_0", priority: 0},
+		{name: "priority_1000", priority: 1000},
+	} {
+		b.Run("serial_"+tc.name, func(b *testing.B) {
+			eppmetrics.Reset()
+			b.ReportAllocs()
+			for b.Loop() {
+				runStream(tc.priority)
+			}
+		})
+
+		b.Run("parallel_"+tc.name, func(b *testing.B) {
+			eppmetrics.Reset()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					runStream(tc.priority)
+				}
+			})
+		})
+	}
+}
+
+func TestHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
+
+	server := &StreamingServer{
+		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		director:       &mockDirector{},
+	}
+	chunks := [][]byte{
+		[]byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n"),
+		[]byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\" there\"}}],\"usage\":null}\n\n"),
+		[]byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n"),
+		[]byte("data: [DONE]\n\n"),
+	}
+	itlLabels := map[string]string{
+		"model_name":        "model-a",
+		"target_model_name": "target-a",
+		"fairness_id":       "tenant-a",
+		"priority":          "1000",
+		"api_surface":       reqcommon.APITypeChatCompletions.String(),
+	}
+	parserLabels := map[string]string{
+		"extension_point": fwkrh.ResponseParsingExtensionPoint,
+		"plugin_type":     openai.OpenAIParserType,
+		"plugin_name":     openai.OpenAIParserType,
+	}
+
+	runRequest := func() trace.SpanContext {
+		ctx := logutil.NewTestLoggerIntoContext(t.Context())
+		ctx, span := tp.Tracer("handlers-test").Start(ctx, "request")
+		defer span.End()
+
+		received := time.Now().Add(-time.Second)
+		reqCtx := &RequestContext{
+			IncomingModelName:        "model-a",
+			TargetModelName:          "target-a",
+			Priority:                 1000,
+			RequestReceivedTimestamp: received,
+			apiSurface:               reqcommon.APITypeChatCompletions.Surface(),
+			modelServerStreaming:     true,
+			Request:                  &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+			Response:                 &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest:        &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		}
+		for i, chunk := range chunks {
+			eos := i == len(chunks)-1
+			if eos {
+				reqCtx.responseCompleteTimestamp = time.Now().Add(time.Millisecond)
+			}
+			server.HandleResponseBody(ctx, reqCtx, chunk, eos)
+		}
+		return span.SpanContext()
+	}
+
+	assertStreamMetrics := func(wantSpan trace.SpanContext) {
+		t.Helper()
+		itlHist := findHistogramMetric(t, "llm_d_epp_request_streaming_itl_seconds", itlLabels)
+		require.Equal(t, uint64(len(chunks)-1), itlHist.GetSampleCount())
+		require.Equal(t, uint64(len(chunks)), histogramSampleCount(t, "llm_d_epp_plugin_duration_seconds", parserLabels))
+
+		var foundExemplar bool
+		for _, bucket := range itlHist.GetBucket() {
+			if bucket.Exemplar == nil {
+				continue
+			}
+			labels := make(map[string]string, len(bucket.Exemplar.GetLabel()))
+			for _, l := range bucket.Exemplar.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			require.Equal(t, wantSpan.TraceID().String(), labels[metricsutil.ExemplarTraceIDLabel])
+			require.Equal(t, wantSpan.SpanID().String(), labels[metricsutil.ExemplarSpanIDLabel])
+			foundExemplar = true
+		}
+		require.True(t, foundExemplar, "sampled streaming request must attach a trace exemplar to ITL")
+	}
+
+	assertStreamMetrics(runRequest())
+
+	// Resetting collectors between requests on the same StreamingServer must
+	// resolve fresh observers on the next request.
+	eppmetrics.Reset()
+	assertStreamMetrics(runRequest())
+
+	// A single-chunk stream has no inter-token interval and must not create an ITL series.
+	eppmetrics.Reset()
+	singleCtx := &RequestContext{
+		IncomingModelName:         "model-a",
+		TargetModelName:           "target-a",
+		Priority:                  1000,
+		RequestReceivedTimestamp:  time.Now().Add(-time.Second),
+		responseCompleteTimestamp: time.Now().Add(time.Millisecond),
+		apiSurface:                reqcommon.APITypeChatCompletions.Surface(),
+		modelServerStreaming:      true,
+		Request:                   &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+		Response:                  &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+		SchedulingRequest:         &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+	}
+	server.HandleResponseBody(logutil.NewTestLoggerIntoContext(t.Context()), singleCtx, chunks[2], true)
+	require.Nil(t, singleCtx.itlObserver)
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_request_streaming_itl_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			require.False(t, metricHasLabels(metric, itlLabels), "single-chunk stream must not create an ITL series")
+		}
+	}
+}
+
+func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	// Use logr.Discard to isolate handler, parser, and metric allocations from
+	// third-party logger implementation details.
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	server := &StreamingServer{
+		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		director:       &mockDirector{},
+	}
+	chunk := []byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1740002445,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n")
+	reqCtx := &RequestContext{
+		IncomingModelName:    "meta-llama/Llama-3.1-8B-Instruct",
+		TargetModelName:      "meta-llama/Llama-3.1-8B-Instruct",
+		Priority:             1000,
+		apiSurface:           reqcommon.APITypeChatCompletions.Surface(),
+		modelServerStreaming: true,
+		Request:              &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+		Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+		SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+	}
+
+	// Warm the first two chunks so parser and per-request metric observers are resolved.
+	server.HandleResponseBody(ctx, reqCtx, chunk, false)
+	server.HandleResponseBody(ctx, reqCtx, chunk, false)
+
+	// Steady-state intermediate chunk allocates only the ParsedResponse struct (1 alloc).
+	// Reintroducing per-chunk extractFairnessAndPriority (Priority >= 100) or JSON
+	// unmarshal on "usage":null increases this count and fails the ceiling.
+	const maxAllocsPerChunk = 1
+	allocs := testing.AllocsPerRun(100, func() {
+		server.HandleResponseBody(ctx, reqCtx, chunk, false)
+	})
+	if allocs > maxAllocsPerChunk {
+		t.Errorf("steady-state streaming chunk allocations regressed: got %.1f, ceiling %d", allocs, maxAllocsPerChunk)
 	}
 }
