@@ -39,7 +39,7 @@ The EPP's scaling behavior and effectiveness are highly dependent on the configu
 
 - **Active-Passive Mode**: Traffic routes to primary EPP replica(s) serving Envoy external processing (`ext-proc`) requests while standby replicas remain available for failover.
   - **Sizing Impact**: Scaling standby replicas (or total replica count under single-leader election) does **not** increase the overall EPP throughput capacity or impact resource sizing, as only the active primary replica(s) handle requests.
-  - **Failover Trade-off**: [Priority Routing](#priority-routing-standalone-service-mode) and [GKE Preferred Backends](#gke-preferred-backends-gateway-mode) are recommended over lease-based leader election because they keep standby EPP pods warm and synced; see [Leader Election and Fail-Open](#leader-election-and-fail-open) for switchover timing and fail-open behavior details.
+  - **Failover Trade-off**: [Priority Routing](#priority-routing-standalone-service-mode) and [GKE Preferred Backends](#gke-preferred-backends-gateway-mode) are recommended over lease-based leader election because they keep standby EPP pods warm (each standby keeps its own datastore synced, so it can serve as soon as traffic shifts to it); request-derived routing state is not shared with standbys, see [Standby routing state](#standby-routing-state). See [Leader Election and Fail-Open](#leader-election-and-fail-open) for switchover timing and fail-open behavior details.
 - **Active-Active Mode**: Multiple EPP replicas actively share and load-balance incoming requests, providing **near-linear throughput scaling**:
 
   | Replicas | Scaling Factor |
@@ -294,7 +294,7 @@ See [Scaling Modes (Active-Active vs. Active-Passive)](#scaling-modes-active-act
 
 ### Priority Routing (Standalone Service Mode)
 
-Priority Routing is the recommended Active-Passive configuration in standalone service mode (`router.proxy.mode: service`). When priority routing is enabled (`router.proxy.priorityRouting.enabled: true`), the router suppresses leader election so all EPP replicas stay warm and synced, and uses [Envoy Priority Routing](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority) to organize EPP endpoints into distinct priority tiers:
+Priority Routing is the recommended Active-Passive configuration in standalone service mode (`router.proxy.mode: service`). When priority routing is enabled (`router.proxy.priorityRouting.enabled: true`), the router suppresses leader election so all EPP replicas stay warm (datastore synced; see [Standby routing state](#standby-routing-state)), and uses [Envoy Priority Routing](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority) to organize EPP endpoints into distinct priority tiers:
 * **Priority 0 (Primary / Active)**: Handles 100% of steady-state scheduling traffic.
 * **Priority 1 (Standby / Passive)**: Warm standby pods ready to accept failover traffic upon primary pod failure.
 
@@ -305,6 +305,14 @@ Priority Routing is the recommended Active-Passive configuration in standalone s
 3. **Outlier Detection Failover**: When priority routing is enabled, if a primary pod fails or crashes, Envoy's passive Outlier Detection (`connectTimeout: 0.250s`, `consecutive_local_origin_failure: 2`) detects TCP connection failure and ejects the primary host, shifting traffic to warm Priority 1 standbys in **sub-second time** (`< 1s`, `0.00s–0.08s` fail window in `1P1S` benchmarks) without lease expiration delays.
 4. **Graceful Pod Termination**: EPP pods include a native `lifecycle.preStop.sleep` hook (5 seconds) during planned deletion or rollout on Kubernetes 1.30+ with `PodLifecycleSleepAction` enabled. EPP starts draining at SIGTERM: its gRPC health port reports `NOT_SERVING` while ext_proc keeps serving for `--drain-timeout`. That drain window is what Envoy uses to detect the drain and move new streams to standby endpoints, which takes up to `healthCheckInterval` x `healthCheckUnhealthyThreshold` (30s by default). Wherever Envoy health-checks the gRPC health port, the chart sets `--drain-timeout=45s` unless `router.epp.flags.drain-timeout` is set; raise it if you raise those health check values.
 5. **Safe Failback**: When a replacement primary pod is rescheduled, the health check `healthy_threshold` requires consecutive passing health probes before Envoy restores traffic to Priority 0, ensuring the new EPP pod has finished syncing model server state and inference pools.
+
+#### Standby routing state
+
+"Warm" means each standby EPP watches the `InferencePool` and model server pods and collects model server state on its own, so its datastore is synced and its gRPC health port reports `SERVING` before it takes traffic. It does not mean the standby holds the same routing state as the primary.
+
+Request-derived routing state, such as the approximate prefix-cache index (`approx-prefix-cache-producer`), in-flight load, and flow control queues, is built only from requests that a replica schedules. A standby that has received no traffic starts with no such state after failover, so prefix-cache hit rate drops until it learns from new traffic. A `CrossReplicaSyncer` (for example `redis-syncer`) is the only path to share approximate prefix and in-flight load state across replicas; for prefixes it shares only a capped recent window per endpoint, not the full index. The chart's `router.epp.crossReplica` option selects `haMode: all-active`, so it cannot be combined with priority routing or GKE preferred backends.
+
+The precise prefix-cache index (`precise-prefix-cache-producer`) is different: each replica subscribes to the model servers' KV events, so a standby builds that index without traffic. Only its speculative hints (`speculativeIndexing`) stay local to the replica that routed the request.
 
 #### Helm Configuration
 
@@ -336,7 +344,7 @@ router:
 
 ### GKE Preferred Backends (Gateway Mode)
 
-In GKE Gateway mode (`llm-d-router-gateway`), `provider.gke.preferredBackends.enabled: true` is the recommended Active-Passive configuration. It deploys EPP as a `StatefulSet` (with leader election disabled so all replicas stay warm) and creates per-ordinal `ClusterIP` Services with zonal NEGs (`cloud.google.com/neg`), `GCPBackendPolicy`, and `HealthCheckPolicy` resources.
+In GKE Gateway mode (`llm-d-router-gateway`), `provider.gke.preferredBackends.enabled: true` is the recommended Active-Passive configuration. It deploys EPP as a `StatefulSet` (with leader election disabled so all replicas stay warm; see [Standby routing state](#standby-routing-state)) and creates per-ordinal `ClusterIP` Services with zonal NEGs (`cloud.google.com/neg`), `GCPBackendPolicy`, and `HealthCheckPolicy` resources.
 
 #### Architecture and Failover Mechanics
 
