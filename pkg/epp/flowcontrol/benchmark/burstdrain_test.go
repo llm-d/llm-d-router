@@ -39,9 +39,6 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
-// recoveryServers is the endpoint count of the pool the recovery benchmark drains into.
-const recoveryServers = 8
-
 // pacedDetector forwards saturation and reservations to a concurrency detector but hides its
 // BurstDrainCapable implementation, so the processor drains one item per tick against an otherwise
 // identical saturation signal.
@@ -59,7 +56,7 @@ type idRequest struct {
 func (r *idRequest) ID() string { return r.id }
 
 // BenchmarkFlowController_BurstDrainRecovery measures backlog recovery: N requests queue behind a
-// saturated pool, then the pool frees capacity for all N at once and the benchmark times how long
+// saturated pool of S endpoints, then the pool frees capacity for all N at once and the benchmark times how long
 // the FlowController takes to dispatch them. The burst variant uses the real concurrency detector
 // in requests mode (BurstDrainCapable); the paced variant wraps the same detector so the processor
 // falls back to one dispatch per tick.
@@ -73,27 +70,32 @@ func (r *idRequest) ID() string { return r.id }
 //   - mean-wait-ms: capacity release to return, averaged over the N requests.
 //   - d/s:          N / drain time.
 func BenchmarkFlowController_BurstDrainRecovery(b *testing.B) {
+	servers := []int{8, 64, 256}
 	backlogs := []int{64, 256, 1024}
 	if testing.Short() {
-		backlogs = []int{64}
+		servers, backlogs = []int{8}, []int{64}
 	}
 	for _, mode := range []string{"burst", "paced"} {
-		for _, n := range backlogs {
-			b.Run(fmt.Sprintf("mode=%s/N=%04d", mode, n), func(b *testing.B) {
-				runBurstDrainRecovery(b, mode == "paced", n)
-			})
+		for _, s := range servers {
+			for _, n := range backlogs {
+				b.Run(fmt.Sprintf("mode=%s/S=%03d/N=%04d", mode, s, n), func(b *testing.B) {
+					runBurstDrainRecovery(b, mode == "paced", s, n)
+				})
+			}
 		}
 	}
 }
 
-func runBurstDrainRecovery(b *testing.B, paced bool, n int) {
+func runBurstDrainRecovery(b *testing.B, paced bool, servers, n int) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	fc, reg, tracker := setupRecoveryHarness(ctx, b, paced, n)
+	// Per-endpoint capacity rounds up so the pool holds at least the whole backlog.
+	perServer := (n + servers - 1) / servers
+	fc, reg, tracker := setupRecoveryHarness(ctx, b, paced, servers, perServer)
 
 	// Blockers hold every slot so the backlog queues instead of dispatching on arrival.
-	blockerIDs := make([]string, n)
+	blockerIDs := make([]string, servers*perServer)
 	for i := range blockerIDs {
 		blockerIDs[i] = fmt.Sprintf("blocker-%d", i)
 	}
@@ -164,13 +166,12 @@ func runBurstDrainRecovery(b *testing.B, paced bool, n int) {
 }
 
 // setupRecoveryHarness wires a FlowController to a real InFlightLoadProducer and a real
-// requests-mode concurrency detector whose pool capacity equals the backlog n, spread over
-// recoveryServers endpoints.
+// requests-mode concurrency detector over servers endpoints with perServer capacity each.
 func setupRecoveryHarness(
 	ctx context.Context,
 	b *testing.B,
 	paced bool,
-	n int,
+	servers, perServer int,
 ) (*controller.FlowController, contracts.FlowRegistry, flowcontrol.DispatchReservationTracker) {
 	b.Helper()
 	handle := testutils.NewTestHandle(ctx)
@@ -188,7 +189,7 @@ func setupRecoveryHarness(
 		"recovery-detector",
 		fwkplugin.StrictDecoder([]byte(fmt.Sprintf(
 			`{"concurrencyMode": "requests", "maxConcurrency": %d, "inFlightLoadProducerName": %q}`,
-			n/recoveryServers, producerName,
+			perServer, producerName,
 		))),
 		handle,
 	)
@@ -201,7 +202,7 @@ func setupRecoveryHarness(
 		detector = &pacedDetector{SaturationDetector: detector, DispatchReservationTracker: tracker}
 	}
 
-	endpoints := make([]fwkdl.Endpoint, recoveryServers)
+	endpoints := make([]fwkdl.Endpoint, servers)
 	for i := range endpoints {
 		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 			ID: k8stypes.NamespacedName{Name: fmt.Sprintf("pod-%d", i), Namespace: "default"},
