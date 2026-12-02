@@ -75,8 +75,9 @@ type SchedulerProfile struct {
 	// endpoints.
 	pickMu *sync.Mutex
 	// hasPickTimeScorers and hasPrePickScorers are computed in WithScorers
-	// so the per-request path does not re-assert PickTimeScorer on every
-	// scorer of every request.
+	// and AddPlugins (the two construction paths: programmatic and
+	// config-loader) so the per-request path does not re-assert
+	// PickTimeScorer on every scorer of every request.
 	hasPickTimeScorers bool
 	hasPrePickScorers  bool
 	// lockOnReserve gates pickMu around this profile's reserve when it runs
