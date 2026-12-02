@@ -1902,6 +1902,47 @@ func TestInFlightLoadProducer_CompletionRate_PD(t *testing.T) {
 	require.InDelta(t, 1.0/completionFallbackWindowSeconds, producer.completionTracker.rate(decodeID, time.Now()), 1e-9)
 }
 
+// TestInFlightLoadProducer_CompletionRate_NotObserved verifies that a request on a
+// route that skips response processing is not counted as a completion on any
+// endpoint, while its in-flight load is still released. The director closes such
+// a stream at dispatch with one ResponseBody call that is both the start and the
+// end of the stream.
+func TestInFlightLoadProducer_CompletionRate_NotObserved(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	ctx := context.Background()
+	prefillID := fullEndpointName("prefill-endpoint")
+	decodeID := fullEndpointName("decode-endpoint")
+
+	producer.completionTracker.add(prefillID)
+	producer.completionTracker.add(decodeID)
+
+	req := makeTokenRequest("rate-req-not-observed", 4)
+	res := &fwksched.SchedulingResult{
+		PrefillProfileName: "prefill",
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"prefill": {TargetEndpoints: []fwksched.Endpoint{newStubSchedulingEndpoint("prefill-endpoint")}},
+			"decode":  {TargetEndpoints: []fwksched.Endpoint{newStubSchedulingEndpoint("decode-endpoint")}},
+		},
+	}
+	require.NoError(t, producer.PreRequest(ctx, req, res))
+	req.SchedulingResult = res
+	require.Equal(t, int64(1), producer.GetRequests(decodeID))
+
+	producer.ResponseBody(ctx, req, &fwkrh.Response{
+		StartOfStream:    true,
+		EndOfStream:      true,
+		TerminationCause: fwkrh.TerminationCauseNotObserved,
+	}, nil)
+
+	require.Zero(t, producer.completionTracker.rate(prefillID, time.Now()), "an unobserved request is not a prefill completion")
+	require.Zero(t, producer.completionTracker.rate(decodeID, time.Now()), "an unobserved request is not a completion")
+	require.Zero(t, producer.GetRequests(prefillID), "an unobserved request still releases its in-flight load")
+	require.Zero(t, producer.GetRequests(decodeID), "an unobserved request still releases its in-flight load")
+}
+
 // TestInFlightLoadProducer_CompletionRate_PDAbortedBeforeFirstChunk verifies that a
 // P/D request that ends before its first chunk counts a completion on both
 // endpoints. The director marks its only ResponseBody call as both the start and

@@ -672,9 +672,12 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// off. It is the fallback completion signal; with KVEventsSourceRef
 	// the engine's store events usually report completion before it.
 	// The prefill endpoint finishes its part of the request at the first chunk,
-	// unless another profile of the request also uses it.
+	// unless another profile of the request also uses it. A route that skips
+	// response processing closes the stream at dispatch, so its request is not
+	// counted as a completion.
+	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
 	if resp.StartOfStream {
-		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); ok && !usedByOtherProfile(result, eid) {
+		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); observed && ok && !usedByOtherProfile(result, eid) {
 			p.completionTracker.record(eid, time.Now())
 		}
 		p.onPrefillComplete(ctx, request.RequestID, result, signalFirstByte)
@@ -685,7 +688,9 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// firing OnEvicted at most once per entry; entries already released at
 	// StartOfStream are gracefully no-op'd (LoadAndDelete miss / atomic Swap-to-0).
 	if resp.EndOfStream {
-		p.recordEndOfStreamCompletions(result)
+		if observed {
+			p.recordEndOfStreamCompletions(result)
+		}
 		// TTS and image completion counts are not text output-length samples;
 		// they must not train the text UNKNOWN average.
 		if request.Body != nil && !isTextToSpeech(request) && !isImageGeneration(request) &&
