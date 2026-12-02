@@ -163,7 +163,8 @@ func TestDirector_SanitizesExternalTextRoutes(t *testing.T) {
 			`,"render_fingerprint":"fp-2"` +
 			`,"kv_transfer_params":{"prompt_token_ids":[4,5],"do_remote_prefill":true}` +
 			`,"ec_transfer_params":{"image":[]}` +
-			`,"input_ids":[6,7]}`)
+			`,"input_ids":[6,7]` +
+			`,"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`)
 
 		t.Run(tc.name+"/default strips before producers and preserves PreRequest KV injection", func(t *testing.T) {
 			metrics.Reset()
@@ -207,6 +208,9 @@ func TestDirector_SanitizesExternalTextRoutes(t *testing.T) {
 				reqcommon.FieldRenderFingerprint,
 				reqcommon.FieldECTransferParams,
 				reqcommon.FieldInputIDs,
+				reqcommon.FieldBootstrapHost,
+				reqcommon.FieldBootstrapPort,
+				reqcommon.FieldBootstrapRoom,
 			} {
 				require.NotContains(t, out, field, "repackaged body must omit client field %s", field)
 			}
@@ -311,6 +315,25 @@ func TestDirector_RejectPolicyAlsoRejectsKVTransferParams(t *testing.T) {
 	require.Contains(t, reqErr.Msg, reqcommon.FieldKVTransferParams)
 }
 
+func TestDirector_RejectPolicyRejectsBootstrapPort(t *testing.T) {
+	metrics.Register()
+
+	raw := []byte(`{"model":"llama-3-8b","messages":[{"role":"user","content":"hi"}],"bootstrap_port":8998}`)
+	_, _, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(reqcommon.BodyFieldsSanitizationPolicyReject),
+		openai.NewOpenAIParser(), reqcommon.PathChatCompletions, raw)
+
+	var reqErr errcommon.Error
+	require.ErrorAs(t, err, &reqErr)
+	require.Equal(t, errcommon.BadRequest, reqErr.Code)
+	require.Contains(t, reqErr.Msg, reqcommon.FieldBootstrapPort)
+	wantMetric := `
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# TYPE llm_d_epp_body_fields_sanitized_total counter
+llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="` + reqcommon.APITypeChatCompletions.String() + `"} 1
+`
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(wantMetric), eppBodyFieldsSanitizedMetric))
+}
+
 // handleSanitizeRequest parses raw with parser and runs it through a
 // single-pod Director that uses cfg.
 func handleSanitizeRequest(t *testing.T, cfg *Config, parser fwkrh.Parser, path string, raw []byte) (*handlers.RequestContext, *fwkrequest.InferenceRequestBody, error) {
@@ -343,12 +366,13 @@ func requireNoSanitizeMetric(t *testing.T) {
 }
 
 // A dedicated token route keeps the client token IDs, because sending them is
-// the purpose of the route. It drops kv_transfer_params, which only the
-// Coordinator, the EPP plugins, and the sidecar may write.
+// the purpose of the route. It drops kv_transfer_params and the SGLang
+// bootstrap fields, which only the Coordinator, the EPP plugins, and the
+// sidecar may write.
 func TestDirector_TokenRoutesKeepTokenIDsAndDropKVTransferParams(t *testing.T) {
 	metrics.Register()
 
-	const clientKV = `,"kv_transfer_params":{"do_remote_prefill":true}`
+	const clientKV = `,"kv_transfer_params":{"do_remote_prefill":true},"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7`
 	cases := []struct {
 		name      string
 		path      string
@@ -399,6 +423,9 @@ func TestDirector_TokenRoutesKeepTokenIDsAndDropKVTransferParams(t *testing.T) {
 				require.True(t, body.Mutated)
 				out := forwardedBody(t, reqCtx)
 				require.NotContains(t, out, reqcommon.FieldKVTransferParams)
+				require.NotContains(t, out, reqcommon.FieldBootstrapHost)
+				require.NotContains(t, out, reqcommon.FieldBootstrapPort)
+				require.NotContains(t, out, reqcommon.FieldBootstrapRoom)
 				require.Contains(t, out, tc.keptField)
 				requireNoSanitizeMetric(t)
 			})

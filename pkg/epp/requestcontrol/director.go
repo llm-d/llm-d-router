@@ -523,9 +523,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // fingerprint, KV-transfer, and EC-transfer fields, or rejects the request
 // with 400 when bodyFieldsSanitizationPolicy is reject. On all other non-render JSON
 // PayloadMap routes (token routes, audio, embeddings, images, conversations,
-// count_tokens) it keeps any client token IDs and drops kv_transfer_params and
-// ec_transfer_params. It does not inspect native gRPC requests
-// (vllm.Inference, sglang.api.v1).
+// count_tokens) it keeps any client token IDs and drops kv_transfer_params,
+// ec_transfer_params, and the SGLang bootstrap fields. It does not inspect
+// native gRPC requests (vllm.Inference, sglang.api.v1).
 func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
 	headers := reqCtx.Request.Headers
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
@@ -763,9 +763,10 @@ func hasUnsanitizedBodyHeader(headers map[string]string) bool {
 // dropTransferParams removes each client-supplied copy of kv_transfer_params
 // and ec_transfer_params on non-render JSON PayloadMap routes: the top-level
 // fields and the copies in vllm_xargs and sampling_params, from which a vLLM
-// worker also reads them. On dedicated token routes, client token IDs stay
-// because sending them is the purpose of the route. The transfer fields tell a
-// model server which pod to pull KV blocks or encoder outputs from, so only the
+// worker also reads them. It also removes the top-level SGLang bootstrap
+// fields. On dedicated token routes, client token IDs stay because sending
+// them is the purpose of the route. The transfer fields tell a model server
+// which pod to pull KV blocks or encoder outputs from, so only the
 // Coordinator, the EPP plugins, and the sidecar may write them. The fields are
 // dropped and never rejected, as in the Coordinator.
 func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) {
