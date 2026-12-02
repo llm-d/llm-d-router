@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -131,10 +132,25 @@ type NotificationEvent struct {
 }
 
 // NotificationSource is an event-driven DataSource for a single k8s GVK.
+// NotificationScope narrows the watch of a NotificationSource.
+type NotificationScope struct {
+	// Namespace to watch. Empty watches all namespaces.
+	Namespace string
+	// LabelSelector objects must match. Nil or empty matches every object.
+	LabelSelector k8slabels.Selector
+}
+
 type NotificationSource interface {
 	DataSource
 	// GVK returns the GroupVersionKind this source watches.
 	GVK() schema.GroupVersionKind
+	// WatchScope returns the scope the watch for GVK is narrowed to, or nil
+	// when the source watches every object of GVK. Where the
+	// framework builds the controller manager for the source (discovery plugin
+	// mode), it restricts the manager's cache for GVK to the scope, so only
+	// matching objects are listed, watched and dispatched, and RBAC can be
+	// namespaced.
+	WatchScope() *NotificationScope
 	// Notify is called by the framework core when a mutation event fires.
 	// The event object is already deep-copied.
 	// Returns the event (possibly modified) for Runtime to dispatch to extractors.
