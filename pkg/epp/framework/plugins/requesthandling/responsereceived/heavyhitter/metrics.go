@@ -18,7 +18,6 @@ package heavyhitter
 
 import (
 	"time"
-	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	compbasemetrics "k8s.io/component-base/metrics"
@@ -86,11 +85,8 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 	for _, e := range snap.Entries {
 		// These series are rebuilt on every scrape and bounded per scrape, so they do not pass
 		// through the shared fairness-ID label limiter: admitting tracking keys there would
-		// consume the process-wide cap that flow-control and request metrics share. Keys must
-		// be valid UTF-8 or MustNewConstMetric panics; truncation already bounds their length.
-		if !utf8.ValidString(e.ID) {
-			continue
-		}
+		// consume the process-wide cap that flow-control and request metrics share. Tracking
+		// keys are valid UTF-8 and bounded in length by the update path's normalization.
 		ch <- prometheus.MustNewConstMetric(c.weight, prometheus.GaugeValue, float64(e.Weight), e.ID)
 		ch <- prometheus.MustNewConstMetric(c.weightError, prometheus.GaugeValue, float64(e.Error), e.ID)
 	}

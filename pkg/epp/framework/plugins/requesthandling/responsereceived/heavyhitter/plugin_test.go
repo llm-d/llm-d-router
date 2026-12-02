@@ -292,13 +292,20 @@ func TestResponseBody_TrackingKey(t *testing.T) {
 	assert.Equal(t, strings.Repeat("a", 254), entry.ID)
 	assert.Equal(t, int64(4), entry.Weight)
 
-	// A key whose whole 256-byte prefix is continuation bytes has no admissible cut and folds
-	// to the overflow value instead of an empty label.
+	// A key that is not valid UTF-8 folds to the overflow value: one whose whole 256-byte
+	// prefix is continuation bytes has no admissible cut, and one whose byte 256 is a rune
+	// start cuts to a prefix of bare continuation bytes, which is not valid UTF-8 either.
 	garbage := strings.Repeat("\x80", 300)
 	chargeWithHeaders(p, map[string]string{metadata.FlowFairnessIDKey: garbage}, 6)
 	entry, ok = p.Lookup(metricsutil.OverflowValue)
 	require.True(t, ok)
 	assert.Equal(t, int64(6), entry.Weight)
+
+	cutGarbage := strings.Repeat("\x80", 256) + "/alice"
+	chargeWithHeaders(p, map[string]string{metadata.FlowFairnessIDKey: cutGarbage}, 3)
+	entry, ok = p.Lookup(metricsutil.OverflowValue)
+	require.True(t, ok)
+	assert.Equal(t, int64(9), entry.Weight)
 }
 
 // TestTrackingKey checks that the exported key addresses the entry the update path wrote for

@@ -260,9 +260,16 @@ func (w *Window) advance(now time.Time) {
 		return
 	}
 	if e-w.epoch >= int64(len(w.ring)) {
+		// Everything is older than the window. Clearing directly, instead of unmerging slot by
+		// slot, keeps a wholesale expiry after an idle gap from running up to slices*slots map
+		// deletes under the lock.
 		for i := range w.ring {
-			w.expire(int64(i))
+			clear(w.ring[i].slots)
+			w.ring[i].slots = w.ring[i].slots[:0]
+			w.ring[i].total = 0
 		}
+		clear(w.merged)
+		w.total = 0
 	} else {
 		for i := int64(1); i <= e-w.epoch; i++ {
 			w.expire((w.epoch + i) % int64(len(w.ring)))

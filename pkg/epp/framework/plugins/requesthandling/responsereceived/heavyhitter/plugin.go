@@ -55,7 +55,7 @@ const (
 
 	// maxSlotsPerSlice and maxTrackedSlots bound the window's memory: slices * slotsPerSlice
 	// slots. The cap also bounds the lock hold of a read, which scans every tracked key: a top-k
-	// or threshold read at the cap holds the lock for about 2 ms.
+	// or threshold read at the cap holds the lock for several milliseconds.
 	maxSlotsPerSlice = 1 << 16
 	maxTrackedSlots  = 1 << 17
 
@@ -324,12 +324,17 @@ func trackingKey(tenant, user string) string {
 	}
 }
 
-// normalizeID truncates a tracking key at a rune boundary to stay admissible as a fairness_id
-// label. Distinct keys sharing the truncated prefix are tracked as one; a key whose whole
-// prefix is continuation bytes has no admissible cut and folds to the overflow value.
+// normalizeID maps a tracking key to its label-admissible form: a key that is not valid
+// UTF-8 folds to the overflow value, as BoundedLabel.Bound folds label values, and a longer
+// key truncates at a rune boundary, with distinct keys sharing the prefix tracked as one.
+// Validity is checked before truncation, so a truncated key is always valid and the collector
+// needs no validity guard of its own.
 func normalizeID(id string) string {
 	if id == "" {
 		return reqcommon.DefaultFairnessID
+	}
+	if !utf8.ValidString(id) {
+		return metricsutil.OverflowValue
 	}
 	if len(id) <= metricsutil.MaxLabelValueLength {
 		return id

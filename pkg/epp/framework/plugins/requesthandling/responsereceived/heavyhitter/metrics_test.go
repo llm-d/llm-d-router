@@ -171,7 +171,9 @@ func TestCollector_DoesNotConsumeSharedLabelCap(t *testing.T) {
 
 // A key that is not valid UTF-8 gets no series (MustNewConstMetric would panic), while its
 // load stays counted in the totals.
-func TestCollector_SkipsInvalidUTF8Key(t *testing.T) {
+// A key that is not valid UTF-8 folds to the overflow value and keeps a series, so its load
+// stays visible under other instead of vanishing from the per-ID metrics.
+func TestCollector_FoldsInvalidUTF8KeyToOther(t *testing.T) {
 	p := newPlugin(t, `{"metricTopK": 10, "windowSeconds": 60, "sliceSeconds": 1}`)
 	chargeWithHeaders(p, map[string]string{
 		metadata.FlowFairnessIDKey: "tenant-\x80\x81",
@@ -180,14 +182,18 @@ func TestCollector_SkipsInvalidUTF8Key(t *testing.T) {
 	charge(p, "tenant-ok", "user-1", 5, 0)
 
 	c := newCollector("test", p)
-	assert.Equal(t, 1, promtestutil.CollectAndCount(c, "llm_d_epp_heavy_hitter_weight"))
 	reg := prometheus.NewRegistry()
 	require.NoError(t, reg.Register(c))
 	require.NoError(t, promtestutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP llm_d_epp_heavy_hitter_weight [ALPHA] Estimated windowed load of each of the heaviest fairness IDs.
+# TYPE llm_d_epp_heavy_hitter_weight gauge
+llm_d_epp_heavy_hitter_weight{fairness_id="other",plugin_name="test"} 10
+llm_d_epp_heavy_hitter_weight{fairness_id="tenant-ok/user-1",plugin_name="test"} 5
 # HELP llm_d_epp_heavy_hitter_window_weight [ALPHA] Exact windowed load of all fairness IDs.
 # TYPE llm_d_epp_heavy_hitter_window_weight gauge
 llm_d_epp_heavy_hitter_window_weight{plugin_name="test"} 15
-`), "llm_d_epp_heavy_hitter_window_weight"))
+`),
+		"llm_d_epp_heavy_hitter_weight", "llm_d_epp_heavy_hitter_window_weight"))
 }
 
 // One registry can hold several instances, for example a 1h and a 5m window.

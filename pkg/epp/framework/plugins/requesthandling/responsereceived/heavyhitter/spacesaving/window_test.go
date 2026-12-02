@@ -281,6 +281,26 @@ func TestAtLeast(t *testing.T) {
 	}
 }
 
+// TestSnapshot_RightChildPromotion pins the selection heap's right-child comparison: the
+// smaller-k tests never build a heap whose root sift reaches a right child, so removing the
+// right-child branch passes them.
+func TestSnapshot_RightChildPromotion(t *testing.T) {
+	w := newWindow(t, Config{Window: time.Minute, Slice: time.Second, Slots: 8})
+	for id, weight := range map[string]int64{
+		"a": 5, "b": 9, "c": 5, "d": 7, "e": 5, "f": 6,
+	} {
+		w.Add(testOrigin, id, weight)
+	}
+
+	// Six keys over k = 3, with ties at 5: the kept set is b, d, f.
+	snap := w.Snapshot(testOrigin, 3)
+	assert.Equal(t, []Entry{
+		{ID: "b", Weight: 9},
+		{ID: "d", Weight: 7},
+		{ID: "f", Weight: 6},
+	}, snap.Entries)
+}
+
 func TestLookup(t *testing.T) {
 	w := newWindow(t, Config{Window: 2 * time.Second, Slice: time.Second, Slots: 4})
 	w.Add(testOrigin, "a", 7)

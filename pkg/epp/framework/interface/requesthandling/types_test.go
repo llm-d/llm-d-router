@@ -72,6 +72,13 @@ func TestResponseChargedTokens(t *testing.T) {
 			body:       tokenized,
 			wantPrompt: 100,
 		},
+		{
+			name:           "negative_counts_read_as_absent",
+			response:       Response{Usage: fwkrequest.Usage{PromptTokens: -5, CompletionTokens: -3}, StreamedEvents: 4},
+			body:           tokenized,
+			wantPrompt:     5,
+			wantCompletion: 4,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -80,4 +87,11 @@ func TestResponseChargedTokens(t *testing.T) {
 			assert.Equal(t, tt.wantCompletion, completion)
 		})
 	}
+}
+
+func TestResponseChargedTokens_NilResponse(t *testing.T) {
+	var r *Response
+	prompt, completion := r.ChargedTokens(nil)
+	assert.Zero(t, prompt)
+	assert.Zero(t, completion)
 }
