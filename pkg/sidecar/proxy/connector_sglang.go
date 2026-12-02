@@ -24,7 +24,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
@@ -194,8 +193,8 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 // parseDPRank returns the data-parallel rank in raw, or nil when raw is not a
 // non-negative integer.
 func parseDPRank(raw string) *int64 {
-	n, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || n < 0 {
+	n, ok := routing.ParseDataParallelRank(raw)
+	if !ok {
 		return nil
 	}
 	v := int64(n)
@@ -207,15 +206,12 @@ func equalRank(a, b *int64) bool {
 }
 
 // sglangLegDPRanks returns the rank the EPP picked on the prefill worker and the
-// rank of the decode request, each nil when the request names none. When
-// prefillDPRankKey is absent (neither pool uses rank endpoints), both legs use
-// the request's x-data-parallel-rank header to match setPrefillDPRank.
+// rank of the decode request, each nil when absent. Prefill rank comes only from
+// prefillDPRankKey so a client x-data-parallel-rank header on a non-rank pool is
+// never copied into disagg_prefill_dp_rank or prefill routed_dp_rank.
 func sglangLegDPRanks(r *http.Request) (prefillRank, decodeRank *int64) {
 	decodeRank = parseDPRank(r.Header.Get(routing.DataParallelRankHeader))
-	raw, hasPrefill := r.Context().Value(prefillDPRankKey).(string)
-	if !hasPrefill {
-		return decodeRank, decodeRank
-	}
+	raw, _ := r.Context().Value(prefillDPRankKey).(string)
 	return parseDPRank(raw), decodeRank
 }
 

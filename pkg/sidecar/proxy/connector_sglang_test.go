@@ -196,13 +196,13 @@ var _ = Describe("SGLang Connector", func() {
 		Expect(decodeHeaders.Get(routing.DataParallelRankHeader)).To(BeEmpty())
 	})
 
-	It("propagates a gateway-pinned rank to both legs when prefill rank header is absent", func() {
+	It("omits disagg_prefill_dp_rank and prefill routed_dp_rank when prefill rank header is absent", func() {
 		prefill, decode, prefillHeaders, decodeHeaders := sendRanked(map[string]string{
 			routing.DataParallelRankHeader: "3",
 		})
-		Expect(prefill).To(HaveKeyWithValue(reqcommon.FieldDisaggPrefillDPRank, float64(3)))
-		Expect(prefill).To(HaveKeyWithValue(reqcommon.FieldRoutedDPRank, float64(3)))
-		Expect(decode).To(HaveKeyWithValue(reqcommon.FieldDisaggPrefillDPRank, float64(3)))
+		Expect(prefill).ToNot(HaveKey(reqcommon.FieldDisaggPrefillDPRank))
+		Expect(prefill).ToNot(HaveKey(reqcommon.FieldRoutedDPRank))
+		Expect(decode).ToNot(HaveKey(reqcommon.FieldDisaggPrefillDPRank))
 		Expect(decode).To(HaveKeyWithValue(reqcommon.FieldRoutedDPRank, float64(3)))
 		Expect(prefillHeaders.Get(routing.DataParallelRankHeader)).To(Equal("3"))
 		Expect(decodeHeaders.Get(routing.DataParallelRankHeader)).To(Equal("3"))
@@ -444,9 +444,9 @@ var _ = Describe("SGLang Connector", func() {
 			[]string{routing.PrefillDataParallelRankHeader, "3"},
 			proto.Int64(3), proto.Int64(3), nil, proto.Int64(3),
 		),
-		Entry("gateway-pinned rank applies to both legs when prefill rank header is absent",
+		Entry("absent prefill rank header omits disagg_prefill_dp_rank and prefill routed_dp_rank",
 			[]string{routing.DataParallelRankHeader, "3"},
-			proto.Int64(3), proto.Int64(3), proto.Int64(3), proto.Int64(3),
+			nil, nil, proto.Int64(3), nil,
 		),
 		Entry("same prefill and decode rank shares the leg payload",
 			[]string{routing.DataParallelRankHeader, "2", routing.PrefillDataParallelRankHeader, "2"},

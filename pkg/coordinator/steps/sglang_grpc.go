@@ -124,9 +124,9 @@ func (s *PrefillStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Re
 		reqcommon.FieldBootstrapPort: port,
 		reqcommon.FieldBootstrapRoom: room,
 	}
-	if rawRank := strings.TrimSpace(routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillDataParallelRankHeader)); rawRank != "" {
-		if rank, err := strconv.ParseInt(rawRank, 10, 64); err == nil && rank >= 0 {
-			reqCtx.KVTransferParams[reqcommon.FieldDisaggPrefillDPRank] = rank
+	if rawRank := strings.TrimSpace(routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillDataParallelRankHeader)); rawRank != "" && rawRank != routing.NoDataParallelRank {
+		if rank, ok := routing.ParseDataParallelRank(rawRank); ok {
+			reqCtx.KVTransferParams[reqcommon.FieldDisaggPrefillDPRank] = int64(rank)
 		} else {
 			logger.V(logutil.DEFAULT).Info("ignoring malformed prefill data-parallel rank header", "value", rawRank)
 		}

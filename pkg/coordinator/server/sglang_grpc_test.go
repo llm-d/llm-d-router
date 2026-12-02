@@ -1495,6 +1495,11 @@ func TestSGLangGRPC_ForwardsPrefillDPRankToDecodeAndStripsClientHeaders(t *testi
 			prefillRankHdr: "",
 			wantDecodeRank: nil,
 		},
+		{
+			name:           "none sentinel omitted on decode",
+			prefillRankHdr: routing.NoDataParallelRank,
+			wantDecodeRank: nil,
+		},
 	}
 
 	for _, tt := range tests {
