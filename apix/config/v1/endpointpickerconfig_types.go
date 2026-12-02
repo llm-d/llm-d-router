@@ -839,6 +839,14 @@ type PriorityBandConfig struct {
 	MaxRequestsPerFlow *resource.Quantity `json:"maxRequestsPerFlow,omitempty"`
 
 	// +optional
+	// FairAdmission, while the pool has endpoints and only this band's maxRequests refuses a request, evicts
+	// the last-added (insertion order) queued request of the flow with the most live queued requests if that
+	// flow holds at least two more than the arriving request's flow. Defaults to false. Requires FCFS ordering,
+	// a fairness policy other than weighted-fair-share, no requestHandler.composeFairnessIDs, and a gateway that
+	// stamps a trusted x-llm-d-inference-fairness-id on every request. See pkg/epp/flowcontrol/README.md.
+	FairAdmission bool `json:"fairAdmission,omitempty"`
+
+	// +optional
 	// DefaultRequestTTL replaces the global DefaultRequestTTL for this priority band: the queue-wait bound
 	// while the candidate pool has endpoints. NoEndpointRequestTTL is not band-scoped and still governs
 	// queue wait while the pool is empty. If omitted, the global DefaultRequestTTL is used; "0s" disables
@@ -874,6 +882,10 @@ func (pbc PriorityBandConfig) String() string {
 
 	if pbc.MaxRequestsPerFlow != nil {
 		parts = append(parts, fmt.Sprintf("MaxRequestsPerFlow: %d", pbc.MaxRequestsPerFlow.Value()))
+	}
+
+	if pbc.FairAdmission {
+		parts = append(parts, "FairAdmission: true")
 	}
 
 	if pbc.DefaultRequestTTL != nil {

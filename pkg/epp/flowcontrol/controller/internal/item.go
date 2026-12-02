@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -141,6 +142,11 @@ func (fi *FlowItem) Done() <-chan *FinalState { return fi.done }
 // Safe for concurrent access.
 func (fi *FlowItem) FinalState() *FinalState { return fi.finalState.Load() }
 
+// IsFinalized lets fair queues account for finalization that precedes handle publication.
+func (fi *FlowItem) IsFinalized() bool { return fi.finalState.Load() != nil }
+
+var _ contracts.FinalizationReporter = (*FlowItem)(nil)
+
 // Handle returns the QueueItemHandle for this item within a queue.
 // Returns nil if the item is not in a queue. Safe for concurrent access.
 func (fi *FlowItem) Handle() flowcontrol.QueueItemHandle {
@@ -167,6 +173,10 @@ func (fi *FlowItem) Finalize(cause error) {
 		isQueued := fi.Handle() != nil
 		fi.finalizeInternal(wrapCause(cause, isQueued))
 	})
+	// MarkFinalized takes the band index lock after the Once; synchronous finalizers may wait on the Once under mq.mu.
+	if handle, ok := fi.Handle().(contracts.FinalizationMarker); ok {
+		handle.MarkFinalized()
+	}
 }
 
 // FinalizeWithError sets the item's terminal state from a pre-wrapped finalization error: nil for dispatch, otherwise

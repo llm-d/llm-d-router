@@ -438,6 +438,33 @@ func (fr *FlowRegistry) CapacitySnapshot(priority int) (contracts.CapacitySnapsh
 	}, nil
 }
 
+// FairAdmissionLongestQueue implements the contract's queued-length lookup for the bounded stale drop.
+func (fr *FlowRegistry) FairAdmissionLongestQueue(priority int) contracts.ManagedQueue {
+	val, ok := fr.priorityBands.Load(priority)
+	if !ok {
+		return nil
+	}
+	return val.(*priorityBand).lenIndex.longestQueued()
+}
+
+// EvictNewest selects by live count under index.mu, then commits under mq.mu and index.mu, the order every queue
+// mutation takes them. arrival must be a managed queue returned by this registry.
+func (fr *FlowRegistry) EvictNewest(arrival contracts.ManagedQueue, margin int, admit func() bool) (flowcontrol.QueueItemAccessor, bool) {
+	mq, ok := arrival.(*managedQueue)
+	if !ok {
+		return nil, false
+	}
+	arriving, ok := mq.queue.(*fairAdmissionQueue)
+	if !ok {
+		return nil, false
+	}
+	victim, room := arriving.index.victim()
+	if victim == nil {
+		return nil, room
+	}
+	return victim.mq.evictNewest(arriving, margin, admit)
+}
+
 // globalCapacityDimension returns the registry-wide occupancy against the configured global limits.
 func (fr *FlowRegistry) globalCapacityDimension() contracts.CapacityDimension {
 	return contracts.CapacityDimension{

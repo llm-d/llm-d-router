@@ -122,6 +122,21 @@ type FlowRegistryDataPlane interface {
 	//
 	// Returns an error wrapping ErrPriorityBandNotFound if the priority level is not configured.
 	CapacitySnapshot(priority int) (CapacitySnapshot, error)
+
+	// FairAdmissionLongestQueue returns the queue holding the most items in the given priority band, or nil if the
+	// band is not configured, does not enable fair admission, or holds no items. Among queues of equal length it
+	// returns the one that reached that length last. Implementations MUST make it O(1) in the number of flows: it runs
+	// on the admission path of every request that finds a band's request-count limit reached.
+	FairAdmissionLongestQueue(priority int) ManagedQueue
+
+	// EvictNewest commits fair admission for a band whose request limit alone refuses arrival. arrival MUST be a
+	// managed queue returned by this registry; margin MUST be positive. Serialized with the band's length index, it
+	// reports room when the indexed queued count is below the limit. Otherwise it removes the last-added item of the
+	// longest live queue if that queue exceeds arrival's live count by margin and admit reports true.
+	// A queue without fair admission returns (nil, false). admit runs under the band index lock: it MUST NOT block or
+	// call the registry. A removal on another queue is reflected when it updates the index, before updating band stats.
+	// Implementations MUST keep selection O(1) in the number of flows.
+	EvictNewest(arrival ManagedQueue, margin int, admit func() bool) (evicted flowcontrol.QueueItemAccessor, room bool)
 }
 
 // CapacityDimension pairs current occupancy with its configured limits for one aggregation scope (a priority band or

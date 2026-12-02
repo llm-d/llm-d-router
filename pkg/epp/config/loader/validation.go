@@ -31,6 +31,8 @@ import (
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
+var errFairAdmissionComposedIDs = errors.New("fairAdmission cannot be combined with requestHandler.composeFairnessIDs")
+
 // validatePlugins validates the plugins section of the configuration file.
 func validatePlugins(configuredPlugins []configapiv1.PluginSpec) error {
 	pluginNames := sets.New[string]()
@@ -97,6 +99,35 @@ func validateTrustedCallerAuth(cfg *configapiv1.EndpointPickerConfig) error {
 			reqcommon.MinTrustedCallerAuthMaxSkew, auth.MaxClockSkew.Duration)
 	}
 	return nil
+}
+
+// validateFairAdmission rejects fairAdmission on any priority band or band template while
+// requestHandler.composeFairnessIDs is on: fair admission evicts by fairness ID, and a composed ID carries a
+// client-chosen session part. It runs only when the flowControl feature gate is on, because the loader ignores
+// the flowControl section otherwise.
+func validateFairAdmission(cfg *configapiv1.EndpointPickerConfig) error {
+	if cfg.RequestHandler == nil || !cfg.RequestHandler.ComposeFairnessIDs || cfg.FlowControl == nil {
+		return nil
+	}
+	fc := cfg.FlowControl
+	field := ""
+	switch {
+	case fc.DefaultPriorityBand != nil && fc.DefaultPriorityBand.FairAdmission:
+		field = "defaultPriorityBand"
+	case fc.DefaultNegativePriorityBand != nil && fc.DefaultNegativePriorityBand.FairAdmission:
+		field = "defaultNegativePriorityBand"
+	default:
+		for i := range fc.PriorityBands {
+			if fc.PriorityBands[i].FairAdmission {
+				field = fmt.Sprintf("priorityBands[%d]", i)
+				break
+			}
+		}
+		if field == "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("flowControl.%s.%w", field, errFairAdmissionComposedIDs)
 }
 
 // validateMetrics validates the metrics section of the configuration file. A
