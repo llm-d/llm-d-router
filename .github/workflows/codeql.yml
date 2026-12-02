@@ -118,13 +118,6 @@ jobs:
         if: matrix.language == 'go'
         run: go build ./...
 
-      - name: Save Go build cache (main branch only)
-        if: matrix.language == 'go' && github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ steps.go-cache.outputs.build }}
-          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
-
       # Undocumented internal dependency: codeql-action v4.39.4 resolves the SARIF
       # upload commit via `git rev-parse HEAD`. Point HEAD back to github.sha while
       # keeping the merged working tree on disk. On codeql-action upgrades, watch
@@ -153,3 +146,10 @@ jobs:
           sarif-file: ${{ steps.analyze.outputs.sarif-output }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Save Go build cache (main branch only)
+        if: matrix.language == 'go' && github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
