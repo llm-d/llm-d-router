@@ -501,3 +501,16 @@ func (m *CostAwareMemoryIndex) GetRequestKey(ctx context.Context, engineKey Bloc
 	}
 	return rks[len(rks)-1], nil
 }
+
+// GetRequestKeys resolves engineKeys under one hold of mu, so the result never
+// mixes the mappings of two Add calls.
+func (m *CostAwareMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	groups := make([][]BlockHash, len(engineKeys))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i, engineKey := range engineKeys {
+		rks, _ := m.requestKeys.Get(engineKey)
+		groups[i] = trimInteriorMark(rks)
+	}
+	return groups, nil
+}
