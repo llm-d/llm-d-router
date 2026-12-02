@@ -195,6 +195,21 @@ router:
               {{- $eppHealthPortCheck := eq (include "llm-d-router.proxy.eppHealthPortCheck" .) "true" -}}
               {{- $eppHealthPort := .Values.router.epp.grpcHealthPort | default 9003 -}}
               {{- $extProcPort := include "llm-d-router.epp.extProcPort" . -}}
+              {{- $coord := .Values.router.coordinator | default dict -}}
+              {{- $coordEnabled := $coord.enabled -}}
+              {{- $extProcListenerName := "vllm" -}}
+              {{- $extProcListenerPort := 8081 -}}
+              {{- if $coordEnabled -}}
+              {{- $extProcListenerName = "gateway" -}}
+              {{- $extProcListenerPort = int ($coord.gatewayPort | default 8082) -}}
+              {{- end -}}
+              {{- $profileRouters := include "llm-d-router.coordinator.profileRouters" . | fromYamlArray -}}
+              {{- $isPriorityRoutingRelease := $isPriorityRouting -}}
+              {{- $eppHealthPortCheckRelease := $eppHealthPortCheck -}}
+              {{- $extProcClusters := list (dict "name" "ext_proc" "self" true "host" (include "llm-d-router.proxy.extProcHost" .) "port" (int $extProcPort)) -}}
+              {{- range $profileRouters -}}
+              {{- $extProcClusters = append $extProcClusters (dict "name" .cluster "self" false "host" .host "port" .port) -}}
+              {{- end -}}
               admin:
                 address:
                   socket_address:
@@ -245,6 +260,9 @@ router:
                                 - name: envoy.filters.http.router
                                   typed_config:
                                     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                  {{- if $coordEnabled }}
+                  # Clients: every request goes to the coordinator, which splits it into legs and
+                  # sends them to the gateway listener below. No EPP on this listener.
                   - name: vllm
                     address:
                       socket_address:
@@ -276,6 +294,107 @@ router:
                               "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                               stat_prefix: http-8081
                               {{- if $tracing.enabled }}
+                              tracing:
+                                random_sampling:
+                                  value: {{ $tracing.samplingPercentage }}
+                                provider:
+                                  name: envoy.tracers.opentelemetry
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig
+                                    grpc_service:
+                                      envoy_grpc:
+                                        cluster_name: otel_collector
+                                      timeout: 1s
+                                    service_name: {{ $tracing.serviceName | default "envoy-proxy" | quote }}
+                              {{- end }}
+                              early_header_mutation_extensions:
+                                - name: envoy.http.early_header_mutation.header_mutation
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+                                    mutations:
+                                      - remove: x-gateway-destination-endpoint
+                              route_config:
+                                name: vllm
+                                virtual_hosts:
+                                  - name: vllm-default
+                                    domains: ["*"]
+                                    routes:
+                                      {{- range .Values.router.proxy.extraRoutes }}
+                                      {{- /* No ext_proc filter on this listener: drop per-route ext_proc settings. */ -}}
+                                      {{- $route := deepCopy . -}}
+                                      {{- if $route.typed_per_filter_config -}}
+                                      {{- $_ := set $route "typed_per_filter_config" (omit $route.typed_per_filter_config "envoy.filters.http.ext_proc") -}}
+                                      {{- if empty $route.typed_per_filter_config -}}
+                                      {{- $_ := unset $route "typed_per_filter_config" -}}
+                                      {{- end -}}
+                                      {{- end }}
+                                      {{- list $route | toYaml | nindent 24 }}
+                                      {{- end }}
+                                      - match:
+                                          prefix: "/"
+                                        route:
+                                          cluster: coordinator
+                                          timeout: 86400s
+                                          idle_timeout: 86400s
+                              http_filters:
+                                - name: envoy.filters.http.router
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                                    suppress_envoy_headers: true
+                              http2_protocol_options:
+                                max_concurrent_streams: 100
+                                initial_stream_window_size: 65536
+                                initial_connection_window_size: 1048576
+                              use_remote_address: true
+                              normalize_path: true
+                              merge_slashes: true
+                              server_header_transformation: PASS_THROUGH
+                              common_http_protocol_options:
+                                headers_with_underscores_action: REJECT_REQUEST
+                              path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT
+                              access_log:
+                                - name: envoy.access_loggers.file
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+                                    path: /dev/stdout
+                                    log_format:
+                                      omit_empty_values: true
+                                      json_format:
+                                        {{- $accessLogFormat | toYaml | nindent 26 }}
+                  # The coordinator's legs: ext_proc against this release's EPP, or against the EPP of the
+                  # profile router the leg's {{ $coord.profileHeader | default "x-llm-d-epp-profile" }} header names.
+                  {{- end }}
+                  - name: {{ $extProcListenerName }}
+                    address:
+                      socket_address:
+                        address: 0.0.0.0
+                        port_value: {{ $extProcListenerPort }}
+                    additional_addresses:
+                    - address:
+                        socket_address:
+                          address: "::"
+                          port_value: {{ $extProcListenerPort }}
+                    per_connection_buffer_limit_bytes: 32768
+                    access_log:
+                      - name: envoy.access_loggers.file
+                        filter:
+                          response_flag_filter:
+                            flags: ["NR"]
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+                          path: /dev/stdout
+                          log_format:
+                            omit_empty_values: true
+                            json_format:
+                              {{- $accessLogFormat | toYaml | nindent 16 }}
+                    filter_chains:
+                      - name: {{ $extProcListenerName }}
+                        filters:
+                          - name: envoy.filters.network.http_connection_manager
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                              stat_prefix: http-{{ $extProcListenerPort }}
+                              {{- if $tracing.enabled }}
                               # Envoy propagates trace context on the ext_proc gRPC stream only when the
                               # connection manager has a tracer.
                               tracing:
@@ -300,13 +419,38 @@ router:
                                     mutations:
                                       - remove: x-gateway-destination-endpoint
                               route_config:
-                                name: vllm
+                                name: {{ $extProcListenerName }}
                                 virtual_hosts:
-                                  - name: vllm-default
+                                  - name: {{ $extProcListenerName }}-default
                                     domains: ["*"]
                                     routes:
+                                      {{- if not $coordEnabled }}
                                       {{- with .Values.router.proxy.extraRoutes }}
                                       {{- toYaml . | nindent 24 }}
+                                      {{- end }}
+                                      {{- end }}
+                                      {{- range $profileRouters }}
+                                      - match:
+                                          prefix: "/"
+                                          headers:
+                                            - name: {{ $coord.profileHeader | default "x-llm-d-epp-profile" }}
+                                              string_match:
+                                                exact: {{ .profile | quote }}
+                                        route:
+                                          cluster: original_destination_cluster
+                                          timeout: 86400s
+                                          idle_timeout: 86400s
+                                          upgrade_configs:
+                                            - upgrade_type: websocket
+                                        typed_per_filter_config:
+                                          envoy.filters.http.ext_proc:
+                                            "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+                                            overrides:
+                                              grpc_service:
+                                                envoy_grpc:
+                                                  cluster_name: {{ .cluster }}
+                                                  authority: {{ printf "%s:%d" .host (int .port) }}
+                                                timeout: 10s
                                       {{- end }}
                                       - match:
                                           prefix: "/"
@@ -495,21 +639,25 @@ router:
                                     address: {{ $collector.host | quote }}
                                     port_value: {{ $collector.port }}
                   {{- end }}
-                  - name: ext_proc
-                    type: {{ include "llm-d-router.proxy.extProcClusterType" . }}
+                  {{- range $c := $extProcClusters }}
+                  {{- $isPriorityRouting := and $isPriorityRoutingRelease $c.self }}
+                  {{- /* A profile router is reached through its headless discovery Service: per-pod health checks on the health port. */ -}}
+                  {{- $eppHealthPortCheck := or $eppHealthPortCheckRelease (not $c.self) }}
+                  - name: {{ $c.name }}
+                    type: {{ include "llm-d-router.proxy.extProcClusterType" $ }}
                     {{- if $isPriorityRouting }}
                     # Short connection timeout allows Envoy to quickly detect unreachable primary pods and trigger failover.
-                    connect_timeout: {{ .Values.router.proxy.priorityRouting.connectTimeout }}
-                    lb_policy: {{ .Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
+                    connect_timeout: {{ $.Values.router.proxy.priorityRouting.connectTimeout }}
+                    lb_policy: {{ $.Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
                     # Refresh DNS for headless Service endpoints regularly to discover newly scheduled EPP pods.
-                    dns_refresh_rate: {{ .Values.router.proxy.priorityRouting.dnsRefreshRate }}
+                    dns_refresh_rate: {{ $.Values.router.proxy.priorityRouting.dnsRefreshRate }}
                     common_lb_config:
                       # Avoid routing traffic to newly started hosts until their first health check passes.
                       ignore_new_hosts_until_first_hc: true
                       # Prevent Envoy from entering panic mode (broadcasting to all priorities) during primary ejection.
                       # With fail-open, never enter panic mode; see the fail-open comment below.
                       healthy_panic_threshold:
-                        value: {{ if $fallback }}0{{ else }}{{ .Values.router.proxy.priorityRouting.healthyPanicThreshold }}{{ end }}
+                        value: {{ if $fallback }}0{{ else }}{{ $.Values.router.proxy.priorityRouting.healthyPanicThreshold }}{{ end }}
                     outlier_detection:
                       # Treat local origin (connection/TCP) failures separately from HTTP errors for immediate failover.
                       split_external_local_origin_errors: true
@@ -520,13 +668,13 @@ router:
                       max_ejection_percent: 50
                       # Hold ejection for 30s to allow replacement pod startup and avoid flapping.
                       base_ejection_time: 30s
-                    {{- else if include "llm-d-router.proxy.discoveryServiceName" . }}
+                    {{- else if or (not $c.self) (include "llm-d-router.proxy.discoveryServiceName" $) }}
                     # Fail fast on EPP pod IPs that are gone but not yet removed by DNS refresh or health checks.
                     connect_timeout: 1s
-                    lb_policy: {{ .Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
+                    lb_policy: {{ $.Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
                     {{- else }}
                     connect_timeout: 86400s
-                    lb_policy: {{ .Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
+                    lb_policy: {{ $.Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
                     {{- end }}
                     {{- if and $fallback (not $isPriorityRouting) }}
                     common_lb_config:
@@ -546,17 +694,17 @@ router:
                           max_retries: 1024
                     health_checks:
                       # Active gRPC health checking for the ext_proc cluster.
-                      - timeout: {{ .Values.router.proxy.healthCheckTimeout }}
-                        interval: {{ .Values.router.proxy.healthCheckInterval }}
-                        no_traffic_interval: {{ .Values.router.proxy.healthCheckNoTrafficInterval | default .Values.router.proxy.healthCheckInterval }}
-                        unhealthy_threshold: {{ .Values.router.proxy.healthCheckUnhealthyThreshold }}
-                        healthy_threshold: {{ .Values.router.proxy.healthCheckHealthyThreshold }}
+                      - timeout: {{ $.Values.router.proxy.healthCheckTimeout }}
+                        interval: {{ $.Values.router.proxy.healthCheckInterval }}
+                        no_traffic_interval: {{ $.Values.router.proxy.healthCheckNoTrafficInterval | default $.Values.router.proxy.healthCheckInterval }}
+                        unhealthy_threshold: {{ $.Values.router.proxy.healthCheckUnhealthyThreshold }}
+                        healthy_threshold: {{ $.Values.router.proxy.healthCheckHealthyThreshold }}
                         reuse_connection: true
                         grpc_health_check:
                           service_name: "envoy.service.ext_proc.v3.ExternalProcessor"
                         {{- if not $eppHealthPortCheck }}
-              {{ include "llm-d-router.proxy.envoyExtProcTLSOptions" . | indent 10 }}
-                        {{- else if eq (include "llm-d-router.proxy.eppSecureServing" .) "true" }}
+              {{ include "llm-d-router.proxy.envoyExtProcTLSOptions" $ | indent 10 }}
+                        {{- else if eq (include "llm-d-router.proxy.eppSecureServing" $) "true" }}
                         # EPP's gRPC health port is plaintext even when ext_proc serves TLS.
                         transport_socket_match_criteria:
                           health: plaintext
@@ -569,7 +717,7 @@ router:
                           typed_config:
                             "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
                         {{- end }}
-              {{ include "llm-d-router.proxy.envoyExtProcTransportSocket" . | indent 6 }}
+              {{ include "llm-d-router.proxy.envoyExtProcTransportSocket" $ | indent 6 }}
                     typed_extension_protocol_options:
                       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
                         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
@@ -585,17 +733,17 @@ router:
                               interval: 15s
                               timeout: 3s
                     load_assignment:
-                      cluster_name: ext_proc
+                      cluster_name: {{ $c.name }}
                       {{- if $isPriorityRouting }}
-                      {{- $primaryReplicas := include "llm-d-router.priorityRouting.primaryReplicas" . | int }}
+                      {{- $primaryReplicas := include "llm-d-router.priorityRouting.primaryReplicas" $ | int }}
                       # Overprovisioning factor scales traffic shifting between priority tiers.
                       policy:
                         overprovisioning_factor: {{ mul 100 $primaryReplicas }}
                       {{- end }}
                       endpoints:
                         {{- if $isPriorityRouting }}
-                        {{- $primaryReplicas := include "llm-d-router.priorityRouting.primaryReplicas" . | int }}
-                        {{- $standbyReplicas := include "llm-d-router.priorityRouting.standbyReplicas" . | int }}
+                        {{- $primaryReplicas := include "llm-d-router.priorityRouting.primaryReplicas" $ | int }}
+                        {{- $standbyReplicas := include "llm-d-router.priorityRouting.standbyReplicas" $ | int }}
                         - locality:
                             region: ext_proc/primary
                           priority: 0
@@ -640,14 +788,55 @@ router:
                             - endpoint:
                                 address:
                                   socket_address:
-                                    address: {{ include "llm-d-router.proxy.extProcHost" . }}
-                                    port_value: {{ $extProcPort }}
+                                    address: {{ $c.host }}
+                                    port_value: {{ $c.port }}
                                 {{- if $eppHealthPortCheck }}
                                 health_check_config:
                                   port_value: {{ $eppHealthPort }}
                                 {{- end }}
                               load_balancing_weight: 1
                         {{- end }}
+                  {{- end }}
+                  {{- if $coordEnabled }}
+                  # The coordinator pods, through the headless coordinator Service: DNS lists Ready pods
+                  # only, so a terminating pod leaves within dns_refresh_rate plus the record TTL, inside
+                  # the coordinator's preStop sleep.
+                  - name: coordinator
+                    type: STRICT_DNS
+                    dns_refresh_rate: 1s
+                    connect_timeout: 10s
+                    lb_policy: LEAST_REQUEST
+                    circuit_breakers:
+                      thresholds:
+                        - max_connections: 40000
+                          max_pending_requests: 40000
+                          max_requests: 40000
+                    typed_extension_protocol_options:
+                      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+                        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+                        common_http_protocol_options:
+                          idle_timeout: {{ $coord.upstreamIdleTimeout | default "25s" }}
+                        explicit_http_config:
+                          http_protocol_options: {}
+                    {{- if ne (toString $coord.secureServing) "false" }}
+                    # The coordinator serves TLS with a certificate the proxy does not verify.
+                    transport_socket:
+                      name: envoy.transport_sockets.tls
+                      typed_config:
+                        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+                        common_tls_context:
+                          validation_context: {}
+                    {{- end }}
+                    load_assignment:
+                      cluster_name: coordinator
+                      endpoints:
+                        - lb_endpoints:
+                            - endpoint:
+                                address:
+                                  socket_address:
+                                    address: {{ printf "%s.%s.svc.%s" (include "llm-d-router.coordinatorName" $) $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") }}
+                                    port_value: {{ $coord.port | default 8081 }}
+                  {{- end }}
         name: envoy-proxy
         image: docker.io/envoyproxy/envoy:distroless-v1.40.2
         command: "envoy"
@@ -737,4 +926,111 @@ router:
     # Optional explicit proxy overrides applied on top of the selected
     # preset. For example, set proxy.image to replace the preset image.
 
+  # Coordinator for disaggregated serving (cmd/coordinator). The coordinator splits each client request
+  # into legs (for example prefill, then decode with the prefill's KV transfer parameters) and sends every
+  # leg back through this release's proxy, which picks the leg's endpoint with an EPP. Requires
+  # router.proxy.enabled with proxyType envoy, mode service and failOpen false.
+  #
+  # With the coordinator enabled the Envoy proxy has two listeners:
+  #   http (8081)            clients: every request goes to the coordinator, without EPP.
+  #   gateway (gatewayPort)  the coordinator's legs: ext_proc against this release's EPP, or against the
+  #                          EPP of a profileRouters entry when the leg's profileHeader names its profile.
+  # The proxy Service gets a port named gateway, and the coordinator's gateway.address points at it.
+  #
+  # A common layout is two releases: one with the prefill EPP config, the proxy and the coordinator, and
+  # one with the decode EPP config, router.proxy.enabled=false and router.epp.discoveryService.enabled=true,
+  # named here as the decode profile router.
+  coordinator:
+    enabled: false
+    replicas: 2
+    image:
+      registry: ghcr.io/llm-d
+      repository: llm-d-router-coordinator
+      tag: main
+      # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
+      digest: ""
+      pullPolicy: Always
 
+    # Inference listener port. The chart sets server.listen_addr from it.
+    port: 8081
+    # Prometheus /metrics port. The chart sets server.metrics_port from it.
+    metricsPort: 9090
+    # Serve the inference listener over TLS (the coordinator's default). The chart sets
+    # server.secure_serving from it; the proxy then connects with TLS and does not verify the
+    # certificate, and the probes use HTTPS.
+    secureServing: true
+
+    # Proxy listener for the coordinator's legs, and the port named gateway on the proxy Service.
+    gatewayPort: 8082
+    # The header that names a leg's scheduling profile; the coordinator sets it on every leg.
+    profileHeader: x-llm-d-epp-profile
+    # EPPs outside this release, by profile. A leg whose profileHeader equals profile is processed by
+    # that EPP; every other leg by this release's EPP. service is a Service name in the release
+    # namespace or a full host name: for another release of this chart, its <release>-discovery
+    # Service (router.epp.discoveryService.enabled=true). The EPP must serve like this release's (same
+    # router.epp.flags.secure-serving and health port).
+    # profileRouters:
+    #   - profile: decode
+    #     service: my-model-decode-epp-discovery
+    #     port: 9002        # default
+    profileRouters: []
+
+    # How long the proxy keeps an idle connection to a coordinator pod. Keep it below the coordinator's
+    # server.read_timeout, which closes idle connections on the coordinator's side.
+    upstreamIdleTimeout: 25s
+
+    # The coordinator config (coordinator.yaml), rendered as YAML. See config/coordinator/coordinator.yaml
+    # for every key. server.listen_addr, server.metrics_port and server.secure_serving come from the
+    # values above; gateway.address defaults to this release's proxy, port gatewayPort.
+    config:
+      pipeline:
+        kv_connector: kv-nixl
+        steps:
+          - type: prefill
+          - type: decode
+
+    # The coordinator does not call the Kubernetes API: empty runs it as the namespace's default
+    # ServiceAccount without a mounted token.
+    serviceAccountName: ""
+    extraArgs: []
+    env: []
+    resources:
+      requests:
+        cpu: "2"
+        memory: 4Gi
+      limits:
+        memory: 16Gi
+
+    # Grace period before SIGKILL. Must exceed the preStop sleep plus the coordinator's
+    # server.drain_timeout and server.shutdown_timeout.
+    terminationGracePeriodSeconds: 70
+    # Container lifecycle, rendered verbatim. Unset renders a preStop sleep of 15 seconds on
+    # Kubernetes >= 1.30, so the proxy's DNS view of the coordinator Service (refreshed every second,
+    # 5 s record TTL) drops a terminating pod before it stops taking requests. {} renders none.
+    # lifecycle: {}
+
+    # As router.proxy.deploymentStrategy and router.proxy.minReadySeconds.
+    # deploymentStrategy:
+    #   type: RollingUpdate
+    #   rollingUpdate:
+    #     maxUnavailable: 0
+    #     maxSurge: 1
+    # minReadySeconds: 10
+
+    # As router.proxy.podDisruptionBudget.
+    # podDisruptionBudget:
+    #   enabled: true
+    #   minAvailable: 1
+
+    nodeSelector: {}
+    affinity: {}
+    tolerations: []
+    # Each constraint needs a labelSelector matching the coordinator pods:
+    # llm-d-router-coordinator: <release>-coordinator.
+    topologySpreadConstraints: []
+    priorityClassName: ""
+    # Extra labels added to the coordinator pod template. Chart-owned label keys are rejected.
+    podLabels: {}
+    podAnnotations: {}
+    podSecurityContext: {}
+    securityContext: {}
