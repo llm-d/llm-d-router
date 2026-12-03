@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"errors"
 
+	dto "github.com/prometheus/client_model/go"
+
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
@@ -32,6 +34,9 @@ const (
 	// defaultMultiClusterScheme is https, not the pod source's http: a cross-cluster scrape
 	// crosses a trust boundary, so it is encrypted and verified by default.
 	defaultMultiClusterScheme = "https"
+
+	// MetricsPathsLabel lists a cluster's metrics paths, one per EPP pool (e.g. "/metrics/prefill,/metrics/decode").
+	MetricsPathsLabel = "metricsPaths"
 )
 
 // NewHTTPMultiClusterMetricsDataSource constructs the source with the given scheme and path.
@@ -39,7 +44,7 @@ const (
 func NewHTTPMultiClusterMetricsDataSource(scheme, path, name string) (*http.HTTPDataSource[PrometheusMetricMap], error) {
 	parser, observer := newMetricsParser(nil)
 	return http.NewHTTPDataSource(scheme, path, http.TLSOptions{},
-		MultiClusterMetricsDataSourceType, name, parser, observer)
+		MultiClusterMetricsDataSourceType, name, parser, observer, http.WithEndpointPaths(MetricsPathsLabel, mergeMetricMaps))
 }
 
 // MultiClusterMetricsDataSourceFactory instantiates the source. Unlike the pod source it
@@ -66,7 +71,6 @@ func MultiClusterMetricsDataSourceFactory(name string, parameters *json.Decoder,
 		return nil, err
 	}
 	parser, observer := newMetricsParser(cfg.Families)
-
 	return http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
 			SkipVerify:     cfg.InsecureSkipVerify,
@@ -74,5 +78,27 @@ func MultiClusterMetricsDataSourceFactory(name string, parameters *json.Decoder,
 			ClientCertPath: cfg.ClientCertPath,
 			ClientKeyPath:  cfg.ClientKeyPath,
 		},
-		MultiClusterMetricsDataSourceType, name, parser, intervalOpt, observer)
+		MultiClusterMetricsDataSourceType, name, parser, intervalOpt, observer,
+		http.WithEndpointPaths(MetricsPathsLabel, mergeMetricMaps))
+}
+
+// mergeMetricMaps appends from's series to into's, without changing either (the parser may cache them).
+func mergeMetricMaps(into, from any) any {
+	a, _ := into.(PrometheusMetricMap)
+	b, _ := from.(PrometheusMetricMap)
+	out := make(PrometheusMetricMap, len(a)+len(b))
+	for name, family := range a {
+		out[name] = family
+	}
+	for name, family := range b {
+		prev, ok := out[name]
+		if !ok {
+			out[name] = family
+			continue
+		}
+		metrics := make([]*dto.Metric, 0, len(prev.GetMetric())+len(family.GetMetric()))
+		metrics = append(append(metrics, prev.GetMetric()...), family.GetMetric()...)
+		out[name] = &dto.MetricFamily{Name: prev.Name, Help: prev.Help, Type: prev.Type, Unit: prev.Unit, Metric: metrics}
+	}
+	return out
 }

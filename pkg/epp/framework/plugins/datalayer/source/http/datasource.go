@@ -33,6 +33,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,7 +61,9 @@ type HTTPDataSource[T any] struct {
 	path      string
 	rawPath   string
 	// rawQuery is the query string of the configured path, if any.
-	rawQuery string
+	rawQuery   string
+	pathsLabel string
+	merge      func(into, from any) any
 	// portOverride, when non-zero, replaces the port in the endpoint's
 	// MetricsHost with this value. This allows a source to target a
 	// different port on the same pod (e.g. DCGM Exporter on :9400)
@@ -119,6 +122,8 @@ type options struct {
 	interval       time.Duration
 	proxyURL       *url.URL
 	onExtractor    func(fwkplugin.Plugin)
+	pathsLabel     string
+	merge          func(into, from any) any
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -173,6 +178,14 @@ func WithExtractorObserver(fn func(fwkplugin.Plugin)) Option {
 	return func(o *options) { o.onExtractor = fn }
 }
 
+// WithEndpointPaths scrapes the comma-separated paths in an endpoint's label instead of path, merging the payloads.
+func WithEndpointPaths(label string, merge func(into, from any) any) Option {
+	return func(o *options) {
+		o.pathsLabel = label
+		o.merge = merge
+	}
+}
+
 // ParseIntervalOption parses a duration string from plugin parameters and
 // returns a WithInterval Option. An empty string returns a no-op Option
 // so callers can always append the result.
@@ -215,15 +228,12 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	if cfg.interval < 0 {
 		return nil, fmt.Errorf("interval must be non-negative, got %s", cfg.interval)
 	}
-	target, err := url.Parse(path)
-	if err == nil {
-		_, err = url.ParseQuery(target.RawQuery)
-	}
+	target, err := parsePath(path)
 	if err != nil {
-		return nil, fmt.Errorf("invalid path %q: %w", path, err)
+		return nil, err
 	}
-	if target.Scheme != "" || target.Opaque != "" || target.User != nil || target.Host != "" || target.Fragment != "" {
-		return nil, fmt.Errorf("invalid path %q: must be a URL path with optional query string", path)
+	if cfg.pathsLabel != "" && cfg.merge == nil {
+		return nil, errors.New("WithEndpointPaths requires a merge function")
 	}
 
 	cl := &client{
@@ -273,7 +283,46 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		client:         cl,
 		parser:         parser,
 		certWatcher:    watcher,
+		pathsLabel:     cfg.pathsLabel,
+		merge:          cfg.merge,
 	}, nil
+}
+
+func (s *HTTPDataSource[T]) endpointPaths(meta *fwkdl.EndpointMetadata) ([]*url.URL, error) {
+	if s.pathsLabel == "" || meta == nil || meta.Labels[s.pathsLabel] == "" {
+		return []*url.URL{nil}, nil
+	}
+	var paths []*url.URL
+	seen := map[string]bool{}
+	for _, p := range strings.Split(meta.Labels[s.pathsLabel], ",") {
+		if p = strings.TrimSpace(p); p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		u, err := parsePath(p)
+		if err != nil {
+			return nil, fmt.Errorf("endpoint label %s: %w", s.pathsLabel, err)
+		}
+		paths = append(paths, u)
+	}
+	if len(paths) == 0 {
+		return []*url.URL{nil}, nil
+	}
+	return paths, nil
+}
+
+func parsePath(path string) (*url.URL, error) {
+	target, err := url.Parse(path)
+	if err == nil {
+		_, err = url.ParseQuery(target.RawQuery)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid path %q: %w", path, err)
+	}
+	if target.Scheme != "" || target.Opaque != "" || target.User != nil || target.Host != "" || target.Fragment != "" {
+		return nil, fmt.Errorf("invalid path %q: must be a URL path with optional query string", path)
+	}
+	return target, nil
 }
 
 // rotatingTransport delegates to a transport that is replaced whenever the client
@@ -365,13 +414,35 @@ func (s *HTTPDataSource[T]) Interval() time.Duration        { return s.interval 
 
 // Poll fetches and parses one tick. Exposed for tests; runtime uses Dispatch.
 func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, error) {
+	var zero T
 	target := s.getEndpoint(ep.GetMetadata())
-	raw, err := s.client.Get(ctx, target, ep.GetMetadata(), func(r io.Reader) (any, error) {
-		return s.parser(r)
-	})
+	paths, err := s.endpointPaths(ep.GetMetadata())
 	if err != nil {
-		var zero T
 		return zero, err
+	}
+	parse := func(r io.Reader) (any, error) { return s.parser(r) }
+	results, errs := make([]any, len(paths)), make([]error, len(paths))
+	var wg sync.WaitGroup
+	for i, p := range paths {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			u := *target
+			if p != nil {
+				u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
+			}
+			if results[i], errs[i] = s.client.Get(ctx, &u, ep.GetMetadata(), parse); errs[i] != nil && p != nil {
+				errs[i] = fmt.Errorf("%s: %w", p.Path, errs[i])
+			}
+		}()
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return zero, err
+	}
+	raw := results[0]
+	for _, more := range results[1:] {
+		raw = s.merge(raw, more)
 	}
 	// Defensive: unreachable with the current Client (parser passthrough); remove with Client[T] refactor.
 	typed, ok := raw.(T)
