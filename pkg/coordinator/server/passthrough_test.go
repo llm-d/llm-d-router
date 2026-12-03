@@ -115,6 +115,24 @@ func TestPassthrough_ForwardsUnregisteredGET(t *testing.T) {
 	}
 }
 
+func TestPassthrough_KeepsGatewayAddressPathPrefix(t *testing.T) {
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, `{"data":[]}`)
+	srv := newTestServerWithGateway(nil, upstream.URL+"/llm")
+
+	rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, "/v1/models?limit=1", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	_, path, query, _, _ := cap.get()
+	if path != "/llm/v1/models" {
+		t.Fatalf("upstream path: got %q want /llm/v1/models", path)
+	}
+	if query != "limit=1" {
+		t.Fatalf("upstream query: got %q want limit=1", query)
+	}
+}
+
 func TestPassthrough_PreservesMethodBodyAndQuery(t *testing.T) {
 	// POST with a body and a query string must reach the gateway unchanged.
 	upstream, cap := newCapturingUpstream(t, http.StatusAccepted, "ok")

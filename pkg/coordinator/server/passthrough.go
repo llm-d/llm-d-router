@@ -111,7 +111,7 @@ var forwardedHeaderKeys = []struct {
 }
 
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
-// The rewrite routes the outbound scheme/host to the gateway, strips the
+// The rewrite routes the outbound URL to the gateway address, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
 // request id. Transport errors return 502; a failure after the upstream
 // response has started can only surface through ErrorLog, so it is wired to
@@ -141,9 +141,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 				}
 			}
 
-			pr.Out.URL.Scheme = gatewayURL.Scheme
-			pr.Out.URL.Host = gatewayURL.Host
-			pr.Out.Host = gatewayURL.Host
+			// SetURL also prepends the path of the gateway address.
+			pr.SetURL(gatewayURL)
 
 			pipeline.StripInternalHeaders(pr.Out.Header)
 			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
