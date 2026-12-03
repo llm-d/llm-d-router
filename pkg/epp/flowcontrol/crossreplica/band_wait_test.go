@@ -69,7 +69,7 @@ func TestWaitWindowNewBand(t *testing.T) {
 }
 
 // TestRecentWaitCountsExpired: under overload most requests expire after their TTL while a few
-// dispatch fast. The expired ones count in the wait, so it goes over the hub's 3s, but only a
+// dispatch fast. The expired ones count in the wait, so it goes over the hub's default 10s maxWaitSeconds, but only a
 // dispatch is progress.
 func TestRecentWaitCountsExpired(t *testing.T) {
 	metrics.Reset()
@@ -88,7 +88,7 @@ func TestRecentWaitCountsExpired(t *testing.T) {
 	w.refresh(t0.Add(time.Second), []int{60})
 	band := w.values[60]
 	assert.Equal(t, uint64(100), band.WaitCount)
-	assert.Greater(t, band.WaitSum/float64(band.WaitCount), 3.0, "(90*20 + 10*0.5)/100 = 18.05s")
+	assert.Greater(t, band.WaitSum/float64(band.WaitCount), 10.0, "(90*20 + 10*0.5)/100 = 18.05s")
 	dispatched := band.LastDispatch
 	assert.NotZero(t, dispatched)
 
