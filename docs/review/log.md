@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-03
+
+* **Update**: Routed two packages that matched no row in [review_a_pull_request.md](playbooks/review_a_pull_request.md): `pkg/epp/framework/common/duration/**` (`#4375`) to `None (AGENTS.md and repo search only)`, and `pkg/epp/framework/plugins/requesthandling/forwardtokens/**` (`#3706`), which writes `kv_transfer_params.prompt_token_ids` into the vLLM request, to the engine wire contract rules.
+
 ## 2026-11-27
 
 * **Update**: Settled [Sub-agent wire identity for concurrent KV session accounting](decisions/sub_agent_wire_identity.md) with Position B in `#4159`: moved it from `open_questions/` to `decisions/` and updated [open_questions/index.md](open_questions/index.md) and [decisions/index.md](decisions/index.md).
