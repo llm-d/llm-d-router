@@ -374,7 +374,10 @@ func TestValidatePreAdmissionProducers(t *testing.T) {
 			WithDataProducerPhases(preAdmission))
 		require.ErrorIs(t, err, ErrPreAdmissionHeaderProducer)
 		assert.ErrorContains(t, err, "classifier/mock")
-		assert.ErrorContains(t, err, "publish the data from RequestHeader")
+		// Both ways out are named: a plugin keeping RequestHeader drops the
+		// phase, one migrating into the phase drops RequestHeader.
+		assert.ErrorContains(t, err, "keep publishing from RequestHeader")
+		assert.ErrorContains(t, err, "drop RequestHeader and publish only from Produce")
 	})
 
 	t.Run("a fairness policy consuming a Scheduling producer fails with a hint", func(t *testing.T) {

@@ -126,7 +126,7 @@ func validatePreAdmissionProducers(plugins []plugin.Plugin, phases map[string]fw
 		// ResolveDataProducerPhases never promotes such a producer here, which
 		// leaves an explicitly configured phase as the only way in.
 		if _, ok := producer.(fwkrh.RequestHeaderProcessor); ok {
-			return fmt.Errorf("%w: DataProducer %s; drop the %s phase from its configuration entry and publish the data from RequestHeader, which already runs before flow control",
+			return fmt.Errorf("%w: DataProducer %s; either drop the %s phase from its configuration entry and keep publishing from RequestHeader, which already runs before flow control, or drop RequestHeader and publish only from Produce",
 				ErrPreAdmissionHeaderProducer, producer.TypedName().String(), fwkrh.DataProducerPhasePreAdmission)
 		}
 		capable, ok := producer.(fwkrh.PreAdmissionCapable)
