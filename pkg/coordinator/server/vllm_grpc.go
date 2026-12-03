@@ -52,7 +52,7 @@ func scanVLLMGenerate(r *http.Request, payload []byte) (grpcScanResult, error) {
 	return grpcScanResult{
 		req:                   &pipeline.VLLMGRPCRequest{Req: genReq},
 		stream:                stream,
-		logStream:             stream,
+		clientStream:          stream,
 		model:                 genReq.Model(),
 		hasModel:              true,
 		droppedTransferParams: genReq.HadClientTransferParams(),

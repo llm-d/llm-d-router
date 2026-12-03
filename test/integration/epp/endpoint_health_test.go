@@ -94,7 +94,7 @@ func setupHealthHarness(t *testing.T, configText string) (*eppharness.TestHarnes
 	}
 	h := eppharness.NewTestHarness(t.Context(), t, eppharness.WithStandardMode(), eppharness.WithConfigText(configText)).WithBaseResources()
 	h.WithPods(pods).WaitForSync(len(pods), modelMyModel).WaitForMetricsDelivery()
-	return h, "192.168.1.2:8000", types.NamespacedName{Namespace: h.Namespace, Name: "pod-1-rank-0"}
+	return h, churnSecondAddr, types.NamespacedName{Namespace: h.Namespace, Name: "pod-1-rank-0"}
 }
 
 // routeAndRespond sends one request and answers it with the status that

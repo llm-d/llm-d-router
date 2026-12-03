@@ -40,6 +40,9 @@ import (
 )
 
 const (
+	// VllmGRPCParserType is the plugin type for the vllm.grpc.engine.VllmEngine parser.
+	//
+	// Deprecated: Use vllminference-parser (vllm.Inference) instead.
 	VllmGRPCParserType = "vllmgrpc-parser"
 
 	vllmGeneratePath = "vllm.grpc.engine.VllmEngine/Generate"
@@ -64,6 +67,9 @@ func NewVllmGRPCParser() *VllmGRPCParser {
 	}
 }
 
+// VllmGRPCParserPluginFactory constructs a VllmGRPCParser plugin instance.
+//
+// Deprecated: Use vllminference.VllmInferenceParserPluginFactory instead.
 func VllmGRPCParserPluginFactory(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	return NewVllmGRPCParser().WithName(name), nil
 }
@@ -135,9 +141,13 @@ func (p *VllmGRPCParser) ParseRequest(ctx context.Context, body []byte, headers 
 }
 
 // ParseResponse parses the response body and returns a ParsedResponse
-func (p *VllmGRPCParser) ParseResponse(ctx context.Context, body []byte, headers map[string]string, endofStream bool) (*fwkrh.ParsedResponse, error) {
-	logger := log.FromContext(ctx)
-
+//
+// One body can hold more than one gRPC frame: the handler reassembles frames
+// before it calls the parser, and Envoy can deliver several messages in one
+// body chunk. Reading only the first frame loses the usage the terminal
+// Complete frame carries whenever it shares a body with a preceding chunk, so
+// every frame is read and the usage they report is folded together.
+func (p *VllmGRPCParser) ParseResponse(ctx context.Context, body []byte, _ map[string]string, _ bool) (*fwkrh.ParsedResponse, error) {
 	// The handler calls the parser once more with an empty body when a gRPC
 	// stream ends on its trailer. There is no frame to read, so report no usage
 	// rather than a parse error that would be logged on every completed stream.
@@ -145,60 +155,112 @@ func (p *VllmGRPCParser) ParseResponse(ctx context.Context, body []byte, headers
 		return &fwkrh.ParsedResponse{}, nil
 	}
 
-	resp := &pb.GenerateResponse{}
-
-	// Try to parse as GenerateResponse first. If it fails or the response field is nil,
-	// try to parse as EmbedResponse.
-	if err := toGenerateResponse(body, resp); err != nil || resp.Response == nil {
-		embedResp := &pb.EmbedResponse{}
-		if err := toEmbedResponse(body, embedResp); err == nil && (len(embedResp.Embedding) > 0 || embedResp.PromptTokens > 0) {
-			logger.V(logutil.DEBUG).Info("parsed EmbedResponse", "promptTokens", embedResp.PromptTokens)
-			result := &fwkrh.ParsedResponse{}
-			if embedResp.PromptTokens > 0 {
-				result.Usage = &fwkrequest.Usage{
-					PromptTokens:     int(embedResp.PromptTokens),
-					CompletionTokens: 0,
-					TotalTokens:      int(embedResp.PromptTokens),
-				}
-			}
-			return result, nil
+	debug := log.FromContext(ctx).V(logutil.DEBUG)
+	var usage *fwkrequest.Usage
+	var errs []error
+	if err := grpcframe.ForEachPayload(body, func(payload []byte) {
+		frame, err := parseGenerateOrEmbedFrame(payload, debug)
+		if err != nil {
+			errs = append(errs, err)
+			return
 		}
-		return nil, fmt.Errorf("failed to parse gRPC response payload as GenerateResponse or EmbedResponse: %w", err)
+		foldFrameUsage(&usage, frame)
+	}); err != nil {
+		errs = append(errs, fmt.Errorf("parsing gRPC response payload: %w", err))
 	}
-
-	result := &fwkrh.ParsedResponse{}
-
-	switch v := resp.Response.(type) {
-	case *pb.GenerateResponse_Chunk:
-		logger.V(logutil.DEBUG).Info("parsed GenerateResponse_Chunk", "tokenLength", len(v.Chunk.TokenIds))
-		// Only populate Usage if the chunk actually contains token data.
-		// Streaming chunks often leave this empty until the final chunk.
-		promptToken, completionToken, cachedToken := int(v.Chunk.PromptTokens), int(v.Chunk.CompletionTokens), int(v.Chunk.CachedTokens)
-		if promptToken > 0 || completionToken > 0 {
-			result.Usage = parsers.NewUsage(promptToken, completionToken, cachedToken)
-		}
-
-	case *pb.GenerateResponse_Complete:
-		logger.V(logutil.DEBUG).Info("parsed GenerateResponse_Complete", "finishReason", v.Complete.FinishReason)
-		// Populate Usage for complete, non-streaming responses.
-		promptToken, completionToken, cachedToken := int(v.Complete.PromptTokens), int(v.Complete.CompletionTokens), int(v.Complete.CachedTokens)
-		if promptToken > 0 || completionToken > 0 {
-			result.Usage = parsers.NewUsage(promptToken, completionToken, cachedToken)
-		}
-
-	default:
-		return nil, errors.New("unrecognized response type in GenerateResponse")
+	if usage == nil && len(errs) > 0 {
+		// No frame was recognized: report the parse failure rather than an
+		// empty result, as a single-frame body did before.
+		return nil, errors.Join(errs...)
 	}
-
-	return result, nil
+	// A bad frame next to a good one keeps the usage the good one reported and
+	// still surfaces the error, so the handler logs it.
+	return &fwkrh.ParsedResponse{Usage: usage}, errors.Join(errs...)
 }
 
-func toGenerateResponse(payload []byte, resp *pb.GenerateResponse) error {
-	parsedPayload, err := grpcframe.ParsePayload(payload)
-	if err != nil {
-		return err
+// parseGenerateOrEmbedFrame decodes one gRPC message payload into the usage it
+// reports, or nil when it reports no token counts. It tries GenerateResponse
+// first, then EmbedResponse for the embeddings surface.
+func parseGenerateOrEmbedFrame(payload []byte, debug logr.Logger) (*fwkrequest.Usage, error) {
+	resp := &pb.GenerateResponse{}
+	genErr := proto.Unmarshal(payload, resp)
+	if genErr == nil && resp.Response == nil {
+		genErr = errors.New("empty GenerateResponse")
 	}
-	return proto.Unmarshal(parsedPayload, resp)
+
+	if genErr == nil {
+		switch v := resp.Response.(type) {
+		case *pb.GenerateResponse_Chunk:
+			if debug.Enabled() {
+				debug.Info("parsed GenerateResponse_Chunk", "tokenLength", len(v.Chunk.TokenIds))
+			}
+			// Streaming chunks often leave the counters empty until the final
+			// chunk, so a frame without any is not an error.
+			return newFrameUsage(int(v.Chunk.PromptTokens), int(v.Chunk.CompletionTokens), int(v.Chunk.CachedTokens)), nil
+
+		case *pb.GenerateResponse_Complete:
+			if debug.Enabled() {
+				debug.Info("parsed GenerateResponse_Complete", "finishReason", v.Complete.FinishReason)
+			}
+			return newFrameUsage(int(v.Complete.PromptTokens), int(v.Complete.CompletionTokens), int(v.Complete.CachedTokens)), nil
+
+		default:
+			return nil, errors.New("unrecognized response type in GenerateResponse")
+		}
+	}
+
+	embedResp := &pb.EmbedResponse{}
+	if err := proto.Unmarshal(payload, embedResp); err == nil &&
+		(len(embedResp.Embedding) > 0 || embedResp.PromptTokens > 0) {
+		if debug.Enabled() {
+			debug.Info("parsed EmbedResponse", "promptTokens", embedResp.PromptTokens)
+		}
+		// An embedding reports no completion and is not cached, so its cached
+		// count stays unknown rather than being reported as zero.
+		var usage *fwkrequest.Usage
+		if embedResp.PromptTokens > 0 {
+			usage = &fwkrequest.Usage{
+				PromptTokens: int(embedResp.PromptTokens),
+				TotalTokens:  int(embedResp.PromptTokens),
+			}
+		}
+		return usage, nil
+	}
+	return nil, fmt.Errorf("failed to parse gRPC response payload as GenerateResponse or EmbedResponse: %w", genErr)
+}
+
+// newFrameUsage returns nil when a frame carries no token counts, so a frame
+// that only streams a token does not overwrite the counts of an earlier frame.
+func newFrameUsage(promptTokens, completionTokens, cachedTokens int) *fwkrequest.Usage {
+	if promptTokens <= 0 && completionTokens <= 0 {
+		return nil
+	}
+	return parsers.NewUsage(promptTokens, completionTokens, cachedTokens)
+}
+
+// foldFrameUsage folds one frame's usage into acc with the same last-non-zero
+// wins semantics the handler applies per chunk (see handlers.mergeUsage): the
+// counters are cumulative, so a later non-zero count replaces an earlier one,
+// and a zero only fills in a count that is still unknown.
+func foldFrameUsage(acc **fwkrequest.Usage, src *fwkrequest.Usage) {
+	if src == nil {
+		return
+	}
+	if *acc == nil {
+		*acc = src
+		return
+	}
+	if src.PromptTokens != 0 {
+		(*acc).PromptTokens = src.PromptTokens
+	}
+	if src.CompletionTokens != 0 {
+		(*acc).CompletionTokens = src.CompletionTokens
+	}
+	if src.PromptTokenDetails != nil &&
+		(src.PromptTokenDetails.CachedTokens != 0 || (*acc).PromptTokenDetails == nil) {
+		(*acc).PromptTokenDetails = src.PromptTokenDetails
+	}
+	(*acc).TotalTokens = (*acc).PromptTokens + (*acc).CompletionTokens
 }
 
 func convertToInferenceRequestBody(pbReq *pb.GenerateRequest, logger logr.Logger) (*fwkrequest.InferenceRequestBody, error) {
@@ -320,12 +382,4 @@ func convertEmbedToInferenceRequestBody(pbReq *pb.EmbedRequest) (*fwkrequest.Inf
 		return nil, errors.New("missing tokenized input in EmbedRequest")
 	}
 	return body, nil
-}
-
-func toEmbedResponse(payload []byte, resp *pb.EmbedResponse) error {
-	parsedPayload, err := grpcframe.ParsePayload(payload)
-	if err != nil {
-		return err
-	}
-	return proto.Unmarshal(parsedPayload, resp)
 }

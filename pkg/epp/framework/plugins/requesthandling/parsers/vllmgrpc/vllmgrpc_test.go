@@ -730,6 +730,146 @@ func TestVllmGRPCParser_ParseResponse(t *testing.T) {
 	}
 }
 
+// TestVllmGRPCParser_ParseResponse_MultipleFrames covers bodies that hold more
+// than one gRPC frame. The handler reassembles frames before parsing, and Envoy
+// can deliver two messages in one body chunk, so a terminal Complete frame can
+// share a body with a preceding chunk.
+func TestVllmGRPCParser_ParseResponse_MultipleFrames(t *testing.T) {
+	chunk := func(tokenIDs []uint32, prompt, completion, cached uint32) proto.Message {
+		return &pb.GenerateResponse{
+			Response: &pb.GenerateResponse_Chunk{
+				Chunk: &pb.GenerateStreamChunk{
+					TokenIds:         tokenIDs,
+					PromptTokens:     prompt,
+					CompletionTokens: completion,
+					CachedTokens:     cached,
+				},
+			},
+		}
+	}
+	complete := func(prompt, completion, cached uint32) proto.Message {
+		return &pb.GenerateResponse{
+			Response: &pb.GenerateResponse_Complete{
+				Complete: &pb.GenerateComplete{
+					FinishReason:     "stop",
+					PromptTokens:     prompt,
+					CompletionTokens: completion,
+					CachedTokens:     cached,
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name string
+		msgs []proto.Message
+		want *fwkrh.ParsedResponse
+	}{
+		{
+			name: "Complete usage survives a preceding chunk in the same body",
+			msgs: []proto.Message{chunk([]uint32{7}, 0, 0, 0), complete(11, 22, 3)},
+			want: &fwkrh.ParsedResponse{
+				Usage: &fwkrequest.Usage{
+					PromptTokens:       11,
+					CompletionTokens:   22,
+					TotalTokens:        33,
+					PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 3},
+				},
+			},
+		},
+		{
+			name: "Cumulative counts of a later chunk replace the earlier ones",
+			msgs: []proto.Message{chunk([]uint32{1}, 10, 1, 0), chunk([]uint32{2}, 10, 2, 0)},
+			want: &fwkrh.ParsedResponse{
+				Usage: &fwkrequest.Usage{
+					PromptTokens:       10,
+					CompletionTokens:   2,
+					TotalTokens:        12,
+					PromptTokenDetails: &fwkrequest.PromptTokenDetails{},
+				},
+			},
+		},
+		{
+			name: "A zero cached count does not erase the one an earlier frame reported",
+			msgs: []proto.Message{chunk([]uint32{1}, 10, 1, 4), complete(10, 9, 0)},
+			want: &fwkrh.ParsedResponse{
+				Usage: &fwkrequest.Usage{
+					PromptTokens:       10,
+					CompletionTokens:   9,
+					TotalTokens:        19,
+					PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4},
+				},
+			},
+		},
+		{
+			name: "A frame without counts does not clear the counts before it",
+			msgs: []proto.Message{complete(10, 9, 2), chunk([]uint32{3}, 0, 0, 0)},
+			want: &fwkrh.ParsedResponse{
+				Usage: &fwkrequest.Usage{
+					PromptTokens:       10,
+					CompletionTokens:   9,
+					TotalTokens:        19,
+					PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2},
+				},
+			},
+		},
+		{
+			name: "Only chunks without counts report no usage",
+			msgs: []proto.Message{chunk([]uint32{1}, 0, 0, 0), chunk([]uint32{2}, 0, 0, 0)},
+			want: &fwkrh.ParsedResponse{},
+		},
+	}
+
+	parser := NewVllmGRPCParser()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body []byte
+			for _, msg := range tt.msgs {
+				body = append(body, createGrpcPayload(t, msg)...)
+			}
+
+			got, err := parser.ParseResponse(context.Background(), body, nil, false)
+			if err != nil {
+				t.Fatalf("ParseResponse() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("ParseResponse() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestVllmGRPCParser_ParseResponse_TruncatedTrailingFrame checks that a body
+// whose last frame is cut short still reports the usage of the frames before it.
+func TestVllmGRPCParser_ParseResponse_TruncatedTrailingFrame(t *testing.T) {
+	body := createGrpcPayload(t, &pb.GenerateResponse{
+		Response: &pb.GenerateResponse_Complete{
+			Complete: &pb.GenerateComplete{
+				FinishReason:     "stop",
+				PromptTokens:     5,
+				CompletionTokens: 6,
+			},
+		},
+	})
+	body = append(body, 0, 0, 0)
+
+	got, err := NewVllmGRPCParser().ParseResponse(context.Background(), body, nil, false)
+	if err == nil {
+		t.Fatal("ParseResponse() error = nil, want a truncated frame error")
+	}
+	want := &fwkrh.ParsedResponse{
+		Usage: &fwkrequest.Usage{
+			PromptTokens:       5,
+			CompletionTokens:   6,
+			TotalTokens:        11,
+			PromptTokenDetails: &fwkrequest.PromptTokenDetails{},
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("ParseResponse() mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestVllmGRPCParser_Claims(t *testing.T) {
 	parser := NewVllmGRPCParser()
 	got := parser.Claims()
