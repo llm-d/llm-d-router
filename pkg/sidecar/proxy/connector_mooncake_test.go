@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,7 +35,9 @@ import (
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
@@ -505,4 +508,138 @@ func TestMooncakeEngineMapDroppedAfterStreamingPrefillError(t *testing.T) {
 
 	_, ok := fx.proxy.mooncakeEngineIDs.Get(fx.prefillHost)
 	require.False(t, ok, "the observed streaming prefill failure did not drop the cached engine map")
+}
+
+// A gRPC model server reports its outcome as a grpc-status on a 200, so the
+// eviction predicate has to classify that status like an HTTP one: a server-side
+// failure is evidence the cached engine is gone, a client error is not.
+func TestMooncakeUpstreamFailedClassifiesGRPCStatus(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  string
+		trailer bool
+		want    bool
+	}{
+		{name: "no grpc status", want: false},
+		{name: "OK", status: grpcframe.StatusOK, want: false},
+		{name: "Internal", status: strconv.Itoa(int(codes.Internal)), want: true},
+		{name: "Unavailable", status: strconv.Itoa(int(codes.Unavailable)), want: true},
+		{name: "Unknown", status: strconv.Itoa(int(codes.Unknown)), want: true},
+		{name: "Internal as a trailer", status: strconv.Itoa(int(codes.Internal)), trailer: true, want: true},
+		{name: "InvalidArgument", status: strconv.Itoa(int(codes.InvalidArgument)), want: false},
+		{name: "ResourceExhausted", status: strconv.Itoa(int(codes.ResourceExhausted)), want: false},
+		{name: "Canceled", status: strconv.Itoa(int(codes.Canceled)), want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{}
+			if tc.status != "" {
+				key := grpcframe.HeaderStatus
+				if tc.trailer {
+					key = http.TrailerPrefix + grpcframe.HeaderStatus
+				}
+				header.Set(key, tc.status)
+			}
+			status := &responseStatus{statusCode: http.StatusOK, header: header}
+			require.Equal(t, tc.want, status.upstreamFailed())
+		})
+	}
+}
+
+// newMooncakeStalledStreamTest wires a Mooncake sidecar whose decode backend
+// commits a 200 and then stalls, as a KV pull that never completes does. When
+// prefix is non-empty the backend streams it before stalling.
+func newMooncakeStalledStreamTest(t *testing.T, prefix string) (*Server, string, string) {
+	t.Helper()
+
+	bootstrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"0":{"engine_id":"engine-v1"}}`)
+	}))
+	t.Cleanup(bootstrap.Close)
+	bootstrapURL, err := url.Parse(bootstrap.URL)
+	require.NoError(t, err)
+	bootstrapPort, err := strconv.Atoi(bootstrapURL.Port())
+	require.NoError(t, err)
+
+	prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(prefill.Close)
+	prefillURL, err := url.Parse(prefill.URL)
+	require.NoError(t, err)
+
+	decode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		if prefix != "" {
+			_, _ = w.Write([]byte(prefix))
+			w.(http.Flusher).Flush()
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(decode.Close)
+	decodeURL, err := url.Parse(decode.URL)
+	require.NoError(t, err)
+
+	var server *Server
+	addr := startCustomSidecar(t, Config{
+		Port:                  "0",
+		DecoderURL:            decodeURL,
+		KVConnector:           constants.KVConnectorMooncake,
+		MooncakeBootstrapPort: bootstrapPort,
+	}, func(s *Server) {
+		server = s
+	})
+	return server, addr, prefillURL.Host
+}
+
+// sendStreamUntilClientGivesUp sends a streaming request, reads the response
+// until the client context expires, and leaves the request cancelled. The
+// backend's stall is what ends the read, so the sidecar sees the cancellation.
+func sendStreamUntilClientGivesUp(t *testing.T, addr, prefillHost string) {
+	t.Helper()
+
+	const body = `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+reqcommon.PathChatCompletions, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set(routing.PrefillEndpointHeader, prefillHost)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+}
+
+// A streamed transfer that stalls after its 200 headers is only visible to the
+// sidecar as a cancellation, so a client that gives up without receiving a byte
+// must still drop the cached engine map; otherwise a prefill restart only ever
+// recovers for non-streaming clients.
+func TestMooncakeEngineMapDroppedAfterAbandonedStream(t *testing.T) {
+	server, addr, prefillHost := newMooncakeStalledStreamTest(t, "")
+
+	sendStreamUntilClientGivesUp(t, addr, prefillHost)
+
+	require.Eventually(t, func() bool {
+		_, cached := server.mooncakeEngineIDs.Get(prefillHost)
+		return !cached
+	}, 3*time.Second, 20*time.Millisecond, "a stream abandoned before its first byte must drop the cached engine map")
+}
+
+// A client that gives up after part of the body arrived is not evidence the
+// engine is gone, so the cached map must survive: it was the client that left.
+func TestMooncakeEngineMapKeptAfterAbandonedStreamThatDeliveredData(t *testing.T) {
+	server, addr, prefillHost := newMooncakeStalledStreamTest(t, "data: {\"choices\":[]}\n\n")
+
+	sendStreamUntilClientGivesUp(t, addr, prefillHost)
+
+	require.Never(t, func() bool {
+		_, cached := server.mooncakeEngineIDs.Get(prefillHost)
+		return !cached
+	}, 500*time.Millisecond, 20*time.Millisecond, "a stream that delivered body bytes must keep the cached engine map")
 }

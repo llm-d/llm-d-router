@@ -675,7 +675,9 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, false, func(prefillReq, _ *http.Request) {
+	writer, evictIfFailed := s.trackMooncakeEngineMap(w, r.Context(), prefillPodHostPort)
+	defer evictIfFailed()
+	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, false, func(prefillReq, _ *http.Request) {
 		setUnaryGeneratePath(prefillReq)
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 	}, nil)
