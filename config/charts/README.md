@@ -337,6 +337,7 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 | `router.epp.lifecycle` | Container lifecycle for the EPP container, rendered verbatim. Unset or null keeps the default preStop sleep of 5 seconds rendered on Kubernetes >= 1.30; an empty map (`{}`) disables the hook and renders no lifecycle. | `null` |
 | `router.epp.resources` | EPP container resource requests and limits. `limits.memory` also sets the EPP's `GOMEMLIMIT`, unless `router.epp.env` sets `GOMEMLIMIT`. | `requests.cpu: "8"`, `requests.memory: 8Gi`, `limits.memory: 16Gi` |
 | `router.epp.pluginsConfigFile` | EPP plugins configuration file name. | `default-plugins.yaml` |
+| `router.epp.watchConfigFile` | Enable [hot reload of scheduling profiles](#hot-reload-scheduling-profiles). | `false` |
 | `router.epp.pluginsConfig` | Structured EPP configuration rendered into `pluginsConfigFile`. | `{}` |
 | `router.epp.pluginsCustomConfig` | Additional raw ConfigMap entries keyed by file name. | `{}` |
 | `router.epp.volumes` | Extra volumes for EPP pod. | `[]` |
@@ -461,6 +462,53 @@ preserves the base plugins and profiles, but replaces any base `featureGates` li
 YAML comments are not retained in the rendered structured configuration.
 `pluginsCustomConfig` can provide other raw configuration files alongside it.
 Defining the same filename through both settings is an error.
+
+#### Hot reload scheduling profiles
+
+Set `router.epp.watchConfigFile: true` and provide the selected EPP config through
+`router.epp.pluginsConfig`. Supported edits to the plugin lists of existing
+scheduling profiles reload in place during `helm upgrade`.
+
+Enabling the watcher or switching from bundled config to structured values
+triggers a one-time EPP rollout. Adding, removing, or renaming a profile,
+changing startup-only settings, or selecting a different file also triggers a
+rollout. The watcher can also use the bundled config.
+
+Before upgrading, render the proposed release using the same values as the
+upgrade and validate the file selected by the EPP container. Use the EPP binary
+and flags from the deployment. This example uses `yq` v4 and the default resource
+names for the `my-router` release.
+
+```shell
+helm template my-router ./config/charts/llm-d-router-gateway \
+  --is-upgrade -f values.yaml > rendered.yaml &&
+  config_file=$(yq -er '
+    select(.metadata.name == "my-router-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
+    | .spec.template.spec.containers[] | select(.name == "epp") | .args as $args
+    | ($args | to_entries | .[] | select(.value == "--config-file") | .key) as $index
+    | $args[$index + 1] | select(test("^/config/[^/]+$")) | sub("^/config/", "")
+  ' rendered.yaml) &&
+  EPP_CONFIG_FILE="$config_file" yq -er '
+    select(.kind == "ConfigMap" and .metadata.name == "my-router-epp")
+    | .data[strenv(EPP_CONFIG_FILE)]
+  ' rendered.yaml > epp-config.yaml &&
+  epp --validate-config --watch-config-file --config-file epp-config.yaml --pool-name my-router
+```
+
+After the upgrade, verify that EPP applied the change in its logs or
+[reload metrics](../../docs/metrics.md#configuration-reload). A successful
+`helm upgrade --wait` confirms Kubernetes resource readiness. Running EPP
+pods retain the last valid scheduler after a rejected reload, and replacement
+pods validate the mounted file at startup. If EPP rejects a profile edit, use
+`helm rollback` to restore the last valid release revision.
+
+During a rollout for a startup-only change, a replacement pod can start with
+cached ConfigMap contents. If its logs report
+`fields outside schedulingProfiles changed` after an upgrade, check that the
+mounted file has the intended configuration. The log entry's `contentHash` is
+the first 12 hex digits of the mounted file's SHA-256 digest at reload time.
+Once the mount has caught up to the validated configuration, replace the
+affected pod so it reads those startup settings.
 
 ---
 
