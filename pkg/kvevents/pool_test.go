@@ -3752,38 +3752,81 @@ func TestProcessRawMessage_ProcessingLagMetric(t *testing.T) {
 	adapter := &timestampAdapter{}
 	pool.adapter = adapter
 
-	readLagCount := func() (uint64, float64) {
+	readLag := func(engineType, podIdentifier string) (uint64, float64) {
+		t.Helper()
+		observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(engineType, podIdentifier)
+		require.NoError(t, err)
 		var m dto.Metric
-		require.NoError(t, metrics.EventsProcessingLag.Write(&m))
+		require.NoError(t, observer.(prometheus.Metric).Write(&m))
 		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
 	}
+	readDefault := func() (uint64, float64) { return readLag(EngineTypeVLLM, "pod-a") }
 
-	countBefore, sumBefore := readLagCount()
-	// Timestamp == 0 does not observe processing lag.
+	countBefore, sumBefore := readDefault()
+
+	// A batch without a timestamp carries no lag to measure.
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
-	countZero, _ := readLagCount()
+	countZero, _ := readDefault()
 	assert.Equal(t, countBefore, countZero)
 
-	// Replayed batches skip processing lag even with a historical timestamp.
+	// A replayed batch keeps the original engine timestamp, which would report
+	// the age of the snapshot rather than of live indexing.
 	adapter.timestamp = float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", replayed: true})
-	countReplay, sumReplay := readLagCount()
+	countReplay, sumReplay := readDefault()
 	assert.Equal(t, countBefore, countReplay)
 	assert.InDelta(t, sumBefore, sumReplay, 1e-9)
 
-	// Positive past timestamp on a live batch observes >= 0 lag.
+	// A live batch from the past observes its age under the engine and pod.
 	adapter.timestamp = float64(time.Now().Add(-200*time.Millisecond).UnixNano()) / 1e9
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
-	countAfter, sumAfter := readLagCount()
+	countAfter, sumAfter := readDefault()
 	assert.Equal(t, countBefore+1, countAfter)
 	assert.GreaterOrEqual(t, sumAfter-sumBefore, 0.15)
 
-	// Future timestamp clamps observed lag at 0 rather than negative.
+	// A timestamp from a clock ahead of this host is dropped rather than
+	// recorded as zero: a zero claims a fresh index and would pull the
+	// quantiles down.
 	adapter.timestamp = float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
-	countFuture, sumFuture := readLagCount()
-	assert.Equal(t, countAfter+1, countFuture)
-	assert.InDelta(t, sumAfter, sumFuture, 1e-9)
+	countSkew, sumSkew := readDefault()
+	assert.Equal(t, countAfter, countSkew, "clock skew must not observe")
+	assert.InDelta(t, sumAfter, sumSkew, 1e-9)
+
+	// The series is per pod, so another pod's batch does not land on pod-a.
+	otherCount, _ := readLag(EngineTypeVLLM, "pod-b")
+	assert.Zero(t, otherCount)
+
+	// CleanupSubscriber drops the pod's series with its subscriber.
+	metrics.CleanupSubscriber("pod-a")
+	countCleaned, sumCleaned := readDefault()
+	assert.Zero(t, countCleaned)
+	assert.Zero(t, sumCleaned)
+}
+
+// TestProcessRawMessage_ProcessingLagEngineLabel verifies the label names the
+// configured engine rather than the default.
+func TestProcessRawMessage_ProcessingLagEngineLabel(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.engineType = EngineTypeSGLang
+	adapter := &timestampAdapter{timestamp: float64(time.Now().Add(-50*time.Millisecond).UnixNano()) / 1e9}
+	pool.adapter = adapter
+	t.Cleanup(func() { metrics.CleanupSubscriber("pod-a") })
+
+	observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(EngineTypeSGLang, "pod-a")
+	require.NoError(t, err)
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	var m dto.Metric
+	require.NoError(t, observer.(prometheus.Metric).Write(&m))
+	assert.Equal(t, uint64(1), m.GetHistogram().GetSampleCount())
+}
+
+// TestEngineTypeOrDefault covers the label resolution NewAdapter mirrors.
+func TestEngineTypeOrDefault(t *testing.T) {
+	assert.Equal(t, EngineTypeVLLM, engineTypeOrDefault(""))
+	assert.Equal(t, EngineTypeSGLang, engineTypeOrDefault(EngineTypeSGLang))
 }
 
 func counterVecValue(t *testing.T, vec *prometheus.CounterVec, labels ...string) float64 {

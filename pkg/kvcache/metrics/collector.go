@@ -35,6 +35,10 @@ const routerSubsystem = metricsutil.LLMDRouterEndpointPickerSubsystem
 // Keeping it as a constant localizes label-schema changes to this package.
 const podIdentifierLabel = "pod_identifier"
 
+// engineTypeLabel names the inference engine adapter that decoded the batch.
+// The adapter registry bounds it: one value per registered engine.
+const engineTypeLabel = "engine_type"
+
 const (
 	cacheKindLabel = "cache_kind"
 	reasonLabel    = "reason"
@@ -224,13 +228,19 @@ var (
 			"Total number of KV-event messages dropped before indexing", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel, reasonLabel})
 	// EventsProcessingLag observes the elapsed time between the engine-emitted
-	// batch timestamp and worker-pool processing.
-	EventsProcessingLag = prometheus.NewHistogram(prometheus.HistogramOpts{
+	// batch timestamp and the indexer applying the batch, which is how stale the
+	// index is for the pod the batch came from. Labeled by engine type and pod
+	// identifier; CleanupSubscriber drops a pod's series with the subscriber.
+	//
+	// Buckets reach further than DefBuckets: a backlogged engine or a ZMQ
+	// reconnect puts lag well past 10s, and those are the cases worth seeing.
+	EventsProcessingLag = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_processing_lag_seconds",
 		Help: metricsutil.HelpMsgWithStability(
-			"Elapsed time between KV-event batch timestamp and worker-pool processing in seconds", compbasemetrics.ALPHA),
-		Buckets: prometheus.DefBuckets,
-	})
+			"Elapsed time between KV-event batch timestamp and the indexer applying it in seconds",
+			compbasemetrics.ALPHA),
+		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120},
+	}, []string{engineTypeLabel, podIdentifierLabel})
 
 	// IndexEvictions counts request keys removed by the memory backend's own
 	// eviction paths, labeled by cause: "capacity" (the main-store LRU
@@ -314,6 +324,7 @@ func CleanupSubscriber(podIdentifier string) {
 	EventsSequenceGaps.DeleteLabelValues(podIdentifier)
 	EventsMissed.DeleteLabelValues(podIdentifier)
 	EventsDropped.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
+	EventsProcessingLag.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
 }
 
 var registerMetricsOnce = sync.Once{}

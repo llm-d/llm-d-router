@@ -18,6 +18,17 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// Engine types select the inference engine adapter that decodes a batch.
+// Config.EngineType carries one, and engineadapter registers its adapters
+// under them. The set is closed, which is what bounds the engine_type metric
+// label.
+const (
+	// EngineTypeVLLM selects the vLLM adapter, and is the default.
+	EngineTypeVLLM = "vllm"
+	// EngineTypeSGLang selects the SGLang adapter.
+	EngineTypeSGLang = "sglang"
+)
+
 // KVCacheSpecKind identifies vLLM KV cache group semantics.
 type KVCacheSpecKind string
 

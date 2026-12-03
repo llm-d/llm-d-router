@@ -305,9 +305,12 @@ type Pool struct {
 	index          kvblock.Index
 	tokenProcessor kvblock.TokenProcessor
 	adapter        EngineAdapter
-	consumer       EventConsumer
-	groupCatalog   *kvblock.GroupCatalog
-	cacheFormats   *kvblock.CacheFormatCatalog
+	// engineType labels the lag metric. Resolved once from the configuration so
+	// the label matches the adapter NewAdapter selected.
+	engineType   string
+	consumer     EventConsumer
+	groupCatalog *kvblock.GroupCatalog
+	cacheFormats *kvblock.CacheFormatCatalog
 	// dedup lives in the Pool, not as an Index decorator, because its scope is
 	// built from event fields absent from the Index.Evict signature (device
 	// tier, KV-cache group, DP rank) and a store must be counted only after
@@ -374,6 +377,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		queues:          make([]workqueue.TypedRateLimitingInterface[*RawMessage], cfg.Concurrency),
 		concurrency:     cfg.Concurrency,
 		index:           index,
+		engineType:      engineTypeOrDefault(cfg.EngineType),
 		tokenProcessor:  tokenProcessor,
 		adapter:         adapter,
 		groupCatalog:    kvblock.NewGroupCatalog(),
@@ -624,9 +628,6 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	if msg.SourceEndpoint != "" {
 		podID = msg.SourceEndpoint
 	}
-	if !msg.replayed && batch.Timestamp > 0 {
-		observeProcessingLag(batch.Timestamp)
-	}
 	if tracingActive {
 		span.SetAttributes(
 			semconv.LLMDKVCacheEventsPodID(podID),
@@ -643,15 +644,25 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		}
 	}
 
+	applied := true
 	if p.consumer != nil {
 		source := EventSource{Endpoint: podID, ModelName: modelName, Sequence: msg.Sequence, Resync: msg.resync}
 		if err := p.consumer.ProcessEvents(ctx, source, batch); err != nil {
 			logger.Error(err, "Failed to consume KV events", "endpoint", podID)
 			p.clearPod(ctx, podID, false)
+			applied = false
 		}
-		return
+	} else {
+		p.processEventBatch(ctx, &batch, podID, modelName)
 	}
-	p.processEventBatch(ctx, &batch, podID, modelName)
+
+	// Lag is the age of the index for this pod, so it is measured once the
+	// batch has reached the index rather than when it was decoded. A replayed
+	// batch carries the original engine timestamp and would report the age of
+	// the snapshot, not of live indexing.
+	if applied && !msg.replayed {
+		p.observeApplyLag(batch.Timestamp, podID)
+	}
 }
 
 // decode spans the adapter's payload decode. It wraps the call rather than the
@@ -964,14 +975,35 @@ func (p *Pool) mappedRequestKeys(
 	return requestKeys
 }
 
-func observeProcessingLag(timestamp float64) {
-	sec, nsec := math.Modf(timestamp)
-	eventTime := time.Unix(int64(sec), int64(nsec*float64(time.Second)))
+// engineTypeOrDefault resolves the configured engine type the way NewAdapter
+// does, so the metric label names the adapter that actually decoded the batch.
+func engineTypeOrDefault(engineType string) string {
+	if engineType == "" {
+		return EngineTypeVLLM
+	}
+	return engineType
+}
+
+// observeApplyLag records how far behind the engine's batch timestamp the index
+// now is, both as a metric and on the open events_process span so one
+// measurement feeds both.
+//
+// A batch with no timestamp and one from a clock ahead of this host are both
+// dropped rather than recorded as zero: a zero observation claims a fresh index
+// and would pull a latency quantile down, which is worse than a gap in the
+// series. Clock skew between the engine and the router is the usual cause, so
+// the condition is reported where an operator can see it.
+func (p *Pool) observeApplyLag(timestamp float64, podIdentifier string) {
+	if timestamp <= 0 {
+		return
+	}
+	sec, frac := math.Modf(timestamp)
+	eventTime := time.Unix(int64(sec), int64(frac*float64(time.Second)))
 	lag := time.Since(eventTime).Seconds()
 	if lag < 0 {
-		lag = 0
+		return
 	}
-	metrics.EventsProcessingLag.Observe(lag)
+	metrics.EventsProcessingLag.WithLabelValues(p.engineType, podIdentifier).Observe(lag)
 }
 
 // anchoredStore indexes a store whose engine blocks are smaller than the

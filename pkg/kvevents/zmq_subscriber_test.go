@@ -831,22 +831,33 @@ func TestZMQSubscriber_DecodeErrorSeriesCleanedUpOnRemove(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
+// A snapshot rebuild carries the engine timestamps of the batches it replaces,
+// so observing lag for it would report the age of the snapshot rather than how
+// far behind live indexing is.
 func TestZMQSubscriber_SnapshotSkipsProcessingLagMetric(t *testing.T) {
-	readLag := func() (uint64, float64) {
-		var m dto.Metric
-		require.NoError(t, metrics.EventsProcessingLag.Write(&m))
-		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
+	// The metric is per engine and pod, so the count comes from every child.
+	// An unchanged count is the whole contract: no sample was taken at all, so
+	// the sum cannot have moved either.
+	readLagCount := func() uint64 {
+		ch := make(chan prometheus.Metric, 64)
+		metrics.EventsProcessingLag.Collect(ch)
+		close(ch)
+		var count uint64
+		for metric := range ch {
+			var m dto.Metric
+			require.NoError(t, metric.Write(&m))
+			count += m.GetHistogram().GetSampleCount()
+		}
+		return count
 	}
 
-	countBefore, sumBefore := readLag()
+	countBefore := readLagCount()
 	h, _ := newSnapshotHarness(t, 5, buildDistinctBlockStoredPayload(t, 100))
 
 	h.send(t, 5, buildDistinctBlockStoredPayload(t, 999))
 	require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
 
-	countAfterSnapshot, sumAfterSnapshot := readLag()
-	assert.Equal(t, countBefore, countAfterSnapshot)
-	assert.InDelta(t, sumBefore, sumAfterSnapshot, 1e-9)
+	assert.Equal(t, countBefore, readLagCount(), "a snapshot rebuild must not sample the lag histogram")
 }
 
 func makeTestTokens(blockHash uint64) []uint32 {
