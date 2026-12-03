@@ -824,6 +824,28 @@ func (p *Pool) handleDeviceTierUpdate(
 	return true
 }
 
+// addToMappedRequestKeys adds podEntries to the request keys the index already
+// maps from the engine keys of a store from another tier, and reports whether
+// it handled the store. Such a store's tokens can arrive without the extra
+// keys of the first store, and recomputing would remap the blocks.
+func (p *Pool) addToMappedRequestKeys(
+	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
+	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
+) bool {
+	requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
+	if requestKeys == nil {
+		return false
+	}
+	if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
+			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
+		return true
+	}
+	p.cacheFormats.Learn(scope.podIdentifier, format)
+	p.dedup.trackStore(scope, ev.BlockHashes)
+	return true
+}
+
 // mappedRequestKeys returns the request keys the index maps engineKeys to, for
 // the canonical blocks ev holds every token of. An engine block smaller than
 // the canonical block holds part of one, and its request key counts only when
@@ -884,7 +906,8 @@ func (p *Pool) anchoredStore(
 	size := engineBlockSize(ev)
 
 	var features []*kvblock.BlockExtraFeatures
-	if ev.ExtraKeys != nil {
+	switch {
+	case ev.ExtraKeys != nil:
 		var loraName string
 		if ev.LoraName != nil {
 			loraName = *ev.LoraName
@@ -896,6 +919,16 @@ func (p *Pool) anchoredStore(
 			return
 		}
 		features = trimFeatures(features)
+	case scope.deviceTier != defaultEventSourceDeviceTier:
+		// A store from another tier can arrive without the extra keys of the
+		// first store of its blocks. An anchored block keeps the features it
+		// was first stored with.
+		recovered, anchored := p.anchors.features(podIdentifier, engineKeys)
+		if !anchored && p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, scope,
+			kvblock.CacheFormat{BlockSize: canonical}) {
+			return
+		}
+		features = trimFeatures(recovered)
 	}
 
 	var head residual
@@ -1099,20 +1132,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				format = kvblock.CacheFormat{Bigram: true, BlockSize: ev.BlockSize}
 			}
 
-			// A store from another tier for blocks the index already maps adds
-			// residency to their request keys. Its tokens can arrive without the
-			// extra keys of the first store, and recomputing would remap the blocks.
-			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 {
-				if requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize); requestKeys != nil {
-					if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
-						debugLogger.Error(err, "Failed to add device-tier store to index",
-							"podIdentifier", podIdentifier, "deviceTier", deviceTier)
-						continue
-					}
-					p.cacheFormats.Learn(podIdentifier, format)
-					p.dedup.trackStore(storeScope, ev.BlockHashes)
-					continue
-				}
+			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
+				p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, storeScope, format) {
+				continue
 			}
 
 			parentRequestKey := kvblock.EmptyBlockHash

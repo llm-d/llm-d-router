@@ -2500,25 +2500,62 @@ func TestBlockStoredEvent_TierStoreResolvesEngineKeysInOneLookup(t *testing.T) {
 	}
 }
 
-// TestBlockStoredEvent_TierStoreKeepsImageKeys stores two canonical blocks of
-// one image on the GPU tier, then replays CPU stores of some of their engine
-// blocks without extra keys. The CPU stores add their entry to the image's
-// request keys, and none of them indexes an image-less key.
+// entryTiers returns the device tiers of the entries the index holds for key.
+// Lookup stops at the first key without entries, so each key is looked up alone.
+func entryTiers(t *testing.T, idx kvblock.Index, key kvblock.BlockHash) map[string]bool {
+	t.Helper()
+	result, err := idx.Lookup(context.Background(), []kvblock.BlockHash{key}, nil)
+	require.NoError(t, err)
+	tiers := map[string]bool{}
+	for _, e := range result[key] {
+		tiers[e.DeviceTier] = true
+	}
+	return tiers
+}
+
+// TestBlockStoredEvent_TierStoreKeepsImageKeys stores image blocks on the GPU
+// tier, replays CPU stores of some of their engine blocks without extra keys,
+// then evicts the GPU blocks. The CPU stores add their entry to the image's
+// request keys, none of them indexes an image-less key, and the eviction
+// leaves the CPU entries.
 func TestBlockStoredEvent_TierStoreKeepsImageKeys(t *testing.T) {
 	const canonicalBlockSize = 64
 	tests := []struct {
 		name            string
 		engineBlockSize int
+		// gpuBlocks is the number of engine blocks the GPU store holds.
+		gpuBlocks int
+		// imageBlocks lists the engine blocks whose extra keys hold the image.
+		// Every block holds it when empty.
+		imageBlocks []int
 		// cpuStores holds one [first, end) engine block range per CPU event.
 		cpuStores [][2]int
 		// wantCPU lists the canonical blocks that end with a CPU entry.
 		wantCPU []int
 	}{
-		{name: "first_canonical_block", engineBlockSize: 64, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0}},
-		{name: "second_canonical_block", engineBlockSize: 64, cpuStores: [][2]int{{1, 2}}, wantCPU: []int{1}},
-		{name: "one_event_per_block", engineBlockSize: 64, cpuStores: [][2]int{{0, 1}, {1, 2}}, wantCPU: []int{0, 1}},
-		{name: "two_canonical_blocks", engineBlockSize: 64, cpuStores: [][2]int{{0, 2}}, wantCPU: []int{0, 1}},
-		{name: "engine_block_of_two_canonical_blocks", engineBlockSize: 128, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0, 1}},
+		{name: "first_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0}},
+		{name: "second_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{1, 2}}, wantCPU: []int{1}},
+		{name: "one_event_per_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 1}, {1, 2}}, wantCPU: []int{0, 1}},
+		{name: "two_canonical_blocks", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 2}}, wantCPU: []int{0, 1}},
+		{name: "engine_block_of_two_canonical_blocks", engineBlockSize: 128, gpuBlocks: 1, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0, 1}},
+		{name: "sub_block_before_a_boundary", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{2, 3}}},
+		{name: "sub_block_ending_a_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{3, 4}}, wantCPU: []int{0}},
+		{name: "one_event_per_sub_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}}, wantCPU: []int{0}},
+		{name: "sub_blocks_across_a_boundary", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{2, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_of_a_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 4}}, wantCPU: []int{0}},
+		{name: "sub_blocks_with_a_trailing_partial_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_past_the_last_mapped_block", engineBlockSize: 16, gpuBlocks: 6, cpuStores: [][2]int{{0, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_with_a_leading_partial_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{2, 8}}, wantCPU: []int{0, 1}},
+		{name: "sub_blocks_of_the_second_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{4, 8}}, wantCPU: []int{1}},
+		{name: "sub_blocks_of_two_canonical_blocks", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 8}}, wantCPU: []int{0, 1}},
+		{
+			name: "image_in_the_last_sub_block_only", engineBlockSize: 16, gpuBlocks: 8, imageBlocks: []int{3},
+			cpuStores: [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}}, wantCPU: []int{0},
+		},
+		{
+			name: "image_in_the_last_sub_block_of_one_event", engineBlockSize: 16, gpuBlocks: 8, imageBlocks: []int{3},
+			cpuStores: [][2]int{{0, 8}}, wantCPU: []int{0, 1},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2526,16 +2563,27 @@ func TestBlockStoredEvent_TierStoreKeepsImageKeys(t *testing.T) {
 			pool, idx, tp := newTestPool(t, canonicalBlockSize)
 			tokens := makeTokens(2 * canonicalBlockSize)
 			hashes := makeEngineKeys(len(tokens)/tt.engineBlockSize, 900)
+			image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
 			extraKeys := make([][]any, len(hashes))
+			// features holds the extra features of each canonical block.
+			features := make([]*kvblock.BlockExtraFeatures, len(tokens)/canonicalBlockSize)
 			for i := range extraKeys {
+				if len(tt.imageBlocks) > 0 && !slices.Contains(tt.imageBlocks, i) {
+					continue
+				}
 				extraKeys[i] = []any{"img-1"}
+				first := i * tt.engineBlockSize / canonicalBlockSize
+				last := ((i+1)*tt.engineBlockSize - 1) / canonicalBlockSize
+				for c := first; c <= last; c++ {
+					features[c] = image
+				}
 			}
 
 			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
-				BlockHashes: hashes,
-				Tokens:      tokens,
+				BlockHashes: hashes[:tt.gpuBlocks],
+				Tokens:      tokens[:tt.gpuBlocks*tt.engineBlockSize],
 				BlockSize:   tt.engineBlockSize,
-				ExtraKeys:   extraKeys,
+				ExtraKeys:   extraKeys[:tt.gpuBlocks],
 				DeviceTier:  "GPU",
 			}}}, "pod-a", "test-model")
 			for _, blocks := range tt.cpuStores {
@@ -2552,31 +2600,81 @@ func TestBlockStoredEvent_TierStoreKeepsImageKeys(t *testing.T) {
 				}}}, "pod-a", "test-model")
 			}
 
-			image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
-			requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model",
-				[]*kvblock.BlockExtraFeatures{image, image})
+			requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", features)
 			require.NoError(t, err)
 			require.Len(t, requestKeys, 2)
-			result, err := idx.Lookup(ctx, requestKeys, nil)
-			require.NoError(t, err)
-			for i, key := range requestKeys {
-				tiers := map[string]bool{}
-				for _, e := range result[key] {
-					tiers[e.DeviceTier] = true
-				}
-				require.True(t, tiers["gpu"], "canonical block %d gpu entry", i)
-				assert.Equal(t, slices.Contains(tt.wantCPU, i), tiers["cpu"], "canonical block %d cpu entry", i)
-			}
-
 			imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
 			require.NoError(t, err)
-			result, err = idx.Lookup(ctx, imageless, nil)
-			require.NoError(t, err)
+
+			for i, key := range requestKeys {
+				tiers := entryTiers(t, idx, key)
+				gpuHolds := (i+1)*canonicalBlockSize <= tt.gpuBlocks*tt.engineBlockSize
+				assert.Equal(t, gpuHolds, tiers["gpu"], "canonical block %d gpu entry", i)
+				assert.Equal(t, slices.Contains(tt.wantCPU, i), tiers["cpu"], "canonical block %d cpu entry", i)
+			}
 			for i, key := range imageless {
-				assert.Empty(t, result[key], "a CPU store indexed the image-less key of canonical block %d", i)
+				assert.Empty(t, entryTiers(t, idx, key), "a CPU store indexed the image-less key of canonical block %d", i)
+			}
+
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockRemovedEvent{
+				BlockHashes: hashes[:tt.gpuBlocks],
+				DeviceTier:  "GPU",
+			}}}, "pod-a", "test-model")
+
+			for i, key := range requestKeys {
+				tiers := entryTiers(t, idx, key)
+				assert.False(t, tiers["gpu"], "canonical block %d gpu entry after the GPU eviction", i)
+				assert.Equal(t, slices.Contains(tt.wantCPU, i), tiers["cpu"],
+					"canonical block %d cpu entry after the GPU eviction", i)
 			}
 		})
 	}
+}
+
+// TestBlockStoredEvent_SubCanonicalTierStoreWithoutAnchorsKeepsMappedKeys
+// stores image blocks smaller than the canonical block on the GPU tier, then
+// replays a CPU store of them without extra keys on a pool that shares the
+// index and holds no anchors, as after a restart. The CPU store adds its entry
+// to the image's request key and indexes no image-less key.
+func TestBlockStoredEvent_SubCanonicalTierStoreWithoutAnchorsKeepsMappedKeys(t *testing.T) {
+	const (
+		canonicalBlockSize = 64
+		engineBlockSize    = 16
+	)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	first, idx, tp := newTestPool(t, canonicalBlockSize)
+	tokens := makeTokens(canonicalBlockSize)
+	hashes := makeEngineKeys(len(tokens)/engineBlockSize, 900)
+	extraKeys := make([][]any, len(hashes))
+	extraKeys[len(hashes)-1] = []any{"img-1"}
+	first.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: hashes,
+		Tokens:      tokens,
+		BlockSize:   engineBlockSize,
+		ExtraKeys:   extraKeys,
+		DeviceTier:  "GPU",
+	}}}, "pod-a", "test-model")
+
+	restarted, err := NewPool(DefaultConfig(), idx, tp, nil)
+	require.NoError(t, err)
+	restarted.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: hashes,
+		Tokens:      tokens,
+		BlockSize:   engineBlockSize,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model",
+		[]*kvblock.BlockExtraFeatures{image})
+	require.NoError(t, err)
+	require.Len(t, requestKeys, 1)
+	assert.Equal(t, map[string]bool{"gpu": true, "cpu": true}, entryTiers(t, idx, requestKeys[0]))
+
+	imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	require.Len(t, imageless, 1)
+	assert.Empty(t, entryTiers(t, idx, imageless[0]), "the CPU store indexed the image-less key")
 }
 
 // TestBlockStoredEvent_TierStoreBelowACanonicalBlockSkipsTheLookup checks that

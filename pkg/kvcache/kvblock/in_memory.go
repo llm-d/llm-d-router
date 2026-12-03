@@ -710,12 +710,13 @@ func (m *InMemoryIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) 
 	return rks[len(rks)-1], nil
 }
 
-// GetRequestKeys resolves engineKeys under one hold of mu, so the result never
-// mixes the mappings of two Add calls.
+// GetRequestKeys resolves each engine key on its own and does not take mu, so
+// a result can hold mappings from before and after a concurrent Add.
 func (m *InMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	if len(engineKeys) == 0 {
+		return nil, nil
+	}
 	groups := make([][]BlockHash, len(engineKeys))
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	for i, engineKey := range engineKeys {
 		rks, _ := m.engineToRequestKeys.Get(engineKey)
 		groups[i] = trimInteriorMark(rks)
