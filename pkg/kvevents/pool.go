@@ -824,6 +824,63 @@ func (p *Pool) handleDeviceTierUpdate(
 	return true
 }
 
+// addToMappedRequestKeys adds podEntries to the request keys the index already
+// maps from the engine keys of a store from another tier, and reports whether
+// it handled the store. Such a store's tokens can arrive without the extra
+// keys of the first store, and recomputing would remap the blocks.
+func (p *Pool) addToMappedRequestKeys(
+	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
+	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
+) bool {
+	requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
+	if requestKeys == nil {
+		return false
+	}
+	if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
+			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
+		return true
+	}
+	p.cacheFormats.Learn(scope.podIdentifier, format)
+	p.dedup.trackStore(scope, ev.BlockHashes)
+	return true
+}
+
+// mappedRequestKeys returns the request keys the index maps engineKeys to, for
+// the canonical blocks ev holds every token of. An engine block smaller than
+// the canonical block holds part of one, and its request key counts only when
+// ev carries the rest of that block. The result is nil unless those keys
+// account for every whole canonical block in ev's tokens.
+func (p *Pool) mappedRequestKeys(
+	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
+) []kvblock.BlockHash {
+	want := len(ev.Tokens) / canonicalBlockSize
+	size := engineBlockSize(ev)
+	if want == 0 || size <= 0 {
+		return nil
+	}
+	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
+	if err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
+		return nil
+	}
+	held := make(map[kvblock.BlockHash]int, len(engineKeys))
+	var requestKeys []kvblock.BlockHash
+	for _, rks := range groups {
+		for _, rk := range rks {
+			before := held[rk]
+			held[rk] = before + size/len(rks)
+			if before < canonicalBlockSize && held[rk] >= canonicalBlockSize {
+				requestKeys = append(requestKeys, rk)
+			}
+		}
+	}
+	if len(requestKeys) != want {
+		return nil
+	}
+	return requestKeys
+}
+
 func observeProcessingLag(timestamp float64) {
 	sec, nsec := math.Modf(timestamp)
 	eventTime := time.Unix(int64(sec), int64(nsec*float64(time.Second)))
@@ -849,7 +906,8 @@ func (p *Pool) anchoredStore(
 	size := engineBlockSize(ev)
 
 	var features []*kvblock.BlockExtraFeatures
-	if ev.ExtraKeys != nil {
+	switch {
+	case ev.ExtraKeys != nil:
 		var loraName string
 		if ev.LoraName != nil {
 			loraName = *ev.LoraName
@@ -861,6 +919,16 @@ func (p *Pool) anchoredStore(
 			return
 		}
 		features = trimFeatures(features)
+	case scope.deviceTier != defaultEventSourceDeviceTier:
+		// A store from another tier can arrive without the extra keys of the
+		// first store of its blocks. An anchored block keeps the features it
+		// was first stored with.
+		recovered, anchored := p.anchors.features(podIdentifier, engineKeys)
+		if !anchored && p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, scope,
+			kvblock.CacheFormat{BlockSize: canonical}) {
+			return
+		}
+		features = trimFeatures(recovered)
 	}
 
 	var head residual
@@ -1058,6 +1126,17 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				continue
 			}
 
+			// Bigram keys follow engine pages; plain keys use canonical blocks.
+			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize()}
+			if ev.LookaheadToken != nil {
+				format = kvblock.CacheFormat{Bigram: true, BlockSize: ev.BlockSize}
+			}
+
+			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
+				p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, storeScope, format) {
+				continue
+			}
+
 			parentRequestKey := kvblock.EmptyBlockHash
 			if ev.ParentHash != 0 {
 				parentEngineKey := namespacedEngineKey(modelSeed, ev.ParentHash)
@@ -1150,12 +1229,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				}
 			}
 
-			// Bigram keys follow engine pages; plain keys use canonical blocks.
 			var requestKeys []kvblock.BlockHash
 			var err error
-			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize()}
 			if ev.LookaheadToken != nil {
-				format = kvblock.CacheFormat{Bigram: true, BlockSize: ev.BlockSize}
 				rawTokens := make([]uint32, len(ev.Tokens)+1)
 				copy(rawTokens, ev.Tokens)
 				rawTokens[len(ev.Tokens)] = *ev.LookaheadToken
