@@ -498,7 +498,7 @@ with weighted targets for A/B tests and canary rollouts.
 
 ### Current Assumptions
 
-- Single `InferencePool` and single `EPP` due to Envoy limitations
+- One logical EPP deployment per `InferencePool`. Within a pool, EPP scales across multiple replicas in active-passive hot-standby or active-active modes with optional cross-replica state synchronization; see [Operations, Sizing, and High Availability](./operations.md#4-high-availability-ha).
 - Model-based filtering can be handled within EPP
 - Currently only one base model **per `InferencePool`** is supported.
   Multiple models are supported via multiple `InferencePools`.
@@ -514,7 +514,7 @@ with weighted targets for A/B tests and canary rollouts.
 
 - [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension)
 - [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)
-- [EPP Container Sizing Guide](./operations.md)
+- [Operations, Sizing, and High Availability](./operations.md)
 - [Inference API Routing](./api-routing.md)
 
 ### Canonical llm-d architecture (upstream)

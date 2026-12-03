@@ -86,6 +86,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   render "${sync[@]}"
   assert_yaml "${deployment}" '.spec.replicas == 3 and .spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=false", "--allow-experimental-plugins=true"])'
+  assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | (.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "200ms", "syncerPluginRef": "redis-syncer"} | sort_keys(..) | to_json)'
   assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | (.parameters | sort_keys(..) | to_json) == ({"address": "redis.example:6379", "coordinationTTL": "180s", "db": 0, "stateTTL": "2s"} | sort_keys(..) | to_json)'
   "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-leader-election-binding" or .kind == "StatefulSet" or .kind == "Secret")' "${output}" > "${TEMP_DIR}/unexpected.yaml"
   test ! -s "${TEMP_DIR}/unexpected.yaml"
@@ -172,8 +173,8 @@ EOF
   assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election") | .kind == "Role"'
 
   assert_rejected 'router.epp.haMode must be' --set router.epp.haMode=invalid
-  assert_rejected 'requires all-active' "${sync[@]}" --set router.epp.haMode=leader-elected
-  assert_rejected 'conflicts with router.epp.haMode' "${sync[@]}" --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'conflicts with router.epp.haMode' "${sync[@]}" --set router.epp.haMode=all-active --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'conflicts with router.epp.haMode' "${sync[@]}" --set router.epp.haMode=leader-elected --set router.epp.flags.ha-enable-leader-election=false
   assert_rejected 'requires active-active' --set router.epp.haMode=leader-elected --set router.epp.autoscaling.enabled=true
   assert_rejected 'requires allow-experimental-plugins' "${sync[@]}" --set router.epp.flags.allow-experimental-plugins=false
   assert_rejected 'redis.address is required' --set router.epp.crossReplica.enabled=true
@@ -188,10 +189,118 @@ EOF
   assert_rejected 'requires an llm-d.ai/v1 EndpointPickerConfig' "${sync[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.apiVersion=llm-d.ai/v1alpha1
   assert_rejected 'selected pluginsConfigFile' "${sync[@]}" --set router.epp.pluginsConfigFile=missing.yaml
   if [[ ${chart} == llm-d-router-gateway ]]; then
-    assert_rejected 'incompatible with priority routing and GKE preferredBackends' "${sync[@]}" --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+    assert_rejected 'incompatible with priority routing and GKE preferredBackends' --set router.epp.haMode=all-active --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
   else
-    assert_rejected 'incompatible with priority routing and GKE preferredBackends' "${sync[@]}" --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
+    assert_rejected 'incompatible with priority routing and GKE preferredBackends' --set router.epp.haMode=all-active --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
   fi
+
+  # Verify P2P active-active configuration.
+  p2p=(--set router.epp.crossReplica.enabled=true
+       --set router.epp.crossReplica.type=p2p
+       --set router.epp.replicas=3)
+  render "${p2p[@]}" --set router.epp.crossReplica.redis.passwordSecretRef.name=stale-secret --set router.epp.crossReplica.redis.passwordSecretRef.key=password
+  assert_yaml "${deployment}" '.spec.replicas == 3 and .spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=false", "--allow-experimental-plugins=true"])'
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "p2p") | (.containerPort == 9005 and .protocol == "TCP")'
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .env[] | select(.name == "POD_IP") | .valueFrom.fieldRef.fieldPath == "status.podIP"'
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | [.env[] | select(.name == "EPP_REDIS_PASSWORD")] | length == 0'
+  "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+  assert_yaml "${config}" '(.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "20ms", "syncerPluginRef": "p2p-syncer"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '(.dataLayer.discovery.peers | sort_keys(..) | to_json) == ({"pluginRef": "k8s-peer-discovery"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters.port | tag) == "!!str"'
+  assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"port": "9005", "refreshInterval": "100ms", "stateTTL": "2s"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters.port | tag) == "!!str"'
+  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | has("includeNotReady")) | not'
+  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"namespace": "default", "port": "9005", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
+  "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-leader-election-binding" or .kind == "StatefulSet")' "${output}" > "${TEMP_DIR}/unexpected-p2p.yaml"
+  test ! -s "${TEMP_DIR}/unexpected-p2p.yaml"
+
+  # Verify P2P NOTES.txt.
+  render_notes "${p2p[@]}"
+  grep -Fq 'NetworkPolicy' "${TEMP_DIR}/notes.txt"
+  grep -Fq 'port 9005' "${TEMP_DIR}/notes.txt"
+  grep -Fq 'active-request-scorer' "${TEMP_DIR}/notes.txt"
+  if grep -Fq 'WARNING: Redis configuration alone' "${TEMP_DIR}/notes.txt"; then
+    echo 'Redis warning emitted when crossReplica.type=p2p' >&2
+    exit 1
+  fi
+
+  # Verify P2P custom port/timing/namespace and deduplication for extraContainerPorts and POD_IP.
+  render "${p2p[@]}" --namespace routing \
+    --set router.epp.crossReplica.syncInterval=50ms \
+    --set router.epp.crossReplica.p2p.port=9105 \
+    --set router.epp.crossReplica.p2p.stateTTL=5s \
+    --set router.epp.crossReplica.p2p.refreshInterval=250ms \
+    --set-json 'router.epp.extraContainerPorts=[{"name":"custom-p2p","containerPort":9105,"protocol":"TCP"}]' \
+    --set-json 'router.epp.env=[{"name":"POD_IP","value":"10.0.0.1"}]'
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | [.ports[] | select(.containerPort == 9105)] | length == 1'
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | [.env[] | select(.name == "POD_IP")] | length == 1'
+  "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+  assert_yaml "${config}" '(.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "50ms", "syncerPluginRef": "p2p-syncer"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"port": "9105", "refreshInterval": "250ms", "stateTTL": "5s"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"namespace": "routing", "port": "9105", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
+
+  # Verify Mode 2 (hot standby + state sync): leader-elected with P2P and Redis.
+  for le_flag in "--set router.epp.haMode=leader-elected" "--set router.epp.flags.ha-enable-leader-election=true"; do
+    # shellcheck disable=SC2086
+    render "${p2p[@]}" --set router.epp.replicas=2 ${le_flag}
+    assert_yaml "${deployment}" '.spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+    assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=true", "--allow-experimental-plugins=true"])'
+    assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election") | .kind == "Role"'
+    assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election-binding") | .kind == "RoleBinding"'
+    "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+    assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | .parameters.includeNotReady == true'
+
+    # shellcheck disable=SC2086
+    render "${sync[@]}" --set router.epp.replicas=2 ${le_flag}
+    assert_yaml "${deployment}" '.spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+    assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=true", "--allow-experimental-plugins=true"])'
+    assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election") | .kind == "Role"'
+    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | .parameters.address == "redis.example:6379"'
+  done
+
+  # Verify Mode 2 (hot standby + state sync): StatefulSet topologies (priorityRouting / GKE preferredBackends).
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    render "${p2p[@]}" --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "p2p") | .containerPort == 9005'
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .env[] | select(.name == "POD_IP") | .valueFrom.fieldRef.fieldPath == "status.podIP"'
+    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "k8s-peer-discovery") | (.parameters.selector == "llm-d-router-gateway=sync-test-epp" and ((.parameters | has("includeNotReady")) | not))'
+    "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-discovery" or .kind == "Deployment")' "${output}" > "${TEMP_DIR}/unexpected-gke.yaml"
+    test ! -s "${TEMP_DIR}/unexpected-gke.yaml"
+
+    render "${sync[@]}" --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
+    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | .parameters.address == "redis.example:6379"'
+  else
+    render "${p2p[@]}" --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--allow-experimental-plugins=true"])'
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "p2p") | .containerPort == 9005'
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .env[] | select(.name == "POD_IP") | .valueFrom.fieldRef.fieldPath == "status.podIP"'
+    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "k8s-peer-discovery") | (.parameters.selector == "llm-d-router-standalone=sync-test-epp" and ((.parameters | has("includeNotReady")) | not))'
+    "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-discovery")' "${output}" > "${TEMP_DIR}/unexpected-pr.yaml"
+    test ! -s "${TEMP_DIR}/unexpected-pr.yaml"
+
+    render "${sync[@]}" --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
+    assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
+    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | .parameters.address == "redis.example:6379"'
+    "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-discovery")' "${output}" > "${TEMP_DIR}/unexpected-pr-redis.yaml"
+    test ! -s "${TEMP_DIR}/unexpected-pr-redis.yaml"
+  fi
+
+  # Verify P2P negative validations.
+  assert_rejected 'router.epp.crossReplica.type must be' --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=invalid
+  for bad_port in 0 65536 abc -1; do
+    assert_rejected 'router.epp.crossReplica.p2p.port must be' "${p2p[@]}" --set "router.epp.crossReplica.p2p.port=${bad_port}"
+  done
+  for conflict_port in 9002 9003 9090; do
+    assert_rejected 'conflicts with an EPP built-in port' "${p2p[@]}" --set "router.epp.crossReplica.p2p.port=${conflict_port}"
+  done
+  assert_rejected 'already configures p2p-syncer' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set-json 'router.epp.pluginsConfig.plugins=[{"type":"p2p-syncer"}]'
+  assert_rejected 'already configures k8s-peer-discovery' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set-json 'router.epp.pluginsConfig.plugins=[{"type":"k8s-peer-discovery"}]'
+  assert_rejected 'already configures dataLayer.discovery.peers' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.dataLayer.discovery.peers.pluginRef=manual
+  assert_rejected 'already configures crossReplica' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.dataLayer.crossReplica.syncerPluginRef=manual
   echo "Cross-replica configuration checks passed for ${chart}."
 done
 
@@ -203,10 +312,12 @@ args=(--set router.modelServers.matchLabels.app=llm-instance-gateway
 render --set router.epp.replicas=3
 "${YQ}" -o=json 'select(.kind == "Service" and .metadata.name == "sync-test-epp") | .spec' "${output}" > "${TEMP_DIR}/service-before.json"
 
-for mode in redis redis-single all-active all-active-single flag autoscaling; do
+for mode in redis redis-single p2p p2p-single all-active all-active-single flag autoscaling; do
   case "${mode}" in
     redis) mode_args=("${sync[@]}") ;;
     redis-single) mode_args=("${sync[@]}" --set router.epp.replicas=1) ;;
+    p2p) mode_args=("${p2p[@]}") ;;
+    p2p-single) mode_args=("${p2p[@]}" --set router.epp.replicas=1) ;;
     all-active) mode_args=(--set router.epp.replicas=3 --set router.epp.haMode=all-active) ;;
     all-active-single) mode_args=(--set router.epp.replicas=1 --set router.epp.haMode=all-active) ;;
     flag) mode_args=(--set router.epp.replicas=3 --set router.epp.flags.ha-enable-leader-election=false) ;;
@@ -229,7 +340,7 @@ assert_rejected 'health-checking must be a boolean' "${sync[@]}" --set-string ro
 render "${sync[@]}" --namespace routing --set router.clusterDomain=example.internal
 assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp-discovery.routing.svc.example.internal"'
 
-for mode in default leader flag single single-flag-off sidecar disabled priority gke agentgateway; do
+for mode in default leader flag single single-flag-off sidecar disabled priority gke agentgateway p2p-leader p2p-priority; do
   case "${mode}" in
     default) mode_args=(--set router.epp.replicas=3) ;;
     leader) mode_args=(--set router.epp.haMode=leader-elected) ;;
@@ -241,14 +352,16 @@ for mode in default leader flag single single-flag-off sidecar disabled priority
     priority) mode_args=(--set router.proxy.priorityRouting.enabled=true) ;;
     gke) mode_args=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true --set router.epp.flags.ha-enable-leader-election=false) ;;
     agentgateway) mode_args=("${sync[@]}" --set router.proxy.proxyType=agentgateway) ;;
+    p2p-leader) mode_args=("${p2p[@]}" --set router.epp.replicas=2 --set router.epp.haMode=leader-elected) ;;
+    p2p-priority) mode_args=("${p2p[@]}" --set router.proxy.priorityRouting.enabled=true) ;;
   esac
   render "${mode_args[@]}"
   "${YQ}" eval-all -e '[select(.kind == "Service" and .metadata.name == "sync-test-epp-discovery")] | length == 0' "${output}" > /dev/null
   case "${mode}" in
-    default|leader|flag|single|single-flag-off|gke)
+    default|leader|flag|single|single-flag-off|gke|p2p-leader)
       assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.connect_timeout == "86400s" and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp.default.svc.cluster.local")'
       ;;
-    priority)
+    priority|p2p-priority)
       assert_yaml "${output}" 'select(.kind == "Service" and .metadata.name == "sync-test-epp-headless") | (.spec.clusterIP == "None" and .spec.publishNotReadyAddresses == true)'
       ;;
     sidecar)

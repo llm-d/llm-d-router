@@ -169,6 +169,25 @@
               containerPort: {{ $grpcHealthPort }}
             - name: metrics
               containerPort: 9090
+        {{- $crossReplica := .Values.router.epp.crossReplica | default dict }}
+        {{- $crossReplicaType := "" }}
+        {{- if $crossReplica.enabled }}
+          {{- $crossReplicaType = include "llm-d-router.crossReplica.type" . }}
+        {{- end }}
+        {{- if eq $crossReplicaType "p2p" }}
+          {{- $p2pPort := include "llm-d-router.crossReplica.p2pPort" . | int }}
+          {{- $hasP2PPort := false }}
+          {{- range .Values.router.epp.extraContainerPorts }}
+            {{- if or (eq (toString .name) "p2p") (eq (int .containerPort) $p2pPort) }}
+              {{- $hasP2PPort = true }}
+            {{- end }}
+          {{- end }}
+          {{- if not $hasP2PPort }}
+            - name: p2p
+              containerPort: {{ $p2pPort }}
+              protocol: TCP
+          {{- end }}
+        {{- end }}
         {{- if .Values.router.epp.extraContainerPorts }}
             {{- toYaml .Values.router.epp.extraContainerPorts | nindent 12 }}
         {{- end }}
@@ -224,8 +243,13 @@
                   resource: limits.memory
                   divisor: "1"
         {{- end }}
-        {{- $crossReplica := .Values.router.epp.crossReplica | default dict }}
-        {{- if $crossReplica.enabled }}
+        {{- if and (eq $crossReplicaType "p2p") (not (has "POD_IP" $eppEnvNames)) }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+        {{- end }}
+        {{- if eq $crossReplicaType "redis" }}
         {{- with ($crossReplica.redis | default dict).passwordSecretRef }}
             - name: {{ include "llm-d-router.crossReplica.passwordEnv" $ }}
               valueFrom:

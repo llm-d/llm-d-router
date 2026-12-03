@@ -1,0 +1,30 @@
+# Mode 2b: Hot standby with external Redis 7.4+ state sync using standalone
+# Envoy priority routing. Requires Redis 7.4+ (for HPEXPIRE support).
+#
+# Install with the llm-d-router-standalone chart:
+#   helm install my-router config/charts/llm-d-router-standalone \
+#     -f config/charts/examples/ha/mode2-hot-standby-redis.yaml
+router:
+  inferencePool:
+    create: false
+  modelServers:
+    matchLabels:
+      app: vllm
+  proxy:
+    mode: service
+    replicas: 2
+    priorityRouting:
+      enabled: true
+      primaryReplicas: 1
+      standbyReplicas: 1
+  epp:
+    crossReplica:
+      enabled: true
+      type: redis
+      redis:
+        address: redis.default.svc.cluster.local:6379
+        db: 0
+        # Uncomment when Redis requires authentication:
+        # passwordSecretRef:
+        #   name: redis-auth
+        #   key: password
