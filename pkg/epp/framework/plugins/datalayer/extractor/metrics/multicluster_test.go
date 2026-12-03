@@ -369,7 +369,7 @@ func TestFlowControlIgnoresRejections(t *testing.T) {
 
 // TestFlowControlCountsExpired: under overload most requests expire after their
 // TTL while a few dispatch fast. The expired ones count in the wait, so it goes
-// over the 3 s threshold, but only a dispatch is progress.
+// over the default 10 s maxWaitSeconds, but only a dispatch is progress.
 func TestFlowControlCountsExpired(t *testing.T) {
 	s := newFlowScraper(t)
 	expired := func(sum, count float64) *dto.Metric {
