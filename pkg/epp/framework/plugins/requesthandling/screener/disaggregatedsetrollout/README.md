@@ -136,6 +136,12 @@ new weighted choice. It keeps only endpoints with that revision. The header
 revision is not checked against this EPP's own distribution: in P/D the prefill
 EPP that chose it already checked its coverage, and the decode EPP's Pod watch
 can lag behind, for example while the revision's first prefill Pod turns Ready.
+The revision header is router-internal: only an EPP should set it, and it must
+not be accepted from clients. Nothing on the EPP request path strips a
+client-supplied header today, so drop `x-llm-d-disagg-revision` at the gateway in
+front of the first-stage EPP. A client-supplied value still only narrows the
+candidates to that revision's endpoints, so such a request fails closed or runs
+on that revision alone.
 
 Coordination is enabled by default and does not add a syncer round trip during
 normal operation. The plugin calls `GetOrSet` only while it observes Pods from

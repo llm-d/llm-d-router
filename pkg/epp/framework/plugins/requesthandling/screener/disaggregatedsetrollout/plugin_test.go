@@ -429,12 +429,11 @@ func TestScreenerForwardedRevisionNotYetCoveredLocally(t *testing.T) {
 	}
 
 	// Without the header the Screener draws the revision itself, and the
-	// uncovered revision stays gated.
-	for range 20 {
-		got := screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, candidates)
-		if len(got) != 1 || got[0].GetMetadata().Name != "v1-d" {
-			t.Fatalf("a drawn revision must be covered, got %v", got)
-		}
+	// uncovered revision stays gated. Only v1 holds a share, so the draw is
+	// deterministic and one call covers it.
+	got = screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, candidates)
+	if len(got) != 1 || got[0].GetMetadata().Name != "v1-d" {
+		t.Fatalf("a drawn revision must be covered, got %v", got)
 	}
 }
 
