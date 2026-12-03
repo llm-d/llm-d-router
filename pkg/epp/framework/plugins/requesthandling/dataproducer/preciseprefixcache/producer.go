@@ -70,6 +70,11 @@ type PluginConfig struct {
 	// SpeculativeTTL is how long a speculative hint lives. Go duration
 	// string; defaults to defaultSpeculativeTTL when empty.
 	SpeculativeTTL string `json:"speculativeTTL"`
+	// SpeculativeLifecycleRelease immediately releases speculative hints when a
+	// request is abandoned, fails with HTTP 4xx/5xx or non-zero gRPC status, or
+	// aborts before the first token, while preserving speculativeTTL on natural
+	// completion and mid-decode aborts.
+	SpeculativeLifecycleRelease bool `json:"speculativeLifecycleRelease,omitempty"`
 	// SeedDecodeWhenDisaggregated also seeds a disaggregated request's decode
 	// endpoint. Off by default: the decoder holds no KV until the P/D transfer
 	// lands, so a same-prefix request inside the TTL would see a full hit there
@@ -78,8 +83,10 @@ type PluginConfig struct {
 }
 
 var (
-	_ fwkrh.DataProducer = &Producer{}
-	_ plugin.StateDumper = &Producer{}
+	_ fwkrh.DataProducer          = &Producer{}
+	_ fwkrh.RequestAbandoned      = &Producer{}
+	_ fwkrh.ResponseBodyProcessor = &speculativeLifecycleReleaser{}
+	_ plugin.StateDumper          = &Producer{}
 )
 
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
@@ -117,8 +124,9 @@ type Producer struct {
 
 	// speculative holds the routing-decision hints the indexer matches next
 	// to the KV-block index; nil when speculativeIndexing is disabled.
-	speculative *kvcache.SpeculativeIndex
-	seedDecode  bool
+	speculative                 *kvcache.SpeculativeIndex
+	speculativeLifecycleRelease bool
+	seedDecode                  bool
 
 	blockSizeTokens int
 
@@ -199,6 +207,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 			return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
 		}
 	}
+	if p.speculative != nil && p.speculativeLifecycleRelease {
+		return &speculativeLifecycleReleaser{Producer: p}, nil
+	}
 	return p, nil
 }
 
@@ -206,7 +217,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 // the producer name on PrefixCacheMatchInfoDataKey, which downstream
 // consumers must match (see prefix-cache-scorer's prefixMatchInfoProducerName).
 // The kvcache indexer, KV-events pool, and any local ZMQ subscriber start
-// in background goroutines bound to ctx.
+// in background goroutines bound to ctx. Callers that want the conditional
+// ResponseBodyProcessor hook for SpeculativeLifecycleRelease should construct
+// the plugin via PluginFactory.
 func New(ctx context.Context, name string, config PluginConfig) (*Producer, error) {
 	if config.TokenProcessorConfig == nil {
 		config.TokenProcessorConfig = kvblock.DefaultTokenProcessorConfig()
@@ -281,17 +294,18 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	prefixmetrics.Register()
 
 	producer := &Producer{
-		typedName:       plugin.TypedName{Type: PluginType, Name: name},
-		kvCacheIndexer:  indexer,
-		sharedEvents:    sharedEvents,
-		kvEventsConfig:  config.KVEventsConfig,
-		podSelector:     podSelector,
-		dk:              attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
-		pluginState:     plugin.NewPluginState(ctx),
-		speculative:     speculative,
-		seedDecode:      config.SeedDecodeWhenDisaggregated,
-		blockSizeTokens: tokenProcessor.BlockSize(),
-		subscriberCtx:   ctx,
+		typedName:                   plugin.TypedName{Type: PluginType, Name: name},
+		kvCacheIndexer:              indexer,
+		sharedEvents:                sharedEvents,
+		kvEventsConfig:              config.KVEventsConfig,
+		podSelector:                 podSelector,
+		dk:                          attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
+		pluginState:                 plugin.NewPluginState(ctx),
+		speculative:                 speculative,
+		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
+		seedDecode:                  config.SeedDecodeWhenDisaggregated,
+		blockSizeTokens:             tokenProcessor.BlockSize(),
+		subscriberCtx:               ctx,
 	}
 	if subscribersManager != nil {
 		producer.subscribersManager = subscribersManager
