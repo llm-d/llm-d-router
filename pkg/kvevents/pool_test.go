@@ -2579,6 +2579,25 @@ func TestBlockStoredEvent_TierStoreKeepsImageKeys(t *testing.T) {
 	}
 }
 
+// TestBlockStoredEvent_TierStoreBelowACanonicalBlockSkipsTheLookup checks that
+// a CPU store with fewer tokens than a canonical block, which can hold no whole
+// block, does not query the index for its engine keys.
+func TestBlockStoredEvent_TierStoreBelowACanonicalBlockSkipsTheLookup(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, _ := newTestPool(t, 64)
+	recording := &recordingIndex{Index: idx}
+	pool.index = recording
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: makeEngineKeys(1, 870),
+		Tokens:      makeTokens(40),
+		BlockSize:   64,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	assert.Zero(t, recording.getRequestKeysCalls)
+}
+
 // TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack pins the contract of
 // handleDeviceTierUpdate's bool return: a CPU offload for engine keys that were
 // never stored resolves nothing, so the store must NOT be reference-counted.

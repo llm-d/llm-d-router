@@ -832,12 +832,16 @@ func (p *Pool) handleDeviceTierUpdate(
 func (p *Pool) mappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
 ) []kvblock.BlockHash {
+	want := len(ev.Tokens) / canonicalBlockSize
+	size := engineBlockSize(ev)
+	if want == 0 || size <= 0 {
+		return nil
+	}
 	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
 	if err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
 		return nil
 	}
-	size := engineBlockSize(ev)
 	held := make(map[kvblock.BlockHash]int, len(engineKeys))
 	var requestKeys []kvblock.BlockHash
 	for _, rks := range groups {
@@ -849,7 +853,7 @@ func (p *Pool) mappedRequestKeys(
 			}
 		}
 	}
-	if len(requestKeys) == 0 || len(requestKeys) != len(ev.Tokens)/canonicalBlockSize {
+	if len(requestKeys) != want {
 		return nil
 	}
 	return requestKeys
