@@ -326,8 +326,7 @@ and the last valid configuration remains active. `--config-text` cannot be watch
 
 Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
 `--config-file` at the file inside it. A ConfigMap file mounted with `subPath` stays at its
-initial version. A Helm upgrade that changes the chart-rendered configuration triggers an EPP pod
-rollout through the pod template checksum.
+initial version. For Helm upgrades, see [Hot reload scheduling profiles](../config/charts/README.md#hot-reload-scheduling-profiles).
 
 Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These
