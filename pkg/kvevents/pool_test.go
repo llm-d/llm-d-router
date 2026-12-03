@@ -1648,6 +1648,24 @@ func TestUnsupportedCacheKindNotValidUTF8(t *testing.T) {
 	assert.Equal(t, 1.0, counterValue(t, skipped)-before)
 }
 
+// Bogus kinds can fill the cache_kind cap; known kinds, including unknown,
+// keep their own label.
+func TestCacheKindLimiterPinsKnownKinds(t *testing.T) {
+	limiter := newCacheKindLimiter()
+	for i := 0; i < maxCacheKindLabelValues; i++ {
+		limiter.Bound(fmt.Sprintf("bogus-kind-%d", i))
+	}
+	assert.Equal(t, metricsutil.OverflowValue, limiter.Bound("one-more-bogus-kind"))
+
+	for _, kind := range []KVCacheSpecKind{
+		KVCacheSpecKindFullAttention,
+		KVCacheSpecKindSlidingWindow,
+		KVCacheSpecKindUnknown,
+	} {
+		assert.Equal(t, string(kind), limiter.Bound(string(kind)))
+	}
+}
+
 func TestHMAGroupBackfilledKindPreservesSlidingWindowMetadata(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(context.Background())
 	pool, idx, _ := newTestPool(t, 64)
