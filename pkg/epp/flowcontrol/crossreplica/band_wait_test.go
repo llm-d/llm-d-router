@@ -27,7 +27,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // TestWaitWindow: a band's published wait covers the requests dispatched in the last
@@ -64,6 +66,35 @@ func TestWaitWindowNewBand(t *testing.T) {
 	w.refresh(t0.Add(40*time.Second), nil) // the band went away
 	w.refresh(t0.Add(80*time.Second), []int{40})
 	assert.Equal(t, bandState{Priority: 40}, w.values[40], "its old dispatch is not recent")
+}
+
+// TestRecentWaitCountsExpired: under overload most requests expire after their TTL while a few
+// dispatch fast. The expired ones count in the wait, so it goes over the hub's 3s, but only a
+// dispatch is progress.
+func TestRecentWaitCountsExpired(t *testing.T) {
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+	record := func(outcome types.QueueOutcome, wait time.Duration, n int) {
+		for range n {
+			metrics.RecordFlowControlRequestQueueDuration(context.Background(), "f", "60", outcome.String(), "pool", "m", "m", wait)
+		}
+	}
+	t0 := time.Unix(1_800_000_000, 0)
+	w := &waitWindows{totals: recentWaitTotals}
+	w.refresh(t0, []int{60})
+
+	record(types.QueueOutcomeEvictedTTL, 20*time.Second, 90)
+	record(types.QueueOutcomeDispatched, 500*time.Millisecond, 10)
+	w.refresh(t0.Add(time.Second), []int{60})
+	band := w.values[60]
+	assert.Equal(t, uint64(100), band.WaitCount)
+	assert.Greater(t, band.WaitSum/float64(band.WaitCount), 3.0, "(90*20 + 10*0.5)/100 = 18.05s")
+	dispatched := band.LastDispatch
+	assert.NotZero(t, dispatched)
+
+	record(types.QueueOutcomeEvictedTTL, 20*time.Second, 5)
+	w.refresh(t0.Add(2*time.Second), []int{60})
+	assert.Equal(t, dispatched, w.values[60].LastDispatch, "an expiry is not progress")
 }
 
 // peerSyncer behaves like RedisSyncer: Get aggregates the peer's value only for the IDs this

@@ -72,18 +72,27 @@ func NewPublisher(
 	clk clock.WithTicker,
 ) *Publisher {
 	demand := newPriorityBandDemandSource(registry, scope)
-	snapshot := newPriorityBandSnapshotSource(registry, scope, dispatchedWaitTotals, clk.Now)
+	snapshot := newPriorityBandSnapshotSource(registry, scope, recentWaitTotals, clk.Now)
 	p := newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, interval, publishTimeout, clk)
 	p.exporter = &replicasExporter{syncer: syncer, snapshot: snapshot.spec, poolName: poolName,
 		record: metrics.RecordFlowControlReplicas, remove: metrics.DeleteFlowControlReplicas}
 	return p
 }
 
-// dispatchedWaitTotals reads this process's dispatched waits, accumulated as they are recorded.
-func dispatchedWaitTotals() map[int]waitTotals {
+// recentWaitTotals reads this process's waits of the requests dispatched and of the requests whose
+// TTL expired in the queue, accumulated as they are recorded. An expired request waited its whole TTL,
+// so a band that dispatches a few requests fast while most expire still shows a long wait. last is
+// the last dispatch only: an expiry is not progress.
+func recentWaitTotals() map[int]waitTotals {
 	totals := map[int]waitTotals{}
 	for priority, t := range metrics.FlowControlWaitTotalsByPriority(types.QueueOutcomeDispatched.String()) {
 		totals[priority] = waitTotals{sum: t.Sum, count: t.Count, last: t.Last}
+	}
+	for priority, t := range metrics.FlowControlWaitTotalsByPriority(types.QueueOutcomeEvictedTTL.String()) {
+		w := totals[priority]
+		w.sum += t.Sum
+		w.count += t.Count
+		totals[priority] = w
 	}
 	return totals
 }

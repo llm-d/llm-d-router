@@ -33,8 +33,8 @@ const (
 	snapshotID = "all"
 )
 
-// waitTotals are the queue time and count of the requests dispatched since this process started,
-// and when the last one was dispatched.
+// waitTotals are the queue time and count of the requests that left the queue since this process
+// started, dispatched or expired, and when the last one was dispatched.
 type waitTotals struct {
 	sum   float64
 	count uint64
@@ -47,9 +47,9 @@ type waitSample struct {
 	waitTotals
 }
 
-// bandState is one priority band of a snapshot: the requests held now, and the queue time and count
-// of the requests dispatched in the last types.RecentWaitWindow and when the last one was
-// (Unix seconds, 0 when never). Fields are exported for gob.
+// bandState is one priority band of a snapshot: the requests held now, the queue time and count of
+// the requests that left the queue in the last types.RecentWaitWindow, and when one was last
+// dispatched (Unix seconds, 0 when never). Fields are exported for gob.
 type bandState struct {
 	Priority     int
 	Requests     uint64
@@ -91,7 +91,7 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 		cur := waitSample{at: now, waitTotals: totals[priority]}
 		samples := w.history[priority]
 		if len(samples) == 0 {
-			// A band seen for the first time: all it dispatched is recent.
+			// A band seen for the first time: all that left its queue is recent.
 			samples = []waitSample{{at: now}}
 		}
 		value := bandState{Priority: priority, LastDispatch: w.values[priority].LastDispatch}
@@ -128,7 +128,7 @@ func (w *waitWindows) snapshot(registry bandOccupancy) *bandSnapshot {
 }
 
 // newPriorityBandSnapshotSource shares, under one ID, every priority band of this replica with the
-// requests it holds and the wait of the requests it dispatched in the last types.RecentWaitWindow.
+// requests it holds and the wait of the requests that left its queues in the last types.RecentWaitWindow.
 func newPriorityBandSnapshotSource(registry bandOccupancy, scope string, totals func() map[int]waitTotals,
 	now func() time.Time) *crossReplicaSource {
 	windows := &waitWindows{totals: totals}
