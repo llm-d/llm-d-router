@@ -668,11 +668,15 @@ func partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, decode, interleave
 			decode = append(decode, ep)
 			continue
 		}
-		role := meta.Labels[bylabel.RoleLabel]
+		role, ok := meta.Labels[bylabel.RoleLabel]
+		if !ok {
+			decode = append(decode, ep)
+			continue
+		}
 		switch role {
 		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
 			prefill = append(prefill, ep)
-		case bylabel.RoleDecode, "":
+		case bylabel.RoleDecode:
 			decode = append(decode, ep)
 		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
 			interleaved = append(interleaved, ep)
