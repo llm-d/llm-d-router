@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package grpcdiscovery subscribes to full endpoint snapshots from a local discovery service.
+// Package grpcdiscovery subscribes to full endpoint snapshots from a discovery service.
 package grpcdiscovery
 
 import (
@@ -32,6 +32,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -47,14 +48,16 @@ type registrationNotifier interface {
 }
 
 type params struct {
-	Address   string `json:"address"`
-	Namespace string `json:"namespace"`
-	PoolName  string `json:"poolName"`
+	Address    string `json:"address"`
+	CACertPath string `json:"caCertPath"`
+	Namespace  string `json:"namespace"`
+	PoolName   string `json:"poolName"`
 }
 
 type discovery struct {
 	name     fwkplugin.TypedName
 	cfg      params
+	creds    credentials.TransportCredentials
 	ready    chan struct{}
 	once     sync.Once
 	previous map[types.NamespacedName]struct{}
@@ -72,13 +75,22 @@ func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplug
 	}
 	host, port, err := net.SplitHostPort(cfg.Address)
 	n, portErr := strconv.Atoi(port)
-	if err != nil || !net.ParseIP(host).IsLoopback() || portErr != nil || n < 1 || n > 65535 || cfg.Namespace == "" || cfg.PoolName == "" {
-		return nil, fmt.Errorf("%s requires a loopback IP:port, namespace and poolName", PluginType)
+	if err != nil || host == "" || portErr != nil || n < 1 || n > 65535 || cfg.Namespace == "" || cfg.PoolName == "" {
+		return nil, fmt.Errorf("%s requires host:port, namespace and poolName", PluginType)
+	}
+	creds := insecure.NewCredentials()
+	if cfg.CACertPath != "" {
+		creds, err = credentials.NewClientTLSFromFile(cfg.CACertPath, "")
+		if err != nil {
+			return nil, fmt.Errorf("load discovery CA: %w", err)
+		}
+	} else if !net.ParseIP(host).IsLoopback() {
+		return nil, fmt.Errorf("%s requires caCertPath for non-loopback addresses", PluginType)
 	}
 	if name == "" {
 		name = PluginType
 	}
-	return &discovery{name: fwkplugin.TypedName{Type: PluginType, Name: name}, cfg: cfg, ready: make(chan struct{})}, nil
+	return &discovery{name: fwkplugin.TypedName{Type: PluginType, Name: name}, cfg: cfg, creds: creds, ready: make(chan struct{})}, nil
 }
 
 func (d *discovery) TypedName() fwkplugin.TypedName { return d.name }
@@ -88,7 +100,7 @@ func (d *discovery) Start(ctx context.Context, n fwkdl.DiscoveryNotifier) error 
 	if !ok {
 		return fmt.Errorf("%s requires a notifier that reports endpoint registration errors", PluginType)
 	}
-	conn, err := grpc.NewClient("passthrough:///"+d.cfg.Address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("passthrough:///"+d.cfg.Address, grpc.WithTransportCredentials(d.creds))
 	if err != nil {
 		return err
 	}
