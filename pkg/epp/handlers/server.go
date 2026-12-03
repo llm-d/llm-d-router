@@ -1237,7 +1237,6 @@ func (r *modelNameRewriter) rewrite(body []byte, targetModel, incomingModel stri
 	}
 	if out, ok := r.replace(body, r.spacedOld, r.spacedNew); ok {
 		return out, true
-
 	}
 	return body, false
 }
@@ -1286,8 +1285,12 @@ func (r *RequestContext) rewriteModelName(body []byte) ([]byte, bool) {
 
 // carryLen returns the length of the longest suffix of body that is a proper prefix of
 // a model-name occurrence, so a streamed caller can hold those bytes back: they may
-// complete a match once the next chunk arrives.
-func (r *modelNameRewriter) carryLen(body []byte) int {
+// complete a match once the next chunk arrives. It initializes the needles itself so the
+// result does not depend on rewrite having run for these names first.
+func (r *modelNameRewriter) carryLen(body []byte, targetModel, incomingModel string) int {
+	if r.targetModel != targetModel || r.incomingModel != incomingModel {
+		r.init(targetModel, incomingModel)
+	}
 	carry := 0
 	for _, pattern := range [][]byte{r.compactOld, r.spacedOld} {
 		for n := min(len(body), len(pattern)-1); n > carry; n-- {
@@ -1319,12 +1322,11 @@ func (r *RequestContext) rewriteStreamedModelName(chunk []byte, endOfStream bool
 	}
 	// Hold back the tail that could still become an occurrence once the next chunk
 	// arrives. Rewriting first keeps a complete occurrence at the boundary intact.
-	if carry := r.modelRewriter.carryLen(rewritten); carry > 0 {
+	if carry := r.modelRewriter.carryLen(rewritten, r.TargetModelName, r.IncomingModelName); carry > 0 {
 		r.modelNameRewriteCarry = append([]byte(nil), rewritten[len(rewritten)-carry:]...)
 		return rewritten[:len(rewritten)-carry]
 	}
 	return rewritten
-
 }
 
 // updateStateAndSendIfNeeded checks state and can send multiple responses in a single pass, but only if ordered properly.

@@ -19,6 +19,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -60,6 +61,19 @@ func (d *modelRewriteDirector) HandleRequest(_ context.Context, reqCtx *RequestC
 	return reqCtx, nil
 }
 
+// modelRewriteSameNameDirector models a deployment without an InferenceModelRewrite
+// rule: the rewrite names are equal and non-empty, which is the case the early return
+// in rewriteStreamedModelName has to cover.
+type modelRewriteSameNameDirector struct {
+	mockDirector
+}
+
+func (d *modelRewriteSameNameDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	reqCtx.IncomingModelName = modelRewriteIncoming
+	reqCtx.TargetModelName = modelRewriteIncoming
+	return reqCtx, nil
+}
+
 func modelRewriteResponseBody(body []byte, endOfStream bool) *extProcPb.ProcessingRequest {
 	return &extProcPb.ProcessingRequest{
 		Request: &extProcPb.ProcessingRequest_ResponseBody{
@@ -91,6 +105,20 @@ func modelRewriteReqs(cut int) []*extProcPb.ProcessingRequest {
 }
 
 // forwardedBody concatenates the streamed response bodies the EPP sent back.
+// forwardedBodies returns one entry per streamed response body the EPP sent back, so a
+// test can see where a chunk was held rather than only the concatenated stream.
+func forwardedBodies(resps []*extProcPb.ProcessingResponse) []string {
+	var out []string
+	for _, resp := range resps {
+		body := resp.GetResponseBody()
+		if body == nil {
+			continue
+		}
+		out = append(out, string(body.GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()))
+	}
+	return out
+}
+
 func forwardedBody(resps []*extProcPb.ProcessingResponse) []byte {
 	var out []byte
 	for _, resp := range resps {
@@ -106,7 +134,7 @@ func forwardedBody(resps []*extProcPb.ProcessingResponse) []byte {
 func runModelRewrite(t *testing.T, cut int) []byte {
 	t.Helper()
 
-	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: modelRewriteReqs(cut)}
+	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: modelRewriteReqs(cut)}
 	server := NewStreamingServer(nil, &modelRewriteDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 	require.NoError(t, server.Process(srv))
 	return forwardedBody(srv.sentResponses)
@@ -140,11 +168,11 @@ func TestStreamedResponseWithoutModelRewriteForwardsEveryByte(t *testing.T) {
 	stream := []byte(modelRewriteUpstreamStream)
 	for cut := 1; cut < len(stream); cut++ {
 		reqs := modelRewriteReqs(cut)
-		srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: reqs}
-		// Same names: the rewrite is a no-op, so the chunks must pass through unchanged.
-		server := NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+		srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
+		// Equal names: the rewrite is a no-op, so each chunk must be forwarded as it arrived.
+		server := NewStreamingServer(nil, &modelRewriteSameNameDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 		require.NoError(t, server.Process(srv))
-		require.Equal(t, string(stream), string(forwardedBody(srv.sentResponses)), "cut %d", cut)
+		require.Equal(t, []string{string(stream[:cut]), string(stream[cut:])}, forwardedBodies(srv.sentResponses), "cut %d", cut)
 	}
 }
 
@@ -155,19 +183,17 @@ func TestStreamedResponseFlushesModelRewriteCarryBeforeTrailers(t *testing.T) {
 	eppmetrics.Reset()
 	t.Cleanup(eppmetrics.Reset)
 
-	// This cut leaves the first byte of the model-name occurrence held back.
-	const cut = 51
+	// Ending the body one byte into the model-name occurrence leaves that byte held back.
+	cut := strings.Index(modelRewriteUpstreamStream, `"model":"`) + 1
 	reqs := modelRewriteReqs(cut)
 	reqs = reqs[:len(reqs)-1]
 	reqs = append(reqs, &extProcPb.ProcessingRequest{
 		Request: &extProcPb.ProcessingRequest_ResponseTrailers{
-			ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
-				{Key: "grpc-status", RawValue: []byte("0")},
-			}}},
+			ResponseTrailers: &extProcPb.HttpTrailers{},
 		},
 	})
 
-	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: reqs}
+	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
 	server := NewStreamingServer(nil, &modelRewriteDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 	require.NoError(t, server.Process(srv))
 
