@@ -180,9 +180,9 @@ the other replicas of the same EPP deployment. It takes the same fields as `data
 (`syncerPluginRef`, `syncInterval`, `publishTimeout`) and is configured independently of it; both can
 reference the same syncer instance. If `syncerPluginRef` is unset, nothing is published.
 
-Any `CrossReplicaSyncer` works. The publisher calls only `Set`, or `SetBatch` when the syncer
-implements it, and never deletes: a band the registry removes is idle, so its last published value
-is zero and expires after the syncer's state TTL. `publishTimeout` bounds one band write, or one
+Any `CrossReplicaSyncer` works. The publisher calls `Set`, or `SetBatch` when the syncer implements
+it, and never deletes: a band the registry removes is idle, so its last published value is zero and
+expires after the syncer's state TTL. `publishTimeout` bounds one band write, or one
 batch chunk when the syncer batches; each syncer's README describes how it applies the timeout.
 Every priority band is published on each cycle, including idle bands. Values are shared under the
 state key `flowcontrol-priorityband-demand:<namespace>/<name>`, where `<name>` is the InferencePool,
@@ -201,6 +201,15 @@ flowControl:
     syncInterval: 200ms
     publishTimeout: 1s
 ```
+
+Each replica also publishes a snapshot of all its bands under one ID, `all`, in the state key
+`flowcontrol-priorityband-snapshot:<namespace>/<name>`: per band, the requests held and the queue
+time and count of the requests dispatched in the last 30 s, and when the last one was dispatched.
+Every replica then calls `Get` on that ID once per cycle and exports the sum over the replicas,
+including bands only its peers have, as the `llm_d_epp_flow_control_replicas_*` gauges labeled with
+the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster hub scrapes one
+replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
+last values.
 
 The published values do not change dispatch: queues, capacity limits, and fairness stay per replica
 as described above. Publish outcomes and staleness are reported under the state key by the

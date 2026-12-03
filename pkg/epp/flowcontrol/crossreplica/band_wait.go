@@ -17,18 +17,20 @@ limitations under the License.
 package crossreplica
 
 import (
-	"strconv"
+	"cmp"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
 const (
-	priorityBandWaitStateKeyPrefix = "flowcontrol-priorityband-wait:"
-	// waitWindow is how far back a band's wait looks. It matches the multi-cluster hub's
-	// flowControlWaitWindow, which reads the exported mean in its place.
-	waitWindow = 30 * time.Second
+	priorityBandSnapshotStateKeyPrefix = "flowcontrol-priorityband-snapshot:"
+	// snapshotID is the one ID every replica publishes its snapshot under, so the syncer holds the
+	// peers' snapshots even for bands this replica does not have.
+	snapshotID = "all"
 )
 
 // waitTotals are the queue time and count of the requests dispatched since this process started,
@@ -39,32 +41,41 @@ type waitTotals struct {
 	last  time.Time
 }
 
-// bandWait is the value each replica publishes for one priority band: the queue time and count
-// of the requests it dispatched in the last waitWindow, and when it last dispatched one
-// (Unix seconds, 0 when never). Fields are exported for gob.
-type bandWait struct {
-	Sum          float64
-	Count        uint64
-	LastDispatch float64
-}
-
-func (w *bandWait) Clone() fwkdl.Cloneable {
-	c := *w
-	return &c
-}
-
 // waitSample is a band's totals at one publish cycle.
 type waitSample struct {
 	at time.Time
 	waitTotals
 }
 
+// bandState is one priority band of a snapshot: the requests held now, and the queue time and count
+// of the requests dispatched in the last types.RecentWaitWindow and when the last one was
+// (Unix seconds, 0 when never). Fields are exported for gob.
+type bandState struct {
+	Priority     int
+	Requests     uint64
+	WaitSum      float64
+	WaitCount    uint64
+	LastDispatch float64
+}
+
+// bandSnapshot is every priority band of a replica, sorted by priority so it encodes the same way
+// each cycle it does not change. Fields are exported for gob.
+type bandSnapshot struct {
+	Bands []bandState
+}
+
+func (s *bandSnapshot) Clone() fwkdl.Cloneable {
+	return &bandSnapshot{Bands: slices.Clone(s.Bands)}
+}
+
 // waitWindows turns the per-band totals read each cycle into the window each replica publishes.
 type waitWindows struct {
-	mu      sync.Mutex
-	totals  func() map[int]waitTotals
+	mu     sync.Mutex
+	totals func() map[int]waitTotals
+	// history is kept for bands that went away too, so a band that comes back diffs against its
+	// last totals instead of counting them as recent.
 	history map[int][]waitSample
-	values  map[int]*bandWait
+	values  map[int]bandState
 }
 
 // refresh reads the totals once per publish cycle and recomputes each band's window.
@@ -72,75 +83,90 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 	totals := w.totals()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	history, values := make(map[int][]waitSample, len(priorities)), make(map[int]*bandWait, len(priorities))
+	if w.history == nil {
+		w.history = map[int][]waitSample{}
+	}
+	values := make(map[int]bandState, len(priorities))
 	for _, priority := range priorities {
 		cur := waitSample{at: now, waitTotals: totals[priority]}
-		samples, last := w.history[priority], w.values[priority]
-		value := &bandWait{}
-		if last != nil {
-			value.LastDispatch = last.LastDispatch
+		samples := w.history[priority]
+		if len(samples) == 0 {
+			// A band seen for the first time: all it dispatched is recent.
+			samples = []waitSample{{at: now}}
 		}
-		if n := len(samples); n > 0 && cur.count > samples[n-1].count {
+		value := bandState{Priority: priority, LastDispatch: w.values[priority].LastDispatch}
+		if n := len(samples); cur.count > samples[n-1].count {
 			value.LastDispatch = float64(cur.last.UnixNano()) / 1e9
 		}
-		if n := len(samples); n > 0 && cur.count < samples[n-1].count {
+		if n := len(samples); cur.count < samples[n-1].count {
 			samples = nil // the totals were reset
 		}
 		samples = append(samples, cur)
 		// Keep one sample at or before the window start as the baseline.
-		for len(samples) > 2 && !samples[1].at.After(now.Add(-waitWindow)) {
+		for len(samples) > 2 && !samples[1].at.After(now.Add(-types.RecentWaitWindow)) {
 			samples = samples[1:]
 		}
-		value.Sum, value.Count = cur.sum-samples[0].sum, cur.count-samples[0].count
-		history[priority], values[priority] = samples, value
+		value.WaitSum, value.WaitCount = cur.sum-samples[0].sum, cur.count-samples[0].count
+		w.history[priority], values[priority] = samples, value
 	}
-	w.history, w.values = history, values
+	w.values = values
 }
 
-func (w *waitWindows) read(id string) fwkdl.Cloneable {
-	priority, err := strconv.Atoi(id)
-	if err != nil {
-		return &bandWait{}
-	}
+// snapshot is this replica's bands with the requests each holds now and the windows of the last refresh.
+func (w *waitWindows) snapshot(registry bandOccupancy) *bandSnapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if value := w.values[priority]; value != nil {
-		return value.Clone()
+	s := &bandSnapshot{Bands: make([]bandState, 0, len(w.values))}
+	for _, value := range w.values {
+		if c, err := registry.CapacitySnapshot(value.Priority); err == nil {
+			value.Requests = c.Band.Len
+		}
+		s.Bands = append(s.Bands, value)
 	}
-	return &bandWait{}
+	slices.SortFunc(s.Bands, func(a, b bandState) int { return cmp.Compare(a.Priority, b.Priority) })
+	return s
 }
 
-// newPriorityBandWaitSource shares, per priority band, the wait of the requests this replica
-// dispatched in the last waitWindow.
-func newPriorityBandWaitSource(registry bandOccupancy, scope string, totals func() map[int]waitTotals,
+// newPriorityBandSnapshotSource shares, under one ID, every priority band of this replica with the
+// requests it holds and the wait of the requests it dispatched in the last types.RecentWaitWindow.
+func newPriorityBandSnapshotSource(registry bandOccupancy, scope string, totals func() map[int]waitTotals,
 	now func() time.Time) *crossReplicaSource {
 	windows := &waitWindows{totals: totals}
 	return &crossReplicaSource{
 		spec: fwkdl.CrossReplicaSpec{
-			StateKey:  fwkdl.StateKey(priorityBandWaitStateKeyPrefix + scope),
-			Read:      windows.read,
-			Aggregate: aggregateBandWait,
+			StateKey:  fwkdl.StateKey(priorityBandSnapshotStateKeyPrefix + scope),
+			Read:      func(string) fwkdl.Cloneable { return windows.snapshot(registry) },
+			Aggregate: aggregateBandSnapshot,
 		},
 		ids: func() []string {
-			priorities := registry.AllOrderedPriorityLevels()
-			windows.refresh(now(), priorities)
-			ids := make([]string, len(priorities))
-			for i, priority := range priorities {
-				ids[i] = strconv.Itoa(priority)
-			}
-			return ids
+			windows.refresh(now(), registry.AllOrderedPriorityLevels())
+			return []string{snapshotID}
 		},
 	}
 }
 
-func aggregateBandWait(values []any) any {
-	total := &bandWait{}
+// aggregateBandSnapshot sums the bands of every replica by priority, keeping the latest dispatch.
+func aggregateBandSnapshot(values []any) any {
+	byPriority := map[int]bandState{}
 	for _, v := range values {
-		if w, ok := v.(*bandWait); ok {
-			total.Sum += w.Sum
-			total.Count += w.Count
-			total.LastDispatch = max(total.LastDispatch, w.LastDispatch)
+		s, ok := v.(*bandSnapshot)
+		if !ok {
+			continue
+		}
+		for _, b := range s.Bands {
+			total := byPriority[b.Priority]
+			total.Priority = b.Priority
+			total.Requests += b.Requests
+			total.WaitSum += b.WaitSum
+			total.WaitCount += b.WaitCount
+			total.LastDispatch = max(total.LastDispatch, b.LastDispatch)
+			byPriority[b.Priority] = total
 		}
 	}
+	total := &bandSnapshot{Bands: make([]bandState, 0, len(byPriority))}
+	for _, b := range byPriority {
+		total.Bands = append(total.Bands, b)
+	}
+	slices.SortFunc(total.Bands, func(a, b bandState) int { return cmp.Compare(a.Priority, b.Priority) })
 	return total
 }

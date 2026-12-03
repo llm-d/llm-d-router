@@ -223,7 +223,7 @@ func NewFlowController(
 	)
 
 	if cr := deps.CrossReplica; cr.Syncer != nil {
-		publisher := crossreplica.NewPublisher(cr.Syncer, fc.flowRegistry, cr.Scope,
+		publisher := crossreplica.NewPublisher(cr.Syncer, fc.flowRegistry, cr.Scope, poolName,
 			cr.SyncInterval, cr.PublishTimeout, fc.clock)
 		fc.logger.V(logutil.DEFAULT).Info("Starting the cross-replica band demand publisher.",
 			"syncer", cr.Syncer.TypedName(), "scope", cr.Scope)

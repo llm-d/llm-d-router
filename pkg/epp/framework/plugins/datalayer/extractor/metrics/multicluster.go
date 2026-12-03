@@ -53,11 +53,6 @@ const (
 	replicasWaitMetric         = "llm_d_epp_flow_control_replicas_recent_wait_seconds"
 	replicasLastDispatchMetric = "llm_d_epp_flow_control_replicas_last_dispatch_timestamp_seconds"
 
-	// flowControlWaitWindow is how far back RecentWait looks. Scrapes are
-	// seconds apart and most see no request leave a busy band, so a per-scrape
-	// mean would read 0 between departures and hide the backlog.
-	flowControlWaitWindow = 30 * time.Second
-
 	// readyEndpointsHold is how long a new ready-pod count must hold before it
 	// applies. A drop to 0 applies at once: the cluster has nothing to serve.
 	// Coming back from 0 only needs readyFromZeroHold, so a recovered cluster
@@ -241,7 +236,7 @@ func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollI
 }
 
 // flowControl builds the pool's per-priority flow-control bands: requests held
-// now, and from the wait histogram's growth over the last flowControlWaitWindow,
+// now, and from the wait histogram's growth over the last types.RecentWaitWindow,
 // the mean wait of the requests that left and when a request of the band last
 // left. It returns nil when the pool reports neither family and never did.
 func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload sourcemetrics.PrometheusMetricMap) attrmetrics.MultiClusterFlowControl {
@@ -251,10 +246,16 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 	if bands := e.replicasFlowControl(id, payload); bands != nil {
 		return bands
 	}
+	hadReplicas := e.replicas[id] != nil
 	delete(e.replicas, id)
 	heldFamily, waitFamily := payload[e.flowControlQueueFamily], payload[e.flowControlWaitFamily]
 	pool := e.waits[id]
 	if heldFamily == nil && waitFamily == nil && pool == nil {
+		// The registry omits a family with no series, so the pool's last band went away: clear
+		// the bands from the gauges instead of keeping them.
+		if hadReplicas {
+			return attrmetrics.MultiClusterFlowControl{}
+		}
 		return nil
 	}
 	// On the first scrape of a pool nothing is known about the past: existing
@@ -309,7 +310,7 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 		pool.partialSince = 0
 	case pool.partialSince == 0:
 		pool.partialSince = nowSec
-	case nowSec-pool.partialSince > flowControlWaitWindow.Seconds():
+	case nowSec-pool.partialSince > types.RecentWaitWindow.Seconds():
 		partial = false
 	}
 	// The baseline is replaced only when the wait family is reported. Without
@@ -320,7 +321,7 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 	}
 
 	now := float64(e.now().UnixNano()) / 1e9
-	window := flowControlWaitWindow.Seconds()
+	window := types.RecentWaitWindow.Seconds()
 	// A priority is active while it has a wait series or holds requests. An
 	// idle one is forgotten, so its next request does not inherit an old last
 	// progress and look stalled.

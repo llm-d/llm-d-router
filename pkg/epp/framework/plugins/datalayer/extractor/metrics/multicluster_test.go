@@ -27,6 +27,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
@@ -345,7 +346,7 @@ func TestFlowControlPartialScrapeExpires(t *testing.T) {
 	s.scrape(0, held, []*dto.Metric{waitSeries("40", "x", 10, 5)})
 	b, _ := s.scrape(10*time.Second, held, nil)
 	require.Contains(t, b, 40, "a brief partial scrape keeps the band")
-	s.scrape(flowControlWaitWindow, held, nil)
+	s.scrape(types.RecentWaitWindow, held, nil)
 	b, _ = s.scrape(10*time.Second, held, nil)
 	require.NotContains(t, b, 40, "partial for over a window: the band expires")
 }
@@ -518,8 +519,8 @@ func TestFlowControlFromReplicasGauges(t *testing.T) {
 	b, _ = s.extract(10*time.Second, replicas(7, 12, 95))
 	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "the last dispatcher went away: not progress")
 
-	b, _ = s.extract(10*time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
-		replicasQueueMetric: {Type: dto.MetricType_GAUGE.Enum()}, replicasWaitMetric: {Type: dto.MetricType_GAUGE.Enum()}, replicasLastDispatchMetric: {Type: dto.MetricType_GAUGE.Enum()}})
+	// The registry omits a family with no series, so the last band going away removes them all.
+	b, _ = s.extract(10*time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1)})
 	require.Empty(t, b, "no bands reported: none kept")
 }
 
