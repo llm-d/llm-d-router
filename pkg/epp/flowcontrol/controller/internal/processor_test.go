@@ -114,7 +114,7 @@ func (m *mockSaturationDetector) ReservationsBoundSaturation() bool {
 // testHarness provides a unified, mock-based testing environment for the Processor. It centralizes all mock state
 // and provides helper methods for setting up tests and managing the processor's lifecycle.
 type testHarness struct {
-	t *testing.T
+	t testing.TB
 	*mocks.MockRegistryDataPlane
 
 	// Concurrency and Lifecycle
@@ -153,7 +153,7 @@ func withSaturationDetector(sd flowcontrol.SaturationDetector) harnessOption {
 }
 
 // newTestHarness creates and wires up a complete testing harness.
-func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration, opts ...harnessOption) *testHarness {
+func newTestHarness(t testing.TB, expiryCleanupInterval time.Duration, opts ...harnessOption) *testHarness {
 	t.Helper()
 	var cfg harnessConfig
 	for _, opt := range opts {
