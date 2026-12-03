@@ -57,7 +57,7 @@ generate: controller-gen code-generator yq tidy sync-upstream-versions ## Genera
 		{ echo "ERROR: v1-storage CRD must have exactly one storage version"; exit 1; }
 
 # Use same code-generator version as k8s.io/api
-CODEGEN_VERSION := $(shell go list -m -f '{{.Version}}' k8s.io/api)
+CODEGEN_VERSION ?= $(shell go list -m -f '{{.Version}}' k8s.io/api)
 CODEGEN = $(LOCALBIN)/code-generator
 CODEGEN_ROOT = $(shell go env GOMODCACHE)/k8s.io/code-generator@$(CODEGEN_VERSION)
 .PHONY: code-generator
