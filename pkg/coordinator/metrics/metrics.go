@@ -65,6 +65,7 @@ const (
 	UpstreamPrefill           = "prefill"
 	UpstreamConditionalDecode = "conditional-decode"
 	UpstreamDecode            = "decode"
+	UpstreamOmniStage         = "omni-stage"
 )
 
 // Result label values for conditional_decode_probes_total. Served covers 2xx/3xx
