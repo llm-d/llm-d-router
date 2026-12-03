@@ -184,6 +184,14 @@ type vllmConfig struct {
 	// server certificate. Use for self-signed certificates in development
 	// or when the cluster manages its own PKI.
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
+	// CircuitBreaker skips rendering after consecutive render timeouts, so
+	// requests route without tokens instead of waiting for the render budget.
+	// Unset disables it.
+	CircuitBreaker *circuitBreakerConfig `json:"circuitBreaker,omitempty"`
+	// ConcurrencyLimit caps in-flight render calls per render path with a
+	// limit that adapts to render latency, so calls over it route without
+	// tokens instead of queueing at the renderer. Unset disables it.
+	ConcurrencyLimit *concurrencyLimitConfig `json:"concurrencyLimit,omitempty"`
 }
 
 // vllmHTTPRenderer implements the tokenizer interface by calling vLLM's
@@ -202,6 +210,12 @@ type vllmHTTPRenderer struct {
 	// failuresSinceLog counts failures since the last failure log line,
 	// including the one being logged.
 	failuresSinceLog atomic.Int64
+	// breakers holds one circuit breaker per render path and is nil unless
+	// circuitBreaker is configured.
+	breakers map[string]*renderCircuitBreaker
+	// limiters holds one concurrency limiter per render path and is nil
+	// unless concurrencyLimit is configured.
+	limiters map[string]*renderConcurrencyLimiter
 }
 
 func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
@@ -245,6 +259,25 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 	if err != nil {
 		return nil, err
 	}
+	var breakers map[string]*renderCircuitBreaker
+	if cfg.CircuitBreaker != nil {
+		if breakers, err = newRenderCircuitBreakers(cfg.CircuitBreaker); err != nil {
+			return nil, err
+		}
+	}
+	var limiters map[string]*renderConcurrencyLimiter
+	if cfg.ConcurrencyLimit != nil {
+		conversation := max(timeout, mmTimeout)
+		budgets := map[string]time.Duration{
+			completionsRenderPath: timeout,
+			chatRenderPath:        conversation,
+			messagesRenderPath:    conversation,
+			responsesRenderPath:   conversation,
+		}
+		if limiters, err = newRenderConcurrencyLimiters(cfg.ConcurrencyLimit, budgets); err != nil {
+			return nil, err
+		}
+	}
 	return &vllmHTTPRenderer{
 		client: &http.Client{Transport: otelhttp.NewTransport(&renderTraceTransport{base: transport}, otelhttp.WithSpanNameFormatter(
 			// Name the outbound span after the render route instead of the
@@ -260,6 +293,8 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 		prefillOnly:    cfg.PrefillOnly,
 		omitMMKwargs:   cfg.OmitMMKwargs,
 		failureLog:     rate.Sometimes{Interval: renderFailureLogInterval},
+		breakers:       breakers,
+		limiters:       limiters,
 	}, nil
 }
 
@@ -464,10 +499,37 @@ func (r *vllmHTTPRenderer) postJSON(ctx context.Context, path string, body fwkre
 		}
 	}
 
+	// Probes for warmup and render-mode discovery bypass the concurrency
+	// limit and the circuit breaker.
+	observed := ctx.Value(unobservedRenderCtxKey{}) == nil
+	// The limit is checked first: a call it rejects after the breaker admitted
+	// it as the half-open probe would leave the breaker waiting for that probe.
+	limiter := r.limiters[path]
+	if limiter != nil && observed {
+		if !r.acquireRender(path, limiter) {
+			return errRenderConcurrencyLimited
+		}
+	} else {
+		limiter = nil
+	}
+	if b := r.breakers[path]; b != nil && observed {
+		allowed, generation := r.admitRender(ctx, path, b)
+		if !allowed {
+			if limiter != nil {
+				limiter.release()
+			}
+			return errRenderCircuitOpen
+		}
+		defer func() { r.recordRender(ctx, path, b, generation, err) }()
+	}
+
 	start := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	defer func() { r.observeRender(ctx, path, timeout, time.Since(start), err) }()
+	if limiter != nil {
+		defer func() { r.completeRender(path, limiter, time.Since(start), err) }()
+	}
 
 	affinityKey, _ := ctx.Value(renderAffinityKeyCtxKey{}).(string)
 	baseURL, err := r.endpointPicker.Pick(affinityKey)

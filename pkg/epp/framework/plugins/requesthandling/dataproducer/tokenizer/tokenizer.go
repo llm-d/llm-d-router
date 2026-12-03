@@ -89,6 +89,13 @@ const (
 // distinguishing it from a span missing attributes for any other reason.
 const resultSkippedNoTokens = "skipped_no_tokens"
 
+// resultSkippedCircuitOpen marks a tokenize span whose render call the circuit breaker skipped.
+const resultSkippedCircuitOpen = "skipped_circuit_open"
+
+// resultSkippedConcurrencyLimit marks a tokenize span whose render call the
+// concurrency limit skipped.
+const resultSkippedConcurrencyLimit = "skipped_concurrency_limit"
+
 var TokenizedPromptDataKey = plugin.NewDataKey(tokenizedPromptKeyID, PluginType)
 
 // tokenizerPluginConfig holds the configuration for the tokenizer plugin.
@@ -360,6 +367,12 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 		}
 		renderer.pluginName = name
 		registerRenderMetrics()
+		for path := range renderer.breakers {
+			renderCircuitOpen.WithLabelValues(PluginType, name, path).Set(0)
+		}
+		for path, l := range renderer.limiters {
+			renderConcurrencyLimit.WithLabelValues(PluginType, name, path).Set(float64(l.currentLimit()))
+		}
 		legacyMessages, err := configureLegacyMessages(ctx, name, cfg.MessagesRenderMode)
 		if err != nil {
 			return nil, err
@@ -552,6 +565,14 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 	}
 
 	tp, err := p.backend.produce(ctx, request.Body)
+	if skipped, ok := skippedRenderResult(err); ok {
+		// Returning no tokens instead of an error lets producers that require
+		// the tokenized prompt run and take their no-token path.
+		if tracingActive {
+			span.SetAttributes(semconv.LLMDEPPTokenProducerResult(skipped))
+		}
+		return nil
+	}
 	if err != nil && !errors.Is(err, errUnsupportedBody) {
 		span.SetStatus(codes.Error, err.Error())
 		return err
@@ -630,4 +651,16 @@ func ConvertMMFeaturesFromUpstream(features []fwkrequest.MultiModalFeature) (map
 		})
 	}
 	return hashes, ranges
+}
+
+// skippedRenderResult returns the tokenize span result for a render call that
+// was skipped rather than attempted.
+func skippedRenderResult(err error) (string, bool) {
+	switch {
+	case errors.Is(err, errRenderCircuitOpen):
+		return resultSkippedCircuitOpen, true
+	case errors.Is(err, errRenderConcurrencyLimited):
+		return resultSkippedConcurrencyLimit, true
+	}
+	return "", false
 }
