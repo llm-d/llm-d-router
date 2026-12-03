@@ -71,8 +71,8 @@ func TestMarshalRequestBody_NilAndEmpty(t *testing.T) {
 		body map[string]any
 		want string
 	}{
-		{name: "nil map", body: nil, want: "null"},
-		{name: "empty map", body: map[string]any{}, want: "{}"},
+		{name: "nil_map", body: nil, want: "null"},
+		{name: "empty_map", body: map[string]any{}, want: "{}"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,21 +129,77 @@ func TestMarshalRequestBody_ScalarsAndSlicesParity(t *testing.T) {
 	}
 }
 
-func TestMarshalRequestBody_MoreThan16KeysSorted(t *testing.T) {
-	body := make(map[string]any, 25)
-	for i := 24; i >= 0; i-- {
-		body[fmt.Sprintf("key_%02d", i)] = i
+func TestMarshalRequestBody_InterleavedInlineAndFallbackParity(t *testing.T) {
+	var nilTokens []uint32
+	var nilStruct *sampleStruct
+
+	tests := []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "within_stack_limit",
+			body: map[string]any{
+				"01_fb_map":      map[string]any{"k": "v", "n": 1},
+				"02_nil":         nil,
+				"03_bool":        true,
+				"04_fb_slice":    []any{"a", 2, false},
+				"05_string":      "hello <world> & \"friends\"",
+				"06_int":         -7,
+				"07_fb_struct":   sampleStruct{Name: "s", Count: 3},
+				"08_float64":     3.14159,
+				"09_json_number": json.Number("9007199254740993"),
+				"10_fb_custom":   customValueMarshaler{Label: "v"},
+				"11_tokens":      []uint32{10, 20, 30},
+				"12_fb_bytes":    []byte("raw-bytes"),
+			},
+		},
+		{
+			name: "above_stack_limit_all_inline_and_fallback_types",
+			body: map[string]any{
+				"01_fb_map":         map[string]any{"do_remote_decode": true, "port": 8080},
+				"02_nil":            nil,
+				"03_bool_true":      true,
+				"04_fb_any_slice":   []any{"x", 1, nil},
+				"05_bool_false":     false,
+				"06_string":         "meta-llama/Llama-3.1-70B-Instruct",
+				"07_fb_str_slice":   []string{"stop1", "stop2"},
+				"08_int":            -42,
+				"09_int64":          int64(math.MinInt64),
+				"10_fb_struct":      sampleStruct{Name: "alpha", Count: 9},
+				"11_int32":          int32(math.MaxInt32),
+				"12_uint64":         uint64(math.MaxUint64),
+				"13_fb_val_marshal": customValueMarshaler{Label: "val"},
+				"14_uint32":         uint32(math.MaxUint32),
+				"15_float64":        -0.0000012345678901234567,
+				"16_fb_ptr_marshal": &customPtrMarshaler{Label: "ptr"},
+				"17_float32":        float32(1e-7),
+				"18_json_num_empty": json.Number(""),
+				"19_fb_defined":     definedStringMarshaler("def"),
+				"20_json_num_val":   json.Number("-2.5e-7"),
+				"21_tokens_nil":     nilTokens,
+				"22_fb_bytes":       []byte(`{"k":1}`),
+				"23_tokens_empty":   []uint32{},
+				"24_tokens_vals":    []uint32{0, 42, math.MaxUint32},
+				"25_fb_typed_nil":   nilStruct,
+			},
+		},
 	}
-	got, err := MarshalRequestBody(body)
-	if err != nil {
-		t.Fatalf("MarshalRequestBody: %v", err)
-	}
-	want, err := json.Marshal(body)
-	if err != nil {
-		t.Fatalf("json.Marshal: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("mismatch:\n got: %s\nwant: %s", got, want)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := MarshalRequestBody(tc.body)
+			if err != nil {
+				t.Fatalf("MarshalRequestBody: %v", err)
+			}
+			want, err := json.Marshal(tc.body)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("mismatch:\n got: %s\nwant: %s", got, want)
+			}
+		})
 	}
 }
 
@@ -157,14 +213,14 @@ func TestMarshalRequestBody_StringEscapingParity(t *testing.T) {
 		val  string
 	}{
 		{name: "empty", val: ""},
-		{name: "plain ascii", val: "hello world 0123456789 !#$%'()*+,-./:;=?@[]^_`{|}~"},
-		{name: "del 0x7f", val: "a\x7fb"},
-		{name: "all controls 0x00..0x1f", val: allControls.String()},
-		{name: "quotes and backslashes", val: `say "hi" \ path\to\file`},
-		{name: "html sensitive", val: "<script>a & b > c</script>"},
-		{name: "line and paragraph separators", val: "a\u2028b\u2029c"},
-		{name: "valid multibyte utf8", val: "hello world \u4e16\u754c \u043f\u0440\u0438\u0432\u0435\u0442 \U0001f680"},
-		{name: "mixed escapes and utf8", val: "\t\"<\u4e16>\n\u2028\x00\b\f\r\\&"},
+		{name: "plain_ascii", val: "hello world 0123456789 !#$%'()*+,-./:;=?@[]^_`{|}~"},
+		{name: "del_0x7f", val: "a\x7fb"},
+		{name: "all_controls_0x00_to_0x1f", val: allControls.String()},
+		{name: "quotes_and_backslashes", val: `say "hi" \ path\to\file`},
+		{name: "html_sensitive", val: "<script>a & b > c</script>"},
+		{name: "line_and_paragraph_separators", val: "a\u2028b\u2029c"},
+		{name: "valid_multibyte_utf8", val: "hello world \u4e16\u754c \u043f\u0440\u0438\u0432\u0435\u0442 \U0001f680"},
+		{name: "mixed_escapes_and_utf8", val: "\t\"<\u4e16>\n\u2028\x00\b\f\r\\&"},
 	}
 
 	for _, tc := range cases {
@@ -205,10 +261,10 @@ func TestMarshalRequestBody_InvalidUTF8(t *testing.T) {
 		val  string
 		want string
 	}{
-		{name: "single invalid byte", val: "a\xffb", want: `{"k":"a\ufffdb"}`},
-		{name: "two invalid bytes", val: "\xff\xfe", want: `{"k":"\ufffd\ufffd"}`},
-		{name: "truncated 3-byte utf8", val: "x\xe2\x80y", want: `{"k":"x\ufffd\ufffdy"}`},
-		{name: "mixed valid and invalid", val: "\u4e16\x80\U0001f680\xff", want: "{\"k\":\"\u4e16\\ufffd\U0001f680\\ufffd\"}"},
+		{name: "single_invalid_byte", val: "a\xffb", want: `{"k":"a\ufffdb"}`},
+		{name: "two_invalid_bytes", val: "\xff\xfe", want: `{"k":"\ufffd\ufffd"}`},
+		{name: "truncated_3_byte_utf8", val: "x\xe2\x80y", want: `{"k":"x\ufffd\ufffdy"}`},
+		{name: "mixed_valid_and_invalid", val: "\u4e16\x80\U0001f680\xff", want: "{\"k\":\"\u4e16\\ufffd\U0001f680\\ufffd\"}"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -242,77 +298,83 @@ func TestMarshalRequestBody_InvalidUTF8(t *testing.T) {
 }
 
 func TestMarshalRequestBody_FloatsParityAndErrors(t *testing.T) {
-	f64Vals := []float64{
-		0.0,
-		math.Copysign(0, -1),
-		1.0,
-		-1.5,
-		1e-10,
-		1e-9,
-		1e-8,
-		1e-7,
-		1e-6,
-		1e20,
-		1e21,
-		-1e-7,
-		-1e-6,
-		-0.0000012345678901234567,
-		-1e20,
-		-1e21,
-		math.Pi,
-		math.MaxFloat64,
-		math.SmallestNonzeroFloat64,
+	f64Cases := []struct {
+		name string
+		val  float64
+	}{
+		{name: "zero", val: 0.0},
+		{name: "neg_zero", val: math.Copysign(0, -1)},
+		{name: "one", val: 1.0},
+		{name: "neg_one_half", val: -1.5},
+		{name: "exp_neg_10", val: 1e-10},
+		{name: "exp_neg_9", val: 1e-9},
+		{name: "exp_neg_8", val: 1e-8},
+		{name: "exp_neg_7", val: 1e-7},
+		{name: "exp_neg_6", val: 1e-6},
+		{name: "exp_20", val: 1e20},
+		{name: "exp_21", val: 1e21},
+		{name: "neg_exp_neg_7", val: -1e-7},
+		{name: "neg_exp_neg_6", val: -1e-6},
+		{name: "neg_max_width_decimal", val: -0.0000012345678901234567},
+		{name: "neg_exp_20", val: -1e20},
+		{name: "neg_exp_21", val: -1e21},
+		{name: "pi", val: math.Pi},
+		{name: "max_float64", val: math.MaxFloat64},
+		{name: "smallest_nonzero_float64", val: math.SmallestNonzeroFloat64},
 	}
-	for _, f := range f64Vals {
-		t.Run(fmt.Sprintf("f64_%g", f), func(t *testing.T) {
-			body := map[string]any{"f": f}
+	for _, tc := range f64Cases {
+		t.Run("f64_"+tc.name, func(t *testing.T) {
+			body := map[string]any{"f": tc.val}
 			got, err := MarshalRequestBody(body)
 			if err != nil {
-				t.Fatalf("MarshalRequestBody(%v): %v", f, err)
+				t.Fatalf("MarshalRequestBody(%v): %v", tc.val, err)
 			}
 			want, err := json.Marshal(body)
 			if err != nil {
-				t.Fatalf("json.Marshal(%v): %v", f, err)
+				t.Fatalf("json.Marshal(%v): %v", tc.val, err)
 			}
 			if !bytes.Equal(got, want) {
-				t.Errorf("f64 %v: got %s, want %s", f, got, want)
+				t.Errorf("f64 %v: got %s, want %s", tc.val, got, want)
 			}
 		})
 	}
 
-	f32Vals := []float32{
-		0.0,
-		float32(math.Copysign(0, -1)),
-		1.0,
-		-1.5,
-		1e-10,
-		1e-9,
-		1e-8,
-		1e-7,
-		1e-6,
-		1e20,
-		1e21,
-		-1e-7,
-		-1e-6,
-		-0.0000012345678901234567,
-		-1e20,
-		-1e21,
-		math.MaxFloat32,
-		math.SmallestNonzeroFloat32,
+	f32Cases := []struct {
+		name string
+		val  float32
+	}{
+		{name: "zero", val: 0.0},
+		{name: "neg_zero", val: float32(math.Copysign(0, -1))},
+		{name: "one", val: 1.0},
+		{name: "neg_one_half", val: -1.5},
+		{name: "exp_neg_10", val: 1e-10},
+		{name: "exp_neg_9", val: 1e-9},
+		{name: "exp_neg_8", val: 1e-8},
+		{name: "exp_neg_7", val: 1e-7},
+		{name: "exp_neg_6", val: 1e-6},
+		{name: "exp_20", val: 1e20},
+		{name: "exp_21", val: 1e21},
+		{name: "neg_exp_neg_7", val: -1e-7},
+		{name: "neg_exp_neg_6", val: -1e-6},
+		{name: "neg_max_width_decimal", val: -0.0000012345678901234567},
+		{name: "neg_exp_20", val: -1e20},
+		{name: "neg_exp_21", val: -1e21},
+		{name: "max_float32", val: math.MaxFloat32},
+		{name: "smallest_nonzero_float32", val: math.SmallestNonzeroFloat32},
 	}
-	for _, f := range f32Vals {
-		t.Run(fmt.Sprintf("f32_%g", f), func(t *testing.T) {
-			body := map[string]any{"f": f}
+	for _, tc := range f32Cases {
+		t.Run("f32_"+tc.name, func(t *testing.T) {
+			body := map[string]any{"f": tc.val}
 			got, err := MarshalRequestBody(body)
 			if err != nil {
-				t.Fatalf("MarshalRequestBody(%v): %v", f, err)
+				t.Fatalf("MarshalRequestBody(%v): %v", tc.val, err)
 			}
 			want, err := json.Marshal(body)
 			if err != nil {
-				t.Fatalf("json.Marshal(%v): %v", f, err)
+				t.Fatalf("json.Marshal(%v): %v", tc.val, err)
 			}
 			if !bytes.Equal(got, want) {
-				t.Errorf("f32 %v: got %s, want %s", f, got, want)
+				t.Errorf("f32 %v: got %s, want %s", tc.val, got, want)
 			}
 		})
 	}
@@ -321,12 +383,12 @@ func TestMarshalRequestBody_FloatsParityAndErrors(t *testing.T) {
 		name string
 		val  any
 	}{
-		{name: "f64_NaN", val: math.NaN()},
-		{name: "f64_+Inf", val: math.Inf(1)},
-		{name: "f64_-Inf", val: math.Inf(-1)},
-		{name: "f32_NaN", val: float32(math.NaN())},
-		{name: "f32_+Inf", val: float32(math.Inf(1))},
-		{name: "f32_-Inf", val: float32(math.Inf(-1))},
+		{name: "f64_nan", val: math.NaN()},
+		{name: "f64_pos_inf", val: math.Inf(1)},
+		{name: "f64_neg_inf", val: math.Inf(-1)},
+		{name: "f32_nan", val: float32(math.NaN())},
+		{name: "f32_pos_inf", val: float32(math.Inf(1))},
+		{name: "f32_neg_inf", val: float32(math.Inf(-1))},
 	}
 	for _, tc := range nonFinite {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,64 +404,70 @@ func TestMarshalRequestBody_FloatsParityAndErrors(t *testing.T) {
 }
 
 func TestMarshalRequestBody_JSONNumber(t *testing.T) {
-	valid := []json.Number{
-		"",
-		"0",
-		"-0",
-		"42",
-		"-9007199254740993",
-		"9007199254740993",
-		"3.14159",
-		"0.0",
-		"1e10",
-		"1E+10",
-		"-2.5e-7",
+	valid := []struct {
+		name string
+		num  json.Number
+	}{
+		{name: "empty", num: ""},
+		{name: "zero", num: "0"},
+		{name: "neg_zero", num: "-0"},
+		{name: "int", num: "42"},
+		{name: "neg_large_int", num: "-9007199254740993"},
+		{name: "pos_large_int", num: "9007199254740993"},
+		{name: "decimal", num: "3.14159"},
+		{name: "zero_decimal", num: "0.0"},
+		{name: "lower_exp", num: "1e10"},
+		{name: "upper_pos_exp", num: "1E+10"},
+		{name: "neg_decimal_neg_exp", num: "-2.5e-7"},
 	}
-	for _, num := range valid {
-		t.Run("valid_"+string(num), func(t *testing.T) {
-			body := map[string]any{"n": num}
+	for _, tc := range valid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			body := map[string]any{"n": tc.num}
 			got, err := MarshalRequestBody(body)
 			if err != nil {
-				t.Fatalf("MarshalRequestBody(%q): %v", num, err)
+				t.Fatalf("MarshalRequestBody(%q): %v", tc.num, err)
 			}
 			want, err := json.Marshal(body)
 			if err != nil {
-				t.Fatalf("json.Marshal(%q): %v", num, err)
+				t.Fatalf("json.Marshal(%q): %v", tc.num, err)
 			}
 			if !bytes.Equal(got, want) {
-				t.Errorf("json.Number(%q): got %s, want %s", num, got, want)
+				t.Errorf("json.Number(%q): got %s, want %s", tc.num, got, want)
 			}
 		})
 	}
 
-	invalid := []json.Number{
-		"NaN",
-		"Infinity",
-		"01",
-		"-01",
-		"+1",
-		"1.",
-		".5",
-		"1.e5",
-		"1e",
-		"1e+",
-		"1e-",
-		"1e+a",
-		"1ea",
-		" 1 ",
-		"abc",
-		"-",
-		"1.2.3",
+	invalid := []struct {
+		name string
+		num  json.Number
+	}{
+		{name: "nan", num: "NaN"},
+		{name: "infinity", num: "Infinity"},
+		{name: "leading_zero", num: "01"},
+		{name: "neg_leading_zero", num: "-01"},
+		{name: "leading_plus", num: "+1"},
+		{name: "trailing_dot", num: "1."},
+		{name: "leading_dot", num: ".5"},
+		{name: "dot_before_exp", num: "1.e5"},
+		{name: "missing_exp_digits", num: "1e"},
+		{name: "missing_pos_exp_digits", num: "1e+"},
+		{name: "missing_neg_exp_digits", num: "1e-"},
+		{name: "alpha_after_sign_exp", num: "1e+a"},
+		{name: "alpha_after_exp", num: "1ea"},
+		{name: "padded_spaces", num: " 1 "},
+		{name: "letters", num: "abc"},
+		{name: "lone_minus", num: "-"},
+		{name: "double_dot", num: "1.2.3"},
 	}
-	for _, num := range invalid {
-		t.Run("invalid_"+string(num), func(t *testing.T) {
-			if _, err := MarshalRequestBody(map[string]any{"n": num}); err == nil {
-				t.Errorf("expected error for invalid json.Number(%q)", num)
+	for _, tc := range invalid {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			if _, err := MarshalRequestBody(map[string]any{"n": tc.num}); err == nil {
+				t.Errorf("expected error for invalid json.Number(%q)", tc.num)
 			}
 		})
 	}
 
-	t.Run("invalid number error omits raw value", func(t *testing.T) {
+	t.Run("invalid_number_error_omits_raw_value", func(t *testing.T) {
 		const secret = "SECRET_TOKEN_12345"
 		_, err := MarshalRequestBody(map[string]any{"secret_field": json.Number(secret)})
 		if err == nil {
@@ -425,7 +493,7 @@ func TestMarshalRequestBody_RawMessage(t *testing.T) {
 	paddedRaw := json.RawMessage(" \t\r\n{\"zebra\":1,\"apple\":9007199254740993,\"html\":\"<b>a&b</b>\"}\r\n\t ")
 	ptrToPadded := &paddedRaw
 
-	t.Run("nil forms encode as null", func(t *testing.T) {
+	t.Run("nil_forms_encode_as_null", func(t *testing.T) {
 		body := map[string]any{
 			"a_nil_raw":    nilRaw,
 			"b_nil_ptr":    nilPtr,
@@ -441,15 +509,15 @@ func TestMarshalRequestBody_RawMessage(t *testing.T) {
 		}
 	})
 
-	t.Run("empty and RFC whitespace-only error", func(t *testing.T) {
+	t.Run("empty_and_rfc_whitespace_only_error", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			val  any
 		}{
-			{name: "empty raw", val: emptyRaw},
-			{name: "ptr to empty raw", val: ptrToEmpty},
-			{name: "rfc ws raw", val: wsRaw},
-			{name: "ptr to rfc ws raw", val: ptrToWS},
+			{name: "empty_raw", val: emptyRaw},
+			{name: "ptr_to_empty_raw", val: ptrToEmpty},
+			{name: "rfc_ws_raw", val: wsRaw},
+			{name: "ptr_to_rfc_ws_raw", val: ptrToWS},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := MarshalRequestBody(map[string]any{"raw": tc.val})
@@ -463,7 +531,7 @@ func TestMarshalRequestBody_RawMessage(t *testing.T) {
 		}
 	})
 
-	t.Run("splices trimmed raw verbatim preserving order html and large ints", func(t *testing.T) {
+	t.Run("splices_trimmed_raw_verbatim", func(t *testing.T) {
 		body := map[string]any{
 			"a_val": paddedRaw,
 			"b_ptr": ptrToPadded,
@@ -479,13 +547,13 @@ func TestMarshalRequestBody_RawMessage(t *testing.T) {
 		}
 	})
 
-	t.Run("non-RFC whitespace is not trimmed", func(t *testing.T) {
+	t.Run("non_rfc_whitespace_not_trimmed", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			raw  string
 		}{
-			{name: "vertical tab and form feed", raw: "\v1\f"},
-			{name: "unicode nbsp", raw: "\u00a01\u00a0"},
+			{name: "vertical_tab_and_form_feed", raw: "\v1\f"},
+			{name: "unicode_nbsp", raw: "\u00a01\u00a0"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := MarshalRequestBody(map[string]any{"x": json.RawMessage(tc.raw)})
@@ -500,7 +568,7 @@ func TestMarshalRequestBody_RawMessage(t *testing.T) {
 		}
 	})
 
-	t.Run("no aliasing mutation of caller raw slice", func(t *testing.T) {
+	t.Run("no_aliasing_mutation_of_caller_raw_slice", func(t *testing.T) {
 		orig := json.RawMessage(`{"role":"user","content":"hello"}`)
 		snapshot := string(orig)
 		out, err := MarshalRequestBody(map[string]any{"messages": orig})
@@ -538,7 +606,7 @@ func TestMarshalRequestBody_CompositeFallbackAndErrors(t *testing.T) {
 		t.Fatalf("mismatch:\n got: %s\nwant: %s", got, want)
 	}
 
-	t.Run("unsupported chan error wrapped with key", func(t *testing.T) {
+	t.Run("unsupported_chan_error_wrapped_with_key", func(t *testing.T) {
 		_, err := MarshalRequestBody(map[string]any{"bad_chan": make(chan int)})
 		if err == nil {
 			t.Fatal("expected error")
@@ -552,7 +620,7 @@ func TestMarshalRequestBody_CompositeFallbackAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported func error wrapped with key", func(t *testing.T) {
+	t.Run("unsupported_func_error_wrapped_with_key", func(t *testing.T) {
 		_, err := MarshalRequestBody(map[string]any{"bad_fn": func() {}})
 		if err == nil {
 			t.Fatal("expected error")
@@ -562,7 +630,7 @@ func TestMarshalRequestBody_CompositeFallbackAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("custom marshaler error wrapped with key", func(t *testing.T) {
+	t.Run("custom_marshaler_error_wrapped_with_key", func(t *testing.T) {
 		_, err := MarshalRequestBody(map[string]any{"bad_custom": failingMarshaler{}})
 		if err == nil {
 			t.Fatal("expected error")
@@ -577,7 +645,7 @@ func TestMarshalRequestBody_CompositeFallbackAndErrors(t *testing.T) {
 }
 
 func TestMarshalRequestBody_AdversarialEdgeCases(t *testing.T) {
-	t.Run("plain byte slice base64 encodes instead of raw splicing", func(t *testing.T) {
+	t.Run("plain_byte_slice_base64_encodes", func(t *testing.T) {
 		body := map[string]any{"data": []byte(`{"injected":true}`)}
 		got, err := MarshalRequestBody(body)
 		if err != nil {
@@ -592,7 +660,7 @@ func TestMarshalRequestBody_AdversarialEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("defined scalar type uses custom MarshalJSON", func(t *testing.T) {
+	t.Run("defined_scalar_type_uses_custom_marshal_json", func(t *testing.T) {
 		body := map[string]any{"s": definedStringMarshaler("abc")}
 		got, err := MarshalRequestBody(body)
 		if err != nil {
@@ -607,7 +675,7 @@ func TestMarshalRequestBody_AdversarialEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("typed nil pointers encode as null", func(t *testing.T) {
+	t.Run("typed_nil_pointers_encode_as_null", func(t *testing.T) {
 		var nilStr *string
 		var nilInt *int
 		var nilStruct *sampleStruct
@@ -629,7 +697,7 @@ func TestMarshalRequestBody_AdversarialEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("json.Number injection payloads rejected without echoing value", func(t *testing.T) {
+	t.Run("json_number_injection_rejected_without_echo", func(t *testing.T) {
 		for _, bad := range []string{
 			`1,"admin":true`,
 			`1},"injected":{"a":1`,
@@ -646,8 +714,8 @@ func TestMarshalRequestBody_AdversarialEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("key counts 15 16 17 sort deterministically", func(t *testing.T) {
-		for _, count := range []int{15, 16, 17} {
+	t.Run("key_counts_across_stack_boundary_sort_deterministically", func(t *testing.T) {
+		for _, count := range []int{15, 16, 17, 25} {
 			body := make(map[string]any, count)
 			for i := range count {
 				body[fmt.Sprintf("k%02d", count-i)] = i
@@ -666,7 +734,7 @@ func TestMarshalRequestBody_AdversarialEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid UTF-8 map keys replaced with ufffd", func(t *testing.T) {
+	t.Run("invalid_utf8_map_keys_replaced_with_ufffd", func(t *testing.T) {
 		body := map[string]any{
 			"bad\xffkey":     "v1",
 			"trunc\xe2\x80k": "v2",
@@ -683,7 +751,7 @@ func TestMarshalRequestBody_AdversarialEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("concurrent read-only calls race free", func(t *testing.T) {
+	t.Run("concurrent_read_only_calls_race_free", func(t *testing.T) {
 		body := makePrefillDecodeBody(4 << 10)
 		want, err := MarshalRequestBody(body)
 		if err != nil {
@@ -721,6 +789,35 @@ func decodeJSONUseNumber(b []byte) (any, error) {
 	return v, nil
 }
 
+func assertJSONParity(t *testing.T, body map[string]any, checkByteEqual bool) {
+	t.Helper()
+	got, err := MarshalRequestBody(body)
+	stdOut, stdErr := json.Marshal(body)
+	if (err != nil) != (stdErr != nil) {
+		t.Fatalf("error mismatch: MarshalRequestBody err=%v, json.Marshal err=%v", err, stdErr)
+	}
+	if err != nil {
+		return
+	}
+	if !json.Valid(got) {
+		t.Fatalf("MarshalRequestBody produced invalid JSON: %s", got)
+	}
+	gotVal, uErr := decodeJSONUseNumber(got)
+	if uErr != nil {
+		t.Fatalf("unmarshal MarshalRequestBody output: %v", uErr)
+	}
+	stdVal, uErr := decodeJSONUseNumber(stdOut)
+	if uErr != nil {
+		t.Fatalf("unmarshal json.Marshal output: %v", uErr)
+	}
+	if !reflect.DeepEqual(gotVal, stdVal) {
+		t.Fatalf("semantic mismatch:\n got: %#v\nwant: %#v", gotVal, stdVal)
+	}
+	if checkByteEqual && !bytes.Equal(got, stdOut) {
+		t.Fatalf("byte mismatch:\n got: %s\nwant: %s", got, stdOut)
+	}
+}
+
 func FuzzMarshalRequestBody(f *testing.F) {
 	f.Add("model", "gpt-4", 1.5, "42", `{"z":1,"a":2}`)
 	f.Add("k\n\t\"<>", "a\x00\b\f\r\n\t\x1f<>&\u2028\u2029", math.Copysign(0, -1), "", `[1,2,3]`)
@@ -731,73 +828,26 @@ func FuzzMarshalRequestBody(f *testing.F) {
 	f.Add("bigexp", "0", 1e-7, "1E700", "1e999")
 
 	f.Fuzz(func(t *testing.T, key, strVal string, fVal float64, numStr, rawStr string) {
-		// Non-raw parity check against json.Marshal.
-		nonRaw := map[string]any{
+		// Split independent checks so an invalid json.Number or out-of-range
+		// float32 does not short-circuit string, key, and float64 parity.
+		validUTF8 := utf8.ValidString(key) && utf8.ValidString(strVal)
+		assertJSONParity(t, map[string]any{
 			key:       strVal,
-			"float":   fVal,
-			"f32":     float32(fVal),
-			"num":     json.Number(numStr),
 			"flag":    true,
 			"tokens":  []uint32{1, 2, 3},
 			"nested":  map[string]any{"x": strVal},
 			"nothing": nil,
-		}
-		got, err := MarshalRequestBody(nonRaw)
-		stdOut, stdErr := json.Marshal(nonRaw)
-		if (err != nil) != (stdErr != nil) {
-			t.Fatalf("error mismatch: MarshalRequestBody err=%v, json.Marshal err=%v", err, stdErr)
-		}
-		if err == nil {
-			if !json.Valid(got) {
-				t.Fatalf("MarshalRequestBody produced invalid JSON: %s", got)
-			}
-			gotVal, uErr := decodeJSONUseNumber(got)
-			if uErr != nil {
-				t.Fatalf("unmarshal MarshalRequestBody output: %v", uErr)
-			}
-			stdVal, uErr := decodeJSONUseNumber(stdOut)
-			if uErr != nil {
-				t.Fatalf("unmarshal json.Marshal output: %v", uErr)
-			}
-			if !reflect.DeepEqual(gotVal, stdVal) {
-				t.Fatalf("semantic mismatch:\n got: %#v\nwant: %#v", gotVal, stdVal)
-			}
-			// Byte-for-byte parity holds for all valid UTF-8 strings on both
-			// jsonv2 (Go 1.27 default) and nojsonv2; invalid UTF-8 differs only
-			// in whether U+FFFD is emitted as \ufffd or raw UTF-8 bytes.
-			if utf8.ValidString(key) && utf8.ValidString(strVal) && !bytes.Equal(got, stdOut) {
-				t.Fatalf("byte mismatch:\n got: %s\nwant: %s", got, stdOut)
-			}
-		}
+		}, validUTF8)
 
-		// Valid raw field splicing check.
+		assertJSONParity(t, map[string]any{"f64": fVal}, true)
+		assertJSONParity(t, map[string]any{"f32": float32(fVal)}, true)
+		assertJSONParity(t, map[string]any{"num": json.Number(numStr)}, true)
+
 		if json.Valid([]byte(rawStr)) {
-			withRaw := map[string]any{
+			assertJSONParity(t, map[string]any{
 				"model": strVal,
 				"raw":   json.RawMessage(rawStr),
-			}
-			rawGot, rawErr := MarshalRequestBody(withRaw)
-			if rawErr != nil {
-				t.Fatalf("MarshalRequestBody with valid raw %q failed: %v", rawStr, rawErr)
-			}
-			if !json.Valid(rawGot) {
-				t.Fatalf("MarshalRequestBody with valid raw %q produced invalid JSON: %s", rawStr, rawGot)
-			}
-			rawStd, stdRawErr := json.Marshal(withRaw)
-			if stdRawErr != nil {
-				t.Fatalf("json.Marshal with valid raw %q failed: %v", rawStr, stdRawErr)
-			}
-			gotVal, uErr := decodeJSONUseNumber(rawGot)
-			if uErr != nil {
-				t.Fatalf("unmarshal rawGot: %v", uErr)
-			}
-			stdVal, uErr := decodeJSONUseNumber(rawStd)
-			if uErr != nil {
-				t.Fatalf("unmarshal rawStd: %v", uErr)
-			}
-			if !reflect.DeepEqual(gotVal, stdVal) {
-				t.Fatalf("raw semantic mismatch:\n got: %#v\nwant: %#v", gotVal, stdVal)
-			}
+			}, false)
 		}
 	})
 }
@@ -892,8 +942,8 @@ func TestMarshalRequestBody_AllocationsPureRawAndScalars(t *testing.T) {
 	}
 
 	allocs := testing.AllocsPerRun(50, run)
-	if allocs > 2 {
-		t.Errorf("pure raw+scalar 64 KiB body allocated %.1f allocs/run, want <= 2", allocs)
+	if allocs != 1 {
+		t.Errorf("pure raw+scalar 64 KiB body allocated %.1f allocs/run, want 1", allocs)
 	}
 	bytesPerRun := allocedBytesPerRun(run)
 	maxBytes := uint64(len(out)) + 16*1024 // allows Go runtime size-class rounding (e.g. 64 KiB -> 72 KiB), forbids 2x copy
@@ -957,8 +1007,8 @@ func TestMarshalRequestBody_AllocationsMaxWidthFloat64(t *testing.T) {
 	}
 
 	allocs := testing.AllocsPerRun(50, run)
-	if allocs > 2 {
-		t.Errorf("max-width float64 512 KiB body allocated %.1f allocs/run, want <= 2", allocs)
+	if allocs != 1 {
+		t.Errorf("max-width float64 512 KiB body allocated %.1f allocs/run, want 1", allocs)
 	}
 	bytesPerRun := allocedBytesPerRun(run)
 	maxBytes := uint64(len(out)) + 16*1024
@@ -1004,8 +1054,8 @@ func TestMarshalRequestBody_AllocationsLargeUint32Slice(t *testing.T) {
 	}
 
 	allocs := testing.AllocsPerRun(50, run)
-	if allocs > 2 {
-		t.Errorf("large []uint32 32K body allocated %.1f allocs/run, want <= 2", allocs)
+	if allocs != 1 {
+		t.Errorf("large []uint32 32K body allocated %.1f allocs/run, want 1", allocs)
 	}
 	bytesPerRun := allocedBytesPerRun(run)
 	maxBytes := uint64(len(out)) + 16*1024

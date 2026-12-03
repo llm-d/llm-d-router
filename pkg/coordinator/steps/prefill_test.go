@@ -1391,3 +1391,35 @@ func TestPrefillStep_ForwardPromptTokenIDs_RejectsInvalidParams(t *testing.T) {
 		})
 	}
 }
+
+func TestPrefillStep_PreservesRawFieldsUnescaped(t *testing.T) {
+	var sent []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent, _ = io.ReadAll(r.Body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const rawMessages = `[{"role":"user","content":"<b>a&b</b>"}]`
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body: map[string]any{
+			"model":    testModelName,
+			"messages": json.RawMessage(rawMessages),
+		},
+	}
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	wantSubstr := `"messages":` + rawMessages
+	if !strings.Contains(string(sent), wantSubstr) {
+		t.Fatalf("prefill wire body did not preserve unescaped raw messages:\n got: %s\nwant substring: %s", sent, wantSubstr)
+	}
+}

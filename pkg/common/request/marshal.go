@@ -27,6 +27,8 @@ import (
 
 const hexDigits = "0123456789abcdef"
 
+var jsonNull = []byte("null")
+
 // MarshalRequestBody encodes a top-level JSON request object map into a single
 // contiguous byte slice. Top-level keys are emitted in sorted ascending order.
 // A nil top-level map encodes as null.
@@ -35,12 +37,12 @@ const hexDigits = "0123456789abcdef"
 // after trimming leading and trailing RFC 8259 ASCII JSON whitespace, without
 // re-validating, cloning, or reformatting their contents. Callers must pass
 // valid JSON in json.RawMessage fields (as produced by DecodeRequestBody or
-// json.Marshal). Because raw values are not reformatted, internal whitespace
-// and literal '<', '>', '&', U+2028, and U+2029 inside raw payloads are
-// preserved as received. Nil raw values (json.RawMessage(nil),
-// (*json.RawMessage)(nil), and pointers to a nil json.RawMessage) encode as
-// null. Non-nil empty or RFC 8259 ASCII whitespace-only json.RawMessage values
-// return an error.
+// json.Marshal), and must not splice unvalidated bytes from upstream
+// responses. Because raw values are not reformatted, internal whitespace and
+// literal '<', '>', '&', U+2028, and U+2029 inside raw payloads are preserved
+// as received. Nil raw values (json.RawMessage(nil), (*json.RawMessage)(nil),
+// and pointers to a nil json.RawMessage) encode as null. Non-nil empty or
+// RFC 8259 ASCII whitespace-only json.RawMessage values return an error.
 //
 // Common scalar types and []uint32 token ID slices are encoded inline into a
 // pre-sized output buffer; invalid UTF-8 bytes in Go keys and string values are
@@ -55,23 +57,26 @@ func MarshalRequestBody(body map[string]any) ([]byte, error) {
 	}
 
 	var stackKeys [16]string
+	var stackEnc [16][]byte
 	var keys []string
+	var enc [][]byte
 	if len(body) <= len(stackKeys) {
 		keys = stackKeys[:0]
+		enc = stackEnc[:len(body)]
 	} else {
 		keys = make([]string, 0, len(body))
+		enc = make([][]byte, len(body))
 	}
 	for k := range body {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
 
-	// Pass 1 validates values, pre-marshals composite fallback fields, and
-	// computes a tight capacity so the output buffer allocates once.
-	var stackFallbacks [4][]byte
-	fallbacks := stackFallbacks[:0]
+	// Pass 1 validates values, trims raw payloads, pre-marshals fallback
+	// fields by key position, and computes a tight capacity so the output
+	// buffer allocates once.
 	size := 1 // '{' and '}' minus one absent trailing comma
-	for _, k := range keys {
+	for i, k := range keys {
 		size += stringEncodedLen(k) + 2 // quoted key + ':' + ','
 		switch val := body[k].(type) {
 		case nil:
@@ -106,52 +111,56 @@ func MarshalRequestBody(body map[string]any) ([]byte, error) {
 			}
 		case json.RawMessage:
 			if val == nil {
-				size += 4
+				enc[i] = jsonNull
+				size += len(jsonNull)
 			} else {
 				trimmed := trimJSONSpace(val)
 				if len(trimmed) == 0 {
 					return nil, fmt.Errorf("marshal field %q: empty json.RawMessage", k)
 				}
+				enc[i] = trimmed
 				size += len(trimmed)
 			}
 		case *json.RawMessage:
 			if val == nil || *val == nil {
-				size += 4
+				enc[i] = jsonNull
+				size += len(jsonNull)
 			} else {
 				trimmed := trimJSONSpace(*val)
 				if len(trimmed) == 0 {
 					return nil, fmt.Errorf("marshal field %q: empty json.RawMessage", k)
 				}
+				enc[i] = trimmed
 				size += len(trimmed)
 			}
 		case []uint32:
 			if val == nil {
 				size += 4
-			} else if n := uint32SliceEncodedLen(val); n > 0 && size <= math.MaxInt-n {
-				size += n
+			} else {
+				size += uint32SliceEncodedLen(val)
 			}
 		default:
 			encoded, err := json.Marshal(val)
 			if err != nil {
 				return nil, fmt.Errorf("marshal field %q: %w", k, err)
 			}
-			fallbacks = append(fallbacks, encoded)
+			enc[i] = encoded
 			size += len(encoded)
 		}
 	}
 
-	if size < 0 {
-		size = 0
-	}
 	buf := make([]byte, 0, size)
 	buf = append(buf, '{')
-	fbIdx := 0
 	for i, k := range keys {
 		if i > 0 {
 			buf = append(buf, ',')
 		}
 		buf = appendJSONString(buf, k)
 		buf = append(buf, ':')
+		if enc[i] != nil {
+			buf = append(buf, enc[i]...)
+			continue
+		}
 		switch val := body[k].(type) {
 		case nil:
 			buf = append(buf, "null"...)
@@ -179,18 +188,6 @@ func MarshalRequestBody(body map[string]any) ([]byte, error) {
 			} else {
 				buf = append(buf, val...)
 			}
-		case json.RawMessage:
-			if val == nil {
-				buf = append(buf, "null"...)
-			} else {
-				buf = append(buf, trimJSONSpace(val)...)
-			}
-		case *json.RawMessage:
-			if val == nil || *val == nil {
-				buf = append(buf, "null"...)
-			} else {
-				buf = append(buf, trimJSONSpace(*val)...)
-			}
 		case []uint32:
 			if val == nil {
 				buf = append(buf, "null"...)
@@ -204,9 +201,6 @@ func MarshalRequestBody(body map[string]any) ([]byte, error) {
 				}
 				buf = append(buf, ']')
 			}
-		default:
-			buf = append(buf, fallbacks[fbIdx]...)
-			fbIdx++
 		}
 	}
 	buf = append(buf, '}')
@@ -246,25 +240,9 @@ func uint32SliceEncodedLen(vals []uint32) int {
 	if len(vals) == 0 {
 		return 2
 	}
-	// Fast path: max encoded length is len(vals)*11 + 1, which cannot overflow int.
-	if len(vals) <= (math.MaxInt-1)/11 {
-		n := len(vals) + 1 // '[' + ']' + (len(vals)-1) commas
-		for _, id := range vals {
-			n += uint32Digits(id)
-		}
-		return n
-	}
-	// Guard against signed int overflow on 32-bit architectures for huge slices.
-	if len(vals) > math.MaxInt-1 {
-		return -1
-	}
-	n := len(vals) + 1
+	n := len(vals) + 1 // '[' + ']' + (len(vals)-1) commas
 	for _, id := range vals {
-		d := uint32Digits(id)
-		if n > math.MaxInt-d {
-			return -1
-		}
-		n += d
+		n += uint32Digits(id)
 	}
 	return n
 }
