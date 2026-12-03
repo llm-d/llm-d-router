@@ -93,6 +93,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Verify vendored SGLang protos match SGLANG_REF
         run: make verify-sglang-proto
@@ -115,6 +116,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Verify generated vLLM protos match VLLM_REF
         run: make verify-vllm-proto
@@ -136,6 +138,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Run make verify-helm-charts
         run: make verify-helm-charts
