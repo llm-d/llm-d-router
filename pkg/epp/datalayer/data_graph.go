@@ -103,13 +103,12 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 	return pluginNames, nil
 }
 
-// preAdmissionDeniedKeys hold the priority and tenant that flow control uses.
-// The Director copies them onto the request from the attributes a
+// preAdmissionDeniedKeys hold the priority, tenant and band that flow control
+// uses. The Director binds all three onto the request from the attributes a
 // RequestHeaderProcessor produced, before a DataProducerPhasePreAdmission
 // producer runs, so a value such a producer published under one of them would
-// never be read. The resolved band arrives the same way, from a plugin that is
-// not a DataProducer.
-var preAdmissionDeniedKeys = []plugin.DataKey{fwkrh.PriorityKey, fwkrh.TenantKey}
+// never be read.
+var preAdmissionDeniedKeys = []plugin.DataKey{fwkrh.PriorityKey, fwkrh.TenantKey, fwkrh.ResolvedBandKey}
 
 // validatePreAdmissionProducers rejects a producer resolved into
 // DataProducerPhasePreAdmission that has not opted into the phase, that also

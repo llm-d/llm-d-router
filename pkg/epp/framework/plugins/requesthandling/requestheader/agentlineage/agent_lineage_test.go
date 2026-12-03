@@ -27,6 +27,7 @@ import (
 	"time"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -571,7 +572,7 @@ func sendBand(t *testing.T, p *Plugin, fairnessID, session string, seeded int, e
 	if err := p.RequestHeader(context.Background(), req); err != nil {
 		t.Fatalf("RequestHeader: %v", err)
 	}
-	return scheduling.ReadRequestAttribute[int](req, ResolvedBandKey)
+	return scheduling.ReadRequestAttribute[int](req, fwkrh.ResolvedBandKey)
 }
 
 // wantBand asserts the resolved band and that the attribute is published
@@ -908,7 +909,7 @@ func TestRequestHeader_BandWithoutSession(t *testing.T) {
 	if err := p.RequestHeader(context.Background(), req); err != nil {
 		t.Fatalf("RequestHeader: %v", err)
 	}
-	if _, ok := scheduling.ReadRequestAttribute[int](req, ResolvedBandKey); ok {
+	if _, ok := scheduling.ReadRequestAttribute[int](req, fwkrh.ResolvedBandKey); ok {
 		t.Fatal("resolved-band attribute found for a request with no lineage headers, want absent")
 	}
 }
@@ -1007,12 +1008,12 @@ func TestProducesDerivedRoot(t *testing.T) {
 	if _, ok := produced.(string); !ok {
 		t.Fatalf("Produces()[%s] has type %T, want string", DerivedRootKey, produced)
 	}
-	band, ok := p.Produces()[ResolvedBandKey]
+	band, ok := p.Produces()[fwkrh.ResolvedBandKey]
 	if !ok {
-		t.Fatalf("Produces() does not declare %s", ResolvedBandKey)
+		t.Fatalf("Produces() does not declare %s", fwkrh.ResolvedBandKey)
 	}
 	if _, ok := band.(int); !ok {
-		t.Fatalf("Produces()[%s] has type %T, want int", ResolvedBandKey, band)
+		t.Fatalf("Produces()[%s] has type %T, want int", fwkrh.ResolvedBandKey, band)
 	}
 }
 

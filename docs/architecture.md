@@ -108,8 +108,9 @@ arbitrary queue wait, so the phase is restricted:
 - No endpoint is located yet, so the producer receives an empty endpoint slice. It may publish
   immutable request data, or a `DynamicRequestAttribute` that reads live state when the request is
   dispatched, but not a snapshot of per-endpoint state.
-- The request priority and tenant are bound before admission, so a producer in step 2 cannot
-  declare `PriorityKey` or `TenantKey`; startup fails when it does.
+- The request priority, tenant and resolved band are bound before admission, so a producer in
+  step 2 cannot declare `PriorityKey`, `TenantKey` or `ResolvedBandKey`; startup fails when it
+  does.
 - The producers share one 100ms budget, below the 400ms each producer gets in steps 5 and 7. A
   producer runs under the smaller of what is left and the budget it declares through
   `TimeoutAwareProducer`, and one reached after the budget is spent is skipped, its keys counted

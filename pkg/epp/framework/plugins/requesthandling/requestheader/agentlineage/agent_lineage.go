@@ -43,16 +43,6 @@ import (
 // is an acceptable source.
 var DerivedRootKey = plugin.NewDataKey("derived-root", "")
 
-// ResolvedBandKey is the request-attribute key under which a plugin publishes
-// the request's resolved priority band: the seeded objective priority, a
-// parent's band for a parented child without an explicit objective, or the
-// minimum of the two when the request opts down explicitly. The Director
-// applies it once, before admission — bands resolve once and queued requests
-// never migrate.
-// The key carries no producer name: any plugin able to resolve a band is an
-// acceptable source.
-var ResolvedBandKey = plugin.NewDataKey("resolved-band", "")
-
 const (
 	PluginType = "agent-lineage"
 	// OpenCodeParentSessionHeader is opencode's vendor-specific form of the
@@ -223,7 +213,7 @@ func (p *Plugin) TypedName() plugin.TypedName {
 // Produces declares the derived-root and resolved-band request attributes
 // written by this request-header processor.
 func (p *Plugin) Produces() map[plugin.DataKey]any {
-	return map[plugin.DataKey]any{DerivedRootKey: "", ResolvedBandKey: 0}
+	return map[plugin.DataKey]any{DerivedRootKey: "", fwkrh.ResolvedBandKey: 0}
 }
 
 // Consumes declares TenantKey as optional. The plugin scopes lineage links by
@@ -257,7 +247,7 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 		// Published only when lineage changed the band: the Director
 		// overrides the priority for inheritance alone, and an echoed seed
 		// could revert a priority another processor adjusted in between.
-		request.PutAttribute(ResolvedBandKey, band)
+		request.PutAttribute(fwkrh.ResolvedBandKey, band)
 	}
 	return nil
 }

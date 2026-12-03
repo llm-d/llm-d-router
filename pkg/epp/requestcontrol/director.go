@@ -390,7 +390,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// parent's band, or the minimum of the two. Applying it here, before
 	// admission, finalizes the request's band: bands resolve once and queued
 	// requests never migrate across them.
-	if resolvedBand, ok := fwksched.ReadRequestAttribute[int](reqCtx.SchedulingRequest, agentlineage.ResolvedBandKey); ok {
+	if resolvedBand, ok := fwksched.ReadRequestAttribute[int](reqCtx.SchedulingRequest, fwkrh.ResolvedBandKey); ok {
 		priority = resolvedBand
 		reqCtx.Priority = resolvedBand
 		reqCtx.SchedulingRequest.Objectives.Priority = resolvedBand

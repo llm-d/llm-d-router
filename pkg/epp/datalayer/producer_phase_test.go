@@ -352,7 +352,9 @@ func TestValidatePreAdmissionProducers(t *testing.T) {
 	})
 
 	t.Run("a producer declaring a key bound before admission is rejected", func(t *testing.T) {
-		for _, denied := range []fwkplugin.DataKey{fwkrh.PriorityKey, fwkrh.TenantKey} {
+		// The Director binds all three before the phase runs, so a value a
+		// pre-admission producer wrote under them would never be read.
+		for _, denied := range []fwkplugin.DataKey{fwkrh.PriorityKey, fwkrh.TenantKey, fwkrh.ResolvedBandKey} {
 			classifier := &mockPreAdmissionProducer{
 				mockDataProducerP{name: "classifier", produces: map[fwkplugin.DataKey]any{class: nil, denied: nil}}, true}
 			_, err := ValidateAndOrderDataDependencies([]fwkplugin.Plugin{classifier},
