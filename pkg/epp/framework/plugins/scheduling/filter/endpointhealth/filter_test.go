@@ -19,6 +19,7 @@ package endpointhealth
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"strings"
 	"testing"
@@ -860,6 +861,70 @@ func TestGRPCStreamWithoutStatusCountsNothing(t *testing.T) {
 	grpcRespond(f, "b", "14")
 	assert.Equal(t, []string{"a"}, names(f.Filter(context.Background(), nil, candidates)),
 		"the status-less end neither ejects nor resets the failure run")
+}
+
+// streamRespond delivers an event-stream response that the model server
+// answered with 200 headers: the headers, then the end of the stream carrying
+// endStatus, the status the director writes for a stream that ended in an
+// error event, or 200.
+func streamRespond(f *EndpointHealthFilter, request *fwksched.InferenceRequest,
+	target *fwkdl.EndpointMetadata, endStatus, stage string) {
+	headers := map[string]string{
+		reqcommon.PseudoHeaderStatus: "200",
+		reqcommon.HeaderContentType:  "text/event-stream; charset=utf-8",
+	}
+	if stage != "" {
+		headers[routing.FailedStageHeader] = stage
+	}
+	f.ResponseHeader(context.Background(), request, &fwkrh.Response{Headers: headers}, target)
+	end := maps.Clone(headers)
+	end[reqcommon.PseudoHeaderStatus] = endStatus
+	f.ResponseBody(context.Background(), request, &fwkrh.Response{Headers: end, EndOfStream: true}, target)
+}
+
+// The 200 headers of an event stream do not reset the failure run: a stream
+// is counted by its end-of-stream status, so consecutive streams that end in
+// an error event eject the endpoint as the same failures without streaming do.
+func TestEventStreamFailureEjectsAtEndOfStream(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), ResponseFailureCodes: []int{500}})
+	b := &fwkdl.EndpointMetadata{ID: id("b")}
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+	streamRespond(f, nil, b, "500", "")
+	streamRespond(f, nil, b, "500", "")
+	require.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, candidates)))
+	streamRespond(f, nil, b, "500", "")
+	assert.Equal(t, []string{"a"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// An event stream that ends with its 200 status resets the failure run.
+func TestEventStreamSuccessResetsFailureRun(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), ResponseFailureCodes: []int{500}})
+	b := &fwkdl.EndpointMetadata{ID: id("b")}
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+	streamRespond(f, nil, b, "500", "")
+	streamRespond(f, nil, b, "500", "")
+	streamRespond(f, nil, b, "200", "")
+	streamRespond(f, nil, b, "500", "")
+	streamRespond(f, nil, b, "500", "")
+	assert.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// A disaggregated stream that the decode endpoint failed after the prefill
+// completed carries the sidecar's none-prefilled marker on its 200 headers,
+// so its end-of-stream failure is charged to the decode endpoint.
+func TestPrefilledEventStreamFailureChargesDecodeEndpoint(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), ResponseFailureCodes: []int{500}})
+	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+	request := pdRequest(decode, prefill)
+	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+	for range 3 {
+		streamRespond(f, request, decode, "500", routing.StageNonePrefilled)
+	}
+	assert.Equal(t, []string{"prefill"}, names(f.Filter(context.Background(), nil, candidates)))
 }
 
 func TestResponseEjectionBackoff(t *testing.T) {

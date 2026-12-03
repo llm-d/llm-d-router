@@ -124,26 +124,6 @@ var errForceStreamTruncated = errors.New("force-stream: upstream stream ended be
 // handled like errForceStreamUnreadable.
 var errForceStreamLossyFrame = errors.New("force-stream: stream carried data the reassembler drops; falling back to pass-through")
 
-// Fields of an error frame a pod streams after its 200 headers. The vLLM and
-// SGLang chat and completions streams send the OpenAI envelope, an error object
-// holding the HTTP status as code, and then [DONE]. The Responses API's error
-// event and the Anthropic Messages error event carry type "error" instead.
-const (
-	eventTypeError = "error"
-	fieldError     = "error"
-	fieldCode      = "code"
-)
-
-// isErrorFrame reports whether a data frame is a streamed error rather than a
-// piece of the reply.
-func isErrorFrame(frame map[string]any) bool {
-	if frame[reqcommon.FieldType] == eventTypeError {
-		return true
-	}
-	_, ok := frame[fieldError].(map[string]any)
-	return ok
-}
-
 // forceStreamUpstreamError marks a forced stream that carried an error frame.
 // The pod has answered the request, so the decode step forwards payload, the
 // frame as streamed, with status and does not fall back: a re-send would repeat
@@ -720,8 +700,8 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 		// The chat, text, and generate streams follow an error frame with [DONE],
 		// so it is caught here, before the marker could pass the partial reply off
 		// as complete.
-		if isErrorFrame(frame) {
-			return &forceStreamUpstreamError{status: upstreamErrorStatus(frame), payload: bytes.Clone(payload)}
+		if reqcommon.SSEIsErrorFrame(frame) {
+			return &forceStreamUpstreamError{status: reqcommon.SSEErrorStatus(frame), payload: bytes.Clone(payload)}
 		}
 		reassembler.add(frame)
 		if reassembler.lossyFrame {
@@ -839,23 +819,4 @@ func writeUpstreamError(step string, reqCtx *pipeline.RequestContext, status int
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 	return &pipeline.UpstreamStreamedError{Step: step, StatusCode: status}
-}
-
-// upstreamErrorStatus returns the HTTP status a streamed error frame names: the
-// OpenAI envelope's numeric code, or the status of an Anthropic error type. A
-// frame naming neither (a Responses error event's code is a string such as
-// server_error) is a server error.
-func upstreamErrorStatus(frame map[string]any) int {
-	errObj, ok := frame[fieldError].(map[string]any)
-	if !ok {
-		return http.StatusInternalServerError
-	}
-	if code, ok := errObj[fieldCode].(float64); ok && code == math.Trunc(code) &&
-		code >= http.StatusBadRequest && code <= 599 {
-		return int(code)
-	}
-	if errType, ok := errObj[reqcommon.FieldType].(string); ok {
-		return reqcommon.AnthropicErrorStatus(errType)
-	}
-	return http.StatusInternalServerError
 }

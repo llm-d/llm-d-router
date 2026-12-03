@@ -16,7 +16,31 @@ limitations under the License.
 
 package request
 
-import "testing"
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+)
+
+func TestIsEventStream(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		want        bool
+	}{
+		{name: "with_charset", contentType: "text/event-stream; charset=utf-8", want: true},
+		{name: "upper_case", contentType: "Text/Event-Stream", want: true},
+		{name: "grpc", contentType: "application/grpc", want: false},
+		{name: "empty", contentType: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsEventStream(tt.contentType); got != tt.want {
+				t.Fatalf("IsEventStream(%q) = %v, want %v", tt.contentType, got, tt.want)
+			}
+		})
+	}
+}
 
 func TestSSEDataPayload(t *testing.T) {
 	tests := []struct {
@@ -64,4 +88,93 @@ func TestSSEIsDone(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSSEErrorStatus maps a mid-stream error frame to the HTTP status it
+// names: the OpenAI envelope's numeric code, the Responses error event's
+// string code, or the Anthropic error type. A frame that names no usable
+// status is a server error.
+func TestSSEErrorStatus(t *testing.T) {
+	tests := []struct {
+		name  string
+		frame string
+		want  int
+	}{
+		{"openai_numeric_code", `{"error":{"message":"m","type":"BadRequestError","code":400}}`, http.StatusBadRequest},
+		{"openai_5xx_code", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, http.StatusInternalServerError},
+		{"openai_code_out_of_range", `{"error":{"message":"m","code":200}}`, http.StatusInternalServerError},
+		{"openai_no_code", `{"error":{"message":"m"}}`, http.StatusInternalServerError},
+		{"responses_string_code", `{"type":"error","code":"server_error","message":"m"}`, http.StatusInternalServerError},
+		{"anthropic_overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, http.StatusServiceUnavailable},
+		{"anthropic_rate_limit", `{"type":"error","error":{"type":"rate_limit_error","message":"m"}}`, http.StatusTooManyRequests},
+		{"anthropic_invalid_request", `{"type":"error","error":{"type":"invalid_request_error","message":"m"}}`, http.StatusBadRequest},
+		{"anthropic_not_found", `{"type":"error","error":{"type":"not_found_error","message":"m"}}`, http.StatusNotFound},
+		{"anthropic_api_error", `{"type":"error","error":{"type":"api_error","message":"m"}}`, http.StatusInternalServerError},
+		{"anthropic_unknown_type", `{"type":"error","error":{"type":"some_new_error","message":"m"}}`, http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SSEErrorStatus(decodeFrame(t, tt.frame)); got != tt.want {
+				t.Fatalf("SSEErrorStatus(%s) = %d, want %d", tt.frame, got, tt.want)
+			}
+		})
+	}
+}
+
+// An error frame is recognised in both forms model servers stream: the OpenAI
+// envelope with a top-level error object (chat, text, generate) and a typed
+// error event (Responses, Messages). A data frame that is neither is not an
+// error.
+func TestSSEIsErrorFrame(t *testing.T) {
+	tests := []struct {
+		name  string
+		frame string
+		want  bool
+	}{
+		{"openai_envelope", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, true},
+		{"responses_error_event", `{"type":"error","code":"server_error","message":"m"}`, true},
+		{"anthropic_error_event", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, true},
+		{"chat_chunk", `{"id":"c","choices":[{"index":0,"delta":{"content":"hi"}}]}`, false},
+		{"responses_failed_event", `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}`, false},
+		{"null_error_field", `{"id":"c","choices":[],"error":null}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SSEIsErrorFrame(decodeFrame(t, tt.frame)); got != tt.want {
+				t.Fatalf("SSEIsErrorFrame(%s) = %v, want %v", tt.frame, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSSEPayloadErrorStatus(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    int
+	}{
+		{"vllm_chat_error", `{"error":{"message":"Internal server error","type":"InternalServerError","param":null,"code":500}}`, http.StatusInternalServerError},
+		{"spaced_type_error_event", `{"type": "error", "error": {"type": "overloaded_error", "message": "m"}}`, http.StatusServiceUnavailable},
+		{"chat_chunk", `{"id":"c","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`, 0},
+		{"content_quoting_error", `{"id":"c","choices":[{"index":0,"delta":{"content":"\"error\": {}"}}]}`, 0},
+		{"finish_reason_error", `{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, 0},
+		{"not_json", `"error" {`, 0},
+		{"done", `[DONE]`, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SSEPayloadErrorStatus([]byte(tt.payload)); got != tt.want {
+				t.Fatalf("SSEPayloadErrorStatus(%s) = %d, want %d", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
+func decodeFrame(t *testing.T, frame string) map[string]any {
+	t.Helper()
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(frame), &decoded); err != nil {
+		t.Fatalf("decode %s: %v", frame, err)
+	}
+	return decoded
 }

@@ -159,6 +159,10 @@ type ParsedResponse struct {
 	// exactly one choice that finished with "stop" or "length". Nil otherwise, including
 	// when the response body exceeds the parser's size limit.
 	Completion *Completion
+	// ErrorStatus is the HTTP status named by an error event in the parsed stream chunk, zero
+	// when the chunk carried none. A model server that fails after the headers of a streamed
+	// response are sent reports the failure as such an event inside a 2xx response.
+	ErrorStatus int
 }
 
 // DisjointInputTokens holds the input token counts one parse observed, split by

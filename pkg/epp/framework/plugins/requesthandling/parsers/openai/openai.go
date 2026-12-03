@@ -380,24 +380,30 @@ func (c *completionChoices) completion(bodyLen int) *fwkrh.Completion {
 
 func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
 	usage := extractUsageStreaming(chunk)
+	events, errorStatus := scanStreamEvents(chunk)
 	return &fwkrh.ParsedResponse{
 		Usage:          usage,
-		StreamedEvents: countStreamEvents(chunk),
+		StreamedEvents: events,
+		ErrorStatus:    errorStatus,
 	}, nil
 }
 
-// countStreamEvents counts the SSE data events in a chunk, excluding the terminator. An event
-// split across two chunks is counted with the half that carries the prefix; a split inside the
-// prefix drops the event and a split inside the terminator counts it, both a one-event error.
-func countStreamEvents(chunk []byte) int {
-	count := 0
+// scanStreamEvents counts the SSE data events in a chunk, excluding the terminator, and returns
+// the status the chunk's first error event names, or 0. An event split across two chunks is
+// counted with the half that carries the prefix; a split inside the prefix drops the event and a
+// split inside the terminator counts it, both a one-event error.
+func scanStreamEvents(chunk []byte) (count, errorStatus int) {
 	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
 		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
-		if ok && !reqcommon.SSEIsDone(payload) {
-			count++
+		if !ok || reqcommon.SSEIsDone(payload) {
+			continue
+		}
+		count++
+		if errorStatus == 0 {
+			errorStatus = reqcommon.SSEPayloadErrorStatus(payload)
 		}
 	}
-	return count
+	return count, errorStatus
 }
 
 func responseMediaType(headers map[string]string) string {

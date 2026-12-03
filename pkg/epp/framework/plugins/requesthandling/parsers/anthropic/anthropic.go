@@ -241,6 +241,7 @@ func (t inputTokens) apply(usage *request.Usage) {
 // message_delta often arrive in separate chunks, and message_delta may omit the
 // cache buckets, so the chunk also reports its buckets in DisjointInputTokens
 // for the caller to fold across chunks.
+// An error event reports its error type's status in ErrorStatus.
 //
 // Anthropic SSE streaming format:
 //
@@ -252,6 +253,9 @@ func (t inputTokens) apply(usage *request.Usage) {
 //
 //	event: message_stop
 //	data: {"type":"message_stop"}
+//
+//	event: error
+//	data: {"type":"error","error":{"type":"api_error","message":"..."}}
 func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 	resp := &fwkrh.ParsedResponse{}
 	var tokens inputTokens
@@ -263,6 +267,9 @@ func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		resp.StreamedEvents++
+		if resp.ErrorStatus == 0 {
+			resp.ErrorStatus = reqcommon.SSEPayloadErrorStatus(content)
+		}
 		// Safe because only message_start/message_delta carry usage, both with a literal "usage" key.
 		if !bytes.Contains(content, []byte(reqcommon.FieldUsage)) {
 			continue

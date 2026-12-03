@@ -948,6 +948,22 @@ func TestAnthropicParser_ParseResponse_Streaming(t *testing.T) {
 				StreamedEvents: 1,
 			},
 		},
+		{
+			name:  "vllm_api_error_event",
+			chunk: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}\n\n"),
+			want: &fwkrh.ParsedResponse{
+				StreamedEvents: 2,
+				ErrorStatus:    500,
+			},
+		},
+		{
+			name:  "overloaded_error_event",
+			chunk: []byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"),
+			want: &fwkrh.ParsedResponse{
+				StreamedEvents: 1,
+				ErrorStatus:    503,
+			},
+		},
 	}
 
 	for _, tt := range tests {

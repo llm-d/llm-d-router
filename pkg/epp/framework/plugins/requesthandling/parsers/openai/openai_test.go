@@ -2635,6 +2635,29 @@ func TestOpenAIParser_ParseResponse_Streaming(t *testing.T) {
 				StreamedEvents: 2,
 			},
 		},
+		{
+			name:  "vllm_chat_error_event",
+			chunk: []byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"logprobs\":null,\"finish_reason\":null}]}\n\ndata: {\"error\":{\"message\":\"Internal server error\",\"type\":\"InternalServerError\",\"param\":null,\"code\":500}}\n\ndata: [DONE]\n\n"),
+			want: &fwkrh.ParsedResponse{
+				StreamedEvents: 2,
+				ErrorStatus:    500,
+			},
+		},
+		{
+			name:  "completions_error_event_names_client_status",
+			chunk: []byte("data: {\"error\":{\"message\":\"bad grammar\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}\n\ndata: [DONE]\n\n"),
+			want: &fwkrh.ParsedResponse{
+				StreamedEvents: 1,
+				ErrorStatus:    400,
+			},
+		},
+		{
+			name:  "finish_reason_error_is_not_an_error_event",
+			chunk: []byte("data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"error\"}]}\n\n"),
+			want: &fwkrh.ParsedResponse{
+				StreamedEvents: 1,
+			},
+		},
 	}
 
 	for _, tt := range tests {
