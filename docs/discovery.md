@@ -243,7 +243,9 @@ positive, strictly increasing revisions. An empty snapshot clears the pool.
 Return a gRPC error if the server cannot produce a snapshot so that the EPP
 can keep the last applied candidates.
 
-The plugin becomes ready after applying the first valid snapshot. On reconnect,
+The plugin becomes ready once all endpoints in a valid snapshot are registered.
+It retries failed registrations locally while the stream stays open. A newer
+snapshot replaces the pending registrations. On reconnect,
 it reconciles the full set of endpoints, including removals. The EPP exposes
 the applied addresses at `GET /v1/endpoints`.
 
