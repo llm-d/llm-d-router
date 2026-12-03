@@ -52,6 +52,7 @@ jobs:
           filters: |
             src:
               - '**/*.go'
+              - '**/*.sh'
               - Dockerfile.*
               - Makefile*
               - go.mod
@@ -124,6 +125,9 @@ jobs:
 
       - name: Test merge-pr-onto-base script
         run: bash .github/scripts/merge-pr-onto-base.test.sh
+
+      - name: Verify copyright notices
+        run: make verify-boilerplate
 
       - name: Verify telemetry generation and contracts
         env:
