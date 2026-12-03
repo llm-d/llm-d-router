@@ -710,6 +710,20 @@ func (m *InMemoryIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) 
 	return rks[len(rks)-1], nil
 }
 
+// GetRequestKeys resolves each engine key on its own and does not take mu, so
+// a result can hold mappings from before and after a concurrent Add.
+func (m *InMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	if len(engineKeys) == 0 {
+		return nil, nil
+	}
+	groups := make([][]BlockHash, len(engineKeys))
+	for i, engineKey := range engineKeys {
+		rks, _ := m.engineToRequestKeys.Get(engineKey)
+		groups[i] = trimInteriorMark(rks)
+	}
+	return groups, nil
+}
+
 // podsPerKeyPrintHelper formats a map of keys to pod names for printing.
 func podsPerKeyPrintHelper(ks map[BlockHash][]PodEntry) string {
 	var b strings.Builder

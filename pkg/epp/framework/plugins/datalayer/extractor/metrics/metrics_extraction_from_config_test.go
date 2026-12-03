@@ -715,6 +715,20 @@ vllm:nixl_num_kv_expired_reqs_total{engine="0",model_name="Qwen/Qwen3-8B"} 0.0
 vllm:nixl_num_kv_expired_reqs_created{engine="0",model_name="Qwen/Qwen3-8B"} 1.790782437044533e+09
 `
 
+// vllmNixlFailureSecondEngineExposition holds the counters of the engine in
+// vllmNixlFailureExposition and of a second engine, as a data-parallel vLLM pod
+// reports them.
+const vllmNixlFailureSecondEngineExposition = `# TYPE vllm:nixl_num_failed_transfers_total counter
+vllm:nixl_num_failed_transfers_total{engine="0",model_name="Qwen/Qwen3-8B"} 44.0
+vllm:nixl_num_failed_transfers_total{engine="1",model_name="Qwen/Qwen3-8B"} 6.0
+# TYPE vllm:nixl_num_failed_notifications_total counter
+vllm:nixl_num_failed_notifications_total{engine="0",model_name="Qwen/Qwen3-8B"} 22.0
+vllm:nixl_num_failed_notifications_total{engine="1",model_name="Qwen/Qwen3-8B"} 3.0
+# TYPE vllm:nixl_num_kv_expired_reqs_total counter
+vllm:nixl_num_kv_expired_reqs_total{engine="0",model_name="Qwen/Qwen3-8B"} 0.0
+vllm:nixl_num_kv_expired_reqs_total{engine="1",model_name="Qwen/Qwen3-8B"} 5.0
+`
+
 // TestMetricsExtractionNixlFailureCounters verifies that the built-in vllm
 // engine config stores the NIXL failure counters as endpoint attributes, and
 // that a vLLM endpoint not reporting them extracts without error.
@@ -731,6 +745,15 @@ func TestMetricsExtractionNixlFailureCounters(t *testing.T) {
 				attrmetrics.NixlFailedTransfersKey:     44,
 				attrmetrics.NixlFailedNotificationsKey: 22,
 				attrmetrics.NixlKVExpiredRequestsKey:   0,
+			},
+		},
+		{
+			name:       "endpoint_with_several_engines_reports_their_sum",
+			exposition: vllmSchedulingExposition + vllmNixlFailureSecondEngineExposition,
+			want: map[string]float64{
+				attrmetrics.NixlFailedTransfersKey:     50,
+				attrmetrics.NixlFailedNotificationsKey: 25,
+				attrmetrics.NixlKVExpiredRequestsKey:   5,
 			},
 		},
 		{

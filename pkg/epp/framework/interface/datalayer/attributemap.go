@@ -205,9 +205,12 @@ func (a *overlayAttributes) Put(key fwkplugin.DataKey, value Cloneable) {
 		return
 	}
 
-	st := a.ensureState()
 	cloned := value.Clone()
+	if cloned == nil {
+		return
+	}
 
+	st := a.ensureState()
 	st.mu.Lock()
 	if st.overlay == nil {
 		st.overlay = make(map[fwkplugin.DataKey]Cloneable, initialOverlayCapacity)

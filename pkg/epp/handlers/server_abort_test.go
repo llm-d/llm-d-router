@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -41,7 +42,9 @@ type mockProcessServer struct {
 }
 
 func (m *mockProcessServer) Send(resp *extProcPb.ProcessingResponse) error {
-	m.sentResponses = append(m.sentResponses, resp)
+	// Clone resp to match gRPC Send, which serializes synchronously and does not
+	// retain caller-owned byte slices after returning.
+	m.sentResponses = append(m.sentResponses, proto.CloneOf(resp))
 	return nil
 }
 

@@ -38,6 +38,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
@@ -107,6 +108,10 @@ func (f *fakeKVBlockIndex) Evict(ctx context.Context, keyType kvblock.KeyType, k
 
 func (f *fakeKVBlockIndex) GetRequestKey(_ context.Context, _ kvblock.BlockHash) (kvblock.BlockHash, error) {
 	return kvblock.EmptyBlockHash, nil
+}
+
+func (f *fakeKVBlockIndex) GetRequestKeys(_ context.Context, _ []kvblock.BlockHash) ([][]kvblock.BlockHash, error) {
+	return nil, nil
 }
 
 func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string) error {
@@ -1756,4 +1761,51 @@ func TestProduce_RankEndpointsWithoutPodDiscoveryUseAddressAndPort(t *testing.T)
 	p.sharedEvents = &kvevents.Pool{}
 	require.NoError(t, p.Produce(ctx, req, rankEndpoints()))
 	assert.Equal(t, sets.New("10.0.0.1:8000/rank-0", "10.0.0.1:8000/rank-1"), gotFilter)
+}
+
+func TestPluginFactory_SpeculativeLifecycleReleaseResponseBodyProcessor(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		raw                       string
+		wantResponseBodyProcessor bool
+	}{
+		{name: "default_disabled", raw: `{}`, wantResponseBodyProcessor: false},
+		{name: "speculative_only", raw: `{"speculativeIndexing":true}`, wantResponseBodyProcessor: false},
+		{name: "lifecycle_without_speculative", raw: `{"speculativeLifecycleRelease":true}`, wantResponseBodyProcessor: false},
+		{name: "both_enabled", raw: `{"speculativeIndexing":true,"speculativeLifecycleRelease":true}`, wantResponseBodyProcessor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+			t.Cleanup(cancel)
+			handle := plugin.NewEppHandle(ctx, nil)
+
+			result, err := PluginFactory("test", plugin.StrictDecoder(json.RawMessage(tc.raw)), handle)
+			require.NoError(t, err)
+			switch v := result.(type) {
+			case *Producer:
+				t.Cleanup(func() { v.subscribersManager.Shutdown(context.WithoutCancel(ctx)) })
+			case *speculativeLifecycleReleaser:
+				t.Cleanup(func() { v.subscribersManager.Shutdown(context.WithoutCancel(ctx)) })
+			}
+
+			_, isRespBody := result.(fwkrh.ResponseBodyProcessor)
+			assert.Equal(t, tc.wantResponseBodyProcessor, isRespBody)
+			_, isDataProducer := result.(fwkrh.DataProducer)
+			assert.True(t, isDataProducer)
+			_, isPreRequest := result.(fwkrh.PreRequest)
+			assert.True(t, isPreRequest)
+			_, isAbandoned := result.(fwkrh.RequestAbandoned)
+			assert.True(t, isAbandoned)
+			_, isDumper := result.(plugin.StateDumper)
+			assert.True(t, isDumper)
+			_, isExtractor := result.(fwkdl.EndpointExtractor)
+			assert.True(t, isExtractor)
+			_, isRegistrant := result.(fwkdl.Registrant)
+			assert.True(t, isRegistrant)
+			_, isProducerPlugin := result.(plugin.ProducerPlugin)
+			assert.True(t, isProducerPlugin)
+			_, isConsumerPlugin := result.(plugin.ConsumerPlugin)
+			assert.True(t, isConsumerPlugin)
+		})
+	}
 }

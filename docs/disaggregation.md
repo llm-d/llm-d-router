@@ -74,7 +74,16 @@ header unchanged on both legs. With `--moriio-dp-size` above 1, the sidecar
 picks both ranks itself and ignores the header. With the Mooncake connector,
 when the header is absent or `none`, the sidecar picks a prefill rank from the
 prefill pod's bootstrap map so `x-data-parallel-rank` matches the
-`remote_engine_id` sent to decode.
+`remote_engine_id` sent to decode. With `--kv-connector=sglang`,
+the sidecar sets `disagg_prefill_dp_rank` on both legs and `routed_dp_rank` on
+prefill from `x-llm-d-prefiller-data-parallel-rank`, and sets `routed_dp_rank` on
+decode from `x-data-parallel-rank` in the JSON body or gRPC `GenerateRequest`.
+When `x-llm-d-prefiller-data-parallel-rank` is absent or `none`, the sidecar
+omits `disagg_prefill_dp_rank` and prefill `routed_dp_rank`. Without
+`disagg_prefill_dp_rank` (and without
+`SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1`), SGLang's prefill
+defaults to rank `bootstrap_room % dp_size`, and its decode reads
+`disagg_prefill_dp_rank` to find the prefill rank.
 
 The sidecar sends no `x-data-parallel-rank` to Encode Workers. The header on
 the client request is the rank of the Decode Worker.

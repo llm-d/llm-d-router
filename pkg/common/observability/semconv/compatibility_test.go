@@ -58,6 +58,7 @@ func TestLLMDAttributeCompatibility(t *testing.T) {
 		{LLMDEPPScorerCount(intValue), attribute.Key("llm_d.epp.scorer.count").Int(-7)},
 		{LLMDEPPScoringCandidateEndpoints(intValue), attribute.Key("llm_d.epp.scoring.candidate_endpoints").Int(-7)},
 		{LLMDEPPPickerCandidateEndpoints(intValue), attribute.Key("llm_d.epp.picker.candidate_endpoints").Int(-7)},
+		{LLMDEPPPickerTargetEndpoints([]string{"a", "b"}), attribute.Key("llm_d.epp.picker.target_endpoints").StringSlice([]string{"a", "b"})},
 		{LLMDEPPPickerTopEndpoints([]string{"a", "b"}), attribute.Key("llm_d.epp.picker.top_endpoints").StringSlice([]string{"a", "b"})},
 		{LLMDEPPPickerTopScores([]float64{1.25, -2.5}), attribute.Key("llm_d.epp.picker.top_scores").Float64Slice([]float64{1.25, -2.5})},
 		{LLMDEPPScorerType(stringValue), attribute.Key("llm_d.epp.scorer.type").String("example")},

@@ -1836,13 +1836,320 @@ func TestRewriteModelName(t *testing.T) {
 			want:          "data: [DONE]\n",
 			wantMutated:   false,
 		},
+		{
+			name:          "empty body is unchanged",
+			body:          "",
+			targetModel:   "vllm-backend-01",
+			incomingModel: "gpt-4-proxy",
+			want:          "",
+			wantMutated:   false,
+		},
+		{
+			name:          "equal-length model rewrite in place",
+			body:          `data: {"id":"cmpl-1","model":"vllm-backend-01","choices":[]}` + "\n\n",
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			want:          `data: {"id":"cmpl-1","model":"public-model-01","choices":[]}` + "\n\n",
+			wantMutated:   true,
+		},
+		{
+			name:          "equal-length multiple occurrences in one chunk",
+			body:          `data: {"model":"vllm-backend-01"}` + "\n\n" + `data: {"model":"vllm-backend-01"}` + "\n\n",
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			want:          `data: {"model":"public-model-01"}` + "\n\n" + `data: {"model":"public-model-01"}` + "\n\n",
+			wantMutated:   true,
+		},
+		{
+			name:          "shorter replacement multiple occurrences in one chunk",
+			body:          `data: {"model":"meta-llama/Llama-3.1-8B-Instruct"}` + "\n\n" + `data: {"model":"meta-llama/Llama-3.1-8B-Instruct"}` + "\n\n",
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+			want:          `data: {"model":"llama-8b"}` + "\n\n" + `data: {"model":"llama-8b"}` + "\n\n",
+			wantMutated:   true,
+		},
+		{
+			name:          "longer replacement multiple occurrences in one chunk",
+			body:          `data: {"model":"llama-8b"}` + "\n\n" + `data: {"model":"llama-8b"}` + "\n\n",
+			targetModel:   "llama-8b",
+			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
+			want:          `data: {"model":"meta-llama/Llama-3.1-8B-Instruct"}` + "\n\n" + `data: {"model":"meta-llama/Llama-3.1-8B-Instruct"}` + "\n\n",
+			wantMutated:   true,
+		},
+		{
+			name:          "spaced model field multiple occurrences",
+			body:          `data: {"model": "vllm-backend-01"}` + "\n\n" + `data: {"model": "vllm-backend-01"}` + "\n\n",
+			targetModel:   "vllm-backend-01",
+			incomingModel: "gpt-4-proxy",
+			want:          `data: {"model": "gpt-4-proxy"}` + "\n\n" + `data: {"model": "gpt-4-proxy"}` + "\n\n",
+			wantMutated:   true,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, mutated := rewriteModelName([]byte(tc.body), tc.targetModel, tc.incomingModel)
+			reqCtx := &RequestContext{
+				TargetModelName:   tc.targetModel,
+				IncomingModelName: tc.incomingModel,
+			}
+			got, mutated := reqCtx.rewriteModelName([]byte(tc.body))
 			assert.Equal(t, tc.want, string(got))
 			assert.Equal(t, tc.wantMutated, mutated)
+		})
+	}
+}
+
+func TestRewriteModelName_ReusesStateAcrossChunks(t *testing.T) {
+	reqCtx := &RequestContext{
+		TargetModelName:   "vllm-backend-01",
+		IncomingModelName: "gpt-4-proxy",
+	}
+
+	chunks := []struct {
+		in          string
+		want        string
+		wantMutated bool
+	}{
+		{
+			in:          `data: {"id":"1","model":"vllm-backend-01","choices":[{"delta":{"content":"a"}}]}` + "\n\n",
+			want:        `data: {"id":"1","model":"gpt-4-proxy","choices":[{"delta":{"content":"a"}}]}` + "\n\n",
+			wantMutated: true,
+		},
+		{
+			in:          `data: {"id":"2","model":"vllm-backend-01","choices":[{"delta":{"content":"longer text payload in chunk two"}}]}` + "\n\n",
+			want:        `data: {"id":"2","model":"gpt-4-proxy","choices":[{"delta":{"content":"longer text payload in chunk two"}}]}` + "\n\n",
+			wantMutated: true,
+		},
+		{
+			in:          "data: [DONE]\n\n",
+			want:        "data: [DONE]\n\n",
+			wantMutated: false,
+		},
+	}
+	for _, chunk := range chunks {
+		got, mutated := reqCtx.rewriteModelName([]byte(chunk.in))
+		assert.Equal(t, chunk.want, string(got))
+		assert.Equal(t, chunk.wantMutated, mutated)
+	}
+
+	// Updating the model names refreshes the cached needles.
+	reqCtx.TargetModelName = "model-a"
+	reqCtx.IncomingModelName = "model-b"
+	in := []byte(`{"model":"model-a"}`)
+	got, mutated := reqCtx.rewriteModelName(in)
+	assert.True(t, mutated)
+	assert.Equal(t, `{"model":"model-b"}`, string(got))
+	assert.Equal(t, &in[0], &got[0], "equal-length rewrite should mutate in place")
+}
+
+func TestRewriteModelName_Allocs(t *testing.T) {
+	cases := []struct {
+		name          string
+		body          []byte
+		targetModel   string
+		incomingModel string
+		wantMutated   bool
+	}{
+		{
+			name:          "equal_length",
+			body:          []byte(`data: {"id":"chatcmpl-1","model":"vllm-backend-01","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n"),
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			wantMutated:   true,
+		},
+		{
+			name:          "shorter",
+			body:          []byte(`data: {"id":"chatcmpl-1","model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+			wantMutated:   true,
+		},
+		{
+			name:          "longer",
+			body:          []byte(`data: {"id":"chatcmpl-1","model":"llama-8b","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n"),
+			targetModel:   "llama-8b",
+			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
+			wantMutated:   true,
+		},
+		{
+			name:          "spaced",
+			body:          []byte(`data: {"id": "chatcmpl-1", "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"delta": {"content": "token"}}]}` + "\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+			wantMutated:   true,
+		},
+		{
+			name:          "no_match",
+			body:          []byte("data: [DONE]\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+			wantMutated:   false,
+		},
+		{
+			name:          "same_model",
+			body:          []byte(`data: {"id":"chatcmpl-1","model":"meta-llama/Llama-3.1-8B-Instruct","choices":[]}` + "\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
+			wantMutated:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &RequestContext{
+				TargetModelName:   tc.targetModel,
+				IncomingModelName: tc.incomingModel,
+			}
+			work := make([]byte, len(tc.body))
+			copy(work, tc.body)
+			_, mutated := reqCtx.rewriteModelName(work)
+			require.Equal(t, tc.wantMutated, mutated)
+
+			allocs := testing.AllocsPerRun(100, func() {
+				copy(work, tc.body)
+				_, _ = reqCtx.rewriteModelName(work)
+			})
+			assert.Zero(t, allocs, "steady-state chunk rewrite should not allocate")
+		})
+	}
+
+	t.Run("first_chunk_with_precomputed_needles", func(t *testing.T) {
+		body := []byte(`data: {"id":"chatcmpl-1","model":"llama-8b","choices":[{"delta":{"content":"token"}}]}` + "\n\n")
+		var rewriter modelNameRewriter
+		rewriter.init("llama-8b", "meta-llama/Llama-3.1-8B-Instruct")
+		allocs := testing.AllocsPerRun(100, func() {
+			rewriter.buf = nil
+			_, _ = rewriter.rewrite(body, "llama-8b", "meta-llama/Llama-3.1-8B-Instruct")
+		})
+		assert.LessOrEqual(t, allocs, float64(1), "first differing-length chunk should allocate at most the output buffer")
+	})
+}
+
+type modelRewritingDirector struct {
+	mockDirector
+	incomingModel string
+	targetModel   string
+}
+
+func (d *modelRewritingDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	reqCtx.IncomingModelName = d.incomingModel
+	reqCtx.TargetModelName = d.targetModel
+	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
+}
+
+func TestProcessRewritesModelNameAcrossChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		targetModel   string
+		incomingModel string
+	}{
+		{name: "equal_length", targetModel: "vllm-backend-01", incomingModel: "public-model-01"},
+		{name: "shorter", targetModel: "meta-llama/Llama-3.1-8B-Instruct", incomingModel: "llama-8b"},
+		{name: "longer", targetModel: "llama-8b", incomingModel: "meta-llama/Llama-3.1-8B-Instruct"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunks := []string{
+				`data: {"id":"1","model":"` + tc.targetModel + `","choices":[{"delta":{"content":"hello"}}]}` + "\n\n",
+				`data: {"id":"1","model":"` + tc.targetModel + `","choices":[{"delta":{"content":" world"}}]}` + "\n\n",
+				"data: [DONE]\n\n",
+			}
+			want := `data: {"id":"1","model":"` + tc.incomingModel + `","choices":[{"delta":{"content":"hello"}}]}` + "\n\n" +
+				`data: {"id":"1","model":"` + tc.incomingModel + `","choices":[{"delta":{"content":" world"}}]}` + "\n\n" +
+				"data: [DONE]\n\n"
+
+			srv := &replayProcessServer{
+				ctx: context.Background(),
+				reqs: []*extProcPb.ProcessingRequest{
+					newRequestHeaders(map[string]string{":path": reqcommon.PathChatCompletions}),
+					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
+						Body:        []byte(`{"model":"` + tc.incomingModel + `","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+						EndOfStream: true,
+					}}},
+					{Request: &extProcPb.ProcessingRequest_ResponseHeaders{ResponseHeaders: &extProcPb.HttpHeaders{
+						Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+							{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.MediaTypeEventStream)},
+						}},
+					}}},
+				},
+			}
+			for i, chunk := range chunks {
+				srv.reqs = append(srv.reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{
+					ResponseBody: &extProcPb.HttpBody{Body: []byte(chunk), EndOfStream: i == len(chunks)-1},
+				}})
+			}
+			director := &modelRewritingDirector{
+				mockDirector:  mockDirector{stream: true},
+				incomingModel: tc.incomingModel,
+				targetModel:   tc.targetModel,
+			}
+			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+
+			var forwarded []byte
+			for _, sent := range srv.sentResponses {
+				if body := sent.GetResponseBody(); body != nil {
+					forwarded = append(forwarded, body.GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()...)
+				}
+			}
+			require.Equal(t, want, string(forwarded))
+		})
+	}
+}
+
+func BenchmarkRewriteModelName(b *testing.B) {
+	cases := []struct {
+		name          string
+		body          []byte
+		targetModel   string
+		incomingModel string
+	}{
+		{
+			name:          "equal_length",
+			body:          []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1740002445,"model":"vllm-backend-01","choices":[{"index":0,"delta":{"content":"token"},"logprobs":null,"finish_reason":null}],"usage":null}` + "\n\n"),
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+		},
+		{
+			name:          "shorter",
+			body:          []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1740002445,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"delta":{"content":"token"},"logprobs":null,"finish_reason":null}],"usage":null}` + "\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+		},
+		{
+			name:          "longer",
+			body:          []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1740002445,"model":"llama-8b","choices":[{"index":0,"delta":{"content":"token"},"logprobs":null,"finish_reason":null}],"usage":null}` + "\n\n"),
+			targetModel:   "llama-8b",
+			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
+		},
+		{
+			name:          "spaced",
+			body:          []byte(`data: {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1740002445, "model": "vllm-backend-01", "choices": [{"index": 0, "delta": {"content": "token"}}], "usage": null}` + "\n\n"),
+			targetModel:   "vllm-backend-01",
+			incomingModel: "gpt-4-proxy",
+		},
+		{
+			name:          "no_match",
+			body:          []byte("data: [DONE]\n\n"),
+			targetModel:   "vllm-backend-01",
+			incomingModel: "gpt-4-proxy",
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			reqCtx := &RequestContext{
+				TargetModelName:   tc.targetModel,
+				IncomingModelName: tc.incomingModel,
+			}
+			work := make([]byte, len(tc.body))
+			copy(work, tc.body)
+			_, _ = reqCtx.rewriteModelName(work)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(work, tc.body)
+				_, _ = reqCtx.rewriteModelName(work)
+			}
 		})
 	}
 }
