@@ -68,13 +68,17 @@ const (
 	readyNotReported = -1.0
 )
 
-// A band's wait counts the requests dispatched and those whose TTL expired in
-// the queue: an expired request waited its whole TTL, so a band where most
-// expire and a few dispatch fast still shows a long wait. Only a dispatch is
-// progress. Fast rejections would hide a saturated band, so they do not count.
+// A band's wait counts the requests dispatched and those that left the queue
+// without a dispatch after waiting: their TTL expired, or the client gave up
+// first (a long TTL). A band where most leave that way and a few dispatch fast
+// still shows a long wait. Only a dispatch is progress. Fast rejections would
+// hide a saturated band, so they do not count.
 var (
 	dispatchedOutcome = types.QueueOutcomeDispatched.String()
-	expiredOutcome    = types.QueueOutcomeEvictedTTL.String()
+	waitedOutcomes    = map[string]bool{
+		types.QueueOutcomeEvictedTTL.String():              true,
+		types.QueueOutcomeEvictedContextCancelled.String(): true,
+	}
 )
 
 type multiClusterMetricsExtractorParams struct {
@@ -266,7 +270,7 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 			continue
 		}
 		outcome, labeled := labelOf(metric, "outcome")
-		if labeled && outcome != dispatchedOutcome && outcome != expiredOutcome {
+		if labeled && outcome != dispatchedOutcome && !waitedOutcomes[outcome] {
 			continue
 		}
 		key := seriesKey(metric)
@@ -284,7 +288,7 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 		g := growth[p]
 		g.sum += d.sum
 		g.count += d.count
-		if outcome != expiredOutcome {
+		if !waitedOutcomes[outcome] {
 			g.dispatched += d.count
 		}
 		growth[p] = g
