@@ -219,8 +219,10 @@ discovery (backwards compatible).
 
 The `grpc-discovery` plugin subscribes to an external server implementing
 `WatchEndpoints` in [the discovery API](../apix/discovery/v1alpha1/discovery.proto).
-Run the server on a loopback IP in the EPP's network namespace. The connection
-uses plaintext gRPC. Add this configuration and start the EPP with
+For a Kubernetes Service, set `address` to its DNS name and port and mount the
+server's PEM CA bundle at `caCertPath`. The client verifies the certificate
+against the host in `address`. Plaintext is available only for a literal loopback
+IP with `caCertPath` omitted. Add this configuration and start the EPP with
 `--allow-experimental-plugins`:
 
 ```yaml
@@ -228,7 +230,8 @@ plugins:
   - name: pool-endpoints
     type: grpc-discovery
     parameters:
-      address: 127.0.0.1:19090
+      address: discovery.demo.svc:19090
+      caCertPath: /etc/discovery/ca.crt
       namespace: demo
       poolName: example
 dataLayer:
