@@ -55,6 +55,8 @@ func TestLLMDAttributeCompatibility(t *testing.T) {
 		{LLMDEPPFilterStickyEndpoints(intValue), attribute.Key("llm_d.epp.filter.sticky_endpoints").Int(-7)},
 		{LLMDEPPFilterAffinityThreshold(floatValue), attribute.Key("llm_d.epp.filter.affinity_threshold").Float64(1.25)},
 		{LLMDEPPFilterTTFTPenaltyMs(floatValue), attribute.Key("llm_d.epp.filter.ttft_penalty_ms").Float64(1.25)},
+		{LLMDEPPFilterStickyTTFTMs(floatValue), attribute.Key("llm_d.epp.filter.sticky_ttft_ms").Float64(1.25)},
+		{LLMDEPPFilterNonStickyTTFTMs(floatValue), attribute.Key("llm_d.epp.filter.non_sticky_ttft_ms").Float64(1.25)},
 		{LLMDEPPScorerCount(intValue), attribute.Key("llm_d.epp.scorer.count").Int(-7)},
 		{LLMDEPPScoringCandidateEndpoints(intValue), attribute.Key("llm_d.epp.scoring.candidate_endpoints").Int(-7)},
 		{LLMDEPPPickerCandidateEndpoints(intValue), attribute.Key("llm_d.epp.picker.candidate_endpoints").Int(-7)},

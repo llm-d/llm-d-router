@@ -93,6 +93,18 @@ func TestLLMDSemanticConventions(t *testing.T) {
 			wantType: attribute.FLOAT64,
 		},
 		{
+			name:     "LLMDEPPFilterStickyTTFTMs",
+			got:      LLMDEPPFilterStickyTTFTMs(500),
+			wantKey:  "llm_d.epp.filter.sticky_ttft_ms",
+			wantType: attribute.FLOAT64,
+		},
+		{
+			name:     "LLMDEPPFilterNonStickyTTFTMs",
+			got:      LLMDEPPFilterNonStickyTTFTMs(50),
+			wantKey:  "llm_d.epp.filter.non_sticky_ttft_ms",
+			wantType: attribute.FLOAT64,
+		},
+		{
 			name:     "LLMDEPPScorerCount",
 			got:      LLMDEPPScorerCount(4),
 			wantKey:  "llm_d.epp.scorer.count",

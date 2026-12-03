@@ -317,7 +317,11 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 			return endpoints
 		}
 		penalty := bestStickyTTFT - bestNonStickyTTFT
-		span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+		span.SetAttributes(
+			semconv.LLMDEPPFilterStickyTTFTMs(bestStickyTTFT),
+			semconv.LLMDEPPFilterNonStickyTTFTMs(bestNonStickyTTFT),
+			semconv.LLMDEPPFilterTTFTPenaltyMs(penalty),
+		)
 		if penalty > p.config.MaxTTFTPenaltyMs {
 			logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
 				"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,

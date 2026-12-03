@@ -129,12 +129,24 @@ groups:
         stability: development
         annotations:
           go.name: LLMDEPPFilterFilteredEndpoints
+      - id: llm_d.epp.filter.non_sticky_ttft_ms
+        type: double
+        brief: "The lowest estimated TTFT among the endpoints below the affinity threshold, in milliseconds."
+        stability: development
+        annotations:
+          go.name: LLMDEPPFilterNonStickyTTFTMs
       - id: llm_d.epp.filter.sticky_endpoints
         type: int
         brief: "The number of endpoints meeting the affinity threshold."
         stability: development
         annotations:
           go.name: LLMDEPPFilterStickyEndpoints
+      - id: llm_d.epp.filter.sticky_ttft_ms
+        type: double
+        brief: "The lowest estimated TTFT among the endpoints meeting the affinity threshold, in milliseconds."
+        stability: development
+        annotations:
+          go.name: LLMDEPPFilterStickyTTFTMs
       - id: llm_d.epp.filter.ttft_penalty_ms
         type: double
         brief: "The TTFT penalty the load gate measured, in milliseconds."
