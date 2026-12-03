@@ -103,7 +103,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ steps.go-cache.outputs.build }}
-          key: gobuild-codeql-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
+          key: gobuild-codeql-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ hashFiles('**/*.go', '!**/*_test.go', 'go.mod', 'go.sum') }}
           restore-keys: |
             gobuild-codeql-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-
 
