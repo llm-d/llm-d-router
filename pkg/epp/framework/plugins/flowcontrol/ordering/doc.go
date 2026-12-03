@@ -58,8 +58,8 @@ limitations under the License.
 //     Requests without a valid header are scheduled after SLO-bound requests.
 //     This maximizes the number of requests served before the deadlines computed on the defined SLO expire.
 //
-//   - WSPT ("Weighted Shortest Processing Time") ("wspt-ordering-policy"): Orders requests by their byte size
-//     (smallest first), using FCFS as a tie-breaker. An optional maxDelaySeconds limits overtaking to requests that
-//     arrived within that many seconds after the request.
-//     This minimizes the average time requests wait in the queue.
+//   - SJF ("Shortest Job First") ("sjf-ordering-policy"): Orders requests by enqueue time plus a delay proportional
+//     to their byte size, using FCFS as a tie-breaker. maxDelaySeconds (default 2) limits overtaking to requests
+//     that arrived within that many seconds after the request.
+//     This favors short requests, which lowers average queue wait when byte size tracks service time.
 package ordering

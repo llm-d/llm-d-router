@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package wspt
+package sjf
 
 import (
 	"encoding/json"
@@ -31,16 +31,18 @@ import (
 
 var testFlowKey = flowcontrol.FlowKey{ID: "test-flow", Priority: 0}
 
-func TestWSPTPolicy_Name(t *testing.T) {
+func TestSJFPolicy_Name(t *testing.T) {
 	t.Parallel()
-	policy := newWSPTPolicy()
-	assert.Equal(t, WSPTOrderingPolicyType, policy.Name())
-	assert.Equal(t, "custom", newWSPTPolicy().withName("custom").Name())
+	policy := newSJFPolicy()
+	assert.Equal(t, SJFOrderingPolicyType, policy.Name())
+	assert.Equal(t, "custom", newSJFPolicy().withName("custom").Name())
 }
 
-func TestWSPT_Less(t *testing.T) {
+func TestSJF_Less(t *testing.T) {
 	t.Parallel()
-	policy := newWSPTPolicy()
+	// The delay far exceeds the arrival gaps below, so requests under referenceBytes are ordered by size.
+	policy := newSJFPolicy()
+	policy.cfg = Config{MaxDelaySeconds: 3600, ReferenceBytes: 10_000}
 
 	now := time.Now()
 
@@ -56,7 +58,7 @@ func TestWSPT_Less(t *testing.T) {
 	sameSizeLate := mocks.NewMockQueueItemAccessor(500, "sameSizeLate", testFlowKey)
 	sameSizeLate.EnqueueTimeV = now.Add(time.Second)
 
-	noRequest := noRequestItem{&mocks.MockQueueItemAccessor{EnqueueTimeV: now.Add(-time.Hour)}}
+	noRequest := noRequestItem{&mocks.MockQueueItemAccessor{EnqueueTimeV: now.Add(time.Second)}}
 
 	testCases := []struct {
 		name     string
@@ -71,8 +73,8 @@ func TestWSPT_Less(t *testing.T) {
 		{"same size: later arrival second", sameSizeLate, sameSizeEarly, false},
 		{"identical item is not less than itself", sameSizeEarly, sameSizeEarly, false},
 
-		{"item with request before item without one", large, noRequest, true},
-		{"item without request after item with one", noRequest, large, false},
+		{"item without request gets the full delay", large, noRequest, true},
+		{"item without request after a full-delay item that arrived earlier", noRequest, large, false},
 
 		{"a is nil -> b wins", nil, small, false},
 		{"b is nil -> a wins", small, nil, true},
@@ -87,7 +89,7 @@ func TestWSPT_Less(t *testing.T) {
 	}
 }
 
-func TestWSPTOrderingPolicyFactory(t *testing.T) {
+func TestSJFOrderingPolicyFactory(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
@@ -96,13 +98,21 @@ func TestWSPTOrderingPolicyFactory(t *testing.T) {
 		want    Config
 		wantErr string
 	}{
-		{name: "no parameters is unbounded", want: Config{}},
-		{name: "bounded", params: `{"maxDelaySeconds": 2, "referenceBytes": 65536}`,
+		{name: "valid", params: `{"maxDelaySeconds": 2, "referenceBytes": 65536}`,
 			want: Config{MaxDelaySeconds: 2, ReferenceBytes: 65536}},
+		{name: "no parameters uses defaults", want: Config{MaxDelaySeconds: 2, ReferenceBytes: 65536}},
+		{name: "maxDelaySeconds alone defaults referenceBytes", params: `{"maxDelaySeconds": 5}`,
+			want: Config{MaxDelaySeconds: 5, ReferenceBytes: 65536}},
+		{name: "referenceBytes alone defaults maxDelaySeconds", params: `{"referenceBytes": 10}`,
+			want: Config{MaxDelaySeconds: 2, ReferenceBytes: 10}},
+		{name: "zero maxDelaySeconds", params: `{"maxDelaySeconds": 0, "referenceBytes": 10}`,
+			wantErr: "maxDelaySeconds must be > 0"},
 		{name: "negative maxDelaySeconds", params: `{"maxDelaySeconds": -1, "referenceBytes": 10}`,
-			wantErr: "maxDelaySeconds must be >= 0"},
-		{name: "maxDelaySeconds without referenceBytes", params: `{"maxDelaySeconds": 2}`,
-			wantErr: "referenceBytes must be > 0 when maxDelaySeconds is set"},
+			wantErr: "maxDelaySeconds must be > 0"},
+		{name: "zero referenceBytes", params: `{"maxDelaySeconds": 2, "referenceBytes": 0}`,
+			wantErr: "referenceBytes must be > 0"},
+		{name: "maxDelaySeconds overflows time.Duration", params: `{"maxDelaySeconds": 1e10, "referenceBytes": 10}`,
+			wantErr: "maxDelaySeconds is too large"},
 		{name: "malformed", params: `{"maxDelaySeconds": "2s"}`, wantErr: "invalid config"},
 	}
 
@@ -113,21 +123,21 @@ func TestWSPTOrderingPolicyFactory(t *testing.T) {
 			if tc.params != "" {
 				decoder = json.NewDecoder(strings.NewReader(tc.params))
 			}
-			p, err := WSPTOrderingPolicyFactory("wspt", decoder, nil)
+			p, err := SJFOrderingPolicyFactory("sjf", decoder, nil)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, p.(*WSPTPolicy).cfg)
+			assert.Equal(t, tc.want, p.(*SJFPolicy).cfg)
 		})
 	}
 }
 
-func TestWSPT_Less_MaxDelay(t *testing.T) {
+func TestSJF_Less_MaxDelay(t *testing.T) {
 	t.Parallel()
 	// A request at referenceBytes or larger is delayed by the full 2s; smaller ones proportionally.
-	policy := newWSPTPolicy()
+	policy := newSJFPolicy()
 	policy.cfg = Config{MaxDelaySeconds: 2, ReferenceBytes: 1000}
 
 	now := time.Now()

@@ -51,8 +51,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/sjf"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/slodeadline"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/wspt"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
@@ -282,16 +282,17 @@ func TestDispatchOrderingSLODeadline(t *testing.T) {
 }
 
 // ============================================================================
-// Dispatch Ordering Tests (WSPT)
+// Dispatch Ordering Tests (SJF)
 // ============================================================================
 
-// TestDispatchOrderingWSPT verifies that the WSPT ordering policy, built from its config parameters,
+// TestDispatchOrderingSJF verifies that the SJF ordering policy, built from its config parameters,
 // orders a saturated flow's queue through the real controller, registry, and heap queue.
-func TestDispatchOrderingWSPT(t *testing.T) {
+func TestDispatchOrderingSJF(t *testing.T) {
 	t.Parallel()
 
 	type reqSpec struct {
 		id       string
+		flowID   string
 		byteSize uint64
 		gapAfter time.Duration // wait after enqueueing, before the next request
 	}
@@ -303,11 +304,12 @@ func TestDispatchOrderingWSPT(t *testing.T) {
 		want   []string
 	}{
 		{
-			name: "smallest first without parameters",
+			name:   "smallest first when the delay exceeds the arrival gaps",
+			params: `{"maxDelaySeconds": 60, "referenceBytes": 10000}`,
 			specs: []reqSpec{
-				{"10KB", 10_000, 5 * time.Millisecond},
-				{"100B", 100, 5 * time.Millisecond},
-				{"1KB", 1_000, 0},
+				{"10KB", "flow-a", 10_000, 5 * time.Millisecond},
+				{"100B", "flow-a", 100, 5 * time.Millisecond},
+				{"1KB", "flow-a", 1_000, 0},
 			},
 			want: []string{"100B", "1KB", "10KB"},
 		},
@@ -315,8 +317,8 @@ func TestDispatchOrderingWSPT(t *testing.T) {
 			name:   "small request passes a large one that waited less than its delay",
 			params: `{"maxDelaySeconds": 0.2, "referenceBytes": 10000}`,
 			specs: []reqSpec{
-				{"10KB", 10_000, 5 * time.Millisecond}, // delayed by 200ms
-				{"100B", 100, 0},                       // delayed by 2ms
+				{"10KB", "flow-a", 10_000, 5 * time.Millisecond}, // delayed by 200ms
+				{"100B", "flow-a", 100, 0},                       // delayed by 2ms
 			},
 			want: []string{"100B", "10KB"},
 		},
@@ -324,10 +326,32 @@ func TestDispatchOrderingWSPT(t *testing.T) {
 			name:   "large request that waited past its delay is not passed",
 			params: `{"maxDelaySeconds": 0.2, "referenceBytes": 10000}`,
 			specs: []reqSpec{
-				{"10KB", 10_000, 300 * time.Millisecond},
-				{"100B", 100, 0},
+				{"10KB", "flow-a", 10_000, 300 * time.Millisecond},
+				{"100B", "flow-a", 100, 0},
 			},
 			want: []string{"10KB", "100B"},
+		},
+		{
+			// The harness defaults to global-strict fairness, which compares flow heads with Less.
+			name:   "global-strict orders by size across flows in the band",
+			params: `{"maxDelaySeconds": 60, "referenceBytes": 10000}`,
+			specs: []reqSpec{
+				{"a-10KB", "tenant-a", 10_000, 5 * time.Millisecond},
+				{"b-100B-1", "tenant-b", 100, 5 * time.Millisecond},
+				{"b-100B-2", "tenant-b", 100, 5 * time.Millisecond},
+				{"b-100B-3", "tenant-b", 100, 0},
+			},
+			want: []string{"b-100B-1", "b-100B-2", "b-100B-3", "a-10KB"},
+		},
+		{
+			name:   "maxDelaySeconds bounds passing across flows in the band",
+			params: `{"maxDelaySeconds": 0.2, "referenceBytes": 10000}`,
+			specs: []reqSpec{
+				{"a-10KB", "tenant-a", 10_000, 300 * time.Millisecond},
+				{"b-100B-1", "tenant-b", 100, 5 * time.Millisecond},
+				{"b-100B-2", "tenant-b", 100, 0},
+			},
+			want: []string{"a-10KB", "b-100B-1", "b-100B-2"},
 		},
 	}
 
@@ -335,22 +359,19 @@ func TestDispatchOrderingWSPT(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var params *json.Decoder
-			if tc.params != "" {
-				params = json.NewDecoder(strings.NewReader(tc.params))
-			}
-			wsptPlugin, err := wspt.WSPTOrderingPolicyFactory("wspt", params, testutils.NewTestHandle(t.Context()))
+			params := json.NewDecoder(strings.NewReader(tc.params))
+			sjfPlugin, err := sjf.SJFOrderingPolicyFactory("sjf", params, testutils.NewTestHandle(t.Context()))
 			require.NoError(t, err)
 
 			detector := newBlockedDetector()
 			h := newHarness(t, harnessOpts{
-				ordering: wsptPlugin.(flowcontrol.OrderingPolicy),
+				ordering: sjfPlugin.(flowcontrol.OrderingPolicy),
 				detector: detector,
 			})
 
-			key := flowcontrol.FlowKey{ID: "flow-a", Priority: 0}
 			results := make(chan dispatchResult, len(tc.specs))
 			for i, s := range tc.specs {
+				key := flowcontrol.FlowKey{ID: s.flowID, Priority: 0}
 				go func() {
 					req := &testRequest{id: s.id, key: key, byteSize: s.byteSize, ttl: 5 * time.Minute}
 					outcome, err := h.fc.EnqueueAndWait(h.ctx, req)
