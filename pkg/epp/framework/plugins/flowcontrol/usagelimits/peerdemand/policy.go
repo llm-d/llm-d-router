@@ -161,19 +161,20 @@ func (p *Policy) ComputeLimit(ctx context.Context, saturation float64, prioritie
 	now := int64(p.clock.Since(p.start))
 	held := int(p.heldPriority.Load())
 	holding := now < p.heldUntil.Load()
-	for i := 0; i < len(priorities)-1; i++ {
-		queued, ok := peers.QueuedRequests(priorities[i])
+	for i, priority := range priorities {
+		// Every band is read, so a view that aged out applies no hold even when no band can gate another.
+		queued, ok := peers.QueuedRequests(priority)
 		if !ok {
 			return
 		}
-		if queued == 0 {
+		if queued == 0 || i == len(priorities)-1 {
 			continue
 		}
-		if holding && held > priorities[i] {
+		if holding && held > priority {
 			// The hold of a higher band outlasts that band's queue, so it still gates this one.
 			break
 		}
-		p.heldPriority.Store(int64(priorities[i]))
+		p.heldPriority.Store(int64(priority))
 		p.heldUntil.Store(now + int64(p.delay(peers)))
 		gateBelow(ceilings, i)
 		return

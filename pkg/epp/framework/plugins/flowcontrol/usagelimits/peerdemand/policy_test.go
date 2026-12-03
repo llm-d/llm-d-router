@@ -206,6 +206,20 @@ func TestComputeLimitHoldOutlivesItsBand(t *testing.T) {
 	assert.Equal(t, []float64{0, 0, 0}, ceilings, "the bands below a held band stay gated after it leaves the registry")
 }
 
+func TestComputeLimitDropsTheHoldWhenTheViewAgesOut(t *testing.T) {
+	t.Parallel()
+	peers := &fakePeers{queued: map[int]uint64{80: 1}, interval: 20 * time.Millisecond}
+	p := New("", nil)
+	p.releaseDelay = ptr(250 * time.Millisecond)
+	p.SetPeerDemand(peers)
+	require.Equal(t, []float64{1, 0, 0, 0}, compute(p))
+
+	peers.stale = true
+	ceilings := []float64{1}
+	p.ComputeLimit(context.Background(), 0.5, []int{60}, ceilings)
+	assert.Equal(t, []float64{1}, ceilings, "a single remaining band is not gated on a view that aged out")
+}
+
 // steppedWallClock reports a wall clock that stepped back an hour while elapsed time kept advancing.
 type steppedWallClock struct {
 	start   time.Time

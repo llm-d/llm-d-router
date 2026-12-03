@@ -136,6 +136,19 @@ func TestPeerDemand_RefreshedByEachPublishCycle(t *testing.T) {
 	assert.Equal(t, uint64(5), queued)
 }
 
+func TestPeerDemand_NotRefreshedByAFailedPublish(t *testing.T) {
+	t.Parallel()
+	p, syncer, _ := newPeerTestPublisher(t)
+	syncer.peer["100"] = &bandDemand{Requests: 5}
+	syncer.fakeDemandSyncer.mu.Lock()
+	syncer.setErr = errors.New("unavailable")
+	syncer.fakeDemandSyncer.mu.Unlock()
+
+	p.publishAll(context.Background())
+	_, ok := p.PeerDemand().QueuedRequests(100)
+	assert.False(t, ok, "a syncer whose writes fail may answer reads from a cache that no longer follows the peers")
+}
+
 func TestPeerDemand_SaturatesQueuedPlusDispatching(t *testing.T) {
 	t.Parallel()
 	p, syncer, _ := newPeerTestPublisher(t)

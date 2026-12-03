@@ -33,8 +33,8 @@ import (
 const peerDemandMaxAgeIntervals = 5
 
 // peerDemandView caches the requests queued per priority band on peer replicas, counting the ones dispatched and
-// not yet on an endpoint as queued. The publisher refreshes it after each publish, so the dispatch cycle reads it
-// without calling the syncer.
+// not yet on an endpoint as queued. The publisher refreshes it after each complete publish, so the dispatch cycle
+// reads it without calling the syncer.
 type peerDemandView struct {
 	syncer fwkdl.CrossReplicaSyncer
 	// spec is the band demand spec with a zero local value, so Get returns the peer aggregate alone.

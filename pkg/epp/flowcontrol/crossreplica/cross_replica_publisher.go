@@ -44,7 +44,7 @@ type crossReplicaSource struct {
 	// ids lists the IDs to publish in the current cycle.
 	// For a priority band demand source, this is the list of priority values.
 	ids func() []string
-	// afterPublish, when set, runs after each cycle's publish of the source, bounded by the publish timeout.
+	// afterPublish, when set, runs after each cycle that published the whole source, bounded by the publish timeout.
 	afterPublish func(ctx context.Context) error
 }
 
@@ -139,8 +139,7 @@ func (p *Publisher) Run(ctx context.Context) {
 func (p *Publisher) publishAll(ctx context.Context) {
 	logger := log.FromContext(ctx)
 	for _, src := range p.sources {
-		p.publish(ctx, logger, src)
-		if src.afterPublish == nil {
+		if !p.publish(ctx, logger, src) || src.afterPublish == nil {
 			continue
 		}
 		readCtx, cancel := context.WithTimeout(ctx, p.publishTimeout)
@@ -154,10 +153,12 @@ func (p *Publisher) publishAll(ctx context.Context) {
 	}
 }
 
-func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossReplicaSource) {
+// publish writes every ID of the source and reports whether all of them were written. A syncer can answer reads
+// from a local cache while its writes fail, so a failed cycle is no evidence that what it reads is current.
+func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossReplicaSource) bool {
 	ids := src.ids()
 	if len(ids) == 0 {
-		return
+		return true
 	}
 	var errored, timedOut int
 	fail := func(err error, deadlineExpired bool, id string) {
@@ -185,10 +186,11 @@ func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossR
 	}
 	// A cycle cut short by shutdown says nothing about the syncer.
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	metrics.RecordCrossReplicaCycleOutcome(string(src.spec.StateKey),
 		len(ids)-errored-timedOut, errored, timedOut, p.clock.Now())
+	return errored+timedOut == 0
 }
 
 func (p *Publisher) logFailure(logger logr.Logger, err error, key fwkdl.StateKey, id string) {

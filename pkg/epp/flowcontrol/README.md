@@ -182,8 +182,10 @@ reference the same syncer instance. If `syncerPluginRef` is unset, nothing is pu
 
 Any `CrossReplicaSyncer` works. The publisher calls `Set`, or `SetBatch` when the syncer
 implements it, and never deletes: a band the registry removes is idle, so its last published value
-is zero and expires after the syncer's state TTL. After each publish it calls `Get` once per band to
-read the peers' demand. `publishTimeout` bounds one band write, or one
+is zero and expires after the syncer's state TTL. After each publish that wrote every band it calls
+`Get` once per band to read the peers' demand. A cycle with a failed write reads nothing, since a
+syncer can answer `Get` from a local cache while its store is unreachable, and the peer view ages
+out after five sync intervals without a read. `publishTimeout` bounds one band write, or one
 batch chunk when the syncer batches; each syncer's README describes how it applies the timeout.
 Every priority band is published on each cycle, including idle bands. Values are shared under the
 state key `flowcontrol-priorityband-demand:<namespace>/<name>`, where `<name>` is the InferencePool,
