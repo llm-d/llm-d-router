@@ -92,6 +92,14 @@ type Scorer interface {
 // token-load-scorer and active-request-scorer implement this;
 // latency-observation-scorer also reads in-flight load but deliberately
 // does not (its scoring cost is not justified under the pick mutex).
+//
+// Scope of the guarantee: the one-at-a-time placement holds within a
+// single EPP replica, where the pick mutex enforces it. Across replicas
+// there is no shared mutex; each replica sees the others' reservations
+// only through the cross-replica syncer, so cross-replica placement is
+// only as fresh as the syncer interval. A burst split across replicas
+// can therefore still converge on the same endpoint for one sync
+// interval.
 type PickTimeScorer interface {
 	Scorer
 	// ScoreAtPick reports whether the scorer runs at pick time.
