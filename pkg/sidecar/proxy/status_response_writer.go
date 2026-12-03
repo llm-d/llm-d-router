@@ -135,6 +135,10 @@ func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.Respo
 		header := w.Header()
 		header.Del(routing.FailedStageHeader)
 		header.Set(routing.FailedStageHeader, summary.failedStageMarker())
+		header.Del(routing.PDExecutionHeader)
+		if summary.pdHandoff.Load() {
+			header.Set(routing.PDExecutionHeader, routing.PDExecutionConfirmed)
+		}
 	}
 	return httpsnoop.Wrap(w, httpsnoop.Hooks{
 		WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {

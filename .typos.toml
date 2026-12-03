@@ -1,3 +1,7 @@
+[default]
+# Route identifier for AMD Prefill and NVIDIA Decode.
+extend-ignore-re = ['\bap-nd\b']
+
 [default.extend-words]
 k8s = "k8s"
 KServe = "KServe"
