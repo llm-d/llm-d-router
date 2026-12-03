@@ -105,12 +105,14 @@ func TestSJFOrderingPolicyFactory(t *testing.T) {
 			want: Config{MaxDelaySeconds: 5, ReferenceBytes: 65536}},
 		{name: "referenceBytes alone defaults maxDelaySeconds", params: `{"referenceBytes": 10}`,
 			want: Config{MaxDelaySeconds: 2, ReferenceBytes: 10}},
-		{name: "zero maxDelaySeconds", params: `{"maxDelaySeconds": 0, "referenceBytes": 10}`,
-			wantErr: "maxDelaySeconds must be > 0"},
+		{name: "zero maxDelaySeconds is FCFS", params: `{"maxDelaySeconds": 0}`,
+			want: Config{MaxDelaySeconds: 0, ReferenceBytes: 65536}},
 		{name: "negative maxDelaySeconds", params: `{"maxDelaySeconds": -1, "referenceBytes": 10}`,
-			wantErr: "maxDelaySeconds must be > 0"},
+			wantErr: "maxDelaySeconds must be >= 0"},
 		{name: "zero referenceBytes", params: `{"maxDelaySeconds": 2, "referenceBytes": 0}`,
 			wantErr: "referenceBytes must be > 0"},
+		{name: "negative referenceBytes", params: `{"maxDelaySeconds": 2, "referenceBytes": -1}`,
+			wantErr: "invalid config"},
 		{name: "maxDelaySeconds overflows time.Duration", params: `{"maxDelaySeconds": 1e10, "referenceBytes": 10}`,
 			wantErr: "maxDelaySeconds is too large"},
 		{name: "malformed", params: `{"maxDelaySeconds": "2s"}`, wantErr: "invalid config"},
@@ -173,6 +175,21 @@ func TestSJF_Less_MaxDelay(t *testing.T) {
 			assert.Equal(t, tc.expected, policy.Less(tc.a, tc.b))
 		})
 	}
+}
+
+func TestSJF_Less_ZeroMaxDelayIsFCFS(t *testing.T) {
+	t.Parallel()
+	policy := newSJFPolicy()
+	policy.cfg = Config{MaxDelaySeconds: 0, ReferenceBytes: 1000}
+
+	now := time.Now()
+	large := mocks.NewMockQueueItemAccessor(10_000, "large", testFlowKey)
+	large.EnqueueTimeV = now
+	small := mocks.NewMockQueueItemAccessor(100, "small", testFlowKey)
+	small.EnqueueTimeV = now.Add(time.Millisecond)
+
+	assert.True(t, policy.Less(large, small), "earlier large request should dispatch first")
+	assert.False(t, policy.Less(small, large), "later small request should not pass an earlier large one")
 }
 
 // noRequestItem is a queue item whose OriginalRequest is nil, which the shared mock never returns.

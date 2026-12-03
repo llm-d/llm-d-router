@@ -25,7 +25,7 @@ A request's cost is its body size (`ByteSize`). Each request is ordered as if it
 
 ### Tuning
 
-The size weight is `maxDelaySeconds / referenceBytes` seconds per byte. As it approaches zero, the order approaches FCFS. When the delays are much longer than the gaps between arrivals, requests below `referenceBytes` are ordered by size. To approach pure size order, set `referenceBytes` at or above the largest expected request and `maxDelaySeconds` well above typical queue wait; the bound on how long a request can be passed grows with `maxDelaySeconds`.
+The size weight is `maxDelaySeconds / referenceBytes` seconds per byte. With `maxDelaySeconds: 0`, every delay is zero and the order is FCFS. When the delays are much longer than the gaps between arrivals, requests below `referenceBytes` are ordered by size. To approach pure size order, set `referenceBytes` at or above the largest expected request and `maxDelaySeconds` well above typical queue wait; the bound on how long a request can be passed grows with `maxDelaySeconds`.
 
 ## Inputs consumed
 
@@ -52,7 +52,7 @@ When several tenants share a band, pair this policy with `round-robin-fairness-p
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `maxDelaySeconds` | float | `2` | Only requests that arrived within this many seconds after a request can be dispatched ahead of it. Must be greater than 0 and below about 9.2e9, the largest duration `time.Duration` can hold. |
+| `maxDelaySeconds` | float | `2` | Only requests that arrived within this many seconds after a request can be dispatched ahead of it. `0` orders FCFS. Must be non-negative and below about 9.2e9, the largest duration `time.Duration` can hold. |
 | `referenceBytes` | integer | `65536` | Request size that receives the full `maxDelaySeconds`. Must be greater than 0. |
 
 ```yaml

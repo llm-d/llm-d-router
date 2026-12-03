@@ -41,7 +41,7 @@ const SJFOrderingPolicyType = "sjf-ordering-policy"
 type Config struct {
 	// MaxDelaySeconds bounds which requests can be dispatched ahead of a request: only those that
 	// arrived no more than MaxDelaySeconds after it. A request is ordered as if it arrived
-	// MaxDelaySeconds*min(size/ReferenceBytes, 1) later. Defaults to 2.
+	// MaxDelaySeconds*min(size/ReferenceBytes, 1) later. Zero orders FCFS. Defaults to 2.
 	MaxDelaySeconds float64 `json:"maxDelaySeconds,omitempty"`
 
 	// ReferenceBytes is the request size that receives the full MaxDelaySeconds. Defaults to 65536.
@@ -57,8 +57,8 @@ func defaultConfig() Config {
 
 func (c Config) validate() error {
 	switch {
-	case c.MaxDelaySeconds <= 0:
-		return fmt.Errorf("maxDelaySeconds must be > 0, got %v", c.MaxDelaySeconds)
+	case c.MaxDelaySeconds < 0:
+		return fmt.Errorf("maxDelaySeconds must be >= 0, got %v", c.MaxDelaySeconds)
 	case c.MaxDelaySeconds >= math.MaxInt64/float64(time.Second):
 		return fmt.Errorf("maxDelaySeconds is too large, got %v", c.MaxDelaySeconds)
 	case c.ReferenceBytes == 0:
