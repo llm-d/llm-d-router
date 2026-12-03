@@ -663,15 +663,12 @@ func partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, decode, interleave
 		if ep == nil {
 			continue
 		}
-		meta := ep.GetMetadata()
-		if meta == nil || meta.Labels == nil {
-			decode = append(decode, ep)
-			continue
+		role, ok := "", false
+		if meta := ep.GetMetadata(); meta != nil {
+			role, ok = meta.Labels[bylabel.RoleLabel]
 		}
-		role, ok := meta.Labels[bylabel.RoleLabel]
 		if !ok {
-			decode = append(decode, ep)
-			continue
+			role = bylabel.RoleDecode
 		}
 		switch role {
 		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
