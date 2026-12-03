@@ -1929,7 +1929,11 @@ func TestInFlightLoadProducer_CompletionRate_NotObserved(t *testing.T) {
 	}
 	require.NoError(t, producer.PreRequest(ctx, req, res))
 	req.SchedulingResult = res
-	require.Equal(t, int64(1), producer.GetRequests(decodeID))
+	for _, id := range []string{prefillID, decodeID} {
+		require.Equal(t, int64(1), producer.GetRequests(id))
+		require.Positive(t, producer.GetTokens(id))
+		require.Equal(t, int64(1), producer.pendingTracker.get(id))
+	}
 
 	producer.ResponseBody(ctx, req, &fwkrh.Response{
 		StartOfStream:    true,
@@ -1939,8 +1943,11 @@ func TestInFlightLoadProducer_CompletionRate_NotObserved(t *testing.T) {
 
 	require.Zero(t, producer.completionTracker.rate(prefillID, time.Now()), "an unobserved request is not a prefill completion")
 	require.Zero(t, producer.completionTracker.rate(decodeID, time.Now()), "an unobserved request is not a completion")
-	require.Zero(t, producer.GetRequests(prefillID), "an unobserved request still releases its in-flight load")
-	require.Zero(t, producer.GetRequests(decodeID), "an unobserved request still releases its in-flight load")
+	for _, id := range []string{prefillID, decodeID} {
+		require.Zero(t, producer.GetRequests(id), "an unobserved request still releases its in-flight requests")
+		require.Zero(t, producer.GetTokens(id), "an unobserved request still releases its in-flight tokens")
+		require.Zero(t, producer.pendingTracker.get(id), "an unobserved request still releases its pending count")
+	}
 }
 
 // TestInFlightLoadProducer_CompletionRate_PDAbortedBeforeFirstChunk verifies that a
