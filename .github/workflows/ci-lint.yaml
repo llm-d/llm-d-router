@@ -93,10 +93,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
-
-      - name: Verify go.mod and go.sum are tidy
-        run: go mod tidy -diff
+          cache: false
 
       - name: Create Go cache dirs
         id: go-cache
@@ -113,6 +110,11 @@ jobs:
           key: gomod-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
             gomod-${{ runner.os }}-
+
+      - name: Verify go.mod and go.sum are tidy
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: go mod tidy -diff
 
       - name: Restore Go build cache
         id: go-build-cache
@@ -149,9 +151,10 @@ jobs:
         run: make lint
 
       - name: Run govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.3.0
-          govulncheck ./...
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make vulncheck
 
       # A lint or govulncheck failure would otherwise skip gosec, leaving the
       # SARIF upload below with no file for that commit. Gated on the build
