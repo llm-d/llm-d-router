@@ -44,21 +44,21 @@ const (
 	publisherIDSize                 = 16
 )
 
-// ReplayTimers configures the durations governing ZMQ replay attempts and cooldown.
+// replayTimers configures the durations governing ZMQ replay attempts and cooldown.
 // Zero or negative fields fall back to the package defaults.
-type ReplayTimers struct {
+type replayTimers struct {
 	// Timeout bounds one replay request across all of its attempts.
 	Timeout time.Duration
 	// AttemptIdleTimeout ends a replay attempt when no message arrives for this long.
 	AttemptIdleTimeout time.Duration
 	// RetryBackoff is the wait between attempts of an interrupted replay.
 	RetryBackoff time.Duration
-	// Cooldown is the minimum interval after a failed replay before the next replay, and between
-	// endpoint resyncs.
+	// Cooldown is the minimum interval after a failed replay or snapshot before the next
+	// attempt, and between endpoint resyncs.
 	Cooldown time.Duration
 }
 
-func (t ReplayTimers) withDefaults() ReplayTimers {
+func (t replayTimers) withDefaults() replayTimers {
 	if t.Timeout <= 0 {
 		t.Timeout = defaultReplayTimeout
 	}
@@ -86,7 +86,7 @@ type zmqSubscriber struct {
 	snapshotEndpoint string
 	remote           bool
 	topicFilter      string
-	replayTimers     ReplayTimers
+	replayTimers     replayTimers
 	queueMu          sync.Mutex
 	retired          bool
 
@@ -132,7 +132,7 @@ func newZMQSubscriber(
 		snapshotEndpoint: snapshotEndpoint,
 		remote:           remote,
 		topicFilter:      topicFilter,
-		replayTimers:     (ReplayTimers{}).withDefaults(),
+		replayTimers:     (replayTimers{}).withDefaults(),
 	}
 }
 

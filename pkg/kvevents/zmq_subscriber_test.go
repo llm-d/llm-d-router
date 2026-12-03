@@ -511,21 +511,21 @@ func newReplayHarnessWithPartial(
 
 func newReplayHarnessWithBehavior(
 	t *testing.T, messages []replayMessage, fail bool, partialAfter int,
-	messageDelay time.Duration, silent bool, opts ...kvevents.SubscriberManagerOption,
+	messageDelay time.Duration, silent bool,
 ) *replayHarness {
 	t.Helper()
-	smOpts := append([]kvevents.SubscriberManagerOption{
-		kvevents.WithReplayTimers(kvevents.ReplayTimers{
+	return newReplayHarnessWithTimers(
+		t, messages, fail, partialAfter, messageDelay, silent,
+		kvevents.ReplayTimersForTest{
 			AttemptIdleTimeout: testReplayAttemptIdleTimeout,
 			RetryBackoff:       20 * time.Millisecond,
-		}),
-	}, opts...)
-	return newReplayHarnessWithOptions(t, messages, fail, partialAfter, messageDelay, silent, smOpts...)
+		},
+	)
 }
 
-func newReplayHarnessWithOptions(
+func newReplayHarnessWithTimers(
 	t *testing.T, messages []replayMessage, fail bool, partialAfter int,
-	messageDelay time.Duration, silent bool, opts ...kvevents.SubscriberManagerOption,
+	messageDelay time.Duration, silent bool, timers kvevents.ReplayTimersForTest,
 ) *replayHarness {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -547,7 +547,7 @@ func newReplayHarnessWithOptions(
 	buffer.mu.Unlock()
 	buffer.partialOnce.Store(partialAfter > 0)
 
-	subManager := kvevents.NewSubscriberManager(pool, opts...)
+	subManager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
 	t.Cleanup(func() {
 		_ = pub.Close()
 		shutdownSubscriberManager(ctx, subManager)
@@ -698,12 +698,14 @@ func TestZMQSubscriber_ProactiveReplayClearsPartialHistoryOnGap(t *testing.T) {
 
 func TestZMQSubscriber_ProactiveReplayUsesInactivityDeadline(t *testing.T) {
 	const attemptIdleTimeout = 500 * time.Millisecond
-	h := newReplayHarnessWithBehavior(t, []replayMessage{
+	h := newReplayHarnessWithTimers(t, []replayMessage{
 		{seq: 0, payload: buildDistinctBlockStoredPayload(t, 100)},
 		{seq: 1, payload: buildDistinctBlockStoredPayload(t, 200)},
 		{seq: 2, payload: buildDistinctBlockStoredPayload(t, 300)},
-	}, false, 0, 200*time.Millisecond, false,
-		kvevents.WithReplayTimers(kvevents.ReplayTimers{AttemptIdleTimeout: attemptIdleTimeout}))
+	}, false, 0, 200*time.Millisecond, false, kvevents.ReplayTimersForTest{
+		AttemptIdleTimeout: attemptIdleTimeout,
+		RetryBackoff:       20 * time.Millisecond,
+	})
 
 	require.Eventually(t, func() bool {
 		_, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", 300))
@@ -725,13 +727,15 @@ func TestZMQSubscriber_ProactiveReplayStopsAfterNoProgress(t *testing.T) {
 	require.Equal(t, int32(testMaxNoProgressAttempts), h.buffer.requests.Load())
 }
 
-func TestZMQSubscriber_WithReplayTimers(t *testing.T) {
+func TestZMQSubscriber_ReplayTimers(t *testing.T) {
 	t.Run("short_cooldown_allows_retry_after_expiry", func(t *testing.T) {
-		h := newReplayHarnessWithBehavior(
+		h := newReplayHarnessWithTimers(
 			t, nil, true, 0, 0, false,
-			kvevents.WithReplayTimers(kvevents.ReplayTimers{
-				Cooldown: 150 * time.Millisecond,
-			}),
+			kvevents.ReplayTimersForTest{
+				AttemptIdleTimeout: testReplayAttemptIdleTimeout,
+				RetryBackoff:       20 * time.Millisecond,
+				Cooldown:           150 * time.Millisecond,
+			},
 		)
 
 		h.buffer.set(replayMessage{seq: 0, payload: buildDistinctBlockStoredPayload(t, 200)})
@@ -748,12 +752,13 @@ func TestZMQSubscriber_WithReplayTimers(t *testing.T) {
 	})
 
 	t.Run("short_timeout_aborts_stalled_replay", func(t *testing.T) {
-		h := newReplayHarnessWithBehavior(
+		h := newReplayHarnessWithTimers(
 			t, nil, false, 0, 0, true,
-			kvevents.WithReplayTimers(kvevents.ReplayTimers{
+			kvevents.ReplayTimersForTest{
 				Timeout:            150 * time.Millisecond,
 				AttemptIdleTimeout: 2 * time.Second,
-			}),
+				RetryBackoff:       20 * time.Millisecond,
+			},
 		)
 
 		payload := buildDistinctBlockStoredPayload(t, 100)
@@ -766,18 +771,17 @@ func TestZMQSubscriber_WithReplayTimers(t *testing.T) {
 		assert.Equal(t, int32(1), h.buffer.requests.Load())
 	})
 
-	t.Run("nil_option_and_non_positive_timeout_and_idle_fall_back_to_defaults", func(t *testing.T) {
-		h := newReplayHarnessWithOptions(
+	t.Run("non_positive_timeout_and_idle_fall_back_to_defaults", func(t *testing.T) {
+		h := newReplayHarnessWithTimers(
 			t,
 			[]replayMessage{{seq: 0, payload: buildDistinctBlockStoredPayload(t, 100)}},
 			false, 0, 50*time.Millisecond, false,
-			nil,
-			kvevents.WithReplayTimers(kvevents.ReplayTimers{
+			kvevents.ReplayTimersForTest{
 				Timeout:            -time.Second,
 				AttemptIdleTimeout: 0,
 				RetryBackoff:       -time.Millisecond,
 				Cooldown:           -time.Second,
-			}),
+			},
 		)
 
 		require.Eventually(t, func() bool { return h.indexed(100) },
@@ -786,17 +790,17 @@ func TestZMQSubscriber_WithReplayTimers(t *testing.T) {
 	})
 
 	t.Run("non_positive_retry_backoff_falls_back_to_default", func(t *testing.T) {
-		h := newReplayHarnessWithOptions(
+		h := newReplayHarnessWithTimers(
 			t,
 			[]replayMessage{
 				{seq: 0, payload: buildDistinctBlockStoredPayload(t, 100)},
 				{seq: 1, payload: buildDistinctBlockStoredPayload(t, 200)},
 			},
 			false, 1, 0, false,
-			kvevents.WithReplayTimers(kvevents.ReplayTimers{
+			kvevents.ReplayTimersForTest{
 				AttemptIdleTimeout: 50 * time.Millisecond,
 				RetryBackoff:       -time.Millisecond,
-			}),
+			},
 		)
 
 		require.Eventually(t, func() bool {
@@ -808,11 +812,11 @@ func TestZMQSubscriber_WithReplayTimers(t *testing.T) {
 	})
 
 	t.Run("non_positive_cooldown_falls_back_to_default", func(t *testing.T) {
-		h := newReplayHarnessWithOptions(
+		h := newReplayHarnessWithTimers(
 			t, nil, true, 0, 0, false,
-			kvevents.WithReplayTimers(kvevents.ReplayTimers{
+			kvevents.ReplayTimersForTest{
 				Cooldown: -time.Second,
-			}),
+			},
 		)
 
 		h.send(t, 5, buildDistinctBlockStoredPayload(t, 100))
