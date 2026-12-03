@@ -220,6 +220,29 @@ jobs:
           ref: ${{ github.ref }}
           sha: ${{ github.sha }}
 
+  # The bundle under docs/review/ links to files and routes paths across the
+  # repository, so a change anywhere can break it and no path filter applies.
+  # The script needs only the Python standard library, so it runs on the
+  # runner instead of in the builder that make verify-review-playbook uses.
+  review-playbook:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      # Independent single job with no cross-job artifacts; unpinned resolution is safe.
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+
+      - name: Verify review playbook
+        run: |
+          python3 hack/render_playbook.py --check || {
+            echo "::error::Review bundle check failed. A new package under cmd/, pkg/, or internal/ needs a row in docs/review/playbooks/review_a_pull_request.md. See docs/review/playbooks/maintain_review_bundle.md."
+            exit 1
+          }
+
   # The configs under test/testdata/plugins/stable/ are the written-down form of the
   # backwards-compatibility promise made when a plugin is promoted to Stable. Editing
   # one to make TestStablePluginConfigs pass would silently retract that promise, so
