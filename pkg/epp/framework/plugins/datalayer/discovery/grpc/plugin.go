@@ -20,6 +20,7 @@ package grpcdiscovery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -37,6 +38,13 @@ import (
 )
 
 const PluginType = "grpc-discovery"
+
+const maxRetryDelay = 15 * time.Second
+
+type registrationNotifier interface {
+	fwkdl.DiscoveryNotifier
+	fwkdl.EndpointUpserter
+}
 
 type params struct {
 	Address   string `json:"address"`
@@ -76,6 +84,10 @@ func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplug
 func (d *discovery) TypedName() fwkplugin.TypedName { return d.name }
 func (d *discovery) Ready() <-chan struct{}         { return d.ready }
 func (d *discovery) Start(ctx context.Context, n fwkdl.DiscoveryNotifier) error {
+	notifier, ok := n.(registrationNotifier)
+	if !ok {
+		return fmt.Errorf("%s requires a notifier that reports endpoint registration errors", PluginType)
+	}
 	conn, err := grpc.NewClient("passthrough:///"+d.cfg.Address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
@@ -87,24 +99,12 @@ func (d *discovery) Start(ctx context.Context, n fwkdl.DiscoveryNotifier) error 
 	for ctx.Err() == nil {
 		streamCtx, cancel := context.WithCancel(ctx)
 		stream, err := cli.WatchEndpoints(streamCtx, pool, grpc.WaitForReady(true))
-		var last uint64
-		for err == nil {
-			var snapshot *api.Snapshot
-			snapshot, err = stream.Recv()
-			if err != nil {
-				break
+		if err == nil {
+			var synced bool
+			synced, err = d.consume(streamCtx, stream, notifier)
+			if synced {
+				delay = time.Second
 			}
-			if snapshot.Revision <= last {
-				err = fmt.Errorf("out-of-order snapshot revision %d after %d", snapshot.Revision, last)
-				break
-			}
-			if err = d.apply(snapshot, n); err != nil {
-				break
-			}
-			last = snapshot.Revision
-			d.once.Do(func() { close(d.ready) })
-			log.FromContext(ctx).Info("Applied discovery snapshot", "namespace", pool.Namespace, "pool", pool.Name, "revision", last, "endpoints", len(snapshot.Endpoints))
-			delay = time.Second
 		}
 		cancel()
 		if ctx.Err() != nil {
@@ -116,24 +116,83 @@ func (d *discovery) Start(ctx context.Context, n fwkdl.DiscoveryNotifier) error 
 			return ctx.Err()
 		case <-time.After(delay):
 		}
-		delay = min(2*delay, 15*time.Second)
+		delay = min(2*delay, maxRetryDelay)
 	}
 	return ctx.Err()
 }
 
-func (d *discovery) apply(s *api.Snapshot, n fwkdl.DiscoveryNotifier) error {
+func (d *discovery) consume(ctx context.Context, stream grpc.ServerStreamingClient[api.Snapshot], n registrationNotifier) (bool, error) {
+	type frame struct {
+		snapshot *api.Snapshot
+		err      error
+	}
+	frames := make(chan frame)
+	go func() {
+		for {
+			s, err := stream.Recv()
+			select {
+			case frames <- frame{s, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var last uint64
+	var synced bool
+	var pending []*fwkdl.EndpointMetadata
+	var retry <-chan time.Time
+	delay := time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return synced, ctx.Err()
+		case f := <-frames:
+			if f.err != nil {
+				return synced, f.err
+			}
+			if f.snapshot.Revision <= last {
+				return synced, fmt.Errorf("out-of-order snapshot revision %d after %d", f.snapshot.Revision, last)
+			}
+			var err error
+			pending, err = d.apply(ctx, f.snapshot, n)
+			if err != nil {
+				return synced, err
+			}
+			last = f.snapshot.Revision
+			delay = time.Second
+		case <-retry:
+			pending = registerEndpoints(ctx, n, pending)
+		}
+		if len(pending) > 0 {
+			retry = time.After(delay)
+			delay = min(2*delay, maxRetryDelay)
+			continue
+		}
+		retry = nil
+		synced = true
+		d.once.Do(func() { close(d.ready) })
+		log.FromContext(ctx).Info("Applied discovery snapshot", "namespace", d.cfg.Namespace, "pool", d.cfg.PoolName, "revision", last, "endpoints", len(d.previous))
+	}
+}
+
+func (d *discovery) apply(ctx context.Context, s *api.Snapshot, n registrationNotifier) ([]*fwkdl.EndpointMetadata, error) {
 	if s.GetPool().GetName() != d.cfg.PoolName || s.GetPool().GetNamespace() != d.cfg.Namespace {
-		return fmt.Errorf("snapshot pool mismatch")
+		return nil, errors.New("snapshot pool mismatch")
 	}
 	next := make(map[types.NamespacedName]struct{}, len(s.Endpoints))
 	entries := make([]*fwkdl.EndpointMetadata, 0, len(s.Endpoints))
 	for _, e := range s.Endpoints {
-		if e.GetId() == "" || e.GetPodName() == "" || net.ParseIP(e.GetAddress()) == nil || e.GetPort() == 0 || e.GetPort() > 65535 || e.GetRank() > math.MaxInt {
-			return fmt.Errorf("invalid endpoint in snapshot revision %d", s.Revision)
+		rank := e.GetRank()
+		if e.GetId() == "" || e.GetPodName() == "" || net.ParseIP(e.GetAddress()) == nil || e.GetPort() == 0 || e.GetPort() > 65535 || rank > math.MaxInt {
+			return nil, fmt.Errorf("invalid endpoint in snapshot revision %d", s.Revision)
 		}
 		id := types.NamespacedName{Namespace: d.cfg.Namespace, Name: e.Id}
 		if _, ok := next[id]; ok {
-			return fmt.Errorf("duplicate endpoint %s", id)
+			return nil, fmt.Errorf("duplicate endpoint %s", id)
 		}
 		next[id] = struct{}{}
 		port := strconv.FormatUint(uint64(e.Port), 10)
@@ -141,17 +200,26 @@ func (d *discovery) apply(s *api.Snapshot, n fwkdl.DiscoveryNotifier) error {
 			ID: id, Name: e.PodName,
 			Address: e.Address, NodeAddress: e.NodeAddress, Port: port,
 			MetricsHost: net.JoinHostPort(e.Address, port), Labels: e.Labels,
-			RankIndex: int(e.Rank), RankByHeader: e.RankByHeader,
+			RankIndex: int(rank), RankByHeader: e.RankByHeader,
 		})
 	}
-	for _, m := range entries {
-		n.Upsert(m)
-	}
+	pending := registerEndpoints(ctx, n, entries)
 	for id := range d.previous {
 		if _, ok := next[id]; !ok {
 			n.Delete(id)
 		}
 	}
 	d.previous = next
-	return nil
+	return pending, nil
+}
+
+func registerEndpoints(ctx context.Context, n fwkdl.EndpointUpserter, entries []*fwkdl.EndpointMetadata) []*fwkdl.EndpointMetadata {
+	var pending []*fwkdl.EndpointMetadata
+	for _, m := range entries {
+		if err := n.TryUpsertEndpoint(ctx, m); err != nil {
+			log.FromContext(ctx).Error(err, "Will retry endpoint registration", "endpoint", m.ID)
+			pending = append(pending, m)
+		}
+	}
+	return pending
 }
