@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller/internal"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -1411,6 +1412,31 @@ func TestFlowController_EnqueueAndWait_FallbackConnectionFailureUsesFallbackPrio
 		"RequestsTotal must be recorded only under fallback priority 0")
 }
 
+func TestFlowController_EnqueueAndWait_CountsDispatchingUntilReleased(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	processor := &mockProcessor{
+		SubmitFunc: func(item *internal.FlowItem) error {
+			go item.FinalizeWithError(nil)
+			return nil
+		},
+	}
+	registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+	h := newUnitHarness(ctx, t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+	h.fc.dispatching = crossreplica.NewDispatching()
+
+	req := newTestRequest(flowcontrol.FlowKey{ID: "chat", Priority: 60})
+	outcome, err := h.fc.EnqueueAndWait(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, types.QueueOutcomeDispatched, outcome)
+	assert.Equal(t, uint64(1), h.fc.dispatching.Count(60), "a dispatched request is band demand until it is placed")
+
+	h.fc.ReleaseDispatchReservation(req.ID())
+	assert.Zero(t, h.fc.dispatching.Count(60))
+}
+
 // TestFlowController_EnqueueAndWait_QueueDurationCarriesTraceExemplar checks that the queue duration exemplar links
 // to the trace of the request passed to EnqueueAndWait, although the item is finalized on another goroutine.
 func TestFlowController_EnqueueAndWait_QueueDurationCarriesTraceExemplar(t *testing.T) {
@@ -1530,7 +1556,8 @@ func hasLabels(m *dto.Metric, want map[string]string) bool {
 	return matched == len(want)
 }
 
-// setRecordingSyncer reports each published state key and ID. Only TypedName and Set are implemented.
+// setRecordingSyncer reports each published state key and ID, and answers Get with the live local value alone, as
+// a syncer with no peers does. Only TypedName, Set and Get are implemented.
 type setRecordingSyncer struct {
 	datalayer.CrossReplicaSyncer
 	sets chan string
@@ -1546,6 +1573,10 @@ func (s *setRecordingSyncer) Set(_ context.Context, spec datalayer.CrossReplicaS
 	default:
 	}
 	return nil
+}
+
+func (s *setRecordingSyncer) Get(_ context.Context, spec datalayer.CrossReplicaSpec, id string) (any, bool, error) {
+	return spec.Read(id), true, nil
 }
 
 func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.T) {
@@ -1572,5 +1603,69 @@ func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.
 		assert.Equal(t, "flowcontrol-priorityband-demand:test-ns/test-pool:5", key)
 	case <-time.After(time.Second):
 		t.Fatal("band demand was not published")
+	}
+}
+
+// peerDemandRecordingPolicy is a usage limit policy that reads peer demand.
+type peerDemandRecordingPolicy struct {
+	flowcontrol.UsageLimitPolicy
+	got chan flowcontrol.PeerDemand
+}
+
+func (p *peerDemandRecordingPolicy) SetPeerDemand(d flowcontrol.PeerDemand) { p.got <- d }
+
+func TestNewFlowController_GivesPeerDemandToAConsumingPolicy(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+		AllOrderedPriorityLevelsFunc: func() []int { return []int{5} },
+	}}
+	policy := &peerDemandRecordingPolicy{UsageLimitPolicy: usagelimits.DefaultPolicy(), got: make(chan flowcontrol.PeerDemand, 1)}
+	NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, Deps{
+		Registry:            registry,
+		SaturationDetector:  &mockSaturationDetector{},
+		EndpointCandidates:  &mocks.MockEndpointCandidates{},
+		UsageLimitPolicy:    policy,
+		BandSelectionPolicy: bandselection.DefaultPolicy(),
+		ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+		CrossReplica: CrossReplicaConfig{
+			Syncer:       &setRecordingSyncer{sets: make(chan string, 1)},
+			SyncInterval: time.Millisecond,
+		},
+	})
+
+	var peers flowcontrol.PeerDemand
+	select {
+	case peers = <-policy.got:
+	case <-time.After(time.Second):
+		t.Fatal("the policy was not given peer demand")
+	}
+	require.Eventually(t, func() bool {
+		queued, ok := peers.QueuedRequests(5)
+		return ok && queued == 0
+	}, time.Second, time.Millisecond, "the publisher refreshes the view")
+}
+
+func TestNewFlowController_NoPeerDemandWithoutCrossReplica(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	policy := &peerDemandRecordingPolicy{UsageLimitPolicy: usagelimits.DefaultPolicy(), got: make(chan flowcontrol.PeerDemand, 1)}
+	NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, Deps{
+		Registry:            &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}},
+		SaturationDetector:  &mockSaturationDetector{},
+		EndpointCandidates:  &mocks.MockEndpointCandidates{},
+		UsageLimitPolicy:    policy,
+		BandSelectionPolicy: bandselection.DefaultPolicy(),
+		ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+	})
+
+	select {
+	case <-policy.got:
+		t.Fatal("peer demand given without a syncer")
+	case <-time.After(50 * time.Millisecond):
 	}
 }

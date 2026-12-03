@@ -274,6 +274,9 @@ A complete configuration might look like this:
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
+- type: token-producer
+  parameters:
+    modelName: model-name
 - type: precise-prefix-cache-producer
   parameters:
     tokenProcessorConfig:

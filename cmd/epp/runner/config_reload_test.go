@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -60,7 +60,7 @@ func (p *reloadTestPicker) Pick(_ context.Context, candidates []*fwksched.Scored
 	return nil
 }
 
-const reloadTestConfig = `apiVersion: llm-d.ai/v1alpha1
+const reloadTestConfig = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: picker-a
@@ -215,7 +215,7 @@ func TestConfigWatcherStopsAfterFileDiscoveryFailure(t *testing.T) {
 	dir := t.TempDir()
 	endpointsPath := filepath.Join(dir, "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: [\n"), 0o600))
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: file-discovery
@@ -238,7 +238,8 @@ schedulingProfiles:
 dataLayer:
   injectDefaults: false
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
   sources:
   - pluginRef: metrics-source
     extractors:
@@ -252,6 +253,7 @@ dataLayer:
 	opts := runserver.NewOptions()
 	opts.ConfigFile = configPath
 	opts.WatchConfigFile = true
+	opts.MetricsPort = 0
 	r := NewRunner()
 	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
 	require.NoError(t, err)

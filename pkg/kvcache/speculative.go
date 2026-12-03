@@ -41,14 +41,23 @@ import (
 type SpeculativeIndex struct {
 	ttl time.Duration
 
-	mu                sync.RWMutex
-	current, previous map[kvblock.BlockHash][]speculativeHint
+	mu                      sync.RWMutex
+	current, previous       map[kvblock.BlockHash][]speculativeHint
+	reqCurrent, reqPrevious map[string][]speculativeRequest
 }
 
 // speculativeHint is one pod's hint for a block.
 type speculativeHint struct {
 	pod       string
 	expiresAt time.Time
+	leases    int
+}
+
+// speculativeRequest records the keys hinted for one request on one pod so
+// Release can withdraw them before TTL expiry.
+type speculativeRequest struct {
+	pod  string
+	keys []kvblock.BlockHash
 }
 
 // NewSpeculativeIndex builds an index whose hints live for ttl. With a
@@ -74,6 +83,36 @@ func (s *SpeculativeIndex) Add(keys []kvblock.BlockHash, pod string) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.addLocked(keys, pod)
+}
+
+// AddForRequest behaves like Add and associates the hints with requestID so
+// Release can withdraw them before TTL expiry if the request aborts. When
+// requestID is empty, it falls back to Add.
+func (s *SpeculativeIndex) AddForRequest(requestID string, keys []kvblock.BlockHash, pod string) {
+	if len(keys) == 0 || s.ttl <= 0 {
+		return
+	}
+	if requestID == "" {
+		s.Add(keys, pod)
+		return
+	}
+
+	copied := append([]kvblock.BlockHash(nil), keys...)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addLocked(keys, pod)
+	if s.reqCurrent == nil {
+		s.reqCurrent = make(map[string][]speculativeRequest)
+	}
+	s.reqCurrent[requestID] = append(s.reqCurrent[requestID], speculativeRequest{
+		pod:  pod,
+		keys: copied,
+	})
+}
+
+func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string) {
 	// Read under mu, so an Add that writes later never sets an earlier expiry
 	// and a renewed prefix does not expire before the keys past it.
 	expiresAt := time.Now().Add(s.ttl)
@@ -83,12 +122,69 @@ func (s *SpeculativeIndex) Add(keys []kvblock.BlockHash, pod string) {
 		for i := range hints {
 			if hints[i].pod == pod {
 				hints[i].expiresAt = expiresAt
+				hints[i].leases++
 				renewed = true
 				break
 			}
 		}
 		if !renewed {
-			s.current[key] = append(hints, speculativeHint{pod: pod, expiresAt: expiresAt})
+			s.current[key] = append(hints, speculativeHint{pod: pod, expiresAt: expiresAt, leases: 1})
+		}
+	}
+}
+
+// Release withdraws the speculative hints recorded for requestID before their
+// TTL elapses. Hints shared with another live request in the same generation
+// stay active until all their leases are released or the TTL expires. Release
+// is idempotent and safe for unknown or already-expired requestIDs.
+func (s *SpeculativeIndex) Release(requestID string) {
+	if requestID == "" {
+		return
+	}
+
+	s.mu.RLock()
+	_, inCurrent := s.reqCurrent[requestID]
+	_, inPrevious := s.reqPrevious[requestID]
+	s.mu.RUnlock()
+	if !inCurrent && !inPrevious {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if reqs, ok := s.reqCurrent[requestID]; ok {
+		delete(s.reqCurrent, requestID)
+		releaseGeneration(s.current, reqs)
+	}
+	if reqs, ok := s.reqPrevious[requestID]; ok {
+		delete(s.reqPrevious, requestID)
+		releaseGeneration(s.previous, reqs)
+	}
+}
+
+func releaseGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqs []speculativeRequest) {
+	for _, req := range reqs {
+		for _, key := range req.keys {
+			hints := gen[key]
+			for i := range hints {
+				if hints[i].pod != req.pod {
+					continue
+				}
+				if hints[i].leases > 1 {
+					hints[i].leases--
+				} else {
+					last := len(hints) - 1
+					hints[i] = hints[last]
+					hints[last] = speculativeHint{}
+					hints = hints[:last]
+					if len(hints) == 0 {
+						delete(gen, key)
+					} else {
+						gen[key] = hints
+					}
+				}
+				break
+			}
 		}
 	}
 }
@@ -146,13 +242,20 @@ func (s *SpeculativeIndex) hinted(key kvblock.BlockHash, pod string, now time.Ti
 func (s *SpeculativeIndex) rotate() {
 	s.mu.RLock()
 	size := len(s.current)
+	reqSize := len(s.reqCurrent)
 	s.mu.RUnlock()
 	next := make(map[kvblock.BlockHash][]speculativeHint, size)
+	var nextReqs map[string][]speculativeRequest
+	if reqSize > 0 {
+		nextReqs = make(map[string][]speculativeRequest, reqSize)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.previous = s.current
 	s.current = next
+	s.reqPrevious = s.reqCurrent
+	s.reqCurrent = nextReqs
 }
 
 // Run rotates the generations once per TTL until ctx is done. Rotations are

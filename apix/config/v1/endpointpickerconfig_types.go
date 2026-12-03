@@ -672,8 +672,9 @@ type FlowControlConfig struct {
 	// +optional
 	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
 	// EPP replicas. It is independent of dataLayer.crossReplica. Any CrossReplicaSyncer works: the
-	// publisher calls only Set, or SetBatch when the syncer implements it. PublishTimeout bounds one
-	// band publish or one batch chunk. If SyncerPluginRef is unset, nothing is published.
+	// publisher calls Set, or SetBatch when the syncer implements it, and Get to read the peers' band
+	// demand after each publish. PublishTimeout bounds one band publish or one batch chunk. If
+	// SyncerPluginRef is unset, nothing is published.
 	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 

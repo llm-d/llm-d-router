@@ -35,12 +35,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
@@ -1453,4 +1455,196 @@ func TestPreRequest_RankEndpointSeedsItsOwnRank(t *testing.T) {
 	_ = p.PreRequest(ctx, req, primaryOnly("default", rankEndpoints()[1]))
 
 	assert.Equal(t, map[string]int{"10.0.0.1:8000/rank-1": 1}, p.speculative.Match([]kvblock.BlockHash{0xAA}, nil))
+}
+
+func newSpeculativeLifecycleProducer(ctx context.Context, t *testing.T, ttl time.Duration, lifecycle bool) *Producer {
+	t.Helper()
+	speculative := kvcache.NewSpeculativeIndex(ttl)
+	go speculative.Run(ctx)
+	return &Producer{
+		typedName:                   plugin.TypedName{Type: PluginType, Name: "speculative-lifecycle"},
+		kvCacheIndexer:              &fakeKVCacheIndexer{index: &fakeKVBlockIndex{}},
+		dk:                          attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("speculative-lifecycle"),
+		speculative:                 speculative,
+		speculativeLifecycleRelease: lifecycle,
+		pluginState:                 plugin.NewPluginState(ctx),
+		subscriberCtx:               ctx,
+	}
+}
+
+func seedSpeculativeHint(ctx context.Context, t *testing.T, p *Producer, requestID string, keys []kvblock.BlockHash, pod scheduling.Endpoint) {
+	t.Helper()
+	p.pluginState.Write(requestID, blockKeysStateKey, &blockKeysState{
+		perFormatKeys: map[kvblock.CacheFormat][][]kvblock.BlockHash{
+			{BlockSize: testBlockSize}: {keys},
+		},
+	})
+	require.NoError(t, p.PreRequest(ctx, &scheduling.InferenceRequest{RequestID: requestID}, primaryOnly("default", pod)))
+}
+
+func TestSpeculativeLifecycleRelease_AbortEvictsWhileNaturalKeepsTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		cause            fwkrh.TerminationCause
+		headers          map[string]string
+		hasFirstToken    bool
+		expectEarlyEvict bool
+	}{
+		{name: "natural_completion_preserves_ttl", cause: fwkrh.TerminationCauseNatural, expectEarlyEvict: false},
+		{name: "natural_http_200_preserves_ttl", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "200"}, expectEarlyEvict: false},
+		{name: "natural_grpc_ok_preserves_ttl", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: grpcframe.StatusOK}, expectEarlyEvict: false},
+		{name: "natural_http_503_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, expectEarlyEvict: true},
+		{name: "natural_http_500_header_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.HeaderStatus: "500"}, expectEarlyEvict: true},
+		{name: "natural_http_500_with_first_token_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "500"}, hasFirstToken: true, expectEarlyEvict: true},
+		{name: "natural_grpc_error_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "14"}, expectEarlyEvict: true},
+		{name: "natural_grpc_error_with_first_token_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "13"}, hasFirstToken: true, expectEarlyEvict: true},
+		{name: "not_observed_preserves_ttl", cause: fwkrh.TerminationCauseNotObserved, expectEarlyEvict: false},
+		{name: "client_disconnect_pre_first_token_evicts", cause: fwkrh.TerminationCauseClientDisconnect, expectEarlyEvict: true},
+		{name: "evicted_pre_first_token_evicts", cause: fwkrh.TerminationCauseEvicted, expectEarlyEvict: true},
+		{name: "error_pre_first_token_evicts", cause: fwkrh.TerminationCauseError, expectEarlyEvict: true},
+		{name: "client_disconnect_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseClientDisconnect, hasFirstToken: true, expectEarlyEvict: false},
+		{name: "evicted_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseEvicted, hasFirstToken: true, expectEarlyEvict: false},
+		{name: "error_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseError, hasFirstToken: true, expectEarlyEvict: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+				defer func() {
+					cancel()
+					synctest.Wait()
+				}()
+
+				p := newSpeculativeLifecycleProducer(ctx, t, 500*time.Millisecond, true)
+				r := &speculativeLifecycleReleaser{Producer: p}
+
+				keys := []kvblock.BlockHash{0x10, 0x20, 0x30}
+				pod := testEndpoints[0]
+				podID := p.indexPodIdentifier(pod.GetMetadata())
+				seedSpeculativeHint(ctx, t, p, "req-1", keys, pod)
+				assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID])
+
+				r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-1"}, &fwkrh.Response{
+					RequestID:   "req-1",
+					EndOfStream: false,
+				}, nil)
+				assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID])
+
+				var firstToken time.Time
+				if tc.hasFirstToken {
+					firstToken = time.Now()
+				}
+				r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-1"}, &fwkrh.Response{
+					RequestID:           "req-1",
+					EndOfStream:         true,
+					TerminationCause:    tc.cause,
+					Headers:             tc.headers,
+					FirstTokenTimestamp: firstToken,
+				}, nil)
+
+				if tc.expectEarlyEvict {
+					assert.Zero(t, p.speculative.Match(keys, nil)[podID])
+					assert.Zero(t, p.speculative.Len())
+				} else {
+					assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID],
+						"successful natural completions and mid-decode aborts must keep speculative hints until TTL so periodic KV-event flushes are not raced")
+				}
+
+				time.Sleep(550 * time.Millisecond)
+				synctest.Wait()
+				assert.Zero(t, p.speculative.Match(keys, nil)[podID])
+			})
+		})
+	}
+}
+
+func TestSpeculativeLifecycleRelease_SharedLeaseRefcountingOnAbort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		p := newSpeculativeLifecycleProducer(ctx, t, 30*time.Second, true)
+		r := &speculativeLifecycleReleaser{Producer: p}
+
+		keys := []kvblock.BlockHash{0xA1, 0xA2}
+		pod := testEndpoints[0]
+		podID := p.indexPodIdentifier(pod.GetMetadata())
+		seedSpeculativeHint(ctx, t, p, "req-A", keys, pod)
+		seedSpeculativeHint(ctx, t, p, "req-B", keys, pod)
+		assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID])
+
+		r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-A"}, &fwkrh.Response{
+			RequestID:        "req-A",
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseClientDisconnect,
+		}, nil)
+		assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID])
+
+		r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-B"}, &fwkrh.Response{
+			RequestID:        "req-B",
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseError,
+		}, nil)
+		assert.Zero(t, p.speculative.Match(keys, nil)[podID])
+		assert.Zero(t, p.speculative.Len())
+	})
+}
+
+func TestSpeculativeLifecycleRelease_IdempotentDoubleReleaseAndTTLSafetyNet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		p := newSpeculativeLifecycleProducer(ctx, t, 500*time.Millisecond, true)
+		r := &speculativeLifecycleReleaser{Producer: p}
+
+		keys := []kvblock.BlockHash{0xB1}
+		pod := testEndpoints[0]
+		podID := p.indexPodIdentifier(pod.GetMetadata())
+		seedSpeculativeHint(ctx, t, p, "req-dup", keys, pod)
+		seedSpeculativeHint(ctx, t, p, "req-orphan", keys, pod)
+
+		resp := &fwkrh.Response{RequestID: "req-dup", EndOfStream: true, TerminationCause: fwkrh.TerminationCauseError}
+		req := &scheduling.InferenceRequest{RequestID: "req-dup"}
+		r.ResponseBody(ctx, req, resp, nil)
+		r.ResponseBody(ctx, req, resp, nil)
+		p.RequestAbandoned(ctx, req)
+
+		assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID], "req-orphan still holds a lease")
+
+		time.Sleep(550 * time.Millisecond)
+		synctest.Wait()
+		assert.Zero(t, p.speculative.Match(keys, nil)[podID])
+	})
+}
+
+func TestSpeculativeLifecycleRelease_RequestAbandonedAndDisabledMode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		pEnabled := newSpeculativeLifecycleProducer(ctx, t, 30*time.Second, true)
+		keys := []kvblock.BlockHash{0xC1, 0xC2}
+		pod := testEndpoints[0]
+		podID := pEnabled.indexPodIdentifier(pod.GetMetadata())
+		seedSpeculativeHint(ctx, t, pEnabled, "req-abandoned", keys, pod)
+		pEnabled.RequestAbandoned(ctx, &scheduling.InferenceRequest{RequestID: "req-abandoned"})
+		assert.Zero(t, pEnabled.speculative.Match(keys, nil)[podID])
+
+		pDisabled := newSpeculativeLifecycleProducer(ctx, t, 500*time.Millisecond, false)
+		seedSpeculativeHint(ctx, t, pDisabled, "req-legacy", keys, pod)
+		pDisabled.RequestAbandoned(ctx, &scheduling.InferenceRequest{RequestID: "req-legacy"})
+		assert.Equal(t, len(keys), pDisabled.speculative.Match(keys, nil)[podID])
+		time.Sleep(550 * time.Millisecond)
+		synctest.Wait()
+		assert.Zero(t, pDisabled.speculative.Match(keys, nil)[podID])
+	})
 }

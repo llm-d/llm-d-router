@@ -40,6 +40,11 @@
 # P2P request routing
 /pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/         @nilig @llm-d/router-maintainers
 
+# Cross-replica state sync
+/pkg/epp/framework/interface/datalayer/cross_replica_syncer.go            @Lucas-Fernandes-Martins @llm-d/router-maintainers
+/pkg/epp/framework/plugins/datalayer/cross_plugin/                        @Lucas-Fernandes-Martins @llm-d/router-maintainers
+/pkg/epp/datalayer/cross_replica_*                                        @Lucas-Fernandes-Martins @llm-d/router-maintainers
+
 # SLO + latency-prediction subsystem
 /pkg/epp/framework/plugins/scheduling/filter/sloheadroomtier/             @kaushikmitr @llm-d/router-maintainers
 /pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity/         @kaushikmitr @llm-d/router-maintainers
