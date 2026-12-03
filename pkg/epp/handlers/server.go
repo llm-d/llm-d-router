@@ -118,6 +118,23 @@ func (s *StreamingServer) SetMaxRequestBodySize(n int) {
 	s.maxRequestBodySize = n
 }
 
+// SetRequestBodyMemoryLimit caps total buffered request body bytes across concurrent streams.
+// Zero disables the shared budget.
+func (s *StreamingServer) SetRequestBodyMemoryLimit(limit int64) {
+	s.requestBodyBudget = newRequestBodyBudget(limit)
+	if s.requestBodyBudget != nil {
+		metrics.SetRequestBodyBufferedBytesProvider(s.requestBodyBudget.usedBytes)
+	} else {
+		metrics.SetRequestBodyBufferedBytesProvider(nil)
+	}
+}
+
+// SetRequestBodyTimeout rejects a request with 408 when the full request body does not arrive
+// within d, releasing any buffered bytes it holds. Zero disables the timeout.
+func (s *StreamingServer) SetRequestBodyTimeout(d time.Duration) {
+	s.requestBodyTimeout = d
+}
+
 // SetResponders sets the plugins that may answer a request instead of routing it. They are
 // asked in the given order.
 func (s *StreamingServer) SetResponders(responders []fwkrh.Responder) {
@@ -155,6 +172,9 @@ type StreamingServer struct {
 	traceBaggageKeys []string
 	// maxRequestBodySize caps the buffered request body in bytes; 0 disables the cap.
 	maxRequestBodySize int
+	requestBodyBudget  *requestBodyBudget
+	// requestBodyTimeout bounds total time to receive the full request body; 0 disables it.
+	requestBodyTimeout time.Duration
 	// responders may answer a request instead of routing it. Empty unless set via SetResponders.
 	responders []fwkrh.Responder
 	// forwardInputControlHeaders passes the client's input-control headers
@@ -648,7 +668,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	// Flow-control rejections carry the queue wait and are the slowest samples;
 	// dropping them would bias the histogram low.
 	recordRequestProcessing := sync.OnceFunc(func() {
-		metrics.RecordRequestProcessingLatency(reqCtx.apiSurface, time.Since(reqCtx.RequestReceivedTimestamp))
+		if !reqCtx.RequestReceivedTimestamp.IsZero() {
+			metrics.RecordRequestProcessingLatency(reqCtx.apiSurface, time.Since(reqCtx.RequestReceivedTimestamp))
+		}
 	})
 
 	// Record EPP response processing latency once when the stream ends. Using a
@@ -668,21 +690,54 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			s.putBuffer(buf)
 		}
 	}()
+	var reserved int64
+	var reservation *requestBodyReservation
+	releaseBody := func() {
+		if reservation != nil {
+			reservation.release()
+			reservation = nil
+		}
+		if reserved > 0 && s.requestBodyBudget != nil {
+			s.requestBodyBudget.release(reserved)
+			reserved = 0
+		}
+	}
+	defer releaseBody()
+
+	var bodyTimer *time.Timer
+	var bodyTimeoutC <-chan time.Time
+	if s.requestBodyTimeout > 0 {
+		bodyTimer = time.NewTimer(s.requestBodyTimeout)
+		bodyTimeoutC = bodyTimer.C
+	}
+	stopBodyTimer := func() {
+		if bodyTimer != nil {
+			bodyTimer.Stop()
+			bodyTimer = nil
+		}
+		bodyTimeoutC = nil
+	}
+	defer stopBodyTimer()
+
+	var headersReceived bool
+	var requestEnded bool
 	var respBody []byte
 	var evictionRequestID string
 
 	// Start a single reader goroutine for the lifetime of the stream.
-	// This avoids spawning a new goroutine per message and allows the main loop to
-	// select on both incoming messages and the eviction channel.
-	recvCh := make(chan recvResult, 1)
-	// Capture the stream context's Done channel before ctx is reassigned in the main loop.
-	// This avoids a data race between the reader goroutine reading ctx and the main loop writing it.
+	// Using an unbuffered handoff bounds in-flight decoded chunks to one per stream
+	// so bursts of large uploads cannot pile up extra frames ahead of budget checks.
+	recvCh := make(chan recvResult)
+	readerDone := make(chan struct{})
+	defer close(readerDone)
 	streamDone := srv.Context().Done()
 	go func() {
 		for {
 			req, err := srv.Recv()
 			select {
 			case recvCh <- recvResult{req: req, err: err}:
+			case <-readerDone:
+				return
 			case <-streamDone:
 				return
 			}
@@ -748,6 +803,14 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		case result := <-recvCh:
 			req = result.req
 			recvErr = result.err
+		case <-bodyTimeoutC:
+			stopBodyTimer()
+			err = errcommon.Error{
+				Code: errcommon.RequestTimeout,
+				Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
+			}
+			recordRequestProcessing()
+			return sendRequestError(ctx, srv, reqCtx, logger, err)
 		case <-evictCh:
 			// Skip if the response already completed — sending ImmediateResponse
 			// after the final body chunk would be a protocol violation.
@@ -780,6 +843,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 
 		switch v := req.Request.(type) {
 		case *extProcPb.ProcessingRequest_RequestHeaders:
+			if headersReceived || requestEnded || buf != nil {
+				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request headers"}
+				break
+			}
+			headersReceived = true
 			// Capture the client API before routing or rendering can rewrite the path.
 			reqCtx.apiSurface = reqcommon.DetectAPISurface(envoy.ExtractHeaderValue(v, ":path"))
 			reqCtx.Request.ID = uuid.NewString()
@@ -816,8 +884,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			loggerTrace = logger.V(logutil.TRACE)
 			logger.V(logutil.DEFAULT).Info("EPP received request") // Request ID and trace fields are logged as logger context values.
 
+			if v.RequestHeaders.GetEndOfStream() {
+				requestEnded = true
+				stopBodyTimer()
+			}
 			err = s.HandleRequestHeaders(ctx, reqCtx, v)
 		case *extProcPb.ProcessingRequest_RequestBody, *extProcPb.ProcessingRequest_RequestTrailers:
+			if requestEnded {
+				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request message after end of body"}
+				break
+			}
 			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
 			trailers := req.GetRequestTrailers() != nil
 			chunk := req.GetRequestBody().GetBody()
@@ -826,18 +902,30 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				buf = s.bufferPool.Get().(*bytes.Buffer)
 				buf.Reset()
 			}
-			if s.maxRequestBodySize > 0 && buf.Len()+len(chunk) > s.maxRequestBodySize {
+			if s.maxRequestBodySize > 0 && len(chunk) > s.maxRequestBodySize-buf.Len() {
 				err = errcommon.Error{
 					Code: errcommon.PayloadTooLarge,
 					Msg:  fmt.Sprintf("request body exceeds the %d-byte limit", s.maxRequestBodySize),
 				}
 				break
 			}
+			if s.requestBodyBudget != nil && len(chunk) > 0 {
+				if !s.requestBodyBudget.tryReserve(int64(len(chunk))) {
+					err = rejectRequestBodyBudget()
+					break
+				}
+				reserved += int64(len(chunk))
+			}
 			// In the stream case, we can receive multiple request bodies.
 			buf.Write(chunk)
+			if rb := req.GetRequestBody(); rb != nil {
+				rb.Body = nil
+			}
 
 			// Message is buffered, we can read and decode.
 			if req.GetRequestBody().GetEndOfStream() || trailers {
+				requestEnded = true
+				stopBodyTimer()
 				loggerTrace.Info("decoding")
 				reqCtx.Request.Metadata = envoy.ExtractMetadataValues(req)
 				inboundBody := buf.Bytes()
@@ -906,10 +994,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				if s.toolCallingTelemetryEnabled {
 					ctx = toolcalling.WithTelemetryEnabled(ctx)
 				}
+				directorCtx := ctx
 				if hasInboundToolSnapshot {
-					ctx = toolcalling.WithRequestSnapshot(ctx, inboundBody, inboundToolSnapshot)
+					directorCtx = toolcalling.WithRequestSnapshot(directorCtx, inboundBody, inboundToolSnapshot)
 				}
-				reqCtx, err = s.director.HandleRequest(ctx, reqCtx, parseResult.Body)
+				if reserved > 0 && s.requestBodyBudget != nil {
+					reservation = s.requestBodyBudget.newReservation(reserved)
+					reserved = 0
+					directorCtx = fwkrequest.WithRequestBodyRetention(directorCtx, reservation.retain)
+				}
+				reqCtx, err = s.director.HandleRequest(directorCtx, reqCtx, parseResult.Body)
 				// The Director may resolve agent identity after this request span opened.
 				tracing.AttributeRequest(ctx, span)
 				if err != nil {
@@ -1072,28 +1166,14 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		// Handle the err and fire an immediate response.
 		if err != nil {
 			recordRequestProcessing()
-			if ctx.Err() == context.Canceled {
-				logger.V(logutil.DEBUG).Info("Request stream cancelled")
-				return ctx.Err()
-			}
-			logger.Error(err, "Failed to process request")
-			resp, err := errcommon.BuildErrResponse(err, reqCtx.apiType())
-			if err != nil {
-				return err
-			}
-			if err := srv.Send(resp); err != nil {
-				if ctx.Err() == context.Canceled {
-					logger.V(logutil.DEBUG).Info("Request stream cancelled while sending response")
-					return ctx.Err()
-				}
-				logger.Error(err, "Send failed")
-				return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
-			}
-			return nil
+			return sendRequestError(ctx, srv, reqCtx, logger, err)
 		}
 		loggerTrace.Info("checking", "request state", reqCtx.requestState)
 		if err := reqCtx.updateStateAndSendIfNeeded(srv, logger, span); err != nil {
 			return err
+		}
+		if reqCtx.requestState == bodyRequestResponsesComplete {
+			releaseBody()
 		}
 		if reqCtx.requestState == requestResponseProcessingSkipped {
 			// A header-time skip (e.g. a WebSocket upgrade) never reaches the body
@@ -1116,6 +1196,27 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			return nil
 		}
 	}
+}
+
+func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, reqCtx *RequestContext, logger logr.Logger, requestErr error) error {
+	if ctx.Err() == context.Canceled {
+		logger.V(logutil.DEBUG).Info("Request stream cancelled")
+		return ctx.Err()
+	}
+	logger.Error(requestErr, "Failed to process request")
+	resp, err := errcommon.BuildErrResponse(requestErr, reqCtx.apiType())
+	if err != nil {
+		return err
+	}
+	if err := srv.Send(resp); err != nil {
+		if ctx.Err() == context.Canceled {
+			logger.V(logutil.DEBUG).Info("Request stream cancelled while sending response")
+			return ctx.Err()
+		}
+		logger.Error(err, "Send failed")
+		return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
+	}
+	return nil
 }
 
 // finishResponse ensures all post-response logic, such as metric recording

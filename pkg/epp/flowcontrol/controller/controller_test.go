@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,6 +48,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller/internal"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
@@ -1717,4 +1719,31 @@ func TestNewFlowController_NoPeerDemandWithoutCrossReplica(t *testing.T) {
 		t.Fatal("the detector was given peer demand without a syncer")
 	case <-time.After(50 * time.Millisecond):
 	}
+}
+
+func TestEnqueueAndWait_ReleasesRequestBodyOnControllerShutdownRace(t *testing.T) {
+	t.Parallel()
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+
+	// Simulate Submit succeeding right as the controller shuts down, without the processor draining the item.
+	processor := &mockProcessor{
+		SubmitFunc: func(_ *internal.FlowItem) error {
+			cancelParent()
+			return nil
+		},
+	}
+	h := newUnitHarness(parentCtx, t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
+
+	var refs atomic.Int32
+	reqCtx := fwkrequest.WithRequestBodyRetention(context.Background(), func() func() {
+		refs.Add(1)
+		return sync.OnceFunc(func() { refs.Add(-1) })
+	})
+
+	outcome, err := h.fc.EnqueueAndWait(reqCtx, newTestRequest(flowcontrol.FlowKey{ID: "shutdown-race", Priority: 100}))
+	require.ErrorIs(t, err, types.ErrFlowControllerNotRunning)
+	require.Equal(t, types.QueueOutcomeRejectedOther, outcome)
+	require.Zero(t, refs.Load(), "controller shutdown must release the item's request body reservation")
 }

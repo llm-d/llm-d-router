@@ -111,6 +111,28 @@ var (
 		requestLabelsWithAPISurface,
 	)
 
+	llmdRequestBodyBufferedBytes = prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "request_body_buffered_bytes",
+			Help:      metricsutil.HelpMsgWithStability("Buffered request body bytes currently held by the EPP.", compbasemetrics.ALPHA),
+		},
+		func() float64 {
+			if fn := requestBodyBufferedBytesProvider.Load(); fn != nil {
+				return float64((*fn)())
+			}
+			return 0
+		},
+	)
+
+	llmdRequestBodyBudgetRejections = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "request_body_budget_rejections_total",
+			Help:      metricsutil.HelpMsgWithStability("Requests rejected with HTTP 429 because the EPP request-body memory budget was exhausted.", compbasemetrics.ALPHA),
+		},
+	)
+
 	llmdResponseSizes = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
