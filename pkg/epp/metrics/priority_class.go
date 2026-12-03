@@ -67,13 +67,15 @@ var (
 )
 
 // RecordPriorityClassRequest increments the resolved priority-class request counter.
+// The fairness id shares the existing label cap. An id that is not valid UTF-8 or
+// is past that cap is recorded as "other" instead of panicking inside Prometheus.
 func RecordPriorityClassRequest(fairnessID, priorityClass string) {
-	LlmdPriorityClassRequestsTotal.WithLabelValues(priorityClass, fairnessID).Inc()
+	LlmdPriorityClassRequestsTotal.WithLabelValues(priorityClass, boundFairnessID(fairnessID)).Inc()
 }
 
 // RecordPriorityClassShed increments the sheddable drop counter.
 func RecordPriorityClassShed(fairnessID, priorityClass string) {
-	LlmdPriorityClassShedTotal.WithLabelValues(priorityClass, fairnessID).Inc()
+	LlmdPriorityClassShedTotal.WithLabelValues(priorityClass, boundFairnessID(fairnessID)).Inc()
 }
 
 // RecordPriorityClassUnknown increments the bounded unknown-priority-class counter.
