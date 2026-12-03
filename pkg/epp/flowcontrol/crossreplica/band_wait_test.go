@@ -68,9 +68,9 @@ func TestWaitWindowNewBand(t *testing.T) {
 	assert.Equal(t, bandState{Priority: 40}, w.values[40], "its old dispatch is not recent")
 }
 
-// TestRecentWaitCountsExpired: under overload most requests expire after their TTL while a few
-// dispatch fast. The expired ones count in the wait, so it goes over the hub's default 10s maxWaitSeconds, but only a
-// dispatch is progress.
+// TestRecentWaitCountsExpired: under overload most requests expire after their TTL, or are
+// cancelled by clients that give up first, while a few dispatch fast. Both count in the wait, so it
+// goes over the hub's default 10s maxWaitSeconds, but only a dispatch is progress.
 func TestRecentWaitCountsExpired(t *testing.T) {
 	metrics.Reset()
 	t.Cleanup(metrics.Reset)
@@ -83,7 +83,8 @@ func TestRecentWaitCountsExpired(t *testing.T) {
 	w := &waitWindows{totals: recentWaitTotals}
 	w.refresh(t0, []int{60})
 
-	record(types.QueueOutcomeEvictedTTL, 20*time.Second, 90)
+	record(types.QueueOutcomeEvictedTTL, 20*time.Second, 60)
+	record(types.QueueOutcomeEvictedContextCancelled, 20*time.Second, 30)
 	record(types.QueueOutcomeDispatched, 500*time.Millisecond, 10)
 	w.refresh(t0.Add(time.Second), []int{60})
 	band := w.values[60]
@@ -93,8 +94,9 @@ func TestRecentWaitCountsExpired(t *testing.T) {
 	assert.NotZero(t, dispatched)
 
 	record(types.QueueOutcomeEvictedTTL, 20*time.Second, 5)
+	record(types.QueueOutcomeEvictedContextCancelled, 20*time.Second, 5)
 	w.refresh(t0.Add(2*time.Second), []int{60})
-	assert.Equal(t, dispatched, w.values[60].LastDispatch, "an expiry is not progress")
+	assert.Equal(t, dispatched, w.values[60].LastDispatch, "an expiry or a cancellation is not progress")
 }
 
 // peerSyncer behaves like RedisSyncer: Get aggregates the peer's value only for the IDs this
