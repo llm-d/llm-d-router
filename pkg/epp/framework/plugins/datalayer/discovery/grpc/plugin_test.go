@@ -38,6 +38,17 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func TestRemoteDiscoveryRequiresTrustedCA(t *testing.T) {
+	for _, tc := range []struct{ caPath, wantError string }{
+		{"", "requires caCertPath"},
+		{"missing-ca.pem", "load discovery CA"},
+	} {
+		params := fmt.Sprintf(`{"address":"discovery.demo.svc:19090","caCertPath":%q,"namespace":"demo","poolName":"pool"}`, tc.caPath)
+		_, err := Factory("test", json.NewDecoder(strings.NewReader(params)), nil)
+		require.ErrorContains(t, err, tc.wantError)
+	}
+}
+
 func TestWatchEndpointsAppliesSnapshots(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
