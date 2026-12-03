@@ -51,7 +51,9 @@ Custom llm-d router trace attributes.
 | `llm_d.epp.filter.candidate_endpoints` | `int` | The number of endpoints a filter received. | `LLMDEPPFilterCandidateEndpoints` |
 | `llm_d.epp.filter.decision` | `string` | The outcome a filter decided on. | `LLMDEPPFilterDecision` |
 | `llm_d.epp.filter.filtered_endpoints` | `int` | The number of endpoints a filter returned. | `LLMDEPPFilterFilteredEndpoints` |
+| `llm_d.epp.filter.non_sticky_ttft_ms` | `double` | The lowest estimated TTFT among the endpoints below the affinity threshold, in milliseconds. | `LLMDEPPFilterNonStickyTTFTMs` |
 | `llm_d.epp.filter.sticky_endpoints` | `int` | The number of endpoints meeting the affinity threshold. | `LLMDEPPFilterStickyEndpoints` |
+| `llm_d.epp.filter.sticky_ttft_ms` | `double` | The lowest estimated TTFT among the endpoints meeting the affinity threshold, in milliseconds. | `LLMDEPPFilterStickyTTFTMs` |
 | `llm_d.epp.filter.ttft_penalty_ms` | `double` | The TTFT penalty the load gate measured, in milliseconds. | `LLMDEPPFilterTTFTPenaltyMs` |
 | `llm_d.epp.pd.disaggregation_used` | `boolean` | Whether PD disaggregation was used. | `LLMDEPPPDDisaggregationUsed` |
 | `llm_d.epp.pd.prefill_pod_address` | `string` | Selected prefill pod address. | `LLMDEPPPDPrefillPodAddress` |

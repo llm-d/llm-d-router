@@ -62,8 +62,12 @@ const (
 	LLMDEPPFilterDecisionKey = attribute.Key("llm_d.epp.filter.decision")
 	// LLMDEPPFilterFilteredEndpointsKey: The number of endpoints a filter returned.
 	LLMDEPPFilterFilteredEndpointsKey = attribute.Key("llm_d.epp.filter.filtered_endpoints")
+	// LLMDEPPFilterNonStickyTTFTMsKey: The lowest estimated TTFT among the endpoints below the affinity threshold, in milliseconds.
+	LLMDEPPFilterNonStickyTTFTMsKey = attribute.Key("llm_d.epp.filter.non_sticky_ttft_ms")
 	// LLMDEPPFilterStickyEndpointsKey: The number of endpoints meeting the affinity threshold.
 	LLMDEPPFilterStickyEndpointsKey = attribute.Key("llm_d.epp.filter.sticky_endpoints")
+	// LLMDEPPFilterStickyTTFTMsKey: The lowest estimated TTFT among the endpoints meeting the affinity threshold, in milliseconds.
+	LLMDEPPFilterStickyTTFTMsKey = attribute.Key("llm_d.epp.filter.sticky_ttft_ms")
 	// LLMDEPPFilterTTFTPenaltyMsKey: The TTFT penalty the load gate measured, in milliseconds.
 	LLMDEPPFilterTTFTPenaltyMsKey = attribute.Key("llm_d.epp.filter.ttft_penalty_ms")
 	// LLMDEPPPDDisaggregationUsedKey: Whether PD disaggregation was used.
@@ -379,9 +383,19 @@ func LLMDEPPFilterFilteredEndpoints(value int) attribute.KeyValue {
 	return LLMDEPPFilterFilteredEndpointsKey.Int(value)
 }
 
+// LLMDEPPFilterNonStickyTTFTMs: The lowest estimated TTFT among the endpoints below the affinity threshold, in milliseconds.
+func LLMDEPPFilterNonStickyTTFTMs(value float64) attribute.KeyValue {
+	return LLMDEPPFilterNonStickyTTFTMsKey.Float64(value)
+}
+
 // LLMDEPPFilterStickyEndpoints: The number of endpoints meeting the affinity threshold.
 func LLMDEPPFilterStickyEndpoints(value int) attribute.KeyValue {
 	return LLMDEPPFilterStickyEndpointsKey.Int(value)
+}
+
+// LLMDEPPFilterStickyTTFTMs: The lowest estimated TTFT among the endpoints meeting the affinity threshold, in milliseconds.
+func LLMDEPPFilterStickyTTFTMs(value float64) attribute.KeyValue {
+	return LLMDEPPFilterStickyTTFTMsKey.Float64(value)
 }
 
 // LLMDEPPFilterTTFTPenaltyMs: The TTFT penalty the load gate measured, in milliseconds.
