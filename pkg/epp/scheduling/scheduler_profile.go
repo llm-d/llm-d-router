@@ -249,13 +249,6 @@ func (p *SchedulerProfile) pickWithLiveLoad(ctx context.Context, request *fwksch
 	return result
 }
 
-// HasPickTimeScorersForTest exposes the cached pick-time flag for tests
-// that construct profiles through AddPlugins (the configuration-loader
-// path) and must verify the flag was maintained.
-func (p *SchedulerProfile) HasPickTimeScorersForTest() bool {
-	return p.hasPickTimeScorers
-}
-
 // reserve reserves the picked endpoint through every bound reserver, so that
 // requests scheduled concurrently observe the pick immediately instead of
 // after the dispatch-time (PreRequest) accounting lands.

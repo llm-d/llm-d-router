@@ -397,62 +397,79 @@ func BenchmarkScoreAtPick(b *testing.B) {
 // TestAddPluginsProfileRunsPickTimeScorers covers the configuration-loader
 // construction path: buildSchedulerConfig assembles profiles through
 // AddPlugins, never WithScorers, so the cached pick-time flags must be
-// maintained there too. A pick-time scorer added through AddPlugins must
-// run inside the pick critical section and the profile must route through
-// pickWithLiveLoad.
+// maintained there too. A profile built entirely through AddPlugins - a
+// pre-pick barrier scorer plus a pick-time token-load-scorer - must
+// place a concurrent burst exactly as one-at-a-time scheduling.
 func TestAddPluginsProfileRunsPickTimeScorers(t *testing.T) {
-	rig := newPickTimeRig(t, true, nil, []int{2, 2, 2, 1})
+	const n = 16
+	preload := []int{2, 2, 2, 1}
+	uncached := []int64{1500, 1500, 1500, 1500}
 
-	// Rebuild an equivalent profile through AddPlugins (the loader's
-	// path), with a scorer that opts into pick-time scoring.
-	prod, _, eps, uncachedKey := newRig(t)
-	cfg, _ := json.Marshal(map[string]any{
-		"inFlightLoadProducerName": inflightload.InFlightLoadProducerType,
-		"scoreAtPick":              true,
-	})
-	spl, err := tokenload.TokenLoadScorerFactory("token-load-scorer",
-		json.NewDecoder(bytes.NewReader(cfg)), testutils.NewTestHandle(context.Background()))
-	require.NoError(t, err)
-	profile := scheduling.NewSchedulerProfile()
-	require.NoError(t, profile.AddPlugins(
-		scheduling.NewWeightedScorer(spl.(fwksched.Scorer), 1)))
-	profile.WithPicker(maxscore.NewMaxScorePicker(1))
+	// Sequential reference: the greedy one-at-a-time placement.
+	seqRig := newPickTimeRig(t, true, nil, preload)
+	seqRig.sequential(t, n, uncached)
+	want := seqRig.sortedTokenLoads(t)
 
-	// The cached flags must reflect the AddPlugins-added scorer.
-	require.True(t, profileHasPickTimeScorers(t, profile),
-		"AddPlugins must set hasPickTimeScorers for a pick-time scorer")
-
-	// And scheduling through it must place like one-at-a-time (the burst
-	// converges instead of herding only if the scorer runs at pick time).
-	sched := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(
-		single.NewSingleProfileHandler(),
-		map[string]fwksched.SchedulerProfile{"addplugins": profile}).
-		WithReservers([]fwksched.EndpointReserver{prod}))
-	for i, ep := range eps {
-		ep.Put(uncachedKey, &concurrency.UncachedRequestTokens{Tokens: 1500})
-		_ = i
-	}
-	picks := make(map[string]int)
-	for i := 0; i < 8; i++ {
-		req := &fwksched.InferenceRequest{RequestID: fmt.Sprintf("ap-%d", i)}
-		result, err := sched.Schedule(context.Background(), req, rig.requestEndpoints([]int64{1500, 1500, 1500, 1500}))
-		require.NoError(t, err)
-		primary := result.ProfileResults["addplugins"]
-		require.NotNil(t, primary)
-		require.NotEmpty(t, primary.TargetEndpoints)
-		picks[primary.TargetEndpoints[0].GetMetadata().ID.Name]++
-		prod.RequestAbandoned(context.Background(), req)
-	}
-	require.Less(t, len(picks), 4, "a concurrent-equivalent sequence must spread across endpoints")
+	// Concurrent burst through a profile built with AddPlugins: the
+	// barrier scorer holds every request at the pre-pick scoring step
+	// until all n have arrived, then releases them simultaneously (the
+	// worst case for the score-to-pick race).
+	barrier := newBarrierScorer(n)
+	burstRig := newPickTimeRigWithAddPlugins(t, true, barrier, preload)
+	burstRig.burst(t, n, uncached)
+	require.Equal(t, int32(n), barrier.arrived.Load(),
+		"the barrier must have held all n requests (proves the pre-pick scorer ran)")
+	require.Equal(t, want, burstRig.sortedTokenLoads(t),
+		"the AddPlugins-built profile must place the burst like sequential scheduling")
 }
 
-// profileHasPickTimeScorers reads the profile's cached flag through its
-// behavior: scheduling once and checking that the pick-time path executed.
-func profileHasPickTimeScorers(t *testing.T, profile fwksched.SchedulerProfile) bool {
+// newPickTimeRigWithAddPlugins builds the same rig as newPickTimeRig but
+// constructs the profile entirely through AddPlugins (the configuration
+// loader's path) instead of WithScorers.
+func newPickTimeRigWithAddPlugins(t testing.TB, scoreAtPick bool, barrier *barrierScorer, preload []int) *pickTimeRig {
 	t.Helper()
-	sp, ok := profile.(*scheduling.SchedulerProfile)
-	if !ok {
-		t.Fatal("not a *scheduling.SchedulerProfile")
+	prod, _, shared, uncachedKey := newRig(t)
+
+	cfg, _ := json.Marshal(map[string]any{
+		"inFlightLoadProducerName": inflightload.InFlightLoadProducerType,
+		"scoreAtPick":              scoreAtPick,
+	})
+	plugin, err := tokenload.TokenLoadScorerFactory("token-load-scorer", json.NewDecoder(bytes.NewReader(cfg)), testutils.NewTestHandle(context.Background()))
+	if err != nil {
+		t.Fatalf("scorer factory: %v", err)
 	}
-	return sp.HasPickTimeScorersForTest()
+
+	// Build the profile through AddPlugins, one plugin at a time, exactly
+	// as the config loader does.
+	profile := scheduling.NewSchedulerProfile()
+	if barrier != nil {
+		if err := profile.AddPlugins(scheduling.NewWeightedScorer(barrier, 1)); err != nil {
+			t.Fatalf("AddPlugins barrier: %v", err)
+		}
+	}
+	if err := profile.AddPlugins(scheduling.NewWeightedScorer(plugin.(fwksched.Scorer), 1)); err != nil {
+		t.Fatalf("AddPlugins scorer: %v", err)
+	}
+	profile.WithPicker(maxscore.NewMaxScorePicker(1))
+
+	sched := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{pickTimeProfile: profile}).
+		WithReservers([]fwksched.EndpointReserver{prod}))
+
+	rig := &pickTimeRig{
+		prod:        prod,
+		shared:      shared,
+		uncachedKey: uncachedKey,
+		inFlightKey: concurrency.InFlightLoadDataKey.WithNonEmptyProducerName(inflightload.InFlightLoadProducerType),
+		sched:       sched,
+	}
+	ctx := context.Background()
+	for i, count := range preload {
+		endpoint := rig.requestEndpoints([]int64{preloadTokens, preloadTokens, preloadTokens, preloadTokens})[i]
+		for j := 0; j < count; j++ {
+			prod.ReserveProfileResult(ctx, fmt.Sprintf("preload-%d-%d", i, j), pickTimeProfile,
+				&fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{endpoint}})
+		}
+	}
+	return rig
 }
