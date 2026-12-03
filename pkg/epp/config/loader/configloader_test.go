@@ -1514,7 +1514,7 @@ plugins:
 		require.NoError(t, err)
 
 		require.Len(t, rawConfig.SchedulingProfiles, 1)
-		var got []string
+		got := make([]string, 0, len(rawConfig.SchedulingProfiles[0].Plugins))
 		for _, ref := range rawConfig.SchedulingProfiles[0].Plugins {
 			got = append(got, ref.PluginRef)
 		}
