@@ -85,6 +85,9 @@ plugins:
         podLabelSelector: llm-d.ai/role=decode
         socketPort: 5557
         snapshotSocketPort: 6557
+  - type: token-producer
+    parameters:
+      modelName: model-name
   - type: precise-prefix-cache-producer
     name: decode-prefix-cache
     parameters:

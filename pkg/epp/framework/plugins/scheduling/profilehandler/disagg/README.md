@@ -128,6 +128,9 @@ The prompt token count is `request.Body.TokenizedPrompt.TokenCount()`, populated
 ##### Example
 ```yaml
 plugins:
+  - type: token-producer
+    parameters:
+      modelName: model-name
   - type: precise-prefix-cache-producer
   - type: prefix-based-pd-decider
     parameters:
