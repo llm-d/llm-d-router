@@ -89,6 +89,10 @@ func TestHandleInferenceMooncakeAdmissionRejectsUnsupportedRequest(t *testing.T)
 		{name: "video_embeds_part", body: `{"model":"m","messages":[{"role":"user","content":[{"type":"video_embeds","video_embeds":"AAAA"}]}]}`},
 		{name: "media_next_to_unrepresentable_number",
 			body: `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://10.0.0.2:8000/i.png"}},{"type":"text","text":"hi"}],"weight":1e400}]}`},
+		{name: "untyped_media_next_to_unrepresentable_number",
+			body: `{"model":"m","messages":[{"role":"user","content":[{"image_url":{"url":"http://10.0.0.2:8000/i.png"}},{"type":"text","text":"hi"}],"weight":1e400}]}`},
+		{name: "null_typed_media_next_to_unrepresentable_number",
+			body: `{"model":"m","messages":[{"role":"user","content":[{"type":null,"image_url":{"url":"http://10.0.0.2:8000/i.png"}},{"type":"text","text":"hi"}],"weight":1e400}]}`},
 		{name: "messages_not_an_array", body: `{"model":"m","messages":"hi"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,6 +120,8 @@ func TestHandleInferenceMooncakeAdmissionAdmitsSupportedRequest(t *testing.T) {
 		// keep it rather than fail, or the rejection above would over-reach.
 		{name: "unrepresentable_number_only",
 			body: `{"model":"m","messages":[{"role":"user","content":"hi","weight":1e400}]}`, prefills: 1},
+		{name: "untyped_text_part_next_to_unrepresentable_number",
+			body: `{"model":"m","messages":[{"role":"user","content":[{"text":"hi"}],"weight":1e400}]}`, prefills: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &countingPrefillRunner{}

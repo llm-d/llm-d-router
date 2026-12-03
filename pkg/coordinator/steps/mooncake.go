@@ -81,8 +81,9 @@ func validateMooncakeChoiceCount(body map[string]any, apiType reqcommon.APIType)
 }
 
 // mooncakeHasMediaPart reports whether any message content part is a media
-// part. It reads the part types directly so media the request-form helpers do
-// not model, such as encoder-produced embeds, is rejected too.
+// part. NormalizeChatPart applies the worker's type inference, while explicit
+// types also cover media the request-form helpers do not model, such as
+// encoder-produced embeds.
 //
 // An error means the messages could not be scanned; the request is then
 // rejected rather than admitted as text-only.
@@ -121,7 +122,7 @@ func mooncakeHasMediaPart(body map[string]any) (bool, error) {
 			if !ok {
 				continue
 			}
-			partType, _ := fields["type"].(string)
+			partType := reqcommon.NormalizeChatPart(fields)
 			if mooncakeMediaPartTypes[partType] {
 				return true, nil
 			}
