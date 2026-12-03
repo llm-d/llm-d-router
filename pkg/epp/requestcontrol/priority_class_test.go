@@ -17,10 +17,13 @@ limitations under the License.
 package requestcontrol
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -105,6 +108,72 @@ func TestAdmissionPriority(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, test.want, admissionPriority(test.objectivePriority, test.class))
+		})
+	}
+}
+
+func TestPriorityClassShed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "saturated pool",
+			err:  errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "system saturated, sheddable request dropped"},
+			want: true,
+		},
+		{
+			name: "flow control capacity",
+			err: errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Msg:     "request rejected by flow control",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			},
+			want: true,
+		},
+		{
+			name: "queue expiry",
+			err: errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "request timed out in queue",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonTTLExpired)},
+			},
+			want: true,
+		},
+		{
+			name: "no endpoints",
+			err: errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "no endpoints available",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+			},
+		},
+		{
+			name: "client disconnect",
+			err: errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "client disconnected",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonContextCancelled)},
+			},
+		},
+		{
+			name: "wrapped saturated drop",
+			err:  fmt.Errorf("admit: %w", errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "system saturated, sheddable request dropped"}),
+			want: true,
+		},
+		{
+			name: "plain error",
+			err:  errors.New("boom"),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, test.want, priorityClassShed(test.err))
 		})
 	}
 }

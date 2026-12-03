@@ -69,6 +69,10 @@ const (
 	PriorityClassCritical = "critical"
 	// PriorityClassSheddable is the over-quota priority class.
 	PriorityClassSheddable = "sheddable"
+	// SheddableAdmissionPriority is the flow-control band for a sheddable request.
+	// Any priority below zero is already sheddable. Every over-quota request shares this one band,
+	// so the control plane keeps it provisioned even when no InferenceObjective uses it.
+	SheddableAdmissionPriority = -1
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control

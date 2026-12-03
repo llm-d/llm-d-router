@@ -175,45 +175,20 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
 // Exported fields are read and written by the request-control layers (director and
 // admission control). Unexported fields are private to this package.
 type RequestContext struct {
-	TargetPod         *fwkdl.EndpointMetadata
-	TargetEndpoint    string
-	IncomingModelName string
-	TargetModelName   string
-	ObjectiveKey      string
-	Priority          int
-	// PriorityClass is the resolved x-llm-d-inference-priority-class value.
-	// Missing and invalid headers resolve to critical.
-	// Sheddable sets Priority to the negative admission band. Critical does not raise it.
-	PriorityClass              string
-	RequestReceivedTimestamp   time.Time
-	FirstTokenTimestamp        time.Time
-	ResponseCompleteTimestamp  time.Time
-	LastChunkReceivedTimestamp time.Time
-	RequestSize                int
-	Usage                      fwkrh.Usage
-	ResponseSize               int
-	ResponseBodyStarted        bool
-	ResponseComplete           bool
-	ResponseStatusCode         string
-	RequestRunning             bool
-	Request                    *Request
-	Parser                     fwkrh.Parser
-
-	SchedulingRequest *fwksched.InferenceRequest
-
-	RequestState         StreamRequestState
-	RequestDroppedReason errcommon.RequestDroppedReason
-	modelServerStreaming bool
 	TargetPod      *fwkdl.EndpointMetadata
 	TargetEndpoint string
 	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
 	// every endpoint the primary profile scored rather than only those in TargetEndpoint.
 	// Nil when the primary profile ran no scorers.
-	TargetEndpointScores     map[string]float64
-	IncomingModelName        string
-	TargetModelName          string
-	ObjectiveKey             string
-	Priority                 int
+	TargetEndpointScores map[string]float64
+	IncomingModelName    string
+	TargetModelName      string
+	ObjectiveKey         string
+	Priority             int
+	// PriorityClass is the resolved x-llm-d-inference-priority-class value.
+	// Missing and invalid headers resolve to critical.
+	// Sheddable sets Priority to the negative admission band. Critical does not raise it.
+	PriorityClass            string
 	RequestReceivedTimestamp time.Time
 	RequestSize              int
 	Usage                    fwkrequest.Usage

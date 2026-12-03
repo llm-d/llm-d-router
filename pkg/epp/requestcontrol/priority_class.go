@@ -17,15 +17,17 @@ limitations under the License.
 package requestcontrol
 
 import (
+	"errors"
 	"strings"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 // sheddableAdmissionPriority is the negative band used when the priority class is
 // sheddable. It matches the default negative flow-control band: any priority below
 // zero is sheddable, and every over-quota request shares this one band.
-const sheddableAdmissionPriority = -1
+const sheddableAdmissionPriority = metadata.SheddableAdmissionPriority
 
 // parsedPriorityClass is the priority-class hint after header normalization.
 // class is always critical or sheddable. invalid means the header was present
@@ -60,5 +62,24 @@ func parsePriorityClass(headers map[string]string) parsedPriorityClass {
 		return parsedPriorityClass{class: metadata.PriorityClassSheddable}
 	default:
 		return parsedPriorityClass{class: metadata.PriorityClassCritical, invalid: true}
+	}
+}
+
+// priorityClassShed reports whether admission dropped a sheddable request under load.
+// A saturated pool and a flow-control capacity reject both return ResourceExhausted.
+// A sheddable request that expires while waiting in its band is the same shed.
+// A missing pool, a client disconnect, and an internal error are not.
+func priorityClassShed(err error) bool {
+	var admissionErr errcommon.Error
+	if !errors.As(err, &admissionErr) {
+		return false
+	}
+	switch admissionErr.Code {
+	case errcommon.ResourceExhausted:
+		return true
+	case errcommon.ServiceUnavailable:
+		return admissionErr.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonTTLExpired)
+	default:
+		return false
 	}
 }

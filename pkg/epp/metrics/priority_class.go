@@ -40,6 +40,20 @@ var (
 		[]string{"priority_class", "fairness_id"},
 	)
 
+	// LlmdPriorityClassShedTotal counts requests dropped by the sheddable rule.
+	// Exposed as llm_d_epp_priority_class_shed_total{priority_class,fairness_id}.
+	// The priority_class label is the class the gateway sent. A saturated pool and a
+	// flow-control capacity or queue-expiry drop of a negative-band request both count.
+	// A missing pool, a client disconnect, and an internal error do not.
+	LlmdPriorityClassShedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "priority_class_shed_total",
+			Help:      metricsutil.HelpMsgWithStability("Negative-band requests dropped because the pool or its queue was full.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority_class", "fairness_id"},
+	)
+
 	// LlmdPriorityClassUnknownTotal counts empty or unrecognized priority-class headers.
 	// The reason label is a bounded category. The raw header value is never a label.
 	LlmdPriorityClassUnknownTotal = prometheus.NewCounterVec(
@@ -55,6 +69,11 @@ var (
 // RecordPriorityClassRequest increments the resolved priority-class request counter.
 func RecordPriorityClassRequest(fairnessID, priorityClass string) {
 	LlmdPriorityClassRequestsTotal.WithLabelValues(priorityClass, fairnessID).Inc()
+}
+
+// RecordPriorityClassShed increments the sheddable drop counter.
+func RecordPriorityClassShed(fairnessID, priorityClass string) {
+	LlmdPriorityClassShedTotal.WithLabelValues(priorityClass, fairnessID).Inc()
 }
 
 // RecordPriorityClassUnknown increments the bounded unknown-priority-class counter.
