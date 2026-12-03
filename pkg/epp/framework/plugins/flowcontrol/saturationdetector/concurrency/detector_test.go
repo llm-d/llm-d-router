@@ -285,6 +285,16 @@ func TestDetector_FilterAtHeadroomLimit(t *testing.T) {
 			config: config{mode: modeRequests, maxConcurrency: 8192, headroom: 0.15},
 			load:   attrconcurrency.InFlightLoad{Requests: 9420},
 		},
+		{
+			name:   "tokens_1999999_headroom_0_001",
+			config: config{mode: modeTokens, maxTokenConcurrency: 1999999, headroom: 0.001},
+			load:   attrconcurrency.InFlightLoad{Tokens: 2001998},
+		},
+		{
+			name:   "requests_500000001_headroom_0_5",
+			config: config{mode: modeRequests, maxConcurrency: 500000001, headroom: 0.5},
+			load:   attrconcurrency.InFlightLoad{Requests: 750000001},
+		},
 	}
 
 	for _, tc := range testCases {
