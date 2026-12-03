@@ -167,7 +167,7 @@ func TestDirector_ReleasesPreAdmissionProducerStateOnFlowControlRejection(t *tes
 // lowers a longer budget a producer declares, while the same producer keeps it
 // in the request handling phase.
 func TestDirector_PreAdmissionProducerTimeoutIsCapped(t *testing.T) {
-	declared := 10 * PreAdmissionDataProducerTimeout
+	declared := 10 * PreAdmissionDataProducerBudget
 	preAdmission := &deadlineProducer{name: "capped", produces: fwkplugin.NewDataKey("capped", "deadline"), timeout: declared}
 	requestHandling := &deadlineProducer{name: "uncapped", produces: fwkplugin.NewDataKey("uncapped", "deadline"), timeout: declared}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{preAdmission, requestHandling})
@@ -185,8 +185,8 @@ func TestDirector_PreAdmissionProducerTimeoutIsCapped(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Positive(t, preAdmission.remaining)
-	assert.LessOrEqual(t, preAdmission.remaining, PreAdmissionDataProducerTimeout)
-	assert.Greater(t, requestHandling.remaining, PreAdmissionDataProducerTimeout)
+	assert.LessOrEqual(t, preAdmission.remaining, PreAdmissionDataProducerBudget)
+	assert.Greater(t, requestHandling.remaining, PreAdmissionDataProducerBudget)
 }
 
 // TestConfigApplyDataProducerPhasesPreAdmission verifies that a producer
@@ -289,7 +289,7 @@ func TestDirector_PreAdmissionDataIsVisibleToAdmission(t *testing.T) {
 // clone a timed out producer leaves behind is adopted before admission, which
 // reads the forwarding headers for the request TTL.
 func TestDirector_PreAdmissionTimeoutKeepsHeadersJoined(t *testing.T) {
-	producer := &classifyingProducer{name: "slow", value: "interactive", delay: 2 * PreAdmissionDataProducerTimeout}
+	producer := &classifyingProducer{name: "slow", value: "interactive", delay: 2 * PreAdmissionDataProducerBudget}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
 
 	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
@@ -331,4 +331,35 @@ func TestDirector_PreAdmissionProducerSkippedOnCancelledContext(t *testing.T) {
 	_, _ = dir.HandleRequest(cancelled, reqCtx, parseResult.Body)
 
 	assert.Empty(t, recorder.order, "no producer starts once the request is done")
+}
+
+// TestDirector_PreAdmissionProducersShareOnePhaseBudget verifies that the
+// delay the phase adds before admission does not grow with the number of
+// producers configured: the budget covers the phase, not each producer, so a
+// producer that arrives after it is spent is skipped rather than given its own.
+func TestDirector_PreAdmissionProducersShareOnePhaseBudget(t *testing.T) {
+	first := &classifyingProducer{name: "first", value: "interactive", delay: 2 * PreAdmissionDataProducerBudget}
+	second := &deadlineProducer{name: "second", produces: fwkplugin.NewDataKey("second", "deadline"),
+		timeout: 10 * PreAdmissionDataProducerBudget}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
+
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithPreAdmissionDataProducers(first, second)
+
+	reqCtx, request := requestHandlingTestRequest(t, "pre-admission-phase-budget")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+
+	started := time.Now()
+	_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+	elapsed := time.Since(started)
+
+	assert.Zero(t, second.remaining, "the first producer spent the phase budget, so the second never ran")
+	// One budget, not one per producer. The bound is loose enough to survive a
+	// loaded test machine while still failing if the budget multiplies.
+	assert.Less(t, elapsed, 2*PreAdmissionDataProducerBudget,
+		"the phase must not add more than its budget before admission")
 }

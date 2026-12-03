@@ -110,9 +110,12 @@ arbitrary queue wait, so the phase is restricted:
   dispatched, but not a snapshot of per-endpoint state.
 - The request priority and tenant are bound before admission, so a producer in step 2 cannot
   declare `PriorityKey` or `TenantKey`; startup fails when it does.
-- Each producer's timeout is capped at 100ms, below the 400ms default, and lowers a longer budget
-  declared through `TimeoutAwareProducer`. Startup reports the producer and both values when it
-  does.
+- The producers share one 100ms budget, below the 400ms each producer gets in steps 5 and 7. A
+  producer runs under the smaller of what is left and the budget it declares through
+  `TimeoutAwareProducer`, and one reached after the budget is spent is skipped, its keys counted
+  as missing like a producer that failed. One budget for the phase, rather than one for each
+  producer, keeps the delay before the admission decision from growing with the number of
+  producers configured. Startup reports a producer whose declared budget this lowers.
 
 A producer that is also a `RequestHeaderProcessor` belongs in step 1, where it already publishes
 ahead of the phase. The resolver never moves one into step 2, and startup fails for one whose

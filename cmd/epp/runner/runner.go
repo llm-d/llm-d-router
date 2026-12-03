@@ -1016,13 +1016,13 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 		switch phase {
 		case fwkrh.DataProducerPhasePreAdmission:
 			logger.Info("DataProducer runs before flow control admission", "plugin", name, "phase", phase)
-			// The phase caps the budget rather than honoring a longer one, so
-			// report the lowered value once instead of leaving the operator to
-			// infer it from per-request timeouts.
+			// The phase's producers share one budget rather than each keeping
+			// the one it declares, so report the lowered value once instead of
+			// leaving the operator to infer it from per-request timeouts.
 			if aware, ok := pluginsByName[name].(fwkrh.TimeoutAwareProducer); ok {
-				if declared := aware.ProduceTimeout(); declared > requestcontrol.PreAdmissionDataProducerTimeout {
-					logger.Info("DataProducer execution budget lowered to the pre-admission cap",
-						"plugin", name, "declared", declared, "cap", requestcontrol.PreAdmissionDataProducerTimeout)
+				if declared := aware.ProduceTimeout(); declared > requestcontrol.PreAdmissionDataProducerBudget {
+					logger.Info("DataProducer execution budget lowered to the pre-admission phase budget",
+						"plugin", name, "declared", declared, "budget", requestcontrol.PreAdmissionDataProducerBudget)
 				}
 			}
 		case fwkrh.DataProducerPhaseRequestHandling:
