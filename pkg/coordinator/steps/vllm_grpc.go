@@ -84,6 +84,7 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusPreconditionFailed {
+		reqCtx.CaptureResponseHeaders(resp.Header)
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultDeferred)
 		logger.V(logutil.DEFAULT).Info("cache miss (HTTP 412), continuing pipeline")
 		return nil
@@ -96,6 +97,7 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 	pipeline.StripInternalHeaders(resp.Header)
 	if st, hasStatus := extractGRPCStatus(resp.Header); hasStatus && st.status != grpcframe.StatusOK {
 		if st.status == failedPreconditionStatus {
+			reqCtx.CaptureResponseHeaders(resp.Header)
 			coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultDeferred)
 			logger.V(logutil.DEFAULT).Info("cache miss (FAILED_PRECONDITION), continuing pipeline")
 			return nil
@@ -107,6 +109,7 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 	outcome, err := forwardVLLMDecodeResponse(ctx, logger, ConditionalDecodeStepName, reqCtx, vllmReq, resp, true, s.promptTokenParity)
 	switch {
 	case outcome.Deferred:
+		reqCtx.CaptureResponseHeaders(resp.Header)
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultDeferred)
 		logger.V(logutil.DEFAULT).Info("cache miss (FAILED_PRECONDITION trailer), continuing pipeline")
 		return nil
