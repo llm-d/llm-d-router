@@ -27,6 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       src: ${{ steps.filter.outputs.src }}
+      dockerfile-epp: ${{ steps.filter.outputs.dockerfile-epp }}
+      dockerfile-sidecar: ${{ steps.filter.outputs.dockerfile-sidecar }}
       helm: ${{ steps.filter.outputs.helm }}
       sglang-proto: ${{ steps.filter.outputs.sglang-proto }}
       vllm-proto: ${{ steps.filter.outputs.vllm-proto }}
@@ -57,12 +59,17 @@ jobs:
               - .github/actions/e2e-runner-setup/action.yml
               - .github/actions/merge-pr-onto-base/action.yml
               - .github/scripts/merge-pr-onto-base.sh
+              - .github/scripts/verify-dockerfile-copy-coverage.sh
               - .github/workflows/ci-pr-checks.yaml
               - '!Dockerfile.coordinator'
               - '!Makefile.coord.mk'
               - '!cmd/coordinator/**'
               - '!pkg/coordinator/**'
               - '!test/coordinator/**'
+            dockerfile-epp:
+              - 'Dockerfile.epp'
+            dockerfile-sidecar:
+              - 'Dockerfile.sidecar'
             helm:
               - 'config/charts/**'
               - 'hack/verify-helm.sh'
@@ -354,6 +361,7 @@ jobs:
           - name: epp
             source: go-build
             docker-file: Dockerfile.epp
+            dockerfile-filter: dockerfile-epp
             builder-stage: go-builder
             go-package: cmd/epp/main.go
             binary-name: epp
@@ -385,7 +393,7 @@ jobs:
         run: echo "tag=$(make print-builder-tag)" >> "$GITHUB_OUTPUT"
 
       - name: Build ${{ matrix.image.name }} image
-        if: ${{ matrix.image.source == 'build' }}
+        if: ${{ matrix.image.source == 'build' || (matrix.image.source == 'go-build' && needs.check-changes.outputs[matrix.image.dockerfile-filter] == 'true') }}
         uses: ./.github/actions/docker-build-and-push
         with:
           docker-file: ${{ matrix.image.docker-file }}
@@ -398,7 +406,7 @@ jobs:
           build-ref: ${{ github.head_ref || github.ref_name }}
 
       - name: Build ${{ matrix.image.name }} Go image
-        if: ${{ matrix.image.source == 'go-build' }}
+        if: ${{ matrix.image.source == 'go-build' && needs.check-changes.outputs[matrix.image.dockerfile-filter] != 'true' }}
         uses: ./.github/actions/e2e-go-image-build
         with:
           docker-file: ${{ matrix.image.docker-file }}
@@ -412,7 +420,7 @@ jobs:
           output-tar: ${{ runner.temp }}/${{ matrix.image.archive }}.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
-          save-cache: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && matrix.image.name == 'epp' }}
+          save-cache: ${{ matrix.image.name == 'epp' }}
 
       - name: Pull ${{ matrix.image.name }} image
         if: ${{ matrix.image.source == 'pull' }}
@@ -453,6 +461,7 @@ jobs:
           - name: sidecar
             source: go-build
             docker-file: Dockerfile.sidecar
+            dockerfile-filter: dockerfile-sidecar
             builder-stage: builder
             go-package: cmd/pd-sidecar/main.go
             binary-name: pd-sidecar
@@ -472,8 +481,21 @@ jobs:
           base-sha: ${{ needs.check-changes.outputs.base_sha }}
           on-attempt-mismatch: use-cached
 
+      - name: Build ${{ matrix.image.name }} image
+        if: ${{ matrix.image.source == 'build' || (matrix.image.source == 'go-build' && needs.check-changes.outputs[matrix.image.dockerfile-filter] == 'true') }}
+        uses: ./.github/actions/docker-build-and-push
+        with:
+          docker-file: ${{ matrix.image.docker-file }}
+          image-name: ${{ matrix.image.image-name }}
+          tag: dev
+          registry: ghcr.io/llm-d
+          push: 'false'
+          buildx-outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.image.archive }}.tar
+          commit-sha: ${{ github.sha }}
+          build-ref: ${{ github.head_ref || github.ref_name }}
+
       - name: Build ${{ matrix.image.name }} Go image
-        if: ${{ matrix.image.source == 'go-build' }}
+        if: ${{ matrix.image.source == 'go-build' && needs.check-changes.outputs[matrix.image.dockerfile-filter] != 'true' }}
         uses: ./.github/actions/e2e-go-image-build
         with:
           docker-file: ${{ matrix.image.docker-file }}

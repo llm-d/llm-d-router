@@ -46,7 +46,7 @@ inputs:
     default: '-s -w'
   save-cache:
     required: false
-    description: Save the shared CGO_ENABLED=0 Go build cache after building
+    description: Save the shared CGO_ENABLED=0 Go build cache after building (honored only on push to main)
     default: 'false'
 
 runs:
@@ -82,7 +82,7 @@ runs:
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.go-cache.outputs.build }}
-        key: gobuild-e2e-images-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
+        key: gobuild-e2e-images-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ hashFiles('**/*.go', '!**/*_test.go', '!test/**', 'go.mod', 'go.sum') }}
         restore-keys: |
           gobuild-e2e-images-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-
 
@@ -90,6 +90,8 @@ runs:
       id: build-bin
       shell: bash
       env:
+        DOCKER_FILE: ${{ inputs.docker-file }}
+        BUILDER_STAGE: ${{ inputs.builder-stage }}
         GO_PACKAGE: ${{ inputs.go-package }}
         BINARY_NAME: ${{ inputs.binary-name }}
         VERSION_PACKAGE: ${{ inputs.version-package }}
@@ -105,6 +107,7 @@ runs:
           echo "::error::version-package, commit-sha, and build-ref must not contain whitespace" >&2
           exit 1
         fi
+        .github/scripts/verify-dockerfile-copy-coverage.sh "${DOCKER_FILE}" "${BUILDER_STAGE}" "${GO_PACKAGE}"
         stage_dir=$(mktemp -d "${RUNNER_TEMP}/e2e-stage.XXXXXX")
         empty_ctx=$(mktemp -d "${RUNNER_TEMP}/e2e-empty-ctx.XXXXXX")
         mkdir -p "${stage_dir}/workspace/bin"
@@ -154,7 +157,7 @@ runs:
           "${EMPTY_CTX}"
 
     - name: Save Go build cache (main branch only)
-      if: inputs.save-cache == 'true' && steps.go-build-cache.outputs.cache-hit != 'true'
+      if: inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         path: ${{ steps.go-cache.outputs.build }}

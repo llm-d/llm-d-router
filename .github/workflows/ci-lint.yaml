@@ -68,6 +68,7 @@ jobs:
               - test/**
               - .github/actions/merge-pr-onto-base/action.yml
               - .github/scripts/merge-pr-onto-base.*
+              - .github/scripts/verify-dockerfile-copy-coverage.*
               - .github/workflows/ci-lint.yaml
 
   lint:
@@ -127,6 +128,11 @@ jobs:
 
       - name: Test merge-pr-onto-base script
         run: bash .github/scripts/merge-pr-onto-base.test.sh
+
+      - name: Test verify-dockerfile-copy-coverage script
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: bash .github/scripts/verify-dockerfile-copy-coverage.test.sh
 
       - name: Verify copyright notices
         run: make verify-boilerplate
