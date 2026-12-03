@@ -53,6 +53,11 @@ const (
 	// metrics. Saturation is evaluated every dispatch cycle (~1ms), so the condition must be logged
 	// on a time budget, never per evaluation.
 	staleWarnInterval = 30 * time.Second
+
+	// reservationAverageWeight is the share one release contributes to reservationAverage.
+	// The average follows a change in load within about 16 releases, and after traffic
+	// stops it holds at most about 15 reservations.
+	reservationAverageWeight = 1.0 / 16
 )
 
 // UtilizationDetectorFactory instantiates the detector plugin using the provided JSON parameters.
@@ -103,6 +108,10 @@ type Detector struct {
 	// dispatchReservations holds requests released by flow control and awaiting PreRequest.
 	reservationMu        sync.Mutex
 	dispatchReservations map[string]struct{}
+	// reservationAverage is the number of reservations left when one is released, averaged
+	// over recent releases. In a steady stream each placement is matched by a completion at
+	// an engine, so this many reservations do not lengthen the engine queues.
+	reservationAverage float64
 }
 
 // ReserveDispatch counts a request from its release by flow control. Neither the scrape nor the
@@ -134,6 +143,7 @@ func (d *Detector) ReleaseDispatch(requestID string) bool {
 		return false
 	}
 	delete(d.dispatchReservations, requestID)
+	d.reservationAverage += (float64(len(d.dispatchReservations)) - d.reservationAverage) * reservationAverageWeight
 	return true
 }
 
@@ -221,11 +231,11 @@ func (d *Detector) InFlightLoadProducerName() string {
 // WaitingQueue is WaitingQueueSize less the DeferredQueueSize attribute when the extractor
 // publishes one.
 //
-// Each dispatch reservation adds one request to the pool's estimated queue. On a routing
-// candidate whose KV ratio exceeds its queue ratio, queued work can fit below the existing
-// KV score. Only reservations beyond that difference across routing candidates raise the
-// sum of pod scores. If no endpoint passes the routing limits, Filter returns the original
-// pool and all fresh endpoints are considered for placement.
+// Each dispatch reservation above reservationAverage adds one request to the pool's estimated
+// queue. On a routing candidate whose KV ratio exceeds its queue ratio, queued work can fit
+// below the existing KV score. Only counted reservations beyond that difference across routing
+// candidates raise the sum of pod scores. If no endpoint passes the routing limits, Filter
+// returns the original pool and all fresh endpoints are considered for placement.
 //
 // Pods with missing or stale metrics contribute 1.0 under the saturated policy, or are excluded
 // from the average under the ignore policy.
@@ -261,7 +271,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	// PreRequest publishes the endpoint load before releasing its reservation. Sampling
 	// reservations first keeps a concurrent handoff visible for this evaluation.
 	d.reservationMu.Lock()
-	pending := len(d.dispatchReservations)
+	pending := max(0, len(d.dispatchReservations)-int(d.reservationAverage))
 	d.reservationMu.Unlock()
 	queueThreshold := float64(d.config.QueueDepthThreshold)
 	var totalScore, queueDepthSum, excludedKVQueueDepth, excludedKVScore float64

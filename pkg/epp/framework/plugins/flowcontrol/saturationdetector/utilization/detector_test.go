@@ -479,6 +479,37 @@ func TestDetector_Saturation_DispatchReservation(t *testing.T) {
 	require.InDelta(t, 0.125, detector.Saturation(ctx, pool), 1e-4)
 }
 
+func TestDetector_Saturation_DispatchReservationSteadyPlacement(t *testing.T) {
+	t.Parallel()
+
+	d := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       4,
+		KVCacheUtilThreshold:      1,
+		MetricsStalenessThreshold: time.Minute,
+	}, logr.Discard())
+	now := time.Now()
+	pool := []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, now), makePodMetric("pod2", 0, 0, now)}
+	ctx := t.Context()
+
+	for i := range 9 {
+		require.True(t, d.ReserveDispatch(strconv.Itoa(i)))
+	}
+	require.Equal(t, 1.125, d.Saturation(ctx, pool), "nine requests released before any placement count in full")
+
+	// Each placement leaves eight requests awaiting placement, and flow control releases one more.
+	// After 64 placements their average is 8 * (1 - (15/16)^64) = 7.87, so seven of the nine no longer count.
+	for i := range 64 {
+		require.True(t, d.ReleaseDispatch(strconv.Itoa(i)))
+		require.True(t, d.ReserveDispatch(strconv.Itoa(i+9)))
+	}
+	require.Equal(t, 0.25, d.Saturation(ctx, pool), "a steady stream of placements counts only above its average")
+
+	for i := range 6 {
+		require.True(t, d.ReserveDispatch("surge-"+strconv.Itoa(i)))
+	}
+	require.Equal(t, 1.0, d.Saturation(ctx, pool), "six more requests released at once fill both endpoints")
+}
+
 func TestDetector_Saturation_DispatchReservationQueueAndKV(t *testing.T) {
 	t.Parallel()
 
