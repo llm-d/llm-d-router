@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"time"
 
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -51,8 +52,11 @@ const (
 )
 
 var (
-	_ fwksched.Filter  = &Plugin{}
-	_ fwkrh.PreRequest = &pairedPlugin{}
+	_ fwksched.Filter             = &Plugin{}
+	_ fwkrh.PreRequest            = &pairedPlugin{}
+	_ fwkrh.ResponseBodyProcessor = &recordingPlugin{}
+	_ fwkrh.PreRequest            = &pairedRecordingPlugin{}
+	_ fwkrh.ResponseBodyProcessor = &pairedRecordingPlugin{}
 )
 
 // TTFTSource selects the per-endpoint TTFT signal used by the load gate. The
@@ -137,6 +141,13 @@ type Config struct {
 	// llm_d_epp_prefix_cache_affinity_filter_p2p_decisions_total. Empty disables
 	// the pairing.
 	P2PSourceProducerName string `json:"p2pSourceProducerName,omitempty"`
+
+	// RecordTTFTAccuracy records, for each request whose load gate computed
+	// TTFTs, the TTFT estimated for the endpoint that served it and the TTFT
+	// measured at the first response chunk, in
+	// llm_d_epp_prefix_cache_affinity_filter_estimated_ttft_seconds and
+	// llm_d_epp_prefix_cache_affinity_filter_actual_ttft_seconds. Default: false.
+	RecordTTFTAccuracy bool `json:"recordTTFTAccuracy,omitempty"`
 }
 
 var DefaultConfig = Config{
@@ -160,6 +171,7 @@ type Plugin struct {
 	outcomeDataKey               fwkplugin.DataKey
 	p2pDecisionDataKey           fwkplugin.DataKey
 	uncachedRequestDataKey       fwkplugin.DataKey
+	ttftEstimatesDataKey         fwkplugin.DataKey
 }
 
 // pairedPlugin is the filter with p2pSourceProducerName set. Only it implements
@@ -195,9 +207,15 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		ttftEstimatesDataKey:         fwkplugin.NewDataKey("ttft-estimates", PluginType).WithNonEmptyProducerName(name),
 	}
-	if p.pairsP2P() {
+	switch {
+	case p.pairsP2P() && config.RecordTTFTAccuracy:
+		return &pairedRecordingPlugin{pairedPlugin: &pairedPlugin{Plugin: p}}, nil
+	case p.pairsP2P():
 		return &pairedPlugin{Plugin: p}, nil
+	case config.RecordTTFTAccuracy:
+		return &recordingPlugin{Plugin: p}, nil
 	}
 	return p, nil
 }
@@ -308,8 +326,13 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 
 	// TTFT load gate: break stickiness if sticky endpoints are too slow.
 	if p.config.MaxTTFTPenaltyMs > 0 && len(nonSticky) > 0 {
-		bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
-		bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
+		var estimates ttftEstimates
+		if p.config.RecordTTFTAccuracy {
+			estimates = make(ttftEstimates, len(endpoints))
+		}
+		bestStickyTTFT, stickyOk := p.bestTTFT(sticky, estimates)
+		bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky, estimates)
+		p.storeTTFTEstimates(request, estimates)
 		if !stickyOk || !nonStickyOk {
 			logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
 				"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
@@ -423,12 +446,21 @@ func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
 	return 0
 }
 
-// bestTTFT returns the lowest per-endpoint TTFT (ms) across endpoints.
-func (p *Plugin) bestTTFT(endpoints []fwksched.Endpoint) (float64, bool) {
+// bestTTFT returns the lowest per-endpoint TTFT (ms) across endpoints. A non-nil
+// estimates receives each endpoint's TTFT.
+func (p *Plugin) bestTTFT(endpoints []fwksched.Endpoint, estimates ttftEstimates) (float64, bool) {
 	best := math.MaxFloat64
 	found := false
+	now := time.Now()
 	for _, ep := range endpoints {
-		if ttft, ok := p.endpointTTFT(ep); ok && ttft < best {
+		ttft, ok := p.endpointTTFT(ep)
+		if !ok {
+			continue
+		}
+		if estimates != nil {
+			estimates[ep.GetMetadata().ID] = ttftEstimate{ttft: time.Duration(ttft * float64(time.Millisecond)), at: now}
+		}
+		if ttft < best {
 			best = ttft
 			found = true
 		}
