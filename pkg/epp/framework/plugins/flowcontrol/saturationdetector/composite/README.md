@@ -15,7 +15,7 @@ The plugin also implements `DispatchReservationTracker` and forwards each dispat
 Beyond these two interfaces:
 
 - It does not implement the scheduling `Filter` extension point. The config loader auto-injects a gating detector into scheduling profiles only when it implements `Filter`, so per-endpoint filtering stays with the child detectors, which are listed in profiles explicitly.
-- It does not declare data dependencies of its own. The children are configured plugins, so the framework validates their data dependencies directly.
+- It does not declare data dependencies of its own. The children are configured plugins, so the framework validates their data dependencies directly. `ChildDetectors` returns those children so a caller that scopes endpoint attributes can forward each child's declarations.
 
 ## Configuration
 

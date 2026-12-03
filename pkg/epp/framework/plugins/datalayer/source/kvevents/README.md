@@ -14,6 +14,9 @@ plugins:
       podLabelSelector: app=vllm
       socketPort: 5557
       replaySocketPort: 5558
+- type: token-producer
+  parameters:
+    modelName: model-name
 - type: precise-prefix-cache-producer
   name: cache
   parameters:

@@ -274,6 +274,9 @@ A complete configuration might look like this:
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
+- type: token-producer
+  parameters:
+    modelName: model-name
 - type: precise-prefix-cache-producer
   parameters:
     tokenProcessorConfig:
@@ -315,6 +318,16 @@ epp --validate-config --config-file epp-config.yaml --pool-name my-pool
 Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
  `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
  `--objectives-file` is loaded and checked too.
+
+Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
+supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
+and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
+and the last valid configuration remains active. `--config-text` cannot be watched.
+
+Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
+`--config-file` at the file inside it. A ConfigMap file mounted with `subPath` stays at its
+initial version. A Helm upgrade that changes the chart-rendered configuration triggers an EPP pod
+rollout through the pod template checksum.
 
 Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These
