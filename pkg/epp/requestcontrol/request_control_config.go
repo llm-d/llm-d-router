@@ -20,6 +20,7 @@ package requestcontrol
 import (
 	"sort"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
@@ -64,6 +65,11 @@ type Config struct {
 	// streamed response whose client did not. Off by default so the body is
 	// untouched.
 	requestStreamUsage bool
+
+	// bodyFieldsSanitizationPolicy controls how the director handles
+	// caller-supplied router-owned body fields: "strip" (default), "reject",
+	// or "trustCaller".
+	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request
@@ -90,6 +96,19 @@ func (c *Config) WithComposeFairnessIDs(composeFairnessIDs bool) *Config {
 // response whose client did not.
 func (c *Config) WithRequestStreamUsage(requestStreamUsage bool) *Config {
 	c.requestStreamUsage = requestStreamUsage
+	return c
+}
+
+// BodyFieldsSanitizationPolicy returns the effective body-field sanitization
+// policy ("strip" when unset).
+func (c *Config) BodyFieldsSanitizationPolicy() reqcommon.BodyFieldsSanitizationPolicy {
+	return c.bodyFieldsSanitizationPolicy.Effective()
+}
+
+// WithBodyFieldsSanitizationPolicy sets how the director handles
+// caller-supplied router-owned body fields.
+func (c *Config) WithBodyFieldsSanitizationPolicy(policy reqcommon.BodyFieldsSanitizationPolicy) *Config {
+	c.bodyFieldsSanitizationPolicy = policy
 	return c
 }
 

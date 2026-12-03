@@ -30,9 +30,15 @@ jobs:
       helm: ${{ steps.filter.outputs.helm }}
       sglang-proto: ${{ steps.filter.outputs.sglang-proto }}
       vllm-proto: ${{ steps.filter.outputs.vllm-proto }}
+      base_sha: ${{ steps.base.outputs.pinned_base_sha }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
+      - name: Resolve base commit
+        id: base
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          mode: resolve
       - uses: dorny/paths-filter@v4
         id: filter
         with:
@@ -48,6 +54,8 @@ jobs:
               - test/**
               - .github/actions/docker-build-and-push/action.yml
               - .github/actions/e2e-runner-setup/action.yml
+              - .github/actions/merge-pr-onto-base/action.yml
+              - .github/scripts/merge-pr-onto-base.sh
               - .github/workflows/ci-pr-checks.yaml
               - '!Dockerfile.coordinator'
               - '!Makefile.coord.mk'
@@ -76,10 +84,16 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
 
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Verify vendored SGLang protos match SGLANG_REF
         run: make verify-sglang-proto
@@ -93,10 +107,16 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
 
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Verify generated vLLM protos match VLLM_REF
         run: make verify-vllm-proto
@@ -109,10 +129,16 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
 
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Run make verify-helm-charts
         run: make verify-helm-charts
@@ -126,6 +152,11 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
 
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+
       - name: Create Go cache dirs
         id: go-cache
         run: |
@@ -134,14 +165,16 @@ jobs:
           echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
           echo "goversion=$(sed -n 's/^FROM golang:\([^ ]*\).*/\1/p' Dockerfile.builder)" >> "$GITHUB_OUTPUT"
 
+      # A main push that misses the exact key saves the cache below, so it
+      # starts empty: seeding it from an older entry would carry every
+      # module version of every earlier go.sum into the new one.
       - name: Restore Go modules
         id: go-mod-cache
         uses: actions/cache/restore@v6
         with:
           path: ${{ steps.go-cache.outputs.mod }}
           key: gomod-${{ runner.os }}-${{ hashFiles('go.sum') }}
-          restore-keys: |
-            gomod-${{ runner.os }}-
+          restore-keys: ${{ (github.ref != 'refs/heads/main' || github.event_name != 'push') && format('gomod-{0}-', runner.os) || '' }}
 
       # This job is the only writer of the module cache. A key is never
       # overwritten, so a job that built a subset of the packages would
@@ -332,6 +365,13 @@ jobs:
         if: ${{ matrix.image.source == 'build' }}
         uses: actions/checkout@v7
 
+      - name: Merge PR onto live base branch
+        if: ${{ matrix.image.source == 'build' }}
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+          on-attempt-mismatch: use-cached
+
       # $(BUILDER_IMAGE) in the Makefile resolves to the content hash tag. The
       # e2e artifact has to match or test-e2e-run pulls a tag with nothing built.
       - name: Compute builder tag
@@ -399,6 +439,13 @@ jobs:
         if: ${{ matrix.image.source == 'build' }}
         uses: actions/checkout@v7
 
+      - name: Merge PR onto live base branch
+        if: ${{ matrix.image.source == 'build' }}
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+          on-attempt-mismatch: use-cached
+
       - name: Build ${{ matrix.image.name }} image
         if: ${{ matrix.image.source == 'build' }}
         uses: ./.github/actions/docker-build-and-push
@@ -411,12 +458,6 @@ jobs:
           buildx-outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.image.archive }}.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
-
-      - name: Pull ${{ matrix.image.name }} image
-        if: ${{ matrix.image.source == 'pull' }}
-        run: |
-          docker pull --platform linux/amd64 "${{ matrix.image.image }}"
-          docker save "${{ matrix.image.image }}" -o "${{ runner.temp }}/${{ matrix.image.archive }}.tar"
 
       - name: Upload ${{ matrix.image.name }} image
         uses: actions/upload-artifact@v7
@@ -450,6 +491,12 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
+
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+          on-attempt-mismatch: use-cached
 
       - name: Set up e2e runner
         id: e2e-setup

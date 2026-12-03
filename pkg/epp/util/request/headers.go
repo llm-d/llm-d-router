@@ -46,6 +46,7 @@ var (
 		metadata.AudioDurationHeaderKey,
 		metadata.AudioBytesPerSecondHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.UnsanitizedBodyHeaderKey,
 	)
 
 	// OutputInjectionHeaders are headers EPP injects for the backend.
@@ -70,6 +71,7 @@ var (
 		routing.PrefillEndpointHeader,
 		routing.KVCachePrefillHeader,
 		routing.KVCacheSourceHeader,
+		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 	)...)

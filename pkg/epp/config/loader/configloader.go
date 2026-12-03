@@ -34,6 +34,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	configapiv1alpha1 "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
@@ -182,18 +183,23 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("plugin '%s' is not a fwkfc.SaturationDetector", rawConfig.FlowControl.SaturationDetector.PluginRef)
 	}
 
-	return &config.Config{
-		SchedulerConfig:    schedulerConfig,
-		SaturationDetector: saturationDetector,
-		DataConfig:         dataConfig,
-		FlowControlConfig:  flowControlConfig,
-		ParserRegistry:     parserRegistry,
-		PropagatePriority:  rawConfig.RequestHandler.PropagatePriority,
-		ComposeFairnessIDs: rawConfig.RequestHandler.ComposeFairnessIDs,
-		RequestStreamUsage: rawConfig.RequestHandler.RequestStreamUsage,
+	sanitizationPolicy := reqcommon.BodyFieldsSanitizationPolicy(rawConfig.RequestHandler.BodyFieldsSanitizationPolicy)
+	if err := sanitizationPolicy.Validate(); err != nil {
+		return nil, fmt.Errorf("requestHandler.bodyFieldsSanitizationPolicy: %w", err)
+	}
 
-		ForwardInputControlHeaders: rawConfig.RequestHandler.ForwardInputControlHeaders,
-		DataProducerPhases:         dataProducerPhases,
+	return &config.Config{
+		SchedulerConfig:              schedulerConfig,
+		SaturationDetector:           saturationDetector,
+		DataConfig:                   dataConfig,
+		FlowControlConfig:            flowControlConfig,
+		ParserRegistry:               parserRegistry,
+		PropagatePriority:            rawConfig.RequestHandler.PropagatePriority,
+		ComposeFairnessIDs:           rawConfig.RequestHandler.ComposeFairnessIDs,
+		RequestStreamUsage:           rawConfig.RequestHandler.RequestStreamUsage,
+		ForwardInputControlHeaders:   rawConfig.RequestHandler.ForwardInputControlHeaders,
+		BodyFieldsSanitizationPolicy: sanitizationPolicy.Effective(),
+		DataProducerPhases:           dataProducerPhases,
 	}, nil
 }
 
@@ -208,7 +214,8 @@ func flowControlSettingsConfigured(fc *configapiv1.FlowControlConfig) bool {
 	return fc.MaxBytes != nil || fc.MaxRequests != nil || fc.DefaultRequestTTL != nil ||
 		fc.NoEndpointRequestTTL != nil || fc.DefaultPriorityBand != nil ||
 		fc.DefaultNegativePriorityBand != nil || len(fc.PriorityBands) > 0 ||
-		fc.UsageLimitPolicyPluginRef != "" || fc.BandSelectionPolicyPluginRef != ""
+		fc.UsageLimitPolicyPluginRef != "" || fc.BandSelectionPolicyPluginRef != "" ||
+		fc.CrossReplica != nil
 }
 
 // decodeRawConfig decodes a configuration in any accepted apiVersion and returns
@@ -242,7 +249,17 @@ func instantiatePlugins(configuredPlugins []configapiv1.PluginSpec, handle fwkpl
 	for _, spec := range orderedPlugins {
 
 		if meta, ok := fwkplugin.RegistryMetadata[spec.Type]; ok && meta.Deprecated {
-			logger.Info("DEPRECATION warning: plugin is deprecated", "plugin", spec.Name, "type", spec.Type)
+			kvs := []any{"plugin", spec.Name, "type", spec.Type}
+			if meta.ReplacementType != "" {
+				kvs = append(kvs, "replacement", meta.ReplacementType)
+			}
+			if meta.DeprecatedIn != "" {
+				kvs = append(kvs, "deprecatedIn", meta.DeprecatedIn)
+			}
+			if meta.ScheduledRemovalIn != "" {
+				kvs = append(kvs, "scheduledRemovalIn", meta.ScheduledRemovalIn)
+			}
+			logger.Info("DEPRECATION warning: plugin is deprecated", kvs...)
 		}
 
 		factory := fwkplugin.Registry[spec.Type]

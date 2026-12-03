@@ -106,3 +106,27 @@ func TestWriteAPIError(t *testing.T) {
 		})
 	}
 }
+
+func TestAPIErrorMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"openai envelope", `{"error":{"message":"max_tokens must be at least 1, got 0.","type":"BadRequestError","param":null,"code":400}}`, "max_tokens must be at least 1, got 0."},
+		{"anthropic envelope", `{"type":"error","error":{"type":"invalid_request_error","message":"messages: field required"}}`, "messages: field required"},
+		{"flat vLLM error", `{"object":"error","message":"prompt is too long","type":"BadRequestError","param":null,"code":400}`, "prompt is too long"},
+		{"surrounding whitespace", " \n" + `{"error":{"message":"bad"}}` + "\n", "bad"},
+		{"empty message", `{"error":{"message":""}}`, ""},
+		{"non-string message", `{"error":{"message":{"detail":"x"}}}`, ""},
+		{"no message field", `{"detail":"Not Found"}`, ""},
+		{"flat message without error object marker", `{"message":"internal detail"}`, ""},
+		{"plain text", "bad tokens", ""},
+		{"truncated JSON", `{"error":{"message":"cut`, ""},
+		{"empty body", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, APIErrorMessage([]byte(tc.body)))
+		})
+	}
+}

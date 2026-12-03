@@ -36,6 +36,12 @@ const (
 	// EPP's request, for topology-affinity-filter and topology-affinity-scorer
 	// running in coordinator deployments.
 	PeerTopologyHeaderKey = "x-llm-d-peer-topology"
+	// UnsanitizedBodyHeaderKey tells an EPP configured with
+	// requestHandler.bodyFieldsSanitizationPolicy: trustCaller to still
+	// sanitize the request body. The coordinator sets it on passthrough
+	// requests when it does not trust its own caller, because passthrough
+	// forwards bodies verbatim without parsing.
+	UnsanitizedBodyHeaderKey = "x-llm-d-unsanitized-body"
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
@@ -86,6 +92,7 @@ const (
 	FieldResponseFormat       = "response_format"
 	FieldSamplingParams       = "sampling_params"
 	FieldExtraArgs            = "extra_args" // sampling_params field: vLLM reads kv_transfer_params from it
+	FieldVLLMXArgs            = "vllm_xargs" // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
 	FieldN                    = "n"
 	FieldCacheSalt            = "cache_salt"
 	FieldPriority             = "priority"
@@ -144,6 +151,12 @@ const (
 	FieldBootstrapHost = "bootstrap_host"
 	FieldBootstrapPort = "bootstrap_port"
 	FieldBootstrapRoom = "bootstrap_room"
+	// FieldRoutedDPRank is the SGLang request field naming the target
+	// data-parallel rank of a request leg.
+	FieldRoutedDPRank = "routed_dp_rank"
+	// FieldDisaggPrefillDPRank is the SGLang request field naming the data-parallel
+	// rank of the prefill worker in a P/D pair.
+	FieldDisaggPrefillDPRank = "disagg_prefill_dp_rank"
 )
 
 // Role values, the strings a message's FieldRole takes.
