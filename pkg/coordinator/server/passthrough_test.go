@@ -332,15 +332,19 @@ func TestPassthrough_TransportErrorReturns502(t *testing.T) {
 	closedURL := upstream.URL
 	upstream.Close() // close before serving so subsequent dials get ECONNREFUSED
 
-	srv := newTestServerWithGateway(nil, closedURL)
-	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
-	rec := doPassthrough(t, srv, req)
+	for name, gatewayPath := range map[string]string{"no_gateway_path": "", "gateway_path_prefix": "/llm"} {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServerWithGateway(nil, closedURL+gatewayPath)
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+			rec := doPassthrough(t, srv, req)
 
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("expected 502 on transport error, got %d", rec.Code)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("expected 502 on transport error, got %d", rec.Code)
+			}
+			require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
+		})
 	}
-	require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
 }
 
 func TestPassthrough_ProxyErrorResponses(t *testing.T) {
@@ -400,7 +404,7 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 				},
 			} {
 				t.Run(failure.name, func(t *testing.T) {
-					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
+					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", tc.path, true)
 					rec := httptest.NewRecorder()
 					req := httptest.NewRequest(http.MethodPost, tc.path, nil)
 
@@ -442,7 +446,7 @@ func TestPassthrough_GRPCProxyErrorResponses(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", "/sglang.api.v1.SglangService/HealthCheck", true)
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", nil)
 			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -605,7 +609,7 @@ func TestPassthrough_ForwardsHTTPRequestsWithTETrailers(t *testing.T) {
 func TestPassthrough_HTTPErrorEnvelopeWithTETrailers(t *testing.T) {
 	gwURL, err := url.Parse("http://gw:80")
 	require.NoError(t, err)
-	proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
+	proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", reqcommon.PathEmbeddings, true)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, nil)
 	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
@@ -645,11 +649,13 @@ func TestPassthrough_UpstreamErrorsAreForwarded(t *testing.T) {
 // error envelope is answered 502 in that envelope, carrying the request id.
 func TestPassthrough_EmptyUpstream5xxAnswersAPIError(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		flush bool
+		name        string
+		flush       bool
+		gatewayPath string
 	}{
 		{name: "content_length_zero"},
 		{name: "chunked_empty", flush: true},
+		{name: "gateway_path_prefix", gatewayPath: "/llm"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -659,7 +665,7 @@ func TestPassthrough_EmptyUpstream5xxAnswersAPIError(t *testing.T) {
 				}
 			}))
 			t.Cleanup(upstream.Close)
-			srv := newTestServerWithGateway(nil, upstream.URL)
+			srv := newTestServerWithGateway(nil, upstream.URL+tc.gatewayPath)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, strings.NewReader(`{"model":"m"}`))
 			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 
@@ -820,7 +826,7 @@ func TestPassthrough_ClientCancelNotLoggedAsError(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := &logCaptureSink{}
-			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1", true)
+			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1", reqcommon.PathModels, true)
 
 			ctx, cancel := tt.reqCtx()
 			defer cancel()
@@ -851,21 +857,25 @@ func TestPassthrough_BodyOverConfiguredCapMapsTo413(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	p := pipeline.New([]pipeline.Step{stubStep{name: "stub"}})
-	gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
-	srv, err := New(config.ServerConfig{MaxRequestBodySize: 1}, p, gw)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
 	oversize := strings.Repeat("x", config.BytesPerMB+1)
-	req := httptest.NewRequest(http.MethodPost, "/v1/models", strings.NewReader(oversize))
-	rec := doPassthrough(t, srv, req)
+	for name, gatewayPath := range map[string]string{"no_gateway_path": "", "gateway_path_prefix": "/llm"} {
+		t.Run(name, func(t *testing.T) {
+			p := pipeline.New([]pipeline.Step{stubStep{name: "stub"}})
+			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL+gatewayPath)
+			srv, err := New(config.ServerConfig{MaxRequestBodySize: 1}, p, gw)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
 
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 for oversize passthrough body, got %d", rec.Code)
+			req := httptest.NewRequest(http.MethodPost, "/v1/models", strings.NewReader(oversize))
+			rec := doPassthrough(t, srv, req)
+
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("expected 413 for oversize passthrough body, got %d", rec.Code)
+			}
+			require.JSONEq(t, `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`, rec.Body.String())
+		})
 	}
-	require.JSONEq(t, `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`, rec.Body.String())
 }
 
 func TestPassthrough_RegisteredPathsBypass(t *testing.T) {

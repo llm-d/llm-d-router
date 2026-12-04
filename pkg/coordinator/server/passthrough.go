@@ -108,7 +108,7 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
-	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, h.markUnsanitizedBody)
+	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.URL.Path, h.markUnsanitizedBody)
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
@@ -127,8 +127,10 @@ var forwardedHeaderKeys = []struct {
 // request id. Transport errors return 502, as does an empty 5xx on a route
 // with an error envelope (see gateway.ErrEmptyServerError); a failure after
 // the upstream response has started can only surface through ErrorLog, so it
-// is wired to the request-scoped logger.
-func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string, markUnsanitizedBody bool) *httputil.ReverseProxy {
+// is wired to the request-scoped logger. clientPath selects the error body
+// format because ModifyResponse and ErrorHandler see the outbound request,
+// whose path carries the gateway address path.
+func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientPath string, markUnsanitizedBody bool) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			nominated := pipeline.ConnectionTokens(pr.In.Header)
@@ -169,7 +171,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		// envelope; elsewhere a bare 502 would carry no more than the reply.
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
-			if isOpenAIPassthroughPath(resp.Request.URL.Path) {
+			if isOpenAIPassthroughPath(clientPath) {
 				return gateway.CheckServerErrorBody(resp)
 			}
 			return nil
@@ -185,8 +187,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 				switch {
 				case isGRPC:
 					grpcframe.WriteError(w, codes.ResourceExhausted, "request body too large")
-				case isOpenAIPassthroughPath(req.URL.Path):
-					rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusRequestEntityTooLarge, "request body too large")
+				case isOpenAIPassthroughPath(clientPath):
+					rejectInference(logger, w, reqcommon.DetectAPIType(clientPath), http.StatusRequestEntityTooLarge, "request body too large")
 				default:
 					w.WriteHeader(http.StatusRequestEntityTooLarge)
 				}
@@ -207,8 +209,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			switch {
 			case isGRPC:
 				grpcframe.WriteError(w, codes.Unavailable, reqcommon.InternalErrorMessage(requestID))
-			case isOpenAIPassthroughPath(req.URL.Path):
-				rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+			case isOpenAIPassthroughPath(clientPath):
+				rejectInference(logger, w, reqcommon.DetectAPIType(clientPath), http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
 			default:
 				w.WriteHeader(http.StatusBadGateway)
 			}
