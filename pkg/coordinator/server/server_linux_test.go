@@ -49,26 +49,35 @@ func TestListenAndServeSetsTCPUserTimeoutOnAcceptedConns(t *testing.T) {
 		}
 	}
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.ListenAndServe(t.Context()) }()
+	var serveErr error
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		serveErr = srv.ListenAndServe(t.Context())
+	}()
 	t.Cleanup(func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
-		require.ErrorIs(t, <-errCh, http.ErrServerClosed)
+		<-served
+		assert.ErrorIs(t, serveErr, http.ErrServerClosed)
 	})
 
 	var client net.Conn
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		client, err = net.Dial("tcp", addr)
-		require.NoError(c, err)
+		conn, dialErr := net.Dial("tcp", addr)
+		if assert.NoError(c, dialErr) {
+			client = conn
+		}
 	}, 5*time.Second, 10*time.Millisecond)
 	defer func() { _ = client.Close() }()
 
 	select {
 	case conn := <-accepted:
 		assert.Equal(t, sockopt.UserTimeout, sockopttest.UserTimeout(t, conn))
-	case err := <-errCh:
-		t.Fatalf("ListenAndServe returned early: %v", err)
+	case <-served:
+		t.Fatalf("ListenAndServe returned early: %v", serveErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the accepted connection")
 	}
 }
