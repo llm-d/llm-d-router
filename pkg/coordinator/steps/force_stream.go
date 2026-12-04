@@ -443,8 +443,19 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		}
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		// A 5xx whose body read fails before any byte is a transport failure, as
+		// it is on the pass-through (see emptyBody).
+		if resp.StatusCode >= http.StatusInternalServerError && len(respBody) == 0 && readErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				logger.V(logutil.VERBOSE).Info("force-stream: client cancelled", "error", readErr)
+				return fmt.Errorf("%s: %w", leg.step, ctxErr)
+			}
+			coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorTransport)
+			return fmt.Errorf("force-stream response body: %w: %w", &pipeline.UpstreamError{Step: leg.step}, readErr)
+		}
 		coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorUpstream)
-		return forwardUpstreamError(logger, leg.step, reqCtx, resp)
+		return forwardUpstreamError(logger, leg.step, reqCtx, resp, respBody)
 	}
 
 	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
@@ -793,12 +804,11 @@ func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, r
 }
 
 // forwardUpstreamError relays an upstream 4xx/5xx response to the client with
-// its status and body, matching what the non-forced pass-through would stream;
+// its status and respBody, the body the caller read, matching what the non-forced pass-through would stream;
 // a 5xx with an empty body gets the pass-through's 502 (see errEmptyServerError).
 // It returns UpstreamStreamedError so the server records the failure without
 // writing another response.
-func forwardUpstreamError(logger logr.Logger, step string, reqCtx *pipeline.RequestContext, resp *http.Response) error {
-	respBody := readErrorBody(resp.Body)
+func forwardUpstreamError(logger logr.Logger, step string, reqCtx *pipeline.RequestContext, resp *http.Response, respBody []byte) error {
 	if resp.StatusCode >= http.StatusInternalServerError && len(respBody) == 0 {
 		writeGatewayError(logger, reqCtx.ResponseWriter, reqcommon.DetectAPIType(reqCtx.OriginalPath), reqCtx.RequestID)
 		return &pipeline.UpstreamStreamedError{Step: step, StatusCode: resp.StatusCode}
