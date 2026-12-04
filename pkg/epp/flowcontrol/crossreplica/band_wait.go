@@ -95,7 +95,8 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 			samples = []waitSample{{at: now}}
 		}
 		value := bandState{Priority: priority, LastDispatch: w.values[priority].LastDispatch}
-		if n := len(samples); cur.count > samples[n-1].count {
+		// Only a dispatch moves last: an expiry or a cancellation is not progress.
+		if n := len(samples); cur.last.After(samples[n-1].last) {
 			value.LastDispatch = float64(cur.last.UnixNano()) / 1e9
 		}
 		if n := len(samples); cur.count < samples[n-1].count {
@@ -156,9 +157,9 @@ func aggregateBandSnapshot(values []any) any {
 		for _, b := range s.Bands {
 			total := byPriority[b.Priority]
 			total.Priority = b.Priority
-			total.Requests += b.Requests
+			total.Requests = saturatingAdd(total.Requests, b.Requests)
 			total.WaitSum += b.WaitSum
-			total.WaitCount += b.WaitCount
+			total.WaitCount = saturatingAdd(total.WaitCount, b.WaitCount)
 			total.LastDispatch = max(total.LastDispatch, b.LastDispatch)
 			byPriority[b.Priority] = total
 		}

@@ -227,4 +227,8 @@ func TestPublisher_AggregateSaturates(t *testing.T) {
 		&bandDemand{Requests: 1, Bytes: 2, Dispatching: math.MaxUint64}})
 
 	assert.Equal(t, &bandDemand{Requests: math.MaxUint64, Bytes: math.MaxUint64, Dispatching: math.MaxUint64}, got)
+
+	snapshot := aggregateBandSnapshot([]any{&bandSnapshot{Bands: []bandState{{Requests: math.MaxUint64, WaitCount: 1}}},
+		&bandSnapshot{Bands: []bandState{{Requests: 1, WaitCount: math.MaxUint64}}}})
+	assert.Equal(t, &bandSnapshot{Bands: []bandState{{Requests: math.MaxUint64, WaitCount: math.MaxUint64}}}, snapshot)
 }

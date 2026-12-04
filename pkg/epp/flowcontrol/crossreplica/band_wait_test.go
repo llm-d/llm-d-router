@@ -40,7 +40,7 @@ func TestWaitWindow(t *testing.T) {
 	w := &waitWindows{totals: func() map[int]waitTotals { return totals }}
 	at := func(d time.Duration, sum float64, count uint64) bandState {
 		// Each dispatch happened 3s before the cycle that reads it.
-		if count > 0 {
+		if count > totals[60].count {
 			totals[60] = waitTotals{sum: sum, count: count, last: t0.Add(d - 3*time.Second)}
 		}
 		w.refresh(t0.Add(d), []int{60})
@@ -97,6 +97,10 @@ func TestRecentWaitCountsExpired(t *testing.T) {
 	record(types.QueueOutcomeEvictedContextCancelled, 20*time.Second, 5)
 	w.refresh(t0.Add(2*time.Second), []int{60})
 	assert.Equal(t, dispatched, w.values[60].LastDispatch, "an expiry or a cancellation is not progress")
+
+	metrics.RecordFlowControlRequestQueueDuration(context.Background(), "f", "70", types.QueueOutcomeEvictedTTL.String(), "pool", "m", "m", time.Second)
+	w.refresh(t0.Add(3*time.Second), []int{60, 70})
+	assert.Zero(t, w.values[70].LastDispatch, "a band that never dispatched has no last dispatch")
 }
 
 // peerSyncer behaves like RedisSyncer: Get aggregates the peer's value only for the IDs this
