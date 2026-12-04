@@ -289,6 +289,7 @@ func TestHandleInference_InvalidJSONReturnsOpenAIError(t *testing.T) {
 
 					req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
 					req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+					req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 					rec := httptest.NewRecorder()
 					srv.httpServer.Handler.ServeHTTP(rec, req)
 
@@ -296,7 +297,7 @@ func TestHandleInference_InvalidJSONReturnsOpenAIError(t *testing.T) {
 					require.False(t, reached, "invalid request must not reach the pipeline")
 					require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 					require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
-					require.JSONEq(t, `{"error":{"message":"invalid JSON body","type":"invalid_request_error","code":400}}`, rec.Body.String())
+					require.JSONEq(t, `{"error":{"message":"invalid JSON body (request_id: req-1)","type":"invalid_request_error","code":400}}`, rec.Body.String())
 				})
 			}
 		})
@@ -376,7 +377,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       strings.NewReader(`{bad`),
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
-			wantMsg:    "invalid JSON body",
+			wantMsg:    "invalid JSON body (request_id: req-1)",
 		},
 		{
 			name:       "messages unclassified pipeline error",
@@ -395,6 +396,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodPost, tc.path, tc.body)
 			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 			rec := httptest.NewRecorder()
 			srv.httpServer.Handler.ServeHTTP(rec, req)
 

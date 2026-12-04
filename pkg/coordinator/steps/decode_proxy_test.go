@@ -316,7 +316,7 @@ func TestNewDecodeProxy_GenerateTransportErrorsKeepEmptyBody(t *testing.T) {
 }
 
 func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusBadGateway} {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			const body = `{"upstream_error":"preserve this response"}`
 			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
@@ -339,6 +339,28 @@ func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {
 			require.NoError(t, outcome.TransportErr)
 		})
 	}
+}
+
+// A 5xx body is probed for emptiness; the probed byte must still reach the
+// client.
+func TestNewDecodeProxy_Probed5xxBodyIsForwarded(t *testing.T) {
+	const body = `{"upstream_error":"preserve this response"}`
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: -1,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
+
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil))
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Equal(t, body, rec.Body.String())
+	require.Equal(t, http.StatusInternalServerError, outcome.Status)
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

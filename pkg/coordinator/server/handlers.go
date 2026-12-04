@@ -127,10 +127,17 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
+	clientRequestID := requestID
+	requestIDReplaced := !validRequestID.MatchString(requestID)
+	if requestIDReplaced {
+		requestID = uuid.New().String()
+	}
+
 	parsed, err := decodeRequestBody(body)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, "invalid JSON body")
+		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, fmt.Sprintf("invalid JSON body (request_id: %s)", requestID))
 		return
 	}
 	if m, ok := parsed["model"].(string); ok && m != "" {
@@ -202,13 +209,6 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			rejectInference(serverLog, cw, apiType, http.StatusBadRequest, err.Error())
 			return
 		}
-	}
-
-	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
-	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
-	if requestIDReplaced {
-		requestID = uuid.New().String()
 	}
 
 	headers := r.Header.Clone()
