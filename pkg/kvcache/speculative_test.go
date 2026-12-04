@@ -619,3 +619,25 @@ func TestRedisSpeculativeRowDoesNotOutliveTTL(t *testing.T) {
 		assert.Equal(c, want.BlocksByTier, match.BlocksByTier)
 	}, time.Second, 5*time.Millisecond)
 }
+
+func TestSpeculativeIndexReleasePodAndTrackedRequests(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	assert.Equal(t, 0, s.TrackedRequests())
+	s.AddForRequest("req-1", keys, hintPodA)
+	s.AddForRequest("req-1", keys, hintPodB)
+	assert.Equal(t, 1, s.TrackedRequests())
+	assert.Equal(t, map[string]int{hintPodA: 3, hintPodB: 3}, s.Match(keys, nil))
+
+	assert.False(t, s.ReleasePod("req-1", "10.0.0.99:8080"))
+	assert.True(t, s.ReleasePod("req-1", hintPodA))
+	assert.False(t, s.ReleasePod("req-1", hintPodA))
+	assert.Equal(t, 1, s.TrackedRequests())
+	assert.Equal(t, map[string]int{hintPodB: 3}, s.Match(keys, nil))
+
+	assert.True(t, s.Release("req-1"))
+	assert.False(t, s.Release("req-1"))
+	assert.Equal(t, 0, s.TrackedRequests())
+	assert.Nil(t, s.Match(keys, nil))
+}
