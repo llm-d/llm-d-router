@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -125,6 +126,14 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 	if dpRank == "" {
 		for dpRank, engineID = range engineMap {
 			break
+		}
+		// Raw registry keys are LOCAL dp ranks under hybrid/external LB, while
+		// the prefill frontend routes the header by GLOBAL rank. Translate the
+		// picked engine_id through its "_dpN" suffix so the pinned header names
+		// the same engine whose engine_id decode receives. Engines without a
+		// suffix (e.g. SGLang) keep the raw key.
+		if global, ok := mooncakeGlobalRank(engineID); ok {
+			dpRank = global
 		}
 	} else {
 		var ok bool
@@ -276,4 +285,21 @@ func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bo
 	// add the full map into LRU
 	s.mooncakeEngineIDs.Add(prefillHostPort, engineMap)
 	return engineMap, nil
+}
+
+// mooncakeGlobalRank extracts the global dp rank from a vLLM engine_id suffix
+// "_dpN" (e.g. "8f3e..._dp6" -> "6"). Under hybrid/external LB the bootstrap
+// registry is keyed by LOCAL dp ranks, and only the global rank rides inside
+// the engine_id suffix. ok is false for ids without a numeric suffix,
+// leaving them reachable only through their raw registry keys.
+func mooncakeGlobalRank(engineID string) (string, bool) {
+	idx := strings.LastIndex(engineID, "_dp")
+	if idx < 0 {
+		return "", false
+	}
+	n, err := strconv.Atoi(engineID[idx+len("_dp"):])
+	if err != nil || n < 0 {
+		return "", false
+	}
+	return strconv.Itoa(n), true
 }
