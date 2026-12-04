@@ -390,6 +390,48 @@ func TestPrioritySlicing(t *testing.T) {
 	require.Greater(t, snap.Roles["colocated"].RequiredReplicas["all"], snap.Roles["colocated"].RequiredReplicas["critical"])
 }
 
+func TestColdReplicaWarmupDiscount(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "0s"
+	cfg.WarmupDuration = "120s"
+	cfg.ColdReplicaCapacityFactor = 0.5
+	cfg.MinReplicas = 1
+	cfg.MaxReplicas = 16
+	cfg.InitialEta = 0.80
+	cfg.PeakPrefillThroughput = 10000.0
+	cfg.DefaultPromptTokens = 500.0
+	cfg.DefaultOutputTokens = 100.0
+	cfg.MaxNumSeqs = 20
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.01
+	cfg.TPOTStepSlope = 0.002
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	// Add 2 freshly started cold endpoints.
+	ep0 := makeDLEndpoint("vllm-0", bylabel.RoleDecode, 0, 0, 0.1)
+	ep1 := makeDLEndpoint("vllm-1", bylabel.RoleDecode, 0, 0, 0.1)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep0}))
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep1}))
+
+	// 10 req/s over 20s -> with 2 cold pods at 0.5 factor, coldPenalty = 1.0 extra replica.
+	for i := 0; i < 200; i++ {
+		require.NoError(t, p.Produce(t.Context(), makeRequest(fmt.Sprintf("cold-%d", i), 500), nil))
+	}
+	coldSnap := p.Evaluate(*now)
+	require.Equal(t, 2, coldSnap.Roles["colocated"].ColdEndpoints)
+	coldReqAll := coldSnap.Roles["colocated"].RequiredReplicas["all"]
+
+	// Advance past warmup (keep same arrival rate fresh).
+	*now = now.Add(150 * time.Second)
+	for i := 0; i < 200; i++ {
+		require.NoError(t, p.Produce(t.Context(), makeRequest(fmt.Sprintf("warm-%d", i), 500), nil))
+	}
+	warmSnap := p.Evaluate(*now)
+	require.Equal(t, 0, warmSnap.Roles["colocated"].ColdEndpoints)
+	require.Equal(t, coldReqAll-1, warmSnap.Roles["colocated"].RequiredReplicas["all"])
+}
+
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
 	ctx := t.Context()
 

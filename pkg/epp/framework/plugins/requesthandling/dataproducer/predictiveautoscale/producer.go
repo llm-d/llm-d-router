@@ -212,7 +212,10 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 	case fwkdl.EventAddOrUpdate:
 		ep, exists := p.endpoints[id]
 		if !exists {
-			ep = &endpointSnapshot{id: id}
+			ep = &endpointSnapshot{
+				id:        id,
+				firstSeen: p.nowFn(),
+			}
 			p.endpoints[id] = ep
 		}
 		ep.role = p.classifyRole(meta.Labels)
@@ -257,7 +260,7 @@ func (p *Producer) Produce(ctx context.Context, request *fwksched.InferenceReque
 		id := meta.ID.String()
 		snap, ok := p.endpoints[id]
 		if !ok {
-			snap = &endpointSnapshot{id: id}
+			snap = &endpointSnapshot{id: id, firstSeen: now}
 			p.endpoints[id] = snap
 		}
 		snap.role = p.classifyRole(meta.Labels)

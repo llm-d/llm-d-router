@@ -55,6 +55,7 @@ type activeRequest struct {
 type endpointSnapshot struct {
 	id                 string
 	role               string // "colocated", "prefill", "decode"
+	firstSeen          time.Time
 	runningReqs        int
 	waitingReqs        int
 	kvCacheUsage       float64
@@ -89,6 +90,7 @@ type RoleDecision struct {
 	UncensoredOutTokens float64            `json:"uncensoredOutputTokens"`
 	OutputCV2           float64            `json:"outputCv2"`
 	ActiveEndpoints     int                `json:"activeEndpoints"`
+	ColdEndpoints       int                `json:"coldEndpoints"`
 	AntiWindupActive    bool               `json:"antiWindupActive"`
 }
 
@@ -329,7 +331,16 @@ func (m *engineModel) buildRoleDecision(
 	eps []endpointSnapshot,
 ) RoleDecision {
 	activeCount := len(eps)
+	coldCount := 0
+	if m.cfg.warmupDuration > 0 {
+		for _, ep := range eps {
+			if !ep.firstSeen.IsZero() && now.Sub(ep.firstSeen) < m.cfg.warmupDuration {
+				coldCount++
+			}
+		}
+	}
 	currentEffective := math.Max(float64(m.cfg.minReplicas), float64(activeCount))
+	coldPenalty := float64(coldCount) * (1.0 - m.cfg.coldReplicaCapacityFactor)
 
 	rawReq := make(map[string]int, len(demandByScope))
 	filteredReq := make(map[string]int, len(demandByScope))
@@ -342,7 +353,8 @@ func (m *engineModel) buildRoleDecision(
 		if effDemand <= 0 {
 			raw = m.cfg.minReplicas
 		} else {
-			raw = int(math.Ceil(effDemand / math.Max(eta*capRPS, 1e-6)))
+			base := effDemand / math.Max(eta*capRPS, 1e-6)
+			raw = int(math.Ceil(base + coldPenalty))
 		}
 		raw = clampInt(raw, m.cfg.minReplicas, m.cfg.maxReplicas)
 		rawReq[scope] = raw
@@ -365,6 +377,7 @@ func (m *engineModel) buildRoleDecision(
 		UncensoredOutTokens: meanOut,
 		OutputCV2:           outCV2,
 		ActiveEndpoints:     activeCount,
+		ColdEndpoints:       coldCount,
 	}
 }
 
