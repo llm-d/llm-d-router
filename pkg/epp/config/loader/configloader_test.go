@@ -49,8 +49,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/prefixcacheaware"
 	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -550,9 +552,10 @@ func TestPluginsWithDependencies(t *testing.T) {
 	registerTestPlugins(t)
 
 	tests := []struct {
-		name       string
-		configText string
-		wantErr    bool
+		name        string
+		configText  string
+		wantErr     bool
+		errContains string
 	}{
 		{
 			name:       "pluginsInOrder",
@@ -569,6 +572,16 @@ func TestPluginsWithDependencies(t *testing.T) {
 		{
 			name:       "maxSaturationDetectorStageScoped",
 			configText: maxSaturationDetectorStageScopedText,
+		},
+		{
+			name:       "cacheAwareAdmitterListedBeforeItsDetector",
+			configText: cacheAwareAdmitterBeforeDetectorText,
+		},
+		{
+			name:        "cacheAwareAdmitterRefsMissingDetector",
+			configText:  cacheAwareAdmitterMissingDetectorText,
+			wantErr:     true,
+			errContains: "nowhere",
 		},
 		{
 			name:       "pluginsRefedByPointer",
@@ -594,6 +607,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			if err != nil {
 				// If we expected failure (and it failed early in Phase 1), success.
 				if tc.wantErr {
+					if tc.errContains != "" {
+						require.ErrorContains(t, err, tc.errContains)
+					}
 					return
 				}
 				require.NoError(t, err, "Setup: LoadRawConfig failed")
@@ -604,6 +620,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			err = instantiatePlugins(rawConfig.Plugins, handle, logger)
 			if tc.wantErr {
 				require.Error(t, err, "Expected instantiatePlugins to fail")
+				if tc.errContains != "" {
+					require.ErrorContains(t, err, tc.errContains)
+				}
 				return
 			}
 			require.NoError(t, err, "Expected instantiatePlugins to succeed")
@@ -1706,6 +1725,12 @@ type mockSource struct{ mockPlugin }
 // Mock SaturationDetector
 type mockSaturationDetector struct{ mockPlugin }
 
+type mockSaturationFilter struct{ mockSaturationDetector }
+
+func (*mockSaturationFilter) Filter(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) []fwksched.Endpoint {
+	return nil
+}
+
 // compile-time type assertion
 var _ fwkfc.SaturationDetector = &mockSaturationDetector{}
 
@@ -1827,6 +1852,10 @@ func registerTestPlugins(t *testing.T) {
 
 	fwkplugin.RegisterWithPluginDependencies(composite.MaxSaturationDetectorType, fwkplugin.StabilityStable,
 		composite.MaxSaturationDetectorFactory, composite.MaxSaturationDetectorConfigParser)
+
+	fwkplugin.Register(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityStable, concurrency.ConcurrencyDetectorFactory)
+	fwkplugin.RegisterWithPluginDependencies(prefixcacheaware.PluginType, fwkplugin.StabilityStable,
+		prefixcacheaware.Factory, prefixcacheaware.ConfigParser)
 
 	fwkplugin.RegisterWithPluginDependencies(testWithDependencies, fwkplugin.StabilityStable,
 		func(name string, decoder *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -2159,4 +2188,52 @@ func TestAllowExperimentalPluginsFlag(t *testing.T) {
 	// 2. With flag enabled (allowExperimentalPlugins = true) -> should succeed
 	err = fwkplugin.ValidatePluginStability(handle, true)
 	require.NoError(t, err)
+}
+
+func TestInstantiatePluginsDeprecationWarning(t *testing.T) {
+	// Not parallel because it modifies global plugin registry.
+	const (
+		deprecatedType = "test-deprecated-plugin"
+		activeType     = "test-active-plugin"
+	)
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, deprecatedType)
+		delete(fwkplugin.RegistryMetadata, deprecatedType)
+		delete(fwkplugin.Registry, activeType)
+		delete(fwkplugin.RegistryMetadata, activeType)
+	})
+	fwkplugin.RegisterDeprecated(deprecatedType, fwkplugin.StabilityBeta,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &mockPlugin{t: fwkplugin.TypedName{Name: name, Type: deprecatedType}}, nil
+		}, "v1.1.0", "v1.3.0", activeType)
+	fwkplugin.Register(activeType, fwkplugin.StabilityBeta,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &mockPlugin{t: fwkplugin.TypedName{Name: name, Type: activeType}}, nil
+		})
+
+	t.Run("deprecated plugin logs replacement and versions", func(t *testing.T) {
+		writer := &strings.Builder{}
+		logger := logging.NewTestLoggerWithWriter(writer)
+		handle := testutils.NewTestHandle(context.Background())
+
+		err := instantiatePlugins([]configapiv1.PluginSpec{{Name: "old-inst", Type: deprecatedType}}, handle, logger)
+		require.NoError(t, err)
+
+		logged := writer.String()
+		require.Contains(t, logged, "DEPRECATION warning: plugin is deprecated")
+		require.Contains(t, logged, deprecatedType)
+		require.Contains(t, logged, activeType)
+		require.Contains(t, logged, "v1.1.0")
+		require.Contains(t, logged, "v1.3.0")
+	})
+
+	t.Run("non-deprecated plugin logs no deprecation warning", func(t *testing.T) {
+		writer := &strings.Builder{}
+		logger := logging.NewTestLoggerWithWriter(writer)
+		handle := testutils.NewTestHandle(context.Background())
+
+		err := instantiatePlugins([]configapiv1.PluginSpec{{Name: "new-inst", Type: activeType}}, handle, logger)
+		require.NoError(t, err)
+		require.NotContains(t, writer.String(), "DEPRECATION")
+	})
 }
