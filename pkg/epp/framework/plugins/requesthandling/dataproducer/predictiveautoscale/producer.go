@@ -444,6 +444,9 @@ func (p *Producer) publishMetrics(snap EvaluationSnapshot) {
 		for scope, req := range dec.RequiredReplicas {
 			requiredReplicasGauge.WithLabelValues(pool, role, scope).Set(float64(req))
 		}
+		for scope, raw := range dec.RawRequiredReplicas {
+			rawRequiredReplicasGauge.WithLabelValues(pool, role, scope).Set(float64(raw))
+		}
 		for scope, dem := range dec.DemandRPS {
 			demandRPSGauge.WithLabelValues(pool, role, scope).Set(dem)
 		}

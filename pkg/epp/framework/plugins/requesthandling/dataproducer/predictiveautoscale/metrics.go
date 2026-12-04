@@ -34,7 +34,16 @@ var (
 		prometheus.GaugeOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 			Name:      "autoscaling_required_replicas",
-			Help:      metricsutil.HelpMsgWithStability("Predictive Little's Law target replica count.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Predictive Little's Law target replica count after persistence filtering.", compbasemetrics.ALPHA),
+		},
+		[]string{"pool", "role", "scope"},
+	)
+
+	rawRequiredReplicasGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "autoscaling_raw_required_replicas",
+			Help:      metricsutil.HelpMsgWithStability("Unfiltered predictive Little's Law target replica count before persistence filtering.", compbasemetrics.ALPHA),
 		},
 		[]string{"pool", "role", "scope"},
 	)
@@ -127,6 +136,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 	}
 	collectors := []prometheus.Collector{
 		requiredReplicasGauge,
+		rawRequiredReplicasGauge,
 		updatedTimestampGauge,
 		capacityRPSGauge,
 		demandRPSGauge,

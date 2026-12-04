@@ -89,6 +89,7 @@ func newTestProducer(t *testing.T, cfg Config) (*Producer, *time.Time) {
 
 func TestColocatedWorkConservationAndThreeWall(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "0s"
 	cfg.MinReplicas = 1
 	cfg.MaxReplicas = 16
 	cfg.InitialEta = 0.80
@@ -124,6 +125,124 @@ func TestColocatedWorkConservationAndThreeWall(t *testing.T) {
 	require.InDelta(t, 20.0/6.2, dec.CapacityRPS, 0.05)
 	// Required = ceil(10.0 / (0.8 * 3.2258)) = ceil(3.875) = 4.
 	require.Equal(t, 4, dec.RequiredReplicas["all"])
+}
+
+func TestPersistenceFilterMicroBurstVsSustainedSurge(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DemandWindow = "20s"
+	cfg.PersistenceDuration = "65s"
+	cfg.MinReplicas = 1
+	cfg.MaxReplicas = 12
+	cfg.InitialEta = 0.80
+	cfg.PeakPrefillThroughput = 10000.0
+	cfg.PrefillBaseSeconds = 0.01
+	cfg.DefaultPromptTokens = 500.0
+	cfg.DefaultOutputTokens = 100.0
+	cfg.DefaultOutputCV2 = 0.0
+	cfg.MaxNumSeqs = 64
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.01
+	cfg.TPOTStepSlope = 0.002
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeDLEndpoint("vllm-1", bylabel.RoleDecode, 0, 0, 0.1)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+
+	// 1) 45-second micro-burst at 10 req/s (needs 4 replicas raw, ends before 65s persistence).
+	for sec := 0; sec < 45; sec++ {
+		for j := 0; j < 10; j++ {
+			require.NoError(t, p.Produce(t.Context(), makeRequest(fmt.Sprintf("b-%d-%d", sec, j), 500), nil))
+		}
+		*now = now.Add(time.Second)
+		if sec%5 == 0 {
+			snap := p.Evaluate(*now)
+			require.Equal(t, 1, snap.Roles["colocated"].RequiredReplicas["all"], "micro-burst at %ds must not trigger scale-up", sec)
+		}
+	}
+	// Drop back to 1 req/s for 25s so demand window drains before persistence threshold.
+	for sec := 0; sec < 25; sec++ {
+		require.NoError(t, p.Produce(t.Context(), makeRequest(fmt.Sprintf("cool-%d", sec), 500), nil))
+		*now = now.Add(time.Second)
+		if sec%5 == 0 {
+			snap := p.Evaluate(*now)
+			require.Equal(t, 1, snap.Roles["colocated"].RequiredReplicas["all"], "cool-down at +%ds must stay at 1", sec)
+		}
+	}
+
+	// 2) Sustained 90-second surge at 10 req/s jumps in one step to 4 replicas after 65s.
+	jumped := false
+	for sec := 0; sec < 110; sec++ {
+		for j := 0; j < 10; j++ {
+			require.NoError(t, p.Produce(t.Context(), makeRequest(fmt.Sprintf("s-%d-%d", sec, j), 500), nil))
+		}
+		*now = now.Add(time.Second)
+		if sec%5 == 0 {
+			snap := p.Evaluate(*now)
+			if snap.Roles["colocated"].RequiredReplicas["all"] == 4 {
+				jumped = true
+			}
+		}
+	}
+	require.True(t, jumped, "sustained surge must jump directly to 4 replicas")
+}
+
+func TestPersistenceFilterImmuneToBaselinePreArming(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "65s"
+	cfg.MinReplicas = 1
+	cfg.MaxReplicas = 8
+	resolved, err := cfg.resolve("prearm-test")
+	require.NoError(t, err)
+	m := newEngineModel(resolved)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	// Baseline ticks slightly above 1 (raw=2) for 90s must NOT pre-arm a 40s burst to 6.
+	for s := 0; s < 90; s += 5 {
+		got := m.applyPersistenceFilter(now.Add(time.Duration(s)*time.Second), "colocated:all", 2, 1)
+		if s < 65 {
+			require.Equal(t, 1, got)
+		} else {
+			require.Equal(t, 2, got)
+		}
+	}
+	// 40s burst to raw=6: trailing 65s minimum stays <= 2!
+	for s := 90; s < 130; s += 5 {
+		got := m.applyPersistenceFilter(now.Add(time.Duration(s)*time.Second), "colocated:all", 6, 1)
+		require.LessOrEqual(t, got, 2, "40s burst must never bypass 65s persistence via pre-arming")
+	}
+	// Sustained 75s surge at raw=6 finally elevates trailing min to 6.
+	for s := 130; s <= 170; s += 5 {
+		got := m.applyPersistenceFilter(now.Add(time.Duration(s)*time.Second), "colocated:all", 6, 1)
+		if s >= 160 {
+			require.Equal(t, 6, got)
+		}
+	}
+}
+
+func TestPersistenceFilterWithRealTickerJitter(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "30s"
+	cfg.MinReplicas = 2
+	cfg.MaxReplicas = 6
+	resolved, err := cfg.resolve("jitter-test")
+	require.NoError(t, err)
+	m := newEngineModel(resolved)
+
+	// Simulate real time.Ticker jitter (+2ms per 5s tick) so the boundary sample
+	// is pruned on every tick; sustained raw=5 must still confirm after 30s.
+	ts := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	confirmed := false
+	for i := 0; i < 15; i++ {
+		got := m.applyPersistenceFilter(ts, "colocated:all", 5, 2)
+		if i < 6 {
+			require.Equal(t, 2, got)
+		} else if got == 5 {
+			confirmed = true
+		}
+		ts = ts.Add(5*time.Second + 2*time.Millisecond)
+	}
+	require.True(t, confirmed, "jittered 5s ticks must still confirm scale-up after 30s persistence")
 }
 
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
@@ -179,6 +298,7 @@ func TestConfigValidationErrors(t *testing.T) {
 		mutate func(*Config)
 	}{
 		{name: "zero_evaluation_interval", mutate: func(c *Config) { c.EvaluationInterval = "0s" }},
+		{name: "negative_persistence", mutate: func(c *Config) { c.PersistenceDuration = "-5s" }},
 		{name: "min_gt_max_replicas", mutate: func(c *Config) { c.MinReplicas = 5; c.MaxReplicas = 2 }},
 		{name: "negative_headroom_rps", mutate: func(c *Config) { c.HeadroomRPS = -1.0 }},
 		{name: "negative_tpot_step_slope", mutate: func(c *Config) { c.TPOTStepSlope = -0.001 }},
