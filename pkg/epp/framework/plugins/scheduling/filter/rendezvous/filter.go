@@ -94,6 +94,7 @@ var (
 	_ fwkdl.EndpointExtractor       = &Filter{}
 	_ fwkdl.Registrant              = &Filter{}
 	_ fwkdl.CrossReplicaContributor = &Filter{}
+	_ fwkdl.CrossReplicaImporter    = &Filter{}
 )
 
 // Config is the filter's JSON parameters.
@@ -294,6 +295,9 @@ type Filter struct {
 	ttl   time.Duration
 	// adoptedAt is when Filter last copied the peers' moved entries, in Unix nanoseconds.
 	adoptedAt atomic.Int64
+	// imported is set once the data layer folds the peers' entries in through ImportCrossReplica,
+	// so Filter stops copying them on the request path.
+	imported atomic.Bool
 	// pending hands a spilled request's key and home to PreRequest, which records the pick.
 	pending *plugin.PluginState
 }
@@ -533,31 +537,53 @@ func (f *Filter) remember(key uint64, cluster string, home bool) {
 }
 
 // adoptPeers copies, at most once per adoptInterval, the published entries newer than this replica's.
-// The entry keeps its last use, so it expires stickTtlSeconds after that use on every replica.
-// Shortcut: a request that sets the same key between the Get and the Set below is overwritten; the
-// next use writes it again. An atomic compare-and-set in the table would close this.
+// It runs on the request path only when the syncer cannot give the data layer the peers' entries
+// (no CrossReplicaPeerReader); otherwise ImportCrossReplica folds them in.
 func (f *Filter) adoptPeers(endpoints []scheduling.Endpoint) {
+	if f.imported.Load() {
+		return
+	}
 	now := f.now()
 	last := f.adoptedAt.Load()
 	if now.UnixNano()-last < int64(adoptInterval) || !f.adoptedAt.CompareAndSwap(last, now.UnixNano()) {
 		return
 	}
 	for _, endpoint := range endpoints {
-		keys, ok := fwkdl.ReadAttribute[movedKeys](endpoint, movedDataKey)
-		if !ok {
+		if keys, ok := fwkdl.ReadAttribute[movedKeys](endpoint, movedDataKey); ok {
+			f.adopt(endpoint.GetMetadata().ID.String(), keys, now)
+		}
+	}
+}
+
+// ImportCrossReplica folds the entries the other hub replicas published for cluster endpointID in,
+// off the request path.
+func (f *Filter) ImportCrossReplica(_ context.Context, endpointID string, peer any) error {
+	if f.moved == nil {
+		return nil
+	}
+	f.imported.Store(true)
+	keys, ok := peer.(movedKeys)
+	if !ok && peer != nil {
+		return fmt.Errorf("rendezvous: peer moved entries for %s have unexpected type %T", endpointID, peer)
+	}
+	f.adopt(endpointID, keys, f.now())
+	return nil
+}
+
+// adopt copies the entries of cluster newer than this replica's. The entry keeps its last use, so it
+// expires stickTtlSeconds after that use on every replica.
+// Shortcut: a request that sets the same key between the Get and the Set below is overwritten; the
+// next use writes it again. An atomic compare-and-set in the table would close this.
+func (f *Filter) adopt(cluster string, keys movedKeys, now time.Time) {
+	for key, use := range keys {
+		ttl := f.ttl - now.Sub(time.Unix(0, use.Used))
+		if ttl <= 0 {
 			continue
 		}
-		cluster := endpoint.GetMetadata().ID.String()
-		for key, use := range keys {
-			ttl := f.ttl - now.Sub(time.Unix(0, use.Used))
-			if ttl <= 0 {
-				continue
-			}
-			if item := f.moved.Get(key); item != nil && item.Value().Used >= use.Used {
-				continue
-			}
-			f.moved.Set(key, movedEntry{Cluster: cluster, Used: use.Used, Home: use.Home}, ttl)
+		if item := f.moved.Get(key); item != nil && item.Value().Used >= use.Used {
+			continue
 		}
+		f.moved.Set(key, movedEntry{Cluster: cluster, Used: use.Used, Home: use.Home}, ttl)
 	}
 }
 

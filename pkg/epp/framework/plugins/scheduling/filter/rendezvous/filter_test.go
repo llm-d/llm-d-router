@@ -864,3 +864,30 @@ func TestMovedSharedAcrossHubReplicas(t *testing.T) {
 		t.Fatalf("hub A after sync: went to %s, want home a", got)
 	}
 }
+
+// TestMovedImportedOffRequestPath: with a syncer that gives the data layer the peers' entries, the
+// spill from hub A reaches hub B through ImportCrossReplica, and hub B no longer reads the attribute.
+func TestMovedImportedOffRequestPath(t *testing.T) {
+	guard := newGuard()
+	hubA, hubB := newFilter(t, baseConfig(), guard), newFilter(t, baseConfig(), guard)
+	endpoints := []scheduling.Endpoint{shared("a", "1"), shared("b", "1")}
+	s := sessionOnA(t, hubA, endpoints)
+	guard.full = newGuard("a").full
+	if got := pick(t, hubA, withSession(s), endpoints); got != "b" {
+		t.Fatalf("hub A: spill went to %s, want b", got)
+	}
+	guard.full = map[string]bool{}
+	b := endpoints[1].GetMetadata().ID.String()
+	if err := hubB.ImportCrossReplica(t.Context(), b, hubA.CrossReplicaState().Read(b)); err != nil {
+		t.Fatal(err)
+	}
+	if got := pick(t, hubB, withSession(s), endpoints); got != "b" {
+		t.Fatalf("hub B after import: went to %s, want b", got)
+	}
+	if hubB.adoptedAt.Load() != 0 {
+		t.Fatal("hub B copied the peers' entries on the request path although imports run")
+	}
+	if err := hubB.ImportCrossReplica(t.Context(), b, "bad"); err == nil {
+		t.Fatal("want an error for a peer value of the wrong type")
+	}
+}
