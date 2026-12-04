@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -196,6 +197,10 @@ type Director struct {
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
 	poolName string
+
+	// warnedCoordinatorStrip ensures the misconfiguration warning for sanitized
+	// Coordinator transfer parameters logs at most once per Director.
+	warnedCoordinatorStrip atomic.Bool
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -254,7 +259,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// Remove untrusted client fields before model rewrite, token-producer, and
 	// PreRequest plugins (p2psource, forwardtokens, selectivekv) run so
 	// untrusted caller fields cannot steer tokenization or KV transfer.
-	if err := d.sanitizeClientFields(ctx, reqCtx.Request.Headers, inferenceRequestBody); err != nil {
+	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
 
@@ -514,24 +519,30 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // count_tokens) it keeps any client token IDs and drops kv_transfer_params and
 // ec_transfer_params. It does not inspect native gRPC requests
 // (vllm.Inference, sglang.api.v1).
-func (d *Director) sanitizeClientFields(ctx context.Context, headers map[string]string, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
+	headers := reqCtx.Request.Headers
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
 	if policy == reqcommon.BodyFieldsSanitizationPolicyTrustCaller && !hasUnsanitizedBodyHeader(headers) {
 		return nil
 	}
 	route, ok := externalTextRouteName(body)
 	if !ok {
-		dropTransferParams(ctx, body)
+		d.dropTransferParams(ctx, reqCtx, body)
 		return nil
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return rejectHTTPBodyFields(route, body)
+		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body)
 	}
 	found := reqcommon.FindExternalTextFields(payload)
 	if len(found) == 0 {
 		return nil
 	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, headers, found, authErr)
 	if policy == reqcommon.BodyFieldsSanitizationPolicyReject {
 		return rejectClientFields(route, found)
 	}
@@ -540,8 +551,74 @@ func (d *Director) sanitizeClientFields(ctx context.Context, headers map[string]
 	})
 	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
 	// Field names only: the values are client-controlled.
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", found)
+	logDroppedClientFields(ctx, route, found, authErr)
 	return nil
+}
+
+// verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
+// profile and unmodified wire body when trustedCallerAuth is configured and the
+// caller did not mark the body as unsanitized passthrough traffic. It runs only
+// after protected fields are detected so clean client requests pay no HMAC cost.
+func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, error) {
+	auth := d.requestControlPlugins.TrustedCallerAuth()
+	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
+		return false, nil
+	}
+	err := auth.Verify(
+		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
+		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
+		reqCtx.Request.RawBody,
+	)
+	return err == nil, err
+}
+
+func logDroppedClientFields(ctx context.Context, route string, found []string, authErr error) {
+	kvs := make([]any, 0, 6)
+	if route != "" {
+		kvs = append(kvs, "route", route)
+	}
+	kvs = append(kvs, "fields", found)
+	if authErr != nil {
+		kvs = append(kvs, "trustedCallerAuthError", authErr.Error())
+	}
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied fields", kvs...)
+}
+
+func hasTransferParam(fields []string) bool {
+	for _, f := range fields {
+		if f == reqcommon.FieldKVTransferParams ||
+			f == reqcommon.FieldECTransferParams ||
+			strings.HasSuffix(f, "."+reqcommon.FieldKVTransferParams) ||
+			strings.HasSuffix(f, "."+reqcommon.FieldECTransferParams) {
+			return true
+		}
+	}
+	return false
+}
+
+// warnIfCoordinatorTransferSanitized emits a one-time warning when EPP strips
+// or rejects transfer fields on a request that carries x-llm-d-epp-profile
+// without x-llm-d-unsanitized-body: true. That combination indicates a
+// Coordinator deployment whose EPP does not trust Coordinator phase calls.
+func (d *Director) warnIfCoordinatorTransferSanitized(ctx context.Context, headers map[string]string, found []string, authErr error) {
+	if len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
+		return
+	}
+	if !hasTransferParam(found) {
+		return
+	}
+	if !d.warnedCoordinatorStrip.CompareAndSwap(false, true) {
+		return
+	}
+	logger := log.FromContext(ctx)
+	if authErr != nil {
+		logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile because trusted caller authentication failed. Check gateway.auth_secret_env or gateway.auth_secret_file on Coordinator, requestHandler.trustedCallerAuth on EPP, and clock synchronization.",
+			"fields", found,
+			"reason", authErr.Error())
+		return
+	}
+	logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile. Disaggregated transfer handoffs fail unless EPP trusts Coordinator calls. Configure requestHandler.trustedCallerAuth with the shared secret configured on Coordinator, or set requestHandler.bodyFieldsSanitizationPolicy to trustCaller when clients cannot reach EPP directly.",
+		"fields", found)
 }
 
 // rejectClientFields counts the rejection and returns the 400 error. The
@@ -566,7 +643,7 @@ type httpBodyCarrier interface {
 // carries a forbidden field. The parser keeps such a request as a proto, and
 // the director strips fields from a PayloadMap only. It therefore rejects the
 // request under both settings and does not forward the field.
-func rejectHTTPBodyFields(route string, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *handlers.RequestContext, route string, body *fwkrequest.InferenceRequestBody) error {
 	payload, ok := body.Payload.(fwkrequest.PayloadProto)
 	if !ok {
 		return nil
@@ -586,6 +663,11 @@ func rejectHTTPBodyFields(route string, body *fwkrequest.InferenceRequestBody) e
 	if len(found) == 0 {
 		return nil
 	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, reqCtx.Request.Headers, found, authErr)
 	return rejectClientFields(route, found)
 }
 
@@ -628,7 +710,7 @@ func hasUnsanitizedBodyHeader(headers map[string]string) bool {
 // model server which pod to pull KV blocks or encoder outputs from, so only the
 // Coordinator, the EPP plugins, and the sidecar may write them. The fields are
 // dropped and never rejected, as in the Coordinator.
-func dropTransferParams(ctx context.Context, body *fwkrequest.InferenceRequestBody) {
+func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) {
 	if body == nil || body.RenderRequest {
 		return
 	}
@@ -640,11 +722,16 @@ func dropTransferParams(ctx context.Context, body *fwkrequest.InferenceRequestBo
 	if len(found) == 0 {
 		return
 	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, reqCtx.Request.Headers, found, authErr)
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
 		reqcommon.StripTransferParams(m)
 	})
 	// Field names only: the values carry a host, a port and a request id.
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied fields", "fields", found)
+	logDroppedClientFields(ctx, "", found, authErr)
 }
 
 // escapeFairnessTenant percent-encodes the characters that would otherwise make
