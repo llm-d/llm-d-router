@@ -62,8 +62,8 @@ func makeEndpoint(name string, running, waiting int, kvUsage float64) fwksched.E
 	return fwksched.NewEndpoint(meta, metrics, nil)
 }
 
-func makeDLEndpoint(name string) fwkdl.Endpoint {
-	meta, metrics := makeEndpointParts(name, bylabel.RoleDecode, 0, 0, 0.1)
+func makeDLEndpoint(name string, running int, kvUsage float64) fwkdl.Endpoint {
+	meta, metrics := makeEndpointParts(name, bylabel.RoleDecode, running, 0, kvUsage)
 	return fwkdl.NewEndpoint(meta, metrics)
 }
 
@@ -107,7 +107,7 @@ func TestColocatedWorkConservationAndThreeWall(t *testing.T) {
 	cfg.TPOTMemSlope = 0.0 // n_TPOT = (0.05-0.01)/0.002 = 20
 
 	p, now := newTestProducer(t, cfg)
-	ep := makeDLEndpoint("vllm-0")
+	ep := makeDLEndpoint("vllm-0", 0, 0.1)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 
 	// Inject 10 req/s over 20s window (200 arrivals).
@@ -146,7 +146,7 @@ func TestPersistenceFilterMicroBurstVsSustainedSurge(t *testing.T) {
 	cfg.TPOTMemSlope = 0.0
 
 	p, now := newTestProducer(t, cfg)
-	ep := makeDLEndpoint("vllm-1")
+	ep := makeDLEndpoint("vllm-1", 0, 0.1)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 
 	// 1) 45-second micro-burst at 10 req/s (needs 4 replicas raw, ends before 65s persistence).
@@ -279,6 +279,68 @@ func TestPersistenceFilterRetainsLatestSampleAtOrBeforeCutoff(t *testing.T) {
 	})
 }
 
+func TestUncensoredReasoningShockDetectsBeforeCompletion(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "0s"
+	cfg.DefaultPromptTokens = 512.0
+	cfg.DefaultOutputTokens = 64.0
+	cfg.DefaultOutputCV2 = 0.0
+	cfg.KVCacheTokenBudget = 40000.0
+	cfg.KVReserveFraction = 0.10
+	cfg.MaxNumSeqs = 64
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.02
+	cfg.TPOTStepSlope = 0.0005
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeEndpoint("vllm-0", 10, 0, 0.3)
+	dlEP := makeDLEndpoint("vllm-0", 10, 0.3)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
+
+	// Establish short-chat completed history (64 output tokens).
+	for i := 0; i < 20; i++ {
+		req := makeRequest(fmt.Sprintf("short-%d", i), 512)
+		require.NoError(t, p.Produce(t.Context(), req, nil))
+		sched := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+		}
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+		*now = now.Add(100 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+		*now = now.Add(1280 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseNatural,
+			Usage:            fwkrequest.Usage{CompletionTokens: 64},
+		}, ep.GetMetadata())
+	}
+	baseSnap := p.Evaluate(*now)
+	baseCap := baseSnap.Roles["colocated"].CapacityRPS
+	baseOut := baseSnap.Roles["colocated"].UncensoredOutTokens
+	require.InDelta(t, 64.0, baseOut, 5.0)
+
+	// Sudden reasoning shock: 10 active requests have streamed 400 tokens and none have completed yet.
+	for i := 0; i < 10; i++ {
+		req := makeRequest(fmt.Sprintf("reason-%d", i), 512)
+		require.NoError(t, p.Produce(t.Context(), req, nil))
+		sched := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+		}
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+		*now = now.Add(100 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StreamedEvents: 400}, ep.GetMetadata())
+	}
+
+	shockSnap := p.Evaluate(*now)
+	require.GreaterOrEqual(t, shockSnap.Roles["colocated"].UncensoredOutTokens, 550.0, "uncensored output estimate must react before completions")
+	require.Less(t, shockSnap.Roles["colocated"].CapacityRPS, baseCap*0.4, "per-replica RPS capacity must drop sharply on reasoning shock")
+}
+
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
 	ctx := t.Context()
 
@@ -353,7 +415,7 @@ func TestRequestAbandonedCountsEmptyRequestID(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.DemandWindow = "20s"
 	p, now := newTestProducer(t, cfg)
-	ep := makeDLEndpoint("vllm-0")
+	ep := makeDLEndpoint("vllm-0", 0, 0.1)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 
 	for i := 0; i < 40; i++ {
@@ -367,7 +429,7 @@ func TestProduceReusesUncachedRequestTokensDataKey(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.DemandWindow = "20s"
 	p, now := newTestProducer(t, cfg)
-	ep := makeDLEndpoint("vllm-0")
+	ep := makeDLEndpoint("vllm-0", 0, 0.1)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 
 	schedEp := fwksched.NewEndpoint(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes())

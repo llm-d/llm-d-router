@@ -78,7 +78,7 @@ type RoleDecision struct {
 	DecodeResidencySec  float64            `json:"decodeResidencySeconds"`
 	MeanPromptTokens    float64            `json:"meanPromptTokens"`
 	MeanUncachedTokens  float64            `json:"meanUncachedTokens"`
-	MeanOutputTokens    float64            `json:"meanOutputTokens"`
+	UncensoredOutTokens float64            `json:"uncensoredOutputTokens"`
 	OutputCV2           float64            `json:"outputCv2"`
 	ActiveEndpoints     int                `json:"activeEndpoints"`
 }
@@ -92,6 +92,7 @@ type EvaluationSnapshot struct {
 type engineModel struct {
 	cfg         resolvedConfig
 	arrivals    []time.Time
+	admitted    []time.Time
 	prompts     []promptSample
 	completions []completionSample
 	persist     map[string]*persistenceState // key: role + ":" + scope
@@ -109,6 +110,7 @@ func (m *engineModel) recordArrival(at time.Time) {
 }
 
 func (m *engineModel) recordAdmitted(at time.Time, promptTokens, uncachedTokens float64) {
+	m.admitted = append(m.admitted, at)
 	if promptTokens > 0 {
 		if uncachedTokens < 0 {
 			uncachedTokens = 0
@@ -138,6 +140,14 @@ func (m *engineModel) prune(now time.Time) {
 		m.arrivals = append(m.arrivals[:0], m.arrivals[idx:]...)
 	}
 
+	idx = 0
+	for idx < len(m.admitted) && m.admitted[idx].Before(demandCutoff) {
+		idx++
+	}
+	if idx > 0 {
+		m.admitted = append(m.admitted[:0], m.admitted[idx:]...)
+	}
+
 	workCutoff := now.Add(-m.cfg.workloadWindow)
 	idx = 0
 	for idx < len(m.prompts) && m.prompts[idx].at.Before(workCutoff) {
@@ -156,16 +166,17 @@ func (m *engineModel) prune(now time.Time) {
 	}
 }
 
-func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot) EvaluationSnapshot {
+func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, active []*activeRequest) EvaluationSnapshot {
 	m.prune(now)
 
 	windowSec := m.cfg.demandWindow.Seconds()
 	demandByScope := map[string]float64{
 		"all": float64(len(m.arrivals)) / windowSec,
 	}
+	admittedRPS := float64(len(m.admitted)) / windowSec
 
 	meanPrompt, meanUncached := m.promptMoments()
-	meanOut, outCV2, obsTPOT := m.outputAndLatencyMoments()
+	meanOut, outCV2, obsTPOT := m.outputAndLatencyMoments(now, active, admittedRPS)
 
 	// Prefill work and time E[t_pf].
 	cachedTokens := math.Max(0, meanPrompt-meanUncached)
@@ -207,6 +218,23 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot) Eval
 		stepTPOT = m.cfg.targetTPOTSeconds
 	}
 	decodeResidency := meanOut * stepTPOT
+
+	// Uncensored Little's Law residency floor from live running requests.
+	if m.cfg.uncensoredResidency && admittedRPS > 0.1 {
+		runningCount := 0
+		for _, r := range active {
+			if !r.firstTokenAt.IsZero() {
+				runningCount++
+			}
+		}
+		if runningCount >= 3 {
+			liveResidency := float64(runningCount) / admittedRPS
+			if liveResidency > decodeResidency && liveResidency < 600.0 {
+				// Smoothly honor live uncensored residency without reacting to a single outlier.
+				decodeResidency = math.Max(decodeResidency, 0.85*liveResidency)
+			}
+		}
+	}
 
 	capRPS := nEff / math.Max(nEff*prefillTimeSec+decodeResidency, 1e-4)
 	wall := decodeWall
@@ -250,7 +278,7 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot) Eval
 				DecodeResidencySec:  decodeResidency,
 				MeanPromptTokens:    meanPrompt,
 				MeanUncachedTokens:  meanUncached,
-				MeanOutputTokens:    meanOut,
+				UncensoredOutTokens: meanOut,
 				OutputCV2:           outCV2,
 				ActiveEndpoints:     len(endpoints),
 			},
@@ -321,32 +349,85 @@ func (m *engineModel) promptMoments() (meanPrompt, meanUncached float64) {
 	return math.Max(1.0, sumP/n), math.Max(1.0, sumU/n)
 }
 
-func (m *engineModel) outputAndLatencyMoments() (meanOut, cv2, obsTPOT float64) {
+func (m *engineModel) outputAndLatencyMoments(
+	now time.Time,
+	active []*activeRequest,
+	admittedRPS float64,
+) (meanOut, cv2, obsTPOT float64) {
 	meanOut = m.cfg.defaultOutputTokens
 	cv2 = m.cfg.defaultOutputCV2
 	obsTPOT = m.cfg.tpotBaseSeconds
 
-	if len(m.completions) == 0 {
-		return meanOut, cv2, obsTPOT
-	}
-	var sumOut, sumOutSq, sumTPOT float64
-	tpotCount := 0
-	for _, c := range m.completions {
-		out := math.Max(1.0, c.outputTokens)
-		sumOut += out
-		sumOutSq += out * out
-		if c.tpotSeconds > 0 {
-			sumTPOT += c.tpotSeconds
-			tpotCount++
+	if len(m.completions) > 0 {
+		var sumOut, sumOutSq, sumTPOT float64
+		tpotCount := 0
+		for _, c := range m.completions {
+			out := math.Max(1.0, c.outputTokens)
+			sumOut += out
+			sumOutSq += out * out
+			if c.tpotSeconds > 0 {
+				sumTPOT += c.tpotSeconds
+				tpotCount++
+			}
+		}
+		n := float64(len(m.completions))
+		meanOut = sumOut / n
+		variance := math.Max(0.0, sumOutSq/n-meanOut*meanOut)
+		cv2 = clampFloat(variance/math.Max(meanOut*meanOut, 1.0), 0.0, 4.0)
+		if tpotCount > 0 {
+			obsTPOT = sumTPOT / float64(tpotCount)
 		}
 	}
-	n := float64(len(m.completions))
-	meanOut = sumOut / n
-	variance := math.Max(0.0, sumOutSq/n-meanOut*meanOut)
-	cv2 = clampFloat(variance/math.Max(meanOut*meanOut, 1.0), 0.0, 4.0)
-	if tpotCount > 0 {
-		obsTPOT = sumTPOT / float64(tpotCount)
+
+	// Uncensored active-stream lower bound: catches sudden output-length shocks
+	// (e.g., short chat -> long reasoning) BEFORE long requests complete.
+	if m.cfg.uncensoredResidency && len(active) > 0 {
+		var activeSum, activeSqSum float64
+		var activeCount int
+		for _, r := range active {
+			if r.firstTokenAt.IsZero() {
+				continue
+			}
+			estTok := float64(r.streamedTokens)
+			if estTok < 1 {
+				elapsed := now.Sub(r.firstTokenAt).Seconds()
+				if elapsed > 0 && obsTPOT > 0 {
+					estTok = elapsed / math.Max(obsTPOT, 0.005)
+				}
+			}
+			if estTok > 0 {
+				activeSum += estTok
+				activeSqSum += estTok * estTok
+				activeCount++
+			}
+		}
+		if activeCount > 0 {
+			meanActive := activeSum / float64(activeCount)
+			// By renewal theory, active streams observed mid-flight average ~half their
+			// final length; use a 1.5x conservative multiplier when active streams exceed
+			// completed mean.
+			uncensoredFloor := 1.5 * meanActive
+			if uncensoredFloor > meanOut {
+				meanOut = uncensoredFloor
+			}
+			// Incorporate active streams into CV^2 when active tail exceeds completed mean.
+			if activeCount >= 2 && meanActive > 0 {
+				activeVar := math.Max(0.0, activeSqSum/float64(activeCount)-meanActive*meanActive)
+				activeCV2 := clampFloat(activeVar/math.Max(meanActive*meanActive, 1.0), 0.0, 4.0)
+				if activeCV2 > cv2 {
+					cv2 = activeCV2
+				}
+			}
+		}
+		// Secondary uncensored floor from Little's Law N_running / lambda_admitted.
+		if admittedRPS > 0.1 && len(active) >= 3 {
+			liveOut := (float64(len(active)) / admittedRPS) / math.Max(math.Max(obsTPOT, m.cfg.tpotBaseSeconds), 0.005)
+			if liveOut > meanOut && liveOut < 16384 {
+				meanOut = math.Max(meanOut, 0.75*liveOut)
+			}
+		}
 	}
+
 	return meanOut, cv2, obsTPOT
 }
 
