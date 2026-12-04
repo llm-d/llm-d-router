@@ -93,6 +93,12 @@ type Config struct {
 	DecodeKVBackpressureThreshold float64 `json:"decodeKVBackpressureThreshold,omitempty"`
 	DecodeQueueBackpressureThresh float64 `json:"decodeQueueBackpressureThreshold,omitempty"`
 	AntiWindupHeadroom            float64 `json:"antiWindupHeadroom,omitempty"`
+
+	// Priority slicing: requests with priority >= CriticalPriorityThreshold (and not
+	// explicitly marked sheddable) count toward scope="critical".
+	CriticalPriorityThreshold int `json:"criticalPriorityThreshold,omitempty"`
+	// PriorityHeader names an optional HTTP header carrying "critical" or "sheddable".
+	PriorityHeader string `json:"priorityHeader,omitempty"`
 }
 
 // DefaultConfig holds conservative production defaults.
@@ -130,6 +136,8 @@ func DefaultConfig() Config {
 		DecodeKVBackpressureThreshold: 0.85,
 		DecodeQueueBackpressureThresh: 4.0,
 		AntiWindupHeadroom:            1.15,
+		CriticalPriorityThreshold:     0,
+		PriorityHeader:                "x-llm-d-priority",
 	}
 }
 
@@ -167,6 +175,8 @@ type resolvedConfig struct {
 	decodeKVBackpressureThreshold float64
 	decodeQueueBackpressureThresh float64
 	antiWindupHeadroom            float64
+	criticalPriorityThreshold     int
+	priorityHeader                string
 }
 
 func (c Config) resolve(pluginName string) (resolvedConfig, error) {
@@ -198,6 +208,8 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 		decodeKVBackpressureThreshold: c.DecodeKVBackpressureThreshold,
 		decodeQueueBackpressureThresh: c.DecodeQueueBackpressureThresh,
 		antiWindupHeadroom:            c.AntiWindupHeadroom,
+		criticalPriorityThreshold:     c.CriticalPriorityThreshold,
+		priorityHeader:                c.PriorityHeader,
 	}
 	if out.poolName == "" {
 		out.poolName = pluginName

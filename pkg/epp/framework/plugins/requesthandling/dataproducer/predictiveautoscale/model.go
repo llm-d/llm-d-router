@@ -21,6 +21,11 @@ import (
 	"time"
 )
 
+type arrivalSample struct {
+	at       time.Time
+	critical bool
+}
+
 type promptSample struct {
 	at       time.Time
 	prompt   float64
@@ -44,6 +49,7 @@ type activeRequest struct {
 	promptTokens   float64
 	uncachedTokens float64
 	streamedTokens int
+	critical       bool
 }
 
 type endpointSnapshot struct {
@@ -94,7 +100,7 @@ type EvaluationSnapshot struct {
 
 type engineModel struct {
 	cfg         resolvedConfig
-	arrivals    []time.Time
+	arrivals    []arrivalSample
 	admitted    []time.Time
 	prompts     []promptSample
 	completions []completionSample
@@ -108,8 +114,8 @@ func newEngineModel(cfg resolvedConfig) *engineModel {
 	}
 }
 
-func (m *engineModel) recordArrival(at time.Time) {
-	m.arrivals = append(m.arrivals, at)
+func (m *engineModel) recordArrival(at time.Time, critical bool) {
+	m.arrivals = append(m.arrivals, arrivalSample{at: at, critical: critical})
 }
 
 func (m *engineModel) recordAdmitted(at time.Time, promptTokens, uncachedTokens float64) {
@@ -136,7 +142,7 @@ func (m *engineModel) recordCompletion(sample completionSample) {
 func (m *engineModel) prune(now time.Time) {
 	demandCutoff := now.Add(-m.cfg.demandWindow)
 	idx := 0
-	for idx < len(m.arrivals) && m.arrivals[idx].Before(demandCutoff) {
+	for idx < len(m.arrivals) && m.arrivals[idx].at.Before(demandCutoff) {
 		idx++
 	}
 	if idx > 0 {
@@ -173,8 +179,19 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, acti
 	m.prune(now)
 
 	windowSec := m.cfg.demandWindow.Seconds()
+	var totalArr, critArr, shedArr int
+	for _, a := range m.arrivals {
+		totalArr++
+		if a.critical {
+			critArr++
+		} else {
+			shedArr++
+		}
+	}
 	demandByScope := map[string]float64{
-		"all": float64(len(m.arrivals)) / windowSec,
+		"all":       float64(totalArr) / windowSec,
+		"critical":  float64(critArr) / windowSec,
+		"sheddable": float64(shedArr) / windowSec,
 	}
 	admittedRPS := float64(len(m.admitted)) / windowSec
 
