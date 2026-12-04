@@ -307,6 +307,43 @@ func TestUncensoredReasoningShockDetectsBeforeCompletion(t *testing.T) {
 	require.Less(t, shockSnap.Roles["colocated"].CapacityRPS, baseCap*0.4, "per-replica RPS capacity must drop sharply on reasoning shock")
 }
 
+func TestPDDisaggPrefillAntiWindup(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Mode = "pd"
+	cfg.PersistenceDuration = "0s"
+	cfg.MinReplicas = 1
+	cfg.MaxReplicas = 8
+	cfg.InitialEta = 0.80
+	cfg.PeakPrefillThroughput = 5000.0
+	cfg.PrefillBaseSeconds = 0.01
+	cfg.DefaultPromptTokens = 1000.0 // E[t_pf] = 0.21s -> X_pf ~ 4.76 req/s
+	cfg.DefaultOutputTokens = 256.0  // E[t_dec] ~ 12.8s
+	cfg.MaxNumSeqs = 16              // X_dec ~ 1.25 req/s
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.02
+	cfg.TPOTStepSlope = 0.001
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	prefEP := makeDLEndpoint("pref-0", bylabel.RolePrefill, 2, 0, 0.1)
+	// Single ready decode pod saturated at 0.92 KV cache while demand requires 6 decode pods.
+	decEP := makeDLEndpoint("dec-0", bylabel.RoleDecode, 16, 8, 0.92)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: prefEP}))
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: decEP}))
+
+	// High demand: 10 req/s over 20s -> raw prefill wants ceil(10 / (0.8*4.76)) = 3, raw decode wants 8.
+	for i := 0; i < 200; i++ {
+		*now = now.Add(100 * time.Millisecond)
+		require.NoError(t, p.Produce(t.Context(), makeRequest(fmt.Sprintf("pd-%d", i), 1000), nil))
+	}
+
+	snap := p.Evaluate(*now)
+	require.Equal(t, 8, snap.Roles["decode"].RequiredReplicas["all"])
+	require.True(t, snap.Roles["prefill"].AntiWindupActive, "prefill anti-windup must activate while decode is backpressured/cold-starting")
+	require.Less(t, snap.Roles["prefill"].RequiredReplicas["all"], snap.Roles["prefill"].RawRequiredReplicas["all"], "prefill must be capped below raw target")
+	require.Equal(t, 1, snap.Roles["prefill"].RequiredReplicas["all"])
+}
+
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
 	ctx := t.Context()
 
@@ -359,6 +396,7 @@ func TestConfigValidationErrors(t *testing.T) {
 		name   string
 		mutate func(*Config)
 	}{
+		{name: "invalid_mode", mutate: func(c *Config) { c.Mode = "invalid" }},
 		{name: "zero_evaluation_interval", mutate: func(c *Config) { c.EvaluationInterval = "0s" }},
 		{name: "negative_persistence", mutate: func(c *Config) { c.PersistenceDuration = "-5s" }},
 		{name: "min_gt_max_replicas", mutate: func(c *Config) { c.MinReplicas = 5; c.MaxReplicas = 2 }},

@@ -39,6 +39,7 @@ plugins:
 - type: predictive-autoscaler-producer
   parameters:
     poolName: test-autoscale-pool
+    mode: colocated
     evaluationInterval: 5s
     demandWindow: 20s
     persistenceDuration: 65s

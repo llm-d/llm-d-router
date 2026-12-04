@@ -41,6 +41,7 @@ import (
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictiveautoscale/constants"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 const (
@@ -213,6 +214,7 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 			ep = &endpointSnapshot{id: id}
 			p.endpoints[id] = ep
 		}
+		ep.role = p.classifyRole(meta.Labels)
 		p.updateEndpointMetricsLocked(ep, event.Endpoint.GetMetrics())
 	}
 	return nil
@@ -257,6 +259,7 @@ func (p *Producer) Produce(ctx context.Context, request *fwksched.InferenceReque
 			snap = &endpointSnapshot{id: id}
 			p.endpoints[id] = snap
 		}
+		snap.role = p.classifyRole(meta.Labels)
 		p.updateEndpointMetricsLocked(snap, ep.GetMetrics())
 
 		uncachedMap[id] = computeUncachedTokens(ep, promptTokens, p.uncachedRequestTokensDK, p.prefixMatchInfoDK)
@@ -281,7 +284,9 @@ func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequ
 	if ep == nil || ep.GetMetadata() == nil {
 		return nil
 	}
-	id := ep.GetMetadata().ID.String()
+	meta := ep.GetMetadata()
+	id := meta.ID.String()
+	role := p.classifyRole(meta.Labels)
 
 	var promptTokens int64
 	if request.Body != nil && request.Body.TokenizedRequest != nil {
@@ -308,6 +313,7 @@ func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequ
 		requestID:      request.RequestID,
 		dispatchedAt:   now,
 		endpointID:     id,
+		role:           role,
 		promptTokens:   float64(promptTokens),
 		uncachedTokens: float64(uncached),
 	}
@@ -435,6 +441,7 @@ func (p *Producer) Evaluate(now time.Time) EvaluationSnapshot {
 func (p *Producer) publishMetrics(snap EvaluationSnapshot) {
 	pool := p.cfg.poolName
 	ts := float64(snap.EvaluatedAt.UnixNano()) / 1e9
+	antiWindup := 0.0
 
 	for role, dec := range snap.Roles {
 		updatedTimestampGauge.WithLabelValues(pool, role).Set(ts)
@@ -462,7 +469,11 @@ func (p *Producer) publishMetrics(snap EvaluationSnapshot) {
 			}
 			bindingWallGauge.WithLabelValues(pool, role, w).Set(val)
 		}
+		if dec.AntiWindupActive {
+			antiWindup = 1.0
+		}
 	}
+	antiWindupActiveGauge.WithLabelValues(pool).Set(antiWindup)
 }
 
 // DumpState implements fwkplugin.StateDumper for /debug/plugins/state.
@@ -471,6 +482,21 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 	snap := p.lastSnapshot
 	p.mu.Unlock()
 	return json.Marshal(snap)
+}
+
+func (p *Producer) classifyRole(labels map[string]string) string {
+	if p.cfg.mode == "colocated" {
+		return "colocated"
+	}
+	role := labels[bylabel.RoleLabel]
+	switch role {
+	case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
+		return "prefill"
+	case bylabel.RoleDecode:
+		return "decode"
+	default:
+		return "decode"
+	}
 }
 
 func (p *Producer) updateEndpointMetricsLocked(ep *endpointSnapshot, m *fwkdl.Metrics) {
