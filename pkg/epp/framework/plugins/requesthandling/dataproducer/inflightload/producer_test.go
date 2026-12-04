@@ -1800,6 +1800,31 @@ func TestInFlightLoadProducer_WarnsOnceOnMissingOutlenBucket(t *testing.T) {
 	require.Equal(t, 1, warnings, "missing-outlen-bucket warning must fire exactly once")
 }
 
+// TestCrossReplicaReadIncludesReservations verifies that the cross-replica
+// state's Read returns the same effective load (real counters plus
+// reservations) as the local dynamic attribute. With a cross-replica syncer
+// configured, the publisher overwrites the attribute key with a closure that
+// falls back to Read; if Read omitted reservations, every scorer on every
+// replica would read load without them and pick-time scoring would silently
+// no-op in HA deployments.
+func TestCrossReplicaReadIncludesReservations(t *testing.T) {
+	producer := newTestProducer(t)
+	endpoint := newStubSchedulingEndpoint("cross-replica-endpoint")
+	eid := endpoint.GetMetadata().ID.String()
+
+	endpoint.Put(producer.uncachedRequestTokensDk, &attrconcurrency.UncachedRequestTokens{Tokens: 1500})
+	producer.ReserveProfileResult(context.Background(), "req-cr", "default",
+		&fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{endpoint}})
+
+	spec := producer.CrossReplicaState()
+	require.NotNil(t, spec.Read)
+	load, ok := spec.Read(eid).(*attrconcurrency.InFlightLoad)
+	require.True(t, ok)
+	require.NotNil(t, load)
+	require.Equal(t, int64(1), load.Requests, "Read must include the reservation")
+	require.Equal(t, int64(1500), load.Tokens, "Read must include the reservation tokens")
+}
+
 func TestInFlightLoadProducer_CompletionRate(t *testing.T) {
 	t.Parallel()
 
@@ -2067,4 +2092,81 @@ func TestInFlightLoadProducer_CrossReplicaState(t *testing.T) {
 	require.Equal(t, int64(300), total.Tokens)
 	require.Equal(t, int64(3), total.PendingRequests)
 	require.InDelta(t, 0.75, total.CompletionsPerSecond, 1e-9)
+}
+
+// TestReReserveDifferentEndpointRollsBackFirst verifies the profile-keyed
+// reservation rollback: when a profile re-runs for the same request and
+// picks a different endpoint (pod-B after pod-A), the displaced pod-A
+// reservation must roll back immediately - not linger until EndOfStream.
+// Without the profile-only key (or the displaced-entry delete), pod-A's
+// counters would stay elevated with no entry left to clean them up.
+func TestReReserveDifferentEndpointRollsBackFirst(t *testing.T) {
+	producer := newTestProducer(t)
+	podA := newStubSchedulingEndpoint("reroute-pod-a")
+	podB := newStubSchedulingEndpoint("reroute-pod-b")
+	idA := podA.GetMetadata().ID.String()
+	idB := podB.GetMetadata().ID.String()
+	// Register the endpoints so the live-load attribute is injected.
+	require.NoError(t, producer.Extract(context.Background(),
+		datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: podA}))
+	require.NoError(t, producer.Extract(context.Background(),
+		datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: podB}))
+
+	podA.Put(producer.uncachedRequestTokensDk, &attrconcurrency.UncachedRequestTokens{Tokens: 1500})
+	podB.Put(producer.uncachedRequestTokensDk, &attrconcurrency.UncachedRequestTokens{Tokens: 800})
+
+	// First run of profile "default" picks pod-A.
+	producer.ReserveProfileResult(context.Background(), "req-reroute", "default",
+		&fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{podA}})
+
+	// The re-run picks pod-B for the same request and profile.
+	producer.ReserveProfileResult(context.Background(), "req-reroute", "default",
+		&fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{podB}})
+
+	// pod-A's reservation must be fully rolled back...
+	state := producerDump(t, producer)
+	for _, e := range state.Endpoints {
+		if e.Endpoint == idA {
+			require.Zero(t, e.Reservations, "pod-A reservations must roll back on the re-run")
+		}
+	}
+	// ...while pod-B holds exactly one reservation.
+	for _, e := range state.Endpoints {
+		if e.Endpoint == idB {
+			require.Equal(t, int64(1), e.Reservations, "pod-B holds the re-run's reservation")
+		}
+	}
+
+	// The effective load follows: pod-A back to zero, pod-B at its estimate.
+	if load := producerLoadOf(t, producer, podA); load.Requests != 0 || load.Tokens != 0 {
+		t.Errorf("pod-A effective load after re-run: want 0/0, got %d/%d", load.Requests, load.Tokens)
+	}
+	if load := producerLoadOf(t, producer, podB); load.Requests != 1 || load.Tokens != 800 {
+		t.Errorf("pod-B effective load after re-run: want 1/800, got %d/%d", load.Requests, load.Tokens)
+	}
+}
+
+// producerDump returns the producer's debug dump state.
+func producerDump(t *testing.T, producer *InFlightLoadProducer) inFlightLoadState {
+	t.Helper()
+	raw, err := producer.DumpState()
+	require.NoError(t, err)
+	var state inFlightLoadState
+	require.NoError(t, json.Unmarshal(raw, &state))
+	return state
+}
+
+// producerLoadOf reads the producer's live InFlightLoad attribute from the
+// endpoint - the value every scorer reads.
+func producerLoadOf(t *testing.T, producer *InFlightLoadProducer, ep fwksched.Endpoint) *attrconcurrency.InFlightLoad {
+	t.Helper()
+	raw, ok := ep.Get(producer.dk)
+	if !ok {
+		t.Fatalf("InFlightLoad attribute missing on endpoint")
+	}
+	load, ok := raw.(*attrconcurrency.InFlightLoad)
+	if !ok || load == nil {
+		t.Fatalf("InFlightLoad attribute has unexpected type %T", raw)
+	}
+	return load
 }
