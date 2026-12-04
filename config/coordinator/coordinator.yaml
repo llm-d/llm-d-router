@@ -460,7 +460,9 @@ pipeline:
         # address is the base URL of the rendering service. Required.
         address: "http://rendering-service:8080"
 
-        # timeout caps a single render HTTP call.
+        # timeout caps a single render HTTP call. The step sends the request
+        # a second time after a transport error, a timeout, or a 5xx, so one
+        # request can wait up to twice the timeout.
         timeout: 30s
 
         # max_idle_conns_per_host caps the size of the keep-alive pool to the

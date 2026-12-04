@@ -329,13 +329,17 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
-// status and message (the request was the root cause); any other upstream
-// status, and every other error, is a 502 gateway fault.
+// status and message (the request was the root cause). An upstream service
+// that no connection reached is 503. Any other upstream status, and every
+// other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, fmt.Sprintf("bad request (request_id: %s)", requestID)
 	}
 	var upstream *pipeline.UpstreamError
+	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
+		return http.StatusServiceUnavailable, fmt.Sprintf("%s service unavailable (request_id: %s)", upstream.Step, requestID)
+	}
 	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
 		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
 	}
