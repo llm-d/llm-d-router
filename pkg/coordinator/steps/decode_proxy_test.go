@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -361,6 +362,27 @@ func TestNewDecodeProxy_Probed5xxBodyIsForwarded(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, rec.Code)
 	require.Equal(t, body, rec.Body.String())
 	require.Equal(t, http.StatusInternalServerError, outcome.Status)
+}
+
+// A 5xx whose body read fails before any byte is a transport failure, not an
+// empty reply.
+func TestNewDecodeProxy_5xxBodyReadErrorIsTransportError(t *testing.T) {
+	readErr := errors.New("connection reset")
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          io.NopCloser(iotest.ErrReader(readErr)),
+			ContentLength: -1,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
+
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.ErrorIs(t, outcome.TransportErr, readErr)
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

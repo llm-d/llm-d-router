@@ -120,8 +120,10 @@ type decodeOutcome struct {
 // when non-nil, inspects each upstream response (the conditional cache probe
 // uses it to detect a 412) and runs after the outcome captures the status.
 // Transport errors are logged and answered 502, except errCacheMiss, which is
-// swallowed so the miss falls through. A round trip ended by the client's
-// request context is recorded on the outcome and answered with nothing.
+// swallowed so the miss falls through. An upstream 5xx with no body is also
+// answered 502, but is not logged or recorded as a transport error (see
+// errEmptyServerError). A round trip ended by the client's request context is
+// recorded on the outcome and answered with nothing.
 //
 // A failure after the upstream response has started streaming cannot become a
 // 502: the 200 status and partial body are already on the wire, so the proxy
@@ -146,8 +148,14 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 					return err
 				}
 			}
-			if resp.StatusCode >= http.StatusInternalServerError && emptyBody(resp) {
-				return errEmptyServerError
+			if resp.StatusCode >= http.StatusInternalServerError {
+				empty, err := emptyBody(resp)
+				if err != nil {
+					return err
+				}
+				if empty {
+					return errEmptyServerError
+				}
 			}
 			return nil
 		},
@@ -192,18 +200,22 @@ func writeGatewayError(logger logr.Logger, w http.ResponseWriter, apiType reqcom
 }
 
 // emptyBody reports whether resp has no body by reading one byte, which is put
-// back when present.
-func emptyBody(resp *http.Response) bool {
+// back when present. It returns the read error when the read fails before any
+// byte arrives.
+func emptyBody(resp *http.Response) (bool, error) {
 	var b [1]byte
-	n, _ := io.ReadFull(resp.Body, b[:])
+	n, err := io.ReadFull(resp.Body, b[:])
 	if n == 0 {
-		return true
+		if errors.Is(err, io.EOF) {
+			return true, nil
+		}
+		return false, err
 	}
 	resp.Body = struct {
 		io.Reader
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(b[:n]), resp.Body), resp.Body}
-	return false
+	return false, nil
 }
 
 // serveDecode wraps transport with instrumentedTransport itself, so callers
