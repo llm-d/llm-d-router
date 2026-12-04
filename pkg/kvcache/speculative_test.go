@@ -659,3 +659,15 @@ func TestSpeculativeIndexRelease_AbortDoesNotExtendEarlierTTL(t *testing.T) {
 		assert.Nil(t, s.Match(keys, nil))
 	})
 }
+
+func TestSpeculativeIndexRelease_DuplicateKeysInSingleCallPreservesFallback(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.AddForRequest("req-B", []kvblock.BlockHash{1, 1}, hintPodA)
+	s.Release("req-B")
+
+	// req-A's fallback lease on key 1 must survive req-B's duplicate key and release.
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+}
