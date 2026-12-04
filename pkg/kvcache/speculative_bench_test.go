@@ -160,29 +160,41 @@ func BenchmarkSpeculativeIndexRelease(b *testing.B) {
 		})
 
 		b.Run(fmt.Sprintf("case=KnownID_Shared/keys=%d", numKeys), func(b *testing.B) {
+			const poolSize = 1024
 			s := kvcache.NewSpeculativeIndex(time.Hour)
-			reqIDs := makeReqIDs("shared", b.N)
-			for i := 0; i < b.N; i++ {
+			reqIDs := makeReqIDs("shared", poolSize)
+			for i := range poolSize {
 				s.AddForRequest(reqIDs[i], keys, hintPodA)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				s.Release(reqIDs[i])
+				if i > 0 && i%poolSize == 0 {
+					b.StopTimer()
+					s.ResetReleasedLeases()
+					b.StartTimer()
+				}
+				s.Release(reqIDs[i%poolSize])
 			}
 		})
 
 		b.Run(fmt.Sprintf("case=KnownID_Unique/keys=%d", numKeys), func(b *testing.B) {
+			const poolSize = 256
 			s := kvcache.NewSpeculativeIndex(time.Hour)
-			reqIDs := makeReqIDs("uniq", b.N)
-			for i := 0; i < b.N; i++ {
+			reqIDs := makeReqIDs("uniq", poolSize)
+			for i := range poolSize {
 				reqKeys := makeSpeculativeKeys(uint64(i*numKeys), numKeys)
 				s.AddForRequest(reqIDs[i], reqKeys, hintPodA)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				s.Release(reqIDs[i])
+				if i > 0 && i%poolSize == 0 {
+					b.StopTimer()
+					s.ResetReleasedLeases()
+					b.StartTimer()
+				}
+				s.Release(reqIDs[i%poolSize])
 			}
 		})
 	}

@@ -116,8 +116,7 @@ func (s *SpeculativeIndex) AddForRequest(requestID string, keys []kvblock.BlockH
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	expNanos := s.addLocked(keys, pod, lease)
-	lease.expiresNanos = expNanos
+	s.addLocked(keys, pod, lease)
 	if s.reqCurrent == nil {
 		s.reqCurrent = make(map[string]*speculativeLease)
 	}
@@ -138,11 +137,14 @@ func (s *SpeculativeIndex) nowNanosLocked() int64 {
 	return nowNanos
 }
 
-func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease *speculativeLease) int64 {
+func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease *speculativeLease) {
 	// Read under mu, so an Add that writes later never sets an earlier expiry
 	// and a renewed prefix does not expire before the keys past it.
 	nowNanos := s.nowNanosLocked()
 	expNanos := nowNanos + s.ttl.Nanoseconds()
+	if lease != nil {
+		lease.expiresNanos = expNanos
+	}
 
 	// Coalesce leaseNode allocations across consecutive keys sharing the same
 	// prior (lease, prev) pair on this request renewal.
@@ -177,6 +179,9 @@ func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease
 				hints[i].lease = lease
 				break
 			}
+			if oldLease == lease {
+				break
+			}
 			if oldLease.expiresNanos <= nowNanos {
 				hints[i].lease = lease
 				hints[i].prev = nil
@@ -191,16 +196,14 @@ func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease
 				hints[i].prev = prev
 				break
 			}
-			if oldLease != lease {
-				oldPrev := hints[i].prev
-				if cachedNode == nil || cachedLease != oldLease || cachedPrev != oldPrev {
-					cachedLease = oldLease
-					cachedPrev = oldPrev
-					cachedNode = &leaseNode{lease: oldLease, prev: oldPrev}
-				}
-				hints[i].prev = cachedNode
-				hints[i].lease = lease
+			oldPrev := hints[i].prev
+			if cachedNode == nil || cachedLease != oldLease || cachedPrev != oldPrev {
+				cachedLease = oldLease
+				cachedPrev = oldPrev
+				cachedNode = &leaseNode{lease: oldLease, prev: oldPrev}
 			}
+			hints[i].prev = cachedNode
+			hints[i].lease = lease
 			break
 		}
 		if !renewed {
@@ -211,7 +214,6 @@ func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease
 			}
 		}
 	}
-	return expNanos
 }
 
 // Release withdraws the speculative hints recorded for requestID before their
