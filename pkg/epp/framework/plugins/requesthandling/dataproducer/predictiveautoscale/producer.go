@@ -50,6 +50,7 @@ const (
 	PluginType = constants.PredictiveAutoscaleProducerType
 
 	uncachedStateKey = fwkplugin.StateKey("predictive-autoscale-uncached")
+	inflightStateKey = fwkplugin.StateKey("predictive-autoscale-inflight")
 )
 
 var (
@@ -76,6 +77,14 @@ func (m uncachedByEndpoint) Clone() fwkplugin.StateData {
 	return cp
 }
 
+type inflightByEndpoint map[string]int64
+
+func (m inflightByEndpoint) Clone() fwkplugin.StateData {
+	cp := make(inflightByEndpoint, len(m))
+	maps.Copy(cp, m)
+	return cp
+}
+
 // Producer observes pre-admission arrivals, prompt/prefix tokens, streaming output
 // progress, and endpoint metrics to publish predictive autoscaling gauges.
 type Producer struct {
@@ -85,6 +94,7 @@ type Producer struct {
 	dataKey                 fwkplugin.DataKey
 	prefixMatchInfoDK       fwkplugin.DataKey
 	uncachedRequestTokensDK fwkplugin.DataKey
+	inFlightLoadDK          fwkplugin.DataKey
 	nowFn                   func() time.Time
 
 	mu           sync.Mutex
@@ -134,7 +144,8 @@ func NewProducer(ctx context.Context, name string, cfg Config) (*Producer, error
 		pluginState:             fwkplugin.NewPluginState(ctx),
 		dataKey:                 PredictiveAutoscaleDataKey.WithNonEmptyProducerName(name),
 		prefixMatchInfoDK:       attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(resolved.prefixMatchInfoProducerName),
-		uncachedRequestTokensDK: attrconcurrency.UncachedRequestTokensDataKey,
+		uncachedRequestTokensDK: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(resolved.inFlightLoadProducerName),
+		inFlightLoadDK:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(resolved.inFlightLoadProducerName),
 		nowFn:                   time.Now,
 		model:                   newEngineModel(resolved),
 		endpoints:               map[string]*endpointSnapshot{},
@@ -168,7 +179,7 @@ func (p *Producer) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{p.dataKey: struct{}{}}
 }
 
-// Consumes declares tokenized prompt as required and prefix-cache match info as optional.
+// Consumes declares tokenized prompt as required and prefix-cache/inflight load as optional.
 func (p *Producer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
@@ -177,6 +188,7 @@ func (p *Producer) Consumes() fwkplugin.DataDependencies {
 		Optional: map[fwkplugin.DataKey]any{
 			p.prefixMatchInfoDK:       attrprefix.PrefixCacheMatchInfo{},
 			p.uncachedRequestTokensDK: attrconcurrency.UncachedRequestTokens{},
+			p.inFlightLoadDK:          attrconcurrency.InFlightLoad{},
 		},
 	}
 }
@@ -194,7 +206,7 @@ func (p *Producer) RegisterDependencies(r fwkdl.Registrar) error {
 	})
 }
 
-// Extract tracks endpoint membership and scraped metrics.
+// Extract tracks endpoint membership, role labels, and creation times for cold-start discounting.
 func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if event.Endpoint == nil || event.Endpoint.GetMetadata() == nil {
 		return nil
@@ -238,7 +250,7 @@ func (p *Producer) recordArrivalOnceLocked(request *fwksched.InferenceRequest, n
 }
 
 // Produce records demand arrival, refreshes scraped endpoint metrics, and records
-// per-candidate uncached prompt tokens.
+// per-candidate uncached prompt tokens and in-flight load.
 func (p *Producer) Produce(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -248,6 +260,7 @@ func (p *Producer) Produce(ctx context.Context, request *fwksched.InferenceReque
 		promptTokens = int64(request.Body.TokenizedRequest.TokenCount())
 	}
 	uncachedMap := make(uncachedByEndpoint, len(endpoints))
+	inflightMap := make(inflightByEndpoint, len(endpoints))
 	now := p.nowFn()
 
 	p.mu.Lock()
@@ -267,6 +280,7 @@ func (p *Producer) Produce(ctx context.Context, request *fwksched.InferenceReque
 		p.updateEndpointMetricsLocked(snap, ep.GetMetrics())
 
 		uncachedMap[id] = computeUncachedTokens(ep, promptTokens, p.uncachedRequestTokensDK, p.prefixMatchInfoDK)
+		inflightMap[id] = readInFlightCount(ep, p.inFlightLoadDK)
 	}
 	p.mu.Unlock()
 
@@ -275,11 +289,12 @@ func (p *Producer) Produce(ctx context.Context, request *fwksched.InferenceReque
 	}
 	if request != nil && request.RequestID != "" && p.pluginState != nil {
 		p.pluginState.Write(request.RequestID, uncachedStateKey, uncachedMap)
+		p.pluginState.Write(request.RequestID, inflightStateKey, inflightMap)
 	}
 	return nil
 }
 
-// PreRequest tracks dispatched requests for completion output-token and latency moments.
+// PreRequest tracks dispatched requests for active-stream uncensored residency and TTFT calibration.
 func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	if request == nil || request.RequestID == "" || result == nil {
 		return nil
@@ -357,11 +372,22 @@ func (p *Producer) ResponseBody(
 	}
 	now := p.nowFn()
 
+	var inflightMap inflightByEndpoint
+	if resp.StartOfStream && p.pluginState != nil {
+		if m, err := fwkplugin.ReadPluginStateKey[inflightByEndpoint](p.pluginState, request.RequestID, inflightStateKey); err == nil {
+			inflightMap = m
+		}
+	}
+
 	p.mu.Lock()
 	req, exists := p.activeReqs[request.RequestID]
 	if exists {
 		if resp.StartOfStream && req.firstTokenAt.IsZero() {
 			req.firstTokenAt = now
+			if !resp.EndOfStream {
+				ttft := now.Sub(req.dispatchedAt).Seconds()
+				p.model.recordPrefillObservation(req.uncachedTokens, ttft, int(inflightMap[req.endpointID]))
+			}
 		}
 		if resp.StreamedEvents > req.streamedTokens {
 			req.streamedTokens = resp.StreamedEvents
@@ -573,4 +599,18 @@ func computeUncachedTokens(ep fwksched.Endpoint, promptTokens int64, uncachedKey
 		tail = 0
 	}
 	return uncached + tail
+}
+
+func readInFlightCount(ep fwksched.Endpoint, key fwkplugin.DataKey) int64 {
+	if ep == nil {
+		return 0
+	}
+	raw, ok := ep.Get(key)
+	if !ok {
+		return 0
+	}
+	if load, ok := raw.(*attrconcurrency.InFlightLoad); ok && load != nil {
+		return load.Requests
+	}
+	return 0
 }

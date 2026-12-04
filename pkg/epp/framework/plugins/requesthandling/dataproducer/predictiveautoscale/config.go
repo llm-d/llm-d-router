@@ -29,6 +29,8 @@ type Config struct {
 	Mode string `json:"mode,omitempty"`
 	// PrefixMatchInfoProducerName selects which prefix-cache producer's match info to read.
 	PrefixMatchInfoProducerName string `json:"prefixMatchInfoProducerName,omitempty"`
+	// InFlightLoadProducerName selects which inflight-load producer to read.
+	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 
 	// EvaluationInterval controls how often gauges are recomputed (e.g., "5s").
 	EvaluationInterval string `json:"evaluationInterval,omitempty"`
@@ -52,8 +54,12 @@ type Config struct {
 	HeadroomRPS float64 `json:"headroomRPS,omitempty"`
 	// InitialEta is the utilization efficiency factor eta in (0, 1].
 	InitialEta float64 `json:"initialEta,omitempty"`
+	// MinEta and MaxEta bound online AIMD eta updates when EnableAIMDEta is true.
+	MinEta        float64 `json:"minEta,omitempty"`
+	MaxEta        float64 `json:"maxEta,omitempty"`
+	EnableAIMDEta bool    `json:"enableAIMDEta,omitempty"`
 
-	// Hardware capacity priors.
+	// Hardware capacity priors (calibrated in A0; refined online where enabled).
 	// PeakPrefillThroughput is uncached prefill speed V_P in tokens/sec.
 	PeakPrefillThroughput float64 `json:"peakPrefillThroughput,omitempty"`
 	// PrefillBaseSeconds is fixed per-request prefill overhead t_pf_base.
@@ -62,6 +68,8 @@ type Config struct {
 	AttentionQuadCoeff float64 `json:"attentionQuadCoeff,omitempty"`
 	// PrefillFullness is batch packing gain in P/D prefill mode (default 1.0).
 	PrefillFullness float64 `json:"prefillFullness,omitempty"`
+	// OnlinePrefillCalibration enables EWMA refinement of effective V_P from low-load TTFT.
+	OnlinePrefillCalibration bool `json:"onlinePrefillCalibration,omitempty"`
 
 	// Decode three-wall capacity parameters.
 	// MaxNumSeqs is the engine slot cap S_cfg.
@@ -120,10 +128,14 @@ func DefaultConfig() Config {
 		TargetTPOTSeconds:             0.08,
 		HeadroomRPS:                   0.0,
 		InitialEta:                    0.80,
+		MinEta:                        0.50,
+		MaxEta:                        0.95,
+		EnableAIMDEta:                 false,
 		PeakPrefillThroughput:         10000.0,
 		PrefillBaseSeconds:            0.015,
 		AttentionQuadCoeff:            0.0,
 		PrefillFullness:               1.0,
+		OnlinePrefillCalibration:      false,
 		MaxNumSeqs:                    64,
 		KVCacheTokenBudget:            65536.0,
 		KVReserveFraction:             0.10,
@@ -151,6 +163,7 @@ type resolvedConfig struct {
 	poolName                      string
 	mode                          string
 	prefixMatchInfoProducerName   string
+	inFlightLoadProducerName      string
 	evaluationInterval            time.Duration
 	demandWindow                  time.Duration
 	workloadWindow                time.Duration
@@ -161,10 +174,14 @@ type resolvedConfig struct {
 	targetTPOTSeconds             float64
 	headroomRPS                   float64
 	initialEta                    float64
+	minEta                        float64
+	maxEta                        float64
+	enableAIMDEta                 bool
 	peakPrefillThroughput         float64
 	prefillBaseSeconds            float64
 	attentionQuadCoeff            float64
 	prefillFullness               float64
+	onlinePrefillCalibration      bool
 	maxNumSeqs                    int
 	kvCacheTokenBudget            float64
 	kvReserveFraction             float64
@@ -192,16 +209,21 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 		poolName:                      c.PoolName,
 		mode:                          c.Mode,
 		prefixMatchInfoProducerName:   c.PrefixMatchInfoProducerName,
+		inFlightLoadProducerName:      c.InFlightLoadProducerName,
 		minReplicas:                   c.MinReplicas,
 		maxReplicas:                   c.MaxReplicas,
 		targetTTFTSeconds:             c.TargetTTFTSeconds,
 		targetTPOTSeconds:             c.TargetTPOTSeconds,
 		headroomRPS:                   c.HeadroomRPS,
 		initialEta:                    c.InitialEta,
+		minEta:                        c.MinEta,
+		maxEta:                        c.MaxEta,
+		enableAIMDEta:                 c.EnableAIMDEta,
 		peakPrefillThroughput:         c.PeakPrefillThroughput,
 		prefillBaseSeconds:            c.PrefillBaseSeconds,
 		attentionQuadCoeff:            c.AttentionQuadCoeff,
 		prefillFullness:               c.PrefillFullness,
+		onlinePrefillCalibration:      c.OnlinePrefillCalibration,
 		maxNumSeqs:                    c.MaxNumSeqs,
 		kvCacheTokenBudget:            c.KVCacheTokenBudget,
 		kvReserveFraction:             c.KVReserveFraction,
@@ -250,6 +272,9 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 	}
 	if out.initialEta <= 0 || out.initialEta > 1.0 {
 		return out, fmt.Errorf("initialEta must be in (0, 1], got %v", out.initialEta)
+	}
+	if out.minEta <= 0 || out.maxEta > 1.0 || out.minEta > out.maxEta {
+		return out, fmt.Errorf("invalid eta bounds: min=%v max=%v", out.minEta, out.maxEta)
 	}
 	if out.peakPrefillThroughput <= 0 {
 		return out, fmt.Errorf("peakPrefillThroughput must be > 0, got %v", out.peakPrefillThroughput)

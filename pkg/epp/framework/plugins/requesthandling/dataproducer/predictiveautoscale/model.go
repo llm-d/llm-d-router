@@ -18,6 +18,7 @@ package predictiveautoscale
 
 import (
 	"math"
+	"sort"
 	"time"
 )
 
@@ -101,18 +102,28 @@ type EvaluationSnapshot struct {
 }
 
 type engineModel struct {
-	cfg         resolvedConfig
-	arrivals    []arrivalSample
-	admitted    []time.Time
-	prompts     []promptSample
-	completions []completionSample
-	persist     map[string]*persistenceState // key: role + ":" + scope
+	cfg            resolvedConfig
+	arrivals       []arrivalSample
+	admitted       []time.Time
+	prompts        []promptSample
+	completions    []completionSample
+	effPrefillTokS float64
+	etaByRole      map[string]float64
+	cleanTicksRole map[string]int
+	persist        map[string]*persistenceState // key: role + ":" + scope
 }
 
 func newEngineModel(cfg resolvedConfig) *engineModel {
 	return &engineModel{
-		cfg:     cfg,
-		persist: map[string]*persistenceState{},
+		cfg:            cfg,
+		effPrefillTokS: cfg.peakPrefillThroughput,
+		etaByRole: map[string]float64{
+			"colocated": cfg.initialEta,
+			"prefill":   cfg.initialEta,
+			"decode":    cfg.initialEta,
+		},
+		cleanTicksRole: map[string]int{},
+		persist:        map[string]*persistenceState{},
 	}
 }
 
@@ -135,6 +146,23 @@ func (m *engineModel) recordAdmitted(at time.Time, promptTokens, uncachedTokens 
 			uncached: uncachedTokens,
 		})
 	}
+}
+
+func (m *engineModel) recordPrefillObservation(uncachedTokens, ttftSeconds float64, inflightAtDispatch int) {
+	if !m.cfg.onlinePrefillCalibration || uncachedTokens < 64 || ttftSeconds <= m.cfg.prefillBaseSeconds || inflightAtDispatch > 2 {
+		return
+	}
+	netTime := ttftSeconds - m.cfg.prefillBaseSeconds
+	if netTime <= 0.005 {
+		return
+	}
+	observedTokS := uncachedTokens / netTime
+	// Bound online updates to [0.2x, 3.0x] of configured prior to avoid corrupting V_P on anomalies.
+	lo := m.cfg.peakPrefillThroughput * 0.2
+	hi := m.cfg.peakPrefillThroughput * 3.0
+	observedTokS = clampFloat(observedTokS, lo, hi)
+	const alpha = 0.05
+	m.effPrefillTokS = (1-alpha)*m.effPrefillTokS + alpha*observedTokS
 }
 
 func (m *engineModel) recordCompletion(sample completionSample) {
@@ -177,7 +205,11 @@ func (m *engineModel) prune(now time.Time) {
 	}
 }
 
-func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, active []*activeRequest) EvaluationSnapshot {
+func (m *engineModel) evaluate(
+	now time.Time,
+	endpoints []endpointSnapshot,
+	active []*activeRequest,
+) EvaluationSnapshot {
 	m.prune(now)
 
 	windowSec := m.cfg.demandWindow.Seconds()
@@ -198,12 +230,12 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, acti
 	admittedRPS := float64(len(m.admitted)) / windowSec
 
 	meanPrompt, meanUncached := m.promptMoments()
-	meanOut, outCV2, obsTPOT := m.outputAndLatencyMoments(now, active, admittedRPS)
+	meanOut, outCV2, obsTPOT, p90TTFT, p90TPOT := m.outputAndLatencyMoments(now, active, admittedRPS)
 
 	// Prefill work and time E[t_pf].
 	cachedTokens := math.Max(0, meanPrompt-meanUncached)
 	prefillWork := meanUncached + m.cfg.attentionQuadCoeff*(cachedTokens*meanUncached+0.5*meanUncached*meanUncached)
-	prefillTimeSec := m.cfg.prefillBaseSeconds + prefillWork/math.Max(m.cfg.peakPrefillThroughput, 1.0)
+	prefillTimeSec := m.cfg.prefillBaseSeconds + prefillWork/math.Max(m.effPrefillTokS, 1.0)
 
 	// Partition endpoints by role.
 	byRole := map[string][]endpointSnapshot{}
@@ -277,8 +309,9 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, acti
 		if nEff*prefillTimeSec > decodeResidency {
 			wall = "prefill"
 		}
+		eta := m.updateEta("colocated", demandByScope["all"], capRPS, colocEps, p90TTFT, p90TPOT)
 		dec := m.buildRoleDecision(
-			now, "colocated", demandByScope, capRPS, wall, m.cfg.initialEta,
+			now, "colocated", demandByScope, capRPS, wall, eta,
 			nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, colocEps,
 		)
 		snap.Roles["colocated"] = dec
@@ -295,8 +328,9 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, acti
 		decCap = m.cfg.transferBandwidthRPS
 		decWall = "transfer"
 	}
+	decEta := m.updateEta("decode", demandByScope["all"], decCap, decEps, p90TTFT, p90TPOT)
 	decDecision := m.buildRoleDecision(
-		now, "decode", demandByScope, decCap, decWall, m.cfg.initialEta,
+		now, "decode", demandByScope, decCap, decWall, decEta,
 		nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, decEps,
 	)
 
@@ -306,8 +340,9 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, acti
 		prefCap = m.cfg.transferBandwidthRPS
 		prefWall = "transfer"
 	}
+	prefEta := m.updateEta("prefill", demandByScope["all"], prefCap, prefEps, p90TTFT, p90TPOT)
 	prefDecision := m.buildRoleDecision(
-		now, "prefill", demandByScope, prefCap, prefWall, m.cfg.initialEta,
+		now, "prefill", demandByScope, prefCap, prefWall, prefEta,
 		nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, prefEps,
 	)
 
@@ -381,48 +416,6 @@ func (m *engineModel) buildRoleDecision(
 	}
 }
 
-func applyPrefillAntiWindup(
-	cfg resolvedConfig,
-	pref *RoleDecision,
-	dec RoleDecision,
-	decEps []endpointSnapshot,
-) {
-	decReady := len(decEps)
-	if decReady < cfg.minReplicas {
-		decReady = cfg.minReplicas
-	}
-	var sumKV, sumWait float64
-	for _, ep := range decEps {
-		sumKV += ep.kvCacheUsage
-		sumWait += float64(ep.waitingReqs)
-	}
-	avgKV, avgWait := 0.0, 0.0
-	if len(decEps) > 0 {
-		avgKV = sumKV / float64(len(decEps))
-		avgWait = sumWait / float64(len(decEps))
-	}
-
-	decodeColdStarting := dec.RequiredReplicas["all"] > decReady
-	decodeBackpressured := avgKV >= cfg.decodeKVBackpressureThreshold || avgWait >= cfg.decodeQueueBackpressureThresh
-	if !decodeColdStarting && !decodeBackpressured {
-		return
-	}
-
-	// Cap prefill replicas to what currently ready decode replicas can drain (plus headroom).
-	decodeDrainRPS := float64(decReady) * dec.CapacityRPS * dec.Eta * cfg.antiWindupHeadroom
-	maxUsefulPrefill := int(math.Ceil(decodeDrainRPS / math.Max(pref.CapacityRPS*pref.Eta, 1e-6)))
-	maxUsefulPrefill = clampInt(maxUsefulPrefill, cfg.minReplicas, cfg.maxReplicas)
-
-	capped := false
-	for scope, req := range pref.RequiredReplicas {
-		if req > maxUsefulPrefill {
-			pref.RequiredReplicas[scope] = maxUsefulPrefill
-			capped = true
-		}
-	}
-	pref.AntiWindupActive = capped
-}
-
 // applyPersistenceFilter computes the trailing min_over_time(rawTarget, persistenceDuration)
 // on scale-up, preventing both micro-burst false positives and baseline pre-arming
 // while jumping in a single step once higher demand persists across the full window.
@@ -473,6 +466,93 @@ func (m *engineModel) applyPersistenceFilter(now time.Time, key string, rawTarge
 	return baseline
 }
 
+func (m *engineModel) updateEta(
+	role string,
+	demandRPS, capRPS float64,
+	eps []endpointSnapshot,
+	p90TTFT, p90TPOT float64,
+) float64 {
+	eta := m.etaByRole[role]
+	if eta <= 0 {
+		eta = m.cfg.initialEta
+	}
+	if !m.cfg.enableAIMDEta || demandRPS <= 0.05 {
+		m.etaByRole[role] = eta
+		return eta
+	}
+
+	var sumWaiting float64
+	for _, ep := range eps {
+		sumWaiting += float64(ep.waitingReqs)
+	}
+	avgWaiting := 0.0
+	if len(eps) > 0 {
+		avgWaiting = sumWaiting / float64(len(eps))
+	}
+
+	sloViolated := (p90TTFT > m.cfg.targetTTFTSeconds) || (p90TPOT > m.cfg.targetTPOTSeconds) || (avgWaiting > 1.0)
+	if sloViolated {
+		eta = math.Max(m.cfg.minEta, eta*0.95)
+		m.cleanTicksRole[role] = 0
+	} else {
+		ready := math.Max(1.0, float64(len(eps)))
+		util := demandRPS / math.Max(ready*capRPS, 1e-6)
+		if util >= 0.55 {
+			m.cleanTicksRole[role]++
+			if m.cleanTicksRole[role] >= 6 {
+				eta = math.Min(m.cfg.maxEta, eta+0.005)
+				m.cleanTicksRole[role] = 0
+			}
+		} else {
+			m.cleanTicksRole[role] = 0
+		}
+	}
+	m.etaByRole[role] = eta
+	return eta
+}
+
+func applyPrefillAntiWindup(
+	cfg resolvedConfig,
+	pref *RoleDecision,
+	dec RoleDecision,
+	decEps []endpointSnapshot,
+) {
+	decReady := len(decEps)
+	if decReady < cfg.minReplicas {
+		decReady = cfg.minReplicas
+	}
+	var sumKV, sumWait float64
+	for _, ep := range decEps {
+		sumKV += ep.kvCacheUsage
+		sumWait += float64(ep.waitingReqs)
+	}
+	avgKV, avgWait := 0.0, 0.0
+	if len(decEps) > 0 {
+		avgKV = sumKV / float64(len(decEps))
+		avgWait = sumWait / float64(len(decEps))
+	}
+
+	decodeColdStarting := dec.RequiredReplicas["all"] > decReady
+	decodeBackpressured := avgKV >= cfg.decodeKVBackpressureThreshold || avgWait >= cfg.decodeQueueBackpressureThresh
+	if !decodeColdStarting && !decodeBackpressured {
+		return
+	}
+
+	// Cap prefill replicas to what currently ready decode replicas can drain (plus headroom).
+	decodeDrainRPS := float64(decReady) * dec.CapacityRPS * dec.Eta * cfg.antiWindupHeadroom
+	maxUsefulPrefill := int(math.Ceil(decodeDrainRPS / math.Max(pref.CapacityRPS*pref.Eta, 1e-6)))
+	maxUsefulPrefill = clampInt(maxUsefulPrefill, cfg.minReplicas, cfg.maxReplicas)
+
+	capped := false
+	for scope, req := range pref.RequiredReplicas {
+		if req > maxUsefulPrefill {
+			pref.RequiredReplicas[scope] = maxUsefulPrefill
+			capped = true
+		}
+	}
+	pref.AntiWindupActive = capped
+}
+
 func (m *engineModel) promptMoments() (meanPrompt, meanUncached float64) {
 	if len(m.prompts) == 0 {
 		return m.cfg.defaultPromptTokens, m.cfg.defaultPromptTokens
@@ -490,11 +570,12 @@ func (m *engineModel) outputAndLatencyMoments(
 	now time.Time,
 	active []*activeRequest,
 	admittedRPS float64,
-) (meanOut, cv2, obsTPOT float64) {
+) (meanOut, cv2, obsTPOT, p90TTFT, p90TPOT float64) {
 	meanOut = m.cfg.defaultOutputTokens
 	cv2 = m.cfg.defaultOutputCV2
 	obsTPOT = m.cfg.tpotBaseSeconds
 
+	var ttfts, tpots []float64
 	if len(m.completions) > 0 {
 		var sumOut, sumOutSq, sumTPOT float64
 		tpotCount := 0
@@ -502,7 +583,11 @@ func (m *engineModel) outputAndLatencyMoments(
 			out := math.Max(1.0, c.outputTokens)
 			sumOut += out
 			sumOutSq += out * out
+			if c.ttftSeconds > 0 {
+				ttfts = append(ttfts, c.ttftSeconds)
+			}
 			if c.tpotSeconds > 0 {
+				tpots = append(tpots, c.tpotSeconds)
 				sumTPOT += c.tpotSeconds
 				tpotCount++
 			}
@@ -568,7 +653,25 @@ func (m *engineModel) outputAndLatencyMoments(
 		}
 	}
 
-	return meanOut, cv2, obsTPOT
+	p90TTFT = percentile(ttfts, 0.90)
+	p90TPOT = percentile(tpots, 0.90)
+	return meanOut, cv2, obsTPOT, p90TTFT, p90TPOT
+}
+
+func percentile(values []float64, p float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	cp := append([]float64(nil), values...)
+	sort.Float64s(cp)
+	idx := int(math.Ceil(p*float64(len(cp)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(cp) {
+		idx = len(cp) - 1
+	}
+	return cp[idx]
 }
 
 func clampInt(v, lo, hi int) int {
