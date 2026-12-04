@@ -66,6 +66,7 @@ var (
 	_ fwkrh.DataProducer                = &dataProducer{}
 	_ fwkrh.PreRequest                  = &dataProducer{}
 	_ fwkrh.ResponseBodyProcessor       = &dataProducer{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &dataProducer{}
 	_ plugin.StateDumper                = &dataProducer{}
 	_ datalayer.EndpointExtractor       = (*dataProducer)(nil)
 	_ datalayer.Registrant              = &dataProducer{}
@@ -711,6 +712,11 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		})
 	}
 	return nil
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *dataProducer) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody releases the index-update record when the response stream ends,

@@ -351,6 +351,11 @@ type speculativeLifecycleReleaser struct {
 	*Producer
 }
 
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (r *speculativeLifecycleReleaser) ResponseBodyEndOfStreamOnly() bool {
+	return true
+}
+
 // ResponseBody implements fwkrh.ResponseBodyProcessor. An EndOfStream carrying
 // an HTTP 4xx/5xx or non-zero gRPC error status, or a pre-first-token abnormal
 // termination (ClientDisconnect, Error, Evicted), immediately releases this

@@ -54,15 +54,16 @@ const ThunderAgentPluginType = "thunder-agent"
 var inflightEstimateKey = fwkplugin.NewDataKey("inflight-estimate", ThunderAgentPluginType)
 
 var (
-	_ fwkrh.PreRequest            = &ThunderAgent{}
-	_ fwkrh.ResponseBodyProcessor = &ThunderAgent{}
-	_ fwkplugin.ConsumerPlugin    = &ThunderAgent{}
-	_ fwkplugin.StateDumper       = &ThunderAgent{}
-	_ fwkdl.Registrant            = &ThunderAgent{}
-	_ fwkdl.EndpointExtractor     = &ThunderAgent{}
-	_ fwksched.Scorer             = &ThunderAgent{}
-	_ fwkfc.SaturationDetector    = &ThunderAgent{}
-	_ fwkfc.FairnessPolicy        = &ThunderAgent{}
+	_ fwkrh.PreRequest                  = &ThunderAgent{}
+	_ fwkrh.ResponseBodyProcessor       = &ThunderAgent{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &ThunderAgent{}
+	_ fwkplugin.ConsumerPlugin          = &ThunderAgent{}
+	_ fwkplugin.StateDumper             = &ThunderAgent{}
+	_ fwkdl.Registrant                  = &ThunderAgent{}
+	_ fwkdl.EndpointExtractor           = &ThunderAgent{}
+	_ fwksched.Scorer                   = &ThunderAgent{}
+	_ fwkfc.SaturationDetector          = &ThunderAgent{}
+	_ fwkfc.FairnessPolicy              = &ThunderAgent{}
 )
 
 // ThunderAgent is a single named instance shared by every hookup, so all of
