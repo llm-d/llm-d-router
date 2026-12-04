@@ -570,7 +570,7 @@ func (s *RenderStep) sendRender(ctx context.Context, reqCtx *pipeline.RequestCon
 
 		call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamRender)
 		resp, err := s.client.Do(req)
-		call.Done()
+		call.Done(ctx)
 		if err == nil && resp.StatusCode < http.StatusInternalServerError {
 			return resp, nil
 		}
