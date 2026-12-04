@@ -283,15 +283,15 @@ type Server struct {
 	prefillerURLPrefix string
 	encoderURLPrefix   string
 
-	decoderProxy            http.Handler                          // decoder proxy handler
-	prefillerProxies        *lru.Cache[string, http.Handler]      // cached prefiller proxy handlers
-	encoderProxies          *lru.Cache[string, http.Handler]      // cached encoder proxy handlers
-	mooncakeEngineIDs       *lru.Cache[string, map[string]string] // cached mooncake dp_rank->engine_id per prefill host:port
-	mooncakeRefreshGroup    *singleflight.Group                   // coalesces concurrent mooncake bootstrap queries per prefill host:port
-	mooncakeRefreshAt       *lru.Cache[string, time.Time]         // last miss-triggered mooncake bootstrap refresh time per prefill host:port
-	mooncakeRefreshCooldown time.Duration                         // minimum interval between miss-triggered mooncake bootstrap refreshes
-	dataParallelProxies     map[string]http.Handler               // Proxies to other vLLM servers
-	forwardDataParallel     bool                                  // Use special Data Parallel work around
+	decoderProxy            http.Handler                           // decoder proxy handler
+	prefillerProxies        *lru.Cache[string, http.Handler]       // cached prefiller proxy handlers
+	encoderProxies          *lru.Cache[string, http.Handler]       // cached encoder proxy handlers
+	mooncakeEngineIDs       *lru.Cache[string, *mooncakeEngineMap] // cached mooncake dp_rank->engine_id per prefill host:port
+	mooncakeRefreshGroup    *singleflight.Group                    // coalesces concurrent mooncake bootstrap queries per prefill host:port
+	mooncakeRefreshAt       *lru.Cache[string, time.Time]          // last miss-triggered mooncake bootstrap refresh time per prefill host:port
+	mooncakeRefreshCooldown time.Duration                          // minimum interval between miss-triggered mooncake bootstrap refreshes
+	dataParallelProxies     map[string]http.Handler                // Proxies to other vLLM servers
+	forwardDataParallel     bool                                   // Use special Data Parallel work around
 
 	prefillSamplerFn func(n int) int        // allow test override
 	nixlRequestIDFn  func() (string, error) // allow test override
@@ -388,7 +388,7 @@ func (s *Server) currentDecodePodIP(ctx context.Context) string {
 func NewProxy(config Config) *Server {
 	prefillerCache, _ := lru.New[string, http.Handler](1024)
 	encoderCache, _ := lru.New[string, http.Handler](1024)
-	mooncakeEngineIDs, _ := lru.New[string, map[string]string](1024)
+	mooncakeEngineIDs, _ := lru.New[string, *mooncakeEngineMap](1024)
 	mooncakeRefreshAt, _ := lru.New[string, time.Time](1024)
 
 	server := &Server{
