@@ -137,7 +137,9 @@ func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, err
 
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
+			// Shorter than the client timeout so a dial that never completes
+			// fails as a dial error, which sendRender maps to 503.
+			Timeout:   min(timeout/2, 30*time.Second),
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		MaxIdleConnsPerHost: maxIdleConnsPerHost,

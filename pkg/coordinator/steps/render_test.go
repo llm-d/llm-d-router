@@ -902,7 +902,7 @@ func TestRenderStep_RetriesTransientFailure(t *testing.T) {
 			}))
 			defer server.Close()
 
-			step, err := NewRenderStep(nil, map[string]any{"timeout": "500ms"})
+			step, err := NewRenderStep(nil, map[string]any{"timeout": "100ms"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -933,7 +933,10 @@ func TestRenderStep_UnreachableServiceIsUnavailable(t *testing.T) {
 	addr := "http://" + ln.Addr().String()
 	_ = ln.Close()
 
-	step, _ := NewRenderStep(nil, nil)
+	step, err := NewRenderStep(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	step.(*RenderStep).SetServiceAddress(addr)
 	reqCtx := &pipeline.RequestContext{
 		OriginalPath: reqcommon.PathChatCompletions,
@@ -947,6 +950,36 @@ func TestRenderStep_UnreachableServiceIsUnavailable(t *testing.T) {
 	var upstream *pipeline.UpstreamError
 	if !errors.As(err, &upstream) || upstream.Step != RenderStepName {
 		t.Fatalf("expected an UpstreamError for step %q, got %v", RenderStepName, err)
+	}
+}
+
+func TestRenderStep_DroppedConnectionIsNotUnavailable(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer server.Close()
+
+	step, err := NewRenderStep(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(server.URL)
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body:         map[string]any{"model": "test"},
+	}
+
+	err = step.Execute(t.Context(), reqCtx)
+	if err == nil || errors.Is(err, pipeline.ErrServiceUnavailable) {
+		t.Fatalf("expected a non-ErrServiceUnavailable error, got %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 render calls, got %d", got)
 	}
 }
 
