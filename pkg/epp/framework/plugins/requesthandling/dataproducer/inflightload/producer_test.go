@@ -287,6 +287,22 @@ func TestInFlightLoadProducer_Extract(t *testing.T) {
 	require.Equal(t, int64(500), load2.Tokens)
 }
 
+func TestInFlightLoadProducer_LocalInFlightLoadExcludesPeers(t *testing.T) {
+	t.Parallel()
+	producer := newTestProducer(t)
+	endpointID := fullEndpointName("local-endpoint")
+	producer.requestTracker.add(endpointID, 2)
+	producer.tokenTracker.add(endpointID, 20)
+
+	spec := producer.CrossReplicaState()
+	aggregate := spec.Aggregate([]any{spec.Read(endpointID), &attrconcurrency.InFlightLoad{Requests: 3, Tokens: 30}})
+	require.Equal(t, int64(5), aggregate.(*attrconcurrency.InFlightLoad).Requests)
+
+	requests, tokens := producer.LocalInFlightLoad(endpointID)
+	require.Equal(t, int64(2), requests)
+	require.Equal(t, int64(20), tokens)
+}
+
 func TestInFlightLoadProducer_Lifecycle(t *testing.T) {
 	t.Parallel()
 

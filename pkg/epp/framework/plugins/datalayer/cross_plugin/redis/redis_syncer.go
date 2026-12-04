@@ -51,6 +51,8 @@ const (
 var _ fwkdl.CrossReplicaSyncer = (*RedisSyncer)(nil)
 var _ fwkdl.CrossReplicaBatchSyncer = (*RedisSyncer)(nil)
 var _ fwkdl.CrossReplicaPeerReader = (*RedisSyncer)(nil)
+var _ fwkdl.ReplicaCounter = (*RedisSyncer)(nil)
+var _ fwkdl.ReplicaCounter = (*RedisSyncer)(nil)
 
 type redisConfig struct {
 	Address         string `json:"address"`
@@ -73,6 +75,7 @@ type RedisSyncer struct {
 	stateTTL        time.Duration
 	coordinationTTL time.Duration
 	cache           sync.Map
+	replicas        replicaCounts
 }
 
 type aggregateCacheEntry struct {
@@ -205,6 +208,7 @@ func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID st
 	if err != nil {
 		return fmt.Errorf("redis-syncer: hgetall: %w", err)
 	}
+	s.observeReplicas(hashKey, raw)
 	peerCount := s.cachePeerAggregate(ctx, hashKey, value, raw, aggregate)
 
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
@@ -371,7 +375,9 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 			failures[publication.endpointID] = fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4 or newer with HPEXPIRE is required: %w", err)
 			continue
 		}
-		peerCount := s.cachePeerAggregate(ctx, s.hashKey(spec.StateKey, publication.endpointID), publication.value, publication.result.Val(), spec.Aggregate)
+		hashKey := s.hashKey(spec.StateKey, publication.endpointID)
+		s.observeReplicas(hashKey, publication.result.Val())
+		peerCount := s.cachePeerAggregate(ctx, hashKey, publication.value, publication.result.Val(), spec.Aggregate)
 		if v := logger.V(logutil.DEBUG); v.Enabled() {
 			v.Info("redis-syncer: Set", "key", string(spec.StateKey), "endpoint", publication.endpointID, "replica", s.replicaID, "numReplicas", peerCount+1)
 		}
