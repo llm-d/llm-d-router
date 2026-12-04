@@ -35,3 +35,18 @@ func NewIndexerForTestWithoutMetrics(tp kvblock.TokenProcessor, idx kvblock.Inde
 // Rotate retires the current hint generation and drops the previous one, as
 // Run does once per TTL.
 func (s *SpeculativeIndex) Rotate() { s.rotate() }
+
+// ResetReleasedLeases clears the released tombstone on every tracked lease so
+// benchmarks can repeatedly measure false->true Release transitions on a fixed
+// request pool.
+func (s *SpeculativeIndex) ResetReleasedLeases() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, gen := range [...]map[string]*speculativeLease{s.reqCurrent, s.reqPrevious} {
+		for _, l := range gen {
+			for ; l != nil; l = l.next {
+				l.released.Store(false)
+			}
+		}
+	}
+}
