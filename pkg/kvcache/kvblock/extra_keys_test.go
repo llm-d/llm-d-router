@@ -194,6 +194,22 @@ func TestParseRawExtraKeys_CacheSalt(t *testing.T) {
 			raw:  [][]any{{"img", "salt"}, {"img"}},
 			want: []*kvblock.BlockExtraFeatures{features("", "img", "salt"), features("", "img")},
 		},
+		{
+			name: "typed_cache_salt_key_without_tuples",
+			raw:  [][]any{{kvblock.CacheSaltKey("salt")}, nil},
+			want: []*kvblock.BlockExtraFeatures{features("salt"), nil},
+		},
+		{
+			name:     "typed_cache_salt_key_matching_lora_name",
+			raw:      [][]any{{kvblock.CacheSaltKey("adapter")}, nil},
+			loraName: "adapter",
+			want:     []*kvblock.BlockExtraFeatures{features("adapter"), nil},
+		},
+		{
+			name: "typed_cache_salt_key_with_items",
+			raw:  [][]any{{[]any{"img", int64(4)}, kvblock.CacheSaltKey("salt")}},
+			want: []*kvblock.BlockExtraFeatures{features("salt", "img")},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := kvblock.ParseRawExtraKeys(tt.raw, tt.loraName)
