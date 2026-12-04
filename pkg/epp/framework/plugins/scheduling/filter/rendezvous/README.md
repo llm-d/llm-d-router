@@ -33,6 +33,11 @@ Also:
   [extractor README](../../../datalayer/extractor/metrics/README.md#multi-cluster-support).
 - The scrape interval (default 50 ms) must stay well below `maxWaitSeconds`.
 - `multicluster-metrics-extractor` is required, or the config fails at startup.
+- Room comes from metrics only. A cluster whose requests fail while its metrics look fine (its coordinator or
+  model servers down, a bad TLS cert) keeps its conversations. Put
+  [`endpoint-health-filter`](../endpointhealth/README.md) first in the profile, with `pollSource` set to the
+  multicluster metrics source: after 5 consecutive 502 or 503 responses it drops the cluster, and its conversations
+  rehash to the other clusters until it is readmitted (measured with a cluster's coordinator down: 23 errors instead of 1,790).
 - Give the hub the clusters' objectives with `--objectives-file`; otherwise every request is priority 0.
 - The moved table is per hub replica (not shared through a `CrossReplicaSyncer`), so with active-active replicas a spilled conversation can return home on
   another replica (measured: 30-60% of spilled sessions). Run one replica, or active-passive (chart
@@ -72,6 +77,9 @@ plugins:
   parameters: {scheme: http}   # the cluster routers' metrics port
 - type: multicluster-metrics-extractor
   name: metrics-extractor
+- type: endpoint-health-filter       # drops a cluster whose requests fail (502, 503)
+  name: health
+  parameters: {pollSource: metrics-source}
 - type: agent-identity               # keys agent sessions by their session header
 - type: multicluster-rendezvous-filter
   name: rendezvous
@@ -88,6 +96,7 @@ plugins:
 schedulingProfiles:
 - name: default
   plugins:
+  - pluginRef: health
   - pluginRef: rendezvous
   - {pluginRef: ttft, weight: 1}
   - {pluginRef: kv-cache, weight: 1}
