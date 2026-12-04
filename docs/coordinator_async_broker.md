@@ -118,8 +118,11 @@ To enable the step, add this block as the first entry under `steps:` in the coor
 | `wakeup_mode` | `auto` | `notify`, `poll`, or `auto` which probes for keyspace notification support |
 | `forward_headers` | SLO headers | allowlisted client headers forwarded on queued messages. The mode, objective, and fairness headers are rejected here |
 | `eval_queue` | `eval:primary` (when mirroring) | durable evaluation queue name storing primary requests and responses keyed by `<tenant>:<request_id>` |
-| `eval_transport` | `{ type: redis }` (when mirroring) | evaluation queue transport (`type` + transport-specific `params`). Built-in `redis` transport reuses `redis_url` by default (or accepts `params.redis_url` for a dedicated Redis), bounds retained entries with `params.max_entries` (default `10000`, `0` disables), and optionally applies `params.ttl_seconds` |
-| `mirroring_config` | none | list of asynchronous shadow mirror targets (`redis_url`, `routes`, `headers`, `traffic_fraction`, `wait_for_response`, `timeout_seconds`, `eval_queue`, `result_queue`) |
+| `eval_transport` | `{ type: redis }` (when mirroring) | evaluation queue transport (`type`: `redis` or `valkey`, plus transport-specific `params`). Built-in `redis`/`valkey` transport reuses `redis_url` by default (or accepts `params.redis_url`, `params.redis_mode`, `params.redis_addrs`, `params.redis_master_name` for a dedicated instance), bounds retained entries with `params.max_entries` (default `10000`, `0` disables), and optionally applies `params.ttl_seconds` |
+| `redis_mode` | `standalone` | Redis/Valkey topology (`standalone`, `cluster`, or `sentinel`). Native `valkey://` and `valkeys://` URLs are supported alongside `redis://` and `rediss://`. In `cluster` mode, `wakeup_mode: auto` uses polling and `wakeup_mode: notify` is rejected |
+| `redis_addrs` | none | additional cluster seed nodes or sentinel addresses beyond the host in `redis_url` (valid with `redis_mode: cluster` or `sentinel`) |
+| `redis_master_name` | none | Sentinel master name (required when `redis_mode: sentinel`) |
+| `mirroring_config` | none | list of asynchronous shadow mirror targets (`redis_url`, `redis_mode`, `redis_addrs`, `redis_master_name`, `routes`, `headers`, `traffic_fraction`, `wait_for_response`, `timeout_seconds`, `eval_queue`, `result_queue`) |
 
 ### Shadow traffic mirroring (`mirroring_config`)
 

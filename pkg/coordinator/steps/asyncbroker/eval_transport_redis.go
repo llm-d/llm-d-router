@@ -30,6 +30,7 @@ const defaultEvalMaxEntries int64 = 10000
 
 func init() {
 	registerEvalTransport(evalTransportTypeRedis, newRedisEvalTransport)
+	registerEvalTransport(evalTransportTypeValkey, newRedisEvalTransport)
 }
 
 // storeEvalScript atomically writes an EvalRecord into the durable evaluation
@@ -64,15 +65,27 @@ end
 return isNew
 `)
 
-func evalReadyListKey(evalQueue string) string {
+func evalReadyListKey(evalQueue string, cluster bool) string {
+	if cluster {
+		return clusterSlotTag(evalQueue) + ":ready"
+	}
 	return evalQueue + ":ready"
 }
 
 type redisEvalTransportParams struct {
-	// RedisURL optionally points at a dedicated Redis instance for evaluation
-	// queues. When empty, the transport reuses the async-broker's primary
-	// Redis client.
+	// RedisURL optionally points at a dedicated Redis or Valkey instance
+	// (redis://, rediss://, valkey://, valkeys://) for evaluation queues. When
+	// empty, the transport reuses the async-broker's primary client.
 	RedisURL string `json:"redis_url,omitempty"`
+	// RedisMode selects the topology when RedisURL is set: standalone
+	// (default), cluster, or sentinel.
+	RedisMode string `json:"redis_mode,omitempty"`
+	// RedisAddrs lists additional cluster seed nodes or sentinel addresses
+	// beyond the host in RedisURL.
+	RedisAddrs []string `json:"redis_addrs,omitempty"`
+	// RedisMasterName is the sentinel-monitored master name (required when
+	// redis_mode is sentinel).
+	RedisMasterName string `json:"redis_master_name,omitempty"`
 	// MaxEntries bounds the number of entries retained per evaluation queue
 	// (ring buffer evicting oldest entries from both the hash and :ready list).
 	// Defaults to 10000; set to 0 to disable bounding.
@@ -84,8 +97,9 @@ type redisEvalTransportParams struct {
 }
 
 type redisEvalTransport struct {
-	rdb        *redis.Client
+	rdb        redis.UniversalClient
 	owned      bool
+	cluster    bool
 	maxEntries int64
 	ttlSeconds int64
 }
@@ -116,24 +130,29 @@ func newRedisEvalTransport(params map[string]any, deps evalTransportDeps) (evalT
 	}
 
 	if cfg.RedisURL != "" {
-		opts, err := redis.ParseURL(cfg.RedisURL)
+		if err := validateRedisTopology("eval_transport.params.", cfg.RedisURL, cfg.RedisMode, cfg.RedisAddrs, cfg.RedisMasterName); err != nil {
+			return nil, err
+		}
+		rdb, _, err := newRedisUniversalClient(cfg.RedisURL, cfg.RedisMode, cfg.RedisAddrs, cfg.RedisMasterName, false)
 		if err != nil {
 			return nil, fmt.Errorf("eval_transport.params.redis_url: %w", err)
 		}
 		return &redisEvalTransport{
-			rdb:        redis.NewClient(opts),
+			rdb:        rdb,
 			owned:      true,
+			cluster:    isClusterClient(rdb),
 			maxEntries: maxEntries,
 			ttlSeconds: cfg.TTLSeconds,
 		}, nil
 	}
 
 	if deps.primaryRedis == nil {
-		return nil, errors.New("redis eval transport requires either eval_transport.params.redis_url or a primary Redis client")
+		return nil, errors.New("redis/valkey eval transport requires either eval_transport.params.redis_url or a primary Redis/Valkey client")
 	}
 	return &redisEvalTransport{
 		rdb:        deps.primaryRedis,
 		owned:      false,
+		cluster:    isClusterClient(deps.primaryRedis),
 		maxEntries: maxEntries,
 		ttlSeconds: cfg.TTLSeconds,
 	}, nil
@@ -144,7 +163,7 @@ func (t *redisEvalTransport) store(ctx context.Context, queue, entryKey string, 
 	if err != nil {
 		return fmt.Errorf("marshal eval record: %w", err)
 	}
-	return storeEvalScript.Run(ctx, t.rdb, []string{queue, evalReadyListKey(queue)}, entryKey, string(raw), t.maxEntries, t.ttlSeconds).Err()
+	return storeEvalScript.Run(ctx, t.rdb, []string{queue, evalReadyListKey(queue, t.cluster)}, entryKey, string(raw), t.maxEntries, t.ttlSeconds).Err()
 }
 
 func (t *redisEvalTransport) exists(ctx context.Context, queue, entryKey string) (bool, error) {

@@ -84,7 +84,7 @@ const waitGraceFloor = 5 * time.Second
 // (GET/DELETE /v1/requests/{id}) on the coordinator listener.
 type Step struct {
 	cfg           *asyncBrokerConfig
-	rdb           *redis.Client
+	rdb           redis.UniversalClient
 	sub           asyncSubmitter
 	quota         *asyncQuotaClassifier
 	waiter        *asyncResultWaiter // nil = poll mode
@@ -106,11 +106,10 @@ func New(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	if err != nil {
 		return nil, fmt.Errorf("async-broker: %w", err)
 	}
-	opts, err := redis.ParseURL(cfg.RedisURL)
+	rdb, db, err := newRedisUniversalClient(cfg.RedisURL, cfg.RedisMode, cfg.RedisAddrs, cfg.RedisMasterName, false)
 	if err != nil {
 		return nil, fmt.Errorf("async-broker: invalid redis_url: %w", err)
 	}
-	rdb := redis.NewClient(opts)
 
 	prod, err := producer.NewRedisSortedSetProducer(producer.RedisSortedSetConfig{
 		RequestQueueName: cfg.DefaultQueue,
@@ -153,18 +152,22 @@ func New(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	case "notify":
 		wCtx, wCancel := context.WithCancel(context.Background())
 		s.waiterCancel = wCancel
-		s.waiter = newAsyncResultWaiter(wCtx, rdb, opts.DB, logger)
+		s.waiter = newAsyncResultWaiter(wCtx, rdb, db, logger)
 	default: // auto
-		detectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		enabled := asyncNotificationsEnabled(detectCtx, rdb)
-		cancel()
-		if enabled {
-			wCtx, wCancel := context.WithCancel(context.Background())
-			s.waiterCancel = wCancel
-			s.waiter = newAsyncResultWaiter(wCtx, rdb, opts.DB, logger)
-			logger.Info("wait mode using keyspace-notification wake-up")
+		if isClusterClient(rdb) {
+			logger.Info("wait mode using polling in Redis cluster mode")
 		} else {
-			logger.Info("Redis keyspace notifications not enabled (notify-keyspace-events needs K and l), wait mode falls back to polling")
+			detectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			enabled := asyncNotificationsEnabled(detectCtx, rdb)
+			cancel()
+			if enabled {
+				wCtx, wCancel := context.WithCancel(context.Background())
+				s.waiterCancel = wCancel
+				s.waiter = newAsyncResultWaiter(wCtx, rdb, db, logger)
+				logger.Info("wait mode using keyspace-notification wake-up")
+			} else {
+				logger.Info("Redis keyspace notifications not enabled (notify-keyspace-events needs K and l), wait mode falls back to polling")
+			}
 		}
 	}
 	return s, nil
@@ -455,6 +458,32 @@ end
 return 0
 `)
 
+// reviveCancelled clears a cancellation marker matching the active token. In
+// cluster mode the two llm-d-async keys do not share a hash tag, so it falls
+// back to individual GET/DEL commands to avoid CROSSSLOT errors.
+func (s *Step) reviveCancelled(ctx context.Context, eid string) error {
+	cancelKey := api.RequestCancellationKey(eid)
+	activeKey := api.RequestActiveTokenKey(eid)
+	if !isClusterClient(s.rdb) {
+		return unCancelScript.Run(ctx, s.rdb, []string{cancelKey, activeKey}).Err()
+	}
+	cancelTok, err := s.rdb.Get(ctx, cancelKey).Result()
+	if errors.Is(err, redis.Nil) || cancelTok == "" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	activeTok, err := s.rdb.Get(ctx, activeKey).Result()
+	if errors.Is(err, redis.Nil) || activeTok != cancelTok {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.rdb.Del(ctx, cancelKey).Err()
+}
+
 // reattachRetry resolves a client-chosen id against the broker before
 // enqueueing. A stored result or live copy answers without a new enqueue
 // (a still-queued cancelled copy is revived via unCancelScript), while a
@@ -487,8 +516,7 @@ func (s *Step) reattachRetry(ctx context.Context, reqCtx *pipeline.RequestContex
 		}
 	case asyncStatePending:
 		eid := envelopeID(tenant, id)
-		if err := unCancelScript.Run(ctx, s.rdb,
-			[]string{api.RequestCancellationKey(eid), api.RequestActiveTokenKey(eid)}).Err(); err != nil {
+		if err := s.reviveCancelled(ctx, eid); err != nil {
 			logger.Error(err, "failed to revive cancelled request on retry", "id", id)
 		}
 	}

@@ -98,8 +98,8 @@ type shadowBrokerProducer interface {
 type mirrorTarget struct {
 	cfg           asyncMirroringConfig
 	evalTransport evalTransport
-	primaryRDB    *redis.Client
-	rdb           *redis.Client
+	primaryRDB    redis.UniversalClient
+	rdb           redis.UniversalClient
 	prod          shadowBrokerProducer
 	logger        logr.Logger
 
@@ -313,7 +313,7 @@ type evalWriteJob struct {
 // pending primary enqueue results, and asynchronous primary eval writes.
 type mirrorManager struct {
 	targets          []*mirrorTarget
-	primaryRDB       *redis.Client
+	primaryRDB       redis.UniversalClient
 	primaryEvalQueue string
 	evalTransport    evalTransport
 	logger           logr.Logger
@@ -330,21 +330,19 @@ func newMirrorManager(
 	cfgs []asyncMirroringConfig,
 	primaryEvalQueue string,
 	evalTransport evalTransport,
-	primaryRDB *redis.Client,
+	primaryRDB redis.UniversalClient,
 	logger logr.Logger,
 ) (*mirrorManager, error) {
 	targets := make([]*mirrorTarget, 0, len(cfgs))
 	for i := range cfgs {
 		cfg := cfgs[i]
-		opts, err := redis.ParseURL(cfg.RedisURL)
+		shadowRdb, _, err := newRedisUniversalClient(cfg.RedisURL, cfg.RedisMode, cfg.RedisAddrs, cfg.RedisMasterName, true)
 		if err != nil {
 			for _, created := range targets {
 				_ = created.rdb.Close()
 			}
 			return nil, fmt.Errorf("invalid mirroring_config[%d].redis_url: %w", i, err)
 		}
-		opts.ContextTimeoutEnabled = true
-		shadowRdb := redis.NewClient(opts)
 
 		prod, err := producer.NewRedisSortedSetProducer(
 			producer.RedisSortedSetConfig{
@@ -721,7 +719,7 @@ func (m *mirrorManager) sweepPrimaryPendingOnce(ctx context.Context) {
 	}
 }
 
-func loadMirrorMeta(ctx context.Context, rdb *redis.Client, entryKey string) (mirroredReqMeta, bool) {
+func loadMirrorMeta(ctx context.Context, rdb redis.UniversalClient, entryKey string) (mirroredReqMeta, bool) {
 	raw, err := rdb.Get(ctx, mirrorMetaKey(entryKey)).Result()
 	if err != nil || raw == "" {
 		return mirroredReqMeta{}, false
