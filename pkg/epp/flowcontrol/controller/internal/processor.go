@@ -922,6 +922,7 @@ func (p *Processor) sweepQueues(standingOnly bool, eligible func(int) bool) {
 		}
 		tracker := standing
 		var standingCutoff time.Time
+		var standingEvictions int
 		predicate := func(itemAcc flowcontrol.QueueItemAccessor) bool {
 			item, ok := itemAcc.(*FlowItem)
 			if !ok {
@@ -947,12 +948,20 @@ func (p *Processor) sweepQueues(standingOnly bool, eligible func(int) bool) {
 			// idempotent, and an item finalized but not removed is the same zombie state the sweep already
 			// tolerates, so a queue that declines the removal costs nothing beyond a later sweep.
 			item.FinalizeWithError(expiryErr)
+			// A client cancellation can finalize the item first, and then its outcome stays a cancellation.
+			if !expired && item.FinalState().Outcome == types.QueueOutcomeEvictedTTL {
+				standingEvictions++
+			}
 			logger.V(logutil.TRACE).Info("Evicted item, queue-wait budget exhausted.",
 				"requestID", item.OriginalRequest().ID(), "outcome", item.FinalState().Outcome,
 				"poolEmpty", regime.empty)
 			return true
 		}
 		removedItems := managedQ.Cleanup(predicate)
+		if standingEvictions > 0 {
+			metrics.RecordFlowControlStandingTTLEvictions(
+				strconv.Itoa(managedQ.FlowQueueAccessor().FlowKey().Priority), p.poolName, standingEvictions)
+		}
 		if len(removedItems) > 0 {
 			for _, itemAcc := range removedItems {
 				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {

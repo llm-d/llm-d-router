@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2781,7 +2782,31 @@ func TestProcessor_RequestBodyRetentionLifecycle(t *testing.T) {
 	})
 }
 
+// standingTTLEvictions reads the standing-budget eviction counter of testFlow's band in the harness pool.
+func standingTTLEvictions(t *testing.T) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_standing_ttl_evictions_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["priority"] == strconv.Itoa(testFlow.Priority) && labels["inference_pool"] == "test-pool" {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
 func TestStandingQueueSweep(t *testing.T) {
+	metrics.Register()
+	evictionsBefore := standingTTLEvictions(t)
 	h := newTestHarness(t, testCleanupTick)
 	const long, short = 10 * time.Second, 2 * time.Second
 	heavy := h.addQueue(testFlow)
@@ -2806,6 +2831,7 @@ func TestStandingQueueSweep(t *testing.T) {
 	h.processor.sweepFinalizedItems()
 	require.NotNil(t, initial.FinalState(), "the long budget expires the first request")
 	require.Nil(t, queued.FinalState(), "a request that has not waited the long budget stays queued")
+	assert.Zero(t, standingTTLEvictions(t)-evictionsBefore, "an expiry at the long budget is not a standing eviction")
 
 	h.clock.Step(short - time.Millisecond)
 	h.processor.sweepFinalizedItems()
@@ -2820,6 +2846,7 @@ func TestStandingQueueSweep(t *testing.T) {
 	h.clock.Step(short)
 	h.processor.sweepFinalizedItems()
 	require.NotNil(t, late.FinalState())
+	assert.Equal(t, float64(2), standingTTLEvictions(t)-evictionsBefore, "both evictions at the short budget are counted")
 
 	fresh := h.newTestItem("fresh", testFlow, long)
 	h.processor.enqueue(fresh)
