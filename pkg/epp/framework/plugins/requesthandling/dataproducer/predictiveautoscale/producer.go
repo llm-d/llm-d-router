@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -230,7 +231,7 @@ func (p *Producer) recordArrivalOnceLocked(request *fwksched.InferenceRequest, n
 		}
 		p.seenArrivals[request.RequestID] = now
 	}
-	p.model.recordArrival(now)
+	p.model.recordArrival(now, p.isCritical(request))
 }
 
 // Produce records demand arrival, refreshes scraped endpoint metrics, and records
@@ -306,6 +307,7 @@ func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequ
 	}
 
 	now := p.nowFn()
+	critical := p.isCritical(request)
 
 	p.mu.Lock()
 	p.model.recordAdmitted(now, float64(promptTokens), float64(uncached))
@@ -316,6 +318,7 @@ func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequ
 		role:           role,
 		promptTokens:   float64(promptTokens),
 		uncachedTokens: float64(uncached),
+		critical:       critical,
 	}
 	p.mu.Unlock()
 	return nil
@@ -497,6 +500,26 @@ func (p *Producer) classifyRole(labels map[string]string) string {
 	default:
 		return "decode"
 	}
+}
+
+func (p *Producer) isCritical(request *fwksched.InferenceRequest) bool {
+	if request == nil {
+		return true
+	}
+	if p.cfg.priorityHeader != "" && request.Headers != nil {
+		for k, v := range request.Headers {
+			if strings.EqualFold(k, p.cfg.priorityHeader) {
+				lower := strings.ToLower(strings.TrimSpace(v))
+				if lower == "sheddable" || lower == "batch" || lower == "low" {
+					return false
+				}
+				if lower == "critical" || lower == "interactive" || lower == "high" {
+					return true
+				}
+			}
+		}
+	}
+	return request.Objectives.Priority >= p.cfg.criticalPriorityThreshold
 }
 
 func (p *Producer) updateEndpointMetricsLocked(ep *endpointSnapshot, m *fwkdl.Metrics) {

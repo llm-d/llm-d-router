@@ -67,15 +67,27 @@ func makeDLEndpoint(name, role string, running, waiting int, kvUsage float64) fw
 	return fwkdl.NewEndpoint(meta, metrics)
 }
 
-func makeRequest(id string, promptTokens int) *fwksched.InferenceRequest {
+func makeRequestWithPriority(id string, promptTokens int, priority int, priorityHeader string) *fwksched.InferenceRequest {
 	tokens := make([]uint32, promptTokens)
+	headers := map[string]string{}
+	if priorityHeader != "" {
+		headers["x-llm-d-priority"] = priorityHeader
+	}
 	return &fwksched.InferenceRequest{
 		RequestID: id,
+		Headers:   headers,
+		Objectives: fwksched.RequestObjectives{
+			Priority: priority,
+		},
 		Body: &fwkrequest.InferenceRequestBody{
 			TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{tokens}),
 			Stream:           true,
 		},
 	}
+}
+
+func makeRequest(id string, promptTokens int) *fwksched.InferenceRequest {
+	return makeRequestWithPriority(id, promptTokens, 0, "")
 }
 
 func newTestProducer(t *testing.T, cfg Config) (*Producer, *time.Time) {
@@ -421,6 +433,40 @@ func TestPDDisaggPrefillAntiWindup(t *testing.T) {
 	require.True(t, snap.Roles["prefill"].AntiWindupActive, "prefill anti-windup must activate while decode is backpressured/cold-starting")
 	require.Less(t, snap.Roles["prefill"].RequiredReplicas["all"], snap.Roles["prefill"].RawRequiredReplicas["all"], "prefill must be capped below raw target")
 	require.Equal(t, 1, snap.Roles["prefill"].RequiredReplicas["all"])
+}
+
+func TestPrioritySlicing(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "0s"
+	cfg.MinReplicas = 1
+	cfg.MaxReplicas = 16
+	cfg.InitialEta = 0.80
+	cfg.PeakPrefillThroughput = 10000.0
+	cfg.DefaultPromptTokens = 500.0
+	cfg.DefaultOutputTokens = 100.0
+	cfg.MaxNumSeqs = 20
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.01
+	cfg.TPOTStepSlope = 0.002
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeDLEndpoint("vllm-0", bylabel.RoleDecode, 0, 0, 0.1)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+
+	// 2 req/s critical + 8 req/s sheddable over 20s (including flow-control shed requests via RequestAbandoned).
+	for i := 0; i < 40; i++ {
+		require.NoError(t, p.Produce(t.Context(), makeRequestWithPriority(fmt.Sprintf("c-%d", i), 500, 10, "critical"), nil))
+	}
+	for i := 0; i < 160; i++ {
+		p.RequestAbandoned(t.Context(), makeRequestWithPriority(fmt.Sprintf("s-%d", i), 500, -1, "sheddable"))
+	}
+
+	snap := p.Evaluate(*now)
+	require.InDelta(t, 10.0, snap.Roles["colocated"].DemandRPS["all"], 0.01)
+	require.InDelta(t, 2.0, snap.Roles["colocated"].DemandRPS["critical"], 0.01)
+	require.InDelta(t, 8.0, snap.Roles["colocated"].DemandRPS["sheddable"], 0.01)
+	require.Greater(t, snap.Roles["colocated"].RequiredReplicas["all"], snap.Roles["colocated"].RequiredReplicas["critical"])
 }
 
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
