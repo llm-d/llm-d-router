@@ -21,6 +21,7 @@ import (
 	"errors"
 
 	dto "github.com/prometheus/client_model/go"
+	"google.golang.org/protobuf/proto"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
@@ -37,6 +38,8 @@ const (
 
 	// MetricsPathsLabel lists a cluster's metrics paths, one per EPP pool (e.g. "/metrics/prefill,/metrics/decode").
 	MetricsPathsLabel = "metricsPaths"
+	// MetricsPathSeriesLabel tags each series of a metricsPaths scrape with its path, one per pool.
+	MetricsPathSeriesLabel = "llm_d_metrics_path"
 )
 
 // NewHTTPMultiClusterMetricsDataSource constructs the source with the given scheme and path.
@@ -82,23 +85,24 @@ func MultiClusterMetricsDataSourceFactory(name string, parameters *json.Decoder,
 		http.WithEndpointPaths(MetricsPathsLabel, mergeMetricMaps))
 }
 
-// mergeMetricMaps appends from's series to into's, without changing either (the parser may cache them).
-func mergeMetricMaps(into, from any) any {
-	a, _ := into.(PrometheusMetricMap)
-	b, _ := from.(PrometheusMetricMap)
-	out := make(PrometheusMetricMap, len(a)+len(b))
-	for name, family := range a {
-		out[name] = family
-	}
-	for name, family := range b {
-		prev, ok := out[name]
-		if !ok {
-			out[name] = family
-			continue
+// mergeMetricMaps joins the payloads, tagging each series with its path (MetricsPathSeriesLabel).
+// Series are cloned, as the parser may cache them.
+func mergeMetricMaps(parts []any, paths []string) any {
+	out := PrometheusMetricMap{}
+	for i, part := range parts {
+		m, _ := part.(PrometheusMetricMap)
+		for name, family := range m {
+			dst := out[name]
+			if dst == nil {
+				dst = &dto.MetricFamily{Name: family.Name, Help: family.Help, Type: family.Type, Unit: family.Unit}
+				out[name] = dst
+			}
+			for _, metric := range family.GetMetric() {
+				c := proto.Clone(metric).(*dto.Metric)
+				c.Label = append(c.Label, &dto.LabelPair{Name: proto.String(MetricsPathSeriesLabel), Value: proto.String(paths[i])})
+				dst.Metric = append(dst.Metric, c)
+			}
 		}
-		metrics := make([]*dto.Metric, 0, len(prev.GetMetric())+len(family.GetMetric()))
-		metrics = append(append(metrics, prev.GetMetric()...), family.GetMetric()...)
-		out[name] = &dto.MetricFamily{Name: prev.Name, Help: prev.Help, Type: prev.Type, Unit: prev.Unit, Metric: metrics}
 	}
 	return out
 }

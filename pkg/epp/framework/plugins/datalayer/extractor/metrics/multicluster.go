@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -260,12 +261,21 @@ func emptyLike(f *dto.MetricFamily) *dto.MetricFamily {
 	return &dto.MetricFamily{Name: f.Name, Help: f.Help, Type: f.Type, Unit: f.Unit}
 }
 
-// splitByPool groups the flow-control series by inference_pool.
+// poolOf names a series' pool: its metrics path when the cluster lists several, else its inference_pool.
+func poolOf(metric *dto.Metric) string {
+	if path, ok := labelOf(metric, sourcemetrics.MetricsPathSeriesLabel); ok {
+		return path
+	}
+	name, _ := labelOf(metric, "inference_pool")
+	return name
+}
+
+// splitByPool groups the flow-control series by pool.
 func splitByPool(held, wait *dto.MetricFamily) map[string]*poolFamilies {
 	pools := map[string]*poolFamilies{}
 	add := func(family *dto.MetricFamily, pick func(*poolFamilies) **dto.MetricFamily) {
 		for _, metric := range family.GetMetric() {
-			name, _ := labelOf(metric, "inference_pool")
+			name := poolOf(metric)
 			f := pools[name]
 			if f == nil {
 				f = &poolFamilies{}
@@ -456,12 +466,40 @@ func seriesKey(metric *dto.Metric) string {
 	return strings.Join(labels, "\xff")
 }
 
+// readyAcrossPools returns the smallest pool's ready-pod count: a P/D cluster serves only as many requests as its smaller pool.
+func (e *MultiClusterMetricsExtractor) readyAcrossPools(payload sourcemetrics.PrometheusMetricMap) (float64, error) {
+	family := payload[e.readySpec.Name]
+	pools := map[string]*dto.MetricFamily{}
+	for _, metric := range family.GetMetric() {
+		name := poolOf(metric)
+		if pools[name] == nil {
+			pools[name] = emptyLike(family)
+		}
+		pools[name].Metric = append(pools[name].Metric, metric)
+	}
+	if len(pools) <= 1 {
+		return e.readySpec.aggregateMetric(payload, aggregateSum, rankFilter{})
+	}
+	least := math.Inf(1)
+	for _, f := range pools {
+		n, err := e.readySpec.aggregateMetric(sourcemetrics.PrometheusMetricMap{e.readySpec.Name: f}, aggregateSum, rankFilter{})
+		if err != nil {
+			continue // not this spec's series
+		}
+		least = math.Min(least, n)
+	}
+	if math.IsInf(least, 1) {
+		return e.readySpec.aggregateMetric(payload, aggregateSum, rankFilter{})
+	}
+	return least, nil
+}
+
 // readyEndpoints returns the pool's ready-pod count to apply: the first one
 // seen, then a new count only once it held for readyEndpointsHold (from 0:
 // readyFromZeroHold), except a drop to 0, which applies at once.
 func (e *MultiClusterMetricsExtractor) readyEndpoints(ep fwkdl.Endpoint, payload sourcemetrics.PrometheusMetricMap) (float64, bool) {
 	id := endpointID(ep)
-	seen, err := e.readySpec.aggregateMetric(payload, aggregateSum, rankFilter{}) // summed over pools
+	seen, err := e.readyAcrossPools(payload)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := float64(e.now().UnixNano()) / 1e9

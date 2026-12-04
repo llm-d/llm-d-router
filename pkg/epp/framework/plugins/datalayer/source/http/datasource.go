@@ -63,7 +63,7 @@ type HTTPDataSource[T any] struct {
 	// rawQuery is the query string of the configured path, if any.
 	rawQuery   string
 	pathsLabel string
-	merge      func(into, from any) any
+	merge      func(parts []any, paths []string) any
 	// portOverride, when non-zero, replaces the port in the endpoint's
 	// MetricsHost with this value. This allows a source to target a
 	// different port on the same pod (e.g. DCGM Exporter on :9400)
@@ -123,7 +123,7 @@ type options struct {
 	proxyURL       *url.URL
 	onExtractor    func(fwkplugin.Plugin)
 	pathsLabel     string
-	merge          func(into, from any) any
+	merge          func(parts []any, paths []string) any
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -179,7 +179,8 @@ func WithExtractorObserver(fn func(fwkplugin.Plugin)) Option {
 }
 
 // WithEndpointPaths scrapes the comma-separated paths in an endpoint's label instead of path, merging the payloads.
-func WithEndpointPaths(label string, merge func(into, from any) any) Option {
+// merge gets each payload with the path it came from.
+func WithEndpointPaths(label string, merge func(parts []any, paths []string) any) Option {
 	return func(o *options) {
 		o.pathsLabel = label
 		o.merge = merge
@@ -441,8 +442,12 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 		return zero, err
 	}
 	raw := results[0]
-	for _, more := range results[1:] {
-		raw = s.merge(raw, more)
+	if len(paths) > 1 {
+		names := make([]string, len(paths))
+		for i, p := range paths {
+			names[i] = p.Path
+		}
+		raw = s.merge(results, names)
 	}
 	// Defensive: unreachable with the current Client (parser passthrough); remove with Client[T] refactor.
 	typed, ok := raw.(T)

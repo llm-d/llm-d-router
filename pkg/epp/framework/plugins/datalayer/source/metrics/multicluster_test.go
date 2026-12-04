@@ -87,7 +87,7 @@ func TestMultiClusterMetricsDataSourceFactoryFiltersFamilies(t *testing.T) {
 // path fails the poll. A cluster without the label is scraped on the source's path.
 func TestMultiClusterMetricsDataSourceEndpointPaths(t *testing.T) {
 	bodies := map[string]string{"/metrics": `held{inference_pool="one"} 3`,
-		"/metrics/prefill": `held{inference_pool="prefill"} 1`, "/metrics/decode": `held{inference_pool="decode"} 7`}
+		"/metrics/prefill": `held 1`, "/metrics/decode": `held 7`} // no inference_pool: pools are named by path
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if body, ok := bodies[r.URL.Path]; ok {
 			_, _ = w.Write([]byte("# TYPE held gauge\n" + body + "\n"))
@@ -106,14 +106,15 @@ func TestMultiClusterMetricsDataSourceEndpointPaths(t *testing.T) {
 			Labels: map[string]string{MetricsPathsLabel: paths}}, nil))
 		pools := map[string]float64{}
 		for _, m := range got["held"].GetMetric() {
-			pools[m.GetLabel()[0].GetValue()] = m.GetGauge().GetValue()
+			l := m.GetLabel()
+			pools[l[len(l)-1].GetValue()] = m.GetGauge().GetValue()
 		}
 		return pools, err
 	}
 
 	pools, err := poll("/metrics/prefill, /metrics/decode")
 	require.NoError(t, err)
-	require.Equal(t, map[string]float64{"prefill": 1, "decode": 7}, pools)
+	require.Equal(t, map[string]float64{"/metrics/prefill": 1, "/metrics/decode": 7}, pools)
 	pools, err = poll("")
 	require.NoError(t, err)
 	require.Equal(t, map[string]float64{"one": 3}, pools)

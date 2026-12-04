@@ -498,8 +498,10 @@ func TestFlowControlPoolsMergeToWorse(t *testing.T) {
 	scrape := func(after time.Duration,
 		prefillSum, prefillN, decodeHeld, decodeSum, decodeN float64) attrmetrics.FlowControlBand {
 		pool := func(name string, held, sum, n float64) (*dto.Metric, *dto.Metric) {
-			return &dto.Metric{Label: labeled("0", "inference_pool", name), Gauge: &dto.Gauge{Value: ptr.To(held)}},
-				&dto.Metric{Label: labeled("0", "inference_pool", name, "outcome", "Dispatched"),
+			// Named by path: both EPPs report an empty inference_pool.
+			path := sourcemetrics.MetricsPathSeriesLabel
+			return &dto.Metric{Label: labeled("0", "inference_pool", "", path, name), Gauge: &dto.Gauge{Value: ptr.To(held)}},
+				&dto.Metric{Label: labeled("0", "inference_pool", "", path, name, "outcome", "Dispatched"),
 					Histogram: &dto.Histogram{SampleSum: ptr.To(sum), SampleCount: ptr.To(uint64(n))}}
 		}
 		ph, pw := pool("prefill", 0, prefillSum, prefillN)
@@ -540,17 +542,22 @@ func TestFlowControlPoolQuietAndGone(t *testing.T) {
 	require.Empty(t, b)
 }
 
-// TestMultiClusterPoolScalars: across pools, KV and queue take the fullest pool, ready pods add up.
+// TestMultiClusterPoolScalars: across pools, KV and queue take the fullest pool, ready pods the smallest.
 func TestMultiClusterPoolScalars(t *testing.T) {
 	two := func(a, b float64) *dto.MetricFamily {
+		path := sourcemetrics.MetricsPathSeriesLabel
 		return &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{
-			{Label: labeled("x", "name", "prefill"), Gauge: &dto.Gauge{Value: ptr.To(a)}},
-			{Label: labeled("x", "name", "decode"), Gauge: &dto.Gauge{Value: ptr.To(b)}}}}
+			{Label: labeled("x", path, "/metrics/prefill"), Gauge: &dto.Gauge{Value: ptr.To(a)}},
+			{Label: labeled("x", path, "/metrics/decode"), Gauge: &dto.Gauge{Value: ptr.To(b)}}}}
 	}
 	s := newFlowScraper(t)
 	s.extract(0, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: two(0.2, 0.9),
 		defaultQueueSizeMetric: two(4, 1), defaultReadyEndpointsMetric: two(2, 3)})
 	assertAttr(t, s.ep, attrmetrics.MultiClusterKVCacheUtilizationDataKey, ptr.To(0.9))
 	assertAttr(t, s.ep, attrmetrics.MultiClusterQueueSizeDataKey, ptr.To(4.0))
-	assertAttr(t, s.ep, attrmetrics.MultiClusterReadyEndpointsDataKey, ptr.To(5.0))
+	assertAttr(t, s.ep, attrmetrics.MultiClusterReadyEndpointsDataKey, ptr.To(2.0))
+	// The decode pool drops to 0: the cluster has no room at once.
+	s.extract(time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: two(0.2, 0.9),
+		defaultQueueSizeMetric: two(4, 1), defaultReadyEndpointsMetric: two(2, 0)})
+	assertAttr(t, s.ep, attrmetrics.MultiClusterReadyEndpointsDataKey, ptr.To(0.0))
 }
