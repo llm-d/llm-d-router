@@ -136,11 +136,8 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, "kv_transfer_params")
-	var cachedTokens *int
-	if n, ok := usage.CachedTokens(prefillResp.Usage); ok {
-		cachedTokens = &n
-	}
-	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens)
+	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
+	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
@@ -149,8 +146,8 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 }
 
 // recordPrefillOutcome logs a missing kv-nixl handoff and stores prefill's
-// prompt-cache hit count on reqCtx when decode will reuse prefill's KV blocks.
-func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens *int) {
+// prompt-cache counts on reqCtx when decode will reuse prefill's KV blocks.
+func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens, createdCacheTokens *int) {
 	// kv-nixl always requests a remote-decode handoff, so missing
 	// kv_transfer_params means decode will recompute the whole prompt. Older
 	// engines (< v0.29.0) silently drop top-level transfer params on this route,
@@ -162,10 +159,13 @@ func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, k
 			"kvConnector", kvName, "path", path)
 	}
 	// Only a prefill response that measured the prompt cache, for a request
-	// whose blocks decode will reuse, can correct the count decode reports; see
-	// RequestContext.PrefillCachedTokens for what the two states mean.
+	// whose blocks decode will reuse, can correct the counts decode reports;
+	// see RequestContext.PrefillCachedTokens for what the two states mean.
 	if cachedTokens != nil && !decodeRecomputesPrompt {
 		reqCtx.PrefillCachedTokens = cachedTokens
+	}
+	if createdCacheTokens != nil && !decodeRecomputesPrompt {
+		reqCtx.PrefillCreatedCacheTokens = createdCacheTokens
 	}
 }
 

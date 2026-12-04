@@ -460,7 +460,7 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 	pw *bufferedResponseWriter,
 	prefillErr error,
 	prefillSpan trace.Span,
-) (any, int, bool, bool) {
+) (any, *int, *int, bool) {
 	logger := log.FromContext(r.Context())
 	outcome, extractErr := extractVLLMPrefillFinishInfo(pw, prefillErr)
 	if extractErr != nil {
@@ -472,7 +472,7 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 		prefillSpan.SetStatus(otelcodes.Error, "prefill request failed")
 		prefillSpan.End()
 		l.s.relayVLLMPrefillFailure(w, r, pw, outcome)
-		return nil, 0, false, false
+		return nil, nil, nil, false
 	}
 	prefillSpan.End()
 
@@ -483,12 +483,14 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 	if outcome.kvTransferParams != nil {
 		pKVAny = outcome.kvTransferParams
 	}
-	cached := 0
-	rewrite := len(outcome.kvTransferParams) > 0 && outcome.numCachedTokens != nil
-	if rewrite {
-		cached = int(*outcome.numCachedTokens)
+	var cachedTokens *int
+	if outcome.numCachedTokens != nil && len(outcome.kvTransferParams) > 0 {
+		c := int(*outcome.numCachedTokens)
+		cachedTokens = &c
 	}
-	return pKVAny, cached, rewrite, true
+	// The gRPC FinishInfo reports no cache-write count, so none applies: the
+	// decode worker's own usage reaches the client unchanged.
+	return pKVAny, cachedTokens, nil, true
 }
 
 func (l *vllmNIXLSerialLeg) streamingEnabled(r *http.Request) bool {
@@ -502,7 +504,7 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	uuidStr string,
 	pKVTransferParams any,
 ) (
-	func(http.ResponseWriter, int, bool, bool) (http.ResponseWriter, func() error),
+	func(http.ResponseWriter, *int, *int, bool) (http.ResponseWriter, func() error),
 	func(trace.Span),
 	func(http.ResponseWriter, *http.Request),
 	int,
@@ -519,11 +521,11 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 		return nil, nil, nil, 0, false
 	}
 	contentLen := grpcframe.SetSegmentedBody(dreq, segs)
-	wrapWriter := func(dst http.ResponseWriter, cachedTokens int, rewrite, _ bool) (http.ResponseWriter, func() error) {
-		if !rewrite || cachedTokens < 0 {
+	wrapWriter := func(dst http.ResponseWriter, cachedTokens, _ *int, _ bool) (http.ResponseWriter, func() error) {
+		if cachedTokens == nil || *cachedTokens < 0 {
 			return dst, func() error { return nil }
 		}
-		rw := newVLLMCachedTokensResponseWriter(dst, uint32(cachedTokens)) //#nosec G115 -- guarded by cachedTokens >= 0 and sourced from uint32
+		rw := newVLLMCachedTokensResponseWriter(dst, uint32(*cachedTokens)) //#nosec G115 -- guarded by cachedTokens >= 0 and sourced from uint32
 		return rw, func() error {
 			rw.finish(dreq)
 			return nil
