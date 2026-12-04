@@ -493,6 +493,42 @@ func TestConditionalDecodeStep_EmptyServerError(t *testing.T) {
 	require.InDelta(t, 0.0, probeCount(t, reg, coordmetrics.ProbeResultTransportError), 1e-9)
 }
 
+// A 5xx whose body read fails is counted once, as the worker error the probe
+// hook recorded when the status arrived.
+func TestConditionalDecodeStep_ServerErrorBodyReadFailureCountsOnce(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	// The reply declares a body and the connection closes before any of it.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\n\r\n"))
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-1",
+		OriginalPath:   testChatCompletionsPath,
+		Body:           map[string]any{"model": "test"},
+		ResponseWriter: recorder,
+	}
+
+	err = step.Execute(t.Context(), reqCtx)
+	var streamed *pipeline.UpstreamStreamedError
+	require.ErrorAs(t, err, &streamed)
+	require.Equal(t, http.StatusBadGateway, recorder.Code)
+	require.InDelta(t, 1.0, probeCount(t, reg, coordmetrics.ProbeResultError), 1e-9)
+	require.InDelta(t, 0.0, probeCount(t, reg, coordmetrics.ProbeResultTransportError), 1e-9)
+}
+
 // TestConditionalDecodeStep_TransportError checks that a round-trip failure
 // (no response received) lands on the probe counter under
 // result="transport_error" and not under any of the response-based buckets.
