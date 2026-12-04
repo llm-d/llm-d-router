@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -279,6 +281,37 @@ func TestDataProducerPluginsWithTimeout_LateHeaderReadIsIsolated(t *testing.T) {
 	assert.NotContains(t, originalHeaders, routing.KVCacheSourceHeader)
 	assert.Equal(t, "v", request.Headers["x-client"])
 	assert.Equal(t, "10.0.0.1:5555", request.Headers[routing.KVCacheSourceHeader])
+}
+
+func TestDataProducerPluginsWithTimeoutRetainsRequestBodyUntilExit(t *testing.T) {
+	var refs atomic.Int32
+	ctx := fwkrequest.WithRequestBodyRetention(context.Background(), func() func() {
+		refs.Add(1)
+		return sync.OnceFunc(func() { refs.Add(-1) })
+	})
+	plugin := &lateAttributePlugin{
+		key:     testKeyA,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	request := &fwksched.InferenceRequest{RequestID: "req-retain"}
+
+	err := dataProducerPluginsWithTimeout(
+		ctx,
+		fwkrh.DataProducerExtensionPoint,
+		20*time.Millisecond,
+		[]fwkrh.DataProducer{plugin},
+		request,
+		nil,
+	)
+	require.Error(t, err)
+	<-plugin.started
+	require.Equal(t, int32(1), refs.Load(), "timed-out producer goroutine must retain request body reservation until exit")
+
+	close(plugin.release)
+	<-plugin.done
+	require.Eventually(t, func() bool { return refs.Load() == 0 }, time.Second, time.Millisecond)
 }
 
 func TestDataProducerPluginsWithTimeout(t *testing.T) {

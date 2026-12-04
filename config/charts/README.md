@@ -287,6 +287,26 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 
 #### EPP Core Configuration Parameters
 
+The EPP limits buffered request body bytes across concurrent streams to prevent
+OOM kills during large or concurrent uploads.
+
+- `router.epp.flags.request-body-memory-limit` caps total buffered request body
+  bytes across all active requests. The default is one sixteenth of
+  `GOMEMLIMIT`, or `256MiB` when `GOMEMLIMIT` is unset. Peak Go heap during
+  parsing, rewriting, and serialization is several times the buffered body
+  bytes, so leave headroom for the Go runtime, plugins, and responses. When
+  concurrent requests exhaust this budget, the EPP returns HTTP 429. If flow
+  control queueing is enabled, queued requests hold their bodies until dispatch
+  or rejection, so size flow-control queue `maxBytes` within this limit.
+- `router.epp.flags.max-request-body-size` caps a single request body. The
+  default is `32MiB` (or half of `request-body-memory-limit` if smaller). Larger
+  bodies receive HTTP 413. Set it to `0` to disable the per-request cap.
+- `router.epp.flags.request-body-timeout` bounds the total time to receive a
+  complete request body. The default is `60s`. Requests that do not finish
+  uploading within this duration receive HTTP 408 and release their buffered
+  bytes. Time after the body completes (queueing, scheduling, and response
+  streaming) is not bounded by this timeout. Set it to `0` to disable it.
+
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
 | `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |

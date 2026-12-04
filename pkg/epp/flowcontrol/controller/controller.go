@@ -431,6 +431,12 @@ func (fc *FlowController) tryDistribution(
 ) (*internal.FlowItem, error) {
 	// We must create a fresh FlowItem on each attempt as finalization is per-lifecycle.
 	item := internal.NewItem(reqCtx, req, saturationTTL, enqueueTime, fc.clock, fc.logger)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			item.ReleaseRequestBody()
+		}
+	}()
 
 	dp := conn.GetDataPlane()
 	_, err := dp.ManagedQueue(conn.FlowKey())
@@ -461,6 +467,7 @@ func (fc *FlowController) tryDistribution(
 	err = fc.distributeRequest(distributeCtx, item)
 	if err == nil {
 		// Success: Ownership of the item has been transferred to the processor.
+		handedOff = true
 		return item, nil
 	}
 
@@ -475,6 +482,7 @@ func (fc *FlowController) tryDistribution(
 
 func finalizeOnControllerShutdown(item *internal.FlowItem) error {
 	item.Finalize(types.ErrFlowControllerNotRunning)
+	item.ReleaseRequestBody()
 	return item.FinalState().Err
 }
 
