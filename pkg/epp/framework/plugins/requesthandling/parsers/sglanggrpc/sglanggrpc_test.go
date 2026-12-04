@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -34,6 +35,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/tokenization"
 )
 
@@ -519,5 +521,106 @@ func TestSGLangGRPCParser_ParseResponse(t *testing.T) {
 		require.NotNil(t, res)
 		require.Equal(t, 0, res.StreamedEvents)
 		require.Nil(t, res.Usage)
+	})
+}
+
+func TestSGLangGRPCParser_MMHashesHeader(t *testing.T) {
+	parser := NewSGLangGRPCParser()
+	img := string(reqcommon.ModalityImage)
+	aud := string(reqcommon.ModalityAudio)
+	makeHeaders := func(mmHeader string) map[string]string {
+		h := map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}
+		if mmHeader != "" {
+			h[reqcommon.MMHashesHeaderKey] = mmHeader
+		}
+		return h
+	}
+	marshalReq := func(t *testing.T, req *sglangapiv1.GenerateRequest) []byte {
+		t.Helper()
+		framed, err := grpcframe.MarshalProto(req)
+		require.NoError(t, err)
+		return framed
+	}
+
+	t.Run("fallback_when_body_omits_mm_hashes", func(t *testing.T) {
+		framed := marshalReq(t, &sglangapiv1.GenerateRequest{
+			InputIds: &sglangapiv1.TokenIdsOrList{
+				Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3, 4}}},
+			},
+		})
+		hdr, err := reqcommon.EncodeMMHashes([]reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hdr-img", HasPlaceholder: true, Offset: 1, Length: 2},
+		})
+		require.NoError(t, err)
+
+		parsed, err := parser.ParseRequest(context.Background(), framed, makeHeaders(hdr))
+		require.NoError(t, err)
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes:       map[string][]string{img: {"hdr-img"}},
+			MMPlaceholders: map[string][]kvblock.PlaceholderRange{img: {{Offset: 1, Length: 2}}},
+		}, parsed.Body.Generate.Features)
+	})
+
+	t.Run("matching_header_enriches_body_mm_hashes_with_spans_and_modalities", func(t *testing.T) {
+		framed := marshalReq(t, &sglangapiv1.GenerateRequest{
+			InputIds: &sglangapiv1.TokenIdsOrList{
+				Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3, 4}}},
+			},
+			MmHashes: &sglangapiv1.StringListOrList{
+				Value: &sglangapiv1.StringListOrList_One{
+					One: &sglangapiv1.StringList{Items: []string{"h-img", "h-aud"}},
+				},
+			},
+		})
+		hdr, err := reqcommon.EncodeMMHashes([]reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "h-img", HasPlaceholder: true, Offset: 0, Length: 2},
+			{Modality: reqcommon.ModalityAudio, Hash: "h-aud", HasPlaceholder: true, Offset: 2, Length: 2},
+		})
+		require.NoError(t, err)
+
+		parsed, err := parser.ParseRequest(context.Background(), framed, makeHeaders(hdr))
+		require.NoError(t, err)
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes: map[string][]string{
+				img: {"h-img"},
+				aud: {"h-aud"},
+			},
+			MMPlaceholders: map[string][]kvblock.PlaceholderRange{
+				img: {{Offset: 0, Length: 2}},
+				aud: {{Offset: 2, Length: 2}},
+			},
+		}, parsed.Body.Generate.Features)
+	})
+
+	t.Run("conflicting_header_preserves_body_mm_hashes", func(t *testing.T) {
+		framed := marshalReq(t, &sglangapiv1.GenerateRequest{
+			Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+			MmHashes: &sglangapiv1.StringListOrList{
+				Value: &sglangapiv1.StringListOrList_One{
+					One: &sglangapiv1.StringList{Items: []string{"body-h1"}},
+				},
+			},
+		})
+		hdr, err := reqcommon.EncodeMMHashes([]reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "spoofed-h1", HasPlaceholder: true, Offset: 0, Length: 4},
+		})
+		require.NoError(t, err)
+
+		parsed, err := parser.ParseRequest(context.Background(), framed, makeHeaders(hdr))
+		require.NoError(t, err)
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes: map[string][]string{img: {"body-h1"}},
+		}, parsed.Body.Generate.Features)
+	})
+
+	t.Run("malformed_and_oversized_header_ignored", func(t *testing.T) {
+		framed := marshalReq(t, &sglangapiv1.GenerateRequest{
+			Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+		})
+		for _, bad := range []string{"bad-value", "image:" + strings.Repeat("x", reqcommon.MaxMMHashesHeaderBytes+1)} {
+			parsed, err := parser.ParseRequest(context.Background(), framed, makeHeaders(bad))
+			require.NoError(t, err)
+			require.Nil(t, parsed.Body.Generate.Features)
+		}
 	})
 }

@@ -112,25 +112,26 @@ func (p *SGLangGRPCParser) ParseRequest(ctx context.Context, body []byte, header
 		return nil, fmt.Errorf("unmarshaling GenerateRequest: %w", err)
 	}
 
-	extracted, err := convertGenerateRequest(&scan)
+	extracted, bodyHashes, err := convertGenerateRequest(&scan)
 	if err != nil {
 		return nil, err
 	}
+	extracted.Generate.Features = parsers.ApplyFlatMMFeaturesHeader(ctx, extracted.Generate.Features, bodyHashes, headers)
 	extracted.RawBody = body
 	extracted.Payload = fwkrequest.PayloadBytes(body)
 	log.FromContext(ctx).V(logutil.TRACE).Info("parsed SGLang gRPC GenerateRequest")
 	return &fwkrh.ParseResult{Body: extracted, SkipResponseProcessing: false}, nil
 }
 
-func convertGenerateRequest(scan *sglangwire.RequestFields) (*fwkrequest.InferenceRequestBody, error) {
+func convertGenerateRequest(scan *sglangwire.RequestFields) (*fwkrequest.InferenceRequestBody, []string, error) {
 	if err := rejectBatchFields(scan); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	hasInputIDs := scan.InputIDs.Present
 	hasText := scan.Text.Present
 	if !hasInputIDs && !hasText {
-		return nil, errors.New("invalid generate request: input_ids or text must be provided")
+		return nil, nil, errors.New("invalid generate request: input_ids or text must be provided")
 	}
 
 	var tokenIDs []uint32
@@ -138,38 +139,38 @@ func convertGenerateRequest(scan *sglangwire.RequestFields) (*fwkrequest.Inferen
 	if hasInputIDs {
 		ids, err := sglangwire.ScanTokenIDs(scan.InputIDs.One)
 		if err != nil {
-			return nil, fmt.Errorf("invalid generate request: %w", err)
+			return nil, nil, fmt.Errorf("invalid generate request: %w", err)
 		}
 		if len(ids) == 0 {
-			return nil, errors.New("invalid generate request: input_ids cannot be empty")
+			return nil, nil, errors.New("invalid generate request: input_ids cannot be empty")
 		}
 		tokenIDs = ids
 	} else {
 		text = string(scan.Text.One)
 		if text == "" {
-			return nil, errors.New("invalid generate request: text cannot be empty")
+			return nil, nil, errors.New("invalid generate request: text cannot be empty")
 		}
 	}
 
 	cacheSalt, err := parsers.ComposeSGLangCacheSalt(string(scan.ExtraKey.One), string(scan.CacheSalt.One))
 	if err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
+		return nil, nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
 	var maxTokens *int64
 	if scan.SamplingParams.Present {
 		v, ok, err := sglangwire.ScanMaxNewTokens(scan.SamplingParams.One)
 		if err != nil {
-			return nil, fmt.Errorf("unmarshaling GenerateRequest: %w", err)
+			return nil, nil, fmt.Errorf("unmarshaling GenerateRequest: %w", err)
 		}
 		if ok && v >= 0 {
 			maxTokens = &v
 		}
 	}
 
-	features, err := extractMMFeatures(scan)
+	features, hashes, err := extractMMFeatures(scan)
 	if err != nil {
-		return nil, fmt.Errorf("unmarshaling GenerateRequest: %w", err)
+		return nil, nil, fmt.Errorf("unmarshaling GenerateRequest: %w", err)
 	}
 
 	return &fwkrequest.InferenceRequestBody{
@@ -181,7 +182,7 @@ func convertGenerateRequest(scan *sglangwire.RequestFields) (*fwkrequest.Inferen
 		},
 		MaxOutputTokens: maxTokens,
 		Stream:          scan.Stream,
-	}, nil
+	}, hashes, nil
 }
 
 func rejectBatchFields(scan *sglangwire.RequestFields) error {
@@ -210,16 +211,16 @@ func rejectBatchFields(scan *sglangwire.RequestFields) error {
 	return nil
 }
 
-func extractMMFeatures(scan *sglangwire.RequestFields) (*tokenization.MultiModalFeatures, error) {
+func extractMMFeatures(scan *sglangwire.RequestFields) (*tokenization.MultiModalFeatures, []string, error) {
 	if !scan.MMHashes.Present {
-		return nil, nil //nolint:nilnil
+		return nil, nil, nil
 	}
 	hashes, err := sglangwire.ScanStringList(scan.MMHashes.One)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(hashes) == 0 {
-		return nil, nil //nolint:nilnil
+		return nil, nil, nil
 	}
 	hasImage := scan.ImageData.Present
 	hasVideo := scan.VideoData.Present
@@ -233,7 +234,7 @@ func extractMMFeatures(scan *sglangwire.RequestFields) (*tokenization.MultiModal
 	}
 	return &tokenization.MultiModalFeatures{
 		MMHashes: map[string][]string{string(modality): hashes},
-	}, nil
+	}, hashes, nil
 }
 
 // RewritePriority sets the EPP-resolved priority on the raw GenerateRequest

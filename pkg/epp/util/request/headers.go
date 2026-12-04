@@ -47,6 +47,7 @@ var (
 		metadata.AudioBytesPerSecondHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
+		reqcommon.MMHashesHeaderKey,
 	)
 
 	// OutputInjectionHeaders are headers EPP injects for the backend.

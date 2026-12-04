@@ -152,6 +152,7 @@ func (p *VllmInferenceParser) ParseRequest(ctx context.Context, body []byte, hea
 	if err != nil {
 		return nil, err
 	}
+	extracted.Generate.Features = parsers.ApplyMMFeaturesHeader(ctx, extracted.Generate.Features, headers)
 	extracted.RawBody = body
 	extracted.Payload = fwkrequest.PayloadBytes(body)
 	if logger := log.FromContext(ctx).V(logutil.TRACE); logger.Enabled() {

@@ -1128,3 +1128,124 @@ func BenchmarkVllmInferenceParser_ParseRequest8KTokens1MBMedia(b *testing.B) {
 		}
 	}
 }
+
+func TestVllmInferenceParser_MMHashesHeader(t *testing.T) {
+	parser := NewVllmInferenceParser()
+	img := string(reqcommon.ModalityImage)
+	baseHeaders := func(mmHeader string) map[string]string {
+		h := map[string]string{":path": vllmpb.Inference_Generate_FullMethodName}
+		if mmHeader != "" {
+			h[reqcommon.MMHashesHeaderKey] = mmHeader
+		}
+		return h
+	}
+
+	t.Run("fallback_when_body_has_no_media", func(t *testing.T) {
+		framed := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4}}},
+		})
+		hdr, err := reqcommon.EncodeMMHashes([]reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hdr-img", HasPlaceholder: true, Offset: 1, Length: 2},
+		})
+		require.NoError(t, err)
+
+		parsed, err := parser.ParseRequest(context.Background(), framed, baseHeaders(hdr))
+		require.NoError(t, err)
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes:       map[string][]string{img: {"hdr-img"}},
+			MMPlaceholders: map[string][]kvblock.PlaceholderRange{img: {{Offset: 1, Length: 2}}},
+		}, parsed.Body.Generate.Features)
+	})
+
+	t.Run("body_preprocessed_features_take_precedence_over_header", func(t *testing.T) {
+		framed := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4}}},
+			Media: []*vllmpb.MediaItem{
+				{
+					Modality: vllmpb.Modality_MODALITY_IMAGE,
+					Source: &vllmpb.MediaItem_Features{
+						Features: &vllmpb.PreprocessedMediaFeatures{
+							Identifier: "body-img",
+							Offset:     0,
+							Length:     4,
+						},
+					},
+				},
+			},
+		})
+		hdr, err := reqcommon.EncodeMMHashes([]reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "spoofed-img", HasPlaceholder: true, Offset: 2, Length: 2},
+		})
+		require.NoError(t, err)
+
+		parsed, err := parser.ParseRequest(context.Background(), framed, baseHeaders(hdr))
+		require.NoError(t, err)
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes:       map[string][]string{img: {"body-img"}},
+			MMPlaceholders: map[string][]kvblock.PlaceholderRange{img: {{Offset: 0, Length: 4}}},
+		}, parsed.Body.Generate.Features)
+	})
+
+	t.Run("raw_media_uuid_adopts_matching_header_spans", func(t *testing.T) {
+		framed := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4}}},
+			Media: []*vllmpb.MediaItem{
+				{
+					Modality: vllmpb.Modality_MODALITY_IMAGE,
+					Uuid:     "uuid-1",
+					Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("img")},
+				},
+			},
+		})
+		hdr, err := reqcommon.EncodeMMHashes([]reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "uuid-1", HasPlaceholder: true, Offset: 1, Length: 2},
+		})
+		require.NoError(t, err)
+
+		parsed, err := parser.ParseRequest(context.Background(), framed, baseHeaders(hdr))
+		require.NoError(t, err)
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes:       map[string][]string{img: {"uuid-1"}},
+			MMPlaceholders: map[string][]kvblock.PlaceholderRange{img: {{Offset: 1, Length: 2}}},
+		}, parsed.Body.Generate.Features)
+	})
+
+	t.Run("raw_media_uuid_ignores_conflicting_header", func(t *testing.T) {
+		framed := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4}}},
+			Media: []*vllmpb.MediaItem{
+				{
+					Modality: vllmpb.Modality_MODALITY_IMAGE,
+					Uuid:     "uuid-1",
+					Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("img")},
+				},
+			},
+		})
+		hdr, err := reqcommon.EncodeMMHashes([]reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "other-uuid", HasPlaceholder: true, Offset: 1, Length: 2},
+		})
+		require.NoError(t, err)
+
+		parsed, err := parser.ParseRequest(context.Background(), framed, baseHeaders(hdr))
+		require.NoError(t, err)
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes: map[string][]string{img: {"uuid-1"}},
+		}, parsed.Body.Generate.Features)
+	})
+
+	t.Run("malformed_and_oversized_header_ignored", func(t *testing.T) {
+		framed := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		})
+		for _, bad := range []string{"bad-value", "image:" + strings.Repeat("x", reqcommon.MaxMMHashesHeaderBytes+1)} {
+			parsed, err := parser.ParseRequest(context.Background(), framed, baseHeaders(bad))
+			require.NoError(t, err)
+			require.Nil(t, parsed.Body.Generate.Features)
+		}
+	})
+}

@@ -42,6 +42,11 @@ const (
 	// requests when it does not trust its own caller, because passthrough
 	// forwards bodies verbatim without parsing.
 	UnsanitizedBodyHeaderKey = "x-llm-d-unsanitized-body"
+	// MMHashesHeaderKey carries multimodal content hashes and optional
+	// placeholder token spans on coordinator gRPC phase calls so the EPP can
+	// compute multimodal prefix-cache keys and encoder-cache affinity from
+	// request metadata.
+	MMHashesHeaderKey = "x-llm-d-mm-hashes"
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control

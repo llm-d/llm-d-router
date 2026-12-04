@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -246,4 +248,176 @@ func TestDecodeSGLangGRPC_ClassifiesTransportErrorsAsUpstreamTransport(t *testin
 	truncErr := truncStep.Execute(context.Background(), reqCtx2)
 	require.Error(t, truncErr)
 	require.Equal(t, coordmetrics.ErrorCodeUpstreamTransport, coordmetrics.ClassifyErrorCode(truncErr, pipeline.ClassifyOpts))
+}
+
+func TestSGLangGRPC_PrefillMMHashesHeader(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	runPrefill := func(t *testing.T, reqCtx *pipeline.RequestContext) string {
+		t.Helper()
+		var (
+			mu        sync.Mutex
+			gotHeader string
+		)
+		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotHeader = r.Header.Get(reqcommon.MMHashesHeaderKey)
+			mu.Unlock()
+
+			w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			w.Header().Set(routing.PrefillEndpointHeader, "10.2.3.4:30000")
+			w.WriteHeader(http.StatusOK)
+			frameBytes, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{
+				Item: &sglangapiv1.GenerateStreamItem_Frame{
+					Frame: &sglangapiv1.GenerateResponse{
+						MetaInfo: &sglangapiv1.GenerateMetaInfo{
+							PromptTokens: 16,
+							FinishReason: &sglangapiv1.FinishReason{
+								Kind: &sglangapiv1.FinishReason_Stop{Stop: &sglangapiv1.FinishStop{}},
+							},
+						},
+					},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(frameBytes)
+			w.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, grpcframe.StatusOK)
+		}))
+
+		gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+		prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.SGLang})
+		require.NoError(t, err)
+		reqCtx.ResponseWriter = httptest.NewRecorder()
+		require.NoError(t, prefillStep.Execute(ctx, reqCtx))
+		reqCtx.ClosePrefillStream()
+
+		mu.Lock()
+		defer mu.Unlock()
+		return gotHeader
+	}
+
+	marshalPayload := func(t *testing.T, pb *sglangapiv1.GenerateRequest) []byte {
+		t.Helper()
+		b, err := proto.Marshal(pb)
+		require.NoError(t, err)
+		return b
+	}
+
+	t.Run("emits_from_multimodal_entries_with_spans", func(t *testing.T) {
+		payload := marshalPayload(t, &sglangapiv1.GenerateRequest{
+			InputIds: &sglangapiv1.TokenIdsOrList{
+				Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3, 4}}},
+			},
+			MmHashes: &sglangapiv1.StringListOrList{
+				Value: &sglangapiv1.StringListOrList_One{One: &sglangapiv1.StringList{Items: []string{"payload-hash"}}},
+			},
+		})
+		reqCtx := &pipeline.RequestContext{
+			RequestID: "req-sglang-ctx",
+			MultimodalEntries: []pipeline.MultimodalEntry{
+				{
+					Modality:    reqcommon.ModalityImage,
+					Hash:        "ctx-h1",
+					Placeholder: pipeline.PlaceholderRange{Offset: 2, Length: 16},
+				},
+				{Modality: reqcommon.ModalityAudio, Hash: "ctx-h2"},
+			},
+			GRPC: &pipeline.SGLangGRPCRequest{Payload: payload},
+		}
+
+		got := runPrefill(t, reqCtx)
+		decoded, err := reqcommon.DecodeMMHashes(got)
+		require.NoError(t, err)
+		require.Equal(t, []reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "ctx-h1", HasPlaceholder: true, Offset: 2, Length: 16},
+			{Modality: reqcommon.ModalityAudio, Hash: "ctx-h2"},
+		}, decoded)
+	})
+
+	payloadCases := []struct {
+		name         string
+		req          *sglangapiv1.GenerateRequest
+		wantModality reqcommon.Modality
+	}{
+		{
+			name: "inferred_image_default",
+			req: &sglangapiv1.GenerateRequest{
+				Text:     &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+				MmHashes: &sglangapiv1.StringListOrList{Value: &sglangapiv1.StringListOrList_One{One: &sglangapiv1.StringList{Items: []string{"h1", "h2"}}}},
+			},
+			wantModality: reqcommon.ModalityImage,
+		},
+		{
+			name: "inferred_video",
+			req: &sglangapiv1.GenerateRequest{
+				Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+				VideoData: &sglangapiv1.MediaInput{
+					Value: &sglangapiv1.MediaInput_Item{
+						Item: &sglangapiv1.MediaItem{Value: &sglangapiv1.MediaItem_Source{Source: "https://example.com/v.mp4"}},
+					},
+				},
+				MmHashes: &sglangapiv1.StringListOrList{Value: &sglangapiv1.StringListOrList_One{One: &sglangapiv1.StringList{Items: []string{"h1", "h2"}}}},
+			},
+			wantModality: reqcommon.ModalityVideo,
+		},
+		{
+			name: "inferred_audio",
+			req: &sglangapiv1.GenerateRequest{
+				Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+				AudioData: &sglangapiv1.MediaInput{
+					Value: &sglangapiv1.MediaInput_Item{
+						Item: &sglangapiv1.MediaItem{Value: &sglangapiv1.MediaItem_Source{Source: "https://example.com/a.wav"}},
+					},
+				},
+				MmHashes: &sglangapiv1.StringListOrList{Value: &sglangapiv1.StringListOrList_One{One: &sglangapiv1.StringList{Items: []string{"h1", "h2"}}}},
+			},
+			wantModality: reqcommon.ModalityAudio,
+		},
+	}
+	for _, tc := range payloadCases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				RequestID: "req-sglang-" + tc.name,
+				GRPC:      &pipeline.SGLangGRPCRequest{Payload: marshalPayload(t, tc.req)},
+			}
+			got := runPrefill(t, reqCtx)
+			decoded, err := reqcommon.DecodeMMHashes(got)
+			require.NoError(t, err)
+			require.Equal(t, []reqcommon.MMHashEntry{
+				{Modality: tc.wantModality, Hash: "h1"},
+				{Modality: tc.wantModality, Hash: "h2"},
+			}, decoded)
+		})
+	}
+
+	t.Run("text_only_omits_header", func(t *testing.T) {
+		payload := marshalPayload(t, &sglangapiv1.GenerateRequest{
+			Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hello"}},
+		})
+		reqCtx := &pipeline.RequestContext{
+			RequestID: "req-sglang-text",
+			GRPC:      &pipeline.SGLangGRPCRequest{Payload: payload},
+		}
+		require.Empty(t, runPrefill(t, reqCtx))
+	})
+
+	t.Run("oversized_entries_skip_header_without_error", func(t *testing.T) {
+		entries := make([]pipeline.MultimodalEntry, reqcommon.MaxMMHashesEntries+1)
+		for i := range entries {
+			entries[i] = pipeline.MultimodalEntry{
+				Modality: reqcommon.ModalityImage,
+				Hash:     "h-" + strconv.Itoa(i),
+			}
+		}
+		payload := marshalPayload(t, &sglangapiv1.GenerateRequest{
+			Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hello"}},
+		})
+		reqCtx := &pipeline.RequestContext{
+			RequestID:         "req-sglang-oversize",
+			MultimodalEntries: entries,
+			GRPC:              &pipeline.SGLangGRPCRequest{Payload: payload},
+		}
+		require.Empty(t, runPrefill(t, reqCtx))
+	})
 }

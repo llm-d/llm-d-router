@@ -18,15 +18,23 @@ limitations under the License.
 package parsers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/tokenization"
 )
 
 const (
@@ -123,4 +131,136 @@ func isVLLMTarget(ctx fwkrh.PriorityRewriteContext) bool {
 		return false
 	}
 	return strings.EqualFold(meta.Labels[fwkplugins.EngineTypeLabelKey], "vllm")
+}
+
+// ApplyMMFeaturesHeader applies MMHashesHeaderKey metadata to bodyFeatures
+// parsed from a modality-keyed request body. Body-parsed hashes and placeholder
+// spans take precedence. When bodyFeatures has no hashes, valid header entries
+// populate MMHashes and MMPlaceholders. When bodyFeatures has hashes without
+// placeholder spans for a modality, the header supplies placeholder spans only
+// if its hashes for that modality match the body hashes in order. Malformed or
+// oversized headers are logged at DEBUG and ignored.
+func ApplyMMFeaturesHeader(
+	ctx context.Context,
+	bodyFeatures *tokenization.MultiModalFeatures,
+	headers map[string]string,
+) *tokenization.MultiModalFeatures {
+	raw := headers[reqcommon.MMHashesHeaderKey]
+	if raw == "" || hasCompletePlaceholders(bodyFeatures) {
+		return bodyFeatures
+	}
+	_, headerFeatures := decodeMMFeaturesHeader(ctx, raw)
+	if headerFeatures == nil {
+		return bodyFeatures
+	}
+	if bodyFeatures == nil || len(bodyFeatures.MMHashes) == 0 {
+		return headerFeatures
+	}
+	for mod, bodyHashes := range bodyFeatures.MMHashes {
+		if len(bodyFeatures.MMPlaceholders[mod]) == len(bodyHashes) {
+			continue
+		}
+		headerHashes := headerFeatures.MMHashes[mod]
+		headerRanges := headerFeatures.MMPlaceholders[mod]
+		if len(headerRanges) == len(bodyHashes) && slices.Equal(bodyHashes, headerHashes) {
+			if bodyFeatures.MMPlaceholders == nil {
+				bodyFeatures.MMPlaceholders = make(map[string][]kvblock.PlaceholderRange, 1)
+			}
+			bodyFeatures.MMPlaceholders[mod] = headerRanges
+		}
+	}
+	return bodyFeatures
+}
+
+// ApplyFlatMMFeaturesHeader applies MMHashesHeaderKey metadata to bodyFeatures
+// parsed from a request body that carries a flat mm_hashes list without
+// per-item modalities or placeholder spans. When bodyFeatures has no hashes,
+// valid header entries populate MMHashes and MMPlaceholders. When bodyFeatures
+// has hashes, the header replaces it only if the header entries match
+// bodyHashes in order and carry placeholder spans. Malformed or oversized
+// headers are logged at DEBUG and ignored.
+func ApplyFlatMMFeaturesHeader(
+	ctx context.Context,
+	bodyFeatures *tokenization.MultiModalFeatures,
+	bodyHashes []string,
+	headers map[string]string,
+) *tokenization.MultiModalFeatures {
+	raw := headers[reqcommon.MMHashesHeaderKey]
+	if raw == "" {
+		return bodyFeatures
+	}
+	entries, headerFeatures := decodeMMFeaturesHeader(ctx, raw)
+	if headerFeatures == nil {
+		return bodyFeatures
+	}
+	if bodyFeatures == nil || len(bodyFeatures.MMHashes) == 0 {
+		return headerFeatures
+	}
+	if !hasCompletePlaceholders(headerFeatures) || !entriesMatchHashes(entries, bodyHashes) {
+		return bodyFeatures
+	}
+	return headerFeatures
+}
+
+func hasCompletePlaceholders(f *tokenization.MultiModalFeatures) bool {
+	if f == nil || len(f.MMHashes) == 0 {
+		return false
+	}
+	for mod, hashes := range f.MMHashes {
+		if len(f.MMPlaceholders[mod]) != len(hashes) {
+			return false
+		}
+	}
+	return true
+}
+
+func entriesMatchHashes(entries []reqcommon.MMHashEntry, bodyHashes []string) bool {
+	if len(entries) != len(bodyHashes) {
+		return false
+	}
+	for i, e := range entries {
+		if e.Hash != bodyHashes[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeMMFeaturesHeader(ctx context.Context, raw string) ([]reqcommon.MMHashEntry, *tokenization.MultiModalFeatures) {
+	entries, err := reqcommon.DecodeMMHashes(raw)
+	if err != nil {
+		log.FromContext(ctx).V(logutil.DEBUG).Info("ignoring malformed multimodal hash header",
+			"header", reqcommon.MMHashesHeaderKey, "error", err)
+		return nil, nil
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	hashes := make(map[string][]string, 1)
+	var placeholders map[string][]kvblock.PlaceholderRange
+	for _, e := range entries {
+		key := string(e.Modality)
+		hashes[key] = append(hashes[key], e.Hash)
+		if e.HasPlaceholder {
+			if placeholders == nil {
+				placeholders = make(map[string][]kvblock.PlaceholderRange, 1)
+			}
+			placeholders[key] = append(placeholders[key], kvblock.PlaceholderRange{
+				Offset: e.Offset,
+				Length: e.Length,
+			})
+		}
+	}
+	for key, ranges := range placeholders {
+		if len(ranges) != len(hashes[key]) {
+			delete(placeholders, key)
+		}
+	}
+	if len(placeholders) == 0 {
+		placeholders = nil
+	}
+	return entries, &tokenization.MultiModalFeatures{
+		MMHashes:       hashes,
+		MMPlaceholders: placeholders,
+	}
 }

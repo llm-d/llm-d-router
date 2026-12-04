@@ -288,10 +288,10 @@ lowercase. Steps use it as the base header set, then stamp the request ID and
 pipeline generates a coordinator-owned `x-llm-d-revision-decision-id` for every
 request. Client-provided values of the coordinator-owned headers are discarded: EPP
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
-`x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
+`x-llm-d-peer-topology`, `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
-and answers `Prefer: if-available`, the `conditional-decode` step's signal, with 412 on
-any other leg. The same headers are removed from the upstream response before it
+and `x-llm-d-mm-hashes`, and answers `Prefer: if-available`, the `conditional-decode`
+step's signal, with 412 on any other leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
@@ -588,6 +588,14 @@ and on `prefill` when `encode` does not run. It sends metadata-only `media` item
 `min_new_tokens=0` and read transfer descriptors from `FinishInfo`. When prefill reports
 cached tokens, the coordinator overwrites `FinishInfo.num_cached_tokens` on the terminal
 decode frame.
+
+On outbound gRPC `encode` (`vllm.Inference`) and `prefill` (`vllm.Inference` and
+`sglang.api.v1`) calls, the coordinator attaches `x-llm-d-mm-hashes` when the request
+carries multimodal content hashes. The header encodes each item's modality, content
+hash, and optional placeholder token span (`offset` and `length`) with the shared
+codec in [pkg/common/request](../pkg/common/request/mm_hashes.go). EPP parsers read
+the header to populate `MultiModalFeatures` for prefix-cache routing. EPP removes
+the header before it forwards requests to model servers.
 
 ### Cross-phase metadata
 
