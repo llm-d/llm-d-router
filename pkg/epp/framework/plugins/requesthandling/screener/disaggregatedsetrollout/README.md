@@ -188,13 +188,15 @@ decode EPP makes no revision choice, so it can run the Screener in
       mode: disabled
 ```
 
-This mode watches no Pods and reads no `scope`, `requiredRoles`, `affinity`,
-or `overflow`, so the decode EPP needs none of the plugins those settings
-reference, such as a prefill prefix-cache producer or a prefill concurrency
-guard. Strict filtering on the header and response stamping still apply.
+This mode watches no Pods and does not use `scope`, `requiredRoles`, or
+`affinity`, and it rejects `overflow`, so the decode EPP needs none of the
+plugins those settings reference, such as a prefill prefix-cache producer or a
+prefill concurrency guard. Leave `affinity` unset: its `sources` still declare
+request attribute dependencies in this mode. Strict filtering on the header and
+response stamping still apply.
 
 A decode EPP that also receives requests without the header, such as the
-coordinator's `conditional-decode` probe, which runs before prefill, chooses the
+coordinator's `conditional-decode` phase, which runs before prefill, chooses the
 revision for those requests and needs an active mode with the same
 `requiredRoles` as prefill. Its `scope` must then match the Pods of every
 required role, not only the decode pool.
