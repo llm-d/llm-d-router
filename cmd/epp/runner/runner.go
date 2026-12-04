@@ -218,6 +218,9 @@ type Runner struct {
 	customCollectors     []prometheus.Collector
 	parserRegistry       *handlers.ParserRegistry
 	dlRuntime            *datalayer.Runtime
+	// flowControlSyncer is the syncer set under flowControl.crossReplica, nil when unset or when the
+	// flowControl feature gate is off.
+	flowControlSyncer fwkdl.CrossReplicaSyncer
 	// Serving dependencies must outlive SIGTERM until ext_proc finishes its streams.
 	servingCtx    context.Context
 	cancelServing context.CancelFunc
@@ -998,6 +1001,10 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	}
 
 	r.schedulerConfig = cfg.SchedulerConfig
+	r.flowControlSyncer = nil
+	if cfg.FlowControlConfig != nil {
+		r.flowControlSyncer = cfg.FlowControlConfig.CrossReplica.Syncer
+	}
 
 	pollStatus := datalayer.NewPollStatusProducer(cfg.DataConfig)
 	handle.AddPlugin(pollStatus.TypedName().Name, pollStatus)
@@ -1059,7 +1066,38 @@ func (r *Runner) configureAndStartDatalayer(ctx context.Context, cfg *datalayer.
 		return err
 	}
 
-	return r.dlRuntime.Start(ctx, mgr)
+	if err := r.dlRuntime.Start(ctx, mgr); err != nil {
+		return err
+	}
+	return r.startFlowControlSyncer(ctx)
+}
+
+// crossReplicaSyncers returns the data layer's cross-replica syncer and the flow control one,
+// each once, skipping unset ones.
+func (r *Runner) crossReplicaSyncers() []fwkplugin.Plugin {
+	var syncers []fwkplugin.Plugin
+	dl := r.PluginHandle.CrossReplicaSyncer()
+	if dl != nil {
+		syncers = append(syncers, dl)
+	}
+	if r.flowControlSyncer != nil && fwkplugin.Plugin(r.flowControlSyncer) != dl {
+		syncers = append(syncers, r.flowControlSyncer)
+	}
+	return syncers
+}
+
+// startFlowControlSyncer starts the flow control syncer when it implements CrossReplicaStarter
+// and is not the data layer's syncer, which the data layer starts.
+func (r *Runner) startFlowControlSyncer(ctx context.Context) error {
+	if r.flowControlSyncer == nil || fwkplugin.Plugin(r.flowControlSyncer) == r.PluginHandle.CrossReplicaSyncer() {
+		return nil
+	}
+	if starter, ok := r.flowControlSyncer.(fwkdl.CrossReplicaStarter); ok {
+		if err := starter.Start(ctx); err != nil {
+			return fmt.Errorf("failed to start the flow control cross-replica syncer: %w", err)
+		}
+	}
+	return nil
 }
 
 func (r *Runner) setupMetricsCollection(opts *runserver.Options) datalayer.EndpointFactory {
@@ -1213,10 +1251,11 @@ func (r *Runner) setupPeerDiscovery(mgr ctrl.Manager, rawConfig *configapiv1.End
 func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string) (fwkdl.PeerDiscovery, error) {
 	dl := rawConfig.DataLayer
 	if dl == nil || dl.Discovery == nil || dl.Discovery.Peers == nil {
-		syncer := r.PluginHandle.CrossReplicaSyncer()
-		if _, ok := syncer.(fwkdl.PeerConsumer); ok {
-			return nil, fmt.Errorf("peerDiscovery: cross-replica syncer %q consumes the peer set, but dataLayer.discovery.peers is not configured",
-				syncer.TypedName().Name)
+		for _, syncer := range r.crossReplicaSyncers() {
+			if _, ok := syncer.(fwkdl.PeerConsumer); ok {
+				return nil, fmt.Errorf("peerDiscovery: cross-replica syncer %q consumes the peer set, but dataLayer.discovery.peers is not configured",
+					syncer.TypedName().Name)
+			}
 		}
 		return nil, nil //nolint:nilnil // no peer discovery configured is not an error
 	}
@@ -1237,21 +1276,25 @@ func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfi
 	return disc, nil
 }
 
-// connectPeerStore hands the peer set to the configured cross-replica syncer
-// when it consumes peers. A syncer backed by its own store does not implement
+// connectPeerStore gives the peer set to each configured cross-replica syncer
+// that consumes peers. A syncer backed by its own store does not implement
 // PeerConsumer, so discovery runs and the set stays unread; the log line says
 // so, because the peer set is then maintained for nothing.
 func (r *Runner) connectPeerStore(source fwkdl.PeerSource) {
-	syncer := r.PluginHandle.CrossReplicaSyncer()
-	consumer, ok := syncer.(fwkdl.PeerConsumer)
-	if !ok {
-		setupLog.Info("Peer discovery is configured but no cross-replica syncer consumes the peer set",
-			"syncerConfigured", syncer != nil)
-		return
+	syncers := r.crossReplicaSyncers()
+	connected := false
+	for _, syncer := range syncers {
+		if consumer, ok := syncer.(fwkdl.PeerConsumer); ok {
+			consumer.SetPeerSource(source)
+			connected = true
+			setupLog.Info("Connected the peer set to the cross-replica syncer",
+				"syncer", syncer.TypedName().String())
+		}
 	}
-	consumer.SetPeerSource(source)
-	setupLog.Info("Connected the peer set to the cross-replica syncer",
-		"syncer", syncer.TypedName().String())
+	if !connected {
+		setupLog.Info("Peer discovery is configured but no cross-replica syncer consumes the peer set",
+			"syncerConfigured", len(syncers) > 0)
+	}
 }
 
 // initAdmissionControl builds the request admission controller, gated by the
@@ -1544,6 +1587,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	})
 	g.Add("cross-replica-sync", func(ctx context.Context) error {
 		if err := r.dlRuntime.StartCrossReplicaSync(r.servingCtx); err != nil {
+			return err
+		}
+		if err := r.startFlowControlSyncer(r.servingCtx); err != nil {
 			return err
 		}
 		<-ctx.Done()

@@ -202,3 +202,46 @@ func TestSetupPeerDiscoveryNotPeerDiscovery(t *testing.T) {
 	err := r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("my-peers"), "pool-ns")
 	assert.ErrorContains(t, err, "PeerDiscovery")
 }
+
+// flowControlSyncer stands in for a p2p-syncer set only under flowControl.crossReplica.
+type flowControlSyncer struct {
+	fwkdl.CrossReplicaSyncer
+	peerConsumingSyncer
+	starts int
+}
+
+func (s *flowControlSyncer) TypedName() fwkplugin.TypedName { return s.peerConsumingSyncer.TypedName() }
+
+func (s *flowControlSyncer) Start(context.Context) error {
+	s.starts++
+	return nil
+}
+
+// A syncer set only under flowControl.crossReplica gets the peer set, needs peer discovery, and is
+// started by the runner, since the data layer does not know it.
+func TestFlowControlOnlySyncer(t *testing.T) {
+	syncer := &flowControlSyncer{}
+	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), nil)
+	r.flowControlSyncer = syncer
+
+	err := r.setupPeerDiscovery(&addOnlyManager{}, &configapiv1.EndpointPickerConfig{}, "pool-ns")
+	assert.ErrorContains(t, err, "dataLayer.discovery.peers")
+
+	require.NoError(t, r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("my-peers"), "pool-ns"))
+	assert.NotNil(t, syncer.source, "the flow control syncer was given the peer set")
+
+	require.NoError(t, r.startFlowControlSyncer(context.Background()))
+	assert.Equal(t, 1, syncer.starts)
+}
+
+// When both sections name the same syncer, the data layer starts it, so the runner does not start
+// it a second time.
+func TestSharedSyncerStartedOnce(t *testing.T) {
+	syncer := &flowControlSyncer{}
+	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), syncer)
+	r.flowControlSyncer = syncer
+
+	assert.Len(t, r.crossReplicaSyncers(), 1)
+	require.NoError(t, r.startFlowControlSyncer(context.Background()))
+	assert.Zero(t, syncer.starts)
+}
