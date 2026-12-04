@@ -815,7 +815,7 @@ func TestSGLangParseMessage_MapEncodedBlockStored_CacheSaltAtRoot(t *testing.T) 
 	blockStored, ok := eventBatch.Events[0].(*kvevents.BlockStoredEvent)
 	require.True(t, ok)
 	assert.Equal(t, uint64(0), blockStored.ParentHash)
-	assert.Equal(t, [][]any{{"tenant-a"}, nil}, blockStored.ExtraKeys)
+	assert.Equal(t, [][]any{{kvblock.CacheSaltKey("tenant-a")}, nil}, blockStored.ExtraKeys)
 }
 
 // TestSGLangBlockStored_PositionalSaltMetadataIgnored verifies that a positional
@@ -1162,6 +1162,108 @@ func TestSGLangCacheSaltMapFieldOrder(t *testing.T) {
 		require.NoError(t, err)
 		stored, ok := event.(*kvevents.BlockStoredEvent)
 		require.True(t, ok)
-		require.Equal(t, [][]any{{"tenant-a"}, nil}, stored.ExtraKeys)
+		require.Equal(t, [][]any{{kvblock.CacheSaltKey("tenant-a")}, nil}, stored.ExtraKeys)
 	}
+}
+
+func TestSGLangCacheSalt_EndToEndIndexParity(t *testing.T) {
+	t.Parallel()
+
+	const (
+		canonicalBlockSize = 16
+		podID              = "pod-a"
+	)
+
+	tokens := make([]uint32, 64)
+	for i := range tokens {
+		tokens[i] = uint32(100 + i) //nolint:gosec // small fixed loop bound
+	}
+
+	ingest := func(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor, event map[string]any) {
+		t.Helper()
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		pod, model, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+			Topic:   "kv@" + podID + "@base-model",
+			Payload: payload,
+		})
+		require.NoError(t, err)
+		consumer := kvevents.NewIndexConsumer(idx, tp)
+		require.NoError(t, consumer.ProcessEvents(t.Context(), kvevents.EventSource{
+			Endpoint:  pod,
+			ModelName: model,
+		}, batch))
+	}
+
+	countMatched := func(t *testing.T, idx kvblock.Index, keys []kvblock.BlockHash) int {
+		t.Helper()
+		found, err := idx.Lookup(t.Context(), keys, nil)
+		require.NoError(t, err)
+		matched := 0
+		for _, k := range keys {
+			if len(found[k]) == 0 {
+				break
+			}
+			matched++
+		}
+		return matched
+	}
+
+	t.Run("one_to_many_salted_text_only", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+
+		ingest(t, idx, tp, map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{3000},
+			"token_ids":    tokens,
+			"block_size":   64,
+			"cache_salt":   "tenant-a",
+		})
+
+		saltedKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "base-model",
+			[]*kvblock.BlockExtraFeatures{{CacheSalt: "tenant-a"}, nil, nil, nil})
+		require.NoError(t, err)
+		assert.Equal(t, 4, countMatched(t, idx, saltedKeys))
+
+		wrongSaltKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "base-model",
+			[]*kvblock.BlockExtraFeatures{{CacheSalt: "tenant-b"}, nil, nil, nil})
+		require.NoError(t, err)
+		assert.Equal(t, 0, countMatched(t, idx, wrongSaltKeys))
+	})
+
+	t.Run("salt_equals_lora_name", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+
+		ingest(t, idx, tp, map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{4000, 4001, 4002, 4003},
+			"token_ids":    tokens,
+			"block_size":   16,
+			"lora_name":    "adapter-x",
+			"cache_salt":   "adapter-x",
+		})
+
+		saltedKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "adapter-x",
+			[]*kvblock.BlockExtraFeatures{{CacheSalt: "adapter-x"}, nil, nil, nil})
+		require.NoError(t, err)
+		assert.Equal(t, 4, countMatched(t, idx, saltedKeys))
+
+		unsaltedKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "adapter-x", nil)
+		require.NoError(t, err)
+		assert.Equal(t, 0, countMatched(t, idx, unsaltedKeys))
+	})
 }
