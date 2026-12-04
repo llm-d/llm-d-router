@@ -77,6 +77,11 @@ type Config struct {
 	// trustedCallerAuth verifies per-request HMAC signatures from trusted
 	// internal callers such as the Coordinator. Nil when unconfigured.
 	trustedCallerAuth *reqcommon.TrustedCallerAuth
+
+	// serializeSchedulingProducers names DataProducer plugin instances whose
+	// scheduling-phase Produce -> Admit -> Schedule -> PreRequest commit run
+	// atomically under the Director's scheduling lock.
+	serializeSchedulingProducers []string
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request
@@ -116,6 +121,25 @@ func (c *Config) BodyFieldsSanitizationPolicy() reqcommon.BodyFieldsSanitization
 // caller-supplied router-owned body fields.
 func (c *Config) WithBodyFieldsSanitizationPolicy(policy reqcommon.BodyFieldsSanitizationPolicy) *Config {
 	c.bodyFieldsSanitizationPolicy = policy
+	return c
+}
+
+// SerializeSchedulingProducers returns the configured plugin instance names
+// whose scheduling-phase Produce -> Admit -> Schedule -> PreRequest commit
+// run atomically under the Director's scheduling lock.
+func (c *Config) SerializeSchedulingProducers() []string {
+	return c.serializeSchedulingProducers
+}
+
+// WithSerializeSchedulingProducers configures the DataProducer plugin instance
+// names whose scheduling-phase Produce -> Admit -> Schedule -> PreRequest
+// commit run atomically under the Director's scheduling lock.
+func (c *Config) WithSerializeSchedulingProducers(names []string) *Config {
+	if len(names) == 0 {
+		c.serializeSchedulingProducers = nil
+		return c
+	}
+	c.serializeSchedulingProducers = append([]string(nil), names...)
 	return c
 }
 

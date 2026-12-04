@@ -116,6 +116,7 @@ func NewDirectorWithConfig(
 		requestControlPlugins: *config,
 		defaultPriority:       0, // define default priority explicitly
 		poolName:              poolName,
+		scheduleSem:           make(chan struct{}, 1),
 	}
 }
 
@@ -210,6 +211,18 @@ type Director struct {
 	// dropped routing headers, ensuring each reason logs at most once per
 	// Director.
 	warnedCoordinatorStrip atomic.Uint32
+
+	// serializedPlanOnce caches the producer and PreRequest partitioning for
+	// requestControlPlugins.serializeSchedulingProducers so HandleRequest avoids
+	// per-request partition allocations on the hot path.
+	serializedPlanOnce sync.Once
+	serializedPlan     serializedPlan
+
+	// scheduleSem is a 1-buffered semaphore that serializes the
+	// Produce -> Admit -> Schedule -> PreRequest critical section for
+	// configured serializeSchedulingProducers while honoring ctx.Done().
+	scheduleSemOnce sync.Once
+	scheduleSem     chan struct{}
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -433,13 +446,15 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 	reservationPending := false
 	reservationReleaser, hasReservationReleaser := d.admissionController.(dispatchReservationReleaser)
+	releaseReservation := func() {
+		if reservationPending {
+			reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+			reservationPending = false
+		}
+	}
 	if hasReservationReleaser {
 		reservationPending = true
-		defer func() {
-			if reservationPending {
-				reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
-			}
-		}()
+		defer releaseReservation()
 	}
 
 	endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
@@ -468,64 +483,33 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
 		}
 	}
-	// Prepare per request data by running DataProducer plugins.
-	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
+	// Prepare per request data by running DataProducer plugins. Producers named
+	// in requestHandler.serializeSchedulingProducers (that are not TimeoutAware
+	// and have no non-serialized downstream DataProducer consumers) run
+	// atomically with admission, scheduling, and PreRequest under scheduleSem so
+	// concurrent bursts observe each preceding dispatch, while all other
+	// producers remain concurrent beforehand.
+	plan := d.getSerializedPlan(logger)
+	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, plan.unlockedProducers,
 		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
 		// Don't fail the request if DataProducer plugins fail.
 		logger.Error(err, "failed to prepare per request data")
 	}
 
-	// A producer timeout can detach the scheduling headers and body. Keep
-	// forwarding pointed at the copies that PreRequest and repackage update.
+	// A producer timeout can detach the scheduling headers. Keep forwarding
+	// pointed at the map that PreRequest will update.
 	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
-	inferenceRequestBody = reqCtx.SchedulingRequest.Body
 
-	// Run admit request plugins
-	if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
-		// Preserve a typed errcommon.Error from the denying Admitter so the
-		// status code it chose (e.g. ResourceExhausted for a shed) and its
-		// headers (the x-llm-d-request-dropped-reason) reach Envoy intact.
-		// An untyped denial keeps collapsing to Internal, as before, so the
-		// span names the Admitter to tell it apart from an internal error.
-		var e errcommon.Error
-		if errors.As(denyReason, &e) {
-			return reqCtx, e
-		}
-		untypedDenier = denier.Type
-		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("request cannot be admitted: %w", denyReason).Error()}
-	}
-	admitting = false
-	if span.IsRecording() {
-		span.SetAttributes(semconv.LLMDEPPAdmissionDecision("admitted"))
-	}
-
-	result, err := d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
-	if err != nil {
-		// Preserve typed errcommon.Error from the scheduler so its status code
-		// (e.g. PreconditionFailed) reaches Envoy intact, even if the error
-		// has been wrapped (fmt.Errorf("...: %w", err)) on its way up. Other
-		// errors fall through to ResourceExhausted, the legacy "no endpoint"
-		// status.
-		var e errcommon.Error
-		if errors.As(err, &e) {
-			return reqCtx, e
-		}
-		return reqCtx, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: fmt.Errorf("failed to find target endpoint: %w", err).Error()}
-	}
-
-	reqCtx.SchedulingRequest.SchedulingResult = result
-
-	// Prepare Request (Populates RequestContext and call PreRequest plugins)
-	// Insert target endpoint to instruct Envoy to route requests to the specified target pod and attach the port number.
-	// Invoke PreRequest registered plugins.
-	reqCtx, err = d.prepareRequest(ctx, reqCtx, result)
+	reqCtx, untypedDenier, admitting, err = d.scheduleAndPrepare(
+		ctx, reqCtx, snapshotOfCandidatePods, plan, missingKeys, span, releaseReservation,
+	)
 	if err != nil {
 		return reqCtx, err
 	}
-	if reservationPending {
-		reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
-		reservationPending = false
-	}
+	// A producer timeout can detach the scheduling body. Keep forwarding
+	// pointed at the copy that PreRequest and repackage update.
+	inferenceRequestBody = reqCtx.SchedulingRequest.Body
+	releaseReservation()
 	reachedPreRequest = true
 	// An answered request is not forwarded, so its body is not rewritten.
 	if reqCtx.HasAnswer() {
@@ -949,6 +933,322 @@ func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *handlers.
 	return nil
 }
 
+type serializedProducerDemotion struct {
+	producer fwkplugin.TypedName
+	consumer fwkplugin.TypedName
+	key      fwkplugin.DataKey
+}
+
+type serializedPlan struct {
+	unlockedProducers []fwkrh.DataProducer
+	lockedProducers   []fwkrh.DataProducer
+	preBeforeLocked   []fwkrh.PreRequest
+	lockedPre         []fwkrh.PreRequest
+	preAfterLocked    []fwkrh.PreRequest
+	demoted           []serializedProducerDemotion
+}
+
+func (d *Director) getSerializedPlan(logger logr.Logger) *serializedPlan {
+	d.serializedPlanOnce.Do(func() {
+		unlocked, locked, demoted := splitSchedulingProducers(
+			d.requestControlPlugins.dataProducerPlugins,
+			d.requestControlPlugins.serializeSchedulingProducers,
+		)
+		preBefore, lockedPre, preAfter := splitPreRequestPlugins(
+			d.requestControlPlugins.preRequestPlugins,
+			locked,
+		)
+		d.serializedPlan = serializedPlan{
+			unlockedProducers: unlocked,
+			lockedProducers:   locked,
+			preBeforeLocked:   preBefore,
+			lockedPre:         lockedPre,
+			preAfterLocked:    preAfter,
+			demoted:           demoted,
+		}
+		for _, dm := range demoted {
+			logger.Info("Warning: serialized scheduling producer demoted to unlocked execution because a non-serialized producer consumes its output",
+				"producer", dm.producer.String(),
+				"consumer", dm.consumer.String(),
+				"dataKey", dm.key.String())
+		}
+	})
+	return &d.serializedPlan
+}
+
+func (d *Director) acquireScheduleLock(ctx context.Context) error {
+	d.scheduleSemOnce.Do(func() {
+		if d.scheduleSem == nil {
+			d.scheduleSem = make(chan struct{}, 1)
+		}
+	})
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("request canceled while waiting for scheduling lock: %w", err)
+	}
+	select {
+	case d.scheduleSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("request canceled while waiting for scheduling lock: %w", ctx.Err())
+	}
+}
+
+func (d *Director) releaseScheduleLock() {
+	<-d.scheduleSem
+}
+
+func isSerializedEligible(p fwkrh.DataProducer, optInNames map[string]struct{}) bool {
+	if len(optInNames) == 0 {
+		return false
+	}
+	if _, isTimeoutAware := p.(fwkrh.TimeoutAwareProducer); isTimeoutAware {
+		return false
+	}
+	_, ok := optInNames[p.TypedName().Name]
+	return ok
+}
+
+// splitSchedulingProducers partitions topologically ordered
+// DataProducerPhaseScheduling plugins into concurrent (unlocked) and atomic
+// (locked) slices while preserving all data dependencies and relative order.
+//
+// Any plugin named in serializeNames (that does not implement
+// fwkrh.TimeoutAwareProducer) is placed in locked unless a non-serialized (or
+// already-demoted) downstream DataProducer consumes one of its produced keys
+// (Required or Optional). Independent non-serialized producers that merely
+// sort after an opted-in producer remain unlocked without disabling
+// serialization.
+func splitSchedulingProducers(plugins []fwkrh.DataProducer, serializeNames []string) (unlocked, locked []fwkrh.DataProducer, demoted []serializedProducerDemotion) {
+	if len(serializeNames) == 0 || len(plugins) == 0 {
+		return plugins, nil, nil
+	}
+	optInNames := make(map[string]struct{}, len(serializeNames))
+	for _, name := range serializeNames {
+		optInNames[name] = struct{}{}
+	}
+
+	hasEligible := false
+	for _, p := range plugins {
+		if isSerializedEligible(p, optInNames) {
+			hasEligible = true
+			break
+		}
+	}
+	if !hasEligible {
+		return plugins, nil, nil
+	}
+
+	isLocked := make([]bool, len(plugins))
+	unlockedConsumed := make(map[fwkplugin.DataKey]fwkplugin.TypedName)
+
+	for i := len(plugins) - 1; i >= 0; i-- {
+		p := plugins[i]
+		if isSerializedEligible(p, optInNames) {
+			var (
+				blocked     bool
+				blockingKey fwkplugin.DataKey
+				blocker     fwkplugin.TypedName
+			)
+			for key := range p.Produces() {
+				if c, ok := unlockedConsumed[key]; ok {
+					if !blocked || key.String() < blockingKey.String() {
+						blocked = true
+						blockingKey = key
+						blocker = c
+					}
+				}
+			}
+			if !blocked {
+				isLocked[i] = true
+				continue
+			}
+			demoted = append(demoted, serializedProducerDemotion{
+				producer: p.TypedName(),
+				consumer: blocker,
+				key:      blockingKey,
+			})
+		}
+
+		if consumer, ok := p.(fwkplugin.ConsumerPlugin); ok {
+			deps := consumer.Consumes()
+			for key := range deps.Required {
+				unlockedConsumed[key] = p.TypedName()
+			}
+			for key := range deps.Optional {
+				unlockedConsumed[key] = p.TypedName()
+			}
+		}
+	}
+
+	slices.Reverse(demoted)
+
+	lockedCount := 0
+	for _, l := range isLocked {
+		if l {
+			lockedCount++
+		}
+	}
+	if lockedCount == 0 {
+		return plugins, nil, demoted
+	}
+
+	unlocked = make([]fwkrh.DataProducer, 0, len(plugins)-lockedCount)
+	locked = make([]fwkrh.DataProducer, 0, lockedCount)
+	for i, p := range plugins {
+		if isLocked[i] {
+			locked = append(locked, p)
+		} else {
+			unlocked = append(unlocked, p)
+		}
+	}
+	return unlocked, locked, demoted
+}
+
+// splitPreRequestPlugins partitions registered PreRequest plugins into three
+// contiguous slices preserving exact configured order:
+//   - before: plugins before the first locked producer's PreRequest
+//   - locked: plugins from the first through the last locked producer's PreRequest
+//   - after:  plugins after the last locked producer's PreRequest (run outside scheduleSem)
+func splitPreRequestPlugins(plugins []fwkrh.PreRequest, lockedProducers []fwkrh.DataProducer) (before, locked, after []fwkrh.PreRequest) {
+	if len(lockedProducers) == 0 || len(plugins) == 0 {
+		return nil, nil, plugins
+	}
+	lockedNames := make(map[fwkplugin.TypedName]struct{}, len(lockedProducers))
+	for _, lp := range lockedProducers {
+		lockedNames[lp.TypedName()] = struct{}{}
+	}
+	firstLocked, lastLocked := -1, -1
+	for i, pr := range plugins {
+		if _, ok := lockedNames[pr.TypedName()]; ok {
+			if firstLocked < 0 {
+				firstLocked = i
+			}
+			lastLocked = i
+		}
+	}
+	if firstLocked < 0 {
+		return nil, nil, plugins
+	}
+	return plugins[:firstLocked], plugins[firstLocked : lastLocked+1], plugins[lastLocked+1:]
+}
+
+func (d *Director) scheduleAndPrepare(
+	ctx context.Context,
+	reqCtx *handlers.RequestContext,
+	snapshotOfCandidatePods []fwksched.Endpoint,
+	plan *serializedPlan,
+	missingKeys map[string]struct{},
+	span trace.Span,
+	releaseReservation func(),
+) (*handlers.RequestContext, string, bool, error) {
+	var (
+		result        *fwksched.SchedulingResult
+		lockedPreErrs []error
+		untypedDenier string
+		admitting     bool
+		err           error
+	)
+
+	runLocked := func() {
+		if len(plan.lockedProducers) > 0 {
+			if lockErr := d.acquireScheduleLock(ctx); lockErr != nil {
+				err = lockErr
+				return
+			}
+			defer d.releaseScheduleLock()
+			if prodErr := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, plan.lockedProducers,
+				reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); prodErr != nil {
+				// Don't fail the request if DataProducer plugins fail.
+				log.FromContext(ctx).Error(prodErr, "failed to prepare per request data")
+			}
+			reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
+		}
+
+		// Run admit request plugins
+		if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
+			// Preserve a typed errcommon.Error from the denying Admitter so the
+			// status code it chose (e.g. ResourceExhausted for a shed) and its
+			// headers (the x-llm-d-request-dropped-reason) reach Envoy intact.
+			// An untyped denial keeps collapsing to Internal, as before, so the
+			// span names the Admitter to tell it apart from an internal error.
+			var e errcommon.Error
+			if errors.As(denyReason, &e) {
+				admitting = true
+				err = e
+				return
+			}
+			untypedDenier = denier.Type
+			admitting = true
+			err = errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("request cannot be admitted: %w", denyReason).Error()}
+			return
+		}
+		if span.IsRecording() {
+			span.SetAttributes(semconv.LLMDEPPAdmissionDecision("admitted"))
+		}
+
+		var schedErr error
+		result, schedErr = d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+		if schedErr != nil {
+			// Preserve typed errcommon.Error from the scheduler so its status code
+			// (e.g. PreconditionFailed) reaches Envoy intact, even if the error
+			// has been wrapped (fmt.Errorf("...: %w", err)) on its way up. Other
+			// errors fall through to ResourceExhausted, the legacy "no endpoint"
+			// status.
+			var e errcommon.Error
+			if errors.As(schedErr, &e) {
+				err = e
+				return
+			}
+			err = errcommon.Error{Code: errcommon.ResourceExhausted, Msg: fmt.Errorf("failed to find target endpoint: %w", schedErr).Error()}
+			return
+		}
+
+		reqCtx.SchedulingRequest.SchedulingResult = result
+
+		if len(plan.lockedPre) > 0 {
+			if len(plan.preBeforeLocked) > 0 {
+				lockedPreErrs = append(lockedPreErrs, d.runPreRequestPluginList(ctx, plan.preBeforeLocked, reqCtx.SchedulingRequest, result)...)
+			}
+			lockedPreErrs = append(lockedPreErrs, d.runPreRequestPluginList(ctx, plan.lockedPre, reqCtx.SchedulingRequest, result)...)
+			// Release the flow-control dispatch reservation inside scheduleSem right
+			// after lockedPre commits in-flight load, eliminating the double-counting
+			// window while preAfterLocked runs or the next request acquires scheduleSem.
+			if releaseReservation != nil {
+				releaseReservation()
+			}
+		}
+	}
+
+	runLocked()
+	if err != nil {
+		return reqCtx, untypedDenier, admitting, err
+	}
+
+	// Build target metadata outside scheduleSem: PreRequest plugins do not read
+	// reqCtx, so keeping metadata formatting and TargetEndpointScores allocation
+	// outside the lock minimizes lock hold time.
+	primaryRankByHeader, err := d.populateTargetMetadata(ctx, reqCtx, result)
+	if err != nil {
+		return reqCtx, "", false, err
+	}
+
+	// Run remaining PreRequest plugins and post-PreRequest finalization outside
+	// scheduleSem so heavier hooks (e.g. speculative prefix-cache seeding) do
+	// not serialize concurrent burst arrivals behind the scheduling lock.
+	var allPreErrs []error
+	if len(lockedPreErrs) > 0 {
+		allPreErrs = append(allPreErrs, lockedPreErrs...)
+	}
+	if len(plan.preAfterLocked) > 0 {
+		allPreErrs = append(allPreErrs, d.runPreRequestPluginList(ctx, plan.preAfterLocked, reqCtx.SchedulingRequest, result)...)
+	}
+	reqCtx, err = d.finalizePreparedRequest(ctx, reqCtx, result, primaryRankByHeader, allPreErrs)
+	if err != nil {
+		return reqCtx, "", false, err
+	}
+	return reqCtx, "", false, nil
+}
+
 // maxFairnessIDBytes is the longest fairness ID flow control keys a flow on.
 // It matches the metric label limit, so a bounded ID keeps its own label.
 const maxFairnessIDBytes = metricsutil.MaxLabelValueLength
@@ -1203,9 +1503,18 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins
 // for allowing plugging customized logic based on the scheduling result.
 func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestContext, result *fwksched.SchedulingResult) (*handlers.RequestContext, error) {
+	primaryRankByHeader, err := d.populateTargetMetadata(ctx, reqCtx, result)
+	if err != nil {
+		return reqCtx, err
+	}
+	errs := d.runPreRequestPluginList(ctx, d.requestControlPlugins.preRequestPlugins, reqCtx.SchedulingRequest, result)
+	return d.finalizePreparedRequest(ctx, reqCtx, result, primaryRankByHeader, errs)
+}
+
+func (d *Director) populateTargetMetadata(ctx context.Context, reqCtx *handlers.RequestContext, result *fwksched.SchedulingResult) (bool, error) {
 	logger := log.FromContext(ctx)
 	if result == nil || len(result.ProfileResults) == 0 {
-		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: "results must be greater than zero"}
+		return false, errcommon.Error{Code: errcommon.Internal, Msg: "results must be greater than zero"}
 	}
 	// primary profile is used to set destination
 	primaryResult := result.ProfileResults[result.PrimaryProfileName]
@@ -1277,10 +1586,20 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 		reqCtx.TargetEndpointScores = scores
 	}
 
-	if err := d.runPreRequestPlugins(ctx, reqCtx.SchedulingRequest, result); err != nil {
+	return primaryRankByHeader, nil
+}
+
+func (d *Director) finalizePreparedRequest(
+	ctx context.Context,
+	reqCtx *handlers.RequestContext,
+	result *fwksched.SchedulingResult,
+	primaryRankByHeader bool,
+	preReqErrs []error,
+) (*handlers.RequestContext, error) {
+	if err := errors.Join(preReqErrs...); err != nil {
 		// Preserve a typed errcommon.Error from a single failing plugin so its
 		// status code (e.g. PreconditionFailed) reaches Envoy intact, even
-		// after the wrapping applied by runPreRequestPlugins (fmt.Errorf +
+		// after the wrapping applied by runPreRequestPluginList (fmt.Errorf +
 		// errors.Join). Multiple failures collapse to Internal so all their
 		// messages reach the client via the joined error text; picking one
 		// typed code arbitrarily would drop the others. Untyped failures also
@@ -1510,11 +1829,16 @@ func (d *Director) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 // its side effects and the caller sees all failures.
 func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.InferenceRequest,
 	schedulingResult *fwksched.SchedulingResult) error {
+	return errors.Join(d.runPreRequestPluginList(ctx, d.requestControlPlugins.preRequestPlugins, request, schedulingResult)...)
+}
+
+func (d *Director) runPreRequestPluginList(ctx context.Context, plugins []fwkrh.PreRequest,
+	request *fwksched.InferenceRequest, schedulingResult *fwksched.SchedulingResult) []error {
 	logger := log.FromContext(ctx)
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
 	var errs []error
-	for _, plugin := range d.requestControlPlugins.preRequestPlugins {
+	for _, plugin := range plugins {
 		name := plugin.TypedName()
 		if debugEnabled {
 			loggerDebug.Info("Running PreRequest plugin", "plugin", name)
@@ -1537,7 +1861,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 			loggerDebug.Info("Completed running PreRequest plugin successfully", "plugin", name)
 		}
 	}
-	return errors.Join(errs...)
+	return errs
 }
 
 // runRequestHeaderProcessors runs the RequestHeaderProcessor plugins. It reports whether one of
