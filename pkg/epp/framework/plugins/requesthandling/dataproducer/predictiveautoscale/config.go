@@ -34,6 +34,9 @@ type Config struct {
 	DemandWindow string `json:"demandWindow,omitempty"`
 	// WorkloadWindow is the trailing window for prompt/output/latency moments (e.g., "120s").
 	WorkloadWindow string `json:"workloadWindow,omitempty"`
+	// PersistenceDuration requires raw excess demand to persist this long before
+	// raising required_replicas (e.g., "65s"). Set "0s" to disable persistence filtering.
+	PersistenceDuration string `json:"persistenceDuration,omitempty"`
 
 	// MinReplicas and MaxReplicas bound exported required_replicas.
 	MinReplicas int `json:"minReplicas,omitempty"`
@@ -83,6 +86,7 @@ func DefaultConfig() Config {
 		EvaluationInterval:    "5s",
 		DemandWindow:          "20s",
 		WorkloadWindow:        "120s",
+		PersistenceDuration:   "65s",
 		MinReplicas:           1,
 		MaxReplicas:           16,
 		TargetTTFTSeconds:     2.0,
@@ -111,6 +115,7 @@ type resolvedConfig struct {
 	evaluationInterval          time.Duration
 	demandWindow                time.Duration
 	workloadWindow              time.Duration
+	persistenceDuration         time.Duration
 	minReplicas                 int
 	maxReplicas                 int
 	targetTTFTSeconds           float64
@@ -169,6 +174,9 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 	if out.workloadWindow, err = parsePositiveDuration("workloadWindow", c.WorkloadWindow); err != nil {
 		return out, err
 	}
+	if out.persistenceDuration, err = parseNonNegDuration("persistenceDuration", c.PersistenceDuration); err != nil {
+		return out, err
+	}
 	if out.minReplicas < 0 || out.maxReplicas < 1 || out.minReplicas > out.maxReplicas {
 		return out, fmt.Errorf("invalid replica bounds: min=%d max=%d", out.minReplicas, out.maxReplicas)
 	}
@@ -218,6 +226,20 @@ func parsePositiveDuration(name, raw string) (time.Duration, error) {
 	}
 	if d <= 0 {
 		return 0, fmt.Errorf("%s must be > 0, got %v", name, d)
+	}
+	return d, nil
+}
+
+func parseNonNegDuration(name, raw string) (time.Duration, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", name, raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s must be >= 0, got %v", name, d)
 	}
 	return d, nil
 }

@@ -40,6 +40,7 @@ plugins:
     poolName: test-autoscale-pool
     evaluationInterval: 5s
     demandWindow: 20s
+    persistenceDuration: 65s
     minReplicas: 1
     maxReplicas: 8
     targetTTFTSeconds: 2.0

@@ -54,22 +54,33 @@ type endpointSnapshot struct {
 	lastMetricsUpdated time.Time
 }
 
+type targetSample struct {
+	at     time.Time
+	target int
+}
+
+type persistenceState struct {
+	firstSeenAt time.Time
+	history     []targetSample
+}
+
 // RoleDecision summarizes one evaluation tick for a single role ("colocated").
 type RoleDecision struct {
-	Role               string             `json:"role"`
-	DemandRPS          map[string]float64 `json:"demandRps"`
-	CapacityRPS        float64            `json:"capacityRps"`
-	RequiredReplicas   map[string]int     `json:"requiredReplicas"`
-	BindingWall        string             `json:"bindingWall"`
-	Eta                float64            `json:"eta"`
-	EffConcurrency     float64            `json:"effConcurrency"`
-	PrefillTimeSeconds float64            `json:"prefillTimeSeconds"`
-	DecodeResidencySec float64            `json:"decodeResidencySeconds"`
-	MeanPromptTokens   float64            `json:"meanPromptTokens"`
-	MeanUncachedTokens float64            `json:"meanUncachedTokens"`
-	MeanOutputTokens   float64            `json:"meanOutputTokens"`
-	OutputCV2          float64            `json:"outputCv2"`
-	ActiveEndpoints    int                `json:"activeEndpoints"`
+	Role                string             `json:"role"`
+	DemandRPS           map[string]float64 `json:"demandRps"`
+	CapacityRPS         float64            `json:"capacityRps"`
+	RawRequiredReplicas map[string]int     `json:"rawRequiredReplicas"`
+	RequiredReplicas    map[string]int     `json:"requiredReplicas"`
+	BindingWall         string             `json:"bindingWall"`
+	Eta                 float64            `json:"eta"`
+	EffConcurrency      float64            `json:"effConcurrency"`
+	PrefillTimeSeconds  float64            `json:"prefillTimeSeconds"`
+	DecodeResidencySec  float64            `json:"decodeResidencySeconds"`
+	MeanPromptTokens    float64            `json:"meanPromptTokens"`
+	MeanUncachedTokens  float64            `json:"meanUncachedTokens"`
+	MeanOutputTokens    float64            `json:"meanOutputTokens"`
+	OutputCV2           float64            `json:"outputCv2"`
+	ActiveEndpoints     int                `json:"activeEndpoints"`
 }
 
 // EvaluationSnapshot holds the full output of one evaluation tick across all active roles.
@@ -83,10 +94,14 @@ type engineModel struct {
 	arrivals    []time.Time
 	prompts     []promptSample
 	completions []completionSample
+	persist     map[string]*persistenceState // key: role + ":" + scope
 }
 
 func newEngineModel(cfg resolvedConfig) *engineModel {
-	return &engineModel{cfg: cfg}
+	return &engineModel{
+		cfg:     cfg,
+		persist: map[string]*persistenceState{},
+	}
 }
 
 func (m *engineModel) recordArrival(at time.Time) {
@@ -200,42 +215,95 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot) Eval
 	}
 	eta := m.cfg.initialEta
 
-	reqByScope := make(map[string]int, len(demandByScope))
+	currentEffective := math.Max(float64(m.cfg.minReplicas), float64(len(endpoints)))
+	rawReq := make(map[string]int, len(demandByScope))
+	filteredReq := make(map[string]int, len(demandByScope))
 	for scope, lambda := range demandByScope {
 		effDemand := lambda
 		if lambda > 0 {
 			effDemand += m.cfg.headroomRPS
 		}
-		var req int
+		var raw int
 		if effDemand <= 0 {
-			req = m.cfg.minReplicas
+			raw = m.cfg.minReplicas
 		} else {
-			req = int(math.Ceil(effDemand / math.Max(eta*capRPS, 1e-6)))
+			raw = int(math.Ceil(effDemand / math.Max(eta*capRPS, 1e-6)))
 		}
-		reqByScope[scope] = clampInt(req, m.cfg.minReplicas, m.cfg.maxReplicas)
+		raw = clampInt(raw, m.cfg.minReplicas, m.cfg.maxReplicas)
+		rawReq[scope] = raw
+		filteredReq[scope] = m.applyPersistenceFilter(now, "colocated:"+scope, raw, int(currentEffective))
 	}
 
 	return EvaluationSnapshot{
 		EvaluatedAt: now,
 		Roles: map[string]RoleDecision{
 			"colocated": {
-				Role:               "colocated",
-				DemandRPS:          demandByScope,
-				CapacityRPS:        capRPS,
-				RequiredReplicas:   reqByScope,
-				BindingWall:        wall,
-				Eta:                eta,
-				EffConcurrency:     nEff,
-				PrefillTimeSeconds: prefillTimeSec,
-				DecodeResidencySec: decodeResidency,
-				MeanPromptTokens:   meanPrompt,
-				MeanUncachedTokens: meanUncached,
-				MeanOutputTokens:   meanOut,
-				OutputCV2:          outCV2,
-				ActiveEndpoints:    len(endpoints),
+				Role:                "colocated",
+				DemandRPS:           demandByScope,
+				CapacityRPS:         capRPS,
+				RawRequiredReplicas: rawReq,
+				RequiredReplicas:    filteredReq,
+				BindingWall:         wall,
+				Eta:                 eta,
+				EffConcurrency:      nEff,
+				PrefillTimeSeconds:  prefillTimeSec,
+				DecodeResidencySec:  decodeResidency,
+				MeanPromptTokens:    meanPrompt,
+				MeanUncachedTokens:  meanUncached,
+				MeanOutputTokens:    meanOut,
+				OutputCV2:           outCV2,
+				ActiveEndpoints:     len(endpoints),
 			},
 		},
 	}
+}
+
+// applyPersistenceFilter computes the trailing min_over_time(rawTarget, persistenceDuration)
+// on scale-up, preventing both micro-burst false positives and baseline pre-arming
+// while jumping in a single step once higher demand persists across the full window.
+// Scale-downs pass straight through to HPA's bounded descent policy.
+func (m *engineModel) applyPersistenceFilter(now time.Time, key string, rawTarget, currentReplicas int) int {
+	if m.cfg.persistenceDuration <= 0 {
+		return rawTarget
+	}
+	st := m.persist[key]
+	if st == nil {
+		st = &persistenceState{firstSeenAt: now}
+		m.persist[key] = st
+	}
+	st.history = append(st.history, targetSample{at: now, target: rawTarget})
+	cutoff := now.Add(-m.cfg.persistenceDuration)
+	keep := 0
+	for keep < len(st.history) && st.history[keep].at.Before(cutoff) {
+		keep++
+	}
+	if keep > 0 {
+		st.history = append(st.history[:0], st.history[keep:]...)
+	}
+
+	baseline := currentReplicas
+	if baseline < m.cfg.minReplicas {
+		baseline = m.cfg.minReplicas
+	}
+	if rawTarget <= baseline {
+		return rawTarget
+	}
+	// Require at least persistenceDuration of wall-clock history since startup
+	// (using firstSeenAt rather than st.history[0].at so real ticker jitter that
+	// prunes the boundary sample never locks the filter at baseline forever).
+	if now.Sub(st.firstSeenAt) < m.cfg.persistenceDuration {
+		return baseline
+	}
+	sustainedMin := rawTarget
+	for _, s := range st.history {
+		if s.target < sustainedMin {
+			sustainedMin = s.target
+		}
+	}
+	if sustainedMin > baseline {
+		return sustainedMin
+	}
+	return baseline
 }
 
 func (m *engineModel) promptMoments() (meanPrompt, meanUncached float64) {
