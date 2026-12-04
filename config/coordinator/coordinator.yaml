@@ -212,8 +212,8 @@ pipeline:
   # kv-offloading) each decode fallback also recomputes the prompt. Leave
   # force_stream off for such a model.
   # Setting these keys under decode or conditional-decode params fails
-  # config load. The two sizes below are validated with force_stream off
-  # too, so an invalid size fails config load either way.
+  # config load. The two sizes and the delivery below are validated with
+  # force_stream off too, so an invalid value fails config load either way.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM
   # force_stream: true
 
@@ -231,6 +231,30 @@ pipeline:
   # buffer, outside this cap, since its reply echoes the request fields.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_MAX_REQUEST_SIZE
   # force_stream_max_request_size: 256KiB
+
+  # force_stream_delivery selects how a forced reply reaches the client.
+  # buffered (default) holds the whole reply and writes it once the
+  # upstream stream ends, with its Content-Length. incremental holds at
+  # most one frame of it: the reply's content accumulates as the stream
+  # folds and is sent, without a Content-Length, each time 16KiB of it (one
+  # HTTP/2 DATA frame) has accumulated, and the rest when the stream ends.
+  # The response commits with the first piece sent.
+  # Before that a fault falls back or forwards the upstream error as
+  # buffered does; after it the connection is aborted and the request is
+  # counted error_after_commit. A reply that ends before its first piece,
+  # and a Responses reply, whose terminal event carries the whole reply,
+  # are written as buffered delivery writes them. Both deliveries write the
+  # same bytes for a reply within buffered delivery's estimate.
+  # Under incremental delivery a single-choice chat, completions or
+  # generate reply, or a Messages reply, reserves one frame (16KiB) and its
+  # envelope from the buffer, whatever its token limit, and is never
+  # refused as fallback_unbounded. An upstream frame larger than that falls
+  # back before the commit and aborts the connection after it. A reply with
+  # several choices holds the later choices until the stream ends, and a
+  # Responses reply arrives in its terminal frame, so both reserve as
+  # buffered delivery does.
+  # env: COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY
+  # force_stream_delivery: buffered
 
   # max_step_reruns sets how many times one request can run a failed step
   # again. The default 0 disables re-runs. The pipeline runs steps again
