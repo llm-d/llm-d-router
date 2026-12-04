@@ -1131,6 +1131,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_bytes` | Gauge | `inference_pool` | Global byte capacity use. |
 | `llm_d_epp_flow_control_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Requests by terminal outcome. |
+| `llm_d_epp_flow_control_standing_ttl_evictions_total` | Counter | `priority`, `inference_pool` | Requests evicted at a band's `standingRequestTTL`. |
 | `llm_d_epp_flow_control_revocations_issued_total` | Counter | `priority`, `inference_pool` | In-flight revocations issued. |
 | `llm_d_epp_flow_control_revocations_total` | Counter | `outcome`, `inference_pool` | In-flight revocations by terminal outcome. |
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
@@ -1293,6 +1294,15 @@ These metrics are owned by the EPP Flow Control layer.
         endpoint appearing - investigate scaling latency, or raise the budget above pod startup.
     *   `outcome="Dispatched"` is the healthy baseline; compare against total request rate for the
         acceptance ratio.
+
+#### `llm_d_epp_flow_control_standing_ttl_evictions_total`
+
+*   **Type:** Counter
+*   **Labels:** `priority`, `inference_pool`
+*   **Description:** Requests evicted at a priority band's `standingRequestTTL`. Each is also counted in
+    `llm_d_epp_flow_control_requests_total` with `outcome="EvictedTTL"`.
+*   **Usage:** Shows when a band sheds at its short budget. The rest of the band's `EvictedTTL`
+    requests waited out their full queue-wait budget.
 
 ### EPP ext_proc streams
 

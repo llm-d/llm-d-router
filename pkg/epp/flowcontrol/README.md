@@ -95,7 +95,7 @@ Tuning knobs, all under the `flowControl:` config section:
   with a `standingRequestTTL` below 1s get extra checks for that budget, at the smallest such value
   configured and no more often than every 100ms. A request that outlives `standingRequestTTL` gets
   its 429 after waiting that budget, without `Retry-After`; a client that retries it joins the same
-  queue.
+  queue. `llm_d_epp_flow_control_standing_ttl_evictions_total` counts these evictions per band.
 * `noEndpointRequestTTL` — the queue-wait budget that replaces `defaultRequestTTL` while the pool has
   no endpoints, where the queue acts as a scale-from-zero waiting room. Left unset it follows
   `defaultRequestTTL`, so splitting the regimes is opt-in. Size it above pod startup (image pull plus
