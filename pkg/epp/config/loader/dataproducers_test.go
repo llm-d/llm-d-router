@@ -119,3 +119,31 @@ func TestBuildDataProducerPhases(t *testing.T) {
 	_, err = buildDataProducerPhases([]configapiv1.DataProducerConfig{{PluginRef: "missing"}}, handle)
 	assert.ErrorContains(t, err, `the configured data producer "missing" is not loaded`)
 }
+
+func TestValidateSerializeSchedulingProducers(t *testing.T) {
+	plugins := []configapiv1.PluginSpec{{Name: "inflight-load", Type: "inflight-load-producer"}}
+	for _, tt := range []struct {
+		name    string
+		entries []string
+		wantErr string
+	}{
+		{name: "no entries"},
+		{name: "valid producer", entries: []string{"inflight-load"}},
+		{name: "empty entry", entries: []string{""}, wantErr: "empty plugin reference"},
+		{name: "undefined plugin", entries: []string{"missing"}, wantErr: "undefined plugin 'missing'"},
+		{name: "duplicate entry", entries: []string{"inflight-load", "inflight-load"}, wantErr: "listed more than once"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &configapiv1.EndpointPickerConfig{
+				Plugins:        plugins,
+				RequestHandler: &configapiv1.RequestHandlerConfig{SerializeSchedulingProducers: tt.entries},
+			}
+			err := validateSerializeSchedulingProducers(cfg)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}

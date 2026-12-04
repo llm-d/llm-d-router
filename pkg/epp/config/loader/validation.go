@@ -69,6 +69,9 @@ func validateConfig(cfg *configapiv1.EndpointPickerConfig) error {
 	if err := validateDataProducers(cfg); err != nil {
 		return fmt.Errorf("data producer validation failed: %w", err)
 	}
+	if err := validateSerializeSchedulingProducers(cfg); err != nil {
+		return fmt.Errorf("serializeSchedulingProducers validation failed: %w", err)
+	}
 	if err := validateMetrics(cfg); err != nil {
 		return fmt.Errorf("metrics validation failed: %w", err)
 	}
@@ -162,6 +165,33 @@ func validateDataProducers(cfg *configapiv1.EndpointPickerConfig) error {
 			return fmt.Errorf("data producer '%s' is listed more than once", dp.PluginRef)
 		}
 		seen.Insert(dp.PluginRef)
+	}
+
+	return nil
+}
+
+func validateSerializeSchedulingProducers(cfg *configapiv1.EndpointPickerConfig) error {
+	if cfg.RequestHandler == nil || len(cfg.RequestHandler.SerializeSchedulingProducers) == 0 {
+		return nil
+	}
+
+	definedPlugins := sets.New[string]()
+	for _, p := range cfg.Plugins {
+		definedPlugins.Insert(p.Name)
+	}
+
+	seen := sets.New[string]()
+	for _, name := range cfg.RequestHandler.SerializeSchedulingProducers {
+		if name == "" {
+			return errors.New("serializeSchedulingProducers contains an empty plugin reference")
+		}
+		if !definedPlugins.Has(name) {
+			return fmt.Errorf("serializeSchedulingProducers references undefined plugin '%s'", name)
+		}
+		if seen.Has(name) {
+			return fmt.Errorf("serializeSchedulingProducers plugin '%s' is listed more than once", name)
+		}
+		seen.Insert(name)
 	}
 
 	return nil

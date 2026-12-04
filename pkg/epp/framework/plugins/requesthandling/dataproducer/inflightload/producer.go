@@ -251,6 +251,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 var (
 	_ fwkrh.PreRequest                  = &InFlightLoadProducer{}
 	_ fwkrh.ResponseBodyProcessor       = &InFlightLoadProducer{}
+	_ fwkrh.RequestAbandoned            = &InFlightLoadProducer{}
 	_ fwkrh.DataProducer                = &InFlightLoadProducer{}
 	_ datalayer.EndpointExtractor       = (*InFlightLoadProducer)(nil)
 	_ datalayer.Registrant              = &InFlightLoadProducer{}
@@ -999,6 +1000,16 @@ func prefillComplete(body *fwkrequest.InferenceRequestBody, resp *fwkrh.Response
 		return resp.EndOfStream
 	}
 	return resp.StartOfStream
+}
+
+// RequestAbandoned releases any per-request counters and PluginState written by
+// PreRequest when the request is abandoned before forwarding (for example, when
+// a later PreRequest plugin rejects the request). Idempotent.
+func (p *InFlightLoadProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil || request.RequestID == "" || p.PluginState == nil {
+		return
+	}
+	p.PluginState.Delete(request.RequestID)
 }
 
 func (p *InFlightLoadProducer) ResponseBody(
