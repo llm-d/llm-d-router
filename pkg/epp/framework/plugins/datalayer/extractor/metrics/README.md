@@ -30,6 +30,7 @@ A model server that runs several engines in one Pod exposes one series per engin
 -   `KVCacheUsagePercent` is the maximum over the matching series: the engine closest to its limit describes the Pod, and the value stays a fraction.
 -   `KvCacheMaxTokenCapacity` is the maximum over the matching series, in line with the block count, which is read from one series: each engine's offload tier is sized for that engine, and the prefix cache index is sized per engine's cache.
 -   The tiered offloading attributes are the sum over the matching series, so they cover every engine rank of the Pod. Series of the primary tier (`tier="0:primary"`) are never included.
+-   The NIXL failure counters are the sum over the matching series, so they cover every engine of the Pod.
 
 An endpoint that is one of several data-parallel ranks behind its Pod's port (see [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)) reads only its own rank's series. The extractor drops every series whose rank label names a different rank than the endpoint's data-parallel rank, then applies the rules above to the series left, which is the rank's own value for each per-engine family. Series without the rank label are kept. The engine config's `rankLabelName` sets the rank label; the built-in `vllm` config uses `engine` and the `sglang` config uses `dp_rank`, and the other built-in configs set none, so their rank endpoints read the combined Pod values.
 
@@ -250,5 +251,5 @@ parameters:
 | `llm_d_epp_average_kv_cache_utilization` (`kvCacheUtilizationMetric`) | `llm-d.ai/multicluster-kv-cache-utilization` | |
 | `llm_d_epp_average_queue_size` (`queueSizeMetric`) | `llm-d.ai/multicluster-queue-size` | |
 | `llm_d_epp_ready_endpoints` (`readyEndpointsMetric`) | `llm-d.ai/multicluster-ready-endpoints` | Optional. A new count applies after holding 5 min (from 0: 30 s); a drop to 0 at once; missing for 5 min: -1 (not reported) |
-| `llm_d_epp_flow_control_queue_size` (`flowControlQueueMetric`), `llm_d_epp_flow_control_request_queue_duration_seconds` (`flowControlWaitMetric`) | `llm-d.ai/multicluster-flow-control` | Optional. Per priority: requests held, mean wait of requests dispatched in the last 30 s, last dispatch time. Each series is diffed on its own, so a deleted idle flow is not a counter reset |
+| `llm_d_epp_flow_control_queue_size` (`flowControlQueueMetric`), `llm_d_epp_flow_control_request_queue_duration_seconds` (`flowControlWaitMetric`) | `llm-d.ai/multicluster-flow-control` | Optional. Per priority: requests held, mean wait of requests dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`) in the last 30 s, last dispatch time. Each series is diffed on its own, so a deleted idle flow is not a counter reset |
 | (written on every scrape that reads a pool aggregate) | `llm-d.ai/multicluster-metrics-updated-at` | Unix seconds; readers treat an old value as a cluster that stopped answering |

@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -104,7 +105,9 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 
 	invocations := scopeProducers(ctx, extensionPoint, plugins, request, endpoints)
 	errCh := make(chan error, 1)
+	release := fwkrequest.RetainRequestBody(ctx)
 	go func() {
+		defer release()
 		errCh <- runProducers(ctx, extensionPoint, invocations)
 	}()
 

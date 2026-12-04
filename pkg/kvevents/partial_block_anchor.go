@@ -243,6 +243,38 @@ func (a *partialBlockAnchors) hasAny(podIdentifier string, engineKeys []kvblock.
 	return false
 }
 
+// features returns the extra features recorded for each of engineKeys, nil
+// when none carries any, and whether any of the keys is anchored.
+func (a *partialBlockAnchors) features(
+	podIdentifier string, engineKeys []kvblock.BlockHash,
+) ([]*kvblock.BlockExtraFeatures, bool) {
+	if a.podCount.Load() == 0 {
+		return nil, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	pod := a.pods[podIdentifier]
+	if pod == nil {
+		return nil, false
+	}
+	var features []*kvblock.BlockExtraFeatures
+	anchored := false
+	for i, key := range engineKeys {
+		ref, ok := pod.entries[key]
+		if !ok {
+			continue
+		}
+		anchored = true
+		if block := int(ref.block); block < len(ref.node.features) && ref.node.features[block] != nil {
+			if features == nil {
+				features = make([]*kvblock.BlockExtraFeatures, len(engineKeys))
+			}
+			features[i] = ref.node.features[block]
+		}
+	}
+	return features, anchored
+}
+
 // remove mirrors one BlockRemoved event after the dedup filter. The anchors of
 // the hashes in released, which no scope of the pod references any longer, are
 // dropped. It returns the request keys that later stores completed over the
