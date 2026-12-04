@@ -174,9 +174,12 @@ pipeline:
   # env: COORDINATOR_PIPELINE_WORKER_FORMAT
   # worker_format: passthrough
 
-  # worker_protocol selects the upstream protocol for HTTP /inference/v1/generate.
-  #   http (default) - forward HTTP JSON to /inference/v1/generate on workers.
-  #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference gRPC.
+  # worker_protocol selects the upstream protocol for HTTP /inference/v1/generate
+  # and HTTP /generate.
+  #   http (default) - forward HTTP JSON to /inference/v1/generate on workers,
+  #                    and pass /generate through to the gateway unparsed.
+  #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference
+  #                    gRPC and HTTP /generate to sglang.api.v1 gRPC.
   # With grpc, the coordinator still requires a render step when worker_format
   # is tokens because OpenAI text routes continue to call HTTP workers.
   # Native gRPC paths always use gRPC upstream regardless of this setting.

@@ -186,7 +186,8 @@ type Option func(*Server)
 
 // WithWorkerProtocol sets the worker protocol ("http" or "grpc") used by the
 // server when deciding whether HTTP POST /inference/v1/generate translates to
-// vllm.Inference gRPC worker legs.
+// vllm.Inference gRPC worker calls and whether HTTP POST /generate is served
+// and translated to sglang.api.v1 gRPC worker calls.
 func WithWorkerProtocol(protocol string) Option {
 	return func(s *Server) {
 		s.workerProtocol = protocol
@@ -272,7 +273,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	r.Post(reqcommon.PathResponses, s.handleInference)
 	r.Post(reqcommon.PathMessages, s.handleInference)
 	r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-	// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	if s.workerProtocol == config.WorkerProtocolGRPC {
+		r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	}
 	for _, gr := range grpcRoutes {
 		scan := gr.scan
 		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
