@@ -104,6 +104,24 @@ router:
     # Envoy ext_proc message_timeout: how long Envoy waits for each EPP response.
     extProcMessageTimeout: "1000s"
 
+    # How long Envoy keeps an idle connection to a model server. Keep it below the
+    # model server's HTTP keep-alive: when the server closes first, a request sent on
+    # the connection as it closes fails with a 503. Empty uses Envoy's default (1h).
+    upstreamIdleTimeout: ""
+
+    # Envoy routes matched before the default route, rendered verbatim. Envoy
+    # sends a route's requests to EPP unless the route disables the ext_proc
+    # filter. For example, to answer a client's connection warm-up without EPP
+    # or a model server:
+    # extraRoutes:
+    #   - match: {path: /api/hello}
+    #     direct_response: {status: 200}
+    #     typed_per_filter_config:
+    #       envoy.filters.http.ext_proc:
+    #         "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+    #         disabled: true
+    extraRoutes: []
+
     # Priority Routing configuration for Envoy ext_proc cluster (only supported in mode: service).
     priorityRouting:
       enabled: false
@@ -159,6 +177,8 @@ router:
               {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
               {{- $fallback := eq (include "llm-d-router.proxy.failOpenFallback.enabled" .) "true" -}}
               {{- $tracing := .Values.router.proxy.tracing | default dict -}}
+              {{- $grpc := eq (lower ((.Values.router.modelServers | default dict).protocol | default "http")) "grpc" -}}
+              {{- $upstreamIdleTimeout := .Values.router.proxy.upstreamIdleTimeout -}}
               {{- $accessLogFormat := dict
                 "start_time" "%START_TIME%"
                 "method" "%REQ(:METHOD)%"
@@ -285,6 +305,9 @@ router:
                                   - name: vllm-default
                                     domains: ["*"]
                                     routes:
+                                      {{- with .Values.router.proxy.extraRoutes }}
+                                      {{- toYaml . | nindent 24 }}
+                                      {{- end }}
                                       - match:
                                           prefix: "/"
                                           {{- if $fallback }}
@@ -400,12 +423,16 @@ router:
                         - max_connections: 40000
                           max_pending_requests: 40000
                           max_requests: 40000
-                    {{- if eq (lower ((.Values.router.modelServers | default dict).protocol | default "http")) "grpc" }}
+                    {{- if or $grpc $upstreamIdleTimeout }}
                     typed_extension_protocol_options:
                       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
                         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+                        {{- with $upstreamIdleTimeout }}
+                        common_http_protocol_options:
+                          idle_timeout: {{ . }}
+                        {{- end }}
                         explicit_http_config:
-                          http2_protocol_options: {}
+                          {{ if $grpc }}http2_protocol_options{{ else }}http_protocol_options{{ end }}: {}
                     {{- end }}
                     original_dst_lb_config:
                       use_http_header: true
@@ -422,12 +449,16 @@ router:
                         - max_connections: 40000
                           max_pending_requests: 40000
                           max_requests: 40000
-                    {{- if eq (lower ((.Values.router.modelServers | default dict).protocol | default "http")) "grpc" }}
+                    {{- if or $grpc $upstreamIdleTimeout }}
                     typed_extension_protocol_options:
                       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
                         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+                        {{- with $upstreamIdleTimeout }}
+                        common_http_protocol_options:
+                          idle_timeout: {{ . }}
+                        {{- end }}
                         explicit_http_config:
-                          http2_protocol_options: {}
+                          {{ if $grpc }}http2_protocol_options{{ else }}http_protocol_options{{ end }}: {}
                     {{- end }}
                     outlier_detection:
                       split_external_local_origin_errors: true
