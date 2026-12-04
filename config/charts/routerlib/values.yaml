@@ -12,6 +12,13 @@ epp:
   # Explicit modes: leader-elected or all-active.
   haMode: ""
 
+  # Headless Service <release>-discovery over the Ready EPP pods, for a proxy outside this release that
+  # load-balances over the EPP pods itself: a coordinator release's router.coordinator.profileRouters.
+  # A service-mode Envoy of this release uses it too. Rendered anyway for an all-active EPP behind
+  # this release's service-mode Envoy proxy.
+  discoveryService:
+    enabled: false
+
   # Alpha: share in-flight load between active EPP replicas using external Redis 7.4+.
   # Enabling this selects all-active mode and allows experimental plugins.
   crossReplica:

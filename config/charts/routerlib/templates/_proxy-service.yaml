@@ -16,6 +16,14 @@ spec:
     {{- with .Values.router.extraServicePorts }}
     {{- . | toYaml | nindent 4 }}
     {{- end }}
+    {{- if and (eq (include "llm-d-router.coordinator.enabled" .) "true") (eq (include "llm-d-router.proxyType" .) "envoy") }}
+    {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int }}
+    # The coordinator's legs.
+    - name: gateway
+      protocol: TCP
+      port: {{ $gatewayPort }}
+      targetPort: {{ $gatewayPort }}
+    {{- end }}
   type: ClusterIP
 ---
 {{- end -}}

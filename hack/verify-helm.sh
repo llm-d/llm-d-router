@@ -364,6 +364,8 @@ test_cases_llm_d_router_standalone["triton"]="--set router.modelServers.type=tri
 test_cases_llm_d_router_standalone["vllm-grpc"]="--set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.targetPorts[0].number=50051 --set router.epp.metricsDataSource.port=8000 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["sglang-grpc"]="--set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
+test_cases_llm_d_router_standalone["coordinator"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.coordinator.enabled=true --set router.coordinator.profileRouters[0].profile=decode --set router.coordinator.profileRouters[0].service=decode-epp-discovery --set router.coordinator.podDisruptionBudget.enabled=true --set router.coordinator.podDisruptionBudget.maxUnavailable=1"
+test_cases_llm_d_router_standalone["coordinator-profile-router"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.enabled=false --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.epp.discoveryService.enabled=true"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -392,6 +394,37 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     echo "Kubectl validation failed for test: ${key}"
     exit 1
   fi
+  if [ "${key}" == "coordinator" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    for resource in Deployment/release-name-coordinator Service/release-name-coordinator \
+                    ConfigMap/release-name-coordinator PodDisruptionBudget/release-name-coordinator; do
+      if ! awk -v kind="${resource%%/*}" -v name="${resource#*/}" '
+        /^---/ { if (k && n) found = 1; k = 0; n = 0; next }
+        $0 == "kind: " kind { k = 1 }
+        $0 == "  name: " name { n = 1 }
+        END { if (k && n) found = 1; exit !found }' "${epp_yaml}"; then
+        echo "Validation failed: ${resource} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
+    if ! grep -Eq "address: http://release-name-proxy\.[a-z0-9-]+\.svc\.cluster\.local:8082" "${epp_yaml}" \
+      || ! grep -q "cluster_name: ext_proc_decode" "${epp_yaml}" \
+      || ! grep -Eq "address: decode-epp-discovery\.[a-z0-9-]+\.svc\.cluster\.local" "${epp_yaml}" \
+      || ! grep -q "cluster: coordinator" "${epp_yaml}" \
+      || ! grep -q "name: gateway" "${epp_yaml}"; then
+      echo "Validation failed: coordinator proxy listeners, profile router or gateway address not rendered for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-profile-router" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if ! grep -q "name: release-name-epp-discovery" "${epp_yaml}" || ! grep -q -- "--health-checking=true" "${epp_yaml}"; then
+      echo "Validation failed: proxy-less EPP did not render its discovery Service with health checking for test: ${key}"
+      exit 1
+    fi
+  fi
+
   if [ "${key}" == "tokenizer-rust" ]; then
     if ! grep -q "vllm-rs" "${output_dir}/llm-d-router-standalone/templates/epp.yaml"; then
       echo "Validation failed: vllm-rs not found in rendered output for test: ${key}"
@@ -1591,6 +1624,27 @@ for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_outpu
   got=$(${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"' "${file}" | ${YQ} '.static_resources.clusters[] | select(.name == "ext_proc") | .typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".explicit_http_config.http2_protocol_options.connection_keepalive | (.interval // "null") + ":" + (.timeout // "null")')
   if [ "${got}" != "15s:3s" ]; then
     echo "Envoy ext_proc connection_keepalive for ${name}: got ${got}, want 15s:3s"
+    exit 1
+  fi
+done
+
+echo "Verifying Envoy upstreamIdleTimeout and extraRoutes..."
+for protocol in http grpc; do
+  envoy_opts_output="${TEMP_DIR}/llm-d-router-standalone-envoy-opts-${protocol}.yaml"
+  ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.modelServers.protocol=${protocol} --set router.proxy.upstreamIdleTimeout=100s --set-json 'router.proxy.extraRoutes=[{"match":{"path":"/api/hello"},"direct_response":{"status":200}}]' > "${envoy_opts_output}" || exit 1
+  envoy_opts=$(${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"' "${envoy_opts_output}")
+  for cluster in original_destination_cluster inference_pool_fallback; do
+    got=$(echo "${envoy_opts}" | CLUSTER="${cluster}" ${YQ} '.static_resources.clusters[] | select(.name == strenv(CLUSTER)) | .typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" | .common_http_protocol_options.idle_timeout + " " + (.explicit_http_config | keys | .[0])')
+    want="100s http_protocol_options"
+    if [ "${protocol}" = grpc ]; then want="100s http2_protocol_options"; fi
+    if [ "${got}" != "${want}" ]; then
+      echo "Envoy ${cluster} (${protocol}): got '${got}', want '${want}'"
+      exit 1
+    fi
+  done
+  got=$(echo "${envoy_opts}" | ${YQ} '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[0].match.path')
+  if [ "${got}" != "/api/hello" ]; then
+    echo "Envoy extraRoutes: first route is '${got}', want /api/hello"
     exit 1
   fi
 done
