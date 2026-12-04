@@ -254,7 +254,7 @@ func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHas
 
 	switch keyType {
 	case EngineKey:
-		groups, err := r.getRequestKeys(ctx, keys)
+		groups, err := r.GetRequestKeys(ctx, keys)
 		if err != nil {
 			return err
 		}
@@ -336,9 +336,10 @@ func decodeRedisPodField(field string) (PodEntry, bool) {
 	return entry, true
 }
 
-// getRequestKeys returns the request keys mapped to each engine key, aligned
-// with engineKeys. An engine key with no mapping yields an empty slice.
-func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+// GetRequestKeys returns the request keys mapped to each engine key, aligned
+// with engineKeys, in one pipeline. An engine key with no mapping yields an
+// empty slice.
+func (r *RedisIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
 	pipe := r.RedisClient.Pipeline()
 	cmds := make([]*redis.StringSliceCmd, len(engineKeys))
 	for i, key := range engineKeys {
@@ -362,7 +363,7 @@ func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKeys []BlockHash)
 			}
 			rks = append(rks, BlockHash(hash))
 		}
-		groups[i] = rks
+		groups[i] = trimInteriorMark(rks)
 	}
 	return groups, nil
 }

@@ -120,6 +120,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 		testAddMappingOneToMany(t, ctx, index)
 	})
 
+	t.Run("get_request_keys", func(t *testing.T) {
+		index := indexFactory(t)
+		testGetRequestKeys(t, ctx, index)
+	})
+
 	t.Run("EvictOneToOne", func(t *testing.T) {
 		index := indexFactory(t)
 		testEvictOneToOne(t, ctx, index)
@@ -882,6 +887,32 @@ func testAddMappingOneToMany(t *testing.T, ctx context.Context, index Index) {
 	for _, rk := range requestKeys {
 		assert.Empty(t, result[rk], "request key %d should be empty after eviction", rk)
 	}
+}
+
+// testGetRequestKeys verifies the batch lookup returns every request key an
+// engine key maps to, in the order of the engine keys given. An engine key that
+// ends inside a canonical block yields the request key of that block, and an
+// unmapped engine key yields none.
+func testGetRequestKeys(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	pod := []PodEntry{{PodIdentifier: "pod-batch", DeviceTier: "gpu"}}
+	require.NoError(t, index.Add(ctx, []BlockHash{100, 200}, []BlockHash{1000, 2000}, pod))
+	require.NoError(t, index.Add(ctx, []BlockHash{10, 11, 12, 13}, []BlockHash{9000}, pod))
+	require.NoError(t, index.Add(ctx, []BlockHash{500}, []BlockHash{5000, 5001}, pod))
+
+	got, err := index.GetRequestKeys(ctx, []BlockHash{200, 10, 13, 999, 500, 100})
+	require.NoError(t, err)
+	require.Len(t, got, 6)
+	assert.Equal(t, []BlockHash{2000}, got[0])
+	assert.Equal(t, []BlockHash{9000}, got[1], "engine key inside the canonical block")
+	assert.Equal(t, []BlockHash{9000}, got[2], "engine key ending the canonical block")
+	assert.Empty(t, got[3], "unmapped engine key")
+	assert.Equal(t, []BlockHash{5000, 5001}, got[4])
+	assert.Equal(t, []BlockHash{1000}, got[5])
+
+	got, err = index.GetRequestKeys(ctx, nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
 }
 
 // testEvictOneToOne verifies that evicting an engine key in 1:1 mode removes

@@ -1773,3 +1773,100 @@ for mode in gateway envoy-sidecar envoy-service envoy-priority agentgateway lega
     exit 1
   fi
 done
+
+echo "Verifying EPP config reload across chart upgrades..."
+reload_config='{
+  "apiVersion": "llm-d.ai/v1",
+  "kind": "EndpointPickerConfig",
+  "plugins": [
+    {"type": "queue-scorer"},
+    {"type": "metrics-data-source", "parameters": {"path": "/metrics"}}
+  ],
+  "schedulingProfiles": [
+    {"name": "default", "plugins": [{"pluginRef": "queue-scorer", "weight": 1}]}
+  ]
+}'
+reload_config_expr='select(.kind == "ConfigMap" and .metadata.name == "reload-epp") | .data."default-plugins.yaml" | from_yaml'
+reload_pod_template() {
+  "${YQ}" -e -N '
+    select(.metadata.name == "reload-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
+    | .spec.template
+    | select((.metadata.annotations."checksum/config" // "") != "")
+  ' "$1" || { echo "$1: expected an EPP pod template with a config checksum" >&2; return 1; }
+}
+
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  reload_args=(
+    --set router.modelServers.matchLabels.app=test-app
+    --set-json "router.epp.pluginsConfig=${reload_config}"
+  )
+  reload_base="${TEMP_DIR}/${chart}-reload-base.yaml"
+  reload_weight="${TEMP_DIR}/${chart}-reload-weight.yaml"
+  reload_static="${TEMP_DIR}/${chart}-reload-static.yaml"
+  reload_name="${TEMP_DIR}/${chart}-reload-name.yaml"
+  reload_chart="${SCRIPT_ROOT}/config/charts/${chart}"
+  reload_weight_arg='router.epp.pluginsConfig.schedulingProfiles[0].plugins[0].weight=2'
+
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" > "${reload_base}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_weight_arg}" > "${reload_weight}" || exit 1
+  reload_template=$(reload_pod_template "${reload_base}") || exit 1
+  reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
+  if grep -q -- '--watch-config-file' <<< "${reload_template}" ||
+     [ "${reload_template}" = "${reload_weight_template}" ]; then
+    echo "${chart}: config reload must be disabled by default and profile edits must roll EPP"
+    exit 1
+  fi
+
+  reload_args+=(--set router.epp.watchConfigFile=true)
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" > "${reload_base}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_weight_arg}" > "${reload_weight}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
+    --set 'router.epp.pluginsConfig.plugins[1].parameters.path=/alternate-metrics' > "${reload_static}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
+    --set 'router.epp.pluginsConfig.schedulingProfiles[0].name=renamed' > "${reload_name}" || exit 1
+
+  reload_template=$(reload_pod_template "${reload_base}") || exit 1
+  reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
+  if ! grep -q -- '--watch-config-file=true' <<< "${reload_template}"; then
+    echo "${chart}: the reload value must enable the EPP watcher"
+    exit 1
+  fi
+  if [ "${reload_template}" != "${reload_weight_template}" ] ||
+     ! "${YQ}" -e "${reload_config_expr}"' | .schedulingProfiles[0].plugins[0].weight == 2' "${reload_weight}" >/dev/null; then
+    echo "${chart}: a profile edit must update the mounted config without changing the EPP pod template"
+    exit 1
+  fi
+  for changed_config in "${reload_static}" "${reload_name}"; do
+    changed_template=$(reload_pod_template "${changed_config}") || exit 1
+    if [ "${reload_template}" = "${changed_template}" ]; then
+      echo "${chart}: startup-only changes must roll EPP"
+      exit 1
+    fi
+  done
+  if ! "${YQ}" -e "${reload_config_expr}"' | .plugins[1].parameters.path == "/alternate-metrics"' "${reload_static}" >/dev/null ||
+     ! "${YQ}" -e "${reload_config_expr}"' | .schedulingProfiles[0].name == "renamed"' "${reload_name}" >/dev/null; then
+    echo "${chart}: startup-only changes must appear in the mounted config"
+    exit 1
+  fi
+
+  for override in config-file=/config/other.yaml config-text=inline watch-config-file=false; do
+    if "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "router.epp.flags.${override}" >/dev/null 2>&1; then
+      echo "${chart}: watchConfigFile must reject the conflicting EPP flag ${override}"
+      exit 1
+    fi
+  done
+
+  "${HELM}" template reload "${reload_chart}" --set router.modelServers.matchLabels.app=test-app \
+    --set router.epp.watchConfigFile=true > "${reload_base}" || exit 1
+  reload_template=$(reload_pod_template "${reload_base}") || exit 1
+  if ! grep -q -- '--watch-config-file=true' <<< "${reload_template}"; then
+    echo "${chart}: watchConfigFile must support the bundled config"
+    exit 1
+  fi
+  if "${HELM}" template reload "${reload_chart}" --set router.modelServers.matchLabels.app=test-app \
+    --set router.epp.watchConfigFile=true --set router.epp.pluginsConfigFile=raw.yaml \
+    --set-json 'router.epp.pluginsCustomConfig={"raw.yaml":"apiVersion: llm-d.ai/v1"}' >/dev/null 2>&1; then
+    echo "${chart}: watchConfigFile must reject a raw selected config"
+    exit 1
+  fi
+done

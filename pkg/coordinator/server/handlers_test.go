@@ -30,6 +30,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
@@ -38,9 +39,13 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -161,6 +166,46 @@ func TestHandleInference_Upstream4xxIsForwarded(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "render") {
 		t.Fatalf("client message should name the step: %q", rec.Body.String())
+	}
+}
+
+func TestHandleInference_Upstream4xxForwardsErrorMessage(t *testing.T) {
+	// The client gets the upstream's error message in the envelope of its own API.
+	const vllmBody = `{"error":{"message":"'tools.0.function.parameters' must be a JSON Schema object","type":"BadRequestError","param":null,"code":400}}`
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"chat completions", "/v1/chat/completions",
+			`{"error":{"message":"'tools.0.function.parameters' must be a JSON Schema object (request_id: req-1)","type":"invalid_request_error","code":400}}`},
+		{"messages", "/v1/messages",
+			`{"type":"error","error":{"type":"invalid_request_error","message":"'tools.0.function.parameters' must be a JSON Schema object (request_id: req-1)"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stepErr := fmt.Errorf("render: %w", &pipeline.UpstreamError{Step: "render", StatusCode: http.StatusBadRequest, Body: vllmBody})
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"m"}`))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+			rec := httptest.NewRecorder()
+			newTestServer(stepErr).handleInference(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
+			}
+			require.JSONEq(t, tc.want, rec.Body.String())
+		})
+	}
+}
+
+func TestHandleInference_Upstream5xxDoesNotForwardErrorMessage(t *testing.T) {
+	// A 5xx is a gateway fault, so its message stays in the log.
+	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError,
+		Body: `{"error":{"message":"CUDA error: an illegal memory access","type":"InternalServerError","code":500}}`})
+	rec := postInference(t, newTestServer(stepErr))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "CUDA") {
+		t.Fatalf("upstream 5xx message must not reach the client: %q", rec.Body.String())
 	}
 }
 
@@ -1444,6 +1489,102 @@ func TestHandleInference_ErrorPathRecordsResponseBytes(t *testing.T) {
 	}
 }
 
+// The first chunk is written 2s after the request arrives and the stream ends
+// 3s later, so the sums separate the first chunk from the end of the stream.
+func TestHandleInference_StreamedRequestRecordsTTFTAtFirstChunk(t *testing.T) {
+	step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+		time.Sleep(2 * time.Second)
+		_, _ = rc.ResponseWriter.Write([]byte("data: first\n\n"))
+		time.Sleep(3 * time.Second)
+		_, _ = rc.ResponseWriter.Write([]byte("data: [DONE]\n\n"))
+		return nil
+	}}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		reg := newMetricsRegistry(t)
+		req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m","stream":true}`))
+		srv.handleInference(httptest.NewRecorder(), req)
+
+		labels := map[string]string{"model_name": "m"}
+		require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_ttft_seconds", labels))
+		require.InDelta(t, 2.0, histogramSum(t, reg, "llm_d_coordinator_request_ttft_seconds", labels), 1e-9)
+		require.InDelta(t, 5.0, histogramSum(t, reg, "llm_d_coordinator_request_duration_seconds", labels), 1e-9)
+	})
+}
+
+func TestHandleInference_RecordsNoTTFT(t *testing.T) {
+	tests := []struct {
+		name         string
+		requestBody  string
+		status       int
+		responseBody string
+	}{
+		{name: "non_streamed_request", requestBody: `{"model":"m"}`, status: http.StatusOK, responseBody: `{"choices":[]}`},
+		{name: "streamed_request_answered_with_an_error", requestBody: `{"model":"m","stream":true}`, status: http.StatusServiceUnavailable, responseBody: `{"error":{}}`},
+		{name: "streamed_request_without_body_bytes", requestBody: `{"model":"m","stream":true}`, status: http.StatusOK, responseBody: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+				rc.ResponseWriter.WriteHeader(tc.status)
+				_, _ = rc.ResponseWriter.Write([]byte(tc.responseBody))
+				return nil
+			}}
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(tc.requestBody))
+			rec := httptest.NewRecorder()
+			srv.handleInference(rec, req)
+			require.Equal(t, tc.status, rec.Code)
+
+			metricstest.RequireHistogramAbsent(t, reg, "llm_d_coordinator_request_ttft_seconds", nil)
+		})
+	}
+}
+
+// SglangService/Generate streams its response on the wire whatever the request
+// asks, so its TTFT follows the request's stream field.
+func TestServeGRPC_RecordsTTFTForClientStreams(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		request    proto.Message
+		wantSeries int
+	}{
+		{name: "vllm_generate_stream", path: vllmpb.Inference_GenerateStream_FullMethodName,
+			request: &vllmpb.GenerateRequest{}, wantSeries: 1},
+		{name: "vllm_generate", path: vllmpb.Inference_Generate_FullMethodName,
+			request: &vllmpb.GenerateRequest{}},
+		{name: "sglang_generate_with_stream", path: sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{Stream: proto.Bool(true)}, wantSeries: 1},
+		{name: "sglang_generate_without_stream", path: sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{Stream: proto.Bool(false)}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+				_, _ = rc.ResponseWriter.Write([]byte{0, 0, 0, 0, 0})
+				return nil
+			}}
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+			require.NoError(t, err)
+			body, err := grpcframe.MarshalProto(tc.request)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(body))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			srv.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			require.Equal(t, tc.wantSeries, seriesCount(t, reg, "llm_d_coordinator_request_ttft_seconds"))
+		})
+	}
+}
+
 func TestInferenceRoute(t *testing.T) {
 	require.Equal(t, coordmetrics.RouteChatCompletions, inferenceRoute(reqcommon.PathChatCompletions))
 	require.Equal(t, coordmetrics.RouteCompletions, inferenceRoute(reqcommon.PathCompletions))
@@ -1451,4 +1592,18 @@ func TestInferenceRoute(t *testing.T) {
 	require.Equal(t, coordmetrics.RouteMessages, inferenceRoute(reqcommon.PathMessages))
 	require.Equal(t, coordmetrics.RouteGenerate, inferenceRoute(reqcommon.PathVLLMGenerate))
 	require.Equal(t, coordmetrics.RouteUnknown, inferenceRoute("/other"))
+}
+
+func TestClassifyGRPCPipelineError_Upstream4xxMessage(t *testing.T) {
+	const vllmBody = `{"error":{"message":"prompt is too long","type":"BadRequestError","code":400}}`
+	code, msg := classifyGRPCPipelineError(
+		&pipeline.UpstreamError{Step: "render", StatusCode: http.StatusBadRequest, Body: vllmBody}, "req-1")
+	if code != codes.InvalidArgument || msg != "prompt is too long (request_id: req-1)" {
+		t.Fatalf("got (%v, %q), want (InvalidArgument, %q)", code, msg, "prompt is too long (request_id: req-1)")
+	}
+	code, msg = classifyGRPCPipelineError(
+		&pipeline.UpstreamError{Step: "render", StatusCode: http.StatusBadRequest, Body: "plain"}, "req-1")
+	if code != codes.InvalidArgument || msg != "render rejected the request: HTTP 400 (request_id: req-1)" {
+		t.Fatalf("plain body: got (%v, %q)", code, msg)
+	}
 }
