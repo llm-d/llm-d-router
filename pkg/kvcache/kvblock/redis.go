@@ -160,6 +160,9 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 		var filteredPods []PodEntry
 		for _, p := range pods {
+			if strings.Contains(p, legacySpeculativeField) {
+				continue
+			}
 			pod, ok := decodeRedisPodField(p)
 			if !ok {
 				continue
@@ -326,6 +329,13 @@ func encodeRedisPodField(entry PodEntry) (string, error) {
 	}
 	return string(value), nil
 }
+
+// legacySpeculativeField marks the speculative rows that versions up to
+// v1.0.0 wrote and evicted on an in-process lease. A replica that stopped
+// before the lease expired left them in Redis with nothing to remove them.
+// The match is on the raw bytes so it holds without a Speculative field in
+// PodEntry, where such a row would decode as confirmed.
+const legacySpeculativeField = `"Speculative":true`
 
 func decodeRedisPodField(field string) (PodEntry, bool) {
 	var entry PodEntry

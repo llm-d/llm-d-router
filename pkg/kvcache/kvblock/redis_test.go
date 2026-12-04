@@ -321,3 +321,25 @@ func TestRedisLookup_PrefixEndIsQuietAtDefaultVerbosity(t *testing.T) {
 	require.Equal(t, map[BlockHash][]PodEntry{1: {pod}}, got)
 	require.Empty(t, logged)
 }
+
+// Versions up to v1.0.0 wrote speculative rows to Redis and evicted them when
+// an in-process lease expired, so a replica that stopped before the lease ran
+// out left them behind. Lookup skips them by their raw bytes, which keeps
+// working once PodEntry has no Speculative field to decode them into.
+func TestRedisLookup_SkipsSpeculativeRowsFromEarlierVersions(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	keys := []BlockHash{1, 2}
+	confirmed := PodEntry{PodIdentifier: "pod-b:8000", DeviceTier: "cpu"}
+	require.NoError(t, index.Add(t.Context(), nil, keys[:1], []PodEntry{confirmed}))
+	for _, key := range keys {
+		server.HSet(key.String(),
+			`{"PodIdentifier":"pod-a:8000","DeviceTier":"","Speculative":true,"HasGroup":false,"GroupIdx":0}`, "")
+	}
+
+	got, err := index.Lookup(t.Context(), keys, sets.New[string]())
+	require.NoError(t, err)
+	require.Equal(t, map[BlockHash][]PodEntry{1: {confirmed}}, got)
+}
