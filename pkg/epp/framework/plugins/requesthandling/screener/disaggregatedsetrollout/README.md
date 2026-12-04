@@ -132,8 +132,16 @@ remove incomplete revisions -> choose one covered revision
 ```
 
 When a strict revision header is already present, the plugin does not make a
-new weighted choice. It checks that the requested revision has all required
-roles and keeps only endpoints with that revision.
+new weighted choice. It keeps only endpoints with that revision. The header
+revision is not checked against this EPP's own distribution: in P/D the prefill
+EPP that chose it already checked its coverage, and the decode EPP's Pod watch
+can lag behind, for example while the revision's first prefill Pod turns Ready.
+The revision header is router-internal: only an EPP should set it, and it must
+not be accepted from clients. Nothing on the EPP request path strips a
+client-supplied header today, so drop `x-llm-d-disagg-revision` at the gateway in
+front of the first-stage EPP. A client-supplied value still only narrows the
+candidates to that revision's endpoints, so such a request fails closed or runs
+on that revision alone.
 
 Coordination is enabled by default and does not add a syncer round trip during
 normal operation. The plugin calls `GetOrSet` only while it observes Pods from
@@ -276,9 +284,9 @@ the profiles of a single EPP, on one revision.
 ## Revision Header
 
 The revision header is always strict. When a request supplies it, the Screener
-keeps only endpoints whose revision label has the requested value. With an
-active gating mode, that revision must also have a Ready Pod for every required
-role. No match fails closed.
+keeps only endpoints whose revision label has the requested value, in every
+gating mode. The required-role coverage check applies only to a revision the
+Screener chooses itself. No match fails closed.
 
 The Screener stamps the selected endpoint's revision into the same response
 header. Other label affinities, such as slice affinity, belong in a

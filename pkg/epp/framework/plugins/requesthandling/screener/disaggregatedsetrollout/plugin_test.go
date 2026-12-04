@@ -407,19 +407,46 @@ func TestPickWeightedRevision(t *testing.T) {
 	}
 }
 
-func TestScreenerPinnedUncoveredRevisionFailsClosed(t *testing.T) {
+func decodeEndpoint(name, revision string) fwksched.Endpoint {
+	return endpoint(name, map[string]string{testRevLabel: revision, testRoleLabel: "decode"})
+}
+
+// A decode EPP can receive a revision forwarded by prefill before its own Pod
+// watch has seen that revision's prefill Pod turn Ready. The header is
+// authoritative, so the revision's decode endpoints still serve the request.
+func TestScreenerForwardedRevisionNotYetCoveredLocally(t *testing.T) {
 	screener := newTestScreener(validConfig())
 	seedCounts(t, screener, map[string]map[string]int{
-		"v1": {"prefill": 3},
-		"v2": {"prefill": 1, "decode": 1},
+		"v1": {"prefill": 1, "decode": 1},
+		"v2": {"decode": 1},
 	})
-	candidates := []fwksched.Endpoint{
-		endpoint("v1-p", revLabels("v1")),
-		endpoint("v2-p", revLabels("v2")),
+	candidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1"), decodeEndpoint("v2-d", "v2")}
+
+	request := &fwksched.InferenceRequest{Headers: map[string]string{"x-llm-d-disagg-revision": "v2"}}
+	got := screenCandidates(t, screener, request, candidates)
+	if len(got) != 1 || got[0].GetMetadata().Name != "v2-d" {
+		t.Fatalf("forwarded revision v2 must keep its decode endpoint, got %v", got)
 	}
-	request := &fwksched.InferenceRequest{Headers: map[string]string{"x-llm-d-disagg-revision": "v1"}}
+
+	// Without the header the Screener draws the revision itself, and the
+	// uncovered revision stays gated. Only v1 holds a share, so the draw is
+	// deterministic and one call covers it.
+	got = screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, candidates)
+	if len(got) != 1 || got[0].GetMetadata().Name != "v1-d" {
+		t.Fatalf("a drawn revision must be covered, got %v", got)
+	}
+}
+
+func TestScreenerForwardedRevisionWithoutCandidatesFailsClosed(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{
+		"v1": {"prefill": 1, "decode": 1},
+		"v2": {"prefill": 1},
+	})
+	candidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}
+	request := &fwksched.InferenceRequest{Headers: map[string]string{"x-llm-d-disagg-revision": "v2"}}
 	if got := screenCandidates(t, screener, request, candidates); len(got) != 0 {
-		t.Fatalf("uncovered pinned revision must fail closed, got %v", got)
+		t.Fatalf("a forwarded revision with no candidate endpoint must fail closed, got %v", got)
 	}
 }
 
