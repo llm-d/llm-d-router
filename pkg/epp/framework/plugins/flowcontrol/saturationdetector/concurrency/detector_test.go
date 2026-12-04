@@ -135,6 +135,21 @@ func TestConcurrencyDetectorFactory(t *testing.T) {
 			configJSON: []byte(`{"headroom": 2.0}`),
 			wantError:  false,
 		},
+		{
+			name:       "valid dynamic budget",
+			configJSON: []byte(`{"dynamicBudget": true, "budgetOversubscription": 1.2, "expectedReplicas": 2}`),
+			wantError:  false,
+		},
+		{
+			name:       "invalid budget oversubscription",
+			configJSON: []byte(`{"budgetOversubscription": 0}`),
+			wantError:  true,
+		},
+		{
+			name:       "invalid expected replicas",
+			configJSON: []byte(`{"expectedReplicas": -1}`),
+			wantError:  true,
+		},
 	}
 
 	for _, tc := range tests {
