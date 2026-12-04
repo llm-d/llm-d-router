@@ -121,7 +121,7 @@ func TestStartStop(t *testing.T) {
 
 	cfg := testConfig(srv.URL, srv.URL)
 	cfg.UseNativeXGBoost = true
-	p, stop := newTestPredictor(t, cfg)
+	p := newTestPredictor(t, cfg)
 
 	require.NoError(t, p.Start(t.Context()))
 	assert.Equal(t, int32(1), statusHits.Load())
@@ -140,7 +140,8 @@ func TestStartStop(t *testing.T) {
 	mu.Unlock()
 	assert.Equal(t, int32(0), ttftTreesHits.Load())
 
-	stop(t.Context())
+	p.Stop(t.Context())
+	p.Stop(t.Context()) // idempotent: second Stop must not panic or re-flush
 
 	mu.Lock()
 	require.Len(t, flushedBatches, 1)
@@ -175,9 +176,9 @@ func TestStop_EmptyBufferSkipsFlush(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	p, stop := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+	p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 	require.NoError(t, p.Start(t.Context()))
-	stop(t.Context())
+	p.Stop(t.Context())
 
 	assert.Equal(t, int32(0), trainingPosts.Load())
 }
@@ -201,12 +202,12 @@ func TestStart_ServerUnavailable(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	p, stop := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+	p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 	require.NoError(t, p.Start(t.Context()))
 	assert.Empty(t, p.GetCurrentModelType())
 	assert.False(t, p.IsReady())
 
-	stop(t.Context())
+	p.Stop(t.Context())
 }
 
 func TestBackgroundLoop(t *testing.T) {
@@ -254,7 +255,7 @@ func TestBackgroundLoop(t *testing.T) {
 	cfg := testConfig(srv.URL, srv.URL)
 	cfg.FlushInterval = 15 * time.Millisecond
 	cfg.MetricsRefreshInterval = 15 * time.Millisecond
-	p, stop := newTestPredictor(t, cfg)
+	p := newTestPredictor(t, cfg)
 
 	want := []TrainingEntry{trainingEntry(30, 0), trainingEntry(0, 6)}
 	require.NoError(t, p.AddTrainingDataBulk(want))
@@ -270,7 +271,7 @@ func TestBackgroundLoop(t *testing.T) {
 		assert.True(c, p.IsReady())
 	}, 5*time.Second, 10*time.Millisecond)
 
-	stop(t.Context())
+	p.Stop(t.Context())
 }
 
 func TestTrainingFlush_StratifiedSampling(t *testing.T) {
@@ -303,7 +304,7 @@ func TestTrainingFlush_StratifiedSampling(t *testing.T) {
 
 	cfg := testConfig(srv.URL, srv.URL)
 	cfg.MaxSampleSize = 10
-	p, stop := newTestPredictor(t, cfg)
+	p := newTestPredictor(t, cfg)
 
 	entries := make([]TrainingEntry, 0, 30)
 	for range 15 {
@@ -317,7 +318,7 @@ func TestTrainingFlush_StratifiedSampling(t *testing.T) {
 	}
 	require.NoError(t, p.AddTrainingDataBulk(entries))
 
-	stop(t.Context())
+	p.Stop(t.Context())
 
 	assert.Equal(t, int32(1), posts.Load())
 
@@ -375,7 +376,7 @@ func TestPredict_HTTPModels(t *testing.T) {
 			srv := httptest.NewServer(mux)
 			t.Cleanup(srv.Close)
 
-			p, _ := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+			p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 			require.NoError(t, p.Start(t.Context()))
 			assert.True(t, p.IsReady())
 			if modelType == gbmModelType {
@@ -430,7 +431,7 @@ func TestPredict_Errors(t *testing.T) {
 			srv := httptest.NewServer(mux)
 			t.Cleanup(srv.Close)
 
-			p, _ := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+			p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 			require.NoError(t, p.Start(t.Context()))
 
 			_, err := p.Predict(t.Context(), reqOf(100, 10))
@@ -467,7 +468,7 @@ func TestPredict_BayesianRidge(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	p, _ := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+	p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 	require.NoError(t, p.Start(t.Context()))
 
 	coeffs, err := p.GetModelCoefficients(t.Context())
@@ -526,7 +527,7 @@ func TestPredictBulk_PartialFailures(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	p, _ := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+	p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 	resp, err := p.PredictBulk(t.Context(), []PredictionRequest{reqOf(100, 10), reqOf(200, 20), reqOf(300, 30)})
 	require.NoError(t, err)
 	require.Len(t, resp.Predictions, 2)
@@ -577,7 +578,7 @@ func TestPredictBulk_Errors(t *testing.T) {
 			srv := httptest.NewServer(mux)
 			t.Cleanup(srv.Close)
 
-			p, _ := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+			p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 			_, err := p.PredictBulk(t.Context(), []PredictionRequest{reqOf(100, 10)})
 			require.Error(t, err)
 			if tt.wantSyntaxErr {
@@ -596,7 +597,7 @@ func TestPredictionURLs_Fallback(t *testing.T) {
 		hits.Add(1)
 	}))
 
-	p, _ := newTestPredictor(t, testConfig(srv.URL))
+	p := newTestPredictor(t, testConfig(srv.URL))
 	resp, err := p.PredictBulkStrict(t.Context(), []PredictionRequest{reqOf(64, 8)})
 	require.NoError(t, err)
 	require.Len(t, resp.Predictions, 1)
@@ -610,7 +611,7 @@ func TestPredictionURLs_LoadBalancing(t *testing.T) {
 	srvA := newBulkStrictServer(t, echoBulkStrict(0, func(_ []PredictionRequest) { hitsA.Add(1) }))
 	srvB := newBulkStrictServer(t, echoBulkStrict(0, func(_ []PredictionRequest) { hitsB.Add(1) }))
 
-	p, _ := newTestPredictor(t, testConfig(srvA.URL, srvA.URL, srvB.URL))
+	p := newTestPredictor(t, testConfig(srvA.URL, srvA.URL, srvB.URL))
 	const totalCalls = 40
 	for range totalCalls {
 		resp, err := p.PredictBulkStrict(t.Context(), []PredictionRequest{reqOf(64, 8)})

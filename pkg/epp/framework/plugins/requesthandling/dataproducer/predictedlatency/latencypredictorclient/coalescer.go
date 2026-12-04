@@ -65,13 +65,17 @@ func (p *Predictor) coalesceDispatcher(stopCtx context.Context) {
 	var timerCh <-chan time.Time
 	var timer *time.Timer
 
+	rejectBatch := func(batch []*batchSubmission) {
+		for _, sub := range batch {
+			sub.resultCh <- batchResult{err: errPredictorShuttingDown}
+		}
+	}
+
 	rejectPending := func() {
 		if timer != nil {
 			timer.Stop()
 		}
-		for _, sub := range pending {
-			sub.resultCh <- batchResult{err: errPredictorShuttingDown}
-		}
+		rejectBatch(pending)
 		for {
 			select {
 			case sub := <-p.coalesceCh:
@@ -98,27 +102,15 @@ func (p *Predictor) coalesceDispatcher(stopCtx context.Context) {
 		go func() {
 			defer p.wg.Done()
 			select {
-			case <-p.done:
-				for _, sub := range batch {
-					sub.resultCh <- batchResult{err: errPredictorShuttingDown}
-				}
-				return
-			default:
-			}
-			select {
 			case <-p.dispatchSem:
 			case <-p.done:
-				for _, sub := range batch {
-					sub.resultCh <- batchResult{err: errPredictorShuttingDown}
-				}
+				rejectBatch(batch)
 				return
 			}
 			defer func() { p.dispatchSem <- struct{}{} }()
 			select {
 			case <-p.done:
-				for _, sub := range batch {
-					sub.resultCh <- batchResult{err: errPredictorShuttingDown}
-				}
+				rejectBatch(batch)
 				return
 			default:
 			}

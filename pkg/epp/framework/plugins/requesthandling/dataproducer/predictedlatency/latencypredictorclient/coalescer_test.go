@@ -47,16 +47,11 @@ func testConfig(trainingURL string, predictionURLs ...string) *Config {
 	}
 }
 
-// stop is idempotent so tests can call it directly and still clean up on failure.
-func newTestPredictor(t *testing.T, cfg *Config) (*Predictor, func(context.Context)) {
+func newTestPredictor(t *testing.T, cfg *Config) *Predictor {
 	t.Helper()
 	p := New(cfg, logr.Discard())
-	var once sync.Once
-	stop := func(ctx context.Context) {
-		once.Do(func() { p.Stop(ctx) })
-	}
-	t.Cleanup(func() { stop(context.Background()) })
-	return p, stop
+	t.Cleanup(func() { p.Stop(context.Background()) })
+	return p
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -64,15 +59,11 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // newBubblePredictor swaps in an in-memory RoundTripper for synctest bubbles
-// where real sockets cannot be used. Callers must defer stop before returning.
-func newBubblePredictor(cfg *Config, rt http.RoundTripper) (*Predictor, func(context.Context)) {
+// where real sockets cannot be used. Callers must defer p.Stop before returning.
+func newBubblePredictor(cfg *Config, rt http.RoundTripper) *Predictor {
 	p := New(cfg, logr.Discard())
 	p.httpClient.Transport = rt
-	var once sync.Once
-	stop := func(ctx context.Context) {
-		once.Do(func() { p.Stop(ctx) })
-	}
-	return p, stop
+	return p
 }
 
 func jsonResponse(status int, v any) *http.Response {
@@ -183,7 +174,7 @@ func TestPredictBulkStrict_Direct(t *testing.T) {
 		mu.Unlock()
 	}))
 
-	p, _ := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+	p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 	reqs := []PredictionRequest{reqOf(128, 16), reqOf(512, 64), reqOf(1024, 32)}
 
 	resp, err := p.PredictBulkStrict(t.Context(), reqs)
@@ -250,7 +241,7 @@ func TestPredictBulkStrict_DirectErrors(t *testing.T) {
 				_, _ = w.Write([]byte(tt.body))
 			})
 
-			p, _ := newTestPredictor(t, testConfig(srv.URL, srv.URL))
+			p := newTestPredictor(t, testConfig(srv.URL, srv.URL))
 			_, err := p.PredictBulkStrict(t.Context(), []PredictionRequest{reqOf(100, 10), reqOf(200, 20)})
 			require.Error(t, err)
 			if tt.wantErrIs != nil {
@@ -275,7 +266,7 @@ func TestPredictBulkStrict_Validation(t *testing.T) {
 
 	cfg := testConfig(srv.URL, srv.URL)
 	cfg.MaxBulkSize = 2
-	p, _ := newTestPredictor(t, cfg)
+	p := newTestPredictor(t, cfg)
 
 	tests := []struct {
 		name string
@@ -312,7 +303,7 @@ func TestCoalescer_EarlyDispatchOnMaxRows(t *testing.T) {
 	cfg := testConfig(srv.URL, srv.URL)
 	cfg.CoalesceWindow = 10 * time.Second
 	cfg.MaxCoalescedRows = 5
-	p, _ := newTestPredictor(t, cfg)
+	p := newTestPredictor(t, cfg)
 
 	callerReqs := [][]PredictionRequest{
 		{reqOf(101, 11), reqOf(102, 12)},
@@ -360,13 +351,13 @@ func TestCoalescer_WindowExpiry(t *testing.T) {
 		)
 		cfg := testConfig("http://predictor.local", "http://predictor.local")
 		cfg.CoalesceWindow = 50 * time.Millisecond
-		p, stop := newBubblePredictor(cfg, echoRoundTrip(3.5, func(_ *http.Request, reqs []PredictionRequest) error {
+		p := newBubblePredictor(cfg, echoRoundTrip(3.5, func(_ *http.Request, reqs []PredictionRequest) error {
 			mu.Lock()
 			batchSizes = append(batchSizes, len(reqs))
 			mu.Unlock()
 			return nil
 		}))
-		defer stop(context.Background())
+		defer p.Stop(context.Background())
 
 		callerReqs := [][]PredictionRequest{
 			{reqOf(110, 1)},
@@ -376,10 +367,13 @@ func TestCoalescer_WindowExpiry(t *testing.T) {
 		resps := make([]*BulkPredictionResponse, len(callerReqs))
 		errs := make([]error, len(callerReqs))
 
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
 		var wg sync.WaitGroup
 		for i, batch := range callerReqs {
 			wg.Go(func() {
-				resps[i], errs[i] = p.PredictBulkStrict(t.Context(), batch)
+				resps[i], errs[i] = p.PredictBulkStrict(ctx, batch)
 			})
 		}
 
@@ -443,13 +437,16 @@ func TestCoalescer_ErrorFanOut(t *testing.T) {
 			cfg := testConfig(srv.URL, srv.URL)
 			cfg.CoalesceWindow = 10 * time.Second
 			cfg.MaxCoalescedRows = 4
-			p, _ := newTestPredictor(t, cfg)
+			p := newTestPredictor(t, cfg)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
 
 			errs := make([]error, 2)
 			var wg sync.WaitGroup
 			for i := range errs {
 				wg.Go(func() {
-					_, errs[i] = p.PredictBulkStrict(t.Context(), []PredictionRequest{
+					_, errs[i] = p.PredictBulkStrict(ctx, []PredictionRequest{
 						reqOf(100+i, 5),
 						reqOf(200+i, 6),
 					})
@@ -488,7 +485,7 @@ func TestCoalescer_ConcurrencyLimit(t *testing.T) {
 		cfg.MaxCoalescedRows = 1
 		cfg.MaxConcurrentDispatches = maxConcurrent
 
-		p, stop := newBubblePredictor(cfg, echoRoundTrip(0, func(r *http.Request, _ []PredictionRequest) error {
+		p := newBubblePredictor(cfg, echoRoundTrip(0, func(r *http.Request, _ []PredictionRequest) error {
 			cur := inFlight.Add(1)
 			for prev := maxInFlight.Load(); cur > prev; prev = maxInFlight.Load() {
 				if maxInFlight.CompareAndSwap(prev, cur) {
@@ -504,7 +501,7 @@ func TestCoalescer_ConcurrencyLimit(t *testing.T) {
 				return r.Context().Err()
 			}
 		}))
-		defer stop(context.Background())
+		defer p.Stop(context.Background())
 
 		errs := make([]error, totalCallers)
 		var wg sync.WaitGroup
@@ -541,7 +538,7 @@ func TestCoalescer_CallerCancelled(t *testing.T) {
 	cfg := testConfig(srv.URL, srv.URL)
 	cfg.CoalesceWindow = 10 * time.Second
 	cfg.MaxCoalescedRows = 10
-	p, _ := newTestPredictor(t, cfg)
+	p := newTestPredictor(t, cfg)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	defer cancel()
@@ -563,7 +560,7 @@ func TestCoalescer_AlreadyCancelledSkipsHTTP(t *testing.T) {
 	cfg := testConfig(srv.URL, srv.URL)
 	cfg.CoalesceWindow = time.Millisecond
 	cfg.MaxCoalescedRows = 1
-	p, _ := newTestPredictor(t, cfg)
+	p := newTestPredictor(t, cfg)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -587,13 +584,13 @@ func TestCoalescer_MixedCancelAndConsecutiveBatches(t *testing.T) {
 		cfg := testConfig("http://predictor.local", "http://predictor.local")
 		cfg.CoalesceWindow = 50 * time.Millisecond
 		cfg.MaxCoalescedRows = 2
-		p, stop := newBubblePredictor(cfg, echoRoundTrip(1.0, func(_ *http.Request, reqs []PredictionRequest) error {
+		p := newBubblePredictor(cfg, echoRoundTrip(1.0, func(_ *http.Request, reqs []PredictionRequest) error {
 			mu.Lock()
 			batchSizes = append(batchSizes, len(reqs))
 			mu.Unlock()
 			return nil
 		}))
-		defer stop(context.Background())
+		defer p.Stop(context.Background())
 
 		ctxA, cancelA := context.WithCancel(t.Context())
 		errA := make(chan error, 1)
@@ -647,9 +644,9 @@ func TestCoalescer_AfterStop(t *testing.T) {
 	cfg := testConfig(srv.URL, srv.URL)
 	cfg.CoalesceWindow = 10 * time.Second
 	cfg.MaxCoalescedRows = 10
-	p, stop := newTestPredictor(t, cfg)
+	p := newTestPredictor(t, cfg)
 
-	stop(t.Context())
+	p.Stop(t.Context())
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -670,11 +667,11 @@ func TestCoalescer_StopRejectsPending(t *testing.T) {
 		cfg := testConfig("http://predictor.local", "http://predictor.local")
 		cfg.CoalesceWindow = 10 * time.Second
 		cfg.MaxCoalescedRows = 10
-		p, stop := newBubblePredictor(cfg, echoRoundTrip(0, func(_ *http.Request, _ []PredictionRequest) error {
+		p := newBubblePredictor(cfg, echoRoundTrip(0, func(_ *http.Request, _ []PredictionRequest) error {
 			calls.Add(1)
 			return nil
 		}))
-		defer stop(context.Background())
+		defer p.Stop(context.Background())
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -683,7 +680,7 @@ func TestCoalescer_StopRejectsPending(t *testing.T) {
 		}()
 
 		synctest.Wait()
-		stop(t.Context())
+		p.Stop(t.Context())
 
 		require.ErrorIs(t, <-errCh, errPredictorShuttingDown)
 		assert.Equal(t, int32(0), calls.Load())
@@ -705,7 +702,7 @@ func TestCoalescer_StopUnblocksWaiter(t *testing.T) {
 		cfg.MaxCoalescedRows = 1
 		cfg.MaxConcurrentDispatches = 1
 
-		p, stop := newBubblePredictor(cfg, echoRoundTrip(0, func(r *http.Request, _ []PredictionRequest) error {
+		p := newBubblePredictor(cfg, echoRoundTrip(0, func(r *http.Request, _ []PredictionRequest) error {
 			calls.Add(1)
 			select {
 			case <-release:
@@ -714,7 +711,7 @@ func TestCoalescer_StopUnblocksWaiter(t *testing.T) {
 				return r.Context().Err()
 			}
 		}))
-		defer stop(context.Background())
+		defer p.Stop(context.Background())
 
 		firstErr := make(chan error, 1)
 		go func() {
@@ -736,7 +733,7 @@ func TestCoalescer_StopUnblocksWaiter(t *testing.T) {
 		synctest.Wait()
 
 		// Stop cancels the in-flight dispatch, rejects the waiter, and joins all goroutines.
-		stop(t.Context())
+		p.Stop(t.Context())
 
 		require.ErrorIs(t, <-secondErr, errPredictorShuttingDown)
 		require.ErrorIs(t, <-firstErr, errPredictorShuttingDown)
