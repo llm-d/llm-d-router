@@ -371,7 +371,7 @@ func TestVLLMGRPCPassthroughWithoutPrefillOrEncoder(t *testing.T) {
 		Model:     "llama",
 		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 10, 20}}},
 		Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 32, MinNewTokens: 8},
-		Kv:        &vllmpb.KVCacheParameters{CacheSalt: "salt-pass", KvTransferParams: passthroughKV},
+		Kv:        &vllmpb.KVCacheParameters{CacheSalt: "salt-pass", KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: passthroughKV}},
 		Media: []*vllmpb.MediaItem{
 			{
 				Modality: vllmpb.Modality_MODALITY_IMAGE,
@@ -672,9 +672,9 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 						IncludeStopStrings: true,
 					},
 					Kv: &vllmpb.KVCacheParameters{
-						BypassPrefixCache: true,
-						CacheSalt:         "salt-xyz",
-						KvTransferParams:  untrustedKV,
+						BypassPrefixCache:        true,
+						CacheSalt:                "salt-xyz",
+						KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: untrustedKV},
 					},
 					Priority: 5,
 					LoraName: "adapter-v1",
@@ -825,7 +825,7 @@ func TestVLLMGRPCP2PSourcePullAndSSRFStripping(t *testing.T) {
 	_, err = client.Generate(ctxAllowed, &vllmpb.GenerateRequest{
 		Model:  "m",
 		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
-		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s1", KvTransferParams: validSourceKV},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s1", KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: validSourceKV}},
 		Media:  media,
 	})
 	require.NoError(t, err)
@@ -846,7 +846,7 @@ func TestVLLMGRPCP2PSourcePullAndSSRFStripping(t *testing.T) {
 	_, err = client.Generate(ctxDenied, &vllmpb.GenerateRequest{
 		Model:  "m",
 		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
-		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s2", KvTransferParams: deniedSourceKV},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s2", KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: deniedSourceKV}},
 		Media:  media,
 	})
 	require.NoError(t, err)
@@ -878,7 +878,7 @@ func TestVLLMGRPCP2PSourcePullAndSSRFStripping(t *testing.T) {
 	_, err = client.Generate(ctxDPAllowed, &vllmpb.GenerateRequest{
 		Model:  "m",
 		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
-		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s3", KvTransferParams: validSourceKV},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s3", KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: validSourceKV}},
 		Media:  media,
 	})
 	require.NoError(t, err)
@@ -891,7 +891,7 @@ func TestVLLMGRPCP2PSourcePullAndSSRFStripping(t *testing.T) {
 	_, err = client.Generate(ctxDPDenied, &vllmpb.GenerateRequest{
 		Model:  "m",
 		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
-		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s4", KvTransferParams: deniedSourceKV},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s4", KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: deniedSourceKV}},
 		Media:  media,
 	})
 	require.NoError(t, err)
