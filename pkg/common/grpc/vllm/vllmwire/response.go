@@ -17,6 +17,8 @@ limitations under the License.
 package vllmwire
 
 import (
+	"fmt"
+
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
@@ -40,10 +42,14 @@ type ResponseInfo struct {
 	HasCachedTokens bool
 	NumCachedTokens uint32
 
-	hasKVTransferParams bool
-	kvTransferRaw       []byte
-	hasECTransferParams bool
-	ecTransferRaw       []byte
+	hasKVTransferParams     bool
+	kvTransferRaw           []byte
+	hasKVTransferParamsJSON bool
+	kvTransferJSON          []byte
+	hasECTransferParams     bool
+	ecTransferRaw           []byte
+	hasECTransferParamsJSON bool
+	ecTransferJSON          []byte
 
 	outputsCount    int
 	finishInfoCount int
@@ -51,18 +57,34 @@ type ResponseInfo struct {
 	ecCopied        bool
 }
 
-// KVTransferParams decodes finish_info.kv_transfer_params. It returns nil
-// when the frame carries none.
+// KVTransferParams decodes finish_info.kv_transfer_params_json when present,
+// falling back to finish_info.kv_transfer_params. It returns nil when the
+// frame carries neither.
 func (info *ResponseInfo) KVTransferParams() (map[string]any, error) {
+	if info.hasKVTransferParamsJSON {
+		m, err := decodeJSONObject(info.kvTransferJSON)
+		if err != nil {
+			return nil, fmt.Errorf("vllmwire: finish_info kv_transfer_params_json: %w", err)
+		}
+		return m, nil
+	}
 	if !info.hasKVTransferParams {
 		return nil, nil //nolint:nilnil // a nil map reports absence without an allocation
 	}
 	return protoscan.DecodeStruct(info.kvTransferRaw)
 }
 
-// ECTransferParams decodes finish_info.ec_transfer_params. It returns nil
-// when the frame carries none.
+// ECTransferParams decodes finish_info.ec_transfer_params_json when present,
+// falling back to finish_info.ec_transfer_params. It returns nil when the
+// frame carries neither.
 func (info *ResponseInfo) ECTransferParams() (map[string]any, error) {
+	if info.hasECTransferParamsJSON {
+		m, err := decodeJSONObject(info.ecTransferJSON)
+		if err != nil {
+			return nil, fmt.Errorf("vllmwire: finish_info ec_transfer_params_json: %w", err)
+		}
+		return m, nil
+	}
 	if !info.hasECTransferParams {
 		return nil, nil //nolint:nilnil // a nil map reports absence without an allocation
 	}
@@ -144,12 +166,24 @@ func scanFinishInfo(b []byte, info *ResponseInfo) error {
 			}
 			info.kvTransferRaw = mergeRaw(info.kvTransferRaw, value, info.hasKVTransferParams, &info.kvCopied)
 			info.hasKVTransferParams = true
+		case finishKVTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			info.kvTransferJSON = value
+			info.hasKVTransferParamsJSON = true
 		case finishECTransferParams:
 			if wt != protowire.BytesType {
 				return ErrMalformed
 			}
 			info.ecTransferRaw = mergeRaw(info.ecTransferRaw, value, info.hasECTransferParams, &info.ecCopied)
 			info.hasECTransferParams = true
+		case finishECTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			info.ecTransferJSON = value
+			info.hasECTransferParamsJSON = true
 		}
 		return nil
 	})
