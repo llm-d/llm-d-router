@@ -36,7 +36,7 @@ Also:
 - Give the hub the clusters' objectives with `--objectives-file`; otherwise every request is priority 0.
 - With active-active replicas, set `dataLayer.crossReplica` so the replicas share the moved table. Each replica
   publishes, per cluster, its entries for that cluster with their last use, and copies newer entries from the
-  others once a second. The newest entry for a conversation wins, and a moved conversation that goes back home
+  others, off the request path with the `redis` syncer, else at most once a second on it. The newest entry for a conversation wins, and a moved conversation that goes back home
   keeps an entry that outranks the move. Without a syncer the table is per replica, and a spilled conversation
   can return home on another replica (measured: 30-60% of spilled sessions); then run one replica, or
   active-passive (chart `router.proxy.mode: service` with `router.proxy.priorityRouting.enabled: true`; measured: 0%).
