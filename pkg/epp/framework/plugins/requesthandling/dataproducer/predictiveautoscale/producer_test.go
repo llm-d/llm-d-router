@@ -432,6 +432,65 @@ func TestColdReplicaWarmupDiscount(t *testing.T) {
 	require.Equal(t, coldReqAll-1, warmSnap.Roles["colocated"].RequiredReplicas["all"])
 }
 
+func TestAIMDEtaControlLoop(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PoolName = "aimd-test-pool"
+	cfg.EnableAIMDEta = true
+	cfg.InitialEta = 0.80
+	cfg.MinEta = 0.50
+	cfg.MaxEta = 0.95
+	cfg.TargetTTFTSeconds = 1.0
+	cfg.PersistenceDuration = "0s"
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeDLEndpoint("vllm-0", bylabel.RoleDecode, 2, 5, 0.4)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+
+	// Trigger arrivals (>0.05 req/s) + waiting queue > 1 -> AIMD lowers eta multiplicatively.
+	for i := 0; i < 4; i++ {
+		require.NoError(t, p.Produce(t.Context(), makeRequest(fmt.Sprintf("aimd-%d", i), 256), nil))
+	}
+	snap := p.Evaluate(*now)
+	require.Less(t, snap.Roles["colocated"].Eta, 0.80)
+	require.GreaterOrEqual(t, snap.Roles["colocated"].Eta, cfg.MinEta)
+}
+
+func TestOnlinePrefillCalibration(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.OnlinePrefillCalibration = true
+	cfg.PeakPrefillThroughput = 10000.0
+	cfg.PrefillBaseSeconds = 0.01
+	cfg.PersistenceDuration = "0s"
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeEndpoint("vllm-0", 1, 0, 0.1)
+	sched := &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+	}
+
+	// Simulate low-load requests where 1000 uncached tokens take 0.06s (0.05s net -> 20,000 tok/s > 10,000 prior).
+	for i := 0; i < 10; i++ {
+		req := makeRequest(fmt.Sprintf("cal-%d", i), 1000)
+		require.NoError(t, p.Produce(t.Context(), req, []fwksched.Endpoint{ep}))
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+		*now = now.Add(60 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+		*now = now.Add(50 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseNatural,
+			Usage:            fwkrequest.Usage{CompletionTokens: 10},
+		}, ep.GetMetadata())
+	}
+
+	snap := p.Evaluate(*now)
+	// Initial prefill time at 10,000 tok/s for 1000 tok is 0.01 + 0.10 = 0.11s.
+	// Online EWMA calibration should pull effective V_P upward, reducing prefillTimeSeconds < 0.10s.
+	require.Less(t, snap.Roles["colocated"].PrefillTimeSeconds, 0.10)
+}
+
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
 	ctx := t.Context()
 
