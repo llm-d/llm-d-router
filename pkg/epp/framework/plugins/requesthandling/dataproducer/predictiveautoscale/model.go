@@ -40,6 +40,7 @@ type activeRequest struct {
 	dispatchedAt   time.Time
 	firstTokenAt   time.Time
 	endpointID     string
+	role           string
 	promptTokens   float64
 	uncachedTokens float64
 	streamedTokens int
@@ -47,6 +48,7 @@ type activeRequest struct {
 
 type endpointSnapshot struct {
 	id                 string
+	role               string // "colocated", "prefill", "decode"
 	runningReqs        int
 	waitingReqs        int
 	kvCacheUsage       float64
@@ -64,7 +66,7 @@ type persistenceState struct {
 	history     []targetSample
 }
 
-// RoleDecision summarizes one evaluation tick for a single role ("colocated").
+// RoleDecision summarizes one evaluation tick for a single role ("colocated", "prefill", or "decode").
 type RoleDecision struct {
 	Role                string             `json:"role"`
 	DemandRPS           map[string]float64 `json:"demandRps"`
@@ -81,6 +83,7 @@ type RoleDecision struct {
 	UncensoredOutTokens float64            `json:"uncensoredOutputTokens"`
 	OutputCV2           float64            `json:"outputCv2"`
 	ActiveEndpoints     int                `json:"activeEndpoints"`
+	AntiWindupActive    bool               `json:"antiWindupActive"`
 }
 
 // EvaluationSnapshot holds the full output of one evaluation tick across all active roles.
@@ -183,10 +186,16 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, acti
 	prefillWork := meanUncached + m.cfg.attentionQuadCoeff*(cachedTokens*meanUncached+0.5*meanUncached*meanUncached)
 	prefillTimeSec := m.cfg.prefillBaseSeconds + prefillWork/math.Max(m.cfg.peakPrefillThroughput, 1.0)
 
+	// Partition endpoints by role.
+	byRole := map[string][]endpointSnapshot{}
+	for _, ep := range endpoints {
+		byRole[ep.role] = append(byRole[ep.role], ep)
+	}
+
 	// Determine KV token budget B_kv from scraped vLLM endpoints if reported, else configured prior.
 	kvBudget := m.cfg.kvCacheTokenBudget
 	for _, ep := range endpoints {
-		if ep.kvTokenBudget > 0 {
+		if (ep.role == "decode" || ep.role == "colocated") && ep.kvTokenBudget > 0 {
 			kvBudget = ep.kvTokenBudget
 			break
 		}
@@ -236,14 +245,75 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, acti
 		}
 	}
 
-	capRPS := nEff / math.Max(nEff*prefillTimeSec+decodeResidency, 1e-4)
-	wall := decodeWall
-	if nEff*prefillTimeSec > decodeResidency {
-		wall = "prefill"
+	snap := EvaluationSnapshot{
+		EvaluatedAt: now,
+		Roles:       map[string]RoleDecision{},
 	}
-	eta := m.cfg.initialEta
 
-	currentEffective := math.Max(float64(m.cfg.minReplicas), float64(len(endpoints)))
+	if m.cfg.mode == "colocated" {
+		colocEps := append([]endpointSnapshot{}, byRole["colocated"]...)
+		colocEps = append(colocEps, byRole["decode"]...)
+		capRPS := nEff / math.Max(nEff*prefillTimeSec+decodeResidency, 1e-4)
+		wall := decodeWall
+		if nEff*prefillTimeSec > decodeResidency {
+			wall = "prefill"
+		}
+		dec := m.buildRoleDecision(
+			now, "colocated", demandByScope, capRPS, wall, m.cfg.initialEta,
+			nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, colocEps,
+		)
+		snap.Roles["colocated"] = dec
+		return snap
+	}
+
+	// Disaggregated P/D mode: compute decode first, then prefill with optional anti-windup.
+	decEps := byRole["decode"]
+	prefEps := byRole["prefill"]
+
+	decCap := nEff / math.Max(decodeResidency, 1e-4)
+	decWall := decodeWall
+	if m.cfg.transferBandwidthRPS > 0 && m.cfg.transferBandwidthRPS < decCap {
+		decCap = m.cfg.transferBandwidthRPS
+		decWall = "transfer"
+	}
+	decDecision := m.buildRoleDecision(
+		now, "decode", demandByScope, decCap, decWall, m.cfg.initialEta,
+		nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, decEps,
+	)
+
+	prefCap := m.cfg.prefillFullness / math.Max(prefillTimeSec, 1e-4)
+	prefWall := "prefill"
+	if m.cfg.transferBandwidthRPS > 0 && m.cfg.transferBandwidthRPS < prefCap {
+		prefCap = m.cfg.transferBandwidthRPS
+		prefWall = "transfer"
+	}
+	prefDecision := m.buildRoleDecision(
+		now, "prefill", demandByScope, prefCap, prefWall, m.cfg.initialEta,
+		nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, prefEps,
+	)
+
+	if m.cfg.enablePrefillAntiWindup {
+		applyPrefillAntiWindup(m.cfg, &prefDecision, decDecision, decEps)
+	}
+
+	snap.Roles["decode"] = decDecision
+	snap.Roles["prefill"] = prefDecision
+	return snap
+}
+
+func (m *engineModel) buildRoleDecision(
+	now time.Time,
+	role string,
+	demandByScope map[string]float64,
+	capRPS float64,
+	wall string,
+	eta float64,
+	nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2 float64,
+	eps []endpointSnapshot,
+) RoleDecision {
+	activeCount := len(eps)
+	currentEffective := math.Max(float64(m.cfg.minReplicas), float64(activeCount))
+
 	rawReq := make(map[string]int, len(demandByScope))
 	filteredReq := make(map[string]int, len(demandByScope))
 	for scope, lambda := range demandByScope {
@@ -259,31 +329,68 @@ func (m *engineModel) evaluate(now time.Time, endpoints []endpointSnapshot, acti
 		}
 		raw = clampInt(raw, m.cfg.minReplicas, m.cfg.maxReplicas)
 		rawReq[scope] = raw
-		filteredReq[scope] = m.applyPersistenceFilter(now, "colocated:"+scope, raw, int(currentEffective))
+		filteredReq[scope] = m.applyPersistenceFilter(now, role+":"+scope, raw, int(currentEffective))
 	}
 
-	return EvaluationSnapshot{
-		EvaluatedAt: now,
-		Roles: map[string]RoleDecision{
-			"colocated": {
-				Role:                "colocated",
-				DemandRPS:           demandByScope,
-				CapacityRPS:         capRPS,
-				RawRequiredReplicas: rawReq,
-				RequiredReplicas:    filteredReq,
-				BindingWall:         wall,
-				Eta:                 eta,
-				EffConcurrency:      nEff,
-				PrefillTimeSeconds:  prefillTimeSec,
-				DecodeResidencySec:  decodeResidency,
-				MeanPromptTokens:    meanPrompt,
-				MeanUncachedTokens:  meanUncached,
-				UncensoredOutTokens: meanOut,
-				OutputCV2:           outCV2,
-				ActiveEndpoints:     len(endpoints),
-			},
-		},
+	return RoleDecision{
+		Role:                role,
+		DemandRPS:           demandByScope,
+		CapacityRPS:         capRPS,
+		RawRequiredReplicas: rawReq,
+		RequiredReplicas:    filteredReq,
+		BindingWall:         wall,
+		Eta:                 eta,
+		EffConcurrency:      nEff,
+		PrefillTimeSeconds:  prefillTimeSec,
+		DecodeResidencySec:  decodeResidency,
+		MeanPromptTokens:    meanPrompt,
+		MeanUncachedTokens:  meanUncached,
+		UncensoredOutTokens: meanOut,
+		OutputCV2:           outCV2,
+		ActiveEndpoints:     activeCount,
 	}
+}
+
+func applyPrefillAntiWindup(
+	cfg resolvedConfig,
+	pref *RoleDecision,
+	dec RoleDecision,
+	decEps []endpointSnapshot,
+) {
+	decReady := len(decEps)
+	if decReady < cfg.minReplicas {
+		decReady = cfg.minReplicas
+	}
+	var sumKV, sumWait float64
+	for _, ep := range decEps {
+		sumKV += ep.kvCacheUsage
+		sumWait += float64(ep.waitingReqs)
+	}
+	avgKV, avgWait := 0.0, 0.0
+	if len(decEps) > 0 {
+		avgKV = sumKV / float64(len(decEps))
+		avgWait = sumWait / float64(len(decEps))
+	}
+
+	decodeColdStarting := dec.RequiredReplicas["all"] > decReady
+	decodeBackpressured := avgKV >= cfg.decodeKVBackpressureThreshold || avgWait >= cfg.decodeQueueBackpressureThresh
+	if !decodeColdStarting && !decodeBackpressured {
+		return
+	}
+
+	// Cap prefill replicas to what currently ready decode replicas can drain (plus headroom).
+	decodeDrainRPS := float64(decReady) * dec.CapacityRPS * dec.Eta * cfg.antiWindupHeadroom
+	maxUsefulPrefill := int(math.Ceil(decodeDrainRPS / math.Max(pref.CapacityRPS*pref.Eta, 1e-6)))
+	maxUsefulPrefill = clampInt(maxUsefulPrefill, cfg.minReplicas, cfg.maxReplicas)
+
+	capped := false
+	for scope, req := range pref.RequiredReplicas {
+		if req > maxUsefulPrefill {
+			pref.RequiredReplicas[scope] = maxUsefulPrefill
+			capped = true
+		}
+	}
+	pref.AntiWindupActive = capped
 }
 
 // applyPersistenceFilter computes the trailing min_over_time(rawTarget, persistenceDuration)

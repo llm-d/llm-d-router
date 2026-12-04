@@ -62,8 +62,8 @@ func makeEndpoint(name string, running, waiting int, kvUsage float64) fwksched.E
 	return fwksched.NewEndpoint(meta, metrics, nil)
 }
 
-func makeDLEndpoint(name string, running int, kvUsage float64) fwkdl.Endpoint {
-	meta, metrics := makeEndpointParts(name, bylabel.RoleDecode, running, 0, kvUsage)
+func makeDLEndpoint(name, role string, running, waiting int, kvUsage float64) fwkdl.Endpoint {
+	meta, metrics := makeEndpointParts(name, role, running, waiting, kvUsage)
 	return fwkdl.NewEndpoint(meta, metrics)
 }
 
@@ -107,7 +107,7 @@ func TestColocatedWorkConservationAndThreeWall(t *testing.T) {
 	cfg.TPOTMemSlope = 0.0 // n_TPOT = (0.05-0.01)/0.002 = 20
 
 	p, now := newTestProducer(t, cfg)
-	ep := makeDLEndpoint("vllm-0", 0, 0.1)
+	ep := makeDLEndpoint("vllm-0", bylabel.RoleDecode, 0, 0, 0.1)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 
 	// Inject 10 req/s over 20s window (200 arrivals).
@@ -146,7 +146,7 @@ func TestPersistenceFilterMicroBurstVsSustainedSurge(t *testing.T) {
 	cfg.TPOTMemSlope = 0.0
 
 	p, now := newTestProducer(t, cfg)
-	ep := makeDLEndpoint("vllm-1", 0, 0.1)
+	ep := makeDLEndpoint("vllm-1", bylabel.RoleDecode, 0, 0, 0.1)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 
 	// 1) 45-second micro-burst at 10 req/s (needs 4 replicas raw, ends before 65s persistence).
@@ -295,7 +295,7 @@ func TestUncensoredReasoningShockDetectsBeforeCompletion(t *testing.T) {
 
 	p, now := newTestProducer(t, cfg)
 	ep := makeEndpoint("vllm-0", 10, 0, 0.3)
-	dlEP := makeDLEndpoint("vllm-0", 10, 0.3)
+	dlEP := makeDLEndpoint("vllm-0", bylabel.RoleDecode, 10, 0, 0.3)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
 
 	// Establish short-chat completed history (64 output tokens).
@@ -350,7 +350,7 @@ func TestUncensoredResidencyExcludesPreFirstTokenRequestsFromLiveOut(t *testing.
 
 	p, now := newTestProducer(t, cfg)
 	ep := makeEndpoint("vllm-wait-0", 10, 0, 0.3)
-	dlEP := makeDLEndpoint("vllm-wait-0", 10, 0.3)
+	dlEP := makeDLEndpoint("vllm-wait-0", bylabel.RoleDecode, 10, 0, 0.3)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
 
 	sched := &fwksched.SchedulingResult{
@@ -384,6 +384,43 @@ func TestUncensoredResidencyExcludesPreFirstTokenRequestsFromLiveOut(t *testing.
 	decodeSnap := p.Evaluate(*now)
 	require.GreaterOrEqual(t, decodeSnap.Roles["colocated"].UncensoredOutTokens, 700.0,
 		"decoding requests past first token should engage the Little's Law floor")
+}
+
+func TestPDDisaggPrefillAntiWindup(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Mode = "pd"
+	cfg.PersistenceDuration = "0s"
+	cfg.MinReplicas = 1
+	cfg.MaxReplicas = 8
+	cfg.InitialEta = 0.80
+	cfg.PeakPrefillThroughput = 5000.0
+	cfg.PrefillBaseSeconds = 0.01
+	cfg.DefaultPromptTokens = 1000.0 // E[t_pf] = 0.21s -> X_pf ~ 4.76 req/s
+	cfg.DefaultOutputTokens = 256.0  // E[t_dec] ~ 12.8s
+	cfg.MaxNumSeqs = 16              // X_dec ~ 1.25 req/s
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.02
+	cfg.TPOTStepSlope = 0.001
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	prefEP := makeDLEndpoint("pref-0", bylabel.RolePrefill, 2, 0, 0.1)
+	// Single ready decode pod saturated at 0.92 KV cache while demand requires 6 decode pods.
+	decEP := makeDLEndpoint("dec-0", bylabel.RoleDecode, 16, 8, 0.92)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: prefEP}))
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: decEP}))
+
+	// High demand: 10 req/s over 20s -> raw prefill wants ceil(10 / (0.8*4.76)) = 3, raw decode wants 8.
+	for i := 0; i < 200; i++ {
+		*now = now.Add(100 * time.Millisecond)
+		require.NoError(t, p.Produce(t.Context(), makeRequest(fmt.Sprintf("pd-%d", i), 1000), nil))
+	}
+
+	snap := p.Evaluate(*now)
+	require.Equal(t, 8, snap.Roles["decode"].RequiredReplicas["all"])
+	require.True(t, snap.Roles["prefill"].AntiWindupActive, "prefill anti-windup must activate while decode is backpressured/cold-starting")
+	require.Less(t, snap.Roles["prefill"].RequiredReplicas["all"], snap.Roles["prefill"].RawRequiredReplicas["all"], "prefill must be capped below raw target")
+	require.Equal(t, 1, snap.Roles["prefill"].RequiredReplicas["all"])
 }
 
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
@@ -438,6 +475,7 @@ func TestConfigValidationErrors(t *testing.T) {
 		name   string
 		mutate func(*Config)
 	}{
+		{name: "invalid_mode", mutate: func(c *Config) { c.Mode = "invalid" }},
 		{name: "zero_evaluation_interval", mutate: func(c *Config) { c.EvaluationInterval = "0s" }},
 		{name: "negative_persistence", mutate: func(c *Config) { c.PersistenceDuration = "-5s" }},
 		{name: "min_gt_max_replicas", mutate: func(c *Config) { c.MinReplicas = 5; c.MaxReplicas = 2 }},
@@ -460,7 +498,7 @@ func TestRequestAbandonedCountsEmptyRequestID(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.DemandWindow = "20s"
 	p, now := newTestProducer(t, cfg)
-	ep := makeDLEndpoint("vllm-0", 0, 0.1)
+	ep := makeDLEndpoint("vllm-0", "decode", 0, 0, 0.1)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 
 	for i := 0; i < 40; i++ {
@@ -474,7 +512,7 @@ func TestProduceReusesUncachedRequestTokensDataKey(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.DemandWindow = "20s"
 	p, now := newTestProducer(t, cfg)
-	ep := makeDLEndpoint("vllm-0", 0, 0.1)
+	ep := makeDLEndpoint("vllm-0", "decode", 0, 0, 0.1)
 	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
 
 	schedEp := fwksched.NewEndpoint(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes())

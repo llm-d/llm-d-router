@@ -25,6 +25,8 @@ import (
 type Config struct {
 	// PoolName labels exported metrics. Defaults to the plugin name when empty.
 	PoolName string `json:"poolName,omitempty"`
+	// Mode selects "colocated" (default) or "pd" (prefill/decode disaggregated).
+	Mode string `json:"mode,omitempty"`
 	// PrefixMatchInfoProducerName selects which prefix-cache producer's match info to read.
 	PrefixMatchInfoProducerName string `json:"prefixMatchInfoProducerName,omitempty"`
 
@@ -58,6 +60,8 @@ type Config struct {
 	PrefillBaseSeconds float64 `json:"prefillBaseSeconds,omitempty"`
 	// AttentionQuadCoeff is rho_attn in W_pf = u + rho_attn*(c*u + 0.5*u^2).
 	AttentionQuadCoeff float64 `json:"attentionQuadCoeff,omitempty"`
+	// PrefillFullness is batch packing gain in P/D prefill mode (default 1.0).
+	PrefillFullness float64 `json:"prefillFullness,omitempty"`
 
 	// Decode three-wall capacity parameters.
 	// MaxNumSeqs is the engine slot cap S_cfg.
@@ -73,6 +77,8 @@ type Config struct {
 	TPOTBaseSeconds float64 `json:"tpotBaseSeconds,omitempty"`
 	TPOTStepSlope   float64 `json:"tpotStepSlope,omitempty"`
 	TPOTMemSlope    float64 `json:"tpotMemSlope,omitempty"`
+	// TransferBandwidthRPS caps per-replica P/D KV handoff rate when > 0.
+	TransferBandwidthRPS float64 `json:"transferBandwidthRPS,omitempty"`
 
 	// Workload fallback priors used before enough requests complete.
 	DefaultPromptTokens float64 `json:"defaultPromptTokens,omitempty"`
@@ -81,94 +87,123 @@ type Config struct {
 
 	// UncensoredResidency enables active-stream right-censoring correction.
 	UncensoredResidency *bool `json:"uncensoredResidency,omitempty"`
+
+	// Prefill anti-windup in P/D mode.
+	EnablePrefillAntiWindup       *bool   `json:"enablePrefillAntiWindup,omitempty"`
+	DecodeKVBackpressureThreshold float64 `json:"decodeKVBackpressureThreshold,omitempty"`
+	DecodeQueueBackpressureThresh float64 `json:"decodeQueueBackpressureThreshold,omitempty"`
+	AntiWindupHeadroom            float64 `json:"antiWindupHeadroom,omitempty"`
 }
 
 // DefaultConfig holds conservative production defaults.
 func DefaultConfig() Config {
 	t := true
 	return Config{
-		EvaluationInterval:    "5s",
-		DemandWindow:          "20s",
-		WorkloadWindow:        "120s",
-		PersistenceDuration:   "65s",
-		MinReplicas:           1,
-		MaxReplicas:           16,
-		TargetTTFTSeconds:     2.0,
-		TargetTPOTSeconds:     0.08,
-		HeadroomRPS:           0.0,
-		InitialEta:            0.80,
-		PeakPrefillThroughput: 10000.0,
-		PrefillBaseSeconds:    0.015,
-		AttentionQuadCoeff:    0.0,
-		MaxNumSeqs:            64,
-		KVCacheTokenBudget:    65536.0,
-		KVReserveFraction:     0.10,
-		SystemPrefixTokens:    0.0,
-		TPOTBaseSeconds:       0.015,
-		TPOTStepSlope:         0.001,
-		TPOTMemSlope:          1e-6,
-		DefaultPromptTokens:   512.0,
-		DefaultOutputTokens:   128.0,
-		DefaultOutputCV2:      0.25,
-		UncensoredResidency:   &t,
+		Mode:                          "colocated",
+		EvaluationInterval:            "5s",
+		DemandWindow:                  "20s",
+		WorkloadWindow:                "120s",
+		PersistenceDuration:           "65s",
+		MinReplicas:                   1,
+		MaxReplicas:                   16,
+		TargetTTFTSeconds:             2.0,
+		TargetTPOTSeconds:             0.08,
+		HeadroomRPS:                   0.0,
+		InitialEta:                    0.80,
+		PeakPrefillThroughput:         10000.0,
+		PrefillBaseSeconds:            0.015,
+		AttentionQuadCoeff:            0.0,
+		PrefillFullness:               1.0,
+		MaxNumSeqs:                    64,
+		KVCacheTokenBudget:            65536.0,
+		KVReserveFraction:             0.10,
+		SystemPrefixTokens:            0.0,
+		TPOTBaseSeconds:               0.015,
+		TPOTStepSlope:                 0.001,
+		TPOTMemSlope:                  1e-6,
+		TransferBandwidthRPS:          0.0,
+		DefaultPromptTokens:           512.0,
+		DefaultOutputTokens:           128.0,
+		DefaultOutputCV2:              0.25,
+		UncensoredResidency:           &t,
+		EnablePrefillAntiWindup:       &t,
+		DecodeKVBackpressureThreshold: 0.85,
+		DecodeQueueBackpressureThresh: 4.0,
+		AntiWindupHeadroom:            1.15,
 	}
 }
 
 type resolvedConfig struct {
-	poolName                    string
-	prefixMatchInfoProducerName string
-	evaluationInterval          time.Duration
-	demandWindow                time.Duration
-	workloadWindow              time.Duration
-	persistenceDuration         time.Duration
-	minReplicas                 int
-	maxReplicas                 int
-	targetTTFTSeconds           float64
-	targetTPOTSeconds           float64
-	headroomRPS                 float64
-	initialEta                  float64
-	peakPrefillThroughput       float64
-	prefillBaseSeconds          float64
-	attentionQuadCoeff          float64
-	maxNumSeqs                  int
-	kvCacheTokenBudget          float64
-	kvReserveFraction           float64
-	systemPrefixTokens          float64
-	tpotBaseSeconds             float64
-	tpotStepSlope               float64
-	tpotMemSlope                float64
-	defaultPromptTokens         float64
-	defaultOutputTokens         float64
-	defaultOutputCV2            float64
-	uncensoredResidency         bool
+	poolName                      string
+	mode                          string
+	prefixMatchInfoProducerName   string
+	evaluationInterval            time.Duration
+	demandWindow                  time.Duration
+	workloadWindow                time.Duration
+	persistenceDuration           time.Duration
+	minReplicas                   int
+	maxReplicas                   int
+	targetTTFTSeconds             float64
+	targetTPOTSeconds             float64
+	headroomRPS                   float64
+	initialEta                    float64
+	peakPrefillThroughput         float64
+	prefillBaseSeconds            float64
+	attentionQuadCoeff            float64
+	prefillFullness               float64
+	maxNumSeqs                    int
+	kvCacheTokenBudget            float64
+	kvReserveFraction             float64
+	systemPrefixTokens            float64
+	tpotBaseSeconds               float64
+	tpotStepSlope                 float64
+	tpotMemSlope                  float64
+	transferBandwidthRPS          float64
+	defaultPromptTokens           float64
+	defaultOutputTokens           float64
+	defaultOutputCV2              float64
+	uncensoredResidency           bool
+	enablePrefillAntiWindup       bool
+	decodeKVBackpressureThreshold float64
+	decodeQueueBackpressureThresh float64
+	antiWindupHeadroom            float64
 }
 
 func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 	out := resolvedConfig{
-		poolName:                    c.PoolName,
-		prefixMatchInfoProducerName: c.PrefixMatchInfoProducerName,
-		minReplicas:                 c.MinReplicas,
-		maxReplicas:                 c.MaxReplicas,
-		targetTTFTSeconds:           c.TargetTTFTSeconds,
-		targetTPOTSeconds:           c.TargetTPOTSeconds,
-		headroomRPS:                 c.HeadroomRPS,
-		initialEta:                  c.InitialEta,
-		peakPrefillThroughput:       c.PeakPrefillThroughput,
-		prefillBaseSeconds:          c.PrefillBaseSeconds,
-		attentionQuadCoeff:          c.AttentionQuadCoeff,
-		maxNumSeqs:                  c.MaxNumSeqs,
-		kvCacheTokenBudget:          c.KVCacheTokenBudget,
-		kvReserveFraction:           c.KVReserveFraction,
-		systemPrefixTokens:          c.SystemPrefixTokens,
-		tpotBaseSeconds:             c.TPOTBaseSeconds,
-		tpotStepSlope:               c.TPOTStepSlope,
-		tpotMemSlope:                c.TPOTMemSlope,
-		defaultPromptTokens:         c.DefaultPromptTokens,
-		defaultOutputTokens:         c.DefaultOutputTokens,
-		defaultOutputCV2:            c.DefaultOutputCV2,
+		poolName:                      c.PoolName,
+		mode:                          c.Mode,
+		prefixMatchInfoProducerName:   c.PrefixMatchInfoProducerName,
+		minReplicas:                   c.MinReplicas,
+		maxReplicas:                   c.MaxReplicas,
+		targetTTFTSeconds:             c.TargetTTFTSeconds,
+		targetTPOTSeconds:             c.TargetTPOTSeconds,
+		headroomRPS:                   c.HeadroomRPS,
+		initialEta:                    c.InitialEta,
+		peakPrefillThroughput:         c.PeakPrefillThroughput,
+		prefillBaseSeconds:            c.PrefillBaseSeconds,
+		attentionQuadCoeff:            c.AttentionQuadCoeff,
+		prefillFullness:               c.PrefillFullness,
+		maxNumSeqs:                    c.MaxNumSeqs,
+		kvCacheTokenBudget:            c.KVCacheTokenBudget,
+		kvReserveFraction:             c.KVReserveFraction,
+		systemPrefixTokens:            c.SystemPrefixTokens,
+		tpotBaseSeconds:               c.TPOTBaseSeconds,
+		tpotStepSlope:                 c.TPOTStepSlope,
+		tpotMemSlope:                  c.TPOTMemSlope,
+		transferBandwidthRPS:          c.TransferBandwidthRPS,
+		defaultPromptTokens:           c.DefaultPromptTokens,
+		defaultOutputTokens:           c.DefaultOutputTokens,
+		defaultOutputCV2:              c.DefaultOutputCV2,
+		decodeKVBackpressureThreshold: c.DecodeKVBackpressureThreshold,
+		decodeQueueBackpressureThresh: c.DecodeQueueBackpressureThresh,
+		antiWindupHeadroom:            c.AntiWindupHeadroom,
 	}
 	if out.poolName == "" {
 		out.poolName = pluginName
+	}
+	if out.mode != "colocated" && out.mode != "pd" {
+		return out, fmt.Errorf("mode must be 'colocated' or 'pd', got %q", out.mode)
 	}
 	var err error
 	if out.evaluationInterval, err = parsePositiveDuration("evaluationInterval", c.EvaluationInterval); err != nil {
@@ -219,10 +254,20 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 	if out.tpotBaseSeconds < 0 || out.tpotStepSlope < 0 || out.tpotMemSlope < 0 {
 		return out, fmt.Errorf("TPOT parameters must be >= 0: base=%v step=%v mem=%v", out.tpotBaseSeconds, out.tpotStepSlope, out.tpotMemSlope)
 	}
+	if out.transferBandwidthRPS < 0 {
+		return out, fmt.Errorf("transferBandwidthRPS must be >= 0, got %v", out.transferBandwidthRPS)
+	}
 	if out.defaultPromptTokens <= 0 || out.defaultOutputTokens <= 0 || out.defaultOutputCV2 < 0 {
 		return out, fmt.Errorf("invalid default workload priors: prompt=%v output=%v cv2=%v", out.defaultPromptTokens, out.defaultOutputTokens, out.defaultOutputCV2)
 	}
+	if out.prefillFullness <= 0 {
+		out.prefillFullness = 1.0
+	}
+	if out.antiWindupHeadroom <= 0 {
+		out.antiWindupHeadroom = 1.15
+	}
 	out.uncensoredResidency = c.UncensoredResidency == nil || *c.UncensoredResidency
+	out.enablePrefillAntiWindup = c.EnablePrefillAntiWindup == nil || *c.EnablePrefillAntiWindup
 	return out, nil
 }
 

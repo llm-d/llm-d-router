@@ -28,13 +28,13 @@ import (
 )
 
 var (
-	allBindingWalls = []string{"prefill", "tpot", "kv", "slots"}
+	allBindingWalls = []string{"prefill", "tpot", "kv", "slots", "transfer"}
 
 	requiredReplicasGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 			Name:      "autoscaling_required_replicas",
-			Help:      metricsutil.HelpMsgWithStability("Predictive Little's Law target replica count after persistence filtering.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Predictive Little's Law target replica count after persistence filtering and anti-windup.", compbasemetrics.ALPHA),
 		},
 		[]string{"pool", "role", "scope"},
 	)
@@ -91,6 +91,15 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Active utilization efficiency factor eta used by predictive sizing.", compbasemetrics.ALPHA),
 		},
 		[]string{"pool", "role"},
+	)
+
+	antiWindupActiveGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "autoscaling_anti_windup_active",
+			Help:      metricsutil.HelpMsgWithStability("1 when P/D prefill anti-windup is capping prefill scale-up due to decode backpressure, else 0.", compbasemetrics.ALPHA),
+		},
+		[]string{"pool"},
 	)
 
 	uncensoredOutputTokensGauge = prometheus.NewGaugeVec(
@@ -151,6 +160,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 		demandRPSGauge,
 		bindingWallGauge,
 		etaGauge,
+		antiWindupActiveGauge,
 		uncensoredOutputTokensGauge,
 		outputCV2Gauge,
 		effConcurrencyGauge,
