@@ -408,10 +408,14 @@ func (p *Producer) Evaluate(now time.Time) EvaluationSnapshot {
 		eps = append(eps, *ep)
 	}
 	// Evict stale active requests older than 30 minutes to prevent leaks on lost streams.
+	active := make([]*activeRequest, 0, len(p.activeReqs))
 	for id, req := range p.activeReqs {
 		if now.Sub(req.dispatchedAt) > 30*time.Minute {
 			delete(p.activeReqs, id)
+			continue
 		}
+		cp := *req
+		active = append(active, &cp)
 	}
 	// Prune old arrival deduplication keys outside the demand window.
 	arrivalCutoff := now.Add(-2 * p.cfg.demandWindow)
@@ -420,7 +424,7 @@ func (p *Producer) Evaluate(now time.Time) EvaluationSnapshot {
 			delete(p.seenArrivals, id)
 		}
 	}
-	snap := p.model.evaluate(now, eps)
+	snap := p.model.evaluate(now, eps, active)
 	p.lastSnapshot = snap
 	p.mu.Unlock()
 
@@ -436,6 +440,7 @@ func (p *Producer) publishMetrics(snap EvaluationSnapshot) {
 		updatedTimestampGauge.WithLabelValues(pool, role).Set(ts)
 		capacityRPSGauge.WithLabelValues(pool, role).Set(dec.CapacityRPS)
 		etaGauge.WithLabelValues(pool, role).Set(dec.Eta)
+		uncensoredOutputTokensGauge.WithLabelValues(pool, role).Set(dec.UncensoredOutTokens)
 		outputCV2Gauge.WithLabelValues(pool, role).Set(dec.OutputCV2)
 		effConcurrencyGauge.WithLabelValues(pool, role).Set(dec.EffConcurrency)
 		prefillTimeGauge.WithLabelValues(pool, role).Set(dec.PrefillTimeSeconds)

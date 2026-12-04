@@ -245,6 +245,68 @@ func TestPersistenceFilterWithRealTickerJitter(t *testing.T) {
 	require.True(t, confirmed, "jittered 5s ticks must still confirm scale-up after 30s persistence")
 }
 
+func TestUncensoredReasoningShockDetectsBeforeCompletion(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "0s"
+	cfg.DefaultPromptTokens = 512.0
+	cfg.DefaultOutputTokens = 64.0
+	cfg.DefaultOutputCV2 = 0.0
+	cfg.KVCacheTokenBudget = 40000.0
+	cfg.KVReserveFraction = 0.10
+	cfg.MaxNumSeqs = 64
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.02
+	cfg.TPOTStepSlope = 0.0005
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeEndpoint("vllm-0", 10, 0, 0.3)
+	dlEP := makeDLEndpoint("vllm-0", bylabel.RoleDecode, 10, 0, 0.3)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
+
+	// Establish short-chat completed history (64 output tokens).
+	for i := 0; i < 20; i++ {
+		req := makeRequest(fmt.Sprintf("short-%d", i), 512)
+		require.NoError(t, p.Produce(t.Context(), req, nil))
+		sched := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+		}
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+		*now = now.Add(100 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+		*now = now.Add(1280 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseNatural,
+			Usage:            fwkrequest.Usage{CompletionTokens: 64},
+		}, ep.GetMetadata())
+	}
+	baseSnap := p.Evaluate(*now)
+	baseCap := baseSnap.Roles["colocated"].CapacityRPS
+	baseOut := baseSnap.Roles["colocated"].UncensoredOutTokens
+	require.InDelta(t, 64.0, baseOut, 5.0)
+
+	// Sudden reasoning shock: 10 active requests have streamed 400 tokens and none have completed yet.
+	for i := 0; i < 10; i++ {
+		req := makeRequest(fmt.Sprintf("reason-%d", i), 512)
+		require.NoError(t, p.Produce(t.Context(), req, nil))
+		sched := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+		}
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+		*now = now.Add(100 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StreamedEvents: 400}, ep.GetMetadata())
+	}
+
+	shockSnap := p.Evaluate(*now)
+	require.GreaterOrEqual(t, shockSnap.Roles["colocated"].UncensoredOutTokens, 550.0, "uncensored output estimate must react before completions")
+	require.Less(t, shockSnap.Roles["colocated"].CapacityRPS, baseCap*0.4, "per-replica RPS capacity must drop sharply on reasoning shock")
+}
+
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
 	ctx := t.Context()
 

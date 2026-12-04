@@ -78,10 +78,14 @@ type Config struct {
 	DefaultPromptTokens float64 `json:"defaultPromptTokens,omitempty"`
 	DefaultOutputTokens float64 `json:"defaultOutputTokens,omitempty"`
 	DefaultOutputCV2    float64 `json:"defaultOutputCV2,omitempty"`
+
+	// UncensoredResidency enables active-stream right-censoring correction.
+	UncensoredResidency *bool `json:"uncensoredResidency,omitempty"`
 }
 
 // DefaultConfig holds conservative production defaults.
 func DefaultConfig() Config {
+	t := true
 	return Config{
 		EvaluationInterval:    "5s",
 		DemandWindow:          "20s",
@@ -106,6 +110,7 @@ func DefaultConfig() Config {
 		DefaultPromptTokens:   512.0,
 		DefaultOutputTokens:   128.0,
 		DefaultOutputCV2:      0.25,
+		UncensoredResidency:   &t,
 	}
 }
 
@@ -135,6 +140,7 @@ type resolvedConfig struct {
 	defaultPromptTokens         float64
 	defaultOutputTokens         float64
 	defaultOutputCV2            float64
+	uncensoredResidency         bool
 }
 
 func (c Config) resolve(pluginName string) (resolvedConfig, error) {
@@ -216,6 +222,7 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 	if out.defaultPromptTokens <= 0 || out.defaultOutputTokens <= 0 || out.defaultOutputCV2 < 0 {
 		return out, fmt.Errorf("invalid default workload priors: prompt=%v output=%v cv2=%v", out.defaultPromptTokens, out.defaultOutputTokens, out.defaultOutputCV2)
 	}
+	out.uncensoredResidency = c.UncensoredResidency == nil || *c.UncensoredResidency
 	return out, nil
 }
 
