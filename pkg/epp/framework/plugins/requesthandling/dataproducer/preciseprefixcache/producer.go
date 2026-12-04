@@ -83,10 +83,11 @@ type PluginConfig struct {
 }
 
 var (
-	_ fwkrh.DataProducer          = &Producer{}
-	_ fwkrh.RequestAbandoned      = &Producer{}
-	_ fwkrh.ResponseBodyProcessor = &speculativeLifecycleReleaser{}
-	_ plugin.StateDumper          = &Producer{}
+	_ fwkrh.DataProducer                = &Producer{}
+	_ fwkrh.RequestAbandoned            = &Producer{}
+	_ fwkrh.ResponseBodyProcessor       = &speculativeLifecycleReleaser{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &speculativeLifecycleReleaser{}
+	_ plugin.StateDumper                = &Producer{}
 )
 
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
