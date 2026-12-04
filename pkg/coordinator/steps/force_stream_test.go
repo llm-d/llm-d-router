@@ -1931,7 +1931,7 @@ func TestForceStream_DeclinedKeepsHandoff(t *testing.T) {
 // The lossy field is detected mid-stream; the fallback drops the handoff so the
 // decode pod recomputes the prompt, and the reply keeps its reasoning.
 func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
-	const passthroughReply = `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Paris","reasoning":"let me think"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4}}}`
+	const passthroughReply = `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Paris","reasoning":"let me think"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4,"created_cache_tokens":6}}}`
 	var calls []spentHandoffCall
 	server := spentHandoffServer(t, "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"let me think\"}}]}\n\n", passthroughReply, &calls)
 	defer server.Close()
@@ -1944,14 +1944,17 @@ func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
 	require.NoError(t, err)
 
 	prefillCached := 32
+	prefillCreated := 4608
 	recorder := httptest.NewRecorder()
 	reqCtx := &pipeline.RequestContext{
 		RequestID:    "req-lossy-spent",
 		OriginalPath: reqcommon.PathChatCompletions,
 		Model:        "llama-3",
 		Stream:       false,
-		// The prefill cache-hit count describes the handoff the recompute drops.
-		PrefillCachedTokens: &prefillCached,
+		// The prefill cache-hit and cache-write counts describe the handoff
+		// the recompute drops.
+		PrefillCachedTokens:       &prefillCached,
+		PrefillCreatedCacheTokens: &prefillCreated,
 		KVTransferParams: map[string]any{
 			reqcommon.FieldRemoteBlockIDs: []any{1, 2},
 			reqcommon.FieldRemoteEngineID: "prefill-pod-a",
@@ -1967,7 +1970,7 @@ func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
 	requireRecomputed(t, calls)
 	body, _ := io.ReadAll(recorder.Result().Body)
 	require.JSONEq(t, passthroughReply, string(body),
-		"the reply keeps the reasoning the fold would drop, and the recompute's own cached count, not prefill's")
+		"the reply keeps the reasoning the fold would drop, and the recompute's own cache counts, not prefill's")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultFallbackLossyFrame), 1e-9)
 	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "reservation released after the fallback")
@@ -3197,19 +3200,22 @@ func TestIsErrorFrame(t *testing.T) {
 	}
 }
 
-// TestForceStream_PrefillCachedTokens covers the prefill cache-hit count on a
-// forced reply. A decode pod counts the KV blocks transferred from prefill as
-// prompt-cache hits, so the coordinator reports prefill's count instead, on the
-// forced reply as on the pass-through. The count is written before the reply is
-// encoded, so the Content-Length matches the rewritten body.
-func TestForceStream_PrefillCachedTokens(t *testing.T) {
+// TestForceStream_PrefillCacheCounts covers the prefill cache-hit and
+// cache-write counts on a forced reply. A decode pod counts the KV blocks
+// transferred from prefill as prompt-cache hits and reports no cache writes,
+// so the coordinator reports prefill's counts instead, on the forced reply as
+// on the pass-through. Each count is written before the reply is encoded, so
+// the Content-Length matches the rewritten body.
+func TestForceStream_PrefillCacheCounts(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		path       string
 		body       map[string]any
 		frames     []string
 		detailsKey string
+		createdKey string
 		cached     int
+		created    int
 	}{
 		{
 			name: "chat",
@@ -3221,12 +3227,15 @@ func TestForceStream_PrefillCachedTokens(t *testing.T) {
 			frames: []string{
 				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}`,
 				`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
-				`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":1,"total_tokens":101,"prompt_tokens_details":{"cached_tokens":96}}}`,
+				`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":1,"total_tokens":101,"prompt_tokens_details":{"cached_tokens":96,"created_cache_tokens":960}}}`,
 			},
 			detailsKey: "prompt_tokens_details",
-			// One digit against the upstream 96, so a Content-Length computed
-			// before the rewrite cannot match the rewritten body by coincidence.
-			cached: 7,
+			createdKey: "created_cache_tokens",
+			// One digit against the upstream 96 and 960, so a Content-Length
+			// computed before the rewrite cannot match the rewritten body by
+			// coincidence.
+			cached:  7,
+			created: 64,
 		},
 		{
 			name: "responses",
@@ -3234,10 +3243,12 @@ func TestForceStream_PrefillCachedTokens(t *testing.T) {
 			body: map[string]any{"model": "m", "stream": false, "max_output_tokens": 16, "input": "hi"},
 			frames: []string{
 				`{"type":"response.output_text.delta","delta":"hi"}`,
-				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":1,"total_tokens":101,"input_tokens_details":{"cached_tokens":96}}}}`,
+				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":1,"total_tokens":101,"input_tokens_details":{"cached_tokens":96,"cache_write_tokens":960}}}}`,
 			},
 			detailsKey: "input_tokens_details",
+			createdKey: "cache_write_tokens",
 			cached:     32,
+			created:    128,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3245,17 +3256,18 @@ func TestForceStream_PrefillCachedTokens(t *testing.T) {
 			defer server.Close()
 
 			step, reg := newForceStreamStep(t, server.URL, "1GiB")
-			prefillCached := tc.cached
+			prefillCached, prefillCreated := tc.cached, tc.created
 			recorder := httptest.NewRecorder()
 			reqCtx := &pipeline.RequestContext{
-				RequestID:           "req-cached",
-				OriginalPath:        tc.path,
-				Model:               "m",
-				Stream:              false,
-				KVTransferParams:    map[string]any{},
-				PrefillCachedTokens: &prefillCached,
-				Body:                tc.body,
-				ResponseWriter:      recorder,
+				RequestID:                 "req-cached",
+				OriginalPath:              tc.path,
+				Model:                     "m",
+				Stream:                    false,
+				KVTransferParams:          map[string]any{},
+				PrefillCachedTokens:       &prefillCached,
+				PrefillCreatedCacheTokens: &prefillCreated,
+				Body:                      tc.body,
+				ResponseWriter:            recorder,
 			}
 
 			require.NoError(t, step.Execute(t.Context(), reqCtx))
@@ -3266,6 +3278,7 @@ func TestForceStream_PrefillCachedTokens(t *testing.T) {
 			require.NoError(t, json.Unmarshal(respBody, &got))
 			details := got["usage"].(map[string]any)[tc.detailsKey].(map[string]any)
 			require.EqualValues(t, prefillCached, details["cached_tokens"], "the forced reply reports the prefill cache-hit count")
+			require.EqualValues(t, prefillCreated, details[tc.createdKey], "the forced reply reports the prefill cache-write count")
 			require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 		})
 	}
