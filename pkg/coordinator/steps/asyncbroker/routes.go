@@ -181,7 +181,7 @@ const (
 // detected via the producer-maintained active-token key, which exists from
 // submit until the result is flushed. Both reads are tenant-scoped, so a
 // caller with the wrong tenant sees an unknown id.
-func lookupResult(ctx context.Context, rdb *redis.Client, tenant, id string) (asyncRequestState, *api.ResultMessage, error) {
+func lookupResult(ctx context.Context, rdb redis.UniversalClient, tenant, id string) (asyncRequestState, *api.ResultMessage, error) {
 	res, found, err := readMailbox(ctx, rdb, tenant, id)
 	if err != nil {
 		return asyncStateUnknown, nil, err
@@ -211,7 +211,7 @@ func lookupResult(ctx context.Context, rdb *redis.Client, tenant, id string) (as
 }
 
 // readMailbox returns the stored result, reporting whether one was present.
-func readMailbox(ctx context.Context, rdb *redis.Client, tenant, id string) (*api.ResultMessage, bool, error) {
+func readMailbox(ctx context.Context, rdb redis.UniversalClient, tenant, id string) (*api.ResultMessage, bool, error) {
 	vals, err := rdb.LRange(ctx, resultKey(tenant, id), 0, 0).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return nil, false, fmt.Errorf("failed to read result: %w", err)

@@ -34,7 +34,7 @@ import (
 // to a request's channel is the one holding its connection. Notifications
 // are fire and forget, so waiters keep a slow backup poll.
 type asyncResultWaiter struct {
-	rdb    *redis.Client
+	rdb    redis.UniversalClient
 	pubsub *redis.PubSub
 	prefix string // keyspace channel prefix, "__keyspace@<db>__:"
 
@@ -49,7 +49,7 @@ type asyncResultWaiter struct {
 // asyncNotificationsEnabled reports whether the Redis server's keyspace
 // notifications cover list events on keyspace channels (flags K and l, or
 // the A alias for all classes).
-func asyncNotificationsEnabled(ctx context.Context, rdb *redis.Client) bool {
+func asyncNotificationsEnabled(ctx context.Context, rdb redis.UniversalClient) bool {
 	res, err := rdb.ConfigGet(ctx, "notify-keyspace-events").Result()
 	if err != nil {
 		return false
@@ -58,7 +58,7 @@ func asyncNotificationsEnabled(ctx context.Context, rdb *redis.Client) bool {
 	return strings.Contains(flags, "K") && (strings.Contains(flags, "l") || strings.Contains(flags, "A"))
 }
 
-func newAsyncResultWaiter(ctx context.Context, rdb *redis.Client, db int, logger logr.Logger) *asyncResultWaiter {
+func newAsyncResultWaiter(ctx context.Context, rdb redis.UniversalClient, db int, logger logr.Logger) *asyncResultWaiter {
 	w := &asyncResultWaiter{
 		rdb:     rdb,
 		prefix:  fmt.Sprintf("__keyspace@%d__:", db),

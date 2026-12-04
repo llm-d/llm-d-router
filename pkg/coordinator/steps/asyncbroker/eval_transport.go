@@ -28,8 +28,12 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// evalTransportTypeRedis is the built-in Redis evaluation queue transport name.
-const evalTransportTypeRedis = "redis"
+// Built-in evaluation queue transport names. Valkey is wire-compatible with
+// Redis and uses the same transport implementation.
+const (
+	evalTransportTypeRedis  = "redis"
+	evalTransportTypeValkey = "valkey"
+)
 
 // errEvalLookupUnsupported may be returned by evalTransport.exists on
 // write-only/append-only transports that cannot query whether an entry key has
@@ -51,7 +55,7 @@ type evalTransport interface {
 }
 
 type evalTransportDeps struct {
-	primaryRedis *redis.Client
+	primaryRedis redis.UniversalClient
 	logger       logr.Logger
 }
 
