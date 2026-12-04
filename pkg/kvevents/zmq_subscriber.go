@@ -587,7 +587,8 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool 
 
 // fetchSnapshot requests the snapshot. The reply frames are an 8-byte signed
 // sequence cut, the 16-byte publisher identity and the event batches; a cut
-// below -1 means the publisher cannot serve one.
+// below -1 means the publisher cannot serve one. An engine adapter that
+// implements ChunkedSnapshotDecoder reads its engine's chunked reply instead.
 func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]byte, error) {
 	// The wait for a slot is bounded by the loads ahead of it, each of which
 	// holds its slot for at most snapshotTimeout.
@@ -597,13 +598,16 @@ func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]b
 	defer z.pool.replayLimiter.Release(1)
 	ctx, cancel := context.WithTimeout(ctx, z.pool.snapshotTimeout)
 	defer cancel()
+	if decoder, ok := z.pool.adapter.(ChunkedSnapshotDecoder); ok {
+		return z.fetchChunkedSnapshot(ctx, decoder)
+	}
 
 	req := zmq4.NewReq(ctx, zmq4.WithTimeout(z.pool.snapshotTimeout), zmq4.WithDialerMaxRetries(0))
 	defer req.Close()
 	if err := req.Dial(z.snapshotEndpoint); err != nil {
 		return 0, nil, nil, err
 	}
-	if err := req.Send(zmq4.NewMsgString("snapshot")); err != nil {
+	if err := req.Send(zmq4.NewMsgString(snapshotRequest)); err != nil {
 		return 0, nil, nil, err
 	}
 	msg, err := req.Recv()
@@ -615,7 +619,7 @@ func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]b
 	}
 	cut := int64(binary.BigEndian.Uint64(msg.Frames[0])) //nolint:gosec // signed on the wire
 	if cut < -1 {
-		return 0, nil, nil, fmt.Errorf("snapshot unavailable")
+		return 0, nil, nil, errSnapshotUnavailable
 	}
 	return cut, msg.Frames[1], msg.Frames[2:], nil
 }
