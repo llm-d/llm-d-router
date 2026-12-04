@@ -23,6 +23,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -44,6 +45,23 @@ var (
 )
 
 var registerMetrics sync.Once
+
+var requestBodyBufferedBytesProvider atomic.Pointer[func() int64]
+
+// SetRequestBodyBufferedBytesProvider registers the scrape-time reader for
+// llm_d_epp_request_body_buffered_bytes. Passing nil clears the provider.
+func SetRequestBodyBufferedBytesProvider(fn func() int64) {
+	if fn == nil {
+		requestBodyBufferedBytesProvider.Store(nil)
+		return
+	}
+	requestBodyBufferedBytesProvider.Store(&fn)
+}
+
+// RecordRequestBodyBudgetRejection counts a rejection at the shared request-body budget.
+func RecordRequestBodyBudgetRejection() {
+	llmdRequestBodyBudgetRejections.Inc()
+}
 
 // RegisterOptions carries the parts of the EPP configuration that change how
 // collectors are built rather than how they are observed. The zero value keeps
@@ -88,6 +106,8 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
+		metrics.Registry.MustRegister(llmdRequestBodyBufferedBytes)
+		metrics.Registry.MustRegister(llmdRequestBodyBudgetRejections)
 		metrics.Registry.MustRegister(llmdResponseSizes)
 		metrics.Registry.MustRegister(llmdInputTokens)
 		metrics.Registry.MustRegister(llmdOutputTokens)
@@ -121,6 +141,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlReplicasRecentWait)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasLastDispatch)
 		metrics.Registry.MustRegister(llmdFlowControlPoolSaturation)
+		metrics.Registry.MustRegister(llmdFlowControlPeerQueuedRequests)
 		// No deprecated inference_extension twin: new flow control metrics are emitted under the
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
@@ -146,6 +167,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(LlmdCrossReplicaLastPublishTimestamp)
 		metrics.Registry.MustRegister(LlmdCrossReplicaPublishCycleDuration)
 		metrics.Registry.MustRegister(llmdToolCallingFieldStatusTotal)
+		metrics.Registry.MustRegister(configReloadTotal)
+		metrics.Registry.MustRegister(configActiveGeneration)
+		metrics.Registry.MustRegister(configLastReloadSuccess)
 		for _, collector := range customCollectors {
 			metrics.Registry.MustRegister(collector)
 		}
@@ -155,6 +179,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 // Just for integration test
 func Reset() {
 	// Reset other metrics
+	configReloadTotal.Reset()
+	configActiveGeneration.Set(0)
+	configLastReloadSuccess.Set(0)
 	llmdRequestCounter.Reset()
 	llmdRequestErrCounter.Reset()
 	llmdFairnessIDResolvedCounter.Reset()
@@ -198,6 +225,7 @@ func Reset() {
 	llmdFlowControlReplicasRecentWait.Reset()
 	llmdFlowControlReplicasLastDispatch.Reset()
 	llmdFlowControlPoolSaturation.Reset()
+	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
@@ -710,6 +738,11 @@ func SubFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, ta
 // partitioned by pipeline stage ("prefill", "decode", or "effective").
 func RecordFlowControlPoolSaturation(inferencePool, stage string, saturation float64) {
 	llmdFlowControlPoolSaturation.WithLabelValues(inferencePool, stage).Set(saturation)
+}
+
+// RecordFlowControlPeerQueuedRequests records the requests queued in a priority band on peer replicas.
+func RecordFlowControlPeerQueuedRequests(priority, inferencePool string, queued float64) {
+	llmdFlowControlPeerQueuedRequests.WithLabelValues(priority, inferencePool).Set(queued)
 }
 
 // DeleteFlowControlPoolSaturation removes the saturation gauge series for a pool/stage pair.

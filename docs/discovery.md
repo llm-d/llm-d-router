@@ -322,6 +322,9 @@ KV index from the same endpoints file. Wire the producer as an extractor of an
 ```yaml
 plugins:
   - type: endpoint-notification-source
+  - type: token-producer
+    parameters:
+      modelName: model-name
   - type: precise-prefix-cache-producer
     parameters:
       kvEventsConfig:

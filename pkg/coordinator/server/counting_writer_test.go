@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCountingResponseWriter_CountsPartialWrites(t *testing.T) {
@@ -134,5 +135,29 @@ func TestCountingResponseWriter_ReadFrom_CountsPartialCopyOnError(t *testing.T) 
 	}
 	if cw.BytesWritten() != 3 {
 		t.Fatalf("BytesWritten = %d, want 3", cw.BytesWritten())
+	}
+}
+
+// A reverse proxy forwards an upstream 1xx through WriteHeader ahead of the
+// final status.
+func TestCountingResponseWriter_FirstByteAtFollowsInformationalStatus(t *testing.T) {
+	var firstByteAt time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cw := newCountingResponseWriter(w)
+		cw.WriteHeader(http.StatusEarlyHints)
+		cw.WriteHeader(http.StatusOK)
+		_, _ = cw.Write([]byte("data: first\n\n"))
+		firstByteAt = cw.FirstByteAt()
+	}))
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	_ = resp.Body.Close()
+	// Close returns once the handler has, so the read below does not race it.
+	srv.Close()
+
+	if firstByteAt.IsZero() {
+		t.Fatal("FirstByteAt is zero after a body byte of a 200 that followed a 103")
 	}
 }

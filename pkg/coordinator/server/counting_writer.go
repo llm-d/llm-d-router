@@ -19,10 +19,12 @@ package server
 import (
 	"io"
 	"net/http"
+	"time"
 )
 
 // countingResponseWriter counts bytes written to the client so
-// response_size_bytes can include partial writes on cancellation or disconnect.
+// response_size_bytes can include partial writes on cancellation or disconnect,
+// and stamps the first body byte of a 2xx response for request_ttft_seconds.
 //
 // It proxies Flush and Unwrap so http.ResponseController and middleware that
 // need them work transparently. It does NOT proxy http.Hijacker: the
@@ -34,20 +36,41 @@ import (
 // Hijack method that delegates to the inner writer.
 type countingResponseWriter struct {
 	http.ResponseWriter
-	n int
+	n           int
+	status      int
+	firstByteAt time.Time
 }
 
 func newCountingResponseWriter(w http.ResponseWriter) *countingResponseWriter {
 	return &countingResponseWriter{ResponseWriter: w}
 }
 
+// WriteHeader records the final status. A 1xx status is informational and
+// another header follows it.
+func (w *countingResponseWriter) WriteHeader(status int) {
+	if w.status == 0 && status >= http.StatusOK {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
 func (w *countingResponseWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	w.n += n
+	// A Write with no WriteHeader before it sends an implicit 200.
+	if n > 0 && w.firstByteAt.IsZero() && (w.status == 0 || w.status/100 == 2) {
+		w.firstByteAt = time.Now()
+	}
 	return n, err
 }
 
 func (w *countingResponseWriter) BytesWritten() int { return w.n }
+
+// FirstByteAt returns when the first body byte of a 2xx response was written
+// through Write, or the zero time when none was. A body copied through
+// ReadFrom is one call whose first byte is not observable here, so it is not
+// stamped; streamed responses are written chunk by chunk through Write.
+func (w *countingResponseWriter) FirstByteAt() time.Time { return w.firstByteAt }
 
 func (w *countingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 

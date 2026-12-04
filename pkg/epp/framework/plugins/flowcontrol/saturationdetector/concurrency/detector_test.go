@@ -20,9 +20,11 @@ package concurrency
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -361,6 +363,71 @@ func TestDetector_DispatchReservations(t *testing.T) {
 		detector.ReserveDispatch("token-only")
 		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 	})
+}
+
+type fakePeers struct {
+	dispatching uint64
+	current     bool
+	// reads counts the DispatchingRequests calls.
+	reads int
+}
+
+func (f *fakePeers) QueuedRequests(int) (uint64, bool) { return 0, f.current }
+func (f *fakePeers) DispatchingRequests() (uint64, bool) {
+	f.reads++
+	return f.dispatching, f.current
+}
+func (f *fakePeers) SyncInterval() time.Duration { return 20 * time.Millisecond }
+
+var _ flowcontrol.PeerDemand = &fakePeers{}
+
+func newDetectorWithLocalReservations(mode concurrencyMode) *detector {
+	d := newDetector("test", config{mode: mode, maxConcurrency: 8, maxTokenConcurrency: 100}, logr.Discard())
+	d.ReserveDispatch("local-1")
+	d.ReserveDispatch("local-2")
+	return d
+}
+
+func TestDetector_PeerDispatches(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		mode      concurrencyMode
+		peers     *fakePeers
+		want      float64
+		wantReads int
+	}{
+		{name: "peer_dispatches_count_as_pending", mode: modeRequests,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 5.0 / 8, wantReads: 1},
+		{name: "stale_peer_view_is_ignored", mode: modeRequests,
+			peers: &fakePeers{dispatching: 3}, want: 2.0 / 8, wantReads: 1},
+		{name: "peer_count_above_capacity_saturates_without_overflowing", mode: modeRequests,
+			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 10.0 / 8, wantReads: 1},
+		{name: "hybrid_counts_peer_dispatches_in_the_request_ratio", mode: modeHybrid,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 5.0 / 8, wantReads: 1},
+		{name: "tokens_mode_does_not_read_peer_dispatches", mode: modeTokens,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			endpoint := newFakeEndpoint(newLocalRegistry(), "endpoint-a")
+			d := newDetectorWithLocalReservations(tc.mode)
+			d.SetPeerDemand(tc.peers)
+			require.InDelta(t, tc.want, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
+			require.Equal(t, tc.wantReads, tc.peers.reads)
+		})
+	}
+}
+
+func TestDetector_NilPeerViewClearsThePeers(t *testing.T) {
+	t.Parallel()
+	endpoint := newFakeEndpoint(newLocalRegistry(), "endpoint-a")
+	d := newDetectorWithLocalReservations(modeRequests)
+	d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
+	d.SetPeerDemand(nil)
+	require.InDelta(t, 2.0/8, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
 }
 
 // TestDetector_Lifecycle verifies the full state transition cycle.

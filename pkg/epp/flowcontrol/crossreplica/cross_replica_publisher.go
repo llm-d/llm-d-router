@@ -30,6 +30,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -45,6 +46,8 @@ type crossReplicaSource struct {
 	// ids lists the IDs to publish in the current cycle.
 	// For a priority band demand source, this is the list of priority values.
 	ids func() []string
+	// afterPublish, when set, runs after each cycle that published the whole source, bounded by the publish timeout.
+	afterPublish func(ctx context.Context) error
 }
 
 // Publisher writes this replica's flow control state to the cross-replica syncer on a
@@ -56,6 +59,9 @@ type Publisher struct {
 	publishTimeout time.Duration
 	clock          clock.WithTicker
 	failureLog     rate.Sometimes
+
+	view        *peerDemandView
+	dispatching *Dispatching
 	// exporter exports the state summed over the replicas; nil in tests of the sources alone.
 	exporter *replicasExporter
 }
@@ -71,12 +77,27 @@ func NewPublisher(
 	interval, publishTimeout time.Duration,
 	clk clock.WithTicker,
 ) *Publisher {
-	demand := newPriorityBandDemandSource(registry, scope)
+	dispatching := NewDispatching()
+	demand := newPriorityBandDemandSource(registry, scope, dispatching)
 	snapshot := newPriorityBandSnapshotSource(registry, scope, recentWaitTotals, clk.Now)
 	p := newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, interval, publishTimeout, clk)
+	p.dispatching = dispatching
+	p.view = newPeerDemandView(syncer, demand, registry, scope, p.interval, clk)
+	demand.afterPublish = p.view.refresh
 	p.exporter = &replicasExporter{syncer: syncer, snapshot: snapshot.spec, poolName: poolName,
 		record: metrics.RecordFlowControlReplicas, remove: metrics.DeleteFlowControlReplicas}
 	return p
+}
+
+// Dispatching returns the counter of dispatched requests not yet on an endpoint, published with each band.
+func (p *Publisher) Dispatching() *Dispatching {
+	return p.dispatching
+}
+
+// PeerDemand returns a view of the requests queued per priority band on peer replicas, refreshed after each
+// publish.
+func (p *Publisher) PeerDemand() flowcontrol.PeerDemand {
+	return p.view
 }
 
 // recentWaitTotals reads this process's waits of the requests dispatched and of the requests that
@@ -148,17 +169,29 @@ func (p *Publisher) Run(ctx context.Context) {
 func (p *Publisher) publishAll(ctx context.Context) {
 	logger := log.FromContext(ctx)
 	for _, src := range p.sources {
-		p.publish(ctx, logger, src)
+		if !p.publish(ctx, logger, src) || src.afterPublish == nil {
+			continue
+		}
+		readCtx, cancel := context.WithTimeout(ctx, p.publishTimeout)
+		err := src.afterPublish(readCtx)
+		cancel()
+		if err != nil {
+			p.failureLog.Do(func() {
+				logger.Error(err, "cross-replica read after publish failed", "key", src.spec.StateKey)
+			})
+		}
 	}
 	if p.exporter != nil {
 		p.exporter.export(ctx, logger, p)
 	}
 }
 
-func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossReplicaSource) {
+// publish writes every ID of the source and reports whether all of them were written. A syncer can answer reads
+// from a local cache while its writes fail, so a failed cycle is no evidence that what it reads is current.
+func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossReplicaSource) bool {
 	ids := src.ids()
 	if len(ids) == 0 {
-		return
+		return true
 	}
 	var errored, timedOut int
 	fail := func(err error, deadlineExpired bool, id string) {
@@ -186,10 +219,11 @@ func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossR
 	}
 	// A cycle cut short by shutdown says nothing about the syncer.
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	metrics.RecordCrossReplicaCycleOutcome(string(src.spec.StateKey),
 		len(ids)-errored-timedOut, errored, timedOut, p.clock.Now())
+	return errored+timedOut == 0
 }
 
 func (p *Publisher) logFailure(logger logr.Logger, err error, key fwkdl.StateKey, id string) {

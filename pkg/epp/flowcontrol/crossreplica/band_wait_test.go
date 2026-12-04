@@ -125,7 +125,7 @@ func (s *peerSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, id stri
 func TestReplicasExporter(t *testing.T) {
 	registry := twoBands()
 	totals := map[int]waitTotals{100: {sum: 12, count: 1}}
-	demand := newPriorityBandDemandSource(registry, "ns/pool")
+	demand := newPriorityBandDemandSource(registry, "ns/pool", nil)
 	snapshot := newPriorityBandSnapshotSource(registry, "ns/pool", func() map[int]waitTotals { return totals }, time.Now)
 	syncer := &peerSyncer{fakeDemandSyncer: newFakeDemandSyncer(), peer: map[fwkdl.StateKey]fwkdl.Cloneable{
 		snapshot.spec.StateKey: &bandSnapshot{Bands: []bandState{

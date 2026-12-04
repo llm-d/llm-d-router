@@ -150,9 +150,9 @@ var defaultEngineConfigs = []engineConfigParams{
 			{AttributeKey: "tiering_promotion_failures", MetricSpec: `vllm:kv_offload_tiering_promotion_job_failures_total{tier!="0:primary"}`, Aggregation: metricAggregationSum, Optional: true},
 			{AttributeKey: "tiering_allocation_failures", MetricSpec: "vllm:kv_offload_tiering_promotion_allocation_failures_total", Aggregation: metricAggregationSum, Optional: true},
 			// vLLM reports these only when it runs with the NixlConnector.
-			{AttributeKey: attrmetrics.NixlFailedTransfersKey, MetricSpec: "vllm:nixl_num_failed_transfers_total", Optional: true},
-			{AttributeKey: attrmetrics.NixlFailedNotificationsKey, MetricSpec: "vllm:nixl_num_failed_notifications_total", Optional: true},
-			{AttributeKey: attrmetrics.NixlKVExpiredRequestsKey, MetricSpec: "vllm:nixl_num_kv_expired_reqs_total", Optional: true},
+			{AttributeKey: attrmetrics.NixlFailedTransfersKey, MetricSpec: "vllm:nixl_num_failed_transfers_total", Aggregation: metricAggregationSum, Optional: true},
+			{AttributeKey: attrmetrics.NixlFailedNotificationsKey, MetricSpec: "vllm:nixl_num_failed_notifications_total", Aggregation: metricAggregationSum, Optional: true},
+			{AttributeKey: attrmetrics.NixlKVExpiredRequestsKey, MetricSpec: "vllm:nixl_num_kv_expired_reqs_total", Aggregation: metricAggregationSum, Optional: true},
 		},
 	},
 	{

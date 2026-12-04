@@ -136,6 +136,8 @@ lifecycle handled by the router.
 | `llm_d_epp_request_outcome_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `outcome`, `reason` | Requests by how they ended. See [Request outcomes](#request-outcomes). |
 | `llm_d_epp_request_duration_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | End-to-end request latency on response completion. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_size_bytes` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Request body size. |
+| `llm_d_epp_request_body_buffered_bytes` | Gauge | None | Buffered request body bytes currently held by the EPP. |
+| `llm_d_epp_request_body_budget_rejections_total` | Counter | None | Requests rejected with HTTP 429 because the shared request-body memory budget was full. |
 | `llm_d_epp_response_size_bytes` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Response body size. |
 | `llm_d_epp_request_input_tokens` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Input token count. |
 | `llm_d_epp_request_output_tokens` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Output token count. |
@@ -492,6 +494,14 @@ decisions.
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
+### Configuration reload
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_config_reload_total` | Counter | `result` | Reload activity by result. Values are `success`, `invalid`, `unsupported`, `read_error`, and `watch_error`. |
+| `llm_d_epp_config_active_generation` | Gauge | None | Active scheduler generation. Starts at 1 when file watching is enabled and increases on each successful reload. |
+| `llm_d_epp_config_last_reload_success_timestamp_seconds` | Gauge | None | Unix timestamp of the last successful reload. Starts at 0. |
+
 ### Data layer
 
 These metrics are owned by the EPP data-layer runtime. `source_type` is the data-source plugin
@@ -804,6 +814,9 @@ requests. The startup warmup probe is not observed.
 |---|---|---|---|
 | `llm_d_epp_token_producer_render_duration_seconds` | Histogram | `plugin_type`, `plugin_name`, `backend`, `result` | Duration of one render call, including a retry on an alternate endpoint. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_token_producer_render_failures_total` | Counter | `plugin_type`, `plugin_name`, `backend`, `reason` | Failed render calls. |
+| `llm_d_epp_token_producer_render_circuit_open` | Gauge | `plugin_type`, `plugin_name`, `path` | 1 while the render circuit breaker of a render path is open or half-open, 0 while it is closed. |
+| `llm_d_epp_token_producer_render_circuit_opens_total` | Counter | `plugin_type`, `plugin_name`, `path` | Times the render circuit breaker of a render path opened, including after a failed probe. |
+| `llm_d_epp_token_producer_render_skipped_total` | Counter | `plugin_type`, `plugin_name`, `path` | Render calls skipped while the circuit breaker of their render path was open. |
 
 `backend` is `vllm`. `result` is `success`, `timeout`, `canceled` or `error`. A `canceled` call is
 one whose caller went away before the render returned, and it is not counted as a failure. `reason`
@@ -831,6 +844,13 @@ render budget, while a render endpoint that is down shows `connection` failures 
 durations. The plugin also logs render failures at error level with the elapsed time and the
 configured timeout, at most once every 10 seconds per plugin instance. Each line carries
 `suppressed`, the number of failures since the previous line that were not logged.
+
+The circuit breaker metrics exist only when `vllm.circuitBreaker` is configured, with one series
+per render path such as `/v1/chat/completions/render`. A skipped
+render call is not observed in `llm_d_epp_token_producer_render_duration_seconds`. A rate of
+`llm_d_epp_token_producer_render_circuit_opens_total` that stays above zero while traffic is
+steady means the render endpoint recovers while the circuit is open and is overloaded again
+when it closes, so it needs more capacity.
 
 ### Multimodal encoder cache
 
@@ -1078,6 +1098,15 @@ This Alpha plugin records revision-match failures and revision-gating state.
 *   **Actionability:** Track this alongside rollout progress to confirm traffic shifts toward the
     new revision at the rate expected for the configured gating mode.
 
+### Prefix-cache-aware admitter
+
+The `prefix-cache-aware-admitter` plugin registers these metrics when it is configured. They are Alpha.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`. Priority `>= 0` and a nil request are not counted. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
+
 ### Flow control
 
 Flow Control is disabled by default. These metrics are exposed only when the `flowControl` feature
@@ -1092,6 +1121,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_request_enqueue_duration_seconds` | Histogram | `fairness_id`, `priority`, `outcome` | Time spent admitting a request to the queue. |
 | `llm_d_epp_flow_control_queue_size` | Gauge | `fairness_id`, `priority`, `inference_pool`, `model_name`, `target_model_name` | Requests currently held in the queue. |
 | `llm_d_epp_flow_control_queue_bytes` | Gauge | `fairness_id`, `priority`, `inference_pool`, `model_name`, `target_model_name` | Bytes currently held in the queue. |
+| `llm_d_epp_flow_control_peer_queued_requests` | Gauge | `priority`, `inference_pool` | Requests queued per priority band on peer EPP replicas, including dispatched ones not yet on an endpoint, as last read. |
 | `llm_d_epp_flow_control_pool_saturation` | Gauge | `inference_pool`, `stage` | Saturation signal used to gate dispatch. |
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
@@ -1150,6 +1180,15 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Description:** Current total size in bytes of requests actively held in the Flow Control queue.
 *   **Usage:** Tracks memory pressure from queued requests. Compare against the configured `maxBytes`
     capacity to gauge how close a band is to rejecting new requests.
+
+#### `llm_d_epp_flow_control_peer_queued_requests`
+
+*   **Type:** Gauge
+*   **Labels:** `priority`, `inference_pool`
+*   **Description:** Requests queued per priority band on the other EPP replicas of the pool,
+    including requests dispatched and not yet on an endpoint, as last read from the cross-replica syncer. Reported only when `flowControl.crossReplica` is set.
+*   **Usage:** Shows which peer bands hold this replica's lower bands. Compare against
+    `llm_d_epp_flow_control_queue_size` on the peer.
 
 #### `llm_d_epp_flow_control_pool_saturation`
 

@@ -26,11 +26,15 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 const (
@@ -301,6 +305,120 @@ func TestStandaloneChartServiceModeFailOpen(t *testing.T) {
 	}
 	if httpService.Name == metricsService.Name {
 		t.Fatalf("access Services share the name %q", httpService.Name)
+	}
+}
+
+func decodeStandaloneDeployment(t *testing.T, obj *unstructured.Unstructured) appsv1.Deployment {
+	t.Helper()
+	if obj == nil {
+		t.Fatal("Deployment not rendered")
+	}
+	var deploy appsv1.Deployment
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &deploy); err != nil {
+		t.Fatalf("decode Deployment %q: %v", obj.GetName(), err)
+	}
+	return deploy
+}
+
+func containerByName(t *testing.T, containers []corev1.Container, name string) corev1.Container {
+	t.Helper()
+	for _, c := range containers {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("container %q not found", name)
+	return corev1.Container{}
+}
+
+func TestStandaloneChartDeploymentOverrides(t *testing.T) {
+	overrides := testutils.DeploymentOverrides{
+		TerminationGracePeriodSeconds: ptr.To(int64(1)),
+		ProbePeriodSeconds:            1,
+	}
+
+	cases := []struct {
+		name      string
+		proxyMode ProxyMode
+		failOpen  *bool
+	}{
+		{name: "sidecar_mode", proxyMode: ProxyModeSidecar},
+		{name: "service_mode", proxyMode: ProxyModeService, failOpen: ptr.To(true)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				Namespace:           "e2e-overrides",
+				EPPImage:            "registry.example:5000/team/router:dev",
+				PodSelector:         podSelector,
+				ReleaseName:         poolName,
+				ProxyMode:           tc.proxyMode,
+				FailOpen:            tc.failOpen,
+				DeploymentOverrides: overrides,
+			}
+
+			router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			objects := make(map[string]*unstructured.Unstructured)
+			for _, obj := range router.objects {
+				objects[obj.GetKind()+"/"+obj.GetName()] = obj
+			}
+
+			eppDeploy := decodeStandaloneDeployment(t, objects["Deployment/"+eppName])
+			if got := eppDeploy.Spec.Template.Spec.TerminationGracePeriodSeconds; got == nil || *got != 1 {
+				t.Fatalf("EPP terminationGracePeriodSeconds = %v, want 1", got)
+			}
+
+			epp := containerByName(t, eppDeploy.Spec.Template.Spec.Containers, "epp")
+			if epp.StartupProbe == nil || epp.StartupProbe.PeriodSeconds != 1 || epp.StartupProbe.FailureThreshold != 300 || epp.StartupProbe.TimeoutSeconds != 5 {
+				t.Fatalf("unexpected EPP startupProbe: %+v", epp.StartupProbe)
+			}
+			if epp.ReadinessProbe == nil || epp.ReadinessProbe.PeriodSeconds != 1 || epp.ReadinessProbe.FailureThreshold != 6 {
+				t.Fatalf("unexpected EPP readinessProbe: %+v", epp.ReadinessProbe)
+			}
+			if epp.LivenessProbe == nil || epp.LivenessProbe.PeriodSeconds != 10 {
+				t.Fatalf("EPP livenessProbe must remain unchanged, got %+v", epp.LivenessProbe)
+			}
+			if epp.Lifecycle != nil && epp.Lifecycle.PreStop != nil {
+				t.Fatalf("EPP preStop must be disabled, got %+v", epp.Lifecycle)
+			}
+
+			proxyContainers := eppDeploy.Spec.Template.Spec.Containers
+			if tc.proxyMode == ProxyModeService {
+				if len(router.Selector) == 0 || len(router.ProxySelector) == 0 || router.proxyReplicas < 1 {
+					t.Fatalf("service mode selectors/replicas lost after override: sel=%v proxySel=%v replicas=%d",
+						router.Selector, router.ProxySelector, router.proxyReplicas)
+				}
+				proxyDeploy := decodeStandaloneDeployment(t, objects["Deployment/"+poolName+"-proxy"])
+				if got := proxyDeploy.Spec.Template.Spec.TerminationGracePeriodSeconds; got == nil || *got != 1 {
+					t.Fatalf("proxy terminationGracePeriodSeconds = %v, want 1", got)
+				}
+				proxyContainers = proxyDeploy.Spec.Template.Spec.Containers
+			}
+
+			envoy := containerByName(t, proxyContainers, "envoy-proxy")
+			if envoy.ReadinessProbe == nil || envoy.ReadinessProbe.PeriodSeconds != 1 || envoy.ReadinessProbe.FailureThreshold != 5 || envoy.ReadinessProbe.TimeoutSeconds != 1 || envoy.ReadinessProbe.SuccessThreshold != 1 {
+				t.Fatalf("unexpected envoy-proxy readinessProbe: %+v", envoy.ReadinessProbe)
+			}
+			if envoy.Lifecycle != nil && envoy.Lifecycle.PreStop != nil {
+				t.Fatalf("envoy-proxy preStop must be disabled, got %+v", envoy.Lifecycle)
+			}
+		})
+	}
+
+	cfg := Config{
+		Namespace:           "e2e-overrides",
+		EPPImage:            "registry.example:5000/team/router:dev",
+		PodSelector:         podSelector,
+		ReleaseName:         poolName,
+		DeploymentOverrides: testutils.DeploymentOverrides{ProbePeriodSeconds: -1},
+	}
+	if _, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000}); err == nil {
+		t.Fatal("expected error for negative probePeriodSeconds")
 	}
 }
 
