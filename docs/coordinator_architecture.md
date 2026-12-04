@@ -345,20 +345,49 @@ The coordinator writes `kv_transfer_params` into the prefill and decode requests
 sends through the gateway, and `ec_transfer_params` for a multimodal request. With
 `forward_prompt_token_ids`, a request also carries
 `kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
-an external client and drops these fields. Set
-`requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` in the config of each EPP
-that receives coordinator requests:
+an external client and drops these fields.
+
+Configure a shared HMAC-SHA256 secret on both components so the EPP preserves
+Coordinator-written fields while continuing to sanitize direct client requests
+and passthrough traffic.
+
+On the Coordinator, set `gateway.auth_secret_file` (or `gateway.auth_secret_env`):
+
+```yaml
+gateway:
+  auth_secret_file: /etc/llm-d/caller-auth/secret
+```
+
+On the EPP, set `requestHandler.trustedCallerAuth` to read the same secret:
+
+```yaml
+requestHandler:
+  bodyFieldsSanitizationPolicy: strip
+  trustedCallerAuth:
+    secretFile: /etc/llm-d/caller-auth/secret
+    # maxClockSkew: 60s
+```
+
+The Coordinator signs every pipeline phase call with `x-llm-d-trusted-caller-auth`
+covering `x-llm-d-epp-profile` and the raw wire body. Passthrough requests are
+never signed. The EPP verifies the signature only when router-owned fields appear
+in the body and removes the header before forwarding to a worker. Both components
+accept newline-separated keys in the secret for zero-downtime key rotation: the
+first line signs and any line verifies.
+
+When clients cannot reach the EPP directly, you can alternatively set
+`requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` without a shared
+secret:
 
 ```yaml
 requestHandler:
   bodyFieldsSanitizationPolicy: trustCaller
 ```
 
-Without this setting, the EPP drops the fields before the request reaches the worker.
-The EPP logs each drop, and `llm_d_epp_body_fields_sanitized_total` counts each drop on a
-text route. Passthrough requests carry `x-llm-d-unsanitized-body: true`, so EPP still
-sanitizes them when `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`. Use
-`trustCaller` only when clients cannot reach the EPP directly.
+Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
+before the request reaches the worker and logs a startup warning on the first
+Coordinator-profile transfer drop. Passthrough requests carry
+`x-llm-d-unsanitized-body: true`, so the EPP sanitizes them under both modes.
 
 ### Per-phase scheduling profiles
 

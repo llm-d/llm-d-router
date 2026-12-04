@@ -40,16 +40,28 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 )
 
+// Option configures a Client.
+type Option func(*Client)
+
+// WithTrustedCallerAuth attaches a shared-secret HMAC signer so pipeline
+// requests carry x-llm-d-trusted-caller-auth for EPP verification.
+func WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) Option {
+	return func(c *Client) {
+		c.trustedCallerAuth = auth
+	}
+}
+
 // Client is an HTTP client configured for persistent connections to the Inference Gateway.
 type Client struct {
-	httpClient *http.Client
-	baseURL    string
+	httpClient        *http.Client
+	baseURL           string
+	trustedCallerAuth *reqcommon.TrustedCallerAuth
 }
 
 // New creates a Client from a GatewayConfig, constructing an http.Transport
 // with the configured connection pool and timeout settings.
-func New(cfg config.GatewayConfig) *Client {
-	return NewWithTransport(newTransport(cfg), cfg.Address)
+func New(cfg config.GatewayConfig, opts ...Option) *Client {
+	return NewWithTransport(newTransport(cfg), cfg.Address, opts...)
 }
 
 // newTransport builds the connection pool for gateway traffic. Proxy is left
@@ -70,7 +82,7 @@ func newTransport(cfg config.GatewayConfig) *http.Transport {
 
 // NewWithTransport creates a Client using the provided transport and base URL.
 // A nil transport is valid; http.Client will fall back to http.DefaultTransport.
-func NewWithTransport(transport *http.Transport, baseURL string) *Client {
+func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option) *Client {
 	// A typed-nil *http.Transport assigned to the RoundTripper interface field
 	// yields a non-nil interface, which would defeat http.Client's own
 	// c.Transport != nil check and the wrapper's nil-guard below. Normalize
@@ -88,10 +100,28 @@ func NewWithTransport(transport *http.Transport, baseURL string) *Client {
 		// stays fixed per method: the passthrough forwards arbitrary paths.
 		rt = otelhttp.NewTransport(baseRT)
 	}
-	return &Client{
+	c := &Client{
 		httpClient: &http.Client{Transport: rt},
 		baseURL:    baseURL,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// SignRequest sets x-llm-d-trusted-caller-auth on req when trusted caller
+// authentication is configured, binding req's x-llm-d-epp-profile header and
+// wire body bytes. When unconfigured, it removes any pre-existing auth header.
+func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
+	if c.trustedCallerAuth == nil {
+		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		return
+	}
+	profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.Sign(profile, bodySegments...))
 }
 
 // Request sends an HTTP request to the gateway at the given path. The returned
@@ -115,6 +145,7 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte, 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	c.SignRequest(req, body)
 
 	logger := log.FromContext(ctx).WithName("gateway")
 	if body != nil {
@@ -182,6 +213,7 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	c.SignRequest(req, segments...)
 
 	req.Header.Set("TE", "trailers")
 

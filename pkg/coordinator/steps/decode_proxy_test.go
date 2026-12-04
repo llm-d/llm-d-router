@@ -108,6 +108,42 @@ func TestNewDecodeProxyRequest_PreferComesFromTheStepOnly(t *testing.T) {
 	}
 }
 
+func TestNewDecodeProxyRequest_SignsWhenTrustedCallerAuthConfigured(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("shared-secret")}, 0)
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:       "req-decode-sign",
+		OriginalPath:    reqcommon.PathChatCompletions,
+		OriginalHeaders: http.Header{http.CanonicalHeaderKey(reqcommon.TrustedCallerAuthHeaderKey): {"v1=0.spoofed"}},
+	}
+	body := map[string]any{
+		"model":              "llama-3-8b",
+		"kv_transfer_params": map[string]any{"do_remote_prefill": true},
+	}
+
+	t.Run("signed_when_configured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"}, gateway.WithTrustedCallerAuth(auth))
+		req, err := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+		require.NoError(t, err)
+
+		wireBody, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.NoError(t, auth.Verify(
+			req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			req.Header.Get(reqcommon.EPPProfileHeaderKey),
+			wireBody,
+		))
+	})
+
+	t.Run("omitted_when_unconfigured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"})
+		req, err := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+		require.NoError(t, err)
+		require.Empty(t, req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey))
+	})
+}
+
 // TestNewDecodeProxy_StripsPeerTopologyFromClientResponse verifies that
 // x-llm-d-peer-topology never reaches the client, even if a decode profile's
 // response carries it (e.g. topology-stamp-handler misconfigured on decode

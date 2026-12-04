@@ -38,6 +38,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/version"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -149,7 +150,19 @@ func main() {
 	}
 	coordmetrics.RecordBuildInfo(version.CommitSHA, version.BuildRef)
 
-	gwClient := gateway.New(cfg.Gateway)
+	var gwOpts []gateway.Option
+	if cfg.Gateway.AuthSecretEnv != "" || cfg.Gateway.AuthSecretFile != "" {
+		callerAuth, authErr := reqcommon.NewTrustedCallerAuthFromConfig(cfg.Gateway.AuthSecretEnv, cfg.Gateway.AuthSecretFile, 0)
+		if authErr != nil {
+			log.Error(authErr, "failed to load gateway caller authentication secret")
+			os.Exit(1)
+		}
+		gwOpts = append(gwOpts, gateway.WithTrustedCallerAuth(callerAuth))
+		log.Info("gateway trusted caller authentication enabled",
+			"auth_secret_env", cfg.Gateway.AuthSecretEnv,
+			"auth_secret_file", cfg.Gateway.AuthSecretFile)
+	}
+	gwClient := gateway.New(cfg.Gateway, gwOpts...)
 
 	p, err := builder.Build(cfg, gwClient)
 	if err != nil {
