@@ -173,6 +173,7 @@ var (
 	_ datalayer.EndpointExtractor       = (*InFlightLoadProducer)(nil)
 	_ datalayer.Registrant              = &InFlightLoadProducer{}
 	_ datalayer.CrossReplicaContributor = (*InFlightLoadProducer)(nil)
+	_ datalayer.LocalInFlightLoadReader = (*InFlightLoadProducer)(nil)
 	_ fwkplugin.ConsumerPlugin          = &InFlightLoadProducer{}
 	_ fwkplugin.StateDumper             = &InFlightLoadProducer{}
 )
@@ -946,6 +947,11 @@ func (p *InFlightLoadProducer) GetTokens(eid string) int64 {
 
 func (p *InFlightLoadProducer) GetRequests(eid string) int64 {
 	return p.requestTracker.get(eid)
+}
+
+// LocalInFlightLoad implements datalayer.LocalInFlightLoadReader.
+func (p *InFlightLoadProducer) LocalInFlightLoad(endpointID string) (requests, tokens int64) {
+	return p.requestTracker.get(endpointID), p.tokenTracker.get(endpointID)
 }
 
 // concurrencyTracker manages thread-safe counters for inflight requests.

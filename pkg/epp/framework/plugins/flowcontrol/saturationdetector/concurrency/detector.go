@@ -39,6 +39,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -62,7 +63,9 @@ func ConcurrencyDetectorFactory(
 	if err != nil {
 		return nil, err
 	}
-	return newDetector(name, *cfg, log.FromContext(handle.Context())), nil
+	d := newDetector(name, *cfg, log.FromContext(handle.Context()))
+	d.handle = handle
+	return d, nil
 }
 
 var (
@@ -81,6 +84,15 @@ type detector struct {
 	dispatchReservations         sync.Map
 	pendingDispatches            atomic.Int64
 	peers                        atomic.Pointer[peerSource]
+
+	// The fields below serve dynamicBudget; see budget.go.
+	handle                   fwkplugin.Handle
+	logger                   logr.Logger
+	inFlightLoadProducerName string
+	observedReplicas         atomic.Int64
+	appliedReplicas          atomic.Int64
+	localLoad                atomic.Pointer[datalayer.LocalInFlightLoadReader]
+	localLoadMissing         atomic.Bool
 }
 
 type peerSource struct{ flowcontrol.PeerDemand }
@@ -99,7 +111,8 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 		"maxTokenConcurrency", cfg.maxTokenConcurrency,
 		"headroom", cfg.headroom,
 		"failOpen", !cfg.failClosed,
-		"endpointOverrides", len(cfg.endpointOverrides))
+		"endpointOverrides", len(cfg.endpointOverrides),
+		"dynamicBudget", cfg.dynamicBudget)
 
 	if cfg.headroom > 1.0 {
 		pluginLogger.Info("Unusually high headroom configured; verify value is a fraction, not a percentage",
@@ -116,12 +129,42 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 			"maxTokenConcurrency", o.maxTokenConcurrency)
 	}
 
+	producerName := cfg.inFlightLoadProducerName
+	if producerName == "" {
+		producerName = inflightloadconstants.InFlightLoadProducerType
+	}
 	return &detector{
 		config:                       cfg,
 		typedName:                    typedName,
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.inFlightLoadProducerName),
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(cfg.inFlightLoadProducerName),
+		logger:                       pluginLogger,
+		inFlightLoadProducerName:     producerName,
 	}
+}
+
+// loadFor returns the in-flight load the detector compares against an endpoint's capacity.
+// With dynamicBudget the request count is this replica's own, because the request capacity
+// is only this replica's share; tokens keep the attribute value.
+func (d *detector) loadFor(meta *datalayer.EndpointMetadata, m datalayer.AttributeMap) *attrconcurrency.InFlightLoad {
+	load := d.getLoad(m)
+	if !d.config.dynamicBudget {
+		return load
+	}
+	if requests, ok := d.localRequests(meta); ok {
+		return &attrconcurrency.InFlightLoad{Requests: requests, Tokens: load.Tokens}
+	}
+	return load
+}
+
+// requestCapacityFor returns capacityFor with the request capacity divided across replicas
+// when dynamicBudget is set. replicas is ignored otherwise.
+func (d *detector) requestCapacityFor(meta *datalayer.EndpointMetadata, replicas int) (requests, tokens int64) {
+	requests, tokens = d.capacityFor(meta)
+	if d.config.dynamicBudget {
+		requests = d.requestShare(requests, replicas)
+	}
+	return requests, tokens
 }
 
 // TypedName returns the type and name tuple of this plugin instance.
@@ -233,6 +276,10 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		return 1.0
 	}
 
+	replicas := 1
+	if d.config.dynamicBudget {
+		replicas = d.budgetReplicas()
+	}
 	var reqInflight, reqCapacity, tokInflight, tokCapacity int64
 	var endpointCount int
 	var hybridSatSum float64
@@ -243,7 +290,7 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 
 		endpointCount++
 		meta := e.GetMetadata()
-		reqCap, tokCap := d.capacityFor(meta)
+		reqCap, tokCap := d.requestCapacityFor(meta, replicas)
 		reqCapacity += reqCap
 		tokCapacity += tokCap
 
@@ -251,7 +298,7 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 			continue
 		}
 
-		load := d.getLoad(e.GetAttributes())
+		load := d.loadFor(meta, e.GetAttributes())
 		reqInflight += load.Requests
 		tokInflight += load.Tokens
 		hybridSatSum += max(
@@ -260,12 +307,17 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		)
 	}
 	d.recordCapacity(stage, reqCapacity, tokCapacity)
+	if d.config.dynamicBudget {
+		metrics.RecordFlowControlLocalInflightRequests(d.typedName.Name, stage, reqInflight)
+	}
 	if d.config.mode == modeTokens {
 		// Token saturation counts no dispatches, so it skips the peer view.
 		return ratio(tokInflight, tokCapacity)
 	}
 	pendingDispatches := d.pendingDispatches.Load()
-	if peers := d.peers.Load(); peers != nil {
+	// With dynamicBudget the request capacity is this replica's share, so peer dispatches,
+	// like peer in-flight requests, do not count against it.
+	if peers := d.peers.Load(); peers != nil && !d.config.dynamicBudget {
 		if dispatching, ok := peers.DispatchingRequests(); ok {
 			// Any count at or above capacity saturates the pool, so the bound changes no decision.
 			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
@@ -325,15 +377,19 @@ func (d *detector) Filter(
 	filtered := make([]fwksched.Endpoint, 0, len(endpoints))
 
 	countIncoming := d.config.mode == modeTokens || d.config.mode == modeHybrid
+	replicas := 1
+	if d.config.dynamicBudget {
+		replicas = d.budgetReplicas()
+	}
 
 	for _, e := range endpoints {
 		if e == nil {
 			continue
 		}
-		reqCap, tokCap := d.capacityFor(e.GetMetadata())
+		reqCap, tokCap := d.requestCapacityFor(e.GetMetadata(), replicas)
 		reqLimit := burstLimit(reqCap, d.config.headroom)
 		tokLimit := burstLimit(tokCap, d.config.headroom)
-		load := d.getLoad(e)
+		load := d.loadFor(e.GetMetadata(), e)
 		var incomingTokens int64
 		if countIncoming {
 			incomingTokens = d.getIncomingTokens(e)
