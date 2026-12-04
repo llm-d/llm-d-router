@@ -135,6 +135,37 @@ func postInferenceWithRequestID(t *testing.T, srv *Server, requestID string) *ht
 	return rec
 }
 
+// A rejection carries the generated request id when the client sends none or
+// an invalid one, never the client's value.
+func TestHandleInference_RejectionCarriesGeneratedRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requestID string
+	}{
+		{name: "missing"},
+		{name: "invalid", requestID: "bad id!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{bad`))
+			if tc.requestID != "" {
+				req.Header.Set(reqcommon.RequestIDHeaderKey, tc.requestID)
+			}
+			rec := httptest.NewRecorder()
+
+			newTestServer(nil).handleInference(rec, req)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			var envelope struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope), rec.Body.String())
+			require.Regexp(t, `^invalid JSON body \(request_id: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\)$`, envelope.Error.Message)
+		})
+	}
+}
+
 func TestHandleInference_ClientErrorMapsTo400(t *testing.T) {
 	// A step that wraps ErrBadRequest signals invalid client input; the handler
 	// must surface 400, not 502.

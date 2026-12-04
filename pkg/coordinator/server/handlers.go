@@ -121,8 +121,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		requestID = uuid.New().String()
 	}
 
+	reqLog := serverLog.WithValues(reqcommon.RequestIDHeaderKey, requestID)
 	reject := func(status int, msg string) {
-		rejectInference(serverLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
+		rejectInference(reqLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
 	}
 
 	var err error
@@ -158,7 +159,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
 					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
 					// Field names only: the values are client-controlled.
-					serverLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
+					reqLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
 					reject(http.StatusBadRequest, fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
 					return
 				}

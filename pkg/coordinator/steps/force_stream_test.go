@@ -1304,12 +1304,20 @@ func TestForceStream_ServerDefaultReasoning_FallsBack(t *testing.T) {
 }
 
 func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "bad_request", status: http.StatusBadRequest, body: `{"error":"boom"}`},
+		{name: "service_unavailable", status: http.StatusServiceUnavailable, body: `{"error":"boom"}`},
+		{name: "empty_too_many_requests", status: http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"error":"boom"}`))
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
 
@@ -1332,12 +1340,12 @@ func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
 			err := step.Execute(context.Background(), reqCtx)
 			var streamed *pipeline.UpstreamStreamedError
 			require.True(t, errors.As(err, &streamed), "an upstream error with a written body must report UpstreamStreamedError")
-			require.Equal(t, status, streamed.StatusCode)
+			require.Equal(t, tc.status, streamed.StatusCode)
 
 			result := recorder.Result()
-			require.Equal(t, status, result.StatusCode)
+			require.Equal(t, tc.status, result.StatusCode)
 			respBody, _ := io.ReadAll(result.Body)
-			require.Equal(t, `{"error":"boom"}`, string(respBody), "upstream error body must forward verbatim")
+			require.Equal(t, tc.body, string(respBody), "upstream error body must forward verbatim")
 			// A written error must not be double-counted as a forced success; it is
 			// attributed to the upstream-error outcome instead.
 			require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
