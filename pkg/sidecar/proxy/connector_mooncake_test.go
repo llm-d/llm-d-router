@@ -321,6 +321,51 @@ var _ = Describe("Mooncake Connector", func() {
 		testInfo.cancelFn()
 		<-testInfo.stoppedCh
 	})
+
+	// Reproduces llm-d/llm-d-router#4936: under hybrid/external LB the bootstrap
+	// registry is keyed by LOCAL dp ranks while the EPP-picked rank is GLOBAL.
+	// A pod started with --data-parallel-start-rank 6 registers keys "0"-"5"
+	// whose engine_ids carry the global ranks "_dp6"-"_dp11"; the sidecar must
+	// resolve the global rank "6" against the engine_id suffix.
+	It("should resolve the EPP global rank against locally-keyed bootstrap entries with a dp-suffixed engine_id", func() {
+		bootstrapResponse = `{
+			"0": {"engine_id": "engine-abc_dp6", "worker_addr": {"0": {"0": "10.0.0.1:5000"}}},
+			"1": {"engine_id": "engine-abc_dp7", "worker_addr": {"0": {"0": "10.0.0.2:5000"}}}
+		}`
+
+		proxyBaseAddr := testInfo.startProxy()
+
+		req, err := http.NewRequest(http.MethodPost, proxyBaseAddr+reqcommon.PathChatCompletions, bytes.NewReader([]byte(chatCompletionsRequestBody)))
+		Expect(err).ToNot(HaveOccurred())
+		req.Header.Add(routing.PrefillEndpointHeader, testInfo.prefillBackend.URL[len("http://"):])
+		req.Header.Set(routing.PrefillDataParallelRankHeader, "6")
+		req.Header.Set(routing.DataParallelRankHeader, "0")
+
+		resp, err := http.DefaultClient.Do(req)
+		Expect(err).ToNot(HaveOccurred())
+		if resp.StatusCode != 200 {
+			bp, _ := io.ReadAll(resp.Body)
+			Fail(string(bp))
+		}
+
+		Eventually(func() int {
+			return len(testInfo.prefillHandler.GetCompletionRequests())
+		}).Should(Equal(1))
+
+		// The prefill header stays the EPP-picked GLOBAL rank.
+		Expect(testInfo.prefillHandler.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader)).To(Equal("6"))
+
+		// Decode receives the engine_id whose suffix matches the global rank.
+		decodeReqs := testInfo.decodeHandler.GetCompletionRequests()
+		Expect(decodeReqs).To(HaveLen(1))
+		decodeKVParams, ok := decodeReqs[0][reqcommon.FieldKVTransferParams].(map[string]any)
+		Expect(ok).To(BeTrue())
+		Expect(decodeKVParams[reqcommon.FieldRemoteEngineID]).To(Equal("engine-abc_dp6"))
+		Expect(testInfo.decodeHandler.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader)).To(Equal("0"))
+
+		testInfo.cancelFn()
+		<-testInfo.stoppedCh
+	})
 })
 
 // mooncakeEngineMapTest wires a Mooncake sidecar to a prefill backend, a decode
