@@ -21,7 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -60,6 +62,7 @@ type Runtime struct {
 	extractors   *extractorMap
 
 	crossReplicaPub *crossReplicaPublisher
+	syncers         []fwkdl.CrossReplicaSyncer
 
 	notificationSyncMu sync.RWMutex
 	// notificationSyncs remains nil until Start has registered every source.
@@ -246,6 +249,7 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	}
 
 	if cfg != nil {
+		r.RegisterCrossReplicaSyncer(cfg.Syncer)
 		r.crossReplicaPub = newCrossReplicaPublisher(cfg.Syncer, r.extractors, cfg.SyncInterval, cfg.PublishTimeout)
 	}
 
@@ -463,18 +467,37 @@ func (*Runtime) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: "datalayer", Name: "runtime"}
 }
 
-// StartCrossReplicaSync starts the configured cross-replica syncer, when it
-// implements CrossReplicaStarter, and the shared cross-replica publishing loop.
-func (r *Runtime) StartCrossReplicaSync(ctx context.Context) error {
-	if r.crossReplicaPub == nil {
-		return nil
+// RegisterCrossReplicaSyncer records a syncer used by a publisher during setup.
+// Publishers referencing the same plugin share its listener and peer source.
+func (r *Runtime) RegisterCrossReplicaSyncer(syncer fwkdl.CrossReplicaSyncer) {
+	if syncer == nil {
+		return
 	}
-	if starter, ok := r.crossReplicaPub.syncer.(fwkdl.CrossReplicaStarter); ok {
-		if err := starter.Start(ctx); err != nil {
-			return fmt.Errorf("failed to start cross-replica syncer: %w", err)
+	for _, registered := range r.syncers {
+		if registered.TypedName() == syncer.TypedName() {
+			return
 		}
 	}
-	r.crossReplicaPub.start(ctx)
+	r.syncers = append(r.syncers, syncer)
+}
+
+// CrossReplicaSyncers returns the syncers selected by the configured publishers.
+func (r *Runtime) CrossReplicaSyncers() iter.Seq[fwkdl.CrossReplicaSyncer] {
+	return slices.Values(r.syncers)
+}
+
+// StartCrossReplicaSync starts the selected syncers before endpoint publication.
+func (r *Runtime) StartCrossReplicaSync(ctx context.Context) error {
+	for _, syncer := range r.syncers {
+		if starter, ok := syncer.(fwkdl.CrossReplicaStarter); ok {
+			if err := starter.Start(ctx); err != nil {
+				return fmt.Errorf("failed to start cross-replica syncer %s: %w", syncer.TypedName(), err)
+			}
+		}
+	}
+	if r.crossReplicaPub != nil {
+		r.crossReplicaPub.start(ctx)
+	}
 	return nil
 }
 

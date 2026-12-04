@@ -42,29 +42,29 @@ func newK8sPeerPlugin(t *testing.T, namespace string) fwkplugin.Plugin {
 }
 
 func TestSetupPeerDiscovery_K8sPeerInPoolNamespace(t *testing.T) {
-	r := &Runner{PluginHandle: newHandleWithPlugin(t, "peer-disc", newK8sPeerPlugin(t, "pool-ns"))}
+	r := runnerWithPeerPlugins(t, newK8sPeerPlugin(t, "pool-ns"), nil)
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("peer-disc"), "pool-ns"))
+	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns"))
 	assert.Len(t, mgr.added, 1)
 }
 
 func TestSetupPeerDiscovery_K8sPeerOutsidePoolNamespace(t *testing.T) {
-	r := &Runner{PluginHandle: newHandleWithPlugin(t, "peer-disc", newK8sPeerPlugin(t, "epp-ns"))}
+	r := runnerWithPeerPlugins(t, newK8sPeerPlugin(t, "epp-ns"), nil)
 	mgr := &addOnlyManager{}
 
-	err := r.setupPeerDiscovery(mgr, peersConfigRef("peer-disc"), "pool-ns")
+	err := r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns")
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "peer-disc")
+	assert.ErrorContains(t, err, "my-peers")
 	assert.ErrorContains(t, err, "epp-ns")
 	assert.ErrorContains(t, err, "pool-ns")
 	assert.Empty(t, mgr.added)
 }
 
 func TestSetupPeerDiscovery_OtherPluginIgnoresPoolNamespace(t *testing.T) {
-	r := &Runner{PluginHandle: newHandleWithPlugin(t, "peer-disc", newStubPeerDiscovery())}
+	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), nil)
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("peer-disc"), "pool-ns"))
+	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns"))
 	assert.Len(t, mgr.added, 1)
 }
