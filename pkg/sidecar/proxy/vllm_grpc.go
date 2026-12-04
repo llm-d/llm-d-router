@@ -675,7 +675,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	writer, evictIfFailed := s.trackMooncakeEngineMap(w, r.Context(), prefillPodHostPort)
+	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
 	defer evictIfFailed()
 	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, false, func(prefillReq, _ *http.Request) {
 		setUnaryGeneratePath(prefillReq)

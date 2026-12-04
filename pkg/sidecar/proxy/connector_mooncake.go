@@ -103,7 +103,7 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 		trace.Info("Decode request", logBodyBytesKey, len(decodeBody))
 	}
 
-	writer, evictIfFailed := s.trackMooncakeEngineMap(w, r.Context(), prefillPodHostPort)
+	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
 	defer evictIfFailed()
 	streaming, _ := requestData[reqcommon.FieldStream].(bool)
 	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, streaming, func(prefillReq, _ *http.Request) {
@@ -128,7 +128,7 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 // rejected request pay a bootstrap /query during overload. A stream that the
 // caller abandoned without receiving a byte also counts: its headers are already
 // a 200, so a stalled transfer leaves no failure in the response.
-func (s *Server) trackMooncakeEngineMap(w http.ResponseWriter, ctx context.Context, prefillPodHostPort string) (http.ResponseWriter, func()) {
+func (s *Server) trackMooncakeEngineMap(ctx context.Context, w http.ResponseWriter, prefillPodHostPort string) (http.ResponseWriter, func()) {
 	writer, status := captureResponseStatus(w)
 	return writer, func() {
 		if !status.upstreamFailed() && !status.abandoned(ctx) {
