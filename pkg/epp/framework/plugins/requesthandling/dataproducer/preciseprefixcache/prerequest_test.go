@@ -19,6 +19,7 @@ package preciseprefixcache
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -38,6 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -46,6 +48,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -1647,4 +1650,353 @@ func TestSpeculativeLifecycleRelease_RequestAbandonedAndDisabledMode(t *testing.
 		synctest.Wait()
 		assert.Zero(t, pDisabled.speculative.Match(keys, nil)[podID])
 	})
+}
+
+func TestSpeculativeLifecycleRelease_DisaggregatedStageAttribution(t *testing.T) {
+	cases := []struct {
+		name             string
+		seedDecode       bool
+		disaggregated    bool
+		headers          map[string]string
+		cause            fwkrh.TerminationCause
+		wantPrefillAfter int
+		wantDecodeAfter  int
+	}{
+		{
+			name:          "decode_http_500_preserves_prefill",
+			disaggregated: true,
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "500",
+				routing.FailedStageHeader:    routing.StageDecode,
+			},
+			cause:            fwkrh.TerminationCauseNatural,
+			wantPrefillAfter: 8,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:          "none_prefilled_http_500_preserves_prefill",
+			disaggregated: true,
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "500",
+				routing.FailedStageHeader:    routing.StageNonePrefilled,
+			},
+			cause:            fwkrh.TerminationCauseNatural,
+			wantPrefillAfter: 8,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:          "decode_pre_first_token_disconnect_preserves_prefill",
+			disaggregated: true,
+			headers: map[string]string{
+				routing.FailedStageHeader: routing.StageDecode,
+			},
+			cause:            fwkrh.TerminationCauseClientDisconnect,
+			wantPrefillAfter: 8,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:          "none_prefilled_pre_first_token_disconnect_preserves_prefill",
+			disaggregated: true,
+			headers: map[string]string{
+				routing.FailedStageHeader: routing.StageNonePrefilled,
+			},
+			cause:            fwkrh.TerminationCauseClientDisconnect,
+			wantPrefillAfter: 8,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:          "prefill_http_500_releases_prefill",
+			disaggregated: true,
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "500",
+				routing.FailedStageHeader:    routing.StagePrefill,
+			},
+			cause:            fwkrh.TerminationCauseNatural,
+			wantPrefillAfter: 0,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:          "seedDecode_true_decode_http_500_releases_only_decode",
+			seedDecode:    true,
+			disaggregated: true,
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "500",
+				routing.FailedStageHeader:    routing.StageDecode,
+			},
+			cause:            fwkrh.TerminationCauseNatural,
+			wantPrefillAfter: 8,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:          "non_pd_ignores_untrusted_failed_stage_header",
+			disaggregated: false,
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "500",
+				routing.FailedStageHeader:    routing.StageDecode,
+			},
+			cause:            fwkrh.TerminationCauseNatural,
+			wantPrefillAfter: 0,
+			wantDecodeAfter:  0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+				defer func() {
+					cancel()
+					synctest.Wait()
+				}()
+
+				p := newSpeculativeLifecycleProducer(ctx, t, 30*time.Second, true)
+				p.seedDecode = tc.seedDecode
+				r := &speculativeLifecycleReleaser{Producer: p}
+
+				decodeEp := testEndpoints[0]
+				prefillEp := testEndpoints[1]
+				decodeID := p.indexPodIdentifier(decodeEp.GetMetadata())
+				prefillID := p.indexPodIdentifier(prefillEp.GetMetadata())
+
+				keys := keyRange(1, 8)
+				req := &scheduling.InferenceRequest{
+					RequestID: "req-pd-" + tc.name,
+				}
+				p.pluginState.Write(req.RequestID, blockKeysStateKey, &blockKeysState{
+					perFormatKeys: map[kvblock.CacheFormat][][]kvblock.BlockHash{
+						{BlockSize: testBlockSize}: {keys},
+					},
+				})
+				var schedRes *scheduling.SchedulingResult
+				if tc.disaggregated {
+					req.Headers = map[string]string{routing.PrefillEndpointHeader: prefillID}
+					schedRes = &scheduling.SchedulingResult{
+						PrimaryProfileName: "decode",
+						PrefillProfileName: "prefill",
+						ProfileResults: map[string]*scheduling.ProfileRunResult{
+							"decode":  {TargetEndpoints: []scheduling.Endpoint{decodeEp}},
+							"prefill": {TargetEndpoints: []scheduling.Endpoint{prefillEp}},
+						},
+					}
+				} else {
+					schedRes = primaryOnly("default", decodeEp)
+				}
+				req.SchedulingResult = schedRes
+
+				require.NoError(t, p.PreRequest(ctx, req, schedRes))
+				beforeMatch := p.speculative.Match(keys, nil)
+				if tc.disaggregated {
+					require.Equal(t, 8, beforeMatch[prefillID])
+					if tc.seedDecode {
+						require.Equal(t, 8, beforeMatch[decodeID])
+					} else {
+						require.Equal(t, 0, beforeMatch[decodeID])
+					}
+				} else {
+					require.Equal(t, 8, beforeMatch[decodeID])
+				}
+
+				r.ResponseBody(ctx, req, &fwkrh.Response{
+					RequestID:        req.RequestID,
+					EndOfStream:      true,
+					TerminationCause: tc.cause,
+					Headers:          tc.headers,
+				}, decodeEp.GetMetadata())
+
+				afterMatch := p.speculative.Match(keys, nil)
+				assert.Equal(t, tc.wantPrefillAfter, afterMatch[prefillID])
+				assert.Equal(t, tc.wantDecodeAfter, afterMatch[decodeID])
+			})
+		})
+	}
+}
+
+func TestSpeculativeLifecycleRelease_EnvoyFailoverReleasesPrimaryPod(t *testing.T) {
+	ipv6A := scheduling.NewEndpoint(&datalayer.EndpointMetadata{
+		ID:      k8stypes.NamespacedName{Name: "ipv6-a", Namespace: "default"},
+		Address: "fd00::1",
+		Port:    "8000",
+	}, nil, nil)
+	ipv6B := scheduling.NewEndpoint(&datalayer.EndpointMetadata{
+		ID:      k8stypes.NamespacedName{Name: "ipv6-b", Namespace: "default"},
+		Address: "fd00::2",
+		Port:    "8000",
+	}, nil, nil)
+
+	cases := []struct {
+		name          string
+		podA          scheduling.Endpoint
+		podB          scheduling.Endpoint
+		servedAddr    string
+		wantPodAAfter int
+	}{
+		{
+			name:          "ipv4_failover_to_pod_B_releases_pod_A",
+			podA:          testEndpoints[0],
+			podB:          testEndpoints[1],
+			servedAddr:    testEndpoints[1].GetMetadata().GetIPAddress() + ":" + testEndpoints[1].GetMetadata().GetPort(),
+			wantPodAAfter: 0,
+		},
+		{
+			name:          "ipv4_served_by_primary_pod_A_preserves_ttl",
+			podA:          testEndpoints[0],
+			podB:          testEndpoints[1],
+			servedAddr:    testEndpoints[0].GetMetadata().GetIPAddress() + ":" + testEndpoints[0].GetMetadata().GetPort(),
+			wantPodAAfter: 8,
+		},
+		{
+			name:          "ipv6_failover_to_pod_B_releases_pod_A",
+			podA:          ipv6A,
+			podB:          ipv6B,
+			servedAddr:    "[fd00::2]:8000",
+			wantPodAAfter: 0,
+		},
+		{
+			name:          "ipv6_served_by_primary_pod_A_preserves_ttl",
+			podA:          ipv6A,
+			podB:          ipv6B,
+			servedAddr:    "[fd00::1]:8000",
+			wantPodAAfter: 8,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+				defer func() {
+					cancel()
+					synctest.Wait()
+				}()
+
+				p := newSpeculativeLifecycleProducer(ctx, t, 30*time.Second, true)
+				r := &speculativeLifecycleReleaser{Producer: p}
+
+				podAID := p.indexPodIdentifier(tc.podA.GetMetadata())
+				podBID := p.indexPodIdentifier(tc.podB.GetMetadata())
+
+				keys := keyRange(10, 8)
+				req := &scheduling.InferenceRequest{RequestID: "req-" + tc.name}
+				p.pluginState.Write(req.RequestID, blockKeysStateKey, &blockKeysState{
+					perFormatKeys: map[kvblock.CacheFormat][][]kvblock.BlockHash{
+						{BlockSize: testBlockSize}: {keys},
+					},
+				})
+				schedRes := &scheduling.SchedulingResult{
+					PrimaryProfileName: "default",
+					ProfileResults: map[string]*scheduling.ProfileRunResult{
+						"default": {TargetEndpoints: []scheduling.Endpoint{tc.podA, tc.podB}},
+					},
+				}
+				req.SchedulingResult = schedRes
+
+				require.NoError(t, p.PreRequest(ctx, req, schedRes))
+				require.Equal(t, 8, p.speculative.Match(keys, nil)[podAID])
+
+				r.ResponseBody(ctx, req, &fwkrh.Response{
+					RequestID:        req.RequestID,
+					EndOfStream:      true,
+					TerminationCause: fwkrh.TerminationCauseNatural,
+					Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "200"},
+					ReqMetadata: map[string]any{
+						metadata.DestinationEndpointNamespace: map[string]any{
+							metadata.DestinationEndpointServedKey: tc.servedAddr,
+						},
+					},
+				}, tc.podA.GetMetadata())
+
+				afterMatch := p.speculative.Match(keys, nil)
+				assert.Equal(t, tc.wantPodAAfter, afterMatch[podAID])
+				assert.Equal(t, 0, afterMatch[podBID])
+			})
+		})
+	}
+}
+
+func TestSpeculativeLifecycleRelease_DumpStateAndMetrics(t *testing.T) {
+	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+	defer cancel()
+
+	prefixmetrics.Register()
+
+	p := newSpeculativeLifecycleProducer(ctx, t, 30*time.Second, true)
+	r := &speculativeLifecycleReleaser{Producer: p}
+	pod := testEndpoints[0]
+	podB := testEndpoints[1]
+	podBID := p.indexPodIdentifier(podB.GetMetadata())
+
+	seedSpeculativeHint(ctx, t, p, "req-obs-abandoned", keyRange(1, 8), pod)
+	seedSpeculativeHint(ctx, t, p, "req-obs-failover", keyRange(20, 4), pod)
+	seedSpeculativeHint(ctx, t, p, "req-obs-failed", keyRange(30, 4), pod)
+	seedSpeculativeHint(ctx, t, p, "req-obs-abort", keyRange(40, 4), pod)
+
+	raw, err := p.DumpState()
+	require.NoError(t, err)
+
+	var state precisePrefixState
+	require.NoError(t, json.Unmarshal(raw, &state))
+	assert.True(t, state.SpeculativeIndexing)
+	assert.True(t, state.SpeculativeLifecycleRelease)
+	assert.Equal(t, 20, state.SpeculativeBlocks)
+	assert.Equal(t, 4, state.SpeculativeTrackedRequests)
+
+	beforeAbandoned := speculativeReleaseCounter(t, "speculative-lifecycle", prefixmetrics.SpeculativeReleaseAbandoned)
+	beforeFailover := speculativeReleaseCounter(t, "speculative-lifecycle", prefixmetrics.SpeculativeReleaseServedElsewhere)
+	beforeFailed := speculativeReleaseCounter(t, "speculative-lifecycle", prefixmetrics.SpeculativeReleaseFailedResponse)
+	beforeAbort := speculativeReleaseCounter(t, "speculative-lifecycle", prefixmetrics.SpeculativeReleasePreFirstTokenAbort)
+
+	p.RequestAbandoned(ctx, &scheduling.InferenceRequest{RequestID: "req-obs-abandoned"})
+	// Duplicate RequestAbandoned must not double-count.
+	p.RequestAbandoned(ctx, &scheduling.InferenceRequest{RequestID: "req-obs-abandoned"})
+
+	r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-obs-failover"}, &fwkrh.Response{
+		RequestID:        "req-obs-failover",
+		EndOfStream:      true,
+		TerminationCause: fwkrh.TerminationCauseNatural,
+		Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "200"},
+		ReqMetadata: map[string]any{
+			metadata.DestinationEndpointNamespace: map[string]any{
+				metadata.DestinationEndpointServedKey: podBID,
+			},
+		},
+	}, pod.GetMetadata())
+
+	r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-obs-failed"}, &fwkrh.Response{
+		RequestID:        "req-obs-failed",
+		EndOfStream:      true,
+		TerminationCause: fwkrh.TerminationCauseNatural,
+		Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "503"},
+	}, pod.GetMetadata())
+
+	r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-obs-abort"}, &fwkrh.Response{
+		RequestID:        "req-obs-abort",
+		EndOfStream:      true,
+		TerminationCause: fwkrh.TerminationCauseClientDisconnect,
+	}, pod.GetMetadata())
+
+	assert.Equal(t, beforeAbandoned+1, speculativeReleaseCounter(t, "speculative-lifecycle", prefixmetrics.SpeculativeReleaseAbandoned))
+	assert.Equal(t, beforeFailover+1, speculativeReleaseCounter(t, "speculative-lifecycle", prefixmetrics.SpeculativeReleaseServedElsewhere))
+	assert.Equal(t, beforeFailed+1, speculativeReleaseCounter(t, "speculative-lifecycle", prefixmetrics.SpeculativeReleaseFailedResponse))
+	assert.Equal(t, beforeAbort+1, speculativeReleaseCounter(t, "speculative-lifecycle", prefixmetrics.SpeculativeReleasePreFirstTokenAbort))
+}
+
+func speculativeReleaseCounter(t *testing.T, pluginName, reason string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, fam := range families {
+		if fam.GetName() != "llm_d_epp_prefix_speculative_releases_total" {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			labels := make(map[string]string, len(m.GetLabel()))
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["plugin_name"] == pluginName && labels["reason"] == reason {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
 }

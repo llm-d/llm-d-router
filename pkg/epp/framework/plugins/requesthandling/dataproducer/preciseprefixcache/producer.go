@@ -324,22 +324,24 @@ const maxDumpSubscribers = 100
 
 // precisePrefixState is the snapshot returned by DumpState. The KV-block index
 // and the speculative hints are keyed by prompt-derived block hashes and are
-// not enumerable, so only the count of hinted block keys is reported; the
-// active subscriber pod identities are enumerated (sorted and capped) for
-// debugging.
+// not enumerable, so only the counts of hinted block keys and tracked requests
+// are reported; the active subscriber pod identities are enumerated (sorted
+// and capped) for debugging.
 type precisePrefixState struct {
-	Subscribers         []string `json:"subscribers"`
-	TotalSubscribers    int      `json:"totalSubscribers"`
-	MaxSubscribers      int      `json:"maxSubscribers"`
-	SpeculativeIndexing bool     `json:"speculativeIndexing"`
-	SpeculativeBlocks   int      `json:"speculativeBlocks"`
-	BlockSizeTokens     int      `json:"blockSizeTokens"`
+	Subscribers                 []string `json:"subscribers"`
+	TotalSubscribers            int      `json:"totalSubscribers"`
+	MaxSubscribers              int      `json:"maxSubscribers"`
+	SpeculativeIndexing         bool     `json:"speculativeIndexing"`
+	SpeculativeLifecycleRelease bool     `json:"speculativeLifecycleRelease"`
+	SpeculativeBlocks           int      `json:"speculativeBlocks"`
+	SpeculativeTrackedRequests  int      `json:"speculativeTrackedRequests"`
+	BlockSizeTokens             int      `json:"blockSizeTokens"`
 }
 
 // DumpState reports the producer's bounded operational state: the active
 // KV-event subscriber pod identities (sorted and capped), whether speculative
-// indexing is on and how many block keys it hints, and the block size in
-// tokens.
+// indexing and lifecycle release are active, how many block keys and tracked
+// requests are held, and the block size in tokens.
 func (p *Producer) DumpState() (json.RawMessage, error) {
 	subscribers := []string{}
 	var totalSubscribers int
@@ -348,17 +350,20 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 		totalSubscribers = len(ids)
 		subscribers = sortedCapped(ids, maxDumpSubscribers)
 	}
-	var speculativeBlocks int
+	var speculativeBlocks, speculativeTrackedRequests int
 	if p.speculative != nil {
 		speculativeBlocks = p.speculative.Len()
+		speculativeTrackedRequests = p.speculative.TrackedRequests()
 	}
 	return json.Marshal(precisePrefixState{
-		Subscribers:         subscribers,
-		TotalSubscribers:    totalSubscribers,
-		MaxSubscribers:      maxDumpSubscribers,
-		SpeculativeIndexing: p.speculative != nil,
-		SpeculativeBlocks:   speculativeBlocks,
-		BlockSizeTokens:     p.blockSizeTokens,
+		Subscribers:                 subscribers,
+		TotalSubscribers:            totalSubscribers,
+		MaxSubscribers:              maxDumpSubscribers,
+		SpeculativeIndexing:         p.speculative != nil,
+		SpeculativeLifecycleRelease: p.speculative != nil && p.speculativeLifecycleRelease,
+		SpeculativeBlocks:           speculativeBlocks,
+		SpeculativeTrackedRequests:  speculativeTrackedRequests,
+		BlockSizeTokens:             p.blockSizeTokens,
 	})
 }
 

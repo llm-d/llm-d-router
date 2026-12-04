@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -41,6 +43,7 @@ import (
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	rhplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 const (
@@ -351,27 +354,23 @@ type speculativeLifecycleReleaser struct {
 	*Producer
 }
 
-// ResponseBody implements fwkrh.ResponseBodyProcessor. An EndOfStream carrying
-// an HTTP 4xx/5xx or non-zero gRPC error status, or a pre-first-token abnormal
-// termination (ClientDisconnect, Error, Evicted), immediately releases this
-// request's speculative hints instead of waiting for speculativeTTL. Successful
-// natural completions and mid-decode aborts after the first token keep
-// speculativeTTL so periodic engine KV-event flushes are not raced.
+// ResponseBody implements fwkrh.ResponseBodyProcessor. At EndOfStream:
+//   - An HTTP 4xx/5xx or non-zero gRPC error status, or a pre-first-token
+//     abnormal termination (ClientDisconnect, Error, Evicted), releases this
+//     request's speculative hints immediately instead of waiting for
+//     speculativeTTL. For disaggregated requests, x-llm-d-failed-stage values
+//     decode and none-prefilled preserve the prefill endpoint's hints and
+//     release only the decode endpoint when seeded.
+//   - When the proxy reports via metadata.ServedEndpoint that another endpoint
+//     served the request, the primary endpoint's phantom hints are released.
+//   - Otherwise (successful natural completions on the primary endpoint and
+//     mid-decode aborts after the first token), speculativeTTL is preserved so
+//     periodic engine KV-event flushes are not raced.
 func (r *speculativeLifecycleReleaser) ResponseBody(_ context.Context, request *scheduling.InferenceRequest,
-	response *fwkrh.Response, _ *datalayer.EndpointMetadata,
+	response *fwkrh.Response, targetEndpoint *datalayer.EndpointMetadata,
 ) {
 	if r.speculative == nil || !r.speculativeLifecycleRelease || response == nil || !response.EndOfStream {
 		return
-	}
-	if !responseStatusFailed(response.Headers) {
-		switch response.TerminationCause {
-		case fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseError, fwkrh.TerminationCauseEvicted:
-			if !response.FirstTokenTimestamp.IsZero() {
-				return
-			}
-		default:
-			return
-		}
 	}
 	requestID := response.RequestID
 	if requestID == "" && request != nil {
@@ -380,7 +379,76 @@ func (r *speculativeLifecycleReleaser) ResponseBody(_ context.Context, request *
 	if requestID == "" {
 		return
 	}
-	r.speculative.Release(requestID)
+	if targetEndpoint == nil && request != nil {
+		if primary := request.SchedulingResult.PrimaryEndpoint(); primary != nil {
+			targetEndpoint = primary.GetMetadata()
+		}
+	}
+
+	failedStatus := responseStatusFailed(response.Headers)
+	preFirstTokenAbort := !failedStatus && isPreFirstTokenAbort(response)
+	if !failedStatus && !preFirstTokenAbort {
+		if targetEndpoint != nil && servedElsewhere(response, targetEndpoint) {
+			if r.speculative.ReleasePod(requestID, r.indexPodIdentifier(targetEndpoint)) {
+				prefixmetrics.RecordSpeculativeRelease(r.typedName.Name, r.typedName.Type,
+					prefixmetrics.SpeculativeReleaseServedElsewhere)
+			}
+		}
+		return
+	}
+
+	reason := prefixmetrics.SpeculativeReleasePreFirstTokenAbort
+	if failedStatus {
+		reason = prefixmetrics.SpeculativeReleaseFailedResponse
+	}
+
+	if isDisaggregatedRequest(request) {
+		switch response.Headers[routing.FailedStageHeader] {
+		case routing.StageDecode, routing.StageNonePrefilled:
+			if r.seedDecode && targetEndpoint != nil {
+				if r.speculative.ReleasePod(requestID, r.indexPodIdentifier(targetEndpoint)) {
+					prefixmetrics.RecordSpeculativeRelease(r.typedName.Name, r.typedName.Type, reason)
+				}
+			}
+			return
+		}
+	}
+
+	if r.speculative.Release(requestID) {
+		prefixmetrics.RecordSpeculativeRelease(r.typedName.Name, r.typedName.Type, reason)
+	}
+}
+
+func isPreFirstTokenAbort(response *fwkrh.Response) bool {
+	switch response.TerminationCause {
+	case fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseError, fwkrh.TerminationCauseEvicted:
+		return response.FirstTokenTimestamp.IsZero()
+	default:
+		return false
+	}
+}
+
+func isDisaggregatedRequest(request *scheduling.InferenceRequest) bool {
+	if request == nil {
+		return false
+	}
+	if request.SchedulingResult.PrefillProfile().FirstEndpoint() != nil {
+		return true
+	}
+	return request.Headers[routing.PrefillEndpointHeader] != "" ||
+		request.Headers[routing.EncoderEndpointsHeader] != ""
+}
+
+func servedElsewhere(response *fwkrh.Response, target *datalayer.EndpointMetadata) bool {
+	served, ok := metadata.ServedEndpoint(response.ReqMetadata)
+	if !ok {
+		return false
+	}
+	host, port, err := net.SplitHostPort(served)
+	if err != nil {
+		return false
+	}
+	return host != target.GetIPAddress() || port != target.GetPort()
 }
 
 func responseStatusFailed(headers map[string]string) bool {
@@ -407,6 +475,9 @@ func (p *Producer) RequestAbandoned(_ context.Context, request *scheduling.Infer
 	}
 	p.pluginState.Delete(request.RequestID)
 	if p.speculative != nil && p.speculativeLifecycleRelease {
-		p.speculative.Release(request.RequestID)
+		if p.speculative.Release(request.RequestID) {
+			prefixmetrics.RecordSpeculativeRelease(p.typedName.Name, p.typedName.Type,
+				prefixmetrics.SpeculativeReleaseAbandoned)
+		}
 	}
 }
