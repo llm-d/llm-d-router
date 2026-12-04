@@ -686,9 +686,9 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// StartOfStream are gracefully no-op'd (LoadAndDelete miss / atomic Swap-to-0).
 	if resp.EndOfStream {
 		p.recordEndOfStreamCompletions(result)
-		// TTS and image completion counts are not text output-length samples;
-		// they must not train the text UNKNOWN average.
-		if request.Body != nil && !isTextToSpeech(request) && !isImageGeneration(request) &&
+		// TTS, transcription, and image completion counts are not text
+		// output-length samples; they must not train the text UNKNOWN average.
+		if request.Body != nil && !isTextToSpeech(request) && !isTranscription(request) && !isImageGeneration(request) &&
 			resp.TerminationCause == fwkrh.TerminationCauseNatural && resp.Usage.CompletionTokens > 0 {
 			bucket, ok := fwksched.ReadRequestAttribute[outlenbucket.Bucket](request, outlenbucket.AttributeKey)
 			p.tokenEstimator.ObserveOutput(bucket, int64(resp.Usage.CompletionTokens))
@@ -719,6 +719,19 @@ func isTextToSpeech(request *fwksched.InferenceRequest) bool {
 		return true
 	}
 	return reqcommon.DetectAPIType(fwkrequest.GetRequestPath(request.Headers)) == reqcommon.APITypeAudioSpeech
+}
+
+// isTranscription reports whether request is an audio transcription or
+// translation request. Once the request is forwarded the handler keeps only the
+// response-phase view of the body, which drops Transcriptions, so the path
+// decides from then on.
+func isTranscription(request *fwksched.InferenceRequest) bool {
+	if request.Body != nil && request.Body.Transcriptions != nil {
+		return true
+	}
+	path := fwkrequest.GetRequestPath(request.Headers)
+	return fwkrequest.MatchPathSuffix(path, reqcommon.PathAudioTranscriptions) ||
+		fwkrequest.MatchPathSuffix(path, reqcommon.PathAudioTranslations)
 }
 
 // isImageGeneration reports whether request generates images. The response-phase
