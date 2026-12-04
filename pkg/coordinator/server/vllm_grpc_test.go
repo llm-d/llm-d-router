@@ -255,10 +255,10 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 				Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 64, MinNewTokens: 8},
 				Response:  &vllmpb.ResponseOptions{OutputTokenIds: true, OutputText: proto.Bool(true)},
 				Kv: &vllmpb.KVCacheParameters{
-					CacheSalt:         "tenant-salt",
-					BypassPrefixCache: true,
-					KvTransferParams:  attackerKV,
-					EcTransferParams:  attackerEC,
+					CacheSalt:                "tenant-salt",
+					BypassPrefixCache:        true,
+					KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: attackerKV},
+					EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: attackerEC},
 				},
 			}
 
@@ -812,7 +812,7 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 
 	unaryResp, err := infClient.Generate(testCtx(t), &vllmpb.GenerateRequest{
 		Prompt: &vllmpb.GenerateRequest_Text{Text: "tls-check"},
-		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s1", KvTransferParams: evilKV},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s1", KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: evilKV}},
 	})
 	require.NoError(t, err)
 	require.Equal(t, "unary:tls-check", unaryResp.GetOutputs().GetText())
