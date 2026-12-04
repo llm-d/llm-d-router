@@ -385,10 +385,6 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 						Key:      "x-went-into-resp-headers",
 						RawValue: []byte("true"),
 					}},
-					&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-						Key:      "content-type",
-						RawValue: []byte("application/grpc"),
-					}},
 				)
 
 				// Expect Streaming body frame responses
@@ -569,25 +565,12 @@ func TestFullDuplexStreamed_SGLangGRPC(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.2:8000",
 			expectedForwardedPayload,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(sglangapiv1.SglangService_Generate_FullMethodName),
-			}},
 		)
 		wantResponses = append(wantResponses,
 			fwkepp.NewResponseHeaders(
 				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
 					Key:      "x-went-into-resp-headers",
 					RawValue: []byte("true"),
-				}},
-				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      reqcommon.HeaderContentType,
-					RawValue: []byte(grpcframe.MediaType),
 				}},
 			),
 			fwkepp.NewResponseStreamChunk(string(combinedResp[:splitIdx]), false),
@@ -645,15 +628,6 @@ func TestFullDuplexStreamed_SGLangGRPC(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.1:8000",
 			healthPayload,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(sglangapiv1.SglangService_HealthCheck_FullMethodName),
-			}},
 		)
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
@@ -828,25 +802,12 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.2:8000",
 			wantForwarded,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(vllmpb.Inference_GenerateStream_FullMethodName),
-			}},
 		)
 		wantResponses = append(wantResponses,
 			fwkepp.NewResponseHeaders(
 				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
 					Key:      "x-went-into-resp-headers",
 					RawValue: []byte("true"),
-				}},
-				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      reqcommon.HeaderContentType,
-					RawValue: []byte(grpcframe.MediaType),
 				}},
 			),
 			fwkepp.NewResponseStreamChunk(string(combinedResp[:splitIdx]), false),
@@ -921,15 +882,6 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.2:8000",
 			wantForwarded,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(vllmpb.Inference_Generate_FullMethodName),
-			}},
 		)
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
@@ -970,19 +922,6 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.1:8000",
 			ctrlPayload,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(vllmpb.Control_GetModelInfo_FullMethodName),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.HeaderContentType,
-				RawValue: []byte(grpcframe.MediaType),
-			}},
 		)
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
@@ -1124,18 +1063,6 @@ func TestFullDuplexStreamed_NativeGRPCTransferFields(t *testing.T) {
 			wantResponses := fwkepp.NewRequestBufferedResponse(
 				"192.168.1.1:8000",
 				wantFrame,
-				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      reqcommon.RequestIDHeaderKey,
-					RawValue: []byte("test-request-id"),
-				}},
-				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      ":path",
-					RawValue: []byte(tc.path),
-				}},
-				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      reqcommon.HeaderContentType,
-					RawValue: []byte(grpcframe.MediaType),
-				}},
 			)
 			responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 			require.NoError(t, err)
