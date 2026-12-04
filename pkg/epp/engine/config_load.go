@@ -374,6 +374,7 @@ func InstantiateConfig(
 	rcCfg.WithRequestStreamUsage(cfg.RequestStreamUsage)
 	rcCfg.WithBodyFieldsSanitizationPolicy(cfg.BodyFieldsSanitizationPolicy)
 	rcCfg.WithTrustedCallerAuth(cfg.TrustedCallerAuth)
+	rcCfg.WithSerializeSchedulingProducers(cfg.SerializeSchedulingProducers)
 	logger.Info("loaded configuration from file/text successfully")
 
 	return cfg, handle, rcCfg, nil
