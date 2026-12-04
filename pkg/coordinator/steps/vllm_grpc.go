@@ -379,7 +379,8 @@ func readUnaryVLLMResponse(
 type vllmParity struct {
 	mode string
 	// ingress is the number of token IDs in the client request. A worker uses
-	// the IDs as sent, so it must report this count. It is 0 for a text prompt.
+	// the IDs as sent, so it must report this count. It is 0 for a text prompt
+	// or a request with media, whose placeholders vLLM expands in place.
 	ingress int
 	// prefill is the count that the prefill worker reported, or nil.
 	prefill *uint32
@@ -393,9 +394,13 @@ func newVLLMParity(mode string, vllmReq *pipeline.VLLMGRPCRequest) vllmParity {
 	if mode == promptTokenParityOff {
 		return vllmParity{mode: mode}
 	}
+	ingress := 0
+	if !vllmReq.Req.HasMedia() {
+		ingress = vllmReq.Req.TokenCount()
+	}
 	return vllmParity{
 		mode:         mode,
-		ingress:      vllmReq.Req.TokenCount(),
+		ingress:      ingress,
 		prefill:      vllmReq.PrefillPromptTokens,
 		idsForwarded: vllmReq.Req.Prompt == vllmwire.PromptTokenIDs,
 	}

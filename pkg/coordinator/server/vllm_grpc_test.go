@@ -1140,7 +1140,10 @@ func TestVLLMGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
 		// textPrompt sends a text prompt, for which the coordinator has no
 		// token count of its own.
 		textPrompt bool
-		parity     string
+		// withMedia attaches an image URL whose placeholder vLLM expands in
+		// place, so the ingress token count does not match the expanded prompt.
+		withMedia bool
+		parity    string
 		// withPrefill and withProbe add the prefill and conditional-decode
 		// steps in front of decode. probeHit makes the probe a cache hit.
 		withPrefill, withProbe, probeHit bool
@@ -1162,6 +1165,8 @@ func TestVLLMGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
 		{name: "decode_only_http_stream_mismatch", transport: httpStream, decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
 		{name: "decode_only_mismatch_with_parity_off", transport: nativeUnary, parity: "off", decodeTokens: otherTokens},
 		{name: "decode_only_text_prompt_has_no_count", transport: httpUnary, textPrompt: true, decodeTokens: otherTokens},
+		{name: "decode_only_media_request_has_no_count", transport: nativeUnary, withMedia: true, decodeTokens: otherTokens},
+		{name: "decode_only_stream_media_request_has_no_count", transport: nativeStream, withMedia: true, decodeTokens: otherTokens},
 		{
 			name: "conditional_decode_hit_match", transport: nativeUnary,
 			withPrefill: true, withProbe: true, probeHit: true, decodeTokens: ingressTokens,
@@ -1202,6 +1207,15 @@ func TestVLLMGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
 		},
 		{
 			name: "text_prompt_prefill_and_decode_agree", transport: httpStream, textPrompt: true,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+		},
+		{
+			name: "media_request_keeps_the_prefill_comparison", transport: nativeStream, withMedia: true,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens + 1,
+			wantMismatches: 1, wantStep: steps.DecodeStepName,
+		},
+		{
+			name: "media_request_prefill_and_decode_agree", transport: nativeUnary, withMedia: true,
 			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
 		},
 	}
@@ -1274,6 +1288,14 @@ func TestVLLMGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
 				req := &vllmpb.GenerateRequest{
 					Model:  "llama",
 					Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+				}
+				if tt.withMedia {
+					req.Media = []*vllmpb.MediaItem{
+						{
+							Modality: vllmpb.Modality_MODALITY_IMAGE,
+							Source:   &vllmpb.MediaItem_Url{Url: "https://example.com/image.png"},
+						},
+					}
 				}
 				client := dialVLLMClient(t, addr)
 				if tt.transport == nativeUnary {
