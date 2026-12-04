@@ -251,6 +251,10 @@ type RequestContext struct {
 	// line that follows a parsed usage line still wins (last usage event in a
 	// chunk wins), rather than being clobbered by the earlier parser merge.
 	salvagedUsage *fwkrequest.Usage
+	// salvagedCompletionTokens sums the completion tokens of every usage object
+	// salvaged from a dropped line. A dropped sample event loses its index, so
+	// mergeSampleCompletionTokens adds this to the indexed samples.
+	salvagedCompletionTokens int
 
 	// usageFrames removes the usage-only frame when StreamUsageRequested is set.
 	usageFrames usageFrameFilter
