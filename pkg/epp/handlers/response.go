@@ -514,10 +514,25 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
 }
 
-func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *RequestContext, resp *extProcPb.ProcessingRequest_ResponseHeaders) *RequestContext {
-	for _, header := range resp.ResponseHeaders.Headers.Headers {
-		reqCtx.Response.Headers[header.Key] = envoy.GetHeaderValue(header)
+func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_ResponseHeaders) {
+	if r.inboundPopulated {
+		return
 	}
+	r.inboundPopulated = true
+	rawHeaders := resp.ResponseHeaders.GetHeaders().GetHeaders()
+	if len(r.Headers) == 0 {
+		r.Headers = make(map[string]string, len(rawHeaders))
+	}
+	r.inboundHeaders = make(map[string]string, len(rawHeaders))
+	for _, header := range rawHeaders {
+		val := envoy.GetHeaderValue(header)
+		r.Headers[header.Key] = val
+		r.inboundHeaders[header.Key] = val
+	}
+}
+
+func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *RequestContext, resp *extProcPb.ProcessingRequest_ResponseHeaders) *RequestContext {
+	reqCtx.Response.populateFromEnvoyHeaders(resp)
 	return s.director.HandleResponseHeader(ctx, reqCtx)
 }
 
@@ -564,15 +579,14 @@ func generateResponseBodyResponses(responseBodyBytes []byte, setEoS bool, dynami
 
 func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*configPb.HeaderValueOption {
 	// can likely refactor these two bespoke headers to be updated in PostDispatch, to centralize logic.
-	headers := []*configPb.HeaderValueOption{
-		{
-			Header: &configPb.HeaderValue{
-				// This is for debugging purpose only.
-				Key:      "x-went-into-resp-headers",
-				RawValue: []byte("true"),
-			},
+	headers := make([]*configPb.HeaderValueOption, 0, 2)
+	headers = append(headers, &configPb.HeaderValueOption{
+		Header: &configPb.HeaderValue{
+			// This is for debugging purpose only.
+			Key:      "x-went-into-resp-headers",
+			RawValue: []byte("true"),
 		},
-	}
+	})
 
 	// Stamp the flow control queue duration ahead of the streamed body so it reaches the client before the
 	// first token. Absent when flow control did not process the request; zero means a dispatch with no
@@ -586,9 +600,14 @@ func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*con
 		})
 	}
 
-	// Include any non-system-owned headers. The failed-stage marker is
-	// internal; generateResponseHeaderResponse removes it.
+	// Emit only non-system-owned headers added or changed relative to what Envoy
+	// already carries on the response. The failed-stage marker is internal;
+	// generateResponseHeaderResponse removes it.
+	inbound := reqCtx.Response.inboundHeaders
 	for key, value := range reqCtx.Response.Headers {
+		if origVal, ok := inbound[key]; ok && origVal == value {
+			continue
+		}
 		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
 			continue
 		}

@@ -45,6 +45,7 @@ import (
 	grpcmetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -916,7 +917,8 @@ func TestGenerateRequestHeaderResponse_RemovesDeletedClientHeaders(t *testing.T)
 			for _, h := range mutation.GetSetHeaders() {
 				gotSet[h.Header.Key] = string(h.Header.RawValue)
 			}
-			assert.Equal(t, "kept", gotSet["x-keep"])
+			assert.NotContains(t, gotSet, "x-keep", "unchanged client header must not be echoed")
+			assert.NotContains(t, mutation.GetRemoveHeaders(), "x-keep", "kept client header must not be removed")
 			assert.Equal(t, "1.2.3.4:8080", gotSet[metadata.DestinationEndpointKey])
 			for _, h := range tc.deleted {
 				if h != metadata.DestinationEndpointKey {
@@ -1978,4 +1980,153 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 			require.Equal(t, wantAttrs, gotAttrs)
 		})
 	}
+}
+
+func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
+	t.Run("unchanged client headers are not echoed; added and modified headers are set", func(t *testing.T) {
+		server := &StreamingServer{}
+		reqCtx := &RequestContext{
+			TargetEndpoint: "10.0.0.1:8000",
+			RequestSize:    128,
+			Request:        &Request{},
+			Response:       &Response{},
+		}
+		envoyReq := &extProcPb.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":method", RawValue: []byte("POST")},
+					{Key: ":path", RawValue: []byte("/v1/chat/completions")},
+					{Key: "Authorization", RawValue: []byte("Bearer secret-token")},
+					{Key: "X-Unchanged", RawValue: []byte("keep-me")},
+					{Key: "X-Modified", RawValue: []byte("before")},
+					{Key: "X-Deleted", RawValue: []byte("drop-me")},
+					{Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("client-req-id")},
+					{Key: metadata.ObjectiveKey, RawValue: []byte("prod")},
+				}},
+			},
+		}
+		require.NoError(t, server.HandleRequestHeaders(context.Background(), reqCtx, envoyReq))
+
+		reqCtx.Request.Headers["x-modified"] = "after"
+		reqCtx.Request.Headers["x-added"] = "new-value"
+		delete(reqCtx.Request.Headers, "x-deleted")
+
+		mutation := server.generateRequestHeaderResponse(context.Background(), reqCtx).
+			GetRequestHeaders().GetResponse().GetHeaderMutation()
+
+		gotSet := make(map[string]string, len(mutation.GetSetHeaders()))
+		for _, h := range mutation.GetSetHeaders() {
+			gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+		}
+
+		assert.Equal(t, map[string]string{
+			metadata.DestinationEndpointKey: "10.0.0.1:8000",
+			"Content-Length":                "128",
+			"x-modified":                    "after",
+			"x-added":                       "new-value",
+		}, gotSet)
+		assert.Contains(t, mutation.GetRemoveHeaders(), "x-deleted")
+		assert.Contains(t, mutation.GetRemoveHeaders(), metadata.ObjectiveKey)
+		assert.NotContains(t, mutation.GetRemoveHeaders(), "x-unchanged")
+		assert.NotContains(t, mutation.GetRemoveHeaders(), "authorization")
+		assert.NotContains(t, mutation.GetRemoveHeaders(), reqcommon.RequestIDHeaderKey)
+	})
+
+	t.Run("hub mode leaves unchanged input-control headers untouched and emits modified ones", func(t *testing.T) {
+		server := &StreamingServer{}
+		server.SetForwardInputControlHeaders(true)
+		reqCtx := &RequestContext{
+			TargetEndpoint: "10.0.0.2:8000",
+			Request:        &Request{},
+			Response:       &Response{},
+		}
+		envoyReq := &extProcPb.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: "x-user-data", RawValue: []byte("important")},
+					{Key: metadata.ObjectiveKey, RawValue: []byte("premium")},
+					{Key: metadata.FlowFairnessIDKey, RawValue: []byte("tenant-a")},
+					{Key: metadata.InferenceTTLHeaderKey, RawValue: []byte("30s")},
+					{Key: metadata.DestinationEndpointKey, RawValue: []byte("9.9.9.9:1")},
+				}},
+			},
+		}
+		require.NoError(t, server.HandleRequestHeaders(context.Background(), reqCtx, envoyReq))
+
+		reqCtx.Request.Headers[metadata.FlowFairnessIDKey] = "tenant-b"
+		delete(reqCtx.Request.Headers, metadata.InferenceTTLHeaderKey)
+
+		mutation := server.generateRequestHeaderResponse(context.Background(), reqCtx).
+			GetRequestHeaders().GetResponse().GetHeaderMutation()
+
+		gotSet := make(map[string]string, len(mutation.GetSetHeaders()))
+		for _, h := range mutation.GetSetHeaders() {
+			gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+		}
+
+		assert.Equal(t, map[string]string{
+			metadata.DestinationEndpointKey: "10.0.0.2:8000",
+			metadata.FlowFairnessIDKey:      "tenant-b",
+		}, gotSet)
+		assert.NotContains(t, mutation.GetRemoveHeaders(), metadata.ObjectiveKey, "unchanged input-control header must stay forwarded")
+		assert.NotContains(t, mutation.GetRemoveHeaders(), metadata.FlowFairnessIDKey, "modified input-control header must not be removed")
+		assert.Contains(t, mutation.GetRemoveHeaders(), metadata.InferenceTTLHeaderKey, "deleted input-control header must be removed")
+		assert.NotContains(t, mutation.GetRemoveHeaders(), "x-user-data")
+	})
+
+	t.Run("generated x-request-id is emitted when client omits it", func(t *testing.T) {
+		ctx := log.IntoContext(t.Context(), logr.Discard())
+		registry := NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+		server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
+
+		srv := &replayProcessServer{
+			ctx: ctx,
+			reqs: []*extProcPb.ProcessingRequest{
+				{Request: &extProcPb.ProcessingRequest_RequestHeaders{
+					RequestHeaders: &extProcPb.HttpHeaders{
+						Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+							{Key: ":method", RawValue: []byte("POST")},
+							{Key: ":path", RawValue: []byte("/v1/chat/completions")},
+							{Key: "x-unchanged", RawValue: []byte("val")},
+						}},
+					},
+				}},
+				{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m","prompt":"hi"}`), EndOfStream: true},
+				}},
+			},
+		}
+		require.NoError(t, server.Process(srv))
+		require.NotEmpty(t, srv.sentResponses)
+		gotSet := make(map[string]string)
+		for _, h := range srv.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
+			gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+		}
+		assert.NotEmpty(t, gotSet[reqcommon.RequestIDHeaderKey], "generated x-request-id must be emitted to Envoy")
+		assert.NotContains(t, gotSet, "x-unchanged")
+		assert.NotContains(t, gotSet, ":method")
+	})
+}
+
+func TestGenerateRequestHeaderResponse_ConstantAllocsForUnchangedHeaders(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	measure := func(count int) float64 {
+		server := &StreamingServer{director: &mockDirector{}}
+		reqCtx := &RequestContext{
+			TargetEndpoint: "10.0.0.1:8000",
+			RequestSize:    512,
+			Request:        &Request{},
+			Response:       &Response{},
+		}
+		require.NoError(t, server.HandleRequestHeaders(ctx, reqCtx, buildBenchEnvoyRequestHeaders(count)))
+		return testing.AllocsPerRun(50, func() {
+			_ = server.generateRequestHeaderResponse(ctx, reqCtx)
+		})
+	}
+
+	allocs20 := measure(20)
+	allocs50 := measure(50)
+	assert.Equal(t, allocs20, allocs50,
+		"unchanged client headers must not scale generateRequestHeaderResponse allocations (20 headers: %.1f, 50 headers: %.1f)",
+		allocs20, allocs50)
 }

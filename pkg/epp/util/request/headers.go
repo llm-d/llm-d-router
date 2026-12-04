@@ -95,11 +95,16 @@ var (
 
 	// ProtocolHeaders are managed by the proxy layer (Envoy/EPP).
 	ProtocolHeaders = sets.New("content-length").Union(TracePropagationHeaders)
+
+	// systemOwnedHeaders is the precomputed union checked by IsSystemOwnedHeader.
+	systemOwnedHeaders = InputControlHeaders.
+				Union(ScreeningHeaders).
+				Union(OutputInjectionHeaders).
+				Union(ProtocolHeaders)
 )
 
 func IsSystemOwnedHeader(key string) bool {
-	k := strings.ToLower(key)
-	return InputControlHeaders.Has(k) || ScreeningHeaders.Has(k) || OutputInjectionHeaders.Has(k) || ProtocolHeaders.Has(k)
+	return systemOwnedHeaders.Has(strings.ToLower(key))
 }
 
 func lowerHeaderNames(keys ...string) sets.Set[string] {
