@@ -88,6 +88,10 @@ type Config struct {
 	// UncensoredResidency enables active-stream right-censoring correction.
 	UncensoredResidency *bool `json:"uncensoredResidency,omitempty"`
 
+	// Cold-replica warmup discount for newly added pods.
+	WarmupDuration            string  `json:"warmupDuration,omitempty"`
+	ColdReplicaCapacityFactor float64 `json:"coldReplicaCapacityFactor,omitempty"`
+
 	// Prefill anti-windup in P/D mode.
 	EnablePrefillAntiWindup       *bool   `json:"enablePrefillAntiWindup,omitempty"`
 	DecodeKVBackpressureThreshold float64 `json:"decodeKVBackpressureThreshold,omitempty"`
@@ -132,6 +136,8 @@ func DefaultConfig() Config {
 		DefaultOutputTokens:           128.0,
 		DefaultOutputCV2:              0.25,
 		UncensoredResidency:           &t,
+		WarmupDuration:                "0s",
+		ColdReplicaCapacityFactor:     0.5,
 		EnablePrefillAntiWindup:       &t,
 		DecodeKVBackpressureThreshold: 0.85,
 		DecodeQueueBackpressureThresh: 4.0,
@@ -171,6 +177,8 @@ type resolvedConfig struct {
 	defaultOutputTokens           float64
 	defaultOutputCV2              float64
 	uncensoredResidency           bool
+	warmupDuration                time.Duration
+	coldReplicaCapacityFactor     float64
 	enablePrefillAntiWindup       bool
 	decodeKVBackpressureThreshold float64
 	decodeQueueBackpressureThresh float64
@@ -205,6 +213,7 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 		defaultPromptTokens:           c.DefaultPromptTokens,
 		defaultOutputTokens:           c.DefaultOutputTokens,
 		defaultOutputCV2:              c.DefaultOutputCV2,
+		coldReplicaCapacityFactor:     c.ColdReplicaCapacityFactor,
 		decodeKVBackpressureThreshold: c.DecodeKVBackpressureThreshold,
 		decodeQueueBackpressureThresh: c.DecodeQueueBackpressureThresh,
 		antiWindupHeadroom:            c.AntiWindupHeadroom,
@@ -228,6 +237,9 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 		return out, err
 	}
 	if out.persistenceDuration, err = parseNonNegDuration("persistenceDuration", c.PersistenceDuration); err != nil {
+		return out, err
+	}
+	if out.warmupDuration, err = parseNonNegDuration("warmupDuration", c.WarmupDuration); err != nil {
 		return out, err
 	}
 	if out.minReplicas < 0 || out.maxReplicas < 1 || out.minReplicas > out.maxReplicas {
@@ -274,6 +286,9 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 	}
 	if out.prefillFullness <= 0 {
 		out.prefillFullness = 1.0
+	}
+	if out.coldReplicaCapacityFactor <= 0 || out.coldReplicaCapacityFactor > 1.0 {
+		out.coldReplicaCapacityFactor = 0.5
 	}
 	if out.antiWindupHeadroom <= 0 {
 		out.antiWindupHeadroom = 1.15
