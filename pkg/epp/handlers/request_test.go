@@ -195,6 +195,15 @@ func TestHandleRequestHeaders(t *testing.T) {
 			wantTarget:    "old-model",
 		},
 		{
+			name: "preserves_mm_hashes_header_for_parsers",
+			headers: []*configPb.HeaderValue{
+				{Key: "X-Llm-D-Mm-Hashes", Value: "image:h1@2:16"},
+			},
+			wantHeaders: map[string]string{
+				reqcommon.MMHashesHeaderKey: "image:h1@2:16",
+			},
+		},
+		{
 			name: "Drops client-supplied routing headers",
 			headers: []*configPb.HeaderValue{
 				{Key: "X-Prefiller-Host-Port", Value: "10.0.0.1:9090"},
@@ -443,11 +452,12 @@ func TestGenerateRequestHeaderResponse_HubForwardsInputControlHeaders(t *testing
 		metadata.InferenceTTLHeaderKey:        "30s",
 		reqcommon.RevisionDecisionIDHeaderKey: "rev-7",
 		reqcommon.UnsanitizedBodyHeaderKey:    "true",
+		reqcommon.MMHashesHeaderKey:           "image:h1@2:16",
 		metadata.DestinationEndpointKey:       "1.1.1.1:666",
 	}
 	inputControl := []string{metadata.ObjectiveKey, metadata.FlowFairnessIDKey,
 		metadata.InferenceTTLHeaderKey, reqcommon.RevisionDecisionIDHeaderKey,
-		reqcommon.UnsanitizedBodyHeaderKey}
+		reqcommon.UnsanitizedBodyHeaderKey, reqcommon.MMHashesHeaderKey}
 	mutate := func(forward bool, resolvedTenant string) (map[string]string, []string) {
 		server := &StreamingServer{}
 		server.SetForwardInputControlHeaders(forward)

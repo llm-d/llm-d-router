@@ -214,6 +214,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-a")
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-b")
 	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "false")
+	req.Header.Set(reqcommon.MMHashesHeaderKey, "image:spoofed@0:4")
 	req.Header.Set("X-Keep", "kept")
 	doPassthrough(t, srv, req)
 
@@ -222,6 +223,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 		reqcommon.PeerTopologyHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.DisaggregatedRevisionHeaderKey,
+		reqcommon.MMHashesHeaderKey,
 	} {
 		if got := headers.Values(name); len(got) != 0 {
 			t.Fatalf("client %s reached the gateway: %q", name, got)

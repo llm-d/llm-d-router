@@ -2037,3 +2037,135 @@ func TestVLLMGRPC_OutputModeAndNumSequencesParity(t *testing.T) {
 		require.Equal(t, []uint32{41}, okResp.GetOutputs().GetTokenIds())
 	})
 }
+
+func TestVLLMGRPC_MMHashesIngressStrippingAndEmission(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		headers = make(map[string]string)
+	)
+	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var genReq vllmpb.GenerateRequest
+		grpctest.ReadRequest(t, r, &genReq)
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		mu.Lock()
+		headers[phase] = r.Header.Get(reqcommon.MMHashesHeaderKey)
+		mu.Unlock()
+		switch phase {
+		case gateway.PhaseEncode:
+			ecOut, err := structpb.NewStruct(map[string]any{
+				"real-hash": map[string]any{"remote_host": "10.0.0.1", "remote_port": 5001},
+			})
+			require.NoError(t, err)
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:     vllmpb.FinishInfo_LENGTH,
+						NumOutputTokens:  1,
+						EcTransferParams: ecOut,
+					},
+				},
+			})
+		case gateway.PhasePrefill:
+			kvOut, err := structpb.NewStruct(map[string]any{
+				"do_remote_prefill": true,
+				"remote_host":       "10.0.0.2",
+				"remote_port":       5002,
+			})
+			require.NoError(t, err)
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 16},
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:     vllmpb.FinishInfo_LENGTH,
+						NumOutputTokens:  1,
+						KvTransferParams: kvOut,
+					},
+				},
+			})
+		case gateway.PhaseDecode:
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 16},
+				Outputs: &vllmpb.SequenceOutput{
+					TokenIds: []uint32{9},
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:    vllmpb.FinishInfo_STOP,
+						NumOutputTokens: 1,
+					},
+				},
+			})
+		default:
+			t.Errorf("unexpected phase %q", phase)
+		}
+	}))
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+	encodeStep, err := steps.NewEncodeStep(gwClient, map[string]any{steps.ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+	prefillStep, err := steps.NewPrefillStep(gwClient, map[string]any{steps.ParamKVConnector: kv.NIXL, steps.ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+	decodeStep, err := steps.NewDecodeStep(gwClient, map[string]any{steps.ParamKVConnector: kv.NIXL, steps.ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+
+	p := pipeline.New([]pipeline.Step{encodeStep, prefillStep, decodeStep})
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, p, gwClient)
+	client := dialVLLMClient(t, addr)
+
+	t.Run("text_only_strips_client_header", func(t *testing.T) {
+		mu.Lock()
+		clear(headers)
+		mu.Unlock()
+
+		mdCtx := metadata.NewOutgoingContext(testCtx(t), metadata.Pairs(
+			reqcommon.MMHashesHeaderKey, "image:spoofed@0:99",
+		))
+		_, err := client.Generate(mdCtx, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_Text{Text: "plain text"},
+		})
+		require.NoError(t, err)
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Empty(t, headers[gateway.PhasePrefill])
+		require.Empty(t, headers[gateway.PhaseDecode])
+	})
+
+	t.Run("multimodal_replaces_client_header_on_encode_and_prefill", func(t *testing.T) {
+		mu.Lock()
+		clear(headers)
+		mu.Unlock()
+
+		mdCtx := metadata.NewOutgoingContext(testCtx(t), metadata.Pairs(
+			reqcommon.MMHashesHeaderKey, "image:spoofed@0:99",
+		))
+		_, err := client.Generate(mdCtx, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4}}},
+			Media: []*vllmpb.MediaItem{
+				{
+					Modality: vllmpb.Modality_MODALITY_IMAGE,
+					Source: &vllmpb.MediaItem_Features{
+						Features: &vllmpb.PreprocessedMediaFeatures{
+							Identifier: "real-hash",
+							Offset:     1,
+							Length:     16,
+						},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		mu.Lock()
+		defer mu.Unlock()
+		want := []reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "real-hash", HasPlaceholder: true, Offset: 1, Length: 16},
+		}
+		for _, phase := range []string{gateway.PhaseEncode, gateway.PhasePrefill} {
+			got, decErr := reqcommon.DecodeMMHashes(headers[phase])
+			require.NoError(t, decErr, "phase %s", phase)
+			require.Equal(t, want, got, "phase %s", phase)
+		}
+		require.Empty(t, headers[gateway.PhaseDecode])
+	})
+}

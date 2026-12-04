@@ -329,9 +329,11 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	}
 
 	path := vllmpb.Inference_Generate_FullMethodName
+	headers := gatewayHeaders(reqCtx, gateway.PhaseEncode)
+	attachMMHashesHeader(logger, headers, vllmMMHashEntries(logger, reqCtx, &vllmReq.Req))
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path)
 
-	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamEncode, path, gatewayHeaders(reqCtx, gateway.PhaseEncode), segs...)
+	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamEncode, path, headers, segs...)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("%s: %w", EncodeStepName, ctxErr)
@@ -381,9 +383,11 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	}
 
 	path := vllmpb.Inference_Generate_FullMethodName
+	headers := gatewayHeaders(reqCtx, gateway.PhasePrefill)
+	attachMMHashesHeader(logger, headers, vllmMMHashEntries(logger, reqCtx, &vllmReq.Req))
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path)
 
-	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamPrefill, path, gatewayHeaders(reqCtx, gateway.PhasePrefill), segs...)
+	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamPrefill, path, headers, segs...)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("prefill: %w", ctxErr)
@@ -1250,4 +1254,77 @@ func resolveCachedTokensUint32(prefillCached *int) (bool, uint32) {
 		return false, 0
 	}
 	return true, uint32(*prefillCached) //#nosec G115 -- guarded by bounds check above
+}
+
+// vllmMMHashEntries extracts multimodal routing hints for outbound vLLM gRPC
+// encode and prefill calls. Populated reqCtx.MultimodalEntries take precedence.
+// Otherwise the scanned GenerateRequest media items supply hashes and spans.
+func vllmMMHashEntries(logger logr.Logger, reqCtx *pipeline.RequestContext, req *vllmwire.Request) []reqcommon.MMHashEntry {
+	if entries := mmHashEntriesFromMultimodal(reqCtx.MultimodalEntries); len(entries) > 0 {
+		return entries
+	}
+	if req == nil || !req.HasMedia() {
+		return nil
+	}
+	items, err := req.MediaItems()
+	if err != nil {
+		logger.V(logutil.DEBUG).Info("skipping multimodal hash header: failed to scan media items", "error", err)
+		return nil
+	}
+	out := make([]reqcommon.MMHashEntry, 0, len(items))
+	for i := range items {
+		item := &items[i]
+		mod, ok := vllmModalityName(item.Modality)
+		if !ok {
+			continue
+		}
+		if !item.HasFeatures {
+			if item.UUID == "" {
+				continue
+			}
+			out = append(out, reqcommon.MMHashEntry{
+				Modality: mod,
+				Hash:     item.UUID,
+			})
+			continue
+		}
+		hash := string(item.Identifier)
+		if hash == "" && item.HasMMHash {
+			hash = string(item.MMHash)
+		}
+		if hash == "" {
+			hash = item.UUID
+		}
+		if hash == "" {
+			continue
+		}
+		entry := reqcommon.MMHashEntry{
+			Modality: mod,
+			Hash:     hash,
+		}
+		if item.Offset <= math.MaxInt && item.Length <= math.MaxInt {
+			off := int(item.Offset)    //#nosec G115 -- guarded by MaxInt check above
+			length := int(item.Length) //#nosec G115 -- guarded by MaxInt check above
+			if off <= math.MaxInt-length {
+				entry.HasPlaceholder = true
+				entry.Offset = off
+				entry.Length = length
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func vllmModalityName(m vllmpb.Modality) (reqcommon.Modality, bool) {
+	switch m {
+	case vllmpb.Modality_MODALITY_IMAGE:
+		return reqcommon.ModalityImage, true
+	case vllmpb.Modality_MODALITY_VIDEO:
+		return reqcommon.ModalityVideo, true
+	case vllmpb.Modality_MODALITY_AUDIO:
+		return reqcommon.ModalityAudio, true
+	default:
+		return "", false
+	}
 }
