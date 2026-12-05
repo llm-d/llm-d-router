@@ -289,6 +289,7 @@ func TestHandleInference_InvalidJSONReturnsOpenAIError(t *testing.T) {
 
 					req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
 					req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+					req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 					rec := httptest.NewRecorder()
 					srv.httpServer.Handler.ServeHTTP(rec, req)
 
@@ -296,7 +297,7 @@ func TestHandleInference_InvalidJSONReturnsOpenAIError(t *testing.T) {
 					require.False(t, reached, "invalid request must not reach the pipeline")
 					require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 					require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
-					require.JSONEq(t, `{"error":{"message":"invalid JSON body","type":"invalid_request_error","code":400}}`, rec.Body.String())
+					require.JSONEq(t, `{"error":{"message":"invalid JSON body (request_id: req-1)","type":"invalid_request_error","code":400}}`, rec.Body.String())
 				})
 			}
 		})
@@ -327,7 +328,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       iotest.ErrReader(errors.New("connection reset")),
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
-			wantMsg:    "failed to read request body",
+			wantMsg:    "failed to read request body (request_id: req-1)",
 		},
 		{
 			name:       "body too large",
@@ -336,7 +337,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       strings.NewReader(`{"model":"m","pad":"` + strings.Repeat("x", int(config.BytesPerMB)) + `"}`),
 			wantStatus: http.StatusRequestEntityTooLarge,
 			wantType:   "invalid_request_error",
-			wantMsg:    "request body too large",
+			wantMsg:    "request body too large (request_id: req-1)",
 		},
 		{
 			name:       "stateful responses field",
@@ -344,7 +345,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       strings.NewReader(`{"model":"m","input":"hi","previous_response_id":"resp_1"}`),
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
-			wantMsg:    reqcommon.RejectStatefulResponsesFields(map[string]any{"previous_response_id": "resp_1"}).Error(),
+			wantMsg:    reqcommon.RejectStatefulResponsesFields(map[string]any{"previous_response_id": "resp_1"}).Error() + " (request_id: req-1)",
 		},
 		{
 			name:       "pipeline client error",
@@ -376,7 +377,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       strings.NewReader(`{bad`),
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
-			wantMsg:    "invalid JSON body",
+			wantMsg:    "invalid JSON body (request_id: req-1)",
 		},
 		{
 			name:       "messages unclassified pipeline error",
@@ -395,6 +396,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodPost, tc.path, tc.body)
 			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 			rec := httptest.NewRecorder()
 			srv.httpServer.Handler.ServeHTTP(rec, req)
 
@@ -652,6 +654,7 @@ func TestHandleInference_StreamRequested(t *testing.T) {
 			srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 			require.NoError(t, err)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(tc.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 			rec := httptest.NewRecorder()
 
 			srv.handleInference(rec, req)
@@ -659,7 +662,7 @@ func TestHandleInference_StreamRequested(t *testing.T) {
 			if tc.wantError {
 				require.Equal(t, http.StatusBadRequest, rec.Code)
 				require.Nil(t, step.captured, "invalid stream must not reach the pipeline")
-				require.JSONEq(t, `{"error":{"message":"stream must be a boolean","type":"invalid_request_error","code":400}}`, rec.Body.String())
+				require.JSONEq(t, `{"error":{"message":"stream must be a boolean (request_id: req-1)","type":"invalid_request_error","code":400}}`, rec.Body.String())
 				return
 			}
 			require.Equal(t, http.StatusOK, rec.Code)
