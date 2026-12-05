@@ -76,6 +76,9 @@ type AttributeKey struct {
 }
 
 func RequestAttributeReporterPluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+	if rawParameters == nil {
+		return nil, fmt.Errorf("%s: parameters are required", RequestAttributeReporterType)
+	}
 	pluginConfig := Config{}
 	if err := rawParameters.Decode(&pluginConfig); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
