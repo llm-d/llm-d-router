@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -1085,8 +1086,12 @@ func (*emptyPoolDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
 	return nil
 }
 
-func (*emptyPoolDirector) GetRandomDecodeEndpoint() *datalayer.EndpointMetadata {
-	return nil
+func (*emptyPoolDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	return reqCtx, errcommon.Error{
+		Code:    errcommon.ServiceUnavailable,
+		Msg:     "no pods available in datastore",
+		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+	}
 }
 
 func headersFrame(headers map[string]string) *extProcPb.ProcessingRequest_RequestHeaders {
@@ -1222,10 +1227,11 @@ func TestIsWebSocketUpgradeMultiLineHeaders(t *testing.T) {
 	}
 }
 
-func TestHandleRequestHeaders_WebSocketUpgradePicksDecodeEndpoint(t *testing.T) {
+func TestHandleRequestHeaders_WebSocketUpgradeRoutesThroughDirector(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{director: &decodePickingDirector{}}
+	director := &schedulingDirector{}
+	server := &StreamingServer{director: director}
 	reqCtx := &RequestContext{
 		Request:  &Request{Headers: make(map[string]string)},
 		Response: &Response{Headers: make(map[string]string)},
@@ -1239,10 +1245,37 @@ func TestHandleRequestHeaders_WebSocketUpgradePicksDecodeEndpoint(t *testing.T) 
 
 	require.NoError(t, err)
 	assert.Equal(t, "1.2.3.4:80", reqCtx.TargetEndpoint,
-		"an upgrade must route through the decode picker, not the plain random pick")
+		"an upgrade must route through the Director's scheduling pipeline, not a random pick")
+	assert.Equal(t, requestResponseProcessingSkipped, reqCtx.requestState)
+	require.NotNil(t, reqCtx.reqHeaderResp, "the upgrade must answer with a header response")
+	assert.Equal(t, 1, director.handleRequestCalls, "the Director must schedule the upgrade exactly once")
 }
 
-func TestHandleRequestHeaders_WebSocketUpgradeWithoutDecodeEndpoints(t *testing.T) {
+func TestHandleRequestHeaders_WebSocketUpgradeResolvesModelFromPathQuery(t *testing.T) {
+	t.Parallel()
+
+	director := &schedulingDirector{}
+	server := &StreamingServer{director: director}
+	reqCtx := &RequestContext{
+		Request:  &Request{Headers: make(map[string]string)},
+		Response: &Response{Headers: make(map[string]string)},
+	}
+
+	err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
+		":method":    http.MethodGet,
+		":path":      "/v1/realtime?model=Qwen%2FQwen3-Omni-30B-A3B-Instruct&duplex=1",
+		"connection": "Upgrade",
+		"upgrade":    "websocket",
+	}))
+
+	require.NoError(t, err)
+	require.NotNil(t, director.handleRequestBody)
+	assert.Equal(t, "Qwen/Qwen3-Omni-30B-A3B-Instruct", director.handleRequestBody.Model,
+		"the upgrade has no body, so the model must come from the ?model= path query")
+	assert.Equal(t, "Qwen/Qwen3-Omni-30B-A3B-Instruct", reqCtx.TargetModelName)
+}
+
+func TestHandleRequestHeaders_WebSocketUpgradeWithoutEndpoints(t *testing.T) {
 	t.Parallel()
 
 	server := &StreamingServer{director: &emptyPoolDirector{}}
@@ -1301,20 +1334,18 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 
 type mockDirectorRequest struct {
 	Director
-	endpoint       *datalayer.EndpointMetadata
-	decodeEndpoint *datalayer.EndpointMetadata
+	endpoint *datalayer.EndpointMetadata
+}
+
+func (m *mockDirectorRequest) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	endpoint := defaultTestEndpoint()
+	reqCtx.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
+	return reqCtx, nil
 }
 
 func (m *mockDirectorRequest) GetRandomEndpoint() *datalayer.EndpointMetadata {
 	if m.endpoint != nil {
 		return m.endpoint
-	}
-	return defaultTestEndpoint()
-}
-
-func (m *mockDirectorRequest) GetRandomDecodeEndpoint() *datalayer.EndpointMetadata {
-	if m.decodeEndpoint != nil {
-		return m.decodeEndpoint
 	}
 	return defaultTestEndpoint()
 }
@@ -1326,14 +1357,26 @@ func defaultTestEndpoint() *datalayer.EndpointMetadata {
 	}
 }
 
-// decodePickingDirector answers every plain random pick with no endpoint, so a
-// test can tell whether the request path used the decode picker.
-type decodePickingDirector struct {
-	mockDirectorRequest
+// schedulingDirector records Director.HandleRequest calls so a test can tell
+// whether the request path scheduled the request instead of picking randomly.
+type schedulingDirector struct {
+	Director
+	handleRequestCalls int
+	handleRequestBody  *fwkrequest.InferenceRequestBody
 }
 
-func (*decodePickingDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
+// GetRandomEndpoint answers every plain random pick with no endpoint, so a
+// random fallback surfaces as an error rather than a routed request.
+func (*schedulingDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
 	return nil
+}
+
+func (d *schedulingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	d.handleRequestCalls++
+	d.handleRequestBody = body
+	endpoint := defaultTestEndpoint()
+	reqCtx.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
+	return reqCtx, nil
 }
 
 // Attribution must be established from the incoming headers before the Director
