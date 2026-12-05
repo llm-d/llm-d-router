@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/testing/protocmp"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -334,6 +335,56 @@ func TestParseResponse(t *testing.T) {
 			if diff := cmp.Diff(tc.wantResult, resp, protocmp.Transform()); diff != "" {
 				t.Errorf("ParsedResponse mismatch (-want +got):\n%s", diff)
 			}
+		})
+	}
+}
+
+func TestParseResponseStopReasonAcrossFrames(t *testing.T) {
+	parser := NewVertexAIParser()
+	frame := func(data string) []byte {
+		body := &httpbody.HttpBody{ContentType: "text/event-stream", Data: []byte(data)}
+		payload, err := proto.Marshal(body)
+		if err != nil {
+			t.Fatalf("Failed to marshal HttpBody: %v", err)
+		}
+		framed, err := createGrpcFrameRaw(payload)
+		if err != nil {
+			t.Fatalf("Failed to create gRPC frame: %v", err)
+		}
+		return framed
+	}
+
+	tests := []struct {
+		name         string
+		body         []byte
+		want         fwkrh.StopReason
+		wantTerminal bool
+	}{
+		{
+			name: "function_call_then_completed",
+			body: append(
+				frame("event: response.output_item.done\ndata: "+`{"type":"response.output_item.done","item":{"type":"function_call"}}`+"\n\n"),
+				frame("event: response.completed\ndata: "+`{"type":"response.completed","response":{}}`+"\n\n")...,
+			),
+			want: fwkrh.StopReasonToolCall,
+		},
+		{
+			name: "function_call_then_failed",
+			body: append(
+				frame("event: response.output_item.done\ndata: "+`{"type":"response.output_item.done","item":{"type":"function_call"}}`+"\n\n"),
+				frame("event: response.failed\ndata: "+`{"type":"response.failed","response":{"status":"failed"}}`+"\n\n")...,
+			),
+			want:         fwkrh.StopReasonUnknown,
+			wantTerminal: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseResponse(context.Background(), tt.body, map[string]string{"content-type": "application/grpc"}, true)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got.StopReason)
+			require.Equal(t, tt.wantTerminal, got.StopReasonTerminalFailure)
 		})
 	}
 }

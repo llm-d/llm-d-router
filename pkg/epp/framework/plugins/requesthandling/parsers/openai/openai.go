@@ -355,14 +355,105 @@ func (p *OpenAIParser) ParseResponse(ctx context.Context, body []byte, headers m
 	return extractResponse(body)
 }
 
+// responseChoice holds the fields of one Chat Completions or Completions
+// choice that response parsing reads.
+type responseChoice struct {
+	Text         *string `json:"text"`
+	FinishReason string  `json:"finish_reason"`
+}
+
+// responseOutputItem holds the type of one Responses API output item.
+type responseOutputItem struct {
+	Type string `json:"type"`
+}
+
+type responseIncompleteDetails struct {
+	Reason string `json:"reason"`
+}
+
 // completionChoices holds the fields of a completions response that
 // ParsedResponse.Completion is built from.
 type completionChoices struct {
-	Object  string `json:"object"`
-	Choices []struct {
-		Text         *string `json:"text"`
-		FinishReason string  `json:"finish_reason"`
-	} `json:"choices"`
+	Object  string           `json:"object"`
+	Choices []responseChoice `json:"choices"`
+}
+
+// stopReasonFromChoices aggregates response choices with the shared precedence:
+// tool_call > turn_ended > unknown, independent of choice order.
+func stopReasonFromChoices(choices []responseChoice) fwkrh.StopReason {
+	result := fwkrh.StopReason("")
+	for _, choice := range choices {
+		reason := strings.TrimSpace(choice.FinishReason)
+		if reason == "" {
+			continue
+		}
+		result = fwkrh.MergeStopReason(result, parsers.NormalizeStopReason(reason), false)
+	}
+	return result
+}
+
+// isToolCallItemType reports whether an OpenAI Responses output item is a
+// client-run tool call the parent may wait on.
+func isToolCallItemType(itemType string) bool {
+	switch itemType {
+	case "function_call", "custom_tool_call", "local_shell_call", "computer_call", "shell_call", "apply_patch_call":
+		return true
+	default:
+		return false
+	}
+}
+
+// responsesStopReason maps a Responses API status and output list into the
+// shared stop-reason vocabulary. Failed, cancelled, and incomplete responses
+// are terminal and override any tool-call item.
+func responsesStopReason(status string, output []responseOutputItem, incomplete responseIncompleteDetails) (fwkrh.StopReason, bool) {
+	status = strings.ToLower(strings.TrimSpace(status))
+	switch status {
+	case "failed", "cancelled":
+		return fwkrh.StopReasonUnknown, true
+	case "incomplete":
+		return incompleteStopReason(incomplete.Reason), true
+	}
+	for _, item := range output {
+		if isToolCallItemType(item.Type) {
+			return fwkrh.StopReasonToolCall, false
+		}
+	}
+	switch status {
+	case "":
+		return "", false
+	case "completed":
+		return fwkrh.StopReasonTurnEnded, false
+	default:
+		return parsers.NormalizeStopReason(status), false
+	}
+}
+
+func incompleteStopReason(reason string) fwkrh.StopReason {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "max_output_tokens", "model_context_window_exceeded":
+		return fwkrh.StopReasonTurnEnded
+	default:
+		return fwkrh.StopReasonUnknown
+	}
+}
+
+// responsesEventStopReason maps a terminal Responses API stream event. Some
+// providers omit response.status, so the event type is the fallback.
+func responsesEventStopReason(eventType, status string, output []responseOutputItem, incomplete responseIncompleteDetails) (fwkrh.StopReason, bool) {
+	switch eventType {
+	case "response.failed":
+		return fwkrh.StopReasonUnknown, true
+	case "response.incomplete":
+		return incompleteStopReason(incomplete.Reason), true
+	}
+	if reason, terminal := responsesStopReason(status, output, incomplete); reason != "" {
+		return reason, terminal
+	}
+	if eventType == "response.completed" {
+		return fwkrh.StopReasonTurnEnded, false
+	}
+	return "", false
 }
 
 // completion returns the text of a completions response with exactly one choice
@@ -380,10 +471,107 @@ func (c *completionChoices) completion(bodyLen int) *fwkrh.Completion {
 
 func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
 	usage := extractUsageStreaming(chunk)
+	stopReason, terminalFailure := extractStopReasonStreaming(chunk)
 	return &fwkrh.ParsedResponse{
-		Usage:          usage,
-		StreamedEvents: countStreamEvents(chunk),
+		Usage:                     usage,
+		StreamedEvents:            countStreamEvents(chunk),
+		StopReason:                stopReason,
+		StopReasonTerminalFailure: terminalFailure,
 	}, nil
+}
+
+var (
+	finishReasonKey   = []byte(`"` + reqcommon.FieldFinishReason + `"`)
+	finishReasonNull  = []byte("null")
+	stopReasonMarkers = [][]byte{
+		[]byte(`"response.completed"`),
+		[]byte(`"response.incomplete"`),
+		[]byte(`"response.failed"`),
+		[]byte(`"function_call"`),
+		[]byte(`"custom_tool_call"`),
+		[]byte(`"local_shell_call"`),
+		[]byte(`"computer_call"`),
+		[]byte(`"shell_call"`),
+		[]byte(`"apply_patch_call"`),
+	}
+)
+
+// hasNonNullFinishReason scans for a finish_reason property whose value is not
+// null. Chat deltas carry "finish_reason":null on every chunk, so a presence
+// check is not enough to avoid decoding the per-token path.
+func hasNonNullFinishReason(payload []byte) bool {
+	rest := payload
+	for {
+		idx := bytes.Index(rest, finishReasonKey)
+		if idx < 0 {
+			return false
+		}
+		rest = trimLeadingJSONSpace(rest[idx+len(finishReasonKey):])
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = trimLeadingJSONSpace(rest[1:])
+		return !bytes.HasPrefix(rest, finishReasonNull)
+	}
+}
+
+func mightHaveStopReason(payload []byte) bool {
+	if hasNonNullFinishReason(payload) {
+		return true
+	}
+	for _, marker := range stopReasonMarkers {
+		if bytes.Contains(payload, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractStopReasonStreaming decodes only events that can carry a stop reason.
+func extractStopReasonStreaming(responseBytes []byte) (fwkrh.StopReason, bool) {
+	result := fwkrh.StopReason("")
+	terminalFailure := false
+	for line := range bytes.SplitSeq(responseBytes, []byte("\n")) {
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if !ok || reqcommon.SSEIsDone(payload) || !mightHaveStopReason(payload) {
+			continue
+		}
+		var streamResponse struct {
+			Type     string             `json:"type"`
+			Choices  []responseChoice   `json:"choices"`
+			Item     responseOutputItem `json:"item"`
+			Response struct {
+				Status            string                    `json:"status"`
+				Output            []responseOutputItem      `json:"output"`
+				IncompleteDetails responseIncompleteDetails `json:"incomplete_details"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal(payload, &streamResponse); err != nil {
+			continue
+		}
+		// Once a terminal failure is observed, later events cannot turn the
+		// response back into a completed tool call.
+		if terminalFailure {
+			continue
+		}
+		if isToolCallItemType(streamResponse.Item.Type) {
+			result = fwkrh.MergeStopReason(result, fwkrh.StopReasonToolCall, false)
+		}
+		if candidate := stopReasonFromChoices(streamResponse.Choices); candidate != "" {
+			result = fwkrh.MergeStopReason(result, candidate, false)
+		}
+		if isResponsesTerminalEvent(streamResponse.Type) {
+			candidate, terminal := responsesEventStopReason(
+				streamResponse.Type,
+				streamResponse.Response.Status,
+				streamResponse.Response.Output,
+				streamResponse.Response.IncompleteDetails,
+			)
+			result = fwkrh.MergeStopReason(result, candidate, terminal)
+			terminalFailure = terminalFailure || terminal
+		}
+	}
+	return result, terminalFailure
 }
 
 // countStreamEvents counts the SSE data events in a chunk, excluding the terminator. An event
@@ -1027,7 +1215,10 @@ func voiceField(raw json.RawMessage) (string, error) {
 // mismatch outside "usage" leaves Completion nil and does not fail usage.
 func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	var responseBody struct {
-		Usage map[string]any `json:"usage"`
+		Usage             map[string]any            `json:"usage"`
+		Status            string                    `json:"status"`
+		Output            []responseOutputItem      `json:"output"`
+		IncompleteDetails responseIncompleteDetails `json:"incomplete_details"`
 		completionChoices
 	}
 	var completion *fwkrh.Completion
@@ -1039,7 +1230,19 @@ func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	case !errors.As(err, &typeErr) || typeErr.Field == reqcommon.FieldUsage:
 		return nil, err
 	}
-	return &fwkrh.ParsedResponse{Usage: usageFromFields(responseBody.Usage), Completion: completion}, nil
+	stopReason := fwkrh.StopReason("")
+	terminalFailure := false
+	if len(responseBody.Output) > 0 || responseBody.Status != "" {
+		stopReason, terminalFailure = responsesStopReason(responseBody.Status, responseBody.Output, responseBody.IncompleteDetails)
+	} else {
+		stopReason = stopReasonFromChoices(responseBody.Choices)
+	}
+	return &fwkrh.ParsedResponse{
+		Usage:                     usageFromFields(responseBody.Usage),
+		Completion:                completion,
+		StopReason:                stopReason,
+		StopReasonTerminalFailure: terminalFailure,
+	}, nil
 }
 
 // usageFromFields converts a decoded "usage" object, or returns nil when absent.

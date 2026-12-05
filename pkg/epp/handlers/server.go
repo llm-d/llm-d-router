@@ -211,6 +211,12 @@ type RequestContext struct {
 	StreamedEvents           int
 	// Completion is set at end of stream from a response with a 200 status.
 	Completion *fwkrh.Completion
+	// StopReason is the last normalized stop reason observed on the response stream.
+	// It is empty when none was observed; the end-of-stream Response normalizes it.
+	StopReason fwkrh.StopReason
+	// stopReasonTerminalFailure prevents a later event from overriding a failed or
+	// incomplete response that already terminated the stream.
+	stopReasonTerminalFailure bool
 	// StreamUsageRequested is set when the director asked the model server for
 	// usage the client did not ask for; the usage-only frame is then removed
 	// from the streamed response before it reaches the client.

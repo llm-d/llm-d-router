@@ -173,6 +173,8 @@ const (
 	FieldFinishReason = "finish_reason"
 	FieldMessage      = "message"
 	FieldDelta        = "delta"
+	// FieldStopReason is the Anthropic Messages terminal stop reason.
+	FieldStopReason = "stop_reason"
 )
 
 // Usage fields in a response body. Chat Completions and Completions report
