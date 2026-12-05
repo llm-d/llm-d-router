@@ -33,10 +33,14 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -45,6 +49,10 @@ import (
 
 func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) error {
 	reqCtx.RequestReceivedTimestamp = time.Now()
+
+	if err := s.rejectDisallowedGRPCMethod(ctx, req); err != nil {
+		return err
+	}
 
 	// Responders run before the EndOfStream fallback so they can intercept bodyless
 	// GETs (e.g. /v1/models) that would otherwise be routed to a random endpoint.
@@ -118,6 +126,35 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 	}
 
 	return nil
+}
+
+// rejectDisallowedGRPCMethod returns a Forbidden error for a gRPC call to a
+// method that no parser claims and the allowlist does not name. It runs before
+// a responder or the bodyless fallback can route the request.
+func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) error {
+	if !hasGRPCContentType(req) {
+		return nil
+	}
+	path, _, _ := strings.Cut(envoy.ExtractHeaderValue(req, ":path"), "?")
+	if s.parserRegistry.AllowsGRPCMethod(path) {
+		return nil
+	}
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
+	return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
+}
+
+// hasGRPCContentType scans every content-type header line because a request may
+// carry duplicate lines and HandleRequestHeaders applies last-wins semantics.
+func hasGRPCContentType(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
+	if req == nil || req.RequestHeaders == nil || req.RequestHeaders.Headers == nil {
+		return false
+	}
+	for _, h := range req.RequestHeaders.Headers.Headers {
+		if strings.EqualFold(h.Key, reqcommon.HeaderContentType) && grpcframe.IsContentType(envoy.GetHeaderValue(h)) {
+			return true
+		}
+	}
+	return false
 }
 
 // isWebSocketUpgrade reports whether req asks to upgrade to WebSocket (RFC 6455

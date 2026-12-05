@@ -60,6 +60,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
@@ -1158,6 +1159,123 @@ func TestHandleRequestHeadersRejectsNonGetWebSocketUpgrade(t *testing.T) {
 
 	assert.Equal(t, errcommon.BadRequest, errcommon.CanonicalCode(err))
 	assert.Empty(t, reqCtx.TargetEndpoint)
+}
+
+func grpcTestRegistry(t *testing.T) *ParserRegistry {
+	t.Helper()
+	registry := NewParserRegistry([]fwkrh.Parser{
+		vllminference.NewVllmInferenceParser(), passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{"/vllm.Control/GetModelInfo"})
+	require.NoError(t, err)
+	registry.SetGRPCMethodAllowlist(methods)
+	return registry
+}
+
+func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		path        string
+		contentType string
+		endOfStream bool
+	}{
+		{name: "control_method", path: "/vllm.Control/Shutdown", contentType: "application/grpc"},
+		{name: "control_method_with_proto_subtype", path: "/vllm.Control/LoadLora", contentType: "application/grpc+proto"},
+		{name: "control_method_without_a_body", path: "/vllm.Control/Shutdown", contentType: "application/grpc", endOfStream: true},
+		{name: "control_method_with_a_query", path: "/vllm.Control/Shutdown?x=1", contentType: "application/grpc"},
+		{name: "unknown_service", path: "/sglang.api.v1.SglangService/Abort", contentType: "application/grpc"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+			reqCtx := &RequestContext{
+				Request:  &Request{Headers: make(map[string]string)},
+				Response: &Response{Headers: make(map[string]string)},
+			}
+			req := headersFrame(map[string]string{
+				":method": http.MethodPost, ":path": tt.path, "content-type": tt.contentType,
+			})
+			req.RequestHeaders.EndOfStream = tt.endOfStream
+
+			err := server.HandleRequestHeaders(context.Background(), reqCtx, req)
+
+			assert.Equal(t, errcommon.Forbidden, errcommon.CanonicalCode(err))
+			assert.Empty(t, reqCtx.TargetEndpoint)
+		})
+	}
+
+	t.Run("duplicate_content_type_lines", func(t *testing.T) {
+		t.Parallel()
+		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+		reqCtx := &RequestContext{
+			Request:  &Request{Headers: make(map[string]string)},
+			Response: &Response{Headers: make(map[string]string)},
+		}
+		req := headersFrameLines(
+			[2]string{":method", http.MethodPost},
+			[2]string{":path", "/vllm.Control/Shutdown"},
+			[2]string{"content-type", "text/plain"},
+			[2]string{"content-type", "application/grpc"},
+		)
+
+		err := server.HandleRequestHeaders(context.Background(), reqCtx, req)
+
+		assert.Equal(t, errcommon.Forbidden, errcommon.CanonicalCode(err))
+		assert.Empty(t, reqCtx.TargetEndpoint)
+	})
+
+	t.Run("nil_parser_registry_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		server := &StreamingServer{director: &mockDirectorRequest{}}
+		reqCtx := &RequestContext{
+			Request:  &Request{Headers: make(map[string]string)},
+			Response: &Response{Headers: make(map[string]string)},
+		}
+		req := headersFrame(map[string]string{
+			":method": http.MethodPost, ":path": "/vllm.Control/Shutdown", "content-type": "application/grpc",
+		})
+
+		err := server.HandleRequestHeaders(context.Background(), reqCtx, req)
+
+		assert.Equal(t, errcommon.Forbidden, errcommon.CanonicalCode(err))
+		assert.Empty(t, reqCtx.TargetEndpoint)
+	})
+}
+
+func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		path        string
+		contentType string
+	}{
+		{name: "method_that_a_parser_claims", path: "/vllm.Inference/GenerateStream", contentType: "application/grpc"},
+		{name: "health_check", path: "/grpc.health.v1.Health/Check", contentType: "application/grpc"},
+		{name: "configured_method", path: "/vllm.Control/GetModelInfo", contentType: "application/grpc"},
+		{name: "http_path_without_a_parser", path: "/v1/models", contentType: "application/json"},
+		{name: "http_request_without_a_content_type", path: "/metrics", contentType: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+			reqCtx := &RequestContext{
+				Request:  &Request{Headers: make(map[string]string)},
+				Response: &Response{Headers: make(map[string]string)},
+			}
+
+			err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
+				":method": http.MethodPost, ":path": tt.path, "content-type": tt.contentType,
+			}))
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.path, reqCtx.Request.Headers[":path"])
+		})
+	}
 }
 
 func headersFrameLines(lines ...[2]string) *extProcPb.ProcessingRequest_RequestHeaders {

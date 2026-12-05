@@ -448,6 +448,17 @@ type RequestHandlerConfig struct {
 	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 
 	// +optional
+	// GRPCAllowedMethods names gRPC methods that a client may call in addition
+	// to the methods that a parser claims and the health checks
+	// (/grpc.health.v1.Health/Check, /grpc.health.v1.Health/Watch,
+	// /sglang.api.v1.SglangService/HealthCheck, and
+	// /vllm.grpc.engine.VllmEngine/HealthCheck). The EPP answers a call to any
+	// other gRPC method with PERMISSION_DENIED, because a model server serves
+	// admin RPCs on its generation port. Each entry is a full method name, for
+	// example "/vllm.Control/GetModelInfo".
+	GRPCAllowedMethods []string `json:"grpcAllowedMethods,omitempty"`
+
+	// +optional
 	// DataProducers lists DataProducer plugins that run during request
 	// handling, on the located endpoints before screeners. A DataProducer not
 	// listed runs on the screened endpoints before admission and scheduling,
@@ -494,6 +505,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.BodyFieldsSanitizationPolicy != "" {
 		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
+	}
+	if len(rhc.GRPCAllowedMethods) > 0 {
+		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
 	if len(rhc.DataProducers) > 0 {
 		producerStrs := make([]string, len(rhc.DataProducers))
