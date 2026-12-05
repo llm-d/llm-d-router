@@ -87,7 +87,7 @@ func TestRunWithFileDiscovery_ReadinessWaitsForExtProc(t *testing.T) {
 	dir := t.TempDir()
 	endpointsPath := filepath.Join(dir, "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - name: file-discovery
@@ -110,13 +110,30 @@ schedulingProfiles:
 dataLayer:
   injectDefaults: false
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
   sources:
     - pluginRef: metrics-source
       extractors:
         - pluginRef: metrics-extractor
 `, endpointsPath)
 
+	// Registered before gatedCertDir so it runs after the FIFO is released
+	// (cleanups run LIFO); otherwise the goroutine could stay blocked in TLS setup.
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	started := false
+	t.Cleanup(func() {
+		cancel()
+		if !started {
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("runWithFileDiscovery goroutine did not exit after cleanup")
+		}
+	})
 	certDir, releaseCert := gatedCertDir(t)
 	grpcListener, err := fwknet.ReserveListener()
 	require.NoError(t, err)
@@ -137,14 +154,16 @@ dataLayer:
 	r := NewRunner()
 	r.grpcListener = grpcListener
 	r.healthListener = healthListener
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 
 	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
 	require.NoError(t, err)
 
 	runErr := make(chan error, 1)
-	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+	started = true
+	go func() {
+		defer close(done)
+		runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig)
+	}()
 
 	healthAddr := healthListener.Addr().String()
 	// Liveness answering means the health server is up.

@@ -249,3 +249,46 @@ func TestExtProcServerRunnerServing(t *testing.T) {
 		t.Fatal("Serving() = true after the server returned")
 	}
 }
+
+func TestExtProcServerRunnerServing_OwnListener(t *testing.T) {
+	newRunner := func(port uint16) *ExtProcServerRunner {
+		r := NewDefaultExtProcServerRunner()
+		r.SecureServing = false
+		r.GrpcListener = nil
+		r.GrpcPort = port
+		r.Datastore = datastore.NewDatastore(t.Context(), nil)
+		return r
+	}
+
+	t.Run("bind succeeds", func(t *testing.T) {
+		r := newRunner(0)
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() { done <- r.AsRunnable(logutil.NewTestLogger()).Start(ctx) }()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.True(c, r.Serving())
+		}, keepaliveTestWait, 10*time.Millisecond, "Serving() stayed false after Start")
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(keepaliveTestWait):
+			t.Fatal("server did not return after cancel")
+		}
+		if r.Serving() {
+			t.Fatal("Serving() = true after the server returned")
+		}
+	})
+
+	t.Run("port occupied", func(t *testing.T) {
+		occupied, err := net.Listen("tcp", ":0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = occupied.Close() })
+		r := newRunner(uint16(occupied.Addr().(*net.TCPAddr).Port))
+		err = r.AsRunnable(logutil.NewTestLogger()).Start(t.Context())
+		require.Error(t, err)
+		if r.Serving() {
+			t.Fatal("Serving() = true after a failed bind")
+		}
+	})
+}

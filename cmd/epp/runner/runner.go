@@ -377,7 +377,7 @@ func (extProcReadiness) TypedName() fwkplugin.TypedName {
 
 func (c extProcReadiness) CheckReady() error {
 	if !c.sr.Serving() {
-		return errors.New("ext-proc server is not serving yet")
+		return errors.New("ext-proc server is not serving")
 	}
 	return nil
 }
