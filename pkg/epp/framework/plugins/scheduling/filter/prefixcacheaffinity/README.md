@@ -70,7 +70,7 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
   server's `waitingQueueSize` if that is larger. `maxNumSeqs` must match the model
   server's `--max-num-seqs`. The queued requests' own prefill follows their wait, so
   their share of `inFlightTokens` is left out, taken as `queued` of the requests whose
-  tokens are still counted. `completionsPerSecond` counts requests routed by the EPP
+  tokens are still counted. `completionsPerSecond`, the endpoint's `CompletionRate`, counts requests routed by the EPP
   that finished, failed or were cancelled on the endpoint, over the last 30 s, or over
   the last 120 s when the 30 s window holds fewer than 5; a rate below one completion in
   30 s is taken as one completion in 30 s. The KV-bound wait is approximate: it assumes that each completion
@@ -163,6 +163,7 @@ stickiness later than intended. With `full`, set `maxTTFTPenaltyMs` lower than a
 - Reads `PrefixCacheMatchInfo` from endpoint attributes (from `prefix-cache-scorer`)
 - Reads `InFlightLoad` for the TTFT load gate when `ttftSource` is `prefillThroughput`, and with `ttftEstimate: full` the endpoint's `WaitingQueueSize` and `KVCacheUsagePercent` metrics (from `in-flight-load-producer` and the metrics extractor)
 - Reads `UncachedRequestTokens` for the TTFT load gate when `ttftEstimate` is `full` (from `in-flight-load-producer`)
+- Reads `CompletionRate` for the queue wait when `ttftEstimate` is `full` and `maxNumSeqs` or `queueWaitKVCacheThreshold` is set (from `completion-rate-producer`, named by `completionRateProducerName`; created when the config has none)
 - Reads `LatencyPredictionInfo` for the TTFT load gate when `ttftSource` is `latencyPredictor` (from `predicted-latency-producer`)
 - Reads `P2PSourceDecision` in `PreRequest` when `p2pSourceProducerName` is set (from `p2p-source-producer`; optional)
 
