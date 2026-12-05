@@ -400,6 +400,33 @@ func TestAnthropicContent_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
 	assert.Equal(t, stale, c, "a failed decode must leave the receiver unchanged")
 }
 
+func TestContentBlock_UndecodedMediaKey(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{name: "input_image_key", input: `{"type":"text","text":"hi","input_image":{"image_url":"http://img"}}`, want: true},
+		{name: "image_embeds_key", input: `{"type":"text","text":"hi","image_embeds":"AAAA"}`, want: true},
+		{name: "audio_embeds_key", input: `{"type":"text","text":"hi","audio_embeds":"AAAA"}`, want: true},
+		{name: "video_embeds_key", input: `{"type":"text","text":"hi","video_embeds":"AAAA"}`, want: true},
+		{name: "image_pil_key", input: `{"type":"text","text":"hi","image_pil":{}}`, want: true},
+		{name: "prompt_embeds_key", input: `{"type":"text","text":"hi","prompt_embeds":"AAAA"}`, want: true},
+		{name: "key_with_null_value", input: `{"type":"tool_reference","name":"t","image_embeds":null}`, want: true},
+		{name: "key_on_a_part_of_the_same_type", input: `{"type":"image_embeds","image_embeds":"AAAA"}`, want: true},
+		{name: "text_part_without_media_key", input: `{"type":"text","text":"image_embeds"}`},
+		{name: "tool_reference_part_without_media_key", input: `{"type":"tool_reference","name":"t"}`},
+		{name: "decoded_media_key", input: `{"type":"image_url","image_url":{"url":"http://img"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var block ContentBlock
+			require.NoError(t, json.Unmarshal([]byte(tt.input), &block))
+			assert.Equal(t, tt.want, block.UndecodedMediaKey)
+		})
+	}
+}
+
 func TestAnthropicContentBlock_ImageSource(t *testing.T) {
 	tests := []struct {
 		name  string
