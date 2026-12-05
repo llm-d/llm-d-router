@@ -1407,6 +1407,7 @@ func TestProduceThenPreRequest_SpeculativeMatchStopsAtEngineBlock(t *testing.T) 
 				KVEventsConfig:       kvevents.DefaultConfig(),
 				SpeculativeIndexing:  true,
 				SpeculativeTTL:       "1m",
+				PublishBlockKeys:     true,
 			})
 			require.NoError(t, err)
 
@@ -1437,6 +1438,14 @@ func TestProduceThenPreRequest_SpeculativeMatchStopsAtEngineBlock(t *testing.T) 
 			info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
 			require.True(t, ok)
 			assert.Equal(t, tc.wantBlocks, info.CachedBlockCount())
+			require.NotNil(t, info.PromptBlocks())
+			if tc.wantBlocks > 0 {
+				assert.Equal(t, "non_gpu_or_speculative_cache", info.PromptBlocks().Reason)
+				assert.Empty(t, info.PromptBlocks().Keys)
+			} else {
+				assert.Empty(t, info.PromptBlocks().Reason)
+				assert.NotEmpty(t, info.PromptBlocks().Keys)
+			}
 		})
 	}
 }

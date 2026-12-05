@@ -55,6 +55,7 @@ const PluginType = "precise-prefix-cache-producer"
 
 // PluginConfig configures the precise-prefix-cache-producer.
 type PluginConfig struct {
+	PublishBlockKeys bool `json:"publishBlockKeys,omitempty"`
 	// KVEventsSourceRef names the kv-events-source whose decoded batches this
 	// producer indexes in place of its own subscriptions. kvEventsConfig is
 	// rejected alongside it: the source owns the transport.
@@ -128,7 +129,8 @@ type Producer struct {
 	speculativeLifecycleRelease bool
 	seedDecode                  bool
 
-	blockSizeTokens int
+	blockSizeTokens  int
+	publishBlockKeys bool
 
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
@@ -305,6 +307,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
 		blockSizeTokens:             tokenProcessor.BlockSize(),
+		publishBlockKeys:            config.PublishBlockKeys,
 		subscriberCtx:               ctx,
 	}
 	if subscribersManager != nil {
@@ -599,6 +602,22 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 			WithCachedBlockCount(match.MatchedBlocks * scale).
 			WithConfirmedCachedBlockCount(match.ConfirmedBlocks * scale).
 			WithCachedBlocksByTier(tiers)
+		if p.publishBlockKeys {
+			blocks := &attrprefix.PromptBlocks{BlockSizeTokens: blockSizeTokens}
+			tp := request.Body.TokenizedRequest
+			switch {
+			case format.Bigram || tp.LegacyTranslated || len(tp.Prompts) != 1 ||
+				len(tp.Prompts[0].MultiModalFeatures) != 0:
+				blocks.Reason = "unsupported_prompt_format"
+			case match.MatchedBlocks != match.ConfirmedBlocks || tiers[kvcache.GPUTier] != match.MatchedBlocks:
+				blocks.Reason = "non_gpu_or_speculative_cache"
+			default:
+				blocks.Keys = perPromptKeys[0]
+				blocks.InputTokens = len(tp.Prompts[0].TokenIDs)
+				blocks.CachedGPUBlocks = match.MatchedBlocks
+			}
+			info.WithPromptBlocks(blocks)
+		}
 		if mmTracked {
 			info.WithMM(attrprefix.MMMatchInfo{
 				MatchBlocks: mmMatches[podKey] * scale,
