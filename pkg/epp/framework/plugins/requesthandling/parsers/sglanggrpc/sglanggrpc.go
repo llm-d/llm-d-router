@@ -251,6 +251,24 @@ func (p *SGLangGRPCParser) RewritePriority(_ fwkrh.PriorityRewriteContext, paylo
 	return fwkrequest.PayloadBytes(framed), true, nil
 }
 
+// DropTransferFields removes the client's bootstrap_host, bootstrap_port, and
+// bootstrap_room, which name the prefill worker that a decode worker pulls KV
+// blocks from.
+func (p *SGLangGRPCParser) DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool, error) {
+	raw, ok := payload.(fwkrequest.PayloadBytes)
+	if !ok {
+		return payload, false, nil
+	}
+	framed, dropped, err := sglangwire.DropBootstrap(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("dropping bootstrap fields: %w", err)
+	}
+	if !dropped {
+		return payload, false, nil
+	}
+	return fwkrequest.PayloadBytes(framed), true, nil
+}
+
 // ParseResponse counts streamed frames and reads token usage from terminal
 // GenerateStreamItem frames. It scans each frame at the wire level and never
 // decodes a message, so a token frame costs no allocation beyond the result.
