@@ -331,6 +331,89 @@ func TestProduce_BigramLookahead(t *testing.T) {
 	require.Equal(t, 1.0, scores[endpoints[1]])
 }
 
+func TestProduce_SGLangAndVLLMMultimodalCoexistence(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	const (
+		blockSize          = 4
+		placeholder uint32 = 151655
+		sentinel62  uint64 = 1_000_000 + (0x1234_5678_9abc << 12)
+	)
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: blockSize})
+	require.NoError(t, err)
+	config, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	indexer, err := kvcache.NewKVCacheIndexer(ctx, config, processor)
+	require.NoError(t, err)
+	consumer := kvevents.NewIndexConsumer(indexer.KVBlockIndex(), processor)
+	indexer.SetCacheFormats(consumer.CacheFormats())
+
+	endpoints := freshEndpoints()
+	sglangPod := endpoints[0].GetMetadata().Address + ":8080"
+	vllmPod := endpoints[1].GetMetadata().Address + ":8080"
+	scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"})
+
+	// SGLang pod emits 62-bit pad sentinels + mm_routing_spans + scoped request_cache_salt.
+	sglangPayload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type":               "BlockStored",
+		"block_hashes":       []uint64{100, 101},
+		"token_ids":          []any{uint64(1), uint64(2), sentinel62, sentinel62, uint64(5), uint64(6), uint64(7), uint64(8)},
+		"block_size":         blockSize,
+		"medium":             "GPU",
+		"cache_salt":         "sglang-mm-v1:aaaa",
+		"request_cache_salt": scopedSalt,
+		"mm_routing_spans":   []any{[]any{[]any{2, 2, "img-1"}}, nil},
+	}}, nil})
+	require.NoError(t, err)
+	pod, model, sglangBatch, err := engineadapter.NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic: "kv@" + sglangPod + "@test-model", Payload: sglangPayload,
+	})
+	require.NoError(t, err)
+	require.NoError(t, consumer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, sglangBatch))
+
+	// vLLM pod emits real placeholder token IDs + 2-tuple extra_keys + bare salt string.
+	vllmPayload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type":         "BlockStored",
+		"block_hashes": []uint64{200, 201},
+		"token_ids":    []uint32{1, 2, placeholder, placeholder, 5, 6, 7, 8},
+		"block_size":   blockSize,
+		"medium":       "GPU",
+		"extra_keys":   []any{[]any{[]any{"img-1", 2}, scopedSalt}, nil},
+	}}, nil})
+	require.NoError(t, err)
+	pod, model, vllmBatch, err := engineadapter.NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic: "kv@" + vllmPod + "@test-model", Payload: vllmPayload,
+	})
+	require.NoError(t, err)
+	require.NoError(t, consumer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, vllmBatch))
+
+	p := newProducerWithIndexer(ctx, indexer)
+	p.blockSizeTokens = blockSize
+	reqTokens := []uint32{1, 2, placeholder, placeholder, 5, 6, 7, 8}
+	request := &scheduling.InferenceRequest{
+		RequestID: "sglang-vllm-mm", TargetModel: "test-model",
+		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+			CacheSalt: scopedSalt,
+			Prompts: []fwkrequest.PromptTokens{{
+				TokenIDs: reqTokens,
+				MultiModalFeatures: []fwkrequest.MultiModalFeature{
+					{Modality: reqcommon.ModalityImage, Hash: "img-1", Offset: 2, Length: 2},
+				},
+			}},
+		}},
+	}
+	require.NoError(t, p.Produce(ctx, request, endpoints))
+
+	// Caller's tokens stay intact and both SGLang and vLLM pods hit all 2 blocks.
+	assert.Equal(t, []uint32{1, 2, placeholder, placeholder, 5, 6, 7, 8}, reqTokens)
+	for _, ep := range endpoints {
+		value, ok := ep.Get(p.dk)
+		require.True(t, ok)
+		info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+		require.True(t, ok)
+		assert.Equal(t, 2, info.CachedBlockCount(), "pod %s", ep.GetMetadata().Address)
+	}
+}
+
 func TestProduce_MixedCacheFormats(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 2})
