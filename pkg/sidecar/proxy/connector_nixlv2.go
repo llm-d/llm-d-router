@@ -71,10 +71,10 @@ type nixlSerialLeg interface {
 	report(ctx context.Context)
 	preparePrefill(w http.ResponseWriter, r *http.Request, uuidStr string, prefillKV map[string]any) (setReq func(*http.Request), bodyLen int, observeSpan func(trace.Span), ok bool)
 	shouldRetryPrefill(pw *bufferedResponseWriter) bool
-	extractPrefill(w http.ResponseWriter, r *http.Request, uuidStr string, pw *bufferedResponseWriter, prefillErr error, prefillSpan trace.Span) (pKVTransferParams any, cachedTokens int, rewriteCachedTokens bool, ok bool)
+	extractPrefill(w http.ResponseWriter, r *http.Request, uuidStr string, pw *bufferedResponseWriter, prefillErr error, prefillSpan trace.Span) (pKVTransferParams any, cachedTokens, createdCacheTokens *int, ok bool)
 	streamingEnabled(r *http.Request) bool
 	prepareDecode(w http.ResponseWriter, r *http.Request, dreq *http.Request, uuidStr string, pKVTransferParams any) (
-		wrapWriter func(dst http.ResponseWriter, cachedTokens int, rewrite, streaming bool) (http.ResponseWriter, func() error),
+		wrapWriter func(dst http.ResponseWriter, cachedTokens, createdCacheTokens *int, streaming bool) (http.ResponseWriter, func() error),
 		observeSpan func(trace.Span),
 		dispatch func(decodeWriter http.ResponseWriter, dreq *http.Request),
 		bodyLen int,
@@ -121,7 +121,7 @@ func (l *httpNIXLSerialLeg) shouldRetryPrefill(pw *bufferedResponseWriter) bool 
 	return isHTTPError(pw.statusCode) && isRetryableStatus(pw.statusCode)
 }
 
-func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Request, uuidStr string, pw *bufferedResponseWriter, prefillErr error, prefillSpan trace.Span) (any, int, bool, bool) {
+func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Request, uuidStr string, pw *bufferedResponseWriter, prefillErr error, prefillSpan trace.Span) (any, *int, *int, bool) {
 	logger := log.FromContext(r.Context())
 	if prefillErr == nil && isHTTPError(pw.statusCode) {
 		observeStageError(r.Context(), routing.StagePrefill)
@@ -140,7 +140,7 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 		if _, writeErr := w.Write(pw.bodyBytes()); writeErr != nil {
 			logger.Error(writeErr, "failed to send error response to client")
 		}
-		return nil, 0, false, false
+		return nil, nil, nil, false
 	}
 
 	var prefillerResponse map[string]any
@@ -160,7 +160,7 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 		if err := errorBadGateway(w, r); err != nil {
 			logger.Error(err, "failed to send error response to client")
 		}
-		return nil, 0, false, false
+		return nil, nil, nil, false
 	}
 	prefillSpan.End()
 
@@ -168,32 +168,35 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		logger.Info("warning: missing 'kv_transfer_params' field in prefiller response")
 	}
-	// The prefill count corrects the one decode reports only when prefill
+	// The prefill counts correct the ones decode reports only when prefill
 	// measured the prompt cache and decode reuses the blocks it transferred.
 	// Without transfer params nothing moved, so decode recomputes the prompt and
-	// the count it reports is its own measurement. A usage block whose details
-	// carry no number measured nothing: vLLM without
+	// the counts it reports are its own measurements. A usage block whose
+	// details carry no number measured nothing: vLLM without
 	// --enable-prompt-tokens-details sends no details however many tokens were
 	// cached, so the decode response keeps the usage its worker sent.
 	pUsage := prefillerResponse[reqcommon.FieldUsage]
 	pKVParams, _ := pKVTransferParams.(map[string]any)
-	pCachedTokens, hasPCachedTokens := usage.CachedTokens(pUsage)
-	rewriteCachedTokens := hasPCachedTokens && len(pKVParams) > 0
 
 	if trace := logger.V(logging.TRACE); trace.Enabled() {
-		// The count is logged only when it was measured, so a logged zero is a
+		// A count is logged only when it was measured, so a logged zero is a
 		// measured zero rather than an absent measurement.
+		pCachedTokens, pCreatedCacheTokens := usage.CacheCounts(pUsage)
 		fields := []any{
 			"kvTransferParamsPresent", pKVTransferParams != nil,
-			"rewriteCachedTokens", rewriteCachedTokens,
-			"hasCachedTokens", hasPCachedTokens,
+			"hasCachedTokens", pCachedTokens != nil,
+			"hasCreatedCacheTokens", pCreatedCacheTokens != nil,
 		}
-		if hasPCachedTokens {
-			fields = append(fields, "cachedTokens", pCachedTokens)
+		if pCachedTokens != nil {
+			fields = append(fields, "cachedTokens", *pCachedTokens)
+		}
+		if pCreatedCacheTokens != nil {
+			fields = append(fields, "createdCacheTokens", *pCreatedCacheTokens)
 		}
 		trace.Info("received prefiller response", fields...)
 	}
-	return pKVTransferParams, pCachedTokens, rewriteCachedTokens, true
+	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
+	return pKVTransferParams, cachedTokens, createdCacheTokens, true
 }
 
 func (l *httpNIXLSerialLeg) streamingEnabled(_ *http.Request) bool {
@@ -208,7 +211,7 @@ func (l *httpNIXLSerialLeg) prepareDecode(
 	_ string,
 	pKVTransferParams any,
 ) (
-	func(http.ResponseWriter, int, bool, bool) (http.ResponseWriter, func() error),
+	func(http.ResponseWriter, *int, *int, bool) (http.ResponseWriter, func() error),
 	func(trace.Span),
 	func(http.ResponseWriter, *http.Request),
 	int,
@@ -416,7 +419,7 @@ retryLoop:
 		return
 	}
 
-	pKVTransferParams, pCachedTokens, rewriteCachedTokens, ok := leg.extractPrefill(w, r, uuidStr, pw, prefillErr, prefillSpan)
+	pKVTransferParams, pCachedTokens, pCreatedCacheTokens, ok := leg.extractPrefill(w, r, uuidStr, pw, prefillErr, prefillSpan)
 	if !ok {
 		return
 	}
@@ -458,7 +461,7 @@ retryLoop:
 		trace.Info("sending request to decoder", logBodyBytesKey, dbodyLen)
 	}
 	statusWriter, decodeStatus := captureResponseStatus(w)
-	decodeWriter, finalizeDecodeWriter := wrapDecodeWriter(statusWriter, pCachedTokens, rewriteCachedTokens, streamingEnabled)
+	decodeWriter, finalizeDecodeWriter := wrapDecodeWriter(statusWriter, pCachedTokens, pCreatedCacheTokens, streamingEnabled)
 	decodeReturned := false
 	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
 	dataParallelUsed := s.forwardDataParallel && s.dataParallelHandler(decodeWriter, dreq, func() {
@@ -538,14 +541,28 @@ func prefillAttemptFailed(pw *bufferedResponseWriter) bool {
 	return isHTTPError(pw.statusCode) || grpcframe.HasErrorStatus(pw.headers)
 }
 
+// prefillCounts returns the counts the prefill leg measured for a handoff
+// that moved blocks: nil when the leg measured none or the handoff moved
+// nothing, in which case decode recomputes the prompt and the counts it
+// reports are its own measurements.
+func prefillCounts(pUsage any, pKVParams map[string]any) (cachedTokens, createdCacheTokens *int) {
+	if len(pKVParams) == 0 {
+		return nil, nil
+	}
+	return usage.CacheCounts(pUsage)
+}
+
 // decodeResponseWriter returns the writer the decode response is streamed
-// through, and the function that flushes whatever it buffered. Without a prefill
-// count to apply the client gets the decode worker's bytes untouched.
-func decodeResponseWriter(w http.ResponseWriter, cachedTokens int, rewrite, streaming bool) (http.ResponseWriter, func() error) {
-	if !rewrite {
+// through, and the function that flushes whatever it buffered. Without a
+// prefill count to apply the client gets the decode worker's bytes untouched.
+func decodeResponseWriter(w http.ResponseWriter, cachedTokens, createdCacheTokens *int, streaming bool) (http.ResponseWriter, func() error) {
+	if cachedTokens == nil && createdCacheTokens == nil {
 		return w, func() error { return nil }
 	}
-	return usage.NewCachedTokensResponseWriter(w, cachedTokens, streaming)
+	return usage.NewResponseWriter(w, usage.Options{
+		CachedTokens:       cachedTokens,
+		CreatedCacheTokens: createdCacheTokens,
+	}, streaming)
 }
 
 // nixlParallelLeg adapts one wire format (JSON or vLLM gRPC) to MoRI-IO parallel dispatch.
@@ -587,15 +604,15 @@ func (l *httpNIXLParallelLeg) checkPrefill(pw *bufferedResponseWriter) (bool, er
 }
 
 func (l *httpNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Request, uuidStr string, prefillResp *bufferedResponseWriter) (http.ResponseWriter, func() error) {
-	// Rewrite decode's usage with the prefill cache count, as in serial dispatch.
+	// Rewrite decode's usage with the prefill cache counts, as in serial dispatch.
 	var prefillerResponse map[string]any
 	if err := json.Unmarshal(prefillResp.bodyBytes(), &prefillerResponse); err != nil {
 		log.FromContext(dreq.Context()).Error(jsonErrorForLog(err), "concurrent-dispatch: failed to parse prefill response", "request_id", uuidStr)
 	}
 	pUsage := prefillerResponse[reqcommon.FieldUsage]
 	pKVParams, _ := prefillerResponse[reqcommon.FieldKVTransferParams].(map[string]any)
-	pCachedTokens, hasPCachedTokens := usage.CachedTokens(pUsage)
-	return decodeResponseWriter(w, pCachedTokens, hasPCachedTokens && len(pKVParams) > 0, l.streaming)
+	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
+	return decodeResponseWriter(w, cachedTokens, createdCacheTokens, l.streaming)
 }
 
 func (l *httpNIXLParallelLeg) relayPrefillFailure(w http.ResponseWriter, r *http.Request, uuidStr string, prefillResp *bufferedResponseWriter, _ error) {
