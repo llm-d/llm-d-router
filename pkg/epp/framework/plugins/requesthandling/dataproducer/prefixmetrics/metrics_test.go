@@ -344,3 +344,19 @@ func TestRecordGPUMiss_FullHitRecordsNothing(t *testing.T) {
 
 	assert.Equal(t, 0, testutil.CollectAndCount(gpuMissTokens))
 }
+
+func TestRecordSpeculativeRelease(t *testing.T) {
+	speculativeReleasesTotal.Reset()
+	t.Cleanup(func() { speculativeReleasesTotal.Reset() })
+
+	RecordSpeculativeRelease("test-plugin", "precise-prefix-cache-producer", SpeculativeReleaseAbandoned)
+	RecordSpeculativeRelease("test-plugin", "precise-prefix-cache-producer", SpeculativeReleaseFailedResponse)
+	RecordSpeculativeRelease("test-plugin", "precise-prefix-cache-producer", SpeculativeReleasePreFirstTokenAbort)
+	RecordSpeculativeRelease("test-plugin", "precise-prefix-cache-producer", SpeculativeReleaseServedElsewhere)
+	RecordSpeculativeRelease("test-plugin", "precise-prefix-cache-producer", SpeculativeReleaseServedElsewhere)
+
+	assert.Equal(t, 1.0, testutil.ToFloat64(speculativeReleasesTotal.WithLabelValues("test-plugin", "precise-prefix-cache-producer", SpeculativeReleaseAbandoned)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(speculativeReleasesTotal.WithLabelValues("test-plugin", "precise-prefix-cache-producer", SpeculativeReleaseFailedResponse)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(speculativeReleasesTotal.WithLabelValues("test-plugin", "precise-prefix-cache-producer", SpeculativeReleasePreFirstTokenAbort)))
+	assert.Equal(t, 2.0, testutil.ToFloat64(speculativeReleasesTotal.WithLabelValues("test-plugin", "precise-prefix-cache-producer", SpeculativeReleaseServedElsewhere)))
+}
