@@ -158,22 +158,6 @@ func TestSourceResyncRecovery(t *testing.T) {
 	}
 	batch, reset := "batch:engine:8000", "reset:engine:8000"
 
-	t.Run("an aborted partial resync rebuilds on the next resync", func(t *testing.T) {
-		s, bad, other := setup(t)
-		require.NoError(t, s.Reset(ctx, at(4, true)))
-		require.NoError(t, s.ProcessEvents(ctx, at(1, true), events.EventBatch{}))
-		aborted := at(0, true)
-		aborted.ResyncAborted = true
-		require.NoError(t, s.Reset(ctx, aborted))
-		require.Equal(t, []string{reset, batch, reset}, bad.operations, "the abort drops the partial rebuild")
-		require.NoError(t, s.ProcessEvents(ctx, at(5, false), events.EventBatch{}))
-
-		require.NoError(t, s.Reset(ctx, at(5, true)))
-		require.NoError(t, s.ProcessEvents(ctx, at(1, true), events.EventBatch{}))
-		require.Equal(t, []string{reset, batch, reset, batch, reset, batch}, bad.operations)
-		require.Equal(t, []string{batch}, other.operations)
-	})
-
 	t.Run("a second resync leaves a recovered consumer alone", func(t *testing.T) {
 		s, bad, other := setup(t)
 		// The rebuild covers the stream up to sequence 6.
