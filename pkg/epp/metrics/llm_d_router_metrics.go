@@ -537,6 +537,18 @@ var (
 		[]string{"outcome", "priority", "inference_pool"},
 	)
 
+	llmdFlowControlStandingTTLEvictionsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_standing_ttl_evictions_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Requests evicted at a priority band's standingRequestTTL. Each is also counted in "+
+					"flow_control_requests_total with outcome EvictedTTL.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlRevocationsIssuedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

@@ -777,6 +777,20 @@ type PriorityBandConfig struct {
 	DefaultRequestTTL *metav1.Duration `json:"defaultRequestTTL,omitempty"`
 
 	// +optional
+	// StandingRequestTTL shortens the queue-wait budget once the band's DefaultRequestTTL is
+	// already expiring requests. A flow and its band start standing when one of the flow's
+	// requests waits out DefaultRequestTTL with endpoints available. From then on, queued requests
+	// receive the shorter budget from the later of enqueue or that moment. A flow or band stops
+	// standing once it shows no backlog for StandingRequestTTL: a flow shows backlog when it
+	// dispatches a request that waited at least half StandingRequestTTL, and a band when it holds
+	// at least as many requests as it dispatched during the last half StandingRequestTTL. Omitted
+	// or zero disables this policy. A positive value must be shorter than the band's effective
+	// DefaultRequestTTL. The expiry sweep enforces the budget once per second. While endpoints are
+	// available, bands with a value below 1s are also checked at the smallest such value
+	// configured, with a minimum check interval of 100ms.
+	StandingRequestTTL *metav1.Duration `json:"standingRequestTTL,omitempty"`
+
+	// +optional
 	// FairnessPolicyRef specifies the name of the policy that governs flow selection.
 	// If omitted, the system default ("global-strict-fairness-policy") is used.
 	FairnessPolicyRef string `json:"fairnessPolicyRef,omitempty"`
@@ -809,6 +823,10 @@ func (pbc PriorityBandConfig) String() string {
 
 	if pbc.DefaultRequestTTL != nil {
 		parts = append(parts, fmt.Sprintf("DefaultRequestTTL: %s", pbc.DefaultRequestTTL.Duration))
+	}
+
+	if pbc.StandingRequestTTL != nil {
+		parts = append(parts, fmt.Sprintf("StandingRequestTTL: %s", pbc.StandingRequestTTL.Duration))
 	}
 
 	if pbc.FairnessPolicyRef != "" {

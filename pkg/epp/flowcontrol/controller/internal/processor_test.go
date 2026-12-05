@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,6 +39,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -2739,4 +2741,138 @@ func TestProcessor_RequestBodyRetentionLifecycle(t *testing.T) {
 		require.Zero(t, refsQueued.Load())
 		require.Zero(t, refsBuffered.Load())
 	})
+}
+
+// standingTTLEvictions reads the standing-budget eviction counter of testFlow's band in the harness pool.
+func standingTTLEvictions(t *testing.T) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_standing_ttl_evictions_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["priority"] == strconv.Itoa(testFlow.Priority) && labels["inference_pool"] == "test-pool" {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func TestStandingQueueSweep(t *testing.T) {
+	metrics.Register()
+	evictionsBefore := standingTTLEvictions(t)
+	h := newTestHarness(t, testCleanupTick)
+	const long, short = 10 * time.Second, 2 * time.Second
+	heavy := h.addQueue(testFlow)
+	heavy.Standing = registry.NewStandingQueue(long, short, h.clock)
+	lightFlow := flowcontrol.FlowKey{ID: "light", Priority: testFlow.Priority}
+	light := h.addQueue(lightFlow)
+	light.Standing = registry.NewStandingQueue(long, short, h.clock)
+
+	initial := h.newTestItem("initial", testFlow, long)
+	h.processor.enqueue(initial)
+	h.clock.Step(9 * time.Second)
+	queued := h.newTestItem("queued", testFlow, long)
+	h.processor.enqueue(queued)
+	h.processor.sweepFinalizedItems()
+	h.clock.Step(time.Second)
+	fast := h.newTestItem("fast", lightFlow, long)
+	h.processor.enqueue(fast)
+	dispatched, err := h.processor.dispatchItem(fast)
+	require.NoError(t, err)
+	require.True(t, dispatched)
+
+	h.processor.sweepFinalizedItems()
+	require.NotNil(t, initial.FinalState(), "the long budget expires the first request")
+	require.Nil(t, queued.FinalState(), "a request that has not waited the long budget stays queued")
+	assert.Zero(t, standingTTLEvictions(t)-evictionsBefore, "an expiry at the long budget is not a standing eviction")
+
+	h.clock.Step(short - time.Millisecond)
+	h.processor.sweepFinalizedItems()
+	require.Nil(t, queued.FinalState(), "a queued item gets the short budget starting at the standing transition")
+	late := h.newTestItem("late", testFlow, long)
+	h.processor.enqueue(late)
+	h.clock.Step(time.Millisecond)
+	h.processor.sweepFinalizedItems()
+	require.NotNil(t, queued.FinalState(), "a fast dispatch in another flow must not end this flow's standing state")
+	assert.Equal(t, types.QueueOutcomeEvictedTTL, queued.FinalState().Outcome)
+	require.Nil(t, late.FinalState(), "a new arrival gets the short budget starting at enqueue")
+	h.clock.Step(short)
+	h.processor.sweepFinalizedItems()
+	require.NotNil(t, late.FinalState())
+	assert.Equal(t, float64(2), standingTTLEvictions(t)-evictionsBefore, "both evictions at the short budget are counted")
+
+	fresh := h.newTestItem("fresh", testFlow, long)
+	h.processor.enqueue(fresh)
+	h.clock.Step(short)
+	h.processor.sweepFinalizedItems()
+	require.Nil(t, fresh.FinalState(), "a queue that refilled after a short budget without backlog gets the long budget")
+}
+
+func TestStandingQueueDispatchWait(t *testing.T) {
+	const long, short = 10 * time.Second, 2 * time.Second
+	for _, tc := range []struct {
+		name        string
+		relief      time.Duration // time from the standing transition to a dispatch that waited no time
+		backlogged  bool          // dispatch a request that waited since the transition instead
+		wantExpired bool
+	}{
+		{"relief_shorter_than_the_short_budget_keeps_standing", short - time.Millisecond, false, true},
+		{"relief_lasting_the_short_budget_ends_standing", short, false, false},
+		{"dispatch_after_half_the_short_budget_keeps_standing", short, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHarness(t, testCleanupTick)
+			q := h.addQueue(testFlow)
+			q.Standing = registry.NewStandingQueue(long, short, h.clock)
+
+			h.processor.enqueue(h.newTestItem("initial", testFlow, long))
+			h.clock.Step(long)
+			next := h.newTestItem("next", testFlow, long)
+			h.processor.enqueue(next)
+			pending := h.newTestItem("pending", testFlow, long)
+			h.processor.enqueue(pending)
+			h.processor.sweepFinalizedItems()
+
+			h.clock.Step(tc.relief)
+			item := next
+			if !tc.backlogged {
+				item = h.newTestItem("quick", testFlow, long)
+				h.processor.enqueue(item)
+			}
+			dispatched, err := h.processor.dispatchItem(item)
+			require.NoError(t, err)
+			require.True(t, dispatched)
+
+			h.clock.Step(short)
+			h.processor.sweepFinalizedItems()
+			assert.Equal(t, tc.wantExpired, pending.FinalState() != nil)
+		})
+	}
+}
+
+func TestStandingQueuePoolRecovery(t *testing.T) {
+	h := newTestHarness(t, testCleanupTick)
+	const long, short = 10 * time.Second, 2 * time.Second
+	q := h.addQueue(testFlow)
+	q.Standing = registry.NewStandingQueue(long, short, h.clock)
+	h.processor.regime.Store(&regimeSample{empty: true, since: h.clock.Now()})
+
+	pending := h.newTestItem("pending", testFlow, long)
+	h.processor.enqueue(pending)
+	h.clock.Step(long + short)
+	h.processor.sweepFinalizedItems()
+	require.Nil(t, pending.FinalState(), "the no-endpoint budget still applies after a full standing observation window and short wait")
+
+	h.processor.regime.Store(&regimeSample{since: h.clock.Now()})
+	h.clock.Step(short)
+	h.processor.sweepFinalizedItems()
+	require.Nil(t, pending.FinalState(), "endpoint recovery starts a fresh observation window")
 }
