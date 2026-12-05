@@ -19,6 +19,10 @@ package qoscontract
 import (
 	"errors"
 	"fmt"
+	"math"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
@@ -33,6 +37,9 @@ const (
 	ModeReportOnly = "report-only"
 
 	defaultOutputTokenWeight = 2
+	defaultRateWindow        = time.Second
+	// maxRateWindowRequests bounds the requests a rate window holds, and so its memory.
+	maxRateWindowRequests = 1 << 20
 )
 
 // ClassConfig is one service class, mapped onto a flow-control priority band.
@@ -41,8 +48,9 @@ type ClassConfig struct {
 	Priority int    `json:"priority"`
 }
 
-// TeamConfig is one team's QoS contract. Zero-valued limits are unenforced. MaxConcurrency and
-// DailyTokens are the team's commits, and MaxPromptTokens and MaxOutputTokens its size limits:
+// TeamConfig is one team's QoS contract. Zero-valued limits are unenforced. MaxConcurrency,
+// DailyTokens, MaxReqsPerSec, MaxInputTokensPerSec and MaxUncachedTokensPerSec are the team's
+// commits, and MaxPromptTokens and MaxOutputTokens its size limits:
 // traffic outside any of them moves one class down, and is rejected in the lowest class.
 type TeamConfig struct {
 	ID string `json:"id"`
@@ -60,6 +68,26 @@ type TeamConfig struct {
 	MaxOutputTokens int64 `json:"maxOutputTokens,omitempty"`
 	// DailyTokens is the committed weighted-token budget per UTC day. 0 is unlimited.
 	DailyTokens float64 `json:"dailyTokens,omitempty"`
+	// MaxReqsPerSec is the committed request rate, measured over a sliding RateWindow: at most
+	// floor(MaxReqsPerSec * RateWindow) requests are served at the team's class in any window.
+	// 0 is unlimited.
+	MaxReqsPerSec float64 `json:"maxReqsPerSec,omitempty"`
+	// MaxInputTokensPerSec is the committed prompt-token rate, a token bucket that refills at this
+	// rate and holds at most MaxInputTokensPerSec * RateWindow tokens, the largest burst. A request
+	// takes its estimated prompt tokens and is settled to the reported prompt tokens when it
+	// completes. 0 is unlimited.
+	MaxInputTokensPerSec float64 `json:"maxInputTokensPerSec,omitempty"`
+	// MaxUncachedTokensPerSec is the committed rate of prompt tokens not served from the prefix
+	// cache, a token bucket like MaxInputTokensPerSec. A request takes its estimated prompt tokens
+	// less the team's observed cache-hit ratio and is settled to the reported prompt tokens less
+	// the reported cached tokens. 0 is unlimited.
+	MaxUncachedTokensPerSec float64 `json:"maxUncachedTokensPerSec,omitempty"`
+	// RateWindow is the sliding window MaxReqsPerSec is measured over, and the burst of
+	// MaxInputTokensPerSec and MaxUncachedTokensPerSec. Unset uses the plugin's RateWindow.
+	RateWindow *metav1.Duration `json:"rateWindow,omitempty"`
+	// Promise is the latency promised to the team's traffic within the contract. It is checked
+	// against the latency metrics this EPP records, as sloValidation sets.
+	Promise *PromiseConfig `json:"promise,omitempty"`
 }
 
 // Parameters is the plugin configuration.
@@ -74,6 +102,9 @@ type Parameters struct {
 	// DefaultOutputReservation is the output tokens reserved for a request that sets no output
 	// cap and whose team sets no MaxOutputTokens.
 	DefaultOutputReservation int64 `json:"defaultOutputReservation,omitempty"`
+	// RateWindow is the sliding window a team's MaxReqsPerSec is measured over, and the burst of its
+	// token rates, unless the team sets its own. Default 1s.
+	RateWindow metav1.Duration `json:"rateWindow,omitempty"`
 	// Classes are ordered from highest to lowest. Traffic outside the contract moves to the next
 	// class.
 	Classes []ClassConfig `json:"classes"`
@@ -81,6 +112,9 @@ type Parameters struct {
 	DefaultTeam TeamConfig `json:"defaultTeam"`
 	// Teams lists the teams with a contract.
 	Teams []TeamConfig `json:"teams,omitempty"`
+	// SLOValidation sets how often and over how long team promises are validated. Optional; its
+	// defaults apply when a team has a promise.
+	SLOValidation *SLOValidationConfig `json:"sloValidation,omitempty"`
 }
 
 func defaultParameters() Parameters {
@@ -89,6 +123,7 @@ func defaultParameters() Parameters {
 		TeamHeader:               metadata.FlowFairnessIDKey,
 		OutputTokenWeight:        defaultOutputTokenWeight,
 		DefaultOutputReservation: 1000,
+		RateWindow:               metav1.Duration{Duration: defaultRateWindow},
 	}
 }
 
@@ -104,6 +139,9 @@ func (p *Parameters) validate() error {
 	}
 	if p.DefaultOutputReservation < 0 {
 		return fmt.Errorf("defaultOutputReservation must be >= 0, got %d", p.DefaultOutputReservation)
+	}
+	if p.RateWindow.Duration <= 0 {
+		return fmt.Errorf("rateWindow must be > 0, got %s", p.RateWindow.Duration)
 	}
 	if len(p.Classes) == 0 {
 		return errors.New("at least one class is required")
@@ -121,7 +159,7 @@ func (p *Parameters) validate() error {
 		}
 		classes[c.Name] = struct{}{}
 	}
-	if err := validateTeam(&p.DefaultTeam, classes); err != nil {
+	if err := validateTeam(&p.DefaultTeam, classes, p.RateWindow.Duration); err != nil {
 		return fmt.Errorf("defaultTeam: %w", err)
 	}
 	teams := make(map[string]struct{}, len(p.Teams))
@@ -139,19 +177,84 @@ func (p *Parameters) validate() error {
 			return fmt.Errorf("teams[%d]: id %q is the defaultTeam id", i, t.ID)
 		}
 		teams[t.ID] = struct{}{}
-		if err := validateTeam(t, classes); err != nil {
+		if err := validateTeam(t, classes, p.RateWindow.Duration); err != nil {
 			return fmt.Errorf("teams[%d] %q: %w", i, t.ID, err)
+		}
+	}
+	hasPromise := p.DefaultTeam.Promise != nil
+	for i := range p.Teams {
+		hasPromise = hasPromise || p.Teams[i].Promise != nil
+	}
+	// Promises are read from series labeled by fairness ID, so the team has to be it.
+	if hasPromise && p.TeamHeader != metadata.FlowFairnessIDKey {
+		return fmt.Errorf("a promise requires teamHeader to be the fairness ID header %q", metadata.FlowFairnessIDKey)
+	}
+	if p.SLOValidation != nil {
+		if _, err := p.SLOValidation.resolve(); err != nil {
+			return fmt.Errorf("sloValidation: %w", err)
 		}
 	}
 	return nil
 }
 
-func validateTeam(t *TeamConfig, classes map[string]struct{}) error {
+func validateTeam(t *TeamConfig, classes map[string]struct{}, defaultWindow time.Duration) error {
 	if _, ok := classes[t.Class]; !ok {
 		return fmt.Errorf("unknown class %q", t.Class)
 	}
-	if t.MaxConcurrency < 0 || t.MaxPromptTokens < 0 || t.MaxOutputTokens < 0 || t.DailyTokens < 0 {
+	if t.MaxConcurrency < 0 || t.MaxPromptTokens < 0 || t.MaxOutputTokens < 0 || t.DailyTokens < 0 || t.MaxReqsPerSec < 0 ||
+		t.MaxInputTokensPerSec < 0 || t.MaxUncachedTokensPerSec < 0 {
 		return errors.New("limits must be >= 0")
 	}
+	if t.Promise != nil {
+		if err := t.Promise.validate(); err != nil {
+			return fmt.Errorf("promise: %w", err)
+		}
+	}
+	if t.RateWindow != nil && t.RateWindow.Duration <= 0 {
+		return fmt.Errorf("rateWindow must be > 0, got %s", t.RateWindow.Duration)
+	}
+	window := rateWindowOf(*t, defaultWindow)
+	for _, r := range []struct {
+		name string
+		rate float64
+	}{{"maxInputTokensPerSec", t.MaxInputTokensPerSec}, {"maxUncachedTokensPerSec", t.MaxUncachedTokensPerSec}} {
+		if r.rate > 0 && r.rate*window.Seconds() < 1 {
+			return fmt.Errorf("%s %v over rateWindow %s allows no token: use a larger rateWindow", r.name, r.rate, window)
+		}
+	}
+	if t.RateWindow != nil && t.MaxReqsPerSec == 0 && t.MaxInputTokensPerSec == 0 && t.MaxUncachedTokensPerSec == 0 {
+		return errors.New("rateWindow requires maxReqsPerSec, maxInputTokensPerSec or maxUncachedTokensPerSec")
+	}
+	if t.MaxReqsPerSec == 0 {
+		return nil
+	}
+	window, limit := rateLimit(*t, defaultWindow)
+	if limit < 1 {
+		return fmt.Errorf("maxReqsPerSec %v over rateWindow %s allows no request: use a larger rateWindow", t.MaxReqsPerSec, window)
+	}
+	if limit > maxRateWindowRequests {
+		return fmt.Errorf("maxReqsPerSec %v over rateWindow %s allows more than %d requests per window: use a smaller rateWindow", t.MaxReqsPerSec, window, maxRateWindowRequests)
+	}
 	return nil
+}
+
+// rateLimit returns the sliding window a team's request rate is measured over and the requests
+// it allows in that window.
+func rateLimit(t TeamConfig, defaultWindow time.Duration) (window time.Duration, limit int) {
+	window = rateWindowOf(t, defaultWindow)
+	// The epsilon keeps a product such as 0.29 * 100 = 28.999999999999996 from flooring to 28. The
+	// clamp keeps a huge product from overflowing int; validation rejects it.
+	n := math.Floor(t.MaxReqsPerSec*window.Seconds() + 1e-9)
+	if n > maxRateWindowRequests {
+		return window, maxRateWindowRequests + 1
+	}
+	return window, int(n)
+}
+
+// rateWindowOf returns the team's rate window: its own, else the plugin's.
+func rateWindowOf(t TeamConfig, defaultWindow time.Duration) time.Duration {
+	if t.RateWindow != nil {
+		return t.RateWindow.Duration
+	}
+	return defaultWindow
 }
