@@ -3648,6 +3648,116 @@ func TestDirector_ForwardsRoutingHeadersAfterProducerTimeout(t *testing.T) {
 	}
 }
 
+func TestDirector_ForwardsBodyMutationsAfterProducerTimeout(t *testing.T) {
+	phases := []struct {
+		name  string
+		phase fwkrh.DataProducerPhase
+	}{
+		{name: "request_handling", phase: fwkrh.DataProducerPhaseRequestHandling},
+		{name: "scheduling", phase: fwkrh.DataProducerPhaseScheduling},
+	}
+
+	for _, tc := range phases {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+				Address: "192.168.1.100",
+				Port:    "8000",
+				ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+			}, nil, fwkdl.NewAttributes())
+			result := &fwksched.SchedulingResult{
+				PrimaryProfileName: "decode",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+				},
+			}
+			dir, ctx := newSinglePodDirector(t, result)
+
+			var (
+				observedBytes []byte
+				observedErr   error
+			)
+			producer := &lateBodyPlugin{
+				started: make(chan struct{}),
+				release: make(chan struct{}),
+				done:    make(chan struct{}),
+				fn: func(req *fwksched.InferenceRequest) {
+					marshaler, ok := req.Body.WirePayload().(fwkrequest.Marshaler)
+					if !ok {
+						observedErr = errors.New("wire payload is not a Marshaler")
+						return
+					}
+					observedBytes, observedErr = marshaler.Marshal()
+				},
+			}
+			t.Cleanup(producer.stop)
+
+			cfg := NewConfig().
+				// RequestStreamUsage sets Body.Mutated before producers run so
+				// WirePayload exposes the PayloadMap for marshaling.
+				WithRequestStreamUsage(true).
+				WithPropagatePriority(true).
+				WithPreRequestPlugins(&mockPreRequestPlugin{
+					name: "mutate-body",
+					modifyFn: func(request *fwksched.InferenceRequest) {
+						select {
+						case <-producer.started:
+						case <-time.After(5 * time.Second):
+							t.Error("producer did not start before PreRequest")
+							return
+						}
+						producer.stop()
+						request.Body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
+							m[reqcommon.FieldKVTransferParams] = map[string]any{
+								reqcommon.FieldRemoteKVSource: "10.0.0.1:5555",
+							}
+						})
+					},
+				})
+			if tc.phase == fwkrh.DataProducerPhaseRequestHandling {
+				cfg.WithRequestHandlingDataProducers(producer)
+			} else {
+				cfg.WithDataProducerPlugins(producer)
+			}
+			dir.requestControlPlugins = *cfg
+
+			rawBody := []byte(`{"model":"m","prompt":"p","stream":true}`)
+			headers := map[string]string{":path": "/v1/completions"}
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{ID: "test-body-timeout", Headers: headers, RawBody: rawBody},
+				Parser:  openai.NewOpenAIParser(),
+			}
+			parsed, err := reqCtx.Parser.ParseRequest(ctx, rawBody, headers)
+			require.NoError(t, err)
+			originalPayload := parsed.Body.Payload.(fwkrequest.PayloadMap)
+
+			got, err := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, err)
+
+			select {
+			case <-producer.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("producer goroutine did not finish")
+			}
+			require.NoError(t, observedErr)
+
+			var observed map[string]any
+			require.NoError(t, json.Unmarshal(observedBytes, &observed))
+			assert.Contains(t, observed, reqcommon.FieldStreamOptions)
+			assert.NotContains(t, observed, reqcommon.FieldKVTransferParams)
+			assert.NotContains(t, observed, reqcommon.FieldPriority)
+
+			assert.NotContains(t, originalPayload, reqcommon.FieldKVTransferParams)
+			assert.NotContains(t, originalPayload, reqcommon.FieldPriority)
+
+			var forwarded map[string]any
+			require.NoError(t, json.Unmarshal(got.Request.RawBody, &forwarded))
+			assert.Contains(t, forwarded, reqcommon.FieldStreamOptions)
+			assert.Equal(t, map[string]any{reqcommon.FieldRemoteKVSource: "10.0.0.1:5555"}, forwarded[reqcommon.FieldKVTransferParams])
+			assert.Contains(t, forwarded, reqcommon.FieldPriority)
+		})
+	}
+}
+
 // TestDirector_ReleasesProducerStateOnEarlyReturn verifies that per-request state a DataProducer
 // writes in Produce is released before HandleRequest returns when the request never reaches
 // PreRequest, and that PreRequest owns the release on the paths that do reach it.
