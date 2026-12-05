@@ -1039,6 +1039,13 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	// The plugins will be executed in topologically sorted order to ensure that data is produced before it is consumed.
 	r.requestControlConfig.OrderPlugins(dag)
 
+	// Reject a configuration where two RequestHeaderProcessors would fight over the
+	// same request-override key: the Director applies the declared value after each
+	// processor runs, so a second producer would silently overwrite the first.
+	if err := r.requestControlConfig.Validate(); err != nil {
+		return nil, fmt.Errorf("failed to load the configuration - %w", err)
+	}
+
 	// Derive the scope allowed-key sets while the full plugin set, including
 	// auto-created producers, is known. A plugin missing here has its set
 	// derived from its declarations on first use, with an error log.

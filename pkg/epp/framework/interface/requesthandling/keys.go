@@ -23,7 +23,10 @@ import "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 // writes it with PutAttribute. After each processor the Director copies the
 // value onto the request, so later processors and flow control see it. Writing
 // the request fields directly has no effect: each processor works on a copy.
-// The keys carry no producer name, so any plugin may produce them.
+// The keys carry no producer name, so any plugin may produce them. At most one
+// RequestHeaderProcessor may declare each key in Produces(): the EPP rejects a
+// configuration with two producers at startup, since the last one to run would
+// otherwise win silently.
 var (
 	// PriorityKey holds the int priority that replaces Objectives.Priority.
 	PriorityKey = plugin.NewDataKey("request-priority", "")
