@@ -28,7 +28,7 @@ import (
 // standingState tracks whether one scope is standing: a request of it waited out the long budget, and it has
 // shown backlog since without a break as long as the short budget.
 type standingState struct {
-	interval, ttl time.Duration
+	longBudget, shortBudget time.Duration
 
 	mu          sync.Mutex
 	standingAt  time.Time
@@ -38,37 +38,38 @@ type standingState struct {
 // observe records whether the scope showed backlog at now. A standing scope stops standing once it has shown
 // none for a short budget: with a few dispatches per short budget, a queue held at that budget still
 // dispatches an occasional short wait.
-func (w *standingState) observe(backlogged bool, now time.Time) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+func (st *standingState) observe(backlogged bool, now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	if backlogged {
-		w.lastBacklog = now
-	} else if !w.standingAt.IsZero() && now.Sub(w.lastBacklog) >= w.ttl {
-		w.standingAt = time.Time{}
+		st.lastBacklog = now
+	} else if !st.standingAt.IsZero() && now.Sub(st.lastBacklog) >= st.shortBudget {
+		st.standingAt = time.Time{}
 	}
 }
 
 // enter records that a request of the scope waited out the long budget at now. The scope stands from the
 // first such request until it shows no backlog for a short budget.
-func (w *standingState) enter(now time.Time) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.standingAt.IsZero() {
-		w.standingAt = now
+func (st *standingState) enter(now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.standingAt.IsZero() {
+		st.standingAt = now
 	}
-	w.lastBacklog = now
+	st.lastBacklog = now
 }
 
 // cutoff returns the latest enqueue time that has exhausted the standing budget, or zero until the scope
-// has stood for a short budget with endpoints present.
-func (w *standingState) cutoff(now, regimeSince time.Time) time.Time {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.standingAt.IsZero() && regimeSince.After(w.standingAt) {
-		w.standingAt = time.Time{}
+// has stood for a short budget with endpoints present. A scope that started standing before the current
+// period with endpoints began stops standing: the pool lost its endpoints in between.
+func (st *standingState) cutoff(now, regimeSince time.Time) time.Time {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.standingAt.IsZero() && regimeSince.After(st.standingAt) {
+		st.standingAt = time.Time{}
 	}
-	cutoff := now.Add(-w.ttl)
-	if w.standingAt.IsZero() || w.standingAt.After(cutoff) {
+	cutoff := now.Add(-st.shortBudget)
+	if st.standingAt.IsZero() || st.standingAt.After(cutoff) {
 		return time.Time{}
 	}
 	return cutoff
@@ -76,7 +77,7 @@ func (w *standingState) cutoff(now, regimeSince time.Time) time.Time {
 
 // standingBand tracks the standing state across the flow queues of one priority band.
 type standingBand struct {
-	window  standingState
+	state   standingState
 	clock   clock.PassiveClock
 	backlog func() int64
 
@@ -86,13 +87,17 @@ type standingBand struct {
 }
 
 // newStandingBand creates backlog tracking for a band. backlog reports the requests queued in it.
-func newStandingBand(interval, ttl time.Duration, clk clock.PassiveClock, backlog func() int64) *standingBand {
-	return &standingBand{window: standingState{interval: interval, ttl: ttl}, clock: clk, backlog: backlog}
+func newStandingBand(longBudget, shortBudget time.Duration, clk clock.PassiveClock, backlog func() int64) *standingBand {
+	return &standingBand{
+		state:   standingState{longBudget: longBudget, shortBudget: shortBudget},
+		clock:   clk,
+		backlog: backlog,
+	}
 }
 
 // newQueue creates the tracker for one of the band's flow queues.
 func (b *standingBand) newQueue() *standingQueue {
-	q := newStandingQueue(b.window.interval, b.window.ttl, b.clock)
+	q := newStandingQueue(b.state.longBudget, b.state.shortBudget, b.clock)
 	q.band = b
 	return q
 }
@@ -101,7 +106,7 @@ func (b *standingBand) newQueue() *standingQueue {
 // as it dispatched during the last half short budget. The order of service within a band depends on
 // its fairness policy, so one request's wait says little about the others.
 func (b *standingBand) recordDispatch(now time.Time) {
-	width := max(int64(b.window.ttl/2)/int64(len(b.dispatched)), 1)
+	width := max(int64(b.state.shortBudget/2)/int64(len(b.dispatched)), 1)
 	bucket := now.UnixNano() / width
 	b.mu.Lock()
 	if bucket-b.lastBucket >= int64(len(b.dispatched)) {
@@ -118,15 +123,15 @@ func (b *standingBand) recordDispatch(now time.Time) {
 		recent += n
 	}
 	b.mu.Unlock()
-	b.window.observe(b.backlog() >= recent, now)
+	b.state.observe(b.backlog() >= recent, now)
 }
 
 // standingQueue implements `contracts.StandingQueue`. It tracks the standing state of one flow with a
 // configured short wait budget.
 type standingQueue struct {
-	window standingState
-	clock  clock.PassiveClock
-	band   *standingBand
+	state standingState
+	clock clock.PassiveClock
+	band  *standingBand
 }
 
 var _ contracts.StandingQueue = &standingQueue{}
@@ -134,13 +139,13 @@ var _ contracts.StandingQueue = &standingQueue{}
 // NewStandingQueue returns backlog tracking for a single flow that does not share a band's tracking.
 // A priority band creates the tracking of its own flow queues; this serves a `contracts.ManagedQueue`
 // assembled outside the registry.
-func NewStandingQueue(interval, ttl time.Duration, clk clock.PassiveClock) contracts.StandingQueue {
-	return newStandingQueue(interval, ttl, clk)
+func NewStandingQueue(longBudget, shortBudget time.Duration, clk clock.PassiveClock) contracts.StandingQueue {
+	return newStandingQueue(longBudget, shortBudget, clk)
 }
 
 // newStandingQueue creates delay tracking for a single flow.
-func newStandingQueue(interval, ttl time.Duration, clk clock.PassiveClock) *standingQueue {
-	return &standingQueue{window: standingState{interval: interval, ttl: ttl}, clock: clk}
+func newStandingQueue(longBudget, shortBudget time.Duration, clk clock.PassiveClock) *standingQueue {
+	return &standingQueue{state: standingState{longBudget: longBudget, shortBudget: shortBudget}, clock: clk}
 }
 
 // Start records that the first item entered an empty queue, which ends a standing state after a short budget
@@ -148,16 +153,16 @@ func newStandingQueue(interval, ttl time.Duration, clk clock.PassiveClock) *stan
 // band was empty too.
 func (s *standingQueue) Start() {
 	now := s.clock.Now()
-	s.window.observe(false, now)
+	s.state.observe(false, now)
 	if s.band != nil && s.band.backlog() == 0 {
-		s.band.window.observe(false, now)
+		s.band.state.observe(false, now)
 	}
 }
 
 // RecordDispatch records a dispatch. The flow shows backlog when the request waited at least half
 // the short budget.
 func (s *standingQueue) RecordDispatch(enqueued, now time.Time) {
-	s.window.observe(now.Sub(enqueued) >= s.window.ttl-s.window.ttl/2, now)
+	s.state.observe(now.Sub(enqueued) >= s.state.shortBudget-s.state.shortBudget/2, now)
 	if s.band != nil {
 		s.band.recordDispatch(now)
 	}
@@ -166,21 +171,21 @@ func (s *standingQueue) RecordDispatch(enqueued, now time.Time) {
 // LongBudgetExpired records that a request of the flow enqueued at enqueued waited out the long budget at now.
 // The flow and its band then stand.
 func (s *standingQueue) LongBudgetExpired(enqueued, now time.Time) {
-	if now.Sub(enqueued) < s.window.interval {
+	if now.Sub(enqueued) < s.state.longBudget {
 		return
 	}
-	s.window.enter(now)
+	s.state.enter(now)
 	if s.band != nil {
-		s.band.window.enter(now)
+		s.band.state.enter(now)
 	}
 }
 
 // ExpiryCutoff returns the latest enqueue time that has exhausted the standing budget of the flow
 // or of its band, or zero while neither is standing.
 func (s *standingQueue) ExpiryCutoff(now, regimeSince time.Time) time.Time {
-	cutoff := s.window.cutoff(now, regimeSince)
+	cutoff := s.state.cutoff(now, regimeSince)
 	if cutoff.IsZero() && s.band != nil {
-		cutoff = s.band.window.cutoff(now, regimeSince)
+		cutoff = s.band.state.cutoff(now, regimeSince)
 	}
 	return cutoff
 }

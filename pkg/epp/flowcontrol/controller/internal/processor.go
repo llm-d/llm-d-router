@@ -920,8 +920,12 @@ func (p *Processor) sweepQueues(standingOnly bool, eligible func(int) bool) {
 		if standingOnly && standing == nil {
 			return
 		}
-		tracker := standing
+		if regime.empty {
+			// The standing budget applies only while the pool has endpoints.
+			standing = nil
+		}
 		var standingCutoff time.Time
+		var cutoffSampled bool
 		var standingEvictions int
 		predicate := func(itemAcc flowcontrol.QueueItemAccessor) bool {
 			item, ok := itemAcc.(*FlowItem)
@@ -932,14 +936,14 @@ func (p *Processor) sweepQueues(standingOnly bool, eligible func(int) bool) {
 			if item.FinalState() != nil {
 				return !standingOnly
 			}
-			if standing != nil && !regime.empty {
+			if standing != nil && !cutoffSampled {
 				// Sample once inside Cleanup, while the queue lock prevents a drain and refill.
 				standingCutoff = standing.ExpiryCutoff(now, regime.since)
-				standing = nil
+				cutoffSampled = true
 			}
 			expired := !standingOnly && isExpired(item, now, regime, p.noEndpointRequestTTL)
-			if expired && tracker != nil && !regime.empty {
-				tracker.LongBudgetExpired(item.EnqueueTime(), now)
+			if expired && standing != nil {
+				standing.LongBudgetExpired(item.EnqueueTime(), now)
 			}
 			if !expired && (standingCutoff.IsZero() || item.EnqueueTime().After(standingCutoff)) {
 				return false
