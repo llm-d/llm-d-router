@@ -32,8 +32,10 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
@@ -81,7 +83,7 @@ func rejectIfSheddableAndSaturated(
 	logger logr.Logger,
 ) error {
 	if requtil.IsSheddable(priority) {
-		if sd.Saturation(ctx, endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)) >= 1.0 {
+		if stageSaturation(ctx, sd, endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)) >= 1.0 {
 			logger.V(logutil.TRACE).Info("Request rejected: system saturated and request is sheddable",
 				"requestID", reqCtx.SchedulingRequest.RequestID)
 			return errcommon.Error{
@@ -92,6 +94,41 @@ func rejectIfSheddableAndSaturated(
 		}
 	}
 	return nil
+}
+
+// stageSaturation returns the saturation the admission decision uses. A pool whose endpoints all serve prefill or
+// decode, with both stages present, is evaluated per stage and the larger value wins, so an idle stage does not
+// hide a saturated one; interleaved endpoints count in both stages and endpoints without a role label count as
+// decode. Mirrors the dispatch cycle in pkg/epp/flowcontrol/controller/internal/processor.go. Any other pool, such
+// as one without role labels or one with encode-only endpoints, is evaluated whole and without a stage.
+func stageSaturation(ctx context.Context, sd flowcontrol.SaturationDetector, pool []fwkdl.Endpoint) float64 {
+	var prefill, decode []fwkdl.Endpoint
+	for _, ep := range pool {
+		if ep == nil {
+			continue
+		}
+		role := ""
+		if meta := ep.GetMetadata(); meta != nil {
+			role = meta.Labels[bylabel.RoleLabel]
+		}
+		switch role {
+		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
+			prefill = append(prefill, ep)
+		case bylabel.RoleDecode, "":
+			decode = append(decode, ep)
+		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+			prefill = append(prefill, ep)
+			decode = append(decode, ep)
+		default:
+			return sd.Saturation(ctx, pool)
+		}
+	}
+	if len(prefill) == 0 || len(decode) == 0 {
+		return sd.Saturation(ctx, pool)
+	}
+	return max(
+		sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStagePrefill), prefill),
+		sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), decode))
 }
 
 // --- LegacyAdmissionController ---

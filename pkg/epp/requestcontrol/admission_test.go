@@ -36,6 +36,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
@@ -181,6 +182,134 @@ func TestLegacyAdmissionController_Admit(t *testing.T) {
 }
 
 // --- Flow Control Controller Tests ---
+
+func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
+	t.Parallel()
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+
+	// queueLoad scores a pool as the mean waiting queue of its endpoints over a threshold of 5.
+	queueLoad := func(_ context.Context, pool []fwkdl.Endpoint) float64 {
+		if len(pool) == 0 {
+			return 1.0
+		}
+		var total float64
+		for _, ep := range pool {
+			total += float64(ep.GetMetrics().WaitingQueueSize) / 5
+		}
+		return total / float64(len(pool))
+	}
+	endpoints := func(role string, n, waiting int) []fwkdl.Endpoint {
+		pool := make([]fwkdl.Endpoint, n)
+		for i := range pool {
+			metadata := &fwkdl.EndpointMetadata{}
+			if role != "" {
+				metadata.Labels = map[string]string{bylabel.RoleLabel: role}
+			}
+			pool[i] = fwkdl.NewEndpoint(metadata, &fwkdl.Metrics{WaitingQueueSize: waiting})
+		}
+		return pool
+	}
+
+	// prefillOnly scores like queueLoad, but only a pool evaluated without a stage or as the prefill stage.
+	prefillOnly := func(ctx context.Context, pool []fwkdl.Endpoint) float64 {
+		if flowcontrol.SaturationStageFromContext(ctx) == flowcontrol.SaturationStageDecode {
+			return 0
+		}
+		return queueLoad(ctx, pool)
+	}
+
+	testCases := []struct {
+		name      string
+		detector  func(context.Context, []fwkdl.Endpoint) float64
+		pods      []fwkdl.Endpoint
+		expectErr bool
+	}{
+		{
+			name:      "prefill_saturated_decode_idle_reject",
+			pods:      append(endpoints(bylabel.RolePrefill, 2, 15), endpoints(bylabel.RoleDecode, 6, 0)...),
+			expectErr: true,
+		},
+		{
+			name:      "decode_saturated_prefill_idle_reject",
+			pods:      append(endpoints(bylabel.RolePrefill, 4, 0), endpoints(bylabel.RoleDecode, 4, 6)...),
+			expectErr: true,
+		},
+		{
+			name:      "interleaved_endpoint_counts_in_both_stages_reject",
+			pods:      append(endpoints(bylabel.RolePrefillDecode, 1, 10), endpoints(bylabel.RoleDecode, 3, 0)...),
+			expectErr: true,
+		},
+		{
+			name: "both_stages_below_admit",
+			pods: append(endpoints(bylabel.RolePrefill, 2, 4), endpoints(bylabel.RoleDecode, 6, 2)...),
+		},
+		{
+			name: "unlabeled_pool_below_admit",
+			pods: append(endpoints("", 1, 15), endpoints("", 7, 0)...),
+		},
+		{
+			name:      "unlabeled_pool_saturated_reject",
+			pods:      endpoints("", 4, 5),
+			expectErr: true,
+		},
+		{
+			name:      "pool_outside_both_stages_evaluated_whole_reject",
+			pods:      endpoints(bylabel.RoleEncode, 2, 10),
+			expectErr: true,
+		},
+		{
+			name: "pool_with_encode_only_endpoint_evaluated_whole_reject",
+			pods: append(endpoints(bylabel.RoleEncode, 1, 30),
+				append(endpoints(bylabel.RolePrefill, 1, 0), endpoints(bylabel.RoleDecode, 1, 0)...)...),
+			expectErr: true,
+		},
+		{
+			name:      "unlabeled_pool_evaluated_without_a_stage_reject",
+			detector:  prefillOnly,
+			pods:      endpoints("", 1, 6),
+			expectErr: true,
+		},
+		{
+			name:      "stage_scoped_detector_sees_the_prefill_stage_reject",
+			detector:  prefillOnly,
+			pods:      append(endpoints(bylabel.RolePrefill, 2, 15), endpoints(bylabel.RoleDecode, 6, 0)...),
+			expectErr: true,
+		},
+		{
+			name:     "stage_scoped_detector_skips_the_decode_stage_admit",
+			detector: prefillOnly,
+			pods:     append(endpoints(bylabel.RolePrefill, 4, 0), endpoints(bylabel.RoleDecode, 4, 6)...),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reqCtx := &handlers.RequestContext{
+				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
+				Request:           &handlers.Request{Metadata: map[string]any{}},
+			}
+			detector := queueLoad
+			if tc.detector != nil {
+				detector = tc.detector
+			}
+			ac := NewLegacyAdmissionController(
+				&mockSaturationDetector{SaturationFunc: detector},
+				&mocks.MockEndpointCandidates{Candidates: tc.pods},
+			)
+
+			err := ac.Admit(ctx, reqCtx, -1)
+
+			if !tc.expectErr {
+				require.NoError(t, err)
+				return
+			}
+			var e errcommon.Error
+			require.ErrorAs(t, err, &e)
+			assert.Equal(t, errcommon.ResourceExhausted, e.Code)
+		})
+	}
+}
 
 func TestFlowControlRequestAdapter(t *testing.T) {
 	t.Parallel()
