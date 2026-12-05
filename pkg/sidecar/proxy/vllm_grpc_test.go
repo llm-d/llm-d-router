@@ -2048,12 +2048,15 @@ func TestVLLMGRPCMooncakeStreamPrefillMidStreamErrorDropsPartialFrames(t *testin
 	bootstrapPort, err := strconv.Atoi(bootstrapPortStr)
 	require.NoError(t, err)
 
+	var server *Server
 	sidecarAddr := startCustomSidecar(t, Config{
 		Port:                  "0",
 		DecoderURL:            decodeURL,
 		KVConnector:           constants.KVConnectorMooncake,
 		MooncakeBootstrapPort: bootstrapPort,
-	}, nil)
+	}, func(s *Server) {
+		server = s
+	})
 	client := newVLLMGRPCClient(t, sidecarAddr)
 
 	callCtx := metadata.AppendToOutgoingContext(t.Context(), routing.PrefillEndpointHeader, prefillSrv.Addr())
@@ -2076,6 +2079,9 @@ func TestVLLMGRPCMooncakeStreamPrefillMidStreamErrorDropsPartialFrames(t *testin
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for mooncake decode cancellation")
 	}
+
+	_, cached := server.mooncakeEngineIDs.Get(prefillSrv.Addr())
+	assert.False(t, cached, "a failed gRPC Mooncake request must drop the cached engine map")
 }
 
 func TestVLLMGRPCClientCancellationPropagatesToWorkers(t *testing.T) {
