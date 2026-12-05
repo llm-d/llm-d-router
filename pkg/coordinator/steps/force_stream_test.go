@@ -1304,12 +1304,20 @@ func TestForceStream_ServerDefaultReasoning_FallsBack(t *testing.T) {
 }
 
 func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "bad_request", status: http.StatusBadRequest, body: `{"error":"boom"}`},
+		{name: "service_unavailable", status: http.StatusServiceUnavailable, body: `{"error":"boom"}`},
+		{name: "empty_too_many_requests", status: http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"error":"boom"}`))
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
 
@@ -1332,12 +1340,12 @@ func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
 			err := step.Execute(context.Background(), reqCtx)
 			var streamed *pipeline.UpstreamStreamedError
 			require.True(t, errors.As(err, &streamed), "an upstream error with a written body must report UpstreamStreamedError")
-			require.Equal(t, status, streamed.StatusCode)
+			require.Equal(t, tc.status, streamed.StatusCode)
 
 			result := recorder.Result()
-			require.Equal(t, status, result.StatusCode)
+			require.Equal(t, tc.status, result.StatusCode)
 			respBody, _ := io.ReadAll(result.Body)
-			require.Equal(t, `{"error":"boom"}`, string(respBody), "upstream error body must forward verbatim")
+			require.Equal(t, tc.body, string(respBody), "upstream error body must forward verbatim")
 			// A written error must not be double-counted as a forced success; it is
 			// attributed to the upstream-error outcome instead.
 			require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
@@ -1345,6 +1353,35 @@ func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
 			require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9)
 		})
 	}
+}
+
+func TestForceStream_EmptyUpstream5xxAnswersAPIError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	step, reg := newForceStreamStep(t, server.URL, "1GiB")
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-err",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "llama-3",
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "llama-3", "stream": false, "max_tokens": 16,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: recorder,
+	}
+
+	err := step.Execute(t.Context(), reqCtx)
+	var streamed *pipeline.UpstreamStreamedError
+	require.ErrorAs(t, err, &streamed)
+	require.Equal(t, http.StatusInternalServerError, streamed.StatusCode)
+	require.Equal(t, http.StatusBadGateway, recorder.Code)
+	require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-err)","type":"server_error","code":502}}`, recorder.Body.String())
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
 }
 
 func TestForceStream_TransportError(t *testing.T) {
@@ -1379,6 +1416,43 @@ func TestForceStream_TransportError(t *testing.T) {
 	require.Equal(t, 0, recorder.Body.Len(), "nothing may be written to the client on a transport failure")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorTransport), 1e-9)
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9)
+}
+
+// A 5xx whose body read fails before any byte is a transport failure: nothing
+// is written, so the server answers a clean 502.
+func TestForceStream_Upstream5xxBodyReadFailureIsTransportError(t *testing.T) {
+	// The reply declares a body and the connection closes before any of it.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\n\r\n"))
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	step, reg := newForceStreamStep(t, server.URL, "1GiB")
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-err",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "llama-3",
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "llama-3", "stream": false, "max_tokens": 16,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: recorder,
+	}
+
+	err := step.Execute(t.Context(), reqCtx)
+	var streamed *pipeline.UpstreamStreamedError
+	require.False(t, errors.As(err, &streamed))
+	require.Equal(t, coordmetrics.ErrorCodeUpstreamTransport, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+	require.Equal(t, 0, recorder.Body.Len())
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorTransport), 1e-9)
+	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
 }
 
 // TestForceStream_ClientCancelBeforeHeaders covers a client that leaves before

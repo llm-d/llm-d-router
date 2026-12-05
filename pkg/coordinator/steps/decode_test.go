@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -776,6 +777,56 @@ func TestDecodeStep_GatewayError(t *testing.T) {
 	respBody, _ := io.ReadAll(result.Body)
 	if !strings.Contains(string(respBody), "upstream unavailable") {
 		t.Fatalf("expected error body forwarded, got: %s", string(respBody))
+	}
+}
+
+// An empty 5xx from the gateway (an ext_proc failure reply) is answered like a
+// transport failure: a 502 in the client's error envelope carrying the request
+// id. The streamed error keeps the upstream status for the metrics.
+func TestDecodeStep_EmptyGateway5xxAnswersAPIError(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		path  string
+		flush bool
+		want  string
+	}{
+		{name: "chat_content_length_zero", path: testChatCompletionsPath,
+			want: `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`},
+		{name: "chat_chunked_empty", path: testChatCompletionsPath, flush: true,
+			want: `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`},
+		{name: "messages", path: reqcommon.PathMessages,
+			want: `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				if tc.flush {
+					w.(http.Flusher).Flush()
+				}
+			}))
+			defer server.Close()
+
+			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{})
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-1",
+				OriginalPath:     tc.path,
+				Model:            "test",
+				KVTransferParams: map[string]any{},
+				Body:             map[string]any{"model": "test", "stream": false},
+				ResponseWriter:   recorder,
+			}
+
+			err = step.Execute(t.Context(), reqCtx)
+			var streamed *pipeline.UpstreamStreamedError
+			require.ErrorAs(t, err, &streamed)
+			require.Equal(t, http.StatusInternalServerError, streamed.StatusCode)
+			require.NoError(t, streamed.Cause)
+			require.Equal(t, http.StatusBadGateway, recorder.Code)
+			require.Equal(t, reqcommon.ContentTypeJSON, recorder.Header().Get(reqcommon.HeaderContentType))
+			require.JSONEq(t, tc.want, recorder.Body.String())
+		})
 	}
 }
 

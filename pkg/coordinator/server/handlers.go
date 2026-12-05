@@ -114,23 +114,38 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
+	clientRequestID := requestID
+	requestIDReplaced := !validRequestID.MatchString(requestID)
+	if requestIDReplaced {
+		requestID = uuid.New().String()
+	}
+
+	reqLog := serverLog.WithValues(reqcommon.RequestIDHeaderKey, requestID)
+	// msg can echo client-supplied field names and values, so only the status
+	// is logged.
+	reject := func(status int, msg string) {
+		reqLog.V(logutil.DEFAULT).Info("request rejected", "status", status, "route", route)
+		rejectInference(reqLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
+	}
+
 	var err error
 	body, err = io.ReadAll(io.LimitReader(r.Body, s.maxRequestBodySize*config.BytesPerMB+1))
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
+		reject(http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
 		return
 	}
 	if int64(len(body)) > s.maxRequestBodySize*config.BytesPerMB {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusRequestEntityTooLarge, "request body too large")
+		reject(http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
 
 	parsed, err := decodeRequestBody(body)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, "invalid JSON body")
+		reject(http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	if m, ok := parsed["model"].(string); ok && m != "" {
@@ -147,9 +162,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
 					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
 					// Field names only: the values are client-controlled.
-					serverLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
-					rejectInference(serverLog, cw, apiType, http.StatusBadRequest,
-						fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
+					reqLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
+					reject(http.StatusBadRequest, fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
 					return
 				}
 				droppedFields = reqcommon.StripExternalTextFields(parsed)
@@ -169,7 +183,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		sanitizedBody, err := json.Marshal(parsed)
 		if err != nil {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
-			rejectInference(serverLog, cw, apiType, http.StatusInternalServerError, "failed to sanitize request body")
+			reject(http.StatusInternalServerError, "failed to sanitize request body")
 			return
 		}
 		body = sanitizedBody
@@ -180,7 +194,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	stream, err = reqcommon.StreamRequested(parsed)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, err.Error())
+		reject(http.StatusBadRequest, err.Error())
 		return
 	}
 	if model != inflightModel {
@@ -199,16 +213,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		// a fixed list, so echoing it reflects no client-controlled content.
 		if err := reqcommon.RejectStatefulResponsesFields(parsed); err != nil {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-			rejectInference(serverLog, cw, apiType, http.StatusBadRequest, err.Error())
+			reject(http.StatusBadRequest, err.Error())
 			return
 		}
-	}
-
-	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
-	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
-	if requestIDReplaced {
-		requestID = uuid.New().String()
 	}
 
 	headers := r.Header.Clone()
@@ -233,7 +240,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		converted, convErr := prepareVLLMGenerateFromHTTP(parsed, requestID)
 		if convErr != nil {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-			rejectInference(serverLog, cw, apiType, http.StatusBadRequest, convErr.Error())
+			reject(http.StatusBadRequest, convErr.Error())
 			return
 		}
 		if converted.droppedTransferParams {
