@@ -2025,6 +2025,84 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 	})
 }
 
+// TestRewriteStreamedModelName drives one streamed response through the rewrite chunk by
+// chunk. An occurrence that straddles a chunk boundary is rewritten once it completes,
+// and only the bytes that could still become an occurrence are held back, so the test
+// asserts each chunk's output rather than the concatenated stream.
+func TestRewriteStreamedModelName(t *testing.T) {
+	tests := []struct {
+		name          string
+		targetModel   string
+		incomingModel string
+		chunks        []string
+		want          []string
+	}{
+		{
+			name:          "compact encoding in one chunk",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model":"llama-canary","x":1}`},
+			want:          []string{`{"model":"llama","x":1}`},
+		},
+		{
+			name:          "spaced encoding in one chunk",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model": "llama-canary","x":1}`},
+			want:          []string{`{"model": "llama","x":1}`},
+		},
+		{
+			name:          "compact occurrence split inside the model name",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model":"llama-`, `canary","x":1}`},
+			want:          []string{`{`, `"model":"llama","x":1}`},
+		},
+		{
+			name:          "spaced occurrence split inside the model name",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model": "llama-`, `canary","x":1}`},
+			want:          []string{`{`, `"model": "llama","x":1}`},
+		},
+		{
+			name:          "carry held across two boundaries",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model":`, `"llama-`, `canary","x":1}`},
+			want:          []string{`{`, ``, `"model":"llama","x":1}`},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}
+			got := make([]string, len(tc.chunks))
+			for i, chunk := range tc.chunks {
+				got[i] = string(reqCtx.rewriteStreamedModelName([]byte(chunk), i == len(tc.chunks)-1))
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("one-byte chunks", func(t *testing.T) {
+		const body = `{"model":"llama-canary"}`
+		reqCtx := &RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}
+
+		got := make([]string, 0, len(body))
+		for i := 0; i < len(body); i++ {
+			got = append(got, string(reqCtx.rewriteStreamedModelName([]byte{body[i]}, i == len(body)-1)))
+		}
+
+		// The opening brace passes through; the occurrence is then held one byte at a time
+		// until its closing quote arrives, which rewrites it and releases all but the
+		// quote; the next chunk joins that quote with the closing brace.
+		want := append([]string{"{"}, make([]string, len(`"model":"llama-canary`))...)
+		want = append(want, `"model":"llama`, `"}`)
+		assert.Equal(t, want, got)
+	})
+}
+
 type modelRewritingDirector struct {
 	mockDirector
 	incomingModel string
