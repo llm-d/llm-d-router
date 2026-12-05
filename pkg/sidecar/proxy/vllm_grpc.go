@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -53,22 +54,65 @@ func setUnaryGeneratePath(req *http.Request) {
 // readVLLMGRPCRequest reads a single-frame vllm.Inference GenerateRequest from
 // r.Body and scans its protobuf wire structure without decoding untouched fields.
 func (s *Server) readVLLMGRPCRequest(r *http.Request, w http.ResponseWriter) (*vllmwire.Request, bool) {
+	_, scanned, ok := s.readVLLMGRPCFrame(r, w)
+	return scanned, ok
+}
+
+// readVLLMGRPCFrame is readVLLMGRPCRequest that also returns the frame as read.
+func (s *Server) readVLLMGRPCFrame(r *http.Request, w http.ResponseWriter) ([]byte, *vllmwire.Request, bool) {
 	logger := log.FromContext(r.Context())
 
 	frame, code, err := grpcframe.ReadUnaryRequest(r, grpcframe.MaxPayloadLen)
 	if err != nil {
 		logger.V(logging.DEBUG).Info("invalid gRPC request frame", "error", err)
 		grpcframe.WriteError(w, code, grpcframe.ReadErrorMessage(err))
-		return nil, false
+		return nil, nil, false
 	}
 
 	scanned, err := vllmwire.ScanGenerateRequest(frame[grpcframe.HeaderLen:])
 	if err != nil {
 		logger.V(logging.DEBUG).Info("invalid vllm.Inference request payload", "error", err)
 		grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
-		return nil, false
+		return nil, nil, false
 	}
-	return &scanned, true
+	return frame, &scanned, true
+}
+
+// decoderOnlyVLLMGRPCRequest is decoderOnlyRequest for a vLLM gRPC request.
+// A caller's do_remote_prefill makes vLLM's NIXL scheduler assert and takes
+// the engine down, so the frame is rebuilt without the caller's P/D flags in
+// kv.kv_transfer_params. Other keys are kept. A frame without the flags is
+// forwarded as read.
+func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	frame, scanned, ok := s.readVLLMGRPCFrame(r, w)
+	if !ok {
+		return r, false
+	}
+	params, _, err := scanned.ClientKVTransferParams()
+	if err != nil {
+		log.FromContext(r.Context()).V(logging.DEBUG).Info("invalid kv_transfer_params Struct in gRPC request", "error", err)
+		grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
+		return r, false
+	}
+	if !deletePDFlags(params) {
+		return cloneRequestWithBody(r.Context(), r, frame), true
+	}
+	// A value the rebuild cannot encode, such as NaN, is caller input.
+	if _, err := protoscan.SizeStruct(params); err != nil {
+		log.FromContext(r.Context()).V(logging.DEBUG).Info("invalid kv_transfer_params value in gRPC request", "error", err)
+		grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
+		return r, false
+	}
+	segs, ok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+		Media:            vllmwire.MediaAll,
+		KVTransferParams: params,
+	})
+	if !ok {
+		return r, false
+	}
+	cloned := r.Clone(r.Context())
+	grpcframe.SetSegmentedBody(cloned, segs)
+	return cloned, true
 }
 
 func (s *Server) requestVLLMGRPC(r *http.Request, w http.ResponseWriter, p2p p2pRouting) (*vllmwire.Request, bool) {
