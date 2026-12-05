@@ -68,7 +68,7 @@ func TestAsyncBrokerConcurrentWaitsReceiveResult(t *testing.T) {
 
 	// Separate Redis clients model waiters on different coordinator replicas.
 	retryStep := *step
-	retryStep.rdb = redis.NewClient(step.rdb.Options())
+	retryStep.rdb = redis.NewClient(step.rdb.(*redis.Client).Options())
 	t.Cleanup(func() { _ = retryStep.rdb.Close() })
 	ctx, cancel := context.WithCancel(t.Context())
 	var workers sync.WaitGroup

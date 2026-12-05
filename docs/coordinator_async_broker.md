@@ -117,6 +117,21 @@ To enable the step, add this block as the first entry under `steps:` in the coor
 | `fetch_grace_seconds` | 60 | mailbox TTL applied after a delivered fetch or wait. Zero deletes the result on a delivered fetch; a wait delivery keeps it for 5s |
 | `wakeup_mode` | `auto` | `notify`, `poll`, or `auto` which probes for keyspace notification support |
 | `forward_headers` | SLO headers | allowlisted client headers forwarded on queued messages. The mode, objective, and fairness headers are rejected here |
+| `eval_queue` | `eval:primary` (when mirroring) | durable evaluation queue name storing primary requests and responses keyed by `<tenant>:<request_id>` |
+| `eval_transport` | `{ type: redis }` (when mirroring) | evaluation queue transport (`type`: `redis` or `valkey`, plus transport-specific `params`). Built-in `redis`/`valkey` transport reuses `redis_url` by default (or accepts `params.redis_url`, `params.redis_mode`, `params.redis_addrs`, `params.redis_master_name` for a dedicated instance), bounds retained entries with `params.max_entries` (default `10000`, `0` disables), and optionally applies `params.ttl_seconds` |
+| `redis_mode` | `standalone` | Redis/Valkey topology (`standalone`, `cluster`, or `sentinel`). Native `valkey://` and `valkeys://` URLs are supported alongside `redis://` and `rediss://`. In `cluster` mode, `wakeup_mode: auto` uses polling and `wakeup_mode: notify` is rejected |
+| `redis_addrs` | none | additional cluster seed nodes or sentinel addresses beyond the host in `redis_url` (valid with `redis_mode: cluster` or `sentinel`) |
+| `redis_master_name` | none | Sentinel master name (required when `redis_mode: sentinel`) |
+| `mirroring_config` | none | list of asynchronous shadow mirror targets (`redis_url`, `redis_mode`, `redis_addrs`, `redis_master_name`, `routes`, `headers`, `traffic_fraction`, `wait_for_response`, `timeout_seconds`, `eval_queue`, `result_queue`) |
+
+### Shadow traffic mirroring (`mirroring_config`)
+
+When `mirroring_config` is configured on `async-broker`, opted-in requests (`passthrough`, `enqueue`, `wait`) are sampled independently per mirror target according to `traffic_fraction` (default `1.0`) and mirrored asynchronously off the client request path to each target's shadow `llm-d-async` Redis instance (`redis_url`). Streaming `passthrough` requests (`stream: true`) skip mirroring. To keep clients unaware of mirroring, configure the Gateway `HTTPRoute` with a `RequestHeaderModifier` filter to stamp `x-llm-d-async-mode` (e.g. `passthrough`) on incoming requests.
+
+- Each mirror target must use a distinct Redis database from the primary `redis_url` (and from other mirrors) because primary and shadow envelopes share the same `<tenant>:<request_id>` envelope ID.
+- Mirrored messages carry each target's `headers` (for example `x-llm-d-pool: shadow` for Gateway `HTTPRoute` selection and `x-llm-d-model-name-rewrite` for candidate model rewriting) and preserve the client/coordinator `x-request-id` across pools. When `wait_for_response` is `false`, mirrored copies default to a `3600s` deadline (`timeout_seconds`) so shadow pools scaled to zero have time to scale up.
+- Primary responses are returned to the client without exposing shadow execution or blocking on evaluation writes. When `wait_for_response: true` is set on a mirror target, `x-llm-d-async-mode: wait` holds up to the step's wait timeout until the shadow response lands before returning the primary response.
+- Primary responses are copied and shadow responses are popped (claimed via `ReceiveResult` and acked) into the configured `eval_transport` (default `redis`, storing bounded hashes `eval_queue` / `mirroring_config[i].eval_queue` keyed by `<tenant>:<request_id>` plus `<eval_queue>:ready` lists). Each record stores the original request body (`request_payload`), the model response (`payload`), and `target_model` (reflecting `x-llm-d-model-name-rewrite` when set on the shadow target).
 
 All params and their defaults are documented in `pkg/coordinator/steps/asyncbroker/config.go`, and a commented example lives in `config/coordinator/coordinator.yaml`.
 
