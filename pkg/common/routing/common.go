@@ -68,6 +68,10 @@ const (
 	// the prefill request when only the decode worker is a rank endpoint.
 	NoDataParallelRank = "none"
 
+	// SessionTokenHeader is the default header carrying the session-affinity
+	// token: the EPP writes it on a response and a client echoes it on later requests.
+	SessionTokenHeader = "x-session-token"
+
 	// LegacyPrefillEndpointHeader is the pre-convention name of PrefillEndpointHeader.
 	LegacyPrefillEndpointHeader = "x-prefiller-host-port"
 
@@ -159,6 +163,31 @@ func ParseDataParallelRank(raw string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// endpointRankSeparator joins a pod name and a rank index in an endpoint name.
+const endpointRankSeparator = "-rank-"
+
+// EndpointName returns the name the EPP gives the endpoint for the rank-th
+// target port of a pod. Every pod is named this way, including a pod with a
+// single target port ("<pod>-rank-0").
+func EndpointName(podName string, rank int) string {
+	return podName + endpointRankSeparator + strconv.Itoa(rank)
+}
+
+// ParseEndpointName is the inverse of EndpointName. It reports ok=false when
+// name is not "<pod>-rank-<n>" with n a canonical non-negative integer.
+func ParseEndpointName(name string) (podName string, rank int, ok bool) {
+	i := strings.LastIndex(name, endpointRankSeparator)
+	if i <= 0 {
+		return "", 0, false
+	}
+	rankStr := name[i+len(endpointRankSeparator):]
+	rank, err := strconv.Atoi(rankStr)
+	if err != nil || rank < 0 || strconv.Itoa(rank) != rankStr {
+		return "", 0, false
+	}
+	return name[:i], rank, true
 }
 
 // StripScheme removes the scheme from an endpoint URL, returning host:port.

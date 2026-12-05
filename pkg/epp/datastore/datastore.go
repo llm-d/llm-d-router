@@ -40,6 +40,7 @@ import (
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -649,7 +650,7 @@ func rankIndexes(portIdx, ranksPerPort int) []int {
 // This ensures consistent naming between PodUpdateOrAddIfNotExist and podResyncAll.
 func createEndpointNamespacedName(pod *corev1.Pod, idx int) types.NamespacedName {
 	return types.NamespacedName{
-		Name:      pod.Name + "-rank-" + strconv.Itoa(idx),
+		Name:      routing.EndpointName(pod.Name, idx),
 		Namespace: pod.Namespace,
 	}
 }

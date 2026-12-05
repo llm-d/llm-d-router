@@ -285,7 +285,10 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 		return
 	}
 
-	s.runNIXLV2Serial(w, r, uuidStr, prefillPodHostPort, source, &httpNIXLSerialLeg{
+	// Bidirectional KV transfer state of this conversation, nil when the feature
+	// is off or the request cannot take part.
+	reuse := s.newKVReuse(r, body, apiType)
+	s.runNIXLV2Serial(w, r, uuidStr, prefillPodHostPort, source, reuse, &httpNIXLSerialLeg{
 		s:          s,
 		body:       body,
 		apiType:    apiType,
@@ -298,6 +301,7 @@ func (s *Server) runNIXLV2Serial(
 	r *http.Request,
 	uuidStr, prefillPodHostPort string,
 	source *kvSource,
+	reuse *kvReuse,
 	leg nixlSerialLeg,
 ) {
 	defer leg.report(r.Context())
@@ -332,6 +336,16 @@ func (s *Server) runNIXLV2Serial(
 	}
 
 	prefillKV := s.buildNIXLV2SerialPrefillKVParams(ctx, uuidStr, globalDPRank, source)
+	// The P2P source stays on the request: the engine's MultiConnector takes the
+	// first connector that reports a hit, so a replay and the P2P pull coexist.
+	replayed := false
+	if reuse != nil {
+		if cached := reuse.take(); cached != nil {
+			replayed = true
+			injectBidirectionalKVParams(prefillKV, cached)
+			logger.V(logging.DEBUG).Info("replaying decode-side kv_transfer_params", "request_id", uuidStr)
+		}
+	}
 	setPrefillReq, pbodyLen, observePrefillSpan, ok := leg.preparePrefill(w, r, uuidStr, prefillKV)
 	if !ok {
 		prefillSpan.End()
@@ -368,6 +382,17 @@ func (s *Server) runNIXLV2Serial(
 	var prefillTimedOut, clientGone bool
 retryLoop:
 	for attempt := 0; ; attempt++ {
+		if attempt > 0 && replayed {
+			// The failed attempt may have read and released the decode-side blocks.
+			dropBidirectionalKVParams(prefillKV)
+			replayed = false
+			var rebuilt bool
+			setPrefillReq, _, _, rebuilt = leg.preparePrefill(w, r, uuidStr, prefillKV)
+			if !rebuilt {
+				prefillSpan.End()
+				return
+			}
+		}
 		pw = &bufferedResponseWriter{}
 		// A timed-out attempt that got no response carries the prefill proxy's
 		// 502, or gRPC Unavailable, so it is retried like one.
@@ -460,7 +485,12 @@ retryLoop:
 		trace.Info("sending request to decoder", logBodyBytesKey, dbodyLen)
 	}
 	statusWriter, decodeStatus := captureResponseStatus(w)
-	decodeWriter, finalizeDecodeWriter := wrapDecodeWriter(statusWriter, pCachedTokens, pCreatedCacheTokens, streamingEnabled)
+	responseWriter := statusWriter
+	var capture *decodeCapture
+	if reuse != nil {
+		responseWriter, capture = newDecodeCapture(statusWriter)
+	}
+	decodeWriter, finalizeDecodeWriter := wrapDecodeWriter(responseWriter, pCachedTokens, pCreatedCacheTokens, streamingEnabled)
 	decodeReturned := false
 	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
 	dataParallelUsed := s.forwardDataParallel && s.dataParallelHandler(decodeWriter, dreq, func() {
@@ -491,6 +521,8 @@ retryLoop:
 	if decodeStatus.failed() {
 		observeStageError(r.Context(), routing.StageDecode)
 		decodeSpan.SetStatus(codes.Error, "decode request failed")
+	} else if capture != nil && reuse.store(capture) {
+		logger.V(logging.DEBUG).Info("stored decode-side kv_transfer_params for the next turn", "request_id", uuidStr)
 	}
 	decodeSpan.SetAttributes(semconv.LLMDPDProxyDecodeDurationMs(float64(decodeDuration.Milliseconds())))
 	recordSequentialPDTimingAttrs(ctx, decodeSpan, prefillStart, prefillDuration, decodeStart, decodeDuration)
