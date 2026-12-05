@@ -1,7 +1,7 @@
 # Peer-to-Peer Syncer
 
 **Type:** `p2p-syncer`
-**Interface:** `CrossReplicaSyncer`, `CrossReplicaBatchSyncer`, `PeerConsumer`
+**Interface:** `CrossReplicaSyncer`, `CrossReplicaBatchSyncer`, `CrossReplicaPeerReader`, `PeerConsumer`
 
 Shares endpoint state between EPP replicas by sending it directly to each
 peer over gRPC, with no external store. Each EPP publishes its local
@@ -74,15 +74,28 @@ several times `refreshInterval` lets a value survive a few lost messages.
 
 Each EPP keeps, per state key and endpoint, the last value received from each
 peer replica and when it arrived. A replica is identified by its hostname and a
-process-specific UUID. When a message arrives, the EPP decodes its values,
-recomputes the peer aggregate for each endpoint in it, and replaces the cached
-aggregate. A value that is not refreshed within `stateTTL` is dropped and the
-aggregate recomputed, so a peer that stops sending stops counting `stateTTL`
-after its last message. `Delete` sends peers a message to drop this replica's
-value for the endpoint; a peer that misses it drops the value after `stateTTL`.
+process-specific UUID. When a message arrives, the EPP hashes the raw encoded
+payload; an unchanged periodic resend updates the arrival timestamp without
+re-decoding, re-aggregating, or advancing the snapshot version. A changed
+payload decodes into the contributor's type, recomputes the peer aggregate, and
+replaces the cached aggregate with a new version. A value that is not refreshed
+within `stateTTL` is dropped and the aggregate recomputed, so a peer that stops
+sending stops counting `stateTTL` after its last message. `Delete` removes the
+endpoint's local and received entries and sends peers a message to drop this
+replica's value for it; a peer that misses it drops the value after `stateTTL`.
 `Get` reads the cache without network access and combines it with the
 contributor's live local value. If no peer value is available, `Get` returns the
 local value.
+
+`PeerSnapshot` exposes the cached peer-only aggregate and its monotonic version
+to the data-layer runtime so contributors implementing `CrossReplicaImporter`
+(such as `approx-prefix-cache-producer`) fold peer updates into local state off
+the request path. After an endpoint's first successful `Set` or `SetBatch`,
+`PeerSnapshot` reports `ok=true` even when no peer publishes values; expiry of
+all peers transitions the snapshot to an empty aggregate with a new version
+rather than removing the entry, so off-path importers observe the empty state
+while preserving already-imported local index entries across primary failover.
+`Delete` clears the snapshot so `PeerSnapshot` returns `ok=false`.
 
 Values are encoded with `encoding/gob` and decoded into the type supplied by
 the local contributor, as with the Redis syncer. An EPP keeps a peer's value

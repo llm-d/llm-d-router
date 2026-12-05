@@ -26,9 +26,16 @@ import (
 	"github.com/go-logr/logr"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -203,5 +210,47 @@ func TestNotificationDispatchRecoversPanickingExtractor(t *testing.T) {
 	}
 	if got := len(working.GetEvents()); got != 1 {
 		t.Fatalf("working extractor received %d events, want 1", got)
+	}
+}
+
+type capturingManager struct {
+	manager.Manager
+	added []manager.Runnable
+}
+
+func (m *capturingManager) Add(r manager.Runnable) error {
+	m.added = append(m.added, r)
+	return nil
+}
+
+func TestBindNotificationSourceDoesNotRequireLeaderElection(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("add clientgo scheme: %v", err)
+	}
+	baseMgr, err := manager.New(&rest.Config{Host: "http://127.0.0.1:1"}, manager.Options{
+		Scheme:     scheme,
+		Metrics:    metricsserver.Options{BindAddress: "0"},
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+	})
+	if err != nil {
+		t.Fatalf("manager.New: %v", err)
+	}
+	mgr := &capturingManager{Manager: baseMgr}
+
+	gvk := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+	src := sourcenotifications.NewK8sNotificationSource(sourcenotifications.NotificationSourceType, "peers", gvk)
+	if err := BindNotificationSource(src, nil, mgr); err != nil {
+		t.Fatalf("BindNotificationSource: %v", err)
+	}
+	if len(mgr.added) != 1 {
+		t.Fatalf("expected 1 runnable registered, got %d", len(mgr.added))
+	}
+	ler, ok := mgr.added[0].(manager.LeaderElectionRunnable)
+	if !ok {
+		t.Fatalf("registered runnable does not implement LeaderElectionRunnable")
+	}
+	if ler.NeedLeaderElection() {
+		t.Fatal("NeedLeaderElection() = true, want false so notification sources run on standby replicas")
 	}
 }
