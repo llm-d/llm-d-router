@@ -35,9 +35,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// Mooncake transfer fields
-const requestFieldRemoteBootstrapAddr = "remote_bootstrap_addr"
-
 const (
 	mooncakeBootstrapTimeout         = 5 * time.Second // set to same value as the other timeout on vllm
 	mooncakeBootstrapRefreshCooldown = 5 * time.Second // minimum interval between miss-triggered bootstrap refreshes
@@ -180,14 +177,14 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 	prefillKV = map[string]any{
 		reqcommon.FieldDoRemotePrefill: false,
 		reqcommon.FieldDoRemoteDecode:  true,
-		requestFieldTransferID:         transferID,
+		reqcommon.FieldTransferID:      transferID,
 	}
 	decodeKV = map[string]any{
-		reqcommon.FieldDoRemotePrefill:  true,
-		reqcommon.FieldDoRemoteDecode:   false,
-		requestFieldTransferID:          transferID,
-		requestFieldRemoteBootstrapAddr: bootstrapAddr,
-		reqcommon.FieldRemoteEngineID:   engineID,
+		reqcommon.FieldDoRemotePrefill:     true,
+		reqcommon.FieldDoRemoteDecode:      false,
+		reqcommon.FieldTransferID:          transferID,
+		reqcommon.FieldRemoteBootstrapAddr: bootstrapAddr,
+		reqcommon.FieldRemoteEngineID:      engineID,
 	}
 	return dpRank, prefillKV, decodeKV, nil
 }

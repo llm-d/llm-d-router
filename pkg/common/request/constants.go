@@ -101,6 +101,8 @@ const (
 	FieldDoRemoteDecode       = "do_remote_decode"
 	FieldRemoteBlockIDs       = "remote_block_ids"
 	FieldRemoteEngineID       = "remote_engine_id"
+	FieldTransferID           = "transfer_id"
+	FieldRemoteBootstrapAddr  = "remote_bootstrap_addr"
 	FieldRemoteHost           = "remote_host"
 	FieldRemotePort           = "remote_port"
 	// OffloadingConnector P2P tier roles, carried inside kv_transfer_params. The
@@ -238,6 +240,12 @@ const (
 	PartTypeInputImage         = "input_image"
 	PartTypeInputFile          = "input_file"
 	PartTypeComputerScreenshot = "computer_screenshot"
+	// The embeds part types carry an already computed embedding instead of a
+	// URL, so only encoders and the connectors that hand items between stages
+	// produce them; a client request carries the *_url form.
+	PartTypeImageEmbeds = "image_embeds"
+	PartTypeAudioEmbeds = "audio_embeds"
+	PartTypeVideoEmbeds = "video_embeds"
 )
 
 // ResponsesItemTypeMessage is the Responses input item type of a role-tagged

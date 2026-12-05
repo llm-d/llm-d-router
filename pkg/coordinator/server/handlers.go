@@ -274,6 +274,17 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
+	// An admission check runs before scheduling: a connector that cannot carry
+	// this request must reject it here, or the rejection arrives only after a
+	// prefill round trip has already been spent on it.
+	if err := s.pipeline.ValidateRequest(reqCtx); err != nil {
+		logger.V(logutil.DEFAULT).Info("pipeline rejected the request", "error", err)
+		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+		status, msg := classifyPipelineError(err, reqCtx.RequestID)
+		rejectInference(logger, cw, apiType, status, msg)
+		return
+	}
+
 	if err := s.pipeline.Execute(ctx, reqCtx); err != nil {
 		if pipeline.IsClientCancellation(ctx, err) {
 			logger.V(logutil.VERBOSE).Info("pipeline aborted: client cancelled", "error", err)

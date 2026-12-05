@@ -67,6 +67,7 @@ var internalForwardingHeaders = map[string]bool{
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
+	routing.MooncakePrefillHandoffHeader:  true,
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
@@ -184,6 +185,19 @@ type P2PPeer struct {
 	Port int
 }
 
+// MooncakeHandoff carries the request-scoped transfer ID and the selected
+// prefiller's metadata. The connector consumes it when preparing decode.
+type MooncakeHandoff struct {
+	TransferID       string
+	EngineID         string
+	BootstrapAddress string
+	// owner is the request context that began the handoff. Consuming or
+	// abandoning the handoff releases it, so a handoff cannot be claimed by
+	// another request or consumed twice. The accessors in mooncake.go read it
+	// and no step sets it directly.
+	owner *RequestContext
+}
+
 // RequestContext carries all state for a single request through the pipeline.
 //
 // OriginalBody is never re-marshalled from Body, so a step reading it after
@@ -277,6 +291,9 @@ type RequestContext struct {
 	// kv-offloading connector's ReadPrefillResponse; nil before the prefill
 	// response and with any other connector.
 	PrefillPeer *P2PPeer
+	// MooncakeHandoff is nil until this request prepares its prefill KV
+	// parameters. The accessors in mooncake.go own its lifecycle.
+	MooncakeHandoff *MooncakeHandoff
 
 	forwardResponseHeaders map[string]struct{}
 	downstreamHeaders      map[string]string
