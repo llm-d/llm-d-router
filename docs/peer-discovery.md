@@ -159,11 +159,12 @@ list may arrive after that.
 |---|---|---|---|
 | `selector` | `string` | yes | Kubernetes label selector matching this EPP Deployment's pods (e.g. `app=my-epp`). |
 | `port` | `string` | yes | Port peer replicas listen on for state sync. Pods do not self-report a service port, so it comes from config. Values must be in the range 1 through 65535. |
-| `namespace` | `string` | yes | Namespace of this EPP Deployment's pods. It must match the pool namespace (`--pool-namespace`, else the `NAMESPACE` environment variable, else `default`) because the Pod cache is scoped to the pool namespace; the EPP fails at startup otherwise. When the `NAMESPACE` environment variable is set, the plugin also validates the value against it at startup. |
+| `namespace` | `string` | no | Namespace of this EPP Deployment's pods. Defaults to the `NAMESPACE` environment variable (set it from the Downward API, `metadata.namespace`); required when that is unset. It must match the pool namespace (`--pool-namespace`, else the `NAMESPACE` environment variable, else `default`) because the Pod cache is scoped to the pool namespace; the EPP fails at startup otherwise. When it is set and `NAMESPACE` is also set, the plugin validates the value against it at startup. |
 
 The plugin uses `POD_IP` to exclude this replica from the peer set. When it is
-unset, the plugin uses the Pod hostname instead. If `NAMESPACE` is unset, the
-plugin logs that it cannot validate the configured namespace.
+unset, the plugin uses the Pod hostname instead. If `namespace` is set and
+`NAMESPACE` is unset, the plugin logs that it cannot validate the configured
+namespace.
 
 ### Example config
 
@@ -174,7 +175,6 @@ plugins:
     parameters:
       selector: "app=my-epp"
       port: "9002"
-      namespace: default
 
 dataLayer:
   discovery:

@@ -46,8 +46,9 @@ type params struct {
 	Selector string `json:"selector"`
 	// Port is the port peer replicas listen on for state sync. Required.
 	Port string `json:"port"`
-	// Namespace is the namespace of this EPP deployment's pods. Required.
-	Namespace string `json:"namespace"`
+	// Namespace is the namespace of this EPP deployment's pods. Defaults to the
+	// NAMESPACE environment variable; required when that is unset.
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // peerEvent is one change to the peer set, produced by the Pod extractor and
@@ -98,9 +99,11 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 		return nil, fmt.Errorf("%s: invalid port %q", PluginType, p.Port)
 	}
 	if p.Namespace == "" {
-		return nil, errors.New(PluginType + ": 'namespace' parameter is required")
-	}
-	if namespace, ok := os.LookupEnv("NAMESPACE"); ok {
+		p.Namespace = os.Getenv("NAMESPACE")
+		if p.Namespace == "" {
+			return nil, errors.New(PluginType + ": 'namespace' parameter is required when the NAMESPACE environment variable is unset")
+		}
+	} else if namespace, ok := os.LookupEnv("NAMESPACE"); ok {
 		if namespace != p.Namespace {
 			return nil, fmt.Errorf("%s: configured 'namespace' %q does not match NAMESPACE %q", PluginType, p.Namespace, namespace)
 		}
