@@ -58,6 +58,7 @@ func salvageDroppedSSELine(ctx context.Context, reqCtx *RequestContext, dropped 
 			reqCtx.salvagedUsage = &fwkrequest.Usage{}
 		}
 		mergeUsage(reqCtx.salvagedUsage, *usage)
+		reqCtx.salvagedCompletionTokens += usage.CompletionTokens
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("salvaged usage from a dropped oversized SSE line",
 			"limit", maxSSELineBytes)
 	}
