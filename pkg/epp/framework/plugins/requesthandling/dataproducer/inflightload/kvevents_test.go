@@ -392,6 +392,58 @@ func TestKVEventPrefillCompletion_SharedClientSessionKeepsEveryRequest(t *testin
 	require.Equal(t, float64(0), pendingWatch("kv-shared-session"))
 }
 
+// Two requests share a client session and their prompts end in the same full
+// block after different prefixes. A is watched before B. Each store event
+// completes at most one of them, and an event whose run covers the blocks
+// before the shared one completes only the request whose prompt holds that run.
+func TestKVEventPrefillCompletion_SharedClientSessionSameLastBlock(t *testing.T) {
+	cases := []struct {
+		name string
+		// stored is the token range of B's prompt that B's store event carries.
+		from, to int
+		// wantA and wantB are the requests left on A's and B's prefill
+		// endpoints after B's event.
+		wantA, wantB int64
+	}{
+		{name: "last_block_only", from: 128, to: 192, wantA: 0, wantB: 1},
+		{name: "run_with_the_block_before", from: 64, to: 192, wantA: 1, wantB: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "kv-shared-same-tail-" + tc.name
+			producer := newKVEventsProducer(t, name)
+			ctx := t.Context()
+			prefillA := newEventEndpoint("prefill-a", bylabel.RolePrefill, prefillAddress)
+			prefillB := newEventEndpoint("prefill-b", bylabel.RolePrefill, "10.0.0.3")
+			decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+			prefillAID, prefillBID := fullEndpointName("prefill-a"), fullEndpointName("prefill-b")
+
+			promptA := seq(0, 200)
+			promptB := append(seq(1000, 128), promptA[128:]...)
+			for _, r := range []struct {
+				id      string
+				prompt  []uint32
+				prefill fwksched.Endpoint
+			}{{"req-a", promptA, prefillA}, {"req-b", promptB, prefillB}} {
+				req := newStampedRequest(r.id, r.prompt)
+				req.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+				require.NoError(t, producer.PreRequest(ctx, req, pdResult(r.prefill, decode)))
+			}
+
+			source := kvevents.EventSource{Endpoint: decodeSource}
+			require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptB[tc.from:tc.to])))
+			require.Equal(t, tc.wantA, producer.requestTracker.get(prefillAID))
+			require.Equal(t, tc.wantB, producer.requestTracker.get(prefillBID))
+			require.Equal(t, float64(1), pendingWatch(name), "one store event completes one request")
+
+			require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptA[128:192])))
+			require.Zero(t, producer.requestTracker.get(prefillAID))
+			require.Zero(t, producer.requestTracker.get(prefillBID))
+			require.Zero(t, pendingWatch(name))
+		})
+	}
+}
+
 func TestKVEventPrefillCompletion_GeneratedBlockCompletesHeldPrompt(t *testing.T) {
 	t.Parallel()
 	producer := newKVEventsProducer(t, "kv-generated-block")
