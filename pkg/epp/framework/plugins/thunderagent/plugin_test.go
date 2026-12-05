@@ -193,3 +193,10 @@ func TestProducesInflightEstimate(t *testing.T) {
 	require.True(t, ok)
 	require.IsType(t, int64(0), produced)
 }
+
+func TestConsumesOptionalThreadID(t *testing.T) {
+	a := newTestAgent(testConfig())
+	opt, ok := a.Consumes().Optional[agentidentity.ThreadIDKey]
+	require.True(t, ok)
+	require.IsType(t, "", opt)
+}

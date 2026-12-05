@@ -48,6 +48,11 @@ func (a *ThunderAgent) PreRequest(ctx context.Context, request *fwksched.Inferen
 	}
 	capacity := a.endpointCapacity(endpoint.GetMetrics())
 
+	thread := threadID(request, id)
+	// At least one token, so inflightTokens is nonzero exactly while a turn
+	// is in flight.
+	estimate := max(estimateTokens(request.RequestSizeBytes), 1)
+
 	now := time.Now()
 	m := a.mgr
 	m.mu.Lock()
@@ -59,12 +64,7 @@ func (a *ThunderAgent) PreRequest(ctx context.Context, request *fwksched.Inferen
 	resumed := s.paused
 	s.paused = false
 	s.reservedUntil = time.Time{}
-	// At least one token, so inflightTokens is nonzero exactly while a turn
-	// is in flight.
-	estimate := max(estimateTokens(request.RequestSizeBytes), 1)
-	s.inflightTokens += estimate
-	s.turnCount++
-	s.lastActivity = now
+	s.chargeTurnLocked(thread, estimate, now)
 	m.mu.Unlock()
 
 	request.PutAttribute(inflightEstimateKey, estimate)
@@ -94,6 +94,7 @@ func (a *ThunderAgent) ResponseBody(_ context.Context, request *fwksched.Inferen
 	if !ok {
 		return
 	}
+	thread := threadID(request, id)
 
 	now := time.Now()
 	m := a.mgr
@@ -103,15 +104,7 @@ func (a *ThunderAgent) ResponseBody(_ context.Context, request *fwksched.Inferen
 		m.mu.Unlock()
 		return
 	}
-	s.inflightTokens = max(s.inflightTokens-estimate, 0)
-	switch {
-	case response.Usage.TotalTokens > 0:
-		s.committedTokens = int64(response.Usage.TotalTokens)
-	case estimate > s.committedTokens:
-		s.committedTokens = estimate
-	}
-	s.lastResponseAt = now
-	s.lastActivity = now
+	s.settleTurnLocked(thread, estimate, int64(response.Usage.TotalTokens), now)
 	m.mu.Unlock()
 }
 

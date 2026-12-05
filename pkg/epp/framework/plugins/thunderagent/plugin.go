@@ -133,11 +133,13 @@ func (a *ThunderAgent) TypedName() fwkplugin.TypedName {
 	return a.typedName
 }
 
-// Consumes declares agent identity as a required input, so configuration
-// loading fails when no identity provider is enabled.
+// Consumes declares agent identity as a required input and thread-id as an
+// optional input so subagent turns within a session are tracked separately when
+// agent-identity publishes a thread identifier.
 func (a *ThunderAgent) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{agentidentity.AgentIdentityKey: ""},
+		Optional: map[fwkplugin.DataKey]any{agentidentity.ThreadIDKey: ""},
 	}
 }
 
@@ -156,6 +158,23 @@ func sessionID(request *fwksched.InferenceRequest) string {
 		return ""
 	}
 	id, _ := fwksched.ReadRequestAttribute[string](request, agentidentity.AgentIdentityKey)
+	return id
+}
+
+// maxThreadIDBytes bounds client-supplied thread identifiers before they are
+// stored as per-session map keys.
+const maxThreadIDBytes = 256
+
+// threadID returns the conversation thread identifier published by
+// agent-identity, falling back to session when absent or oversized.
+func threadID(request *fwksched.InferenceRequest, session string) string {
+	if request == nil {
+		return session
+	}
+	id, ok := fwksched.ReadRequestAttribute[string](request, agentidentity.ThreadIDKey)
+	if !ok || id == "" || len(id) > maxThreadIDBytes {
+		return session
+	}
 	return id
 }
 

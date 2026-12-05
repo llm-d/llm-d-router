@@ -34,11 +34,14 @@ cannot drift apart:
 | `defaultPriorityBand.fairnessPolicyRef` | the admission gate |
 | request lifecycle (`PreRequest`, `ResponseBody`) | token accounting, pod binding |
 
-Ledger: each session's KV footprint is the larger of the
-`usage.total_tokens` of its last completed turn and the sum of the byte
-estimates of its turns in flight (each turn resends the history, so the two
-describe the same KV). Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
-a configured fallback.
+Ledger: within a session, each thread (`thread-id` published by
+`agent-identity`, falling back to the session id) tracks the larger of its last
+completed `usage.total_tokens` and its in-flight byte estimates (each turn of a
+thread resends that thread's history). A session's KV footprint sums those
+per-thread footprints across currently running threads and threads active within
+the session's active-time working-set window (`3m` of in-flight execution time,
+frozen while no turn of the session is in flight). Capacity is
+`block_size * num_gpu_blocks` scraped from the engine, with a configured fallback.
 
 When a pod leaves the pool, the plugin drops it from the ledger; its sessions
 keep their footprint and move to the pod that serves their next turn.

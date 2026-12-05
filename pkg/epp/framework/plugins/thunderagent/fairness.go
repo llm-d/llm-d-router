@@ -39,6 +39,7 @@ func (a *ThunderAgent) NewState(_ context.Context) any { return nil }
 type candidate struct {
 	queue     fwkfc.FlowQueueAccessor
 	id        string
+	thread    string
 	sizeBytes int
 	class     sessionClass
 	// tokens is the session's size once PreRequest charges this turn.
@@ -99,6 +100,7 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 		candidates = append(candidates, &candidate{
 			queue:     queue,
 			id:        id,
+			thread:    headThreadID(head, id),
 			sizeBytes: headSizeBytes(head),
 			wait:      wait,
 			starving:  a.forceAdmitTimeout > 0 && wait >= a.forceAdmitTimeout,
@@ -124,7 +126,7 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 
 	var best *candidate
 	for _, c := range candidates {
-		if !a.sizeAndFitLocked(c, rooms, spare) {
+		if !a.sizeAndFitLocked(c, rooms, spare, now) {
 			continue
 		}
 		if best == nil || betterThan(c, best) {
@@ -177,9 +179,9 @@ func (a *ThunderAgent) roomLocked(p *endpointState, now time.Time) float64 {
 // sizeAndFitLocked classifies and sizes a candidate and, for a paused or new
 // session, finds the pod it fits once reclaimable idle sessions give up
 // their room. Returns false when the candidate must hold.
-func (a *ThunderAgent) sizeAndFitLocked(c *candidate, rooms, spare map[*endpointState]float64) bool {
+func (a *ThunderAgent) sizeAndFitLocked(c *candidate, rooms, spare map[*endpointState]float64, now time.Time) bool {
 	s := a.mgr.sessions[c.id]
-	var committed, inflight float64
+	estimate := max(estimateTokens(c.sizeBytes), 1)
 	switch {
 	case c.id == "":
 		// Anonymous traffic is not tracked and passes through.
@@ -187,16 +189,11 @@ func (a *ThunderAgent) sizeAndFitLocked(c *candidate, rooms, spare map[*endpoint
 		return true
 	case s == nil:
 		c.class = classNew
+		c.tokens = float64(estimate)
 	default:
 		c.class = s.class()
-		committed = float64(s.committedTokens)
-		inflight = float64(s.inflightTokens)
+		c.tokens = s.sizeAfterChargeLocked(c.thread, estimate, now)
 	}
-
-	// The new turn resends the whole history, so its estimate is the
-	// session's size from now on; committed tokens are the floor. PreRequest
-	// adds the estimate to the turns already in flight.
-	c.tokens = max(committed, inflight+float64(max(estimateTokens(c.sizeBytes), 1)))
 	if c.class == classAdmitted || len(rooms) == 0 {
 		return true
 	}
@@ -294,6 +291,14 @@ func headSessionID(head fwkfc.QueueItemAccessor) string {
 		return ""
 	}
 	return sessionID(req.InferenceRequest())
+}
+
+func headThreadID(head fwkfc.QueueItemAccessor, session string) string {
+	req := head.OriginalRequest()
+	if req == nil {
+		return session
+	}
+	return threadID(req.InferenceRequest(), session)
 }
 
 // headSizeBytes returns the request body size of a queue head, from the
