@@ -16,26 +16,78 @@ limitations under the License.
 
 package handlers
 
-import fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+import (
+	"errors"
 
-// UsageOutcomeCompleted is the outcome of a response that finished without an error status.
-const UsageOutcomeCompleted = "completed"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+)
+
+const (
+	// UsageOutcomeCompleted is a response that finished without an error status.
+	UsageOutcomeCompleted = "completed"
+	// UsageOutcomeShed is the picker HTTP 429 before a response body.
+	UsageOutcomeShed = "shed"
+	// UsageOutcomeError is any other failure before a usage object.
+	UsageOutcomeError = "error"
+)
 
 // UsageRecord is one finished request's engine token counts and outcome.
-// Counts come from the engine usage object. They are zero when that object is absent.
+// Counts come from the engine usage object, or are an explicit zero on a shed or an error.
+// The picker does not estimate a missing count.
 type UsageRecord struct {
 	PromptTokens     int
 	CompletionTokens int
 	TotalTokens      int
 	Outcome          string
+	// fromEngine is true when the three counts were copied from an engine usage object.
+	fromEngine bool
+}
+
+// Complete reports whether this record can be used for cost.
+// A completed record is complete only when the counts came from an engine usage object
+// and total equals prompt plus completion.
+// A shed or an error is complete only as an explicit zero.
+// A completed response with no usage object is not complete.
+func (r *UsageRecord) Complete() bool {
+	if r == nil || r.TotalTokens != r.PromptTokens+r.CompletionTokens {
+		return false
+	}
+	switch r.Outcome {
+	case UsageOutcomeShed, UsageOutcomeError:
+		return r.PromptTokens == 0 && r.CompletionTokens == 0 && r.TotalTokens == 0
+	case UsageOutcomeCompleted:
+		return r.fromEngine
+	default:
+		return false
+	}
 }
 
 // completedUsageRecord copies the three engine counts. It does not estimate them from text.
-func completedUsageRecord(usage fwkrequest.Usage) *UsageRecord {
+func completedUsageRecord(usage fwkrequest.Usage, fromEngine bool) *UsageRecord {
 	return &UsageRecord{
 		PromptTokens:     usage.PromptTokens,
 		CompletionTokens: usage.CompletionTokens,
 		TotalTokens:      usage.TotalTokens,
 		Outcome:          UsageOutcomeCompleted,
+		fromEngine:       fromEngine,
 	}
+}
+
+// NoteTerminalUsage writes one zero-charge record when a request ends before a response body.
+// HTTP 429 is a shed. Any other error is an error. A record already written is left in place.
+// Token counts stay zero. The request text is not counted.
+func NoteTerminalUsage(reqCtx *RequestContext, err error) {
+	if reqCtx == nil || err == nil || reqCtx.UsageRecord != nil {
+		return
+	}
+	outcome := UsageOutcomeError
+	var e errcommon.Error
+	if errors.As(err, &e) && e.Code == errcommon.ResourceExhausted {
+		outcome = UsageOutcomeShed
+	}
+	reqCtx.UsageRecord = &UsageRecord{Outcome: outcome}
+	fairnessID, _ := extractFairnessAndPriority(reqCtx)
+	metrics.RecordUsageRecord(fairnessID, outcome, reqCtx.UsageRecord.Complete())
 }

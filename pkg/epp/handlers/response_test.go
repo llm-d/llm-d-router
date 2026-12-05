@@ -711,6 +711,7 @@ func TestHandleResponseBodyWritesUsageRecord(t *testing.T) {
 				CompletionTokens: 10,
 				TotalTokens:      17,
 				Outcome:          UsageOutcomeCompleted,
+				fromEngine:       true,
 			},
 		},
 		{
@@ -735,6 +736,7 @@ func TestHandleResponseBodyWritesUsageRecord(t *testing.T) {
 			}
 			server.HandleResponseBody(ctx, reqCtx, test.body, true)
 			assert.Equal(t, test.want, reqCtx.UsageRecord)
+			assert.Equal(t, test.name == "stream_usage_is_the_record", reqCtx.UsageRecord.Complete())
 		})
 	}
 }
@@ -759,6 +761,7 @@ func TestHandleResponseBodyUsageRecordWaitsForEndOfStream(t *testing.T) {
 		CompletionTokens: 10,
 		TotalTokens:      17,
 		Outcome:          UsageOutcomeCompleted,
+		fromEngine:       true,
 	}, reqCtx.UsageRecord)
 }
 

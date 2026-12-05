@@ -208,8 +208,10 @@ type RequestContext struct {
 	RequestReceivedTimestamp time.Time
 	RequestSize              int
 	Usage                    fwkrequest.Usage
-	// UsageRecord is written once, when a successful response reaches end of stream.
-	// Token counts are copied from Usage. A response with no engine usage object stays at zero.
+	// usageFromEngine is true once an engine usage object has been merged into Usage.
+	usageFromEngine bool
+	// UsageRecord is written once, when a request finishes.
+	// A success copies Usage. A shed or an error before a body is an explicit zero.
 	UsageRecord    *UsageRecord
 	StreamedEvents int
 	// Completion is set at end of stream from a response with a 200 status.
@@ -788,6 +790,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		// If we scheduled a pod (TargetPod != nil) but never marked the response  as complete (e.g. error, disconnect,
 		// panic), force the completion hooks to run.
 		if reqCtx.TargetPod != nil && !reqCtx.responseComplete {
+			if reqCtx.UsageRecord == nil && reqCtx.responseHeadersReceivedAt.IsZero() {
+				NoteTerminalUsage(reqCtx, errcommon.Error{Code: errcommon.Unknown, Msg: "closed before response headers"})
+			}
 			reqCtx.TerminationCause = terminationCause(reqCtx, ctx.Err())
 			// Use a fresh context as the request context might be canceled (Client Disconnect).
 			// We only need logging from the original context.
@@ -1202,6 +1207,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 }
 
 func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, reqCtx *RequestContext, logger logr.Logger, requestErr error) error {
+	NoteTerminalUsage(reqCtx, requestErr)
 	if ctx.Err() == context.Canceled {
 		logger.V(logutil.DEBUG).Info("Request stream cancelled")
 		return ctx.Err()
@@ -1392,6 +1398,9 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		evicted := errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "request evicted by flow control"}
 		// Counted by Process's deferred error metric.
 		r.responseStatusCode = evicted.Code
+		if r.responseHeadersReceivedAt.IsZero() {
+			NoteTerminalUsage(r, evicted)
+		}
 		if r.requestDroppedReason != "" {
 			evicted.Headers = map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(r.requestDroppedReason)}
 		}
