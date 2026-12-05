@@ -83,11 +83,14 @@ const waitGraceFloor = 5 * time.Second
 // (enforced by the builder), and it registers the result retrieval routes
 // (GET/DELETE /v1/requests/{id}) on the coordinator listener.
 type Step struct {
-	cfg    *asyncBrokerConfig
-	rdb    *redis.Client
-	sub    asyncSubmitter
-	quota  *asyncQuotaClassifier
-	waiter *asyncResultWaiter // nil = poll mode
+	cfg           *asyncBrokerConfig
+	rdb           *redis.Client
+	sub           asyncSubmitter
+	quota         *asyncQuotaClassifier
+	waiter        *asyncResultWaiter // nil = poll mode
+	waiterCancel  context.CancelFunc
+	evalTransport evalTransport
+	mirrors       *mirrorManager
 	// logger serves construction-time messages and the registered route
 	// handlers, which run outside a pipeline request context.
 	logger logr.Logger
@@ -115,6 +118,7 @@ func New(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
 		ResultQueueName: resultKeyPrefix + "unrouted",
 	}, producer.WithRedisClient(rdb))
 	if err != nil {
+		_ = rdb.Close()
 		return nil, fmt.Errorf("async-broker: failed to create producer: %w", err)
 	}
 
@@ -126,22 +130,61 @@ func New(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
 		quota:  &asyncQuotaClassifier{rdb: rdb, cfg: cfg.Quota, logger: logger},
 		logger: logger,
 	}
+	if len(cfg.MirroringConfig) > 0 {
+		evalTransport, err := newEvalTransport(cfg.EvalTransport, evalTransportDeps{
+			primaryRedis: rdb,
+			logger:       logger.WithName("eval-transport"),
+		})
+		if err != nil {
+			_ = rdb.Close()
+			return nil, fmt.Errorf("async-broker: %w", err)
+		}
+		mirrors, err := newMirrorManager(cfg.MirroringConfig, cfg.EvalQueue, evalTransport, rdb, logger)
+		if err != nil {
+			_ = evalTransport.close()
+			_ = rdb.Close()
+			return nil, fmt.Errorf("async-broker: %w", err)
+		}
+		s.evalTransport = evalTransport
+		s.mirrors = mirrors
+	}
 	switch cfg.WakeupMode {
 	case "poll":
 	case "notify":
-		s.waiter = newAsyncResultWaiter(context.Background(), rdb, opts.DB, logger)
+		wCtx, wCancel := context.WithCancel(context.Background())
+		s.waiterCancel = wCancel
+		s.waiter = newAsyncResultWaiter(wCtx, rdb, opts.DB, logger)
 	default: // auto
 		detectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		enabled := asyncNotificationsEnabled(detectCtx, rdb)
 		cancel()
 		if enabled {
-			s.waiter = newAsyncResultWaiter(context.Background(), rdb, opts.DB, logger)
+			wCtx, wCancel := context.WithCancel(context.Background())
+			s.waiterCancel = wCancel
+			s.waiter = newAsyncResultWaiter(wCtx, rdb, opts.DB, logger)
 			logger.Info("wait mode using keyspace-notification wake-up")
 		} else {
 			logger.Info("Redis keyspace notifications not enabled (notify-keyspace-events needs K and l), wait mode falls back to polling")
 		}
 	}
 	return s, nil
+}
+
+// Close releases background goroutines, eval transport, and Redis connections owned by the step.
+func (s *Step) Close() error {
+	if s.waiterCancel != nil {
+		s.waiterCancel()
+	}
+	var mirrorErr error
+	if s.mirrors != nil {
+		mirrorErr = s.mirrors.close()
+	}
+	var evalErr error
+	if s.evalTransport != nil {
+		evalErr = s.evalTransport.close()
+	}
+	rdbErr := s.rdb.Close()
+	return errors.Join(mirrorErr, evalErr, rdbErr)
 }
 
 func (s *Step) Name() string { return StepName }
@@ -238,6 +281,31 @@ func (s *Step) passthrough(ctx context.Context, reqCtx *pipeline.RequestContext,
 		}
 	}
 	reqCtx.OriginalHeaders.Set(s.cfg.FairnessHeader, tenant)
+
+	if _, reqPayload, mirrored := s.mirrorRequest(reqCtx, asyncModePassthrough, tenant, 0, false); mirrored {
+		rec := newPassthroughResponseRecorder(reqCtx.ResponseWriter)
+		reqCtx.ResponseWriter = rec
+		reqID := reqCtx.RequestID
+		model := reqCtx.Model
+		entryKey := envelopeID(tenant, reqID)
+		reqCtx.Defer(func() {
+			if !rec.wroteHdr {
+				return
+			}
+			s.mirrors.enqueuePrimaryEval(entryKey, EvalRecord{
+				RequestID:      reqID,
+				Tenant:         tenant,
+				Model:          model,
+				TargetModel:    model,
+				Mode:           string(asyncModePassthrough),
+				Pool:           coordmetrics.MirrorPoolPrimary,
+				RequestPayload: reqPayload,
+				StatusCode:     rec.statusCode,
+				Payload:        rec.body.String(),
+				RecordedAt:     time.Now().Unix(),
+			})
+		})
+	}
 	return nil
 }
 
@@ -286,6 +354,12 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 			fwd[h] = v
 		}
 	}
+	if s.mirrors != nil {
+		if fwd == nil {
+			fwd = map[string]string{}
+		}
+		fwd[reqcommon.RequestIDHeaderKey] = reqCtx.RequestID
+	}
 
 	// Body is the parsed request as earlier steps left it (render and decode
 	// rewrite it), so it is re-marshalled here rather than taken from
@@ -333,6 +407,15 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 		return responded(http.StatusServiceUnavailable, &pipeline.UpstreamError{Step: StepName, StatusCode: 0})
 	}
 
+	var preparedWait *preparedShadowWait
+	if mode == asyncModeWait && s.mirrors != nil && s.mirrors.hasWaitTargets() {
+		preparedWait = s.mirrors.prepareShadowWait(envelopeID(tenant, reqCtx.RequestID))
+		defer preparedWait.cleanup()
+	}
+
+	sampled, reqPayload, mirrored := s.mirrorRequest(reqCtx, mode, tenant, timeout, mode == asyncModeEnqueue)
+	waitShadowFn := preparedWait.waitFunc(sampled)
+
 	if mode == asyncModeEnqueue {
 		if ctx.Err() != nil {
 			// The client left before the 202, so it may not hold the id: a
@@ -343,7 +426,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 		writePending(w, reqCtx.RequestID)
 		return pipeline.ErrPipelineDone
 	}
-	return s.waitForResult(ctx, reqCtx, tenant, timeout)
+	return s.waitForResultWithMirror(ctx, reqCtx, tenant, timeout, mirrored, reqPayload, waitShadowFn)
 }
 
 // cancelAbandoned cancels, pre-dispatch and best effort, a request whose
@@ -433,6 +516,18 @@ func (s *Step) expireDelivered(ctx context.Context, key string, pipelineResult e
 }
 
 func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContext, tenant string, timeout time.Duration) error {
+	return s.waitForResultWithMirror(ctx, reqCtx, tenant, timeout, false, "", nil)
+}
+
+func (s *Step) waitForResultWithMirror(
+	ctx context.Context,
+	reqCtx *pipeline.RequestContext,
+	tenant string,
+	timeout time.Duration,
+	mirrored bool,
+	requestPayload string,
+	waitShadowFn func(context.Context) bool,
+) error {
 	logger := log.FromContext(ctx).WithName(StepName)
 	w := reqCtx.ResponseWriter
 	id := reqCtx.RequestID
@@ -466,6 +561,36 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 		}
 	}
 
+	deliverPrimary := func(res *api.ResultMessage) error {
+		if waitShadowFn != nil {
+			if waitShadowFn(waitCtx) {
+				coordmetrics.IncMirrorWaitOutcomes(coordmetrics.MirrorWaitCompleted)
+			} else if ctx.Err() == nil {
+				logger.Info("shadow wait timed out before shadow response arrived, returning primary response", "id", id)
+				coordmetrics.IncMirrorWaitOutcomes(coordmetrics.MirrorWaitTimeout)
+			}
+		}
+		pipelineResult, writeErr := writeResult(w, res)
+		if mirrored {
+			s.enqueuePrimaryEvalFromResult(id, tenant, reqCtx.Model, requestPayload, asyncModeWait, res)
+		}
+		if writeErr != nil {
+			logger.Error(writeErr, "failed to deliver result, retaining mailbox", "id", id)
+		} else {
+			// Delivery confirmed: bound the mailbox (see expireDelivered)
+			// instead of letting it sit out the full result TTL. Deleting
+			// outright would take the result from other waiters attached
+			// to the same id. On write failure the key stays, as the
+			// client may still fetch by id.
+			graceCtx, graceCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer graceCancel()
+			if err := s.expireDelivered(graceCtx, resultKey(tenant, id), pipelineResult); err != nil {
+				logger.Error(err, "failed to shrink result ttl after wait delivery", "id", id)
+			}
+		}
+		return pipelineResult
+	}
+
 	ticker := time.NewTicker(pollEvery)
 	defer ticker.Stop()
 	lookupErrLogged := false
@@ -478,22 +603,7 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 			logger.Error(err, "result lookup failed during wait, retrying until the deadline", "id", id)
 		}
 		if err == nil && state == asyncStateReady {
-			pipelineResult, writeErr := writeResult(w, res)
-			if writeErr != nil {
-				logger.Error(writeErr, "failed to deliver result, retaining mailbox", "id", id)
-			} else {
-				// Delivery confirmed: bound the mailbox (see expireDelivered)
-				// instead of letting it sit out the full result TTL. Deleting
-				// outright would take the result from other waiters attached
-				// to the same id. On write failure the key stays, as the
-				// client may still fetch by id.
-				graceCtx, graceCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer graceCancel()
-				if err := s.expireDelivered(graceCtx, resultKey(tenant, id), pipelineResult); err != nil {
-					logger.Error(err, "failed to shrink result ttl after wait delivery", "id", id)
-				}
-			}
-			return pipelineResult
+			return deliverPrimary(res)
 		}
 		select {
 		case <-waitCtx.Done():
@@ -512,7 +622,13 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 					logger.Error(err, "final result lookup failed, answering 504", "id", id)
 				}
 				if err == nil && state == asyncStateReady {
+					if waitShadowFn != nil {
+						coordmetrics.IncMirrorWaitOutcomes(coordmetrics.MirrorWaitTimeout)
+					}
 					pipelineResult, writeErr := writeResult(w, res)
+					if mirrored {
+						s.enqueuePrimaryEvalFromResult(id, tenant, reqCtx.Model, requestPayload, asyncModeWait, res)
+					}
 					if writeErr != nil {
 						logger.Error(writeErr, "failed to deliver result, retaining mailbox", "id", id)
 					} else if err := s.expireDelivered(finalCtx, resultKey(tenant, id), pipelineResult); err != nil {
@@ -526,6 +642,9 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 			}
 			// Cap reached: fall back to the enqueue response, the request
 			// stays queued and fetchable.
+			if mirrored && s.mirrors != nil {
+				s.mirrors.trackPendingPrimary(envelopeID(tenant, id), time.Now().Add(timeout+10*time.Second).Unix())
+			}
 			writePending(w, id)
 			return pipeline.ErrPipelineDone
 		case <-wake:
