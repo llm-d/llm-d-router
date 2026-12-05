@@ -22,6 +22,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -207,12 +210,12 @@ func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollI
 	e.prune(endpointID(ep))
 	var errs []error
 	for _, m := range e.metrics {
-		metric, err := m.spec.getLatestMetric(in.Payload, rankFilter{})
+		v, err := m.spec.aggregateMetric(in.Payload, aggregateMax, rankFilter{}) // the fullest pool
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", m.key, err))
 			continue
 		}
-		ep.GetAttributes().Put(m.key, attrmetrics.ScalarMetricValue(extractValue(metric)))
+		ep.GetAttributes().Put(m.key, attrmetrics.ScalarMetricValue(v))
 	}
 	// Flow control is optional on a pool: missing families are not an error.
 	// The attribute stays unset on a pool that never reported them, and is
@@ -240,6 +243,104 @@ func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollI
 func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload sourcemetrics.PrometheusMetricMap) attrmetrics.MultiClusterFlowControl {
 	heldFamily, waitFamily := payload[e.flowControlQueueFamily], payload[e.flowControlWaitFamily]
 	id := endpointID(ep)
+	pools := splitByPool(heldFamily, waitFamily)
+	// A pool seen before but not in this scrape still runs, so its bands expire.
+	e.mu.Lock()
+	for key := range e.waits {
+		if name, ok := strings.CutPrefix(key, id+poolKeySep); ok && pools[name] == nil {
+			pools[name] = &poolFamilies{held: emptyLike(heldFamily), wait: emptyLike(waitFamily)}
+		}
+	}
+	e.mu.Unlock()
+	// The cluster is as full as its fullest pool (P/D: prefill and decode EPPs).
+	var bands attrmetrics.MultiClusterFlowControl
+	for _, name := range slices.Sorted(maps.Keys(pools)) {
+		f := pools[name]
+		bands = mergeBands(bands, e.poolFlowControl(id+poolKeySep+name, f.held, f.wait))
+	}
+	return bands
+}
+
+const poolKeySep = "\x00"
+
+type poolFamilies struct{ held, wait *dto.MetricFamily }
+
+func emptyLike(f *dto.MetricFamily) *dto.MetricFamily {
+	if f == nil {
+		return nil
+	}
+	return &dto.MetricFamily{Name: f.Name, Help: f.Help, Type: f.Type, Unit: f.Unit}
+}
+
+// poolOf names a series' pool: its metrics path when the cluster lists several, else its inference_pool.
+func poolOf(metric *dto.Metric) string {
+	if path, ok := labelOf(metric, sourcemetrics.MetricsPathSeriesLabel); ok {
+		return path
+	}
+	name, _ := labelOf(metric, "inference_pool")
+	return name
+}
+
+// splitByPool groups the flow-control series by pool.
+func splitByPool(held, wait *dto.MetricFamily) map[string]*poolFamilies {
+	pools := map[string]*poolFamilies{}
+	add := func(family *dto.MetricFamily, pick func(*poolFamilies) **dto.MetricFamily) {
+		for _, metric := range family.GetMetric() {
+			name := poolOf(metric)
+			f := pools[name]
+			if f == nil {
+				f = &poolFamilies{}
+				pools[name] = f
+			}
+			dst := pick(f)
+			if *dst == nil {
+				*dst = &dto.MetricFamily{Name: family.Name, Help: family.Help, Type: family.Type, Unit: family.Unit}
+			}
+			(*dst).Metric = append((*dst).Metric, metric)
+		}
+	}
+	add(held, func(f *poolFamilies) **dto.MetricFamily { return &f.held })
+	add(wait, func(f *poolFamilies) **dto.MetricFamily { return &f.wait })
+	for _, f := range pools {
+		if f.held == nil {
+			f.held = emptyLike(held)
+		}
+		if f.wait == nil {
+			f.wait = emptyLike(wait)
+		}
+	}
+	return pools
+}
+
+// mergeBands keeps the worse of two pools per priority: the longer wait, and the oldest progress of a holding pool.
+func mergeBands(bands, other attrmetrics.MultiClusterFlowControl) attrmetrics.MultiClusterFlowControl {
+	if bands == nil {
+		return other
+	}
+	for p, b := range other {
+		a, ok := bands[p]
+		if !ok {
+			bands[p] = b
+			continue
+		}
+		m := attrmetrics.FlowControlBand{Held: a.Held + b.Held, RecentWait: max(a.RecentWait, b.RecentWait)}
+		switch {
+		case a.Held > 0 && b.Held > 0:
+			m.LastProgress = min(a.LastProgress, b.LastProgress)
+		case a.Held > 0:
+			m.LastProgress = a.LastProgress
+		case b.Held > 0:
+			m.LastProgress = b.LastProgress
+		default:
+			m.LastProgress = max(a.LastProgress, b.LastProgress)
+		}
+		bands[p] = m
+	}
+	return bands
+}
+
+func (e *MultiClusterMetricsExtractor) poolFlowControl(id string,
+	heldFamily, waitFamily *dto.MetricFamily) attrmetrics.MultiClusterFlowControl {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	pool := e.waits[id]
@@ -381,12 +482,40 @@ func seriesKey(metric *dto.Metric) string {
 	return strings.Join(labels, "\xff")
 }
 
+// readyAcrossPools returns the smallest pool's ready-pod count: a P/D cluster serves only as many requests as its smaller pool.
+func (e *MultiClusterMetricsExtractor) readyAcrossPools(payload sourcemetrics.PrometheusMetricMap) (float64, error) {
+	family := payload[e.readySpec.Name]
+	pools := map[string]*dto.MetricFamily{}
+	for _, metric := range family.GetMetric() {
+		name := poolOf(metric)
+		if pools[name] == nil {
+			pools[name] = emptyLike(family)
+		}
+		pools[name].Metric = append(pools[name].Metric, metric)
+	}
+	if len(pools) <= 1 {
+		return e.readySpec.aggregateMetric(payload, aggregateSum, rankFilter{})
+	}
+	least := math.Inf(1)
+	for _, f := range pools {
+		n, err := e.readySpec.aggregateMetric(sourcemetrics.PrometheusMetricMap{e.readySpec.Name: f}, aggregateSum, rankFilter{})
+		if err != nil {
+			continue // not this spec's series
+		}
+		least = math.Min(least, n)
+	}
+	if math.IsInf(least, 1) {
+		return e.readySpec.aggregateMetric(payload, aggregateSum, rankFilter{})
+	}
+	return least, nil
+}
+
 // readyEndpoints returns the pool's ready-pod count to apply: the first one
 // seen, then a new count only once it held for readyEndpointsHold (from 0:
 // readyFromZeroHold), except a drop to 0, which applies at once.
 func (e *MultiClusterMetricsExtractor) readyEndpoints(ep fwkdl.Endpoint, payload sourcemetrics.PrometheusMetricMap) (float64, bool) {
 	id := endpointID(ep)
-	metric, err := e.readySpec.getLatestMetric(payload, rankFilter{})
+	seen, err := e.readyAcrossPools(payload)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := float64(e.now().UnixNano()) / 1e9
@@ -403,7 +532,6 @@ func (e *MultiClusterMetricsExtractor) readyEndpoints(ep fwkdl.Endpoint, payload
 		}
 		return r.applied, true
 	}
-	seen := extractValue(metric)
 	hold := readyEndpointsHold.Seconds()
 	switch {
 	case r == nil:
@@ -438,8 +566,12 @@ func (e *MultiClusterMetricsExtractor) prune(id string) {
 	for other, at := range e.seen {
 		if now-at > endpointStateTTL.Seconds() {
 			delete(e.seen, other)
-			delete(e.waits, other)
 			delete(e.ready, other)
+			for key := range e.waits {
+				if key == other || strings.HasPrefix(key, other+poolKeySep) {
+					delete(e.waits, key)
+				}
+			}
 		}
 	}
 }
