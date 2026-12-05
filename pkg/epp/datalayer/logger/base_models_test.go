@@ -16,6 +16,7 @@ limitations under the License.
 package logger
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -85,6 +86,18 @@ func TestRefreshPrometheusMetricsPoolBaseModels(t *testing.T) {
 	loraOnLlama := attrmodels.ModelData{ID: "sql-lora", Parent: "llama"}
 	loraOnQwen := attrmodels.ModelData{ID: "chat-lora", Parent: "qwen"}
 
+	// card decodes a /v1/models entry the way the extractor does, so root is
+	// only visible if ModelData keeps it.
+	card := func(js string) attrmodels.ModelData {
+		var m attrmodels.ModelData
+		require.NoError(t, json.Unmarshal([]byte(js), &m))
+		return m
+	}
+	llamaR1 := card(`{"id":"llama","root":"r1"}`)
+	llamaProdR1 := card(`{"id":"llama-prod","root":"r1"}`)
+	qwenR2 := card(`{"id":"qwen","root":"r2"}`)
+	loraR1 := card(`{"id":"sql-lora","root":"adapter-path","parent":"llama"}`)
+
 	// alternating returns n endpoints reporting llama, qwen, llama, ...
 	alternating := func(n int) []reported {
 		eps := make([]reported, n)
@@ -111,6 +124,34 @@ func TestRefreshPrometheusMetricsPoolBaseModels(t *testing.T) {
 			steps:     [][]reported{{{llama}, {qwen}}, {{llama}, {qwen}}},
 			wantGauge: 2,
 			wantLogs:  []string{warn},
+		},
+		{
+			name:      "uniform_pool_with_served_name_aliases_is_one_base_model",
+			steps:     [][]reported{{{llamaR1, llamaProdR1}, {llamaR1, llamaProdR1}}},
+			wantGauge: 1,
+		},
+		{
+			name:      "alias_pool_with_another_root_still_mismatches",
+			steps:     [][]reported{{{llamaR1, llamaProdR1}, {qwenR2}}},
+			wantGauge: 2,
+			wantLogs:  []string{warnLineBases(`"r1" "r2"`, "default/pod0=llama,llama-prod", "default/pod1=qwen")},
+		},
+		{
+			name:      "cards_without_root_fall_back_to_id",
+			steps:     [][]reported{{{llama}, {llama}}},
+			wantGauge: 1,
+		},
+		{
+			// Known limit: one endpoint reporting root and another omitting it count as two.
+			name:      "root_on_one_endpoint_and_none_on_another_counts_two",
+			steps:     [][]reported{{{llamaR1}, {llama}}},
+			wantGauge: 2,
+			wantLogs:  []string{warnLineBases(`"llama" "r1"`, "default/pod0=llama", "default/pod1=llama")},
+		},
+		{
+			name:      "lora_adapter_with_root_does_not_count",
+			steps:     [][]reported{{{llamaR1, loraR1}}},
+			wantGauge: 1,
 		},
 		{
 			name:      "lora_adapters_do_not_count",
@@ -242,10 +283,15 @@ func TestRefreshPrometheusMetricsPoolBaseModels(t *testing.T) {
 
 // warnLine is the mismatch warning funcr renders for test-pool on llama and qwen.
 func warnLine(endpoints ...string) string {
+	return warnLineBases(`"llama" "qwen"`, endpoints...)
+}
+
+// warnLineBases is the mismatch warning for test-pool with the given rendered baseModels.
+func warnLineBases(baseModels string, endpoints ...string) string {
 	quoted := make([]string, len(endpoints))
 	for i, e := range endpoints {
 		quoted[i] = fmt.Sprintf("%q", e)
 	}
-	return `"level"=0 "msg"="Warning: endpoints in the pool report different base models" "pool"="test-pool" "baseModels"=["llama" "qwen"] "endpoints"=[` +
+	return `"level"=0 "msg"="Warning: endpoints in the pool report different base models" "pool"="test-pool" "baseModels"=[` + baseModels + `] "endpoints"=[` +
 		strings.Join(quoted, " ") + "]"
 }
