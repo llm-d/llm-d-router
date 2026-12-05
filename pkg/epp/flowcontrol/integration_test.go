@@ -356,6 +356,78 @@ func TestPriorityBackpressure(t *testing.T) {
 	require.Equal(t, "low-1", dispatchOrder[1])
 }
 
+// TestSheddableBandDispatchesAfterObjective verifies the production flow-control path for a
+// sheddable request. The registry starts with only the default band, the control plane then
+// submits the objective priority plus the sheddable band, and a request admitted at -1 stays
+// on that band instead of being rewritten onto band 0. The objective priority is dispatched first.
+func TestSheddableBandDispatchesAfterObjective(t *testing.T) {
+	t.Parallel()
+
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{
+		detector:           detector,
+		endpointCandidates: nonEmptyCandidates(),
+	})
+
+	const objectivePriority = 10
+	h.reg.SubmitDesiredPriorities(map[int]struct{}{
+		objectivePriority:                   {},
+		metadata.SheddableAdmissionPriority: {},
+	})
+	require.Eventually(t, func() bool {
+		_, objectiveErr := h.reg.FairnessPolicy(objectivePriority)
+		_, sheddableErr := h.reg.FairnessPolicy(metadata.SheddableAdmissionPriority)
+		return objectiveErr == nil && sheddableErr == nil
+	}, time.Second, time.Millisecond, "reconcile should provision the objective band and the sheddable band")
+
+	sheddableKey := flowcontrol.FlowKey{ID: "tenant-a", Priority: metadata.SheddableAdmissionPriority}
+	objectiveKey := flowcontrol.FlowKey{ID: "tenant-a", Priority: objectivePriority}
+
+	results := make(chan dispatchResult, 2)
+	enqueue := func(id string, key flowcontrol.FlowKey) {
+		go func() {
+			req := &testRequest{id: id, key: key, byteSize: 100, ttl: 5 * time.Minute}
+			outcome, err := h.fc.EnqueueAndWait(h.ctx, req)
+			results <- dispatchResult{id: id, outcome: outcome, err: err}
+			detector.Release()
+		}()
+	}
+
+	enqueue("sheddable", sheddableKey)
+	require.Eventually(t, func() bool {
+		return h.reg.Stats().Global.Len == 1
+	}, time.Second, time.Millisecond, "sheddable request should be queued")
+
+	queued, err := h.reg.ManagedQueue(sheddableKey)
+	require.NoError(t, err, "sheddable request must be queued on band -1")
+	require.Equal(t, 1, queued.FlowQueueAccessor().Len())
+	require.Equal(t, metadata.SheddableAdmissionPriority, queued.FlowQueueAccessor().FlowKey().Priority)
+	_, err = h.reg.ManagedQueue(flowcontrol.FlowKey{ID: sheddableKey.ID, Priority: 0})
+	require.Error(t, err, "sheddable request must not be rewritten onto band 0")
+
+	enqueue("critical", objectiveKey)
+	require.Eventually(t, func() bool {
+		return h.reg.Stats().Global.Len == 2
+	}, time.Second, time.Millisecond, "both requests should be queued")
+
+	detector.Unblock(1)
+
+	var dispatchOrder []string
+	for i := 0; i < 2; i++ {
+		select {
+		case result := <-results:
+			require.NoError(t, result.err)
+			require.Equal(t, fcTypes.QueueOutcomeDispatched, result.outcome)
+			dispatchOrder = append(dispatchOrder, result.id)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for dispatch %d", i)
+		}
+	}
+
+	require.Equal(t, []string{"critical", "sheddable"}, dispatchOrder,
+		"the objective priority is dispatched before the sheddable band")
+}
+
 // TestFairnessRoundRobin verifies that round-robin fairness rotates dispatch
 // across flows within a priority band.
 func TestFairnessRoundRobin(t *testing.T) {

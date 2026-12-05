@@ -44,6 +44,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 type InferenceObjectiveReconciler struct {
@@ -155,6 +156,10 @@ func (c *InferenceObjectiveReconciler) syncPriorityBands() {
 		return
 	}
 	desired := make(map[int]struct{})
+	// The sheddable class always admits at -1. That band has to stay provisioned
+	// even when every InferenceObjective uses some other priority, or flow control
+	// rewrites the request onto band 0 and it is no longer shed first.
+	desired[metadata.SheddableAdmissionPriority] = struct{}{}
 	for _, objective := range c.Datastore.ObjectiveGetAll() {
 		if objective.Spec.Priority != nil {
 			desired[int(*objective.Spec.Priority)] = struct{}{}
