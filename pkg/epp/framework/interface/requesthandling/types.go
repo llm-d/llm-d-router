@@ -94,3 +94,27 @@ type Response struct {
 	// metadata when processing ProcessingResponse_RequestHeaders.
 	DynamicMetadata *structpb.Struct
 }
+
+// ChargedTokens returns the prompt and completion token counts that usage-based accounting
+// charges for this response. Reported usage is used when present, with a negative count read
+// as absent. When the completion count is missing and the response streamed events, the event
+// count stands in for it and, if the prompt count is missing too, so does the tokenized prompt
+// count that body carries. A response with no usage and no stream events is charged no tokens,
+// and a nil response charges none either.
+//
+// The tokenized count is read from the body rather than declared as a data dependency: the token
+// producer runs after flow control, so a flow-control policy cannot declare it. The body carries
+// the count at end of stream when a token producer ran.
+func (r *Response) ChargedTokens(body *fwkrequest.InferenceRequestBody) (promptTokens, completionTokens int) {
+	if r == nil {
+		return 0, 0
+	}
+	promptTokens, completionTokens = max(r.Usage.PromptTokens, 0), max(r.Usage.CompletionTokens, 0)
+	if completionTokens == 0 && r.StreamedEvents > 0 {
+		completionTokens = r.StreamedEvents
+		if promptTokens == 0 && body != nil {
+			promptTokens = body.TokenizedRequest.TokenCount()
+		}
+	}
+	return promptTokens, completionTokens
+}
