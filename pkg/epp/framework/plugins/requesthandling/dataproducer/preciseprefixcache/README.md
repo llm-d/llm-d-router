@@ -127,10 +127,35 @@ correlate.
 | Engine | `extra_keys` in KV-events | `cache_salt` |
 |--------|---------------------------|--------------|
 | vLLM | emitted | in block-0 `extra_keys`; salted prefixes isolated and precise-routed |
-| SGLang | not emitted | baked into engine block hashes but not surfaced; salted requests are precise-cache misses until SGLang emits `extra_keys` |
+| SGLang | `mm_routing_spans` with `"format": "dynamo"` | emitted as `cache_salt` and `request_cache_salt`. Salted text prefixes and media-scoped multimodal prefixes are isolated and precise-routed |
 
-Salt isolation is enforced by the engine regardless; the above affects only
-routing accuracy for salted requests.
+Salt isolation is enforced by the engine regardless. The table above covers
+routing accuracy.
+
+### SGLang multimodal routing
+
+Configure `"format": "dynamo"` in SGLang `--kv-events-config` so `BlockStored`
+events carry `mm_routing_spans` and `request_cache_salt`. SGLang builds from
+`main` at or after `d41c86fbca` emit `request_cache_salt`. Earlier builds,
+including `v1.0.0`, omit `request_cache_salt`, so the adapter keeps SGLang's
+opaque `sglang-mm-v1:<digest>` salt and multimodal lookups miss.
+
+SGLang namespaces the full multimodal request, including leading text, under
+`sglang-mm-v1:<digest>`. Callers that expect multimodal prefix hits must derive
+`cache_salt` from the caller salt and ordered `mm_routing_labels` with
+`kvblock.ComposeSGLangMMCacheSalt`, which produces `llm-d-mm-v1:<sha256>`.
+Without a media-scoped salt, the adapter keeps SGLang's opaque salt so leading
+text cannot alias text-only or different-media branches on lookup or eviction.
+
+SGLang replaces multimodal placeholder tokens with 62-bit pad sentinels in
+`BlockStored.token_ids`. The adapter replaces tokens inside labeled
+`mm_routing_spans` with `kvblock.CanonicalMMToken`, truncates before any
+unmapped pad sentinel, and sets `CacheFormat.MaskMMTokens`. Request hashing
+masks labeled `mm_placeholders` to the same canonical value for those pods
+without altering vLLM pods. `mm_placeholders` is an llm-d `/generate` routing
+field in engine token coordinates that SGLang ignores. SGLang EAGLE/MTP bigram
+events omit `mm_routing_spans`, so multimodal blocks with pad sentinels do not
+match under speculative decoding.
 
 ### Cache tiers
 
