@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -35,6 +36,8 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/tokenization"
 )
 
 const (
@@ -93,18 +96,26 @@ func (p *SGLangHTTPParser) Claims() fwkrh.Claims {
 }
 
 // generateEnvelopeRawFields lists the /generate fields kept as zero-copy slices
-// of the request body so token arrays, prompts, and inline media are not copied
-// into decoded Go values in PayloadMap.
+// of the request body so token arrays, prompts, inline media, and multimodal
+// metadata are not copied into decoded Go values in PayloadMap.
 var generateEnvelopeRawFields = []string{
 	"input_ids",
 	"text",
 	"image_data",
 	"video_data",
 	"audio_data",
+	"mm_hashes",
+	"mm_routing_labels",
+	"mm_placeholders",
 }
 
 type sgLangSamplingParams struct {
 	MaxNewTokens *int64 `json:"max_new_tokens"`
+}
+
+type sgLangPlaceholderRange struct {
+	Offset int `json:"offset"`
+	Length int `json:"length"`
 }
 
 // ParseRequest handles /generate (including prefixed .../generate paths with an
@@ -168,11 +179,17 @@ func (p *SGLangHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseRes
 		}
 	}
 
+	features, err := extractMMFeatures(bodyMap)
+	if err != nil {
+		return nil, err
+	}
+
 	body := &request.InferenceRequestBody{
 		Generate: &request.GenerateRequest{
 			TokenIDs:  tokenIDs,
 			Text:      text,
 			CacheSalt: cacheSalt,
+			Features:  features,
 		},
 		Payload:         request.PayloadMap(bodyMap),
 		RawBody:         rawBody,
@@ -272,6 +289,337 @@ func maxOutputTokens(data json.RawMessage) *int64 {
 		return nil
 	}
 	return single.MaxNewTokens
+}
+
+func extractMMFeatures(bodyMap map[string]any) (*tokenization.MultiModalFeatures, error) {
+	imageCount, err := countMediaInputs("image_data", rawJSONField(bodyMap, "image_data"))
+	if err != nil {
+		return nil, err
+	}
+	videoCount, err := countMediaInputs("video_data", rawJSONField(bodyMap, "video_data"))
+	if err != nil {
+		return nil, err
+	}
+	audioCount, err := countMediaInputs("audio_data", rawJSONField(bodyMap, "audio_data"))
+	if err != nil {
+		return nil, err
+	}
+
+	routingLabels, err := parseStringListField("mm_routing_labels", rawJSONField(bodyMap, "mm_routing_labels"))
+	if err != nil {
+		return nil, err
+	}
+	mmHashes, err := parseStringListField("mm_hashes", rawJSONField(bodyMap, "mm_hashes"))
+	if err != nil {
+		return nil, err
+	}
+	flatPlaceholders, mapPlaceholders, err := parseMMPlaceholders(rawJSONField(bodyMap, "mm_placeholders"))
+	if err != nil {
+		return nil, err
+	}
+
+	totalMedia := imageCount + videoCount + audioCount
+	if len(routingLabels) > 0 {
+		if totalMedia != len(routingLabels) {
+			return nil, fmt.Errorf("invalid generate request: mm_routing_labels length (%d) does not match media input count (%d)", len(routingLabels), totalMedia)
+		}
+		if hasAnyNonEmptyString(routingLabels) {
+			hashesByModality, placeholdersByModality := groupRoutingLabels(
+				routingLabels, flatPlaceholders, mapPlaceholders, imageCount, videoCount, audioCount,
+			)
+			return &tokenization.MultiModalFeatures{
+				MMHashes:       hashesByModality,
+				MMPlaceholders: placeholdersByModality,
+			}, nil
+		}
+	}
+
+	// SGLang reports mm_routing_labels, not mm_hashes, in BlockStored events.
+	// Keep mm_hashes without placeholders so encoder-cache affinity reads
+	// MMHashes while KV-block hashing skips it.
+	if hasAnyNonEmptyString(mmHashes) {
+		return &tokenization.MultiModalFeatures{
+			MMHashes: groupMMHashes(mmHashes, imageCount, videoCount, audioCount),
+		}, nil
+	}
+
+	return nil, nil //nolint:nilnil
+}
+
+// countMediaInputs counts non-null media entries in place without copying
+// inline base64 payloads. Nested arrays at element position are rejected as
+// batched inputs.
+func countMediaInputs(field string, data json.RawMessage) (int, error) {
+	if !hasJSONValue(data) {
+		return 0, nil
+	}
+	trimmed := bytes.TrimSpace(data)
+	if trimmed[0] != '[' {
+		return 1, nil
+	}
+	count := 0
+	i := skipJSONSpace(trimmed, 1)
+	if i < len(trimmed) && trimmed[i] == ']' {
+		return 0, nil
+	}
+	for i < len(trimmed) {
+		if trimmed[i] == '[' {
+			return 0, fmt.Errorf("unsupported generate request: batched %s is not supported", field)
+		}
+		end, ok := scanJSONValueEnd(trimmed, i)
+		if !ok {
+			return 0, fmt.Errorf("invalid generate request: %s: malformed JSON array", field)
+		}
+		if !bytes.Equal(trimmed[i:end], []byte("null")) {
+			count++
+		}
+		i = skipJSONSpace(trimmed, end)
+		if i >= len(trimmed) {
+			return 0, fmt.Errorf("invalid generate request: %s: unterminated JSON array", field)
+		}
+		switch trimmed[i] {
+		case ']':
+			return count, nil
+		case ',':
+			i = skipJSONSpace(trimmed, i+1)
+		default:
+			return 0, fmt.Errorf("invalid generate request: %s: unexpected token in JSON array", field)
+		}
+	}
+	return 0, fmt.Errorf("invalid generate request: %s: unterminated JSON array", field)
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONStringEnd(data []byte, i int) (int, bool) {
+	for j := i + 1; j < len(data); j++ {
+		switch data[j] {
+		case '\\':
+			j++
+		case '"':
+			return j + 1, true
+		}
+	}
+	return 0, false
+}
+
+func scanJSONValueEnd(data []byte, i int) (int, bool) {
+	if i >= len(data) {
+		return 0, false
+	}
+	switch data[i] {
+	case '"':
+		return scanJSONStringEnd(data, i)
+	case '{', '[':
+		depth := 0
+		for j := i; j < len(data); j++ {
+			switch data[j] {
+			case '"':
+				end, ok := scanJSONStringEnd(data, j)
+				if !ok {
+					return 0, false
+				}
+				j = end - 1
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return j + 1, true
+				}
+			}
+		}
+		return 0, false
+	default:
+		j := i
+		for j < len(data) {
+			switch data[j] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return j, j > i
+			}
+			j++
+		}
+		return j, j > i
+	}
+}
+
+func parseStringListField(field string, data json.RawMessage) ([]string, error) {
+	if !hasJSONValue(data) {
+		return nil, nil
+	}
+	trimmed := bytes.TrimSpace(data)
+	if trimmed[0] != '[' {
+		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+	}
+	values := make([]string, 0, len(rawItems))
+	for _, item := range rawItems {
+		it := bytes.TrimSpace(item)
+		if len(it) > 0 && it[0] == '[' {
+			return nil, fmt.Errorf("unsupported generate request: batched %s is not supported", field)
+		}
+		// Reject JSON null and non-string items because json.Unmarshal decodes
+		// null into an empty string.
+		if len(it) == 0 || it[0] != '"' {
+			return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+		}
+		var s string
+		if err := json.Unmarshal(it, &s); err != nil {
+			return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+		}
+		values = append(values, s)
+	}
+	return values, nil
+}
+
+func parseMMPlaceholders(data json.RawMessage) ([]kvblock.PlaceholderRange, map[string][]kvblock.PlaceholderRange, error) {
+	if !hasJSONValue(data) {
+		return nil, nil, nil
+	}
+	trimmed := bytes.TrimSpace(data)
+	switch trimmed[0] {
+	case '[':
+		var wireRanges []sgLangPlaceholderRange
+		if err := json.Unmarshal(trimmed, &wireRanges); err != nil {
+			return nil, nil, fmt.Errorf("invalid generate request: mm_placeholders: %w", err)
+		}
+		ranges, err := convertPlaceholderRanges(wireRanges)
+		if err != nil {
+			return nil, nil, err
+		}
+		return ranges, nil, nil
+	case '{':
+		var wireMap map[string][]sgLangPlaceholderRange
+		if err := json.Unmarshal(trimmed, &wireMap); err != nil {
+			return nil, nil, fmt.Errorf("invalid generate request: mm_placeholders: %w", err)
+		}
+		out := make(map[string][]kvblock.PlaceholderRange, len(wireMap))
+		for modality, wireRanges := range wireMap {
+			ranges, err := convertPlaceholderRanges(wireRanges)
+			if err != nil {
+				return nil, nil, err
+			}
+			out[modality] = ranges
+		}
+		return nil, out, nil
+	default:
+		return nil, nil, errors.New("invalid generate request: mm_placeholders must be an array or object")
+	}
+}
+
+func convertPlaceholderRanges(wireRanges []sgLangPlaceholderRange) ([]kvblock.PlaceholderRange, error) {
+	out := make([]kvblock.PlaceholderRange, len(wireRanges))
+	for i, r := range wireRanges {
+		if r.Offset < 0 || r.Length <= 0 || r.Offset > math.MaxInt-r.Length {
+			return nil, errors.New("invalid generate request: mm_placeholders entries must have non-negative offset and positive length")
+		}
+		out[i] = kvblock.PlaceholderRange{Offset: r.Offset, Length: r.Length}
+	}
+	return out, nil
+}
+
+// groupRoutingLabels splits SGLang's flat mm_routing_labels list in SGLang's
+// modality order (image, video, audio) and pairs matching mm_placeholders.
+func groupRoutingLabels(
+	labels []string,
+	flatPlaceholders []kvblock.PlaceholderRange,
+	mapPlaceholders map[string][]kvblock.PlaceholderRange,
+	imageCount, videoCount, audioCount int,
+) (map[string][]string, map[string][]kvblock.PlaceholderRange) {
+	hashes := make(map[string][]string, 1)
+	var placeholders map[string][]kvblock.PlaceholderRange
+	pairFlat := len(flatPlaceholders) == len(labels) && len(flatPlaceholders) > 0
+	if pairFlat {
+		placeholders = make(map[string][]kvblock.PlaceholderRange, 1)
+	}
+
+	start := 0
+	for _, entry := range []struct {
+		modality reqcommon.Modality
+		count    int
+	}{
+		{reqcommon.ModalityImage, imageCount},
+		{reqcommon.ModalityVideo, videoCount},
+		{reqcommon.ModalityAudio, audioCount},
+	} {
+		if entry.count == 0 {
+			continue
+		}
+		key := string(entry.modality)
+		hashes[key] = labels[start : start+entry.count]
+		if pairFlat {
+			placeholders[key] = flatPlaceholders[start : start+entry.count]
+		}
+		start += entry.count
+	}
+
+	for modality, ranges := range mapPlaceholders {
+		if len(ranges) == 0 || len(ranges) != len(hashes[modality]) {
+			continue
+		}
+		if placeholders == nil {
+			placeholders = make(map[string][]kvblock.PlaceholderRange, 1)
+		}
+		placeholders[modality] = ranges
+	}
+	return hashes, placeholders
+}
+
+// groupMMHashes groups SGLang's flat mm_hashes list by modality. When media
+// counts match len(mmHashes), hashes split in SGLang's order (image, video,
+// audio). Otherwise a single modality is inferred from present media fields.
+func groupMMHashes(mmHashes []string, imageCount, videoCount, audioCount int) map[string][]string {
+	hashes := make(map[string][]string, 1)
+	if total := imageCount + videoCount + audioCount; total > 0 && total == len(mmHashes) {
+		start := 0
+		for _, entry := range []struct {
+			modality reqcommon.Modality
+			count    int
+		}{
+			{reqcommon.ModalityImage, imageCount},
+			{reqcommon.ModalityVideo, videoCount},
+			{reqcommon.ModalityAudio, audioCount},
+		} {
+			if entry.count == 0 {
+				continue
+			}
+			hashes[string(entry.modality)] = mmHashes[start : start+entry.count]
+			start += entry.count
+		}
+		return hashes
+	}
+
+	modality := reqcommon.ModalityImage
+	switch {
+	case videoCount > 0 && imageCount == 0 && audioCount == 0:
+		modality = reqcommon.ModalityVideo
+	case audioCount > 0 && imageCount == 0 && videoCount == 0:
+		modality = reqcommon.ModalityAudio
+	}
+	hashes[string(modality)] = mmHashes
+	return hashes
+}
+
+func hasAnyNonEmptyString(values []string) bool {
+	for _, v := range values {
+		if v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 type sgLangResponse struct {
