@@ -161,6 +161,10 @@ func sessionID(request *fwksched.InferenceRequest) string {
 	return id
 }
 
+// maxThreadIDBytes bounds client-supplied thread identifiers before they are
+// stored as per-session map keys.
+const maxThreadIDBytes = 256
+
 // threadID returns the conversation thread identifier published by
 // agent-identity, falling back to session when absent or oversized.
 func threadID(request *fwksched.InferenceRequest, session string) string {

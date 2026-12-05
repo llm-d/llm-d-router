@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 // A turn charges its byte estimate while in flight and settles to the
@@ -307,6 +309,21 @@ func TestSubagentThreadCapBoundsState(t *testing.T) {
 	a.mgr.mu.Unlock()
 	require.LessOrEqual(t, nThreads, maxThreadsPerSession)
 
+	// A simultaneous fan-out exceeding maxThreadsPerSession shrinks back to the
+	// cap once the concurrent turns settle.
+	const burst = maxThreadsPerSession + 36
+	burstReqs := make([]*fwksched.InferenceRequest, burst)
+	for i := range burst {
+		burstReqs[i] = startThreadTurn(t, a, "s2", fmt.Sprintf("burst-%d", i), ep, 400)
+	}
+	for _, r := range burstReqs {
+		a.ResponseBody(context.Background(), r, endOfStream(100, 80), nil)
+	}
+	a.mgr.mu.Lock()
+	burstThreads := len(a.mgr.sessions["s2"].threads)
+	a.mgr.mu.Unlock()
+	require.Equal(t, maxThreadsPerSession, burstThreads)
+
 	// Oversized thread-id falls back to session id "s1" rather than allocating a giant key.
 	oversized := strings.Repeat("x", maxThreadIDBytes+10)
 	req := startThreadTurn(t, a, "s1", oversized, ep, 400)
@@ -323,15 +340,22 @@ func TestSubagentConcurrentRace(t *testing.T) {
 	a := newTestAgent(testConfig())
 	ep := schedEndpoint("pod-a", 16, 10000)
 
+	const workers = 12
+	const steps = 25
+	errs := make(chan error, workers*steps)
 	var wg sync.WaitGroup
-	for g := range 12 {
+	for g := range workers {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
 			tid := fmt.Sprintf("sub-%d", id%6)
 			sid := fmt.Sprintf("s-%d", id%2)
-			for step := range 25 {
-				req := startThreadTurn(t, a, sid, tid, ep, 400*(step%5+1))
+			for step := range steps {
+				req := newThreadRequest(sid, tid, 400*(step%5+1))
+				if err := a.PreRequest(context.Background(), req, schedulingResultFor(ep)); err != nil {
+					errs <- err
+					return
+				}
 				if step%7 == 0 {
 					a.mgr.sweep(time.Now())
 				}
@@ -340,6 +364,10 @@ func TestSubagentConcurrentRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
 
 	for _, sid := range []string{"s-0", "s-1"} {
 		s, ok := sessionOf(a, sid)

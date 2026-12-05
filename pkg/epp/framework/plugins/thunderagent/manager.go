@@ -40,12 +40,9 @@ const reservationTTL = 5 * time.Second
 // other threads continue executing.
 const threadWorkingSetWindow = 3 * time.Minute
 
-// maxThreadsPerSession and maxThreadIDBytes bound per-session thread state
-// against unbounded client-supplied thread identifiers.
-const (
-	maxThreadsPerSession = 64
-	maxThreadIDBytes     = 256
-)
+// maxThreadsPerSession bounds per-session tracked threads against unbounded
+// client-supplied thread identifiers.
+const maxThreadsPerSession = 64
 
 // sessionClass ranks a waiting session for admission. Lower dispatches
 // first.
@@ -122,13 +119,21 @@ type session struct {
 	reservedUntil  time.Time
 }
 
+func (s *session) activeTauAtLocked(now time.Time) time.Duration {
+	tau := s.activeTau
+	if s.inflightCount > 0 && !s.activeSince.IsZero() {
+		if d := now.Sub(s.activeSince); d > 0 {
+			tau += d
+		}
+	}
+	return tau
+}
+
 // advanceActiveClockLocked updates tau_s(t) up to now if at least one turn is
 // currently in flight.
 func (s *session) advanceActiveClockLocked(now time.Time) {
 	if s.inflightCount > 0 && !s.activeSince.IsZero() {
-		if d := now.Sub(s.activeSince); d > 0 {
-			s.activeTau += d
-		}
+		s.activeTau = s.activeTauAtLocked(now)
 		s.activeSince = now
 	}
 }
@@ -141,30 +146,39 @@ func (s *session) ensureThreadLocked(id string) *threadState {
 		return t
 	}
 	s.pruneThreadsLocked()
-	if len(s.threads) >= maxThreadsPerSession {
+	s.trimIdleThreadsLocked(maxThreadsPerSession - 1)
+	t := &threadState{}
+	s.threads[id] = t
+	return t
+}
+
+// trimIdleThreadsLocked evicts oldest idle threads until at most limit entries
+// remain or every remaining entry has a turn in flight.
+func (s *session) trimIdleThreadsLocked(limit int) {
+	for len(s.threads) > limit {
 		var victimID string
 		var victim *threadState
 		for tid, t := range s.threads {
 			if t.inflightCount > 0 {
 				continue
 			}
-			if victim == nil || t.lastActiveTau < victim.lastActiveTau {
+			if victim == nil || t.lastActiveTau < victim.lastActiveTau ||
+				(t.lastActiveTau == victim.lastActiveTau && tid < victimID) {
 				victimID = tid
 				victim = t
 			}
 		}
-		if victim != nil {
-			delete(s.threads, victimID)
+		if victim == nil {
+			break
 		}
+		delete(s.threads, victimID)
 	}
-	t := &threadState{}
-	s.threads[id] = t
-	return t
 }
 
 // pruneThreadsLocked drops idle threads that have fallen outside the active
-// working-set window A_T(t) = {a : tau_s(t) - tau_s(t_a) <= T}, retaining at
-// least one thread while the session remains alive.
+// working-set window A_T(t) = {a : tau_s(t) - tau_s(t_a) <= T} and restores the
+// per-session thread cap once concurrent bursts settle, retaining at least one
+// thread while the session remains alive.
 func (s *session) pruneThreadsLocked() {
 	for tid, t := range s.threads {
 		if len(s.threads) <= 1 {
@@ -174,6 +188,62 @@ func (s *session) pruneThreadsLocked() {
 			delete(s.threads, tid)
 		}
 	}
+	s.trimIdleThreadsLocked(maxThreadsPerSession)
+}
+
+// sizeAfterChargeLocked returns the working-set footprint s.size() will report
+// once chargeTurnLocked charges estimate tokens to thread at now.
+func (s *session) sizeAfterChargeLocked(thread string, estimate int64, now time.Time) float64 {
+	if len(s.threads) == 0 {
+		return float64(max(s.committedTokens, s.inflightTokens+estimate))
+	}
+	tau := s.activeTauAtLocked(now)
+	var total int64
+	if cur, ok := s.threads[thread]; ok &&
+		(cur.inflightCount > 0 || len(s.threads) == 1 || tau-cur.lastActiveTau <= threadWorkingSetWindow) {
+		total = max(cur.committedTokens, cur.inflightTokens+estimate)
+	} else {
+		total = estimate
+	}
+
+	type idleEntry struct {
+		id  string
+		tau time.Duration
+		sz  int64
+	}
+	var idle []idleEntry
+	activeOthers := 0
+	for tid, t := range s.threads {
+		if tid == thread {
+			continue
+		}
+		if t.inflightCount > 0 {
+			total += t.size()
+			activeOthers++
+			continue
+		}
+		if tau-t.lastActiveTau > threadWorkingSetWindow {
+			continue
+		}
+		total += t.size()
+		if len(s.threads) >= maxThreadsPerSession {
+			idle = append(idle, idleEntry{id: tid, tau: t.lastActiveTau, sz: t.size()})
+		}
+	}
+
+	for 1+activeOthers+len(idle) > maxThreadsPerSession && len(idle) > 0 {
+		oldest := 0
+		for i := 1; i < len(idle); i++ {
+			if idle[i].tau < idle[oldest].tau ||
+				(idle[i].tau == idle[oldest].tau && idle[i].id < idle[oldest].id) {
+				oldest = i
+			}
+		}
+		total -= idle[oldest].sz
+		idle[oldest] = idle[len(idle)-1]
+		idle = idle[:len(idle)-1]
+	}
+	return float64(total)
 }
 
 func (s *session) syncWorkingSetLocked() {
@@ -191,6 +261,7 @@ func (s *session) syncWorkingSetLocked() {
 
 func (s *session) chargeTurnLocked(thread string, estimate int64, now time.Time) {
 	s.advanceActiveClockLocked(now)
+	s.pruneThreadsLocked()
 	if s.inflightCount == 0 {
 		s.activeSince = now
 	}

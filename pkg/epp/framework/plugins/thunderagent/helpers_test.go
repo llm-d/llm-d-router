@@ -171,6 +171,19 @@ func makeQueue(id string, headEnqueue time.Time, headBytes uint64) *fwkfcmocks.M
 	return makeFlowQueue(id, id, headEnqueue, headBytes)
 }
 
+func makeThreadQueue(session, thread string, headEnqueue time.Time, headBytes uint64) *fwkfcmocks.MockFlowQueueAccessor {
+	req := fwkfcmocks.NewMockFlowControlRequest(headBytes, "req-"+session+"-"+thread, fwkfc.FlowKey{ID: session})
+	req.InferenceRequestV = newThreadRequest(session, thread, int(headBytes))
+	return &fwkfcmocks.MockFlowQueueAccessor{
+		LenV:     1,
+		FlowKeyV: fwkfc.FlowKey{ID: session},
+		PeekV: &fwkfcmocks.MockQueueItemAccessor{
+			EnqueueTimeV:     headEnqueue,
+			OriginalRequestV: req,
+		},
+	}
+}
+
 // makeFlowQueue builds a one-item queue named flowID whose head request
 // carries the given agent-identity session; an empty session leaves it
 // anonymous.
