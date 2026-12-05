@@ -18,7 +18,9 @@ package disagg_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,12 +28,16 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log" // Import config for thresholds
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -39,6 +45,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
@@ -352,6 +359,127 @@ func TestPDSchedule(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPDSchedule_AggregatedFallback(t *testing.T) {
+	const fallback = "fallback"
+	const encode = "encode"
+	capacity, err := utilization.Factory("capacity", json.NewDecoder(strings.NewReader(
+		`{"conditions":[{"metric":"running-requests","maxValue":0}]}`)), nil)
+	require.NoError(t, err)
+	profiles := map[string]fwksched.SchedulerProfile{}
+	for name, role := range map[string]string{decode: bylabel.RoleDecode, prefill: bylabel.RolePrefill, fallback: bylabel.RolePrefillDecode, encode: bylabel.RoleEncode} {
+		selector, err := bylabel.NewSelector(name, &metav1.LabelSelector{MatchLabels: map[string]string{bylabel.RoleLabel: role}})
+		require.NoError(t, err)
+		profiles[name] = scheduling.NewSchedulerProfile().WithFilters(selector, capacity.(fwksched.Filter)).
+			WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	}
+	pod := func(role string, running int) fwksched.Endpoint {
+		return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID: k8stypes.NamespacedName{Name: role}, Labels: map[string]string{bylabel.RoleLabel: role},
+		}, &fwkdl.Metrics{RunningRequestsSize: running}, fwkdl.NewAttributes())
+	}
+	decodePod := pod(bylabel.RoleDecode, 0)
+	prefillPod := pod(bylabel.RolePrefill, 0)
+	backupPod := pod(bylabel.RolePrefillDecode, 0)
+	encodePod := pod(bylabel.RoleEncode, 0)
+	pd := disagg.NewDisaggProfileHandler(decode, prefill, "", &disagg.AlwaysDisaggPDDecider{}, nil).WithFallbackProfile(fallback)
+	epd := disagg.NewDisaggProfileHandler(decode, prefill, encode, &disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider()).WithFallbackProfile(fallback)
+	decodeOnly := disagg.NewDisaggProfileHandler(decode, prefill, "", nil, nil).WithFallbackProfile(fallback)
+	schedule := func(t *testing.T, ctx context.Context, handler *disagg.Handler, endpoints []fwksched.Endpoint, wantRuns []string, wantDecisions float64) (*fwksched.InferenceRequest, *fwksched.SchedulingResult, error) {
+		t.Helper()
+		var runs []string
+		observed := make(map[string]fwksched.SchedulerProfile, len(profiles))
+		for name, profile := range profiles {
+			observed[name] = profileFunc(func(ctx context.Context, req *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
+				runs = append(runs, name)
+				if name == prefill || name == fallback {
+					_, hasPeer := fwksched.ReadRequestAttribute[fwksched.Endpoint](req, disagg.PeerEndpointAttributeKey)
+					assert.Equal(t, name == prefill, hasPeer)
+				}
+				return profile.Run(ctx, req, endpoints)
+			})
+		}
+		req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "critical", Body: completionsBody("12345678901"), Headers: map[string]string{reqcommon.RequestIDHeaderKey: "test-request"}}
+		req.Body.TokenizedRequest.Prompts[0].MultiModalFeatures = []fwkrequest.MultiModalFeature{{Modality: reqcommon.ModalityImage, Hash: "image", Length: 1}}
+		counter := disagg.LlmdDisaggDecisionCount.WithLabelValues(handler.TypedName().Name, handler.TypedName().Type, req.TargetModel, disagg.DisaggPathFallback)
+		before := testutil.ToFloat64(counter)
+		scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, observed))
+		result, err := scheduler.Schedule(ctx, req, endpoints)
+		assert.Equal(t, wantRuns, runs)
+		assert.Equal(t, before+wantDecisions, testutil.ToFloat64(counter))
+		return req, result, err
+	}
+
+	for _, tc := range []struct {
+		name      string
+		handler   *disagg.Handler
+		endpoints []fwksched.Endpoint
+		runs      []string
+	}{
+		{"decode_unavailable", pd, []fwksched.Endpoint{prefillPod, backupPod}, []string{decode, fallback}},
+		{"required_prefill_unavailable", pd, []fwksched.Endpoint{decodePod, backupPod}, []string{decode, prefill, fallback}},
+		{"decode_at_capacity", pd, []fwksched.Endpoint{pod(bylabel.RoleDecode, 1), prefillPod, backupPod}, []string{decode, fallback}},
+		{"required_prefill_at_capacity", pd, []fwksched.Endpoint{decodePod, pod(bylabel.RolePrefill, 1), backupPod}, []string{decode, prefill, fallback}},
+		{"encode_succeeds_before_prefill_fails", epd, []fwksched.Endpoint{decodePod, backupPod, encodePod}, []string{decode, encode, prefill, fallback}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, got, err := schedule(t, t.Context(), tc.handler, tc.endpoints, tc.runs, 1)
+			require.NoError(t, err)
+			require.Equal(t, fallback, got.PrimaryProfileName)
+			require.Len(t, got.ProfileResults, 1)
+			require.Equal(t, backupPod.GetMetadata().ID, got.PrimaryEndpoint().GetMetadata().ID)
+			for _, header := range []string{routing.PrefillEndpointHeader, routing.PrefillDataParallelRankHeader, routing.EncoderEndpointsHeader} {
+				routing.SetRoutingHeader(req.Headers, header, "stale")
+			}
+			require.NoError(t, tc.handler.PreRequest(t.Context(), req, got))
+			assert.Equal(t, map[string]string{reqcommon.RequestIDHeaderKey: "test-request"}, req.Headers)
+		})
+	}
+
+	t.Run("prefill_declined", func(t *testing.T) {
+		_, got, err := schedule(t, t.Context(), decodeOnly, []fwksched.Endpoint{decodePod, backupPod}, []string{decode}, 0)
+		require.NoError(t, err)
+		assert.Equal(t, decode, got.PrimaryProfileName)
+		assert.NotContains(t, got.ProfileResults, prefill)
+	})
+	t.Run("encode_unavailable_retains_pd", func(t *testing.T) {
+		_, got, err := schedule(t, t.Context(), epd, []fwksched.Endpoint{decodePod, prefillPod, backupPod}, []string{decode, encode, prefill}, 0)
+		require.NoError(t, err)
+		assert.Equal(t, decode, got.PrimaryProfileName)
+		assert.Contains(t, got.ProfileResults, prefill)
+		assert.Nil(t, got.ProfileResults[encode])
+	})
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name      string
+		ctx       context.Context
+		handler   *disagg.Handler
+		endpoints []fwksched.Endpoint
+		runs      []string
+	}{
+		{"fallback_unavailable", t.Context(), pd, []fwksched.Endpoint{prefillPod}, []string{decode, fallback}},
+		{"fallback_at_capacity", t.Context(), pd, []fwksched.Endpoint{pod(bylabel.RolePrefillDecode, 1)}, []string{decode, fallback}},
+		{"request_cancelled", cancelled, pd, []fwksched.Endpoint{backupPod}, []string{decode}},
+		{"encode_succeeds_but_fallback_unavailable", t.Context(), epd, []fwksched.Endpoint{decodePod, encodePod}, []string{decode, encode, prefill, fallback}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, got, err := schedule(t, tc.ctx, tc.handler, tc.endpoints, tc.runs, 0)
+			require.Nil(t, got)
+			var rejection errcommon.Error
+			require.ErrorAs(t, err, &rejection)
+			assert.Equal(t, errcommon.ServiceUnavailable, rejection.Code)
+			assert.Equal(t, string(errcommon.RequestDroppedReasonNoEndpoints), rejection.Headers[errcommon.RequestDroppedReasonHeaderKey])
+		})
+	}
+}
+
+type profileFunc func(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) (*fwksched.ProfileRunResult, error)
+
+func (f profileFunc) Run(ctx context.Context, req *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
+	return f(ctx, req, endpoints)
 }
 
 func TestPDSchedule_PrefillFirst(t *testing.T) {

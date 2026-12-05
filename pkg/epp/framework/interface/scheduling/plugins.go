@@ -56,6 +56,12 @@ type ProfileHandler interface {
 		profileResults map[string]*ProfileRunResult) (*SchedulingResult, error)
 }
 
+// SchedulingProfileValidator validates a handler's configured profile references at load time.
+type SchedulingProfileValidator interface {
+	ProfileHandler
+	ValidateSchedulingProfiles(profiles map[string]SchedulerProfile) error
+}
+
 // Filter defines the interface for filtering a list of pods based on context.
 type Filter interface {
 	plugin.Plugin
