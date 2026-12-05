@@ -92,14 +92,15 @@ func (p *SGLangHTTPParser) Claims() fwkrh.Claims {
 	}
 }
 
-// sgLangGenerateWire is the subset of /generate fields this parser reads.
-type sgLangGenerateWire struct {
-	InputIDs       json.RawMessage `json:"input_ids"`
-	CacheSalt      json.RawMessage `json:"cache_salt"`
-	Text           json.RawMessage `json:"text"`
-	ExtraKey       json.RawMessage `json:"extra_key"`
-	SamplingParams json.RawMessage `json:"sampling_params"`
-	Stream         bool            `json:"stream"`
+// generateEnvelopeRawFields lists the /generate fields kept as zero-copy slices
+// of the request body so token arrays, prompts, and inline media are not copied
+// into decoded Go values in PayloadMap.
+var generateEnvelopeRawFields = []string{
+	"input_ids",
+	"text",
+	"image_data",
+	"video_data",
+	"audio_data",
 }
 
 type sgLangSamplingParams struct {
@@ -117,24 +118,29 @@ func (p *SGLangHTTPParser) ParseRequest(_ context.Context, body []byte, headers 
 }
 
 // parseGenerateRequest decodes a /generate body into an InferenceRequestBody.
-// input_ids or text are required. Multimodal inputs are not supported.
+// input_ids or text are required.
 func (p *SGLangHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResult, error) {
-	var wire sgLangGenerateWire
-	if err := json.Unmarshal(rawBody, &wire); err != nil {
+	// Keep the full body as a map so model or priority can be injected; when
+	// nothing is mutated, WirePayload forwards RawBody unchanged. Large token,
+	// text, and media fields stay as raw JSON slices of rawBody.
+	bodyMap, err := parserutil.UnmarshalEnvelope(rawBody, generateEnvelopeRawFields...)
+	if err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
-	hasInputIDs := hasJSONValue(wire.InputIDs)
-	hasText := hasJSONValue(wire.Text)
+	inputIDsRaw := rawJSONField(bodyMap, "input_ids")
+	textRaw := rawJSONField(bodyMap, "text")
+	hasInputIDs := hasJSONValue(inputIDsRaw)
+	hasText := hasJSONValue(textRaw)
 	if !hasInputIDs && !hasText {
 		return nil, errors.New("invalid generate request: input_ids or text must be provided")
 	}
 
-	cacheSalt, err := parseCacheSalt("cache_salt", wire.CacheSalt)
+	cacheSalt, err := parseCacheSalt("cache_salt", bodyMap["cache_salt"])
 	if err != nil {
 		return nil, fmt.Errorf("unsupported generate request: %w", err)
 	}
-	extraKey, err := parseCacheSalt("extra_key", wire.ExtraKey)
+	extraKey, err := parseCacheSalt("extra_key", bodyMap["extra_key"])
 	if err != nil {
 		return nil, fmt.Errorf("unsupported generate request: %w", err)
 	}
@@ -143,26 +149,23 @@ func (p *SGLangHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseRes
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
+	stream, err := parseStream(bodyMap["stream"])
+	if err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+
 	var tokenIDs []uint32
 	var text string
 	if hasInputIDs {
-		tokenIDs, err = parseInputIDs(wire.InputIDs)
+		tokenIDs, err = parseInputIDs(inputIDsRaw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
 		}
 	} else {
-		text, err = parseText(wire.Text)
+		text, err = parseText(textRaw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
 		}
-	}
-
-	// Keep the full body as a map so priority can be injected; when nothing is
-	// mutated, repackage still forwards the original bytes unchanged. input_ids
-	// stays raw because decoding it into []any allocates per token.
-	bodyMap, err := parserutil.UnmarshalMapWithRawField(rawBody, "input_ids")
-	if err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
 	body := &request.InferenceRequestBody{
@@ -172,13 +175,14 @@ func (p *SGLangHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseRes
 			CacheSalt: cacheSalt,
 		},
 		Payload:         request.PayloadMap(bodyMap),
-		MaxOutputTokens: maxOutputTokens(wire.SamplingParams),
-		Stream:          wire.Stream,
+		RawBody:         rawBody,
+		MaxOutputTokens: maxOutputTokens(rawJSONField(bodyMap, "sampling_params")),
+		Stream:          stream,
 	}
 	if model, ok := bodyMap["model"].(string); ok {
 		body.Model = model
 	}
-	return &fwkrh.ParseResult{Body: body, SkipResponseProcessing: false}, nil
+	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
 }
 
 // RewriteModelName writes the resolved model into the request payload map.
@@ -199,19 +203,36 @@ func (p *SGLangHTTPParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, pay
 	return parsers.RewritePriority(ctx, payload, priority)
 }
 
-func hasJSONValue(data json.RawMessage) bool {
-	return len(data) > 0 && strings.TrimSpace(string(data)) != "null"
+func rawJSONField(bodyMap map[string]any, key string) json.RawMessage {
+	raw, _ := bodyMap[key].(json.RawMessage)
+	return raw
 }
 
-func parseCacheSalt(field string, data json.RawMessage) (string, error) {
-	if !hasJSONValue(data) {
+func hasJSONValue(data json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(data)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseCacheSalt(field string, value any) (string, error) {
+	if value == nil {
 		return "", nil
 	}
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
+	s, ok := value.(string)
+	if !ok {
 		return "", fmt.Errorf("%s must be a string", field)
 	}
-	return value, nil
+	return s, nil
+}
+
+func parseStream(value any) (bool, error) {
+	if value == nil {
+		return false, nil
+	}
+	b, ok := value.(bool)
+	if !ok {
+		return false, errors.New("stream must be a boolean")
+	}
+	return b, nil
 }
 
 func parseText(data json.RawMessage) (string, error) {
@@ -277,13 +298,13 @@ func salvageMetaInfo(obj []byte) *request.Usage {
 	return meta.tokenUsage()
 }
 
-// ParseResponse extracts token usage from a /generate response.
+// ParseResponse extracts token usage and stream event counts from a /generate response.
 func (p *SGLangHTTPParser) ParseResponse(_ context.Context, body []byte, headers map[string]string, _ bool) (*fwkrh.ParsedResponse, error) {
 	if len(body) == 0 {
 		return nil, nil //nolint:nilnil
 	}
 	if isEventStream(headers) {
-		return &fwkrh.ParsedResponse{Usage: extractStreamingUsage(body)}, nil
+		return parseStreamingResponse(body), nil
 	}
 	usage, err := parseGenerateResponseUsage(body)
 	if err != nil {
@@ -335,22 +356,27 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
-// extractStreamingUsage reads usage from SGLang SSE data lines.
-func extractStreamingUsage(body []byte) *request.Usage {
+// parseStreamingResponse counts SSE data events and reads usage from terminal
+// SGLang /generate events.
+func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
+	parsed := &fwkrh.ParsedResponse{}
 	for line := range bytes.SplitSeq(body, []byte("\n")) {
-		data, ok := reqcommon.SSEDataPayload(bytes.TrimSpace(line))
+		data, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
 		if !ok || reqcommon.SSEIsDone(data) {
 			continue
 		}
+		parsed.StreamedEvents++
 		var resp sgLangResponse
 		if err := json.Unmarshal(data, &resp); err != nil {
 			continue
 		}
 		if hasJSONValue(resp.MetaInfo.FinishReason) {
-			return resp.MetaInfo.tokenUsage()
+			if usage := resp.MetaInfo.tokenUsage(); usage != nil {
+				parsed.Usage = usage
+			}
 		}
 	}
-	return nil
+	return parsed
 }
 
 func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
