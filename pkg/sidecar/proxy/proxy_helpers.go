@@ -502,6 +502,19 @@ func newUUID() string {
 	return uuid.New().String()
 }
 
+// requestIDFor returns the valid inbound x-request-id of r, so the sidecar and
+// the engines share the gateway's ID, or a new UUID.
+func requestIDFor(r *http.Request) (string, error) {
+	if id := r.Header.Get(reqcommon.RequestIDHeaderKey); reqcommon.IsValidRequestID(id) {
+		return id, nil
+	}
+	reqUUID, err := uuid.NewUUID()
+	if err != nil {
+		return "", err
+	}
+	return reqUUID.String(), nil
+}
+
 // isHTTPError returns true if the status code indicates an error (not in the 2xx range).
 func isHTTPError(statusCode int) bool {
 	return statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices

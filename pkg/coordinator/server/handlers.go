@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -40,13 +39,6 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
-
-// validRequestID bounds a client-supplied x-request-id to alphanumerics and
-// dashes, at most 128 characters. handleInference replaces a header that fails
-// the match with a generated UUID before it reaches error responses; the
-// request-logging middleware redacts it. This keeps attacker-controlled content
-// out of both surfaces.
-var validRequestID = regexp.MustCompile(`^[a-zA-Z0-9\-]{1,128}$`)
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	receivedAt := time.Now()
@@ -206,7 +198,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
+	requestIDReplaced := !reqcommon.IsValidRequestID(requestID)
 	if requestIDReplaced {
 		requestID = uuid.New().String()
 	}
