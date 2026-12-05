@@ -874,6 +874,31 @@ func TestSGLangHTTPParser_ParseRequest_Multimodal(t *testing.T) {
 				MMHashes: map[string][]string{"image": {"enc-1"}},
 			},
 		},
+		{
+			name: "all_empty_mm_hashes_return_nil_features",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","mm_hashes":[""]}`,
+			want: nil,
+		},
+		{
+			name: "flat_placeholder_count_mismatch_drops_placeholders_without_panicking",
+			body: `{"input_ids":[1,2,3,4],"image_data":["a.png","b.png"],"mm_routing_labels":["img-1","img-2"],"mm_placeholders":[{"offset":0,"length":2}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{"image": {"img-1", "img-2"}},
+			},
+		},
+		{
+			name: "map_placeholder_count_mismatch_and_unknown_modality_drop_mismatched_entries",
+			body: `{"input_ids":[1,2,3,4],"image_data":["a.png","b.png"],"video_data":"v.mp4","mm_routing_labels":["img-1","img-2","vid-1"],"mm_placeholders":{"image":[{"offset":0,"length":2}],"video":[{"offset":2,"length":2}],"other":[{"offset":0,"length":1}]}}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{
+					"image": {"img-1", "img-2"},
+					"video": {"vid-1"},
+				},
+				MMPlaceholders: map[string][]kvblock.PlaceholderRange{
+					"video": {{Offset: 2, Length: 2}},
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -890,7 +915,10 @@ func TestSGLangHTTPParser_ParseRequest_Multimodal(t *testing.T) {
 	}
 }
 
-func TestSGLangHTTPParser_EndToEndKVEventParity(t *testing.T) {
+// TestSGLangHTTPParser_KVEventParity checks that parsed sglanghttp features
+// match keys indexed from an SGLang BlockStored event at block size 16.
+// Full production request-side masking lives in preciseprefixcache tests.
+func TestSGLangHTTPParser_KVEventParity(t *testing.T) {
 	t.Parallel()
 
 	const (

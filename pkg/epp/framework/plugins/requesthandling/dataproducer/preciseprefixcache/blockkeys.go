@@ -144,6 +144,23 @@ func computeBlockKeysForTokens(ctx context.Context, idx kvCacheIndexer,
 	return keys, mm, err
 }
 
+// hasLabeledMMFeatures reports whether any prompt in request carries a labeled
+// multimodal span that MaskMMTokens could rewrite. When false, masked and
+// unmasked formats hash identically and can share one group.
+func hasLabeledMMFeatures(request *scheduling.InferenceRequest) bool {
+	if request == nil || request.Body == nil || request.Body.TokenizedRequest == nil {
+		return false
+	}
+	for _, p := range request.Body.TokenizedRequest.Prompts {
+		for _, f := range p.MultiModalFeatures {
+			if f.Hash != "" && f.Length > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // maskLabeledMMTokens replaces token positions inside labeled multimodal spans
 // with kvblock.CanonicalMMToken on a cloned slice, leaving the caller's tokens
 // unchanged. Engines that emit content-derived pad sentinels in KV events match

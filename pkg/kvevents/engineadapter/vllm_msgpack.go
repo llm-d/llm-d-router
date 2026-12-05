@@ -57,6 +57,7 @@ type eventWireSchema struct {
 	minimumStoredFields  int
 	minimumRemovedFields int
 	storedFields         []eventFieldDecoder
+	storedMapOnlyFields  []eventFieldDecoder
 	removedFields        []eventFieldDecoder
 	storedEvent          func(*typedEventFields) *kvevents.BlockStoredEvent
 	// skipUnknownTags drops events with an unknown tag instead of rejecting the batch.
@@ -325,8 +326,6 @@ type typedEventFields struct {
 	parentHash          uint64
 	tokens              []uint32
 	lookaheadToken      *uint32
-	widePadPositions    []int
-	lookaheadWide       bool
 	hasTokens           bool
 	blockSize           int
 	hasBlockSize        bool
@@ -426,14 +425,7 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 			}
 			deferred = nil
 		case !fields.hasTag:
-			knownField := false
-			for _, field := range typedFieldDecoders(eventTagBlockStored, schema) {
-				if field.name == name {
-					knownField = true
-					break
-				}
-			}
-			if !knownField {
+			if _, knownField := findTypedMapFieldDecoder(eventTagBlockStored, name, schema); !knownField {
 				err = skipValue(dec)
 				break
 			}
@@ -477,6 +469,22 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 	}
 }
 
+func findTypedMapFieldDecoder(tag, name string, schema *eventWireSchema) (eventFieldDecoder, bool) {
+	for _, field := range typedFieldDecoders(tag, schema) {
+		if field.name == name {
+			return field, true
+		}
+	}
+	if tag == eventTagBlockStored {
+		for _, field := range schema.storedMapOnlyFields {
+			if field.name == name {
+				return field, true
+			}
+		}
+	}
+	return eventFieldDecoder{}, false
+}
+
 func decodeTypedMapField(
 	dec *msgpack.Decoder,
 	name string,
@@ -484,10 +492,8 @@ func decodeTypedMapField(
 	fields *typedEventFields,
 	schema *eventWireSchema,
 ) error {
-	for _, field := range typedFieldDecoders(tag, schema) {
-		if field.name == name {
-			return field.decode(dec, fields)
-		}
+	if field, ok := findTypedMapFieldDecoder(tag, name, schema); ok {
+		return field.decode(dec, fields)
 	}
 	return skipValue(dec)
 }

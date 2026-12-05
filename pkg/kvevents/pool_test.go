@@ -1377,31 +1377,41 @@ func TestRealignExtraFeatures(t *testing.T) {
 }
 
 func TestDropOffsetsUnlessDense(t *testing.T) {
+	tupleShapes := []struct {
+		name        string
+		raw         [][]any
+		wantLengths []int
+	}{
+		{name: "vllm_two_tuple", raw: [][]any{{[]any{"img", int64(4)}}, nil}},
+		{name: "sglang_three_tuple", raw: [][]any{{[]any{"img", int64(4), int64(3)}}, nil}, wantLengths: []int{3}},
+	}
 	cases := []struct {
 		name      string
 		blockSize int
 		numTokens int
 		keep      bool
 	}{
-		{"one entry per page", 8, 16, true},
-		{"null page skipped", 8, 24, false},
-		{"undeclared block size", 0, 16, false},
+		{"one_entry_per_page", 8, 16, true},
+		{"null_page_skipped", 8, 24, false},
+		{"undeclared_block_size", 0, 16, false},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			features, err := kvblock.ParseRawExtraKeys([][]any{{[]any{"img", int64(4), int64(3)}}, nil}, "")
-			require.NoError(t, err)
-			ev := &BlockStoredEvent{BlockSize: tc.blockSize, Tokens: makeTokens(tc.numTokens)}
-			dropOffsetsUnlessDense(ev, features)
-			if tc.keep {
-				assert.Equal(t, []int{4}, features[0].MMOffsets)
-				assert.Equal(t, []int{3}, features[0].MMLengths)
-			} else {
-				assert.Nil(t, features[0].MMOffsets)
-				assert.Nil(t, features[0].MMLengths)
-			}
-			assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, features[0].MMHashes)
-		})
+	for _, shape := range tupleShapes {
+		for _, tc := range cases {
+			t.Run(shape.name+"_"+tc.name, func(t *testing.T) {
+				features, err := kvblock.ParseRawExtraKeys(shape.raw, "")
+				require.NoError(t, err)
+				ev := &BlockStoredEvent{BlockSize: tc.blockSize, Tokens: makeTokens(tc.numTokens)}
+				dropOffsetsUnlessDense(ev, features)
+				if tc.keep {
+					assert.Equal(t, []int{4}, features[0].MMOffsets)
+					assert.Equal(t, shape.wantLengths, features[0].MMLengths)
+				} else {
+					assert.Nil(t, features[0].MMOffsets)
+					assert.Nil(t, features[0].MMLengths)
+				}
+				assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, features[0].MMHashes)
+			})
+		}
 	}
 }
 
@@ -1471,6 +1481,37 @@ func TestPool_LearnsMaskMMTokensFormat(t *testing.T) {
 			assert.Equal(t, tc.expect, format)
 		})
 	}
+
+	t.Run("sub_canonical_non_gpu_tier_mapped_store", func(t *testing.T) {
+		// Seed the engine-to-request key mapping from another pod's GPU store,
+		// then deliver an unanchored CPU_PINNED store with ExtraKeys == nil on
+		// a new pod so anchoredStore enters addToMappedRequestKeys.
+		tokens := makeTokens(16)
+		hashes := []uint64{501, 502, 503, 504}
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes:  hashes,
+				Tokens:       tokens,
+				BlockSize:    4,
+				DeviceTier:   "GPU",
+				MaskMMTokens: true,
+			},
+		}}, "pod-sglang-gpu-seed", "test-model")
+
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes:  hashes,
+				Tokens:       tokens,
+				BlockSize:    4,
+				DeviceTier:   "CPU_PINNED",
+				MaskMMTokens: true,
+			},
+		}}, "pod-sglang-cpu-mapped", "test-model")
+
+		format, ok := pool.CacheFormats().Get("pod-sglang-cpu-mapped")
+		require.True(t, ok)
+		assert.Equal(t, kvblock.CacheFormat{BlockSize: 16, MaskMMTokens: true}, format)
+	})
 }
 
 // TestCanonicalWritePath_ExtraKeysOneToMany verifies that events with ExtraKeys
