@@ -17,15 +17,20 @@ limitations under the License.
 package sglangjson_test
 
 import (
+	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/testing/protocmp"
+	"google.golang.org/protobuf/types/dynamicpb"
 
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/jsonv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangjson"
 )
 
@@ -634,4 +639,425 @@ func TestMarshalGenerateResponse(t *testing.T) {
 			t.Fatalf("Marshal() = %s, want %s", got, want)
 		}
 	})
+}
+
+// TestUpstreamJSONContract ports the 19 JSON-contract cases from upstream
+// sgl-project/sglang rust/sglang-api-types/tests/json_contract.rs at the
+// pinned SGLANG_REF, documenting the intentional gRPC-bridge differences
+// (absent keys stay unset so worker preferred_sampling_params and
+// apply_absent_defaults apply, Go error quoting, and response-only FinishReason).
+func TestUpstreamJSONContract(t *testing.T) {
+	assertJSONEqual := func(t *testing.T, got, want string) {
+		t.Helper()
+		var gx, wx any
+		if err := json.Unmarshal([]byte(got), &gx); err != nil {
+			t.Fatalf("unmarshal got JSON %s: %v", got, err)
+		}
+		if err := json.Unmarshal([]byte(want), &wx); err != nil {
+			t.Fatalf("unmarshal want JSON %s: %v", want, err)
+		}
+		if diff := cmp.Diff(wx, gx); diff != "" {
+			t.Fatalf("JSON mismatch (-want +got):\n%s\ngot=%s\nwant=%s", diff, got, want)
+		}
+	}
+
+	t.Run("sampling_absent_keys_stay_unset_for_worker_defaults", func(t *testing.T) {
+		var sp sglangapiv1.SamplingParams
+		if err := sglangjson.Unmarshal([]byte(`{}`), &sp); err != nil {
+			t.Fatalf("Unmarshal() error = %v", err)
+		}
+		if diff := cmp.Diff(&sglangapiv1.SamplingParams{}, &sp, protocmp.Transform()); diff != "" {
+			t.Fatalf("absent keys must remain unset (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("sampling_null_resets_default", func(t *testing.T) {
+		var sp sglangapiv1.SamplingParams
+		if err := sglangjson.Unmarshal([]byte(`{"temperature": null, "top_k": null, "ignore_eos": null}`), &sp); err != nil {
+			t.Fatalf("Unmarshal() error = %v", err)
+		}
+		want := &sglangapiv1.SamplingParams{
+			Temperature: proto.Float64(1.0),
+			TopK:        proto.Int64(1 << 30),
+			IgnoreEos:   proto.Bool(false),
+		}
+		if diff := cmp.Diff(want, &sp, protocmp.Transform()); diff != "" {
+			t.Fatalf("null_resets_default mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("max_new_tokens_absent_null_and_explicit", func(t *testing.T) {
+		var absent, explicitNull, explicitVal sglangapiv1.SamplingParams
+		if err := sglangjson.Unmarshal([]byte(`{}`), &absent); err != nil {
+			t.Fatalf("absent error = %v", err)
+		}
+		if absent.MaxNewTokens != nil {
+			t.Fatalf("absent max_new_tokens = %v, want nil", *absent.MaxNewTokens)
+		}
+		if err := sglangjson.Unmarshal([]byte(`{"max_new_tokens": null}`), &explicitNull); err != nil {
+			t.Fatalf("null error = %v", err)
+		}
+		if explicitNull.MaxNewTokens != nil {
+			t.Fatalf("null max_new_tokens = %v, want nil", *explicitNull.MaxNewTokens)
+		}
+		if err := sglangjson.Unmarshal([]byte(`{"max_new_tokens": 7}`), &explicitVal); err != nil {
+			t.Fatalf("explicit error = %v", err)
+		}
+		if explicitVal.GetMaxNewTokens() != 7 {
+			t.Fatalf("explicit max_new_tokens = %d, want 7", explicitVal.GetMaxNewTokens())
+		}
+	})
+
+	t.Run("sampling_denies_unknown_keys", func(t *testing.T) {
+		var sp sglangapiv1.SamplingParams
+		err := sglangjson.Unmarshal([]byte(`{"unknown_param": 0.5}`), &sp)
+		if err == nil || !strings.Contains(err.Error(), `unknown field "unknown_param"`) {
+			t.Fatalf("SamplingParams error = %v, want unknown field", err)
+		}
+		var spOrList sglangapiv1.SamplingParamsOrList
+		err = sglangjson.Unmarshal([]byte(`{"unknown_param": 1}`), &spOrList)
+		if err == nil || !strings.Contains(err.Error(), `unknown field "unknown_param"`) {
+			t.Fatalf("SamplingParamsOrList error = %v, want unknown field", err)
+		}
+	})
+
+	t.Run("generate_request_ignores_unknown_keys", func(t *testing.T) {
+		var req sglangapiv1.GenerateRequest
+		if err := sglangjson.Unmarshal([]byte(`{"text": "hi", "priority": 3, "conversation_id": "ignored"}`), &req); err != nil {
+			t.Fatalf("Unmarshal() error = %v", err)
+		}
+		if req.GetText().GetOne() != "hi" || req.GetPriority() != 3 {
+			t.Fatalf("got text=%q priority=%d, want hi and 3", req.GetText().GetOne(), req.GetPriority())
+		}
+	})
+
+	roundTripCases := []struct {
+		name  string
+		msg   func() proto.Message
+		in    string
+		exact string // empty means semantic JSON equality with in
+	}{
+		{"one_or_many_one", func() proto.Message { return &sglangapiv1.StringOrList{} }, `"a"`, `"a"`},
+		{"one_or_many_many", func() proto.Message { return &sglangapiv1.StringOrList{} }, `["a", "b"]`, `["a","b"]`},
+		{"token_ids_or_list_one", func() proto.Message { return &sglangapiv1.TokenIdsOrList{} }, `[1, 2]`, `[1,2]`},
+		{"token_ids_or_list_many", func() proto.Message { return &sglangapiv1.TokenIdsOrList{} }, `[[1], [2, 3]]`, `[[1],[2,3]]`},
+		{"token_ids_or_list_empty", func() proto.Message { return &sglangapiv1.TokenIdsOrList{} }, `[]`, `[]`},
+		{"optional_carriers_element_nulls", func() proto.Message { return &sglangapiv1.OptionalStringOrList{} }, `[null, "h"]`, `[null,"h"]`},
+		{"optional_carriers_scalar", func() proto.Message { return &sglangapiv1.OptionalInt64OrList{} }, `17000`, `17000`},
+		{"finish_reason_stop_str", func() proto.Message { return &sglangapiv1.FinishReason{} }, `{"type":"stop","matched":"</s>"}`, ""},
+		{"finish_reason_stop_int", func() proto.Message { return &sglangapiv1.FinishReason{} }, `{"type":"stop","matched":7}`, ""},
+		{"finish_reason_stop_list", func() proto.Message { return &sglangapiv1.FinishReason{} }, `{"type":"stop","matched":[1,2]}`, ""},
+		{"finish_reason_length", func() proto.Message { return &sglangapiv1.FinishReason{} }, `{"type":"length","length":2,"ignored_stop":null}`, ""},
+		{"unknown_finish_reason_passthrough", func() proto.Message { return &sglangapiv1.FinishReason{} }, `{"type":"paused","step":3}`, ""},
+		{"logprob_tuple_with_text", func() proto.Message { return &sglangapiv1.LogprobEntry{} }, `[-0.5, 9, "x"]`, `[-0.5,9,"x"]`},
+		{"logprob_tuple_first_prefill", func() proto.Message { return &sglangapiv1.LogprobEntry{} }, `[null, 10, null]`, `[null,10,null]`},
+		{"media_input_string", func() proto.Message { return &sglangapiv1.MediaInput{} }, `"u"`, `"u"`},
+		{"media_input_object", func() proto.Message { return &sglangapiv1.MediaInput{} }, `{"url": "u", "detail": "high"}`, ""},
+		{"media_input_flat", func() proto.Message { return &sglangapiv1.MediaInput{} }, `["a", null, {"url": "b"}]`, `["a",null,{"url":"b"}]`},
+		{"media_input_empty_flat", func() proto.Message { return &sglangapiv1.MediaInput{} }, `[]`, `[]`},
+		{"media_input_nested", func() proto.Message { return &sglangapiv1.MediaInput{} }, `[["a", null], null, []]`, `[["a",null],null,[]]`},
+		{"media_ref_typed", func() proto.Message { return &sglangapiv1.MediaRef{} }, `{"url": "u", "max_dynamic_patch": 6, "fps": 2.5}`, ""},
+		{"string_list_or_list_one", func() proto.Message { return &sglangapiv1.StringListOrList{} }, `["a", "b"]`, `["a","b"]`},
+		{"string_list_or_list_many", func() proto.Message { return &sglangapiv1.StringListOrList{} }, `[["a"], ["b", "c"]]`, `[["a"],["b","c"]]`},
+		{"string_list_or_list_empty", func() proto.Message { return &sglangapiv1.StringListOrList{} }, `[]`, `[]`},
+	}
+	for _, tc := range roundTripCases {
+		t.Run("roundtrip_"+tc.name, func(t *testing.T) {
+			m := tc.msg()
+			if err := sglangjson.Unmarshal([]byte(tc.in), m); err != nil {
+				t.Fatalf("Unmarshal(%s) error = %v", tc.in, err)
+			}
+			got, err := sglangjson.Marshal(m)
+			if err != nil {
+				t.Fatalf("Marshal() error = %v", err)
+			}
+			if tc.exact != "" {
+				if string(got) != tc.exact {
+					t.Fatalf("Marshal() = %s, want %s", got, tc.exact)
+				}
+			} else {
+				assertJSONEqual(t, string(got), tc.in)
+			}
+		})
+	}
+
+	t.Run("finish_abort_emits_null_keys", func(t *testing.T) {
+		var fr sglangapiv1.FinishReason
+		if err := sglangjson.Unmarshal([]byte(`{"type":"abort","message":"m"}`), &fr); err != nil {
+			t.Fatalf("Unmarshal() error = %v", err)
+		}
+		got, err := sglangjson.Marshal(&fr)
+		if err != nil {
+			t.Fatalf("Marshal() error = %v", err)
+		}
+		want := `{"type":"abort","message":"m","status_code":null,"err_type":null}`
+		if string(got) != want {
+			t.Fatalf("Marshal() = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("generate_response_matches_frame_value_shape", func(t *testing.T) {
+		frame := &sglangapiv1.GenerateResponse{
+			Text:      "ok",
+			OutputIds: &sglangapiv1.TokenIds{Ids: []int64{7, 8}},
+			MetaInfo: &sglangapiv1.GenerateMetaInfo{
+				Id:               "client-rid",
+				PromptTokens:     5,
+				CompletionTokens: 2,
+				CachedTokens:     3,
+				CachedTokensDetails: &sglangapiv1.CachedTokensDetails{
+					Device: 3,
+				},
+			},
+		}
+		got, err := sglangjson.Marshal(frame)
+		if err != nil {
+			t.Fatalf("Marshal() error = %v", err)
+		}
+		want := `{"text":"ok","meta_info":{"id":"client-rid","prompt_tokens":5,"completion_tokens":2,"finish_reason":null,"cached_tokens":3,"reasoning_tokens":0,"cached_tokens_details":{"device":3,"host":0},"dp_rank":null},"output_ids":[7,8]}`
+		if string(got) != want {
+			t.Fatalf("Marshal() = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("generate_request_mm_hashes_and_image_data", func(t *testing.T) {
+		var req sglangapiv1.GenerateRequest
+		if err := sglangjson.Unmarshal([]byte(`{"mm_hashes": ["a1b2", "0xff"], "image_data": "u"}`), &req); err != nil {
+			t.Fatalf("Unmarshal() error = %v", err)
+		}
+		if diff := cmp.Diff([]string{"a1b2", "0xff"}, req.GetMmHashes().GetOne().GetItems()); diff != "" {
+			t.Fatalf("mm_hashes mismatch (-want +got):\n%s", diff)
+		}
+		if req.GetImageData().GetItem().GetSource() != "u" {
+			t.Fatalf("image_data = %q, want %q", req.GetImageData().GetItem().GetSource(), "u")
+		}
+	})
+
+	t.Run("custom_params_raw_json_passthrough", func(t *testing.T) {
+		var sp sglangapiv1.SamplingParams
+		if err := sglangjson.Unmarshal([]byte(`{"custom_params": {"k": 3}}`), &sp); err != nil {
+			t.Fatalf("Unmarshal() error = %v", err)
+		}
+		assertJSONEqual(t, sp.GetCustomParams(), `{"k":3}`)
+	})
+
+	rejectCases := []struct {
+		name string
+		msg  func() proto.Message
+		in   string
+	}{
+		{"token_ids_mixed_nested", func() proto.Message { return &sglangapiv1.TokenIdsOrList{} }, `[1, [2]]`},
+		{"token_ids_mixed_string", func() proto.Message { return &sglangapiv1.TokenIdsOrList{} }, `[1, "2"]`},
+		{"token_ids_mixed_float", func() proto.Message { return &sglangapiv1.TokenIdsOrList{} }, `[1, 2.5]`},
+		{"token_ids_mixed_outer_scalar", func() proto.Message { return &sglangapiv1.TokenIdsOrList{} }, `[[1], 2]`},
+		{"media_ref_unknown_hint", func() proto.Message { return &sglangapiv1.MediaInput{} }, `{"url": "u", "unknown_hint": 6}`},
+		{"media_input_processor_output_dict", func() proto.Message { return &sglangapiv1.MediaInput{} }, `[{"format": "processor_output"}]`},
+		{"media_input_mixed_flat_nested", func() proto.Message { return &sglangapiv1.MediaInput{} }, `["a", ["b"]]`},
+	}
+	for _, tc := range rejectCases {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			if err := sglangjson.Unmarshal([]byte(tc.in), tc.msg()); err == nil {
+				t.Fatalf("Unmarshal(%s) succeeded, want error", tc.in)
+			}
+		})
+	}
+}
+
+// TestSchemaDescriptorCoverage walks every message reachable from the
+// coordinator's Generate request, response, and stream-error types so an
+// SGLANG_REF update that adds an unhandled field kind, map key kind, or
+// oneof/message shape fails in CI rather than at request time.
+func TestSchemaDescriptorCoverage(t *testing.T) {
+	supportedScalar := func(k protoreflect.Kind) bool {
+		switch k {
+		case protoreflect.BoolKind,
+			protoreflect.StringKind,
+			protoreflect.Int32Kind, protoreflect.Int64Kind,
+			protoreflect.Sint32Kind, protoreflect.Sint64Kind,
+			protoreflect.Sfixed32Kind, protoreflect.Sfixed64Kind,
+			protoreflect.Uint32Kind, protoreflect.Uint64Kind,
+			protoreflect.Fixed32Kind, protoreflect.Fixed64Kind,
+			protoreflect.FloatKind, protoreflect.DoubleKind:
+			return true
+		default:
+			return false
+		}
+	}
+
+	var walk func(md protoreflect.MessageDescriptor, seen map[protoreflect.FullName]bool)
+	walk = func(md protoreflect.MessageDescriptor, seen map[protoreflect.FullName]bool) {
+		if seen[md.FullName()] {
+			return
+		}
+		seen[md.FullName()] = true
+
+		if opts := md.Options(); opts != nil && proto.HasExtension(opts, jsonv1.E_MessageJson) {
+			mj, _ := proto.GetExtension(opts, jsonv1.E_MessageJson).(*jsonv1.MessageJson)
+			if mj != nil {
+				switch mj.GetShape() {
+				case jsonv1.MessageShape_MESSAGE_SHAPE_OBJECT, jsonv1.MessageShape_MESSAGE_SHAPE_TUPLE:
+				case jsonv1.MessageShape_MESSAGE_SHAPE_BARE_LIST:
+					if md.Fields().Len() != 1 || !md.Fields().Get(0).IsList() {
+						t.Errorf("%s: BARE_LIST must have a single repeated field", md.FullName())
+					}
+				case jsonv1.MessageShape_MESSAGE_SHAPE_TRANSPARENT:
+					if md.Fields().Len() != 1 {
+						t.Errorf("%s: TRANSPARENT must have a single field", md.FullName())
+					}
+				default:
+					t.Errorf("%s: unsupported MessageShape %v", md.FullName(), mj.GetShape())
+				}
+			}
+		}
+
+		var shapedOneof protoreflect.OneofDescriptor
+		shapedCount := 0
+		for i := range md.Oneofs().Len() {
+			od := md.Oneofs().Get(i)
+			if od.IsSynthetic() {
+				continue
+			}
+			opts := od.Options()
+			if opts == nil || !proto.HasExtension(opts, jsonv1.E_OneofJson) {
+				continue
+			}
+			oj, _ := proto.GetExtension(opts, jsonv1.E_OneofJson).(*jsonv1.OneofJson)
+			if oj == nil || oj.GetShape() == jsonv1.OneofShape_ONEOF_SHAPE_UNSPECIFIED {
+				continue
+			}
+			shapedCount++
+			shapedOneof = od
+			switch oj.GetShape() {
+			case jsonv1.OneofShape_ONEOF_SHAPE_ONE_OR_MANY:
+				if od.Fields().ByName("one") == nil || od.Fields().ByName("many") == nil {
+					t.Errorf("%s.%s: ONE_OR_MANY must declare one and many fields", md.FullName(), od.Name())
+				}
+			case jsonv1.OneofShape_ONEOF_SHAPE_TAGGED:
+				if oj.GetTag() == "" {
+					t.Errorf("%s.%s: TAGGED oneof must declare tag", md.FullName(), od.Name())
+				}
+			case jsonv1.OneofShape_ONEOF_SHAPE_UNTAGGED:
+			default:
+				t.Errorf("%s.%s: unsupported OneofShape %v", md.FullName(), od.Name(), oj.GetShape())
+			}
+		}
+		if shapedCount > 1 {
+			t.Errorf("%s: multiple shaped oneofs (%d) are not supported", md.FullName(), shapedCount)
+		}
+		if shapedOneof != nil {
+			for i := range md.Fields().Len() {
+				fd := md.Fields().Get(i)
+				if fd.ContainingOneof() != shapedOneof {
+					t.Errorf("%s.%s: sibling field alongside shaped oneof %s is not supported", md.FullName(), fd.Name(), shapedOneof.Name())
+				}
+			}
+		}
+
+		for i := range md.Fields().Len() {
+			fd := md.Fields().Get(i)
+			if fd.IsMap() {
+				if fd.MapKey().Kind() != protoreflect.StringKind {
+					t.Errorf("%s.%s: non-string map key kind %v is not supported", md.FullName(), fd.Name(), fd.MapKey().Kind())
+				}
+				mv := fd.MapValue()
+				if mv.Kind() == protoreflect.MessageKind {
+					walk(mv.Message(), seen)
+				} else if !supportedScalar(mv.Kind()) {
+					t.Errorf("%s.%s: unsupported map value kind %v", md.FullName(), fd.Name(), mv.Kind())
+				}
+				continue
+			}
+			if fd.Kind() == protoreflect.MessageKind {
+				walk(fd.Message(), seen)
+			} else if !supportedScalar(fd.Kind()) {
+				t.Errorf("%s.%s: unsupported field kind %v", md.FullName(), fd.Name(), fd.Kind())
+			}
+		}
+	}
+
+	seen := make(map[protoreflect.FullName]bool)
+	for _, root := range []proto.Message{
+		&sglangapiv1.GenerateRequest{},
+		&sglangapiv1.GenerateResponse{},
+		&sglangapiv1.GenerateStreamError{},
+	} {
+		walk(root.ProtoReflect().Descriptor(), seen)
+	}
+	if len(seen) == 0 {
+		t.Fatal("descriptor walk visited no messages")
+	}
+}
+
+func TestUnmarshalInt64BoundariesAndFallback(t *testing.T) {
+	t.Run("int64_boundaries_and_negative_zero", func(t *testing.T) {
+		raw := `{"input_ids": [-9223372036854775808, -0, 0, 9223372036854775807]}`
+		var req sglangapiv1.GenerateRequest
+		if err := sglangjson.Unmarshal([]byte(raw), &req); err != nil {
+			t.Fatalf("Unmarshal() error = %v", err)
+		}
+		want := []int64{math.MinInt64, 0, 0, math.MaxInt64}
+		if diff := cmp.Diff(want, req.GetInputIds().GetOne().GetIds()); diff != "" {
+			t.Fatalf("ids mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("int64_overflow_and_nested_error_paths", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			raw     string
+			wantSub string
+		}{
+			{"max_plus_one", `{"input_ids": [9223372036854775808]}`, "input_ids[0]: expected 64-bit integer"},
+			{"min_minus_one", `{"input_ids": [-9223372036854775809]}`, "input_ids[0]: expected 64-bit integer"},
+			{"float_in_ids", `{"input_ids": [1, 16.0]}`, "input_ids[1]: expected 64-bit integer"},
+			{"exponent_in_ids", `{"input_ids": [1, 1e2]}`, "input_ids[1]: expected 64-bit integer"},
+			{"nested_batch_path", `{"input_ids": [[1], [2, "x"]]}`, "input_ids[1][1]: expected integer"},
+			{"nested_message_path", `{"text": "hi", "image_data": [{"url": 123}]}`, "image_data[0].url: expected string"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var req sglangapiv1.GenerateRequest
+				err := sglangjson.Unmarshal([]byte(tc.raw), &req)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("Unmarshal(%s) error = %v, want substring %q", tc.raw, err, tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("dynamicpb_fallback_for_repeated_int64", func(t *testing.T) {
+		dyn := dynamicpb.NewMessage((&sglangapiv1.TokenIds{}).ProtoReflect().Descriptor())
+		if err := sglangjson.Unmarshal([]byte(`[10, -20, 30]`), dyn); err != nil {
+			t.Fatalf("Unmarshal(dynamicpb) error = %v", err)
+		}
+		got, err := sglangjson.Marshal(dyn)
+		if err != nil {
+			t.Fatalf("Marshal(dynamicpb) error = %v", err)
+		}
+		if string(got) != `[10,-20,30]` {
+			t.Fatalf("Marshal(dynamicpb) = %s, want [10,-20,30]", got)
+		}
+	})
+}
+
+func BenchmarkUnmarshalInputIDs32k(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`{"input_ids":[`)
+	for i := range 32000 {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(strconv.Itoa(1000 + i%50000))
+	}
+	sb.WriteString(`],"sampling_params":{"max_new_tokens":64,"temperature":0.7},"stream":true}`)
+	data := []byte(sb.String())
+
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		var req sglangapiv1.GenerateRequest
+		if err := sglangjson.Unmarshal(data, &req); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

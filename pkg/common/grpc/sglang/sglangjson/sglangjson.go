@@ -31,11 +31,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
@@ -94,6 +96,13 @@ func AppendMarshal(dst []byte, msg proto.Message) ([]byte, error) {
 	return appendMessage(dst, msg.ProtoReflect(), 0)
 }
 
+type int64SliceBinding struct {
+	structType reflect.Type
+	fieldIdx   int // -1 when the concrete Go struct has no matching []int64 field
+}
+
+var int64SliceType = reflect.TypeFor[[]int64]()
+
 type fieldMeta struct {
 	fd                 protoreflect.FieldDescriptor
 	name               string
@@ -105,6 +114,7 @@ type fieldMeta struct {
 	emitNullWhenAbsent bool
 	rawJSON            bool
 	intKeyMap          bool
+	int64Slice         atomic.Pointer[int64SliceBinding]
 }
 
 type oneofMeta struct {
@@ -448,6 +458,11 @@ func (o UnmarshalOptions) unmarshalList(s *jsonScanner, msg protoreflect.Message
 		return fieldErr(path, "expected JSON array")
 	}
 	fd := fm.fd
+	if isInt64Kind(fd.Kind()) {
+		if dst := int64SlicePtr(msg, fm); dst != nil {
+			return unmarshalInt64Slice(s, dst, path)
+		}
+	}
 	msg.Clear(fd)
 	list := msg.Mutable(fd).List()
 	s.skipWS()
@@ -455,10 +470,9 @@ func (o UnmarshalOptions) unmarshalList(s *jsonScanner, msg protoreflect.Message
 		return nil
 	}
 	for i := 0; ; i++ {
-		elemPath := fmt.Sprintf("%s[%d]", path, i)
-		elemVal, err := o.unmarshalListElement(s, list, fm, elemPath, depth+1)
+		elemVal, err := o.unmarshalListElement(s, list, fm, depth+1)
 		if err != nil {
-			return err
+			return wrapIndexErr(path, i, err)
 		}
 		list.Append(elemVal)
 		s.skipWS()
@@ -472,15 +486,95 @@ func (o UnmarshalOptions) unmarshalList(s *jsonScanner, msg protoreflect.Message
 	}
 }
 
-func (o UnmarshalOptions) unmarshalListElement(s *jsonScanner, list protoreflect.List, fm *fieldMeta, path string, depth int) (protoreflect.Value, error) {
+func (o UnmarshalOptions) unmarshalListElement(s *jsonScanner, list protoreflect.List, fm *fieldMeta, depth int) (protoreflect.Value, error) {
 	if fm.fd.Kind() == protoreflect.MessageKind {
 		elem := list.NewElement()
-		if err := o.unmarshalMessage(s, elem.Message(), path, false, depth); err != nil {
+		if err := o.unmarshalMessage(s, elem.Message(), "", false, depth); err != nil {
 			return protoreflect.Value{}, err
 		}
 		return elem, nil
 	}
-	return unmarshalScalarValue(s, fm.fd.Kind(), fm.rawJSON, path, depth)
+	return unmarshalScalarValue(s, fm.fd.Kind(), fm.rawJSON, "", depth)
+}
+
+func isInt64Kind(k protoreflect.Kind) bool {
+	return k == protoreflect.Int64Kind || k == protoreflect.Sint64Kind || k == protoreflect.Sfixed64Kind
+}
+
+// int64SlicePtr resolves the concrete []int64 field on a generated protobuf
+// struct once per fieldMeta so hot token lists (such as input_ids) bypass
+// protoreflect.List.Append's per-element reflect.Append allocations without
+// coupling this package to concrete apiv1 types.
+func int64SlicePtr(msg protoreflect.Message, fm *fieldMeta) *[]int64 {
+	rv := reflect.ValueOf(msg.Interface())
+	if rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
+		return nil
+	}
+	elem := rv.Elem()
+	structType := elem.Type()
+	b := fm.int64Slice.Load()
+	if b == nil {
+		idx := findInt64SliceField(structType, fm.fd.Number())
+		b = &int64SliceBinding{structType: structType, fieldIdx: idx}
+		fm.int64Slice.CompareAndSwap(nil, b)
+	}
+	if b.structType != structType || b.fieldIdx < 0 {
+		return nil
+	}
+	ptr, _ := elem.Field(b.fieldIdx).Addr().Interface().(*[]int64)
+	return ptr
+}
+
+func findInt64SliceField(t reflect.Type, num protoreflect.FieldNumber) int {
+	wantNum := strconv.FormatInt(int64(num), 10)
+	for i := range t.NumField() {
+		sf := t.Field(i)
+		if !sf.IsExported() || sf.Type != int64SliceType {
+			continue
+		}
+		tag := sf.Tag.Get("protobuf")
+		if tag == "" {
+			continue
+		}
+		_, rest, ok := strings.Cut(tag, ",")
+		if !ok {
+			continue
+		}
+		numPart, _, _ := strings.Cut(rest, ",")
+		if numPart == wantNum {
+			return i
+		}
+	}
+	return -1
+}
+
+func unmarshalInt64Slice(s *jsonScanner, dst *[]int64, path string) error {
+	*dst = nil
+	s.skipWS()
+	if s.consumeByte(']') {
+		return nil
+	}
+	var ids []int64
+	for i := 0; ; i++ {
+		raw, err := s.readNumberToken()
+		if err != nil {
+			return wrapIndexErr(path, i, errors.New("expected integer"))
+		}
+		v, ok := parseInt64Bytes(raw)
+		if !ok {
+			return wrapIndexErr(path, i, errors.New("expected 64-bit integer"))
+		}
+		ids = append(ids, v)
+		s.skipWS()
+		if s.consumeByte(']') {
+			*dst = ids
+			return nil
+		}
+		if !s.consumeByte(',') {
+			return fieldErr(path, "expected ',' or ']'")
+		}
+		s.skipWS()
+	}
 }
 
 func (o UnmarshalOptions) unmarshalMap(s *jsonScanner, msg protoreflect.Message, fm *fieldMeta, path string, depth int) error {
@@ -563,8 +657,8 @@ func (o UnmarshalOptions) unmarshalTuple(s *jsonScanner, msg protoreflect.Messag
 			}
 			s.skipWS()
 		}
-		if err := o.unmarshalField(s, msg, fm, fmt.Sprintf("%s[%d]", path, i), depth+1); err != nil {
-			return err
+		if err := o.unmarshalField(s, msg, fm, "", depth+1); err != nil {
+			return wrapIndexErr(path, i, err)
 		}
 	}
 	s.skipWS()
@@ -827,8 +921,8 @@ func unmarshalScalarValue(s *jsonScanner, kind protoreflect.Kind, rawJSON bool, 
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected integer")
 		}
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
+		v, ok := parseInt64Bytes(raw)
+		if !ok {
 			return protoreflect.Value{}, fieldErr(path, "expected 64-bit integer")
 		}
 		return protoreflect.ValueOfInt64(v), nil
@@ -837,7 +931,7 @@ func unmarshalScalarValue(s *jsonScanner, kind protoreflect.Kind, rawJSON bool, 
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected integer")
 		}
-		v, err := strconv.ParseInt(raw, 10, 32)
+		v, err := strconv.ParseInt(string(raw), 10, 32)
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected 32-bit integer")
 		}
@@ -847,7 +941,7 @@ func unmarshalScalarValue(s *jsonScanner, kind protoreflect.Kind, rawJSON bool, 
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected non-negative integer")
 		}
-		v, err := strconv.ParseUint(raw, 10, 64)
+		v, err := strconv.ParseUint(string(raw), 10, 64)
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected 64-bit unsigned integer")
 		}
@@ -857,7 +951,7 @@ func unmarshalScalarValue(s *jsonScanner, kind protoreflect.Kind, rawJSON bool, 
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected non-negative integer")
 		}
-		v, err := strconv.ParseUint(raw, 10, 32)
+		v, err := strconv.ParseUint(string(raw), 10, 32)
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected 32-bit unsigned integer")
 		}
@@ -867,7 +961,7 @@ func unmarshalScalarValue(s *jsonScanner, kind protoreflect.Kind, rawJSON bool, 
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected number")
 		}
-		v, err := strconv.ParseFloat(raw, 64)
+		v, err := strconv.ParseFloat(string(raw), 64)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return protoreflect.Value{}, fieldErr(path, "expected finite number")
 		}
@@ -877,7 +971,7 @@ func unmarshalScalarValue(s *jsonScanner, kind protoreflect.Kind, rawJSON bool, 
 		if err != nil {
 			return protoreflect.Value{}, fieldErr(path, "expected number")
 		}
-		v, err := strconv.ParseFloat(raw, 32)
+		v, err := strconv.ParseFloat(string(raw), 32)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return protoreflect.Value{}, fieldErr(path, "expected finite number")
 		}
@@ -1323,25 +1417,68 @@ func (s *jsonScanner) readString() (string, error) {
 	return "", errors.New("unterminated string")
 }
 
-func (s *jsonScanner) readNumberToken() (string, error) {
+func (s *jsonScanner) readNumberToken() ([]byte, error) {
 	s.skipWS()
 	if s.pos >= len(s.data) {
-		return "", errors.New("expected number")
+		return nil, errors.New("expected number")
 	}
 	c := s.data[s.pos]
 	if c != '-' && (c < '0' || c > '9') {
-		return "", errors.New("expected number")
+		return nil, errors.New("expected number")
 	}
 	start := s.pos
 	for s.pos < len(s.data) {
 		switch s.data[s.pos] {
 		case ' ', '\t', '\r', '\n', ',', '}', ']':
-			return string(s.data[start:s.pos]), nil
+			return s.data[start:s.pos], nil
 		default:
 			s.pos++
 		}
 	}
-	return string(s.data[start:s.pos]), nil
+	return s.data[start:s.pos], nil
+}
+
+// parseInt64Bytes parses a base-10 signed 64-bit integer from raw JSON bytes
+// without allocating a string. Floats, exponents, and overflows return false.
+func parseInt64Bytes(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+		if len(b) == 1 {
+			return 0, false
+		}
+	}
+	var acc uint64
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if acc > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		acc = acc*10 + d
+	}
+	if neg {
+		const minInt64Abs = uint64(1) << 63
+		if acc > minInt64Abs {
+			return 0, false
+		}
+		if acc == minInt64Abs {
+			return math.MinInt64, true
+		}
+		return -int64(acc), true //#nosec G115 -- guarded by acc < 1<<63 above
+	}
+	if acc > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(acc), true //#nosec G115 -- guarded by acc <= math.MaxInt64 above
 }
 
 func (s *jsonScanner) skipValue(depth int) error {
@@ -1528,9 +1665,34 @@ func joinPath(parent, child string) string {
 	return parent + "." + child
 }
 
-func fieldErr(path, msg string) error {
-	if path == "" {
-		return errors.New(msg)
+type fieldError struct {
+	path string
+	msg  string
+}
+
+func (e *fieldError) Error() string {
+	if e.path == "" {
+		return e.msg
 	}
-	return fmt.Errorf("%s: %s", path, msg)
+	return e.path + ": " + e.msg
+}
+
+func fieldErr(path, msg string) error {
+	return &fieldError{path: path, msg: msg}
+}
+
+func wrapIndexErr(parent string, i int, err error) error {
+	idx := fmt.Sprintf("%s[%d]", parent, i)
+	var fe *fieldError
+	if errors.As(err, &fe) {
+		switch {
+		case fe.path == "":
+			return &fieldError{path: idx, msg: fe.msg}
+		case fe.path[0] == '[':
+			return &fieldError{path: idx + fe.path, msg: fe.msg}
+		default:
+			return &fieldError{path: idx + "." + fe.path, msg: fe.msg}
+		}
+	}
+	return &fieldError{path: idx, msg: err.Error()}
 }

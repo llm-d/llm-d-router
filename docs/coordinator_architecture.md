@@ -984,6 +984,14 @@ client-supplied bootstrap and transfer fields. It translates `GenerateStreamItem
 to unary JSON or SSE responses and maps gRPC statuses and `GenerateStreamError` frames to
 HTTP status codes.
 
+The `sglang.api.v1.SamplingParams` protobuf cannot separate an absent `max_new_tokens`
+from an explicit JSON `null`. When a request sends `"max_new_tokens": null`, the
+coordinator leaves the protobuf field unset. On `sglang-server`, an unset `max_new_tokens`
+takes the worker's `--preferred-sampling-params` value or defaults to `128` tokens. When
+callers omit `max_tokens`, start workers with `--preferred-sampling-params`.
+[sgl-project/sglang#44123](https://github.com/sgl-project/sglang/pull/44123) proposes an
+unbounded option on the schema.
+
 The coordinator still requires a `render` step when `worker_format` is `tokens`, because
 OpenAI text routes continue to call HTTP workers. Native gRPC routes always call upstream
 gRPC methods regardless of `worker_protocol`.
