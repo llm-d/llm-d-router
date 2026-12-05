@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -51,6 +52,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/slodeadline"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -61,6 +63,47 @@ import (
 // ============================================================================
 // Saturation Data Path Tests (producer + detector contracts)
 // ============================================================================
+
+func TestUtilizationGatesDispatchUntilPlacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := datalayer.NewMetrics()
+		m.UpdateTime = time.Now()
+		ep := datalayer.NewEndpoint(&datalayer.EndpointMetadata{}, m)
+		h := newHarness(t, harnessOpts{
+			detector: utilization.NewDetector("util", utilization.Config{
+				QueueDepthThreshold: 1, KVCacheUtilThreshold: 0.8, MetricsStalenessThreshold: time.Minute,
+			}, logr.Discard()),
+			endpointCandidates: &contractmocks.MockEndpointCandidates{Candidates: []datalayer.Endpoint{ep}},
+		})
+		defer h.cancel()
+
+		key := flowcontrol.FlowKey{ID: "batch"}
+		first, err := h.fc.EnqueueAndWait(h.ctx, &testRequest{id: "first", key: key, byteSize: 1})
+		require.NoError(t, err)
+		require.Equal(t, fcTypes.QueueOutcomeDispatched, first)
+
+		second := make(chan dispatchResult, 1)
+		go func() {
+			outcome, err := h.fc.EnqueueAndWait(h.ctx, &testRequest{id: "second", key: key, byteSize: 1})
+			second <- dispatchResult{outcome: outcome, err: err}
+		}()
+		select {
+		case result := <-second:
+			t.Fatalf("second request left the queue before the first reached placement: %+v", result)
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		h.fc.ReleaseDispatchReservation("first")
+		select {
+		case result := <-second:
+			require.NoError(t, result.err)
+			require.Equal(t, fcTypes.QueueOutcomeDispatched, result.outcome)
+			h.fc.ReleaseDispatchReservation("second")
+		case <-time.After(time.Second):
+			t.Fatal("second request stayed queued after the first released its reservation")
+		}
+	})
+}
 
 // TestConcurrentSaturationReads verifies no data races when multiple goroutines
 // read saturation while requests are being tracked and released concurrently.
