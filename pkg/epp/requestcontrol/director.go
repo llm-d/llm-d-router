@@ -664,7 +664,12 @@ func dropWireTransferFields(ctx context.Context, parser fwkrh.Parser, body *fwkr
 	}
 	rewritten, dropped, err := dropper.DropTransferFields(payload)
 	if err != nil {
-		return err
+		var e errcommon.Error
+		if errors.As(err, &e) {
+			return e
+		}
+		log.FromContext(ctx).Error(err, "failed to drop client-supplied transfer fields", "parser", parser.TypedName().Type)
+		return errcommon.Error{Code: errcommon.Internal, Msg: "failed to sanitize request body"}
 	}
 	if dropped {
 		body.Payload = rewritten

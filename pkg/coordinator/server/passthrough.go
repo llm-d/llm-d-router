@@ -100,7 +100,7 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
 
-	if grpcframe.IsContentType(r.Header.Get(reqcommon.HeaderContentType)) && !h.grpcMethods.Allows(r.URL.Path) {
+	if isGRPCRequest(r.Header) && !h.grpcMethods.Allows(r.URL.Path) {
 		logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
 		grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
 		return
@@ -174,7 +174,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		Transport:     transport,
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
-			isGRPC := grpcframe.IsContentType(req.Header.Get(reqcommon.HeaderContentType))
+			isGRPC := isGRPCRequest(req.Header)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
@@ -210,6 +210,12 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			}
 		},
 	}
+}
+
+// isGRPCRequest checks every Content-Type header value because Go stores
+// duplicate header lines separately and ReverseProxy forwards all of them.
+func isGRPCRequest(h http.Header) bool {
+	return slices.ContainsFunc(h.Values(reqcommon.HeaderContentType), grpcframe.IsContentType)
 }
 
 // Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.

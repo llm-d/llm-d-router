@@ -310,6 +310,7 @@ func TestParserRegistryAllowsGRPCMethod(t *testing.T) {
 		{name: "sglang_abort_is_denied", registry: sglangRegistry, path: "/sglang.api.v1.SglangService/Abort", want: false},
 		{name: "configured_method_is_allowed", registry: extended, path: "/vllm.Control/GetModelInfo", want: true},
 		{name: "configured_list_denies_other_methods", registry: extended, path: "/vllm.Control/Shutdown", want: false},
+		{name: "nil_registry_denies", registry: nil, path: "/grpc.health.v1.Health/Check", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -45,10 +45,11 @@ func RewriteLoraName(frame []byte, name string) ([]byte, error) {
 	return protoscan.ReplaceBytesField(frame, reqLoraName, name)
 }
 
-// DropTransferParams returns a new frame without kv.kv_transfer_params and
-// kv.ec_transfer_params, and reports whether the request carried one of them.
-// A kv message that held only these fields is removed. When the request carries
-// neither field, the result is frame itself.
+// DropTransferParams returns a new frame without kv.kv_transfer_params,
+// kv.ec_transfer_params, kv.kv_transfer_params_json, or
+// kv.ec_transfer_params_json, and reports whether the request carried any of
+// them. A kv message that held only these fields is removed. When the request
+// carries none of them, the result is frame itself.
 func DropTransferParams(frame []byte) ([]byte, bool, error) {
 	payload, err := grpcframe.ParsePayload(frame)
 	if err != nil {
@@ -64,7 +65,7 @@ func DropTransferParams(frame []byte) ([]byte, bool, error) {
 			size += len(field)
 			return nil
 		}
-		kept, err := protoscan.SizeWithout(value, kvTransferParams, ecTransferParams)
+		kept, err := protoscan.SizeWithout(value, clientTransferParamFields...)
 		if err != nil {
 			return err
 		}
@@ -78,8 +79,11 @@ func DropTransferParams(frame []byte) ([]byte, bool, error) {
 		}
 		return nil
 	})
-	if err != nil || !dropped {
-		return frame, false, err
+	if err != nil {
+		return nil, false, err
+	}
+	if !dropped {
+		return frame, false, nil
 	}
 	out := make([]byte, grpcframe.HeaderLen, grpcframe.HeaderLen+size)
 	err = protoscan.ForEachField(payload, func(num protowire.Number, wt protowire.Type, value, field []byte) error {
@@ -87,16 +91,20 @@ func DropTransferParams(frame []byte) ([]byte, bool, error) {
 			out = append(out, field...)
 			return nil
 		}
-		kept, err := protoscan.SizeWithout(value, kvTransferParams, ecTransferParams)
+		kept, err := protoscan.SizeWithout(value, clientTransferParamFields...)
 		if err != nil {
 			return err
+		}
+		if kept == len(value) {
+			out = append(out, field...)
+			return nil
 		}
 		if kept == 0 {
 			return nil
 		}
 		out = protowire.AppendTag(out, reqKV, protowire.BytesType)
 		out = protoscan.AppendLen(out, kept)
-		out, err = protoscan.AppendWithout(out, value, kvTransferParams, ecTransferParams)
+		out, err = protoscan.AppendWithout(out, value, clientTransferParamFields...)
 		return err
 	})
 	if err != nil {

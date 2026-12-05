@@ -1053,10 +1053,56 @@ func TestDropTransferParams(t *testing.T) {
 	require.True(t, dropped)
 	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
 
-	_, _, err = DropTransferParams([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
+	// An untouched empty kv message before a stripped kv message is kept intact.
+	emptyKV := protowire.AppendBytes(protowire.AppendTag(nil, reqKV, protowire.BytesType), nil)
+	withEmpty, err := grpcframe.FramePayload(concat(emptyKV, onlySpoofed[grpcframe.HeaderLen:]))
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(withEmpty)
+	require.NoError(t, err)
+	require.True(t, dropped)
+	require.Equal(t, len(framed), cap(framed), "pass 1 and pass 2 sizing must match")
+	requireProtoEqual(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv:     &vllmpb.KVCacheParameters{},
+	}, decodeRequestFrame(t, framed))
+
+	// JSON transfer param fields (vllm#71018 fields 5 and 6) are also stripped
+	// by both DropTransferParams and ScanGenerateRequest.
+	kvWithJSON := protowire.AppendString(protowire.AppendTag(nil, kvCacheSalt, protowire.BytesType), "tenant-a")
+	kvWithJSON = protowire.AppendString(protowire.AppendTag(kvWithJSON, 5, protowire.BytesType), `{"do_remote_prefill":true}`)
+	kvWithJSON = protowire.AppendString(protowire.AppendTag(kvWithJSON, 6, protowire.BytesType), `{"mm_hash":"abc"}`)
+	jsonPayload := concat(
+		mustMarshal(t, &vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"}}),
+		protowire.AppendBytes(protowire.AppendTag(nil, reqKV, protowire.BytesType), kvWithJSON),
+	)
+	jsonFrame, err := grpcframe.FramePayload(jsonPayload)
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(jsonFrame)
+	require.NoError(t, err)
+	require.True(t, dropped)
+	requireProtoEqual(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
+	}, decodeRequestFrame(t, framed))
+
+	scannedJSON, err := ScanGenerateRequest(jsonPayload)
+	require.NoError(t, err)
+	require.True(t, scannedJSON.HadClientTransferParams())
+	scannedFrame, err := scannedJSON.Frame(LegOptions{})
+	require.NoError(t, err)
+	requireProtoEqual(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
+	}, decodeRequestFrame(t, scannedFrame))
+
+	framed, dropped, err = DropTransferParams([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
 	require.ErrorIs(t, err, ErrMalformed)
-	_, _, err = DropTransferParams(nil)
+	require.Nil(t, framed)
+	require.False(t, dropped)
+	framed, dropped, err = DropTransferParams(nil)
 	require.Error(t, err)
+	require.Nil(t, framed)
+	require.False(t, dropped)
 }
 
 func TestScanGenerateResponse(t *testing.T) {

@@ -401,9 +401,9 @@ func (p *VllmInferenceParser) RewritePriority(_ fwkrh.PriorityRewriteContext, pa
 	return fwkrequest.PayloadBytes(framed), true, nil
 }
 
-// DropTransferFields removes the client's kv.kv_transfer_params and
-// kv.ec_transfer_params, which name the pod that a worker pulls KV blocks or
-// encoder outputs from.
+// DropTransferFields removes the client's KV and EC transfer parameter fields
+// (Struct and JSON variants), which name the pod that a worker pulls KV blocks
+// or encoder outputs from.
 func (p *VllmInferenceParser) DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool, error) {
 	raw, ok := payload.(fwkrequest.PayloadBytes)
 	if !ok {
