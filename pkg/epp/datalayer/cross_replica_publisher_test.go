@@ -291,7 +291,7 @@ func extractorMapWith(contributors ...fwkdl.CrossReplicaContributor) *extractorM
 }
 
 func testCrossReplicaPublisher(syncer fwkdl.CrossReplicaSyncer, contributors ...fwkdl.CrossReplicaContributor) *crossReplicaPublisher {
-	return &crossReplicaPublisher{syncer: syncer, contributors: contributors, publishTimeout: defaultCrossReplicaPublishTimeout}
+	return &crossReplicaPublisher{syncer: syncer, contributors: contributors, publishTimeout: fwkdl.DefaultCrossReplicaPublishTimeout}
 }
 
 type startingSyncer struct {
@@ -444,8 +444,8 @@ func TestCrossReplicaPublisher_SkipsSyncDisabled(t *testing.T) {
 	require.NotNil(t, pub)
 	require.Len(t, pub.contributors, 1)
 	assert.Equal(t, fwkdl.StateKey("enabled"), pub.contributors[0].CrossReplicaState().StateKey)
-	assert.Equal(t, defaultCrossReplicaSyncInterval, pub.interval, "zero interval falls back to default")
-	assert.Equal(t, defaultCrossReplicaPublishTimeout, pub.publishTimeout, "zero timeout falls back to default")
+	assert.Equal(t, fwkdl.DefaultCrossReplicaSyncInterval, pub.interval, "zero interval falls back to default")
+	assert.Equal(t, fwkdl.DefaultCrossReplicaPublishTimeout, pub.publishTimeout, "zero timeout falls back to default")
 }
 
 func TestCrossReplicaPublisher_ConfiguredDurations(t *testing.T) {
@@ -473,7 +473,7 @@ func TestCrossReplicaPublisher_PublishesAllEndpoints(t *testing.T) {
 	r := NewRuntime(time.Second)
 	r.crossReplicaPub = testCrossReplicaPublisher(syncer, fakeContributor{key: "inflight:test"})
 	r.crossReplicaPub.interval = time.Millisecond
-	r.crossReplicaPub.publishTimeout = defaultCrossReplicaPublishTimeout
+	r.crossReplicaPub.publishTimeout = fwkdl.DefaultCrossReplicaPublishTimeout
 	for _, name := range []string{"ep-a", "ep-b", "ep-c"} {
 		ep := testEndpoint(name)
 		require.NotNil(t, r.NewEndpoint(context.Background(), ep.GetMetadata()))
@@ -664,7 +664,7 @@ func TestCrossReplicaPublisher_StopsAfterDelete(t *testing.T) {
 	r := NewRuntime(time.Second)
 	r.crossReplicaPub = testCrossReplicaPublisher(syncer, fakeContributor{key: "inflight:test"})
 	r.crossReplicaPub.interval = time.Millisecond
-	r.crossReplicaPub.publishTimeout = defaultCrossReplicaPublishTimeout
+	r.crossReplicaPub.publishTimeout = fwkdl.DefaultCrossReplicaPublishTimeout
 	ep := testEndpoint("ep-gone")
 	require.True(t, r.crossReplicaPub.registerEndpoint(ep.GetMetadata().GetID()))
 
@@ -696,7 +696,7 @@ func TestReleaseEndpointWaitsForInFlightPublish(t *testing.T) {
 	r := NewRuntime(time.Second)
 	r.crossReplicaPub = testCrossReplicaPublisher(syncer, contributor)
 	r.crossReplicaPub.interval = time.Millisecond
-	r.crossReplicaPub.publishTimeout = defaultCrossReplicaPublishTimeout
+	r.crossReplicaPub.publishTimeout = fwkdl.DefaultCrossReplicaPublishTimeout
 	r.endpoint.Set(source)
 	r.extractors.Append(source.TypedName().Name, contributor)
 
