@@ -311,7 +311,8 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		}
 	}()
 
-	if err := d.runRequestHeaderProcessors(ctx, reqCtx.SchedulingRequest); err != nil {
+	tenantFromKey, err := d.runRequestHeaderProcessors(ctx, reqCtx.SchedulingRequest)
+	if err != nil {
 		return reqCtx, err
 	}
 	// A RequestHeaderProcessor may set the priority through PriorityKey (e.g. a QoS class
@@ -339,6 +340,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// alone, and a request carrying neither identity falls back to the
 	// default flow.
 	source := tracing.AttributionSourceHeader
+	if tenantFromKey {
+		source = tracing.AttributionSourceTenantKey
+	}
 	tenantID := reqCtx.SchedulingRequest.FairnessID
 	root, _ := fwksched.ReadRequestAttribute[string](reqCtx.SchedulingRequest, agentlineage.DerivedRootKey)
 	agentID, _ := fwksched.ReadRequestAttribute[string](reqCtx.SchedulingRequest, agentidentity.AgentIdentityKey)
@@ -355,7 +359,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 			reqCtx.SchedulingRequest.FairnessID = tenantID
 		}
 	case tenantID != "":
-		// Header-only traffic keys the flow on the tenant fairness ID as sent.
+		// A request with only a tenant keys the flow on the fairness ID as sent.
 	case root != "":
 		if d.requestControlPlugins.ComposeFairnessIDs() {
 			reqCtx.SchedulingRequest.FairnessID = reqcommon.DefaultTenantID + metadata.FairnessIDTenantSeparator + root
@@ -1165,15 +1169,18 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 	return errors.Join(errs...)
 }
 
-func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwksched.InferenceRequest) error {
+// runRequestHeaderProcessors runs the RequestHeaderProcessor plugins. It reports whether one of
+// them set the request's fairness ID by producing a TenantKey.
+func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwksched.InferenceRequest) (bool, error) {
 	if len(d.requestControlPlugins.requestHeaderPlugins) == 0 {
-		return nil
+		return false, nil
 	}
 	logger := log.FromContext(ctx)
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
 	// The fairness-ID header takes precedence over a produced TenantKey.
 	hadHeaderTenant := request.FairnessID != ""
+	tenantFromKey := false
 	for _, plugin := range d.requestControlPlugins.requestHeaderPlugins {
 		name := plugin.TypedName()
 		if debugEnabled {
@@ -1182,25 +1189,28 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 		scopedRequest, violations := datalayer.ScopeRequest(logger, fwkrh.RequestHeaderExtensionPoint, plugin, request)
 		before := time.Now()
 		if err := plugin.RequestHeader(ctx, scopedRequest); err != nil {
-			return err
+			return tenantFromKey, err
 		}
 		metrics.RecordPluginProcessingLatency(fwkrh.RequestHeaderExtensionPoint, name.Type, name.Name, time.Since(before))
 		if err := violations.Write(); err != nil {
-			return errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("RequestHeader %q failed: %w", name.String(), err).Error()}
+			return tenantFromKey, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("RequestHeader %q failed: %w", name.String(), err).Error()}
 		}
-		applyDeclaredOverrides(logger, request, hadHeaderTenant)
+		if applyDeclaredOverrides(logger, request, hadHeaderTenant) {
+			tenantFromKey = true
+		}
 		if debugEnabled {
 			loggerDebug.Info("Completed running RequestHeaderProcessor plugin successfully", "plugin", name)
 		}
 	}
-	return nil
+	return tenantFromKey, nil
 }
 
 // applyDeclaredOverrides copies the priority and tenant that RequestHeaderProcessors produced
 // through PriorityKey and TenantKey onto the request, so later processors and flow control see
 // them. The scope already rejected undeclared writes. The tenant applies only to a request that
-// arrived without a fairness-ID header. A value of the wrong type is ignored.
-func applyDeclaredOverrides(logger logr.Logger, request *fwksched.InferenceRequest, hadHeaderTenant bool) {
+// arrived without a fairness-ID header. A value of the wrong type is ignored. It reports whether
+// a non-empty tenant was copied from TenantKey.
+func applyDeclaredOverrides(logger logr.Logger, request *fwksched.InferenceRequest, hadHeaderTenant bool) bool {
 	if v, ok := request.GetAttribute(fwkrh.PriorityKey); ok {
 		if priority, ok := v.(int); ok {
 			request.Objectives.Priority = priority
@@ -1209,15 +1219,16 @@ func applyDeclaredOverrides(logger logr.Logger, request *fwksched.InferenceReque
 		}
 	}
 	if hadHeaderTenant {
-		return
+		return false
 	}
 	if v, ok := request.GetAttribute(fwkrh.TenantKey); ok {
 		if tenant, ok := v.(string); ok {
 			request.FairnessID = tenant
-		} else {
-			logger.Info("Warning: ignoring a request tenant that is not a string", "dataKey", fwkrh.TenantKey.String(), "type", fmt.Sprintf("%T", v))
+			return tenant != ""
 		}
+		logger.Info("Warning: ignoring a request tenant that is not a string", "dataKey", fwkrh.TenantKey.String(), "type", fmt.Sprintf("%T", v))
 	}
+	return false
 }
 
 // runDataProducers runs one phase's producers. missing holds the keys of
