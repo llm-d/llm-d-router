@@ -50,3 +50,15 @@ type SafeQueue interface {
 	// The handle for all removed items MUST be invalidated. The queue MUST be empty after this operation.
 	Drain() (drainedItems []flowcontrol.QueueItemAccessor)
 }
+
+// FinalizationMarker is implemented by queue handles that exclude finalized requests from live admission counts.
+// MarkFinalized is concurrency-safe and idempotent, including after removal.
+type FinalizationMarker interface {
+	MarkFinalized()
+}
+
+// FinalizationReporter lets a queue detect finalization that precedes publication of the queue's handle.
+// IsFinalized is concurrency-safe.
+type FinalizationReporter interface {
+	IsFinalized() bool
+}

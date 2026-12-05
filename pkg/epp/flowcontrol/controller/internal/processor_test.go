@@ -750,16 +750,15 @@ func TestProcessor(t *testing.T) {
 			}
 		})
 
-		t.Run("hasCapacity", func(t *testing.T) {
+		t.Run("checkCapacity", func(t *testing.T) {
 			t.Parallel()
 			testCases := []struct {
-				name            string
-				itemByteSize    uint64
-				flowLen         int
-				flowByteSize    uint64
-				snapshot        contracts.CapacitySnapshot
-				expectHasCap    bool
-				expectFlowLimit bool
+				name         string
+				itemByteSize uint64
+				flowLen      int
+				flowByteSize uint64
+				snapshot     contracts.CapacitySnapshot
+				expectLimit  capacityLimit
 			}{
 				{
 					name:         "should deny item if global byte capacity exceeded",
@@ -767,7 +766,7 @@ func TestProcessor(t *testing.T) {
 					snapshot: contracts.CapacitySnapshot{
 						Global: contracts.CapacityDimension{ByteSize: 100, CapacityBytes: 100},
 					},
-					expectHasCap: false,
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should deny item if global request capacity exceeded",
@@ -776,7 +775,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityRequests: 10, Len: 10},
 						Band:   contracts.CapacityDimension{CapacityRequests: 100, Len: 0},
 					},
-					expectHasCap: false,
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should deny item if band byte capacity exceeded",
@@ -785,7 +784,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 100},
 						Band:   contracts.CapacityDimension{ByteSize: 50, CapacityBytes: 50},
 					},
-					expectHasCap: false,
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should deny item if band request capacity exceeded",
@@ -793,7 +792,7 @@ func TestProcessor(t *testing.T) {
 					snapshot: contracts.CapacitySnapshot{
 						Band: contracts.CapacityDimension{CapacityRequests: 5, Len: 5},
 					},
-					expectHasCap: false,
+					expectLimit: limitBandRequests,
 				},
 				{
 					name:         "should allow item if both global and band have byte capacity",
@@ -802,7 +801,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 100},
 						Band:   contracts.CapacityDimension{ByteSize: 50, CapacityBytes: 100},
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 				{
 					name:         "should allow item if both global and band have request capacity",
@@ -811,7 +810,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityRequests: 10, Len: 5},
 						Band:   contracts.CapacityDimension{CapacityRequests: 8, Len: 3},
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 				{
 					name:         "should ignore zero-valued capacity limits",
@@ -820,7 +819,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 0, ByteSize: 999, CapacityRequests: 0, Len: 999},
 						Band:   contracts.CapacityDimension{CapacityBytes: 0, ByteSize: 999, CapacityRequests: 0, Len: 999},
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 				// --- Mixed dimension tests ---
 				{
@@ -830,7 +829,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 50, CapacityRequests: 100, Len: 5},
 						Band:   contracts.CapacityDimension{CapacityBytes: 100, ByteSize: 20, CapacityRequests: 5, Len: 5},
 					},
-					expectHasCap: false,
+					expectLimit: limitBandRequests,
 				},
 				{
 					name:         "should deny if global requests ok but band bytes exceeded",
@@ -839,7 +838,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 50, CapacityRequests: 100, Len: 5},
 						Band:   contracts.CapacityDimension{CapacityBytes: 20, ByteSize: 20, CapacityRequests: 100, Len: 3},
 					},
-					expectHasCap: false,
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should allow if all four checks pass",
@@ -848,7 +847,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 50, CapacityRequests: 100, Len: 10},
 						Band:   contracts.CapacityDimension{CapacityBytes: 100, ByteSize: 20, CapacityRequests: 50, Len: 5},
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 				// --- Boundary value tests ---
 				{
@@ -858,7 +857,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 110, ByteSize: 100},
 						Band:   contracts.CapacityDimension{CapacityBytes: 60, ByteSize: 50},
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 				{
 					name:         "should deny when global bytes one over capacity after add",
@@ -867,7 +866,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 110, ByteSize: 100},
 						Band:   contracts.CapacityDimension{CapacityBytes: 200, ByteSize: 50},
 					},
-					expectHasCap: false,
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should allow when global requests exactly at capacity after add",
@@ -876,7 +875,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityRequests: 10, Len: 9},
 						Band:   contracts.CapacityDimension{CapacityRequests: 10, Len: 5},
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 				{
 					name:         "should deny when global requests one over capacity after add",
@@ -885,7 +884,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityRequests: 10, Len: 10},
 						Band:   contracts.CapacityDimension{CapacityRequests: 100, Len: 5},
 					},
-					expectHasCap: false,
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should allow when band bytes exactly at capacity after add",
@@ -894,7 +893,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 500, ByteSize: 100},
 						Band:   contracts.CapacityDimension{CapacityBytes: 60, ByteSize: 50},
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 				{
 					name:         "should deny when band bytes one over capacity after add",
@@ -903,7 +902,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityBytes: 500, ByteSize: 100},
 						Band:   contracts.CapacityDimension{CapacityBytes: 60, ByteSize: 50},
 					},
-					expectHasCap: false,
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should allow when band requests exactly at capacity after add",
@@ -912,7 +911,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityRequests: 100, Len: 10},
 						Band:   contracts.CapacityDimension{CapacityRequests: 6, Len: 5},
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 				{
 					name:         "should deny when band requests one over capacity after add",
@@ -921,7 +920,7 @@ func TestProcessor(t *testing.T) {
 						Global: contracts.CapacityDimension{CapacityRequests: 100, Len: 10},
 						Band:   contracts.CapacityDimension{CapacityRequests: 5, Len: 5},
 					},
-					expectHasCap: false,
+					expectLimit: limitBandRequests,
 				},
 				{
 					name:         "should report the flow limit when it alone refuses the item",
@@ -931,7 +930,7 @@ func TestProcessor(t *testing.T) {
 						Band:               contracts.CapacityDimension{CapacityRequests: 10, Len: 2},
 						MaxRequestsPerFlow: 2,
 					},
-					expectFlowLimit: true,
+					expectLimit: limitFlow,
 				},
 				{
 					name:         "should report the per-flow byte limit when it alone refuses the item",
@@ -941,7 +940,7 @@ func TestProcessor(t *testing.T) {
 						Band:            contracts.CapacityDimension{CapacityBytes: 100, ByteSize: 6},
 						MaxBytesPerFlow: 10,
 					},
-					expectFlowLimit: true,
+					expectLimit: limitFlow,
 				},
 				{
 					name:         "should report band request capacity when the flow is also at its limit",
@@ -951,6 +950,7 @@ func TestProcessor(t *testing.T) {
 						Band:               contracts.CapacityDimension{CapacityRequests: 2, Len: 2},
 						MaxRequestsPerFlow: 2,
 					},
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should report band byte capacity when the flow is also at its limit",
@@ -960,6 +960,7 @@ func TestProcessor(t *testing.T) {
 						Band:               contracts.CapacityDimension{CapacityBytes: 2, ByteSize: 2},
 						MaxRequestsPerFlow: 2,
 					},
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should report global request capacity when the flow is also at its limit",
@@ -969,6 +970,7 @@ func TestProcessor(t *testing.T) {
 						Global:             contracts.CapacityDimension{CapacityRequests: 2, Len: 2},
 						MaxRequestsPerFlow: 2,
 					},
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should report global byte capacity when the flow is also at its limit",
@@ -978,6 +980,7 @@ func TestProcessor(t *testing.T) {
 						Global:             contracts.CapacityDimension{CapacityBytes: 2, ByteSize: 2},
 						MaxRequestsPerFlow: 2,
 					},
+					expectLimit: limitShared,
 				},
 				{
 					name:         "should allow when the flow is one below its limit",
@@ -987,7 +990,7 @@ func TestProcessor(t *testing.T) {
 						Band:               contracts.CapacityDimension{CapacityRequests: 10, Len: 1},
 						MaxRequestsPerFlow: 2,
 					},
-					expectHasCap: true,
+					expectLimit: limitNone,
 				},
 			}
 
@@ -997,10 +1000,9 @@ func TestProcessor(t *testing.T) {
 					h := newTestHarness(t, testCleanupTick)
 					h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) { return tc.snapshot, nil }
 					flowQueue := &fwkfcmocks.MockFlowQueueAccessor{FlowKeyV: testFlow, LenV: tc.flowLen, ByteSizeV: tc.flowByteSize}
-					hasCap, flowLimit, _, err := h.processor.hasCapacity(flowQueue, tc.itemByteSize)
-					require.NoError(t, err, "hasCapacity should not fail when the snapshot read succeeds")
-					assert.Equal(t, tc.expectHasCap, hasCap, "Capacity check result should match expected value")
-					assert.Equal(t, tc.expectFlowLimit, flowLimit, "Flow-limit attribution should match expected value")
+					limit, _, err := h.processor.checkCapacity(flowQueue, tc.itemByteSize)
+					require.NoError(t, err, "checkCapacity should not fail when the snapshot read succeeds")
+					assert.Equal(t, tc.expectLimit, limit, "checkCapacity must name the limit that refuses the item")
 				})
 			}
 
@@ -1010,9 +1012,9 @@ func TestProcessor(t *testing.T) {
 				h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
 					return contracts.CapacitySnapshot{}, contracts.ErrPriorityBandNotFound
 				}
-				hasCap, _, _, err := h.processor.hasCapacity(&fwkfcmocks.MockFlowQueueAccessor{FlowKeyV: testFlow}, 1)
+				limit, _, err := h.processor.checkCapacity(&fwkfcmocks.MockFlowQueueAccessor{FlowKeyV: testFlow}, 1)
 				require.ErrorIs(t, err, contracts.ErrPriorityBandNotFound, "The lookup error should be propagated")
-				assert.False(t, hasCap, "A failed capacity read should never report available capacity")
+				assert.NotEqual(t, limitNone, limit, "A failed capacity read should never report available capacity")
 			})
 		})
 
