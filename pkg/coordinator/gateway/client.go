@@ -181,6 +181,8 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 		req.Header.Set(k, v)
 	}
 
+	req.Header.Set("TE", "trailers")
+
 	logger := log.FromContext(ctx).WithName("gateway")
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
 		v.Info("gRPC request", "path", path, "bodyLen", bodyLen, "headers", httplog.RedactedHeaders(req.Header))

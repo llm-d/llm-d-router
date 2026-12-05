@@ -336,11 +336,12 @@ func TestClient_StreamGRPCSegmentedBody(t *testing.T) {
 	type got struct {
 		body          []byte
 		contentLength int64
+		te            string
 	}
 	gotCh := make(chan got, 1)
 	srv := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		gotCh <- got{body: body, contentLength: r.ContentLength}
+		gotCh <- got{body: body, contentLength: r.ContentLength, te: r.Header.Get("TE")}
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -354,6 +355,9 @@ func TestClient_StreamGRPCSegmentedBody(t *testing.T) {
 	g := <-gotCh
 	if want := append(append([]byte{}, head...), payload...); !bytes.Equal(g.body, want) {
 		t.Fatalf("body = %q, want %q", g.body, want)
+	}
+	if g.te != "trailers" {
+		t.Fatalf("TE = %q, want trailers", g.te)
 	}
 	if g.contentLength != int64(len(head)+len(payload)) {
 		t.Fatalf("Content-Length = %d, want %d", g.contentLength, len(head)+len(payload))
