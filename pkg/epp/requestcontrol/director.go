@@ -545,14 +545,14 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.Re
 	}
 	d.warnIfCoordinatorTransferSanitized(ctx, headers, found, authErr)
 	if policy == reqcommon.BodyFieldsSanitizationPolicyReject {
-		return rejectClientFields(route, found)
+		return rejectClientFields(ctx, route, found, authErr)
 	}
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
 		reqcommon.StripExternalTextFields(m)
 	})
 	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
 	// Field names only: the values are client-controlled.
-	logDroppedClientFields(ctx, route, found, authErr)
+	logSanitizedClientFields(ctx, "dropped client-supplied fields", route, found, authErr)
 	return nil
 }
 
@@ -573,7 +573,7 @@ func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, e
 	return err == nil, err
 }
 
-func logDroppedClientFields(ctx context.Context, route string, found []string, authErr error) {
+func logSanitizedClientFields(ctx context.Context, msg, route string, found []string, authErr error) {
 	kvs := make([]any, 0, 6)
 	if route != "" {
 		kvs = append(kvs, "route", route)
@@ -582,7 +582,7 @@ func logDroppedClientFields(ctx context.Context, route string, found []string, a
 	if authErr != nil {
 		kvs = append(kvs, "trustedCallerAuthError", authErr.Error())
 	}
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied fields", kvs...)
+	log.FromContext(ctx).V(logutil.DEFAULT).Info(msg, kvs...)
 }
 
 func hasTransferParam(fields []string) bool {
@@ -622,11 +622,14 @@ func (d *Director) warnIfCoordinatorTransferSanitized(ctx context.Context, heade
 		"fields", found)
 }
 
-// rejectClientFields counts the rejection and returns the 400 error. The
+// rejectClientFields records the rejection metric, logs the field names and
+// any caller authentication error, and returns the 400 error. The error
 // message names a field from a fixed list, so it reflects no client-controlled
-// content. The request handler logs the error.
-func rejectClientFields(route string, found []string) error {
+// content.
+func rejectClientFields(ctx context.Context, route string, found []string, authErr error) error {
 	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
+	// Field names only: the values are client-controlled.
+	logSanitizedClientFields(ctx, "rejected client-supplied fields", route, found, authErr)
 	return errcommon.Error{
 		Code: errcommon.BadRequest,
 		Msg:  fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route),
@@ -669,7 +672,7 @@ func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *handlers.Re
 		return nil
 	}
 	d.warnIfCoordinatorTransferSanitized(ctx, reqCtx.Request.Headers, found, authErr)
-	return rejectClientFields(route, found)
+	return rejectClientFields(ctx, route, found, authErr)
 }
 
 // externalTextRouteName returns the bounded route label when body represents
@@ -732,7 +735,7 @@ func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.Requ
 		reqcommon.StripTransferParams(m)
 	})
 	// Field names only: the values carry a host, a port and a request id.
-	logDroppedClientFields(ctx, "", found, authErr)
+	logSanitizedClientFields(ctx, "dropped client-supplied fields", "", found, authErr)
 }
 
 // escapeFairnessTenant percent-encodes the characters that would otherwise make

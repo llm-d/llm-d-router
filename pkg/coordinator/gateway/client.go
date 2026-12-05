@@ -197,11 +197,23 @@ func (c *Client) Post(ctx context.Context, path string, body []byte, headers map
 	return c.Request(ctx, http.MethodPost, path, body, headers)
 }
 
-// StreamGRPC sends a gRPC POST request to the gateway and returns the
+// StreamGRPC sends a signed gRPC POST request to the gateway and returns the
 // streaming response without buffering the body, regardless of log verbosity.
 // The body is sent as the concatenation of segments, which are not joined, so
 // a large segment can be shared between requests.
 func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
+	return c.streamGRPC(ctx, path, headers, true, segments...)
+}
+
+// StreamGRPCUnsigned sends a gRPC POST request without computing a trusted
+// caller signature, stripping any pre-existing auth header. Use this for legs
+// that carry no router-owned transfer fields (such as encode with raw media or
+// conditional-decode probes) to avoid hashing large media payloads.
+func (c *Client) StreamGRPCUnsigned(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
+	return c.streamGRPC(ctx, path, headers, false, segments...)
+}
+
+func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string]string, sign bool, segments ...[]byte) (*http.Response, error) {
 	url := c.baseURL + path
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
@@ -213,7 +225,11 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	c.SignRequest(req, segments...)
+	if sign {
+		c.SignRequest(req, segments...)
+	} else {
+		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+	}
 
 	req.Header.Set("TE", "trailers")
 

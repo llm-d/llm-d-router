@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,8 +94,12 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadGatewayAuthSecretConflict(t *testing.T) {
 	body := "gateway:\n  auth_secret_env: MY_SECRET\n  auth_secret_file: /etc/secret\n"
-	if _, err := Load(writeConfig(t, body)); err == nil {
+	_, err := Load(writeConfig(t, body))
+	if err == nil {
 		t.Fatal("Load() succeeded with both gateway.auth_secret_env and gateway.auth_secret_file set, want error")
+	}
+	if !strings.Contains(err.Error(), "cannot both be set") {
+		t.Fatalf("Load() error = %q, want substring %q", err.Error(), "cannot both be set")
 	}
 }
 

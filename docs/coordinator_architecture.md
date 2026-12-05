@@ -368,12 +368,27 @@ requestHandler:
     # maxClockSkew: 60s
 ```
 
-The Coordinator signs every pipeline phase call with `x-llm-d-trusted-caller-auth`
-covering `x-llm-d-epp-profile` and the raw wire body. Passthrough requests are
-never signed. The EPP verifies the signature only when router-owned fields appear
-in the body and removes the header before forwarding to a worker. Both components
-accept newline-separated keys in the secret for zero-downtime key rotation: the
-first line signs and any line verifies.
+The Coordinator signs HTTP pipeline phase calls and transfer-bearing gRPC legs
+(`prefill` and `decode`) with `x-llm-d-trusted-caller-auth`. The signature covers
+the timestamp, `x-llm-d-epp-profile`, and the SHA-256 digest of the wire body.
+The Coordinator does not sign passthrough requests, gRPC `encode` legs, or gRPC
+`conditional-decode` probes. The EPP verifies the signature only when
+router-owned fields appear in the body and removes the header before forwarding
+to a worker.
+
+Use printable keys of at least 32 bytes, for example from
+`openssl rand -base64 32` or `openssl rand -hex 32`. Do not use raw random bytes,
+because both components split the secret on newlines and trim whitespace on each
+line.
+
+Both components read the secret once at startup. They accept newline-separated
+keys: the first line signs, and each line verifies. To rotate a key without
+downtime, run these steps in order and wait for each rollout to become ready
+before the next Secret edit:
+
+1. Append the new key as the second line, then roll out the EPPs.
+2. Move the new key to the first line, then roll out the Coordinators.
+3. Remove the old key, then roll out the EPPs.
 
 When clients cannot reach the EPP directly, you can alternatively set
 `requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` without a shared
@@ -385,7 +400,7 @@ requestHandler:
 ```
 
 Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
-before the request reaches the worker and logs a startup warning on the first
+before the request reaches the worker and logs a one-time warning on the first
 Coordinator-profile transfer drop. Passthrough requests carry
 `x-llm-d-unsanitized-body: true`, so the EPP sanitizes them under both modes.
 
