@@ -1380,6 +1380,52 @@ func TestVLLMGRPCPrefillTimeout(t *testing.T) {
 		assert.Equal(t, int32(2), attempts.Load())
 		assert.Len(t, decodeSrv.Calls(), 1)
 	})
+
+	// Mooncake dispatches decode alongside prefill, so the timeout also ends a
+	// decode waiting for KV that a hung prefill never sends.
+	t.Run("mooncake_hung_prefill_cancels_decode", func(t *testing.T) {
+		prefillH2C := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		}))
+		prefillURL, err := url.Parse(prefillH2C.URL)
+		require.NoError(t, err)
+		decodeCanceled := make(chan struct{})
+		decodeH2C := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			close(decodeCanceled)
+		}))
+		decodeURL, err := url.Parse(decodeH2C.URL)
+		require.NoError(t, err)
+		bootstrap := startMooncakeBootstrapStub(t, `{"0":{"engine_id":"mc-engine-0"}}`)
+
+		sidecarAddr := startCustomSidecar(t, Config{
+			Port:                  "0",
+			DecoderURL:            decodeURL,
+			KVConnector:           constants.KVConnectorMooncake,
+			MooncakeBootstrapPort: bootstrap.port,
+			PrefillTimeout:        timeout,
+		}, nil)
+
+		before := snapshotStageMetrics(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		callCtx := metadata.AppendToOutgoingContext(ctx, routing.PrefillEndpointHeader, prefillURL.Host)
+		_, err = newVLLMGRPCClient(t, sidecarAddr).Generate(callCtx, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+		})
+		require.Error(t, err)
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.Contains(t, status.Convert(err).Message(), "prefill request timed out after 100ms")
+		select {
+		case <-decodeCanceled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for mooncake decode cancellation")
+		}
+		assert.Equal(t, float64(1), snapshotStageMetrics(t).delta(before).prefillErrors)
+	})
 }
 
 func TestVLLMGRPCPrefillErrorsNeverDispatchDecode(t *testing.T) {
