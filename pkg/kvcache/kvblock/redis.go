@@ -160,12 +160,12 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 		var filteredPods []PodEntry
 		for _, p := range pods {
-			pod, ok := decodeRedisPodField(p)
-			if !ok {
+			decoded, ok := decodeRedisPodField(p)
+			if !ok || decoded.Speculative {
 				continue
 			}
-			if !filterPods || podIdentifierSet.Has(pod.PodIdentifier) {
-				filteredPods = append(filteredPods, pod)
+			if !filterPods || podIdentifierSet.Has(decoded.PodIdentifier) {
+				filteredPods = append(filteredPods, decoded.PodEntry)
 			}
 		}
 
@@ -327,13 +327,21 @@ func encodeRedisPodField(entry PodEntry) (string, error) {
 	return string(value), nil
 }
 
-func decodeRedisPodField(field string) (PodEntry, bool) {
-	var entry PodEntry
-	if err := json.Unmarshal([]byte(field), &entry); err != nil {
-		return PodEntry{}, false
+// redisPodField decodes a Redis hash field. Speculative is decoded on the wire
+// type so Lookup skips speculative rows stored in Redis independently of
+// PodEntry's fields.
+type redisPodField struct {
+	PodEntry
+	Speculative bool
+}
+
+func decodeRedisPodField(field string) (redisPodField, bool) {
+	var decoded redisPodField
+	if err := json.Unmarshal([]byte(field), &decoded); err != nil {
+		return redisPodField{}, false
 	}
 
-	return entry, true
+	return decoded, true
 }
 
 // GetRequestKeys returns the request keys mapped to each engine key, aligned
