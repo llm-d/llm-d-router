@@ -303,7 +303,9 @@ A vLLM worker also reads both fields from `vllm_xargs`, `sampling_params.extra_a
 On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
 `/v1/responses`) the coordinator also drops `prompt_token_ids`,
 `prompt_render_fingerprint`, `render_fingerprint`, and `input_ids`, because a worker uses
-client token IDs in place of the chat template.
+client token IDs in place of the chat template. It also drops `bootstrap_host`,
+`bootstrap_port`, and `bootstrap_room`, which name the prefill pod and room that an
+SGLang decode worker pulls KV blocks from.
 With `server.body_fields_sanitization_policy: reject`, a text request that carries one of
 these fields gets HTTP 400 (the default is `strip`). Setting `trustCaller` preserves
 caller-supplied fields when a trusted ingress sits in front of the coordinator. The token

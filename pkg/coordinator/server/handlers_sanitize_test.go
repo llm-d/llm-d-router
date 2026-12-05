@@ -64,7 +64,8 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 				`,"render_fingerprint":"secret-fp-2"` +
 				`,"kv_transfer_params":{"prompt_token_ids":[4,5],"do_remote_prefill":true}` +
 				`,"ec_transfer_params":{"image":[]}` +
-				`,"input_ids":[6,7]}`
+				`,"input_ids":[6,7]` +
+				`,"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`
 			rec := httptest.NewRecorder()
 			lines := handlerLogLines(t, func() {
 				srv.handleInference(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(raw)))
