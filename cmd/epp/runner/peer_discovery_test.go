@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -85,6 +86,7 @@ var _ fwkdl.PeerDiscovery = (*stubPeerDiscovery)(nil)
 // peerConsumingSyncer consumes the peer set, standing in for a peer-to-peer
 // syncer with no external store.
 type peerConsumingSyncer struct {
+	fwkdl.CrossReplicaSyncer
 	source fwkdl.PeerSource
 }
 
@@ -100,7 +102,7 @@ var (
 )
 
 // externalStoreSyncer keeps its own store, so it does not consume peers.
-type externalStoreSyncer struct{}
+type externalStoreSyncer struct{ fwkdl.CrossReplicaSyncer }
 
 func (s *externalStoreSyncer) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: "redis-syncer", Name: "redis"}
@@ -108,14 +110,13 @@ func (s *externalStoreSyncer) TypedName() fwkplugin.TypedName {
 
 var _ fwkplugin.Plugin = (*externalStoreSyncer)(nil)
 
-func runnerWithPeerPlugins(t *testing.T, disc fwkplugin.Plugin, syncer fwkplugin.Plugin) *Runner {
+func runnerWithPeerPlugins(t *testing.T, disc fwkplugin.Plugin, syncer fwkdl.CrossReplicaSyncer) *Runner {
 	t.Helper()
 	h := fwkplugin.NewEppHandle(context.Background(), nil)
 	h.AddPlugin("my-peers", disc)
-	if syncer != nil {
-		h.SetCrossReplicaSyncer(syncer)
-	}
-	return &Runner{PluginHandle: h}
+	runtime := datalayer.NewRuntime(0)
+	runtime.RegisterCrossReplicaSyncer(syncer)
+	return &Runner{PluginHandle: h, dlRuntime: runtime}
 }
 
 // The peer set a syncer receives is the one discovery writes to, so peers
