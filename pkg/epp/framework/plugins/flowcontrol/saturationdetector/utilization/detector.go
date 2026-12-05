@@ -22,7 +22,6 @@ limitations under the License.
 package utilization
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -41,7 +40,6 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
-	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -217,11 +215,6 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 	return d.config.MetricsStalenessThreshold
 }
 
-// InFlightLoadProducerName identifies the producer whose live request count replaces a reservation.
-func (d *Detector) InFlightLoadProducerName() string {
-	return cmp.Or(d.config.InFlightLoadProducerName, inflightloadconstants.InFlightLoadProducerType)
-}
-
 // Saturation calculates the saturation level of the pool.
 //
 // For each pod, the score is determined by the most constrained resource (Compute or Memory):
@@ -268,8 +261,9 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		return 1.0
 	}
 
-	// PreRequest publishes the endpoint load before releasing its reservation. Sampling
-	// reservations first keeps a concurrent handoff visible for this evaluation.
+	// The director releases a reservation after PreRequest has published the request's endpoint
+	// load. Sampling reservations first keeps a request released during this evaluation in at
+	// least one of the two counts.
 	d.reservationMu.Lock()
 	pending := max(0, len(d.dispatchReservations)-int(d.reservationAverage))
 	d.reservationMu.Unlock()
@@ -330,6 +324,10 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		return totalScore / float64(fresh)
 	}
 
+	// Saturated: an endpoint whose metrics are missing or stale scores as fully saturated. A
+	// fleet-wide metrics collection failure therefore halts dispatch entirely rather than
+	// admitting blind; the gauge and the rate-limited log above exist so operators can tell that
+	// stall apart from genuine overload (which typically scores above 1.0).
 	return (totalScore + float64(staleCount)) / float64(len(candidates))
 }
 
