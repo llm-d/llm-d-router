@@ -268,6 +268,13 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)
+		if pd := config.KVEventsConfig.PodDiscoveryConfig; pd != nil {
+			//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
+			if port := pd.ReplaySocketPort; port > 0 {
+				log.FromContext(ctx).Info("kvEventsConfig.podDiscoveryConfig.replaySocketPort is deprecated and ignored: "+
+					"set snapshotSocketPort to recover an engine's state", "replaySocketPort", port)
+			}
+		}
 		if config.KVEventsConfig.ZMQEndpoint != "" {
 			log.FromContext(ctx).Info("kvEventsConfig.zmqEndpoint is deprecated: the bound socket takes the pod identity from the topic; "+
 				"drop zmqEndpoint and have each engine bind its own PUB socket, which the EPP subscribes to by default",
