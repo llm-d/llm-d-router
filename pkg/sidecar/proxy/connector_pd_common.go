@@ -264,8 +264,12 @@ func (s *Server) runConcurrentPD(
 	}
 	decodeReturned = true
 	if streaming {
-		// Decode errors can end the request without waiting for prefill.
-		if decodeStatus.statusCode >= http.StatusBadRequest && deferred.commit(w) {
+		// Decode errors can end the request without waiting for prefill. A
+		// gRPC error status comes with HTTP 200, in the headers of a
+		// trailers-only response or in the trailers the writer buffers.
+		decodeError := decodeStatus.statusCode >= http.StatusBadRequest ||
+			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
+		if decodeError && deferred.commit(w) {
 			cancelPrefill()
 		} else if !deferred.responseStarted() {
 			relayPrefillResult := func(pw *bufferedResponseWriter, ok bool) {
@@ -279,6 +283,10 @@ func (s *Server) runConcurrentPD(
 					return
 				}
 				if pw == nil {
+					return
+				}
+				if isVLLMGRPCRequest(r) {
+					s.relayVLLMPrefillFailure(w, r, pw, vllmPrefillOutcome{relayError: true})
 					return
 				}
 				for key, values := range pw.headers {
@@ -309,6 +317,9 @@ func (s *Server) runConcurrentPD(
 				}
 			}
 		}
+		// Decode's trailers, such as a gRPC status, are buffered when decode
+		// finished before the commit.
+		deferred.flushTrailers()
 	}
 
 	decodeDuration := time.Since(decodeStart)
