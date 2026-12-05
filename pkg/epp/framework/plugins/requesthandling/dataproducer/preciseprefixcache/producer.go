@@ -94,7 +94,7 @@ var (
 type subscriberManager interface {
 	EnsureSubscriber(
 		ctx context.Context,
-		podIdentifier, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, topicFilter string,
+		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 		remoteSocket bool,
 	) error
 	RemoveSubscriber(ctx context.Context, podIdentifier string) bool
@@ -282,7 +282,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 				"zmqEndpoint", config.KVEventsConfig.ZMQEndpoint,
 				"allowUntrustedPublishers", config.KVEventsConfig.AllowUntrustedPublishers)
 			if err := subscribersManager.EnsureSubscriber(ctx, "local-subscriber", "",
-				config.KVEventsConfig.ZMQEndpoint, "", "", config.KVEventsConfig.TopicFilter, false); err != nil {
+				config.KVEventsConfig.ZMQEndpoint, "", config.KVEventsConfig.TopicFilter, false); err != nil {
 				return nil, fmt.Errorf("failed to create local subscriber for global socket mode: %w", err)
 			}
 		}

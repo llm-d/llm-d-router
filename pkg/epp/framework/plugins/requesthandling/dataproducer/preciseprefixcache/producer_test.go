@@ -1972,17 +1972,15 @@ type fakeSubscriberManager struct {
 	ids               []string
 	sourceEndpoints   []string
 	endpoints         []string
-	replayEndpoints   []string
 	snapshotEndpoints []string
 }
 
 func (f *fakeSubscriberManager) EnsureSubscriber(
 	_ context.Context,
-	id, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, _ string,
+	id, sourceEndpoint, endpoint, snapshotEndpoint, _ string,
 	_ bool,
 ) error {
 	f.ids = append(f.ids, id)
-	f.replayEndpoints = append(f.replayEndpoints, replayEndpoint)
 	f.snapshotEndpoints = append(f.snapshotEndpoints, snapshotEndpoint)
 	f.sourceEndpoints = append(f.sourceEndpoints, sourceEndpoint)
 	f.endpoints = append(f.endpoints, endpoint)
