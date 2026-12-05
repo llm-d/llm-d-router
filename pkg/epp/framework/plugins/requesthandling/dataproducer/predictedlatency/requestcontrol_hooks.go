@@ -101,12 +101,12 @@ func (pl *PredictedLatency) PreRequest(ctx context.Context, request *fwksched.In
 	// PreRequest hooks have no defined order, re-reading it here would make the
 	// training features depend on hook ordering. Produce is DAG-ordered, so the
 	// value captured there is well defined and matches the prediction features.
-	if snapshot, ok := predictedLatencyCtx.inFlightLoadForEndpoints[decodeEndpoint.GetMetadata().ID.String()]; ok {
+	if snapshot, ok := predictedLatencyCtx.inFlightLoadForEndpoints[decodeEndpoint.GetMetadata().ID]; ok {
 		predictedLatencyCtx.prefillTokensAtDispatch = snapshot.tokens
 		predictedLatencyCtx.requestsAtDispatch = snapshot.requests
 	}
 	if prefillEndpoint != nil {
-		if snapshot, ok := predictedLatencyCtx.inFlightLoadForEndpoints[prefillEndpoint.GetMetadata().ID.String()]; ok {
+		if snapshot, ok := predictedLatencyCtx.inFlightLoadForEndpoints[prefillEndpoint.GetMetadata().ID]; ok {
 			predictedLatencyCtx.prefillTokensAtDispatchOnPrefill = snapshot.tokens
 			predictedLatencyCtx.requestsAtDispatchOnPrefill = snapshot.requests
 		}
@@ -296,7 +296,6 @@ func processFirstTokenForLatencyPrediction(
 	}
 
 	predictedLatencyCtx.lastTokenTimestamp = now
-	refreshLastSeenMetrics(ctx, predictedLatencyCtx)
 }
 
 func predictFirstTPOT(ctx context.Context, predictedLatencyCtx *predictedLatencyCtx) {
@@ -319,16 +318,14 @@ func processTokenForLatencyPrediction(
 	predictedLatencyCtx *predictedLatencyCtx,
 	now time.Time,
 ) {
-	logger := log.FromContext(ctx)
-
-	latencyMs := float64(now.Sub(predictedLatencyCtx.lastTokenTimestamp).Milliseconds())
 	predictedLatencyCtx.generatedTokenCount++
 
 	if predictedLatencyCtx.generatedTokenCount == 2 {
-		logger.V(logutil.DEBUG).Info("First inter-token latency observed",
-			"actual_tpot_ms", latencyMs)
+		if debug := log.FromContext(ctx).V(logutil.DEBUG); debug.Enabled() {
+			latencyMs := float64(now.Sub(predictedLatencyCtx.lastTokenTimestamp).Milliseconds())
+			debug.Info("First inter-token latency observed", "actual_tpot_ms", latencyMs)
+		}
 	}
 
 	predictedLatencyCtx.lastTokenTimestamp = now
-	refreshLastSeenMetrics(ctx, predictedLatencyCtx)
 }

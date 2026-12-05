@@ -405,11 +405,11 @@ type predictedLatencyCtx struct {
 	encoderMatchedSizeForEndpoints map[string]int
 
 	// inFlightLoadForEndpoints holds the in-flight load captured for every
-	// candidate endpoint during Produce, keyed by NamespacedName.String().
+	// candidate endpoint during Produce, keyed by fwkdl.ID (types.NamespacedName).
 	// Produce is DAG-ordered, so capturing here (rather than re-reading the live
 	// attribute in PreRequest, whose hook order is undefined) keeps the dispatch
 	// training features deterministic and identical to the prediction features.
-	inFlightLoadForEndpoints map[string]inFlightLoadSnapshot
+	inFlightLoadForEndpoints map[fwkdl.ID]inFlightLoadSnapshot
 
 	ttftSLO    float64
 	avgTPOTSLO float64
@@ -445,7 +445,7 @@ func newPredictedLatencyContext(request *fwksched.InferenceRequest) *predictedLa
 		lastSeenMetrics:                make(map[string]*fwkdl.Metrics),
 		prefixCacheScoresForEndpoints:  make(map[string]float64),
 		encoderMatchedSizeForEndpoints: make(map[string]int),
-		inFlightLoadForEndpoints:       make(map[string]inFlightLoadSnapshot),
+		inFlightLoadForEndpoints:       make(map[fwkdl.ID]inFlightLoadSnapshot),
 		predictionsForScheduling:       make(map[string]endpointPredictionResult),
 	}
 }
