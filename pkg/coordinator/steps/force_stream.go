@@ -421,7 +421,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
 	resp, err := gwClient.Post(ctx, reqCtx.OriginalPath, bodyBytes, headers)
-	call.Done()
+	call.Done(ctx)
 	if err != nil {
 		// A round trip that failed because the client left is a cancellation, so
 		// it records no outcome.
