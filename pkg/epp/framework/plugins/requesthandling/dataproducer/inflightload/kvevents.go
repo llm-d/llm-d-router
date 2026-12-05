@@ -17,6 +17,7 @@ limitations under the License.
 package inflightload
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -55,7 +56,9 @@ var _ kvevents.EventConsumer = (*InFlightLoadProducer)(nil)
 // request.
 type pendingPrefill struct {
 	requestID string
-	result    *fwksched.SchedulingResult
+	// order is the position at which the watch registered the request.
+	order  uint64
+	result *fwksched.SchedulingResult
 	// endpoints are the KV-events source endpoint identifiers whose store events
 	// complete the request: the decode engines' in disaggregated serving, the
 	// prefill engine's own when the request has no other target.
@@ -70,19 +73,22 @@ type pendingPrefill struct {
 	done    []bool
 }
 
-// markStored records a store event for the request and reports whether its
-// prefill is complete: every prompt with at least one full block has had its
-// last full block stored, or, under the producer's own stamp, the engine
-// stored a block that belongs to no prompt. Such a block holds the prompt's
-// tail and generated tokens, which the engine produces only once it has read
-// the prompt; it is the signal for a prompt the engine already held in full
-// and stored nothing new for. A client-chosen stamp may be shared with other
-// requests, whose blocks must not complete this one. Prompts shorter than
-// the engine block store no prompt block; a request made only of such
-// prompts never completes from events.
-func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) bool {
+// markStored records a store event for the request. matched reports whether
+// the event stored the last full block of a prompt not stored before, and
+// complete whether the request's prefill is complete: every prompt with at
+// least one full block has had its last full block stored, or, under the
+// producer's own stamp, the engine stored a block that belongs to no prompt.
+// Such a block holds the prompt's tail and generated tokens, which the engine
+// produces only once it has read the prompt; it is the signal for a prompt the
+// engine already held in full and stored nothing new for. A client-chosen
+// stamp may be shared with other requests, whose blocks must not complete
+// this one, so the event's tokens must match the prompt's tokens that end at
+// its last full block, as far back as both reach. Prompts shorter than the
+// engine block store no prompt block; a request made only of such prompts
+// never completes from events.
+func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) (matched, complete bool) {
 	if blockSize <= 0 || len(tokens) < blockSize {
-		return false
+		return false, false
 	}
 	tail := tokens[len(tokens)-blockSize:]
 	p.mu.Lock()
@@ -95,19 +101,21 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) bool {
 		hasFullBlock = true
 		if !p.done[i] {
 			end := len(prompt) / blockSize * blockSize
-			p.done[i] = slices.Equal(prompt[end-blockSize:end], tail)
+			n := min(len(tokens), end)
+			p.done[i] = slices.Equal(prompt[end-n:end], tokens[len(tokens)-n:])
+			matched = matched || p.done[i]
 		}
 		if !p.done[i] {
 			complete = false
 		}
 	}
 	if !hasFullBlock {
-		return false
+		return false, false
 	}
 	if complete || !p.ownStamp {
-		return complete
+		return matched, complete
 	}
-	return !p.promptBlock(tail, blockSize)
+	return matched, !p.promptBlock(tail, blockSize)
 }
 
 // promptBlock reports whether tail is one of the prompts' full blocks.
@@ -131,6 +139,8 @@ type prefillWatch struct {
 	byEndpoint map[string]map[string]map[string]*pendingPrefill
 	byRequest  map[string]*pendingPrefill
 	pending    prometheus.Gauge
+	// added counts the requests registered so far and orders them.
+	added uint64
 }
 
 func newPrefillWatch(pending prometheus.Gauge) *prefillWatch {
@@ -144,6 +154,8 @@ func newPrefillWatch(pending prometheus.Gauge) *prefillWatch {
 func (w *prefillWatch) add(pending *pendingPrefill) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.added++
+	pending.order = w.added
 	w.byRequest[pending.requestID] = pending
 	for _, endpoint := range pending.endpoints {
 		stamps := w.byEndpoint[endpoint]
@@ -161,7 +173,8 @@ func (w *prefillWatch) add(pending *pendingPrefill) {
 	w.pending.Set(float64(len(w.byRequest)))
 }
 
-// lookup returns the requests awaiting events carrying stamp from endpoint.
+// lookup returns the requests awaiting events carrying stamp from endpoint,
+// in the order the watch registered them.
 func (w *prefillWatch) lookup(endpoint, stamp string) []*pendingPrefill {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -173,6 +186,7 @@ func (w *prefillWatch) lookup(endpoint, stamp string) []*pendingPrefill {
 	for _, pending := range requests {
 		out = append(out, pending)
 	}
+	slices.SortFunc(out, func(a, b *pendingPrefill) int { return cmp.Compare(a.order, b.order) })
 	return out
 }
 
@@ -303,7 +317,10 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 // ProcessEvents implements kvevents.EventConsumer. A store event stamped with
 // a watched request's session id on one of its endpoints completes the
 // request's prefill when it carries the prompt's last full block or, under
-// the producer's own stamp, a block beyond the prompt.
+// the producer's own stamp, a block beyond the prompt. The engine stores a
+// block once per request that computes it, so under a shared client stamp the
+// event marks the prompt of the earliest watched request it matches and no
+// other.
 func (p *InFlightLoadProducer) ProcessEvents(ctx context.Context, source kvevents.EventSource, batch kvevents.EventBatch) error {
 	for _, event := range batch.Events {
 		stored, ok := event.(*kvevents.BlockStoredEvent)
@@ -311,8 +328,12 @@ func (p *InFlightLoadProducer) ProcessEvents(ctx context.Context, source kvevent
 			continue
 		}
 		for _, pending := range p.watch.lookup(source.Endpoint, *stored.SessionID) {
-			if pending.markStored(stored.Tokens, stored.BlockSize) {
+			matched, complete := pending.markStored(stored.Tokens, stored.BlockSize)
+			if complete {
 				p.onPrefillComplete(ctx, pending.requestID, pending.result, signalKVEvent)
+			}
+			if matched && !pending.ownStamp {
+				break
 			}
 		}
 	}
