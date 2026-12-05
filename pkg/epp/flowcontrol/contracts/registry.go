@@ -194,7 +194,8 @@ type StandingQueue interface {
 	LongBudgetExpired(enqueued, now time.Time)
 
 	// ExpiryCutoff returns the latest enqueue time that has exhausted the standing budget of the flow or of its
-	// band, or zero while neither is standing. regimeSince is when the current period with endpoints began.
+	// band, or zero while neither is standing. regimeSince is when the current period with endpoints began. A
+	// flow or band that started standing before regimeSince stops standing.
 	ExpiryCutoff(now, regimeSince time.Time) time.Time
 }
 
