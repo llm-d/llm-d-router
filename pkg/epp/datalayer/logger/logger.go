@@ -144,8 +144,9 @@ const maxLoggedEndpoints = 10
 
 // recordPoolBaseModels sets the distinct base model gauge for the pool and logs
 // once when endpoints start disagreeing on the base model and once when they
-// agree again. Entries with a Parent are LoRA adapters and endpoints without
-// /v1/models data are skipped. With no base model reported at all the mismatch
+// agree again. Cards sharing a Root (served-name aliases) count once, falling
+// back to the ID when Root is empty. Entries with a Parent are LoRA adapters
+// and endpoints without /v1/models data are skipped. With no base model reported at all the mismatch
 // state is kept, since nothing shows it was resolved.
 func recordPoolBaseModels(logger logr.Logger, poolName string, endpoints []fwkdl.Endpoint, mismatchedPools map[string]bool) {
 	bases := map[string]struct{}{}
@@ -155,7 +156,12 @@ func recordPoolBaseModels(logger logr.Logger, poolName string, endpoints []fwkdl
 		var epBases []string
 		for _, m := range models {
 			if m.ID != "" && m.Parent == "" {
-				bases[m.ID] = struct{}{}
+				// vLLM returns one card per served name, all sharing the root.
+				key := m.Root
+				if key == "" {
+					key = m.ID
+				}
+				bases[key] = struct{}{}
 				epBases = append(epBases, m.ID)
 			}
 		}
