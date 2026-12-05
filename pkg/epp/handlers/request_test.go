@@ -1629,8 +1629,16 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 		setHeaders[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 	}
 	assert.Equal(t, "1.2.3.4:80", setHeaders[metadata.DestinationEndpointKey])
+	// Envoy owns the upgrade: the mutation must neither set nor remove the
+	// hop-by-hop headers, or the pod would not see a WebSocket upgrade.
 	assert.NotContains(t, setHeaders, "connection")
 	assert.NotContains(t, setHeaders, "upgrade")
+	removeHeaders := []string{}
+	for _, key := range stream.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders() {
+		removeHeaders = append(removeHeaders, strings.ToLower(key))
+	}
+	assert.NotContains(t, removeHeaders, "connection")
+	assert.NotContains(t, removeHeaders, "upgrade")
 }
 
 type mockDirectorRequest struct {

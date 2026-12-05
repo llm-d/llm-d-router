@@ -94,11 +94,14 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		if directorErr != nil {
 			return directorErr
 		}
-		// Envoy owns the protocol upgrade. Drop the client's hop-by-hop
-		// headers so the header mutation does not re-send them to the
-		// upgraded upstream connection; the mutation then removes them.
-		delete(reqCtx.Request.Headers, "connection")
-		delete(reqCtx.Request.Headers, "upgrade")
+		// Envoy owns the protocol upgrade and forwards the client's original
+		// connection and upgrade headers itself. Keep those hop-by-hop
+		// headers out of the mutation entirely -- neither set nor removed:
+		// echoing them would duplicate Envoy's upgrade handling, and removing
+		// them would strip the upgrade from the upstream request and fail the
+		// handshake at the pod.
+		reqCtx.Request.dropClientHeader("connection")
+		reqCtx.Request.dropClientHeader("upgrade")
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 		reqCtx.requestState = requestResponseProcessingSkipped
 		return nil

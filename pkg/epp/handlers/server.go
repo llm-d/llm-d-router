@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -355,6 +356,16 @@ type Request struct {
 	// except pseudo-headers and host, which Envoy never lets ext_proc remove.
 	clientHeaderNames []string
 }
+
+// dropClientHeader removes key from both the header map and the client-header
+// ledger, so the Envoy mutation neither sets nor removes it. Use for headers
+// whose forwarding Envoy owns, such as a WebSocket upgrade's hop-by-hop
+// connection and upgrade headers.
+func (r *Request) dropClientHeader(key string) {
+	delete(r.Headers, key)
+	r.clientHeaderNames = slices.DeleteFunc(r.clientHeaderNames, func(k string) bool { return k == key })
+}
+
 type Response struct {
 	Headers         map[string]string
 	DynamicMetadata *structpb.Struct
