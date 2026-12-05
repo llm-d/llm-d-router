@@ -983,6 +983,27 @@ func TestRenderStep_DroppedConnectionIsNotUnavailable(t *testing.T) {
 	}
 }
 
+func TestRenderStep_NonPositiveTimeoutKeepsDialing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"token_ids": []int{1, 2, 3}})
+	}))
+	defer server.Close()
+
+	step, err := NewRenderStep(nil, map[string]any{"timeout": "-1s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(server.URL)
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body:         map[string]any{"model": "test"},
+	}
+
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestRenderStep_RejectsTooManyPlaceholderTokens(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{

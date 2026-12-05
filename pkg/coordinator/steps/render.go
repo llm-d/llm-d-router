@@ -135,11 +135,16 @@ func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, err
 			mmPayloadTensors, mmPayloadNone, mmPayload)
 	}
 
+	// Shorter than the client timeout so a dial that never completes fails
+	// as a dial error, which sendRender maps to 503. A timeout <= 0 means
+	// no client cap, so the dial keeps its own 30s bound.
+	dialTimeout := 30 * time.Second
+	if timeout > 0 {
+		dialTimeout = min(timeout/2, dialTimeout)
+	}
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			// Shorter than the client timeout so a dial that never completes
-			// fails as a dial error, which sendRender maps to 503.
-			Timeout:   min(timeout/2, 30*time.Second),
+			Timeout:   dialTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		MaxIdleConnsPerHost: maxIdleConnsPerHost,
