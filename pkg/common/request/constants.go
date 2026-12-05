@@ -91,8 +91,9 @@ const (
 	FieldToolChoice           = "tool_choice"
 	FieldResponseFormat       = "response_format"
 	FieldSamplingParams       = "sampling_params"
-	FieldExtraArgs            = "extra_args" // sampling_params field: vLLM reads kv_transfer_params from it
-	FieldVLLMXArgs            = "vllm_xargs" // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldExtraArgs            = "extra_args"           // sampling_params field: vLLM reads kv_transfer_params from it
+	FieldVLLMXArgs            = "vllm_xargs"           // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldKVCacheReportMode    = "kv_cache_report_mode" // vllm_xargs / sampling_params extra_args field controlling KV event reporting mode
 	FieldN                    = "n"
 	FieldCacheSalt            = "cache_salt"
 	FieldPriority             = "priority"

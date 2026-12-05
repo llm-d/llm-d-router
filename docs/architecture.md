@@ -110,9 +110,10 @@ Before request control starts, the EPP drops client copies of router-owned body 
   `ec_transfer_params`.
 
 `kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
-or encoder outputs from. A vLLM worker also reads both fields from `vllm_xargs`,
-`sampling_params.extra_args`, and `sampling_params.vllm_xargs`. On each route, the EPP
-handles those copies as it handles the top-level fields.
+or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
+vLLM worker reads these fields from `vllm_xargs`, `sampling_params.extra_args`, and
+`sampling_params.vllm_xargs`. On each route, the EPP handles those copies as it handles
+the top-level transfer fields.
 
 EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
 the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
