@@ -97,7 +97,6 @@ func TestDetector_ReleaseThenRejectIsSaturated(t *testing.T) {
 			require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
 			require.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
 			require.Equal(t, string(errcommon.RequestDroppedReasonSaturated), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
-			require.ErrorIs(t, err, fwksched.ErrSaturated)
 		})
 	}
 }

@@ -66,7 +66,7 @@ func ConcurrencyDetectorFactory(
 }
 
 var (
-	_ fwksched.SaturationFilter              = &detector{}
+	_ fwksched.Filter                        = &detector{}
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
@@ -370,9 +370,6 @@ func burstLimit(capacity int64, headroom float64) int64 {
 	}
 	return int64(limit)
 }
-
-// FiltersSaturatedEndpoints marks Filter as a saturation filter.
-func (d *detector) FiltersSaturatedEndpoints() {}
 
 // admits reports whether an endpoint can take the request within its safety limit for the active mode.
 // An endpoint must be below each limit, and its token load plus the request's tokens must fit within

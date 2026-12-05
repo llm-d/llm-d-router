@@ -19,7 +19,6 @@ package scheduling
 
 import (
 	"context"
-	"errors"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -61,19 +60,6 @@ type ProfileHandler interface {
 type Filter interface {
 	plugin.Plugin
 	Filter(ctx context.Context, request *InferenceRequest, pods []Endpoint) []Endpoint
-}
-
-// ErrSaturated reports that a SaturationFilter removed the last candidate
-// endpoints of a scheduler profile.
-var ErrSaturated = errors.New("candidate endpoints saturated")
-
-// SaturationFilter is a Filter that removes endpoints over a capacity limit.
-// When it removes the last candidates, the profile fails with an error that
-// wraps ErrSaturated, answered as 429 rejected-saturated instead of 503
-// rejected-no-endpoints.
-type SaturationFilter interface {
-	Filter
-	FiltersSaturatedEndpoints()
 }
 
 // Scorer defines the interface for scoring a list of pods based on context.

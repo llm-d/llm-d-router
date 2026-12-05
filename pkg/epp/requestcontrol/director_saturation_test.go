@@ -39,7 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
-// saturatedFilter is a saturation filter that finds every endpoint over its limit.
+// saturatedFilter is a saturation detector filter that finds every endpoint over its limit.
 type saturatedFilter struct{}
 
 func (saturatedFilter) TypedName() fwkplugin.TypedName {
@@ -50,10 +50,12 @@ func (saturatedFilter) Filter(context.Context, *fwksched.InferenceRequest, []fwk
 	return nil
 }
 
-func (saturatedFilter) FiltersSaturatedEndpoints() {}
+func (saturatedFilter) Saturation(context.Context, []fwkdl.Endpoint) float64 {
+	return 1
+}
 
 // TestHandleRequestSaturatedAfterFlowControlRelease covers a request that flow
-// control dispatches and a saturation filter then rejects.
+// control dispatches and a saturation detector filter then rejects.
 // The client gets a 429 with the saturated drop reason.
 func TestHandleRequestSaturatedAfterFlowControlRelease(t *testing.T) {
 	dir, ctx := newSinglePodDirector(t, nil)

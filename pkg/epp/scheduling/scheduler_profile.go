@@ -34,6 +34,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -141,12 +142,12 @@ func (p *SchedulerProfile) String() string {
 func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
 	endpoints, drainedBy := p.runFilterPlugins(ctx, request, candidateEndpoints)
 	if len(endpoints) == 0 {
-		if _, ok := drainedBy.(fwksched.SaturationFilter); ok {
-			return nil, fmt.Errorf("%w: %w", fwksched.ErrSaturated, errcommon.Error{
+		if _, ok := drainedBy.(fwkfc.SaturationDetector); ok {
+			return nil, errcommon.Error{
 				Code:    errcommon.ResourceExhausted,
 				Msg:     "no candidate endpoint can accept the request within its capacity limit",
 				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
-			})
+			}
 		}
 		return nil, errcommon.Error{
 			Code:    errcommon.ServiceUnavailable,
