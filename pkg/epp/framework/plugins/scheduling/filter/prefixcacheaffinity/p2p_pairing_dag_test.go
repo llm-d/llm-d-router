@@ -123,6 +123,21 @@ func TestStartupValidationWithP2PPairing(t *testing.T) {
 			},
 			pairedFilters: []string{"affinity-prefill", "affinity-decode"},
 		},
+		{
+			name: "recording TTFT accuracy",
+			plugins: func(t *testing.T) []plugin.Plugin {
+				return []plugin.Plugin{prefix, inFlight, p2p,
+					affinityFilter(t, "affinity", `{"maxTTFTPenaltyMs": 100, "recordTTFTAccuracy": true}`)}
+			},
+		},
+		{
+			name: "paired and recording TTFT accuracy",
+			plugins: func(t *testing.T) []plugin.Plugin {
+				return []plugin.Plugin{prefix, inFlight, p2p,
+					affinityFilter(t, "affinity", `{"p2pSourceProducerName": "p2p", "maxTTFTPenaltyMs": 100, "recordTTFTAccuracy": true}`)}
+			},
+			pairedFilters: []string{"affinity"},
+		},
 	}
 
 	for _, test := range tests {
