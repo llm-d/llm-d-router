@@ -36,6 +36,9 @@ const (
 	// MinTrustedCallerAuthMaxSkew is the smallest allowed clock skew, matching
 	// the 1-second resolution of the signature timestamp.
 	MinTrustedCallerAuthMaxSkew = time.Second
+	// MinTrustedCallerAuthKeyLen is the minimum accepted secret key length in
+	// bytes, matching the HMAC-SHA256 output size (RFC 7518 section 3.2).
+	MinTrustedCallerAuthKeyLen = sha256.Size
 
 	trustedCallerAuthVersionPrefix = "v1="
 	trustedCallerAuthDomain        = "llm-d-trusted-caller-v1"
@@ -109,8 +112,8 @@ func NewTrustedCallerAuth(keys [][]byte, maxSkew time.Duration) (*TrustedCallerA
 	}
 	copied := make([][]byte, len(keys))
 	for i, k := range keys {
-		if len(k) == 0 {
-			return nil, fmt.Errorf("trusted caller auth key %d is empty", i)
+		if len(k) < MinTrustedCallerAuthKeyLen {
+			return nil, fmt.Errorf("trusted caller auth key %d must be at least %d bytes, got %d", i, MinTrustedCallerAuthKeyLen, len(k))
 		}
 		copied[i] = append([]byte(nil), k...)
 	}
@@ -166,7 +169,8 @@ func (a *TrustedCallerAuth) Sign(eppProfile string, bodySegments ...[]byte) stri
 // SignAt computes the x-llm-d-trusted-caller-auth header value at timestamp now.
 func (a *TrustedCallerAuth) SignAt(eppProfile string, now time.Time, bodySegments ...[]byte) string {
 	ts := now.Unix()
-	mac := computeTrustedCallerMAC(a.keys[0], ts, eppProfile, bodySegments...)
+	bodyDigest := computeBodyDigest(bodySegments...)
+	mac := computeTrustedCallerMAC(a.keys[0], ts, eppProfile, bodyDigest)
 	var out strings.Builder
 	out.Grow(len(trustedCallerAuthVersionPrefix) + 20 + 1 + hex.EncodedLen(len(mac)))
 	out.WriteString(trustedCallerAuthVersionPrefix)
@@ -213,26 +217,37 @@ func (a *TrustedCallerAuth) VerifyAt(headerValue, eppProfile string, body []byte
 		return ErrTrustedCallerAuthExpired
 	}
 
-	matched := false
+	// Hash the body once so multi-key verification during rotation does not
+	// rescan large payloads per key.
+	bodyDigest := sha256.Sum256(body)
 	for _, key := range a.keys {
-		expected := computeTrustedCallerMAC(key, ts, eppProfile, body)
+		expected := computeTrustedCallerMAC(key, ts, eppProfile, bodyDigest)
 		if hmac.Equal(gotMAC, expected) {
-			matched = true
+			return nil
 		}
 	}
-	if !matched {
-		return ErrTrustedCallerAuthInvalid
-	}
-	return nil
+	return ErrTrustedCallerAuthInvalid
 }
 
-func computeTrustedCallerMAC(key []byte, ts int64, eppProfile string, bodySegments ...[]byte) []byte {
-	mac := hmac.New(sha256.New, key)
-	var totalLen int64
-	for _, seg := range bodySegments {
-		totalLen += int64(len(seg))
+func computeBodyDigest(bodySegments ...[]byte) [sha256.Size]byte {
+	if len(bodySegments) == 1 {
+		return sha256.Sum256(bodySegments[0])
 	}
-	normalizedProfile := strings.ToLower(strings.TrimSpace(eppProfile))
+	h := sha256.New()
+	for _, seg := range bodySegments {
+		if len(seg) > 0 {
+			h.Write(seg)
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func computeTrustedCallerMAC(key []byte, ts int64, eppProfile string, bodyDigest [sha256.Size]byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	// Match header-profile-handler: trim whitespace, keep profile case.
+	normalizedProfile := strings.TrimSpace(eppProfile)
 	var buf [64]byte
 	var zero = [1]byte{0}
 
@@ -244,12 +259,6 @@ func computeTrustedCallerMAC(key []byte, ts int64, eppProfile string, bodySegmen
 	mac.Write([]byte{':'})
 	mac.Write([]byte(normalizedProfile))
 	mac.Write(zero[:])
-	mac.Write(strconv.AppendInt(buf[:0], totalLen, 10))
-	mac.Write(zero[:])
-	for _, seg := range bodySegments {
-		if len(seg) > 0 {
-			mac.Write(seg)
-		}
-	}
+	mac.Write(bodyDigest[:])
 	return mac.Sum(nil)
 }

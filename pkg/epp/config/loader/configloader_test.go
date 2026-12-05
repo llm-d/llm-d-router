@@ -2242,9 +2242,17 @@ func TestInstantiatePluginsDeprecationWarning(t *testing.T) {
 
 func TestLoadTrustedCallerAuth_Success(t *testing.T) {
 	registerTestPlugins(t)
-	t.Setenv("TEST_EPP_TRUSTED_CALLER_SECRET", "key-one\nkey-two\n")
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	const (
+		keyOne  = "test-epp-trusted-caller-key-0001"
+		keyTwo  = "test-epp-trusted-caller-key-0002"
+		fileKey = "test-epp-trusted-caller-file-001"
+	)
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_SECRET", keyOne+"\n"+keyTwo+"\n")
 	secretFile := filepath.Join(t.TempDir(), "secret")
-	require.NoError(t, os.WriteFile(secretFile, []byte("file-secret-key\n"), 0o600))
+	require.NoError(t, os.WriteFile(secretFile, []byte(fileKey+"\n"), 0o600))
 
 	tests := []struct {
 		name         string
@@ -2256,19 +2264,19 @@ func TestLoadTrustedCallerAuth_Success(t *testing.T) {
 			name:         "secret_env_default_skew",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SECRET\n",
 			wantSkew:     reqcommon.DefaultTrustedCallerAuthMaxSkew,
-			verifyKey:    []byte("key-two"),
+			verifyKey:    []byte(keyTwo),
 		},
 		{
 			name:         "secret_env_custom_skew_with_reject",
 			configSuffix: "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: reject\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SECRET\n    maxClockSkew: 30s\n",
 			wantSkew:     30 * time.Second,
-			verifyKey:    []byte("key-one"),
+			verifyKey:    []byte(keyOne),
 		},
 		{
 			name:         "secret_file",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + secretFile + "\n    maxClockSkew: 90s\n",
 			wantSkew:     90 * time.Second,
-			verifyKey:    []byte("file-secret-key"),
+			verifyKey:    []byte(fileKey),
 		},
 	}
 
@@ -2295,51 +2303,74 @@ func TestLoadTrustedCallerAuth_Success(t *testing.T) {
 
 func TestLoadTrustedCallerAuth_Errors(t *testing.T) {
 	registerTestPlugins(t)
-	t.Setenv("TEST_EPP_TRUSTED_CALLER_VALID", "valid-secret")
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	const validKey = "test-epp-trusted-caller-valid-01"
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_VALID", validKey)
 	t.Setenv("TEST_EPP_TRUSTED_CALLER_EMPTY", "   \n")
-	emptyFile := filepath.Join(t.TempDir(), "empty-secret")
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_SHORT", "too-short")
+	tmpDir := t.TempDir()
+	validFile := filepath.Join(tmpDir, "valid-secret")
+	require.NoError(t, os.WriteFile(validFile, []byte(validKey+"\n"), 0o600))
+	emptyFile := filepath.Join(tmpDir, "empty-secret")
 	require.NoError(t, os.WriteFile(emptyFile, []byte("\n"), 0o600))
-	missingFile := filepath.Join(t.TempDir(), "missing-secret")
+	missingFile := filepath.Join(tmpDir, "missing-secret")
 
 	tests := []struct {
 		name         string
 		configSuffix string
+		wantErr      string
 	}{
 		{
 			name:         "neither_secret_env_nor_secret_file",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth: {}\n",
+			wantErr:      "requires secretEnv or secretFile",
 		},
 		{
 			name:         "both_secret_env_and_secret_file",
-			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    secretFile: " + emptyFile + "\n",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    secretFile: " + validFile + "\n",
+			wantErr:      "mutually exclusive",
 		},
 		{
 			name:         "combined_with_trust_caller_policy",
 			configSuffix: "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: trustCaller\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n",
+			wantErr:      "cannot be combined with bodyFieldsSanitizationPolicy: trustCaller",
 		},
 		{
 			name:         "zero_max_clock_skew",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    maxClockSkew: 0s\n",
+			wantErr:      "maxClockSkew must be at least",
 		},
 		{
 			name:         "sub_second_max_clock_skew",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    maxClockSkew: 500ms\n",
+			wantErr:      "maxClockSkew must be at least",
 		},
 		{
 			name:         "unset_secret_env",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_UNSET_4824\n",
+			wantErr:      "is not set",
 		},
 		{
 			name:         "empty_secret_env",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_EMPTY\n",
+			wantErr:      "secret is empty",
+		},
+		{
+			name:         "short_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SHORT\n",
+			wantErr:      "at least 32 bytes",
 		},
 		{
 			name:         "missing_secret_file",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + missingFile + "\n",
+			wantErr:      "read trusted caller auth secret file",
 		},
 		{
 			name:         "empty_secret_file",
 			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + emptyFile + "\n",
+			wantErr:      "secret is empty",
 		},
 	}
 
@@ -2351,7 +2382,7 @@ func TestLoadTrustedCallerAuth_Errors(t *testing.T) {
 
 			handle := testutils.NewTestHandle(t.Context())
 			_, err = InstantiateAndConfigure(rawCfg, handle, logger)
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }

@@ -27,12 +27,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	testCallerAuthKey1 = "test-shared-secret-key-000000001"
+	testCallerAuthKey2 = "test-shared-secret-key-000000002"
+)
+
 func TestTrustedCallerAuth_SignAndVerify(t *testing.T) {
 	t.Parallel()
 
 	now := time.Unix(1764878400, 900_000_000)
 	body := []byte(`{"model":"llama","kv_transfer_params":{"do_remote_prefill":true}}`)
-	auth, err := NewTrustedCallerAuth([][]byte{[]byte("shared-secret-key-1")}, 60*time.Second)
+	auth, err := NewTrustedCallerAuth([][]byte{[]byte(testCallerAuthKey1)}, 60*time.Second)
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -60,8 +65,8 @@ func TestTrustedCallerAuth_SignAndVerify(t *testing.T) {
 			verTime:      now,
 		},
 		{
-			name:         "profile_case_and_whitespace_normalized",
-			signProfile:  " Decode ",
+			name:         "profile_whitespace_normalized",
+			signProfile:  " decode ",
 			signSegments: [][]byte{body},
 			verProfile:   "decode",
 			verBody:      body,
@@ -107,9 +112,9 @@ func TestTrustedCallerAuth_VerifyErrors(t *testing.T) {
 
 	now := time.Unix(1764878400, 0)
 	body := []byte(`{"model":"llama","kv_transfer_params":{"do_remote_prefill":true}}`)
-	auth, err := NewTrustedCallerAuth([][]byte{[]byte("shared-secret-key-1")}, 60*time.Second)
+	auth, err := NewTrustedCallerAuth([][]byte{[]byte(testCallerAuthKey1)}, 60*time.Second)
 	require.NoError(t, err)
-	otherAuth, err := NewTrustedCallerAuth([][]byte{[]byte("different-secret-key")}, 60*time.Second)
+	otherAuth, err := NewTrustedCallerAuth([][]byte{[]byte(testCallerAuthKey2)}, 60*time.Second)
 	require.NoError(t, err)
 
 	validSig := auth.SignAt("decode", now, body)
@@ -220,9 +225,33 @@ func TestTrustedCallerAuth_VerifyErrors(t *testing.T) {
 			wantErr: ErrTrustedCallerAuthInvalid,
 		},
 		{
+			name:    "tampered_body_same_length",
+			header:  validSig,
+			profile: "decode",
+			body:    []byte(`{"model":"gemma","kv_transfer_params":{"do_remote_prefill":true}}`),
+			verTime: now,
+			wantErr: ErrTrustedCallerAuthInvalid,
+		},
+		{
 			name:    "tampered_profile_prevents_cross_phase_replay",
 			header:  validSig,
 			profile: "prefill",
+			body:    body,
+			verTime: now,
+			wantErr: ErrTrustedCallerAuthInvalid,
+		},
+		{
+			name:    "tampered_profile_same_length",
+			header:  validSig,
+			profile: "encode",
+			body:    body,
+			verTime: now,
+			wantErr: ErrTrustedCallerAuthInvalid,
+		},
+		{
+			name:    "tampered_profile_case_mismatch",
+			header:  validSig,
+			profile: "Decode",
 			body:    body,
 			verTime: now,
 			wantErr: ErrTrustedCallerAuthInvalid,
@@ -243,8 +272,8 @@ func TestTrustedCallerAuth_KeyRotation(t *testing.T) {
 
 	now := time.Unix(1764878400, 0)
 	body := []byte(`{"model":"llama"}`)
-	oldKey := []byte("old-secret-key")
-	newKey := []byte("new-secret-key")
+	oldKey := []byte(testCallerAuthKey1)
+	newKey := []byte(testCallerAuthKey2)
 
 	oldSigner, err := NewTrustedCallerAuth([][]byte{oldKey}, 0)
 	require.NoError(t, err)
@@ -288,85 +317,90 @@ func TestTrustedCallerAuth_DefensiveKeyCopy(t *testing.T) {
 
 	now := time.Unix(1764878400, 0)
 	body := []byte(`{"model":"llama"}`)
-	rawKey := []byte("original-secret")
+	rawKey := []byte(testCallerAuthKey1)
 
 	auth, err := NewTrustedCallerAuth([][]byte{rawKey}, 0)
 	require.NoError(t, err)
 	sigBefore := auth.SignAt("decode", now, body)
 
-	copy(rawKey, "mutated-secret!")
+	copy(rawKey, testCallerAuthKey2)
 	require.NoError(t, auth.VerifyAt(sigBefore, "decode", body, now))
 }
 
 func TestNewTrustedCallerAuth_InvalidInputs(t *testing.T) {
 	t.Parallel()
 
+	validKey := []byte(testCallerAuthKey1)
+	shortKey := []byte(strings.Repeat("k", MinTrustedCallerAuthKeyLen-1))
+
 	tests := []struct {
 		name    string
 		keys    [][]byte
 		maxSkew time.Duration
+		wantErr string
 	}{
-		{name: "no_keys", keys: nil},
-		{name: "empty_key_entry", keys: [][]byte{[]byte("ok"), {}}},
-		{name: "negative_skew", keys: [][]byte{[]byte("ok")}, maxSkew: -time.Second},
-		{name: "sub_second_skew", keys: [][]byte{[]byte("ok")}, maxSkew: 500 * time.Millisecond},
+		{name: "no_keys", keys: nil, wantErr: "at least one key"},
+		{name: "empty_key_entry", keys: [][]byte{validKey, {}}, wantErr: "at least 32 bytes"},
+		{name: "short_key_below_minimum", keys: [][]byte{shortKey}, wantErr: "at least 32 bytes"},
+		{name: "negative_skew", keys: [][]byte{validKey}, maxSkew: -time.Second, wantErr: "maxClockSkew must be at least"},
+		{name: "sub_second_skew", keys: [][]byte{validKey}, maxSkew: 500 * time.Millisecond, wantErr: "maxClockSkew must be at least"},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			_, err := NewTrustedCallerAuth(tc.keys, tc.maxSkew)
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }
 
 func TestResolveTrustedCallerKeys_EnvAndFile(t *testing.T) {
 	t.Run("env_multiline_keys", func(t *testing.T) {
-		t.Setenv("TEST_CALLER_AUTH_KEYS", "  key-primary \r\n\nkey-secondary\n")
+		t.Setenv("TEST_CALLER_AUTH_KEYS", "  "+testCallerAuthKey1+" \r\n\n"+testCallerAuthKey2+"\n")
 		keys, err := ResolveTrustedCallerKeys("TEST_CALLER_AUTH_KEYS", "")
 		require.NoError(t, err)
-		require.Equal(t, [][]byte{[]byte("key-primary"), []byte("key-secondary")}, keys)
+		require.Equal(t, [][]byte{[]byte(testCallerAuthKey1), []byte(testCallerAuthKey2)}, keys)
 	})
 
 	t.Run("file_multiline_keys", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "secret")
-		require.NoError(t, os.WriteFile(path, []byte("key-1\n\nkey-2\r\n"), 0o600))
+		require.NoError(t, os.WriteFile(path, []byte(testCallerAuthKey1+"\n\n"+testCallerAuthKey2+"\r\n"), 0o600))
 		keys, err := ResolveTrustedCallerKeys("", path)
 		require.NoError(t, err)
-		require.Equal(t, [][]byte{[]byte("key-1"), []byte("key-2")}, keys)
+		require.Equal(t, [][]byte{[]byte(testCallerAuthKey1), []byte(testCallerAuthKey2)}, keys)
 	})
 
 	t.Run("neither_set", func(t *testing.T) {
 		_, err := ResolveTrustedCallerKeys("", "")
-		require.Error(t, err)
+		require.ErrorContains(t, err, "requires secretEnv or secretFile")
 	})
 
 	t.Run("both_set", func(t *testing.T) {
 		_, err := ResolveTrustedCallerKeys("SOME_ENV", "/tmp/some-file")
-		require.Error(t, err)
+		require.ErrorContains(t, err, "mutually exclusive")
 	})
 
 	t.Run("unset_env", func(t *testing.T) {
 		_, err := ResolveTrustedCallerKeys("TEST_UNSET_CALLER_AUTH_VAR_4824", "")
-		require.Error(t, err)
+		require.ErrorContains(t, err, "is not set")
 	})
 
 	t.Run("empty_env", func(t *testing.T) {
 		t.Setenv("TEST_EMPTY_CALLER_AUTH_VAR", "  \n\t ")
 		_, err := ResolveTrustedCallerKeys("TEST_EMPTY_CALLER_AUTH_VAR", "")
-		require.Error(t, err)
+		require.ErrorContains(t, err, "secret is empty")
 	})
 
 	t.Run("missing_file", func(t *testing.T) {
 		_, err := ResolveTrustedCallerKeys("", filepath.Join(t.TempDir(), "does-not-exist"))
-		require.Error(t, err)
+		require.ErrorContains(t, err, "read trusted caller auth secret file")
 	})
 
 	t.Run("empty_file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "empty")
 		require.NoError(t, os.WriteFile(path, []byte("\n  \n"), 0o600))
 		_, err := ResolveTrustedCallerKeys("", path)
-		require.Error(t, err)
+		require.ErrorContains(t, err, "secret is empty")
 	})
 }

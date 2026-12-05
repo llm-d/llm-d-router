@@ -338,10 +338,12 @@ router:
                                           idle_timeout: 86400s
                                           upgrade_configs:
                                             - upgrade_type: websocket
-                                        # Internal routing and screening headers (pkg/epp/util/request/headers.go).
+                                        # Internal routing, screening, and caller auth headers (pkg/epp/util/request/headers.go).
                                         # EPP removes client values on the scheduled route; this route skips EPP. The
-                                        # P/D sidecar connects to the worker addresses they carry. Removed here rather
-                                        # than before ext_proc because EPP screeners read x-llm-d-pin-host-port.
+                                        # P/D sidecar connects to the worker addresses they carry, and caller auth
+                                        # signatures must not reach model server pods or their logs. Removed here
+                                        # rather than before ext_proc because EPP reads x-llm-d-pin-host-port and
+                                        # x-llm-d-trusted-caller-auth.
                                         request_headers_to_remove:
                                           - x-llm-d-prefiller-host-port
                                           - x-prefiller-host-port
@@ -354,6 +356,7 @@ router:
                                           - x-llm-d-kv-cache-source-host-port
                                           - x-kv-cache-source-host-port
                                           - x-llm-d-pin-host-port
+                                          - x-llm-d-trusted-caller-auth
                                         typed_per_filter_config:
                                           envoy.filters.http.ext_proc:
                                             "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig

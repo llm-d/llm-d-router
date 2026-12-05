@@ -363,7 +363,7 @@ func TestClient_StreamGRPCSegmentedBody(t *testing.T) {
 }
 
 func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
-	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("shared-secret")}, 0)
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
 	if err != nil {
 		t.Fatalf("NewTrustedCallerAuth: %v", err)
 	}
@@ -414,6 +414,22 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 		got := <-gotCh
 		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
 			t.Fatalf("Verify(StreamGRPC) failed: %v", err)
+		}
+	})
+
+	t.Run("grpc_stream_unsigned_skips_signing_and_strips_forged_header", func(t *testing.T) {
+		seg1, seg2 := []byte{0, 0, 0, 0, 5}, []byte("hello")
+		resp, err := c.StreamGRPCUnsigned(context.Background(), "/vllm.Inference/Generate", map[string]string{
+			reqcommon.EPPProfileHeaderKey:        PhaseEncode,
+			reqcommon.TrustedCallerAuthHeaderKey: "v1=0.forged",
+		}, seg1, seg2)
+		if err != nil {
+			t.Fatalf("StreamGRPCUnsigned: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := <-gotCh
+		if got.authHdr != "" {
+			t.Fatalf("%s = %q, want empty on StreamGRPCUnsigned", reqcommon.TrustedCallerAuthHeaderKey, got.authHdr)
 		}
 	})
 

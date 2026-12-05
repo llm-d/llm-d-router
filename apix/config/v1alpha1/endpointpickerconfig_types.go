@@ -361,12 +361,14 @@ const (
 type TrustedCallerAuthConfig struct {
 	// +optional
 	// SecretEnv names the environment variable holding the shared HMAC secret.
-	// Mutually exclusive with SecretFile.
+	// Each newline-separated key must be at least 32 bytes. Mutually exclusive
+	// with SecretFile.
 	SecretEnv string `json:"secretEnv,omitempty"`
 
 	// +optional
-	// SecretFile is the path to a file holding the shared HMAC secret.
-	// Mutually exclusive with SecretEnv.
+	// SecretFile is the path to a file holding the shared HMAC secret. Each
+	// newline-separated key must be at least 32 bytes. Mutually exclusive with
+	// SecretEnv.
 	SecretFile string `json:"secretFile,omitempty"`
 
 	// +optional

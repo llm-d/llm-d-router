@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/pflag"
 	"golang.org/x/sync/errgroup"
@@ -150,19 +151,11 @@ func main() {
 	}
 	coordmetrics.RecordBuildInfo(version.CommitSHA, version.BuildRef)
 
-	var gwOpts []gateway.Option
-	if cfg.Gateway.AuthSecretEnv != "" || cfg.Gateway.AuthSecretFile != "" {
-		callerAuth, authErr := reqcommon.NewTrustedCallerAuthFromConfig(cfg.Gateway.AuthSecretEnv, cfg.Gateway.AuthSecretFile, 0)
-		if authErr != nil {
-			log.Error(authErr, "failed to load gateway caller authentication secret")
-			os.Exit(1)
-		}
-		gwOpts = append(gwOpts, gateway.WithTrustedCallerAuth(callerAuth))
-		log.Info("gateway trusted caller authentication enabled",
-			"auth_secret_env", cfg.Gateway.AuthSecretEnv,
-			"auth_secret_file", cfg.Gateway.AuthSecretFile)
+	gwClient, err := newGatewayClient(cfg.Gateway, log)
+	if err != nil {
+		log.Error(err, "failed to create gateway client")
+		os.Exit(1)
 	}
-	gwClient := gateway.New(cfg.Gateway, gwOpts...)
 
 	p, err := builder.Build(cfg, gwClient)
 	if err != nil {
@@ -213,6 +206,24 @@ func main() {
 		log.Error(err, "server error")
 		os.Exit(1)
 	}
+}
+
+// newGatewayClient constructs the gateway HTTP client and wires shared-secret
+// caller signing when gateway.auth_secret_env or gateway.auth_secret_file is
+// configured.
+func newGatewayClient(cfg config.GatewayConfig, logger logr.Logger) (*gateway.Client, error) {
+	var gwOpts []gateway.Option
+	if cfg.AuthSecretEnv != "" || cfg.AuthSecretFile != "" {
+		callerAuth, err := reqcommon.NewTrustedCallerAuthFromConfig(cfg.AuthSecretEnv, cfg.AuthSecretFile, 0)
+		if err != nil {
+			return nil, fmt.Errorf("load gateway caller authentication secret: %w", err)
+		}
+		gwOpts = append(gwOpts, gateway.WithTrustedCallerAuth(callerAuth))
+		logger.Info("gateway trusted caller authentication enabled",
+			"auth_secret_env", cfg.AuthSecretEnv,
+			"auth_secret_file", cfg.AuthSecretFile)
+	}
+	return gateway.New(cfg, gwOpts...), nil
 }
 
 // run starts the coordinator server and, when cfg.MetricsPort > 0, the

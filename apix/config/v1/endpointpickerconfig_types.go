@@ -397,14 +397,16 @@ const (
 type TrustedCallerAuthConfig struct {
 	// +optional
 	// SecretEnv names the environment variable holding the shared HMAC secret.
-	// Newline-separated non-empty lines are accepted as distinct keys to support
-	// key rotation. Mutually exclusive with SecretFile.
+	// Newline-separated non-empty lines (each at least 32 bytes) are accepted
+	// as distinct keys to support key rotation. Mutually exclusive with
+	// SecretFile.
 	SecretEnv string `json:"secretEnv,omitempty"`
 
 	// +optional
 	// SecretFile is the path to a file holding the shared HMAC secret, such as a
-	// mounted Kubernetes Secret. Newline-separated non-empty lines are accepted
-	// as distinct keys to support key rotation. Mutually exclusive with SecretEnv.
+	// mounted Kubernetes Secret. Newline-separated non-empty lines (each at
+	// least 32 bytes) are accepted as distinct keys to support key rotation.
+	// Mutually exclusive with SecretEnv.
 	SecretFile string `json:"secretFile,omitempty"`
 
 	// +optional

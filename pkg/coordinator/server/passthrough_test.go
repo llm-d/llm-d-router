@@ -256,7 +256,7 @@ func TestPassthrough_TrustCallerOmitsUnsanitizedBodyHeader(t *testing.T) {
 }
 
 func TestPassthrough_NeverSignsEvenWhenGatewayAuthConfigured(t *testing.T) {
-	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("shared-secret")}, 0)
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
 	if err != nil {
 		t.Fatalf("NewTrustedCallerAuth: %v", err)
 	}
