@@ -147,25 +147,52 @@ coarser block granularity still shows up as a gap, which retrieval spans handle
 Configure `"format": "dynamo"` in SGLang `--kv-events-config` so `BlockStored`
 events carry `mm_routing_spans` and `request_cache_salt`. SGLang builds from
 `main` at or after `d41c86fbca` emit `request_cache_salt`. Earlier builds,
-including `v1.0.0`, omit `request_cache_salt`, so the adapter keeps SGLang's
-opaque `sglang-mm-v1:<digest>` salt and multimodal lookups miss.
+including `v1.0.0`, omit `request_cache_salt`. On those builds, events carrying
+`sglang-mm-v1:<digest>` keep the opaque engine salt and multimodal lookups miss.
 
-SGLang namespaces the full multimodal request, including leading text, under
-`sglang-mm-v1:<digest>`. Callers that expect multimodal prefix hits must derive
-`cache_salt` from the caller salt and ordered `mm_routing_labels` with
-`kvblock.ComposeSGLangMMCacheSalt`, which produces `llm-d-mm-v1:<sha256>`.
-Without a media-scoped salt, the adapter keeps SGLang's opaque salt so leading
-text cannot alias text-only or different-media branches on lookup or eviction.
+SGLang uses two salt modes for multimodal requests. With the default radix cache
+and causal media (no disaggregation, no session, and no `input_embeds`), SGLang
+keeps the caller's plain `cache_salt`, so a plain salt matches without a scoped
+salt. Under disaggregation, sessions, `input_embeds`, or caches without media
+prefix support, SGLang namespaces the full request under `sglang-mm-v1:<digest>`.
+
+When an event carries `sglang-mm-v1:<digest>`, the adapter swaps to
+`request_cache_salt` only when the caller sends a media-scoped salt with prefix
+`llm-d-mm-v1:` and a 64-character lowercase hexadecimal SHA-256 digest:
+
+```text
+cache_salt = "llm-d-mm-v1:" + lowercase_hex(SHA-256(
+    "llm-d-mm-v1:" || u64le(len(salt)) || salt ||
+    u64le(len(labels)) || for each label: u64le(len(label)) || label))
+```
+
+`kvblock.ComposeSGLangMMCacheSalt` implements this layout. No llm-d component
+computes or rewrites this salt on incoming requests, so callers that expect
+prefix hits under `sglang-mm-v1:<digest>` must send it directly. Without it, the
+adapter keeps the opaque engine salt so leading text cannot alias text-only or
+different-media branches on lookup or eviction.
 
 SGLang replaces multimodal placeholder tokens with 62-bit pad sentinels in
 `BlockStored.token_ids`. The adapter replaces tokens inside labeled
-`mm_routing_spans` with `kvblock.CanonicalMMToken`, truncates before any
-unmapped pad sentinel, and sets `CacheFormat.MaskMMTokens`. Request hashing
-masks labeled `mm_placeholders` to the same canonical value for those pods
-without altering vLLM pods. `mm_placeholders` is an llm-d `/generate` routing
-field in engine token coordinates that SGLang ignores. SGLang EAGLE/MTP bigram
-events omit `mm_routing_spans`, so multimodal blocks with pad sentinels do not
-match under speculative decoding.
+`mm_routing_spans` with `kvblock.CanonicalMMToken` and sets
+`CacheFormat.MaskMMTokens` on non-bigram events. Request hashing masks labeled
+`mm_placeholders` to the same canonical value for those pods without altering
+vLLM pods.
+
+Both `input_ids` and `mm_placeholders` must use SGLang's expanded engine token
+positions. `mm_placeholders` is an llm-d `/generate` routing field that SGLang
+ignores. SGLang keeps caller `input_ids` only for preprocessed media. For raw
+media, SGLang decodes `input_ids` to text and runs the model processor again,
+which changes token positions and causes cache misses from the first media block.
+
+Known SGLang limits:
+
+- **Speculative decoding (EAGLE/MTP):** Bigram events omit `mm_routing_spans`,
+  so the adapter leaves `MaskMMTokens` off and multimodal blocks do not match.
+- **Adjacent identical labels:** SGLang collapses two copies of one item with no
+  separating token into one span run, so lookups miss from that block.
+- **Content-based labels:** SGLang keeps the first label for a repeated pad
+  value, so callers must derive deterministic labels from media content.
 
 ### Cache tiers
 

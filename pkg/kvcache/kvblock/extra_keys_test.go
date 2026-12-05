@@ -235,10 +235,11 @@ func TestComposeAndValidateSGLangMMCacheSalt(t *testing.T) {
 	assert.Empty(t, kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{""}))
 	assert.Empty(t, kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1", ""}))
 
+	const scopedPrefix = "llm-d-mm-v1:"
 	s1 := kvblock.ComposeSGLangMMCacheSalt("", []string{"img-1"})
 	s2 := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"})
 	s3 := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-2"})
-	assert.True(t, strings.HasPrefix(s1, kvblock.SGLangMMCacheSaltPrefix))
+	assert.True(t, strings.HasPrefix(s1, scopedPrefix))
 	assert.True(t, kvblock.IsScopedSGLangMMCacheSalt(s1))
 	assert.True(t, kvblock.IsScopedSGLangMMCacheSalt(s2))
 	assert.Equal(t, s2, kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"}))
@@ -246,9 +247,11 @@ func TestComposeAndValidateSGLangMMCacheSalt(t *testing.T) {
 	assert.NotEqual(t, s2, s3)
 
 	// Length-prefixed framing prevents boundary collisions across salt and labels.
+	// The first pair produces identical unprefixed-salt bytes:
+	// u64le(2) || u64le(9) || "a" || u64le(1) || u64le(1) || "b".
 	assert.NotEqual(t,
-		kvblock.ComposeSGLangMMCacheSalt("ab", []string{"c"}),
-		kvblock.ComposeSGLangMMCacheSalt("a", []string{"bc"}),
+		kvblock.ComposeSGLangMMCacheSalt("", []string{"a\x01\x00\x00\x00\x00\x00\x00\x00", "b"}),
+		kvblock.ComposeSGLangMMCacheSalt("\x02\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00a", []string{"b"}),
 	)
 	assert.NotEqual(t,
 		kvblock.ComposeSGLangMMCacheSalt("", []string{"ab", "c"}),
@@ -268,10 +271,10 @@ func TestComposeAndValidateSGLangMMCacheSalt(t *testing.T) {
 		{name: "empty", salt: "", want: false},
 		{name: "plain_tenant_salt", salt: "tenant-a", want: false},
 		{name: "sglang_engine_salt", salt: "sglang-mm-v1:" + strings.Repeat("a", 64), want: false},
-		{name: "short_digest", salt: kvblock.SGLangMMCacheSaltPrefix + strings.Repeat("a", 63), want: false},
-		{name: "long_digest", salt: kvblock.SGLangMMCacheSaltPrefix + strings.Repeat("a", 65), want: false},
-		{name: "uppercase_hex_rejected", salt: kvblock.SGLangMMCacheSaltPrefix + strings.Repeat("A", 64), want: false},
-		{name: "non_hex_rejected", salt: kvblock.SGLangMMCacheSaltPrefix + strings.Repeat("g", 64), want: false},
+		{name: "short_digest", salt: scopedPrefix + strings.Repeat("a", 63), want: false},
+		{name: "long_digest", salt: scopedPrefix + strings.Repeat("a", 65), want: false},
+		{name: "uppercase_hex_rejected", salt: scopedPrefix + strings.Repeat("A", 64), want: false},
+		{name: "non_hex_rejected", salt: scopedPrefix + strings.Repeat("g", 64), want: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

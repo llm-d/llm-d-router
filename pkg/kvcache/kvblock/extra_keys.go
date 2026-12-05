@@ -31,16 +31,16 @@ const (
 	// in its KV events.
 	CanonicalMMToken uint32 = math.MaxUint32
 
-	// SGLangMMCacheSaltPrefix marks a whole-request cache salt derived from the
+	// scopedMMCacheSaltPrefix marks a whole-request cache salt derived from the
 	// caller's salt and ordered multimodal routing labels.
-	SGLangMMCacheSaltPrefix = "llm-d-mm-v1:"
+	scopedMMCacheSaltPrefix = "llm-d-mm-v1:"
 )
 
 // ComposeSGLangMMCacheSalt derives a whole-request media-scoped cache salt from
-// callerSalt and ordered multimodal routing labels. SGLang namespaces an entire
-// multimodal request, including leading text, by its media identities, so
-// callers pass this scoped salt to match SGLang's cache namespace. Returns an
-// empty string when labels is empty or any label is empty.
+// callerSalt and ordered multimodal routing labels. When SGLang namespaces a
+// multimodal request under sglang-mm-v1:<digest>, callers pass this scoped salt
+// to match the engine's cache namespace. Returns an empty string when labels is
+// empty or any label is empty.
 func ComposeSGLangMMCacheSalt(callerSalt string, labels []string) string {
 	if len(labels) == 0 {
 		return ""
@@ -51,7 +51,7 @@ func ComposeSGLangMMCacheSalt(callerSalt string, labels []string) string {
 		}
 	}
 	h := sha256.New()
-	_, _ = h.Write([]byte(SGLangMMCacheSaltPrefix))
+	_, _ = h.Write([]byte(scopedMMCacheSaltPrefix))
 	var lenBuf [8]byte
 	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(callerSalt)))
 	_, _ = h.Write(lenBuf[:])
@@ -63,13 +63,13 @@ func ComposeSGLangMMCacheSalt(callerSalt string, labels []string) string {
 		_, _ = h.Write(lenBuf[:])
 		_, _ = h.Write([]byte(label))
 	}
-	return SGLangMMCacheSaltPrefix + hex.EncodeToString(h.Sum(nil))
+	return scopedMMCacheSaltPrefix + hex.EncodeToString(h.Sum(nil))
 }
 
-// IsScopedSGLangMMCacheSalt reports whether salt carries SGLangMMCacheSaltPrefix
-// followed by a 64-character lowercase hexadecimal SHA-256 digest.
+// IsScopedSGLangMMCacheSalt reports whether salt carries the llm-d-mm-v1:
+// prefix followed by a 64-character lowercase hexadecimal SHA-256 digest.
 func IsScopedSGLangMMCacheSalt(salt string) bool {
-	digest, ok := strings.CutPrefix(salt, SGLangMMCacheSaltPrefix)
+	digest, ok := strings.CutPrefix(salt, scopedMMCacheSaltPrefix)
 	if !ok || len(digest) != sha256.Size*2 {
 		return false
 	}

@@ -23,7 +23,6 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 	"github.com/vmihailenco/msgpack/v5/msgpcode"
 
-	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
@@ -32,11 +31,6 @@ const (
 	// sglangMMCacheSaltPrefix is SGLang's prefix for whole-request multimodal
 	// cache namespaces.
 	sglangMMCacheSaltPrefix = "sglang-mm-v1:"
-
-	// sglangMMPadShiftValue matches SGLang's MM_PAD_SHIFT_VALUE: SGLang shifts
-	// multimodal pad sentinels above this threshold to separate them from model
-	// vocabularies.
-	sglangMMPadShiftValue uint64 = 1_000_000
 )
 
 var sglangWireSchema = eventWireSchema{
@@ -45,6 +39,7 @@ var sglangWireSchema = eventWireSchema{
 	minimumStoredFields:  7,
 	minimumRemovedFields: 3,
 	storedFields:         sglangBlockStoredFieldDecoders,
+	storedMapOnlyFields:  sglangBlockStoredMapOnlyFieldDecoders,
 	removedFields:        sglangBlockRemovedFieldDecoders,
 	storedEvent:          (*typedEventFields).sglangBlockStoredEvent,
 	unknownTagPrefix:     "unknown event tag",
@@ -63,6 +58,11 @@ var sglangBlockStoredFieldDecoders = []eventFieldDecoder{
 	{"cache_salt", decodeSGLangCacheSalt},
 	{"session_id", decodeSessionID},
 	{"lora_name", decodeLoraName},
+}
+
+// SGLang publishes multimodal routing spans and request_cache_salt only in
+// Dynamo tagged-map events, never as positional array slots.
+var sglangBlockStoredMapOnlyFieldDecoders = []eventFieldDecoder{
 	{"mm_routing_spans", decodeSGLangMMRoutingSpans},
 	{"request_cache_salt", decodeSGLangRequestCacheSalt},
 }
@@ -107,13 +107,6 @@ func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, 
 	return podID, modelName, eventBatch, nil
 }
 
-type sglangDecodedTokens struct {
-	tokens        []uint32
-	lookahead     *uint32
-	widePositions []int
-	lookaheadWide bool
-}
-
 type sglangMMRoutingSpan struct {
 	start  int
 	length int
@@ -121,97 +114,63 @@ type sglangMMRoutingSpan struct {
 }
 
 func decodeSGLangTokensField(dec *msgpack.Decoder, fields *typedEventFields) error {
-	decoded, err := decodeSGLangTokenIDs(dec)
+	tokens, lookahead, err := decodeSGLangTokenIDs(dec)
 	if err != nil {
 		return err
 	}
-	fields.tokens = decoded.tokens
-	fields.lookaheadToken = decoded.lookahead
-	fields.widePadPositions = decoded.widePositions
-	fields.lookaheadWide = decoded.lookaheadWide
+	fields.tokens = tokens
+	fields.lookaheadToken = lookahead
 	fields.hasTokens = true
 	return nil
 }
 
-func decodeSGLangTokenIDs(dec *msgpack.Decoder) (sglangDecodedTokens, error) {
+func decodeSGLangTokenIDs(dec *msgpack.Decoder) ([]uint32, *uint32, error) {
 	count, err := dec.DecodeArrayLen()
 	if err != nil {
-		return sglangDecodedTokens{}, fmt.Errorf("token_ids is not an array: %w", err)
+		return nil, nil, fmt.Errorf("token_ids is not an array: %w", err)
 	}
 	if count < 0 {
-		return sglangDecodedTokens{}, fmt.Errorf("token_ids is not an array: <nil>")
+		return nil, nil, fmt.Errorf("token_ids is not an array: <nil>")
 	}
 	tokens := make([]uint32, 0, min(count, maxDecodePreallocate))
 	if count == 0 {
-		return sglangDecodedTokens{tokens: tokens}, nil
+		return tokens, nil, nil
 	}
 	code, err := dec.PeekCode()
 	if err != nil {
-		return sglangDecodedTokens{}, fmt.Errorf("token_ids[0]: %w", err)
+		return nil, nil, fmt.Errorf("token_ids[0]: %w", err)
 	}
 	bigrams := msgpcode.IsFixedArray(code) || code == msgpcode.Array16 || code == msgpcode.Array32
 	var nextToken uint32
-	var nextWide bool
-	var widePositions []int
 	for i := range count {
 		if bigrams {
 			pairSize, err := dec.DecodeArrayLen()
 			if err != nil {
-				return sglangDecodedTokens{}, fmt.Errorf("token_ids[%d]: %w", i, err)
+				return nil, nil, fmt.Errorf("token_ids[%d]: %w", i, err)
 			}
 			if pairSize != 2 {
-				return sglangDecodedTokens{}, fmt.Errorf("token_ids[%d]: expected pair of length 2, got %d", i, pairSize)
+				return nil, nil, fmt.Errorf("token_ids[%d]: expected pair of length 2, got %d", i, pairSize)
 			}
 		}
-		token, wide, err := decodeSGLangTokenID(dec)
+		token, err := decodeTokenID(dec)
 		if err != nil {
-			return sglangDecodedTokens{}, fmt.Errorf("token_ids[%d]: %w", i, err)
-		}
-		if wide {
-			widePositions = append(widePositions, i)
+			return nil, nil, fmt.Errorf("token_ids[%d]: %w", i, err)
 		}
 		if bigrams {
 			if i > 0 && token != nextToken {
-				return sglangDecodedTokens{}, fmt.Errorf("token_ids[%d]: bigram does not overlap the preceding pair", i)
+				return nil, nil, fmt.Errorf("token_ids[%d]: bigram does not overlap the preceding pair", i)
 			}
-			nextToken, nextWide, err = decodeSGLangTokenID(dec)
+			nextToken, err = decodeTokenID(dec)
 			if err != nil {
-				return sglangDecodedTokens{}, fmt.Errorf("token_ids[%d]: %w", i, err)
+				return nil, nil, fmt.Errorf("token_ids[%d]: %w", i, err)
 			}
 		}
 		tokens = append(tokens, token)
 	}
 	if bigrams {
-		return sglangDecodedTokens{
-			tokens:        tokens,
-			lookahead:     &nextToken,
-			widePositions: widePositions,
-			lookaheadWide: nextWide,
-		}, nil
+		return tokens, &nextToken, nil
 	}
-	return sglangDecodedTokens{tokens: tokens, widePositions: widePositions}, nil
-}
-
-func decodeSGLangTokenID(dec *msgpack.Decoder) (uint32, bool, error) {
-	code, err := dec.PeekCode()
-	if err != nil {
-		return 0, false, err
-	}
-	if !isIntegerCode(code) {
-		return 0, false, fmt.Errorf("unsupported numeric type: MessagePack code %#x", code)
-	}
-	if code >= msgpcode.NegFixedNumLow || code == msgpcode.Int8 || code == msgpcode.Int16 || code == msgpcode.Int32 || code == msgpcode.Int64 {
-		value, err := dec.DecodeInt64()
-		if err != nil {
-			return 0, false, err
-		}
-		return clamp.Uint32(value), value >= int64(sglangMMPadShiftValue), nil
-	}
-	value, err := dec.DecodeUint64()
-	if err != nil {
-		return 0, false, err
-	}
-	return clamp.Uint32(clamp.Int64(value)), value >= sglangMMPadShiftValue, nil
+	return tokens, nil, nil
 }
 
 func decodeSGLangCacheSalt(dec *msgpack.Decoder, fields *typedEventFields) error {
@@ -268,6 +227,8 @@ func decodeSGLangMMRoutingSpans(dec *msgpack.Decoder, fields *typedEventFields) 
 		return nil
 	}
 	perBlock := make([][]sglangMMRoutingSpan, 0, min(blockCount, maxDecodePreallocate))
+	var prevLabel string
+	var labelScratch [256]byte
 	for i := range blockCount {
 		isBlockNil, err := decodeNil(dec)
 		if err != nil {
@@ -287,7 +248,7 @@ func decodeSGLangMMRoutingSpans(dec *msgpack.Decoder, fields *typedEventFields) 
 		}
 		blockSpans := make([]sglangMMRoutingSpan, 0, min(spanCount, maxDecodePreallocate))
 		for j := range spanCount {
-			span, err := decodeSGLangMMRoutingSpan(dec)
+			span, err := decodeSGLangMMRoutingSpan(dec, &prevLabel, &labelScratch)
 			if err != nil {
 				return fmt.Errorf("mm_routing_spans[%d][%d]: %w", i, j, err)
 			}
@@ -301,7 +262,7 @@ func decodeSGLangMMRoutingSpans(dec *msgpack.Decoder, fields *typedEventFields) 
 	return nil
 }
 
-func decodeSGLangMMRoutingSpan(dec *msgpack.Decoder) (sglangMMRoutingSpan, error) {
+func decodeSGLangMMRoutingSpan(dec *msgpack.Decoder, prevLabel *string, scratch *[256]byte) (sglangMMRoutingSpan, error) {
 	tupleLen, err := dec.DecodeArrayLen()
 	if err != nil {
 		return sglangMMRoutingSpan{}, fmt.Errorf("span is not an array: %w", err)
@@ -323,18 +284,50 @@ func decodeSGLangMMRoutingSpan(dec *msgpack.Decoder) (sglangMMRoutingSpan, error
 	if length <= 0 {
 		return sglangMMRoutingSpan{}, fmt.Errorf("length must be positive, got %d", length)
 	}
+	label, err := decodeSGLangSpanLabel(dec, prevLabel, scratch)
+	if err != nil {
+		return sglangMMRoutingSpan{}, err
+	}
+	return sglangMMRoutingSpan{start: start, length: length, label: label}, nil
+}
+
+// decodeSGLangSpanLabel reuses prevLabel across adjacent spans carrying the
+// same label, avoiding one string allocation per token at page_size=1.
+func decodeSGLangSpanLabel(dec *msgpack.Decoder, prevLabel *string, scratch *[256]byte) (string, error) {
 	code, err := dec.PeekCode()
 	if err != nil {
-		return sglangMMRoutingSpan{}, fmt.Errorf("label: %w", err)
+		return "", fmt.Errorf("label: %w", err)
 	}
 	if !msgpcode.IsString(code) {
-		return sglangMMRoutingSpan{}, fmt.Errorf("label is not a string: MessagePack code %#x", code)
+		return "", fmt.Errorf("label is not a string: MessagePack code %#x", code)
+	}
+	if msgpcode.IsFixedString(code) || code == msgpcode.Str8 {
+		length, err := dec.DecodeBytesLen()
+		if err != nil {
+			return "", fmt.Errorf("label: %w", err)
+		}
+		buf := scratch[:length]
+		if err := dec.ReadFull(buf); err != nil {
+			return "", fmt.Errorf("label: %w", err)
+		}
+		if length == 0 {
+			return "", nil
+		}
+		if len(*prevLabel) == length && string(buf) == *prevLabel {
+			return *prevLabel, nil
+		}
+		label := string(buf)
+		*prevLabel = label
+		return label, nil
 	}
 	label, err := dec.DecodeString()
 	if err != nil {
-		return sglangMMRoutingSpan{}, fmt.Errorf("label: %w", err)
+		return "", fmt.Errorf("label: %w", err)
 	}
-	return sglangMMRoutingSpan{start: start, length: length, label: label}, nil
+	if label != "" {
+		*prevLabel = label
+	}
+	return label, nil
 }
 
 func (f *typedEventFields) effectiveSGLangCacheSalt() string {
@@ -358,7 +351,9 @@ func (f *typedEventFields) effectiveSGLangCacheSalt() string {
 func (f *typedEventFields) sglangBlockStoredEvent() *kvevents.BlockStoredEvent {
 	event := f.blockStoredEvent()
 	event.LookaheadToken = f.lookaheadToken
-	event.MaskMMTokens = true
+	// EAGLE/MTP bigram events omit mm_routing_spans, so masking labeled tokens
+	// on a bigram pod would risk lookahead collisions without label tainting.
+	event.MaskMMTokens = event.LookaheadToken == nil
 
 	numBlocks := len(event.BlockHashes)
 	if numBlocks == 0 {
@@ -367,32 +362,7 @@ func (f *typedEventFields) sglangBlockStoredEvent() *kvevents.BlockStoredEvent {
 
 	var spans [][]sglangMMRoutingSpan
 	if len(f.mmRoutingSpans) == numBlocks && f.blockSize > 0 {
-		spans = f.mmRoutingSpans
-	}
-
-	isMultimodal := strings.HasPrefix(f.cacheSalt, sglangMMCacheSaltPrefix) || len(f.mmRoutingSpans) > 0
-	if isMultimodal && (len(f.widePadPositions) > 0 || f.lookaheadWide) {
-		cutBlock := sglangUnmappedWideCut(numBlocks, f.blockSize, spans, f.widePadPositions, event.LookaheadToken != nil, f.lookaheadWide)
-		if cutBlock == 0 {
-			event.BlockHashes = nil
-			event.Tokens = nil
-			event.LookaheadToken = nil
-			event.ExtraKeys = nil
-			return event
-		}
-		if cutBlock < numBlocks {
-			cutTokens := min(cutBlock*f.blockSize, len(event.Tokens))
-			if event.LookaheadToken != nil && cutTokens < len(event.Tokens) {
-				next := event.Tokens[cutTokens]
-				event.LookaheadToken = &next
-			}
-			event.BlockHashes = event.BlockHashes[:cutBlock]
-			event.Tokens = event.Tokens[:cutTokens]
-			numBlocks = cutBlock
-			if spans != nil {
-				spans = spans[:cutBlock]
-			}
-		}
+		spans = normalizeSGLangMMRoutingSpans(f.mmRoutingSpans, f.blockSize)
 	}
 
 	// Overwrite tokens inside labeled spans with CanonicalMMToken so event
@@ -404,12 +374,8 @@ func (f *typedEventFields) sglangBlockStoredEvent() *kvevents.BlockStoredEvent {
 			break
 		}
 		for _, span := range blockSpans {
-			if span.start >= f.blockSize {
-				continue
-			}
-			spanLen := min(span.length, f.blockSize-span.start)
 			tokStart := blockStart + span.start
-			tokEnd := min(tokStart+spanLen, len(event.Tokens))
+			tokEnd := min(tokStart+span.length, len(event.Tokens))
 			for p := tokStart; p < tokEnd; p++ {
 				event.Tokens[p] = kvblock.CanonicalMMToken
 			}
@@ -420,46 +386,26 @@ func (f *typedEventFields) sglangBlockStoredEvent() *kvevents.BlockStoredEvent {
 	return event
 }
 
-func sglangUnmappedWideCut(
-	numBlocks, blockSize int,
-	spans [][]sglangMMRoutingSpan,
-	widePositions []int,
-	isBigram, lookaheadWide bool,
-) int {
-	if blockSize <= 0 {
-		return 0
-	}
-	cutBlock := numBlocks
-	for _, pos := range widePositions {
-		blockIdx := pos / blockSize
-		if blockIdx >= numBlocks {
-			break
-		}
-		rel := pos % blockSize
-		if spans != nil && sglangSpanCovers(spans[blockIdx], rel) {
+// normalizeSGLangMMRoutingSpans drops out-of-range spans and clamps span
+// lengths to the block boundary in place.
+func normalizeSGLangMMRoutingSpans(perBlock [][]sglangMMRoutingSpan, blockSize int) [][]sglangMMRoutingSpan {
+	for i, blockSpans := range perBlock {
+		if len(blockSpans) == 0 {
 			continue
 		}
-		cutBlock = blockIdx
-		if isBigram && rel == 0 && cutBlock > 0 {
-			// On bigram events, position pos is also the lookahead token of the
-			// preceding block.
-			cutBlock--
+		kept := blockSpans[:0]
+		for _, span := range blockSpans {
+			if span.start >= blockSize {
+				continue
+			}
+			if span.length > blockSize-span.start {
+				span.length = blockSize - span.start
+			}
+			kept = append(kept, span)
 		}
-		break
+		perBlock[i] = kept
 	}
-	if isBigram && lookaheadWide && cutBlock == numBlocks {
-		cutBlock = numBlocks - 1
-	}
-	return cutBlock
-}
-
-func sglangSpanCovers(blockSpans []sglangMMRoutingSpan, rel int) bool {
-	for _, span := range blockSpans {
-		if span.start <= rel && rel-span.start < span.length {
-			return true
-		}
-	}
-	return false
+	return perBlock
 }
 
 func (f *typedEventFields) sglangExtraKeys(numBlocks int, spans [][]sglangMMRoutingSpan) [][]any {
@@ -474,11 +420,8 @@ func (f *typedEventFields) sglangExtraKeys(numBlocks int, spans [][]sglangMMRout
 		if len(blockSpans) == 0 {
 			continue
 		}
-		var entries []any
+		entries := make([]any, 0, len(blockSpans))
 		for _, span := range blockSpans {
-			if f.blockSize > 0 && span.start >= f.blockSize {
-				continue
-			}
 			offset := span.start
 			if len(entries) == 0 && span.start == 0 {
 				if i == 0 && f.parentHash != 0 {
@@ -487,18 +430,12 @@ func (f *typedEventFields) sglangExtraKeys(numBlocks int, spans [][]sglangMMRout
 					offset = -1
 				}
 			}
-			length := span.length
-			if f.blockSize > 0 && span.length > f.blockSize-span.start {
-				length = f.blockSize - span.start
-			}
-			entries = append(entries, []any{span.label, offset, length})
+			entries = append(entries, []any{span.label, offset, span.length})
 		}
-		if len(entries) > 0 {
-			if extraKeys == nil {
-				extraKeys = make([][]any, numBlocks)
-			}
-			extraKeys[i] = entries
+		if extraKeys == nil {
+			extraKeys = make([][]any, numBlocks)
 		}
+		extraKeys[i] = entries
 	}
 
 	if salt != "" {
@@ -511,9 +448,9 @@ func (f *typedEventFields) sglangExtraKeys(numBlocks int, spans [][]sglangMMRout
 }
 
 func sglangSpanContinues(prev []sglangMMRoutingSpan, blockSize int, label string) bool {
-	if len(prev) == 0 || blockSize <= 0 {
+	if len(prev) == 0 {
 		return false
 	}
 	last := prev[len(prev)-1]
-	return last.label == label && last.start < blockSize && last.length >= blockSize-last.start
+	return last.label == label && last.start+last.length == blockSize
 }
