@@ -37,7 +37,8 @@ cannot drift apart:
 Ledger: each session's KV footprint is the larger of the
 `usage.total_tokens` of its last completed turn and the sum of the byte
 estimates of its turns in flight (each turn resends the history, so the two
-describe the same KV). Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
+describe the same KV). A turn that ends with an error status and no usage
+adds nothing: the engine rejected it before allocating KV. Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
 a configured fallback.
 
 When a pod leaves the pool, the plugin drops it from the ledger; its sessions
