@@ -35,10 +35,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
-const (
-	requestFieldTransferID = "transfer_id"
-)
-
 // setPrefillDPRank sets the prefill request's data-parallel rank to the one the
 // EPP picked on the prefill worker, removes it when only the decode worker is a
 // rank endpoint, or leaves it unchanged when neither pool uses rank endpoints.
