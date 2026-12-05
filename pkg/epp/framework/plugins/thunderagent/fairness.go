@@ -189,7 +189,7 @@ func (a *ThunderAgent) sizeAndFitLocked(c *candidate, rooms, spare map[*endpoint
 		c.class = classNew
 	default:
 		c.class = s.class()
-		committed = float64(s.committedTokens)
+		committed = s.size()
 		inflight = float64(s.inflightTokens)
 	}
 

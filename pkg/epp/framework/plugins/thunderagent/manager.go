@@ -33,6 +33,20 @@ const endpointStaleAfter = 5 * time.Second
 // Counting a cancelled request as occupancy would be phantom load.
 const reservationTTL = 5 * time.Second
 
+// threadWorkingSetWindow is the session active-time window T over which an idle
+// thread remains in the session's active working set A_T(t). Active time
+// advances only while at least one turn of the session is in flight, freezing
+// during human think-time while aging out finished short-lived subagents as
+// other threads continue executing.
+const threadWorkingSetWindow = 3 * time.Minute
+
+// maxThreadsPerSession and maxThreadIDBytes bound per-session thread state
+// against unbounded client-supplied thread identifiers.
+const (
+	maxThreadsPerSession = 64
+	maxThreadIDBytes     = 256
+)
+
 // sessionClass ranks a waiting session for admission. Lower dispatches
 // first.
 type sessionClass int
@@ -62,15 +76,38 @@ func (c sessionClass) String() string {
 	}
 }
 
-// session is one agent trajectory, identified by its agent-identity session id.
+// threadState tracks one conversation thread (main agent or subagent) within a
+// session. Guarded by sessionManager.mu.
+type threadState struct {
+	committedTokens int64
+	inflightTokens  int64
+	inflightCount   int
+	lastActiveTau   time.Duration
+}
+
+func (t *threadState) size() int64 {
+	return max(t.committedTokens, t.inflightTokens)
+}
+
+// session is one agent program, identified by its agent-identity session id,
+// containing one or more concurrent or sequential subagent threads.
 // All fields are guarded by sessionManager.mu.
 type session struct {
 	endpoint *endpointState
-	// committedTokens is usage.total_tokens of the last completed turn.
+	// committedTokens is the sum of committedTokens across threads in the
+	// active working set (or a single thread's total in unit-test fixtures).
 	committedTokens int64
 	// inflightTokens is the sum of the estimates of the session's turns in
-	// flight.
+	// flight across all threads.
 	inflightTokens int64
+	// workingSetTokens is sum_{a in A_T(t) U A_running(t)} max(c_a, i_a).
+	workingSetTokens int64
+	inflightCount    int
+	// activeTau is the session's cumulative active clock tau_s(t), which
+	// advances only while inflightCount > 0.
+	activeTau      time.Duration
+	activeSince    time.Time
+	threads        map[string]*threadState
 	lastActivity   time.Time
 	lastResponseAt time.Time
 	turnCount      int64
@@ -85,14 +122,120 @@ type session struct {
 	reservedUntil  time.Time
 }
 
-// size is the session's KV footprint in tokens. Each turn resends the whole
-// history, so the committed total and the in-flight estimates cover the same
-// KV and the larger one is taken.
-func (s *session) size() float64 {
-	if f := float64(s.inflightTokens); f > float64(s.committedTokens) {
-		return f
+// advanceActiveClockLocked updates tau_s(t) up to now if at least one turn is
+// currently in flight.
+func (s *session) advanceActiveClockLocked(now time.Time) {
+	if s.inflightCount > 0 && !s.activeSince.IsZero() {
+		if d := now.Sub(s.activeSince); d > 0 {
+			s.activeTau += d
+		}
+		s.activeSince = now
 	}
-	return float64(s.committedTokens)
+}
+
+func (s *session) ensureThreadLocked(id string) *threadState {
+	if s.threads == nil {
+		s.threads = make(map[string]*threadState)
+	}
+	if t, ok := s.threads[id]; ok {
+		return t
+	}
+	s.pruneThreadsLocked()
+	if len(s.threads) >= maxThreadsPerSession {
+		var victimID string
+		var victim *threadState
+		for tid, t := range s.threads {
+			if t.inflightCount > 0 {
+				continue
+			}
+			if victim == nil || t.lastActiveTau < victim.lastActiveTau {
+				victimID = tid
+				victim = t
+			}
+		}
+		if victim != nil {
+			delete(s.threads, victimID)
+		}
+	}
+	t := &threadState{}
+	s.threads[id] = t
+	return t
+}
+
+// pruneThreadsLocked drops idle threads that have fallen outside the active
+// working-set window A_T(t) = {a : tau_s(t) - tau_s(t_a) <= T}, retaining at
+// least one thread while the session remains alive.
+func (s *session) pruneThreadsLocked() {
+	for tid, t := range s.threads {
+		if len(s.threads) <= 1 {
+			break
+		}
+		if t.inflightCount == 0 && s.activeTau-t.lastActiveTau > threadWorkingSetWindow {
+			delete(s.threads, tid)
+		}
+	}
+}
+
+func (s *session) syncWorkingSetLocked() {
+	s.pruneThreadsLocked()
+	var committed, inflight, workingSet int64
+	for _, t := range s.threads {
+		committed += t.committedTokens
+		inflight += t.inflightTokens
+		workingSet += t.size()
+	}
+	s.committedTokens = committed
+	s.inflightTokens = inflight
+	s.workingSetTokens = workingSet
+}
+
+func (s *session) chargeTurnLocked(thread string, estimate int64, now time.Time) {
+	s.advanceActiveClockLocked(now)
+	if s.inflightCount == 0 {
+		s.activeSince = now
+	}
+	t := s.ensureThreadLocked(thread)
+	t.inflightTokens += estimate
+	t.inflightCount++
+	t.lastActiveTau = s.activeTau
+	s.inflightCount++
+	s.turnCount++
+	s.lastActivity = now
+	s.syncWorkingSetLocked()
+}
+
+func (s *session) settleTurnLocked(thread string, estimate, reportedTotal int64, now time.Time) {
+	s.advanceActiveClockLocked(now)
+	if t, ok := s.threads[thread]; ok {
+		t.inflightTokens = max(t.inflightTokens-estimate, 0)
+		t.inflightCount = max(t.inflightCount-1, 0)
+		switch {
+		case reportedTotal > 0:
+			t.committedTokens = reportedTotal
+		case estimate > t.committedTokens:
+			t.committedTokens = estimate
+		}
+		t.lastActiveTau = s.activeTau
+	}
+	s.inflightCount = max(s.inflightCount-1, 0)
+	if s.inflightCount == 0 {
+		s.activeSince = time.Time{}
+	}
+	s.lastResponseAt = now
+	s.lastActivity = now
+	s.syncWorkingSetLocked()
+}
+
+// size is the session's KV working-set footprint in tokens:
+// F_s(t) = sum_{a in A_T(t) U A_running(t)} max(c_a, i_a(t)).
+// Within each thread, a new turn resends the thread's history so committed and
+// in-flight tokens overlap (max); across active threads in the session, distinct
+// trajectories coexist on the pod (sum).
+func (s *session) size() float64 {
+	if len(s.threads) > 0 {
+		return float64(s.workingSetTokens)
+	}
+	return float64(max(s.committedTokens, s.inflightTokens))
 }
 
 // class ranks the session for admission. The order of the checks matters: a
@@ -292,6 +435,8 @@ func (m *sessionManager) sweep(now time.Time) {
 			continue
 		}
 		if s.inflightTokens > 0 {
+			s.advanceActiveClockLocked(now)
+			s.syncWorkingSetLocked()
 			continue
 		}
 		if now.Sub(s.lastActivity) <= m.ttl {
