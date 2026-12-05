@@ -68,7 +68,7 @@ func DecodePodName(ctx context.Context, token string) string {
 	}
 	decoded, err := base64.StdEncoding.DecodeString(token)
 	if err != nil {
-		log.FromContext(ctx).Error(err, "Error decoding session header")
+		log.FromContext(ctx).V(logutil.DEBUG).Info("Ignoring invalid session header", "err", err)
 		return ""
 	}
 	return string(decoded)
