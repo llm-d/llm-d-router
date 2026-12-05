@@ -440,14 +440,15 @@ func TestPassthrough_GRPCProxyErrorResponses(t *testing.T) {
 
 func TestPassthrough_RejectsGRPCMethodOutsideAllowlist(t *testing.T) {
 	tests := []struct {
-		name        string
-		path        string
-		contentType string
+		name         string
+		path         string
+		contentTypes []string
 	}{
-		{name: "vllm_control_method", path: "/vllm.Control/Shutdown", contentType: grpcframe.MediaType},
-		{name: "sglang_abort", path: "/sglang.api.v1.SglangService/Abort", contentType: grpcframe.MediaType},
-		{name: "proto_subtype", path: "/vllm.Control/LoadLora", contentType: grpcframe.MediaType + "+proto"},
-		{name: "method_that_only_another_deployment_lists", path: "/vllm.Control/ListLoras", contentType: grpcframe.MediaType},
+		{name: "vllm_control_method", path: "/vllm.Control/Shutdown", contentTypes: []string{grpcframe.MediaType}},
+		{name: "sglang_abort", path: "/sglang.api.v1.SglangService/Abort", contentTypes: []string{grpcframe.MediaType}},
+		{name: "proto_subtype", path: "/vllm.Control/LoadLora", contentTypes: []string{grpcframe.MediaType + "+proto"}},
+		{name: "method_that_only_another_deployment_lists", path: "/vllm.Control/ListLoras", contentTypes: []string{grpcframe.MediaType}},
+		{name: "duplicate_content_type_headers", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain", grpcframe.MediaType}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -457,7 +458,9 @@ func TestPassthrough_RejectsGRPCMethodOutsideAllowlist(t *testing.T) {
 			require.NoError(t, err)
 
 			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
-			req.Header.Set(reqcommon.HeaderContentType, tt.contentType)
+			for _, ct := range tt.contentTypes {
+				req.Header.Add(reqcommon.HeaderContentType, ct)
+			}
 			rec := doPassthrough(t, srv, req)
 
 			require.Equal(t, http.StatusOK, rec.Code)

@@ -132,7 +132,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 // method that no parser claims and the allowlist does not name. It runs before
 // a responder or the bodyless fallback can route the request.
 func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) error {
-	if !grpcframe.IsContentType(envoy.ExtractHeaderValue(req, reqcommon.HeaderContentType)) {
+	if !hasGRPCContentType(req) {
 		return nil
 	}
 	path, _, _ := strings.Cut(envoy.ExtractHeaderValue(req, ":path"), "?")
@@ -141,6 +141,20 @@ func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *e
 	}
 	log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
 	return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
+}
+
+// hasGRPCContentType scans every content-type header line because a request may
+// carry duplicate lines and HandleRequestHeaders applies last-wins semantics.
+func hasGRPCContentType(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
+	if req == nil || req.RequestHeaders == nil || req.RequestHeaders.Headers == nil {
+		return false
+	}
+	for _, h := range req.RequestHeaders.Headers.Headers {
+		if strings.EqualFold(h.Key, reqcommon.HeaderContentType) && grpcframe.IsContentType(envoy.GetHeaderValue(h)) {
+			return true
+		}
+	}
+	return false
 }
 
 // isWebSocketUpgrade reports whether req asks to upgrade to WebSocket (RFC 6455

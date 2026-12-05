@@ -130,6 +130,9 @@ func (pr *ParserRegistry) SetGRPCMethodAllowlist(methods reqcommon.GRPCMethodAll
 // a request without inspection, and a model server serves admin RPCs on its
 // generation port, so the fallback takes a gRPC method only from the list.
 func (pr *ParserRegistry) AllowsGRPCMethod(path string) bool {
+	if pr == nil {
+		return false
+	}
 	return pr.claiming(path) != nil || pr.grpcMethods.Allows(path)
 }
 

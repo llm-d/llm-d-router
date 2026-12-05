@@ -19,6 +19,7 @@ package requestcontrol
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -1969,4 +1970,44 @@ func TestDirector_CleanNativeGRPCRequestIsNotMutated(t *testing.T) {
 
 	require.False(t, mutated)
 	require.Equal(t, frame, forwarded)
+}
+
+type failingDropperParser struct {
+	fwkrh.Parser
+	err error
+}
+
+func (p *failingDropperParser) DropTransferFields(fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool, error) {
+	return nil, false, p.err
+}
+
+func TestDropWireTransferFieldsMapsErrorsToCanonicalError(t *testing.T) {
+	baseParser := vllminference.NewVllmInferenceParser()
+	body := &fwkrequest.InferenceRequestBody{Payload: fwkrequest.PayloadBytes{0, 0, 0, 0, 0}}
+	dir := &Director{}
+
+	t.Run("untyped_error_becomes_internal", func(t *testing.T) {
+		reqCtx := &handlers.RequestContext{
+			Request: &handlers.Request{},
+			Parser: &failingDropperParser{
+				Parser: baseParser,
+				err:    errors.New("malformed frame"),
+			},
+		}
+		err := dir.dropWireTransferFields(t.Context(), reqCtx, body)
+		require.Equal(t, errcommon.Internal, errcommon.CanonicalCode(err))
+	})
+
+	t.Run("typed_error_is_preserved", func(t *testing.T) {
+		want := errcommon.Error{Code: errcommon.BadRequest, Msg: "bad payload"}
+		reqCtx := &handlers.RequestContext{
+			Request: &handlers.Request{},
+			Parser: &failingDropperParser{
+				Parser: baseParser,
+				err:    want,
+			},
+		}
+		err := dir.dropWireTransferFields(t.Context(), reqCtx, body)
+		require.Equal(t, want, err)
+	})
 }
