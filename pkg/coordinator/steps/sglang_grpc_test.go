@@ -247,3 +247,69 @@ func TestDecodeSGLangGRPC_ClassifiesTransportErrorsAsUpstreamTransport(t *testin
 	require.Error(t, truncErr)
 	require.Equal(t, coordmetrics.ErrorCodeUpstreamTransport, coordmetrics.ClassifyErrorCode(truncErr, pipeline.ClassifyOpts))
 }
+
+func TestSGLangHTTPTranslated_StepBoundaries(t *testing.T) {
+	t.Run("conditional_decode_is_noop", func(t *testing.T) {
+		var hits int
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer gw.Close()
+
+		step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: gw.URL}), nil)
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID: "req-cond-1",
+			GRPC:      &pipeline.SGLangGRPCRequest{Payload: []byte{}, HTTP: &pipeline.HTTPSGLangGenerateReply{}},
+		}
+		require.NoError(t, step.Execute(context.Background(), reqCtx))
+		require.Zero(t, hits)
+	})
+
+	t.Run("prefill_missing_endpoint_header_writes_no_grpc_headers", func(t *testing.T) {
+		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: gw.URL}), map[string]any{"kv_connector": kv.SGLang})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		reqCtx := &pipeline.RequestContext{
+			RequestID:      "req-prefill-no-ep",
+			GRPC:           &pipeline.SGLangGRPCRequest{Payload: []byte{}, HTTP: &pipeline.HTTPSGLangGenerateReply{}},
+			ResponseWriter: rec,
+		}
+		err = step.Execute(context.Background(), reqCtx)
+		require.Error(t, err)
+		require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus), "HTTP-translated error must not write grpc-status header")
+	})
+
+	t.Run("decode_truncated_frame_writes_no_grpc_headers_and_classifies_transport", func(t *testing.T) {
+		truncSrv := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte{0x00, 0x01})
+		}))
+
+		step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: truncSrv.URL}), map[string]any{"kv_connector": kv.SGLang})
+		require.NoError(t, err)
+
+		for _, stream := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:      "req-http-trunc",
+				Stream:         stream,
+				GRPC:           &pipeline.SGLangGRPCRequest{Payload: []byte{}, HTTP: &pipeline.HTTPSGLangGenerateReply{}},
+				ResponseWriter: rec,
+			}
+			err := step.Execute(context.Background(), reqCtx)
+			require.Error(t, err)
+			require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus))
+			require.Equal(t, coordmetrics.ErrorCodeUpstreamTransport, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+		}
+	})
+}

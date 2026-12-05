@@ -248,6 +248,72 @@ func TestServerRouteMethodNotAllowed(t *testing.T) {
 	}
 }
 
+func TestServerRouteDispatchSGLangGenerateGRPCWorkerProtocol(t *testing.T) {
+	t.Run("served_paths_canonicalized", func(t *testing.T) {
+		for _, target := range []string{"/generate", "/generate/", "//generate", "/%2Fgenerate"} {
+			t.Run(strings.NewReplacer("/", "_", "%", "pct").Replace(strings.TrimPrefix(target, "/")), func(t *testing.T) {
+				upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+				var pipelinePath string
+				var hasSGLangHTTP bool
+				step := stubStep{name: "record", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+					pipelinePath = rc.OriginalPath
+					sg, ok := rc.GRPC.(*pipeline.SGLangGRPCRequest)
+					hasSGLangHTTP = ok && sg.HTTP != nil
+					return nil
+				}}
+				srv, err := New(
+					config.ServerConfig{},
+					pipeline.New([]pipeline.Step{step}),
+					gateway.NewWithTransport(&http.Transport{}, upstream.URL),
+					WithWorkerProtocol(config.WorkerProtocolGRPC),
+				)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+
+				req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"text":"hello"}`))
+				_ = doPassthrough(t, srv, req)
+
+				_, upstreamPath, _, _, _ := cap.get()
+				if pipelinePath != reqcommon.PathSGLangGenerate || upstreamPath != "" || !hasSGLangHTTP {
+					t.Fatalf("pipelinePath=%q upstreamPath=%q hasSGLangHTTP=%v; want pipeline %q with SGLang HTTP translation",
+						pipelinePath, upstreamPath, hasSGLangHTTP, reqcommon.PathSGLangGenerate)
+				}
+			})
+		}
+	})
+
+	t.Run("non_post_methods_return_405", func(t *testing.T) {
+		for _, method := range []string{http.MethodGet, http.MethodPut} {
+			t.Run(strings.ToLower(method), func(t *testing.T) {
+				upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+				reached := false
+				step := stubStep{name: "record", fn: func(context.Context, *pipeline.RequestContext) error {
+					reached = true
+					return nil
+				}}
+				srv, err := New(
+					config.ServerConfig{},
+					pipeline.New([]pipeline.Step{step}),
+					gateway.NewWithTransport(&http.Transport{}, upstream.URL),
+					WithWorkerProtocol(config.WorkerProtocolGRPC),
+				)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+
+				rec := doPassthrough(t, srv, httptest.NewRequest(method, reqcommon.PathSGLangGenerate, nil))
+				if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
+					t.Fatalf("got %d with Allow %q, want 405 with Allow POST", rec.Code, rec.Header().Get("Allow"))
+				}
+				if _, upstreamPath, _, _, _ := cap.get(); reached || upstreamPath != "" {
+					t.Fatalf("pipeline reached %v, gateway path %q; want neither", reached, upstreamPath)
+				}
+			})
+		}
+	})
+}
+
 // TestCanonicalizeInferencePath asserts which requests the middleware rewrites
 // and that the caller's request is left as sent.
 func TestCanonicalizeInferencePath(t *testing.T) {

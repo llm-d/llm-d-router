@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangjson"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -312,15 +314,18 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 	if err != nil {
 		if ps != nil && ctx.Err() == nil {
 			if pStatus, pMsg, pDetails, retryable, prefillErr := ps.Failure(); prefillErr != nil {
+				httpStatus := grpcStatusToHTTPStatus(pStatus)
 				if retryable && reqCtx.CanRerunStep() {
 					return &pipeline.StepRerunError{
 						Step:  PrefillStepName,
 						From:  PrefillStepName,
-						Cause: &pipeline.UpstreamError{Step: PrefillStepName, StatusCode: grpcStatusToHTTPStatus(pStatus)},
+						Cause: &pipeline.UpstreamError{Step: PrefillStepName, StatusCode: httpStatus},
 					}
 				}
+				if sglangReq.HTTP != nil {
+					return &pipeline.UpstreamError{Step: PrefillStepName, StatusCode: httpStatus}
+				}
 				writeRawGRPCError(reqCtx.ResponseWriter, grpcStatusWire{status: pStatus, message: pMsg, detailsBin: pDetails})
-				httpStatus := grpcStatusToHTTPStatus(pStatus)
 				return &pipeline.ResponseWrittenError{
 					Step:       PrefillStepName,
 					StatusCode: httpStatus,
@@ -336,50 +341,20 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 		return err
 	}
 
-	var (
-		rewrite   frameRewriter
-		checkPeer peerFailureCheck
-	)
-	if ps != nil || reqCtx.CanRerunStep() {
-		var (
-			committed       bool
-			parityReported0 bool
-			parityReported  map[uint32]bool
-			onTerminal      func(index, promptTokens uint32)
-		)
-		if ps != nil && s.promptTokenParity != promptTokenParityOff {
-			onTerminal = func(index, promptTokens uint32) {
-				if index == 0 {
-					if parityReported0 {
-						return
-					}
-					parityReported0 = true
-				} else {
-					if parityReported[index] {
-						return
-					}
-					if parityReported == nil {
-						parityReported = make(map[uint32]bool)
-					}
-					parityReported[index] = true
-				}
-				expected, ok := ps.PromptTokens(index)
-				if !ok || expected == promptTokens {
-					return
-				}
-				recordPromptTokenMismatch(
-					logger,
-					s.promptTokenParity,
-					DecodeStepName,
-					reqCtx.RequestID,
-					reqCtx.Model,
-					reqcommon.APITypeSGLangGenerate,
-					sglangPayloadHasInputIDs(payload),
-					int(expected),
-					int(promptTokens),
-				)
-			}
+	onTerminal := newSGLangTerminalParityCheck(logger, s.promptTokenParity, reqCtx, payload, ps)
+	checkPeer := newSGLangPeerFailureCheck(decodeCtx, logger, ps)
+
+	if sglangReq.HTTP != nil {
+		if err := forwardSGLangAsHTTPGenerate(ctx, decodeCtx, logger, reqCtx, sglangReq, resp, ps, onTerminal, checkPeer); err != nil {
+			return err
 		}
+		decodeSucceeded = true
+		return nil
+	}
+
+	var rewrite frameRewriter
+	if ps != nil || reqCtx.CanRerunStep() {
+		var committed bool
 		rerunFrom := DecodeStepName
 		if ps != nil {
 			rerunFrom = PrefillStepName
@@ -397,29 +372,475 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 			return rewritten, err
 		}
 	}
-	if ps != nil {
-		checkPeer = func(wait bool) (peerFailure, bool) {
-			if wait && !ps.Wait(decodeCtx, sglangPrefillWaitOnTerminal) {
-				logger.V(logutil.DEBUG).Info("prefill stream still open after decode ended", "waited", sglangPrefillWaitOnTerminal)
-			}
-			pStatus, pMsg, pDetails, retryable, prefillErr := ps.Failure()
-			if prefillErr == nil {
-				return peerFailure{}, false
-			}
-			return peerFailure{
-				step:      PrefillStepName,
-				status:    grpcStatusWire{status: pStatus, message: pMsg, detailsBin: pDetails},
-				cause:     prefillErr,
-				retryable: retryable,
-			}, true
-		}
-	}
 
 	if _, err := relayGRPCStream(ctx, logger, DecodeStepName, reqCtx, resp, false, rewrite, checkPeer); err != nil {
 		return err
 	}
 	decodeSucceeded = true
 	return nil
+}
+
+func newSGLangTerminalParityCheck(
+	logger logr.Logger,
+	parityMode string,
+	reqCtx *pipeline.RequestContext,
+	payload []byte,
+	ps *pipeline.SGLangPrefillStream,
+) func(index, promptTokens uint32) {
+	if ps == nil || parityMode == promptTokenParityOff {
+		return nil
+	}
+	var (
+		parityReported0 bool
+		parityReported  map[uint32]bool
+	)
+	return func(index, promptTokens uint32) {
+		if index == 0 {
+			if parityReported0 {
+				return
+			}
+			parityReported0 = true
+		} else {
+			if parityReported[index] {
+				return
+			}
+			if parityReported == nil {
+				parityReported = make(map[uint32]bool)
+			}
+			parityReported[index] = true
+		}
+		expected, ok := ps.PromptTokens(index)
+		if !ok || expected == promptTokens {
+			return
+		}
+		recordPromptTokenMismatch(
+			logger,
+			parityMode,
+			DecodeStepName,
+			reqCtx.RequestID,
+			reqCtx.Model,
+			reqcommon.APITypeSGLangGenerate,
+			sglangPayloadHasInputIDs(payload),
+			int(expected),
+			int(promptTokens),
+		)
+	}
+}
+
+func newSGLangPeerFailureCheck(decodeCtx context.Context, logger logr.Logger, ps *pipeline.SGLangPrefillStream) peerFailureCheck {
+	if ps == nil {
+		return nil
+	}
+	return func(wait bool) (peerFailure, bool) {
+		if wait && !ps.Wait(decodeCtx, sglangPrefillWaitOnTerminal) {
+			logger.V(logutil.DEBUG).Info("prefill stream still open after decode ended", "waited", sglangPrefillWaitOnTerminal)
+		}
+		pStatus, pMsg, pDetails, retryable, prefillErr := ps.Failure()
+		if prefillErr == nil {
+			return peerFailure{}, false
+		}
+		return peerFailure{
+			step:      PrefillStepName,
+			status:    grpcStatusWire{status: pStatus, message: pMsg, detailsBin: pDetails},
+			cause:     prefillErr,
+			retryable: retryable,
+		}, true
+	}
+}
+
+func forwardSGLangAsHTTPGenerate(
+	clientCtx context.Context,
+	decodeCtx context.Context,
+	logger logr.Logger,
+	reqCtx *pipeline.RequestContext,
+	sglangReq *pipeline.SGLangGRPCRequest,
+	resp *http.Response,
+	ps *pipeline.SGLangPrefillStream,
+	onTerminal func(index, promptTokens uint32),
+	checkPeer peerFailureCheck,
+) error {
+	rerunFrom := DecodeStepName
+	if ps != nil {
+		rerunFrom = PrefillStepName
+	}
+	if !reqCtx.Stream {
+		return forwardSGLangAsHTTPUnaryGenerate(clientCtx, decodeCtx, logger, reqCtx, sglangReq, resp, ps, onTerminal, checkPeer, rerunFrom)
+	}
+	return forwardSGLangAsHTTPStreamGenerate(clientCtx, decodeCtx, logger, reqCtx, sglangReq, resp, ps, onTerminal, checkPeer, rerunFrom)
+}
+
+func forwardSGLangAsHTTPUnaryGenerate(
+	clientCtx context.Context,
+	decodeCtx context.Context,
+	logger logr.Logger,
+	reqCtx *pipeline.RequestContext,
+	sglangReq *pipeline.SGLangGRPCRequest,
+	resp *http.Response,
+	ps *pipeline.SGLangPrefillStream,
+	onTerminal func(index, promptTokens uint32),
+	checkPeer peerFailureCheck,
+	rerunFrom string,
+) error {
+	frames := grpcframe.NewReader(resp.Body, maxGRPCFrameBytes)
+	defer frames.Release()
+
+	var (
+		singleFrame *sglangapiv1.GenerateResponse
+		indexed     map[uint32]*sglangapiv1.GenerateResponse
+		hasIndex    bool
+	)
+
+	for {
+		frame, readErr := frames.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			if ctxErr := clientCtx.Err(); ctxErr != nil {
+				return fmt.Errorf("%s: %w", DecodeStepName, ctxErr)
+			}
+			if checkPeer != nil {
+				if pf, failed := checkPeer(false); failed {
+					return httpPeerFailureError(reqCtx, false, pf)
+				}
+			}
+			return fmt.Errorf("%s: %w: %w", DecodeStepName, &pipeline.UpstreamError{Step: DecodeStepName}, readErr)
+		}
+
+		var item sglangapiv1.GenerateStreamItem
+		if err := proto.Unmarshal(frame[grpcframe.HeaderLen:], &item); err != nil {
+			return fmt.Errorf("%s: %w: invalid GenerateStreamItem: %w", DecodeStepName, &pipeline.UpstreamError{Step: DecodeStepName}, err)
+		}
+
+		switch it := item.GetItem().(type) {
+		case *sglangapiv1.GenerateStreamItem_Error:
+			return sglangStreamErrorToPipelineErr(it.Error, reqCtx, true, rerunFrom)
+		case *sglangapiv1.GenerateStreamItem_Frame:
+			if it.Frame == nil {
+				continue
+			}
+			applySGLangPrefillCachedTokens(decodeCtx, logger, it.Frame, ps, onTerminal)
+			if it.Frame.Index != nil {
+				hasIndex = true
+			}
+			if hasIndex || indexed != nil || singleFrame != nil {
+				if indexed == nil {
+					indexed = make(map[uint32]*sglangapiv1.GenerateResponse, 2)
+					if singleFrame != nil {
+						indexed[singleFrame.GetIndex()] = singleFrame
+						singleFrame = nil
+					}
+				}
+				indexed[it.Frame.GetIndex()] = it.Frame
+			} else {
+				singleFrame = it.Frame
+			}
+		}
+	}
+
+	if checkPeer != nil {
+		if pf, failed := checkPeer(true); failed {
+			return httpPeerFailureError(reqCtx, false, pf)
+		}
+	}
+
+	st, ok := finalGRPCStatus(resp)
+	if !ok {
+		cause := fmt.Errorf("%s: %w: upstream closed unary stream without grpc-status", DecodeStepName, &pipeline.UpstreamError{Step: DecodeStepName})
+		logger.Error(cause, "unary gRPC stream closed without grpc-status", "step", DecodeStepName)
+		return cause
+	}
+	if st.status != grpcframe.StatusOK {
+		return &pipeline.UpstreamError{Step: DecodeStepName, StatusCode: grpcStatusToHTTPStatus(st.status)}
+	}
+
+	if singleFrame == nil && len(indexed) == 0 {
+		return fmt.Errorf("%s: %w: upstream Generate returned no frame", DecodeStepName, &pipeline.UpstreamError{Step: DecodeStepName})
+	}
+
+	bodyBytes, err := marshalSGLangUnaryBody(sglangReq.HTTP.ExpectArray || hasIndex || len(indexed) > 1, singleFrame, indexed)
+	if err != nil {
+		return fmt.Errorf("%s: marshal HTTP generate response: %w", DecodeStepName, err)
+	}
+
+	w := reqCtx.ResponseWriter
+	copyUpstreamResponseHeaders(w.Header(), resp.Header)
+	w.Header().Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	w.WriteHeader(http.StatusOK)
+	if _, writeErr := w.Write(bodyBytes); writeErr != nil {
+		if ctxErr := clientCtx.Err(); ctxErr != nil {
+			return fmt.Errorf("%s: %w", DecodeStepName, ctxErr)
+		}
+		return &pipeline.UpstreamStreamedError{Step: DecodeStepName, Cause: writeErr}
+	}
+	return nil
+}
+
+func marshalSGLangUnaryBody(asArray bool, single *sglangapiv1.GenerateResponse, indexed map[uint32]*sglangapiv1.GenerateResponse) ([]byte, error) {
+	if !asArray {
+		target := single
+		if target == nil {
+			for _, f := range indexed {
+				target = f
+				break
+			}
+		}
+		return sglangjson.Marshal(target)
+	}
+
+	var ordered []*sglangapiv1.GenerateResponse
+	if single != nil {
+		ordered = []*sglangapiv1.GenerateResponse{single}
+	} else {
+		indices := make([]uint32, 0, len(indexed))
+		for idx := range indexed {
+			indices = append(indices, idx)
+		}
+		slices.Sort(indices)
+		ordered = make([]*sglangapiv1.GenerateResponse, 0, len(indices))
+		for _, idx := range indices {
+			ordered = append(ordered, indexed[idx])
+		}
+	}
+
+	buf := make([]byte, 0, 256*len(ordered))
+	buf = append(buf, '[')
+	for i, f := range ordered {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		var err error
+		buf, err = sglangjson.AppendMarshal(buf, f)
+		if err != nil {
+			return nil, err
+		}
+	}
+	buf = append(buf, ']')
+	return buf, nil
+}
+
+func forwardSGLangAsHTTPStreamGenerate(
+	clientCtx context.Context,
+	decodeCtx context.Context,
+	logger logr.Logger,
+	reqCtx *pipeline.RequestContext,
+	sglangReq *pipeline.SGLangGRPCRequest,
+	resp *http.Response,
+	ps *pipeline.SGLangPrefillStream,
+	onTerminal func(index, promptTokens uint32),
+	checkPeer peerFailureCheck,
+	rerunFrom string,
+) error {
+	w := reqCtx.ResponseWriter
+	rc := http.NewResponseController(w)
+	committed := false
+	commitHeaders := func() {
+		if committed {
+			return
+		}
+		copyUpstreamResponseHeaders(w.Header(), resp.Header)
+		w.Header().Set(reqcommon.HeaderContentType, reqcommon.MediaTypeEventStream)
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		committed = true
+	}
+
+	sseBuf := make([]byte, 0, 1024)
+	writeSSEMessage := func(msg proto.Message) error {
+		sseBuf = append(sseBuf[:0], reqcommon.SSEDataPrefix...)
+		var err error
+		sseBuf, err = sglangjson.AppendMarshal(sseBuf, msg)
+		if err != nil {
+			return err
+		}
+		sseBuf = append(sseBuf, '\n', '\n')
+		_, err = w.Write(sseBuf)
+		return err
+	}
+
+	frames := grpcframe.NewReader(resp.Body, maxGRPCFrameBytes)
+	defer frames.Release()
+	var item sglangapiv1.GenerateStreamItem
+
+	for {
+		frame, readErr := frames.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			if ctxErr := clientCtx.Err(); ctxErr != nil {
+				return fmt.Errorf("%s: %w", DecodeStepName, ctxErr)
+			}
+			if checkPeer != nil {
+				if pf, failed := checkPeer(false); failed {
+					return httpPeerFailureError(reqCtx, committed, pf)
+				}
+			}
+			wrappedErr := fmt.Errorf("%s: %w: %w", DecodeStepName, &pipeline.UpstreamError{Step: DecodeStepName}, readErr)
+			if !committed {
+				return wrappedErr
+			}
+			return &pipeline.UpstreamStreamedError{Step: DecodeStepName, Cause: wrappedErr}
+		}
+
+		item.Reset()
+		if unmarshalErr := proto.Unmarshal(frame[grpcframe.HeaderLen:], &item); unmarshalErr != nil {
+			wrappedErr := fmt.Errorf("%s: %w: invalid GenerateStreamItem: %w", DecodeStepName, &pipeline.UpstreamError{Step: DecodeStepName}, unmarshalErr)
+			if !committed {
+				return wrappedErr
+			}
+			return &pipeline.UpstreamStreamedError{Step: DecodeStepName, Cause: wrappedErr}
+		}
+
+		switch it := item.GetItem().(type) {
+		case *sglangapiv1.GenerateStreamItem_Error:
+			if !committed {
+				return sglangStreamErrorToPipelineErr(it.Error, reqCtx, true, rerunFrom)
+			}
+			if err := writeSSEMessage(it.Error); err != nil {
+				if ctxErr := clientCtx.Err(); ctxErr != nil {
+					return fmt.Errorf("%s: %w", DecodeStepName, ctxErr)
+				}
+				return &pipeline.UpstreamStreamedError{Step: DecodeStepName, Cause: err}
+			}
+			_ = rc.Flush()
+			if !sglangReq.HTTP.ExpectArray {
+				return &pipeline.UpstreamStreamedError{
+					Step:       DecodeStepName,
+					StatusCode: sglangErrorBodyHTTPStatus(it.Error.GetError()),
+				}
+			}
+		case *sglangapiv1.GenerateStreamItem_Frame:
+			if it.Frame == nil {
+				continue
+			}
+			applySGLangPrefillCachedTokens(decodeCtx, logger, it.Frame, ps, onTerminal)
+			commitHeaders()
+			if err := writeSSEMessage(it.Frame); err != nil {
+				if ctxErr := clientCtx.Err(); ctxErr != nil {
+					return fmt.Errorf("%s: %w", DecodeStepName, ctxErr)
+				}
+				return &pipeline.UpstreamStreamedError{Step: DecodeStepName, Cause: err}
+			}
+			_ = rc.Flush()
+		}
+	}
+
+	if checkPeer != nil {
+		if pf, failed := checkPeer(true); failed {
+			return httpPeerFailureError(reqCtx, committed, pf)
+		}
+	}
+
+	st, ok := finalGRPCStatus(resp)
+	if !ok {
+		cause := fmt.Errorf("%s: %w: upstream closed stream without grpc-status", DecodeStepName, &pipeline.UpstreamError{Step: DecodeStepName})
+		logger.Error(cause, "gRPC stream closed without grpc-status", "step", DecodeStepName)
+		if !committed {
+			return cause
+		}
+		return &pipeline.UpstreamStreamedError{Step: DecodeStepName, Cause: cause}
+	}
+	if st.status != grpcframe.StatusOK {
+		httpStatus := grpcStatusToHTTPStatus(st.status)
+		if !committed {
+			return &pipeline.UpstreamError{Step: DecodeStepName, StatusCode: httpStatus}
+		}
+		return &pipeline.UpstreamStreamedError{Step: DecodeStepName, StatusCode: httpStatus}
+	}
+
+	commitHeaders()
+	if _, err := w.Write([]byte(reqcommon.SSEDone + "\n\n")); err != nil {
+		if ctxErr := clientCtx.Err(); ctxErr != nil {
+			return fmt.Errorf("%s: %w", DecodeStepName, ctxErr)
+		}
+		return &pipeline.UpstreamStreamedError{Step: DecodeStepName, Cause: err}
+	}
+	_ = rc.Flush()
+	return nil
+}
+
+func applySGLangPrefillCachedTokens(
+	ctx context.Context,
+	logger logr.Logger,
+	frame *sglangapiv1.GenerateResponse,
+	ps *pipeline.SGLangPrefillStream,
+	onTerminal func(index, promptTokens uint32),
+) {
+	if ps == nil {
+		return
+	}
+	meta := frame.GetMetaInfo()
+	if meta == nil || meta.GetFinishReason() == nil {
+		return
+	}
+	index := frame.GetIndex()
+	if _, ok := ps.CachedTokens(index); !ok {
+		if !ps.Wait(ctx, sglangPrefillWaitOnTerminal) {
+			logger.V(logutil.DEBUG).Info("timed out waiting for prefill cached_tokens on terminal decode frame", "index", index)
+		}
+	}
+	if onTerminal != nil && meta.GetPromptTokens() > 0 {
+		onTerminal(index, meta.GetPromptTokens())
+	}
+	if cached, ok := ps.CachedTokens(index); ok {
+		meta.CachedTokens = cached
+	}
+}
+
+func sglangErrorBodyHTTPStatus(errBody *sglangapiv1.ErrorBody) int {
+	httpStatus := int(errBody.GetCode())
+	if httpStatus < http.StatusBadRequest || httpStatus > 599 {
+		return http.StatusBadGateway
+	}
+	return httpStatus
+}
+
+func sglangStreamErrorToPipelineErr(
+	streamErr *sglangapiv1.GenerateStreamError,
+	reqCtx *pipeline.RequestContext,
+	allowRerun bool,
+	rerunFrom string,
+) error {
+	errBody := streamErr.GetError()
+	httpStatus := sglangErrorBodyHTTPStatus(errBody)
+	if allowRerun && errBody.GetRetryable() && reqCtx.CanRerunStep() {
+		return &pipeline.StepRerunError{
+			Step:  DecodeStepName,
+			From:  rerunFrom,
+			Cause: &pipeline.UpstreamError{Step: DecodeStepName, StatusCode: httpStatus},
+		}
+	}
+	var body string
+	if httpStatus < http.StatusInternalServerError {
+		if b, err := sglangjson.Marshal(streamErr); err == nil {
+			body = string(b)
+		}
+	}
+	return &pipeline.UpstreamError{
+		Step:       DecodeStepName,
+		StatusCode: httpStatus,
+		Body:       body,
+	}
+}
+
+func httpPeerFailureError(reqCtx *pipeline.RequestContext, committed bool, pf peerFailure) error {
+	httpStatus := grpcStatusToHTTPStatus(pf.status.status)
+	if !committed && pf.retryable && reqCtx.CanRerunStep() {
+		return &pipeline.StepRerunError{
+			Step:  pf.step,
+			From:  pf.step,
+			Cause: &pipeline.UpstreamError{Step: pf.step, StatusCode: httpStatus},
+		}
+	}
+	if !committed {
+		return &pipeline.UpstreamError{Step: pf.step, StatusCode: httpStatus}
+	}
+	return &pipeline.UpstreamStreamedError{
+		Step:       pf.step,
+		StatusCode: httpStatus,
+		Cause:      pf.cause,
+	}
 }
 
 // rewriteDecodeFrameCachedTokens substitutes prefill's prompt-cache hit count

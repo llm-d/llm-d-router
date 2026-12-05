@@ -287,10 +287,10 @@ type RequestContext struct {
 	// ResponseWriter is used by decode steps to stream the final response to the client.
 	ResponseWriter http.ResponseWriter
 
-	// GRPC holds protocol-specific gRPC request state when worker legs execute
-	// over gRPC (native SGLang gRPC, native vLLM gRPC, or HTTP
-	// /inference/v1/generate translated onto vLLM gRPC). Nil for HTTP worker
-	// pipelines.
+	// GRPC holds protocol-specific gRPC request state when worker calls execute
+	// over gRPC (native SGLang gRPC, native vLLM gRPC, HTTP
+	// /inference/v1/generate translated onto vLLM gRPC, or HTTP /generate
+	// translated onto SGLang gRPC). Nil for HTTP worker pipelines.
 	GRPC GRPCRequest
 }
 
@@ -300,20 +300,32 @@ type GRPCRequest interface {
 	closeStream()
 }
 
-// SGLangGRPCRequest carries state for a native SGLang gRPC Generate request.
+// HTTPSGLangGenerateReply carries response-formatting options when an inbound
+// HTTP POST /generate request executes over sglang.api.v1 gRPC.
+type HTTPSGLangGenerateReply struct {
+	// ExpectArray reports whether unary responses serialize as a JSON array
+	// (batched inputs or sampling_params.n > 1) rather than a single object.
+	ExpectArray bool
+}
+
+// SGLangGRPCRequest carries state for a request whose worker calls execute over
+// sglang.api.v1 gRPC.
 type SGLangGRPCRequest struct {
-	// Payload holds the unframed protobuf payload of an SGLang native gRPC
-	// Generate request with client bootstrap fields removed. It aliases
+	// Payload holds the unframed protobuf payload of an SGLang Generate request
+	// with client bootstrap fields removed. For native gRPC ingress it aliases
 	// OriginalBody unless a field was removed. The prefill and decode steps
 	// send it as is, between a frame header and their bootstrap fields, so
 	// neither copies it.
 	Payload []byte
+	// HTTP is non-nil when Payload was translated from an inbound HTTP POST
+	// /generate request rather than a native gRPC RPC.
+	HTTP *HTTPSGLangGenerateReply
 	// PrefillStream holds the active concurrent SGLang gRPC prefill stream
 	// started by PrefillStep and coordinated with DecodeStep.
 	PrefillStream *SGLangPrefillStream
 }
 
-func (*SGLangGRPCRequest) isNativeGRPC() bool { return true }
+func (r *SGLangGRPCRequest) isNativeGRPC() bool { return r != nil && r.HTTP == nil }
 func (r *SGLangGRPCRequest) closeStream() {
 	if r != nil && r.PrefillStream != nil {
 		r.PrefillStream.Close()
