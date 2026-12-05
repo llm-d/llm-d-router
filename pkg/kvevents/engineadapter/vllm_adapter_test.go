@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
@@ -1448,6 +1450,231 @@ func TestDecodeVLLMEvent_LargeExtraKeyOrder(t *testing.T) {
 			require.Equal(t, [][]any{{value}}, event.(*kvevents.BlockStoredEvent).ExtraKeys)
 		})
 	}
+}
+
+func TestVLLMParseMessage_RejectsUnbackedBinaryAndStringLengths(t *testing.T) {
+	const maxAllocBytes = 16 << 20
+
+	bin32Claim := []byte{msgpcode.Bin32, 0xff, 0xff, 0xff, 0xff}
+	str32Claim := []byte{msgpcode.Str32, 0xff, 0xff, 0xff, 0xff}
+
+	buildBatch := func(eventBytes []byte) []byte {
+		var buf bytes.Buffer
+		enc := msgpack.NewEncoder(&buf)
+		require.NoError(t, enc.EncodeArrayLen(2))
+		require.NoError(t, enc.EncodeFloat64(0))
+		require.NoError(t, enc.EncodeArrayLen(1))
+		buf.Write(eventBytes)
+		return buf.Bytes()
+	}
+
+	buildArrayExtraKeyPrefix := func() []byte {
+		var buf bytes.Buffer
+		enc := msgpack.NewEncoder(&buf)
+		require.NoError(t, enc.EncodeArrayLen(9))
+		for _, field := range []any{"BlockStored", []uint64{1}, nil, []uint32{1}, 16, nil, nil, nil} {
+			require.NoError(t, enc.Encode(field))
+		}
+		require.NoError(t, enc.EncodeArrayLen(1))
+		require.NoError(t, enc.EncodeArrayLen(1))
+		return buf.Bytes()
+	}
+
+	buildMapExtraKey := func(claim []byte) []byte {
+		var buf bytes.Buffer
+		enc := msgpack.NewEncoder(&buf)
+		require.NoError(t, enc.EncodeMapLen(5))
+		for _, field := range []any{"type", "BlockStored", "block_hashes", []uint64{1}, "token_ids", []uint32{1}, "block_size", 1, "extra_keys"} {
+			require.NoError(t, enc.Encode(field))
+		}
+		require.NoError(t, enc.EncodeArrayLen(1))
+		require.NoError(t, enc.EncodeArrayLen(1))
+		buf.Write(claim)
+		return buildBatch(buf.Bytes())
+	}
+
+	buildArrayEventTag := func(claim []byte) []byte {
+		var buf bytes.Buffer
+		enc := msgpack.NewEncoder(&buf)
+		require.NoError(t, enc.EncodeArrayLen(1))
+		buf.Write(claim)
+		return buildBatch(buf.Bytes())
+	}
+
+	buildMapEventTag := func(claim []byte) []byte {
+		var buf bytes.Buffer
+		enc := msgpack.NewEncoder(&buf)
+		require.NoError(t, enc.EncodeMapLen(1))
+		require.NoError(t, enc.EncodeString("type"))
+		buf.Write(claim)
+		return buildBatch(buf.Bytes())
+	}
+
+	buildOptionalMedium := func(claim []byte) []byte {
+		var buf bytes.Buffer
+		enc := msgpack.NewEncoder(&buf)
+		require.NoError(t, enc.EncodeArrayLen(7))
+		for _, field := range []any{"BlockStored", []uint64{1}, nil, []uint32{1}, 16, nil} {
+			require.NoError(t, enc.Encode(field))
+		}
+		buf.Write(claim)
+		return buildBatch(buf.Bytes())
+	}
+
+	buildMapFieldName := func(claim []byte) []byte {
+		var buf bytes.Buffer
+		enc := msgpack.NewEncoder(&buf)
+		require.NoError(t, enc.EncodeMapLen(1))
+		buf.Write(claim)
+		return buildBatch(buf.Bytes())
+	}
+
+	buildExtraKeyMapKey := func(claim []byte) []byte {
+		var buf bytes.Buffer
+		buf.Write(buildArrayExtraKeyPrefix())
+		enc := msgpack.NewEncoder(&buf)
+		require.NoError(t, enc.EncodeMapLen(1))
+		buf.Write(claim)
+		return buildBatch(buf.Bytes())
+	}
+
+	partialPayload := append(append(buildArrayExtraKeyPrefix(), bin32Claim...), make([]byte, maxDecodePreallocate+500)...)
+
+	tests := []struct {
+		name       string
+		payload    []byte
+		iterations int
+		wantErr    error
+	}{
+		{
+			name:       "extra_keys_bin32",
+			payload:    buildBatch(append(buildArrayExtraKeyPrefix(), bin32Claim...)),
+			iterations: 1,
+			wantErr:    io.EOF,
+		},
+		{
+			name:       "extra_keys_bin32_partial",
+			payload:    buildBatch(partialPayload),
+			iterations: 1,
+			wantErr:    io.ErrUnexpectedEOF,
+		},
+		{
+			name:       "extra_keys_bin32_map",
+			payload:    buildMapExtraKey(bin32Claim),
+			iterations: 1,
+			wantErr:    io.EOF,
+		},
+		{
+			name:       "extra_keys_str32_repeated",
+			payload:    buildBatch(append(buildArrayExtraKeyPrefix(), str32Claim...)),
+			iterations: 10,
+			wantErr:    io.EOF,
+		},
+		{
+			name:       "event_tag_str32_repeated",
+			payload:    buildArrayEventTag(str32Claim),
+			iterations: 10,
+			wantErr:    io.EOF,
+		},
+		{
+			name:       "map_event_tag_str32_repeated",
+			payload:    buildMapEventTag(str32Claim),
+			iterations: 10,
+			wantErr:    io.EOF,
+		},
+		{
+			name:       "optional_string_str32_repeated",
+			payload:    buildOptionalMedium(str32Claim),
+			iterations: 10,
+			wantErr:    io.EOF,
+		},
+		{
+			name:       "map_field_name_str32_repeated",
+			payload:    buildMapFieldName(str32Claim),
+			iterations: 10,
+			wantErr:    io.EOF,
+		},
+		{
+			name:       "extra_keys_map_key_str32_repeated",
+			payload:    buildExtraKeyMapKey(str32Claim),
+			iterations: 10,
+			wantErr:    io.EOF,
+		},
+	}
+
+	adapter := NewVLLMAdapter()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range tc.iterations {
+				_, _, _, err := adapter.ParseMessage(&kvevents.RawMessage{
+					Topic:   "kv@pod-1@model",
+					Payload: tc.payload,
+				})
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			runtime.ReadMemStats(&after)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(maxAllocBytes))
+		})
+	}
+}
+
+func TestDecodeVLLMEvent_BoundaryBinaryAndStringLengths(t *testing.T) {
+	lengths := []int{0, 255, maxDecodePreallocate, maxDecodePreallocate + 1, maxDecodePreallocate * 2, (1 << 16) + 1}
+
+	for _, length := range lengths {
+		t.Run(fmt.Sprintf("len_%d", length), func(t *testing.T) {
+			rawBytes := bytes.Repeat([]byte{0xab}, length)
+			text := strings.Repeat("a", length)
+
+			eventMap := map[string]any{
+				"type":         "BlockStored",
+				"block_hashes": []uint64{1},
+				"token_ids":    []uint32{1},
+				"block_size":   16,
+				"lora_name":    text,
+				"extra_keys":   [][]any{{rawBytes, text, map[string]any{text: int8(1)}}},
+			}
+			if length > 255 {
+				eventMap[text] = "ignored-unknown-field"
+			}
+
+			payload, err := msgpack.Marshal(eventMap)
+			require.NoError(t, err)
+
+			event, err := decodeVLLMEvent(payload)
+			require.NoError(t, err)
+			stored, ok := event.(*kvevents.BlockStoredEvent)
+			require.True(t, ok)
+			require.NotNil(t, stored.LoraName)
+			require.Equal(t, text, *stored.LoraName)
+			require.Equal(t, [][]any{{rawBytes, text, map[string]any{text: int8(1)}}}, stored.ExtraKeys)
+			decodedBytes, ok := stored.ExtraKeys[0][0].([]byte)
+			require.True(t, ok)
+			require.NotNil(t, decodedBytes)
+		})
+	}
+
+	t.Run("long_unknown_event_tag", func(t *testing.T) {
+		longTag := strings.Repeat("x", maxDecodePreallocate+17)
+		payload, err := msgpack.Marshal([]any{
+			1.0,
+			[]any{
+				[]any{longTag},
+				map[string]any{"type": longTag},
+			},
+		})
+		require.NoError(t, err)
+
+		_, _, batch, err := NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{
+			Topic:   "kv@pod-1@model",
+			Payload: payload,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{longTag, longTag}, batch.SkippedTags)
+	})
 }
 
 func TestTypedBatchRequiresExplicitSchema(t *testing.T) {
