@@ -193,6 +193,34 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 	return resp, nil
 }
 
+// ErrEmptyServerError signals a 5xx with no body, such as the gateway's own
+// reply when its ext_proc call fails. A proxy's ModifyResponse returns it so
+// its ErrorHandler answers with an error body carrying the request id.
+var ErrEmptyServerError = errors.New("upstream 5xx with an empty body")
+
+// CheckServerErrorBody returns ErrEmptyServerError for a 5xx response with no
+// body, the read error when its body read fails before any byte, and nil
+// otherwise. It reads one byte of a 5xx body instead of trusting
+// Content-Length, which is -1 for a chunked reply, and puts the byte back.
+func CheckServerErrorBody(resp *http.Response) error {
+	if resp.StatusCode < http.StatusInternalServerError {
+		return nil
+	}
+	var b [1]byte
+	n, err := io.ReadFull(resp.Body, b[:])
+	if n == 0 {
+		if errors.Is(err, io.EOF) {
+			return ErrEmptyServerError
+		}
+		return err
+	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(b[:n]), resp.Body), resp.Body}
+	return nil
+}
+
 // BaseURL returns the gateway base URL (e.g. "http://inference-gateway:80").
 func (c *Client) BaseURL() string {
 	return c.baseURL

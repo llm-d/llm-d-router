@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
@@ -45,12 +44,6 @@ import (
 // It flows from the proxy's ModifyResponse to its ErrorHandler, which swallows
 // it so the miss can fall through to the rest of the pipeline.
 var errCacheMiss = errors.New("cache miss")
-
-// errEmptyServerError signals a 5xx with no body, such as the gateway's own
-// reply when its ext_proc call fails. It flows from the proxy's ModifyResponse
-// to its ErrorHandler, which answers it as it answers a transport failure, so
-// the client gets an error body carrying the request id.
-var errEmptyServerError = errors.New("upstream 5xx with an empty body")
 
 // newDecodeProxyRequest builds the decode-phase POST to the gateway: it marshals
 // body, targets gwClient.BaseURL()+reqCtx.OriginalPath, and stamps the JSON
@@ -122,8 +115,8 @@ type decodeOutcome struct {
 // Transport errors are logged and answered 502, except errCacheMiss, which is
 // swallowed so the miss falls through. An upstream 5xx with no body is also
 // answered 502, but is not logged or recorded as a transport error (see
-// errEmptyServerError). A round trip ended by the client's request context is
-// recorded on the outcome and answered with nothing.
+// gateway.ErrEmptyServerError). A round trip ended by the client's request
+// context is recorded on the outcome and answered with nothing.
 //
 // A failure after the upstream response has started streaming cannot become a
 // 502: the 200 status and partial body are already on the wire, so the proxy
@@ -148,16 +141,7 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 					return err
 				}
 			}
-			if resp.StatusCode >= http.StatusInternalServerError {
-				empty, err := emptyBody(resp)
-				if err != nil {
-					return err
-				}
-				if empty {
-					return errEmptyServerError
-				}
-			}
-			return nil
+			return gateway.CheckServerErrorBody(resp)
 		},
 		ErrorLog: log.New(&proxyErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, proxyErr error) {
@@ -176,7 +160,7 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 				logger.V(logutil.VERBOSE).Info("decode proxy: client cancelled", "error", proxyErr)
 				return
 			}
-			if !errors.Is(proxyErr, errEmptyServerError) {
+			if !errors.Is(proxyErr, gateway.ErrEmptyServerError) {
 				out.TransportErr = proxyErr
 				logger.Error(proxyErr, "proxy error")
 			}
@@ -197,25 +181,6 @@ func writeGatewayError(logger logr.Logger, w http.ResponseWriter, apiType reqcom
 	default:
 		w.WriteHeader(http.StatusBadGateway)
 	}
-}
-
-// emptyBody reports whether resp has no body by reading one byte, which is put
-// back when present. It returns the read error when the read fails before any
-// byte arrives.
-func emptyBody(resp *http.Response) (bool, error) {
-	var b [1]byte
-	n, err := io.ReadFull(resp.Body, b[:])
-	if n == 0 {
-		if errors.Is(err, io.EOF) {
-			return true, nil
-		}
-		return false, err
-	}
-	resp.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(b[:n]), resp.Body), resp.Body}
-	return false, nil
 }
 
 // serveDecode wraps transport with instrumentedTransport itself, so callers
