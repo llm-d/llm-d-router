@@ -70,6 +70,10 @@ type Config struct {
 	// caller-supplied router-owned body fields: "strip" (default), "reject",
 	// or "trustCaller".
 	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+
+	// trustedCallerAuth verifies per-request HMAC signatures from trusted
+	// internal callers such as the Coordinator. Nil when unconfigured.
+	trustedCallerAuth *reqcommon.TrustedCallerAuth
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request
@@ -109,6 +113,19 @@ func (c *Config) BodyFieldsSanitizationPolicy() reqcommon.BodyFieldsSanitization
 // caller-supplied router-owned body fields.
 func (c *Config) WithBodyFieldsSanitizationPolicy(policy reqcommon.BodyFieldsSanitizationPolicy) *Config {
 	c.bodyFieldsSanitizationPolicy = policy
+	return c
+}
+
+// TrustedCallerAuth returns the verifier for x-llm-d-trusted-caller-auth
+// headers, or nil when unconfigured.
+func (c *Config) TrustedCallerAuth() *reqcommon.TrustedCallerAuth {
+	return c.trustedCallerAuth
+}
+
+// WithTrustedCallerAuth configures per-request HMAC verification for trusted
+// internal callers.
+func (c *Config) WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) *Config {
+	c.trustedCallerAuth = auth
 	return c
 }
 

@@ -214,6 +214,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-a")
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-b")
 	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "false")
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, "v1=1764878400.deadbeef")
 	req.Header.Set("X-Keep", "kept")
 	doPassthrough(t, srv, req)
 
@@ -222,6 +223,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 		reqcommon.PeerTopologyHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.DisaggregatedRevisionHeaderKey,
+		reqcommon.TrustedCallerAuthHeaderKey,
 	} {
 		if got := headers.Values(name); len(got) != 0 {
 			t.Fatalf("client %s reached the gateway: %q", name, got)
@@ -250,6 +252,28 @@ func TestPassthrough_TrustCallerOmitsUnsanitizedBodyHeader(t *testing.T) {
 	_, _, _, headers, _ := cap.get()
 	if got := headers.Values(reqcommon.UnsanitizedBodyHeaderKey); len(got) != 0 {
 		t.Fatalf("%s = %q, want empty under trustCaller", reqcommon.UnsanitizedBodyHeaderKey, got)
+	}
+}
+
+func TestPassthrough_NeverSignsEvenWhenGatewayAuthConfigured(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	if err != nil {
+		t.Fatalf("NewTrustedCallerAuth: %v", err)
+	}
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+	gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL, gateway.WithTrustedCallerAuth(auth))
+	srv, err := New(config.ServerConfig{}, pipeline.New(nil), gw)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"m","kv_transfer_params":{"do_remote_prefill":true}}`))
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, "v1=1764878400.forged")
+	doPassthrough(t, srv, req)
+
+	_, _, _, headers, _ := cap.get()
+	if got := headers.Values(reqcommon.TrustedCallerAuthHeaderKey); len(got) != 0 {
+		t.Fatalf("passthrough must not emit %s, got %q", reqcommon.TrustedCallerAuthHeaderKey, got)
 	}
 }
 

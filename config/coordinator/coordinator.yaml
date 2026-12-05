@@ -141,6 +141,24 @@ gateway:
   # streaming is not bounded by this.
   timeout: 60s
 
+  # auth_secret_env names an environment variable holding a shared HMAC-SHA256
+  # secret used to sign x-llm-d-trusted-caller-auth on outbound pipeline calls.
+  # Pair this with requestHandler.trustedCallerAuth on the EPP so EPP preserves
+  # Coordinator-written body fields without disabling sanitization for direct
+  # callers. Passthrough requests and non-transfer gRPC legs are not signed.
+  # Read once at startup. Use printable newline-separated keys of at least 32
+  # bytes (for example `openssl rand -base64 32`): the first line signs and each
+  # line verifies. Mutually exclusive with auth_secret_file.
+  # env: COORDINATOR_GATEWAY_AUTH_SECRET_ENV
+  # auth_secret_env: ""
+
+  # auth_secret_file is the path to a file holding the shared HMAC-SHA256
+  # secret (for example, a mounted Kubernetes Secret). Read once at startup.
+  # Each key line must be at least 32 bytes. Mutually exclusive with
+  # auth_secret_env.
+  # env: COORDINATOR_GATEWAY_AUTH_SECRET_FILE
+  # auth_secret_file: ""
+
 # ---------------------------------------------------------------------------
 # pipeline: ordered list of steps that process every request.
 # ---------------------------------------------------------------------------
