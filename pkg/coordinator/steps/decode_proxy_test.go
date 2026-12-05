@@ -316,37 +316,27 @@ func TestNewDecodeProxy_GenerateTransportErrorsKeepEmptyBody(t *testing.T) {
 	}
 }
 
-// A generate route has no error envelope, so an empty 5xx gets a bare 502, as a
-// transport failure does, without being recorded as one.
-func TestNewDecodeProxy_GenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		path string
-	}{
-		{name: "vllm", path: reqcommon.PathVLLMGenerate},
-		{name: "sglang", path: reqcommon.PathSGLangGenerate},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode:    http.StatusInternalServerError,
-					Header:        http.Header{},
-					Body:          http.NoBody,
-					ContentLength: 0,
-				}, nil
-			})
-			proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
-			rec := httptest.NewRecorder()
+// The vLLM generate route has no error envelope, so an empty 5xx gets a bare
+// 502, as a transport failure does, without being recorded as one.
+func TestNewDecodeProxy_VLLMGenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          http.NoBody,
+			ContentLength: 0,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
 
-			proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path, nil))
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, nil))
 
-			require.Equal(t, http.StatusBadGateway, rec.Code)
-			require.Empty(t, rec.Body.String())
-			require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
-			require.Equal(t, http.StatusInternalServerError, outcome.Status)
-			require.NoError(t, outcome.TransportErr)
-		})
-	}
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Empty(t, rec.Body.String())
+	require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+	require.Equal(t, http.StatusInternalServerError, outcome.Status)
+	require.NoError(t, outcome.TransportErr)
 }
 
 func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {

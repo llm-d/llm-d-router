@@ -122,7 +122,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reqLog := serverLog.WithValues(reqcommon.RequestIDHeaderKey, requestID)
+	// msg can echo client-supplied field names and values, so only the status
+	// is logged.
 	reject := func(status int, msg string) {
+		reqLog.V(logutil.DEFAULT).Info("request rejected", "status", status, "route", route)
 		rejectInference(reqLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
 	}
 
