@@ -500,10 +500,17 @@ with weighted targets for A/B tests and canary rollouts.
 
 ### Current Assumptions
 
-- Single `InferencePool` and single `EPP` due to Envoy limitations
-- Model-based filtering can be handled within EPP
-- Currently only one base model **per `InferencePool`** is supported.
-  Multiple models are supported via multiple `InferencePools`.
+- An `InferencePool` selects the model-serving pods for one base model. To serve
+  several base models in one cluster, deploy one pool and an associated EPP
+  deployment for each model.
+- In Gateway mode, pools can share a Gateway. Configure distinct `HTTPRoute`
+  matches on that Gateway and point each rule's backend reference to the
+  intended pool. For example, the Gateway chart's `httpRoute.baseModel`
+  matches the `X-Gateway-Base-Model-Name` HTTP header. This match does not
+  inspect the JSON request body.
+- Size each pool's EPP from its traffic, prefix-matching configuration, and
+  number of model-serving pods. See [EPP sizing](./operations.md#1-endpoint-picker-epp-sizing)
+  for resource and replica sizing, including high availability.
 
 > [!NOTE]
 > The llm-d Router repository defines `InferenceObjective` in `apix/v1` and
