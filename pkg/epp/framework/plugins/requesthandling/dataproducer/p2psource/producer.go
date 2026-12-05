@@ -185,9 +185,10 @@ func (c *CostModelConfig) evaluate(delta, sourceWaiting, computingWaiting, compu
 
 // compile-time type assertions
 var (
-	_ fwkrh.DataProducer          = &Producer{}
-	_ fwkrh.PreRequest            = &Producer{}
-	_ fwkrh.ResponseBodyProcessor = &ttftRecorder{}
+	_ fwkrh.DataProducer                = &Producer{}
+	_ fwkrh.PreRequest                  = &Producer{}
+	_ fwkrh.ResponseBodyProcessor       = &ttftRecorder{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &ttftRecorder{}
 )
 
 // decisionStateKey keys the decision PreRequest stores for ResponseBody.
@@ -215,6 +216,11 @@ func (d *decisionState) Clone() plugin.StateData {
 // response-body hook.
 type ttftRecorder struct {
 	*Producer
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (r *ttftRecorder) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody records the TTFT of a streaming response under the decision

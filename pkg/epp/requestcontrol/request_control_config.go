@@ -51,6 +51,7 @@ type Config struct {
 	preRequestPlugins            []fwkrh.PreRequest
 	responseReceivedPlugins      []fwkrh.ResponseHeaderProcessor
 	responseStreamingPlugins     []fwkrh.ResponseBodyProcessor
+	hasPerChunkResponseStreaming bool
 
 	// propagatePriority gates whether the director injects the resolved priority
 	// into the outbound request body. Off by default so the body is untouched.
@@ -155,7 +156,26 @@ func (c *Config) WithResponseReceivedPlugins(plugins ...fwkrh.ResponseHeaderProc
 // If the Config has ResponseStreaming plugins already, this call replaces the existing plugins with the given ones.
 func (c *Config) WithResponseStreamingPlugins(plugins ...fwkrh.ResponseBodyProcessor) *Config {
 	c.responseStreamingPlugins = plugins
+	c.refreshResponseStreamingMode()
 	return c
+}
+
+func isResponseBodyEndOfStreamOnly(p fwkrh.ResponseBodyProcessor) bool {
+	if p == nil {
+		return true
+	}
+	eosOnly, ok := p.(fwkrh.ResponseBodyEndOfStreamOnly)
+	return ok && eosOnly.ResponseBodyEndOfStreamOnly()
+}
+
+func (c *Config) refreshResponseStreamingMode() {
+	for _, p := range c.responseStreamingPlugins {
+		if !isResponseBodyEndOfStreamOnly(p) {
+			c.hasPerChunkResponseStreaming = true
+			return
+		}
+	}
+	c.hasPerChunkResponseStreaming = false
 }
 
 // WithDataProducerPlugins sets the given plugins as the DataProducer plugins
@@ -215,6 +235,9 @@ func (c *Config) AddPlugins(pluginObjects ...plugin.Plugin) {
 		}
 		if responseStreamingPlugin, ok := plugin.(fwkrh.ResponseBodyProcessor); ok {
 			c.responseStreamingPlugins = append(c.responseStreamingPlugins, responseStreamingPlugin)
+			if !isResponseBodyEndOfStreamOnly(responseStreamingPlugin) {
+				c.hasPerChunkResponseStreaming = true
+			}
 		}
 		if dataProducerPlugin, ok := plugin.(fwkrh.DataProducer); ok {
 			c.dataProducerPlugins = append(c.dataProducerPlugins, dataProducerPlugin)
