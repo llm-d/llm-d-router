@@ -218,6 +218,16 @@ func TestHandleInference_Upstream5xxMapsTo502(t *testing.T) {
 	}
 }
 
+func TestHandleInference_ServiceUnavailableMapsTo503(t *testing.T) {
+	stepErr := fmt.Errorf("render request failed: %w: %w: dial tcp: connection refused",
+		pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: "render"})
+	rec := postInferenceWithRequestID(t, newTestServer(stepErr), "req-1")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	require.JSONEq(t, `{"error":{"message":"render service unavailable (request_id: req-1)","type":"server_error","code":503}}`, rec.Body.String())
+}
+
 func TestHandleInference_SuccessMapsTo200(t *testing.T) {
 	rec := postInference(t, newTestServer(nil))
 	if rec.Code != http.StatusOK {
