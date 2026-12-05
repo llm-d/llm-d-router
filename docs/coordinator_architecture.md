@@ -247,6 +247,9 @@ completions prompt is already a token array). See
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
+   - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
+     the render service) returns `503 Service Unavailable` with a message that names the
+     step's service;
    - any other error, including an upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.

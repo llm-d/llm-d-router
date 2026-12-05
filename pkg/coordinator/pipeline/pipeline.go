@@ -44,6 +44,11 @@ var ErrPipelineDone = errors.New("pipeline done")
 // malformed request so the server can answer 400 instead of 502.
 var ErrBadRequest = errors.New("bad request")
 
+// ErrServiceUnavailable marks a step failure as caused by an upstream service
+// that no connection could reach. Steps wrap it together with an UpstreamError
+// naming the step, and the server answers 503 naming that step's service.
+var ErrServiceUnavailable = errors.New("service unavailable")
+
 // UpstreamError carries the HTTP status a step received from an upstream
 // service (render, gateway). The server forwards a 4xx status to the client
 // (the request was the root cause) and treats 5xx as a 502 gateway fault.
