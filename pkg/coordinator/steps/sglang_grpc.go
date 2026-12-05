@@ -94,9 +94,11 @@ func (s *PrefillStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Re
 	ps := pipeline.NewSGLangPrefillStream(cancelPrefill, stopAfter)
 
 	path := sglangapiv1.SglangService_Generate_FullMethodName
+	headers := gatewayHeaders(reqCtx, gateway.PhasePrefill)
+	attachMMHashesHeader(logger, headers, sglangMMHashEntries(logger, reqCtx, payload))
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path)
 
-	resp, err := streamGRPCToGateway(prefillCtx, s.gwClient, coordmetrics.UpstreamPrefill, path, gatewayHeaders(reqCtx, gateway.PhasePrefill), head, payload, tail)
+	resp, err := streamGRPCToGateway(prefillCtx, s.gwClient, coordmetrics.UpstreamPrefill, path, headers, head, payload, tail)
 	if err != nil {
 		ps.Close()
 		ps.MarkDone()
@@ -547,4 +549,51 @@ func sglangErrorBodyGRPCCode(httpCode uint32) codes.Code {
 	default:
 		return grpcframe.UpstreamHTTPStatusToCode(int(httpCode))
 	}
+}
+
+// sglangMMHashEntries extracts multimodal routing hints for outbound SGLang
+// gRPC prefill calls. Populated reqCtx.MultimodalEntries take precedence.
+// Otherwise the protobuf mm_hashes field supplies hashes with the inferred
+// modality.
+func sglangMMHashEntries(logger logr.Logger, reqCtx *pipeline.RequestContext, payload []byte) []reqcommon.MMHashEntry {
+	if entries := mmHashEntriesFromMultimodal(reqCtx.MultimodalEntries); len(entries) > 0 {
+		return entries
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	scan, err := sglangwire.ScanRequestFields(payload)
+	if err != nil {
+		logger.V(logutil.DEBUG).Info("skipping multimodal hash header: failed to scan SGLang request", "error", err)
+		return nil
+	}
+	if !scan.MMHashes.Present || scan.MMHashes.Many {
+		return nil
+	}
+	hashes, err := sglangwire.ScanStringList(scan.MMHashes.One)
+	if err != nil {
+		logger.V(logutil.DEBUG).Info("skipping multimodal hash header: failed to scan mm_hashes", "error", err)
+		return nil
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+	modality := reqcommon.ModalityImage
+	switch {
+	case scan.VideoData.Present && !scan.ImageData.Present && !scan.AudioData.Present:
+		modality = reqcommon.ModalityVideo
+	case scan.AudioData.Present && !scan.ImageData.Present && !scan.VideoData.Present:
+		modality = reqcommon.ModalityAudio
+	}
+	out := make([]reqcommon.MMHashEntry, 0, len(hashes))
+	for _, h := range hashes {
+		if h == "" {
+			continue
+		}
+		out = append(out, reqcommon.MMHashEntry{
+			Modality: modality,
+			Hash:     h,
+		})
+	}
+	return out
 }

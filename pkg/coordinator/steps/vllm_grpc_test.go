@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -614,4 +615,231 @@ func TestBuildHTTPGenerateResponse_OutputMode(t *testing.T) {
 	txtVal, hasTxtText := txtMap["choices"].([]any)[0].(map[string]any)["text"]
 	require.True(t, hasTxtText)
 	require.Equal(t, "", txtVal)
+}
+
+func TestVLLMGRPC_MMHashesHeader(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	newMockGateway := func(t *testing.T) (*gateway.Client, func() map[string]string) {
+		t.Helper()
+		var (
+			mu      sync.Mutex
+			headers = make(map[string]string)
+		)
+		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var genReq vllmpb.GenerateRequest
+			grpctest.ReadRequest(t, r, &genReq)
+			phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+			mu.Lock()
+			headers[phase] = r.Header.Get(reqcommon.MMHashesHeaderKey)
+			mu.Unlock()
+			switch phase {
+			case gateway.PhaseEncode:
+				ecOut, err := structpb.NewStruct(map[string]any{
+					"id-img": map[string]any{"remote_host": "10.0.0.1", "remote_port": 5001},
+				})
+				require.NoError(t, err)
+				grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+					Outputs: &vllmpb.SequenceOutput{
+						FinishInfo: &vllmpb.FinishInfo{
+							FinishReason:     vllmpb.FinishInfo_LENGTH,
+							NumOutputTokens:  1,
+							EcTransferParams: ecOut,
+						},
+					},
+				})
+			case gateway.PhasePrefill:
+				kvOut, err := structpb.NewStruct(map[string]any{
+					"do_remote_prefill": true,
+					"remote_host":       "10.0.0.2",
+					"remote_port":       5002,
+				})
+				require.NoError(t, err)
+				grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 16},
+					Outputs: &vllmpb.SequenceOutput{
+						FinishInfo: &vllmpb.FinishInfo{
+							FinishReason:     vllmpb.FinishInfo_LENGTH,
+							NumOutputTokens:  1,
+							KvTransferParams: kvOut,
+						},
+					},
+				})
+			case gateway.PhaseDecode:
+				grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 16},
+					Outputs: &vllmpb.SequenceOutput{
+						TokenIds: []uint32{7},
+						FinishInfo: &vllmpb.FinishInfo{
+							FinishReason:    vllmpb.FinishInfo_STOP,
+							NumOutputTokens: 1,
+						},
+					},
+				})
+			default:
+				t.Errorf("unexpected phase %q", phase)
+			}
+		}))
+		return gateway.New(config.GatewayConfig{Address: gw.URL}), func() map[string]string {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make(map[string]string, len(headers))
+			for k, v := range headers {
+				out[k] = v
+			}
+			return out
+		}
+	}
+
+	t.Run("encode_and_prefill_emit_from_wire_request", func(t *testing.T) {
+		gwClient, gotHeaders := newMockGateway(t)
+		encodeStep, err := NewEncodeStep(gwClient, map[string]any{ParamECConnector: ec.NIXL})
+		require.NoError(t, err)
+		prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
+		require.NoError(t, err)
+		decodeStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID:        "req-vllm-mm",
+			KVTransferParams: map[string]any{},
+			ResponseWriter:   httptest.NewRecorder(),
+			GRPC: &pipeline.VLLMGRPCRequest{
+				Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+					Prompt:   &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4}}},
+					Stopping: &vllmpb.StoppingCriteria{MaxNewTokens: 8},
+					Media: []*vllmpb.MediaItem{
+						{
+							Modality: vllmpb.Modality_MODALITY_IMAGE,
+							Uuid:     "uuid-ignored",
+							Source: &vllmpb.MediaItem_Features{
+								Features: &vllmpb.PreprocessedMediaFeatures{
+									Identifier: "id-img",
+									MmHash:     proto.String("hash-ignored"),
+									Offset:     2,
+									Length:     16,
+								},
+							},
+						},
+						{
+							Modality: vllmpb.Modality_MODALITY_AUDIO,
+							Source: &vllmpb.MediaItem_Features{
+								Features: &vllmpb.PreprocessedMediaFeatures{
+									MmHash: proto.String("hash-aud"),
+									Offset: 20,
+									Length: 8,
+								},
+							},
+						},
+						{
+							Modality: vllmpb.Modality_MODALITY_VIDEO,
+							Uuid:     "uuid-vid",
+							Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("bytes")},
+						},
+					},
+				}),
+			},
+		}
+
+		require.NoError(t, encodeStep.Execute(ctx, reqCtx))
+		require.NoError(t, prefillStep.Execute(ctx, reqCtx))
+		require.NoError(t, decodeStep.Execute(ctx, reqCtx))
+
+		wantEntries := []reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "id-img", HasPlaceholder: true, Offset: 2, Length: 16},
+			{Modality: reqcommon.ModalityAudio, Hash: "hash-aud", HasPlaceholder: true, Offset: 20, Length: 8},
+			{Modality: reqcommon.ModalityVideo, Hash: "uuid-vid"},
+		}
+		got := gotHeaders()
+		for _, phase := range []string{gateway.PhaseEncode, gateway.PhasePrefill} {
+			decoded, decErr := reqcommon.DecodeMMHashes(got[phase])
+			require.NoError(t, decErr, "phase %s header %q", phase, got[phase])
+			require.Equal(t, wantEntries, decoded, "phase %s", phase)
+		}
+		require.Empty(t, got[gateway.PhaseDecode])
+	})
+
+	t.Run("multimodal_entries_override_wire_request", func(t *testing.T) {
+		gwClient, gotHeaders := newMockGateway(t)
+		prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID:        "req-vllm-ctx-entries",
+			KVTransferParams: map[string]any{},
+			MultimodalEntries: []pipeline.MultimodalEntry{
+				{
+					Modality:    reqcommon.ModalityImage,
+					Hash:        "ctx-hash-1",
+					Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 32},
+				},
+			},
+			GRPC: &pipeline.VLLMGRPCRequest{
+				Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+					Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
+					Media: []*vllmpb.MediaItem{
+						{
+							Modality: vllmpb.Modality_MODALITY_IMAGE,
+							Uuid:     "wire-uuid",
+							Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("raw")},
+						},
+					},
+				}),
+			},
+		}
+
+		require.NoError(t, prefillStep.Execute(ctx, reqCtx))
+		decoded, decErr := reqcommon.DecodeMMHashes(gotHeaders()[gateway.PhasePrefill])
+		require.NoError(t, decErr)
+		require.Equal(t, []reqcommon.MMHashEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "ctx-hash-1", HasPlaceholder: true, Offset: 4, Length: 32},
+		}, decoded)
+	})
+
+	t.Run("text_only_omits_header", func(t *testing.T) {
+		gwClient, gotHeaders := newMockGateway(t)
+		prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID:        "req-vllm-text",
+			KVTransferParams: map[string]any{},
+			GRPC: &pipeline.VLLMGRPCRequest{
+				Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+					Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+				}),
+			},
+		}
+
+		require.NoError(t, prefillStep.Execute(ctx, reqCtx))
+		require.Empty(t, gotHeaders()[gateway.PhasePrefill])
+	})
+
+	t.Run("oversized_entries_skip_header_without_error", func(t *testing.T) {
+		gwClient, gotHeaders := newMockGateway(t)
+		prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+		require.NoError(t, err)
+
+		entries := make([]pipeline.MultimodalEntry, reqcommon.MaxMMHashesEntries+1)
+		for i := range entries {
+			entries[i] = pipeline.MultimodalEntry{
+				Modality: reqcommon.ModalityImage,
+				Hash:     "h-" + strconv.Itoa(i),
+			}
+		}
+		reqCtx := &pipeline.RequestContext{
+			RequestID:         "req-vllm-oversize",
+			KVTransferParams:  map[string]any{},
+			MultimodalEntries: entries,
+			GRPC: &pipeline.VLLMGRPCRequest{
+				Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+					Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+				}),
+			},
+		}
+
+		require.NoError(t, prefillStep.Execute(ctx, reqCtx))
+		require.Empty(t, gotHeaders()[gateway.PhasePrefill])
+	})
 }

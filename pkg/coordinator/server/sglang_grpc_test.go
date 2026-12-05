@@ -1647,3 +1647,114 @@ func testCtx(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return ctx
 }
+
+func TestSGLangGRPC_MMHashesIngressStrippingAndEmission(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		headers = make(map[string]string)
+	)
+	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		profile := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		mu.Lock()
+		headers[profile] = r.Header.Get(reqcommon.MMHashesHeaderKey)
+		mu.Unlock()
+
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		if profile == gateway.PhasePrefill {
+			w.Header().Set(routing.PrefillEndpointHeader, "10.2.3.4:30000")
+		}
+		w.WriteHeader(http.StatusOK)
+		frameBytes, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{
+			Item: &sglangapiv1.GenerateStreamItem_Frame{
+				Frame: &sglangapiv1.GenerateResponse{
+					Text: "ok",
+					MetaInfo: &sglangapiv1.GenerateMetaInfo{
+						PromptTokens: 16,
+						FinishReason: &sglangapiv1.FinishReason{
+							Kind: &sglangapiv1.FinishReason_Stop{Stop: &sglangapiv1.FinishStop{}},
+						},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Errorf("marshal frame: %v", err)
+			return
+		}
+		_, _ = w.Write(frameBytes)
+		w.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, grpcframe.StatusOK)
+	}))
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, newSGLangPDPipeline(t, gwClient), gwClient)
+	conn := grpctest.Dial(t, addr)
+	client := sglangapiv1.NewSglangServiceClient(conn)
+
+	runCall := func(t *testing.T, req *sglangapiv1.GenerateRequest) map[string]string {
+		t.Helper()
+		mu.Lock()
+		clear(headers)
+		mu.Unlock()
+
+		callCtx := metadata.NewOutgoingContext(testCtx(t), metadata.Pairs(
+			reqcommon.MMHashesHeaderKey, "image:spoofed@0:99",
+		))
+		stream, err := client.Generate(callCtx, req)
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		for {
+			_, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			if recvErr != nil {
+				t.Fatalf("Recv: %v", recvErr)
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		out := make(map[string]string, len(headers))
+		for k, v := range headers {
+			out[k] = v
+		}
+		return out
+	}
+
+	t.Run("text_only_strips_client_header", func(t *testing.T) {
+		got := runCall(t, &sglangapiv1.GenerateRequest{
+			Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hello"}},
+			Stream: proto.Bool(true),
+		})
+		if got[gateway.PhasePrefill] != "" {
+			t.Fatalf("prefill got spoofed header %q, want empty", got[gateway.PhasePrefill])
+		}
+		if got[gateway.PhaseDecode] != "" {
+			t.Fatalf("decode got spoofed header %q, want empty", got[gateway.PhaseDecode])
+		}
+	})
+
+	t.Run("multimodal_replaces_client_header_on_prefill", func(t *testing.T) {
+		got := runCall(t, &sglangapiv1.GenerateRequest{
+			Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "describe"}},
+			Stream: proto.Bool(true),
+			MmHashes: &sglangapiv1.StringListOrList{
+				Value: &sglangapiv1.StringListOrList_One{
+					One: &sglangapiv1.StringList{Items: []string{"real-sglang-hash"}},
+				},
+			},
+		})
+		decoded, err := reqcommon.DecodeMMHashes(got[gateway.PhasePrefill])
+		if err != nil {
+			t.Fatalf("DecodeMMHashes(%q): %v", got[gateway.PhasePrefill], err)
+		}
+		want := []reqcommon.MMHashEntry{{Modality: reqcommon.ModalityImage, Hash: "real-sglang-hash"}}
+		if len(decoded) != len(want) || decoded[0] != want[0] {
+			t.Fatalf("prefill decoded = %+v, want %+v", decoded, want)
+		}
+		if got[gateway.PhaseDecode] != "" {
+			t.Fatalf("decode got header %q, want empty", got[gateway.PhaseDecode])
+		}
+	})
+}

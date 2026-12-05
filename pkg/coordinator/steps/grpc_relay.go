@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -353,6 +355,48 @@ func decodeLegHeaders(reqCtx *pipeline.RequestContext) map[string]string {
 		headers[reqcommon.PeerTopologyHeaderKey] = reqCtx.PeerTopology
 	}
 	return headers
+}
+
+// attachMMHashesHeader encodes entries into MMHashesHeaderKey on headers.
+// An empty slice or an encoding error leaves headers unchanged so the phase
+// request proceeds without the metadata hint.
+func attachMMHashesHeader(logger logr.Logger, headers map[string]string, entries []reqcommon.MMHashEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	encoded, err := reqcommon.EncodeMMHashes(entries)
+	if err != nil {
+		logger.V(logutil.DEBUG).Info("skipping multimodal hash header", "error", err, "entries", len(entries))
+		return
+	}
+	if encoded != "" {
+		headers[reqcommon.MMHashesHeaderKey] = encoded
+	}
+}
+
+// mmHashEntriesFromMultimodal converts coordinator multimodal entries into
+// MMHashesHeaderKey entries, skipping entries without a modality or hash.
+func mmHashEntriesFromMultimodal(entries []pipeline.MultimodalEntry) []reqcommon.MMHashEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]reqcommon.MMHashEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.Modality == "" || e.Hash == "" {
+			continue
+		}
+		item := reqcommon.MMHashEntry{
+			Modality: e.Modality,
+			Hash:     e.Hash,
+		}
+		if e.Placeholder.Offset >= 0 && e.Placeholder.Length > 0 && e.Placeholder.Offset <= math.MaxInt-e.Placeholder.Length {
+			item.HasPlaceholder = true
+			item.Offset = e.Placeholder.Offset
+			item.Length = e.Placeholder.Length
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // legTransportError maps a failed leg send to a pipeline error: the client
