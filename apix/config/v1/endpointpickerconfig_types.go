@@ -542,8 +542,7 @@ func (mc *MetricsConfig) String() string {
 	return "{" + strings.Join(parts, ", ") + "}"
 }
 
-// DataProducerConfig names a DataProducer plugin that runs during request
-// handling, before screeners.
+// DataProducerConfig names a DataProducer plugin and the phase it runs in.
 type DataProducerConfig struct {
 	// +required
 	// +kubebuilder:validation:Required
@@ -551,13 +550,25 @@ type DataProducerConfig struct {
 	// of the Plugins defined in the configuration's Plugins section. The plugin
 	// must implement DataProducer.
 	PluginRef string `json:"pluginRef"`
+
+	// +optional
+	// +kubebuilder:validation:Enum=PreAdmission;RequestHandling
+	// Phase selects when the producer runs. RequestHandling, the default, runs
+	// it on the located endpoints before screeners. PreAdmission runs it before
+	// flow control admission, with no endpoint located, so a flow control policy
+	// can consume its data; the plugin must support that phase, and startup
+	// fails when it does not.
+	Phase string `json:"phase,omitempty"`
 }
 
 func (dpc *DataProducerConfig) String() string {
 	if dpc == nil {
 		return nilString
 	}
-	return fmt.Sprintf("{PluginRef: %s}", dpc.PluginRef)
+	if dpc.Phase == "" {
+		return fmt.Sprintf("{PluginRef: %s}", dpc.PluginRef)
+	}
+	return fmt.Sprintf("{PluginRef: %s, Phase: %s}", dpc.PluginRef, dpc.Phase)
 }
 
 // ParserConfig contains the configuration for a parser.

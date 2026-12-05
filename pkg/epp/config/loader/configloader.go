@@ -433,8 +433,10 @@ func loadFeatureConfig(gates configapiv1.FeatureGates) (map[string]bool, error) 
 }
 
 // buildDataProducerPhases places each DataProducer listed in
-// requestHandler.dataProducers in fwkrh.DataProducerPhaseRequestHandling,
-// keyed by plugin name. datalayer.ResolveDataProducerPhases places the rest.
+// requestHandler.dataProducers in the phase its entry names, defaulting to
+// fwkrh.DataProducerPhaseRequestHandling. datalayer.ResolveDataProducerPhases
+// places the rest, and datalayer.ValidateAndOrderDataDependencies rejects a
+// producer that does not support the phase it ends up in.
 func buildDataProducerPhases(rawConfigs []configapiv1.DataProducerConfig, handle fwkplugin.Handle) (map[string]fwkrh.DataProducerPhase, error) {
 	phases := make(map[string]fwkrh.DataProducerPhase, len(rawConfigs))
 	allPlugins := handle.GetAllPluginsWithNames()
@@ -446,7 +448,16 @@ func buildDataProducerPhases(rawConfigs []configapiv1.DataProducerConfig, handle
 		if _, ok := plugin.(fwkrh.DataProducer); !ok {
 			return nil, fmt.Errorf("the plugin %q is not a data producer plugin", dp.PluginRef)
 		}
-		phases[dp.PluginRef] = fwkrh.DataProducerPhaseRequestHandling
+		phase := fwkrh.DataProducerPhase(dp.Phase)
+		switch phase {
+		case "":
+			phase = fwkrh.DataProducerPhaseRequestHandling
+		case fwkrh.DataProducerPhasePreAdmission, fwkrh.DataProducerPhaseRequestHandling:
+		default:
+			return nil, fmt.Errorf("the data producer %q names an unknown phase %q, expected %q or %q",
+				dp.PluginRef, dp.Phase, fwkrh.DataProducerPhasePreAdmission, fwkrh.DataProducerPhaseRequestHandling)
+		}
+		phases[dp.PluginRef] = phase
 	}
 	return phases, nil
 }
