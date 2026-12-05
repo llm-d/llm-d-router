@@ -19,12 +19,14 @@ package loader
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -134,7 +136,10 @@ func TestBuildSchedulerForReloadRetainsSaturationFilter(t *testing.T) {
 
 	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, nil, nil)
 	_, err = scheduler.Schedule(context.Background(), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint})
-	require.ErrorContains(t, err, "no endpoints available")
+	var typedErr errcommon.Error
+	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
+	require.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
+	require.Equal(t, string(errcommon.RequestDroppedReasonSaturated), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
 }
 
 func TestApplySchedulingDefaultsForReloadKeepsImplicitProfileOrder(t *testing.T) {
