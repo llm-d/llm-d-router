@@ -21,6 +21,7 @@ package predictedlatency
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	latencypredictor "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient"
@@ -29,6 +30,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 type endpointPredictionResult struct {
@@ -122,6 +124,14 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 			predResult.TPOTValid = true
 			predResult.Headroom = 0
 			predResult.IsValid = predResult.TTFTValid
+		} else if predictedLatencyCtx.avgTPOTSLO > 0 && predictedLatencyCtx.ttftSLO <= 0 &&
+			servesDecode(pl.config.EndpointRoleLabel, endpoint) {
+			// The request states only a TPOT SLO, and this endpoint generates the
+			// tokens: TTFT sets no bound here. An endpoint that does not serve decode
+			// keeps TTFT headroom = 0 - predicted, as for a request without SLOs.
+			predResult.TTFTValid = true
+			predResult.TTFTHeadroom = 0
+			predResult.IsValid = predResult.TPOTValid
 		}
 
 		logger.V(logutil.DEBUG).Info("Prediction for scheduling",
@@ -183,6 +193,11 @@ func (pl *PredictedLatency) validatePrediction(
 
 	if pl.config.StreamingMode {
 		bufferedTPOT := predictedLatencyCtx.avgTPOTSLO * pl.config.SLOBufferFactor
+		if predictedLatencyCtx.ttftSLO > 0 && predictedLatencyCtx.avgTPOTSLO <= 0 {
+			// The request states only a TTFT SLO: TPOT is bound by nothing but the
+			// TPOT SLOs of the requests running on the endpoint.
+			bufferedTPOT = math.Inf(1)
+		}
 		// a podMinTPOTSLO of 0 means no either no requests, or no TPOT SLOs specified on running requests
 		if podMinTPOTSLO > 0 {
 			if podMinTPOTSLO < predictedLatencyCtx.avgTPOTSLO {
@@ -191,13 +206,28 @@ func (pl *PredictedLatency) validatePrediction(
 			bufferedTPOT = min(bufferedTPOT, podMinTPOTSLO*pl.config.SLOBufferFactor)
 		}
 
-		tpotOk = pred.TPOT < bufferedTPOT
-		headroom = bufferedTPOT - pred.TPOT
+		if !math.IsInf(bufferedTPOT, 1) {
+			tpotOk = pred.TPOT < bufferedTPOT
+			headroom = bufferedTPOT - pred.TPOT
+		}
 	}
 
 	isValid = ttftOk && tpotOk
 
-	return
+	return ttftOk, tpotOk, isValid, headroom, ttftHeadroom
+}
+
+// servesDecode reports whether the endpoint generates tokens: it carries no role
+// label or a role that decode-filter accepts.
+func servesDecode(roleLabel string, endpoint fwksched.Endpoint) bool {
+	if roleLabel == "" {
+		return true
+	}
+	switch endpoint.GetMetadata().Labels[roleLabel] {
+	case "", bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+		return true
+	}
+	return false
 }
 
 // hasPrefillRole returns true if the endpoint has the prefill role label set.
