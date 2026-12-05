@@ -126,6 +126,9 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" {
 		reqCtx.Completion = parsedResp.Completion
 	}
+	if endOfStream && reqCtx.responseStatusCode == "" {
+		reqCtx.UsageRecord = completedUsageRecord(reqCtx.Usage)
+	}
 	if endOfStream {
 		fairnessID, priority := extractFairnessAndPriority(reqCtx)
 		// Recorded once here rather than per chunk: a server reporting cumulative

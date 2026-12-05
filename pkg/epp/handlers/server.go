@@ -208,7 +208,10 @@ type RequestContext struct {
 	RequestReceivedTimestamp time.Time
 	RequestSize              int
 	Usage                    fwkrequest.Usage
-	StreamedEvents           int
+	// UsageRecord is written once, when a successful response reaches end of stream.
+	// Token counts are copied from Usage. A response with no engine usage object stays at zero.
+	UsageRecord    *UsageRecord
+	StreamedEvents int
 	// Completion is set at end of stream from a response with a 200 status.
 	Completion *fwkrh.Completion
 	// StreamUsageRequested is set when the director asked the model server for
