@@ -57,4 +57,9 @@ limitations under the License.
 //     computed as ReceivedTimestamp + x-llm-d-slo-ttft-ms header (interpreted as milliseconds).
 //     Requests without a valid header are scheduled after SLO-bound requests.
 //     This maximizes the number of requests served before the deadlines computed on the defined SLO expire.
+//
+//   - SJF ("Shortest Job First") ("sjf-ordering-policy"): Orders requests by enqueue time plus a delay proportional
+//     to their byte size, using FCFS as a tie-breaker. maxDelaySeconds (default 2) limits overtaking to requests
+//     that arrived within that many seconds after the request.
+//     This favors short requests, which lowers average queue wait when byte size tracks service time.
 package ordering
