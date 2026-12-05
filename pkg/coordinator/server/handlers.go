@@ -17,7 +17,6 @@ limitations under the License.
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -166,7 +165,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(droppedFields) > 0 {
 		// OriginalBody must not keep the dropped fields either.
-		sanitizedBody, err := json.Marshal(parsed)
+		sanitizedBody, err := reqcommon.MarshalRequestBody(parsed)
 		if err != nil {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
 			rejectInference(serverLog, cw, apiType, http.StatusInternalServerError, "failed to sanitize request body")

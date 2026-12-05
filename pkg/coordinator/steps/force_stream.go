@@ -349,7 +349,7 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	}
 	// The forced body is built before the reservation because the Responses
 	// reservation includes its size (see responsesEchoBytes).
-	bodyBytes, err := json.Marshal(forceStreamBody(body, shape))
+	bodyBytes, err := reqcommon.MarshalRequestBody(forceStreamBody(body, shape))
 	if err != nil {
 		return "", false, fmt.Errorf("%s: force-stream marshal: %w", leg.step, err)
 	}
