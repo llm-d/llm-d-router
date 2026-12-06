@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -65,7 +66,7 @@ func (m *replayProcessServer) Send(resp *extProcPb.ProcessingResponse) error {
 	if m.cancelOnSend != nil {
 		m.cancelOnSend()
 	}
-	m.sentResponses = append(m.sentResponses, resp)
+	m.sentResponses = append(m.sentResponses, proto.CloneOf(resp))
 	return m.sendErr
 }
 

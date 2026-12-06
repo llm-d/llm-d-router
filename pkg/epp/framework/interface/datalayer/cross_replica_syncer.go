@@ -34,7 +34,9 @@ type CrossReplicaSyncer interface {
 	fwkplugin.Plugin
 
 	// Set publishes the live local value for endpointID and refreshes the peer
-	// aggregate used by Get.
+	// aggregate used by Get. endpointID identifies one value within spec.StateKey;
+	// it is usually an endpoint's namespaced name, but callers whose state is not
+	// tied to an endpoint, such as flow control priority bands, pass their own ID.
 	Set(ctx context.Context, spec CrossReplicaSpec, endpointID string) error
 
 	// Get reads the live local value for endpointID and combines it with the
@@ -83,9 +85,11 @@ type CoordinationConsumer interface {
 
 // CrossReplicaBatchSyncer is an optional interface for a CrossReplicaSyncer
 // that publishes many endpoints in one call. When the syncer implements it,
-// the publisher calls SetBatch once per contributor per cycle in place of Set.
-// The publisher does not hold its endpoint lock during the call; endpoints
-// removed while it runs are deleted afterwards.
+// the data layer publisher calls SetBatch once per contributor per cycle in
+// place of Set. It does not hold its endpoint lock during the call; endpoints
+// removed while it runs are deleted afterwards. The flow control publisher
+// calls SetBatch once per cycle with every priority band and never deletes:
+// a removed band's last value, which is zero, expires after the syncer's state TTL.
 type CrossReplicaBatchSyncer interface {
 	// SetBatch publishes the live local value for each endpoint in endpointIDs
 	// and refreshes the peer aggregates used by Get. timeout is positive and
@@ -123,6 +127,20 @@ type CrossReplicaPeerReader interface {
 // tolerate periodic synchronization.
 type CrossReplicaContributor interface {
 	CrossReplicaState() CrossReplicaSpec
+}
+
+// CrossReplicaImporter is optionally implemented by a CrossReplicaContributor
+// to fold peer state into local state off the request path. When the syncer
+// implements CrossReplicaPeerReader, the runtime calls it only when the peer
+// version for endpointID changed, never on the request path, and never
+// concurrently for the same (contributor, endpointID). peer is read-only and
+// shared with the syncer. An empty peer value means no peer currently
+// publishes for endpointID. ctx is canceled when the endpoint is deleted; once
+// ctx is done the importer must return promptly. The runtime dispatches
+// EventDelete for endpointID only after the call has returned. Must be
+// idempotent. A returned error makes the runtime retry the same peer value.
+type CrossReplicaImporter interface {
+	ImportCrossReplica(ctx context.Context, endpointID string, peer any) error
 }
 
 // CrossReplicaSpec declares what a CrossReplicaContributor publishes and where.

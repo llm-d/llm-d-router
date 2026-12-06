@@ -99,6 +99,39 @@ For example, `disaggregatedset-rollout-screener` with `revisionGating.affinity.p
 step 3 with no `dataProducers` entry; see its
 [producer setup](../pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/README.md#producer-setup).
 
+Before request control starts, the EPP drops client copies of router-owned body fields:
+
+- On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
+  `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
+  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, and `input_ids`. A
+  worker uses client token IDs in place of the chat template.
+- On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
+  `/generate`) it keeps the token IDs and drops `kv_transfer_params` and
+  `ec_transfer_params`.
+
+`kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
+or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
+vLLM worker reads these fields from `vllm_xargs`, `sampling_params.extra_args`, and
+`sampling_params.vllm_xargs`. On each route, the EPP handles those copies as it handles
+the top-level transfer fields.
+
+EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
+the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
+behavior (`strip` by default):
+
+```yaml
+requestHandler:
+  # "strip" (default): remove caller-supplied router-owned body fields.
+  # "reject": return HTTP 400 for a text request that carries one of the fields.
+  # "trustCaller": keep the fields. Use this only for an EPP that clients cannot
+  # reach directly, such as an EPP behind the Coordinator.
+  bodyFieldsSanitizationPolicy: reject
+```
+
+The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that carries
+one of the fields gets HTTP 400 under both `strip` and `reject`. The EPP does not
+inspect native gRPC requests (`vllm.Inference`, `sglang.api.v1`).
+
 #### Scheduling
 
 Each scheduling profile runs the following stages. Multiple profiles may run for one request, such as separate prefill and decode profiles.
@@ -242,6 +275,9 @@ A complete configuration might look like this:
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
+- type: token-producer
+  parameters:
+    modelName: model-name
 - type: precise-prefix-cache-producer
   parameters:
     tokenProcessorConfig:
@@ -284,6 +320,15 @@ Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
  `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
  `--objectives-file` is loaded and checked too.
 
+Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
+supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
+and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
+and the last valid configuration remains active. `--config-text` cannot be watched.
+
+Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
+`--config-file` at the file inside it. A ConfigMap file mounted with `subPath` stays at its
+initial version. For Helm upgrades, see [Hot reload scheduling profiles](../config/charts/README.md#hot-reload-scheduling-profiles).
+
 Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These
  entries are applied after the configuration's own `featureGates` list, so they override it.
@@ -298,7 +343,8 @@ Scheduling:
 - When `schedulingProfiles` is omitted, a single `default` profile is created and populated with the
   listed plugins that are filters, scorers, or pickers.
 - When there is exactly one profile (including the auto-created `default`) and no handler is configured, `single-profile-handler` is added.
-- `max-score-picker` is added when no picker is configured, and appended to any profile that lacks one.
+- A profile that lacks a picker gets the first `max-score-picker` in `plugins`, or the first picker in
+  `plugins` when none is a `max-score-picker`. When no picker is configured, `max-score-picker` is added.
 - A scorer's `weight` defaults to `1.0` when omitted.
 
 RequestHandler:
@@ -389,7 +435,12 @@ The **vLLM sidecar** handles orchestration between Encode, Prefill and Decode st
 
 ---
 
-## Chunked Decode (Experimental)
+## Chunked Decode (Experimental, Deprecated)
+
+> [!WARNING]
+> Chunked decode is deprecated and will be removed after the two-release deprecation period.
+> Deployments that set `--decode-chunk-size` still get chunked decode and log a deprecation
+> warning at startup.
 
 Chunked decode is an experimental feature of the pd-sidecar that splits the decode stage into a
 sequence of shorter decode calls, each capped at a configurable token budget.
@@ -421,11 +472,11 @@ chunk continues seamlessly from where the previous one left off.
 
 ### Configuration
 
-Enable chunked decode via the pd-sidecar flag:
+Chunked decode is enabled with the deprecated pd-sidecar flag:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--decode-chunk-size` | `0` (disabled) | Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
+| `--decode-chunk-size` | `0` (disabled) | Deprecated. Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
 
 > [!NOTE]
 > The sidecar falls back to a single regular decode call without chunking in any of these cases:
@@ -444,8 +495,7 @@ Enable chunked decode via the pd-sidecar flag:
 
 ## InferencePool, InferenceObjective & InferenceModelRewrite Design
 
-An `InferenceObjective` sets per-request scheduling goals such as priority
-within a pool.
+An `InferenceObjective` sets request priority within a pool.
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
 

@@ -57,6 +57,17 @@ const (
 	// for a model server that runs several ranks behind one port.
 	DataParallelRankHeader = "x-data-parallel-rank"
 
+	// PrefillDataParallelRankHeader carries the data-parallel rank of the Prefill worker
+	// in PrefillEndpointHeader: on requests to the sidecar when the Prefill worker is a
+	// rank endpoint (or port-per-rank with reportPrefillRank enabled), or NoDataParallelRank
+	// when only the Decode worker is a rank endpoint; and on prefill responses to the
+	// coordinator so it can set disagg_prefill_dp_rank on the decode request.
+	PrefillDataParallelRankHeader = "x-llm-d-prefiller-data-parallel-rank"
+
+	// NoDataParallelRank tells the sidecar to remove DataParallelRankHeader from
+	// the prefill request when only the decode worker is a rank endpoint.
+	NoDataParallelRank = "none"
+
 	// LegacyPrefillEndpointHeader is the pre-convention name of PrefillEndpointHeader.
 	LegacyPrefillEndpointHeader = "x-prefiller-host-port"
 
@@ -137,6 +148,17 @@ func ParseHostPort(value string) (string, int, bool) {
 func RankPort(base, rank int) (int, bool) {
 	port := base + rank
 	return port, rank >= 0 && IsTCPPort(port)
+}
+
+// ParseDataParallelRank parses a non-negative integer data-parallel rank from
+// raw after trimming whitespace. It returns (0, false) for empty, negative,
+// non-integer, or NoDataParallelRank values.
+func ParseDataParallelRank(raw string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // StripScheme removes the scheme from an endpoint URL, returning host:port.

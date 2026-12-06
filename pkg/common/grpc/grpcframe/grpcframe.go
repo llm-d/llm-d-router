@@ -62,7 +62,7 @@ const (
 var (
 	// ErrCompressed reports a gRPC frame with the compression flag set.
 	ErrCompressed = errors.New("compressed gRPC payload is not supported")
-	// ErrTooLarge reports a gRPC request body over the size limit.
+	// ErrTooLarge reports a gRPC request body or frame over the size limit.
 	ErrTooLarge = errors.New("gRPC request body too large")
 	// ErrMalformed reports a truncated gRPC frame or data after the frame.
 	ErrMalformed = errors.New("invalid gRPC frame")
@@ -133,6 +133,44 @@ func firstValue(h http.Header, keys *[3]string) string {
 func HasErrorStatus(h http.Header) bool {
 	code, ok := Status(h)
 	return ok && code != StatusOK
+}
+
+// httpStatuses maps each gRPC status code to the HTTP status a gRPC-to-HTTP
+// gateway answers it with, per the mapping the gRPC HTTP/2 specification
+// defines (grpc/grpc PROTOCOL-HTTP2.md, "HTTP to gRPC Status Code Mapping",
+// read in reverse). The EPP uses it to classify a gRPC model server response
+// by the HTTP status its grpc-status corresponds to.
+var httpStatuses = [...]int{
+	codes.OK:                 http.StatusOK,
+	codes.Canceled:           499, // StatusClientClosedRequestName in Envoy; no Go constant
+	codes.Unknown:            http.StatusInternalServerError,
+	codes.InvalidArgument:    http.StatusBadRequest,
+	codes.DeadlineExceeded:   http.StatusGatewayTimeout,
+	codes.NotFound:           http.StatusNotFound,
+	codes.AlreadyExists:      http.StatusConflict,
+	codes.PermissionDenied:   http.StatusForbidden,
+	codes.ResourceExhausted:  http.StatusTooManyRequests,
+	codes.FailedPrecondition: http.StatusBadRequest,
+	codes.Aborted:            http.StatusConflict,
+	codes.OutOfRange:         http.StatusBadRequest,
+	codes.Unimplemented:      http.StatusNotImplemented,
+	codes.Internal:           http.StatusInternalServerError,
+	codes.Unavailable:        http.StatusServiceUnavailable,
+	codes.DataLoss:           http.StatusInternalServerError,
+	codes.Unauthenticated:    http.StatusUnauthorized,
+}
+
+// HTTPStatus returns the HTTP status the grpc-status value corresponds to.
+// A value that does not name a code maps to 500, the status of INTERNAL and
+// UNKNOWN, so an unreadable status is still classified as a server error.
+func HTTPStatus(status string) int {
+	code, err := strconv.ParseUint(status, 10, 32)
+	// The bound is checked on the parsed value: converting to int first could
+	// wrap a value above math.MaxInt32 on a 32-bit platform.
+	if err != nil || code >= uint64(len(httpStatuses)) || httpStatuses[code] == 0 {
+		return http.StatusInternalServerError
+	}
+	return httpStatuses[code]
 }
 
 // CopyTrailers copies gRPC status trailers from src onto dst using
@@ -252,7 +290,7 @@ func checkFrameHeader(header []byte, maxPayloadBytes int) (int, error) {
 		return 0, err
 	}
 	if maxPayloadBytes > 0 && uint64(msgLen) > uint64(maxPayloadBytes) {
-		return 0, fmt.Errorf("gRPC frame payload %d bytes exceeds limit %d", msgLen, maxPayloadBytes)
+		return 0, fmt.Errorf("gRPC frame payload %d bytes exceeds limit %d: %w", msgLen, maxPayloadBytes, ErrTooLarge)
 	}
 	if uint64(msgLen) > uint64(MaxPayloadLen) {
 		return 0, fmt.Errorf("gRPC frame payload %d bytes overflows int", msgLen)

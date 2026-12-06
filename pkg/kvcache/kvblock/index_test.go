@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -34,7 +35,7 @@ import (
 
 // testCommonIndexBehavior runs a comprehensive test suite for any Index implementation.
 // indexFactory should return a fresh index instance for each test to ensure test isolation.
-func testCommonIndexBehavior(t *testing.T, indexFactory func(t *testing.T) Index) {
+func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) {
 	t.Helper()
 	logger := logging.NewTestLogger().V(logging.DEBUG)
 	ctx := log.IntoContext(t.Context(), logger)
@@ -117,6 +118,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(t *testing.T) Index
 	t.Run("AddMappingOneToMany", func(t *testing.T) {
 		index := indexFactory(t)
 		testAddMappingOneToMany(t, ctx, index)
+	})
+
+	t.Run("get_request_keys", func(t *testing.T) {
+		index := indexFactory(t)
+		testGetRequestKeys(t, ctx, index)
 	})
 
 	t.Run("EvictOneToOne", func(t *testing.T) {
@@ -727,12 +733,23 @@ func testStressConcurrentEvictDuringLookup(t *testing.T, ctx context.Context, in
 	require.NoError(t, err)
 }
 
-// testStressHighCardinality exercises 1000+ unique keys with 100+ goroutines
-// performing Add, Lookup, and Evict simultaneously.
+// testStressHighCardinality runs a small high cardinality workload that is cheap
+// enough for -race on every backend.
 func testStressHighCardinality(t *testing.T, ctx context.Context, index Index) {
 	t.Helper()
-	const numKeys = 1000
-	const numGoroutines = 120
+	requestKeys, err := runHighCardinalityWorkload(ctx, index, 100, 24)
+	require.NoError(t, err)
+
+	podsPerKey, err := index.Lookup(ctx, requestKeys[:10], sets.Set[string]{})
+	require.NoError(t, err)
+	assert.NotNil(t, podsPerKey)
+}
+
+// runHighCardinalityWorkload performs concurrent Add, Lookup and Evict calls,
+// numKeys per goroutine, and returns the request keys it used. Goroutines share
+// pod names so that Evict removes entries other goroutines added.
+func runHighCardinalityWorkload(ctx context.Context, index Index, numKeys, numGoroutines int) ([]BlockHash, error) {
+	const numPods = 4
 
 	requestKeys := make([]BlockHash, numKeys)
 	engineKeys := make([]BlockHash, numKeys)
@@ -741,49 +758,34 @@ func testStressHighCardinality(t *testing.T, ctx context.Context, index Index) {
 		engineKeys[i] = BlockHash(uint64(2000000) + uint64(i))  //#nosec G115 -- test data, i is small
 	}
 
-	var wg sync.WaitGroup
-	errChan := make(chan error, numGoroutines*100)
+	var g errgroup.Group
 
-	for goroutine := range numGoroutines {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+	for id := range numGoroutines {
+		g.Go(func() error {
+			entry := PodEntry{PodIdentifier: fmt.Sprintf("hc-%d", id%numPods), DeviceTier: "gpu"}
 			for i := range numKeys {
 				k := (id*7 + i) % numKeys // spread access across keys
+				var err error
 				switch i % 3 {
 				case 0:
-					entry := PodEntry{PodIdentifier: fmt.Sprintf("hc-%d", id), DeviceTier: "gpu"}
-					if err := index.Add(ctx, []BlockHash{engineKeys[k]}, []BlockHash{requestKeys[k]}, []PodEntry{entry}); err != nil {
-						errChan <- err
-						return
-					}
+					err = index.Add(ctx, []BlockHash{engineKeys[k]}, []BlockHash{requestKeys[k]}, []PodEntry{entry})
 				case 1:
-					if _, err := index.Lookup(ctx, []BlockHash{requestKeys[k]}, sets.Set[string]{}); err != nil {
-						errChan <- err
-						return
-					}
+					_, err = index.Lookup(ctx, []BlockHash{requestKeys[k]}, sets.Set[string]{})
 				case 2:
-					entry := PodEntry{PodIdentifier: fmt.Sprintf("hc-%d", id), DeviceTier: "gpu"}
-					if err := index.Evict(ctx, EngineKey, []BlockHash{engineKeys[k]}, []PodEntry{entry}); err != nil {
-						errChan <- err
-						return
-					}
+					err = index.Evict(ctx, EngineKey, []BlockHash{engineKeys[k]}, []PodEntry{entry})
+				}
+				if err != nil {
+					return err
 				}
 			}
-		}(goroutine)
+			return nil
+		})
 	}
 
-	wg.Wait()
-	close(errChan)
-	for err := range errChan {
-		require.NoError(t, err)
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
-
-	// Verify index is still consistent: lookup a sample of keys.
-	sample := requestKeys[:10]
-	podsPerKey, err := index.Lookup(ctx, sample, sets.Set[string]{})
-	require.NoError(t, err)
-	assert.NotNil(t, podsPerKey)
+	return requestKeys, nil
 }
 
 // testAddMappingOneToOne verifies 1:1 mapping when len(engineKeys) == len(requestKeys).
@@ -825,12 +827,14 @@ func testAddMappingManyToOne(t *testing.T, ctx context.Context, index Index) {
 	err := index.Add(ctx, engineKeys, requestKeys, pod)
 	require.NoError(t, err)
 
-	// Every engine key should resolve to the single request key
-	for _, ek := range engineKeys {
-		rk, err := index.GetRequestKey(ctx, ek)
-		require.NoError(t, err)
-		assert.Equal(t, requestKeys[0], rk, "engine key %d should resolve to %d", ek, requestKeys[0])
+	// Only the last engine key ends the canonical block; the others end inside it.
+	for _, ek := range engineKeys[:3] {
+		_, err := index.GetRequestKey(ctx, ek)
+		assert.Error(t, err, "engine key %d ends inside the canonical block", ek)
 	}
+	rk, err := index.GetRequestKey(ctx, engineKeys[3])
+	require.NoError(t, err)
+	assert.Equal(t, requestKeys[0], rk)
 
 	// The request key should have the pod
 	result, err := index.Lookup(ctx, requestKeys, nil)
@@ -838,7 +842,8 @@ func testAddMappingManyToOne(t *testing.T, ctx context.Context, index Index) {
 	require.Len(t, result[requestKeys[0]], 1)
 	assert.Equal(t, "pod-many1", result[requestKeys[0]][0].PodIdentifier)
 
-	// Evicting one engine key should remove pods from R0
+	// Evicting an engine key that ends inside the canonical block still removes
+	// pods from R0.
 	err = index.Evict(ctx, EngineKey, []BlockHash{engineKeys[0]}, pod)
 	require.NoError(t, err)
 
@@ -882,6 +887,32 @@ func testAddMappingOneToMany(t *testing.T, ctx context.Context, index Index) {
 	for _, rk := range requestKeys {
 		assert.Empty(t, result[rk], "request key %d should be empty after eviction", rk)
 	}
+}
+
+// testGetRequestKeys verifies the batch lookup returns every request key an
+// engine key maps to, in the order of the engine keys given. An engine key that
+// ends inside a canonical block yields the request key of that block, and an
+// unmapped engine key yields none.
+func testGetRequestKeys(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	pod := []PodEntry{{PodIdentifier: "pod-batch", DeviceTier: "gpu"}}
+	require.NoError(t, index.Add(ctx, []BlockHash{100, 200}, []BlockHash{1000, 2000}, pod))
+	require.NoError(t, index.Add(ctx, []BlockHash{10, 11, 12, 13}, []BlockHash{9000}, pod))
+	require.NoError(t, index.Add(ctx, []BlockHash{500}, []BlockHash{5000, 5001}, pod))
+
+	got, err := index.GetRequestKeys(ctx, []BlockHash{200, 10, 13, 999, 500, 100})
+	require.NoError(t, err)
+	require.Len(t, got, 6)
+	assert.Equal(t, []BlockHash{2000}, got[0])
+	assert.Equal(t, []BlockHash{9000}, got[1], "engine key inside the canonical block")
+	assert.Equal(t, []BlockHash{9000}, got[2], "engine key ending the canonical block")
+	assert.Empty(t, got[3], "unmapped engine key")
+	assert.Equal(t, []BlockHash{5000, 5001}, got[4])
+	assert.Equal(t, []BlockHash{1000}, got[5])
+
+	got, err = index.GetRequestKeys(ctx, nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
 }
 
 // testEvictOneToOne verifies that evicting an engine key in 1:1 mode removes
@@ -985,7 +1016,10 @@ func testEvictEngineKeysManyToOne(t *testing.T, ctx context.Context, index Index
 		assert.Error(t, err, "evicted engine key %d should not resolve", ek)
 	}
 	_, err = index.GetRequestKey(ctx, engineKeys[2])
-	assert.NoError(t, err, "non-evicted engine key mapping must be untouched")
+	assert.Error(t, err, "an engine key ending inside the canonical block names no request key")
+	rk, err := index.GetRequestKey(ctx, engineKeys[3])
+	require.NoError(t, err, "non-evicted engine key mapping must be untouched")
+	assert.Equal(t, requestKeys[0], rk)
 }
 
 // testEvictEmptyInput verifies the error contract shared with Add:
@@ -1005,7 +1039,7 @@ func testEvictEmptyInput(t *testing.T, ctx context.Context, index Index) {
 func testAddWithNilEngineKeys(t *testing.T, ctx context.Context, index Index) {
 	t.Helper()
 	requestKey := BlockHash(55555555)
-	pod := PodEntry{PodIdentifier: "10.0.0.3:8080", Speculative: true}
+	pod := PodEntry{PodIdentifier: "10.0.0.3:8080", DeviceTier: "cpu"}
 
 	// Add with nil engineKeys should not panic or error
 	err := index.Add(ctx, nil, []BlockHash{requestKey}, []PodEntry{pod})

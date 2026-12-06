@@ -34,15 +34,45 @@ import (
 )
 
 const (
-	retryInterval               = 5 * time.Second
-	replayTimeout               = 2 * time.Minute
-	replayAttemptIdleTimeout    = 2 * time.Second
-	replayRetryBackoff          = 100 * time.Millisecond
-	replayCooldown              = 30 * time.Second
-	maxReplayNoProgressAttempts = 3
-	snapshotTimeout             = 30 * time.Second
-	publisherIDSize             = 16
+	retryInterval                   = 5 * time.Second
+	defaultReplayTimeout            = 2 * time.Minute
+	defaultReplayAttemptIdleTimeout = 2 * time.Second
+	defaultReplayRetryBackoff       = 100 * time.Millisecond
+	defaultReplayCooldown           = 30 * time.Second
+	maxReplayNoProgressAttempts     = 3
+	snapshotTimeout                 = 30 * time.Second
+	publisherIDSize                 = 16
 )
+
+// replayTimers configures the durations governing ZMQ replay attempts and cooldown.
+// Zero or negative fields fall back to the package defaults.
+type replayTimers struct {
+	// Timeout bounds one replay request across all of its attempts.
+	Timeout time.Duration
+	// AttemptIdleTimeout ends a replay attempt when no message arrives for this long.
+	AttemptIdleTimeout time.Duration
+	// RetryBackoff is the wait between attempts of an interrupted replay.
+	RetryBackoff time.Duration
+	// Cooldown is the minimum interval after a failed replay or snapshot before the next
+	// attempt, and between endpoint resyncs.
+	Cooldown time.Duration
+}
+
+func (t replayTimers) withDefaults() replayTimers {
+	if t.Timeout <= 0 {
+		t.Timeout = defaultReplayTimeout
+	}
+	if t.AttemptIdleTimeout <= 0 {
+		t.AttemptIdleTimeout = defaultReplayAttemptIdleTimeout
+	}
+	if t.RetryBackoff <= 0 {
+		t.RetryBackoff = defaultReplayRetryBackoff
+	}
+	if t.Cooldown <= 0 {
+		t.Cooldown = defaultReplayCooldown
+	}
+	return t
+}
 
 // zmqSubscriber connects to a ZMQ publisher and forwards messages to a pool.
 type zmqSubscriber struct {
@@ -56,6 +86,7 @@ type zmqSubscriber struct {
 	snapshotEndpoint string
 	remote           bool
 	topicFilter      string
+	replayTimers     replayTimers
 	queueMu          sync.Mutex
 	retired          bool
 
@@ -101,6 +132,7 @@ func newZMQSubscriber(
 		snapshotEndpoint: snapshotEndpoint,
 		remote:           remote,
 		topicFilter:      topicFilter,
+		replayTimers:     (replayTimers{}).withDefaults(),
 	}
 }
 
@@ -218,6 +250,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		metrics.MessagesReceived.WithLabelValues(z.podIdentifier).Inc()
 		topic, seq, payload, ok := parseEventFrame(msg.Frames)
 		if !ok {
+			metrics.EventsDropped.WithLabelValues(z.podIdentifier, "malformed_frame").Inc()
 			debugLogger.Error(nil, "Malformed event frame",
 				"frameCount", len(msg.Frames), "endpoint", z.endpoint)
 			continue
@@ -279,7 +312,10 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		if z.hasLastSeq && seq > z.lastSeq+1 {
 			missed := seq - z.lastSeq - 1
+			metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+			metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(missed))
 			if !z.canAttemptReplay() {
+				metrics.EventsDropped.WithLabelValues(z.podIdentifier, "replay_cooldown").Inc()
 				debugLogger.Info("Dropping event while replay is in cooldown",
 					"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
 					"endpoint", z.endpoint)
@@ -332,11 +368,15 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 	}
 }
 
-// addTask hands a received message to the pool, carrying the receive span's
+// addTask hands a live received message to the pool, carrying the receive span's
 // identity so processing rejoins this trace across the worker queue. The span
 // starts after Recv returns so it measures handoff work rather than the idle
 // wait for the next message.
 func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, payload []byte) {
+	z.enqueueTask(ctx, topic, seq, payload, false)
+}
+
+func (z *zmqSubscriber) enqueueTask(ctx context.Context, topic string, seq uint64, payload []byte, replayed bool) {
 	// Spans route through the pool so a single Config.Tracing decision governs
 	// every stage of the pipeline.
 	_, span := z.pool.startSpan(ctx, "events_receive", consumerSpanOptions)
@@ -361,7 +401,9 @@ func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, p
 		Sequence:       seq,
 		Payload:        payload,
 		SourceEndpoint: z.sourceEndpoint,
+		PodIdentifier:  z.podIdentifier,
 		resync:         z.resyncing && z.resyncOpen,
+		replayed:       replayed,
 	}
 	// carried is bound inside the branch on purpose. Taking &sc directly makes
 	// sc escape, so it heap-allocates on every message including the ones the
@@ -446,7 +488,7 @@ func (z *zmqSubscriber) retire(resetSource bool) {
 // endpoint at most once per cooldown.
 func (z *zmqSubscriber) takeResync() bool {
 	if !z.resync.Load() || !z.canAttemptReplay() ||
-		(!z.lastResync.IsZero() && time.Since(z.lastResync) < replayCooldown) {
+		(!z.lastResync.IsZero() && time.Since(z.lastResync) < z.replayTimers.Cooldown) {
 		return false
 	}
 	z.resync.Store(false)
@@ -455,7 +497,7 @@ func (z *zmqSubscriber) takeResync() bool {
 }
 
 func (z *zmqSubscriber) canAttemptReplay() bool {
-	return z.lastReplayFailure.IsZero() || time.Since(z.lastReplayFailure) >= replayCooldown
+	return z.lastReplayFailure.IsZero() || time.Since(z.lastReplayFailure) >= z.replayTimers.Cooldown
 }
 
 func (z *zmqSubscriber) invalidateReplay(topic string) {
@@ -517,7 +559,7 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool 
 		// snapshot covers.
 		z.queueResyncReset(topic, uint64(cut)) //nolint:gosec // cut is at least resyncThrough
 		for _, batch := range batches {
-			z.addTask(ctx, topic, 0, batch)
+			z.enqueueTask(ctx, topic, 0, batch, true)
 		}
 		z.resyncOpen = false
 		metrics.SnapshotLoadDuration.Observe(time.Since(started).Seconds())
@@ -529,7 +571,7 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool 
 	z.resetForSource(topic)
 	z.publisherID = bytes.Clone(publisherID)
 	for _, batch := range batches {
-		z.addTask(ctx, topic, 0, batch)
+		z.enqueueTask(ctx, topic, 0, batch, true)
 	}
 	// A cut of -1 is a publisher that has not published yet.
 	z.lastSeq, z.hasLastSeq = 0, false
@@ -583,7 +625,7 @@ func (z *zmqSubscriber) requestReplay(ctx context.Context, startSeq uint64) bool
 	logger := log.FromContext(ctx).WithName("zmq-replay").WithValues("podIdentifier", z.podIdentifier)
 	debugLogger := logger.V(logging.DEBUG)
 
-	replayCtx, cancel := context.WithTimeout(ctx, replayTimeout)
+	replayCtx, cancel := context.WithTimeout(ctx, z.replayTimers.Timeout)
 	defer cancel()
 
 	replayed := 0
@@ -601,7 +643,7 @@ func (z *zmqSubscriber) requestReplay(ctx context.Context, startSeq uint64) bool
 		attempt++
 
 		attemptCtx, attemptCancel := context.WithCancel(replayCtx)
-		dealer := zmq4.NewDealer(attemptCtx, zmq4.WithTimeout(replayAttemptIdleTimeout))
+		dealer := zmq4.NewDealer(attemptCtx, zmq4.WithTimeout(z.replayTimers.AttemptIdleTimeout))
 		if err := dealer.Dial(z.replayEndpoint); err != nil {
 			attemptCancel()
 			z.invalidateReplay(z.topicFilter)
@@ -644,7 +686,7 @@ func (z *zmqSubscriber) requestReplay(ctx context.Context, startSeq uint64) bool
 			return false
 		}
 
-		idleTimer := time.AfterFunc(replayAttemptIdleTimeout, attemptCancel)
+		idleTimer := time.AfterFunc(z.replayTimers.AttemptIdleTimeout, attemptCancel)
 		attemptReplayed := 0
 		complete := false
 		expectedSeq := nextSeq
@@ -656,7 +698,7 @@ func (z *zmqSubscriber) requestReplay(ctx context.Context, startSeq uint64) bool
 				receiveErr = err
 				break
 			}
-			idleTimer.Reset(replayAttemptIdleTimeout)
+			idleTimer.Reset(z.replayTimers.AttemptIdleTimeout)
 
 			frames := msg.Frames
 			if len(frames) > 0 && len(frames[0]) == 0 {
@@ -686,9 +728,13 @@ func (z *zmqSubscriber) requestReplay(ctx context.Context, startSeq uint64) bool
 			}
 			if z.resyncing && z.resyncOpen {
 				z.queueResyncReset(topic, z.resyncThrough)
-				z.addTask(ctx, topic, seq, payload)
+				z.enqueueTask(ctx, topic, seq, payload, true)
 			} else {
-				z.addTask(ctx, topic, seq, payload)
+				if z.liveOnly && startSeq == 0 && replayed == 0 && !z.resyncing {
+					// A full replay replaces events indexed while no replay was available.
+					z.resetForSource(topic)
+				}
+				z.enqueueTask(ctx, topic, seq, payload, true)
 				z.lastSeq = seq
 				z.hasLastSeq = true
 			}
@@ -756,7 +802,7 @@ func (z *zmqSubscriber) requestReplay(ctx context.Context, startSeq uint64) bool
 			"replayEndpoint", z.replayEndpoint)
 
 		select {
-		case <-time.After(replayRetryBackoff):
+		case <-time.After(z.replayTimers.RetryBackoff):
 		case <-replayCtx.Done():
 		}
 	}
