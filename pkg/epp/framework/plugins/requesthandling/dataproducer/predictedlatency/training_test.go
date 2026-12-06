@@ -721,3 +721,16 @@ func TestResponseBody_TPOTFallsBackToChunksWithoutUsage(t *testing.T) {
 	got := endOfStreamTPOT(t, response, 3, received, time.Time{})
 	assert.InDelta(t, 900.0/3, got, 0.5)
 }
+
+// The usage count is trusted only when the model server ended the stream, so a
+// truncated stream keeps dividing the decode time over the streamed chunks.
+func TestResponseBody_TPOTIgnoresUsageOnTruncatedStream(t *testing.T) {
+	received := time.Now().Add(-1000 * time.Millisecond)
+	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect}
+	response.Usage.CompletionTokens = 9
+
+	// The synthesized end-of-stream record adds no chunk, so the last of the 3
+	// chunks arrived at 1000ms: 900ms of decode over the 2 chunks after the first.
+	got := endOfStreamTPOT(t, response, 3, received, received.Add(1000*time.Millisecond))
+	assert.InDelta(t, 900.0/2, got, 0.01)
+}
