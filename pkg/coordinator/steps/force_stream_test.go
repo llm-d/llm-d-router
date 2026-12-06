@@ -2699,10 +2699,10 @@ func TestForceStream_Responses_EchoBudgetFull_FallsBack(t *testing.T) {
 // TestResponsesEchoBytes verifies only the Responses shape reserves its body
 // size; the shapes that reassemble the reply from deltas echo nothing back.
 func TestResponsesEchoBytes(t *testing.T) {
-	body := []byte(`{"model":"m","instructions":"long"}`)
-	require.EqualValues(t, len(body), responsesEchoBytes(sseShapeResponses, body))
+	bodyLen := int64(len(`{"model":"m","instructions":"long"}`))
+	require.Equal(t, bodyLen, responsesEchoBytes(sseShapeResponses, bodyLen))
 	for _, shape := range []sseShape{sseShapeChat, sseShapeText, sseShapeGenerate, sseShapeMessages} {
-		require.Zero(t, responsesEchoBytes(shape, body), "shape %d", shape)
+		require.Zero(t, responsesEchoBytes(shape, bodyLen), "shape %d", shape)
 	}
 }
 

@@ -19,6 +19,7 @@ package steps
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -133,6 +134,26 @@ func TestNewDecodeProxyRequest_SignsWhenTrustedCallerAuthConfigured(t *testing.T
 
 		wireBody, err := io.ReadAll(req.Body)
 		require.NoError(t, err)
+		require.NoError(t, auth.Verify(
+			req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			req.Header.Get(reqcommon.EPPProfileHeaderKey),
+			wireBody,
+		))
+	})
+
+	t.Run("signed_segmented_body_when_configured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"}, gateway.WithTrustedCallerAuth(auth))
+		largeBody := map[string]any{
+			"model":              "llama-3-8b",
+			"messages":           json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("a", 8192) + `"}]`),
+			"kv_transfer_params": map[string]any{"do_remote_prefill": true},
+		}
+		req, err := newDecodeProxyRequest(t.Context(), logr.Discard(), DecodeStepName, reqCtx, gwClient, largeBody, nil)
+		require.NoError(t, err)
+
+		wireBody, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.Equal(t, int64(len(wireBody)), req.ContentLength)
 		require.NoError(t, auth.Verify(
 			req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
 			req.Header.Get(reqcommon.EPPProfileHeaderKey),
@@ -858,4 +879,51 @@ func TestNewDecodeProxy_BufferPoolAvoids32KBAllocPerRequest(t *testing.T) {
 	allocBytesPerOp := (after.TotalAlloc - before.TotalAlloc) / iterations
 	require.Less(t, allocBytesPerOp, uint64(decodeProxyBufferSize),
 		"pooled ReverseProxy must not allocate a 32 KB copy buffer per request")
+}
+
+func TestNewDecodeProxyRequest_SegmentedBodySetsContentLengthAndGetBody(t *testing.T) {
+	gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"})
+	rawMessages := json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("m", 64*1024) + `"}]`)
+	body := map[string]any{
+		"max_tokens": 16,
+		"messages":   rawMessages,
+		"model":      "llama-3",
+		"stream":     true,
+	}
+	wantBytes, err := reqcommon.MarshalRequestBody(body)
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-seg",
+		OriginalPath: reqcommon.PathChatCompletions,
+	}
+	proxyReq, err := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+	require.NoError(t, err)
+
+	require.Equal(t, int64(len(wantBytes)), proxyReq.ContentLength)
+	gotBody, err := io.ReadAll(proxyReq.Body)
+	require.NoError(t, err)
+	require.Equal(t, wantBytes, gotBody)
+
+	require.NotNil(t, proxyReq.GetBody)
+	for i := range 2 {
+		rc, err := proxyReq.GetBody()
+		require.NoError(t, err)
+		replay, err := io.ReadAll(rc)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(wantBytes, replay), "replay %d differed", i)
+	}
+
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			r, bErr := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+			if bErr != nil {
+				b.Fatal(bErr)
+			}
+			_ = r
+		}
+	})
+	require.Less(t, res.AllocedBytesPerOp(), int64(len(rawMessages)/2),
+		"newDecodeProxyRequest must not copy the 64 KB raw messages field")
 }
