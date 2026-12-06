@@ -83,4 +83,12 @@ func TestMooncakeEngineMapLookup(t *testing.T) {
 	// Nil map is safe.
 	_, ok = (*mooncakeEngineMap)(nil).lookup("0")
 	require.False(t, ok)
+
+	// keyFor maps an engine_id back to its raw registry key (the pod-local
+	// rank the prefill frontend routes by); unknown ids return unchanged.
+	unknown := &mooncakeEngineMap{byEngine: map[string]string{"engine-abc_dp6": "0"}}
+	require.Equal(t, "0", unknown.keyFor("engine-abc_dp6"))
+	require.Equal(t, "engine-unknown", unknown.keyFor("engine-unknown"))
+	// Defensive fallback: nil map (or unknown id) returns the engine_id itself.
+	require.Equal(t, "engine-abc_dp6", (*mooncakeEngineMap)(nil).keyFor("engine-abc_dp6"))
 }
