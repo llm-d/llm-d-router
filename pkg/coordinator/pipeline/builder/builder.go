@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
@@ -47,8 +48,17 @@ func validatePipeline(p config.PipelineConfig) error {
 	if p.MaxStepReruns < 0 {
 		return fmt.Errorf("pipeline.max_step_reruns must not be negative, got %d", p.MaxStepReruns)
 	}
+	if len(p.SGLang) > 0 && p.KVConnector != kv.SGLang {
+		return fmt.Errorf("pipeline.sglang requires pipeline.kv_connector=%s, got %q", kv.SGLang, p.KVConnector)
+	}
 	hasRender := false
 	for i, s := range p.Steps {
+		// The SGLang settings are pipeline-level only.
+		for _, key := range []string{steps.ParamSGLang, "bootstrap_port"} {
+			if _, ok := s.Params[key]; ok {
+				return fmt.Errorf("%s: %s is not a step parameter; set pipeline.sglang", s.Type, key)
+			}
+		}
 		if s.Type == asyncbroker.StepName && i > 0 {
 			return fmt.Errorf("the %q step must be the first pipeline step, found it at position %d", asyncbroker.StepName, i+1)
 		}
@@ -95,17 +105,7 @@ func mergePipelineDefaults(params map[string]any, cfg config.PipelineConfig) map
 	for k, v := range params {
 		out[k] = v
 	}
-	// Pipeline connector params describe the pipeline connector, so a step
-	// inherits them only when it uses that connector (by omission or by
-	// repeating its name) and sets no params of its own. Step params replace
-	// the pipeline map as a whole.
-	stepConnector, ownConnector := out[steps.ParamKVConnector]
-	sameConnector := !ownConnector || stepConnector == any(cfg.KVConnector)
-	_, ownParams := out[steps.ParamKVConnectorParams]
-	if sameConnector && !ownParams && len(cfg.KVConnectorParams) > 0 {
-		out[steps.ParamKVConnectorParams] = cfg.KVConnectorParams
-	}
-	if !ownConnector && cfg.KVConnector != "" {
+	if _, ok := out[steps.ParamKVConnector]; !ok && cfg.KVConnector != "" {
 		out[steps.ParamKVConnector] = cfg.KVConnector
 	}
 	if _, ok := out[steps.ParamECConnector]; !ok && cfg.ECConnector != "" {
@@ -124,6 +124,10 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	if err != nil {
 		return nil, err
 	}
+	sglangCfg, err := kv.ParseSGLangConfig(cfg.Pipeline.SGLang)
+	if err != nil {
+		return nil, err
+	}
 
 	pipelineSteps := make([]pipeline.Step, 0, len(cfg.Pipeline.Steps))
 	for _, stepCfg := range cfg.Pipeline.Steps {
@@ -134,6 +138,10 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 			if !hasFormat && !hasLegacy {
 				params[config.ParamWorkerFormat] = workerFormat
 			}
+		}
+		usesKV := stepCfg.Type == steps.PrefillStepName || stepCfg.Type == steps.DecodeStepName
+		if usesKV && params[steps.ParamKVConnector] == any(kv.SGLang) {
+			params[steps.ParamSGLang] = sglangCfg
 		}
 		step, err := pipeline.Build(stepCfg.Type, gwClient, params)
 		if err != nil {

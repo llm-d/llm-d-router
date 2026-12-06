@@ -17,7 +17,9 @@ limitations under the License.
 package kv
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -30,17 +32,43 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// paramBootstrapPort is the kv_connector_params key that sets the bootstrap
-// port advertised to prefill pods. When it is absent, envSGLangBootstrapPort is
-// read instead; an invalid env value falls back to the default and is logged,
-// so the fallback is observable.
+// envSGLangBootstrapPort optionally sets the bootstrap port advertised to
+// prefill pods when pipeline.sglang.bootstrap_port is unset. A value that is not
+// a valid integer is rejected in favor of the default and logged, so the
+// fallback is observable.
 const (
-	paramBootstrapPort         = "bootstrap_port"
 	envSGLangBootstrapPort     = "SGLANG_BOOTSTRAP_PORT"
 	defaultSGLangBootstrapPort = 8998
 )
 
-// parseSGLangBootstrapPort resolves the bootstrap port from a raw value.
+// SGLangConfig is the pipeline.sglang block, read only with kv_connector
+// kv-sglang.
+type SGLangConfig struct {
+	// BootstrapPort is the bootstrap port advertised to prefill pods. Unset
+	// falls back to SGLANG_BOOTSTRAP_PORT, then 8998.
+	BootstrapPort *int `json:"bootstrap_port,omitempty"`
+}
+
+// ParseSGLangConfig decodes the raw pipeline.sglang block. Unknown keys,
+// non-integer ports and ports outside 1-65535 are configuration errors.
+func ParseSGLangConfig(raw map[string]any) (SGLangConfig, error) {
+	var cfg SGLangConfig
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return cfg, fmt.Errorf("pipeline.sglang: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return cfg, fmt.Errorf("pipeline.sglang: %w", err)
+	}
+	if p := cfg.BootstrapPort; p != nil && (*p < 1 || *p > 65535) {
+		return cfg, fmt.Errorf("pipeline.sglang.bootstrap_port must be 1-65535, got %d", *p)
+	}
+	return cfg, nil
+}
+
+// parseSGLangBootstrapPort resolves the bootstrap port from the raw env value.
 // An empty value selects the default. rejected is true when a non-empty value
 // fails to parse or falls outside the valid TCP port range, in which case the
 // default is returned.
@@ -55,24 +83,10 @@ func parseSGLangBootstrapPort(raw string) (port int, rejected bool) {
 	return p, false
 }
 
-// newSGLangKV builds the SGLang connector from its kv_connector_params. An
-// invalid parameter is a configuration error; only the env fallback degrades
-// to the default.
-func newSGLangKV(params map[string]any) (Connector, error) {
-	for k := range params {
-		if k != paramBootstrapPort {
-			return nil, fmt.Errorf("kv_connector_params: unknown key %q for %s", k, SGLang)
-		}
-	}
-	if v, ok := params[paramBootstrapPort]; ok {
-		// fmt.Sprint renders every integral numeric type the config decoder
-		// produces as plain digits, so one parser validates all of them.
-		raw := fmt.Sprint(v)
-		port, rejected := parseSGLangBootstrapPort(raw)
-		if raw == "" || rejected {
-			return nil, fmt.Errorf("kv_connector_params.%s: invalid port %v (want 1-65535)", paramBootstrapPort, v)
-		}
-		return sglangKV{bootstrapPort: port}, nil
+// NewSGLang builds the kv-sglang connector from cfg.
+func NewSGLang(cfg SGLangConfig) Connector {
+	if cfg.BootstrapPort != nil {
+		return sglangKV{bootstrapPort: *cfg.BootstrapPort}
 	}
 	raw := os.Getenv(envSGLangBootstrapPort)
 	port, rejected := parseSGLangBootstrapPort(raw)
@@ -81,7 +95,7 @@ func newSGLangKV(params map[string]any) (Connector, error) {
 			fmt.Errorf("invalid %s %q", envSGLangBootstrapPort, raw),
 			"using default SGLang bootstrap port", "default", defaultSGLangBootstrapPort)
 	}
-	return sglangKV{bootstrapPort: port}, nil
+	return sglangKV{bootstrapPort: port}
 }
 
 // sglangKV implements the SGLang KV transfer protocol. Both prefill and decode

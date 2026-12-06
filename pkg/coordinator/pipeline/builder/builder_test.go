@@ -467,14 +467,21 @@ func TestBuildAppliesMaxStepReruns(t *testing.T) {
 	}
 }
 
-// TestBuild_KVConnectorParams loads a coordinator YAML, builds the pipeline and
-// runs a request through it, checking the bootstrap_port the prefill pod receives.
-func TestBuild_KVConnectorParams(t *testing.T) {
+// TestBuild_SGLangConfig loads a coordinator YAML, builds the pipeline and runs
+// a request through it, checking the bootstrap_port the prefill pod receives.
+func TestBuild_SGLangConfig(t *testing.T) {
 	const prefillDecode = `
   steps:
     - type: prefill
     - type: decode
 `
+	sglang := func(block string) string {
+		return "pipeline:\n  kv_connector: kv-sglang\n  sglang:" + block + "\n" + prefillDecode
+	}
+	stepParam := func(param string) string {
+		return "pipeline:\n  kv_connector: kv-sglang\n  steps:\n    - type: prefill\n      params:\n        " + param + "\n    - type: decode\n"
+	}
+	const notStepParam = "set pipeline.sglang"
 	tests := []struct {
 		name     string
 		yaml     string
@@ -482,67 +489,19 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 		wantPort int // 0: no bootstrap_port on the prefill request
 		wantErr  string
 	}{
+		{name: "pipeline_bootstrap_port", yaml: sglang("\n    bootstrap_port: 9100"), wantPort: 9100},
+		{name: "param_takes_precedence_over_env", yaml: sglang("\n    bootstrap_port: 9100"), env: "9300", wantPort: 9100},
+		{name: "env_fallback_without_block", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, env: "9300", wantPort: 9300},
+		{name: "default_without_block_or_env", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, wantPort: 8998},
+		{name: "invalid_env_falls_back_to_default", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, env: "abc", wantPort: 8998},
+		{name: "max_port_accepted", yaml: sglang("\n    bootstrap_port: 65535"), wantPort: 65535},
+		{name: "null_block_same_as_absent", yaml: sglang(""), env: "9300", wantPort: 9300},
+		{name: "empty_block_same_as_absent", yaml: sglang(" {}"), env: "9300", wantPort: 9300},
 		{
-			name:     "pipeline params",
-			yaml:     "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: 9100\n" + prefillDecode,
-			wantPort: 9100,
-		},
-		{
-			name: "prefill step params",
+			name: "step_repeating_pipeline_connector_gets_port",
 			yaml: `pipeline:
   kv_connector: kv-sglang
-  steps:
-    - type: prefill
-      params:
-        kv_connector_params:
-          bootstrap_port: 9200
-    - type: decode
-`,
-			wantPort: 9200,
-		},
-		{
-			name: "step params replace pipeline params",
-			yaml: `pipeline:
-  kv_connector: kv-sglang
-  kv_connector_params:
-    bootstrap_port: 9100
-  steps:
-    - type: prefill
-      params:
-        kv_connector_params:
-          bootstrap_port: 9200
-    - type: decode
-`,
-			wantPort: 9200,
-		},
-		{
-			name:     "param takes precedence over env",
-			yaml:     "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: 9100\n" + prefillDecode,
-			env:      "9300",
-			wantPort: 9100,
-		},
-		{
-			name:     "env fallback without params",
-			yaml:     "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode,
-			env:      "9300",
-			wantPort: 9300,
-		},
-		{
-			name:     "default without params or env",
-			yaml:     "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode,
-			wantPort: 8998,
-		},
-		{
-			name:     "invalid env falls back to default",
-			yaml:     "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode,
-			env:      "abc",
-			wantPort: 8998,
-		},
-		{
-			name: "step repeating the pipeline connector inherits pipeline params",
-			yaml: `pipeline:
-  kv_connector: kv-sglang
-  kv_connector_params:
+  sglang:
     bootstrap_port: 9100
   steps:
     - type: prefill
@@ -555,10 +514,10 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 			wantPort: 9100,
 		},
 		{
-			name: "step with a different connector does not inherit pipeline params",
+			name: "step_with_different_connector_gets_no_port",
 			yaml: `pipeline:
   kv_connector: kv-sglang
-  kv_connector_params:
+  sglang:
     bootstrap_port: 9100
   steps:
     - type: prefill
@@ -570,65 +529,20 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 `,
 			wantPort: 0,
 		},
+		{name: "port_zero_rejected", yaml: sglang("\n    bootstrap_port: 0"), wantErr: "pipeline.sglang.bootstrap_port"},
+		{name: "negative_port_rejected", yaml: sglang("\n    bootstrap_port: -1"), wantErr: "pipeline.sglang.bootstrap_port"},
+		{name: "port_above_range_rejected", yaml: sglang("\n    bootstrap_port: 65536"), wantErr: "pipeline.sglang.bootstrap_port"},
+		{name: "quoted_numeric_port_rejected", yaml: sglang("\n    bootstrap_port: \"9100\""), wantErr: "pipeline.sglang"},
+		{name: "fractional_port_rejected", yaml: sglang("\n    bootstrap_port: 9100.5"), wantErr: "pipeline.sglang"},
+		{name: "non_numeric_port_rejected", yaml: sglang("\n    bootstrap_port: abc"), wantErr: "pipeline.sglang"},
+		{name: "unknown_key_rejected", yaml: sglang("\n    bootstrap_prot: 9100"), wantErr: "bootstrap_prot"},
 		{
-			name:    "port zero rejected",
-			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: 0\n" + prefillDecode,
-			wantErr: "kv_connector_params",
+			name:    "block_with_non_sglang_connector_rejected",
+			yaml:    "pipeline:\n  kv_connector: kv-nixl\n  sglang:\n    bootstrap_port: 9100\n" + prefillDecode,
+			wantErr: "pipeline.sglang",
 		},
-		{
-			name:     "max port accepted",
-			yaml:     "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: 65535\n" + prefillDecode,
-			wantPort: 65535,
-		},
-		{
-			name:     "null kv_connector_params is the same as absent",
-			yaml:     "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n" + prefillDecode,
-			env:      "9300",
-			wantPort: 9300,
-		},
-		{
-			name:     "empty map kv_connector_params is the same as absent",
-			yaml:     "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params: {}\n" + prefillDecode,
-			env:      "9300",
-			wantPort: 9300,
-		},
-		{
-			name:    "negative port rejected",
-			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: -1\n" + prefillDecode,
-			wantErr: "kv_connector_params",
-		},
-		{
-			name:    "port above range rejected",
-			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: 65536\n" + prefillDecode,
-			wantErr: "kv_connector_params",
-		},
-		{
-			name:    "non-numeric port rejected",
-			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: abc\n" + prefillDecode,
-			wantErr: "kv_connector_params",
-		},
-		{
-			name:    "unknown key rejected",
-			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_prot: 9100\n" + prefillDecode,
-			wantErr: "bootstrap_prot",
-		},
-		{
-			name:    "params on a connector that takes none rejected",
-			yaml:    "pipeline:\n  kv_connector: kv-nixl\n  kv_connector_params:\n    bootstrap_port: 9100\n" + prefillDecode,
-			wantErr: "kv_connector_params",
-		},
-		{
-			name: "params that are not a map rejected",
-			yaml: `pipeline:
-  kv_connector: kv-sglang
-  steps:
-    - type: prefill
-      params:
-        kv_connector_params: "9100"
-    - type: decode
-`,
-			wantErr: "kv_connector_params",
-		},
+		{name: "step_bootstrap_port_rejected", yaml: stepParam("bootstrap_port: 9200"), wantErr: notStepParam},
+		{name: "step_sglang_rejected", yaml: stepParam("sglang: {bootstrap_port: 9200}"), wantErr: notStepParam},
 	}
 
 	for _, tt := range tests {
@@ -660,11 +574,10 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg, err := config.Load(path)
-			if err != nil {
-				t.Fatalf("config.Load: %v", err)
+			var p *pipeline.Pipeline
+			if err == nil {
+				p, err = Build(cfg, gateway.New(config.GatewayConfig{Address: srv.URL}))
 			}
-
-			p, err := Build(cfg, gateway.New(config.GatewayConfig{Address: srv.URL}))
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("Build() error = %v, want it to contain %q", err, tt.wantErr)
