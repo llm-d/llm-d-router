@@ -506,7 +506,7 @@ router:
                     {{- else if include "llm-d-router.proxy.discoveryServiceName" . }}
                     # Fail fast on EPP pod IPs that are gone but not yet removed by DNS refresh or health checks.
                     connect_timeout: 1s
-                    # Drop a force-killed EPP pod as soon as it leaves the headless Service, instead of
+                    # Drop an EPP pod at the first DNS refresh after it leaves the headless Service, instead of
                     # waiting for health checks to fail a host that last passed one.
                     dns_refresh_rate: 1s
                     ignore_health_on_host_removal: true

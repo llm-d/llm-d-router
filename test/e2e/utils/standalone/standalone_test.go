@@ -445,8 +445,8 @@ func TestStandaloneChartAllActiveEnvoyFailureDetection(t *testing.T) {
 			envoy, _, _ = unstructured.NestedString(obj.Object, "data", "envoy.yaml")
 		}
 	}
-	// A force-killed EPP leaves the headless Service within 1s and is dropped
-	// even though it last passed a health check.
+	// Envoy drops an EPP pod that left the headless Service at its next DNS
+	// refresh, even though the pod last passed a health check.
 	for _, want := range []string{"-discovery.", " dns_refresh_rate: 1s\n", " ignore_health_on_host_removal: true\n"} {
 		if !strings.Contains(envoy, want) {
 			t.Errorf("all-active ext_proc cluster missing %q", want)
