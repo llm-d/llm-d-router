@@ -336,11 +336,12 @@ func TestClient_StreamGRPCSegmentedBody(t *testing.T) {
 	type got struct {
 		body          []byte
 		contentLength int64
+		te            string
 	}
 	gotCh := make(chan got, 1)
 	srv := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		gotCh <- got{body: body, contentLength: r.ContentLength}
+		gotCh <- got{body: body, contentLength: r.ContentLength, te: r.Header.Get("TE")}
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -355,9 +356,46 @@ func TestClient_StreamGRPCSegmentedBody(t *testing.T) {
 	if want := append(append([]byte{}, head...), payload...); !bytes.Equal(g.body, want) {
 		t.Fatalf("body = %q, want %q", g.body, want)
 	}
+	if g.te != "trailers" {
+		t.Fatalf("TE = %q, want trailers", g.te)
+	}
 	if g.contentLength != int64(len(head)+len(payload)) {
 		t.Fatalf("Content-Length = %d, want %d", g.contentLength, len(head)+len(payload))
 	}
 
 	// grpcframe.TestSetSegmentedBody covers GetBody replay and the empty body.
 }
+
+func TestCheckServerErrorBody(t *testing.T) {
+	readErr := errors.New("connection reset")
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     io.Reader
+		wantErr  error
+		wantBody string
+	}{
+		{name: "empty_5xx", status: http.StatusInternalServerError, body: strings.NewReader(""), wantErr: ErrEmptyServerError},
+		{name: "5xx_with_body", status: http.StatusInternalServerError, body: strings.NewReader("boom"), wantBody: "boom"},
+		{name: "5xx_read_error", status: http.StatusBadGateway, body: &failingReader{err: readErr}, wantErr: readErr},
+		{name: "empty_4xx_not_read", status: http.StatusTooManyRequests, body: &failingReader{err: readErr}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{StatusCode: tc.status, Body: io.NopCloser(tc.body)}
+
+			err := CheckServerErrorBody(resp)
+
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			got, _ := io.ReadAll(resp.Body)
+			if string(got) != tc.wantBody {
+				t.Fatalf("body = %q, want %q", got, tc.wantBody)
+			}
+		})
+	}
+}
+
+type failingReader struct{ err error }
+
+func (r *failingReader) Read([]byte) (int, error) { return 0, r.err }

@@ -68,9 +68,18 @@ const (
 	readyNotReported = -1.0
 )
 
-// dispatchedOutcome is the flow-control outcome counted toward a band's wait
-// and progress: fast rejections would otherwise hide a saturated band.
-var dispatchedOutcome = types.QueueOutcomeDispatched.String()
+// A band's wait counts the requests dispatched and those that left the queue
+// without a dispatch after waiting: their TTL expired, or the client gave up
+// first (a long TTL). A band where most leave that way and a few dispatch fast
+// still shows a long wait. Only a dispatch is progress. Fast rejections would
+// hide a saturated band, so they do not count.
+var (
+	dispatchedOutcome = types.QueueOutcomeDispatched.String()
+	waitedOutcomes    = map[string]bool{
+		types.QueueOutcomeEvictedTTL.String():              true,
+		types.QueueOutcomeEvictedContextCancelled.String(): true,
+	}
+)
 
 type multiClusterMetricsExtractorParams struct {
 	KVCacheUtilizationMetric string `json:"kvCacheUtilizationMetric"`
@@ -145,6 +154,8 @@ type waitHistory struct {
 
 type waitSample struct {
 	at, sum, count float64
+	// dispatched is the part of count that was dispatched; set only on growth.
+	dispatched float64
 }
 
 func NewMultiClusterMetricsExtractor(name string, params *multiClusterMetricsExtractorParams) (*MultiClusterMetricsExtractor, error) {
@@ -196,7 +207,7 @@ func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollI
 	e.prune(endpointID(ep))
 	var errs []error
 	for _, m := range e.metrics {
-		metric, err := m.spec.getLatestMetric(in.Payload)
+		metric, err := m.spec.getLatestMetric(in.Payload, rankFilter{})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", m.key, err))
 			continue
@@ -258,22 +269,27 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 		if !ok || metric.GetHistogram() == nil {
 			continue
 		}
-		if outcome, labeled := labelOf(metric, "outcome"); labeled && outcome != dispatchedOutcome {
+		outcome, labeled := labelOf(metric, "outcome")
+		if labeled && outcome != dispatchedOutcome && !waitedOutcomes[outcome] {
 			continue
 		}
 		key := seriesKey(metric)
 		cur := waitSample{sum: metric.GetHistogram().GetSampleSum(), count: float64(metric.GetHistogram().GetSampleCount())}
 		series[key] = cur
-		g := growth[p]
+		var d waitSample
 		prev, seen := pool.series[key]
 		switch {
 		case !seen && !tracked:
 		case !seen || cur.count < prev.count: // new series, or reset (pool EPP restarted)
-			g.sum += cur.sum
-			g.count += cur.count
+			d = cur
 		default:
-			g.sum += cur.sum - prev.sum
-			g.count += cur.count - prev.count
+			d = waitSample{sum: cur.sum - prev.sum, count: cur.count - prev.count}
+		}
+		g := growth[p]
+		g.sum += d.sum
+		g.count += d.count
+		if !waitedOutcomes[outcome] {
+			g.dispatched += d.count
 		}
 		growth[p] = g
 	}
@@ -338,7 +354,7 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 // add records a scrape's growth in the history and returns the band.
 func (h *waitHistory) add(g waitSample, held, now, window float64) attrmetrics.FlowControlBand {
 	last := h.samples[len(h.samples)-1]
-	if g.count > 0 || (held > 0 && h.held == 0) {
+	if g.dispatched > 0 || (held > 0 && h.held == 0) {
 		h.lastProgress = now
 	}
 	h.held = held
@@ -370,7 +386,7 @@ func seriesKey(metric *dto.Metric) string {
 // readyFromZeroHold), except a drop to 0, which applies at once.
 func (e *MultiClusterMetricsExtractor) readyEndpoints(ep fwkdl.Endpoint, payload sourcemetrics.PrometheusMetricMap) (float64, bool) {
 	id := endpointID(ep)
-	metric, err := e.readySpec.getLatestMetric(payload)
+	metric, err := e.readySpec.getLatestMetric(payload, rankFilter{})
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := float64(e.now().UnixNano()) / 1e9

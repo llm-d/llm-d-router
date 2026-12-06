@@ -132,8 +132,16 @@ remove incomplete revisions -> choose one covered revision
 ```
 
 When a strict revision header is already present, the plugin does not make a
-new weighted choice. It checks that the requested revision has all required
-roles and keeps only endpoints with that revision.
+new weighted choice. It keeps only endpoints with that revision. The header
+revision is not checked against this EPP's own distribution: in P/D the prefill
+EPP that chose it already checked its coverage, and the decode EPP's Pod watch
+can lag behind, for example while the revision's first prefill Pod turns Ready.
+The revision header is router-internal: only an EPP should set it, and it must
+not be accepted from clients. Nothing on the EPP request path strips a
+client-supplied header today, so drop `x-llm-d-disagg-revision` at the gateway in
+front of the first-stage EPP. A client-supplied value still only narrows the
+candidates to that revision's endpoints, so such a request fails closed or runs
+on that revision alone.
 
 Coordination is enabled by default and does not add a syncer round trip during
 normal operation. The plugin calls `GetOrSet` only while it observes Pods from
@@ -176,6 +184,30 @@ revisionGating:
 Disabling coordination is an optional optimization. Use it only when the
 deployment cannot issue parallel E/P/D requests. When the serving topology is
 uncertain, leave `disableCoordination` unset.
+
+When every request reaching the decode EPP carries the forwarded header, the
+decode EPP makes no revision choice, so it can run the Screener in
+[`disabled`](#disabled) mode:
+
+```yaml
+- type: disaggregatedset-rollout-screener
+  parameters:
+    revisionGating:
+      mode: disabled
+```
+
+This mode watches no Pods and does not use `scope`, `requiredRoles`, or
+`affinity`, and it rejects `overflow`, so the decode EPP needs none of the
+plugins those settings reference, such as a prefill prefix-cache producer or a
+prefill concurrency guard. Leave `affinity` unset: its `sources` still declare
+request attribute dependencies in this mode. Strict filtering on the header and
+response stamping still apply.
+
+A decode EPP that also receives requests without the header, such as the
+coordinator's `conditional-decode` phase, which runs before prefill, chooses the
+revision for those requests and needs an active mode with the same
+`requiredRoles` as prefill. Its `scope` must then match the Pods of every
+required role, not only the decode pool.
 
 With revision gating active and `disableCoordination` unset, EPP fails at
 startup when the configured `CrossReplicaSyncer` does not support `GetOrSet`,
@@ -276,9 +308,9 @@ the profiles of a single EPP, on one revision.
 ## Revision Header
 
 The revision header is always strict. When a request supplies it, the Screener
-keeps only endpoints whose revision label has the requested value. With an
-active gating mode, that revision must also have a Ready Pod for every required
-role. No match fails closed.
+keeps only endpoints whose revision label has the requested value, in every
+gating mode. The required-role coverage check applies only to a revision the
+Screener chooses itself. No match fails closed.
 
 The Screener stamps the selected endpoint's revision into the same response
 header. Other label affinities, such as slice affinity, belong in a
@@ -324,7 +356,7 @@ request. Do not add it to a scheduling profile.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `scope.labelSelector` | string | Yes | | Selects the Pods observed for cross-role revision coverage. |
+| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`. |
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
 | `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |

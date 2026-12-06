@@ -38,7 +38,10 @@ import (
 // Mooncake transfer fields
 const requestFieldRemoteBootstrapAddr = "remote_bootstrap_addr"
 
-const mooncakeBootstrapTimeout = 5 * time.Second // set to same value as the other timeout on vllm
+const (
+	mooncakeBootstrapTimeout         = 5 * time.Second // set to same value as the other timeout on vllm
+	mooncakeBootstrapRefreshCooldown = 5 * time.Second // minimum interval between miss-triggered bootstrap refreshes
+)
 
 func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
 	logger := log.FromContext(r.Context())
@@ -100,23 +103,72 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 		trace.Info("Decode request", logBodyBytesKey, len(decodeBody))
 	}
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, func(prefillReq, _ *http.Request) {
+	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
+	defer evictIfFailed()
+	streaming, _ := requestData[reqcommon.FieldStream].(bool)
+	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, streaming, func(prefillReq, _ *http.Request) {
 		// Route prefill to the same DP rank whose engine_id was given to decode, so the
 		// KV it produces lands on the engine decode pulls from. No-op for a single rank.
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 	}, toolFields)
 }
 
+// trackMooncakeEngineMap wraps w so a response that shows the prefill backend
+// failed drops the cached dp_rank -> engine_id map for prefillPodHostPort. vLLM
+// mints a new engine_id at every start, so a prefill that restarts on the same
+// address leaves the cache naming a dead engine. A failed prefill and a failed
+// decode both reach the client through the writer runConcurrentPD is given, in
+// either wire form (an HTTP status or a grpc-status on a 200), so the returned
+// wrapper covers both legs and both Mooncake handlers.
+//
+// The eviction is deferred, without recover, because the reverse proxy aborts a
+// broken stream with http.ErrAbortHandler, which unwinds past a straight-line
+// check once the response has started. Only an upstream failure counts: a 4xx
+// leaves the map valid, and evicting on a load-shedding 429 would make every
+// rejected request pay a bootstrap /query during overload. A stream that the
+// caller abandoned without receiving a byte also counts: its headers are already
+// a 200, so a stalled transfer leaves no failure in the response.
+func (s *Server) trackMooncakeEngineMap(ctx context.Context, w http.ResponseWriter, prefillPodHostPort string) (http.ResponseWriter, func()) {
+	writer, status := captureResponseStatus(w)
+	return writer, func() {
+		if !status.upstreamFailed() && !status.abandoned(ctx) {
+			return
+		}
+		s.mooncakeEngineIDs.Remove(prefillPodHostPort)
+		log.FromContext(ctx).V(logging.TRACE).Info("dropped cached mooncake engine map after failed response", "prefill", prefillPodHostPort)
+	}
+}
+
 func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort string) (dpRank string, prefillKV, decodeKV map[string]any, err error) {
 	bootstrapAddr := "http://" + net.JoinHostPort(routing.ExtractHost(prefillPodHostPort), strconv.Itoa(s.config.MooncakeBootstrapPort))
-	engineMap, err := s.getMooncakeEngineMap(ctx, prefillPodHostPort, bootstrapAddr)
+	engineMap, fromCache, err := s.getMooncakeEngineMap(ctx, prefillPodHostPort, bootstrapAddr)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	// Go map iteration randomizes rank selection to spread prefill load across multi-rank pods.
+	// Use the prefill rank the EPP picked. Refresh once when a cached map lacks
+	// an explicit rank, and fail if it is still absent. When no rank is set,
+	// Go map iteration spreads prefill load across multi-rank pods.
+	dpRank, _ = ctx.Value(prefillDPRankKey).(string)
 	var engineID string
-	for dpRank, engineID = range engineMap {
-		break
+	if dpRank == "" {
+		for dpRank, engineID = range engineMap {
+			break
+		}
+	} else {
+		var ok bool
+		engineID, ok = engineMap[dpRank]
+		if !ok && fromCache {
+			refreshedMap, refreshed, refreshErr := s.refreshMooncakeEngineMap(ctx, prefillPodHostPort, bootstrapAddr)
+			if refreshErr != nil {
+				return "", nil, nil, refreshErr
+			}
+			if refreshed {
+				engineID, ok = refreshedMap[dpRank]
+			}
+		}
+		if !ok {
+			return "", nil, nil, fmt.Errorf("mooncake prefill %s has no engine_id for dp_rank %q", prefillPodHostPort, dpRank)
+		}
 	}
 	transferID := "xfer-" + newUUID()
 	log.FromContext(ctx).V(logging.TRACE).Info("mooncake protocol info",
@@ -140,12 +192,77 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 	return dpRank, prefillKV, decodeKV, nil
 }
 
-// getMooncakeEngineMap returns the dp_rank -> engine_id mapping for the given prefill, querying the bootstrap server on first use and caching it.
-func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, error) {
+// getMooncakeEngineMap returns the dp_rank -> engine_id mapping for the given
+// prefill and reports whether the mapping came from the cache.
+func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, bool, error) {
 	if m, ok := s.mooncakeEngineIDs.Get(prefillHostPort); ok {
-		return m, nil
+		return m, true, nil
 	}
+	m, err := s.fetchMooncakeEngineMapCoalesced(ctx, prefillHostPort, bootstrapAddr, false)
+	return m, false, err
+}
 
+// refreshMooncakeEngineMap re-queries the bootstrap server for a cached prefill
+// whose map lacked an explicit rank. Concurrent refreshes coalesce per prefill
+// host:port, and repeated misses within mooncakeRefreshCooldown skip querying.
+func (s *Server) refreshMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, bool, error) {
+	if s.mooncakeRefreshOnCooldown(prefillHostPort) {
+		return nil, false, nil
+	}
+	m, err := s.fetchMooncakeEngineMapCoalesced(ctx, prefillHostPort, bootstrapAddr, true)
+	if err != nil {
+		return nil, false, err
+	}
+	return m, true, nil
+}
+
+func (s *Server) mooncakeRefreshOnCooldown(prefillHostPort string) bool {
+	if s.mooncakeRefreshAt == nil || s.mooncakeRefreshCooldown <= 0 {
+		return false
+	}
+	last, ok := s.mooncakeRefreshAt.Get(prefillHostPort)
+	return ok && time.Since(last) < s.mooncakeRefreshCooldown
+}
+
+// fetchMooncakeEngineMapCoalesced deduplicates concurrent bootstrap fetches per
+// prefill host:port. It detaches cancellation from the initiating request so a
+// cancelled caller does not abort a shared fetch while still returning on ctx.Done().
+func (s *Server) fetchMooncakeEngineMapCoalesced(ctx context.Context, prefillHostPort, bootstrapAddr string, isRefresh bool) (map[string]string, error) {
+	if s.mooncakeRefreshGroup == nil {
+		if isRefresh && s.mooncakeRefreshAt != nil {
+			defer func() {
+				s.mooncakeRefreshAt.Add(prefillHostPort, time.Now())
+			}()
+		}
+		return s.fetchMooncakeEngineMap(ctx, prefillHostPort, bootstrapAddr)
+	}
+	ch := s.mooncakeRefreshGroup.DoChan(prefillHostPort, func() (any, error) {
+		if isRefresh && s.mooncakeRefreshOnCooldown(prefillHostPort) {
+			if m, ok := s.mooncakeEngineIDs.Get(prefillHostPort); ok {
+				return m, nil
+			}
+		}
+		if isRefresh && s.mooncakeRefreshAt != nil {
+			defer func() {
+				s.mooncakeRefreshAt.Add(prefillHostPort, time.Now())
+			}()
+		}
+		return s.fetchMooncakeEngineMap(context.WithoutCancel(ctx), prefillHostPort, bootstrapAddr)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(map[string]string), nil
+	}
+}
+
+// fetchMooncakeEngineMap queries the bootstrap server for the dp_rank -> engine_id
+// mapping and stores the refreshed map in the cache on success.
+func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, mooncakeBootstrapTimeout)
 	defer cancel()
 

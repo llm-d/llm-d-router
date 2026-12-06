@@ -54,7 +54,7 @@ var (
 type FlowControlBand struct {
 	// Held is the number of requests the band holds.
 	Held float64
-	// RecentWait is the mean wait (s) of the band's requests dispatched in the last 30 s; 0 if none.
+	// RecentWait is the mean wait (s) of the band's requests dispatched, expired or cancelled while queued in the last 30 s; 0 if none.
 	RecentWait float64
 	// LastProgress is the Unix time (s) of the last scrape at which a request of the band was dispatched,
 	// or at which the band started holding requests.

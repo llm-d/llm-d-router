@@ -232,6 +232,7 @@ type DataLayerConfig struct {
 	// CrossReplica groups the settings that publish local per-endpoint state to
 	// other EPP replicas and read theirs back. If omitted, no cross-replica syncer
 	// is used and plugins that read cross-replica state fall back to local data.
+	// Independent of flowControl.crossReplica.
 	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 
@@ -243,7 +244,7 @@ func (dlc *DataLayerConfig) String() string {
 		dlc.Sources, dlc.Discovery, dlc.CrossReplica)
 }
 
-// CrossReplicaConfig configures publication of local per-endpoint state to peer EPP replicas.
+// CrossReplicaConfig configures publication of local state to peer EPP replicas.
 type CrossReplicaConfig struct {
 	// +optional
 	// SyncerPluginRef names the plugin instance to use as the cross-EPP cross-replica
@@ -372,6 +373,24 @@ func (dle DataLayerExtractor) String() string {
 	return fmt.Sprintf("{PluginRef: %s}", dle.PluginRef)
 }
 
+// BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
+// fields are handled on incoming requests.
+// +kubebuilder:validation:Enum=strip;reject;trustCaller
+type BodyFieldsSanitizationPolicy string
+
+const (
+	// BodyFieldsSanitizationPolicyStrip removes caller-supplied router-owned
+	// body fields (default).
+	BodyFieldsSanitizationPolicyStrip BodyFieldsSanitizationPolicy = "strip"
+	// BodyFieldsSanitizationPolicyReject rejects external text-route requests
+	// carrying caller-supplied router-owned body fields with 400 Bad Request,
+	// and strips transfer fields on other non-render routes.
+	BodyFieldsSanitizationPolicyReject BodyFieldsSanitizationPolicy = "reject"
+	// BodyFieldsSanitizationPolicyTrustCaller preserves caller-supplied fields
+	// when a trusted ingress sits in front of the component.
+	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
+)
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -412,6 +431,21 @@ type RequestHandlerConfig struct {
 	// hub, whose endpoints are cluster EPPs that apply those headers themselves.
 	// It is off by default: a model server has no use for them.
 	ForwardInputControlHeaders bool `json:"forwardInputControlHeaders,omitempty"`
+
+	// +optional
+	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
+	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	//
+	// - "strip" (default): removes those fields on external text routes and
+	//   removes kv_transfer_params and ec_transfer_params on non-render routes.
+	// - "reject": rejects external text-route requests carrying any of those
+	//   fields with 400 Bad Request, and strips transfer fields on other
+	//   non-render routes.
+	// - "trustCaller": preserves caller-supplied fields. Enable this only when a
+	//   trusted ingress component such as the Coordinator sits in front of the
+	//   EPP and sanitizes external client requests.
+	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 
 	// +optional
 	// DataProducers lists DataProducer plugins that run during request
@@ -457,6 +491,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.ForwardInputControlHeaders {
 		parts = append(parts, "ForwardInputControlHeaders: true")
+	}
+	if rhc.BodyFieldsSanitizationPolicy != "" {
+		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
 	}
 	if len(rhc.DataProducers) > 0 {
 		producerStrs := make([]string, len(rhc.DataProducers))
@@ -631,6 +668,14 @@ type FlowControlConfig struct {
 	// saturation detector. See docs/flow-control-eviction.md.
 	// Defaults to false.
 	EnableEviction bool `json:"enableEviction,omitempty"`
+
+	// +optional
+	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
+	// EPP replicas. It is independent of dataLayer.crossReplica. Any CrossReplicaSyncer works: the
+	// publisher calls Set, or SetBatch when the syncer implements it, and Get to read the peers' band
+	// demand after each publish. PublishTimeout bounds one band publish or one batch chunk. If
+	// SyncerPluginRef is unset, nothing is published.
+	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 
 func (fcc *FlowControlConfig) String() string {
@@ -685,6 +730,10 @@ func (fcc *FlowControlConfig) String() string {
 
 	if fcc.EnableEviction {
 		parts = append(parts, "EnableEviction: true")
+	}
+
+	if fcc.CrossReplica != nil {
+		parts = append(parts, fmt.Sprintf("CrossReplica: %v", fcc.CrossReplica))
 	}
 
 	return "{" + strings.Join(parts, ", ") + "}"

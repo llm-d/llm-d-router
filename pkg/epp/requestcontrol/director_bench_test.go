@@ -39,6 +39,11 @@ const (
 	// maxAllocsPerResponse caps allocations per response; a failure is a
 	// regression to investigate, not a number to raise.
 	maxAllocsPerResponse = 65
+	// maxAllocsToSchedulerEndpoints100 caps allocations per toSchedulerEndpoints
+	// call for 100 endpoints regardless of attribute count (201 = 1 slice +
+	// 100 endpoints + 100 copy-on-write attribute overlays); a failure is a
+	// regression to investigate, not a number to raise.
+	maxAllocsToSchedulerEndpoints100 = 205
 )
 
 // newStreamingDirectorFixture builds a Director with one streaming plugin and
@@ -115,6 +120,22 @@ func BenchmarkHandleResponseBody(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		streamOneResponse(ctx, director, reqCtx, plugin)
+	}
+}
+
+func TestToSchedulerEndpointsAllocs(t *testing.T) {
+	director := &Director{}
+	for _, attrs := range []int{0, 8, 16} {
+		endpoints := makeBenchmarkDatastoreEndpoints(100, attrs)
+		t.Run(fmt.Sprintf("endpoints=100/attrs=%d", attrs), func(t *testing.T) {
+			avg := testing.AllocsPerRun(100, func() {
+				_ = director.toSchedulerEndpoints(endpoints)
+			})
+			if avg > maxAllocsToSchedulerEndpoints100 {
+				t.Errorf("toSchedulerEndpoints allocations regressed: got %.0f, ceiling %d",
+					avg, maxAllocsToSchedulerEndpoints100)
+			}
+		})
 	}
 }
 

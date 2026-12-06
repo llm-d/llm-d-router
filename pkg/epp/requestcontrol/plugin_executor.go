@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -102,9 +103,26 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Snapshot Body and TokenizedRequest struct fields before launching the
+	// goroutine so the timeout path can detach without reading live fields
+	// concurrently. A timeout restores this snapshot and drops any
+	// TokenizedRequest or CacheSalt write from the timed-out producer; Prompts
+	// and MultiModalFeatures backing arrays stay shared and read-only.
+	var bodySnapshot fwkrequest.InferenceRequestBody
+	var tokenizedSnapshot fwkrequest.TokenizedRequest
+	hasBody := request.Body != nil
+	if hasBody {
+		bodySnapshot = *request.Body
+		if bodySnapshot.TokenizedRequest != nil {
+			tokenizedSnapshot = *bodySnapshot.TokenizedRequest
+		}
+	}
+
 	invocations := scopeProducers(ctx, extensionPoint, plugins, request, endpoints)
 	errCh := make(chan error, 1)
+	release := fwkrequest.RetainRequestBody(ctx)
 	go func() {
+		defer release()
 		errCh <- runProducers(ctx, extensionPoint, invocations)
 	}()
 
@@ -112,12 +130,69 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
-		// A producer may still be reading its scoped headers. Give subsequent
-		// request stages a different map before they can change the headers.
+		// A producer may still be reading its scoped headers or body, or
+		// finishing a TokenizedRequest write. Detach both before subsequent
+		// stages can mutate or read them.
 		request.Headers = maps.Clone(request.Headers)
+		if hasBody {
+			request.Body = detachRequestBody(bodySnapshot, tokenizedSnapshot)
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("DataProducer execution timed out: %w", ctx.Err())
 		}
 		return ctx.Err()
+	}
+}
+
+func detachRequestBody(snapshot fwkrequest.InferenceRequestBody, tokenizedSnapshot fwkrequest.TokenizedRequest) *fwkrequest.InferenceRequestBody {
+	detached := snapshot
+	if detached.TokenizedRequest != nil {
+		tr := tokenizedSnapshot
+		detached.TokenizedRequest = &tr
+	}
+	if m, ok := detached.Payload.(fwkrequest.PayloadMap); ok && m != nil {
+		detached.Payload = clonePayloadMap(m)
+	}
+	return &detached
+}
+
+func clonePayloadMap(m fwkrequest.PayloadMap) fwkrequest.PayloadMap {
+	cloned := make(fwkrequest.PayloadMap, len(m))
+	for k, v := range m {
+		cloned[k] = cloneJSONValue(v)
+	}
+	return cloned
+}
+
+// cloneJSONValue deep-copies encoding/json container types (PayloadMap,
+// map[string]any, []any). Other values, including json.RawMessage and typed
+// maps or slices, are shared by reference and must not be mutated in place.
+func cloneJSONValue(v any) any {
+	switch val := v.(type) {
+	case fwkrequest.PayloadMap:
+		if val == nil {
+			return val
+		}
+		return clonePayloadMap(val)
+	case map[string]any:
+		if val == nil {
+			return val
+		}
+		cloned := make(map[string]any, len(val))
+		for k, elem := range val {
+			cloned[k] = cloneJSONValue(elem)
+		}
+		return cloned
+	case []any:
+		if val == nil {
+			return val
+		}
+		cloned := make([]any, len(val))
+		for i, elem := range val {
+			cloned[i] = cloneJSONValue(elem)
+		}
+		return cloned
+	default:
+		return v
 	}
 }
