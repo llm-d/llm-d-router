@@ -32,7 +32,7 @@ import (
 )
 
 func TestSGLangKV_Params(t *testing.T) {
-	c, err := Build(SGLang)
+	c, err := Build(SGLang, nil)
 	if err != nil {
 		t.Fatalf("Build(%q): %v", SGLang, err)
 	}
@@ -71,13 +71,13 @@ func TestSGLangKV_Params(t *testing.T) {
 }
 
 func TestBuild_UnknownReturnsError(t *testing.T) {
-	if _, err := Build("does-not-exist"); err == nil {
+	if _, err := Build("does-not-exist", nil); err == nil {
 		t.Fatal("expected error for unknown connector")
 	}
 }
 
 func TestBuild_EmptyReturnsDefault(t *testing.T) {
-	c, err := Build("")
+	c, err := Build("", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestConnectors_KVParams(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := Build(tc.connector)
+			c, err := Build(tc.connector, nil)
 			if err != nil {
 				t.Fatalf("Build(%q): %v", tc.connector, err)
 			}
@@ -187,7 +187,7 @@ func TestNIXLHasRemoteBlockIDs(t *testing.T) {
 }
 
 func TestOffloadingKV_Params(t *testing.T) {
-	c, err := Build(Offloading)
+	c, err := Build(Offloading, nil)
 	if err != nil {
 		t.Fatalf("Build(%q): %v", Offloading, err)
 	}
@@ -228,7 +228,7 @@ func TestOffloadingKV_Params(t *testing.T) {
 }
 
 func TestOffloadingKV_DistinctKVRequestIDPerRequest(t *testing.T) {
-	c, _ := Build(Offloading)
+	c, _ := Build(Offloading, nil)
 	first := &pipeline.RequestContext{}
 	second := &pipeline.RequestContext{}
 	c.PreparePrefillKVParams(context.Background(), first)
@@ -322,7 +322,7 @@ func logCapture() (context.Context, *[]string) {
 // request prepared without its response read has no peer to name, so it is
 // the same case rather than a remote_prefiller block with an empty host.
 func TestOffloadingKV_NoPrefillPeer_EmptyDecodeParams(t *testing.T) {
-	c, _ := Build(Offloading)
+	c, _ := Build(Offloading, nil)
 	noPrefill := &pipeline.RequestContext{}
 	prefillNotRead := &pipeline.RequestContext{}
 	c.PreparePrefillKVParams(context.Background(), prefillNotRead)
@@ -343,7 +343,7 @@ func TestOffloadingKV_NoPrefillPeer_EmptyDecodeParams(t *testing.T) {
 // A decode request that names its prefill peer is the normal path, so it logs
 // nothing at the default level.
 func TestOffloadingKV_PrefillPeer_NoInfoLog(t *testing.T) {
-	c, _ := Build(Offloading)
+	c, _ := Build(Offloading, nil)
 	ctx, lines := logCapture()
 	c.PrepareDecodeKVParams(ctx, &pipeline.RequestContext{KVRequestID: "K", PrefillPeer: &pipeline.P2PPeer{Host: "10.0.0.7", Port: 7779}})
 	if len(*lines) != 0 {
@@ -351,51 +351,66 @@ func TestOffloadingKV_PrefillPeer_NoInfoLog(t *testing.T) {
 	}
 }
 
-// TestParseSGLangConfig decodes the pipeline.sglang block and checks the
-// bootstrap port the built connector advertises to prefill pods.
-func TestParseSGLangConfig(t *testing.T) {
+// TestBuild_KVConnectorParams builds each connector from a
+// kv_connector_params map: kv-sglang decodes bootstrap_port strictly and
+// advertises it to prefill pods; every other connector takes no parameters.
+func TestBuild_KVConnectorParams(t *testing.T) {
 	tests := []struct {
 		name        string
-		raw         map[string]any
+		connector   string
+		params      map[string]any
 		env         string
-		want        int
+		wantPort    int // checked only for kv-sglang
 		errContains string
 	}{
-		{name: "int", raw: map[string]any{"bootstrap_port": 9100}, want: 9100},
-		{name: "integral_float64", raw: map[string]any{"bootstrap_port": float64(9100)}, want: 9100},
-		{name: "min_valid", raw: map[string]any{"bootstrap_port": 1}, want: 1},
-		{name: "max_valid", raw: map[string]any{"bootstrap_port": 65535}, want: 65535},
-		{name: "param_beats_env", raw: map[string]any{"bootstrap_port": 9100}, env: "9300", want: 9100},
-		{name: "nil_block_uses_env", raw: nil, env: "9300", want: 9300},
-		{name: "empty_block_uses_env", raw: map[string]any{}, env: "9300", want: 9300},
-		{name: "null_port_uses_env", raw: map[string]any{"bootstrap_port": nil}, env: "9300", want: 9300},
-		{name: "nil_block_default", raw: nil, want: defaultSGLangBootstrapPort},
-		{name: "invalid_env_default", raw: nil, env: "abc", want: defaultSGLangBootstrapPort},
-		{name: "zero", raw: map[string]any{"bootstrap_port": 0}, errContains: "pipeline.sglang.bootstrap_port"},
-		{name: "negative", raw: map[string]any{"bootstrap_port": -1}, errContains: "pipeline.sglang.bootstrap_port"},
-		{name: "above_range", raw: map[string]any{"bootstrap_port": 65536}, errContains: "pipeline.sglang.bootstrap_port"},
-		{name: "numeric_string", raw: map[string]any{"bootstrap_port": "9100"}, errContains: "pipeline.sglang"},
-		{name: "non_numeric_string", raw: map[string]any{"bootstrap_port": "abc"}, errContains: "pipeline.sglang"},
-		{name: "fractional_float64", raw: map[string]any{"bootstrap_port": 9100.5}, errContains: "pipeline.sglang"},
-		{name: "bool", raw: map[string]any{"bootstrap_port": true}, errContains: "pipeline.sglang"},
-		{name: "unknown_key", raw: map[string]any{"bootstrap_prot": 9100}, errContains: `unknown field "bootstrap_prot"`},
+		{name: "sglang_nil_params_default", connector: SGLang, params: nil, wantPort: defaultSGLangBootstrapPort},
+		{name: "sglang_empty_params_default", connector: SGLang, params: map[string]any{}, wantPort: defaultSGLangBootstrapPort},
+		{name: "sglang_port_9100", connector: SGLang, params: map[string]any{"bootstrap_port": 9100}, wantPort: 9100},
+		{name: "sglang_integral_float64_port", connector: SGLang, params: map[string]any{"bootstrap_port": float64(9100)}, wantPort: 9100},
+		{name: "sglang_min_port", connector: SGLang, params: map[string]any{"bootstrap_port": 1}, wantPort: 1},
+		{name: "sglang_max_port", connector: SGLang, params: map[string]any{"bootstrap_port": 65535}, wantPort: 65535},
+		{name: "sglang_nil_params_uses_env", connector: SGLang, params: nil, env: "9300", wantPort: 9300},
+		{name: "sglang_empty_params_uses_env", connector: SGLang, params: map[string]any{}, env: "9300", wantPort: 9300},
+		{name: "sglang_null_port_uses_env", connector: SGLang, params: map[string]any{"bootstrap_port": nil}, env: "9300", wantPort: 9300},
+		{name: "sglang_param_beats_env", connector: SGLang, params: map[string]any{"bootstrap_port": 9100}, env: "9300", wantPort: 9100},
+		{name: "sglang_invalid_env_default", connector: SGLang, params: nil, env: "abc", wantPort: defaultSGLangBootstrapPort},
+		{name: "sglang_port_0_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": 0}, errContains: "kv_connector_params.bootstrap_port must be 1-65535"},
+		{name: "sglang_negative_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": -1}, errContains: "kv_connector_params.bootstrap_port must be 1-65535"},
+		{name: "sglang_port_65536_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": 65536}, errContains: "kv_connector_params.bootstrap_port must be 1-65535"},
+		{name: "sglang_string_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": "9100"}, errContains: "kv_connector_params"},
+		{name: "sglang_fractional_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": 9100.5}, errContains: "kv_connector_params"},
+		{name: "sglang_bool_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": true}, errContains: "kv_connector_params"},
+		{name: "sglang_unknown_key_rejected", connector: SGLang, params: map[string]any{"bootstrap_prot": 9100}, errContains: `unknown field "bootstrap_prot"`},
+		{name: "nixl_nil_params", connector: NIXL, params: nil},
+		{name: "nixl_empty_params", connector: NIXL, params: map[string]any{}},
+		{name: "nixl_params_rejected", connector: NIXL, params: map[string]any{"bootstrap_port": 9100}, errContains: "kv-nixl takes no parameters, got [bootstrap_port]"},
+		{name: "shared_storage_nil_params", connector: SharedStorage, params: nil},
+		{name: "shared_storage_empty_params", connector: SharedStorage, params: map[string]any{}},
+		{name: "shared_storage_params_rejected", connector: SharedStorage, params: map[string]any{"x": 1}, errContains: SharedStorage + " takes no parameters, got [x]"},
+		{name: "default_connector_params_rejected", connector: "", params: map[string]any{"x": 1}, errContains: DefaultKVConnectorName + " takes no parameters"},
+		{name: "offloading_nil_params", connector: Offloading, params: nil},
+		{name: "offloading_params_keys_sorted", connector: Offloading, params: map[string]any{"b": 1, "a": 2}, errContains: Offloading + " takes no parameters, got [a b]"},
+		{name: "unknown_connector_rejected", connector: "does-not-exist", params: nil, errContains: `unknown kv_connector: "does-not-exist"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv(envSGLangBootstrapPort, tt.env)
-			cfg, err := ParseSGLangConfig(tt.raw)
+			c, err := Build(tt.connector, tt.params)
 			if tt.errContains != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.errContains) {
-					t.Fatalf("ParseSGLangConfig() = %+v, %v; want error containing %q", cfg, err, tt.errContains)
+					t.Fatalf("Build(%q, %v) error = %v, want it to contain %q", tt.connector, tt.params, err, tt.errContains)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("ParseSGLangConfig(): %v", err)
+				t.Fatalf("Build(%q, %v): %v", tt.connector, tt.params, err)
 			}
-			got := NewSGLang(cfg).PreparePrefillKVParams(context.Background(), &pipeline.RequestContext{})[reqcommon.FieldBootstrapPort]
-			if got != tt.want {
-				t.Errorf("%s = %v, want %d", reqcommon.FieldBootstrapPort, got, tt.want)
+			if tt.connector != SGLang {
+				return
+			}
+			got := c.PreparePrefillKVParams(context.Background(), &pipeline.RequestContext{})[reqcommon.FieldBootstrapPort]
+			if got != tt.wantPort {
+				t.Errorf("%s = %v, want %d", reqcommon.FieldBootstrapPort, got, tt.wantPort)
 			}
 		})
 	}

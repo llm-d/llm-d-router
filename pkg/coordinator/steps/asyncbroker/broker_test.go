@@ -181,6 +181,7 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 	// rejection.
 	params := base()
 	params[steps.ParamKVConnector] = "kv-shared-storage"
+	params[steps.ParamKVConnectorParams] = map[string]any{"bootstrap_port": 9100}
 	params[steps.ParamECConnector] = "ec-shared-storage"
 	params[config.ParamWorkerFormat] = config.WorkerFormatPassthrough
 	params[config.ParamUseOpenAIFormat] = true
