@@ -57,6 +57,8 @@ func TestValidatePrediction_StreamingMode(t *testing.T) {
 		wantTPOTOk      bool
 		wantValid       bool
 		wantHeadroomPos bool // headroom > 0
+		// wantHeadrooms, when set, is the exact {ttftHeadroom, tpotHeadroom}.
+		wantHeadrooms *[2]float64
 	}{
 		{
 			name:            "both within SLO",
@@ -97,6 +99,53 @@ func TestValidatePrediction_StreamingMode(t *testing.T) {
 			wantValid:       false,
 			wantHeadroomPos: false,
 		},
+		{
+			name:          "TTFT SLO only, TTFT within it",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 50, TPOT: 999},
+			ttftSLO:       100,
+			wantTTFTOk:    true,
+			wantTPOTOk:    true,
+			wantValid:     true,
+			wantHeadrooms: &[2]float64{50, 0},
+		},
+		{
+			name:          "TTFT SLO only, TTFT exceeds it",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 150, TPOT: 20},
+			ttftSLO:       100,
+			wantTTFTOk:    false,
+			wantTPOTOk:    true,
+			wantValid:     false,
+			wantHeadrooms: &[2]float64{-50, 0},
+		},
+		{
+			name:          "TTFT SLO only, within the TPOT SLO of the running requests",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 50, TPOT: 15},
+			ttftSLO:       100,
+			podMinTPOTSLO: 20,
+			wantTTFTOk:    true,
+			wantTPOTOk:    true,
+			wantValid:     true,
+			wantHeadrooms: &[2]float64{50, 5},
+		},
+		{
+			name:          "TTFT SLO only, exceeds the TPOT SLO of the running requests",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 50, TPOT: 25},
+			ttftSLO:       100,
+			podMinTPOTSLO: 20,
+			wantTTFTOk:    true,
+			wantTPOTOk:    false,
+			wantValid:     false,
+			wantHeadrooms: &[2]float64{50, -5},
+		},
+		{
+			name:          "no SLO keeps headroom = 0 - predicted",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 50, TPOT: 20},
+			podMinTPOTSLO: 30,
+			wantTTFTOk:    false,
+			wantTPOTOk:    false,
+			wantValid:     false,
+			wantHeadrooms: &[2]float64{-50, -20},
+		},
 	}
 
 	for _, tt := range tests {
@@ -111,6 +160,9 @@ func TestValidatePrediction_StreamingMode(t *testing.T) {
 			assert.Equal(t, tt.wantValid, valid, "isValid")
 			if tt.wantTTFTOk {
 				assert.Greater(t, ttftHeadroom, 0.0, "ttftHeadroom should be positive when TTFT valid")
+			}
+			if tt.wantHeadrooms != nil {
+				assert.Equal(t, *tt.wantHeadrooms, [2]float64{ttftHeadroom, headroom}, "{ttftHeadroom, tpotHeadroom}")
 			}
 			if tt.wantHeadroomPos {
 				assert.Greater(t, headroom, 0.0, "headroom should be positive")
