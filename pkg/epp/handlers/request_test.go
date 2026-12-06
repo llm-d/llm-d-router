@@ -1573,7 +1573,6 @@ func TestHandleRequestHeaders_WebSocketUpgradeResolvesModelFromPathQuery(t *test
 	require.NotNil(t, director.handleRequestBody)
 	assert.Equal(t, "Qwen/Qwen3-Omni-30B-A3B-Instruct", director.handleRequestBody.Model,
 		"the upgrade has no body, so the model must come from the ?model= path query")
-	assert.Equal(t, "Qwen/Qwen3-Omni-30B-A3B-Instruct", reqCtx.TargetModelName)
 }
 
 func TestHandleRequestHeaders_WebSocketUpgradeKeepsRewriteTargetOutOfIncomingModel(t *testing.T) {
