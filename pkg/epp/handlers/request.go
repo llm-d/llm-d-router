@@ -63,25 +63,19 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		return err
 	}
 
-	// Envoy sends the body of a WebSocket upgrade, and then the connection's
-	// frames, with no EndOfStream, so the body-end scheduling trigger never
-	// arrives. Route a GET upgrade now and close the ext_proc stream. The
-	// check runs before the EndOfStream fallback below so an upgrade that
-	// arrives with EndOfStream set still schedules instead of degrading to
-	// the random-endpoint fallback.
+	// Envoy sends a WebSocket upgrade's headers with no EndOfStream, so the
+	// body-end scheduling trigger never arrives: route the upgrade here and
+	// close the ext_proc stream. The check precedes the EndOfStream fallback
+	// so an upgrade marked EoS still schedules.
 	if isWebSocketUpgrade(req) {
 		// RFC 6455 section 4.1 requires GET. Other methods would carry a body
 		// past admission control.
 		if envoy.ExtractHeaderValue(req, ":method") != http.MethodGet {
 			return errcommon.Error{Code: errcommon.BadRequest, Msg: "WebSocket upgrade requires the GET method"}
 		}
-		// The session stays on one pod for its lifetime, so the upgrade is the
-		// only routing decision this connection gets: run it through the same
-		// scheduling pipeline (admission, filters, scorers, picker) as any
-		// other request instead of a random pick. The upgrade carries no body,
-		// so body-derived signals (prefix-cache affinity) contribute nothing;
-		// header- and metrics-derived signals (session affinity, load aware,
-		// queue depth, KV utilization) decide.
+		// The session stays on one pod for its lifetime, so the upgrade is its
+		// only routing decision: schedule it like any other request. With no
+		// body, only header- and metrics-derived signals apply.
 		collectClientHeaders(reqCtx, req)
 		body := &fwkrequest.InferenceRequestBody{Model: websocketUpgradeModel(reqCtx)}
 		var directorErr error
@@ -89,23 +83,16 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		if directorErr != nil {
 			return directorErr
 		}
-		// Envoy owns the protocol upgrade and forwards the client's original
-		// connection and upgrade headers itself. Keep those hop-by-hop
-		// headers out of the mutation entirely -- neither set nor removed:
-		// echoing them would duplicate Envoy's upgrade handling, and removing
-		// them would strip the upgrade from the upstream request and fail the
-		// handshake at the pod.
+		// Envoy owns the upgrade and forwards the client's hop-by-hop
+		// connection/upgrade headers itself. Keep them out of the mutation in
+		// both directions: setting them duplicates Envoy's handling, removing
+		// them would strip the upgrade from the upstream request.
 		reqCtx.Request.dropClientHeader("connection")
 		reqCtx.Request.dropClientHeader("upgrade")
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
-		// The upgrade is a routed request like any other, so it counts in the
-		// request counter, keeping the client-facing and target model labels
-		// like the body path. Its body size is zero by construction, so the
-		// size histogram stays out. In-flight metrics and eviction tracking
-		// are bounded by the ext_proc stream: the requestEvictor registers
-		// the upgrade at PreRequest and the Process defer deregisters it
-		// right after the header response is sent, long before the session
-		// ends.
+		// Count the upgrade in the request counter, like the body path; the
+		// zero body size stays out of the size histogram, and eviction
+		// tracking ends with the ext_proc stream, not the session.
 		fairnessID, _ := extractFairnessAndPriority(reqCtx)
 		metrics.RecordRequestCounter(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, reqCtx.Priority)
 		reqCtx.requestState = requestResponseProcessingSkipped
@@ -231,19 +218,10 @@ func collectClientHeaders(reqCtx *RequestContext, req *extProcPb.ProcessingReque
 	reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
 }
 
-// websocketUpgradeModel resolves the model a WebSocket upgrade targets and
-// records it on the request context. An upgrade carries no body, so the model
-// comes from the rewrite header (already resolved by collectClientHeaders) or
-// the ?model= query parameter of the request path. An empty result schedules
-// the upgrade against the pool's default objective.
-// websocketUpgradeModel resolves the client-facing model a WebSocket upgrade
-// targets and records it on the request context. An upgrade carries no body,
-// so the client-facing model comes from the ?model= query parameter of the
-// request path -- never from the rewrite header, which collectClientHeaders
-// already recorded in TargetModelName as the target: feeding the target back
-// as the incoming model would collapse the request counter's model labels,
-// unlike the body path, which keeps both. An empty result schedules the
-// upgrade against the pool's default objective.
+// websocketUpgradeModel returns the client-facing model from the ?model=
+// path query. The rewrite header stays in TargetModelName as the target, so
+// the request counter keeps both labels like the body path. An empty result
+// schedules the upgrade against the pool's default objective.
 func websocketUpgradeModel(reqCtx *RequestContext) string {
 	rawPath := reqCtx.Request.Headers[":path"]
 	if rawPath == "" {

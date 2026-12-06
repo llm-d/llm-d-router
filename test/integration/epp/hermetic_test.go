@@ -317,11 +317,9 @@ dataLayer:
 					wantResponses: nil,
 				},
 				{
-					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
-					// The upgrade is scheduled through the Director, so the client's
-					// headers are collected and echoed by the header mutation, like
-					// any other request; the hop-by-hop connection/upgrade headers
-					// stay out of the mutation (Envoy owns the upgrade).
+					// No EndOfStream: the upgraded stream stays open with no body.
+					// Client headers are echoed like any routed request; the
+					// hop-by-hop headers stay out of the mutation.
 					name: "protocol: websocket upgrade routed at header time",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
@@ -341,9 +339,8 @@ dataLayer:
 				},
 
 				{
-					// Same upgrade through the real Director with no candidate
-					// pods: the rejection must carry the no-endpoints
-					// dropped-reason, like the body path's rejection.
+					// The rejection must carry the no-endpoints dropped-reason,
+					// like the body path's.
 					name: "protocol: websocket upgrade with no backend pods",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
