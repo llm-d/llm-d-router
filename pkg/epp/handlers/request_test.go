@@ -1634,11 +1634,11 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 	defer cancel()
 	stream := &blockingReplayProcessServer{replayProcessServer{ctx: ctx, reqs: []*extProcPb.ProcessingRequest{
 		{Request: headersFrame(map[string]string{
-			":method":              http.MethodGet,
-			":path":                "/v1/realtime",
-			"connection":           "Upgrade",
-			"upgrade":              "websocket",
-			"sec-websocket-key":    "dGhlIHNhbXBsZSBub25jZQ==",
+			":method":               http.MethodGet,
+			":path":                 "/v1/realtime",
+			"connection":            "Upgrade",
+			"upgrade":               "websocket",
+			"sec-websocket-key":     "dGhlIHNhbXBsZSBub25jZQ==",
 			"sec-websocket-version": "13",
 		})},
 		// A WebSocket frame the EPP must never receive.
@@ -1667,8 +1667,9 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 	// hop-by-hop headers, or the pod would not see a WebSocket upgrade.
 	assert.NotContains(t, setHeaders, "connection")
 	assert.NotContains(t, setHeaders, "upgrade")
-	removeHeaders := []string{}
-	for _, key := range stream.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders() {
+	mutationHeaders := stream.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders()
+	removeHeaders := make([]string, 0, len(mutationHeaders))
+	for _, key := range mutationHeaders {
 		removeHeaders = append(removeHeaders, strings.ToLower(key))
 	}
 	assert.NotContains(t, removeHeaders, "connection")
