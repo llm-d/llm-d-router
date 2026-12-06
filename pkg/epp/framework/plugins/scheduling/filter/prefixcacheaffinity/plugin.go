@@ -83,7 +83,7 @@ const (
 
 // minCompletionsPerSecond is the lowest completion rate assumed for an endpoint
 // with queued requests, so that an endpoint that finished nothing in the
-// inflight-load-producer's window still gets a finite queue wait.
+// completion-rate-producer's window still gets a finite queue wait.
 const minCompletionsPerSecond = 1.0 / 30
 
 type Config struct {
@@ -131,6 +131,7 @@ type Config struct {
 	PrefixMatchInfoProducerName       string `json:"prefixMatchInfoProducerName,omitempty"`
 	LatencyPredictionInfoProducerName string `json:"latencyPredictionInfoProducerName,omitempty"`
 	InFlightLoadProducerName          string `json:"inFlightLoadProducerName,omitempty"`
+	CompletionRateProducerName        string `json:"completionRateProducerName,omitempty"`
 
 	// P2PSourceProducerName names the p2p-source-producer whose decision for
 	// each request is paired with this filter's outcome in
@@ -160,6 +161,7 @@ type Plugin struct {
 	outcomeDataKey               fwkplugin.DataKey
 	p2pDecisionDataKey           fwkplugin.DataKey
 	uncachedRequestDataKey       fwkplugin.DataKey
+	completionRateDataKey        fwkplugin.DataKey
 }
 
 // pairedPlugin is the filter with p2pSourceProducerName set. Only it implements
@@ -195,6 +197,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		completionRateDataKey:        attrconcurrency.CompletionRateDataKey.WithNonEmptyProducerName(config.CompletionRateProducerName),
 	}
 	if p.pairsP2P() {
 		return &pairedPlugin{Plugin: p}, nil
@@ -246,6 +249,12 @@ func (c *Config) usesLatencyPredictor() bool {
 
 func (c *Config) usesFullEstimate() bool {
 	return c.TTFTEstimate == TTFTEstimateFull
+}
+
+// usesQueueWait reports whether the full estimate adds a queue wait, which needs
+// the endpoint's completion rate.
+func (c *Config) usesQueueWait() bool {
+	return c.usesFullEstimate() && (c.MaxNumSeqs > 0 || c.QueueWaitKVCacheThreshold > 0)
 }
 
 func (p *Plugin) TypedName() fwkplugin.TypedName {
@@ -364,6 +373,9 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 			required[p.inFlightLoadDataKey] = attrconcurrency.InFlightLoad{}
 			if p.config.usesFullEstimate() {
 				required[p.uncachedRequestDataKey] = attrconcurrency.UncachedRequestTokens{}
+				if p.config.usesQueueWait() {
+					required[p.completionRateDataKey] = attrconcurrency.CompletionRate{}
+				}
 				if p.config.QueueWaitKVCacheThreshold > 0 {
 					optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
 				}
@@ -467,17 +479,23 @@ func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 		tokens *= float64(max(load.PendingRequests-queued, 0)) / float64(load.PendingRequests)
 	}
 	ttft := (tokens + float64(uncachedTokens)) / p.config.PeakPrefillThroughput * 1000
-	return ttft + queueWaitMs(load, queued), true
+	return ttft + p.queueWaitMs(ep, queued), true
 }
 
 // queueWaitMs returns the time (ms) for queued requests to be admitted at the
-// endpoint's completion rate. The filter reads CompletionsPerSecond only here.
-func queueWaitMs(load *attrconcurrency.InFlightLoad, queued int64) float64 {
+// endpoint's completion rate. The rate is read only for an endpoint with queued
+// requests; a missing rate is taken as minCompletionsPerSecond.
+func (p *Plugin) queueWaitMs(ep fwksched.Endpoint, queued int64) float64 {
 	if queued <= 0 {
 		return 0
 	}
-	rate := max(load.CompletionsPerSecond, minCompletionsPerSecond)
-	return float64(queued) / rate * 1000
+	var rate float64
+	if raw, ok := ep.Get(p.completionRateDataKey); ok {
+		if cr, ok := raw.(*attrconcurrency.CompletionRate); ok && cr != nil {
+			rate = cr.CompletionsPerSecond
+		}
+	}
+	return float64(queued) / max(rate, minCompletionsPerSecond) * 1000
 }
 
 // queuedRequests returns the number of requests on the endpoint that wait to be

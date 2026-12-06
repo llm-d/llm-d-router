@@ -20,6 +20,7 @@ package concurrency
 import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	completionrateconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/completionrate/constants"
 	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 )
 
@@ -34,6 +35,10 @@ var InFlightLoadDataKey = plugin.NewDataKey("InFlightLoadDataKey", inflightloadc
 // UncachedRequestTokensDataKey carries the projected impact of the current request
 // on a specific endpoint. Populated statically during scheduling.
 var UncachedRequestTokensDataKey = plugin.NewDataKey("UncachedRequestTokensDataKey", inflightloadconstants.InFlightLoadProducerType)
+
+// CompletionRateDataKey carries the per-endpoint rate at which requests the EPP
+// routed to the endpoint finish there.
+var CompletionRateDataKey = plugin.NewDataKey("CompletionRateDataKey", completionrateconstants.CompletionRateProducerType)
 
 // InFlightLoad captures the current real-time load of an endpoint as tracked
 // by the EPP.
@@ -52,12 +57,6 @@ type InFlightLoad struct {
 	// counted in Tokens: until the first chunk, or until end of stream when
 	// estimated output tokens are added.
 	PendingRequests int64
-
-	// CompletionsPerSecond is the rate at which requests sent to this endpoint
-	// finished there, averaged over the producer's completion window.
-	// Provisional: it may move to its own attribute, so new consumers should
-	// not depend on it.
-	CompletionsPerSecond float64
 }
 
 // Clone returns an independent copy of the InFlightLoad. The value-copy
@@ -92,5 +91,20 @@ func (u *UncachedRequestTokens) Clone() fwkdl.Cloneable {
 		return nil
 	}
 	cp := *u
+	return &cp
+}
+
+// CompletionRate is the rate at which requests routed to an endpoint finish there.
+type CompletionRate struct {
+	// CompletionsPerSecond is averaged over the producer's completion window.
+	CompletionsPerSecond float64
+}
+
+// Clone returns an independent copy of the CompletionRate.
+func (c *CompletionRate) Clone() fwkdl.Cloneable {
+	if c == nil {
+		return nil
+	}
+	cp := *c
 	return &cp
 }
