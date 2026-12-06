@@ -1535,9 +1535,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 				name:           "agent-lineage-band",
 				attributeKey:   agentlineage.DerivedRootKey,
 				attributeValue: "root-abc",
-				extraProduces:  []fwkplugin.DataKey{agentlineage.ResolvedBandKey},
+				extraProduces:  []fwkplugin.DataKey{fwkrh.ResolvedBandKey},
 				modifyFn: func(req *fwksched.InferenceRequest) {
-					req.PutAttribute(agentlineage.ResolvedBandKey, 5)
+					req.PutAttribute(fwkrh.ResolvedBandKey, 5)
 				},
 			},
 			wantFairnessID:     "root-abc",
@@ -1578,9 +1578,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 				name:           "agent-lineage-band",
 				attributeKey:   agentlineage.DerivedRootKey,
 				attributeValue: "root-abc",
-				extraProduces:  []fwkplugin.DataKey{agentlineage.ResolvedBandKey},
+				extraProduces:  []fwkplugin.DataKey{fwkrh.ResolvedBandKey},
 				modifyFn: func(req *fwksched.InferenceRequest) {
-					req.PutAttribute(agentlineage.ResolvedBandKey, 5)
+					req.PutAttribute(fwkrh.ResolvedBandKey, 5)
 				},
 			},
 			wantMutatedBody: map[string]any{
