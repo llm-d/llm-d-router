@@ -20,8 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
@@ -31,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	"github.com/llm-d/llm-d-router/cmd/epp/runner"
 	"github.com/llm-d/llm-d-router/internal/runnable"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -38,6 +41,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
 	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
 	fwkk8s "github.com/llm-d/llm-d-router/test/framework/k8s"
+	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 )
 
 func readyPeerPod(name, ns, ip string) *corev1.Pod {
@@ -136,4 +140,59 @@ func TestIntegrationPeerPlugin(t *testing.T) {
 		peers := store.Peers()
 		return len(peers) == 1 && peers[0].Address == peer1IP
 	}, eventWaitTimeout, eventPollInterval, "expected epp-2 to be removed")
+}
+
+func TestFlowControlP2PPeerDiscovery(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ns := "epp-flow-" + uuid.NewString()[:8]
+	t.Setenv("NAMESPACE", ns)
+	c := eppharness.K8sClient()
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
+	require.NoError(t, c.Create(ctx, namespace))
+	t.Cleanup(func() { _ = c.Delete(context.Background(), namespace) })
+	peer, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer peer.Close()
+	port, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+	cfg := fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates: [flowControl]
+plugins:
+- type: random-picker
+- type: p2p-syncer
+  parameters: {port: "%d"}
+- type: k8s-peer-discovery
+  parameters: {namespace: %s, selector: app=epp-peer-test, port: "%d"}
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: random-picker
+dataLayer:
+  discovery:
+    peers: {pluginRef: k8s-peer-discovery}
+flowControl:
+  crossReplica: {syncerPluginRef: p2p-syncer}
+`, port, ns, peer.Addr().(*net.TCPAddr).Port)
+	opts := eppharness.DefaultEppServerOptions(t, ns, cfg)
+	lis, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer lis.Close()
+	_, mgr, _, err := runner.NewTestRunnerSetup(ctx, eppharness.Config(), opts, nil, lis)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	defer func() {
+		cancel()
+		require.NoError(t, <-done)
+	}()
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+	require.NoError(t, err, "flow-control syncer must listen")
+	require.NoError(t, conn.Close())
+	createPodWithStatus(ctx, t, c, readyPeerPod("other", ns, "127.0.0.1"))
+	require.NoError(t, peer.(*net.TCPListener).SetDeadline(time.Now().Add(eventWaitTimeout)))
+	conn, err = peer.Accept()
+	require.NoError(t, err, "flow-control syncer must connect to the discovered pod")
+	require.NoError(t, conn.Close())
 }

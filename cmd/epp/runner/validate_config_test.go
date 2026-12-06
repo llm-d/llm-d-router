@@ -92,6 +92,20 @@ func TestValidateConfig(t *testing.T) {
 		wantErr        string
 	}{
 		{
+			name: "flow control P2P requires peer discovery",
+			configText: editBase(t, "\nplugins:\n", "\nplugins:\n- type: p2p-syncer\n  parameters: {port: \"9002\"}\n") +
+				"featureGates: [flowControl]\nflowControl:\n  crossReplica: {syncerPluginRef: p2p-syncer}\n",
+			poolName: "epp",
+			wantErr:  "dataLayer.discovery.peers is not configured",
+		},
+		{
+			name: "file discovery cannot watch Kubernetes peer pods",
+			configText: strings.Replace(fileDiscoveryConfig, "- name: file-disc", "- type: k8s-peer-discovery\n  parameters: {selector: app=epp, port: \"9002\", namespace: peer-ns}\n- name: file-disc", 1) +
+				"    peers: {pluginRef: k8s-peer-discovery}\n",
+			poolNamespace: "peer-ns",
+			wantErr:       "requires a Kubernetes manager",
+		},
+		{
 			name:       "valid config",
 			configText: validateConfigBase,
 			poolName:   "epp",

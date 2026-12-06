@@ -156,7 +156,7 @@ pod that can reach `port`: it can hold every connection, take the place of peer
 replicas, and send values for this EPP's endpoints. Network isolation is the
 only control.
 
-The plugin binds `port` when it is created, so a port in use fails EPP startup.
+The plugin binds `port` when cross-replica synchronization starts, so a port in use fails EPP startup.
 Peers that are not reachable yet do not prevent startup: their links connect
 when the peer listens. Before the first message from a peer an EPP counts local
 state only for it.
