@@ -804,6 +804,27 @@ which startup accepts because the dependency is optional.
 `self` and `below-floor` occur whether or not the selected endpoint is in the filter's sticky set,
 so `p2p_outcome` does not show whether a `load_override` moved the request off it.
 
+### Prefix-cache affinity filter TTFT accuracy
+
+A `prefix-cache-affinity-filter` with `recordTTFTAccuracy: true` emits these histograms, labelled
+by the filter instance. A request records one observation in each at its first response chunk,
+when the load gate computed TTFTs for it and the endpoint that served it is one of them.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_prefix_cache_affinity_filter_estimated_ttft_seconds` | Histogram | `plugin_name`, `plugin_type`, `target_model_name` | TTFT the load gate estimated for the endpoint that served the request. |
+| `llm_d_epp_prefix_cache_affinity_filter_actual_ttft_seconds` | Histogram | `plugin_name`, `plugin_type`, `target_model_name` | Time from that estimate to the first response chunk. |
+
+The load gate computes TTFTs only when the request has both sticky and non-sticky candidates,
+`maxTTFTPenaltyMs` is above 0, and the exploration skip did not apply. Requests on the other paths
+are not recorded. A response that ends at its first chunk with a termination cause other than
+`natural`, including a `not-observed` route, is not recorded.
+
+In a disaggregated request the response comes from the decode endpoint, so the decode endpoint's
+estimate is the one recorded; an instance that runs only in the prefill profile stores estimates but
+records nothing. The actual TTFT then includes the prefill on the prefill endpoint and the
+KV-cache transfer.
+
 ### Token producer render
 
 These metrics belong to the `token-producer` when it uses the vLLM render backend. The metric
