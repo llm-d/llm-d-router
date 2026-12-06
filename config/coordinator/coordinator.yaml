@@ -153,6 +153,12 @@ pipeline:
   #   kv-offloading     - vLLM OffloadingConnector P2P tier
   kv_connector: kv-shared-storage
 
+  # kv_connector_params configures kv_connector; only kv-sglang takes any, and
+  # a non-empty map with another connector fails startup. It is a pipeline
+  # setting only (one port per pipeline); steps cannot set it.
+  # kv_connector_params:
+  #   bootstrap_port: 8998   # kv-sglang, 1-65535; unset reads SGLANG_BOOTSTRAP_PORT, then 8998
+
   # ec_connector picks the protocol used to ship encoded multimodal embedding
   # tensors from encoder pods to prefill pods.
   #   ec-nixl           - NIXL P2P RDMA

@@ -30,6 +30,10 @@ import (
 const (
 	ParamKVConnector = "kv_connector"
 	ParamECConnector = "ec_connector"
+	// ParamKVConnectorParams carries pipeline.kv_connector_params from the
+	// pipeline builder to the steps that build the pipeline's KV connector. It
+	// is not a user-facing step parameter; the builder rejects it in step params.
+	ParamKVConnectorParams = "kv_connector_params"
 	// ParamForceStream opts the decode and conditional-decode steps into
 	// force-streaming: a non-streaming client request is sent upstream with
 	// stream enabled, and the streamed response is reassembled into one
@@ -72,7 +76,8 @@ func buildKVConnector(params map[string]any) (kv.Connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	return kv.Build(name)
+	connectorParams, _ := params[ParamKVConnectorParams].(map[string]any)
+	return kv.Build(name, connectorParams)
 }
 
 func buildECConnector(params map[string]any) (ec.Connector, error) {
