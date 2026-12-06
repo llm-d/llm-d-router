@@ -647,7 +647,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		p.pluginState.Delete(request.RequestID)
 		return nil
 	}
-	promptIndexed := p.trackContinuation(ctx, request, decode, state.BlockSize)
+	promptIndexed := p.trackContinuation(ctx, request, primaryProfileResult.TargetEndpoints, decode, state.BlockSize)
 
 	record := &indexUpdateRecord{
 		servers:         servers,
