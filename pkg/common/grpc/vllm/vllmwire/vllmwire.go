@@ -97,6 +97,22 @@ var (
 	finishKVTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params")
 	finishECTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "ec_transfer_params")
 	finishNumCachedTokens  = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_cached_tokens")
+
+	// clientTransferParamFields lists every KVCacheParameters field that names
+	// a remote worker or KV/EC transfer coordinate.
+	clientTransferParamFields = []protowire.Number{
+		kvTransferParams,
+		ecTransferParams,
+		kvTransferParamsJSON,
+		ecTransferParamsJSON,
+	}
+)
+
+const (
+	// JSON alternatives on KVCacheParameters (fields 5 and 6 in vLLM) that
+	// carry transfer parameters alongside the Struct fields above.
+	kvTransferParamsJSON protowire.Number = 5
+	ecTransferParamsJSON protowire.Number = 6
 )
 
 // inlineSpans is the number of byte spans a Request stores without a heap
@@ -550,6 +566,11 @@ func (r *Request) scanKV(body []byte) error {
 				return err
 			}
 			hasTransfer = true
+		case kvTransferParamsJSON, ecTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			hasTransfer = true
 		}
 		return nil
 	})
@@ -571,7 +592,7 @@ func (r *Request) scanKV(body []byte) error {
 	r.hadClientTransfer = true
 	r.copyKVBody(len(body))
 	err = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
-		if num == kvTransferParams || num == ecTransferParams {
+		if slices.Contains(clientTransferParamFields, num) {
 			return nil
 		}
 		r.hasKV = true

@@ -53,6 +53,10 @@ type passthroughHandler struct {
 	transport           http.RoundTripper
 	maxRequestBodySize  int64
 	markUnsanitizedBody bool
+	// grpcMethods names the gRPC methods that the passthrough forwards. A
+	// model server serves admin RPCs on its generation port, so every other
+	// gRPC method is answered with PERMISSION_DENIED.
+	grpcMethods reqcommon.GRPCMethodAllowlist
 }
 
 // newPassthroughHandler resolves and validates the gateway target once, at
@@ -60,7 +64,7 @@ type passthroughHandler struct {
 // than the first passthrough request. maxRequestBodySize is the same MB
 // bound New() applies to /v1/chat/completions et al; the passthrough enforces
 // it via http.MaxBytesReader so unregistered paths cannot bypass the cap.
-func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, markUnsanitizedBody bool) (*passthroughHandler, error) {
+func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, markUnsanitizedBody bool, grpcMethods reqcommon.GRPCMethodAllowlist) (*passthroughHandler, error) {
 	if gwClient == nil {
 		return nil, errors.New("server: gateway client is required")
 	}
@@ -76,6 +80,7 @@ func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, m
 		transport:           gwClient.Transport(),
 		maxRequestBodySize:  maxRequestBodySize,
 		markUnsanitizedBody: markUnsanitizedBody,
+		grpcMethods:         grpcMethods,
 	}, nil
 }
 
@@ -94,6 +99,12 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
+
+	if isGRPCRequest(r.Header) && !h.grpcMethods.Allows(r.URL.Path) {
+		logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
+		grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
@@ -168,7 +179,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		Transport:     transport,
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
-			isGRPC := grpcframe.IsContentType(req.Header.Get(reqcommon.HeaderContentType))
+			isGRPC := isGRPCRequest(req.Header)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
@@ -204,6 +215,12 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			}
 		},
 	}
+}
+
+// isGRPCRequest checks every Content-Type header value because Go stores
+// duplicate header lines separately and ReverseProxy forwards all of them.
+func isGRPCRequest(h http.Header) bool {
+	return slices.ContainsFunc(h.Values(reqcommon.HeaderContentType), grpcframe.IsContentType)
 }
 
 // Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.

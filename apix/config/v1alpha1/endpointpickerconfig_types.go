@@ -402,6 +402,12 @@ type RequestHandlerConfig struct {
 	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
 	// Valid values are "strip" (default), "reject", and "trustCaller".
 	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
+
+	// +optional
+	// GRPCAllowedMethods names gRPC methods that a client may call in addition
+	// to the methods that a parser claims and the health checks. Each entry is
+	// a full method name, for example "/vllm.Control/GetModelInfo".
+	GRPCAllowedMethods []string `json:"grpcAllowedMethods,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -430,6 +436,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.BodyFieldsSanitizationPolicy != "" {
 		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
+	}
+	if len(rhc.GRPCAllowedMethods) > 0 {
+		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
