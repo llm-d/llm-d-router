@@ -31,14 +31,14 @@
   <!-- Node 2a: Go Coordinator -->
   <rect x="258" y="48" width="176" height="76" rx="7" ry="7" fill="#e7f3ff" stroke="#0969da" stroke-width="1.5"/>
   <text x="346" y="72" text-anchor="middle" class="title">Coordinator</text>
-  <text x="346" y="92" text-anchor="middle" class="sub">Routing &amp; Pipeline</text>
+  <text x="346" y="92" text-anchor="middle" class="sub">Ingress &amp; Callback</text>
   <text x="346" y="108" text-anchor="middle" class="sub">Disaggregated P/D State</text>
 
-  <!-- Node 2b: Engine Render Sidecar -->
+  <!-- Node 2b: Engine Frontend Sidecar -->
   <rect x="258" y="182" width="176" height="72" rx="7" ry="7" fill="#f3f0ff" stroke="#6e40c9" stroke-width="1.5"/>
-  <text x="346" y="205" text-anchor="middle" class="title">Render Sidecar</text>
-  <text x="346" y="224" text-anchor="middle" class="sub">vllm-rs render</text>
-  <text x="346" y="240" text-anchor="middle" class="sub">or sglang-render</text>
+  <text x="346" y="205" text-anchor="middle" class="title">Frontend Sidecar</text>
+  <text x="346" y="224" text-anchor="middle" class="sub">vllm-rs (GrpcLlm)</text>
+  <text x="346" y="240" text-anchor="middle" class="sub">or sgl-router</text>
 
   <!-- Node 3: Proxy + EPP -->
   <rect x="572" y="48" width="166" height="76" rx="7" ry="7" fill="#fff8e6" stroke="#bf8700" stroke-width="1.5"/>
@@ -57,10 +57,10 @@
   <text x="195" y="76" text-anchor="middle" class="edge-top">HTTP / gRPC</text>
   <text x="195" y="104" text-anchor="middle" class="edge-sub">SSE / Tokens</text>
 
-  <!-- Edge 2: Coordinator <-> Render Sidecar (UDS) -->
+  <!-- Edge 2: Coordinator <-> Frontend Sidecar (Loopback) -->
   <line x1="346" y1="127" x2="346" y2="179" stroke="#32383f" stroke-width="1.7" marker-start="url(#arrow-start)" marker-end="url(#arrow-end)"/>
-  <text x="356" y="150" text-anchor="start" class="edge-top">UDS gRPC</text>
-  <text x="356" y="165" text-anchor="start" class="edge-sub">render.sock</text>
+  <text x="356" y="150" text-anchor="start" class="edge-top">Loopback TCP</text>
+  <text x="356" y="165" text-anchor="start" class="edge-sub">127.0.0.1</text>
 
   <!-- Edge 3: Coordinator -> Proxy + EPP -->
   <line x1="436" y1="86" x2="569" y2="86" stroke="#32383f" stroke-width="1.7" marker-end="url(#arrow-end)"/>
