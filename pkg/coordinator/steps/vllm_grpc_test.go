@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -902,7 +903,7 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 		{
 			name: "decode unary client fails with no worker frame and OK status", step: "decode",
 			req:      textReq,
-			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantCode: codes.Unavailable,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantCode: codes.Internal,
 		},
 		{
 			name: "decode HTTP generate stream false fails with no worker frame and OK status", step: "decode", http: true,
@@ -924,7 +925,7 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 		{
 			name: "decode unary client fails when a worker frame does not parse", step: "decode",
 			req: textReq, frames: []*vllmpb.GenerateResponse{threeFrames[0], badFrame},
-			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantCode: codes.Unavailable,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantCode: codes.Internal,
 		},
 		{
 			name: "decode HTTP generate stream false fails when a worker frame does not parse", step: "decode", http: true,
@@ -1075,6 +1076,115 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 				require.Zero(t, rec.Body.Len(), "step must not write to the client")
 			default:
 				require.Empty(t, grpctest.ReadFrames(t, rec.Body), "client must get no message")
+			}
+		})
+	}
+}
+
+// A merged stream that is malformed (a frame that does not parse, or no frame
+// with OK status) is an upstream fault, not a transport one: the client gets
+// INTERNAL and conditional-decode counts an error probe. A mid-stream reset
+// stays a transport error.
+func TestUnaryTokenClientGetsInternalWhenMergedStreamIsMalformed(t *testing.T) {
+	// A truncated tag makes the frame fail to parse.
+	badFrame := proto.Clone(grpctest.DefaultVLLMResponse()).(*vllmpb.GenerateResponse)
+	badFrame.ProtoReflect().SetUnknown([]byte{0xff, 0xff})
+	abortAfterOneFrame := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		w.WriteHeader(http.StatusOK)
+		b, err := grpcframe.MarshalProto(grpctest.DefaultVLLMResponse())
+		if err != nil {
+			panic(err)
+		}
+		_, _ = w.Write(b)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	textReq := &vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}}}
+
+	tests := []struct {
+		name    string
+		http    bool
+		frames  []*vllmpb.GenerateResponse
+		handler http.HandlerFunc
+		// wantProbe is the conditional-decode probe result counted once.
+		wantProbe string
+		// wantCode is the grpc-status a gRPC client sees.
+		wantCode codes.Code
+	}{
+		{
+			name:      "gRPC client gets INTERNAL when a worker frame does not parse",
+			frames:    []*vllmpb.GenerateResponse{grpctest.DefaultVLLMResponse(), badFrame},
+			wantProbe: coordmetrics.ProbeResultError, wantCode: codes.Internal,
+		},
+		{
+			name:      "gRPC client gets INTERNAL when the worker sends no frame and OK status",
+			wantProbe: coordmetrics.ProbeResultError, wantCode: codes.Internal,
+		},
+		{
+			name: "HTTP generate stream false counts an error probe when a worker frame does not parse", http: true,
+			frames:    []*vllmpb.GenerateResponse{grpctest.DefaultVLLMResponse(), badFrame},
+			wantProbe: coordmetrics.ProbeResultError,
+		},
+		{
+			name: "HTTP generate stream false counts an error probe when the worker sends no frame and OK status", http: true,
+			wantProbe: coordmetrics.ProbeResultError,
+		},
+		{
+			name:      "gRPC client still gets UNAVAILABLE when the worker stream resets after a frame",
+			handler:   abortAfterOneFrame,
+			wantProbe: coordmetrics.ProbeResultTransportError, wantCode: codes.Unavailable,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			up := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+				Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) { return tc.frames, nil },
+			})
+			upURL := up.URL()
+			if tc.handler != nil {
+				upURL = grpctest.NewH2CServer(t, tc.handler).URL
+			}
+			reg := prometheus.NewRegistry()
+			require.NoError(t, coordmetrics.Register(reg))
+			coordmetrics.Reset()
+			s, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: upURL}), nil)
+			require.NoError(t, err)
+			require.NoError(t, EnableForceStream([]pipeline.Step{s}, "1GiB", "128MiB"))
+
+			rec := httptest.NewRecorder()
+			vllmReq := &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, textReq)}
+			if tc.http {
+				vllmReq.HTTP = &pipeline.HTTPGenerateReply{OutputMode: pipeline.GenerateOutputModeText}
+			}
+			execErr := s.Execute(ctx, &pipeline.RequestContext{
+				RequestID: "req-malformed", Model: "llama", KVTransferParams: map[string]any{},
+				ResponseWriter: rec, GRPC: vllmReq,
+			})
+
+			require.Error(t, execErr, "the step must fail, not defer")
+			require.NotErrorIs(t, execErr, pipeline.ErrPipelineDone)
+			if tc.http {
+				// The HTTP handler writes the error, so the step must leave the
+				// response untouched.
+				var written *pipeline.ResponseWrittenError
+				require.False(t, errors.As(execErr, &written), "HTTP client must get an unwritten error, got %v", execErr)
+				var upstream *pipeline.UpstreamError
+				require.ErrorAs(t, execErr, &upstream)
+				require.Zero(t, rec.Body.Len(), "HTTP client body")
+				require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus), "HTTP client grpc-status")
+			} else {
+				require.Equal(t, strconv.Itoa(int(tc.wantCode)), rec.Header().Get(grpcframe.HeaderStatus), "client grpc-status")
+			}
+			for _, result := range []string{coordmetrics.ProbeResultTransportError, coordmetrics.ProbeResultError} {
+				want := 0.0
+				if result == tc.wantProbe {
+					want = 1
+				}
+				require.InDelta(t, want, probeCount(t, reg, result), 1e-9, "probe result %q", result)
 			}
 		})
 	}

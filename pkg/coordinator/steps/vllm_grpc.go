@@ -43,12 +43,18 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
+// errMalformedVLLMStream marks a GenerateStream the worker finished without a
+// usable message: an unparsable frame, or no frame and an OK status. Like the
+// same fault on a unary Generate call, it maps to INTERNAL, not a retryable
+// transport error.
+var errMalformedVLLMStream = errors.New("malformed GenerateStream response")
+
 // mergeVLLMStreamBody drains a GenerateStream response and replaces its body
 // with the single frame a unary Generate would return, so the unary relay and
 // HTTP paths read it unchanged. A non-OK final grpc-status drops the frame,
 // as a failed unary call carries none. A read error, an unparsable frame or an
 // OK stream with no frame is returned by the replacement body's Read, as is a
-// stream whose frame payloads sum past limit bytes. The read error is also
+// stream whose frame payloads sum past limit bytes. The same error is also
 // returned.
 func mergeVLLMStreamBody(resp *http.Response, limit int64) error {
 	var body io.Reader
@@ -60,7 +66,8 @@ func mergeVLLMStreamBody(resp *http.Response, limit int64) error {
 	case finalGRPCStatusIsError(resp):
 		body = bytes.NewReader(nil)
 	case frame == nil:
-		body = errReader{errors.New("upstream GenerateStream returned no message")}
+		err = fmt.Errorf("%w: upstream GenerateStream returned no message", errMalformedVLLMStream)
+		body = errReader{err}
 	default:
 		body = bytes.NewReader(frame)
 	}
@@ -72,11 +79,18 @@ func mergeVLLMStreamBody(resp *http.Response, limit int64) error {
 }
 
 // mergeVLLMStreamWithinReservation merges resp like mergeVLLMStreamBody, with
-// the reservation as the ceiling, and records error_ceiling on an overrun.
-func mergeVLLMStreamWithinReservation(reqCtx *pipeline.RequestContext, step string, resp *http.Response, reserved int64) {
-	if err := mergeVLLMStreamBody(resp, min(reserved, maxGRPCFrameBytes)); errors.Is(err, grpcframe.ErrTooLarge) {
+// the reservation as the ceiling, and records error_ceiling on an overrun. A
+// malformed stream is returned as an INTERNAL step error, already written to a
+// gRPC client; any other merge error is left to the body's Read.
+func mergeVLLMStreamWithinReservation(reqCtx *pipeline.RequestContext, step string, resp *http.Response, reserved int64) error {
+	err := mergeVLLMStreamBody(resp, min(reserved, maxGRPCFrameBytes))
+	switch {
+	case errors.Is(err, grpcframe.ErrTooLarge):
 		coordmetrics.IncForceStreamTotal(reqCtx.Model, step, coordmetrics.ForceStreamResultErrorCeiling)
+	case errors.Is(err, errMalformedVLLMStream):
+		return internalUpstreamError(step, reqCtx, fmt.Errorf("%s: %w: %w", step, &pipeline.UpstreamError{Step: step}, err))
 	}
+	return nil
 }
 
 // reserveVLLMMerge reserves the bytes a unary client's merged GenerateStream
@@ -139,7 +153,7 @@ func readMergedVLLMStream(r io.Reader, limit int64) ([]byte, error) {
 		}
 		msg.Reset()
 		if err := proto.Unmarshal(frame[grpcframe.HeaderLen:], &msg); err != nil {
-			return nil, fmt.Errorf("invalid GenerateResponse: %w", err)
+			return nil, fmt.Errorf("%w: invalid GenerateResponse: %w", errMalformedVLLMStream, err)
 		}
 		nFrames++
 		if merged.PromptInfo == nil {
@@ -266,7 +280,10 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 		return upstreamGRPCError(ConditionalDecodeStepName, reqCtx, st)
 	}
 	if reserved > 0 {
-		mergeVLLMStreamWithinReservation(reqCtx, ConditionalDecodeStepName, resp, reserved)
+		if err := mergeVLLMStreamWithinReservation(reqCtx, ConditionalDecodeStepName, resp, reserved); err != nil {
+			coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultError)
+			return err
+		}
 	}
 
 	outcome, err := forwardVLLMDecodeResponse(ctx, logger, ConditionalDecodeStepName, reqCtx, vllmReq, resp, true, s.promptTokenParity)
@@ -475,10 +492,10 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	defer func() { _ = resp.Body.Close() }()
 
 	err = checkGRPCDecodeHeaders(reqCtx, resp)
+	if err == nil && reserved > 0 {
+		err = mergeVLLMStreamWithinReservation(reqCtx, DecodeStepName, resp, reserved)
+	}
 	if err == nil {
-		if reserved > 0 {
-			mergeVLLMStreamWithinReservation(reqCtx, DecodeStepName, resp, reserved)
-		}
 		_, err = forwardVLLMDecodeResponse(ctx, logger, DecodeStepName, reqCtx, vllmReq, resp, false, s.promptTokenParity)
 	}
 	// As on the HTTP path, a decline or fallback is recorded once the worker
