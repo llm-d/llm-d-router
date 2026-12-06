@@ -27,6 +27,7 @@ import (
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
@@ -178,6 +179,14 @@ func TestPluginCreation(t *testing.T) {
 				t.Errorf("Expected namespace %s, got %s", tt.wantNS, attributeKey.Namespace)
 			}
 		})
+	}
+}
+
+// The config loader passes a nil decoder for an entry without parameters.
+func TestFactoryWithoutParameters(t *testing.T) {
+	_, err := RequestAttributeReporterPluginFactory("reporter", nil, plugin.NewEppHandle(t.Context(), nil))
+	if err == nil {
+		t.Fatal("expected an error for missing parameters")
 	}
 }
 
