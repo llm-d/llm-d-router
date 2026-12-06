@@ -150,6 +150,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlRequestEnqueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlStandingTTLEvictionsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsIssuedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlReclaimTarget)
@@ -227,6 +228,7 @@ func Reset() {
 	llmdFlowControlRequestEnqueueDuration.Reset()
 	llmdFlowControlDispatchCycleDuration.Reset()
 	llmdFlowControlRequestsTotal.Reset()
+	llmdFlowControlStandingTTLEvictionsTotal.Reset()
 	llmdFlowControlRevocationsIssuedTotal.Reset()
 	llmdFlowControlRevocationsTotal.Reset()
 	llmdFlowControlReclaimTarget.Reset()
@@ -749,6 +751,11 @@ func RecordFlowControlGlobalCapacityUtilizationBytes(inferencePool string, ratio
 // IncFlowControlRequestsTotal increments the total request counter for a given outcome.
 func IncFlowControlRequestsTotal(outcome, priority, inferencePool string) {
 	llmdFlowControlRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// RecordFlowControlStandingTTLEvictions counts requests evicted at a priority band's standingRequestTTL.
+func RecordFlowControlStandingTTLEvictions(priority, inferencePool string, n int) {
+	llmdFlowControlStandingTTLEvictionsTotal.WithLabelValues(priority, inferencePool).Add(float64(n))
 }
 
 // Terminal revocation outcomes for the flow control revocations counter. Every issued revocation
