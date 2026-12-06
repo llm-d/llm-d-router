@@ -734,3 +734,15 @@ func TestResponseBody_TPOTIgnoresUsageOnTruncatedStream(t *testing.T) {
 	got := endOfStreamTPOT(t, response, 3, received, received.Add(1000*time.Millisecond))
 	assert.InDelta(t, 900.0/2, got, 0.01)
 }
+
+// With a usage block, the decode time is divided over the generated tokens
+// rather than the streamed chunks, which can each carry several tokens.
+func TestResponseBody_TPOTDividesByCompletionTokens(t *testing.T) {
+	received := time.Now().Add(-1000 * time.Millisecond)
+	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+	response.Usage.CompletionTokens = 9
+
+	// 900ms of decode over the 8 tokens after the first; the 3 chunks would give 300ms.
+	got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+	assert.InDelta(t, 900.0/8, got, 0.5)
+}
