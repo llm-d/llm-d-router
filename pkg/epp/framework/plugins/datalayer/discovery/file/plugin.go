@@ -20,6 +20,7 @@ package file
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"k8s.io/apimachinery/pkg/types"
@@ -92,6 +94,13 @@ type FileDiscovery struct {
 	// validateAddress checks an endpoint address. Injected at construction so a
 	// variant can loosen it without load() branching on the plugin type.
 	validateAddress func(string) error
+	// pollInterval is how often the file is re-read while watching, to recover
+	// changes the watch misses, such as the file being moved aside or deleted
+	// and recreated.
+	pollInterval time.Duration
+	// lastHash is the hash of the content last read, so an unchanged file is not
+	// reloaded.
+	lastHash [sha256.Size]byte
 	// mu guards endpoints, which DumpState reads concurrently with load.
 	mu sync.RWMutex
 	// endpoints is the set of endpoint identities applied to the datastore
@@ -134,6 +143,7 @@ func newFileDiscovery(pluginType, name string, parameters *json.Decoder, validat
 		path:            p.Path,
 		watchFile:       p.WatchFile,
 		validateAddress: validateAddress,
+		pollInterval:    defaultPollInterval,
 		endpoints:       make(map[types.NamespacedName]struct{}),
 		ready:           make(chan struct{}),
 	}, nil
@@ -213,11 +223,20 @@ func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotif
 		return fmt.Errorf("file-discovery: failed to watch %s: %w", f.path, err)
 	}
 
+	poll := time.NewTicker(f.pollInterval)
+	defer poll.Stop()
+
 	logger.Info("watching endpoints file for changes")
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-poll.C:
+			// Re-attach in case the watch was lost, then reload if the content changed.
+			_ = watcher.Add(f.path)
+			if err := f.load(notifier); err != nil {
+				logger.Error(err, "failed to reload endpoints file")
+			}
 		case event, ok := <-watcher.Events:
 			if !ok {
 				return nil
@@ -246,6 +265,8 @@ func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotif
 
 const maxEndpointsFileSize = 1 << 20 // 1 MiB
 
+const defaultPollInterval = 10 * time.Second
+
 func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) error {
 	fh, err := os.Open(f.path)
 	if err != nil {
@@ -260,6 +281,11 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) error {
 	if len(data) > maxEndpointsFileSize {
 		return fmt.Errorf("endpoints file %s exceeds 1 MiB limit", f.path)
 	}
+	hash := sha256.Sum256(data)
+	if hash == f.lastHash {
+		return nil
+	}
+	f.lastHash = hash
 
 	jsonData, err := yaml.YAMLToJSON(data)
 	if err != nil {
