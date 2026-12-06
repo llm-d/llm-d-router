@@ -666,3 +666,48 @@ func labelsForFamily(t *testing.T, families []*dto.MetricFamily, name string) ma
 	t.Fatalf("metric family %q not found", name)
 	return nil
 }
+
+// endOfStreamTPOT delivers the end-of-stream response for a streaming request
+// whose first token arrived 100ms after receipt and that has streamed
+// chunksSoFar chunks, counting the first. It returns the TPOT of the training
+// entry the response produces.
+func endOfStreamTPOT(t *testing.T, response *fwkrh.Response, chunksSoFar int, received, lastToken time.Time) float64 {
+	t.Helper()
+	router := createTestRouter()
+	router.config.StreamingMode = true
+	mp := &mockPredictor{}
+	router.latencypredictor = mp
+
+	endpoint := createTestEndpoint("decode-pod", 0.5, 1, 1)
+	request := createTestInferenceRequest("tpot-denominator", 100, 50)
+
+	plCtx := newPredictedLatencyContext(request)
+	plCtx.targetMetadata = endpoint.GetMetadata()
+	plCtx.schedulingResult = createTestSchedulingResult(endpoint.GetMetadata())
+	plCtx.targetModel = request.TargetModel
+	plCtx.incomingModelName = testModelName
+	plCtx.requestReceivedTimestamp = received
+	plCtx.lastTokenTimestamp = lastToken
+	plCtx.ttft = 100
+	plCtx.generatedTokenCount = chunksSoFar
+	plCtx.lastSeenMetrics["default"] = &fwkdl.Metrics{
+		KVCacheUsagePercent: 0.5,
+		WaitingQueueSize:    1,
+		RunningRequestsSize: 1,
+	}
+	router.setPredictedLatencyContextForRequest(request, plCtx)
+
+	queue := newRequestPriorityQueue()
+	queue.Add(request.Headers[reqcommon.RequestIDHeaderKey], 50.0)
+	router.runningRequestLists.Store(endpoint.GetMetadata().ID, queue)
+
+	router.ResponseBody(context.Background(), request, response, endpoint.GetMetadata())
+
+	for _, entry := range mp.capturedTrainingEntries {
+		if entry.ActualTPOT > 0 {
+			return entry.ActualTPOT
+		}
+	}
+	require.Fail(t, "expected a TPOT training entry")
+	return 0
+}
