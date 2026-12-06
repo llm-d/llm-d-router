@@ -189,7 +189,7 @@ func TestScanGenerateRequestAccessors(t *testing.T) {
 	require.Equal(t, PromptTokenIDs, req.Prompt)
 	require.Equal(t, PromptTokenIDs, req.Prompt)
 	require.Nil(t, req.Text())
-	require.Equal(t, 4, req.tokenCount())
+	require.Equal(t, 4, req.TokenCount())
 	ids, err := req.TokenIDs()
 	require.NoError(t, err)
 	require.Equal(t, []uint32{128000, 9906, 1917, 128009}, ids)
@@ -217,6 +217,7 @@ func TestScanGenerateRequestAccessors(t *testing.T) {
 	require.Equal(t, map[string]any{"spoofed_kv": "evil"}, kvMap)
 	require.True(t, req.HasMedia())
 	require.Equal(t, 3, req.media.count)
+	require.True(t, req.HasTruncatePromptTokens())
 
 	// Text prompt: Text aliases the payload, TokenIDs is nil.
 	textReq, err := ScanGenerateRequest(mustMarshal(t, &vllmpb.GenerateRequest{
@@ -226,7 +227,7 @@ func TestScanGenerateRequestAccessors(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, PromptText, textReq.Prompt)
 	require.Equal(t, "hello", string(textReq.Text()))
-	require.Zero(t, textReq.tokenCount())
+	require.Zero(t, textReq.TokenCount())
 	ids, err = textReq.TokenIDs()
 	require.NoError(t, err)
 	require.Nil(t, ids)
@@ -251,6 +252,38 @@ func TestScanGenerateRequestAccessors(t *testing.T) {
 	require.Empty(t, emptyReq.RequestID())
 	require.Empty(t, emptyReq.Model())
 	require.False(t, emptyReq.HasMedia())
+	require.False(t, emptyReq.HasTruncatePromptTokens())
+}
+
+func TestHasTruncatePromptTokens(t *testing.T) {
+	explicitZero := protowire.AppendVarint(protowire.AppendTag(nil, reqTruncate, protowire.VarintType), 0)
+	nonZero := mustMarshal(t, &vllmpb.GenerateRequest{TruncatePromptTokens: 512})
+	badWireType := protowire.AppendBytes(protowire.AppendTag(nil, reqTruncate, protowire.BytesType), []byte("bad"))
+
+	tests := []struct {
+		name    string
+		payload []byte
+		want    bool
+		wantErr bool
+	}{
+		{name: "omitted", payload: mustMarshal(t, &vllmpb.GenerateRequest{}), want: false},
+		{name: "non_zero", payload: nonZero, want: true},
+		{name: "explicit_wire_zero", payload: explicitZero, want: false},
+		{name: "merged_non_zero_overridden_by_zero", payload: concat(nonZero, explicitZero), want: false},
+		{name: "merged_zero_overridden_by_non_zero", payload: concat(explicitZero, nonZero), want: true},
+		{name: "malformed_wire_type", payload: badWireType, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := ScanGenerateRequest(tt.payload)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrMalformed)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, req.HasTruncatePromptTokens())
+		})
+	}
 }
 
 func TestScanGenerateRequestZeroCopyAndZeroAlloc(t *testing.T) {
@@ -351,7 +384,7 @@ func TestScanGenerateRequestMergedMessages(t *testing.T) {
 	req, err := ScanGenerateRequest(merged)
 	require.NoError(t, err)
 	require.Equal(t, "second", req.RequestID())
-	require.Equal(t, 4, req.tokenCount())
+	require.Equal(t, 4, req.TokenCount())
 	ids, err := req.TokenIDs()
 	require.NoError(t, err)
 	require.Equal(t, []uint32{1, 2, 3, 4}, ids)
@@ -394,7 +427,7 @@ func TestScanGenerateRequestMergedMessages(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, PromptText, txtReq.Prompt)
 	require.Equal(t, "first", string(txtReq.Text()))
-	require.Zero(t, txtReq.tokenCount())
+	require.Zero(t, txtReq.TokenCount())
 }
 
 func TestTokenIDsEncodings(t *testing.T) {
@@ -407,7 +440,7 @@ func TestTokenIDsEncodings(t *testing.T) {
 		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: ids}},
 	}))
 	require.NoError(t, err)
-	require.Equal(t, 1000, req.tokenCount())
+	require.Equal(t, 1000, req.TokenCount())
 	got, err := req.TokenIDs()
 	require.NoError(t, err)
 	require.Equal(t, ids, got)
@@ -422,7 +455,7 @@ func TestTokenIDsEncodings(t *testing.T) {
 	payload := protowire.AppendBytes(protowire.AppendTag(nil, reqTokenIDs, protowire.BytesType), unpacked)
 	req, err = ScanGenerateRequest(payload)
 	require.NoError(t, err)
-	require.Equal(t, 5, req.tokenCount())
+	require.Equal(t, 5, req.TokenCount())
 	got, err = req.TokenIDs()
 	require.NoError(t, err)
 	require.Equal(t, []uint32{0, 131, 262, 393, 524}, got)

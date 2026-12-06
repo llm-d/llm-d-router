@@ -57,6 +57,7 @@ var (
 	reqSampling  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "sampling")
 	reqStopping  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "stopping")
 	reqKV        = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "kv")
+	reqTruncate  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "truncate_prompt_tokens")
 	reqPriority  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "priority")
 	reqMedia     = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "media")
 	reqLoraName  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "lora_name")
@@ -165,6 +166,8 @@ type Request struct {
 	tokenIDs       []uint32
 	tokenIDsCached bool
 
+	truncatePromptTokens uint32
+
 	hasNumSequences bool
 	numSequences    uint32
 	hasMaxNewTokens bool
@@ -229,7 +232,7 @@ func (r *Request) TokenIDs() ([]uint32, error) {
 	if r.tokenIDsCached {
 		return r.tokenIDs, nil
 	}
-	ids := make([]uint32, 0, r.tokenCount())
+	ids := make([]uint32, 0, r.TokenCount())
 	var err error
 	if ids, err = appendTokenIDs(ids, r.tokenIDsFirst); err != nil {
 		return nil, err
@@ -258,9 +261,9 @@ func appendTokenIDs(dst []uint32, body []byte) ([]uint32, error) {
 	return dst, walkErr
 }
 
-// tokenCount returns the number of prompt token IDs without decoding them.
+// TokenCount returns the number of prompt token IDs without decoding them.
 // It returns 0 when the prompt is not token_ids.
-func (r *Request) tokenCount() int {
+func (r *Request) TokenCount() int {
 	if r.Prompt != PromptTokenIDs {
 		return 0
 	}
@@ -343,6 +346,10 @@ func totalLen(bufs [][]byte) int {
 
 // HasMedia reports whether the request carries at least one media item.
 func (r *Request) HasMedia() bool { return r.media.count > 0 }
+
+// HasTruncatePromptTokens reports whether GenerateRequest.truncate_prompt_tokens
+// is non-zero (0 means no truncation).
+func (r *Request) HasTruncatePromptTokens() bool { return r.truncatePromptTokens > 0 }
 
 // ScanGenerateRequest validates payload at the top level (plus the stopping,
 // kv, token_ids, media, and media features submessages) and indexes the fields that the
@@ -495,6 +502,12 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 		v, _ := protowire.ConsumeVarint(value)
 		r.hasPriority = true
 		r.priority = int32(uint32(v)) //#nosec G115 -- int32 field, protobuf truncates the same way
+	case reqTruncate:
+		if wt != protowire.VarintType {
+			return ErrMalformed
+		}
+		v, _ := protowire.ConsumeVarint(value)
+		r.truncatePromptTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
 	}
 	return nil
 }

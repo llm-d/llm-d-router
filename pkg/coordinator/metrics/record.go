@@ -194,10 +194,9 @@ func streamLabelValue(stream bool) string {
 }
 
 // IncPromptTokenMismatch increments prompt_token_mismatch_total for one decode
-// or served conditional-decode response whose usage.prompt_tokens (or
-// input_tokens) did not equal the rendered token count. idsForwarded says whether the decode leg carried the
-// rendered IDs, in which case the worker ignored them, or rendered the prompt
-// itself, in which case the renderers disagree.
+// or served conditional-decode response whose prompt token count did not equal
+// the expected count. idsForwarded reports whether the decode leg carried token
+// IDs (rendered IDs on HTTP legs, or client IDs on gRPC legs) or forwarded text.
 func IncPromptTokenMismatch(modelName, apiType string, idsForwarded bool) {
 	promptTokenMismatchTotal.WithLabelValues(boundModel(modelName), apiType, strconv.FormatBool(idsForwarded)).Inc()
 }
