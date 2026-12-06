@@ -12,6 +12,7 @@ Captures the current real-time load of an endpoint as tracked by the EPP.
   - `Requests`: Number of requests currently in-flight.
   - `PendingRequests`: Number of in-flight requests whose tokens are still counted in `Tokens`.
   - `CompletionsPerSecond`: Requests per second that finished on this endpoint, over the last 30 s, or over the last 120 s when the last 30 s hold fewer than 5 completions.
+  - `KVGrowthTokens`: Projected peak of the KV cache tokens the endpoint will need beyond its scraped usage. Zero unless the producer's `kvGrowthProjection` is configured.
 
 ## Producers
 
