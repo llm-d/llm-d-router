@@ -205,6 +205,17 @@ flowControl:
     publishTimeout: 1s
 ```
 
+Each replica also publishes a snapshot of all its bands under one ID, `all`, in the state key
+`flowcontrol-priorityband-snapshot:<namespace>/<name>`: per band, the requests held, the queue
+time and count of the requests dispatched, expired (`EvictedTTL`) or cancelled while queued
+(`EvictedContextCancelled`) in the last 30 s, and when the
+last one was dispatched.
+Every replica then calls `Get` on that ID once per cycle and exports the sum over the replicas,
+including bands only its peers have, as the `llm_d_epp_flow_control_replicas_*` gauges labeled with
+the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster hub scrapes one
+replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
+last values.
+
 The published values do not change dispatch: queues, capacity limits, and fairness stay per replica
 as described above. Publish outcomes and staleness are reported under the state key by the
 [cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).
