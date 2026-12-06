@@ -486,16 +486,19 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 // i, so each engine key's request keys are one contiguous subslice of
 // requestKeys: a run longer than one position arises only when
 // len(requestKeys) equals n, where the subslice is exact, and every shorter
-// run takes one request key. The equal-length geometry stores subslices and
-// allocates nothing. Engine keys within one Add are distinct (per-event
-// block hashes are chained); a repeated engine key would keep only its last
-// run, where the map-based build accumulated all of them. The caller holds
-// mu.
+// run takes one request key. The mappings own their storage: requestKeys is
+// cloned once per call, so a caller reusing its buffer cannot rewrite a
+// stored mapping, and the clone replaces the per-mapping slices the
+// map-based build allocated. Engine keys within one Add are distinct
+// (per-event block hashes are chained); a repeated engine key would keep
+// only its last run, where the map-based build accumulated all of them. The
+// caller holds mu.
 func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) {
 	e, r := len(engineKeys), len(requestKeys)
 	if e == 0 || r == 0 {
 		return
 	}
+	requestKeys = slices.Clone(requestKeys)
 	n := max(e, r)
 	var sizes EngineGeometry
 	if len(geometry) > 0 {
