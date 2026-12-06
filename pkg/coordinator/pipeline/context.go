@@ -283,6 +283,7 @@ type RequestContext struct {
 	// stepRerunsLeft counts the StepRerunError requests that the pipeline
 	// still honors for this request. Pipeline.Execute sets it.
 	stepRerunsLeft int
+	deferred       []func()
 
 	// ResponseWriter is used by decode steps to stream the final response to the client.
 	ResponseWriter http.ResponseWriter
@@ -389,6 +390,24 @@ func (rc *RequestContext) CanRerunStep() bool {
 func (rc *RequestContext) ClosePrefillStream() {
 	if rc != nil && rc.GRPC != nil {
 		rc.GRPC.closeStream()
+	}
+}
+
+// Defer registers a callback to run once pipeline execution finishes (in LIFO
+// order), allowing early pipeline steps such as async-broker to finalize
+// post-response recording after terminal steps complete.
+func (rc *RequestContext) Defer(fn func()) {
+	if fn != nil {
+		rc.deferred = append(rc.deferred, fn)
+	}
+}
+
+// RunDeferred executes and clears all callbacks registered via Defer in LIFO order.
+func (rc *RequestContext) RunDeferred() {
+	fns := rc.deferred
+	rc.deferred = nil
+	for i := len(fns) - 1; i >= 0; i-- {
+		fns[i]()
 	}
 }
 
