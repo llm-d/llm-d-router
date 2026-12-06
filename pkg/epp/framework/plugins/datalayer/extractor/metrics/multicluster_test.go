@@ -509,3 +509,76 @@ func TestReadyEndpoints(t *testing.T) {
 		})
 	}
 }
+
+// TestFlowControlPoolsMergeToWorse: a cluster scraped for two pools (P/D prefill and decode EPPs)
+// reads as the worse pool. Pooled together, decode's 15 s waits would average to about 2.6 s with
+// prefill's many fast ones and show room.
+func TestFlowControlPoolsMergeToWorse(t *testing.T) {
+	s := newFlowScraper(t)
+	start := float64(s.clock.Unix())
+	scrape := func(after time.Duration,
+		prefillSum, prefillN, decodeHeld, decodeSum, decodeN float64) attrmetrics.FlowControlBand {
+		pool := func(name string, held, sum, n float64) (*dto.Metric, *dto.Metric) {
+			// Named by path: both EPPs report an empty inference_pool.
+			path := sourcemetrics.MetricsPathSeriesLabel
+			return &dto.Metric{Label: labeled("0", "inference_pool", "", path, name), Gauge: &dto.Gauge{Value: ptr.To(held)}},
+				&dto.Metric{Label: labeled("0", "inference_pool", "", path, name, "outcome", "Dispatched"),
+					Histogram: &dto.Histogram{SampleSum: ptr.To(sum), SampleCount: ptr.To(uint64(n))}}
+		}
+		ph, pw := pool("prefill", 0, prefillSum, prefillN)
+		dh, dw := pool("decode", decodeHeld, decodeSum, decodeN)
+		b, _ := s.scrape(after, []*dto.Metric{ph, dh}, []*dto.Metric{pw, dw})
+		return b[0]
+	}
+
+	scrape(0, 0, 100, 0, 0, 100)
+	// Prefill moved 50 requests that waited 0.1 s; decode moved 10 that waited 15 s and holds 8.
+	b := scrape(10*time.Second, 5, 150, 8, 150, 110)
+	require.InDelta(t, 15.0, b.RecentWait, 1e-9)
+	require.InDelta(t, 8, b.Held, 1e-9)
+	// Prefill keeps moving, decode holds 8 and moves none: its stall shows.
+	b = scrape(15*time.Second, 6, 160, 8, 150, 110)
+	require.InDelta(t, start+10, b.LastProgress, 1e-6)
+
+	// Each pool's history goes with its endpoint.
+	require.Len(t, s.ext.waits, 2)
+	s.clock, s.ext.lastPrune = s.clock.Add(endpointStateTTL+2*time.Minute), 0
+	s.ext.prune("another-endpoint")
+	require.Empty(t, s.ext.waits)
+}
+
+// TestFlowControlPoolQuietAndGone: a pool that skips a scrape keeps its history, and the bands
+// of pools that stop reporting expire instead of staying backed up.
+func TestFlowControlPoolQuietAndGone(t *testing.T) {
+	s := newFlowScraper(t)
+	wait := func(pool string, sum, n float64) *dto.Metric {
+		return &dto.Metric{Label: labeled("0", "inference_pool", pool, "outcome", "Dispatched"),
+			Histogram: &dto.Histogram{SampleSum: ptr.To(sum), SampleCount: ptr.To(uint64(n))}}
+	}
+	s.scrape(0, []*dto.Metric{}, []*dto.Metric{wait("prefill", 0, 10), wait("decode", 0, 10)})
+	b, _ := s.scrape(10*time.Second, []*dto.Metric{}, []*dto.Metric{wait("decode", 150, 20)}) // prefill quiet
+	require.InDelta(t, 15.0, b[0].RecentWait, 1e-9)
+	b, ok := s.scrape(time.Minute, nil, nil)
+	require.True(t, ok)
+	require.Empty(t, b)
+}
+
+// TestMultiClusterPoolScalars: across pools, KV and queue take the fullest pool, ready pods the smallest.
+func TestMultiClusterPoolScalars(t *testing.T) {
+	two := func(a, b float64) *dto.MetricFamily {
+		path := sourcemetrics.MetricsPathSeriesLabel
+		return &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{
+			{Label: labeled("x", path, "/metrics/prefill"), Gauge: &dto.Gauge{Value: ptr.To(a)}},
+			{Label: labeled("x", path, "/metrics/decode"), Gauge: &dto.Gauge{Value: ptr.To(b)}}}}
+	}
+	s := newFlowScraper(t)
+	s.extract(0, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: two(0.2, 0.9),
+		defaultQueueSizeMetric: two(4, 1), defaultReadyEndpointsMetric: two(2, 3)})
+	assertAttr(t, s.ep, attrmetrics.MultiClusterKVCacheUtilizationDataKey, ptr.To(0.9))
+	assertAttr(t, s.ep, attrmetrics.MultiClusterQueueSizeDataKey, ptr.To(4.0))
+	assertAttr(t, s.ep, attrmetrics.MultiClusterReadyEndpointsDataKey, ptr.To(2.0))
+	// The decode pool drops to 0: the cluster has no room at once.
+	s.extract(time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: two(0.2, 0.9),
+		defaultQueueSizeMetric: two(4, 1), defaultReadyEndpointsMetric: two(2, 0)})
+	assertAttr(t, s.ep, attrmetrics.MultiClusterReadyEndpointsDataKey, ptr.To(0.0))
+}
