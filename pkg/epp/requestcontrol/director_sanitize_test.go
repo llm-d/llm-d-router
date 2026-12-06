@@ -571,7 +571,7 @@ func TestDirector_CleanExternalTextRequestLeavesRawBodyUnmutated(t *testing.T) {
 func TestDirector_DropsNestedTransferParams(t *testing.T) {
 	metrics.Register()
 
-	const clientKV = `"kv_transfer_params":{"do_remote_prefill":true},"ec_transfer_params":{"image":[]}`
+	const clientKV = `"kv_transfer_params":{"do_remote_prefill":true},"ec_transfer_params":{"image":[]},"kv_cache_report_mode":"full"`
 	tests := []struct {
 		name       string
 		path       string
@@ -652,6 +652,83 @@ func TestDirector_RejectPolicyRejectsNestedKVTransferParams(t *testing.T) {
 	require.ErrorAs(t, err, &reqErr)
 	require.Equal(t, errcommon.BadRequest, reqErr.Code)
 	require.Contains(t, reqErr.Msg, "vllm_xargs.kv_transfer_params")
+}
+
+func TestDirector_SanitizesKVCacheReportMode(t *testing.T) {
+	metrics.Register()
+
+	routes := []struct {
+		name      string
+		path      string
+		parser    fwkrh.Parser
+		body      string
+		wantField string
+		checkKey  string
+	}{
+		{
+			name:      "chat_completions_vllm_xargs",
+			path:      reqcommon.PathChatCompletions,
+			parser:    openai.NewOpenAIParser(),
+			body:      `{"model":"llama-3-8b","messages":[{"role":"user","content":"hi"}],"vllm_xargs":{"kv_cache_report_mode":"full","k":"v"}}`,
+			wantField: "vllm_xargs.kv_cache_report_mode",
+			checkKey:  reqcommon.FieldVLLMXArgs,
+		},
+		{
+			name:      "string_completions_vllm_xargs",
+			path:      reqcommon.PathCompletions,
+			parser:    openai.NewOpenAIParser(),
+			body:      `{"model":"llama-3-8b","prompt":"hello","vllm_xargs":{"kv_cache_report_mode":"full","k":"v"}}`,
+			wantField: "vllm_xargs.kv_cache_report_mode",
+			checkKey:  reqcommon.FieldVLLMXArgs,
+		},
+		{
+			name:      "chat_completions_escaped_key",
+			path:      reqcommon.PathChatCompletions,
+			parser:    openai.NewOpenAIParser(),
+			body:      "{\"model\":\"llama-3-8b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"vllm_xargs\":{\"kv_cache_re\\u0070ort_mode\":\"full\",\"k\":\"v\"}}",
+			wantField: "vllm_xargs.kv_cache_report_mode",
+			checkKey:  reqcommon.FieldVLLMXArgs,
+		},
+		{
+			name:      "chat_completions_duplicate_key",
+			path:      reqcommon.PathChatCompletions,
+			parser:    openai.NewOpenAIParser(),
+			body:      `{"model":"llama-3-8b","messages":[{"role":"user","content":"hi"}],"vllm_xargs":{"kv_cache_report_mode":"default","kv_cache_report_mode":"full","k":"v"}}`,
+			wantField: "vllm_xargs.kv_cache_report_mode",
+			checkKey:  reqcommon.FieldVLLMXArgs,
+		},
+	}
+
+	for _, tc := range routes {
+		t.Run(tc.name+"_strip", func(t *testing.T) {
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig(), tc.parser, tc.path, []byte(tc.body))
+
+			require.NoError(t, err)
+			require.True(t, body.Mutated)
+			out := forwardedBody(t, reqCtx)
+			parent, err := json.Marshal(out[tc.checkKey])
+			require.NoError(t, err)
+			require.JSONEq(t, `{"k":"v"}`, string(parent))
+		})
+
+		t.Run(tc.name+"_reject", func(t *testing.T) {
+			_, _, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(reqcommon.BodyFieldsSanitizationPolicyReject), tc.parser, tc.path, []byte(tc.body))
+
+			var reqErr errcommon.Error
+			require.ErrorAs(t, err, &reqErr)
+			require.Equal(t, errcommon.BadRequest, reqErr.Code)
+			require.Contains(t, reqErr.Msg, tc.wantField)
+		})
+
+		t.Run(tc.name+"_trust_caller", func(t *testing.T) {
+			raw := []byte(tc.body)
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(reqcommon.BodyFieldsSanitizationPolicyTrustCaller), tc.parser, tc.path, raw)
+
+			require.NoError(t, err)
+			require.False(t, body.Mutated)
+			require.Equal(t, raw, reqCtx.Request.RawBody)
+		})
+	}
 }
 
 func TestDirector_TokenRoutesDropECTransferParams(t *testing.T) {
@@ -777,7 +854,7 @@ func TestDirector_CompletionsDuplicateAndCaseVariantPromptCannotBypassSanitizati
 func TestDirector_OtherPayloadMapRoutesDropTransferParams(t *testing.T) {
 	metrics.Register()
 
-	const clientTransfer = `,"kv_transfer_params":{"remote_prefiller":"10.0.0.1:8000"},"ec_transfer_params":{"image":[]},"vllm_xargs":{"kv_transfer_params":{"do_remote_prefill":true},"keep":1}`
+	const clientTransfer = `,"kv_transfer_params":{"remote_prefiller":"10.0.0.1:8000"},"ec_transfer_params":{"image":[]},"vllm_xargs":{"kv_transfer_params":{"do_remote_prefill":true},"kv_cache_report_mode":"full","keep":1}`
 	routes := []struct {
 		name   string
 		path   string
@@ -834,6 +911,7 @@ func TestDirector_OtherPayloadMapRoutesDropTransferParams(t *testing.T) {
 			xargs, ok := out[reqcommon.FieldVLLMXArgs].(map[string]any)
 			require.True(t, ok)
 			require.NotContains(t, xargs, reqcommon.FieldKVTransferParams)
+			require.NotContains(t, xargs, reqcommon.FieldKVCacheReportMode)
 			require.Equal(t, float64(1), xargs["keep"])
 			requireNoSanitizeMetric(t)
 		})

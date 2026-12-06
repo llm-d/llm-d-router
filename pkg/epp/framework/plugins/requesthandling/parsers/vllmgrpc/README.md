@@ -1,4 +1,7 @@
-# vLLM gRPC Parser Plugin
+# vLLM gRPC Parser Plugin (Deprecated)
+
+> [!WARNING]
+> `vllmgrpc-parser` (`vllm.grpc.engine.VllmEngine`) is deprecated in `v1.1.0` and scheduled for removal in `v1.3.0`. Use [`vllminference-parser`](../vllminference/README.md) (`vllm.Inference`) instead.
 
 **Type:** `vllmgrpc-parser`
 

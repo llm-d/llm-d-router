@@ -441,9 +441,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		logger.Error(err, "failed to prepare per request data")
 	}
 
-	// A producer timeout can detach the scheduling headers. Keep forwarding
-	// pointed at the map that PreRequest will update.
+	// A producer timeout can detach the scheduling headers and body. Keep
+	// forwarding pointed at the copies that PreRequest and repackage update.
 	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
+	inferenceRequestBody = reqCtx.SchedulingRequest.Body
 
 	// Run admit request plugins
 	if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {

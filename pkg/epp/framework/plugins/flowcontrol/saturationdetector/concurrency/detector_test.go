@@ -20,9 +20,11 @@ package concurrency
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -219,6 +221,104 @@ func TestDetector_Configuration(t *testing.T) {
 	})
 }
 
+// A headroom that float64 stores inexactly must not lower the burst limit Capacity * (1 + Headroom)
+// below its integer value: each endpoint carries one unit less than that limit and must be kept.
+func TestDetector_FilterInexactHeadroom(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name   string
+		config config
+		load   attrconcurrency.InFlightLoad
+	}{
+		{
+			name:   "requests_100_headroom_0_15",
+			config: config{mode: modeRequests, maxConcurrency: 100, headroom: 0.15},
+			load:   attrconcurrency.InFlightLoad{Requests: 114},
+		},
+		{
+			name:   "requests_100_headroom_0_13",
+			config: config{mode: modeRequests, maxConcurrency: 100, headroom: 0.13},
+			load:   attrconcurrency.InFlightLoad{Requests: 112},
+		},
+		{
+			name:   "tokens_1000000_headroom_0_36",
+			config: config{mode: modeTokens, maxTokenConcurrency: 1000000, headroom: 0.36},
+			load:   attrconcurrency.InFlightLoad{Tokens: 1359999},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newLocalRegistry()
+			detector := newDetector("test-detector", tc.config, logr.Discard())
+			endpointName := "inexact-headroom-endpoint"
+			reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) {
+				*load = tc.load
+			})
+
+			kept := detector.Filter(t.Context(), nil, []fwksched.Endpoint{
+				newStubSchedulingEndpoint(reg, endpointName),
+				newStubSchedulingEndpoint(reg, cleanEndpoint),
+			})
+			require.Len(t, kept, 2, "endpoint below the burst limit should be kept")
+		})
+	}
+}
+
+// An endpoint at the burst limit is filtered, including a limit whose product has a fraction
+// (8192 * 1.15 = 9420.8), which rounds down.
+func TestDetector_FilterAtHeadroomLimit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name   string
+		config config
+		load   attrconcurrency.InFlightLoad
+	}{
+		{
+			name:   "requests_100_headroom_0_15",
+			config: config{mode: modeRequests, maxConcurrency: 100, headroom: 0.15},
+			load:   attrconcurrency.InFlightLoad{Requests: 115},
+		},
+		{
+			name:   "requests_8192_headroom_0_15",
+			config: config{mode: modeRequests, maxConcurrency: 8192, headroom: 0.15},
+			load:   attrconcurrency.InFlightLoad{Requests: 9420},
+		},
+		{
+			name:   "tokens_1999999_headroom_0_001",
+			config: config{mode: modeTokens, maxTokenConcurrency: 1999999, headroom: 0.001},
+			load:   attrconcurrency.InFlightLoad{Tokens: 2001998},
+		},
+		{
+			name:   "requests_500000001_headroom_0_5",
+			config: config{mode: modeRequests, maxConcurrency: 500000001, headroom: 0.5},
+			load:   attrconcurrency.InFlightLoad{Requests: 750000001},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newLocalRegistry()
+			detector := newDetector("test-detector", tc.config, logr.Discard())
+			endpointName := "at-limit-endpoint"
+			reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) {
+				*load = tc.load
+			})
+
+			kept := detector.Filter(t.Context(), nil, []fwksched.Endpoint{
+				newStubSchedulingEndpoint(reg, endpointName),
+				newStubSchedulingEndpoint(reg, cleanEndpoint),
+			})
+			require.Len(t, kept, 1, "endpoint at the burst limit should be filtered")
+			require.Equal(t, cleanEndpoint, kept[0].GetMetadata().ID.Name)
+		})
+	}
+}
+
 // TestDetector_TypedName verifies that the runtime type identification of the plugin is populated
 func TestDetector_TypedName(t *testing.T) {
 	t.Parallel()
@@ -361,6 +461,71 @@ func TestDetector_DispatchReservations(t *testing.T) {
 		detector.ReserveDispatch("token-only")
 		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 	})
+}
+
+type fakePeers struct {
+	dispatching uint64
+	current     bool
+	// reads counts the DispatchingRequests calls.
+	reads int
+}
+
+func (f *fakePeers) QueuedRequests(int) (uint64, bool) { return 0, f.current }
+func (f *fakePeers) DispatchingRequests() (uint64, bool) {
+	f.reads++
+	return f.dispatching, f.current
+}
+func (f *fakePeers) SyncInterval() time.Duration { return 20 * time.Millisecond }
+
+var _ flowcontrol.PeerDemand = &fakePeers{}
+
+func newDetectorWithLocalReservations(mode concurrencyMode) *detector {
+	d := newDetector("test", config{mode: mode, maxConcurrency: 8, maxTokenConcurrency: 100}, logr.Discard())
+	d.ReserveDispatch("local-1")
+	d.ReserveDispatch("local-2")
+	return d
+}
+
+func TestDetector_PeerDispatches(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		mode      concurrencyMode
+		peers     *fakePeers
+		want      float64
+		wantReads int
+	}{
+		{name: "peer_dispatches_count_as_pending", mode: modeRequests,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 5.0 / 8, wantReads: 1},
+		{name: "stale_peer_view_is_ignored", mode: modeRequests,
+			peers: &fakePeers{dispatching: 3}, want: 2.0 / 8, wantReads: 1},
+		{name: "peer_count_above_capacity_saturates_without_overflowing", mode: modeRequests,
+			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 10.0 / 8, wantReads: 1},
+		{name: "hybrid_counts_peer_dispatches_in_the_request_ratio", mode: modeHybrid,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 5.0 / 8, wantReads: 1},
+		{name: "tokens_mode_does_not_read_peer_dispatches", mode: modeTokens,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			endpoint := newFakeEndpoint(newLocalRegistry(), "endpoint-a")
+			d := newDetectorWithLocalReservations(tc.mode)
+			d.SetPeerDemand(tc.peers)
+			require.InDelta(t, tc.want, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
+			require.Equal(t, tc.wantReads, tc.peers.reads)
+		})
+	}
+}
+
+func TestDetector_NilPeerViewClearsThePeers(t *testing.T) {
+	t.Parallel()
+	endpoint := newFakeEndpoint(newLocalRegistry(), "endpoint-a")
+	d := newDetectorWithLocalReservations(modeRequests)
+	d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
+	d.SetPeerDemand(nil)
+	require.InDelta(t, 2.0/8, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
 }
 
 // TestDetector_Lifecycle verifies the full state transition cycle.

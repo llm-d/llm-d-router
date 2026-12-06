@@ -350,9 +350,9 @@ func TestFlowControlPartialScrapeExpires(t *testing.T) {
 	require.NotContains(t, b, 40, "partial for over a window: the band expires")
 }
 
-// TestFlowControlCountsDispatchedOnly: fast rejections must not pull a band's
+// TestFlowControlIgnoresRejections: fast rejections must not pull a band's
 // recent wait down or count as progress.
-func TestFlowControlCountsDispatchedOnly(t *testing.T) {
+func TestFlowControlIgnoresRejections(t *testing.T) {
 	s := newFlowScraper(t)
 	rejected := func(sum, count float64) *dto.Metric {
 		return &dto.Metric{Label: labeled("40", "fairness_id", "x", "outcome", "RejectedCapacity"),
@@ -365,6 +365,27 @@ func TestFlowControlCountsDispatchedOnly(t *testing.T) {
 	first := b[40].LastProgress
 	b, _ = s.scrape(20*time.Second, held, []*dto.Metric{waitSeries("40", "x", 30, 1), rejected(2, 200)})
 	require.InDelta(t, first, b[40].LastProgress, 1e-6, "rejections are not progress")
+}
+
+// TestFlowControlCountsExpired: under overload most requests expire after their
+// TTL, or are cancelled by clients that give up first, while a few dispatch
+// fast. Both count in the wait, so it goes over the default 10 s
+// maxWaitSeconds, but only a dispatch is progress.
+func TestFlowControlCountsExpired(t *testing.T) {
+	s := newFlowScraper(t)
+	left := func(outcome string, sum, count float64) *dto.Metric {
+		return &dto.Metric{Label: labeled("40", "fairness_id", "x", "outcome", outcome),
+			Histogram: &dto.Histogram{SampleSum: ptr.To(sum), SampleCount: ptr.To(uint64(count))}}
+	}
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(50.0)}}}
+	s.scrape(0, held, []*dto.Metric{waitSeries("40", "x", 0, 0), left("EvictedTTL", 0, 0), left("EvictedContextCancelled", 0, 0)})
+	b, _ := s.scrape(10*time.Second, held, []*dto.Metric{waitSeries("40", "x", 5, 10),
+		left("EvictedTTL", 1200, 60), left("EvictedContextCancelled", 600, 30)})
+	require.InDelta(t, 18.05, b[40].RecentWait, 1e-9, "(90*20 + 10*0.5)/100")
+	first := b[40].LastProgress
+	b, _ = s.scrape(10*time.Second, held, []*dto.Metric{waitSeries("40", "x", 5, 10),
+		left("EvictedTTL", 1400, 70), left("EvictedContextCancelled", 800, 40)})
+	require.InDelta(t, first, b[40].LastProgress, 1e-6, "an expiry or a cancellation is not progress")
 }
 
 func TestMultiClusterFlowControlBands(t *testing.T) {

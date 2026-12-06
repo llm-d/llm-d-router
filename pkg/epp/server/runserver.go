@@ -80,6 +80,8 @@ type ExtProcServerRunner struct {
 	GRPCMaxRecvMsgSize               int
 	GRPCMaxSendMsgSize               int
 	MaxRequestBodySize               int
+	RequestBodyMemoryLimit           int64
+	RequestBodyTimeout               time.Duration
 	EnableGRPCStreamMetrics          bool
 	EmitEndpointScores               bool
 	TraceBaggageKeys                 []string
@@ -141,6 +143,8 @@ func NewExtProcServerRunner(
 		GRPCMaxRecvMsgSize:               opts.GRPCMaxRecvMsgSize,
 		GRPCMaxSendMsgSize:               opts.GRPCMaxSendMsgSize,
 		MaxRequestBodySize:               opts.MaxRequestBodySize,
+		RequestBodyMemoryLimit:           opts.RequestBodyMemoryLimit,
+		RequestBodyTimeout:               opts.RequestBodyTimeout,
 		EnableGRPCStreamMetrics:          opts.EnableGRPCStreamMetrics,
 		EmitEndpointScores:               opts.EmitEndpointScores,
 		TraceBaggageKeys:                 opts.TraceBaggageKeys,
@@ -312,19 +316,31 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(streamMetricsInterceptor))
 		}
 		grpcOpts = append(grpcOpts, keepaliveServerOptions(r.keepaliveTime, r.keepaliveTimeout)...)
+		if r.RequestBodyMemoryLimit > 0 {
+			streamWin, connWin := grpcReceiveWindows(r.RequestBodyMemoryLimit)
+			grpcOpts = append(grpcOpts,
+				grpc.InitialWindowSize(streamWin),
+				grpc.InitialConnWindowSize(connWin),
+			)
+		}
 		// Note: gzip compressor is registered via blank import above.
 
 		srv = grpc.NewServer(grpcOpts...)
 
-		poolCap := r.GRPCMaxRecvMsgSize
-		if poolCap == 0 {
-			poolCap = 4 * 1024 * 1024 // gRPC default 4MB
+		// Cap pooled request buffers at 64 KiB so concurrent multi-MB uploads do not
+		// leave hundreds of MiB retained in sync.Pool between GC cycles.
+		const maxPooledRequestBufferSize = 64 << 10
+		poolCap := maxPooledRequestBufferSize
+		if r.GRPCMaxRecvMsgSize > 0 && r.GRPCMaxRecvMsgSize < poolCap {
+			poolCap = r.GRPCMaxRecvMsgSize
 		}
 		extProcServer := handlers.NewStreamingServer(r.Datastore, r.Director, r.ParserRegistry, poolCap)
 		extProcServer.SetEmitEndpointScores(r.EmitEndpointScores)
 		extProcServer.SetTraceBaggageKeys(r.TraceBaggageKeys)
 		extProcServer.SetToolCallingTelemetryEnabled(r.EnableToolCallingTelemetry)
 		extProcServer.SetMaxRequestBodySize(r.MaxRequestBodySize)
+		extProcServer.SetRequestBodyMemoryLimit(r.RequestBodyMemoryLimit)
+		extProcServer.SetRequestBodyTimeout(r.RequestBodyTimeout)
 		extProcServer.SetResponders(r.Responders)
 		extProcServer.SetForwardInputControlHeaders(r.ForwardInputControlHeaders)
 		if r.EvictChannelLookup != nil {
@@ -348,6 +364,20 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		}
 		return runnable.GRPCServer("ext-proc", srv, r.GrpcPort).Start(ctx)
 	}))
+}
+
+// grpcReceiveWindows bounds HTTP/2 transport receive windows from the shared
+// request-body budget and disables grpc-go BDP auto-inflation so concurrent
+// large uploads cannot queue unbounded wire buffers before budget checks run.
+func grpcReceiveWindows(bodyLimit int64) (streamWin, connWin int32) {
+	const (
+		minWindow    int64 = 256 << 10 // 256 KiB
+		maxStreamWin int64 = 1 << 20   // 1 MiB
+		maxConnWin   int64 = 16 << 20  // 16 MiB
+	)
+	cw := min(max(bodyLimit/8, minWindow), maxConnWin)
+	sw := min(cw, maxStreamWin)
+	return int32(sw), int32(cw) //#nosec G115 -- both values are bounded in [256 KiB, 16 MiB]
 }
 
 // applyTLSOverrides sets MinVersion, CipherSuites and client certificate

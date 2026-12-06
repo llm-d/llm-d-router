@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -362,16 +363,19 @@ func TestVLLMGRPCPassthroughWithoutPrefillOrEncoder(t *testing.T) {
 	client := newVLLMGRPCClient(t, sidecarAddr)
 
 	// Decoder-only passthrough without P/D, EC, or x-llm-d-kv-cache-source
-	// streams the request body unread, matching TestServer_DecoderOnlyPassthroughLeavesBodyUnread
-	// (coordinator ingress strips client transfer params in coordinator deployments).
+	// forwards a frame without the caller's P/D flags as read. A rebuilt frame
+	// would drop kv.ec_transfer_params, so the decoder still seeing it shows the
+	// frame was not rebuilt.
 	passthroughKV, err := structpb.NewStruct(map[string]any{"custom_key": "kept_on_passthrough"})
+	require.NoError(t, err)
+	passthroughEC, err := structpb.NewStruct(map[string]any{"ec_key": "kept_on_passthrough"})
 	require.NoError(t, err)
 	req := &vllmpb.GenerateRequest{
 		RequestId: "passthrough-1",
 		Model:     "llama",
 		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 10, 20}}},
 		Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 32, MinNewTokens: 8},
-		Kv:        &vllmpb.KVCacheParameters{CacheSalt: "salt-pass", KvTransferParams: passthroughKV},
+		Kv:        &vllmpb.KVCacheParameters{CacheSalt: "salt-pass", KvTransferParams: passthroughKV, EcTransferParams: passthroughEC},
 		Media: []*vllmpb.MediaItem{
 			{
 				Modality: vllmpb.Modality_MODALITY_IMAGE,
@@ -402,9 +406,93 @@ func TestVLLMGRPCPassthroughWithoutPrefillOrEncoder(t *testing.T) {
 		assert.Equal(t, uint32(32), c.Request.GetStopping().GetMaxNewTokens())
 		assert.Equal(t, uint32(8), c.Request.GetStopping().GetMinNewTokens())
 		assert.Equal(t, "kept_on_passthrough", c.Request.GetKv().GetKvTransferParams().AsMap()["custom_key"])
+		assert.Equal(t, map[string]any{"ec_key": "kept_on_passthrough"}, c.Request.GetKv().GetEcTransferParams().AsMap())
 		require.Len(t, c.Request.GetMedia(), 1)
 		assert.Equal(t, []byte("passthrough-pixels"), c.Request.GetMedia()[0].GetRawBytes())
 	}
+}
+
+// A caller's do_remote_prefill on the decoder-only path makes vLLM's NIXL
+// scheduler assert and takes the engine down. The vLLM gRPC passthrough drops
+// both P/D flags from kv.kv_transfer_params, for unary and streaming calls on
+// the plain and the data-parallel branch, and keeps the other keys.
+func TestVLLMGRPCDecoderOnlyDropsCallerPDFlags(t *testing.T) {
+	opts := grpctest.VLLMUpstreamOptions{Respond: defaultMockVLLMStreamOrUnary}
+	decodeBackend := grpctest.NewVLLMUpstream(t, opts)
+	dpDecodeBackend := grpctest.NewVLLMUpstream(t, opts)
+	decodeURL, err := url.Parse(decodeBackend.URL())
+	require.NoError(t, err)
+	dpDecodeURL, err := url.Parse(dpDecodeBackend.URL())
+	require.NoError(t, err)
+
+	const dpTarget = "10.20.0.9:8001"
+	sidecarAddr := startCustomSidecar(t, Config{
+		Port:        "0",
+		DecoderURL:  decodeURL,
+		KVConnector: constants.KVConnectorNIXLV2,
+	}, func(s *Server) {
+		s.forwardDataParallel = true
+		s.dataParallelProxies[dpTarget] = s.createDecoderProxyHandler(dpDecodeURL, false)
+	})
+	client := newVLLMGRPCClient(t, sidecarAddr)
+
+	kv, err := structpb.NewStruct(map[string]any{
+		"do_remote_prefill": true,
+		"do_remote_decode":  false,
+		"custom_key":        "kept",
+	})
+	require.NoError(t, err)
+	req := &vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s", KvTransferParams: kv},
+	}
+
+	ctxDP := metadata.AppendToOutgoingContext(t.Context(), routing.DataParallelEndpointHeader, dpTarget)
+	for _, ctx := range []context.Context{t.Context(), ctxDP} {
+		_, err = client.Generate(ctx, req)
+		require.NoError(t, err)
+		stream, err := client.GenerateStream(ctx, req)
+		require.NoError(t, err)
+		_, err = collectStreamResponses(t, stream)
+		require.NoError(t, err)
+	}
+
+	for name, backend := range map[string]*grpctest.VLLMUpstream{"decoder": decodeBackend, "data-parallel": dpDecodeBackend} {
+		calls := backend.Calls()
+		require.Len(t, calls, 2, name)
+		assert.False(t, calls[0].Stream, name)
+		assert.True(t, calls[1].Stream, name)
+		for _, c := range calls {
+			got := c.Request.GetKv()
+			assert.Equal(t, map[string]any{"custom_key": "kept"}, got.GetKvTransferParams().AsMap(), name)
+			assert.Equal(t, "s", got.GetCacheSalt(), name)
+		}
+	}
+
+	onlyFlags, err := structpb.NewStruct(map[string]any{"do_remote_decode": true})
+	require.NoError(t, err)
+	_, err = client.Generate(t.Context(), &vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: req.Prompt,
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s", KvTransferParams: onlyFlags},
+	})
+	require.NoError(t, err)
+	calls := decodeBackend.Calls()
+	require.Len(t, calls, 3)
+	assert.Nil(t, calls[2].Request.GetKv().GetKvTransferParams())
+	assert.Equal(t, "s", calls[2].Request.GetKv().GetCacheSalt())
+
+	// A value the rebuild cannot encode is refused as caller input.
+	withNaN, err := structpb.NewStruct(map[string]any{"do_remote_prefill": true, "custom_key": math.NaN()})
+	require.NoError(t, err)
+	_, err = client.Generate(t.Context(), &vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: req.Prompt,
+		Kv:     &vllmpb.KVCacheParameters{KvTransferParams: withNaN},
+	})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	assert.Len(t, decodeBackend.Calls(), 3)
 }
 
 func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
@@ -1292,6 +1380,52 @@ func TestVLLMGRPCPrefillTimeout(t *testing.T) {
 		assert.Equal(t, int32(2), attempts.Load())
 		assert.Len(t, decodeSrv.Calls(), 1)
 	})
+
+	// Mooncake dispatches decode alongside prefill, so the timeout also ends a
+	// decode waiting for KV that a hung prefill never sends.
+	t.Run("mooncake_hung_prefill_cancels_decode", func(t *testing.T) {
+		prefillH2C := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		}))
+		prefillURL, err := url.Parse(prefillH2C.URL)
+		require.NoError(t, err)
+		decodeCanceled := make(chan struct{})
+		decodeH2C := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			close(decodeCanceled)
+		}))
+		decodeURL, err := url.Parse(decodeH2C.URL)
+		require.NoError(t, err)
+		bootstrap := startMooncakeBootstrapStub(t, `{"0":{"engine_id":"mc-engine-0"}}`)
+
+		sidecarAddr := startCustomSidecar(t, Config{
+			Port:                  "0",
+			DecoderURL:            decodeURL,
+			KVConnector:           constants.KVConnectorMooncake,
+			MooncakeBootstrapPort: bootstrap.port,
+			PrefillTimeout:        timeout,
+		}, nil)
+
+		before := snapshotStageMetrics(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		callCtx := metadata.AppendToOutgoingContext(ctx, routing.PrefillEndpointHeader, prefillURL.Host)
+		_, err = newVLLMGRPCClient(t, sidecarAddr).Generate(callCtx, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+		})
+		require.Error(t, err)
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.Contains(t, status.Convert(err).Message(), "prefill request timed out after 100ms")
+		select {
+		case <-decodeCanceled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for mooncake decode cancellation")
+		}
+		assert.Equal(t, float64(1), snapshotStageMetrics(t).delta(before).prefillErrors)
+	})
 }
 
 func TestVLLMGRPCPrefillErrorsNeverDispatchDecode(t *testing.T) {
@@ -1914,12 +2048,15 @@ func TestVLLMGRPCMooncakeStreamPrefillMidStreamErrorDropsPartialFrames(t *testin
 	bootstrapPort, err := strconv.Atoi(bootstrapPortStr)
 	require.NoError(t, err)
 
+	var server *Server
 	sidecarAddr := startCustomSidecar(t, Config{
 		Port:                  "0",
 		DecoderURL:            decodeURL,
 		KVConnector:           constants.KVConnectorMooncake,
 		MooncakeBootstrapPort: bootstrapPort,
-	}, nil)
+	}, func(s *Server) {
+		server = s
+	})
 	client := newVLLMGRPCClient(t, sidecarAddr)
 
 	callCtx := metadata.AppendToOutgoingContext(t.Context(), routing.PrefillEndpointHeader, prefillSrv.Addr())
@@ -1942,6 +2079,9 @@ func TestVLLMGRPCMooncakeStreamPrefillMidStreamErrorDropsPartialFrames(t *testin
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for mooncake decode cancellation")
 	}
+
+	_, cached := server.mooncakeEngineIDs.Get(prefillSrv.Addr())
+	assert.False(t, cached, "a failed gRPC Mooncake request must drop the cached engine map")
 }
 
 func TestVLLMGRPCClientCancellationPropagatesToWorkers(t *testing.T) {

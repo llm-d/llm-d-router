@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -155,12 +156,23 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	// errcommon.Error raised inside a profile run (e.g. filters draining the
 	// candidate set) stays reachable via errors.As in the caller.
 	if err != nil && len(profileRunErrors) > 0 {
+		// The handler does not say which failed profile failed the request.
+		// The request counts as saturated only when every failed profile was
+		// drained by a saturation detector.
+		// A failed profile that the handler tolerates, such as an optional
+		// encode profile, therefore keeps a saturated profile at 503.
+		allSaturated := true
+		for _, profileErr := range profileRunErrors {
+			allSaturated = allSaturated && isSaturatedError(profileErr)
+		}
 		errs := make([]error, 0, len(profileRunErrors)+1)
 		errs = append(errs, err)
 		// Sorted so error composition, and therefore errors.As selection when
 		// profiles fail with different typed codes, is deterministic.
 		for _, name := range slices.Sorted(maps.Keys(profileRunErrors)) {
-			errs = append(errs, profileRunErrors[name])
+			if allSaturated || !isSaturatedError(profileRunErrors[name]) {
+				errs = append(errs, profileRunErrors[name])
+			}
 		}
 		err = errors.Join(errs...)
 	}
@@ -180,6 +192,15 @@ func fillDefaultPrefillProfile(result *fwksched.SchedulingResult) {
 		return
 	}
 	result.PrefillProfileName = fwksched.DefaultPrefillProfile
+}
+
+// isSaturatedError reports whether err is the rejection a profile run returns
+// when a saturation detector filter removes the last candidate endpoints.
+func isSaturatedError(err error) bool {
+	var e errcommon.Error
+	return errors.As(err, &e) &&
+		e.Code == errcommon.ResourceExhausted &&
+		e.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonSaturated)
 }
 
 func runSchedulerProfile(ctx context.Context, name string, profile fwksched.SchedulerProfile,

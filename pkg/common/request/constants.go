@@ -91,8 +91,9 @@ const (
 	FieldToolChoice           = "tool_choice"
 	FieldResponseFormat       = "response_format"
 	FieldSamplingParams       = "sampling_params"
-	FieldExtraArgs            = "extra_args" // sampling_params field: vLLM reads kv_transfer_params from it
-	FieldVLLMXArgs            = "vllm_xargs" // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldExtraArgs            = "extra_args"           // sampling_params field: vLLM reads kv_transfer_params from it
+	FieldVLLMXArgs            = "vllm_xargs"           // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldKVCacheReportMode    = "kv_cache_report_mode" // vllm_xargs / sampling_params extra_args field controlling KV event reporting mode
 	FieldN                    = "n"
 	FieldCacheSalt            = "cache_salt"
 	FieldPriority             = "priority"
@@ -151,6 +152,12 @@ const (
 	FieldBootstrapHost = "bootstrap_host"
 	FieldBootstrapPort = "bootstrap_port"
 	FieldBootstrapRoom = "bootstrap_room"
+	// FieldRoutedDPRank is the SGLang request field naming the target
+	// data-parallel rank of a request leg.
+	FieldRoutedDPRank = "routed_dp_rank"
+	// FieldDisaggPrefillDPRank is the SGLang request field naming the data-parallel
+	// rank of the prefill worker in a P/D pair.
+	FieldDisaggPrefillDPRank = "disagg_prefill_dp_rank"
 )
 
 // Role values, the strings a message's FieldRole takes.
@@ -186,6 +193,8 @@ const (
 	FieldPromptTokensDetails      = "prompt_tokens_details"       //#nosec G101 -- JSON field name, not a credential
 	FieldInputTokensDetails       = "input_tokens_details"        //#nosec G101 -- JSON field name, not a credential
 	FieldCachedTokens             = "cached_tokens"               //#nosec G101 -- JSON field name, not a credential
+	FieldCreatedCacheTokens       = "created_cache_tokens"        //#nosec G101 -- JSON field name, not a credential
+	FieldCacheWriteTokens         = "cache_write_tokens"          //#nosec G101 -- JSON field name, not a credential
 	FieldCacheReadInputTokens     = "cache_read_input_tokens"     //#nosec G101 -- JSON field name, not a credential
 	FieldCacheCreationInputTokens = "cache_creation_input_tokens" //#nosec G101 -- JSON field name, not a credential
 )

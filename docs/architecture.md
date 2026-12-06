@@ -110,9 +110,10 @@ Before request control starts, the EPP drops client copies of router-owned body 
   `ec_transfer_params`.
 
 `kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
-or encoder outputs from. A vLLM worker also reads both fields from `vllm_xargs`,
-`sampling_params.extra_args`, and `sampling_params.vllm_xargs`. On each route, the EPP
-handles those copies as it handles the top-level fields.
+or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
+vLLM worker reads these fields from `vllm_xargs`, `sampling_params.extra_args`, and
+`sampling_params.vllm_xargs`. On each route, the EPP handles those copies as it handles
+the top-level transfer fields.
 
 EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
 the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
@@ -274,6 +275,9 @@ A complete configuration might look like this:
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
+- type: token-producer
+  parameters:
+    modelName: model-name
 - type: precise-prefix-cache-producer
   parameters:
     tokenProcessorConfig:
@@ -315,6 +319,15 @@ epp --validate-config --config-file epp-config.yaml --pool-name my-pool
 Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
  `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
  `--objectives-file` is loaded and checked too.
+
+Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
+supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
+and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
+and the last valid configuration remains active. `--config-text` cannot be watched.
+
+Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
+`--config-file` at the file inside it. A ConfigMap file mounted with `subPath` stays at its
+initial version. For Helm upgrades, see [Hot reload scheduling profiles](../config/charts/README.md#hot-reload-scheduling-profiles).
 
 Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These
