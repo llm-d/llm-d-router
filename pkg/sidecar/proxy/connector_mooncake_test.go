@@ -293,10 +293,6 @@ var _ = Describe("Mooncake Connector", func() {
 		const streamDecodeResponse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
 			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49}}}\n\n" +
 			"data: [DONE]\n"
-		// settle is how long the backend that responds second waits after the first
-		// has responded, so the proxy has handled the first response by then.
-		const settle = 300 * time.Millisecond
-
 		// serveOrdered replaces the prefill and decode backends with ones that
 		// respond in a fixed order, and rebuilds the proxy against the new decode.
 		// The handlers are captured rather than read from testInfo, which the next
@@ -306,20 +302,22 @@ var _ = Describe("Mooncake Connector", func() {
 			prefillServed, decodeServed := make(chan struct{}), make(chan struct{})
 			markPrefillServed := sync.OnceFunc(func() { close(prefillServed) })
 			markDecodeServed := sync.OnceFunc(func() { close(decodeServed) })
+			firstServed := prefillServed
+			if !prefillFirst {
+				firstServed = decodeServed
+			}
 			testInfo.prefillBackend.Close()
 			testInfo.decodeBackend.Close()
 			testInfo.prefillBackend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !prefillFirst {
-					<-decodeServed
-					time.Sleep(settle)
+					<-firstServed
 				}
 				prefillHandler.ServeHTTP(w, r)
 				markPrefillServed()
 			}))
 			testInfo.decodeBackend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if prefillFirst {
-					<-prefillServed
-					time.Sleep(settle)
+					<-firstServed
 				}
 				decodeHandler.ServeHTTP(w, r)
 				markDecodeServed()
