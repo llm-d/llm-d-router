@@ -119,6 +119,17 @@ server:
   # env: COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY
   # body_fields_sanitization_policy: strip
 
+  # grpc_allowed_methods names gRPC methods that the coordinator forwards to
+  # the gateway in addition to the generate methods that it serves and the
+  # health checks (/grpc.health.v1.Health/Check, /grpc.health.v1.Health/Watch,
+  # /sglang.api.v1.SglangService/HealthCheck, and
+  # /vllm.grpc.engine.VllmEngine/HealthCheck). A model server serves admin
+  # RPCs on its generation port, so the coordinator answers a call to any
+  # other gRPC method with PERMISSION_DENIED. Each entry is a full method
+  # name, for example /vllm.Control/GetModelInfo.
+  # env: COORDINATOR_SERVER_GRPC_ALLOWED_METHODS
+  # grpc_allowed_methods: []
+
 # ---------------------------------------------------------------------------
 # gateway: outbound HTTP client used by encode/prefill/decode to reach the
 # Inference Gateway.

@@ -23,15 +23,20 @@ import (
 	"testing"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
+	"github.com/google/go-cmp/cmp"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/api/httpbody"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
+	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -41,9 +46,11 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -1021,4 +1028,141 @@ func TestDirector_UnsanitizedBodyHeaderOverridesTrustCallerPolicy(t *testing.T) 
 		require.Equal(t, errcommon.BadRequest, reqErr.Code)
 		require.Contains(t, reqErr.Msg, reqcommon.FieldPromptTokenIDs)
 	})
+}
+
+// nativeGRPCSanitizeCases are the policies under which the EPP removes the
+// client's transfer fields from a native gRPC generate request.
+var nativeGRPCSanitizeCases = []struct {
+	name     string
+	policy   reqcommon.BodyFieldsSanitizationPolicy
+	headers  map[string]string
+	wantDrop bool
+}{
+	{name: "strip_drops", policy: reqcommon.BodyFieldsSanitizationPolicyStrip, wantDrop: true},
+	{name: "unset_policy_drops", policy: "", wantDrop: true},
+	{name: "reject_drops_without_an_error", policy: reqcommon.BodyFieldsSanitizationPolicyReject, wantDrop: true},
+	{name: "trust_caller_keeps", policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller, wantDrop: false},
+	{
+		name:     "trust_caller_drops_when_marked_unsanitized",
+		policy:   reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+		headers:  map[string]string{reqcommon.UnsanitizedBodyHeaderKey: "true"},
+		wantDrop: true,
+	},
+}
+
+// handleNativeGRPCRequest runs one framed generate request through the director
+// and returns the frame that the EPP forwards.
+func handleNativeGRPCRequest(t *testing.T, policy reqcommon.BodyFieldsSanitizationPolicy, parser fwkrh.Parser, path string, extraHeaders map[string]string, frame []byte) (forwarded []byte, mutated bool) {
+	t.Helper()
+	dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithBodyFieldsSanitizationPolicy(policy)
+
+	headers := map[string]string{":path": path}
+	for k, v := range extraHeaders {
+		headers[k] = v
+	}
+	parsed, err := parser.ParseRequest(ctx, frame, headers)
+	require.NoError(t, err)
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{ID: "req-grpc", Headers: headers, RawBody: frame},
+		Parser:  parser,
+	}
+	_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
+	require.NoError(t, err)
+	return reqCtx.Request.RawBody, parsed.Body.Mutated
+}
+
+func TestDirector_VLLMInferenceDropsClientTransferParams(t *testing.T) {
+	newStruct := func(m map[string]any) *structpb.Struct {
+		s, err := structpb.NewStruct(m)
+		require.NoError(t, err)
+		return s
+	}
+	clean := &vllmpb.GenerateRequest{
+		Model:  "llama-3-8b",
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
+	}
+	spoofed := proto.Clone(clean).(*vllmpb.GenerateRequest)
+	spoofed.Kv.KvTransferParams = newStruct(map[string]any{"do_remote_prefill": true})
+	spoofed.Kv.EcTransferParams = newStruct(map[string]any{"mm_hash": "abc"})
+	frame, err := grpcframe.MarshalProto(spoofed)
+	require.NoError(t, err)
+
+	for _, tt := range nativeGRPCSanitizeCases {
+		t.Run(tt.name, func(t *testing.T) {
+			forwarded, mutated := handleNativeGRPCRequest(t, tt.policy, vllminference.NewVllmInferenceParser(),
+				vllmpb.Inference_Generate_FullMethodName, tt.headers, frame)
+
+			want := spoofed
+			if tt.wantDrop {
+				want = clean
+			}
+			payload, err := grpcframe.ParsePayload(forwarded)
+			require.NoError(t, err)
+			var got vllmpb.GenerateRequest
+			require.NoError(t, proto.Unmarshal(payload, &got))
+			if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
+				t.Errorf("forwarded request mismatch (-want +got):\n%s", diff)
+			}
+			require.Equal(t, tt.wantDrop, mutated)
+		})
+	}
+}
+
+func TestDirector_SGLangGenerateDropsClientBootstrapFields(t *testing.T) {
+	clean := &sglangapiv1.GenerateRequest{
+		InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3}}}},
+		Stream:   proto.Bool(true),
+	}
+	spoofed := proto.Clone(clean).(*sglangapiv1.GenerateRequest)
+	spoofed.BootstrapHost = &sglangapiv1.OptionalStringOrList{Value: &sglangapiv1.OptionalStringOrList_One{
+		One: &sglangapiv1.OptionalString{Value: proto.String("10.0.0.9")},
+	}}
+	spoofed.BootstrapPort = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{
+		One: &sglangapiv1.OptionalInt64{Value: proto.Int64(8998)},
+	}}
+	spoofed.BootstrapRoom = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{
+		One: &sglangapiv1.OptionalInt64{Value: proto.Int64(7)},
+	}}
+	frame, err := grpcframe.MarshalProto(spoofed)
+	require.NoError(t, err)
+
+	for _, tt := range nativeGRPCSanitizeCases {
+		t.Run(tt.name, func(t *testing.T) {
+			forwarded, mutated := handleNativeGRPCRequest(t, tt.policy, sglanggrpc.NewSGLangGRPCParser(),
+				sglangapiv1.SglangService_Generate_FullMethodName, tt.headers, frame)
+
+			want := spoofed
+			if tt.wantDrop {
+				want = clean
+			}
+			payload, err := grpcframe.ParsePayload(forwarded)
+			require.NoError(t, err)
+			var got sglangapiv1.GenerateRequest
+			require.NoError(t, proto.Unmarshal(payload, &got))
+			if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
+				t.Errorf("forwarded request mismatch (-want +got):\n%s", diff)
+			}
+			require.Equal(t, tt.wantDrop, mutated)
+		})
+	}
+}
+
+// A request without transfer fields is forwarded as the client sent it.
+func TestDirector_CleanNativeGRPCRequestIsNotMutated(t *testing.T) {
+	frame, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+		Model:  "llama-3-8b",
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
+	})
+	require.NoError(t, err)
+
+	forwarded, mutated := handleNativeGRPCRequest(t, reqcommon.BodyFieldsSanitizationPolicyStrip,
+		vllminference.NewVllmInferenceParser(), vllmpb.Inference_Generate_FullMethodName, nil, frame)
+
+	require.False(t, mutated)
+	require.Equal(t, frame, forwarded)
 }

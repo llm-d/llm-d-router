@@ -401,6 +401,24 @@ func (p *VllmInferenceParser) RewritePriority(_ fwkrh.PriorityRewriteContext, pa
 	return fwkrequest.PayloadBytes(framed), true, nil
 }
 
+// DropTransferFields removes the client's kv.kv_transfer_params and
+// kv.ec_transfer_params, which name the pod that a worker pulls KV blocks or
+// encoder outputs from.
+func (p *VllmInferenceParser) DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool, error) {
+	raw, ok := payload.(fwkrequest.PayloadBytes)
+	if !ok {
+		return payload, false, nil
+	}
+	framed, dropped, err := vllmwire.DropTransferParams(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("dropping transfer params: %w", err)
+	}
+	if !dropped {
+		return payload, false, nil
+	}
+	return fwkrequest.PayloadBytes(framed), true, nil
+}
+
 // toVLLMPriority negates EPP priority (sourced from InferenceObjective's int32
 // Spec.Priority) into vLLM scheduler priority.
 func toVLLMPriority(priority int) int32 {
