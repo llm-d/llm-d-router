@@ -333,13 +333,24 @@ type Request struct {
 	RawBody  []byte // This field will be updated when request body is modified (e.g. model mutation in requestBody)
 	Metadata map[string]any
 
-	// clientHeaderNames are the Headers keys copied from the client request,
-	// except pseudo-headers and host, which Envoy never lets ext_proc remove.
-	clientHeaderNames []string
+	// inboundHeaders snapshots the normalized client headers received from Envoy
+	// (excluding InternalRoutingHeaders, which are dropped on ingress). Nil when
+	// Request is constructed directly without populating from Envoy headers.
+	inboundHeaders map[string]string
+	// inboundPopulated avoids scanning and lowercasing the same RequestHeaders frame twice.
+	inboundPopulated bool
+	// webSocketUpgrade records RFC 6455 §4.1 WebSocket upgrade detection from the
+	// single inbound pass, including multi-line Connection/Upgrade headers.
+	webSocketUpgrade bool
 }
 type Response struct {
 	Headers         map[string]string
 	DynamicMetadata *structpb.Struct
+
+	// inboundHeaders snapshots the upstream response headers received from Envoy.
+	// Nil when Response is constructed directly without HandleResponseHeaders.
+	inboundHeaders   map[string]string
+	inboundPopulated bool
 }
 type streamRequestState int
 
@@ -457,16 +468,21 @@ func compareEPPToolCallingSnapshotToBody(surface reqcommon.APIType, inbound tool
 // Extraction uses OpenTelemetry context propagation:
 // https://opentelemetry.io/docs/concepts/context-propagation/
 func extractTraceContext(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) context.Context {
-	ctx = tracing.ExtractGRPCMetadata(ctx)
-
-	carrier := make(propagation.MapCarrier)
+	var headers map[string]string
 	if req != nil && req.RequestHeaders != nil && req.RequestHeaders.Headers != nil {
-		for _, header := range req.RequestHeaders.Headers.Headers {
-			carrier[strings.ToLower(header.Key)] = envoy.GetHeaderValue(header)
+		rawHeaders := req.RequestHeaders.Headers.Headers
+		headers = make(map[string]string, len(rawHeaders))
+		for _, header := range rawHeaders {
+			headers[strings.ToLower(header.Key)] = envoy.GetHeaderValue(header)
 		}
 	}
-	ctx = otel.GetTextMapPropagator().Extract(ctx, carrier)
-	id, _ := metadata.GetLowerCaseHeaderValue(carrier, metadata.FlowFairnessIDKey)
+	return extractTraceContextFromHeaders(ctx, headers)
+}
+
+func extractTraceContextFromHeaders(ctx context.Context, headers map[string]string) context.Context {
+	ctx = tracing.ExtractGRPCMetadata(ctx)
+	ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.MapCarrier(headers))
+	id, _ := metadata.GetLowerCaseHeaderValue(headers, metadata.FlowFairnessIDKey)
 	return tracing.BeginRequestAttribution(ctx, id)
 }
 
@@ -654,12 +670,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		requestState: requestReceived,
 		apiSurface:   reqcommon.APISurfaceUnknown,
 		Request: &Request{
-			Headers:  make(map[string]string),
 			Metadata: make(map[string]any),
 		},
-		Response: &Response{
-			Headers: make(map[string]string),
-		},
+		Response: &Response{},
 	}
 	defer func() {
 		// Finalize observations before detector cleanup and span.End.
@@ -854,10 +867,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				break
 			}
 			headersReceived = true
+			reqCtx.Request.populateFromEnvoyHeaders(v)
 			// Capture the client API before routing or rendering can rewrite the path.
-			reqCtx.apiSurface = reqcommon.DetectAPISurface(envoy.ExtractHeaderValue(v, ":path"))
+			reqCtx.apiSurface = reqcommon.DetectAPISurface(reqCtx.Request.Headers[":path"])
 			reqCtx.Request.ID = uuid.NewString()
-			requestID := envoy.ExtractHeaderValue(v, reqcommon.RequestIDHeaderKey)
+			requestID := reqCtx.Request.Headers[reqcommon.RequestIDHeaderKey]
 			if len(requestID) == 0 {
 				requestID = reqCtx.Request.ID
 				loggerTrace.Info("RequestID header is not found in the request, generated a request id")
@@ -870,7 +884,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// traceparent set by the client or the Gateway) carried in the incoming
 			// headers, then start it. The headers are only available here, so the span
 			// cannot be started at the top of Process without orphaning the trace.
-			ctx = extractTraceContext(ctx, v)
+			ctx = extractTraceContextFromHeaders(ctx, reqCtx.Request.Headers)
 			ctx, span = tracer.Start(ctx, "request",
 				trace.WithSpanKind(trace.SpanKindServer),
 			)
@@ -1082,22 +1096,36 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			respHeadersReceivedAt := time.Now()
 			// Skip building trace-log args per header when tracing is off.
 			traceEnabled := loggerTrace.Enabled()
-			for _, header := range v.ResponseHeaders.Headers.GetHeaders() {
+			rawRespHeaders := v.ResponseHeaders.GetHeaders().GetHeaders()
+			if len(reqCtx.Response.Headers) == 0 {
+				reqCtx.Response.Headers = make(map[string]string, len(rawRespHeaders))
+			}
+			reqCtx.Response.inboundHeaders = make(map[string]string, len(rawRespHeaders))
+			reqCtx.Response.inboundPopulated = true
+			var grpcStatus string
+			for _, header := range rawRespHeaders {
+				val := envoy.GetHeaderValue(header)
 				if traceEnabled {
-					loggerTrace.Info("header", "key", header.Key, "value", envoy.GetHeaderValue(header))
+					loggerTrace.Info("header", "key", header.Key, "value", val)
 				}
-				if header.Key == reqcommon.PseudoHeaderStatus || header.Key == reqcommon.HeaderStatus {
-					if code := errcommon.ModelServerStatusCode(envoy.GetHeaderValue(header)); code != "" {
+				reqCtx.Response.Headers[header.Key] = val
+				reqCtx.Response.inboundHeaders[header.Key] = val
+				switch header.Key {
+				case reqcommon.PseudoHeaderStatus, reqcommon.HeaderStatus:
+					if code := errcommon.ModelServerStatusCode(val); code != "" {
 						reqCtx.responseStatusCode = code
 					}
-				} else if header.Key == reqcommon.HeaderContentType {
-					if !isEventStream(envoy.GetHeaderValue(header)) {
-						continue
+				case reqcommon.HeaderContentType:
+					if isEventStream(val) {
+						reqCtx.modelServerStreaming = true
+						reqCtx.toolCallingResponseEventStream = true
+						if traceEnabled {
+							loggerTrace.Info("model server is streaming response")
+						}
 					}
-					reqCtx.modelServerStreaming = true
-					reqCtx.toolCallingResponseEventStream = true
-					if traceEnabled {
-						loggerTrace.Info("model server is streaming response")
+				case grpcframe.HeaderStatus:
+					if grpcStatus == "" {
+						grpcStatus = val
 					}
 				}
 			}
@@ -1105,7 +1133,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// trailers-only: its grpc-status arrives in the headers, and no
 			// trailers message follows. Classify it here so the request is
 			// counted like the HTTP status the code maps to.
-			if grpcStatus := grpcStatusFromHeaders(v.ResponseHeaders); grpcStatus != "" {
+			if grpcStatus != "" {
 				reqCtx.ResponseGRPCStatus = grpcStatus
 				if grpcStatus != grpcframe.StatusOK {
 					setGRPCStatusError(reqCtx, grpcStatus)

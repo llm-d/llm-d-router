@@ -572,19 +572,7 @@ var imagesEditsBody = strings.Join([]string{
 // expectImagesEditsRouteTo asserts the multipart request is routed to endpoint with its body
 // forwarded unchanged: multipart payloads are raw bytes, so no model rewrite is applied.
 func expectImagesEditsRouteTo(endpoint string) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewRequestBufferedResponse(
-		endpoint,
-		[]byte(imagesEditsBody),
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: ":path", RawValue: []byte("/v1/images/edits"),
-		}},
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: "content-type", RawValue: []byte("multipart/form-data; boundary=" + imagesEditsBoundary),
-		}},
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
-		}},
-	)
+	return fwkepp.NewRequestBufferedResponse(endpoint, []byte(imagesEditsBody))
 }
 
 // removeW3CTraceContextHeaders rewrites traced responses into the untraced shape

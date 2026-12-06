@@ -3017,3 +3017,63 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 		t.Errorf("steady-state streaming chunk allocations regressed: got %.1f, ceiling %d", allocs, maxAllocsPerChunk)
 	}
 }
+
+func TestGenerateResponseHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	server := &StreamingServer{director: &mockDirector{}}
+	reqCtx := &RequestContext{
+		Request:  &Request{},
+		Response: &Response{},
+	}
+	envoyResp := &extProcPb.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extProcPb.HttpHeaders{
+			Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":status", RawValue: []byte("200")},
+				{Key: "content-type", RawValue: []byte("application/json")},
+				{Key: "x-backend-server", RawValue: []byte("vllm")},
+				{Key: "x-rewritten", RawValue: []byte("old")},
+				{Key: routing.FailedStageHeader, RawValue: []byte(routing.StagePrefill)},
+			}},
+		},
+	}
+
+	reqCtx = server.HandleResponseHeaders(ctx, reqCtx, envoyResp)
+	reqCtx.Response.Headers["x-rewritten"] = "new"
+	reqCtx.Response.Headers["x-llm-d-peer-topology"] = "host=node12"
+
+	mutation := server.generateResponseHeaderResponse(reqCtx).
+		GetResponseHeaders().GetResponse().GetHeaderMutation()
+
+	gotSet := make(map[string]string, len(mutation.GetSetHeaders()))
+	for _, h := range mutation.GetSetHeaders() {
+		gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+	}
+
+	assert.Equal(t, map[string]string{
+		"x-went-into-resp-headers": "true",
+		"x-rewritten":              "new",
+		"x-llm-d-peer-topology":    "host=node12",
+	}, gotSet)
+	assert.Equal(t, []string{routing.FailedStageHeader}, mutation.GetRemoveHeaders())
+}
+
+func TestGenerateResponseHeaderResponse_ConstantAllocsForUnchangedHeaders(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	measure := func(count int) float64 {
+		server := &StreamingServer{director: &mockDirector{}}
+		reqCtx := &RequestContext{
+			Request:  &Request{},
+			Response: &Response{},
+		}
+		reqCtx = server.HandleResponseHeaders(ctx, reqCtx, buildBenchEnvoyResponseHeaders(count))
+		return testing.AllocsPerRun(50, func() {
+			_ = server.generateResponseHeaderResponse(reqCtx)
+		})
+	}
+
+	allocs15 := measure(15)
+	allocs40 := measure(40)
+	assert.Equal(t, allocs15, allocs40,
+		"unchanged upstream headers must not scale generateResponseHeaderResponse allocations (15 headers: %.1f, 40 headers: %.1f)",
+		allocs15, allocs40)
+}
