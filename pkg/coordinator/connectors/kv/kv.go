@@ -24,7 +24,9 @@ package kv
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
@@ -62,21 +64,27 @@ type PrefillResponseReader interface {
 	ReadPrefillResponse(reqCtx *pipeline.RequestContext, headers http.Header) error
 }
 
-// Build returns the KV connector for name. An empty name selects DefaultKVConnectorName.
-func Build(name string) (Connector, error) {
+// Build returns the KV connector for name configured from params; connectors
+// without parameters reject a non-empty map. An empty name selects DefaultKVConnectorName.
+func Build(name string, params map[string]any) (Connector, error) {
 	if name == "" {
 		name = DefaultKVConnectorName
 	}
+	var c Connector
 	switch name {
 	case NIXL:
-		return nixlKV{}, nil
+		c = nixlKV{}
 	case SharedStorage:
-		return sharedStorageKV{}, nil
+		c = sharedStorageKV{}
 	case SGLang:
-		return NewSGLang(SGLangConfig{}), nil
+		return newSGLangKV(params)
 	case Offloading:
-		return offloadingKV{}, nil
+		c = offloadingKV{}
 	default:
 		return nil, fmt.Errorf("unknown kv_connector: %q", name)
 	}
+	if len(params) > 0 {
+		return nil, fmt.Errorf("%s takes no parameters, got %v", name, slices.Sorted(maps.Keys(params)))
+	}
+	return c, nil
 }

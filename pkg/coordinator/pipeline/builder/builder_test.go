@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -467,117 +466,70 @@ func TestBuildAppliesMaxStepReruns(t *testing.T) {
 	}
 }
 
-// TestBuild_SGLangConfig loads a coordinator YAML, builds the pipeline and runs
-// a request through it, checking the bootstrap_port the prefill pod receives.
-func TestBuild_SGLangConfig(t *testing.T) {
+// TestBuild_KVConnectorParams checks pipeline.kv_connector_params from YAML to the
+// prefill wire; kv's TestBuild_KVConnectorParams owns the decode matrix.
+func TestBuild_KVConnectorParams(t *testing.T) {
 	const prefillDecode = `
   steps:
     - type: prefill
     - type: decode
 `
 	sglang := func(block string) string {
-		return "pipeline:\n  kv_connector: kv-sglang\n  sglang:" + block + "\n" + prefillDecode
+		return "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:" + block + "\n" + prefillDecode
 	}
-	stepParam := func(param string) string {
-		return "pipeline:\n  kv_connector: kv-sglang\n  steps:\n    - type: prefill\n      params:\n        " + param + "\n    - type: decode\n"
-	}
-	const notStepParam = "set pipeline.sglang"
 	tests := []struct {
 		name     string
 		yaml     string
-		env      string
 		wantPort int // 0: no bootstrap_port on the prefill request
 		wantErr  string
 	}{
 		{name: "pipeline_bootstrap_port", yaml: sglang("\n    bootstrap_port: 9100"), wantPort: 9100},
-		{name: "param_takes_precedence_over_env", yaml: sglang("\n    bootstrap_port: 9100"), env: "9300", wantPort: 9100},
-		{name: "env_fallback_without_block", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, env: "9300", wantPort: 9300},
-		{name: "default_without_block_or_env", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, wantPort: 8998},
-		{name: "invalid_env_falls_back_to_default", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, env: "abc", wantPort: 8998},
-		{name: "max_port_accepted", yaml: sglang("\n    bootstrap_port: 65535"), wantPort: 65535},
-		{name: "null_block_same_as_absent", yaml: sglang(""), env: "9300", wantPort: 9300},
-		{name: "empty_block_same_as_absent", yaml: sglang(" {}"), env: "9300", wantPort: 9300},
+		{name: "default_without_params", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, wantPort: 8998},
+		{name: "null_params_same_as_absent", yaml: sglang(""), wantPort: 8998},
+		{name: "empty_params_same_as_absent", yaml: sglang(" {}"), wantPort: 8998},
 		{
-			name: "step_repeating_pipeline_connector_gets_port",
-			yaml: `pipeline:
-  kv_connector: kv-sglang
-  sglang:
-    bootstrap_port: 9100
-  steps:
-    - type: prefill
-      params:
-        kv_connector: kv-sglang
-    - type: decode
-      params:
-        kv_connector: kv-sglang
-`,
-			wantPort: 9100,
+			name: "step_with_different_connector_gets_no_params",
+			yaml: "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params: {bootstrap_port: 9100}\n  steps:\n" +
+				"    - type: prefill\n      params: {kv_connector: kv-nixl}\n    - type: decode\n      params: {kv_connector: kv-nixl}\n",
+		},
+		{name: "quoted_numeric_port_rejected", yaml: sglang("\n    bootstrap_port: \"9100\""), wantErr: "pipeline: kv_connector_params"},
+		{
+			name:    "params_with_kv_nixl_rejected",
+			yaml:    "pipeline:\n  kv_connector: kv-nixl\n  kv_connector_params:\n    bootstrap_port: 9100\n" + prefillDecode,
+			wantErr: "kv-nixl takes no parameters, got [bootstrap_port]",
 		},
 		{
-			name: "step_with_different_connector_gets_no_port",
-			yaml: `pipeline:
-  kv_connector: kv-sglang
-  sglang:
-    bootstrap_port: 9100
-  steps:
-    - type: prefill
-      params:
-        kv_connector: kv-nixl
-    - type: decode
-      params:
-        kv_connector: kv-nixl
-`,
-			wantPort: 0,
+			// Pipeline params are validated even when no step builds the connector.
+			name:    "bad_params_rejected_without_kv_steps",
+			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: 0\n  steps:\n    - type: decode\n      params:\n        kv_connector: kv-nixl\n",
+			wantErr: "pipeline: kv_connector_params.bootstrap_port must be 1-65535",
 		},
-		{name: "port_zero_rejected", yaml: sglang("\n    bootstrap_port: 0"), wantErr: "pipeline.sglang.bootstrap_port"},
-		{name: "negative_port_rejected", yaml: sglang("\n    bootstrap_port: -1"), wantErr: "pipeline.sglang.bootstrap_port"},
-		{name: "port_above_range_rejected", yaml: sglang("\n    bootstrap_port: 65536"), wantErr: "pipeline.sglang.bootstrap_port"},
-		{name: "quoted_numeric_port_rejected", yaml: sglang("\n    bootstrap_port: \"9100\""), wantErr: "pipeline.sglang"},
-		{name: "fractional_port_rejected", yaml: sglang("\n    bootstrap_port: 9100.5"), wantErr: "pipeline.sglang"},
-		{name: "non_numeric_port_rejected", yaml: sglang("\n    bootstrap_port: abc"), wantErr: "pipeline.sglang"},
-		{name: "unknown_key_rejected", yaml: sglang("\n    bootstrap_prot: 9100"), wantErr: "bootstrap_prot"},
 		{
-			name:    "block_with_non_sglang_connector_rejected",
-			yaml:    "pipeline:\n  kv_connector: kv-nixl\n  sglang:\n    bootstrap_port: 9100\n" + prefillDecode,
-			wantErr: "pipeline.sglang",
+			name:    "step_kv_connector_params_rejected",
+			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  steps:\n    - type: prefill\n      params:\n        kv_connector_params: {bootstrap_port: 9200}\n    - type: decode\n",
+			wantErr: "prefill: kv_connector_params is not a step parameter; set pipeline.kv_connector_params",
 		},
-		{name: "step_bootstrap_port_rejected", yaml: stepParam("bootstrap_port: 9200"), wantErr: notStepParam},
-		{name: "step_sglang_rejected", yaml: stepParam("sglang: {bootstrap_port: 9200}"), wantErr: notStepParam},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("SGLANG_BOOTSTRAP_PORT", tt.env)
+			t.Setenv("SGLANG_BOOTSTRAP_PORT", "")
 
 			var mu sync.Mutex
 			var prefillKV map[string]any
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
-				case gateway.PhasePrefill:
-					body, _ := io.ReadAll(r.Body)
-					var parsed map[string]any
-					_ = json.Unmarshal(body, &parsed)
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
 					mu.Lock()
-					prefillKV, _ = parsed[reqcommon.FieldKVTransferParams].(map[string]any)
+					prefillKV, _ = body[reqcommon.FieldKVTransferParams].(map[string]any)
 					mu.Unlock()
-					_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
-				default:
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
-					})
 				}
+				_, _ = w.Write([]byte(`{"choices":[]}`))
 			}))
 			defer srv.Close()
 
-			path := filepath.Join(t.TempDir(), "coordinator.yaml")
-			if err := os.WriteFile(path, []byte(tt.yaml), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			cfg, err := config.Load(path)
-			var p *pipeline.Pipeline
-			if err == nil {
-				p, err = Build(cfg, gateway.New(config.GatewayConfig{Address: srv.URL}))
-			}
+			p, err := Build(loadYAML(t, tt.yaml), gateway.New(config.GatewayConfig{Address: srv.URL}))
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("Build() error = %v, want it to contain %q", err, tt.wantErr)
@@ -587,11 +539,8 @@ func TestBuild_SGLangConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build(): %v", err)
 			}
-
 			reqCtx := &pipeline.RequestContext{
-				RequestID:        "req",
 				OriginalPath:     reqcommon.PathChatCompletions,
-				Model:            "m",
 				Body:             map[string]any{"model": "m", "messages": []any{map[string]any{"role": "user", "content": "hi"}}},
 				KVTransferParams: map[string]any{},
 				ResponseWriter:   httptest.NewRecorder(),

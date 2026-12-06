@@ -509,10 +509,12 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
 
 The `kv-sglang` `bootstrap_port` advertised to prefill pods is set by
-`pipeline.sglang.bootstrap_port`, an integer in 1-65535; any other value or an unknown
-key under `pipeline.sglang` fails startup, as does setting `bootstrap_port` with a
-`kv_connector` other than `kv-sglang` (an empty or null `sglang:` block is accepted). It is a pipeline setting only: a step that sets
-`sglang` or `bootstrap_port` in its `params` fails startup. When the key is unset, the
+`pipeline.kv_connector_params.bootstrap_port`, an integer in 1-65535; any other value or
+an unknown key under `kv_connector_params` fails startup. The other connectors take no
+parameters and fail startup on a non-empty `kv_connector_params` (an empty or null map is
+accepted). It is a pipeline setting, one port per pipeline: a step that sets
+`kv_connector_params` in its `params` fails startup, and a step that overrides
+`kv_connector` builds its connector without the pipeline's params. When the key is unset, the
 `SGLANG_BOOTSTRAP_PORT` environment variable is read when the pipeline is built; a
 non-integer value there is rejected in favor of the default 8998 and logged at error
 level. Under `SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap registry on its API
@@ -898,8 +900,9 @@ order in the file is the execution order; there is no implicit reordering.
 
 Any key can be overridden by an environment variable prefixed `COORDINATOR_`, with `.`
 replaced by `_` (viper `AutomaticEnv`). The env value wins over the YAML value. The
-documented example is `COORDINATOR_PIPELINE_WORKER_FORMAT`. The CLI flag `-v` overrides
-`log_level`.
+documented example is `COORDINATOR_PIPELINE_WORKER_FORMAT`. Keys under
+`pipeline.kv_connector_params` cannot be overridden this way; the `kv-sglang` port falls back to
+`SGLANG_BOOTSTRAP_PORT` instead. The CLI flag `-v` overrides `log_level`.
 
 ### Connector selection
 
@@ -910,7 +913,7 @@ connector. They must agree with the connector configured on the vLLM pods.
 | Key | Values | Default |
 | :---- | :---- | :---- |
 | `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading` | `kv-shared-storage` |
-| `sglang.bootstrap_port` | 1-65535, `kv-sglang` only | `SGLANG_BOOTSTRAP_PORT`, then 8998 |
+| `kv_connector_params.bootstrap_port` | 1-65535, `kv-sglang` only | `SGLANG_BOOTSTRAP_PORT`, then 8998 |
 | `ec_connector` | `ec-nixl`, `ec-shared-storage` | `ec-shared-storage` |
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A

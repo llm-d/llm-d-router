@@ -129,13 +129,13 @@ func WorkerFormatFromLegacyBool(useOpenAIFormat bool) string {
 }
 
 type PipelineConfig struct {
-	KVConnector string `mapstructure:"kv_connector"`
-	// SGLang is the raw pipeline.sglang block, decoded strictly by
-	// kv.ParseSGLangConfig so unknown keys fail the pipeline build at startup.
-	SGLang         map[string]any `mapstructure:"sglang"`
-	ECConnector    string         `mapstructure:"ec_connector"`
-	WorkerProtocol string         `mapstructure:"worker_protocol"`
-	WorkerFormat   string         `mapstructure:"worker_format"`
+	KVConnector    string `mapstructure:"kv_connector"`
+	ECConnector    string `mapstructure:"ec_connector"`
+	WorkerProtocol string `mapstructure:"worker_protocol"`
+	WorkerFormat   string `mapstructure:"worker_format"`
+	// KVConnectorParams configures KVConnector; the connector decodes it, so
+	// unknown keys fail the pipeline build at startup.
+	KVConnectorParams map[string]any `mapstructure:"kv_connector_params"`
 	// UseOpenAIFormat maps true to WorkerFormatPassthrough and false to
 	// WorkerFormatTokens.
 	//
