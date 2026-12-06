@@ -496,6 +496,8 @@ Chunked decode is enabled with the deprecated pd-sidecar flag:
 ## InferencePool, InferenceObjective & InferenceModelRewrite Design
 
 An `InferenceObjective` sets request priority within a pool.
+A request can lower its own admission priority without changing that object. See
+[Configure optimistic scheduling](./optimistic-scheduling.md).
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
 
@@ -518,6 +520,7 @@ with weighted targets for A/B tests and canary rollouts.
 - [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension)
 - [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)
 - [EPP Container Sizing Guide](./operations.md)
+- [Configure optimistic scheduling](./optimistic-scheduling.md)
 - [Inference API Routing](./api-routing.md)
 
 ### Canonical llm-d architecture (upstream)
