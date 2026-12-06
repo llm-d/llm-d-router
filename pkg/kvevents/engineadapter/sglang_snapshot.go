@@ -32,7 +32,13 @@ const sglangSnapshotFormat = 1
 // ignored, so the publisher can append fields without a new format.
 const sglangSnapshotHeaderFields = 6
 
-var _ kvevents.ChunkedSnapshotDecoder = (*SGLangAdapter)(nil)
+// sglangSnapshotTopicField is the index of the optional topic field.
+const sglangSnapshotTopicField = 6
+
+var (
+	_ kvevents.ChunkedSnapshotDecoder = (*SGLangAdapter)(nil)
+	_ kvevents.SnapshotCursorDecoder  = (*SGLangAdapter)(nil)
+)
 
 // DecodeSnapshotChunk decodes one message of an SGLang snapshot reply:
 // a KVSnapshotHeader ([format, available, cursor, index, total,
@@ -42,8 +48,33 @@ func (s *SGLangAdapter) DecodeSnapshotChunk(frames [][]byte) (kvevents.SnapshotC
 	if len(frames) != 2 {
 		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang snapshot chunk with %d frames", len(frames))
 	}
+	chunk, err := decodeSGLangSnapshotHeader(frames[0])
+	if err != nil {
+		return kvevents.SnapshotChunk{}, err
+	}
+	chunk.Batches = [][]byte{frames[1]}
+	return chunk, nil
+}
+
+// DecodeSnapshotCursor decodes the reply to a cursor request: a lone
+// KVSnapshotHeader with total 0.
+func (s *SGLangAdapter) DecodeSnapshotCursor(frames [][]byte) (kvevents.SnapshotChunk, error) {
+	if len(frames) != 1 {
+		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang cursor reply with %d frames", len(frames))
+	}
+	chunk, err := decodeSGLangSnapshotHeader(frames[0])
+	if err != nil {
+		return kvevents.SnapshotChunk{}, err
+	}
+	if chunk.Total != 0 {
+		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang cursor reply announcing %d chunks", chunk.Total)
+	}
+	return chunk, nil
+}
+
+func decodeSGLangSnapshotHeader(frame []byte) (kvevents.SnapshotChunk, error) {
 	var fields []msgpack.RawMessage
-	if err := msgpack.Unmarshal(frames[0], &fields); err != nil {
+	if err := msgpack.Unmarshal(frame, &fields); err != nil {
 		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang snapshot header: %w", err)
 	}
 	if len(fields) < sglangSnapshotHeaderFields {
@@ -61,6 +92,10 @@ func (s *SGLangAdapter) DecodeSnapshotChunk(frames [][]byte) (kvevents.SnapshotC
 	if format != sglangSnapshotFormat {
 		return kvevents.SnapshotChunk{}, fmt.Errorf("unsupported SGLang snapshot format %d", format)
 	}
-	chunk.Batches = [][]byte{frames[1]}
+	if len(fields) > sglangSnapshotTopicField {
+		if err := msgpack.Unmarshal(fields[sglangSnapshotTopicField], &chunk.Topic); err != nil {
+			return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang snapshot header topic: %w", err)
+		}
+	}
 	return chunk, nil
 }

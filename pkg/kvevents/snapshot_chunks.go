@@ -35,6 +35,9 @@ type SnapshotChunk struct {
 	Index, Total int
 	// PublisherID is the identity the publisher's live batches carry.
 	PublisherID []byte
+	// Topic is the topic of the publisher's live frames, empty when the
+	// engine does not name it.
+	Topic string
 	// Batches are event batch payloads, decoded like live payloads.
 	Batches [][]byte
 }
@@ -50,8 +53,23 @@ type ChunkedSnapshotDecoder interface {
 	DecodeSnapshotChunk(frames [][]byte) (SnapshotChunk, error)
 }
 
+// SnapshotCursorDecoder is implemented by an EngineAdapter whose engine
+// names its topic in the snapshot header and answers a cursor request: the
+// header alone, with the stream's last sequence and publisher identity. The
+// subscriber then loads the snapshot on connect, before any live frame, and
+// polls the cursor while the stream is idle, so a batch lost before a quiet
+// spell, or a restart while idle, is found without engine heartbeats.
+type SnapshotCursorDecoder interface {
+	// DecodeSnapshotCursor decodes a cursor reply, without the empty
+	// delimiter frame. Batches is empty.
+	DecodeSnapshotCursor(frames [][]byte) (SnapshotChunk, error)
+}
+
 // snapshotRequest is the request frame vLLM and SGLang publishers both read.
 const snapshotRequest = "snapshot"
+
+// cursorRequest asks a SnapshotCursorDecoder engine where its stream is.
+const cursorRequest = "cursor"
 
 var errSnapshotUnavailable = errors.New("snapshot unavailable")
 
@@ -71,6 +89,7 @@ func (z *zmqSubscriber) fetchChunkedSnapshot(
 	}
 	var first SnapshotChunk
 	var batches [][]byte
+	z.snapshotTopic = ""
 	for index := 0; ; index++ {
 		msg, err := dealer.Recv()
 		if err != nil {
@@ -101,7 +120,32 @@ func (z *zmqSubscriber) fetchChunkedSnapshot(
 		}
 		batches = append(batches, chunk.Batches...)
 		if index == first.Total-1 {
+			z.snapshotTopic = first.Topic
 			return first.Cut, first.PublisherID, batches, nil
 		}
 	}
+}
+
+// fetchCursor asks the publisher for its stream's last sequence, its
+// identity and its topic, without a snapshot.
+func (z *zmqSubscriber) fetchCursor(ctx context.Context, decoder SnapshotCursorDecoder) (SnapshotChunk, error) {
+	ctx, cancel := context.WithTimeout(ctx, cursorTimeout)
+	defer cancel()
+	dealer := zmq4.NewDealer(ctx, zmq4.WithTimeout(cursorTimeout), zmq4.WithDialerMaxRetries(0))
+	defer dealer.Close()
+	if err := dealer.Dial(z.snapshotEndpoint); err != nil {
+		return SnapshotChunk{}, err
+	}
+	if err := dealer.SendMulti(zmq4.NewMsgFrom([]byte{}, []byte(cursorRequest))); err != nil {
+		return SnapshotChunk{}, err
+	}
+	msg, err := dealer.Recv()
+	if err != nil {
+		return SnapshotChunk{}, err
+	}
+	frames := msg.Frames
+	if len(frames) > 0 && len(frames[0]) == 0 {
+		frames = frames[1:]
+	}
+	return decoder.DecodeSnapshotCursor(frames)
 }

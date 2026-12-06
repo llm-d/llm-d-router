@@ -45,11 +45,21 @@ type chunkedSnapshotServer struct {
 	sent int
 	// laterCursor, when set, is the cursor of every chunk after the first.
 	laterCursor *int64
-	requests    atomic.Int32
+	// topic, when set, is named in every header, and cursor requests are
+	// answered; an empty topic is a publisher without either.
+	topic    string
+	requests atomic.Int32
+	cursors  atomic.Int32
 }
 
-func sglangSnapshotHeader(available bool, cursor int64, index, total int, publisher []byte) ([]byte, error) {
-	return msgpack.Marshal([]any{1, available, cursor, index, total, publisher})
+func sglangSnapshotHeader(
+	available bool, cursor int64, index, total int, publisher []byte, topic string,
+) ([]byte, error) {
+	fields := []any{1, available, cursor, index, total, publisher}
+	if topic != "" {
+		fields = append(fields, topic)
+	}
+	return msgpack.Marshal(fields)
 }
 
 func startChunkedSnapshotServer(t *testing.T, ctx context.Context) (*chunkedSnapshotServer, string) {
@@ -65,11 +75,31 @@ func startChunkedSnapshotServer(t *testing.T, ctx context.Context) (*chunkedSnap
 			if err != nil {
 				return
 			}
-			if len(msg.Frames) != 3 || string(msg.Frames[2]) != "snapshot" {
+			if len(msg.Frames) != 3 {
+				continue
+			}
+			client := msg.Frames[0]
+			if string(msg.Frames[2]) == "cursor" {
+				server.mu.Lock()
+				topic := server.topic
+				header, err := sglangSnapshotHeader(server.available, server.cursor, 0, 0, server.publisher, topic)
+				server.mu.Unlock()
+				if !assert.NoError(t, err) {
+					return
+				}
+				if topic == "" {
+					continue
+				}
+				server.cursors.Add(1)
+				if err := router.Send(zmq4.NewMsgFrom(client, []byte{}, header)); err != nil {
+					return
+				}
+				continue
+			}
+			if string(msg.Frames[2]) != "snapshot" {
 				continue
 			}
 			server.requests.Add(1)
-			client := msg.Frames[0]
 			server.mu.Lock()
 			batches := server.batches
 			if !server.available || len(batches) == 0 {
@@ -86,7 +116,7 @@ func startChunkedSnapshotServer(t *testing.T, ctx context.Context) (*chunkedSnap
 				if index > 0 && server.laterCursor != nil {
 					cursor = *server.laterCursor
 				}
-				header, err := sglangSnapshotHeader(server.available, cursor, index, total, server.publisher)
+				header, err := sglangSnapshotHeader(server.available, cursor, index, total, server.publisher, server.topic)
 				if !assert.NoError(t, err) {
 					server.mu.Unlock()
 					return
@@ -123,6 +153,14 @@ func newChunkedSnapshotHarness(
 	t *testing.T, snapshotTimeout time.Duration, configure func(*chunkedSnapshotServer),
 ) (*replayHarness, *chunkedSnapshotServer) {
 	t.Helper()
+	return newChunkedSnapshotHarnessWithTimers(t, snapshotTimeout, kvevents.ReplayTimersForTest{}, configure)
+}
+
+func newChunkedSnapshotHarnessWithTimers(
+	t *testing.T, snapshotTimeout time.Duration, timers kvevents.ReplayTimersForTest,
+	configure func(*chunkedSnapshotServer),
+) (*replayHarness, *chunkedSnapshotServer) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 
 	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
@@ -143,7 +181,7 @@ func newChunkedSnapshotHarness(
 	configure(server)
 	server.mu.Unlock()
 
-	subManager := kvevents.NewSubscriberManager(pool)
+	subManager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
 	require.NoError(t, subManager.EnsureSubscriber(
 		ctx, t.Name(), "10.0.0.1:8000", pubEndpoint, "", snapshotEndpoint, "kv@", true))
 	time.Sleep(100 * time.Millisecond)
@@ -177,7 +215,7 @@ func TestSGLangChunkedSnapshot_LoadsEveryChunkAndResumesAfterCursor(t *testing.T
 	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
 	require.Eventually(t, func() bool { return h.indexed(200) }, 5*time.Second, 50*time.Millisecond)
 	assert.False(t, h.indexed(999), "a frame at or before the cursor is already in the snapshot")
-	assert.Equal(t, int32(1), server.requests.Load())
+	assert.Equal(t, int32(2), server.requests.Load(), "one asked on connect, which names no topic, and one at the first frame")
 }
 
 func TestSGLangChunkedSnapshot_EmptyPublisherResumesFromTheStart(t *testing.T) {
@@ -185,10 +223,11 @@ func TestSGLangChunkedSnapshot_EmptyPublisherResumesFromTheStart(t *testing.T) {
 		s.cursor = -1
 	})
 
-	// A stream that starts at sequence 0 is complete: no snapshot is needed.
+	// A stream that starts at sequence 0 is complete: no snapshot is needed
+	// beyond the one asked on connect, which names no topic here.
 	h.send(t, 0, identified(t, buildSGLangStoredPayload(t, 300), 0))
 	require.Eventually(t, func() bool { return h.indexed(300) }, 5*time.Second, 50*time.Millisecond)
-	assert.Equal(t, int32(0), server.requests.Load(), "a stream that starts at 0 needs no snapshot")
+	assert.Equal(t, int32(1), server.requests.Load(), "a stream that starts at 0 needs no snapshot beyond the one asked on connect")
 }
 
 func TestSGLangChunkedSnapshot_UnavailableIndexesLiveEvents(t *testing.T) {
@@ -253,5 +292,104 @@ func TestSGLangChunkedSnapshot_PublisherRestartReloads(t *testing.T) {
 		oldHits, lookupErr := h.index.Lookup(h.ctx, []kvblock.BlockHash{oldRequestKey}, nil)
 		return lookupErr == nil && len(oldHits[oldRequestKey]) == 0 && h.indexed(901)
 	}, 5*time.Second, 50*time.Millisecond, "a restart must replace the pod's state with the new snapshot")
+	assert.Equal(t, int32(3), server.requests.Load())
+}
+
+// resident reports whether the pod holds the block, as the scorer sees it.
+func resident(h *replayHarness, hash uint64) bool {
+	key, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", hash))
+	if err != nil {
+		return false
+	}
+	hits, err := h.index.Lookup(h.ctx, []kvblock.BlockHash{key}, nil)
+	return err == nil && len(hits[key]) > 0
+}
+
+const sglangTestTopic = "kv@10.0.0.1:8000@TestModel"
+
+var fastCursorPoll = kvevents.ReplayTimersForTest{CursorPoll: 100 * time.Millisecond}
+
+func TestSGLangChunkedSnapshot_LoadsOnConnectWithoutALiveFrame(t *testing.T) {
+	h, server := newChunkedSnapshotHarness(t, 0, func(s *chunkedSnapshotServer) {
+		s.topic = sglangTestTopic
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
+	})
+
+	// An idle engine sends no live frame; the snapshot names the topic.
+	require.Eventually(t, func() bool { return resident(h, 100) && resident(h, 101) },
+		5*time.Second, 50*time.Millisecond, "the snapshot must load on connect")
+	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
+	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
+	require.Eventually(t, func() bool { return resident(h, 200) }, 5*time.Second, 50*time.Millisecond)
+	assert.False(t, h.indexed(999), "a frame at or before the cursor is already in the snapshot")
+	assert.Equal(t, int32(1), server.requests.Load())
+}
+
+func TestSGLangChunkedSnapshot_IdleCursorAtTheStreamChangesNothing(t *testing.T) {
+	h, server := newChunkedSnapshotHarnessWithTimers(t, 0, fastCursorPoll, func(s *chunkedSnapshotServer) {
+		s.topic = sglangTestTopic
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
+	})
+
+	require.Eventually(t, func() bool { return server.cursors.Load() >= 3 }, 5*time.Second, 20*time.Millisecond)
+	assert.True(t, resident(h, 100))
+	assert.Equal(t, int32(1), server.requests.Load(), "a cursor the stream has reached needs no reload")
+}
+
+func TestSGLangChunkedSnapshot_IdleCursorAheadReloads(t *testing.T) {
+	h, server := newChunkedSnapshotHarnessWithTimers(t, 0, fastCursorPoll, func(s *chunkedSnapshotServer) {
+		s.topic = sglangTestTopic
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
+	})
+	require.Eventually(t, func() bool { return resident(h, 101) }, 5*time.Second, 50*time.Millisecond)
+
+	// Batches 6 and 7 (101 evicted, 102 stored) never reach the subscriber,
+	// and the engine stays idle.
+	server.mu.Lock()
+	server.cursor = 7
+	server.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 102)}
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return !resident(h, 101) && resident(h, 102) && resident(h, 100) },
+		5*time.Second, 20*time.Millisecond, "a cursor that stays ahead must bring the pod up to it")
 	assert.Equal(t, int32(2), server.requests.Load())
+
+	// The stream continues after the reloaded cursor.
+	h.send(t, 8, identified(t, buildSGLangStoredPayload(t, 300), 0))
+	require.Eventually(t, func() bool { return resident(h, 300) }, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestSGLangChunkedSnapshot_IdleCursorShowsARestart(t *testing.T) {
+	h, server := newChunkedSnapshotHarnessWithTimers(t, 0, fastCursorPoll, func(s *chunkedSnapshotServer) {
+		s.topic = sglangTestTopic
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 900)}
+	})
+	require.Eventually(t, func() bool { return resident(h, 900) }, 5*time.Second, 50*time.Millisecond)
+
+	// The engine restarts while idle: a new id, an earlier sequence, a new cache.
+	server.mu.Lock()
+	server.publisher = publisherID(1)
+	server.cursor = 0
+	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return !resident(h, 900) && resident(h, 901) },
+		5*time.Second, 20*time.Millisecond, "a restart found by the cursor must replace the pod's state")
+	assert.Equal(t, int32(2), server.requests.Load())
+}
+
+func TestSGLangChunkedSnapshot_TopiclessPublisherIsNotPolled(t *testing.T) {
+	h, server := newChunkedSnapshotHarnessWithTimers(t, 0, fastCursorPoll, func(s *chunkedSnapshotServer) {
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
+	})
+
+	// The load on connect finds no topic, so the first frame loads it.
+	assert.Never(t, func() bool { return h.indexed(100) }, 500*time.Millisecond, 50*time.Millisecond)
+	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
+	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, int32(2), server.requests.Load())
+	assert.Equal(t, int32(0), server.cursors.Load())
 }
