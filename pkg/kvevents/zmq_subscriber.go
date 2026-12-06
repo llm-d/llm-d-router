@@ -266,6 +266,13 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 					"endpoint", z.endpoint)
 				z.resetForSource(topic)
+			} else if z.sourceEndpoint != "" && z.hasLastLiveSeq && seq > z.lastLiveSeq+1 {
+				// With nothing to replay from, a skipped event may have been a
+				// removal, so the pod's blocks can no longer be verified.
+				logger.Info("Detected gap in event sequence without replay, clearing pod state",
+					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
+					"endpoint", z.endpoint)
+				z.resetForSource(topic)
 			}
 			z.lastLiveSeq = seq
 			z.hasLastLiveSeq = true
