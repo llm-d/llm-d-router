@@ -665,6 +665,13 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *handlers.Re
 		reqCtx.TargetModelName = reqCtx.IncomingModelName
 	}
 	logger := log.FromContext(ctx)
+	if reqCtx.Parser == nil {
+		// A bodyless request (e.g. a WebSocket upgrade) resolves no parser;
+		// there is no payload to rewrite, so this is expected, not a
+		// configuration gap.
+		logger.V(logutil.DEBUG).Info("No parser resolved; skipping model rewrite")
+		return nil
+	}
 	rewriter, ok := reqCtx.Parser.(fwkrh.ModelNameRewriter)
 	if !ok {
 		logger.Info("Warning: parser does not implement ModelNameRewriter, skipping model rewrite")
