@@ -181,7 +181,7 @@ func (s *EncodeStep) executeOne(
 ) (map[string]any, http.Header, error) {
 	logger = logger.WithValues("index", index)
 
-	bodyBytes, err := json.Marshal(body)
+	bodyBytes, err := reqcommon.MarshalRequestBody(body)
 	if err != nil {
 		err = fmt.Errorf("encode[%d]: marshal: %w", index, err)
 		logger.Error(err, "encode fanout marshal")
