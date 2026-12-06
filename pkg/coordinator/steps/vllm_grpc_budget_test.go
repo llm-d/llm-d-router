@@ -17,8 +17,11 @@ limitations under the License.
 package steps
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -372,6 +375,42 @@ func TestUnaryTokenClientTextAndTokenIDsReplyFitsForceStreamReservation(t *testi
 			require.Equal(t, strings.Repeat("你好", maxNewTokens), got.GetOutputs().GetText())
 			require.InDelta(t, 1.0, counterValue(t, reg, forceStreamTotalMetric,
 				map[string]string{"step": stepName, "result": coordmetrics.ForceStreamResultForced}), 1e-9, "force_stream result")
+		})
+	}
+}
+
+// payloadTripwire serves header, then fails the test if anything reads the
+// payload the header declares.
+type payloadTripwire struct {
+	t      *testing.T
+	header *bytes.Reader
+}
+
+func (r *payloadTripwire) Read(p []byte) (int, error) {
+	if r.header.Len() > 0 {
+		return r.header.Read(p)
+	}
+	r.t.Error("merge read the payload of a frame larger than its reservation")
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestUnaryTokenClientMergeRejectsAFrameOverItsReservationBeforeReadingIt(t *testing.T) {
+	const reserved = 8 << 10
+	tests := []struct {
+		name     string
+		declared uint32
+	}{
+		{name: "frame one byte over the reservation", declared: reserved + 1},
+		{name: "frame near the 64 MiB message limit", declared: 64<<20 - 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			header := []byte{0, byte(tc.declared >> 24), byte(tc.declared >> 16), byte(tc.declared >> 8), byte(tc.declared)}
+			resp := &http.Response{Body: io.NopCloser(&payloadTripwire{t: t, header: bytes.NewReader(header)}), Header: http.Header{}}
+
+			err := mergeVLLMStreamBody(resp, reserved)
+
+			require.ErrorIs(t, err, grpcframe.ErrTooLarge)
 		})
 	}
 }

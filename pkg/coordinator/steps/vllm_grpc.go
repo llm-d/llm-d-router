@@ -127,7 +127,9 @@ func finalGRPCStatusIsError(resp *http.Response) bool {
 // output that has them; the per-token fields and unknown fields are
 // concatenated and num_tokens summed.
 func readMergedVLLMStream(r io.Reader, limit int64) ([]byte, error) {
-	frames := grpcframe.NewReader(r, maxGRPCFrameBytes)
+	// Cap each frame at limit too, so a header declaring more than the
+	// reservation fails before its payload is allocated.
+	frames := grpcframe.NewReader(r, int(limit))
 	defer frames.Release()
 
 	var (
