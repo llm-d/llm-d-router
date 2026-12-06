@@ -198,9 +198,10 @@ type Director struct {
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
 	poolName string
 
-	// warnedCoordinatorStrip ensures the misconfiguration warning for sanitized
-	// Coordinator transfer parameters logs at most once per Director.
-	warnedCoordinatorStrip atomic.Bool
+	// warnedCoordinatorStrip tracks a bitmask of distinct misconfiguration
+	// reasons already warned for sanitized Coordinator transfer parameters,
+	// ensuring each reason logs at most once per Director.
+	warnedCoordinatorStrip atomic.Uint32
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -508,10 +509,14 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 }
 
 // sanitizeClientFields removes request fields that only a trusted caller may
-// set, before token-producer or PreRequest plugins run. An EPP behind a trusted
-// Coordinator opts out with requestHandler.bodyFieldsSanitizationPolicy set to
-// trustCaller, unless the coordinator marked the request with
-// x-llm-d-unsanitized-body (passthrough).
+// set, before token-producer or PreRequest plugins run. An EPP behind a
+// Coordinator preserves Coordinator-written fields when
+// requestHandler.trustedCallerAuth verifies x-llm-d-trusted-caller-auth, while
+// keeping sanitization active for direct clients. Alternatively,
+// requestHandler.bodyFieldsSanitizationPolicy: trustCaller disables
+// sanitization globally when clients cannot reach the EPP directly. Under both
+// modes, requests marked with x-llm-d-unsanitized-body: true (passthrough) are
+// always sanitized.
 //
 // On external text routes it strips the client-supplied prompt-token,
 // fingerprint, KV-transfer, and EC-transfer fields, or rejects the request
@@ -570,7 +575,52 @@ func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, e
 		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
 		reqCtx.Request.RawBody,
 	)
-	return err == nil, err
+	if err != nil {
+		metrics.RecordTrustedCallerAuthFailure(trustedCallerAuthFailureReason(err))
+		return false, err
+	}
+	return true, nil
+}
+
+func trustedCallerAuthFailureReason(err error) string {
+	switch {
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthMissing):
+		return metrics.TrustedCallerAuthFailureMissing
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthMalformed):
+		return metrics.TrustedCallerAuthFailureMalformed
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthExpired):
+		return metrics.TrustedCallerAuthFailureExpired
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthInvalid):
+		return metrics.TrustedCallerAuthFailureInvalid
+	default:
+		return metrics.TrustedCallerAuthFailureUnknown
+	}
+}
+
+const (
+	warnCoordinatorUnconfigured uint32 = 1 << iota
+	warnCoordinatorAuthMissing
+	warnCoordinatorAuthMalformed
+	warnCoordinatorAuthExpired
+	warnCoordinatorAuthInvalid
+	warnCoordinatorAuthOther
+)
+
+func coordinatorStripWarnBit(authErr error) uint32 {
+	switch {
+	case authErr == nil:
+		return warnCoordinatorUnconfigured
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthMissing):
+		return warnCoordinatorAuthMissing
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthMalformed):
+		return warnCoordinatorAuthMalformed
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthExpired):
+		return warnCoordinatorAuthExpired
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthInvalid):
+		return warnCoordinatorAuthInvalid
+	default:
+		return warnCoordinatorAuthOther
+	}
 }
 
 func logSanitizedClientFields(ctx context.Context, msg, route string, found []string, authErr error) {
@@ -597,10 +647,11 @@ func hasTransferParam(fields []string) bool {
 	return false
 }
 
-// warnIfCoordinatorTransferSanitized emits a one-time warning when EPP strips
-// or rejects transfer fields on a request that carries x-llm-d-epp-profile
-// without x-llm-d-unsanitized-body: true. That combination indicates a
-// Coordinator deployment whose EPP does not trust Coordinator phase calls.
+// warnIfCoordinatorTransferSanitized emits a warning at most once per distinct
+// failure reason when EPP strips or rejects transfer fields on a request that
+// carries x-llm-d-epp-profile without x-llm-d-unsanitized-body: true. Keying
+// by reason ensures an unauthenticated direct client cannot suppress a later
+// warning for a key mismatch or clock skew.
 func (d *Director) warnIfCoordinatorTransferSanitized(ctx context.Context, headers map[string]string, found []string, authErr error) {
 	if len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
 		return
@@ -608,7 +659,8 @@ func (d *Director) warnIfCoordinatorTransferSanitized(ctx context.Context, heade
 	if !hasTransferParam(found) {
 		return
 	}
-	if !d.warnedCoordinatorStrip.CompareAndSwap(false, true) {
+	bit := coordinatorStripWarnBit(authErr)
+	if d.warnedCoordinatorStrip.Or(bit)&bit != 0 {
 		return
 	}
 	logger := log.FromContext(ctx)
@@ -646,7 +698,8 @@ type httpBodyCarrier interface {
 // rejectHTTPBodyFields rejects a gRPC text request whose wrapped JSON body
 // carries a forbidden field. The parser keeps such a request as a proto, and
 // the director strips fields from a PayloadMap only. It therefore rejects the
-// request under both settings and does not forward the field.
+// request under both strip and reject unless the request carries a valid
+// trusted caller signature.
 func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *handlers.RequestContext, route string, body *fwkrequest.InferenceRequestBody) error {
 	payload, ok := body.Payload.(fwkrequest.PayloadProto)
 	if !ok {

@@ -492,6 +492,7 @@ func TestNewGatewayClient_TrustedCallerAuth(t *testing.T) {
 
 		got := <-gotCh
 		require.Empty(t, got.authHdr)
+		require.Contains(t, logBuf.String(), "gateway trusted caller authentication disabled")
 		require.NotContains(t, logBuf.String(), "gateway trusted caller authentication enabled")
 	})
 

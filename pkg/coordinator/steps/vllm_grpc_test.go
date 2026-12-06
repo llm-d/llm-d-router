@@ -1233,7 +1233,10 @@ func TestVLLMGRPC_SignsOnlyTransferLegs(t *testing.T) {
 			ecStruct, sErr := structpb.NewStruct(map[string]any{
 				"hash-img-1": map[string]any{"remote_host": "10.9.0.1", "remote_port": 5555},
 			})
-			require.NoError(t, sErr)
+			if sErr != nil {
+				t.Errorf("build ec_transfer_params struct: %v", sErr)
+				return
+			}
 			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
 				Outputs: &vllmpb.SequenceOutput{
 					FinishInfo: &vllmpb.FinishInfo{
@@ -1248,7 +1251,10 @@ func TestVLLMGRPC_SignsOnlyTransferLegs(t *testing.T) {
 				"remote_host": "10.9.0.2",
 				"remote_port": 6666,
 			})
-			require.NoError(t, sErr)
+			if sErr != nil {
+				t.Errorf("build kv_transfer_params struct: %v", sErr)
+				return
+			}
 			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
 				Outputs: &vllmpb.SequenceOutput{
 					FinishInfo: &vllmpb.FinishInfo{

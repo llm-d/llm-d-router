@@ -145,10 +145,13 @@ gateway:
   # secret used to sign x-llm-d-trusted-caller-auth on outbound pipeline calls.
   # Pair this with requestHandler.trustedCallerAuth on the EPP so EPP preserves
   # Coordinator-written body fields without disabling sanitization for direct
-  # callers. Passthrough requests and non-transfer gRPC legs are not signed.
-  # Read once at startup. Use printable newline-separated keys of at least 32
-  # bytes (for example `openssl rand -base64 32`): the first line signs and each
-  # line verifies. Mutually exclusive with auth_secret_file.
+  # callers. Coordinator signs HTTP phase calls and (forward-looking) gRPC
+  # prefill and decode legs. EPP verifies HTTP and Vertex AI routes today and
+  # does not inspect native gRPC bodies yet. Passthrough requests and
+  # non-transfer gRPC legs are not signed. Read once at startup. The loader
+  # splits on newlines, trims whitespace, and requires each key to be at least
+  # 32 bytes. Use printable keys such as `openssl rand -base64 32`. The first
+  # line signs and each line verifies. Mutually exclusive with auth_secret_file.
   # env: COORDINATOR_GATEWAY_AUTH_SECRET_ENV
   # auth_secret_env: ""
 

@@ -222,6 +222,8 @@ func newGatewayClient(cfg config.GatewayConfig, logger logr.Logger) (*gateway.Cl
 		logger.Info("gateway trusted caller authentication enabled",
 			"auth_secret_env", cfg.AuthSecretEnv,
 			"auth_secret_file", cfg.AuthSecretFile)
+	} else {
+		logger.Info("gateway trusted caller authentication disabled")
 	}
 	return gateway.New(cfg, gwOpts...), nil
 }

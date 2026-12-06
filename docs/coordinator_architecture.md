@@ -374,7 +374,12 @@ the timestamp, `x-llm-d-epp-profile`, and the SHA-256 digest of the wire body.
 The Coordinator does not sign passthrough requests, gRPC `encode` legs, or gRPC
 `conditional-decode` probes. The EPP verifies the signature only when
 router-owned fields appear in the body and removes the header before forwarding
-to a worker.
+upstream. Because the EPP strips `x-llm-d-trusted-caller-auth` on egress, a
+downstream cluster EPP in a Coordinator to hub EPP to cluster EPP topology
+cannot verify the Coordinator signature. Today the EPP verifies HTTP and Vertex
+AI routes and does not inspect native gRPC bodies (`vllm.Inference`,
+`sglang.api.v1`). Coordinator signing on gRPC `prefill` and `decode` legs is
+forward-looking for EPP native gRPC transfer-field sanitization.
 
 Use printable keys of at least 32 bytes, for example from
 `openssl rand -base64 32` or `openssl rand -hex 32`. Do not use raw random bytes,
@@ -400,9 +405,12 @@ requestHandler:
 ```
 
 Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
-before the request reaches the worker and logs a one-time warning on the first
-Coordinator-profile transfer drop. Passthrough requests carry
-`x-llm-d-unsanitized-body: true`, so the EPP sanitizes them under both modes.
+before the request reaches the worker and logs a one-time warning per distinct
+failure reason on Coordinator-profile transfer drops. When `trustedCallerAuth`
+is configured, `llm_d_epp_trusted_caller_auth_failures_total` counts each failed
+verification by `reason` (`missing`, `malformed`, `expired`, or `invalid`).
+Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
+sanitizes them under both modes.
 
 ### Per-phase scheduling profiles
 

@@ -51,7 +51,24 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-const eppBodyFieldsSanitizedMetric = "llm_d_epp_body_fields_sanitized_total"
+const (
+	eppBodyFieldsSanitizedMetric       = "llm_d_epp_body_fields_sanitized_total"
+	eppTrustedCallerAuthFailuresMetric = "llm_d_epp_trusted_caller_auth_failures_total"
+)
+
+func requireTrustedCallerAuthFailureMetric(t *testing.T, wantReason string) {
+	t.Helper()
+	if wantReason == "" {
+		require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(""), eppTrustedCallerAuthFailuresMetric))
+		return
+	}
+	want := `
+# HELP llm_d_epp_trusted_caller_auth_failures_total [ALPHA] Total number of requests carrying router-owned body fields that failed trusted caller authentication, by reason.
+# TYPE llm_d_epp_trusted_caller_auth_failures_total counter
+llm_d_epp_trusted_caller_auth_failures_total{reason="` + wantReason + `"} 1
+`
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(want), eppTrustedCallerAuthFailuresMetric))
+}
 
 type sanitizeInspectProducer struct {
 	called   bool
@@ -1135,6 +1152,7 @@ func TestDirector_TrustedCallerAuthPreservesSignedRequests(t *testing.T) {
 			require.False(t, parsed.Body.Mutated, "signed trusted caller request must not be mutated")
 			require.Equal(t, tc.raw, reqCtx.Request.RawBody)
 			requireNoSanitizeMetric(t)
+			requireTrustedCallerAuthFailureMetric(t, "")
 		})
 	}
 }
@@ -1151,60 +1169,85 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 	otherBody := []byte(`{"model":"llama-3-8b","messages":[{"role":"user","content":"yo"}],"kv_transfer_params":{"do_remote_prefill":true}}`)
 	require.Equal(t, len(raw), len(otherBody))
 
-	cases := []struct {
-		name         string
-		extraHeaders map[string]string
-	}{
+	type unauthCase struct {
+		name       string
+		wantReason string
+		headersFor func(body []byte, tampered []byte) map[string]string
+	}
+	cases := []unauthCase{
 		{
-			name:         "missing_auth_header",
-			extraHeaders: map[string]string{reqcommon.EPPProfileHeaderKey: "decode"},
-		},
-		{
-			name: "malformed_auth_header",
-			extraHeaders: map[string]string{
-				reqcommon.EPPProfileHeaderKey:        "decode",
-				reqcommon.TrustedCallerAuthHeaderKey: "not-a-valid-sig",
+			name:       "missing_auth_header",
+			wantReason: metrics.TrustedCallerAuthFailureMissing,
+			headersFor: func(_ []byte, _ []byte) map[string]string {
+				return map[string]string{reqcommon.EPPProfileHeaderKey: "decode"}
 			},
 		},
 		{
-			name: "wrong_secret",
-			extraHeaders: map[string]string{
-				reqcommon.EPPProfileHeaderKey:        "decode",
-				reqcommon.TrustedCallerAuthHeaderKey: wrongSigner.Sign("decode", raw),
+			name:       "malformed_auth_header",
+			wantReason: metrics.TrustedCallerAuthFailureMalformed,
+			headersFor: func(_ []byte, _ []byte) map[string]string {
+				return map[string]string{
+					reqcommon.EPPProfileHeaderKey:        "decode",
+					reqcommon.TrustedCallerAuthHeaderKey: "not-a-valid-sig",
+				}
 			},
 		},
 		{
-			name: "expired_timestamp",
-			extraHeaders: map[string]string{
-				reqcommon.EPPProfileHeaderKey:        "decode",
-				reqcommon.TrustedCallerAuthHeaderKey: verifier.SignAt("decode", time.Now().Add(-5*time.Minute), raw),
+			name:       "wrong_secret",
+			wantReason: metrics.TrustedCallerAuthFailureInvalid,
+			headersFor: func(body []byte, _ []byte) map[string]string {
+				return map[string]string{
+					reqcommon.EPPProfileHeaderKey:        "decode",
+					reqcommon.TrustedCallerAuthHeaderKey: wrongSigner.Sign("decode", body),
+				}
 			},
 		},
 		{
-			name: "tampered_body",
-			extraHeaders: map[string]string{
-				reqcommon.EPPProfileHeaderKey:        "decode",
-				reqcommon.TrustedCallerAuthHeaderKey: verifier.Sign("decode", otherBody),
+			name:       "expired_timestamp",
+			wantReason: metrics.TrustedCallerAuthFailureExpired,
+			headersFor: func(body []byte, _ []byte) map[string]string {
+				return map[string]string{
+					reqcommon.EPPProfileHeaderKey:        "decode",
+					reqcommon.TrustedCallerAuthHeaderKey: verifier.SignAt("decode", time.Now().Add(-5*time.Minute), body),
+				}
 			},
 		},
 		{
-			name: "tampered_profile",
-			extraHeaders: map[string]string{
-				reqcommon.EPPProfileHeaderKey:        "decode",
-				reqcommon.TrustedCallerAuthHeaderKey: verifier.Sign("encode", raw),
+			name:       "tampered_body",
+			wantReason: metrics.TrustedCallerAuthFailureInvalid,
+			headersFor: func(_ []byte, tampered []byte) map[string]string {
+				return map[string]string{
+					reqcommon.EPPProfileHeaderKey:        "decode",
+					reqcommon.TrustedCallerAuthHeaderKey: verifier.Sign("decode", tampered),
+				}
 			},
 		},
 		{
-			name: "unsanitized_body_header_overrides_valid_signature",
-			extraHeaders: map[string]string{
-				reqcommon.EPPProfileHeaderKey:        "decode",
-				reqcommon.UnsanitizedBodyHeaderKey:   "true",
-				reqcommon.TrustedCallerAuthHeaderKey: verifier.Sign("decode", raw),
+			name:       "tampered_profile",
+			wantReason: metrics.TrustedCallerAuthFailureInvalid,
+			headersFor: func(body []byte, _ []byte) map[string]string {
+				return map[string]string{
+					reqcommon.EPPProfileHeaderKey:        "decode",
+					reqcommon.TrustedCallerAuthHeaderKey: verifier.Sign("encode", body),
+				}
+			},
+		},
+		{
+			name:       "unsanitized_body_header_overrides_valid_signature",
+			wantReason: "",
+			headersFor: func(body []byte, _ []byte) map[string]string {
+				return map[string]string{
+					reqcommon.EPPProfileHeaderKey:        "decode",
+					reqcommon.UnsanitizedBodyHeaderKey:   "true",
+					reqcommon.TrustedCallerAuthHeaderKey: verifier.Sign("decode", body),
+				}
 			},
 		},
 	}
 
 	for _, tc := range cases {
+		extraHeaders := tc.headersFor(raw, otherBody)
+
 		t.Run(tc.name+"_strip", func(t *testing.T) {
 			metrics.Reset()
 			dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
@@ -1214,7 +1257,7 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 				WithTrustedCallerAuth(verifier)
 
 			headers := map[string]string{":path": reqcommon.PathChatCompletions}
-			for k, v := range tc.extraHeaders {
+			for k, v := range extraHeaders {
 				headers[k] = v
 			}
 			parser := openai.NewOpenAIParser()
@@ -1229,6 +1272,7 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 			require.NoError(t, err)
 			require.True(t, parsed.Body.Mutated)
 			require.NotContains(t, forwardedBody(t, reqCtx), reqcommon.FieldKVTransferParams)
+			requireTrustedCallerAuthFailureMetric(t, tc.wantReason)
 		})
 
 		t.Run(tc.name+"_reject", func(t *testing.T) {
@@ -1240,7 +1284,7 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 				WithTrustedCallerAuth(verifier)
 
 			headers := map[string]string{":path": reqcommon.PathChatCompletions}
-			for k, v := range tc.extraHeaders {
+			for k, v := range extraHeaders {
 				headers[k] = v
 			}
 			parser := openai.NewOpenAIParser()
@@ -1255,7 +1299,83 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 			var reqErr errcommon.Error
 			require.ErrorAs(t, err, &reqErr)
 			require.Equal(t, errcommon.BadRequest, reqErr.Code)
+			requireTrustedCallerAuthFailureMetric(t, tc.wantReason)
 		})
+	}
+
+	dropTransferRoutes := []struct {
+		name      string
+		path      string
+		parser    fwkrh.Parser
+		raw       []byte
+		otherBody []byte
+		keptField string
+	}{
+		{
+			name:      "vllm_generate",
+			path:      reqcommon.PathVLLMGenerate,
+			parser:    vllmhttp.NewVllmHTTPParser(),
+			raw:       []byte(`{"model":"llama-3-8b","token_ids":[1,2,3],"kv_transfer_params":{"do_remote_decode":true}}`),
+			otherBody: []byte(`{"model":"llama-3-8b","token_ids":[4,5,6],"kv_transfer_params":{"do_remote_decode":true}}`),
+			keptField: "token_ids",
+		},
+		{
+			name:      "token_array_completions",
+			path:      reqcommon.PathCompletions,
+			parser:    openai.NewOpenAIParser(),
+			raw:       []byte(`{"model":"llama-3-8b","prompt":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true}}`),
+			otherBody: []byte(`{"model":"llama-3-8b","prompt":[4,5,6],"kv_transfer_params":{"do_remote_prefill":true}}`),
+			keptField: reqcommon.FieldPrompt,
+		},
+		{
+			name:      "sglang_generate",
+			path:      reqcommon.PathSGLangGenerate,
+			parser:    sglanghttp.NewSGLangHTTPParser(),
+			raw:       []byte(`{"input_ids":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true}}`),
+			otherBody: []byte(`{"input_ids":[4,5,6],"kv_transfer_params":{"do_remote_prefill":true}}`),
+			keptField: reqcommon.FieldInputIDs,
+		},
+		{
+			name:      "embeddings",
+			path:      "/v1/embeddings",
+			parser:    openai.NewOpenAIParser(),
+			raw:       []byte(`{"model":"embed-1","input":"hello","kv_transfer_params":{"remote_prefiller":"10.0.0.1:8000"}}`),
+			otherBody: []byte(`{"model":"embed-1","input":"world","kv_transfer_params":{"remote_prefiller":"10.0.0.1:8000"}}`),
+			keptField: reqcommon.FieldInput,
+		},
+	}
+
+	for _, rt := range dropTransferRoutes {
+		for _, tc := range cases {
+			t.Run("drop_transfer_params/"+rt.name+"/"+tc.name, func(t *testing.T) {
+				metrics.Reset()
+				dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
+				dir.requestControlPlugins = *NewConfig().
+					WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+					WithBodyFieldsSanitizationPolicy(reqcommon.BodyFieldsSanitizationPolicyStrip).
+					WithTrustedCallerAuth(verifier)
+
+				headers := map[string]string{":path": rt.path}
+				for k, v := range tc.headersFor(rt.raw, rt.otherBody) {
+					headers[k] = v
+				}
+				parsed, err := rt.parser.ParseRequest(ctx, rt.raw, headers)
+				require.NoError(t, err)
+				reqCtx := &handlers.RequestContext{
+					Request: &handlers.Request{ID: "req-unauth-drop-transfer", Headers: headers, RawBody: rt.raw},
+					Parser:  rt.parser,
+				}
+
+				_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
+				require.NoError(t, err)
+				require.True(t, parsed.Body.Mutated)
+				out := forwardedBody(t, reqCtx)
+				require.NotContains(t, out, reqcommon.FieldKVTransferParams)
+				require.Contains(t, out, rt.keptField)
+				requireNoSanitizeMetric(t)
+				requireTrustedCallerAuthFailureMetric(t, tc.wantReason)
+			})
+		}
 	}
 }
 
@@ -1320,6 +1440,58 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 			}, kvBody)
 		require.Equal(t, 1, strings.Count(logs, "WARNING: sanitized transfer fields"))
 		require.Contains(t, logs, reqcommon.ErrTrustedCallerAuthInvalid.Error())
+	})
+
+	t.Run("direct_client_missing_warning_does_not_suppress_invalid_or_expired_warning", func(t *testing.T) {
+		metrics.Reset()
+		dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
+		dir.requestControlPlugins = *NewConfig().
+			WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+			WithBodyFieldsSanitizationPolicy(reqcommon.BodyFieldsSanitizationPolicyStrip).
+			WithTrustedCallerAuth(verifier)
+
+		logBuf := &strings.Builder{}
+		ctx = log.IntoContext(ctx, logutil.NewTestLoggerWithWriter(logBuf))
+		parser := openai.NewOpenAIParser()
+
+		send := func(extraHeaders map[string]string) {
+			reqHeaders := map[string]string{":path": reqcommon.PathChatCompletions}
+			for k, v := range extraHeaders {
+				reqHeaders[k] = v
+			}
+			parsed, parseErr := parser.ParseRequest(ctx, kvBody, reqHeaders)
+			require.NoError(t, parseErr)
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{ID: "req-warn-distinct", Headers: reqHeaders, RawBody: kvBody},
+				Parser:  parser,
+			}
+			_, handleErr := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, handleErr)
+		}
+
+		// Two direct-client requests missing the auth header warn once for missing.
+		for range 2 {
+			send(map[string]string{reqcommon.EPPProfileHeaderKey: "decode"})
+		}
+		// Subsequent wrong-key and expired Coordinator requests still warn once each.
+		for range 2 {
+			send(map[string]string{
+				reqcommon.EPPProfileHeaderKey:        "decode",
+				reqcommon.TrustedCallerAuthHeaderKey: wrongSigner.Sign("decode", kvBody),
+			})
+		}
+		for range 2 {
+			send(map[string]string{
+				reqcommon.EPPProfileHeaderKey:        "decode",
+				reqcommon.TrustedCallerAuthHeaderKey: verifier.SignAt("decode", time.Now().Add(-5*time.Minute), kvBody),
+			})
+		}
+
+		logs := logBuf.String()
+		require.Equal(t, 3, strings.Count(logs, "WARNING: sanitized transfer fields"))
+		require.Equal(t, 1, strings.Count(logs, `"reason": "`+reqcommon.ErrTrustedCallerAuthMissing.Error()+`"`))
+		require.Equal(t, 1, strings.Count(logs, `"reason": "`+reqcommon.ErrTrustedCallerAuthInvalid.Error()+`"`))
+		require.Equal(t, 1, strings.Count(logs, `"reason": "`+reqcommon.ErrTrustedCallerAuthExpired.Error()+`"`))
 	})
 
 	t.Run("no_warning_for_passthrough_marked_unsanitized", func(t *testing.T) {
