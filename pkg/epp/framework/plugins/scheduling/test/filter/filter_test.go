@@ -29,6 +29,18 @@ import (
 )
 
 func TestFilter(t *testing.T) {
+	selection := func(v string) *fwksched.InferenceRequest {
+		return &fwksched.InferenceRequest{Headers: map[string]string{test.HeaderTestEppEndPointSelectionKey: v}}
+	}
+	// Pod a serves a data-parallel rank on each of two ports, pod b two ranks behind one port.
+	a0 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "a-rank-0"}, Address: "10.0.0.1", Port: "8000"}, nil, nil)
+	a1 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "a-rank-1"}, Address: "10.0.0.1", Port: "8001", RankIndex: 1}, nil, nil)
+	b0 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "b-rank-0"}, Address: "10.0.0.2", Port: "8000", RankByHeader: true}, nil, nil)
+	b1 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "b-rank-1"}, Address: "10.0.0.2", Port: "8000", RankIndex: 1, RankByHeader: true}, nil, nil)
+	ranks := []fwksched.Endpoint{a0, a1, b0, b1}
+	v6a := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "fd00::1", Port: "3000"}, nil, nil)
+	v6b := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "fd00::1", Port: "3002"}, nil, nil)
+
 	tests := []struct {
 		name   string
 		req    *fwksched.InferenceRequest
@@ -115,6 +127,42 @@ func TestFilter(t *testing.T) {
 			output: []fwksched.Endpoint{
 				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "fd00::2", Port: "3004"}, nil, nil),
 			},
+		},
+		{
+			name:   "IP-only header selects every endpoint at the IP",
+			req:    selection("10.0.0.1"),
+			input:  ranks,
+			output: []fwksched.Endpoint{a0, a1},
+		},
+		{
+			name:   "IP:port entries for two ports of one IP select both",
+			req:    selection("10.0.0.1:8001,10.0.0.1:8000"),
+			input:  ranks,
+			output: []fwksched.Endpoint{a1, a0},
+		},
+		{
+			name:   "IP:port header selects every rank behind the port",
+			req:    selection("10.0.0.2:8000"),
+			input:  ranks,
+			output: []fwksched.Endpoint{b0, b1},
+		},
+		{
+			name:   "endpoint selected by several entries is returned once",
+			req:    selection("10.0.0.2:8000, 10.0.0.1:8000, 10.0.0.2"),
+			input:  ranks,
+			output: []fwksched.Endpoint{b0, b1, a0},
+		},
+		{
+			name:   "bracketed IPv6 without port selects every endpoint at the IP",
+			req:    selection("[fd00::1]"),
+			input:  []fwksched.Endpoint{v6a, v6b},
+			output: []fwksched.Endpoint{v6a, v6b},
+		},
+		{
+			name:   "header of blank entries selects none",
+			req:    selection(" , "),
+			input:  ranks,
+			output: []fwksched.Endpoint{},
 		},
 	}
 
