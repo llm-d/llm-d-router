@@ -126,7 +126,9 @@ counts other replicas' requests only through a synced in-flight load producer.
   producer, the load adds the other replicas' published values to this replica's live count. The
   other replicas' values lag by up to about two publication cycles (`syncInterval`). Requests that
   reach several replicas within that lag can be dispatched against the same free capacity, and a
-  burst that reaches every replica at once can be dispatched up to N times the pool capacity. The
+  burst that reaches every replica at once can be dispatched up to N times the pool capacity.
+  Post-spike backlog draining with bounded burst dispatch shares this overshoot characteristic when
+  multiple replicas drain queued requests within the same sync window. The
   [Redis syncer](../framework/plugins/datalayer/cross_plugin/redis/README.md) describes which peer
   values count while Redis is unreachable and when a stopped replica drops out.
 
