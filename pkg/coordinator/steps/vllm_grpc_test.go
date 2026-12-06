@@ -19,6 +19,7 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -614,4 +615,71 @@ func TestBuildHTTPGenerateResponse_OutputMode(t *testing.T) {
 	txtVal, hasTxtText := txtMap["choices"].([]any)[0].(map[string]any)["text"]
 	require.True(t, hasTxtText)
 	require.Equal(t, "", txtVal)
+}
+
+func TestVLLMGRPC_ResponseHeadersFlowFromConditionalDecodeMiss(t *testing.T) {
+	for _, deferral := range []string{"http_412", "trailers_only_failed_precondition", "failed_precondition_trailer"} {
+		t.Run(deferral, func(t *testing.T) {
+			decodeFrame := grpctest.Frame(t, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					TokenIds:   []uint32{9},
+					FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+				},
+			})
+			var (
+				mu            sync.Mutex
+				decodeHeaders http.Header
+			)
+			gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.Header.Get("Prefer") == "if-available" {
+					w.Header().Set("X-LLM-D-Disagg-Revision", "revision-b")
+					switch deferral {
+					case "http_412":
+						w.WriteHeader(http.StatusPreconditionFailed)
+					case "trailers_only_failed_precondition":
+						grpcframe.WriteError(w, codes.FailedPrecondition, "cache miss")
+					case "failed_precondition_trailer":
+						w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+						grpctest.WriteStatusTrailer(w, codes.FailedPrecondition, "cache miss")
+					}
+					return
+				}
+				mu.Lock()
+				decodeHeaders = r.Header.Clone()
+				mu.Unlock()
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(decodeFrame)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			}))
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+			condStep, err := NewConditionalDecodeStep(gwClient, nil)
+			require.NoError(t, err)
+			decStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.SharedStorage})
+			require.NoError(t, err)
+			p, err := pipeline.NewWithForwardResponseHeaders(
+				[]pipeline.Step{condStep, decStep}, []string{"X-LLM-D-Disagg-Revision"})
+			require.NoError(t, err)
+
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-cond-revision",
+				OriginalPath:     vllmpb.Inference_Generate_FullMethodName,
+				KVTransferParams: map[string]any{},
+				ResponseWriter:   httptest.NewRecorder(),
+				GRPC: &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+					Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+				})},
+			}
+			require.NoError(t, p.Execute(t.Context(), reqCtx))
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotNil(t, decodeHeaders, "decode leg did not run")
+			require.Equal(t, "revision-b", decodeHeaders.Get("X-LLM-D-Disagg-Revision"))
+		})
+	}
 }
