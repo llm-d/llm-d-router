@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -148,33 +149,46 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 	// Use the prefill rank the EPP picked. Refresh once when a cached map lacks
 	// an explicit rank, and fail if it is still absent. When no rank is set,
 	// Go map iteration spreads prefill load across multi-rank pods.
-	dpRank, _ = ctx.Value(prefillDPRankKey).(string)
-	var engineID string
-	if dpRank == "" {
-		for dpRank, engineID = range engineMap {
+	//
+	// The EPP rank is GLOBAL, but under hybrid/external LB the prefill frontend
+	// reads X-data-parallel-rank as a pod-LOCAL rank (input_processor.py checks
+	// it against dp_local_size; core_client.py routes over this pod's engines
+	// only). So the EPP rank resolves the engine_id for decode, while the header
+	// carries the RAW registry key of that same engine, keeping prefill and the
+	// engine decode pulls from in sync.
+	eppRank, _ := ctx.Value(prefillDPRankKey).(string)
+	var engineID, headerRank string
+	if eppRank == "" {
+		for headerRank, engineID = range engineMap.byRank {
 			break
 		}
 	} else {
 		var ok bool
-		engineID, ok = engineMap[dpRank]
+		engineID, ok = engineMap.lookup(eppRank)
 		if !ok && fromCache {
 			refreshedMap, refreshed, refreshErr := s.refreshMooncakeEngineMap(ctx, prefillPodHostPort, bootstrapAddr)
 			if refreshErr != nil {
 				return "", nil, nil, refreshErr
 			}
 			if refreshed {
-				engineID, ok = refreshedMap[dpRank]
+				engineID, ok = refreshedMap.lookup(eppRank)
+				if ok {
+					// Resolve the header key from the same refreshed map.
+					engineMap = refreshedMap
+				}
 			}
 		}
 		if !ok {
-			return "", nil, nil, fmt.Errorf("mooncake prefill %s has no engine_id for dp_rank %q", prefillPodHostPort, dpRank)
+			return "", nil, nil, fmt.Errorf("mooncake prefill %s has no engine_id for dp_rank %q", prefillPodHostPort, eppRank)
 		}
+		headerRank = engineMap.keyFor(engineID)
 	}
 	transferID := "xfer-" + newUUID()
 	log.FromContext(ctx).V(logging.TRACE).Info("mooncake protocol info",
 		"transfer_id", transferID,
 		"bootstrap_addr", bootstrapAddr,
-		"dp_rank", dpRank,
+		"dp_rank", eppRank,
+		"prefill_dp_rank_header", headerRank,
 		"engine_id", engineID)
 
 	prefillKV = map[string]any{
@@ -189,12 +203,12 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 		requestFieldRemoteBootstrapAddr: bootstrapAddr,
 		reqcommon.FieldRemoteEngineID:   engineID,
 	}
-	return dpRank, prefillKV, decodeKV, nil
+	return headerRank, prefillKV, decodeKV, nil
 }
 
-// getMooncakeEngineMap returns the dp_rank -> engine_id mapping for the given
-// prefill and reports whether the mapping came from the cache.
-func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, bool, error) {
+// getMooncakeEngineMap returns the engine registry for the given prefill and
+// reports whether the mapping came from the cache.
+func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (*mooncakeEngineMap, bool, error) {
 	if m, ok := s.mooncakeEngineIDs.Get(prefillHostPort); ok {
 		return m, true, nil
 	}
@@ -205,7 +219,7 @@ func (s *Server) getMooncakeEngineMap(ctx context.Context, prefillHostPort, boot
 // refreshMooncakeEngineMap re-queries the bootstrap server for a cached prefill
 // whose map lacked an explicit rank. Concurrent refreshes coalesce per prefill
 // host:port, and repeated misses within mooncakeRefreshCooldown skip querying.
-func (s *Server) refreshMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, bool, error) {
+func (s *Server) refreshMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (*mooncakeEngineMap, bool, error) {
 	if s.mooncakeRefreshOnCooldown(prefillHostPort) {
 		return nil, false, nil
 	}
@@ -227,7 +241,7 @@ func (s *Server) mooncakeRefreshOnCooldown(prefillHostPort string) bool {
 // fetchMooncakeEngineMapCoalesced deduplicates concurrent bootstrap fetches per
 // prefill host:port. It detaches cancellation from the initiating request so a
 // cancelled caller does not abort a shared fetch while still returning on ctx.Done().
-func (s *Server) fetchMooncakeEngineMapCoalesced(ctx context.Context, prefillHostPort, bootstrapAddr string, isRefresh bool) (map[string]string, error) {
+func (s *Server) fetchMooncakeEngineMapCoalesced(ctx context.Context, prefillHostPort, bootstrapAddr string, isRefresh bool) (*mooncakeEngineMap, error) {
 	if s.mooncakeRefreshGroup == nil {
 		if isRefresh && s.mooncakeRefreshAt != nil {
 			defer func() {
@@ -256,13 +270,13 @@ func (s *Server) fetchMooncakeEngineMapCoalesced(ctx context.Context, prefillHos
 		if res.Err != nil {
 			return nil, res.Err
 		}
-		return res.Val.(map[string]string), nil
+		return res.Val.(*mooncakeEngineMap), nil
 	}
 }
 
 // fetchMooncakeEngineMap queries the bootstrap server for the dp_rank -> engine_id
 // mapping and stores the refreshed map in the cache on success.
-func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (map[string]string, error) {
+func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bootstrapAddr string) (*mooncakeEngineMap, error) {
 	ctx, cancel := context.WithTimeout(ctx, mooncakeBootstrapTimeout)
 	defer cancel()
 
@@ -292,16 +306,83 @@ func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bo
 		return nil, fmt.Errorf("failed to parse bootstrap response: %w", err)
 	}
 
-	engineMap := make(map[string]string, len(data))
+	engineMap := &mooncakeEngineMap{
+		byRank:   make(map[string]string, len(data)),
+		byGlobal: make(map[string]string, len(data)),
+		byEngine: make(map[string]string, len(data)),
+	}
 	for dpRank, entry := range data {
 		if id, ok := entry["engine_id"].(string); ok {
-			engineMap[dpRank] = id
+			engineMap.byRank[dpRank] = id
+			engineMap.byEngine[id] = dpRank
+			if global, ok := mooncakeGlobalRank(id); ok {
+				engineMap.byGlobal[global] = id
+			}
 		}
 	}
-	if len(engineMap) == 0 {
+	if len(engineMap.byRank) == 0 {
 		return nil, errors.New("engine_id not found in bootstrap response")
 	}
 	// add the full map into LRU
 	s.mooncakeEngineIDs.Add(prefillHostPort, engineMap)
 	return engineMap, nil
+}
+
+// mooncakeEngineMap is a prefill pod's mooncake bootstrap registry in both rank
+// spaces. byRank holds the raw registry keys, which under hybrid/external LB
+// are the LOCAL dp ranks (one bootstrap server per instance, registered by
+// vLLM's local rank-0 worker). byGlobal indexes the same engines by the global
+// dp rank parsed from the engine_id suffix "<id>_dpN", so an EPP-picked global
+// rank resolves on pods with a non-zero --data-parallel-start-rank. byEngine
+// maps each engine_id back to its raw key: the prefill frontend routes
+// X-data-parallel-rank over LOCAL ranks, so the header must carry the raw key
+// of the resolved engine, not the EPP-picked global rank.
+type mooncakeEngineMap struct {
+	byRank   map[string]string
+	byGlobal map[string]string
+	byEngine map[string]string
+}
+
+// keyFor returns the raw registry key of the engine with the given engine_id,
+// falling back to the engine_id itself if unknown (unreachable for maps built
+// by fetchMooncakeEngineMap, kept defensive).
+func (m *mooncakeEngineMap) keyFor(engineID string) string {
+	if m == nil || engineID == "" {
+		return engineID
+	}
+	if key, ok := m.byEngine[engineID]; ok {
+		return key
+	}
+	return engineID
+}
+
+// lookup resolves an EPP-picked rank to an engine_id. The global suffix index
+// wins: raw keys are local ranks, so when the local and global spaces overlap
+// (e.g. dp_size_local 6, start-rank 2) a raw-key hit could silently select the
+// wrong engine. Engines without a "_dpN" suffix (e.g. SGLang) are reachable
+// only through the raw keys.
+func (m *mooncakeEngineMap) lookup(dpRank string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	if id, ok := m.byGlobal[dpRank]; ok {
+		return id, true
+	}
+	id, ok := m.byRank[dpRank]
+	return id, ok
+}
+
+// mooncakeGlobalRank extracts the global dp rank from a vLLM engine_id suffix
+// "_dpN" (e.g. "8f3e..._dp6" -> "6"). ok is false for ids without a numeric
+// suffix, leaving them reachable only through their raw registry keys.
+func mooncakeGlobalRank(engineID string) (string, bool) {
+	idx := strings.LastIndex(engineID, "_dp")
+	if idx < 0 {
+		return "", false
+	}
+	n, err := strconv.Atoi(engineID[idx+len("_dp"):])
+	if err != nil || n < 0 {
+		return "", false
+	}
+	return strconv.Itoa(n), true
 }
