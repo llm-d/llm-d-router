@@ -75,32 +75,12 @@ func prefillDPRank(r *http.Request) int {
 // successful decode returns. A variable so tests can shorten it.
 var concurrentPrefillGrace = 30 * time.Second
 
-// runConcurrentPD fires the prefill and decode requests of a concurrent-dispatch
-// P/D protocol (Mooncake, SGLang) in parallel: prefill runs in a goroutine
-// and its response is discarded (only status and duration are recorded on
-// its span), while decode runs on the calling goroutine and streams its
-// response to w. connector is recorded on both spans to identify the
-// protocol.
+// runConcurrentPD dispatches prefill and decode in parallel and relays decode to w.
+// When reportPrefillCachedTokens is set, it reports prefill's cache hits instead
+// of counting the transferred KV blocks as decode cache hits. Streaming waits
+// for prefill before committing; non-streaming uses the count only if prefill
+// has already completed when decode returns.
 func (s *Server) runConcurrentPD(
-	w http.ResponseWriter,
-	r *http.Request,
-	prefillBody, decodeBody []byte,
-	prefillHost, connector string,
-	streaming bool,
-	prepareRequests func(prefillReq, decodeReq *http.Request),
-	toolFields *toolCallingRequest,
-) {
-	s.runConcurrentPDWithUsage(w, r, prefillBody, decodeBody, prefillHost, connector, streaming, prepareRequests, toolFields, false)
-}
-
-// runConcurrentPDWithUsage is runConcurrentPD with an option to report the
-// prefill worker's cached-token count in the decode response. Decode counts the
-// KV blocks it received from prefill as its own cache hits, so without the
-// rewrite the client sees almost the whole prompt as cached. Decode's response
-// is held until it can be relayed through a writer that applies the count: a
-// streamed one until prefill completes, a non-streamed one until decode returns,
-// when the count is used only if prefill has completed by then.
-func (s *Server) runConcurrentPDWithUsage(
 	w http.ResponseWriter,
 	r *http.Request,
 	prefillBody, decodeBody []byte,

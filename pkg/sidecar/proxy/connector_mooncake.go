@@ -106,7 +106,7 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
 	defer evictIfFailed()
 	streaming, _ := requestData[reqcommon.FieldStream].(bool)
-	s.runConcurrentPDWithUsage(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, streaming, func(prefillReq, _ *http.Request) {
+	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, streaming, func(prefillReq, _ *http.Request) {
 		// Route prefill to the same DP rank whose engine_id was given to decode, so the
 		// KV it produces lands on the engine decode pulls from. No-op for a single rank.
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
