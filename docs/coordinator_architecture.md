@@ -508,14 +508,16 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-shared-storage` | `shared-storage` | Shared filesystem / object store: prefill writes KV, decode reads it; no transfer descriptor on the wire. |
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
 
-The `kv-sglang` `bootstrap_port` advertised to prefill pods is set by the
-`bootstrap_port` key of `kv_connector_params` (see [Connector selection](#connector-selection)).
-Integers, integral floats such as `9100.0`, and numeric strings such as `"9100"` are accepted. An invalid value (not an integer in 1-65535) fails pipeline construction at startup.
-Without the key, the `SGLANG_BOOTSTRAP_PORT` environment variable is read when the
-pipeline is built, and an invalid value there is rejected in favor of the default 8998
-and logged at error level. Under `SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap
-registry on its API HTTP port instead of 8998, so set `bootstrap_port` (or
-`SGLANG_BOOTSTRAP_PORT`) to match `--port`.
+The `kv-sglang` `bootstrap_port` advertised to prefill pods is set by
+`pipeline.sglang.bootstrap_port`, an integer in 1-65535; any other value or an unknown
+key under `pipeline.sglang` fails startup, as does setting `bootstrap_port` with a
+`kv_connector` other than `kv-sglang` (an empty or null `sglang:` block is accepted). It is a pipeline setting only: a step that sets
+`sglang` or `bootstrap_port` in its `params` fails startup. When the key is unset, the
+`SGLANG_BOOTSTRAP_PORT` environment variable is read when the pipeline is built; a
+non-integer value there is rejected in favor of the default 8998 and logged at error
+level. Under `SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap registry on its API
+HTTP port instead of 8998, so set `bootstrap_port` (or `SGLANG_BOOTSTRAP_PORT`) to
+match `--port`.
 
 On `POST /sglang.api.v1.SglangService/Generate`, `GenerateResponse` carries no bootstrap
 host field, so the prefill EPP reports the prefill pod on the prefill response instead.
@@ -802,12 +804,10 @@ edit: registration is the only wiring step.
 - Config values arrive as `map[string]any` decoded by viper. Integers decode as `int`,
   booleans as `bool`, durations as `string` (parse with `time.ParseDuration`), strings
   as `string`. Type-assert defensively and supply a default when the key is absent.
-- Connector names (`kv_connector`, `ec_connector`) and `kv_connector_params` are injected
-  into every step's `params` by the builder before the factory runs (see
-  [Connector selection](#connector-selection) for when a step inherits
-  `kv_connector_params`), and `worker_format` is injected into `encode` and `prefill`
-  params when unset. The connector constants are `steps.ParamKVConnector`,
-  `steps.ParamKVConnectorParams` and `steps.ParamECConnector`, and the format constant is
+- Connector names (`kv_connector`, `ec_connector`) are injected into every step's
+  `params` by the builder before the factory runs, and `worker_format` is injected
+  into `encode` and `prefill` params when unset. The connector constants are
+  `steps.ParamKVConnector` and `steps.ParamECConnector`, and the format constant is
   `config.ParamWorkerFormat`.
 - Shared parsing helpers live in [pkg/coordinator/steps/utils.go](../pkg/coordinator/steps/utils.go)
   (`parseWorkerFormat`, `resolveFormat`, `buildPrefillMMFeatures`, `copyBody`,
@@ -835,7 +835,7 @@ prefill or decode bodies obtains a connector by name in its factory and calls th
 connector interface during `Execute`:
 
 ```go
-kvConn, err := kv.Build(kvName, kvParams) // from params[ParamKVConnector], params[ParamKVConnectorParams]
+kvConn, err := kv.Build(kvName) // kvName from params[ParamKVConnector]
 ecConn, err := ec.Build(ecName) // ecName from params[ParamECConnector]
 ```
 
@@ -910,17 +910,12 @@ connector. They must agree with the connector configured on the vLLM pods.
 | Key | Values | Default |
 | :---- | :---- | :---- |
 | `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading` | `kv-shared-storage` |
-| `kv_connector_params` | map of connector settings; `kv-sglang` accepts `bootstrap_port`, the other KV connectors accept none | empty |
+| `sglang.bootstrap_port` | 1-65535, `kv-sglang` only | `SGLANG_BOOTSTRAP_PORT`, then 8998 |
 | `ec_connector` | `ec-nixl`, `ec-shared-storage` | `ec-shared-storage` |
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A
 single step may override the default in its own `params` (`kv_connector:` /
-`kv_connector_params:` / `ec_connector:`), which is rarely needed. A step inherits
-`pipeline.kv_connector_params` only when it sets no `kv_connector_params` of its own and
-its `kv_connector` is unset or matches `pipeline.kv_connector`; a step that names a
-different connector does not inherit them. A step's `kv_connector_params` replaces the
-pipeline map as a whole. An unknown key fails pipeline construction when the pipeline
-has a `prefill` or `decode` step, since those steps build the connector.
+`ec_connector:`), which is rarely needed.
 
 ### Should the coordinator use the tokens-in format?
 

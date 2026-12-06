@@ -2210,7 +2210,7 @@ func TestKVHandoffReplaySafe(t *testing.T) {
 		kv.SGLang:        false,
 		kv.Offloading:    false,
 	} {
-		conn, err := kv.Build(name, nil)
+		conn, err := kv.Build(name)
 		require.NoError(t, err)
 		require.Equal(t, want, kvHandoffReplaySafe(conn), name)
 	}

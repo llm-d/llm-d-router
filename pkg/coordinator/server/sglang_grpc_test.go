@@ -87,9 +87,14 @@ func startCoordinatorH2C(t *testing.T, cfg config.ServerConfig, p *pipeline.Pipe
 	return ln.Addr().String()
 }
 
+// sglangBootstrapPort is the pipeline.sglang.bootstrap_port the test pipeline
+// is configured with; it must reach the gRPC prefill GenerateRequest.
+const sglangBootstrapPort = 9177
+
 func newSGLangPDPipeline(t *testing.T, gw *gateway.Client) *pipeline.Pipeline {
 	t.Helper()
-	prefill, err := steps.NewPrefillStep(gw, map[string]any{"kv_connector": kv.SGLang})
+	port := sglangBootstrapPort
+	prefill, err := steps.NewPrefillStep(gw, map[string]any{"kv_connector": kv.SGLang, steps.ParamSGLang: kv.SGLangConfig{BootstrapPort: &port}})
 	if err != nil {
 		t.Fatalf("NewPrefillStep: %v", err)
 	}
@@ -304,8 +309,11 @@ func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *tes
 	}
 	room := prefillGenReq.GetBootstrapRoom().GetOne().GetValue()
 	port := prefillGenReq.GetBootstrapPort().GetOne().GetValue()
-	if room <= 0 || port <= 0 {
-		t.Fatalf("expected positive bootstrap room (%d) and port (%d)", room, port)
+	if room <= 0 {
+		t.Fatalf("expected positive bootstrap room, got %d", room)
+	}
+	if port != sglangBootstrapPort {
+		t.Fatalf("prefill bootstrap_port = %d, want configured %d", port, sglangBootstrapPort)
 	}
 	if got := decodeGenReq.GetBootstrapHost().GetOne().GetValue(); got != "10.2.3.4" {
 		t.Fatalf("decode bootstrap_host = %q, want 10.2.3.4", got)
