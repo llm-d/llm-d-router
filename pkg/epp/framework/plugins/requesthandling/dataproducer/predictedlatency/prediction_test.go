@@ -285,3 +285,29 @@ func TestUpdateRequestContextWithPredictions(t *testing.T) {
 	assert.Equal(t, 50.0, ctx.predictionsForScheduling["pod1"].TTFT)
 	assert.Equal(t, 80.0, ctx.predictionsForScheduling["pod2"].TTFT)
 }
+
+// TestServesDecode verifies that the endpoints judged on TPOT alone for a TPOT-only request are
+// the ones decode-filter keeps.
+func TestServesDecode(t *testing.T) {
+	tests := []struct {
+		name      string
+		roleLabel string
+		labels    map[string]string
+		want      bool
+	}{
+		{name: "role label not configured", labels: map[string]string{"role": bylabel.RolePrefill}, want: true},
+		{name: "no role label", roleLabel: "role", want: true},
+		{name: "empty role", roleLabel: "role", labels: map[string]string{"role": ""}, want: false},
+		{name: "decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleDecode}, want: true},
+		{name: "prefill-decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RolePrefillDecode}, want: true},
+		{name: "encode-prefill-decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncodePrefillDecode}, want: true},
+		{name: "prefill", roleLabel: "role", labels: map[string]string{"role": bylabel.RolePrefill}, want: false},
+		{name: "encode-prefill", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncodePrefill}, want: false},
+		{name: "encode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncode}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, servesDecode(tt.roleLabel, createTestEndpointWithLabels("ep", 0.1, 0, 0, tt.labels)))
+		})
+	}
+}

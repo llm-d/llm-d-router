@@ -217,14 +217,18 @@ func (pl *PredictedLatency) validatePrediction(
 	return ttftOk, tpotOk, isValid, headroom, ttftHeadroom
 }
 
-// servesDecode reports whether the endpoint generates tokens: it carries no role
-// label or a role that decode-filter accepts.
+// servesDecode reports whether the endpoint generates tokens, as decode-filter decides
+// it: the endpoint has no role label, or a role label with a decode role.
 func servesDecode(roleLabel string, endpoint fwksched.Endpoint) bool {
 	if roleLabel == "" {
 		return true
 	}
-	switch endpoint.GetMetadata().Labels[roleLabel] {
-	case "", bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+	role, labeled := endpoint.GetMetadata().Labels[roleLabel]
+	if !labeled {
+		return true
+	}
+	switch role {
+	case bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
 		return true
 	}
 	return false
