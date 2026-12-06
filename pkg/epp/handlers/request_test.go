@@ -1290,8 +1290,40 @@ func TestHandleRequestHeaders_WebSocketUpgradeWithoutEndpoints(t *testing.T) {
 		"upgrade":    "websocket",
 	}))
 
+	require.Error(t, err)
 	assert.Equal(t, errcommon.ServiceUnavailable, errcommon.CanonicalCode(err))
 	assert.Empty(t, reqCtx.TargetEndpoint)
+	// An admission rejection reaching the client must carry the dropped-reason
+	// header, exactly as a body-path rejection does.
+	var typed errcommon.Error
+	require.ErrorAs(t, err, &typed)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonNoEndpoints),
+		typed.Headers[errcommon.RequestDroppedReasonHeaderKey])
+}
+
+func TestHandleRequestHeaders_WebSocketUpgradeWithEndOfStreamStillSchedules(t *testing.T) {
+	t.Parallel()
+
+	director := &schedulingDirector{}
+	server := &StreamingServer{director: director}
+	reqCtx := &RequestContext{
+		Request:  &Request{Headers: make(map[string]string)},
+		Response: &Response{Headers: make(map[string]string)},
+	}
+
+	frame := headersFrame(map[string]string{
+		":method":    http.MethodGet,
+		"connection": "Upgrade",
+		"upgrade":    "websocket",
+	})
+	frame.RequestHeaders.EndOfStream = true
+
+	err := server.HandleRequestHeaders(context.Background(), reqCtx, frame)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, director.handleRequestCalls,
+		"an upgrade marked EndOfStream must still be scheduled, not degraded to the random-endpoint fallback")
+	assert.Equal(t, "1.2.3.4:80", reqCtx.TargetEndpoint)
 }
 
 func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
@@ -1301,10 +1333,12 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 	defer cancel()
 	stream := &blockingReplayProcessServer{replayProcessServer{ctx: ctx, reqs: []*extProcPb.ProcessingRequest{
 		{Request: headersFrame(map[string]string{
-			":method":    http.MethodGet,
-			":path":      "/v1/realtime",
-			"connection": "Upgrade",
-			"upgrade":    "websocket",
+			":method":              http.MethodGet,
+			":path":                "/v1/realtime",
+			"connection":           "Upgrade",
+			"upgrade":              "websocket",
+			"sec-websocket-key":    "dGhlIHNhbXBsZSBub25jZQ==",
+			"sec-websocket-version": "13",
 		})},
 		// A WebSocket frame the EPP must never receive.
 		{Request: &extProcPb.ProcessingRequest_RequestBody{
@@ -1338,6 +1372,9 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 	}
 	assert.NotContains(t, removeHeaders, "connection")
 	assert.NotContains(t, removeHeaders, "upgrade")
+	// The handshake's end-to-end headers must reach the pod unchanged.
+	assert.Equal(t, "dGhlIHNhbXBsZSBub25jZQ==", setHeaders["sec-websocket-key"])
+	assert.Equal(t, "13", setHeaders["sec-websocket-version"])
 }
 
 type mockDirectorRequest struct {

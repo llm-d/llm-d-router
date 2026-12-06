@@ -41,6 +41,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
@@ -54,18 +55,12 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		return err
 	}
 
-	// an EoS in the request headers means this request has no body or trailers.
-	if req.RequestHeaders.EndOfStream {
-		// We will route this request to a random endpoint as this is assumed to just be a GET
-		// More context: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/526
-		// The above PR will address endpoint admission, but currently any request without a body will be
-		// routed to a random upstream endpoint.
-		return s.fallbackToRandomEndpoint(ctx, reqCtx, 0)
-	}
-
 	// Envoy sends the body of a WebSocket upgrade, and then the connection's
 	// frames, with no EndOfStream, so the body-end scheduling trigger never
-	// arrives. Route a GET upgrade now and close the ext_proc stream.
+	// arrives. Route a GET upgrade now and close the ext_proc stream. The
+	// check runs before the EndOfStream fallback below so an upgrade that
+	// arrives with EndOfStream set still schedules instead of degrading to
+	// the random-endpoint fallback.
 	if isWebSocketUpgrade(req) {
 		// RFC 6455 section 4.1 requires GET. Other methods would carry a body
 		// past admission control.
@@ -95,8 +90,23 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		reqCtx.Request.dropClientHeader("connection")
 		reqCtx.Request.dropClientHeader("upgrade")
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
+		// The upgrade is a routed request like any other, so it counts in the
+		// request counter. Its body size is zero by construction, so the size
+		// histogram stays out. EPP-side in-flight accounting does not apply:
+		// the ext_proc stream ends here, long before the session does.
+		fairnessID, _ := extractFairnessAndPriority(reqCtx)
+		metrics.RecordRequestCounter(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, reqCtx.Priority)
 		reqCtx.requestState = requestResponseProcessingSkipped
 		return nil
+	}
+
+	// an EoS in the request headers means this request has no body or trailers.
+	if req.RequestHeaders.EndOfStream {
+		// We will route this request to a random endpoint as this is assumed to just be a GET
+		// More context: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/526
+		// The above PR will address endpoint admission, but currently any request without a body will be
+		// routed to a random upstream endpoint.
+		return s.fallbackToRandomEndpoint(ctx, reqCtx, 0)
 	}
 
 	collectClientHeaders(reqCtx, req)
