@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -70,6 +71,30 @@ func validateConfig(cfg *configapiv1.EndpointPickerConfig) error {
 	}
 	if err := validateMetrics(cfg); err != nil {
 		return fmt.Errorf("metrics validation failed: %w", err)
+	}
+	if err := validateTrustedCallerAuth(cfg); err != nil {
+		return fmt.Errorf("trusted caller auth validation failed: %w", err)
+	}
+	return nil
+}
+
+func validateTrustedCallerAuth(cfg *configapiv1.EndpointPickerConfig) error {
+	if cfg.RequestHandler == nil || cfg.RequestHandler.TrustedCallerAuth == nil {
+		return nil
+	}
+	auth := cfg.RequestHandler.TrustedCallerAuth
+	if cfg.RequestHandler.BodyFieldsSanitizationPolicy == configapiv1.BodyFieldsSanitizationPolicyTrustCaller {
+		return errors.New("requestHandler.trustedCallerAuth cannot be combined with bodyFieldsSanitizationPolicy: trustCaller")
+	}
+	if auth.SecretEnv == "" && auth.SecretFile == "" {
+		return errors.New("requestHandler.trustedCallerAuth requires secretEnv or secretFile")
+	}
+	if auth.SecretEnv != "" && auth.SecretFile != "" {
+		return errors.New("requestHandler.trustedCallerAuth secretEnv and secretFile are mutually exclusive")
+	}
+	if auth.MaxClockSkew != nil && auth.MaxClockSkew.Duration < reqcommon.MinTrustedCallerAuthMaxSkew {
+		return fmt.Errorf("requestHandler.trustedCallerAuth.maxClockSkew must be at least %s, got %s",
+			reqcommon.MinTrustedCallerAuthMaxSkew, auth.MaxClockSkew.Duration)
 	}
 	return nil
 }
