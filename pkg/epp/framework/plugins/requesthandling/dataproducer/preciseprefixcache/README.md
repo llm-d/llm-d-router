@@ -97,10 +97,11 @@ the event sequence loads the snapshot, then follows live events after the
 snapshot's sequence number. A restart shows as a sequence that moves backwards
 or as a new publisher identity, which vLLM sends with every batch and snapshot.
 While the snapshot fails, is unavailable or comes from another publisher
-identity, the pod is indexed from live events alone, as it is without
-`snapshotSocketPort`, and the load is retried after a 30-second cooldown. A
-snapshot that loads replaces that state. `replaySocketPort` is deprecated and
-ignored.
+identity, the pod is indexed from live events alone and the load is retried
+after a 30-second cooldown. A sequence gap clears the pod's indexed state
+before the load, so a failed load after a gap leaves the pod to rebuild from
+live events. A snapshot that loads replaces that state. `replaySocketPort` is
+deprecated and ignored.
 
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait
