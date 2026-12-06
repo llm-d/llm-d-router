@@ -475,6 +475,137 @@ func TestSubCanonicalStores_OneBlockPerStore(t *testing.T) {
 	}
 }
 
+// Group-tagged GPU sub-canonical stores (as emitted by vLLM with group_idx)
+// anchor short roots and continuations, keep short-root block size provisional
+// until a canonical block is indexed, and still reject smaller conflicting
+// block sizes and short non-GPU offload fragments.
+func TestSubCanonicalStores_GroupTagged(t *testing.T) {
+	const (
+		canonical = 64
+		blockSize = 16
+	)
+	groupIdx := 2
+	grouped := func(tokens []uint32, start, end int, kind KVCacheSpecKind) *BlockStoredEvent {
+		ev := radixNodeStore(tokens, start, end, blockSize, trunkHashBase)
+		ev.GroupIdx = &groupIdx
+		ev.KVCacheSpecKind = kind
+		return ev
+	}
+
+	t.Run("short_root_continuations_and_ancestor_removal", func(t *testing.T) {
+		pool, idx, tp := newTestPool(t, canonical)
+		conv := makeTokens(192)
+		processStores(t, pool,
+			grouped(conv, 0, 32, KVCacheSpecKindFullAttention),
+			grouped(conv, 32, 48, KVCacheSpecKindFullAttention),
+			grouped(conv, 48, 64, ""),
+		)
+		meta, ok := pool.GroupCatalog().Get("pod-a", kvblock.GroupID(groupIdx))
+		require.True(t, ok)
+		assert.Equal(t, blockSize, meta.BlockSize)
+
+		processStores(t, pool,
+			grouped(conv, 64, 144, KVCacheSpecKindFullAttention),
+			grouped(conv, 144, 192, KVCacheSpecKindFullAttention),
+		)
+		keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conv, anchorTestModel, nil)
+		require.NoError(t, err)
+		result, err := idx.Lookup(t.Context(), keys, nil)
+		require.NoError(t, err)
+		for i, key := range keys {
+			require.Len(t, result[key], 1, "canonical block %d", i)
+			assert.Equal(t, kvblock.GroupID(groupIdx), result[key][0].GroupIdx)
+			assert.True(t, result[key][0].HasGroup)
+		}
+
+		processStores(t, pool, &BlockRemovedEvent{BlockHashes: []uint64{trunkHashBase + 1}, GroupIdx: &groupIdx})
+		indexed, _ := indexedPrefixBlocks(t, idx, tp, conv, nil)
+		assert.Zero(t, indexed)
+	})
+
+	t.Run("one_block_decode_and_rejected_short_variants", func(t *testing.T) {
+		pool, idx, tp := newTestPool(t, canonical)
+		conv := makeTokens(128)
+		processStores(t, pool, grouped(conv, 0, 80, KVCacheSpecKindFullAttention))
+		for end := 96; end <= len(conv); end += blockSize {
+			processStores(t, pool, grouped(conv, end-blockSize, end, KVCacheSpecKindFullAttention))
+		}
+		indexed, total := indexedPrefixBlocks(t, idx, tp, conv, nil)
+		assert.Equal(t, total, indexed)
+
+		conflicting := metrics.KVEventStoresSkipped.WithLabelValues(string(KVCacheSpecKindFullAttention), "conflicting_block_size")
+		before := counterValue(t, conflicting)
+		processStores(t, pool, &BlockStoredEvent{
+			BlockHashes: []uint64{9900}, Tokens: makeTokens(4), BlockSize: 4,
+			GroupIdx: &groupIdx, KVCacheSpecKind: KVCacheSpecKindFullAttention,
+		})
+		assert.Equal(t, 1.0, counterValue(t, conflicting)-before)
+		_, anchored := pool.anchors.lookup("pod-a", ModelEngineKey(anchorTestModel, 9900))
+		assert.False(t, anchored)
+
+		cpuTail := grouped(conv, 48, 64, KVCacheSpecKindFullAttention)
+		cpuTail.DeviceTier = "CPU"
+		processStores(t, pool, cpuTail)
+		keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conv[:canonical], anchorTestModel, nil)
+		require.NoError(t, err)
+		result, err := idx.Lookup(t.Context(), keys, nil)
+		require.NoError(t, err)
+		require.Len(t, result[keys[0]], 1)
+		assert.Equal(t, defaultEventSourceDeviceTier, result[keys[0]][0].DeviceTier)
+	})
+
+	t.Run("short_root_provisional_geometry_and_removal", func(t *testing.T) {
+		pool, idx, _ := newTestPool(t, canonical)
+		recording := &recordingIndex{Index: idx}
+		pool.index = recording
+
+		root := &BlockStoredEvent{
+			BlockHashes: []uint64{9800}, Tokens: makeTokens(4), BlockSize: 4,
+			GroupIdx: &groupIdx, KVCacheSpecKind: KVCacheSpecKindMlaAttention,
+		}
+		processStores(t, pool, root, &BlockStoredEvent{
+			BlockHashes: []uint64{9801}, Tokens: makeTokens(4), ParentHash: 9999, BlockSize: 4,
+			GroupIdx: &groupIdx, KVCacheSpecKind: KVCacheSpecKindMlaAttention,
+		})
+		assert.Zero(t, recording.getRequestKeyCalls)
+		meta, ok := pool.GroupCatalog().Get("pod-a", kvblock.GroupID(groupIdx))
+		require.True(t, ok)
+		assert.Zero(t, meta.BlockSize)
+
+		_, found := pool.anchors.lookup("pod-a", ModelEngineKey(anchorTestModel, 9800))
+		require.True(t, found)
+		processStores(t, pool, &BlockRemovedEvent{BlockHashes: root.BlockHashes, GroupIdx: &groupIdx})
+		_, found = pool.anchors.lookup("pod-a", ModelEngineKey(anchorTestModel, 9800))
+		assert.False(t, found)
+
+		processStores(t, pool, &BlockStoredEvent{
+			BlockHashes: []uint64{9804}, Tokens: makeTokens(canonical), BlockSize: canonical, GroupIdx: &groupIdx,
+		})
+		meta, ok = pool.GroupCatalog().Get("pod-a", kvblock.GroupID(groupIdx))
+		require.True(t, ok)
+		assert.Equal(t, canonical, meta.BlockSize)
+	})
+
+	t.Run("inferred_kind_continuation_chains_from_local_anchor", func(t *testing.T) {
+		pool, idx, tp := newTestPool(t, canonical)
+		recording := &recordingIndex{Index: idx}
+		pool.index = recording
+		pool.GroupCatalog().Learn("pod-a", kvblock.GroupID(groupIdx), kvblock.GroupMetadata{
+			Kind: string(KVCacheSpecKindFullAttention), BlockSize: blockSize,
+		})
+		tokens := makeTokens(canonical)
+		processStores(t, pool,
+			&BlockStoredEvent{BlockHashes: []uint64{9700}, Tokens: tokens[:32], BlockSize: 32, GroupIdx: &groupIdx},
+			&BlockStoredEvent{BlockHashes: []uint64{9701}, Tokens: tokens[32:], ParentHash: 9700, BlockSize: 32, GroupIdx: &groupIdx},
+		)
+		assert.Zero(t, recording.getRequestKeyCalls)
+		indexed, total := indexedPrefixBlocks(t, idx, tp, tokens, nil)
+		assert.Equal(t, total, indexed)
+		meta, _ := pool.GroupCatalog().Get("pod-a", kvblock.GroupID(groupIdx))
+		assert.Equal(t, blockSize, meta.BlockSize)
+	})
+}
+
 // A block held on two device tiers is removed from each in turn. The canonical
 // block a later store completed over it leaves the tier that held it.
 func TestSubCanonicalStores_AncestorRemovedPerTier(t *testing.T) {

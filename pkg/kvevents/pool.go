@@ -158,7 +158,9 @@ func coveredEngineKeys(ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 	return engineKeys[:min(covered, len(engineKeys))]
 }
 
-func blockStoredEventDigestible(ev *BlockStoredEvent, specKind KVCacheSpecKind, canonicalBlockSize int) (bool, string) {
+func blockStoredEventDigestible(
+	ev *BlockStoredEvent, specKind KVCacheSpecKind, canonicalBlockSize int, allowSubCanonical bool,
+) (bool, string) {
 	if ev.LookaheadToken != nil {
 		if ev.BlockSize <= 0 {
 			return false, "invalid_block_size"
@@ -181,7 +183,7 @@ func blockStoredEventDigestible(ev *BlockStoredEvent, specKind KVCacheSpecKind, 
 	if !isPrefixIndexableSpecKind(specKind) {
 		return false, "unsupported_cache_kind"
 	}
-	if len(ev.Tokens) > 0 && len(ev.Tokens) < canonicalBlockSize {
+	if len(ev.Tokens) > 0 && len(ev.Tokens) < canonicalBlockSize && !allowSubCanonical {
 		return false, "incomplete_canonical_block"
 	}
 	return true, ""
@@ -868,6 +870,51 @@ func (p *Pool) addToMappedRequestKeys(
 	return true
 }
 
+// admitSubCanonicalGroupStore reports whether a group-tagged GPU store shorter
+// than canonicalBlockSize can pass blockStoredEventDigestible. Root stores,
+// confirmed same-size continuations, and continuations anchored locally at
+// ev.BlockSize proceed without probing the backing index; smaller conflicting
+// sizes pass through so the conflicting-block-size check rejects them.
+func (p *Pool) admitSubCanonicalGroupStore(
+	podIdentifier string, modelSeed uint64, ev *BlockStoredEvent,
+	specKind KVCacheSpecKind, deviceTier string, canonicalBlockSize int,
+	groupMeta kvblock.GroupMetadata, groupKnown bool,
+) bool {
+	if ev.GroupIdx == nil || deviceTier != defaultEventSourceDeviceTier ||
+		len(ev.Tokens) >= canonicalBlockSize || !isPrefixIndexableSpecKind(specKind) ||
+		!anchorableStore(ev, canonicalBlockSize) {
+		return false
+	}
+	sameKind := groupKnown && groupMeta.Kind == string(specKind)
+	if ev.ParentHash == 0 || (sameKind && groupMeta.BlockSize >= ev.BlockSize) {
+		return true
+	}
+	parent, found := p.anchors.lookup(podIdentifier, namespacedEngineKey(modelSeed, ev.ParentHash))
+	return found && parent.node.blockSize == ev.BlockSize
+}
+
+// confirmGroupBlockSize promotes a provisional group BlockSize (0) once a full
+// canonical block is indexed, and upgrades smaller confirmed sizes on
+// explicit-kind completions.
+func (p *Pool) confirmGroupBlockSize(
+	podIdentifier string, ev *BlockStoredEvent, specKind KVCacheSpecKind, size int,
+) {
+	if ev.GroupIdx == nil || size <= 0 {
+		return
+	}
+	g := kvblock.GroupID(*ev.GroupIdx)
+	meta, found := p.groupCatalog.Get(podIdentifier, g)
+	if found && meta.Kind == string(specKind) && meta.BlockSize > 0 &&
+		(ev.KVCacheSpecKind == "" || meta.BlockSize >= size) {
+		return
+	}
+	p.groupCatalog.Learn(podIdentifier, g, kvblock.GroupMetadata{
+		Kind:              string(specKind),
+		BlockSize:         size,
+		SlidingWindowSize: ev.KVCacheSpecSlidingWindowSize,
+	})
+}
+
 // mappedRequestKeys returns the request keys the index maps engineKeys to, for
 // the canonical blocks ev holds every token of. An engine block smaller than
 // the canonical block holds part of one, and its request key counts only when
@@ -1012,6 +1059,7 @@ func (p *Pool) anchoredStore(
 			}
 		}
 		p.cacheFormats.Learn(podIdentifier, kvblock.CacheFormat{BlockSize: canonical})
+		p.confirmGroupBlockSize(podIdentifier, ev, specKind, size)
 	}
 	p.anchors.record(podIdentifier, &anchorNode{
 		tokens:     ev.Tokens,
@@ -1082,32 +1130,44 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// Create PodEntry for this specific event's device tier.
 			podEntries := []kvblock.PodEntry{{PodIdentifier: podIdentifier, DeviceTier: deviceTier}}
 			hasExplicitKind := specKind != ""
+			var groupMeta kvblock.GroupMetadata
+			var groupKnown bool
 			if ev.GroupIdx != nil {
 				g := kvblock.GroupID(*ev.GroupIdx)
-				if specKind == "" {
-					if meta, found := p.groupCatalog.Get(podIdentifier, g); found {
-						specKind = KVCacheSpecKind(meta.Kind)
-					}
+				groupMeta, groupKnown = p.groupCatalog.Get(podIdentifier, g)
+				if specKind == "" && groupKnown {
+					specKind = KVCacheSpecKind(groupMeta.Kind)
 				}
 				podEntries[0].HasGroup = true
 				podEntries[0].GroupIdx = g
 			}
 
-			digestible, reason := blockStoredEventDigestible(ev, specKind, p.tokenProcessor.BlockSize())
+			canonicalBlockSize := p.tokenProcessor.BlockSize()
+			allowSubCanonical := p.admitSubCanonicalGroupStore(
+				podIdentifier, modelSeed, ev, specKind, deviceTier, canonicalBlockSize, groupMeta, groupKnown,
+			)
+			digestible, reason := blockStoredEventDigestible(ev, specKind, canonicalBlockSize, allowSubCanonical)
 			if ev.GroupIdx != nil && len(ev.Tokens) > 0 && specKind != "" &&
 				(digestible || reason == "unsupported_cache_kind") {
 				g := kvblock.GroupID(*ev.GroupIdx)
 				// A dense engine stream can use a different block size than the
 				// router. Prefer its larger geometry over auxiliary streams.
-				if meta, found := p.groupCatalog.Get(podIdentifier, g); found &&
-					meta.Kind == string(specKind) && meta.BlockSize > ev.BlockSize {
+				if groupKnown && groupMeta.Kind == string(specKind) && groupMeta.BlockSize > ev.BlockSize {
 					digestible, reason = false, "conflicting_block_size"
 				} else if hasExplicitKind {
-					p.groupCatalog.Learn(podIdentifier, g, kvblock.GroupMetadata{
-						Kind:              string(specKind),
-						BlockSize:         ev.BlockSize,
-						SlidingWindowSize: ev.KVCacheSpecSlidingWindowSize,
-					})
+					if len(ev.Tokens) >= canonicalBlockSize || reason == "unsupported_cache_kind" {
+						p.groupCatalog.Learn(podIdentifier, g, kvblock.GroupMetadata{
+							Kind:              string(specKind),
+							BlockSize:         ev.BlockSize,
+							SlidingWindowSize: ev.KVCacheSpecSlidingWindowSize,
+						})
+					} else if !groupKnown || groupMeta.Kind != string(specKind) {
+						// Keep BlockSize provisional (0) for short roots until a canonical block is indexed.
+						p.groupCatalog.Learn(podIdentifier, g, kvblock.GroupMetadata{
+							Kind:              string(specKind),
+							SlidingWindowSize: ev.KVCacheSpecSlidingWindowSize,
+						})
+					}
 				}
 			}
 			if !digestible {
@@ -1143,13 +1203,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				engineKeys[i] = namespacedEngineKey(modelSeed, hash)
 			}
 
-			if anchorableStore(ev, p.tokenProcessor.BlockSize()) {
+			if anchorableStore(ev, canonicalBlockSize) {
 				p.anchoredStore(ctx, ev, specKind, engineKeys, podEntries, storeScope, modelSeed, effectiveModelName)
 				continue
 			}
 
 			// Bigram keys follow engine pages; plain keys use canonical blocks.
-			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize()}
+			format := kvblock.CacheFormat{BlockSize: canonicalBlockSize}
 			if ev.LookaheadToken != nil {
 				format = kvblock.CacheFormat{Bigram: true, BlockSize: ev.BlockSize}
 			}
@@ -1294,6 +1354,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				continue
 			}
 			p.cacheFormats.Learn(podIdentifier, format)
+			p.confirmGroupBlockSize(podIdentifier, ev, specKind, geometry.BlockSize)
 			p.dedup.trackStore(storeScope, ev.BlockHashes)
 
 		case *BlockRemovedEvent:
