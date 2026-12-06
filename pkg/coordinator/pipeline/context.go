@@ -233,14 +233,9 @@ type RequestContext struct {
 	// decode step. Populated by PrefillStep from the prefill response; consumed
 	// by the KV connector when building the decode request.
 	KVTransferParams map[string]any
-	// OmniStageInput is the opaque stage-handoff token threaded between
-	// consecutive omni-stage steps. Each omni-stage step for stage N>0 reads
-	// the value its predecessor stored here (the encoded stage_input a prior
-	// /v1/run call returned) and passes it as the next call's stage_input; the
-	// terminal stage leaves it empty. It is an opaque string the coordinator
-	// never inspects: the heavy payload moves out-of-band via Omni's own
-	// connector, so this carries only the small handoff reference. Empty before
-	// the first downstream stage and on a text-only (single-stage) request.
+	// OmniStageInput is the opaque handoff token the previous omni-stage step
+	// returned; the next omni-stage step sends it as stage_input. Empty before
+	// the first downstream stage.
 	OmniStageInput string
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
 	// reported, read from the details object its route documents:

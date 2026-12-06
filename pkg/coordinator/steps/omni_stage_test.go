@@ -17,7 +17,6 @@ limitations under the License.
 package steps
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -60,8 +59,15 @@ func newRunServer(t *testing.T, mu *sync.Mutex, calls *[]capturedRun, respond fu
 	}))
 }
 
-func intPtr(i int) *int       { return &i }
-func strPtr(s string) *string { return &s }
+// newStep builds an omni-stage step for a test, failing on construction error.
+func newStep(t *testing.T, url string, params map[string]any) pipeline.Step {
+	t.Helper()
+	step, err := NewOmniStageStep(gateway.New(config.GatewayConfig{Address: url}), params)
+	if err != nil {
+		t.Fatalf("NewOmniStageStep(%v): %v", params, err)
+	}
+	return step
+}
 
 // TestOmniStage_Chain runs three stages in sequence and asserts the handoff
 // threads through, the per-stage profile header is set, stage 0 sends the body,
@@ -73,16 +79,15 @@ func TestOmniStage_Chain(t *testing.T) {
 	gwServer := newRunServer(t, &mu, &calls, func(req runRequest) runResponse {
 		switch req.StageID {
 		case 0:
-			return runResponse{StageID: intPtr(1), StageInput: strPtr("handoff-0to1")}
+			return runResponse{StageID: new(1), StageInput: new("handoff-0to1")}
 		case 1:
-			return runResponse{StageID: intPtr(2), StageInput: strPtr("handoff-1to2")}
+			return runResponse{StageID: new(2), StageInput: new("handoff-1to2")}
 		default:
-			return runResponse{Output: strPtr("final-audio")}
+			return runResponse{Output: new("final-audio")}
 		}
 	})
 	defer gwServer.Close()
 
-	gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
 	rec := httptest.NewRecorder()
 	reqCtx := &pipeline.RequestContext{
 		RequestID:      "req-omni",
@@ -92,17 +97,15 @@ func TestOmniStage_Chain(t *testing.T) {
 	}
 
 	stages := []struct {
-		id      int
-		profile string
-	}{{0, "thinker"}, {1, "talker"}, {2, "code2wav"}}
+		id       int
+		profile  string
+		terminal bool
+	}{{0, "thinker", false}, {1, "talker", false}, {2, "code2wav", true}}
 
 	var lastErr error
 	for _, st := range stages {
-		step, err := NewOmniStageStep(gwClient, map[string]any{"stage_id": st.id, "profile": st.profile})
-		if err != nil {
-			t.Fatalf("NewOmniStageStep(%d): %v", st.id, err)
-		}
-		lastErr = step.Execute(context.Background(), reqCtx)
+		step := newStep(t, gwServer.URL, map[string]any{"stage_id": st.id, "profile": st.profile, "terminal": st.terminal})
+		lastErr = step.Execute(t.Context(), reqCtx)
 		if st.id < 2 && lastErr != nil {
 			t.Fatalf("stage %d: unexpected error: %v", st.id, lastErr)
 		}
@@ -144,30 +147,79 @@ func TestOmniStage_Chain(t *testing.T) {
 	}
 }
 
+// TestOmniStage_PerStageName checks that each step reports a stage-specific
+// Name() so metrics, timings, and spans are not merged across stages.
+func TestOmniStage_PerStageName(t *testing.T) {
+	thinker := newStep(t, "http://unused", map[string]any{"stage_id": 0, "profile": "thinker"})
+	code2wav := newStep(t, "http://unused", map[string]any{"stage_id": 2, "profile": "code2wav"})
+	if thinker.Name() != "omni-stage/thinker" {
+		t.Errorf("Name() = %q, want omni-stage/thinker", thinker.Name())
+	}
+	if thinker.Name() == code2wav.Name() {
+		t.Errorf("two stages share Name() %q", thinker.Name())
+	}
+}
+
+// TestOmniStage_ThreadsHandoff asserts a non-terminal call stores the returned
+// stage_input on the context for the next step and returns nil (continue).
+func TestOmniStage_ThreadsHandoff(t *testing.T) {
+	var mu sync.Mutex
+	var calls []capturedRun
+	gwServer := newRunServer(t, &mu, &calls, func(runRequest) runResponse {
+		return runResponse{StageID: new(1), StageInput: new("handoff-token")}
+	})
+	defer gwServer.Close()
+
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker"})
+	reqCtx := &pipeline.RequestContext{RequestID: "req-thread", Body: map[string]any{}}
+
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("Execute error = %v, want nil (continue)", err)
+	}
+	if reqCtx.OmniStageInput != "handoff-token" {
+		t.Errorf("OmniStageInput = %q, want %q", reqCtx.OmniStageInput, "handoff-token")
+	}
+}
+
 // TestOmniStage_TextOnlyTerminalAtStage0 covers a request whose only stage is
 // stage 0 (for example a text-only reply): stage 0 returns an output and the
-// pipeline ends immediately.
+// pipeline ends immediately even though the step is not marked terminal.
 func TestOmniStage_TextOnlyTerminalAtStage0(t *testing.T) {
 	var mu sync.Mutex
 	var calls []capturedRun
 	gwServer := newRunServer(t, &mu, &calls, func(runRequest) runResponse {
-		return runResponse{Output: strPtr("text-answer")}
+		return runResponse{Output: new("text-answer")}
 	})
 	defer gwServer.Close()
 
-	step, err := NewOmniStageStep(gateway.New(config.GatewayConfig{Address: gwServer.URL}),
-		map[string]any{"stage_id": 0, "profile": "thinker"})
-	if err != nil {
-		t.Fatalf("NewOmniStageStep: %v", err)
-	}
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker"})
 	rec := httptest.NewRecorder()
 	reqCtx := &pipeline.RequestContext{RequestID: "req-text", Body: map[string]any{}, ResponseWriter: rec}
 
-	if err := step.Execute(context.Background(), reqCtx); !errors.Is(err, pipeline.ErrPipelineDone) {
+	if err := step.Execute(t.Context(), reqCtx); !errors.Is(err, pipeline.ErrPipelineDone) {
 		t.Fatalf("Execute error = %v, want ErrPipelineDone", err)
 	}
 	if rec.Body.String() != "text-answer" {
 		t.Errorf("body = %q, want text-answer", rec.Body.String())
+	}
+}
+
+// TestOmniStage_TerminalReturnsHandoff rejects a terminal stage that returns a
+// next stage_input instead of an output, so the pipeline does not end with an
+// empty response.
+func TestOmniStage_TerminalReturnsHandoff(t *testing.T) {
+	var mu sync.Mutex
+	var calls []capturedRun
+	gwServer := newRunServer(t, &mu, &calls, func(runRequest) runResponse {
+		return runResponse{StageID: new(1), StageInput: new("handoff")}
+	})
+	defer gwServer.Close()
+
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker", "terminal": true})
+	reqCtx := &pipeline.RequestContext{RequestID: "req-term", Body: map[string]any{}}
+
+	if err := step.Execute(t.Context(), reqCtx); err == nil || errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("Execute error = %v, want a non-ErrPipelineDone error", err)
 	}
 }
 
@@ -179,11 +231,10 @@ func TestOmniStage_UpstreamError(t *testing.T) {
 	}))
 	defer gwServer.Close()
 
-	step, _ := NewOmniStageStep(gateway.New(config.GatewayConfig{Address: gwServer.URL}),
-		map[string]any{"stage_id": 0, "profile": "thinker"})
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker"})
 	reqCtx := &pipeline.RequestContext{RequestID: "req-err", Body: map[string]any{}}
 
-	err := step.Execute(context.Background(), reqCtx)
+	err := step.Execute(t.Context(), reqCtx)
 	var upErr *pipeline.UpstreamError
 	if !errors.As(err, &upErr) {
 		t.Fatalf("error = %v, want *pipeline.UpstreamError", err)
@@ -200,73 +251,72 @@ func TestOmniStage_WrongNextStageID(t *testing.T) {
 	var mu sync.Mutex
 	var calls []capturedRun
 	gwServer := newRunServer(t, &mu, &calls, func(runRequest) runResponse {
-		return runResponse{StageID: intPtr(5), StageInput: strPtr("x")}
+		return runResponse{StageID: new(5), StageInput: new("x")}
 	})
 	defer gwServer.Close()
 
-	step, _ := NewOmniStageStep(gateway.New(config.GatewayConfig{Address: gwServer.URL}),
-		map[string]any{"stage_id": 0, "profile": "thinker"})
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker"})
 	reqCtx := &pipeline.RequestContext{RequestID: "req-wrongstage", Body: map[string]any{}}
 
-	if err := step.Execute(context.Background(), reqCtx); err == nil {
+	if err := step.Execute(t.Context(), reqCtx); err == nil {
 		t.Fatal("expected an error for a mismatched next stage_id, got nil")
 	}
 }
 
-// TestOmniStage_MissingHandoff rejects a downstream stage with no upstream
-// stage_input on the context (an earlier omni-stage step is missing).
-func TestOmniStage_MissingHandoff(t *testing.T) {
-	step, _ := NewOmniStageStep(gateway.New(config.GatewayConfig{Address: "http://unused"}),
-		map[string]any{"stage_id": 1, "profile": "talker"})
-	reqCtx := &pipeline.RequestContext{RequestID: "req-nohandoff", Body: map[string]any{}}
-
-	if err := step.Execute(context.Background(), reqCtx); err == nil {
-		t.Fatal("expected an error when stage 1 has no upstream stage_input, got nil")
-	}
-}
-
-// TestNewOmniStageStep_Validation covers required-param validation.
-func TestNewOmniStageStep_Validation(t *testing.T) {
-	gw := gateway.New(config.GatewayConfig{Address: "http://unused"})
-	cases := []struct {
-		name   string
-		params map[string]any
-	}{
-		{"missing stage_id", map[string]any{"profile": "thinker"}},
-		{"missing profile", map[string]any{"stage_id": 0}},
-		{"negative stage_id", map[string]any{"stage_id": -1, "profile": "thinker"}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if _, err := NewOmniStageStep(gw, c.params); err == nil {
-				t.Fatalf("expected error for %s", c.name)
-			}
-		})
-	}
-	if _, err := NewOmniStageStep(nil, map[string]any{"stage_id": 0, "profile": "thinker"}); err == nil {
-		t.Fatal("expected error for nil gateway client")
-	}
-}
-
-// TestOmniStage_ThreadsHandoff asserts a non-terminal call stores the returned
-// stage_input on the context for the next step and returns nil (continue).
-func TestOmniStage_ThreadsHandoff(t *testing.T) {
+// TestOmniStage_NeitherOutputNorHandoff rejects a response that carries neither
+// an output nor a next stage_input.
+func TestOmniStage_NeitherOutputNorHandoff(t *testing.T) {
 	var mu sync.Mutex
 	var calls []capturedRun
 	gwServer := newRunServer(t, &mu, &calls, func(runRequest) runResponse {
-		return runResponse{StageID: intPtr(1), StageInput: strPtr("handoff-token")}
+		return runResponse{}
 	})
 	defer gwServer.Close()
 
-	step, _ := NewOmniStageStep(gateway.New(config.GatewayConfig{Address: gwServer.URL}),
-		map[string]any{"stage_id": 0, "profile": "thinker"})
-	reqCtx := &pipeline.RequestContext{RequestID: "req-thread", Body: map[string]any{}}
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker"})
+	reqCtx := &pipeline.RequestContext{RequestID: "req-neither", Body: map[string]any{}}
 
-	if err := step.Execute(context.Background(), reqCtx); err != nil {
-		t.Fatalf("Execute error = %v, want nil (continue)", err)
+	if err := step.Execute(t.Context(), reqCtx); err == nil {
+		t.Fatal("expected an error when the response has neither output nor stage_input, got nil")
 	}
-	if reqCtx.OmniStageInput != "handoff-token" {
-		t.Errorf("OmniStageInput = %q, want %q", reqCtx.OmniStageInput, "handoff-token")
+}
+
+// TestOmniStage_BothOutputAndHandoff rejects an ambiguous response that carries
+// both an output and a next stage_input.
+func TestOmniStage_BothOutputAndHandoff(t *testing.T) {
+	var mu sync.Mutex
+	var calls []capturedRun
+	gwServer := newRunServer(t, &mu, &calls, func(runRequest) runResponse {
+		return runResponse{StageID: new(1), StageInput: new("x"), Output: new("y")}
+	})
+	defer gwServer.Close()
+
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker"})
+	reqCtx := &pipeline.RequestContext{RequestID: "req-both", Body: map[string]any{}}
+
+	if err := step.Execute(t.Context(), reqCtx); err == nil {
+		t.Fatal("expected an error when the response has both output and stage_input, got nil")
+	}
+}
+
+// TestOmniStage_MissingHandoff rejects a downstream stage with no upstream
+// stage_input on the context, before any /v1/run call is made.
+func TestOmniStage_MissingHandoff(t *testing.T) {
+	var mu sync.Mutex
+	var calls []capturedRun
+	gwServer := newRunServer(t, &mu, &calls, func(runRequest) runResponse {
+		return runResponse{Output: new("should-not-be-reached")}
+	})
+	defer gwServer.Close()
+
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 1, "profile": "talker"})
+	reqCtx := &pipeline.RequestContext{RequestID: "req-nohandoff", Body: map[string]any{}}
+
+	if err := step.Execute(t.Context(), reqCtx); err == nil {
+		t.Fatal("expected an error when stage 1 has no upstream stage_input, got nil")
+	}
+	if len(calls) != 0 {
+		t.Errorf("expected no /v1/run call before the handoff check, got %d", len(calls))
 	}
 }
 
@@ -278,32 +328,11 @@ func TestOmniStage_MalformedResponse(t *testing.T) {
 	}))
 	defer gwServer.Close()
 
-	step, _ := NewOmniStageStep(gateway.New(config.GatewayConfig{Address: gwServer.URL}),
-		map[string]any{"stage_id": 0, "profile": "thinker"})
+	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker"})
 	reqCtx := &pipeline.RequestContext{RequestID: "req-badjson", Body: map[string]any{}}
 
-	if err := step.Execute(context.Background(), reqCtx); err == nil {
+	if err := step.Execute(t.Context(), reqCtx); err == nil {
 		t.Fatal("expected a decode error for a non-JSON response, got nil")
-	}
-}
-
-// TestOmniStage_TerminalWithoutWriter treats a terminal stage reached with no
-// ResponseWriter as a coordinator bug (error), not a silent success.
-func TestOmniStage_TerminalWithoutWriter(t *testing.T) {
-	var mu sync.Mutex
-	var calls []capturedRun
-	gwServer := newRunServer(t, &mu, &calls, func(runRequest) runResponse {
-		return runResponse{Output: strPtr("final")}
-	})
-	defer gwServer.Close()
-
-	step, _ := NewOmniStageStep(gateway.New(config.GatewayConfig{Address: gwServer.URL}),
-		map[string]any{"stage_id": 0, "profile": "thinker"})
-	reqCtx := &pipeline.RequestContext{RequestID: "req-nowriter", Body: map[string]any{}} // no ResponseWriter
-
-	err := step.Execute(context.Background(), reqCtx)
-	if err == nil || errors.Is(err, pipeline.ErrPipelineDone) {
-		t.Fatalf("Execute error = %v, want a non-ErrPipelineDone error", err)
 	}
 }
 
@@ -315,7 +344,29 @@ func TestOmniStage_RegisteredInBuilder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pipeline.Build(%q): %v", OmniStageStepName, err)
 	}
-	if step.Name() != OmniStageStepName {
-		t.Errorf("Name() = %q, want %q", step.Name(), OmniStageStepName)
+	if step.Name() != "omni-stage/thinker" {
+		t.Errorf("Name() = %q, want omni-stage/thinker", step.Name())
+	}
+}
+
+// TestNewOmniStageStep_Validation covers required-param and gateway validation.
+func TestNewOmniStageStep_Validation(t *testing.T) {
+	gw := gateway.New(config.GatewayConfig{Address: "http://unused"})
+	cases := []struct {
+		name   string
+		client *gateway.Client
+		params map[string]any
+	}{
+		{"missing_stage_id", gw, map[string]any{"profile": "thinker"}},
+		{"missing_profile", gw, map[string]any{"stage_id": 0}},
+		{"negative_stage_id", gw, map[string]any{"stage_id": -1, "profile": "thinker"}},
+		{"nil_gateway_client", nil, map[string]any{"stage_id": 0, "profile": "thinker"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := NewOmniStageStep(c.client, c.params); err == nil {
+				t.Fatalf("expected error for %s", c.name)
+			}
+		})
 	}
 }

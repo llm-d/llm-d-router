@@ -31,7 +31,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// OmniStageStepName is the type name an omni-stage step registers under.
+// OmniStageStepName is the config type an omni-stage step registers under.
 const OmniStageStepName = "omni-stage"
 
 // omniRunPath is the per-stage endpoint each Omni stage server exposes.
@@ -51,16 +51,18 @@ func init() {
 //
 // A pipeline registers one omni-stage step per stage, in order. Stage 0 sends
 // the request body as the stage input; each later stage sends the handoff token
-// its predecessor stored on RequestContext. The stage whose /v1/run returns a
+// its predecessor stored on RequestContext. A stage whose /v1/run returns a
 // final output is terminal and ends the pipeline.
 //
-// NOTE (scaffold): the request/response shaping here follows Omni's current
-// one-shot /v1/run contract. Route-aware pre/post (building the OpenAI response
-// from the terminal stage) and streaming are tracked separately and are not
-// implemented in this step yet; see writeTerminalOutput.
+// Route-aware pre/post processing, streaming, and the out-of-band connector
+// handshake are tracked in llm-d/llm-d-router#4879.
 type OmniStageStep struct {
 	stageID  int
 	profile  string
+	terminal bool
+	// name is the per-stage step name reported by Name(), so metrics, timings,
+	// and spans are attributed to this stage rather than merged across stages.
+	name     string
 	gwClient *gateway.Client
 }
 
@@ -69,6 +71,11 @@ type OmniStageStep struct {
 //   - profile:  the scheduling-profile name sent as x-llm-d-epp-profile, which
 //     selects the stage's pool so the endpoint picker scores its replicas
 //     (for example "thinker", "talker", "code2wav").
+//
+// Optional:
+//   - terminal: set true on the stage that must return the final output. A
+//     terminal stage that returns a next stage_input instead is an error,
+//     rather than ending the pipeline with an empty response.
 func NewOmniStageStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	if gwClient == nil {
 		return nil, errors.New("omni-stage: gateway client is required")
@@ -90,10 +97,20 @@ func NewOmniStageStep(gwClient *gateway.Client, params map[string]any) (pipeline
 	if profile == "" {
 		return nil, errors.New("omni-stage: profile is required")
 	}
-	return &OmniStageStep{stageID: stageID, profile: profile, gwClient: gwClient}, nil
+	terminal, _, err := paramBool(params, "terminal")
+	if err != nil {
+		return nil, fmt.Errorf("omni-stage: %w", err)
+	}
+	return &OmniStageStep{
+		stageID:  stageID,
+		profile:  profile,
+		terminal: terminal,
+		name:     OmniStageStepName + "/" + profile,
+		gwClient: gwClient,
+	}, nil
 }
 
-func (s *OmniStageStep) Name() string { return OmniStageStepName }
+func (s *OmniStageStep) Name() string { return s.name }
 
 // runRequest is the JSON body of a /v1/run call. StageInput is a prompt object
 // for stage 0 and the encoded handoff string returned by the previous call for
@@ -116,10 +133,10 @@ type runResponse struct {
 }
 
 // Execute calls this stage's /v1/run and either threads the handoff to the next
-// step or, when the stage is terminal, writes the output and ends the pipeline
-// with pipeline.ErrPipelineDone.
+// step or, when the stage returns a final output, writes it and ends the
+// pipeline with pipeline.ErrPipelineDone.
 func (s *OmniStageStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
-	logger := log.FromContext(ctx).WithName(OmniStageStepName)
+	logger := log.FromContext(ctx).WithName(s.name)
 
 	stageInput, err := s.stageInput(reqCtx)
 	if err != nil {
@@ -134,7 +151,7 @@ func (s *OmniStageStep) Execute(ctx context.Context, reqCtx *pipeline.RequestCon
 	logger.V(logutil.DEFAULT).Info("running stage", "stage_id", s.stageID, "profile", s.profile)
 	resp, err := postToGateway(ctx, logger, s.gwClient, gatewayRequest{
 		logMsg:   "run request",
-		step:     OmniStageStepName,
+		step:     s.name,
 		upstream: coordmetrics.UpstreamOmniStage,
 		path:     omniRunPath,
 		body:     body,
@@ -150,12 +167,23 @@ func (s *OmniStageStep) Execute(ctx context.Context, reqCtx *pipeline.RequestCon
 		return fmt.Errorf("omni-stage: decode stage %d response: %w", s.stageID, err)
 	}
 
-	// Terminal stage: the pipeline ends here.
+	// A response must carry exactly one of output or stage_input.
+	if out.Output != nil && out.StageInput != nil {
+		return fmt.Errorf("omni-stage: stage %d returned both an output and a next stage_input", s.stageID)
+	}
+
+	// Terminal: the stage produced the final output, so the pipeline ends.
 	if out.Output != nil {
 		if err := s.writeTerminalOutput(reqCtx, *out.Output); err != nil {
 			return err
 		}
 		return pipeline.ErrPipelineDone
+	}
+
+	// A terminal stage must return an output; a handoff (or nothing) is a bug
+	// that would otherwise end the pipeline with an empty response.
+	if s.terminal {
+		return fmt.Errorf("omni-stage: terminal stage %d returned no output", s.stageID)
 	}
 
 	// Non-terminal: thread the handoff to the next omni-stage step.
@@ -170,14 +198,11 @@ func (s *OmniStageStep) Execute(ctx context.Context, reqCtx *pipeline.RequestCon
 	return nil
 }
 
-// stageInput returns the stage_input for this call. Stage 0 sends the request
-// body as the prompt object; a later stage sends the handoff token its
+// stageInput returns the stage_input for this call. Stage 0 forwards the parsed
+// request body as the prompt object; a later stage sends the handoff token its
 // predecessor stored on RequestContext.
 func (s *OmniStageStep) stageInput(reqCtx *pipeline.RequestContext) (any, error) {
 	if s.stageID == 0 {
-		// NOTE (scaffold): stage 0 currently forwards the parsed request body as
-		// the prompt object. Route-aware /v1/run will take the original chat body
-		// and do pre-processing in the stage; this is the placeholder until then.
 		return reqCtx.Body, nil
 	}
 	if reqCtx.OmniStageInput == "" {
@@ -187,23 +212,22 @@ func (s *OmniStageStep) stageInput(reqCtx *pipeline.RequestContext) (any, error)
 	return reqCtx.OmniStageInput, nil
 }
 
-// writeTerminalOutput emits the terminal stage's result to the client.
-//
-// NOTE (scaffold): Omni's terminal /v1/run returns an opaque encoded output
-// (a msgpack-serialized RequestOutput) that only Python can turn into an OpenAI
-// chat response. Until route-aware /v1/run returns a client-shaped response,
-// this writes the encoded output verbatim so the sequencing is testable
-// end-to-end; it is the seam that route-aware post-processing replaces. It is
-// written as octet-stream rather than JSON because the payload is an opaque
-// blob, not a JSON document.
+// writeTerminalOutput writes the terminal stage's encoded output to the client
+// verbatim, as an opaque blob (application/octet-stream). Route-aware response
+// assembly (turning it into a route-shaped response) is tracked in
+// llm-d/llm-d-router#4879.
 func (s *OmniStageStep) writeTerminalOutput(reqCtx *pipeline.RequestContext, output string) error {
 	if reqCtx.ResponseWriter == nil {
-		// A terminal step reached without a ResponseWriter is a coordinator bug:
+		// A terminal stage reached without a ResponseWriter is a coordinator bug:
 		// ErrPipelineDone would otherwise report success with nothing written.
 		return fmt.Errorf("omni-stage: stage %d is terminal but no ResponseWriter is set", s.stageID)
 	}
 	reqCtx.ResponseWriter.Header().Set("Content-Type", "application/octet-stream")
 	reqCtx.ResponseWriter.WriteHeader(http.StatusOK)
-	_, err := reqCtx.ResponseWriter.Write([]byte(output))
-	return err
+	if _, err := reqCtx.ResponseWriter.Write([]byte(output)); err != nil {
+		// The 200 and headers are already on the wire, so signal that the client
+		// was answered and the handler must not write a second response.
+		return &pipeline.ResponseWrittenError{Step: s.name, StatusCode: http.StatusOK, Cause: err}
+	}
+	return nil
 }
