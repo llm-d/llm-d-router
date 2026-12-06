@@ -411,12 +411,11 @@ func scanMediaItems(b []byte) (bool, error) {
 	return hasItems, err
 }
 
-// ScanTokenIDs decodes a TokenIds message into []uint32 in one allocation. It
-// accepts packed and unpacked encodings. An ID outside [0, MaxUint32] fails
-// with its position.
-func ScanTokenIDs(b []byte) ([]uint32, error) {
+// CountTokenIDs returns the number of IDs in a TokenIds message without
+// decoding them. It accepts packed and unpacked encodings.
+func CountTokenIDs(b []byte) (int, error) {
 	count := 0
-	if err := protoscan.ForEachField(b, func(num protowire.Number, wireType protowire.Type, value, _ []byte) error {
+	err := protoscan.ForEachField(b, func(num protowire.Number, wireType protowire.Type, value, _ []byte) error {
 		if num != tokenIDsIDs {
 			return nil
 		}
@@ -427,11 +426,20 @@ func ScanTokenIDs(b []byte) ([]uint32, error) {
 			count++
 		}
 		return nil
-	}); err != nil {
+	})
+	return count, err
+}
+
+// ScanTokenIDs decodes a TokenIds message into []uint32 in one allocation. It
+// accepts packed and unpacked encodings. An ID outside [0, MaxUint32] fails
+// with its position.
+func ScanTokenIDs(b []byte) ([]uint32, error) {
+	count, err := CountTokenIDs(b)
+	if err != nil {
 		return nil, err
 	}
 	ids := make([]uint32, 0, count)
-	err := protoscan.ForEachField(b, func(num protowire.Number, wireType protowire.Type, value, _ []byte) error {
+	err = protoscan.ForEachField(b, func(num protowire.Number, wireType protowire.Type, value, _ []byte) error {
 		if num != tokenIDsIDs || (wireType != protowire.BytesType && wireType != protowire.VarintType) {
 			return nil
 		}

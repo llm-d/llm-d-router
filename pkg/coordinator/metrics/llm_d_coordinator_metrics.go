@@ -308,16 +308,17 @@ var (
 )
 
 // Prompt-token parity. Recorded by the decode step, and by conditional-decode
-// on a served hit, when the worker's usage reports a prompt token count
-// different from the number of token IDs the render step produced. A hit is
-// counted in upstream_request_total under upstream="conditional-decode", so
-// the rate's denominator is upstream_request_total{upstream="decode"} plus
+// on a served hit, when the worker's reported prompt token count differs from
+// the expected count (the render step's count on HTTP legs, or the client or
+// prefill worker's count on gRPC legs). A hit is counted in
+// upstream_request_total under upstream="conditional-decode", so the rate's
+// denominator is upstream_request_total{upstream="decode"} plus
 // conditional_decode_probes_total{result="served"}.
 var promptTokenMismatchTotal = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Subsystem: LLMDRouterCoordinatorSubsystem,
 		Name:      "prompt_token_mismatch_total",
-		Help:      metricsutil.HelpMsgWithStability("Total number of decode responses, including served conditional-decode hits, whose prompt token count differed from the rendered token count.", compbasemetrics.ALPHA),
+		Help:      metricsutil.HelpMsgWithStability("Total number of decode responses, including served conditional-decode hits, whose prompt token count differed from the expected token count.", compbasemetrics.ALPHA),
 	},
 	parityLabels,
 )
