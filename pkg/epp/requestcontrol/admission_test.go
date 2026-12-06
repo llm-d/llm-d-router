@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,13 +182,12 @@ func TestLegacyAdmissionController_Admit(t *testing.T) {
 	}
 }
 
-// --- Flow Control Controller Tests ---
-
 func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
 	t.Parallel()
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
 
-	// queueLoad scores a pool as the mean waiting queue of its endpoints over a threshold of 5.
+	// queueLoad scores a pool as the mean waiting queue of its endpoints over a threshold of 5. An empty pool scores
+	// 1.0, so evaluating an empty stage rejects.
 	queueLoad := func(_ context.Context, pool []fwkdl.Endpoint) float64 {
 		if len(pool) == 0 {
 			return 1.0
@@ -198,24 +198,28 @@ func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
 		}
 		return total / float64(len(pool))
 	}
-	endpoints := func(role string, n, waiting int) []fwkdl.Endpoint {
+	// onStage scores like queueLoad when the pool is evaluated as the given stage ("" for no stage), and 0 otherwise.
+	onStage := func(stage string) func(context.Context, []fwkdl.Endpoint) float64 {
+		return func(ctx context.Context, pool []fwkdl.Endpoint) float64 {
+			if flowcontrol.SaturationStageFromContext(ctx) != stage {
+				return 0
+			}
+			return queueLoad(ctx, pool)
+		}
+	}
+	endpoints := func(labels map[string]string, n, waiting int) []fwkdl.Endpoint {
 		pool := make([]fwkdl.Endpoint, n)
 		for i := range pool {
-			metadata := &fwkdl.EndpointMetadata{}
-			if role != "" {
-				metadata.Labels = map[string]string{bylabel.RoleLabel: role}
-			}
-			pool[i] = fwkdl.NewEndpoint(metadata, &fwkdl.Metrics{WaitingQueueSize: waiting})
+			pool[i] = fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Labels: labels}, &fwkdl.Metrics{WaitingQueueSize: waiting})
 		}
 		return pool
 	}
-
-	// prefillOnly scores like queueLoad, but only a pool evaluated without a stage or as the prefill stage.
-	prefillOnly := func(ctx context.Context, pool []fwkdl.Endpoint) float64 {
-		if flowcontrol.SaturationStageFromContext(ctx) == flowcontrol.SaturationStageDecode {
-			return 0
-		}
-		return queueLoad(ctx, pool)
+	// labeled sets the role label to role, an empty value included.
+	labeled := func(role string, n, waiting int) []fwkdl.Endpoint {
+		return endpoints(map[string]string{bylabel.RoleLabel: role}, n, waiting)
+	}
+	unlabeled := func(n, waiting int) []fwkdl.Endpoint {
+		return endpoints(nil, n, waiting)
 	}
 
 	testCases := []struct {
@@ -224,61 +228,105 @@ func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
 		pods      []fwkdl.Endpoint
 		expectErr bool
 	}{
+		// A pool split across the stages. The pool-wide mean of every rejected pool is below 1.0.
 		{
 			name:      "prefill_saturated_decode_idle_reject",
-			pods:      append(endpoints(bylabel.RolePrefill, 2, 15), endpoints(bylabel.RoleDecode, 6, 0)...),
+			pods:      slices.Concat(labeled(bylabel.RolePrefill, 2, 15), labeled(bylabel.RoleDecode, 6, 0)),
 			expectErr: true,
 		},
 		{
 			name:      "decode_saturated_prefill_idle_reject",
-			pods:      append(endpoints(bylabel.RolePrefill, 4, 0), endpoints(bylabel.RoleDecode, 4, 6)...),
-			expectErr: true,
-		},
-		{
-			name:      "interleaved_endpoint_counts_in_both_stages_reject",
-			pods:      append(endpoints(bylabel.RolePrefillDecode, 1, 10), endpoints(bylabel.RoleDecode, 3, 0)...),
+			pods:      slices.Concat(labeled(bylabel.RolePrefill, 4, 0), labeled(bylabel.RoleDecode, 4, 6)),
 			expectErr: true,
 		},
 		{
 			name: "both_stages_below_admit",
-			pods: append(endpoints(bylabel.RolePrefill, 2, 4), endpoints(bylabel.RoleDecode, 6, 2)...),
+			pods: slices.Concat(labeled(bylabel.RolePrefill, 2, 4), labeled(bylabel.RoleDecode, 6, 2)),
 		},
 		{
+			name:      "encode_prefill_counts_as_prefill_reject",
+			pods:      slices.Concat(labeled(bylabel.RoleEncodePrefill, 2, 15), labeled(bylabel.RoleDecode, 6, 0)),
+			expectErr: true,
+		},
+		// The interleaved endpoint is the only member of the saturated stage.
+		{
+			name:      "interleaved_endpoint_saturates_prefill_stage_reject",
+			pods:      slices.Concat(labeled(bylabel.RolePrefillDecode, 1, 10), labeled(bylabel.RoleDecode, 3, 0)),
+			expectErr: true,
+		},
+		{
+			name:      "interleaved_endpoint_saturates_decode_stage_reject",
+			pods:      slices.Concat(labeled(bylabel.RolePrefill, 3, 0), labeled(bylabel.RolePrefillDecode, 1, 10)),
+			expectErr: true,
+		},
+		{
+			name:      "encode_prefill_decode_counts_as_decode_reject",
+			pods:      slices.Concat(labeled(bylabel.RolePrefill, 3, 0), labeled(bylabel.RoleEncodePrefillDecode, 1, 10)),
+			expectErr: true,
+		},
+		{
+			name:      "split_pool_prefill_stage_carries_its_stage_reject",
+			detector:  onStage(flowcontrol.SaturationStagePrefill),
+			pods:      slices.Concat(labeled(bylabel.RolePrefill, 2, 15), labeled(bylabel.RoleDecode, 6, 0)),
+			expectErr: true,
+		},
+		{
+			name:      "split_pool_decode_stage_carries_its_stage_reject",
+			detector:  onStage(flowcontrol.SaturationStageDecode),
+			pods:      slices.Concat(labeled(bylabel.RolePrefill, 4, 0), labeled(bylabel.RoleDecode, 4, 6)),
+			expectErr: true,
+		},
+		// Endpoints that serve neither stage.
+		{
+			name: "idle_encode_endpoints_do_not_dilute_prefill_reject",
+			pods: slices.Concat(
+				labeled(bylabel.RoleEncode, 4, 0), labeled(bylabel.RolePrefill, 1, 6), labeled(bylabel.RoleDecode, 1, 0)),
+			expectErr: true,
+		},
+		{
+			name: "busy_endpoint_with_unrecognized_role_is_left_out_admit",
+			pods: slices.Concat(
+				labeled("unrecognized", 1, 30), labeled(bylabel.RolePrefill, 1, 0), labeled(bylabel.RoleDecode, 1, 0)),
+		},
+		{
+			name:      "empty_role_label_does_not_dilute_decode_reject",
+			detector:  onStage(flowcontrol.SaturationStageDecode),
+			pods:      slices.Concat(labeled(bylabel.RoleDecode, 1, 6), labeled("", 3, 0)),
+			expectErr: true,
+		},
+		{
+			name:      "prefill_next_to_encode_only_evaluated_as_prefill_stage_reject",
+			detector:  onStage(flowcontrol.SaturationStagePrefill),
+			pods:      slices.Concat(labeled(bylabel.RoleEncode, 3, 0), labeled(bylabel.RolePrefill, 1, 6)),
+			expectErr: true,
+		},
+		{
+			name:      "pool_outside_both_stages_evaluated_whole_without_a_stage_reject",
+			detector:  onStage(""),
+			pods:      labeled(bylabel.RoleEncode, 2, 10),
+			expectErr: true,
+		},
+		// A pool that is a single stage.
+		{
 			name: "unlabeled_pool_below_admit",
-			pods: append(endpoints("", 1, 15), endpoints("", 7, 0)...),
+			pods: slices.Concat(unlabeled(1, 15), unlabeled(7, 0)),
 		},
 		{
 			name:      "unlabeled_pool_saturated_reject",
-			pods:      endpoints("", 4, 5),
+			pods:      unlabeled(4, 5),
 			expectErr: true,
 		},
 		{
-			name:      "pool_outside_both_stages_evaluated_whole_reject",
-			pods:      endpoints(bylabel.RoleEncode, 2, 10),
+			name:      "unlabeled_pool_evaluated_as_decode_stage_reject",
+			detector:  onStage(flowcontrol.SaturationStageDecode),
+			pods:      unlabeled(1, 6),
 			expectErr: true,
 		},
 		{
-			name: "pool_with_encode_only_endpoint_evaluated_whole_reject",
-			pods: append(endpoints(bylabel.RoleEncode, 1, 30),
-				append(endpoints(bylabel.RolePrefill, 1, 0), endpoints(bylabel.RoleDecode, 1, 0)...)...),
+			name:      "prefill_only_pool_evaluated_as_prefill_stage_reject",
+			detector:  onStage(flowcontrol.SaturationStagePrefill),
+			pods:      labeled(bylabel.RolePrefill, 2, 6),
 			expectErr: true,
-		},
-		{
-			name:      "unlabeled_pool_evaluated_without_a_stage_reject",
-			detector:  prefillOnly,
-			pods:      endpoints("", 1, 6),
-			expectErr: true,
-		},
-		{
-			name:      "stage_scoped_detector_sees_the_prefill_stage_reject",
-			detector:  prefillOnly,
-			pods:      append(endpoints(bylabel.RolePrefill, 2, 15), endpoints(bylabel.RoleDecode, 6, 0)...),
-			expectErr: true,
-		},
-		{
-			name:     "stage_scoped_detector_skips_the_decode_stage_admit",
-			detector: prefillOnly,
-			pods:     append(endpoints(bylabel.RolePrefill, 4, 0), endpoints(bylabel.RoleDecode, 4, 6)...),
 		},
 	}
 
@@ -310,6 +358,31 @@ func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
 		})
 	}
 }
+
+// Admit evaluates the stages for every sheddable request, so a pool that is a single stage must not cost an
+// allocation per endpoint.
+func TestLegacyAdmissionController_Admit_MonolithicPoolAllocations(t *testing.T) {
+	ctx := context.Background()
+	reqCtx := &handlers.RequestContext{
+		SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
+		Request:           &handlers.Request{Metadata: map[string]any{}},
+	}
+	allocs := func(n int) float64 {
+		pool := make([]fwkdl.Endpoint, n)
+		for i := range pool {
+			pool[i] = fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{})
+		}
+		ac := NewLegacyAdmissionController(&mockSaturationDetector{}, &mocks.MockEndpointCandidates{Candidates: pool})
+		return testing.AllocsPerRun(100, func() {
+			if err := ac.Admit(ctx, reqCtx, -1); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	assert.Equal(t, allocs(1), allocs(256), "allocations must not grow with the size of a monolithic pool")
+}
+
+// --- Flow Control Controller Tests ---
 
 func TestFlowControlRequestAdapter(t *testing.T) {
 	t.Parallel()

@@ -1210,8 +1210,9 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Description:** Number of candidate endpoints whose metrics are missing or older than the
     staleness threshold, as of the most recent saturation evaluation. Recorded by the utilization
     saturation detector; emitted under the `llm_d_epp` prefix only (no deprecated
-    `inference_extension_*` twin). `stage` is `prefill` or `decode` when flow control evaluates a
-    pipeline stage separately, and empty when the detector is evaluated without stage partitioning.
+    `inference_extension_*` twin). `stage` is `prefill` or `decode` when a pipeline stage is
+    evaluated separately, in the flow control dispatch cycle or on the default admission path, and
+    empty when the detector is evaluated without stage partitioning.
 *   **Usage:** A nonzero value during a dispatch stall indicates a model server metrics collection
     problem (endpoint path, port, TLS, or authentication) rather than genuine overload. Check the
     `stage` label to localize the collection problem to one pipeline stage.
