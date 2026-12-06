@@ -344,6 +344,14 @@ socket is on another port sets `zmqPort`, which is used as the exact port.
 `rankIndex`, so a `zmqPort` entry runs without replay and snapshot and indexes
 live events only. `podLabelSelector` filters endpoints by their `labels`.
 
+`kvEventsConfig.eventRecordingPath` appends every event message the
+subscribers hand to the pool to that file as a length-delimited record.
+Control messages are not captured. The recording is what
+`Pool.ReplayFile` feeds back through a pool, so a captured session can be
+replayed against an index change; set it only for a capture session, since
+it writes every event to disk. The final buffered records reach the file
+when the pool shuts down.
+
 ```yaml
 endpoints:
   - name: vllm-0
