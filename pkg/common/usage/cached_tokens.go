@@ -32,7 +32,6 @@ import (
 type cachedTokensUsageRewriter struct {
 	header             http.Header
 	cachedTokens       *int
-	cachedTokensFn     func() (int, bool)
 	createdCacheTokens *int
 	onUsage            func(block map[string]any)
 	dropUsageOnly      bool
@@ -60,10 +59,6 @@ type Options struct {
 	// CachedTokens, when set, is written into every usage block as its
 	// cached-token count (see NewCachedTokensResponseWriter).
 	CachedTokens *int
-	// CachedTokensFn is consulted for each usage block when CachedTokens is nil.
-	// It reports false while the count is not yet known, in which case the block
-	// is forwarded unchanged.
-	CachedTokensFn func() (int, bool)
 	// CreatedCacheTokens, when set, is written into every usage block as its
 	// cache-write count: the tokens a prefill worker wrote to the KV/prefix
 	// cache (see CreatedCacheTokens for where vLLM reports them). A decode
@@ -110,13 +105,11 @@ func NewResponseWriter(
 	rewriter := &cachedTokensUsageRewriter{
 		header:             w.Header(),
 		cachedTokens:       opts.CachedTokens,
-		cachedTokensFn:     opts.CachedTokensFn,
 		createdCacheTokens: opts.CreatedCacheTokens,
 		onUsage:            opts.OnUsage,
 		dropUsageOnly:      opts.DropUsageOnlyFrame,
-		// CachedTokensFn rewrites usage once the count is known, so the writer stays on the rewrite path.
-		passthrough: opts.CachedTokens == nil && opts.CachedTokensFn == nil && opts.CreatedCacheTokens == nil && !opts.DropUsageOnlyFrame,
-		streaming:   streaming,
+		passthrough:        opts.CachedTokens == nil && opts.CreatedCacheTokens == nil && !opts.DropUsageOnlyFrame,
+		streaming:          streaming,
 	}
 	// httpsnoop preserves optional ResponseWriter interfaces such as
 	// http.Flusher, http.Hijacker, http.Pusher, and io.ReaderFrom.
@@ -432,18 +425,6 @@ func replaceCachedTokensSSELine(line []byte, cachedTokens int) ([]byte, bool) {
 
 // process applies the rewriter to a complete body: a JSON document first,
 // otherwise SSE lines.
-// cachedTokensToApply returns the count to write into a usage block, and false
-// when there is none to apply.
-func (r *cachedTokensUsageRewriter) cachedTokensToApply() (int, bool) {
-	if r.cachedTokens != nil {
-		return *r.cachedTokens, true
-	}
-	if r.cachedTokensFn != nil {
-		return r.cachedTokensFn()
-	}
-	return 0, false
-}
-
 func (r *cachedTokensUsageRewriter) process(body []byte) []byte {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return body
@@ -666,17 +647,16 @@ func SetCreatedCacheTokens(block map[string]any, createdCacheTokens int) bool {
 
 // rewritesCounts reports whether any option rewrites the usage block.
 func (r *cachedTokensUsageRewriter) rewritesCounts() bool {
-	return r.cachedTokens != nil || r.cachedTokensFn != nil || r.createdCacheTokens != nil
+	return r.cachedTokens != nil || r.createdCacheTokens != nil
 }
 
 // applyTokenCounts writes the counts the options select into block, creating
 // the details object the block's schema documents when it is absent. It
-// reports whether anything changed. A CachedTokensFn that has not reported a
-// count yet leaves the cached-token field unchanged.
+// reports whether anything changed.
 func (r *cachedTokensUsageRewriter) applyTokenCounts(block map[string]any) bool {
 	changed := false
-	if cached, ok := r.cachedTokensToApply(); ok {
-		changed = setTokenCount(block, reqcommon.FieldCachedTokens, reqcommon.FieldCachedTokens, cached) || changed
+	if r.cachedTokens != nil {
+		changed = setTokenCount(block, reqcommon.FieldCachedTokens, reqcommon.FieldCachedTokens, *r.cachedTokens) || changed
 	}
 	if r.createdCacheTokens != nil {
 		changed = setTokenCount(block, reqcommon.FieldCacheWriteTokens, reqcommon.FieldCreatedCacheTokens, *r.createdCacheTokens) || changed

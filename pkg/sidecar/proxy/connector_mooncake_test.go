@@ -288,22 +288,41 @@ var _ = Describe("Mooncake Connector", func() {
 	Describe("prefill cached tokens in decode usage", func() {
 		const decodeUsage = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49}}}`
 		const prefillUsage = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}}}`
+		const prefillUsageZero = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":0}}}`
+		const streamRequest = `{"model":"Qwen/Qwen2-0.5B","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"stream":true,"stream_options":{"include_usage":true}}`
+		const streamDecodeResponse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49}}}\n\n" +
+			"data: [DONE]\n"
+		// settle is how long the backend that responds second waits after the first
+		// has responded, so the proxy has handled the first response by then.
+		const settle = 300 * time.Millisecond
 
-		// serveWithDelays replaces the prefill and decode backends with ones that
-		// wait before responding, and rebuilds the proxy against the new decode.
-		// A delayed request can outlive its spec, so the handlers are captured
-		// rather than read from testInfo, which the next spec resets.
-		serveWithDelays := func(prefillDelay, decodeDelay time.Duration) {
+		// serveOrdered replaces the prefill and decode backends with ones that
+		// respond in a fixed order, and rebuilds the proxy against the new decode.
+		// The handlers are captured rather than read from testInfo, which the next
+		// spec resets while a request may still be in flight.
+		serveOrdered := func(prefillFirst bool) {
 			prefillHandler, decodeHandler := testInfo.prefillHandler, testInfo.decodeHandler
+			prefillServed, decodeServed := make(chan struct{}), make(chan struct{})
+			markPrefillServed := sync.OnceFunc(func() { close(prefillServed) })
+			markDecodeServed := sync.OnceFunc(func() { close(decodeServed) })
 			testInfo.prefillBackend.Close()
 			testInfo.decodeBackend.Close()
 			testInfo.prefillBackend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				time.Sleep(prefillDelay)
+				if !prefillFirst {
+					<-decodeServed
+					time.Sleep(settle)
+				}
 				prefillHandler.ServeHTTP(w, r)
+				markPrefillServed()
 			}))
 			testInfo.decodeBackend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				time.Sleep(decodeDelay)
+				if prefillFirst {
+					<-prefillServed
+					time.Sleep(settle)
+				}
 				decodeHandler.ServeHTTP(w, r)
+				markDecodeServed()
 			}))
 			testInfo.decodeURL, _ = url.Parse(testInfo.decodeBackend.URL)
 			testInfo.proxy = NewProxy(Config{
@@ -325,7 +344,8 @@ var _ = Describe("Mooncake Connector", func() {
 			req, err := http.NewRequest(http.MethodPost, proxyBaseAddr+reqcommon.PathChatCompletions, bytes.NewReader([]byte(body)))
 			Expect(err).ToNot(HaveOccurred())
 			req.Header.Add(routing.PrefillEndpointHeader, testInfo.prefillBackend.URL[len("http://"):])
-			resp, err := http.DefaultClient.Do(req)
+			// A proxy that wrongly waits on prefill must fail the spec, not hang it.
+			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 			Expect(err).ToNot(HaveOccurred())
 			defer resp.Body.Close()
 			responseBody, err := io.ReadAll(resp.Body)
@@ -334,8 +354,15 @@ var _ = Describe("Mooncake Connector", func() {
 			return responseBody
 		}
 
-		It("should report the prefill count when prefill finishes before the decode response", func() {
-			serveWithDelays(0, 300*time.Millisecond)
+		streamedUsage := func(prefillResponse string) string {
+			testInfo.prefillHandler.RawResponse = prefillResponse
+			testInfo.decodeHandler.RawResponseType = "text/event-stream"
+			testInfo.decodeHandler.RawResponse = streamDecodeResponse
+			return string(post(testInfo.startProxy(), streamRequest))
+		}
+
+		It("should report the prefill count when prefill responds before decode", func() {
+			serveOrdered(true)
 			testInfo.prefillHandler.RawResponse = prefillUsage
 			testInfo.decodeHandler.RawResponse = decodeUsage
 			proxyBaseAddr := testInfo.startProxy()
@@ -343,37 +370,17 @@ var _ = Describe("Mooncake Connector", func() {
 			Expect(cachedTokens(post(proxyBaseAddr, chatCompletionsRequestBody))).To(BeNumerically("==", 7))
 		})
 
-		const streamRequest = `{"model":"Qwen/Qwen2-0.5B","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"stream":true,"stream_options":{"include_usage":true}}`
-		const streamDecodeResponse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
-			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49}}}\n\n" +
-			"data: [DONE]\n"
-
-		It("should report the prefill count in the streamed usage frame", func() {
-			serveWithDelays(0, 300*time.Millisecond)
-			testInfo.prefillHandler.RawResponse = prefillUsage
-			testInfo.decodeHandler.RawResponseType = "text/event-stream"
-			testInfo.decodeHandler.RawResponse = streamDecodeResponse
+		It("should report a prefill count of zero", func() {
+			serveOrdered(true)
+			testInfo.prefillHandler.RawResponse = prefillUsageZero
+			testInfo.decodeHandler.RawResponse = decodeUsage
 			proxyBaseAddr := testInfo.startProxy()
 
-			streamed := string(post(proxyBaseAddr, streamRequest))
-			Expect(streamed).To(ContainSubstring(`"cached_tokens":7`))
-			Expect(streamed).ToNot(ContainSubstring(`"cached_tokens":49`))
+			Expect(cachedTokens(post(proxyBaseAddr, chatCompletionsRequestBody))).To(BeNumerically("==", 0))
 		})
 
-		It("should report the prefill count in the streamed usage frame when prefill finishes after decode", func() {
-			serveWithDelays(300*time.Millisecond, 0)
-			testInfo.prefillHandler.RawResponse = prefillUsage
-			testInfo.decodeHandler.RawResponseType = "text/event-stream"
-			testInfo.decodeHandler.RawResponse = streamDecodeResponse
-			proxyBaseAddr := testInfo.startProxy()
-
-			streamed := string(post(proxyBaseAddr, streamRequest))
-			Expect(streamed).To(ContainSubstring(`"cached_tokens":7`))
-			Expect(streamed).ToNot(ContainSubstring(`"cached_tokens":49`))
-		})
-
-		It("should keep the decode count when prefill has not finished", func() {
-			serveWithDelays(time.Second, 0)
+		It("should keep the decode count without waiting when prefill has not responded", func() {
+			serveOrdered(false)
 			testInfo.prefillHandler.RawResponse = prefillUsage
 			testInfo.decodeHandler.RawResponse = decodeUsage
 			proxyBaseAddr := testInfo.startProxy()
@@ -387,6 +394,28 @@ var _ = Describe("Mooncake Connector", func() {
 			proxyBaseAddr := testInfo.startProxy()
 
 			Expect(cachedTokens(post(proxyBaseAddr, chatCompletionsRequestBody))).To(BeNumerically("==", 49))
+		})
+
+		It("should report the prefill count in the streamed usage frame when prefill responds before decode", func() {
+			serveOrdered(true)
+			streamed := streamedUsage(prefillUsage)
+
+			Expect(streamed).To(ContainSubstring(`"cached_tokens":7`))
+			Expect(streamed).ToNot(ContainSubstring(`"cached_tokens":49`))
+		})
+
+		It("should report the prefill count in the streamed usage frame when prefill responds after decode", func() {
+			serveOrdered(false)
+			streamed := streamedUsage(prefillUsage)
+
+			Expect(streamed).To(ContainSubstring(`"cached_tokens":7`))
+			Expect(streamed).ToNot(ContainSubstring(`"cached_tokens":49`))
+		})
+
+		It("should keep the decode count in the streamed usage frame when the prefill response carries no usage", func() {
+			streamed := streamedUsage(`{}`)
+
+			Expect(streamed).To(ContainSubstring(`"cached_tokens":49`))
 		})
 	})
 
