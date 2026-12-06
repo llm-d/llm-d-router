@@ -20,12 +20,14 @@ hub replica.
 
 ## Room
 
-A cluster has room when it has ready pods, its metrics are at most `maxMetricsAgeSeconds` (default 30 s) old, and:
+A cluster has room when it has ready pods, its metrics are at most `maxMetricsAgeSeconds` (default 30 s) old, and
+the room check does not mark it full. The default room check (replaced by `guardPluginName`):
 
-- **With flow control** (`llm_d_epp_flow_control_*`): no band of the request's
-  priority or higher has a mean wait (dispatched, last 30 s) above
-  `maxWaitSeconds`, or held requests with no dispatch for that long.
-- **Without flow control**: the average vLLM queue per pod is below `maxQueue`.
+- **With flow control** (`llm_d_epp_flow_control_*`): a cluster is full when requests of the
+  request's priority or higher waited longer than `maxWaitSeconds`, in the queue or before leaving
+  it in the last 30 s. It is also full when the predicted wait of a new request (requests in the
+  queue divided by requests dispatched per second) is higher than `maxWaitSeconds`.
+- **Without flow control**: full when the average vLLM queue per pod reaches `maxQueue`.
 
 Also:
 
