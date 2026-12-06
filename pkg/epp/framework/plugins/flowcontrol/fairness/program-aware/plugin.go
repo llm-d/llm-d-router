@@ -107,12 +107,13 @@ func (c Config) validate() error {
 }
 
 var (
-	_ flowcontrol.FairnessPolicy  = &ProgramAwarePlugin{}
-	_ fwkrh.PreRequest            = &ProgramAwarePlugin{}
-	_ fwkrh.ResponseBodyProcessor = &ProgramAwarePlugin{}
-	_ plugin.StateDumper          = &ProgramAwarePlugin{}
-	_ plugin.ProducerPlugin       = &ProgramAwarePlugin{}
-	_ plugin.ConsumerPlugin       = &ProgramAwarePlugin{}
+	_ flowcontrol.FairnessPolicy        = &ProgramAwarePlugin{}
+	_ fwkrh.PreRequest                  = &ProgramAwarePlugin{}
+	_ fwkrh.ResponseBodyProcessor       = &ProgramAwarePlugin{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &ProgramAwarePlugin{}
+	_ plugin.StateDumper                = &ProgramAwarePlugin{}
+	_ plugin.ProducerPlugin             = &ProgramAwarePlugin{}
+	_ plugin.ConsumerPlugin             = &ProgramAwarePlugin{}
 )
 
 func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
@@ -309,6 +310,11 @@ func (p *ProgramAwarePlugin) PreRequest(_ context.Context, request *fwksched.Inf
 
 	p.getStrategy().OnPreRequest(metrics, request)
 	return nil
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *ProgramAwarePlugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody acts on the final stream chunk only; intermediate chunks are

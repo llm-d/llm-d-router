@@ -92,12 +92,13 @@ func (p Parameters) validate() error {
 }
 
 var (
-	_ fwkrh.RequestHeaderProcessor = &Producer{}
-	_ fwkrh.DataProducer           = &Producer{}
-	_ fwkrh.PreRequest             = &Producer{}
-	_ fwkrh.ResponseBodyProcessor  = &Producer{}
-	_ fwkrh.RequestAbandoned       = &Producer{}
-	_ fwkplugin.ConsumerPlugin     = &Producer{}
+	_ fwkrh.RequestHeaderProcessor      = &Producer{}
+	_ fwkrh.DataProducer                = &Producer{}
+	_ fwkrh.PreRequest                  = &Producer{}
+	_ fwkrh.ResponseBodyProcessor       = &Producer{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &Producer{}
+	_ fwkrh.RequestAbandoned            = &Producer{}
+	_ fwkplugin.ConsumerPlugin          = &Producer{}
 )
 
 // Producer tracks session history within one EPP instance.
@@ -208,6 +209,11 @@ func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequ
 
 	p.registry.RecordDispatch(identity, request.RequestID)
 	return nil
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *Producer) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody updates session counters after the response lifecycle ends.
