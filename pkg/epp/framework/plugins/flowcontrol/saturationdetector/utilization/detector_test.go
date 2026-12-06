@@ -582,8 +582,8 @@ func TestDetector_Filter_QueueLimitExact(t *testing.T) {
 		{name: "at_limit_product_rounds_up_50", threshold: 50, headroom: 0.1, queued: 55, wantKept: false},
 		{name: "at_limit_product_rounds_up_100", threshold: 100, headroom: 0.1, queued: 110, wantKept: false},
 		{name: "below_limit_product_rounds_up", threshold: 100, headroom: 0.1, queued: 109, wantKept: true},
-		{name: "below_fractional_limit", threshold: 10, headroom: 0.15, queued: 11, wantKept: true},
-		{name: "above_fractional_limit", threshold: 10, headroom: 0.15, queued: 12, wantKept: false},
+		{name: "below_fractional_limit", threshold: 12, headroom: 0.2, queued: 14, wantKept: true},
+		{name: "above_fractional_limit", threshold: 12, headroom: 0.2, queued: 15, wantKept: false},
 	}
 
 	for _, tc := range tests {
