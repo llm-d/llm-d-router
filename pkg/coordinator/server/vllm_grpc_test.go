@@ -255,10 +255,10 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 				Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 64, MinNewTokens: 8},
 				Response:  &vllmpb.ResponseOptions{OutputTokenIds: true, OutputText: proto.Bool(true)},
 				Kv: &vllmpb.KVCacheParameters{
-					CacheSalt:         "tenant-salt",
-					BypassPrefixCache: true,
-					KvTransferParams:  attackerKV,
-					EcTransferParams:  attackerEC,
+					CacheSalt:                "tenant-salt",
+					BypassPrefixCache:        true,
+					KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: attackerKV},
+					EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: attackerEC},
 				},
 			}
 
@@ -812,7 +812,7 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 
 	unaryResp, err := infClient.Generate(testCtx(t), &vllmpb.GenerateRequest{
 		Prompt: &vllmpb.GenerateRequest_Text{Text: "tls-check"},
-		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s1", KvTransferParams: evilKV},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s1", KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: evilKV}},
 	})
 	require.NoError(t, err)
 	require.Equal(t, "unary:tls-check", unaryResp.GetOutputs().GetText())
@@ -1503,6 +1503,10 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	require.Equal(t, int64(128), pbReq.GetStopping().GetThinkingTokenBudget())
 	require.True(t, pbReq.GetStopping().GetIncludeStopStrings())
 	require.True(t, pbReq.GetStopping().GetIgnoreEos())
+	require.NotNil(t, pbReq.GetDecoding().PresencePenalty)
+	require.InDelta(t, 0.25, pbReq.GetDecoding().GetPresencePenalty(), 1e-5)
+	require.NotNil(t, pbReq.GetDecoding().FrequencyPenalty)
+	require.InDelta(t, 0.5, pbReq.GetDecoding().GetFrequencyPenalty(), 1e-5)
 	require.InDelta(t, 1.5, pbReq.GetDecoding().GetLogitBias()[10], 1e-5)
 	require.InDelta(t, -2.0, pbReq.GetDecoding().GetLogitBias()[20], 1e-5)
 	require.Equal(t, []uint32{99, 100}, pbReq.GetDecoding().GetAllowedTokenIds())
@@ -1592,9 +1596,20 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		{
 			name: "n equals 1",
 			sp:   map[string]any{"n": 1},
-			check: func(t *testing.T, _ *vllmpb.DecodingParameters) {
+			check: func(t *testing.T, d *vllmpb.DecodingParameters) {
 				last, _ := upstream.LastCall()
 				require.Equal(t, uint32(1), last.Request.GetSampling().GetNumSequences())
+				require.Nil(t, d)
+			},
+		},
+		{
+			name: "explicit zero penalties",
+			sp:   map[string]any{"presence_penalty": 0.0, "frequency_penalty": 0.0},
+			check: func(t *testing.T, d *vllmpb.DecodingParameters) {
+				require.NotNil(t, d.PresencePenalty)
+				require.Zero(t, d.GetPresencePenalty())
+				require.NotNil(t, d.FrequencyPenalty)
+				require.Zero(t, d.GetFrequencyPenalty())
 			},
 		},
 	}
