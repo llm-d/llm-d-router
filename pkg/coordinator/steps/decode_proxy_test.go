@@ -17,6 +17,7 @@ limitations under the License.
 package steps
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -706,4 +707,76 @@ func TestDecodeOutcome_StreamedError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewDecodeProxy_UsesSharedBufferPool(t *testing.T) {
+	proxyA, _ := newDecodeProxy(logr.Discard(), http.DefaultTransport, nil)
+	proxyB, _ := newDecodeProxy(logr.Discard(), http.DefaultTransport, nil)
+	require.Same(t, decodeProxyBufferPool, proxyA.BufferPool)
+	require.Same(t, decodeProxyBufferPool, proxyB.BufferPool)
+}
+
+func TestProxyBufferPool(t *testing.T) {
+	var created int
+	p := &proxyBufferPool{
+		pool: sync.Pool{
+			New: func() any {
+				created++
+				buf := make([]byte, decodeProxyBufferSize)
+				return &buf
+			},
+		},
+	}
+
+	buf := p.Get()
+	require.Len(t, buf, decodeProxyBufferSize)
+	require.Equal(t, decodeProxyBufferSize, cap(buf))
+	require.Equal(t, 1, created)
+
+	// Returning a resliced buffer with full capacity keeps its backing array valid.
+	p.Put(buf[:16])
+	reused := p.Get()
+	require.Len(t, reused, decodeProxyBufferSize)
+	require.Equal(t, decodeProxyBufferSize, cap(reused))
+
+	// Wrong-capacity slices are discarded instead of polluting the pool.
+	p.Put(make([]byte, 64))
+	p.Put(make([]byte, decodeProxyBufferSize*2))
+	fresh := p.Get()
+	require.Len(t, fresh, decodeProxyBufferSize)
+	require.Equal(t, decodeProxyBufferSize, cap(fresh))
+}
+
+type discardResponseWriter struct {
+	header http.Header
+}
+
+func (w *discardResponseWriter) Header() http.Header         { return w.header }
+func (w *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *discardResponseWriter) WriteHeader(int)             {}
+
+func TestNewDecodeProxy_BufferPoolAvoids32KBAllocPerRequest(t *testing.T) {
+	payload := bytes.Repeat([]byte("a"), 4*1024)
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(payload)),
+			Request:    req,
+		}, nil
+	})
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://example.invalid/v1/chat/completions", nil)
+	require.NoError(t, err)
+
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		w := &discardResponseWriter{header: make(http.Header)}
+		for b.Loop() {
+			clear(w.header)
+			proxy, _ := newDecodeProxy(logr.Discard(), transport, nil)
+			proxy.ServeHTTP(w, req)
+		}
+	})
+	require.Less(t, res.AllocedBytesPerOp(), int64(decodeProxyBufferSize),
+		"pooled ReverseProxy must not allocate a 32 KB copy buffer per request")
 }
