@@ -666,9 +666,8 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *handlers.Re
 	}
 	logger := log.FromContext(ctx)
 	if reqCtx.Parser == nil {
-		// A bodyless request (e.g. a WebSocket upgrade) resolves no parser;
-		// there is no payload to rewrite, so this is expected, not a
-		// configuration gap.
+		// A bodyless request (e.g. a WebSocket upgrade) resolves no parser
+		// and has no payload to rewrite; this is expected, not a config gap.
 		logger.V(logutil.DEBUG).Info("No parser resolved; skipping model rewrite")
 		return nil
 	}

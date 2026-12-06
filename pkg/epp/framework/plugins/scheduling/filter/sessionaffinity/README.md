@@ -102,16 +102,15 @@ Choose one: the filter for a hard pin, or the scorer for a soft preference that 
 ## WebSocket upgrades
 
 A WebSocket upgrade is routed at the request-header phase and the ext_proc
-stream closes immediately after, so the response phase never runs. That
-constrains the strategies:
+stream closes immediately after, so the response phase never runs:
 
 - `session_id` **works**: the binding is written during scheduling
-  (`PreRequest`), before the stream closes, and reconnecting clients resend
+  (`PreRequest`), before the stream closes, and a reconnecting client resends
   the same `x-session-id`, so the upgrade returns to the pod that owns the
-  session. This is the strategy to use for sticky WebSocket traffic.
+  session. Use this strategy for sticky WebSocket traffic.
 - `encoded_endpoint_header` **cannot work**: the pod token is stamped on the
   response, which an upgrade never produces, so the client never learns its
-  pod. Sessions silently never pin.
+  pod and sessions never pin.
 
 ## Multi-cluster support
 

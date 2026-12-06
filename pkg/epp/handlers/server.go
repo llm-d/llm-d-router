@@ -333,9 +333,7 @@ type Request struct {
 }
 
 // dropClientHeader removes key from both the header map and the client-header
-// ledger, so the Envoy mutation neither sets nor removes it. Use for headers
-// whose forwarding Envoy owns, such as a WebSocket upgrade's hop-by-hop
-// connection and upgrade headers.
+// ledger, so the Envoy mutation neither sets nor removes it.
 func (r *Request) dropClientHeader(key string) {
 	delete(r.Headers, key)
 	r.clientHeaderNames = slices.DeleteFunc(r.clientHeaderNames, func(k string) bool { return k == key })
