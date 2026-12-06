@@ -82,6 +82,7 @@ type lifecycleDirector struct {
 	terminalCalls int
 	causes        []fwkrh.TerminationCause
 	usage         fwkrequest.Usage
+	responseSize  int
 	firstByte     time.Time
 	completed     time.Time
 }
@@ -104,6 +105,7 @@ func (d *lifecycleDirector) HandleResponseBody(_ context.Context, reqCtx *Reques
 	d.terminalCalls++
 	d.causes = append(d.causes, reqCtx.TerminationCause)
 	d.usage = reqCtx.Usage
+	d.responseSize = reqCtx.ResponseSize()
 	d.firstByte = reqCtx.FirstTokenTimestamp()
 	d.completed = reqCtx.ResponseCompleteTimestamp()
 	reqCtx.Response.DynamicMetadata = &structpb.Struct{Fields: map[string]*structpb.Value{
@@ -117,6 +119,13 @@ func (d *lifecycleDirector) terminal() (int, []fwkrh.TerminationCause, fwkreques
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.terminalCalls, append([]fwkrh.TerminationCause(nil), d.causes...), d.usage
+}
+
+// size returns the response size the terminal response call saw.
+func (d *lifecycleDirector) size() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.responseSize
 }
 
 // timestamps returns the first-byte and completion timestamps the terminal response call saw.
@@ -453,6 +462,7 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 			require.Equal(t, []fwkrh.TerminationCause{tc.wantCause}, causes)
 			require.Equal(t, fwkrequest.Usage{}, usage, "an unparsed response reports no usage")
 			require.Equal(t, float64(len(forwarded)), histogramSampleSum(t, "llm_d_epp_response_size_bytes"), "response size")
+			require.Equal(t, len(forwarded), director.size(), "response size seen by the terminal call")
 			if tc.contentType == "text/event-stream" {
 				// An event stream stays on the streaming path, which records inter-token latency per chunk.
 				require.Equal(t, uint64(len(tc.chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", nil))
@@ -515,6 +525,7 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 				require.Equal(t, []fwkrh.TerminationCause{tc.wantCause}, causes)
 				require.Equal(t, map[[2]string]float64{tc.wantOutcome: 1}, requestOutcomes(t))
 				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_response_size_bytes", nil))
+				require.Zero(t, director.size(), "a trailers-only response has no body")
 				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_request_duration_seconds", nil))
 				firstByte, completed := director.timestamps()
 				require.True(t, firstByte.IsZero(), "no response byte arrived")
@@ -613,6 +624,7 @@ func TestProcessPassthroughDisconnectAfterFirstMessage(t *testing.T) {
 	calls, causes, _ := director.terminal()
 	require.Equal(t, 1, calls)
 	require.Equal(t, []fwkrh.TerminationCause{fwkrh.TerminationCauseClientDisconnect}, causes)
+	require.Equal(t, len(message1), director.size(), "the bytes received before the disconnect")
 	require.Zero(t, runningRequests(t))
 }
 
@@ -994,6 +1006,7 @@ func TestProcessNonStreamingJSONParserReceivesCompleteBody(t *testing.T) {
 	calls, _, usage := director.terminal()
 	require.Equal(t, 1, calls)
 	require.Equal(t, fwkrequest.Usage{PromptTokens: 3, CompletionTokens: 5, TotalTokens: 8}, usage)
+	require.Equal(t, len(body), director.size(), "the size counts the bytes received, not the rewritten body")
 	require.Zero(t, runningRequests(t))
 }
 
@@ -1052,7 +1065,9 @@ func TestProcessChatCompletionsSSEUsageAccounting(t *testing.T) {
 		usageEvent[40:],
 		"data: [DONE]\n\n",
 	}
+	total := 0
 	for i, chunk := range chunks {
+		total += len(chunk)
 		eos := i == len(chunks)-1
 		srv.feed(t, responseBodyMsg([]byte(chunk), eos))
 		got := srv.next(t, "SSE chunk")
@@ -1064,5 +1079,6 @@ func TestProcessChatCompletionsSSEUsageAccounting(t *testing.T) {
 	calls, _, usage := director.terminal()
 	require.Equal(t, 1, calls)
 	require.Equal(t, fwkrequest.Usage{PromptTokens: 7, CompletionTokens: 10, TotalTokens: 17}, usage)
+	require.Equal(t, total, director.size())
 	require.Equal(t, uint64(len(chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", nil))
 }

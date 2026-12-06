@@ -258,6 +258,83 @@ func TestResponseBody_TokenizedPromptFallback(t *testing.T) {
 	}
 }
 
+// A response that reports neither usage nor events is charged from its observed size at
+// BytesPerToken (4) bytes per token, with the prompt taken from the tokenized prompt, else from the
+// request size. An error response is charged only costPerRequest.
+func TestResponseBody_ByteSizeFallback(t *testing.T) {
+	const perRequest = `{"costPerRequest":5}`
+	for name, tc := range map[string]struct {
+		params        string
+		prompt        int
+		completion    int
+		events        int
+		requestBytes  int
+		tokenized     int
+		responseBytes int
+		headers       map[string]string
+		cause         fwkrh.TerminationCause
+		want          float64
+	}{
+		"passthrough_json_default_cost":                {requestBytes: 400, responseBytes: 800, want: 500},
+		"tiny_non_empty_body_floors_to_one_token":      {requestBytes: 2, responseBytes: 3, want: 3},
+		"prefers_tokenized_prompt_over_request_bytes":  {requestBytes: 400, tokenized: 30, responseBytes: 800, want: 430},
+		"reported_prompt_only_skips_byte_fallback":     {prompt: 100, requestBytes: 400, responseBytes: 800, want: 100},
+		"reported_completion_skips_byte_fallback":      {completion: 40, requestBytes: 400, responseBytes: 800, want: 80},
+		"streamed_events_take_precedence_over_bytes":   {events: 25, requestBytes: 400, responseBytes: 800, want: 50},
+		"empty_response_body_charges_only_per_request": {params: perRequest, requestBytes: 400, want: 5},
+		"http_client_error_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800, headers: map[string]string{":status": "404"}, want: 5,
+		},
+		"http_server_error_bare_status_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800, headers: map[string]string{"status": "500"}, want: 5,
+		},
+		"http_redirect_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800, headers: map[string]string{":status": "302"}, want: 5,
+		},
+		"http_informational_status_not_charged": {
+			responseBytes: 200, headers: map[string]string{":status": "100"}, want: 0,
+		},
+		"http_invalid_status_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800, headers: map[string]string{":status": "oops"}, want: 5,
+		},
+		"grpc_ok_status_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800,
+			headers: map[string]string{":status": "200", "grpc-status": "0"}, want: 505,
+		},
+		"grpc_error_status_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800,
+			headers: map[string]string{":status": "200", "grpc-status": "13"}, want: 5,
+		},
+		"client_disconnect_with_partial_bytes_charged": {
+			responseBytes: 200, headers: map[string]string{":status": "200"}, cause: fwkrh.TerminationCauseClientDisconnect, want: 100,
+		},
+		"negative_prompt_tokens_clamped_to_zero": {prompt: -10, responseBytes: 8, want: 4},
+		"configured_costs_and_weight": {
+			params:       `{"costPerRequest":10,"costPerInputToken":0.5,"costPerOutputToken":3,"flowWeights":{"alpha":2}}`,
+			requestBytes: 400, responseBytes: 80, want: 60,
+		},
+		"zero_request_size_charges_output_only": {responseBytes: 800, want: 400},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPolicy(t, tc.params)
+			req := &fwksched.InferenceRequest{FairnessID: "alpha", RequestSizeBytes: tc.requestBytes}
+			if tc.tokenized > 0 {
+				req.Body = tokenizedBody(tc.tokenized)
+			}
+			resp := &fwkrh.Response{StreamedEvents: tc.events, ResponseSizeBytes: tc.responseBytes, Headers: tc.headers, TerminationCause: tc.cause}
+			resp.Usage.PromptTokens = tc.prompt
+			resp.Usage.CompletionTokens = tc.completion
+
+			p.ResponseBody(t.Context(), req, resp, nil)
+			assert.Zero(t, virtualService(p, "alpha"), "a response that has not ended is not charged")
+
+			resp.EndOfStream = true
+			p.ResponseBody(t.Context(), req, resp, nil)
+			assert.InDelta(t, tc.want, virtualService(p, "alpha"), 1e-9)
+		})
+	}
+}
+
 // A flow whose streams report no usage pays the same as one that reports it, given the same
 // prompt and output sizes, so leaving out stream_options.include_usage does not raise its share.
 func TestResponseBody_MissingUsageChargedLikeReportedUsage(t *testing.T) {
@@ -343,6 +420,40 @@ func TestPick_ConvergesToWeightRatio(t *testing.T) {
 	assert.InDelta(t, 400, served["big"], 2)
 	assert.InDelta(t, 200, served["mid"], 2)
 	assert.InDelta(t, 100, served["small"], 2)
+}
+
+// A flow whose responses carry no parsed usage, as on a passthrough route, shares the band evenly
+// with a flow that reports usage for the same prompt and output sizes. Charging it nothing would
+// give it every pick.
+func TestPick_PassthroughFlowSharesBandWithParsedFlow(t *testing.T) {
+	const rounds, promptTokens, completionTokens = 50, 100, 20
+	p := newPolicy(t, "")
+	now := time.Now()
+	b := band(&minVirtualService{},
+		queue("passthrough", 0, now.Add(-2*time.Second), nil),
+		queue("parsed", 0, now.Add(-time.Second), nil))
+
+	served := map[string]int{}
+	for range rounds {
+		got, err := p.Pick(t.Context(), b)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		id := got.FlowKey().ID
+		served[id]++
+
+		if id == "passthrough" {
+			req := &fwksched.InferenceRequest{
+				FairnessID:       id,
+				RequestSizeBytes: promptTokens * fwkrequest.BytesPerToken,
+			}
+			resp := &fwkrh.Response{EndOfStream: true, ResponseSizeBytes: completionTokens * fwkrequest.BytesPerToken}
+			p.ResponseBody(t.Context(), req, resp, nil)
+		} else {
+			complete(p, id, 0, promptTokens, completionTokens)
+		}
+	}
+
+	assert.Equal(t, map[string]int{"passthrough": rounds / 2, "parsed": rounds / 2}, served)
 }
 
 // "busy" is served alone for 100 requests. A flow that then joins (new, or idle since early on)
