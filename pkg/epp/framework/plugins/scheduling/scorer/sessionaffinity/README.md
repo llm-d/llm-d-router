@@ -86,6 +86,14 @@ To support session affinity with PD disaggregation, configure two separate insta
 
 The decode instance uses the default behavior (writing the decode pod to `x-session-token`). The prefill instance uses `profileName: prefill` to look up the prefill pod from the scheduling results and write it to `x-session-token-prefill`. This ensures that subsequent requests in the same session target both the same prefill pod and the same decode pod. `session_id` supports the same pattern: configure one instance per profile, each with its own `profileName`.
 
+## WebSocket upgrades
+
+The `session_id` strategy works for WebSocket upgrades: the binding is written
+during scheduling (`PreRequest`), before the ext_proc stream closes. The
+`encoded_endpoint_header` strategy does not — it stamps the pod token on the
+response, which an upgrade never produces, so the client never learns its pod.
+Use `session_id` for WebSocket traffic.
+
 ## Relationship to the session affinity filter
 
 The [session affinity filter](../../filter/sessionaffinity/README.md) (`session-affinity-filter`) provides the same affinity behavior as a hard constraint. Configuring both alongside the scorer is unnecessary and can be misleading; see [Relationship to the session affinity scorer](../../filter/sessionaffinity/README.md#relationship-to-the-session-affinity-scorer) for details. Use the scorer for a soft preference that can be outweighed by other scorers, or the filter for a hard pin.

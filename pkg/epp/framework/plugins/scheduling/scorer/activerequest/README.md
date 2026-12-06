@@ -25,3 +25,13 @@ schedulingProfiles:
       - pluginRef: active-tracker
         weight: 5
 ```
+
+## WebSocket sessions are not counted
+
+The in-flight request lifecycle this scorer consumes ends when the ext_proc
+stream closes. For a WebSocket upgrade that is right after routing — long
+before the session ends — so a pool of long-lived WebSocket sessions looks
+nearly idle to this scorer. Pools whose load is mostly WebSocket sessions
+should prefer pod-metrics scorers (`queue-scorer`,
+`running-requests-size-scorer`, `kv-cache-utilization-scorer`), which observe
+the sessions' turns on the pods themselves.
