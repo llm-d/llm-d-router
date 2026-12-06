@@ -641,7 +641,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 	}
 	source := p2p.pullSource(logger)
 
-	uuidStr, err := s.nixlRequestID(r)
+	uuidStr, transferKey, err := s.nixlRequestID(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		_ = errorBadGateway(w, r)
@@ -649,8 +649,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 	}
 
 	if s.config.MoRIIOParallelDispatch && s.config.MoRIIOWriteMode {
-		transferID := "tx" + uuidStr
-		dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferID, prefillPodHostPort, source)
+		dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferKey, prefillPodHostPort, source)
 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   true,
@@ -678,7 +677,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		return
 	}
 
-	s.runNIXLV2Serial(w, r, uuidStr, prefillPodHostPort, source, &vllmNIXLSerialLeg{
+	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, &vllmNIXLSerialLeg{
 		s:       s,
 		scanned: scanned,
 		p2p:     p2p,

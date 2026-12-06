@@ -1733,6 +1733,8 @@ var _ = Describe("NIXL Connector (v2)", func() {
 
 		Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
 		Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		// transfer_id stays sidecar-generated so a reused inbound ID cannot collide.
+		Expect(kvParams(env.prefillHandler, 0)).To(HaveKeyWithValue(requestFieldTransferID, "tx"+testMoRIRequestID))
 	})
 
 	It("generates the serial NIXLv2 request ID when the inbound x-request-id is invalid", func() {
@@ -1750,11 +1752,33 @@ var _ = Describe("NIXL Connector (v2)", func() {
 		env := startMoRIProxy(func(c *Config) {
 			c.MoRIIOParallelDispatch = true
 		})
+		env.proxy.nixlRequestIDFn = func() (string, error) {
+			return testMoRIRequestID, nil
+		}
 		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
 
 		Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
 		Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
 		Expect(kvParams(env.decodeHandler, 0)).To(HaveKeyWithValue("remote_request_id", testInboundRequestID))
+		Expect(kvParams(env.prefillHandler, 0)).To(HaveKeyWithValue(requestFieldTransferID, "tx"+testMoRIRequestID))
+		Expect(kvParams(env.decodeHandler, 0)).To(HaveKeyWithValue(requestFieldTransferID, "tx"+testMoRIRequestID))
+	})
+
+	It("gives requests that share an inbound x-request-id distinct MoRI-IO transfer_ids", func() {
+		env := startMoRIProxy(func(c *Config) {
+			c.MoRIIOParallelDispatch = true
+		})
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[1].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		first := kvParams(env.prefillHandler, 0)[requestFieldTransferID]
+		second := kvParams(env.prefillHandler, 1)[requestFieldTransferID]
+		Expect(first).To(HavePrefix("tx"))
+		Expect(second).To(HavePrefix("tx"))
+		Expect(first).ToNot(Equal("tx" + testInboundRequestID))
+		Expect(second).ToNot(Equal(first))
+		Expect(kvParams(env.decodeHandler, 1)).To(HaveKeyWithValue(requestFieldTransferID, second))
 	})
 })
 
