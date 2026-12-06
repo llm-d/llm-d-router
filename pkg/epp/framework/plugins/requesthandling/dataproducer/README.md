@@ -64,6 +64,7 @@ names; set it only to pin a name the result does not carry.
 
 ## Related documentation
 
+- [Model inference health](modelhealth/README.md)
 - [Approximate Prefix Cache Producer](approximateprefix/README.md)
 - [Precise Prefix Cache Producer](preciseprefixcache/README.md)
 - [Burst Prefix Cache Producer](burstprefix/README.md)
