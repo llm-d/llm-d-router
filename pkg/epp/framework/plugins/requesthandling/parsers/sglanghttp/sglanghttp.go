@@ -254,6 +254,9 @@ func maxOutputTokens(data json.RawMessage) *int64 {
 }
 
 type sgLangResponse struct {
+	// Index is the sample index of a streamed parallel-sampling event, absent
+	// (zero) for a single-sample request.
+	Index    int      `json:"index"`
 	MetaInfo metaInfo `json:"meta_info"`
 }
 
@@ -283,7 +286,7 @@ func (p *SGLangHTTPParser) ParseResponse(_ context.Context, body []byte, headers
 		return nil, nil //nolint:nilnil
 	}
 	if isEventStream(headers) {
-		return &fwkrh.ParsedResponse{Usage: extractStreamingUsage(body)}, nil
+		return extractStreamingUsage(body), nil
 	}
 	usage, err := parseGenerateResponseUsage(body)
 	if err != nil {
@@ -335,22 +338,36 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
-// extractStreamingUsage reads usage from SGLang SSE data lines.
-func extractStreamingUsage(body []byte) *request.Usage {
+// extractStreamingUsage reads usage from SGLang SSE data lines. Usage is that of
+// the first sample that finished in the chunk. With sampling_params.n above 1 each
+// sample streams under its own index and reports only its own completion count on
+// its final event, so every finished sample is also listed in
+// SampleCompletionTokens for the EPP to sum across chunks.
+func extractStreamingUsage(body []byte) *fwkrh.ParsedResponse {
+	resp := &fwkrh.ParsedResponse{}
 	for line := range bytes.SplitSeq(body, []byte("\n")) {
 		data, ok := reqcommon.SSEDataPayload(bytes.TrimSpace(line))
 		if !ok || reqcommon.SSEIsDone(data) {
 			continue
 		}
-		var resp sgLangResponse
-		if err := json.Unmarshal(data, &resp); err != nil {
+		var event sgLangResponse
+		if err := json.Unmarshal(data, &event); err != nil {
 			continue
 		}
-		if hasJSONValue(resp.MetaInfo.FinishReason) {
-			return resp.MetaInfo.tokenUsage()
+		if !hasJSONValue(event.MetaInfo.FinishReason) {
+			continue
+		}
+		if resp.Usage == nil {
+			resp.Usage = event.MetaInfo.tokenUsage()
+		}
+		if event.MetaInfo.CompletionTokens != nil {
+			if resp.SampleCompletionTokens == nil {
+				resp.SampleCompletionTokens = make(map[int]int, 1)
+			}
+			resp.SampleCompletionTokens[event.Index] = *event.MetaInfo.CompletionTokens
 		}
 	}
-	return nil
+	return resp
 }
 
 func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
