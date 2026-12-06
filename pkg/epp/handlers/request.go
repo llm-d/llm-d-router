@@ -91,9 +91,13 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		reqCtx.Request.dropClientHeader("upgrade")
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 		// The upgrade is a routed request like any other, so it counts in the
-		// request counter. Its body size is zero by construction, so the size
-		// histogram stays out. EPP-side in-flight accounting does not apply:
-		// the ext_proc stream ends here, long before the session does.
+		// request counter, keeping the client-facing and target model labels
+		// like the body path. Its body size is zero by construction, so the
+		// size histogram stays out. In-flight metrics and eviction tracking
+		// are bounded by the ext_proc stream: the requestEvictor registers
+		// the upgrade at PreRequest and the Process defer deregisters it
+		// right after the header response is sent, long before the session
+		// ends.
 		fairnessID, _ := extractFairnessAndPriority(reqCtx)
 		metrics.RecordRequestCounter(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, reqCtx.Priority)
 		reqCtx.requestState = requestResponseProcessingSkipped
@@ -185,10 +189,15 @@ func collectClientHeaders(reqCtx *RequestContext, req *extProcPb.ProcessingReque
 // comes from the rewrite header (already resolved by collectClientHeaders) or
 // the ?model= query parameter of the request path. An empty result schedules
 // the upgrade against the pool's default objective.
+// websocketUpgradeModel resolves the client-facing model a WebSocket upgrade
+// targets and records it on the request context. An upgrade carries no body,
+// so the client-facing model comes from the ?model= query parameter of the
+// request path -- never from the rewrite header, which collectClientHeaders
+// already recorded in TargetModelName as the target: feeding the target back
+// as the incoming model would collapse the request counter's model labels,
+// unlike the body path, which keeps both. An empty result schedules the
+// upgrade against the pool's default objective.
 func websocketUpgradeModel(reqCtx *RequestContext) string {
-	if reqCtx.TargetModelName != "" {
-		return reqCtx.TargetModelName
-	}
 	rawPath := reqCtx.Request.Headers[":path"]
 	if rawPath == "" {
 		return ""
@@ -198,7 +207,7 @@ func websocketUpgradeModel(reqCtx *RequestContext) string {
 		return ""
 	}
 	model := parsed.Query().Get("model")
-	if model != "" {
+	if model != "" && reqCtx.TargetModelName == "" {
 		reqCtx.TargetModelName = model
 	}
 	return model
