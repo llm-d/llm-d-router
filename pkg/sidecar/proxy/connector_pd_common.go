@@ -110,7 +110,7 @@ func (s *Server) runConcurrentPDWithUsage(
 	// e.g. Mooncake sets a DP-rank header so prefill lands on the same rank decode reads from.
 	prepareRequests func(prefillReq, decodeReq *http.Request),
 	toolFields *toolCallingRequest,
-	rewriteCachedTokens bool,
+	reportPrefillCachedTokens bool,
 ) {
 	defer toolFields.report(r.Context())
 	// Hold streaming decode output until prefill's outcome is known.
@@ -126,7 +126,7 @@ func (s *Server) runConcurrentPDWithUsage(
 		defer deferred.abort()
 		prefillResult = make(chan *bufferedResponseWriter, 1)
 		clientWriter = deferred
-	} else if rewriteCachedTokens {
+	} else if reportPrefillCachedTokens {
 		usageHold = newDeferredCommitWriter()
 		defer usageHold.abort()
 		clientWriter = usageHold
@@ -256,7 +256,7 @@ func (s *Server) runConcurrentPDWithUsage(
 			} else if streaming && prefillErr != nil {
 				failPrefill(nil)
 			} else {
-				if rewriteCachedTokens && prefillErr == nil {
+				if reportPrefillCachedTokens && prefillErr == nil {
 					prefillCached, _ = prefillCacheCounts(log.FromContext(prefillCtx), pw.bodyBytes())
 				}
 				if streaming {
