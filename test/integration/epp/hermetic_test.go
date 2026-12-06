@@ -340,6 +340,22 @@ dataLayer:
 					),
 				},
 
+				{
+					// Same upgrade through the real Director with no candidate
+					// pods: the rejection must carry the no-endpoints
+					// dropped-reason, like the body path's rejection.
+					name: "protocol: websocket upgrade with no backend pods",
+					requests: fwkepp.ReqRaw(map[string]string{
+						":method":                    "GET",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+						"connection":                 "Upgrade",
+						"upgrade":                    "websocket",
+					}),
+					pods:               nil,
+					wantResponses:      ExpectRejectNoEndpoints(),
+					ignoreErrorMessage: true,
+				},
+
 				// --- Response Processing (Buffering & Streaming) ---
 				{
 					name: "response buffering: multi-chunk JSON",
