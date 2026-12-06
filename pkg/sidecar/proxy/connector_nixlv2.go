@@ -66,13 +66,32 @@ func newNIXLV2RequestID() (string, error) {
 	return id.String(), nil
 }
 
-// nixlRequestID returns the valid inbound x-request-id of a NIXLv2 request,
-// or a value from nixlRequestIDFn.
-func (s *Server) nixlRequestID(r *http.Request) (string, error) {
-	if id := r.Header.Get(reqcommon.RequestIDHeaderKey); reqcommon.IsValidRequestID(id) {
-		return id, nil
+// nixlRequestID returns the request ID for the upstream x-request-id header,
+// logs, and spans, and a transfer key from nixlRequestIDFn for the MoRI-IO
+// transfer_id and the DP rank pick. The request ID is the valid inbound
+// x-request-id, or the transfer key when there is none. The transfer key is
+// never client-chosen because vLLM's MoRI-IO connector maps each transfer_id
+// to one in-flight request without a duplicate check.
+func (s *Server) nixlRequestID(r *http.Request) (requestID, transferKey string, err error) {
+	transferKey, err = s.nixlRequestIDFn()
+	if err != nil {
+		return "", "", err
 	}
-	return s.nixlRequestIDFn()
+	requestID = transferKey
+	if id := r.Header.Get(reqcommon.RequestIDHeaderKey); reqcommon.IsValidRequestID(id) {
+		requestID = id
+	}
+	if s.config.MoRIIOWriteMode {
+		log.FromContext(r.Context()).V(logging.DEBUG).Info("MoRI-IO transfer ID",
+			"request_id", requestID, "transfer_id", moriioTransferID(transferKey))
+	}
+	return requestID, transferKey, nil
+}
+
+// moriioTransferID returns the transfer_id for a transfer key. MoRI-IO requires
+// the "tx" prefix for message routing.
+func moriioTransferID(transferKey string) string {
+	return "tx" + transferKey
 }
 
 // nixlSerialLeg adapts one wire format (JSON or vLLM gRPC) to the serial NIXLv2 flow.
@@ -273,7 +292,7 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 	// Telemetry failure must not change routing or reject an inference request.
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 
-	uuidStr, err := s.nixlRequestID(r)
+	uuidStr, transferKey, err := s.nixlRequestID(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		if err := errorBadGateway(w, r); err != nil {
@@ -285,15 +304,13 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 	// Parallel-dispatch path synthesises decode's kv_transfer_params from config
 	// instead of the prefill response. The serial path below is unchanged when off.
 	if s.config.MoRIIOParallelDispatch && s.config.MoRIIOWriteMode {
-		// MoRI-IO requires transfer_id to carry the "tx" prefix for message routing.
-		transferID := "tx" + uuidStr
 		// Reuse the client snapshot when the parallel helper creates its request state.
 		r = r.WithContext(context.WithValue(r.Context(), toolCallingBaselineKey, toolFields))
-		s.runNIXLProtocolV2WriteParallel(w, r, original, body, uuidStr, transferID, prefillPodHostPort, source, apiType)
+		s.runNIXLProtocolV2WriteParallel(w, r, original, body, uuidStr, transferKey, prefillPodHostPort, source, apiType)
 		return
 	}
 
-	s.runNIXLV2Serial(w, r, uuidStr, prefillPodHostPort, source, &httpNIXLSerialLeg{
+	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, &httpNIXLSerialLeg{
 		s:          s,
 		body:       body,
 		apiType:    apiType,
@@ -304,7 +321,7 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 func (s *Server) runNIXLV2Serial(
 	w http.ResponseWriter,
 	r *http.Request,
-	uuidStr, prefillPodHostPort string,
+	uuidStr, transferKey, prefillPodHostPort string,
 	source *kvSource,
 	leg nixlSerialLeg,
 ) {
@@ -331,7 +348,7 @@ func (s *Server) runNIXLV2Serial(
 
 	// KV metadata uses global ranks; HTTP dispatch uses pod-local ranks.
 	globalDPRank, localDPRank := pickDPRanks(
-		uuidStr,
+		transferKey,
 		s.config.MoRIIODPSize,
 		s.config.MoRIIODPSizeLocal,
 	)
@@ -343,7 +360,7 @@ func (s *Server) runNIXLV2Serial(
 		globalDPRank = prefillDPRank(preq)
 	}
 
-	prefillKV := s.buildNIXLV2SerialPrefillKVParams(ctx, uuidStr, globalDPRank, source)
+	prefillKV := s.buildNIXLV2SerialPrefillKVParams(ctx, transferKey, globalDPRank, source)
 	setPrefillReq, pbodyLen, observePrefillSpan, ok := leg.preparePrefill(w, r, uuidStr, prefillKV)
 	if !ok {
 		prefillSpan.End()
@@ -451,7 +468,7 @@ retryLoop:
 	dreq := r.Clone(dCtx)
 	dreq.Header.Set(reqcommon.RequestIDHeaderKey, uuidStr)
 
-	decodeLocalRank, err := s.prepareNIXLV2SerialDecodeKVParams(ctx, logger, pKVTransferParams, uuidStr, prefillPodHostPort, globalDPRank, localDPRank)
+	decodeLocalRank, err := s.prepareNIXLV2SerialDecodeKVParams(ctx, logger, pKVTransferParams, uuidStr, transferKey, prefillPodHostPort, globalDPRank, localDPRank)
 	if err != nil {
 		logger.Error(err, "failed to route MoRI-IO decode notify", "request_id", uuidStr)
 		if err := errorBadGateway(w, r); err != nil {
@@ -662,7 +679,7 @@ func (l *httpNIXLParallelLeg) relayPrefillFailure(w http.ResponseWriter, r *http
 // two upstream calls in parallel so decode's block allocation overlaps prefill.
 func (s *Server) runNIXLProtocolV2WriteParallel(
 	w http.ResponseWriter, r *http.Request, original []byte,
-	body map[string]any, uuidStr, transferID, prefillPodHostPort string, source *kvSource,
+	body map[string]any, uuidStr, transferKey, prefillPodHostPort string, source *kvSource,
 	apiType reqcommon.APIType,
 ) {
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
@@ -672,7 +689,7 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 	logger.V(logging.DEBUG).Info("running NIXL protocol V2 (concurrent dispatch)",
 		"url", prefillPodHostPort, "request_id", uuidStr)
 
-	dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferID, prefillPodHostPort, source)
+	dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferKey, prefillPodHostPort, source)
 
 	// Keeps the client's body intact for the decode request built below.
 	prefillRequest := maps.Clone(body)
@@ -996,10 +1013,10 @@ func (s *Server) executeNIXLV2WriteParallel(
 	}
 }
 
-func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, uuidStr string, globalDPRank int, source *kvSource) map[string]any {
+func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, transferKey string, globalDPRank int, source *kvSource) map[string]any {
 	var pkv map[string]any
 	if s.config.MoRIIOWriteMode {
-		transferID := "tx" + uuidStr
+		transferID := moriioTransferID(transferKey)
 		pkv = map[string]any{
 			reqcommon.FieldDoRemoteDecode:    true,
 			reqcommon.FieldDoRemotePrefill:   false,
@@ -1043,7 +1060,7 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 	ctx context.Context,
 	logger logr.Logger,
 	pKVTransferParams any,
-	uuidStr, prefillPodHostPort string,
+	uuidStr, transferKey, prefillPodHostPort string,
 	globalDPRank, localDPRank int,
 ) (string, error) {
 	if !s.config.MoRIIOWriteMode {
@@ -1070,7 +1087,7 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 		// remote_dp_rank or is_request_leader is set, and the two ranks can differ.
 		pkv["is_request_leader"] = true
 		if _, present := pkv[requestFieldTransferID]; !present {
-			pkv[requestFieldTransferID] = "tx" + uuidStr
+			pkv[requestFieldTransferID] = moriioTransferID(transferKey)
 		}
 		if _, present := pkv[requestFieldRemoteNotifyPort]; !present {
 			pkv[requestFieldRemoteNotifyPort] = s.config.MoRIIODecodeNotifyPort
@@ -1109,10 +1126,11 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 
 func (s *Server) buildNIXLV2ParallelKVParams(
 	r *http.Request,
-	uuidStr, transferID, prefillPodHostPort string,
+	uuidStr, transferKey, prefillPodHostPort string,
 	source *kvSource,
 ) (dpRank int, prefillKV, decodeKV map[string]any) {
 	ctx := r.Context()
+	transferID := moriioTransferID(transferKey)
 	dpLocal := s.config.MoRIIODPSizeLocal
 	if dpLocal <= 0 {
 		dpLocal = s.config.MoRIIODPSize
@@ -1122,7 +1140,7 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 	}
 	if s.config.MoRIIODPSize > 1 {
 		_, dpRank = pickDPRanks(
-			uuidStr,
+			transferKey,
 			s.config.MoRIIODPSize,
 			s.config.MoRIIODPSizeLocal,
 		)

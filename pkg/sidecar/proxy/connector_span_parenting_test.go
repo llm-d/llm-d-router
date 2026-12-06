@@ -176,6 +176,37 @@ func TestNIXLV2StagesAreSiblingSpans(t *testing.T) {
 	}
 }
 
+func TestNIXLV2SpansRecordInboundRequestID(t *testing.T) {
+	sr := recordSpans(t)
+
+	prefillURL := tracedBackend(t, "prefill-backend",
+		&mock.ChatCompletionHandler{Connector: constants.KVConnectorNIXLV2, Role: mock.RolePrefill})
+	decodeURL := tracedBackend(t, "decode-backend",
+		&mock.ChatCompletionHandler{Connector: constants.KVConnectorNIXLV2, Role: mock.RoleDecode})
+
+	s := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorNIXLV2})
+	s.decoderProxy = s.createDecoderProxyHandler(decodeURL, false)
+	s.nixlRequestIDFn = func() (string, error) { return testMoRIRequestID, nil }
+
+	req, forward := requestWithForwardSpan(t, reqcommon.PathChatCompletions, []byte(chatCompletionsRequestBody))
+	req.Header.Set(reqcommon.RequestIDHeaderKey, testInboundRequestID)
+	rec := httptest.NewRecorder()
+	s.handleNIXLV2(rec, req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+	forward.End()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	tree := newSpanTree(t, sr.Ended())
+	for _, name := range []string{"prefill", "decode"} {
+		var got string
+		for _, kv := range tree.span(t, name).Attributes() {
+			if string(kv.Key) == "llm_d.pd_proxy.request_id" {
+				got = kv.Value.AsString()
+			}
+		}
+		require.Equal(t, testInboundRequestID, got, "%s span request_id", name)
+	}
+}
+
 func TestConcurrentPDStagesAreSiblingSpans(t *testing.T) {
 	sr := recordSpans(t)
 
