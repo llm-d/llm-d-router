@@ -49,6 +49,12 @@ type parameters struct {
 	ProfileName string `json:"profileName,omitempty"`
 	// MaxConcurrentColdPrefills is the number of cold prefills allowed on one
 	// endpoint before new cold sessions are routed elsewhere. Defaults to 1.
+	//
+	// The limit is advisory. Filter runs before an endpoint is selected and
+	// PreRequest records the selection afterwards, so cold requests that are
+	// filtered concurrently can both observe a free endpoint and then be
+	// placed on it. A hard per-endpoint guarantee belongs at the endpoint
+	// lease commit boundary, where check and reservation are one operation.
 	MaxConcurrentColdPrefills int `json:"maxConcurrentColdPrefills,omitempty"`
 	// RequestTTLSeconds bounds how long an entry is kept if the response never
 	// reaches end-of-stream. Defaults to 600.
@@ -145,6 +151,11 @@ func (f *ColdSessionFilter) TypedName() fwkplugin.TypedName {
 // Filter keeps cold sessions away from endpoints that already have the
 // configured number of cold prefills in flight. It fails open when every
 // candidate is busy so a new session is never starved by this filter alone.
+//
+// The check is a placement hint, not a reservation: the placement is recorded
+// later, in PreRequest, after the scheduler has chosen an endpoint. Two cold
+// requests can therefore pass Filter before either is booked and end up on the
+// same endpoint, briefly exceeding the configured limit.
 func (f *ColdSessionFilter) Filter(_ context.Context, request *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	if !isCold(request) {
@@ -168,7 +179,9 @@ func (f *ColdSessionFilter) Filter(_ context.Context, request *fwksched.Inferenc
 	return allowed
 }
 
-// PreRequest records the prefill endpoint selected for a cold request.
+// PreRequest records the prefill endpoint selected for a cold request. The
+// endpoint has already been chosen by the scheduler at this point, so this
+// hook observes the placement rather than enforcing the limit.
 func (f *ColdSessionFilter) PreRequest(_ context.Context, request *fwksched.InferenceRequest,
 	result *fwksched.SchedulingResult) error {
 	if !isCold(request) || request == nil || result == nil {

@@ -92,6 +92,31 @@ func TestColdSessionAvoidsAnEndpointAlreadyBusyWithAColdPrefill(t *testing.T) {
 	assert.Equal(t, []fwksched.Endpoint{a, b}, got)
 }
 
+func TestConcurrentColdPlacementsCanShareAPreferredEndpoint(t *testing.T) {
+	filter := newTestFilter(t, "")
+	a, b := endpoint("prefill-a"), endpoint("prefill-b")
+	ctx := context.Background()
+
+	// Both requests are filtered before either placement is booked, which is
+	// the filter-to-booking window: the limit is advisory, so each sees both
+	// endpoints as eligible.
+	cold1 := requestWithSession("cold-1", sessionstate.SessionState{})
+	cold2 := requestWithSession("cold-2", sessionstate.SessionState{})
+	assert.Equal(t, []fwksched.Endpoint{a, b}, filter.Filter(ctx, cold1, []fwksched.Endpoint{a, b}))
+	assert.Equal(t, []fwksched.Endpoint{a, b}, filter.Filter(ctx, cold2, []fwksched.Endpoint{a, b}))
+
+	// The scheduler picks the same preferred endpoint for both. PreRequest
+	// records the choice and does not re-check or reject it, so the limit is
+	// briefly exceeded while another endpoint is still eligible.
+	require.NoError(t, filter.PreRequest(ctx, cold1, resultWith(a)))
+	require.NoError(t, filter.PreRequest(ctx, cold2, resultWith(a)))
+	assert.Equal(t, 2, filter.counts[a.GetMetadata().ID])
+	assert.Zero(t, filter.counts[b.GetMetadata().ID])
+
+	// Later requests see the committed placements and are steered to B.
+	assert.Equal(t, []fwksched.Endpoint{b}, filter.Filter(ctx, requestWithSession("cold-3", sessionstate.SessionState{}), []fwksched.Endpoint{a, b}))
+}
+
 func TestColdSessionFailsOpenWhenEveryEndpointIsBusy(t *testing.T) {
 	filter := newTestFilter(t, "")
 	a, b := endpoint("prefill-a"), endpoint("prefill-b")
