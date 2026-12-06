@@ -291,16 +291,19 @@ var _ = Describe("Mooncake Connector", func() {
 
 		// serveWithDelays replaces the prefill and decode backends with ones that
 		// wait before responding, and rebuilds the proxy against the new decode.
+		// A delayed request can outlive its spec, so the handlers are captured
+		// rather than read from testInfo, which the next spec resets.
 		serveWithDelays := func(prefillDelay, decodeDelay time.Duration) {
+			prefillHandler, decodeHandler := testInfo.prefillHandler, testInfo.decodeHandler
 			testInfo.prefillBackend.Close()
 			testInfo.decodeBackend.Close()
 			testInfo.prefillBackend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				time.Sleep(prefillDelay)
-				testInfo.prefillHandler.ServeHTTP(w, r)
+				prefillHandler.ServeHTTP(w, r)
 			}))
 			testInfo.decodeBackend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				time.Sleep(decodeDelay)
-				testInfo.decodeHandler.ServeHTTP(w, r)
+				decodeHandler.ServeHTTP(w, r)
 			}))
 			testInfo.decodeURL, _ = url.Parse(testInfo.decodeBackend.URL)
 			testInfo.proxy = NewProxy(Config{
@@ -340,16 +343,31 @@ var _ = Describe("Mooncake Connector", func() {
 			Expect(cachedTokens(post(proxyBaseAddr, chatCompletionsRequestBody))).To(BeNumerically("==", 7))
 		})
 
+		const streamRequest = `{"model":"Qwen/Qwen2-0.5B","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"stream":true,"stream_options":{"include_usage":true}}`
+		const streamDecodeResponse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49}}}\n\n" +
+			"data: [DONE]\n"
+
 		It("should report the prefill count in the streamed usage frame", func() {
 			serveWithDelays(0, 300*time.Millisecond)
 			testInfo.prefillHandler.RawResponse = prefillUsage
 			testInfo.decodeHandler.RawResponseType = "text/event-stream"
-			testInfo.decodeHandler.RawResponse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
-				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49}}}\n\n" +
-				"data: [DONE]\n"
+			testInfo.decodeHandler.RawResponse = streamDecodeResponse
 			proxyBaseAddr := testInfo.startProxy()
 
-			streamed := string(post(proxyBaseAddr, `{"model":"Qwen/Qwen2-0.5B","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"stream":true,"stream_options":{"include_usage":true}}`))
+			streamed := string(post(proxyBaseAddr, streamRequest))
+			Expect(streamed).To(ContainSubstring(`"cached_tokens":7`))
+			Expect(streamed).ToNot(ContainSubstring(`"cached_tokens":49`))
+		})
+
+		It("should report the prefill count in the streamed usage frame when prefill finishes after decode", func() {
+			serveWithDelays(300*time.Millisecond, 0)
+			testInfo.prefillHandler.RawResponse = prefillUsage
+			testInfo.decodeHandler.RawResponseType = "text/event-stream"
+			testInfo.decodeHandler.RawResponse = streamDecodeResponse
+			proxyBaseAddr := testInfo.startProxy()
+
+			streamed := string(post(proxyBaseAddr, streamRequest))
 			Expect(streamed).To(ContainSubstring(`"cached_tokens":7`))
 			Expect(streamed).ToNot(ContainSubstring(`"cached_tokens":49`))
 		})

@@ -95,18 +95,24 @@ func (p *prefillCachedTokenCount) get() (int, bool) {
 // record stores the cached-token count of a completed prefill response, if it
 // carries one.
 func (p *prefillCachedTokenCount) record(resp *bufferedResponseWriter) {
+	if count, ok := prefillCachedTokens(resp); ok {
+		p.set(count)
+	}
+}
+
+// prefillCachedTokens returns the cached-token count of a completed prefill
+// response, and false when it carries none.
+func prefillCachedTokens(resp *bufferedResponseWriter) (int, bool) {
 	if isHTTPError(resp.statusCode) {
-		return
+		return 0, false
 	}
 	var body struct {
 		Usage any `json:"usage"`
 	}
 	if err := json.Unmarshal(resp.bodyBytes(), &body); err != nil {
-		return
+		return 0, false
 	}
-	if count, ok := usage.CachedTokens(body.Usage); ok {
-		p.set(count)
-	}
+	return usage.CachedTokens(body.Usage)
 }
 
 // runConcurrentPD fires the prefill and decode requests of a concurrent-dispatch
@@ -130,8 +136,10 @@ func (s *Server) runConcurrentPD(
 // runConcurrentPDWithUsage is runConcurrentPD with an option to report the
 // prefill worker's cached-token count in the decode response. Decode counts the
 // KV blocks it received from prefill as its own cache hits, so without the
-// rewrite the client sees almost the whole prompt as cached. The count is applied
-// only when prefill has completed by the time decode writes its usage block.
+// rewrite the client sees almost the whole prompt as cached. A streamed response
+// is held until prefill completes, so the count is applied whenever prefill
+// reported one. A non-streamed response is applied only when prefill has
+// completed by the time decode's response is finished.
 func (s *Server) runConcurrentPDWithUsage(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -192,6 +200,14 @@ func (s *Server) runConcurrentPDWithUsage(
 	}
 	prefillStart := time.Now()
 	var prefillCached prefillCachedTokenCount
+	// streamUsageFinish flushes the usage writer the prefill goroutine commits a
+	// streamed response through; unset when there is none.
+	var streamUsageFinish atomic.Pointer[func() error]
+	defer func() {
+		if finish := streamUsageFinish.Load(); finish != nil {
+			_ = (*finish)()
+		}
+	}()
 
 	prefillHandler, err := s.prefillerProxyHandler(prefillHost)
 	if err != nil {
@@ -265,12 +281,22 @@ func (s *Server) runConcurrentPDWithUsage(
 			} else if streaming {
 				if prefillErr != nil {
 					failPrefill(nil)
-				} else if deferred.commit(w) {
-					prefillResult <- nil
+				} else {
+					// Prefill is done, so the count is known: decode's held output
+					// reaches the client through a writer that applies it.
+					dst := w
+					if count, ok := prefillCachedTokens(pw); rewriteCachedTokens && ok {
+						var finish func() error
+						dst, finish = usage.NewCachedTokensResponseWriter(w, count, true)
+						streamUsageFinish.Store(&finish)
+					}
+					if deferred.commit(dst) {
+						prefillResult <- nil
+					}
 				}
 			}
 		}
-		if rewriteCachedTokens {
+		if rewriteCachedTokens && !streaming {
 			prefillCached.record(pw)
 		}
 		log.FromContext(prefillCtx).V(logging.DEBUG).Info("concurrent-dispatch prefill request completed", "connector", connector, "status", pw.statusCode)
@@ -290,9 +316,9 @@ func (s *Server) runConcurrentPDWithUsage(
 
 	decodeReq = decodeReq.WithContext(dCtx)
 	decodeWriter, decodeStatus := captureResponseStatus(clientWriter)
-	if rewriteCachedTokens {
+	if rewriteCachedTokens && !streaming {
 		var finishUsage func() error
-		decodeWriter, finishUsage = usage.NewResponseWriter(decodeWriter, usage.Options{CachedTokensFn: prefillCached.get}, streaming)
+		decodeWriter, finishUsage = usage.NewResponseWriter(decodeWriter, usage.Options{CachedTokensFn: prefillCached.get}, false)
 		defer func() { _ = finishUsage() }()
 	}
 	decodeFailed := func() bool {
