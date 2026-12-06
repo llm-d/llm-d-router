@@ -427,6 +427,7 @@ func (p *Producer) Produce(ctx context.Context,
 		return nil
 	}
 
+	maskMM := hasLabeledMMFeatures(request)
 	groups := make(map[kvblock.CacheFormat][]endpointWithPodID)
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
@@ -435,6 +436,9 @@ func (p *Producer) Produce(ctx context.Context,
 		if md := endpoint.GetMetadata(); md != nil {
 			podID := p.indexPodIdentifier(md)
 			format := p.kvCacheIndexer.CacheFormat(podID)
+			if !maskMM {
+				format.MaskMMTokens = false
+			}
 			groups[format] = append(groups[format], endpointWithPodID{endpoint: endpoint, podID: podID})
 		}
 	}
@@ -494,7 +498,7 @@ func (p *Producer) Produce(ctx context.Context,
 	p.pluginState.Write(request.RequestID, bestAvailableStateKey, state)
 	if p.speculative != nil {
 		p.pluginState.Write(request.RequestID, blockKeysStateKey,
-			&blockKeysState{perFormatKeys: keysByFormat})
+			&blockKeysState{perFormatKeys: keysByFormat, maskMM: maskMM})
 	}
 	span.SetAttributes(
 		semconv.LLMDEPPProducerTotalBlocks(totalBlocks),
