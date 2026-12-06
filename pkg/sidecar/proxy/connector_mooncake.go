@@ -359,8 +359,8 @@ func (m *mooncakeEngineMap) keyFor(engineID string) string {
 // lookup resolves an EPP-picked rank to an engine_id. The global suffix index
 // wins: raw keys are local ranks, so when the local and global spaces overlap
 // (e.g. dp_size_local 6, start-rank 2) a raw-key hit could silently select the
-// wrong engine. Engines without a "_dpN" suffix (e.g. SGLang) fall back to the
-// raw keys, preserving the pre-suffix behavior.
+// wrong engine. Engines without a "_dpN" suffix (e.g. SGLang) are reachable
+// only through the raw keys.
 func (m *mooncakeEngineMap) lookup(dpRank string) (string, bool) {
 	if m == nil {
 		return "", false

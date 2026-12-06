@@ -568,6 +568,60 @@ func TestMooncakePrefillDPRankCanonicalizesNumericHeader(t *testing.T) {
 	require.Equal(t, int32(1), bootstrap.queries.Load())
 }
 
+// Under hybrid/external LB the bootstrap registry is keyed by LOCAL dp ranks
+// while the EPP-picked rank is GLOBAL, and the prefill frontend routes
+// X-data-parallel-rank over the pod-local rank space. The sidecar must resolve
+// the EPP rank through the engine_id "_dpN" suffix and pin prefill to the raw
+// registry key of that same engine, so decode pulls KV from the engine that
+// ran the prefill.
+func TestMooncakePrefillDPRankGlobalResolvesRegistryKey(t *testing.T) {
+	tests := []struct {
+		name            string
+		bootstrapBody   string
+		eppRank         string
+		wantPrefillRank string
+		wantEngineID    string
+	}{
+		{
+			name: "start_rank_six_resolves_global_rank_through_suffix",
+			// Pod started with --data-parallel-start-rank 6: local keys,
+			// global suffixes.
+			bootstrapBody:   `{"0": {"engine_id": "engine-abc_dp6"}, "1": {"engine_id": "engine-abc_dp7"}}`,
+			eppRank:         "6",
+			wantPrefillRank: "0",
+			wantEngineID:    "engine-abc_dp6",
+		},
+		{
+			name: "overlapping_local_keys_do_not_shadow_global_rank",
+			// dp_size 8, dp_size_local 6, start-rank 2: key "3" exists in
+			// both spaces; the EPP rank must resolve through the suffix to
+			// key "1" (_dp3), not run prefill on key "3" (_dp5).
+			bootstrapBody:   `{"0": {"engine_id": "engine-abc_dp2"}, "1": {"engine_id": "engine-abc_dp3"}, "2": {"engine_id": "engine-abc_dp4"}, "3": {"engine_id": "engine-abc_dp5"}}`,
+			eppRank:         "3",
+			wantPrefillRank: "1",
+			wantEngineID:    "engine-abc_dp3",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bootstrap := startMooncakeBootstrapStub(t, tc.bootstrapBody)
+			path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, bootstrap.port)
+
+			resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+				routing.PrefillEndpointHeader:         path.prefillHostPort,
+				routing.PrefillDataParallelRankHeader: tc.eppRank,
+				routing.DataParallelRankHeader:        "0",
+			})
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			waitForCompletionCount(t, path.prefill, 1)
+
+			require.Equal(t, tc.wantPrefillRank, path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
+			require.Equal(t, tc.wantEngineID, decodeRemoteEngineID(t, path.decode, 0))
+		})
+	}
+}
+
 func TestMooncakePrefillDPRankRefreshCoalescesAndAppliesCooldown(t *testing.T) {
 	const (
 		rank0Body  = `{"0": {"engine_id": "engine-dp0"}}`
