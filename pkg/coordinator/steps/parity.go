@@ -192,15 +192,15 @@ func recordPromptTokenMismatch(
 	keysAndValues := []any{
 		"request_id", requestID,
 		"step", step,
-		"rendered_tokens", expected,
+		"expected_tokens", expected,
 		"worker_prompt_tokens", got,
 		"api_type", apiType,
 		"ids_forwarded", idsForwarded,
 	}
 	if mode == promptTokenParityError {
 		coordmetrics.IncStepErrorTotal(step, coordmetrics.ErrorCodePromptTokenMismatch)
-		logger.Error(nil, "prompt token mismatch between render and worker", keysAndValues...)
+		logger.Error(nil, "prompt token mismatch", keysAndValues...)
 		return
 	}
-	logger.Info("prompt token mismatch between render and worker", keysAndValues...)
+	logger.Info("prompt token mismatch", keysAndValues...)
 }

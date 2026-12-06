@@ -1679,7 +1679,10 @@ func TestSGLangGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
 		prompt string
 		parity string
 		// withPrefill adds the prefill step in front of decode.
-		withPrefill                 bool
+		withPrefill bool
+		// firstFrameNoPromptTokens leaves PromptTokens at 0 on the first decode
+		// frame so the check must wait for a later frame that carries a count.
+		firstFrameNoPromptTokens    bool
 		prefillTokens, decodeTokens uint32
 		wantMismatches              float64
 		// wantIDsForwarded is the ids_forwarded label of the mismatch.
@@ -1687,6 +1690,8 @@ func TestSGLangGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
 	}{
 		{name: "decode_only_match", prompt: tokenPrompt, decodeTokens: ingressTokens},
 		{name: "decode_only_mismatch", prompt: tokenPrompt, decodeTokens: otherTokens, wantMismatches: 1, wantIDsForwarded: true},
+		{name: "decode_only_first_frame_without_prompt_tokens_then_match", prompt: tokenPrompt, firstFrameNoPromptTokens: true, decodeTokens: ingressTokens},
+		{name: "decode_only_first_frame_without_prompt_tokens_then_mismatch", prompt: tokenPrompt, firstFrameNoPromptTokens: true, decodeTokens: otherTokens, wantMismatches: 1, wantIDsForwarded: true},
 		// A worker that adds or drops one token, such as a start-of-sequence token.
 		{name: "decode_only_one_extra_token", prompt: tokenPrompt, decodeTokens: ingressTokens + 1, wantMismatches: 1, wantIDsForwarded: true},
 		{name: "decode_only_one_token_short", prompt: tokenPrompt, decodeTokens: ingressTokens - 1, wantMismatches: 1, wantIDsForwarded: true},
@@ -1748,9 +1753,12 @@ func TestSGLangGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
 					}))
 					return
 				}
-				// Each frame of a decode stream carries the prompt count.
+				firstTokens := tt.decodeTokens
+				if tt.firstFrameNoPromptTokens {
+					firstTokens = 0
+				}
 				grpctest.WriteFrames(t, w,
-					frame("out", tt.decodeTokens, nil),
+					frame("out", firstTokens, nil),
 					frame("out put", tt.decodeTokens, &sglangapiv1.FinishReason{
 						Kind: &sglangapiv1.FinishReason_Stop{Stop: &sglangapiv1.FinishStop{}},
 					}),

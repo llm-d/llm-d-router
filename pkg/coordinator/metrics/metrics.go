@@ -49,8 +49,9 @@ const (
 	ErrorCodeUpstreamTransport = "upstream_transport"
 	ErrorCodeInternal          = "internal"
 	// ErrorCodePromptTokenMismatch is recorded on step_errors_total by the
-	// decode step when prompt_token_parity is "error" and the decode worker
-	// reported a prompt token count different from the rendered one.
+	// decode and conditional-decode steps when prompt_token_parity is "error"
+	// and the worker reported a prompt token count different from the expected
+	// one.
 	ErrorCodePromptTokenMismatch = "prompt_token_mismatch"
 )
 
