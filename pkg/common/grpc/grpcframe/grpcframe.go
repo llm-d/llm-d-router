@@ -62,7 +62,7 @@ const (
 var (
 	// ErrCompressed reports a gRPC frame with the compression flag set.
 	ErrCompressed = errors.New("compressed gRPC payload is not supported")
-	// ErrTooLarge reports a gRPC request body over the size limit.
+	// ErrTooLarge reports a gRPC request body or frame over the size limit.
 	ErrTooLarge = errors.New("gRPC request body too large")
 	// ErrMalformed reports a truncated gRPC frame or data after the frame.
 	ErrMalformed = errors.New("invalid gRPC frame")
@@ -290,7 +290,7 @@ func checkFrameHeader(header []byte, maxPayloadBytes int) (int, error) {
 		return 0, err
 	}
 	if maxPayloadBytes > 0 && uint64(msgLen) > uint64(maxPayloadBytes) {
-		return 0, fmt.Errorf("gRPC frame payload %d bytes exceeds limit %d", msgLen, maxPayloadBytes)
+		return 0, fmt.Errorf("gRPC frame payload %d bytes exceeds limit %d: %w", msgLen, maxPayloadBytes, ErrTooLarge)
 	}
 	if uint64(msgLen) > uint64(MaxPayloadLen) {
 		return 0, fmt.Errorf("gRPC frame payload %d bytes overflows int", msgLen)
