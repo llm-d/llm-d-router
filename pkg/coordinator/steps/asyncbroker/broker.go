@@ -18,7 +18,6 @@ package asyncbroker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -290,7 +289,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 	// Body is the parsed request as earlier steps left it (render and decode
 	// rewrite it), so it is re-marshalled here rather than taken from
 	// OriginalBody; the producer stores the payload as raw JSON.
-	payload, err := json.Marshal(reqCtx.Body)
+	payload, err := reqcommon.MarshalRequestBody(reqCtx.Body)
 	if err != nil {
 		log.FromContext(ctx).WithName(StepName).Error(err, "failed to encode request body", "id", reqCtx.RequestID)
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,

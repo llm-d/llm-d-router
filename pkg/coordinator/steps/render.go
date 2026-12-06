@@ -527,7 +527,7 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 			askedToOmit = true
 		}
 	}
-	body, err := json.Marshal(renderBody)
+	body, err := reqcommon.MarshalRequestBody(renderBody)
 	if err != nil {
 		return false, fmt.Errorf("marshaling request for render: %w", err)
 	}
