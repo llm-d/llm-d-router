@@ -124,6 +124,22 @@ func parseCanonicalTokenIDArray(data []byte, i int, tokenIDs []uint32) ([]uint32
 		if data[start] == '0' && i-start > 1 {
 			return nil, 0, false
 		}
+		// A client that serializes token IDs from float data writes "12345.0".
+		// The value is the same integer, so read it here rather than falling
+		// back to decoding the whole array into []any, which allocates a
+		// float64 and a slice slot per token.
+		if i < len(data) && data[i] == '.' {
+			i++
+			fractionStart := i
+			for i < len(data) && data[i] == '0' {
+				i++
+			}
+			if i == fractionStart {
+				// A non-zero fraction is not a token ID; let the fallback
+				// reject it the way it rejects any other non-integer.
+				return nil, 0, false
+			}
+		}
 		tokenIDs = append(tokenIDs, uint32(value))
 
 		i = skipJSONSpace(data, i)
