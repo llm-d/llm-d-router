@@ -246,7 +246,7 @@ func TestSubscriberManager_RemoveSubscriberResetsQueuedPodState(t *testing.T) {
 		sourceEndpoint = "10.0.0.1:8000"
 	)
 	done := make(chan struct{})
-	subscriber := newZMQSubscriber(pool, podIdentifier, sourceEndpoint, "", "", "", "kv@", false)
+	subscriber := newZMQSubscriber(pool, podIdentifier, sourceEndpoint, "", "", "kv@", false)
 
 	manager := NewSubscriberManager(pool)
 	manager.subscribers[podIdentifier] = &subscriberEntry{
@@ -322,8 +322,8 @@ func TestSubscriberManager_RemoveSubscriberKeepsSharedSourceUntilLastSubscriber(
 	manager := NewSubscriberManager(pool)
 	dones := []chan struct{}{make(chan struct{}), make(chan struct{})}
 	subscribers := []*zmqSubscriber{
-		newZMQSubscriber(pool, "ns/pod-rank-0", sourceEndpoint, "", "", "", "kv@", false),
-		newZMQSubscriber(pool, "ns/pod-rank-1", sourceEndpoint, "", "", "", "kv@", false),
+		newZMQSubscriber(pool, "ns/pod-rank-0", sourceEndpoint, "", "", "kv@", false),
+		newZMQSubscriber(pool, "ns/pod-rank-1", sourceEndpoint, "", "", "kv@", false),
 	}
 	for i, podIdentifier := range []string{"ns/pod-rank-0", "ns/pod-rank-1"} {
 		manager.subscribers[podIdentifier] = &subscriberEntry{
@@ -364,7 +364,7 @@ func TestZMQSubscriber_RetireDropsMessagesWithoutSourceEndpoint(t *testing.T) {
 	pool.concurrency = 1
 	defer pool.Shutdown(ctx)
 
-	subscriber := newZMQSubscriber(pool, "local-subscriber", "", "", "", "", "kv@", false)
+	subscriber := newZMQSubscriber(pool, "local-subscriber", "", "", "", "kv@", false)
 	subscriber.addTask(ctx, "kv@10.0.0.1:8000@test-model", 1, []byte{1})
 	subscriber.retire(false)
 	subscriber.addTask(ctx, "kv@10.0.0.1:8000@test-model", 2, []byte{2})
@@ -2929,7 +2929,7 @@ func TestFetchSnapshot_SlotWaitDoesNotCountAgainstTimeout(t *testing.T) {
 				}
 			}
 		}()
-		z := newZMQSubscriber(p, fmt.Sprintf("pod-%d", i), "", "", "", "tcp://"+rep.Addr().String(), "", true)
+		z := newZMQSubscriber(p, fmt.Sprintf("pod-%d", i), "", "", "tcp://"+rep.Addr().String(), "", true)
 		wg.Go(func() { _, _, _, errs[i] = z.fetchSnapshot(t.Context()) })
 	}
 	wg.Wait()
@@ -2995,28 +2995,6 @@ func counterValue(t *testing.T, c prometheus.Counter) float64 {
 	var m dto.Metric
 	require.NoError(t, c.Write(&m))
 	return m.GetCounter().GetValue()
-}
-
-func TestEffectiveReplayPort(t *testing.T) {
-	tests := []struct {
-		name       string
-		socketPort int
-		replayPort int
-		want       int
-	}{
-		{"disabled by default", 5556, 0, -1},
-		{"explicit value", 5556, 6000, 6000},
-		{"negative disabled", 5556, -1, -1},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := &PodDiscoveryConfig{
-				SocketPort:       tt.socketPort,
-				ReplaySocketPort: tt.replayPort,
-			}
-			assert.Equal(t, tt.want, cfg.EffectiveReplayPort())
-		})
-	}
 }
 
 func TestBlockStoredEvent_LoRAExtraKeysMatchRequestKeys(t *testing.T) {
