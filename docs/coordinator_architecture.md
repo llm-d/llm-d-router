@@ -78,7 +78,7 @@ absorb further processing modes as they are added.
   - [Environment overrides](#environment-overrides)
   - [Connector selection](#connector-selection)
   - [Should the coordinator use the tokens-in format?](#should-the-coordinator-use-the-tokens-in-format)
-  - [Worker protocol for `/inference/v1/generate`](#worker-protocol-for-inferencev1generate)
+  - [Worker protocol for generate endpoints](#worker-protocol-for-generate-endpoints)
   - [Step re-runs](#step-re-runs)
   - [The built-in steps](#the-built-in-steps)
   - [Adding a step to the pipeline](#adding-a-step-to-the-pipeline)
@@ -225,7 +225,7 @@ completions prompt is already a token array). See
 
 | Component | Path | Responsibility |
 | :---- | :---- | :---- |
-| Entry server | [pkg/coordinator/server/](../pkg/coordinator/server/) | chi server, TLS unless `secure_serving` is false. Accepts `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, and `/vllm.Inference/GenerateStream`. It builds the `RequestContext`, runs the pipeline, exposes `/healthz` and `/readyz`, and passes any other path through to the gateway. |
+| Entry server | [pkg/coordinator/server/](../pkg/coordinator/server/) | chi server, TLS unless `secure_serving` is false. Accepts `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/generate` (when `pipeline.worker_protocol` is `grpc`), `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, and `/vllm.Inference/GenerateStream`. It builds the `RequestContext`, runs the pipeline, exposes `/healthz` and `/readyz`, and passes any other path through to the gateway. |
 | Pipeline | [pkg/coordinator/pipeline/](../pkg/coordinator/pipeline/) | The `Step` abstraction, the ordered executor, the step registry, and the `RequestContext`. |
 | Steps | [pkg/coordinator/steps/](../pkg/coordinator/steps/) | The built-in steps. Each registers itself with the pipeline registry in an `init()` function. |
 | Gateway client | [pkg/coordinator/gateway/](../pkg/coordinator/gateway/) | HTTP client with a keep-alive pool to the configured Inference Gateway, path/format helpers, and the `x-llm-d-epp-profile` header constants. |
@@ -470,10 +470,11 @@ combination at startup. When `kv_connector` is `kv-sglang`, leave the step out a
 the `prefill` step. Every request then runs remote prefill and a KV transfer, including
 short or already-cached prompts.
 
-On `POST /sglang.api.v1.SglangService/Generate`, `conditional-decode` does nothing and
-the pipeline continues to the next step. A pipeline that includes the step for HTTP
-requests therefore runs `prefill` and `decode` on every gRPC Generate request. The
-`render`, `replace-media-urls`, `encode`, and `async-broker` steps also do nothing on this path.
+On `POST /sglang.api.v1.SglangService/Generate` and gRPC-translated `POST /generate`,
+`conditional-decode` does nothing and the pipeline continues to the next step. A pipeline
+that includes the step for HTTP requests therefore runs `prefill` and `decode` on every
+SGLang gRPC Generate request. The `render`, `replace-media-urls`, and `encode` steps also
+do nothing on these paths, and `async-broker` does nothing on native gRPC ingress.
 
 On `POST /vllm.Inference/Generate` and `POST /vllm.Inference/GenerateStream`, the
 coordinator runs `conditional-decode`, `encode`, `prefill`, and `decode` in sequence
@@ -507,8 +508,9 @@ instead of 8998, so set `SGLANG_BOOTSTRAP_PORT` to match `--port`. The value
 is read once on the first prefill request that uses the connector; a non-integer value is
 rejected in favor of the default and logged at error level.
 
-On `POST /sglang.api.v1.SglangService/Generate`, `GenerateResponse` carries no bootstrap
-host field, so the prefill EPP reports the prefill pod on the prefill response instead.
+On `POST /sglang.api.v1.SglangService/Generate` and gRPC-translated `POST /generate`,
+`GenerateResponse` carries no bootstrap host field, so the prefill EPP reports the prefill
+pod on the prefill response instead.
 Configure the prefill EPP with `header-profile-handler` and set `prefillProfile` to the
 prefill profile name. When that profile ran, the handler adds
 `x-llm-d-prefiller-host-port` to the response with the endpoint the proxy reports it
@@ -967,18 +969,36 @@ length (the number of image placeholder tokens) grows with resolution in both fo
 The `ec_transfer_params` shape and `size_bytes` are identical between the two formats;
 only the request carrier differs.
 
-### Worker protocol for `/inference/v1/generate`
+### Worker protocol for generate endpoints
 
-`pipeline.worker_protocol` selects how the coordinator sends HTTP
-`POST /inference/v1/generate` requests to workers. The default value `http` forwards
-JSON requests to `/inference/v1/generate` on workers. When you set `worker_protocol` to
-`grpc`, the coordinator translates HTTP `/inference/v1/generate` JSON and SSE streams
-to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
-token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
-`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`. The
-coordinator still requires a `render` step when `worker_format` is `tokens`, because
-OpenAI text routes continue to call HTTP workers. Native gRPC routes always call
-upstream gRPC methods regardless of `worker_protocol`.
+`pipeline.worker_protocol` selects how the coordinator serves HTTP `POST /inference/v1/generate`
+and HTTP `POST /generate`. The default value `http` forwards JSON requests to
+`/inference/v1/generate` on workers and passes `/generate` through to the gateway.
+
+When you set `worker_protocol` to `grpc`, the coordinator translates HTTP
+`/inference/v1/generate` JSON and SSE streams to `vllm.Inference` gRPC calls. It maps
+guided decoding, `logit_bias`, `bad_words` token sequences, `logprobs`, `top_logprobs`,
+`truncate_prompt_tokens`, and `allowed_token_ids`. It rejects unknown `sampling_params`
+keys with HTTP `400`.
+
+With `worker_protocol` set to `grpc`, the coordinator also serves HTTP `POST /generate`
+and translates requests to `sglang.api.v1.SglangService/Generate` worker calls. It maps
+JSON requests and responses according to the `sglang.json.v1` schema options and strips
+client-supplied bootstrap and transfer fields. It translates `GenerateStreamItem` frames
+to unary JSON or SSE responses and maps gRPC statuses and `GenerateStreamError` frames to
+HTTP status codes.
+
+The `sglang.api.v1.SamplingParams` protobuf cannot separate an absent `max_new_tokens`
+from an explicit JSON `null`. When a request sends `"max_new_tokens": null`, the
+coordinator leaves the protobuf field unset. On `sglang-server`, an unset `max_new_tokens`
+takes the worker's `--preferred-sampling-params` value or defaults to `128` tokens. When
+callers omit `max_tokens`, start workers with `--preferred-sampling-params`.
+[sgl-project/sglang#44123](https://github.com/sgl-project/sglang/pull/44123) proposes an
+unbounded option on the schema.
+
+The coordinator still requires a `render` step when `worker_format` is `tokens`, because
+OpenAI text routes continue to call HTTP workers. Native gRPC routes always call upstream
+gRPC methods regardless of `worker_protocol`.
 
 ### Step re-runs
 

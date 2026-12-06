@@ -104,13 +104,13 @@ table.
 | POST | `/inference/v1/generate` | served | served [5] | no route |
 | POST | `/v1/responses` | served | served | forwards a stateless request |
 | POST | `/v1/messages` | served | served | forwards |
-| POST | `/generate` | served | passthrough [1] | no route |
+| POST | `/generate` | served | served when `pipeline.worker_protocol` is `grpc` [1], otherwise passthrough | no route |
 | POST | `/sglang.api.v1.SglangService/Generate` | served when `--kv-connector=sglang`, otherwise passthrough | served | no route |
 | POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough | no route |
 | POST | `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | served | served | no route |
 | POST | `/vllm.Inference/{other}`, `/vllm.Control/{any}` | passthrough | passthrough | no route |
 | not POST | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | passthrough [3] | 405 | terminates `GET /v1/responses` (WebSocket) |
-| not POST | `/generate` | passthrough [3] | passthrough [3] | no route |
+| not POST | `/generate` | passthrough [3] | 405 when `pipeline.worker_protocol` is `grpc`, otherwise passthrough [3] | no route |
 | POST | `/v1/messages/count_tokens` | passthrough | passthrough | forwards |
 | POST | `/v1/conversations` | passthrough | passthrough | forwards |
 | GET | `/v1/models` | passthrough [4] | passthrough [4] | forwards |
@@ -129,8 +129,11 @@ table.
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
 | any method chi recognizes | `/v1/files` and its sub-paths, `/v1/embeddings`, any other path | passthrough | passthrough | no route |
 
-1. The coordinator pipeline does not handle HTTP `POST /generate` requests. The
-   request reaches a decode pod's sidecar, which serves it.
+1. When `pipeline.worker_protocol` is `grpc`, the coordinator serves HTTP
+   `POST /generate` and translates requests and responses to
+   `sglang.api.v1.SglangService/Generate` worker calls. With the default
+   `http` protocol, the coordinator passes `/generate` through to a decode
+   pod's sidecar.
 2. Stateful. Without the agentic-api gateway, the request reaches whichever
    decode pod EPP selects, and any state the engine keeps exists on that pod
    only. The router does not support these requests without the gateway.

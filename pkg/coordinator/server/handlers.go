@@ -141,6 +141,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
+	rawBody := body
 
 	parsed, err := decodeRequestBody(body)
 	if err != nil {
@@ -235,6 +236,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		ResponseWriter:   cw,
 		ParseDuration:    parseDuration,
 	}
+	defer reqCtx.ClosePrefillStream()
 
 	if apiType == reqcommon.APITypeVLLMGenerate && s.workerProtocol == config.WorkerProtocolGRPC {
 		converted, convErr := prepareVLLMGenerateFromHTTP(parsed, requestID)
@@ -253,6 +255,23 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 				ReturnTokenIDs:  converted.returnTokenIDs,
 				OutputMode:      converted.outputMode,
 				ClientRequestID: converted.clientRequestID,
+			},
+		}
+	} else if apiType == reqcommon.APITypeSGLangGenerate && s.workerProtocol == config.WorkerProtocolGRPC {
+		converted, convErr := prepareSGLangGenerateFromHTTP(rawBody)
+		if convErr != nil {
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+			rejectInference(serverLog, cw, apiType, http.StatusBadRequest, convErr.Error())
+			return
+		}
+		for _, field := range converted.droppedFields {
+			delete(parsed, field)
+		}
+		droppedFields = append(droppedFields, converted.droppedFields...)
+		reqCtx.GRPC = &pipeline.SGLangGRPCRequest{
+			Payload: converted.payload,
+			HTTP: &pipeline.HTTPSGLangGenerateReply{
+				ExpectArray: converted.expectArray,
 			},
 		}
 	}
