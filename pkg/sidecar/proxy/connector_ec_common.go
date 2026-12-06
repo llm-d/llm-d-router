@@ -349,7 +349,7 @@ func (s *Server) runPDPipeline(
 	}
 
 	pdRequest := cloneRequestWithBody(r.Context(), r, modifiedBody)
-	pdRequest.Header.Add(reqcommon.RequestIDHeaderKey, requestID)
+	pdRequest.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 
 	destination := "decoder"
 	if len(prefillEndPoint) > 0 {
