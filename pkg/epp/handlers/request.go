@@ -75,10 +75,10 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		if directorErr != nil {
 			return directorErr
 		}
-		// Envoy owns the upgrade and forwards the client's hop-by-hop
-		// connection/upgrade headers itself. Keep them out of the mutation in
-		// both directions: setting them duplicates Envoy's handling, removing
-		// them would strip the upgrade from the upstream request.
+		// Envoy owns the upgrade and forwards the client's connection and
+		// upgrade headers itself. Keep those two out of the mutation in both
+		// directions: setting them duplicates Envoy's handling, removing them
+		// would strip the upgrade from the upstream request.
 		reqCtx.Request.dropClientHeader("connection")
 		reqCtx.Request.dropClientHeader("upgrade")
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
@@ -173,8 +173,8 @@ func collectClientHeaders(reqCtx *RequestContext, req *extProcPb.ProcessingReque
 
 // websocketUpgradeModel returns the client-facing model from the ?model=
 // path query. The rewrite header stays in TargetModelName as the target, so
-// the request counter keeps both labels like the body path. An empty result
-// schedules the upgrade against the pool's default objective.
+// the request counter keeps both labels like the body path; the Director
+// fills an empty TargetModelName from the returned model.
 func websocketUpgradeModel(reqCtx *RequestContext) string {
 	rawPath := reqCtx.Request.Headers[":path"]
 	if rawPath == "" {
@@ -184,11 +184,7 @@ func websocketUpgradeModel(reqCtx *RequestContext) string {
 	if err != nil {
 		return ""
 	}
-	model := parsed.Query().Get("model")
-	if model != "" && reqCtx.TargetModelName == "" {
-		reqCtx.TargetModelName = model
-	}
-	return model
+	return parsed.Query().Get("model")
 }
 
 func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {
