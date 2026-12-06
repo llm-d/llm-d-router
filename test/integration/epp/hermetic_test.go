@@ -317,6 +317,10 @@ dataLayer:
 				},
 				{
 					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
+					// The upgrade is scheduled through the Director, so the client's
+					// headers are collected and echoed by the header mutation, like
+					// any other request; the hop-by-hop connection/upgrade headers
+					// stay out of the mutation (Envoy owns the upgrade).
 					name: "protocol: websocket upgrade routed at header time",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
@@ -324,8 +328,15 @@ dataLayer:
 						"connection":                 "Upgrade",
 						"upgrade":                    "websocket",
 					}),
-					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
-					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000"),
+					pods: []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
+					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000",
+						&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+							Key: ":method", RawValue: []byte("GET"),
+						}},
+						&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+							Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
+						}},
+					),
 				},
 
 				// --- Response Processing (Buffering & Streaming) ---
