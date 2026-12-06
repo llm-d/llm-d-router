@@ -44,10 +44,6 @@ const (
 	defaultMetricsInsecureSkipVerify = true
 )
 
-// maxResponseBytes caps the metrics payload read from one scrape, so a hostile or broken
-// model server cannot exhaust memory in the parser.
-const maxResponseBytes = 8 << 20 // 8 MiB
-
 // metricsDatasourceParams holds the configuration parameters for the metrics data source plugin.
 // These values can be specified in the EndpointPickerConfig under the plugin's `parameters` field.
 type metricsDatasourceParams struct {
@@ -156,7 +152,7 @@ type FamilyReader interface {
 // newMetricsParser returns the source's parser and the option that feeds it the bound
 // extractors. The parser keeps the configured families and those the bound extractors declare.
 // Without configured families, it parses the whole response while any bound extractor is not a
-// FamilyReader. The parser reads at most maxResponseBytes from a response.
+// FamilyReader. The parser reads at most http.MaxResponseBytes from a response.
 func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
 	var (
 		filter   atomic.Pointer[familyFilter]
@@ -175,7 +171,7 @@ func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, 
 		filter.Store(newFilter(declared))
 	}
 	parser := func(data io.Reader) (PrometheusMetricMap, error) {
-		data = io.LimitReader(data, maxResponseBytes)
+		data = io.LimitReader(data, http.MaxResponseBytes)
 		if f := filter.Load(); f != nil {
 			return f.parse(data)
 		}
