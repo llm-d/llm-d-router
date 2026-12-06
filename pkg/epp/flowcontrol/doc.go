@@ -19,7 +19,8 @@ limitations under the License.
 //
 // The package tree is panic-free, enforced by a lint rule. Statistics have a single owner per
 // level, so there is no duplicated state for an invariant check to guard (see
-// registry/managedqueue.go and queue/priorityqueue.go); caller- and plugin-supplied values are
+// registry/managedqueue.go and queue/priorityqueue.go) except the fair-admission length index (see
+// queueLenIndex in registry/fairadmissionqueue.go); caller- and plugin-supplied values are
 // validated at the boundary and surfaced as errors; long-lived goroutines defer
 // utilruntime.HandleCrashWithLogger so an unknown bug is logged with component context before the
 // process exits. Recover-and-continue is not used: a goroutine that panicked mid-mutation cannot

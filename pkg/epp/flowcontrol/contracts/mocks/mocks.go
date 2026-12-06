@@ -101,6 +101,14 @@ func (m *MockRegistryDataPlane) WithConnection(key flowcontrol.FlowKey, fn func(
 	return nil
 }
 
+// FairAdmissionLongestQueue models a band without fair admission.
+func (m *MockRegistryDataPlane) FairAdmissionLongestQueue(int) contracts.ManagedQueue { return nil }
+
+// EvictNewest models a band without fair admission.
+func (m *MockRegistryDataPlane) EvictNewest(contracts.ManagedQueue, int, func() bool) (flowcontrol.QueueItemAccessor, bool) {
+	return nil, false
+}
+
 func (m *MockRegistryDataPlane) SubmitDesiredPriorities(_ map[int]struct{}) {}
 
 func (m *MockRegistryDataPlane) PriorityBandUpdateChannel() <-chan map[int]struct{} {

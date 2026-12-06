@@ -25,6 +25,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
 )
@@ -162,6 +163,9 @@ type PriorityBandConfig struct {
 
 	// MaxRequestsPerFlow bounds queued requests in each flow. Zero disables the limit.
 	MaxRequestsPerFlow uint64
+
+	// FairAdmission enables same-band eviction; pkg/epp/flowcontrol/README.md states the admission rule.
+	FairAdmission bool
 
 	// DefaultRequestTTL bounds queue wait for requests in this band. A pointer to zero makes queue wait
 	// unbounded. Nil inherits the global default at request time.
@@ -321,6 +325,14 @@ func WithBandMaxRequestsPerFlow(maxRequests uint64) PriorityBandConfigOption {
 	}
 }
 
+// WithBandFairAdmission sets whether fair admission is on for this priority band.
+func WithBandFairAdmission(enabled bool) PriorityBandConfigOption {
+	return func(p *PriorityBandConfig) error {
+		p.FairAdmission = enabled
+		return nil
+	}
+}
+
 // WithBandDefaultRequestTTL sets the default request TTL for this priority band.
 func WithBandDefaultRequestTTL(defaultRequestTTL time.Duration) PriorityBandConfigOption {
 	return func(p *PriorityBandConfig) error {
@@ -448,6 +460,10 @@ func (p *PriorityBandConfig) applyDefaults(defaults PriorityBandPolicyDefaults) 
 	return nil
 }
 
+// errFairAdmissionPolicy restricts fair admission to FCFS ordering and non-weighted fairness policies.
+// Eviction selects the last-added queued request by insertion order, independently of FCFS timestamp ordering.
+var errFairAdmissionPolicy = errors.New("fairAdmission requires an FCFS ordering policy and a fairness policy other than weighted fair share")
+
 // validate checks the integrity of a single band's configuration.
 func (p *PriorityBandConfig) validate() error {
 	if p.DefaultRequestTTL != nil && *p.DefaultRequestTTL < 0 {
@@ -458,6 +474,20 @@ func (p *PriorityBandConfig) validate() error {
 	}
 	if p.FairnessPolicy == nil {
 		return fmt.Errorf("FairnessPolicy instance is missing for priority band %d", p.Priority)
+	}
+	return p.validateFairAdmission()
+}
+
+// validateFairAdmission checks the plugin types, not the instance names, of a fair-admission band's policies.
+func (p *PriorityBandConfig) validateFairAdmission() error {
+	if !p.FairAdmission {
+		return nil
+	}
+	if tn := p.OrderingPolicy.TypedName(); tn.Type != fcfs.FCFSOrderingPolicyType {
+		return fmt.Errorf("%w for priority band %d: ordering policy %q has type %q", errFairAdmissionPolicy, p.Priority, tn.Name, tn.Type)
+	}
+	if tn := p.FairnessPolicy.TypedName(); tn.Type == weightedfairshare.WeightedFairShareFairnessPolicyType {
+		return fmt.Errorf("%w for priority band %d: fairness policy %q has type %q", errFairAdmissionPolicy, p.Priority, tn.Name, tn.Type)
 	}
 	return nil
 }
