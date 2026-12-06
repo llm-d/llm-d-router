@@ -126,11 +126,12 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 // untouched; with only a check the writer is a passthrough that reads usage on
 // the side.
 func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) (http.ResponseWriter, func() error) {
-	if reqCtx.PrefillCachedTokens == nil && check == nil {
+	if reqCtx.PrefillCachedTokens == nil && reqCtx.PrefillCreatedCacheTokens == nil && check == nil {
 		return reqCtx.ResponseWriter, func() error { return nil }
 	}
 	opts := usage.Options{
 		CachedTokens:       reqCtx.PrefillCachedTokens,
+		CreatedCacheTokens: reqCtx.PrefillCreatedCacheTokens,
 		DropUsageOnlyFrame: injected,
 	}
 	if check != nil {
@@ -142,8 +143,9 @@ func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, i
 // applyForcedUsage does for a forced reply's usage block what
 // parityResponseWriter does for a pass-through reply's, in the same order: the
 // parity check reads the block as the pod reported it, then the cached-token
-// count is overwritten with prefill's. A forced reply is encoded from its
-// fold, so its block is read and rewritten in place before encoding.
+// and cache-write counts are overwritten with prefill's. A forced reply is
+// encoded from its fold, so its block is read and rewritten in place before
+// encoding.
 func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block map[string]any) {
 	if block == nil {
 		return
@@ -153,6 +155,9 @@ func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block
 	}
 	if reqCtx.PrefillCachedTokens != nil {
 		usage.SetCachedTokens(block, *reqCtx.PrefillCachedTokens)
+	}
+	if reqCtx.PrefillCreatedCacheTokens != nil {
+		usage.SetCreatedCacheTokens(block, *reqCtx.PrefillCreatedCacheTokens)
 	}
 }
 

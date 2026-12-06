@@ -16,9 +16,9 @@ limitations under the License.
 
 package metrics
 
-// Attribute keys for the NIXL KV transfer failure counters an engine reports.
-// Each value is the engine's cumulative count, so it restarts from zero when
-// the engine restarts.
+// Attribute keys for the NIXL KV transfer failure counters a model server reports.
+// Each value is the cumulative count over the Pod's engines, so it restarts from
+// zero when the model server restarts.
 const (
 	// NixlFailedTransfersKey holds the failed KV cache transfers.
 	NixlFailedTransfersKey = "NixlFailedTransfers"

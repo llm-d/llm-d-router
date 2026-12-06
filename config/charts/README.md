@@ -287,9 +287,29 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 
 #### EPP Core Configuration Parameters
 
+The EPP limits buffered request body bytes across concurrent streams to prevent
+OOM kills during large or concurrent uploads.
+
+- `router.epp.flags.request-body-memory-limit` caps total buffered request body
+  bytes across all active requests. The default is one sixteenth of
+  `GOMEMLIMIT`, or `256MiB` when `GOMEMLIMIT` is unset. Peak Go heap during
+  parsing, rewriting, and serialization is several times the buffered body
+  bytes, so leave headroom for the Go runtime, plugins, and responses. When
+  concurrent requests exhaust this budget, the EPP returns HTTP 429. If flow
+  control queueing is enabled, queued requests hold their bodies until dispatch
+  or rejection, so size flow-control queue `maxBytes` within this limit.
+- `router.epp.flags.max-request-body-size` caps a single request body. The
+  default is `32MiB` (or half of `request-body-memory-limit` if smaller). Larger
+  bodies receive HTTP 413. Set it to `0` to disable the per-request cap.
+- `router.epp.flags.request-body-timeout` bounds the total time to receive a
+  complete request body. The default is `60s`. Requests that do not finish
+  uploading within this duration receive HTTP 408 and release their buffered
+  bytes. Time after the body completes (queueing, scheduling, and response
+  streaming) is not bounded by this timeout. Set it to `0` to disable it.
+
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
-| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser, vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
+| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
 | `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
 | `router.epp.metricsDataSource.path` | URL path on model server pods that serves Prometheus metrics. | `/metrics` |
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
@@ -337,6 +357,7 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 | `router.epp.lifecycle` | Container lifecycle for the EPP container, rendered verbatim. Unset or null keeps the default preStop sleep of 5 seconds rendered on Kubernetes >= 1.30; an empty map (`{}`) disables the hook and renders no lifecycle. | `null` |
 | `router.epp.resources` | EPP container resource requests and limits. `limits.memory` also sets the EPP's `GOMEMLIMIT`, unless `router.epp.env` sets `GOMEMLIMIT`. | `requests.cpu: "8"`, `requests.memory: 8Gi`, `limits.memory: 16Gi` |
 | `router.epp.pluginsConfigFile` | EPP plugins configuration file name. | `default-plugins.yaml` |
+| `router.epp.watchConfigFile` | Enable [hot reload of scheduling profiles](#hot-reload-scheduling-profiles). | `false` |
 | `router.epp.pluginsConfig` | Structured EPP configuration rendered into `pluginsConfigFile`. | `{}` |
 | `router.epp.pluginsCustomConfig` | Additional raw ConfigMap entries keyed by file name. | `{}` |
 | `router.epp.volumes` | Extra volumes for EPP pod. | `[]` |
@@ -357,7 +378,9 @@ router:
       tag: v1.2.3
       pullPolicy: IfNotPresent
     extProcPort: 9002
-    parser: vllmgrpc-parser
+    parsers:
+      - vllminference-parser
+      - passthrough-parser
     flags:
       # Enable debug logging (verbosity 3)
       v: 3
@@ -459,6 +482,53 @@ preserves the base plugins and profiles, but replaces any base `featureGates` li
 YAML comments are not retained in the rendered structured configuration.
 `pluginsCustomConfig` can provide other raw configuration files alongside it.
 Defining the same filename through both settings is an error.
+
+#### Hot reload scheduling profiles
+
+Set `router.epp.watchConfigFile: true` and provide the selected EPP config through
+`router.epp.pluginsConfig`. Supported edits to the plugin lists of existing
+scheduling profiles reload in place during `helm upgrade`.
+
+Enabling the watcher or switching from bundled config to structured values
+triggers a one-time EPP rollout. Adding, removing, or renaming a profile,
+changing startup-only settings, or selecting a different file also triggers a
+rollout. The watcher can also use the bundled config.
+
+Before upgrading, render the proposed release using the same values as the
+upgrade and validate the file selected by the EPP container. Use the EPP binary
+and flags from the deployment. This example uses `yq` v4 and the default resource
+names for the `my-router` release.
+
+```shell
+helm template my-router ./config/charts/llm-d-router-gateway \
+  --is-upgrade -f values.yaml > rendered.yaml &&
+  config_file=$(yq -er '
+    select(.metadata.name == "my-router-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
+    | .spec.template.spec.containers[] | select(.name == "epp") | .args as $args
+    | ($args | to_entries | .[] | select(.value == "--config-file") | .key) as $index
+    | $args[$index + 1] | select(test("^/config/[^/]+$")) | sub("^/config/", "")
+  ' rendered.yaml) &&
+  EPP_CONFIG_FILE="$config_file" yq -er '
+    select(.kind == "ConfigMap" and .metadata.name == "my-router-epp")
+    | .data[strenv(EPP_CONFIG_FILE)]
+  ' rendered.yaml > epp-config.yaml &&
+  epp --validate-config --watch-config-file --config-file epp-config.yaml --pool-name my-router
+```
+
+After the upgrade, verify that EPP applied the change in its logs or
+[reload metrics](../../docs/metrics.md#configuration-reload). A successful
+`helm upgrade --wait` confirms Kubernetes resource readiness. Running EPP
+pods retain the last valid scheduler after a rejected reload, and replacement
+pods validate the mounted file at startup. If EPP rejects a profile edit, use
+`helm rollback` to restore the last valid release revision.
+
+During a rollout for a startup-only change, a replacement pod can start with
+cached ConfigMap contents. If its logs report
+`fields outside schedulingProfiles changed` after an upgrade, check that the
+mounted file has the intended configuration. The log entry's `contentHash` is
+the first 12 hex digits of the mounted file's SHA-256 digest at reload time.
+Once the mount has caught up to the validated configuration, replace the
+affected pod so it reads those startup settings.
 
 ---
 
@@ -866,6 +936,8 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.autoscaling.metrics` | Custom HPA v2 metrics override for the proxy; replaces auto-generated CPU and memory metrics. Target percentage fields remain range-validated if defined. | `[]` |
 | `router.proxy.failOpen` | Whether the proxy passes traffic through (fail-open) when EPP is unreachable. Requests EPP did not schedule are load-balanced across the model servers through a headless Service (`<release>-epp-model-servers`) selecting `router.modelServers.matchLabels` on the first `router.modelServers.targetPorts` entry, without endpoint picking. Applies to `proxyType=envoy` only; Agentgateway exposes no fail-open setting and rejects requests (fails closed) when EPP is unreachable. | `true` |
 | `router.proxy.extProcMessageTimeout` | Envoy `ext_proc` `message_timeout`: how long Envoy waits for each EPP response. Raise it above the longest time EPP can hold a request in its flow-control queue. Applies to `proxyType=envoy` only. | `1000s` |
+| `router.proxy.upstreamIdleTimeout` | How long Envoy keeps an idle connection to a model server. Keep it below the model server's HTTP keep-alive: when the server closes first, a request sent on the connection as it closes fails with a 503. Empty uses Envoy's default (1h). Applies to `proxyType=envoy` only. | `""` |
+| `router.proxy.extraRoutes` | Envoy routes matched before the default route, rendered verbatim. Envoy sends a route's requests to EPP unless the route disables the `envoy.filters.http.ext_proc` filter. Applies to `proxyType=envoy` only. | `[]` |
 | `router.proxy.tracing.enabled` | Enable OpenTelemetry tracing in Envoy. Envoy creates a span per request on the main listener and propagates the trace context on the ext_proc gRPC stream to EPP, so EPP spans (`router.tracing.enabled`) join the request trace. Applies to `proxyType=envoy` only. | `false` |
 | `router.proxy.tracing.collectorEndpoint` | OTLP gRPC collector endpoint (`host:port`, scheme optional, port defaults to `4317`) for Envoy spans. Falls back to `router.tracing.otelExporterEndpoint` when empty. | `""` |
 | `router.proxy.tracing.serviceName` | `service.name` reported on Envoy spans. | `envoy-proxy` |

@@ -10,7 +10,7 @@ This directory contains parser plugins used to parse and understand the payloads
     *   **Note**: SGLang serves its own request format on `/v1/decisions`. The parser forwards it unchanged, so all backends serving this path in a pool must run the same engine.
 *   **`anthropic-parser`**: A parser designed to handle requests for the [Anthropic Messages API](https://docs.anthropic.com/en/api/messages). It supports both standard JSON and streaming SSE responses.
 *   **`vllminference-parser`**: Parses requests and responses for the upstream vLLM gRPC service (`vllm.Inference/Generate` and `vllm.Inference/GenerateStream`) in `EPP-Text-Text` and `EPP-Tok-Tok` modes. To forward `vllm.Control` and `grpc.health.v1.Health` RPCs without payload inspection, configure `passthrough-parser` after `vllminference-parser`.
-*   **`vllmgrpc-parser`**: A parser designed to handle requests specifically for the [vLLM gRPC API](https://docs.vllm.ai/en/latest/api/vllm/entrypoints/grpc_server/) (`vllm.grpc.engine.VllmEngine`).
+*   **`vllmgrpc-parser`** *(Deprecated in `v1.1.0`, scheduled for removal in `v1.3.0`)*: A parser for the Python [vLLM gRPC API](https://docs.vllm.ai/en/latest/api/vllm/entrypoints/grpc_server/) (`vllm.grpc.engine.VllmEngine`). Use `vllminference-parser` (`vllm.Inference`) instead.
 *   **`vllmhttp-parser`**: A parser for vLLM HTTP endpoints that are not part of the OpenAI-compatible API surface — specifically `/inference/v1/generate` (which accepts pre-tokenized prompts and multimodal features). Because it only handles this path, you must also configure `openai-parser` if you want to support OpenAI-compatible paths on the same route.
 *   **`systemone-parser`**: A parser for the [System One API](https://docs.typesafe.ai/api), `POST /v1/systemone`.
     *   **Drawback**: The engine renders the prompts, so prefix-cache-aware scorers get no signal for these requests.
@@ -36,7 +36,7 @@ If no parsers are specified, `openai-parser`, `anthropic-parser`, `vllmhttp-pars
 
 An explicit `requestHandler.parsers` list is used as given. It gains no fallback, so a path no listed parser claims is rejected. Add `passthrough-parser` as the last entry to forward that traffic instead.
 
-Here is an example configuration using the `vllmgrpc-parser`:
+Here is an example configuration using `vllminference-parser` with `passthrough-parser` for `vllm.Control` and health RPCs:
 
 ```yaml
 apiVersion: llm-d.ai/v1
@@ -44,15 +44,18 @@ kind: EndpointPickerConfig
 plugins:
 - name: maxScore
   type: max-score-picker
-- name: vllmgrpcParser
-  type: vllmgrpc-parser
+- name: vllmInferenceParser
+  type: vllminference-parser
+- name: passthroughParser
+  type: passthrough-parser
 schedulingProfiles:
 - name: default
   plugins:
   - pluginRef: maxScore
 requestHandler:
   parsers:
-  - pluginRef: vllmgrpcParser
+  - pluginRef: vllmInferenceParser
+  - pluginRef: passthroughParser
 ```
 
 Configuration using both `vllmhttp-parser` and `openai-parser` (enables `/inference/v1/generate` while keeping OpenAI-compatible paths working):

@@ -111,6 +111,28 @@ var (
 		requestLabelsWithAPISurface,
 	)
 
+	llmdRequestBodyBufferedBytes = prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "request_body_buffered_bytes",
+			Help:      metricsutil.HelpMsgWithStability("Buffered request body bytes currently held by the EPP.", compbasemetrics.ALPHA),
+		},
+		func() float64 {
+			if fn := requestBodyBufferedBytesProvider.Load(); fn != nil {
+				return float64((*fn)())
+			}
+			return 0
+		},
+	)
+
+	llmdRequestBodyBudgetRejections = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "request_body_budget_rejections_total",
+			Help:      metricsutil.HelpMsgWithStability("Requests rejected with HTTP 429 because the EPP request-body memory budget was exhausted.", compbasemetrics.ALPHA),
+		},
+	)
+
 	llmdResponseSizes = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -372,6 +394,19 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Current total size in bytes of requests actively held in the Flow Control queue.", compbasemetrics.ALPHA),
 		},
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
+	)
+
+	llmdFlowControlPeerQueuedRequests = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_peer_queued_requests",
+			Help: metricsutil.HelpMsgWithStability(
+				"Requests queued per priority band on the other EPP replicas of the pool, including requests "+
+					"dispatched and not yet on an endpoint, as last read from the cross-replica syncer. Reported only "+
+					"when flowControl.crossReplica is set.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
 	)
 
 	llmdFlowControlPoolSaturation = prometheus.NewGaugeVec(

@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -27,8 +29,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -310,7 +314,11 @@ func (p *Producer) PreRequest(ctx context.Context,
 			n := engineReusableKeys(len(promptKeys), format.BlockSize, engineBlockSize)
 			kept += n
 			dropped += len(promptKeys) - n
-			p.speculative.Add(promptKeys[:n], podID)
+			if p.speculativeLifecycleRelease {
+				p.speculative.AddForRequest(request.RequestID, promptKeys[:n], podID)
+			} else {
+				p.speculative.Add(promptKeys[:n], podID)
+			}
 		}
 		logger.V(logging.TRACE).Info("Speculative keys within whole engine blocks",
 			"requestID", request.RequestID,
@@ -335,8 +343,70 @@ func engineReusableKeys(numKeys, blockSize, engineBlockSize int) int {
 	return numKeys * blockSize / engineBlockSize * engineBlockSize / blockSize
 }
 
+// speculativeLifecycleReleaser wraps Producer when speculativeIndexing and
+// speculativeLifecycleRelease are both enabled. Only the wrapper implements
+// fwkrh.ResponseBodyProcessor so disabled deployments add no response-body
+// streaming hook in Director.HandleResponseBody.
+type speculativeLifecycleReleaser struct {
+	*Producer
+}
+
+// ResponseBody implements fwkrh.ResponseBodyProcessor. An EndOfStream carrying
+// an HTTP 4xx/5xx or non-zero gRPC error status, or a pre-first-token abnormal
+// termination (ClientDisconnect, Error, Evicted), immediately releases this
+// request's speculative hints instead of waiting for speculativeTTL. Successful
+// natural completions and mid-decode aborts after the first token keep
+// speculativeTTL so periodic engine KV-event flushes are not raced.
+func (r *speculativeLifecycleReleaser) ResponseBody(_ context.Context, request *scheduling.InferenceRequest,
+	response *fwkrh.Response, _ *datalayer.EndpointMetadata,
+) {
+	if r.speculative == nil || !r.speculativeLifecycleRelease || response == nil || !response.EndOfStream {
+		return
+	}
+	if !responseStatusFailed(response.Headers) {
+		switch response.TerminationCause {
+		case fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseError, fwkrh.TerminationCauseEvicted:
+			if !response.FirstTokenTimestamp.IsZero() {
+				return
+			}
+		default:
+			return
+		}
+	}
+	requestID := response.RequestID
+	if requestID == "" && request != nil {
+		requestID = request.RequestID
+	}
+	if requestID == "" {
+		return
+	}
+	r.speculative.Release(requestID)
+}
+
+func responseStatusFailed(headers map[string]string) bool {
+	if len(headers) == 0 {
+		return false
+	}
+	if grpcStatus := strings.TrimSpace(headers[grpcframe.HeaderStatus]); grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
+		return true
+	}
+	status := headers[reqcommon.PseudoHeaderStatus]
+	if status == "" {
+		status = headers[reqcommon.HeaderStatus]
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(status))
+	return err == nil && code >= 400
+}
+
 // RequestAbandoned releases the per-request state when the request is abandoned
-// before reaching PreRequest.
+// before reaching PreRequest, and releases any active speculative hints if
+// speculativeLifecycleRelease is enabled.
 func (p *Producer) RequestAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
+	if request == nil || request.RequestID == "" {
+		return
+	}
 	p.pluginState.Delete(request.RequestID)
+	if p.speculative != nil && p.speculativeLifecycleRelease {
+		p.speculative.Release(request.RequestID)
+	}
 }

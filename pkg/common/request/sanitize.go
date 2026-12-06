@@ -91,11 +91,15 @@ var ExternalTextRouteSanitizedFields = []string{
 // may write them.
 var transferParams = []string{FieldKVTransferParams, FieldECTransferParams}
 
-// nestedTransferParams lists the copies of the transferParams besides the top
-// level. The vLLM engine reads both fields from SamplingParams.extra_args. A
-// client writes that map as sampling_params.extra_args on
-// /inference/v1/generate. vllm-rs also accepts the name vllm_xargs there, and
-// it accepts any JSON value in the top-level vllm_xargs of the OpenAI routes.
+// nestedTransferParams lists router-owned keys inside nested vLLM extra-arg
+// maps. The vLLM engine reads kv_transfer_params, ec_transfer_params, and
+// kv_cache_report_mode from SamplingParams.extra_args. A client writes that
+// map as sampling_params.extra_args on /inference/v1/generate. vllm-rs also
+// accepts the name vllm_xargs there, and accepts any JSON value in the
+// top-level vllm_xargs of the OpenAI routes. Client-supplied
+// kv_cache_report_mode=full causes vLLM to re-announce cached blocks, which
+// inflates eventDedupFilter reference counts and retains evicted blocks in the
+// prefix-cache index.
 var nestedTransferParams = []struct {
 	parents []string
 	key     string
@@ -103,10 +107,13 @@ var nestedTransferParams = []struct {
 }{
 	{parents: []string{FieldVLLMXArgs}, key: FieldKVTransferParams, name: "vllm_xargs.kv_transfer_params"},
 	{parents: []string{FieldVLLMXArgs}, key: FieldECTransferParams, name: "vllm_xargs.ec_transfer_params"},
+	{parents: []string{FieldVLLMXArgs}, key: FieldKVCacheReportMode, name: "vllm_xargs.kv_cache_report_mode"},
 	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldKVTransferParams, name: "sampling_params.extra_args.kv_transfer_params"},
 	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldECTransferParams, name: "sampling_params.extra_args.ec_transfer_params"},
+	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldKVCacheReportMode, name: "sampling_params.extra_args.kv_cache_report_mode"},
 	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldKVTransferParams, name: "sampling_params.vllm_xargs.kv_transfer_params"},
 	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldECTransferParams, name: "sampling_params.vllm_xargs.ec_transfer_params"},
+	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldKVCacheReportMode, name: "sampling_params.vllm_xargs.kv_cache_report_mode"},
 }
 
 // nestedKey reports whether the object at path parents inside value holds key.

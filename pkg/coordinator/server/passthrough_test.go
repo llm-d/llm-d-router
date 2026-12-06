@@ -430,6 +430,60 @@ func TestPassthrough_UpstreamErrorsAreForwarded(t *testing.T) {
 	}
 }
 
+// An empty 5xx from the gateway (an ext_proc failure reply) on a route with an
+// error envelope is answered 502 in that envelope, carrying the request id.
+func TestPassthrough_EmptyUpstream5xxAnswersAPIError(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flush bool
+	}{
+		{name: "content_length_zero"},
+		{name: "chunked_empty", flush: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				if tc.flush {
+					w.(http.Flusher).Flush()
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, strings.NewReader(`{"model":"m"}`))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
+			require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
+		})
+	}
+}
+
+// A route without an error envelope keeps the empty 5xx: a bare 502 would carry
+// no more than the upstream reply.
+func TestPassthrough_EmptyUpstream5xxWithoutEnvelopeIsForwarded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "sglang_generate", path: reqcommon.PathSGLangGenerate},
+		{name: "messages_count_tokens", path: "/v1/messages/count_tokens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, _ := newCapturingUpstream(t, http.StatusInternalServerError, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{}`))
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusInternalServerError, rec.Code)
+			require.Empty(t, rec.Body.String())
+		})
+	}
+}
+
 func TestPassthrough_StreamsChunksAsTheyArrive(t *testing.T) {
 	// Upstream writes two chunks with an explicit Flush() between them. The
 	// upstream sets an explicit Content-Length and a non-SSE Content-Type so

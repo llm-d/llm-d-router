@@ -528,6 +528,72 @@ func TestNoHitLRUPrefillDecodeTracking(t *testing.T) {
 		}
 		_ = scorer.PreRequest(ctx, req, result)
 	})
+
+	// The decode profile scores first, then the prefill profile, each with its
+	// own candidates. Only the target of a profile that saw no cache hit joins
+	// the LRU.
+	stageTests := []struct {
+		name               string
+		decodeMatchBlocks  int
+		prefillMatchBlocks int
+		want               []string
+	}{
+		{name: "cold_decode_cached_prefill", prefillMatchBlocks: 5, want: []string{"default/decode-a"}},
+		{name: "cached_decode_cold_prefill", decodeMatchBlocks: 5, want: []string{"default/prefill-a"}},
+	}
+	for _, tt := range stageTests {
+		t.Run(tt.name, func(t *testing.T) {
+			scorer := nohitlru.NewNoHitLRU(ctx, nohitlru.NoHitLRUType, nil)
+			decodeA, decodeB := newColdNS("decode-a"), newColdNS("decode-b")
+			prefillA, prefillB := newColdNS("prefill-a"), newColdNS("prefill-b")
+			decodeA.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.decodeMatchBlocks, 10, 1))
+			prefillA.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.prefillMatchBlocks, 10, 1))
+
+			req := &scheduling.InferenceRequest{RequestID: tt.name}
+			scorer.Score(ctx, req, []scheduling.Endpoint{decodeA, decodeB})
+			scorer.Score(ctx, req, []scheduling.Endpoint{prefillA, prefillB})
+			_ = scorer.PreRequest(ctx, req, &scheduling.SchedulingResult{
+				PrimaryProfileName: "decode",
+				PrefillProfileName: "prefill",
+				ProfileResults: map[string]*scheduling.ProfileRunResult{
+					"decode":  {TargetEndpoints: []scheduling.Endpoint{decodeA}},
+					"prefill": {TargetEndpoints: []scheduling.Endpoint{prefillA}},
+				},
+			})
+
+			if diff := cmp.Diff(tt.want, dumpLRU(t, scorer).Endpoints); diff != "" {
+				t.Errorf("LRU after P/D request (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNoHitLRUEndpointInBothProfiles(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	scorer := nohitlru.NewNoHitLRU(ctx, nohitlru.NoHitLRUType, nil)
+	// A prefill-decode pod is a candidate in both profiles. The decode profile
+	// sees no cache hit and picks it; the prefill profile sees a hit on
+	// prefill-a and picks prefill-a.
+	shared := newColdNS("pd-a")
+	decodeB := newColdNS("decode-b")
+	prefillA := newColdNS("prefill-a")
+	prefillA.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(5, 10, 1))
+
+	req := &scheduling.InferenceRequest{RequestID: "pd-shared"}
+	scorer.Score(ctx, req, []scheduling.Endpoint{shared, decodeB})
+	scorer.Score(ctx, req, []scheduling.Endpoint{shared, prefillA})
+	_ = scorer.PreRequest(ctx, req, &scheduling.SchedulingResult{
+		PrimaryProfileName: "decode",
+		PrefillProfileName: "prefill",
+		ProfileResults: map[string]*scheduling.ProfileRunResult{
+			"decode":  {TargetEndpoints: []scheduling.Endpoint{shared}},
+			"prefill": {TargetEndpoints: []scheduling.Endpoint{prefillA}},
+		},
+	})
+
+	if diff := cmp.Diff([]string{"default/pd-a"}, dumpLRU(t, scorer).Endpoints); diff != "" {
+		t.Errorf("LRU after P/D request (-want +got):\n%s", diff)
+	}
 }
 
 func TestNoHitLRURanksUsedEndpointsAmongCandidates(t *testing.T) {

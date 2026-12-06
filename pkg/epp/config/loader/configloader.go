@@ -249,7 +249,17 @@ func instantiatePlugins(configuredPlugins []configapiv1.PluginSpec, handle fwkpl
 	for _, spec := range orderedPlugins {
 
 		if meta, ok := fwkplugin.RegistryMetadata[spec.Type]; ok && meta.Deprecated {
-			logger.Info("DEPRECATION warning: plugin is deprecated", "plugin", spec.Name, "type", spec.Type)
+			kvs := []any{"plugin", spec.Name, "type", spec.Type}
+			if meta.ReplacementType != "" {
+				kvs = append(kvs, "replacement", meta.ReplacementType)
+			}
+			if meta.DeprecatedIn != "" {
+				kvs = append(kvs, "deprecatedIn", meta.DeprecatedIn)
+			}
+			if meta.ScheduledRemovalIn != "" {
+				kvs = append(kvs, "scheduledRemovalIn", meta.ScheduledRemovalIn)
+			}
+			logger.Info("DEPRECATION warning: plugin is deprecated", kvs...)
 		}
 
 		factory := fwkplugin.Registry[spec.Type]

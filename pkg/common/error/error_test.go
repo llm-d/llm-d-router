@@ -298,6 +298,12 @@ func TestBuildErrResponse(t *testing.T) {
 			wantBody:       `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`,
 		},
 		{
+			name:           "RequestTimeout returns 408",
+			err:            Error{Code: RequestTimeout, Msg: "request body not received"},
+			wantHTTPStatus: envoyTypePb.StatusCode_RequestTimeout,
+			wantBody:       `{"error":{"message":"request body not received","type":"invalid_request_error","code":408}}`,
+		},
+		{
 			name:           "ResourceExhausted returns 429",
 			err:            Error{Code: ResourceExhausted, Msg: "no capacity"},
 			wantHTTPStatus: envoyTypePb.StatusCode_TooManyRequests,

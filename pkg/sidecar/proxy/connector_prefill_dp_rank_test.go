@@ -47,7 +47,8 @@ type prefillRankPath struct {
 }
 
 // startPrefillRankTestProxy starts a proxy with mock prefill and decode backends.
-func startPrefillRankTestProxy(t *testing.T, connector string, moriWriteParallel bool, bootstrapPort int) prefillRankPath {
+// mutate edits the proxy Config after the defaults are set.
+func startPrefillRankTestProxy(t *testing.T, connector string, moriWriteParallel bool, bootstrapPort int, mutate ...func(*Config)) prefillRankPath {
 	t.Helper()
 
 	decodeHandler := &mock.ChatCompletionHandler{
@@ -85,6 +86,9 @@ func startPrefillRankTestProxy(t *testing.T, connector string, moriWriteParallel
 		cfg.MoRIIOPrefillHandshakePort = 6302
 		cfg.MoRIIOTPSize = 1
 		cfg.MoRIIODPSize = 1
+	}
+	for _, m := range mutate {
+		m(&cfg)
 	}
 
 	srv := NewProxy(cfg)
@@ -208,6 +212,16 @@ func decodeRemoteEngineID(t *testing.T, h *mock.ChatCompletionHandler, idx int) 
 	return engineID
 }
 
+func kvTransferParamsAt(t *testing.T, h *mock.ChatCompletionHandler, idx int) map[string]any {
+	t.Helper()
+
+	reqs := h.GetCompletionRequests()
+	require.Greater(t, len(reqs), idx)
+	kvParams, ok := reqs[idx][reqcommon.FieldKVTransferParams].(map[string]any)
+	require.True(t, ok)
+	return kvParams
+}
+
 func (b *mooncakeBootstrapStub) setOnQuery(fn func()) {
 	b.mu.Lock()
 	b.onQuery = fn
@@ -289,6 +303,117 @@ func TestPrefillDataParallelRank(t *testing.T) {
 			require.Equal(t, tc.decodeRank, path.decode.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
 		})
 	}
+}
+
+// With --moriio-dp-size 1 the sidecar keeps the rank headers, so both MoRI-IO
+// WRITE-mode bodies name the rank the prefill request is sent to. The decode
+// body's remote_dp_rank is the prefill rank vLLM notifies, and the leader flag
+// lets a decode rank that differs from it send that notification.
+func TestNIXLV2WriteSingleDPBodiesNamePrefillRank(t *testing.T) {
+	cases := []struct {
+		name              string
+		parallel          bool
+		decodeRank        string
+		prefillRankHeader string
+		wantPrefillRank   string
+		wantBodyRank      int
+	}{
+		{
+			name:              "serial_explicit_prefill_rank",
+			decodeRank:        "2",
+			prefillRankHeader: "1",
+			wantPrefillRank:   "1",
+			wantBodyRank:      1,
+		},
+		{
+			name:              "serial_none_removes_decode_rank",
+			decodeRank:        "2",
+			prefillRankHeader: routing.NoDataParallelRank,
+			wantPrefillRank:   "",
+			wantBodyRank:      0,
+		},
+		{
+			name:            "serial_gateway_rank_on_both_legs",
+			decodeRank:      "3",
+			wantPrefillRank: "3",
+			wantBodyRank:    3,
+		},
+		{
+			name:              "parallel_explicit_prefill_rank",
+			parallel:          true,
+			decodeRank:        "2",
+			prefillRankHeader: "1",
+			wantPrefillRank:   "1",
+			wantBodyRank:      1,
+		},
+		{
+			name:              "parallel_none_removes_decode_rank",
+			parallel:          true,
+			decodeRank:        "2",
+			prefillRankHeader: routing.NoDataParallelRank,
+			wantPrefillRank:   "",
+			wantBodyRank:      0,
+		},
+		{
+			name:            "parallel_gateway_rank_on_both_legs",
+			parallel:        true,
+			decodeRank:      "3",
+			wantPrefillRank: "3",
+			wantBodyRank:    3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := startPrefillRankTestProxy(t, constants.KVConnectorNIXLV2, true, 0, func(c *Config) {
+				c.MoRIIOParallelDispatch = tc.parallel
+			})
+			resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+				routing.PrefillEndpointHeader:         path.prefillHostPort,
+				routing.DataParallelRankHeader:        tc.decodeRank,
+				routing.PrefillDataParallelRankHeader: tc.prefillRankHeader,
+			})
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			waitForCompletionCount(t, path.prefill, 1)
+			waitForCompletionCount(t, path.decode, 1)
+			assert.Equal(t, tc.wantPrefillRank, path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
+			assert.Equal(t, tc.decodeRank, path.decode.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
+
+			pkv := kvTransferParamsAt(t, path.prefill, 0)
+			assert.EqualValues(t, tc.wantBodyRank, pkv[requestFieldRemoteDPRank])
+			assert.Equal(t, true, pkv[requestFieldRemoteDPRankOverride])
+			dkv := kvTransferParamsAt(t, path.decode, 0)
+			assert.EqualValues(t, tc.wantBodyRank, dkv[requestFieldRemoteDPRank])
+			assert.Equal(t, true, dkv[requestFieldRemoteDPRankOverride])
+			assert.Equal(t, true, dkv["is_request_leader"])
+		})
+	}
+}
+
+// Serial dispatch sends decode the rank the prefill response returns, which is
+// the rank the prefill worker ran on when the request named none.
+func TestNIXLV2SerialWriteSingleDPKeepsReturnedRank(t *testing.T) {
+	path := startPrefillRankTestProxy(t, constants.KVConnectorNIXLV2, true, 0, func(c *Config) {
+		c.MoRIIOParallelDispatch = false
+	})
+	path.prefill.RawResponse = `{"kv_transfer_params":{"remote_block_ids":[1,2,3],"remote_engine_id":"prefill-engine",` +
+		`"remote_host":"ahost","remote_port":4032,"remote_dp_rank":3,"remote_dp_rank_override":true,"remote_dp_size":4},` +
+		`"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65}}`
+
+	resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+		routing.PrefillEndpointHeader: path.prefillHostPort,
+	})
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	waitForCompletionCount(t, path.decode, 1)
+	assert.Empty(t, path.decode.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
+	dkv := kvTransferParamsAt(t, path.decode, 0)
+	assert.EqualValues(t, 3, dkv[requestFieldRemoteDPRank])
+	assert.Equal(t, true, dkv[requestFieldRemoteDPRankOverride])
+	assert.Equal(t, true, dkv["is_request_leader"])
 }
 
 func TestMooncakePrefillDPRankRefreshesStaleCache(t *testing.T) {
