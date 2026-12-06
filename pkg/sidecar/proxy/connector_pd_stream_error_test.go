@@ -72,7 +72,7 @@ func TestConcurrentPDStreamingPrefillFailureBeforeResponseCommit(t *testing.T) {
 			s.decoderProxy = s.createDecoderProxyHandler(decodeURL, false)
 			sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
-				s.runConcurrentPD(w, withContextLogger(s, r), body, body, prefillURL.Host, connector, true, nil, nil)
+				s.runConcurrentPD(w, withContextLogger(s, r), body, body, prefillURL.Host, connector, true, nil, nil, false)
 			}))
 			defer sidecar.Close()
 
@@ -120,7 +120,7 @@ func TestConcurrentPDStreamingBufferedDecodeWriteFailure(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil).WithContext(ctx)
 	body := []byte(`{"model":"m","stream":true}`)
-	s.runConcurrentPD(errWriter{}, req, body, body, prefillHost, constants.KVConnectorSGLang, true, nil, nil)
+	s.runConcurrentPD(errWriter{}, req, body, body, prefillHost, constants.KVConnectorSGLang, true, nil, nil, false)
 
 	require.Equal(t, routing.StageDecode, summary.failedStageMarker())
 	require.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, snapshotStageMetrics(t).delta(before))
@@ -209,7 +209,7 @@ func TestConcurrentPDStreamingOutcomes(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil).WithContext(ctx)
 			body := []byte(`{"model":"m","stream":true}`)
 			s.runConcurrentPD(stampFailedStage(rec, summary), req, body, body,
-				prefillHost, constants.KVConnectorSGLang, true, nil, nil)
+				prefillHost, constants.KVConnectorSGLang, true, nil, nil, false)
 			select {
 			case <-prefillExited:
 			case <-time.After(time.Second):

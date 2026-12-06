@@ -99,7 +99,7 @@ func (s *Server) handleSGLang(w http.ResponseWriter, r *http.Request, prefillPod
 			}
 			return
 		}
-		s.runConcurrentPD(w, r, body, body, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields)
+		s.runConcurrentPD(w, r, body, body, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields, false)
 		return
 	}
 
@@ -127,7 +127,7 @@ func (s *Server) handleSGLang(w http.ResponseWriter, r *http.Request, prefillPod
 	}
 
 	// Send concurrent prefill and decode requests
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields)
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields, false)
 }
 
 func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefillPodHostPort string) {
@@ -187,7 +187,7 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 		"bootstrap_port", sglangBootstrapPort,
 		"bootstrap_room", roomID)
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, false, nil, nil)
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, false, nil, nil, false)
 }
 
 // parseDPRank returns the data-parallel rank in raw, or nil when raw is not a
