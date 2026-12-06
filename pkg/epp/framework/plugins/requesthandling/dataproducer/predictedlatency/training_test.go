@@ -711,3 +711,13 @@ func endOfStreamTPOT(t *testing.T, response *fwkrh.Response, chunksSoFar int, re
 	require.Fail(t, "expected a TPOT training entry")
 	return 0
 }
+
+// Without a usage block, the decode time is divided over the streamed chunks.
+func TestResponseBody_TPOTFallsBackToChunksWithoutUsage(t *testing.T) {
+	received := time.Now().Add(-1000 * time.Millisecond)
+	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+
+	// The final chunk is the 4th: 900ms of decode over the 3 chunks after the first.
+	got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+	assert.InDelta(t, 900.0/3, got, 0.5)
+}
