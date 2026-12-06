@@ -235,27 +235,17 @@ type PodDiscoveryConfig struct {
 	// The reconciler will connect to tcp://<PodIP>:<SocketPort>
 	// Default: 5557
 	SocketPort int `json:"socketPort"`
-	// ReplaySocketPort is the port where vLLM pods expose their ZMQ ROUTER
-	// socket for replay requests. Disabled when not set (0 or negative).
+	// Deprecated: ReplaySocketPort is ignored. Subscribers recover from the
+	// snapshot served at SnapshotSocketPort.
 	ReplaySocketPort int `json:"replaySocketPort,omitempty"`
 	// SnapshotSocketPort is the port where vLLM pods serve KV cache snapshots,
-	// offset by rank like SocketPort. A subscriber loads the snapshot in place
-	// of a full replay. Disabled when not set (0 or negative).
+	// offset by rank like SocketPort. Disabled when not set (0 or negative).
 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
-	// MaxConcurrentReplays bounds the snapshot loads and replay requests in
-	// flight across the pool's subscribers. A snapshot's timeout starts once
-	// it holds a slot, so a load that waits for one does not fail.
+	// MaxConcurrentReplays bounds the snapshot loads in flight across the
+	// pool's subscribers. A snapshot's timeout starts once it holds a slot, so
+	// a load that waits for one does not fail.
 	// Default: 8.
 	MaxConcurrentReplays int `json:"maxConcurrentReplays,omitempty"`
-}
-
-// EffectiveReplayPort returns the replay socket port.
-// Returns -1 (disabled) when not explicitly configured.
-func (c *PodDiscoveryConfig) EffectiveReplayPort() int {
-	if c.ReplaySocketPort <= 0 {
-		return -1
-	}
-	return c.ReplaySocketPort
 }
 
 // DefaultPodReconcilerConfig returns a default configuration for the pod reconciler.

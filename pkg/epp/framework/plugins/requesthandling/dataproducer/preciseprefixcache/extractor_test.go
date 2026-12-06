@@ -570,7 +570,7 @@ func TestProducer_EnsureSubscriber_RankEndpointDialsGlobalRank(t *testing.T) {
 	cfg.DiscoverPods = true
 	cfg.PodDiscoveryConfig = kvevents.DefaultPodReconcilerConfig()
 	cfg.PodDiscoveryConfig.SocketPort = 5557
-	cfg.PodDiscoveryConfig.ReplaySocketPort = 5600
+	cfg.PodDiscoveryConfig.SnapshotSocketPort = 5600
 
 	subscribers := &fakeSubscriberManager{}
 	p := &Producer{
@@ -589,5 +589,33 @@ func TestProducer_EnsureSubscriber_RankEndpointDialsGlobalRank(t *testing.T) {
 	}))
 
 	assert.Equal(t, []string{"tcp://10.0.0.2:5568"}, subscribers.endpoints)
-	assert.Equal(t, []string{"tcp://10.0.0.2:5611"}, subscribers.replayEndpoints)
+	assert.Equal(t, []string{"tcp://10.0.0.2:5611"}, subscribers.snapshotEndpoints)
+}
+
+// A deprecated replaySocketPort still decodes, and the subscriber recovers
+// from the snapshot alone.
+func TestProducer_EnsureSubscriber_IgnoresReplaySocketPort(t *testing.T) {
+	cfg := kvevents.DefaultConfig()
+	cfg.DiscoverPods = true
+	cfg.PodDiscoveryConfig = kvevents.DefaultPodReconcilerConfig()
+	cfg.PodDiscoveryConfig.SocketPort = 5557
+	cfg.PodDiscoveryConfig.ReplaySocketPort = 5558 //nolint:staticcheck // SA1019: exercising the deprecated field on purpose.
+	cfg.PodDiscoveryConfig.SnapshotSocketPort = 5600
+
+	subscribers := &fakeSubscriberManager{}
+	p := &Producer{
+		typedName:          plugin.TypedName{Type: PluginType, Name: PluginType},
+		subscribersManager: subscribers,
+		kvEventsConfig:     cfg,
+		subscriberCtx:      context.Background(),
+	}
+
+	require.NoError(t, p.ensureSubscriber(context.Background(), &fwkdl.EndpointMetadata{
+		ID:      k8stypes.NamespacedName{Namespace: "ns", Name: "pod-a"},
+		Address: "10.0.0.1",
+		Port:    "8000",
+	}))
+
+	assert.Equal(t, []string{""}, subscribers.replayEndpoints)
+	assert.Equal(t, []string{"tcp://10.0.0.1:5600"}, subscribers.snapshotEndpoints)
 }
