@@ -1189,3 +1189,143 @@ func TestUnaryTokenClientGetsInternalWhenMergedStreamIsMalformed(t *testing.T) {
 		})
 	}
 }
+
+func TestVLLMGRPC_SignsOnlyTransferLegs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+
+	type legCall struct {
+		phase   string
+		prefer  string
+		authHdr string
+		rawBody []byte
+	}
+	var (
+		mu    sync.Mutex
+		calls []legCall
+	)
+	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Errorf("read gRPC request body: %v", readErr)
+			return
+		}
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		prefer := r.Header.Get("Prefer")
+		mu.Lock()
+		calls = append(calls, legCall{
+			phase:   phase,
+			prefer:  prefer,
+			authHdr: r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			rawBody: raw,
+		})
+		mu.Unlock()
+
+		if prefer == "if-available" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		switch phase {
+		case gateway.PhaseEncode:
+			ecStruct, sErr := structpb.NewStruct(map[string]any{
+				"hash-img-1": map[string]any{"remote_host": "10.9.0.1", "remote_port": 5555},
+			})
+			if sErr != nil {
+				t.Errorf("build ec_transfer_params struct: %v", sErr)
+				return
+			}
+			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:     vllmpb.FinishInfo_LENGTH,
+						NumOutputTokens:  1,
+						EcTransferParams: ecStruct,
+					},
+				},
+			})
+		case gateway.PhasePrefill:
+			kvStruct, sErr := structpb.NewStruct(map[string]any{
+				"remote_host": "10.9.0.2",
+				"remote_port": 6666,
+			})
+			if sErr != nil {
+				t.Errorf("build kv_transfer_params struct: %v", sErr)
+				return
+			}
+			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:     vllmpb.FinishInfo_LENGTH,
+						NumOutputTokens:  1,
+						KvTransferParams: kvStruct,
+					},
+				},
+			})
+		case gateway.PhaseDecode:
+			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					TokenIds: []uint32{42},
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:    vllmpb.FinishInfo_STOP,
+						NumOutputTokens: 1,
+					},
+				},
+			})
+		default:
+			t.Errorf("unexpected phase %q", phase)
+		}
+	}))
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL}, gateway.WithTrustedCallerAuth(auth))
+	condStep, err := NewConditionalDecodeStep(gwClient, nil)
+	require.NoError(t, err)
+	encodeStep, err := NewEncodeStep(gwClient, map[string]any{ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+	prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+	decodeStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-grpc-auth-legs",
+		KVTransferParams: map[string]any{},
+		ResponseWriter:   httptest.NewRecorder(),
+		GRPC: &pipeline.VLLMGRPCRequest{
+			Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+				Prompt:   &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 32000, 2}}},
+				Stopping: &vllmpb.StoppingCriteria{MaxNewTokens: 16},
+				Media: []*vllmpb.MediaItem{
+					{
+						Modality: vllmpb.Modality_MODALITY_IMAGE,
+						Uuid:     "hash-img-1",
+						Source:   &vllmpb.MediaItem_DataUri{DataUri: "data:image/png;base64,AAAA"},
+					},
+				},
+			}),
+		},
+	}
+
+	require.NoError(t, condStep.Execute(ctx, reqCtx))
+	require.NoError(t, encodeStep.Execute(ctx, reqCtx))
+	require.NoError(t, prefillStep.Execute(ctx, reqCtx))
+	require.NoError(t, decodeStep.Execute(ctx, reqCtx))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, calls, 4)
+
+	// Conditional-decode and encode carry no transfer params and stay unsigned.
+	require.Equal(t, "if-available", calls[0].prefer)
+	require.Empty(t, calls[0].authHdr)
+	require.Equal(t, gateway.PhaseEncode, calls[1].phase)
+	require.Empty(t, calls[1].authHdr)
+
+	// Prefill and decode carry transfer params and carry valid signatures.
+	require.Equal(t, gateway.PhasePrefill, calls[2].phase)
+	require.NoError(t, auth.Verify(calls[2].authHdr, calls[2].phase, calls[2].rawBody))
+	require.Equal(t, gateway.PhaseDecode, calls[3].phase)
+	require.NoError(t, auth.Verify(calls[3].authHdr, calls[3].phase, calls[3].rawBody))
+}

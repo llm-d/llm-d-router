@@ -1066,6 +1066,7 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	r.requestControlConfig.WithComposeFairnessIDs(cfg.ComposeFairnessIDs)
 	r.requestControlConfig.WithRequestStreamUsage(cfg.RequestStreamUsage)
 	r.requestControlConfig.WithBodyFieldsSanitizationPolicy(cfg.BodyFieldsSanitizationPolicy)
+	r.requestControlConfig.WithTrustedCallerAuth(cfg.TrustedCallerAuth)
 	logger.Info("loaded configuration from file/text successfully")
 
 	return cfg, nil

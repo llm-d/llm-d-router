@@ -77,6 +77,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	for k, v := range extraHeaders {
 		proxyReq.Header.Set(k, v)
 	}
+	gwClient.SignRequest(proxyReq, bodyBytes)
 
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
 		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", len(bodyBytes), "headers", httplog.RedactedHeaders(proxyReq.Header))
