@@ -11,6 +11,7 @@
   - [Ordering contract](#ordering-contract)
   - [Wiring to the datastore](#wiring-to-the-datastore)
 - [Selecting a discovery plugin in the EPP config](#selecting-a-discovery-plugin-in-the-epp-config)
+- [gRPC discovery plugin (experimental)](#grpc-discovery-plugin-experimental)
 - [File Discovery plugin](#file-discovery-plugin)
   - [Parameters](#parameters)
   - [Endpoints file format](#endpoints-file-format)
@@ -213,6 +214,43 @@ setup entirely.  When it is absent the EPP uses the default Kubernetes-based
 discovery (backwards compatible).
 
 ---
+
+## gRPC discovery plugin (experimental)
+
+The `grpc-discovery` plugin subscribes to an external server implementing
+`WatchEndpoints` in [the discovery API](../apix/discovery/v1alpha1/discovery.proto).
+For a Kubernetes Service, set `address` to its DNS name and port and mount the
+server's PEM CA bundle at `caCertPath`. The client verifies the certificate
+against the host in `address`. Plaintext is available only for a literal loopback
+IP with `caCertPath` omitted. Add this configuration and start the EPP with
+`--allow-experimental-plugins`:
+
+```yaml
+plugins:
+  - name: pool-endpoints
+    type: grpc-discovery
+    parameters:
+      address: discovery.demo.svc:19090
+      caCertPath: /etc/discovery/ca.crt
+      namespace: demo
+      poolName: example
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: pool-endpoints
+```
+
+The server sends a full snapshot of the requested pool when each subscription
+starts and whenever its endpoints change. Snapshots on one stream must have
+positive, strictly increasing revisions. An empty snapshot clears the pool.
+Return a gRPC error if the server cannot produce a snapshot so that the EPP
+can keep the last applied candidates.
+
+The plugin becomes ready once all endpoints in a valid snapshot are registered.
+It retries failed registrations locally while the stream stays open. A newer
+snapshot replaces the pending registrations. On reconnect,
+it reconciles the full set of endpoints, including removals. The EPP exposes
+the applied addresses at `GET /v1/endpoints`.
 
 ## File Discovery plugin
 
