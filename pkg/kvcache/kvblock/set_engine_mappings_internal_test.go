@@ -47,9 +47,9 @@ func storedMapping(idx *InMemoryIndex, engineKey BlockHash) ([]BlockHash, bool) 
 		return nil, false
 	}
 	if ref.interior {
-		return append(slices.Clone(ref.mapping.requestKeys), EmptyBlockHash), true
+		return append(slices.Clone(ref.requestKeys()), EmptyBlockHash), true
 	}
-	return ref.mapping.requestKeys, true
+	return ref.requestKeys(), true
 }
 
 // TestSetEngineMappingsMatchesMapBuild requires setEngineMappings to store
@@ -161,4 +161,29 @@ func TestSetEngineMappingsRunsDoNotShareCapacity(t *testing.T) {
 	require.True(t, ok, "engine key %s missing", engineKeys[1])
 	require.Equal(t, []BlockHash{5, 6, 7, 8}, second,
 		"append on the first run reached the second engine key's run")
+}
+
+// TestSetEngineMappingsMergedRunHasNoSpareCapacity requires a mapping merged
+// from two stores to be capped at its length too, so appends by two callers
+// holding the same run do not write into each other.
+func TestSetEngineMappingsMergedRunHasNoSpareCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second []BlockHash
+	}{
+		{"one_request_key_per_store", []BlockHash{1}, []BlockHash{2}},
+		{"three_request_keys_per_store", []BlockHash{1, 2, 3}, []BlockHash{4, 5, 6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
+			require.NoError(t, err)
+			idx.setEngineMappings(nil, []BlockHash{101}, tc.first)
+			idx.setEngineMappings(nil, []BlockHash{101}, tc.second)
+
+			groups, err := idx.GetRequestKeys(t.Context(), []BlockHash{101})
+			require.NoError(t, err)
+			require.Equal(t, tc.second, groups[0])
+			require.Equal(t, len(groups[0]), cap(groups[0]), "an append would write into the stored run's spare capacity")
+		})
+	}
 }

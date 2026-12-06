@@ -155,6 +155,15 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 		testEvictPreservesEngineMappingForOtherTiers(t, ctx, index)
 	})
 
+	t.Run("evict_shared_request_key_known_limit", func(t *testing.T) {
+		index := indexFactory(t)
+		testEvictSharedRequestKey(t, ctx, index)
+	})
+
+	t.Run("evict_engine_key_follows_its_own_stores", func(t *testing.T) {
+		testEvictEngineKeyFollowsOwnStores(t, ctx, indexFactory)
+	})
+
 	t.Run("GroupedEntriesCoexist", func(t *testing.T) {
 		index := indexFactory(t)
 		testGroupedEntriesCoexist(t, ctx, index)
@@ -1213,4 +1222,80 @@ func testLookupPreservesGroupIdentity(t *testing.T, ctx context.Context, index I
 	require.NoError(t, err)
 	require.Len(t, podsPerKey[requestKey], 1)
 	assert.Equal(t, pod, podsPerKey[requestKey][0])
+}
+
+// testEvictSharedRequestKey has pod b hold request key 2 under engine key 8 and
+// request key 1 under engine key 7, where pod a stored request key 2. The known
+// limit: a mapping does not record which pod made a store, so pod b's removal of
+// engine key 7 also drops its entry on request key 2. Pod a keeps its entry.
+// Not wanted behaviour; recording the pod should return both pods.
+func testEvictSharedRequestKey(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	podA := []PodEntry{{PodIdentifier: "a", DeviceTier: "gpu"}}
+	podB := []PodEntry{{PodIdentifier: "b", DeviceTier: "gpu"}}
+	require.NoError(t, index.Add(ctx, []BlockHash{8}, []BlockHash{2}, podB))
+	require.NoError(t, index.Add(ctx, []BlockHash{7}, []BlockHash{2}, podA))
+	require.NoError(t, index.Add(ctx, []BlockHash{7}, []BlockHash{1}, podB))
+
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{7}, podB))
+
+	hits, err := index.Lookup(ctx, []BlockHash{1}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, hits[1])
+	hits, err = index.Lookup(ctx, []BlockHash{2}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, podA, hits[2])
+}
+
+// testEvictEngineKeyFollowsOwnStores stores two engine keys for one request key
+// after one or both of them have stored other request keys. Removal by one engine
+// key reaches the request keys that key stored, and no others.
+func testEvictEngineKeyFollowsOwnStores(t *testing.T, ctx context.Context, indexFactory func(testing.TB) Index) {
+	podA := PodEntry{PodIdentifier: "a", DeviceTier: "gpu"}
+	podB := PodEntry{PodIdentifier: "b", DeviceTier: "gpu"}
+	type store struct {
+		engineKeys []BlockHash
+		requestKey BlockHash
+		pod        PodEntry
+	}
+	tests := []struct {
+		name   string
+		stores []store
+		evict  []BlockHash
+		want   map[BlockHash][]PodEntry
+	}{
+		{
+			name:   "first_key_keeps_its_history",
+			stores: []store{{[]BlockHash{1}, 10, podA}, {[]BlockHash{1, 2}, 20, podB}},
+			evict:  []BlockHash{1},
+			want:   map[BlockHash][]PodEntry{10: nil, 20: {podB}},
+		},
+		{
+			name:   "first_key_does_not_take_the_history_of_the_last",
+			stores: []store{{[]BlockHash{2}, 10, podA}, {[]BlockHash{1, 2}, 20, podA}},
+			evict:  []BlockHash{1},
+			want:   map[BlockHash][]PodEntry{10: {podA}, 20: nil},
+		},
+		{
+			name:   "each_key_keeps_its_own_history",
+			stores: []store{{[]BlockHash{1}, 10, podA}, {[]BlockHash{2}, 30, podA}, {[]BlockHash{1, 2}, 20, podB}},
+			evict:  []BlockHash{1, 2},
+			want:   map[BlockHash][]PodEntry{10: nil, 30: nil, 20: {podB}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			index := indexFactory(t)
+			for _, s := range tc.stores {
+				require.NoError(t, index.Add(ctx, s.engineKeys, []BlockHash{s.requestKey}, []PodEntry{s.pod}))
+			}
+			require.NoError(t, index.Evict(ctx, EngineKey, tc.evict, []PodEntry{podA}))
+
+			for requestKey, want := range tc.want {
+				hits, err := index.Lookup(ctx, []BlockHash{requestKey}, nil)
+				require.NoError(t, err)
+				assert.Equal(t, want, hits[requestKey], "request key %d", requestKey)
+			}
+		})
+	}
 }
