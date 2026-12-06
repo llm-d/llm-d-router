@@ -177,7 +177,13 @@ func (pl *PredictedLatency) ResponseBody(ctx context.Context, request *fwksched.
 
 		if predictedLatencyCtx.ttft > 0 && predictedLatencyCtx.generatedTokenCount > 1 {
 			e2eMs := float64(predictedLatencyCtx.lastTokenTimestamp.Sub(predictedLatencyCtx.requestReceivedTimestamp).Milliseconds())
-			predictedLatencyCtx.avgTPOT = (e2eMs - predictedLatencyCtx.ttft) / float64(predictedLatencyCtx.generatedTokenCount-1)
+			// A chunk can carry several tokens, so the token count reported when the
+			// model server ends the stream replaces the chunk count.
+			decodeSteps := predictedLatencyCtx.generatedTokenCount - 1
+			if response.TerminationCause == fwkrh.TerminationCauseNatural && response.Usage.CompletionTokens > 1 {
+				decodeSteps = response.Usage.CompletionTokens - 1
+			}
+			predictedLatencyCtx.avgTPOT = (e2eMs - predictedLatencyCtx.ttft) / float64(decodeSteps)
 		}
 
 		if predictedLatencyCtx.avgTPOT > 0 {

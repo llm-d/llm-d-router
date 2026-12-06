@@ -666,3 +666,83 @@ func labelsForFamily(t *testing.T, families []*dto.MetricFamily, name string) ma
 	t.Fatalf("metric family %q not found", name)
 	return nil
 }
+
+// endOfStreamTPOT delivers the end-of-stream response for a streaming request
+// whose first token arrived 100ms after receipt and that has streamed
+// chunksSoFar chunks, counting the first. It returns the TPOT of the training
+// entry the response produces.
+func endOfStreamTPOT(t *testing.T, response *fwkrh.Response, chunksSoFar int, received, lastToken time.Time) float64 {
+	t.Helper()
+	router := createTestRouter()
+	router.config.StreamingMode = true
+	mp := &mockPredictor{}
+	router.latencypredictor = mp
+
+	endpoint := createTestEndpoint("decode-pod", 0.5, 1, 1)
+	request := createTestInferenceRequest("tpot-denominator", 100, 50)
+
+	plCtx := newPredictedLatencyContext(request)
+	plCtx.targetMetadata = endpoint.GetMetadata()
+	plCtx.schedulingResult = createTestSchedulingResult(endpoint.GetMetadata())
+	plCtx.targetModel = request.TargetModel
+	plCtx.incomingModelName = testModelName
+	plCtx.requestReceivedTimestamp = received
+	plCtx.lastTokenTimestamp = lastToken
+	plCtx.ttft = 100
+	plCtx.generatedTokenCount = chunksSoFar
+	plCtx.lastSeenMetrics["default"] = &fwkdl.Metrics{
+		KVCacheUsagePercent: 0.5,
+		WaitingQueueSize:    1,
+		RunningRequestsSize: 1,
+	}
+	router.setPredictedLatencyContextForRequest(request, plCtx)
+
+	queue := newRequestPriorityQueue()
+	queue.Add(request.Headers[reqcommon.RequestIDHeaderKey], 50.0)
+	router.runningRequestLists.Store(endpoint.GetMetadata().ID, queue)
+
+	router.ResponseBody(context.Background(), request, response, endpoint.GetMetadata())
+
+	for _, entry := range mp.capturedTrainingEntries {
+		if entry.ActualTPOT > 0 {
+			return entry.ActualTPOT
+		}
+	}
+	require.Fail(t, "expected a TPOT training entry")
+	return 0
+}
+
+// Without a usage block, the decode time is divided over the streamed chunks.
+func TestResponseBody_TPOTFallsBackToChunksWithoutUsage(t *testing.T) {
+	received := time.Now().Add(-1000 * time.Millisecond)
+	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+
+	// The final chunk is the 4th: 900ms of decode over the 3 chunks after the first.
+	got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+	assert.InDelta(t, 900.0/3, got, 0.5)
+}
+
+// The usage count is trusted only when the model server ended the stream, so a
+// truncated stream keeps dividing the decode time over the streamed chunks.
+func TestResponseBody_TPOTIgnoresUsageOnTruncatedStream(t *testing.T) {
+	received := time.Now().Add(-1000 * time.Millisecond)
+	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect}
+	response.Usage.CompletionTokens = 9
+
+	// The synthesized end-of-stream record adds no chunk, so the last of the 3
+	// chunks arrived at 1000ms: 900ms of decode over the 2 chunks after the first.
+	got := endOfStreamTPOT(t, response, 3, received, received.Add(1000*time.Millisecond))
+	assert.InDelta(t, 900.0/2, got, 0.01)
+}
+
+// With a usage block, the decode time is divided over the generated tokens
+// rather than the streamed chunks, which can each carry several tokens.
+func TestResponseBody_TPOTDividesByCompletionTokens(t *testing.T) {
+	received := time.Now().Add(-1000 * time.Millisecond)
+	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+	response.Usage.CompletionTokens = 9
+
+	// 900ms of decode over the 8 tokens after the first; the 3 chunks would give 300ms.
+	got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+	assert.InDelta(t, 900.0/8, got, 0.5)
+}
