@@ -22,6 +22,7 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 	"github.com/vmihailenco/msgpack/v5/msgpcode"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -175,7 +176,7 @@ func (f *typedEventFields) sglangBlockStoredEvent() *kvevents.BlockStoredEvent {
 	// Child blocks inherit the salt through the parent's request key.
 	if f.cacheSalt != "" && f.parentHash == 0 && len(f.blockHashes) > 0 {
 		event.ExtraKeys = make([][]any, len(f.blockHashes))
-		event.ExtraKeys[0] = []any{f.cacheSalt}
+		event.ExtraKeys[0] = []any{kvblock.CacheSaltKey(f.cacheSalt)}
 	}
 	return event
 }
