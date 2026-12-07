@@ -604,6 +604,43 @@ func TestFlowControlPredictedWait(t *testing.T) {
 	require.Zero(t, band(time.Second, 0, 170).PredictedWait, "queue drained")
 }
 
+// TestFlowControlPredictedWaitExpiredNotDrained: requests that expire or are cancelled leave the
+// queue without being served, so they are not counted in the drain rate.
+func TestFlowControlPredictedWaitExpiredNotDrained(t *testing.T) {
+	s := newFlowScraper(t)
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(30.0)}}}
+	expired := func(n float64) *dto.Metric {
+		return &dto.Metric{Label: labeled("40", "fairness_id", "x", "outcome", "EvictedTTL"),
+			Histogram: &dto.Histogram{SampleSum: ptr.To(60 * n), SampleCount: ptr.To(uint64(n))}}
+	}
+	var b attrmetrics.MultiClusterFlowControl
+	for i := range 4 {
+		b, _ = s.scrape(time.Second, held, []*dto.Metric{waitSeries("40", "x", float64(5*i), float64(5*i)), expired(float64(20 * i))})
+	}
+	require.InDelta(t, 6, b[40].PredictedWait, 1e-9, "30 held at 5/s dispatched; 20/s expired are not drain (else 30/25)")
+}
+
+// TestFlowControlPredictedWaitWindow: the rate covers the last 30 s only, so it follows a change.
+func TestFlowControlPredictedWaitWindow(t *testing.T) {
+	s := newFlowScraper(t)
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(30.0)}}}
+	var b attrmetrics.MultiClusterFlowControl
+	n := 0.0
+	for i := range 76 {
+		switch {
+		case i > 40:
+			n += 5
+		case i > 0:
+			n += 10
+		}
+		b, _ = s.scrape(time.Second, held, []*dto.Metric{waitSeries("40", "x", n, n)})
+		if i == 40 {
+			require.InDelta(t, 3, b[40].PredictedWait, 1e-9, "30 held at 10/s")
+		}
+	}
+	require.InDelta(t, 6, b[40].PredictedWait, 1e-9, "35 s later at 5/s: the 10/s period is out of the window")
+}
+
 // TestFlowControlPredictedWaitReturningSeries: a series that misses a scrape (a P/D pool, a router
 // replica behind one Service) comes back with its whole totals. Read as one interval's dispatches,
 // they would make the band drain fast and its queue look empty; they are left out of the rate.

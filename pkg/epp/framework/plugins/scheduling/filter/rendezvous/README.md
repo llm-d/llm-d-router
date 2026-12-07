@@ -23,10 +23,10 @@ hub replica.
 A cluster has room when it has ready pods, its metrics are at most `maxMetricsAgeSeconds` (default 30 s) old, and
 the room check does not mark it full. The default room check (replaced by `guardPluginName`):
 
-- **With flow control** (`llm_d_epp_flow_control_*`): a cluster is full when requests of the
-  request's priority or higher waited longer than `maxWaitSeconds`, in the queue or before leaving
-  it in the last 30 s. It is also full when the predicted wait of a new request (requests in the
-  queue divided by requests dispatched per second) is higher than `maxWaitSeconds`.
+- **With flow control** (`llm_d_epp_flow_control_*`): a cluster is full when a band of the
+  request's priority or higher has a mean wait (last 30 s) above `maxWaitSeconds`, held requests
+  with no dispatch for that long, or a predicted wait for a new request (requests held divided by
+  requests dispatched per second) above `maxWaitSeconds`.
 - **Without flow control**: full when the average vLLM queue per pod reaches `maxQueue`.
 
 Also:
@@ -34,6 +34,8 @@ Also:
 - Ready-pod changes are held before they apply, per hub replica; see the
   [extractor README](../../../datalayer/extractor/metrics/README.md#multi-cluster-support).
 - The scrape interval (default 50 ms) must stay well below `maxWaitSeconds`.
+- A cluster EPP with several replicas behind one Service is read one replica at a time. When the scrape
+  connection moves to another replica, the predicted wait can read low for up to 30 s.
 - `multicluster-metrics-extractor` is required, or the config fails at startup.
 - Room comes from metrics only. To also move conversations off a cluster whose requests fail (for example its
   coordinator is down or its cert is bad), put [`endpoint-health-filter`](../endpointhealth/README.md) first in the

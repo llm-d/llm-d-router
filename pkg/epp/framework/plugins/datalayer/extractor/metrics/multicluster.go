@@ -166,7 +166,7 @@ type waitSample struct {
 	dispatched float64
 	// busy totals the time the band held requests, busyDispatched its dispatches meanwhile.
 	busy, busyDispatched float64
-	// drained excludes a new, returning or reset series' whole totals, which are not one interval's.
+	// drained is the dispatched growth of series diffed against their previous scrape.
 	drained float64
 }
 
