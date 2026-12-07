@@ -284,6 +284,7 @@ func TestParserRegistrySGLangHTTPPaths(t *testing.T) {
 	}{
 		{name: "generate", path: "/generate", want: sglanghttp.SGLangHTTPParserType},
 		{name: "generate_trailing_slash", path: "/generate/", want: sglanghttp.SGLangHTTPParserType},
+		{name: "prefixed_generate", path: "/proxy/generate", want: sglanghttp.SGLangHTTPParserType},
 		{name: "vertex_generate_falls_through", path: "/vertex_generate", want: passthrough.PassthroughParserType},
 		{name: "health_generate_falls_through", path: "/health_generate", want: passthrough.PassthroughParserType},
 		{name: "regenerate_falls_through", path: "/regenerate", want: passthrough.PassthroughParserType},

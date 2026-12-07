@@ -107,14 +107,14 @@ type sgLangSamplingParams struct {
 	MaxNewTokens *int64 `json:"max_new_tokens"`
 }
 
-// ParseRequest handles /generate and rejects other paths.
+// ParseRequest handles /generate (including prefixed .../generate paths with an
+// optional trailing slash) and rejects other paths.
 // It returns a ParseResult containing the decoded InferenceRequestBody.
 func (p *SGLangHTTPParser) ParseRequest(_ context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
-	path := strings.TrimSuffix(strings.TrimSpace(request.GetRequestPath(headers)), "/")
-	if path != generatePathSuffix && path != "/"+generatePathSuffix {
-		return nil, fmt.Errorf("unsupported path: %s", path)
+	if request.MatchPathSuffix(request.GetRequestPath(headers), generatePathSuffix) {
+		return p.parseGenerateRequest(body)
 	}
-	return p.parseGenerateRequest(body)
+	return nil, fmt.Errorf("unsupported path: %s", request.GetRequestPath(headers))
 }
 
 // parseGenerateRequest decodes a /generate body into an InferenceRequestBody.
@@ -357,7 +357,8 @@ func isEventStream(headers map[string]string) bool {
 }
 
 // parseStreamingResponse counts SSE data events and reads usage from terminal
-// SGLang /generate events.
+// SGLang /generate events. Cross-chunk completion_tokens summing for n > 1
+// streaming responses is left to a follow-up.
 func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 	parsed := &fwkrh.ParsedResponse{}
 	for line := range bytes.SplitSeq(body, []byte("\n")) {

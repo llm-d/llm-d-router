@@ -330,6 +330,22 @@ func TestSGLangHTTPParser_ParseRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "prefixed generate path",
+			headers: map[string]string{":path": "/proxy/v1/generate"},
+			body:    map[string]any{"input_ids": []any{1, 2, 3}},
+			want: &fwkrequest.InferenceRequestBody{
+				Generate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+			},
+		},
+		{
+			name:    "prefixed generate path with trailing slash",
+			headers: map[string]string{":path": "/proxy/generate/"},
+			body:    map[string]any{"input_ids": []any{1, 2, 3}},
+			want: &fwkrequest.InferenceRequestBody{
+				Generate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+			},
+		},
+		{
 			name:    "unsupported path",
 			headers: map[string]string{":path": "/v1/completions"},
 			body:    map[string]any{"input_ids": []any{1, 2, 3}},
@@ -575,12 +591,12 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 			wantStreamedEvents: 2,
 		},
 		{
-			name:    "streaming_multiple_terminal_events_uses_last_usage",
+			name:    "streaming_counts_events_after_terminal_event",
 			headers: map[string]string{"Content-Type": "text/event-stream"},
 			body: "data: {\"text\":\"a\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
-				"data: {\"text\":\"b\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":7,\"finish_reason\":{\"type\":\"length\"}}}\n\n" +
+				"data: {\"text\":\"\"}\n\n" +
 				"data: [DONE]\n\n",
-			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 7, TotalTokens: 17},
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13},
 			wantStreamedEvents: 2,
 		},
 		{
@@ -627,7 +643,7 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 
 func TestSGLangHTTPParser_RejectsPathWithoutSegmentBoundary(t *testing.T) {
 	parser := NewSGLangHTTPParser()
-	for _, path := range []string{"/regenerate", "/health_generate", "/vertex_generate", "/inference/v1/generate", "/prefix/generate"} {
+	for _, path := range []string{"/regenerate", "/health_generate", "/vertex_generate"} {
 		t.Run(path, func(t *testing.T) {
 			_, err := parser.ParseRequest(
 				context.Background(),
