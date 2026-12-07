@@ -28,11 +28,12 @@ limitations under the License.
 package crossbandfairness
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -67,8 +68,8 @@ func buildWeightAnchors(ratios map[int]float64) []weightAnchor {
 	for p, w := range ratios {
 		anchors = append(anchors, weightAnchor{priority: p, weight: w})
 	}
-	sort.Slice(anchors, func(i, j int) bool {
-		return anchors[i].priority < anchors[j].priority
+	slices.SortFunc(anchors, func(a, b weightAnchor) int {
+		return cmp.Compare(a.priority, b.priority)
 	})
 	return anchors
 }
@@ -141,10 +142,6 @@ func (p *crossBandFairnessPolicy) withName(name string) *crossBandFairnessPolicy
 	return p
 }
 
-func (p *crossBandFairnessPolicy) Name() string {
-	return p.name
-}
-
 func (p *crossBandFairnessPolicy) TypedName() plugin.TypedName {
 	return plugin.TypedName{
 		Type: PolicyType,
@@ -171,16 +168,19 @@ func (p *crossBandFairnessPolicy) Rank(_ context.Context, params flowcontrol.Ban
 	p.weightFn(params.Priorities, weights)
 	p.syncBands(params, weights)
 
-	sort.SliceStable(order, func(a, b int) bool {
-		left := p.bands[params.Priorities[order[a]]]
-		right := p.bands[params.Priorities[order[b]]]
+	slices.SortStableFunc(order, func(a, b int) int {
+		left := p.bands[params.Priorities[a]]
+		right := p.bands[params.Priorities[b]]
 		if left.eligible != right.eligible {
-			return left.eligible
+			if left.eligible {
+				return -1
+			}
+			return 1
 		}
 		if !left.eligible {
-			return false
+			return 0
 		}
-		return left.virtualTime < right.virtualTime
+		return cmp.Compare(left.virtualTime, right.virtualTime)
 	})
 
 	p.ranked = p.ranked[:0]
@@ -190,7 +190,9 @@ func (p *crossBandFairnessPolicy) Rank(_ context.Context, params flowcontrol.Ban
 }
 
 // RecordDispatch charges the dispatching band for the opportunity it consumed, advancing its
-// virtual time by one stride (1/weight) so lighter bands fall behind faster than heavier ones.
+// virtual time by one stride (1/weight) so lighter bands fall behind faster than heavier ones. It is
+// the only point at which accounting moves, because it is the only point at which the framework
+// reports that service was rendered.
 //
 // Bands ranked ahead of the dispatching band were offered the opportunity and did not take it, so
 // they were empty or failed to dispatch. Levelling them with the band that was served keeps an idle
@@ -213,35 +215,17 @@ func (p *crossBandFairnessPolicy) RecordDispatch(_ context.Context, priority int
 		}
 	}
 	served.virtualTime += 1.0 / served.weight
+	p.settle()
 }
 
-// syncBands refreshes per-band scheduling state against the active priority set: departed bands are
-// dropped, bands that are new or gated are held at the system virtual time, and all virtual times
-// are rebased so the smallest is zero.
+// syncBands reconciles the tracked bands with the active priority set and refreshes their weight and
+// eligibility. It settles no accounting: the processor ranks on every tick, including ticks that
+// dispatch nothing, and advancing or rebasing virtual time there would charge bands for service they
+// never received.
 //
 // Weights are derived from every active band rather than only the ungated ones, so a band held back
 // transiently does not reshuffle the shares of the bands still dispatching.
 func (p *crossBandFairnessPolicy) syncBands(params flowcontrol.BandSelectionParameters, weights []float64) {
-	// The system virtual time is the smallest virtual time among the bands that were in service on
-	// the previous cycle and still are, which is the position the next band to be served occupies. A
-	// band entering below it would claim service it never deferred. Bands gated on the previous cycle
-	// are excluded because their virtual time tracked this value rather than being earned, and
-	// including them would hold it at a stale position.
-	systemVirtualTime := math.Inf(1)
-	for i, priority := range params.Priorities {
-		if params.Saturation >= params.Ceilings[i] {
-			continue
-		}
-		if b, ok := p.bands[priority]; ok && b.eligible && b.virtualTime < systemVirtualTime {
-			systemVirtualTime = b.virtualTime
-		}
-	}
-	// No band has an earned position: on first activation, or when every band is new or gated, they
-	// all start level.
-	if math.IsInf(systemVirtualTime, 1) {
-		systemVirtualTime = 0
-	}
-
 	for _, b := range p.bands {
 		b.present = false
 	}
@@ -249,14 +233,10 @@ func (p *crossBandFairnessPolicy) syncBands(params flowcontrol.BandSelectionPara
 		eligible := params.Saturation < params.Ceilings[i]
 		b, ok := p.bands[priority]
 		if !ok {
-			b = &bandState{}
+			// A band appearing mid-round holds no claim, so it enters at the front rather than at zero,
+			// which would be a claim on all the service rendered before it existed.
+			b = &bandState{virtualTime: p.frontOfRound(params)}
 			p.bands[priority] = b
-		}
-		// A band that is newly active or currently gated holds no claim. Tracking it at the system
-		// virtual time leaves it first in line the moment it can dispatch, without the catch-up burst
-		// it would take if it kept the virtual time it held before.
-		if !ok || !eligible {
-			b.virtualTime = systemVirtualTime
 		}
 		b.weight = weights[i]
 		b.eligible = eligible
@@ -267,12 +247,51 @@ func (p *crossBandFairnessPolicy) syncBands(params flowcontrol.BandSelectionPara
 			delete(p.bands, priority)
 		}
 	}
+}
 
-	// Rebase to bound virtual time growth over long runs. A uniform shift leaves the order unchanged.
-	if systemVirtualTime != 0 {
-		for _, b := range p.bands {
-			b.virtualTime -= systemVirtualTime
+// frontOfRound reports the position an arriving band takes: the smallest virtual time among the
+// bands in service, or among all tracked bands when none is ungated.
+func (p *crossBandFairnessPolicy) frontOfRound(params flowcontrol.BandSelectionParameters) float64 {
+	front, tracked := math.Inf(1), math.Inf(1)
+	for i, priority := range params.Priorities {
+		b, ok := p.bands[priority]
+		if !ok {
+			continue
 		}
+		tracked = math.Min(tracked, b.virtualTime)
+		if params.Saturation < params.Ceilings[i] {
+			front = math.Min(front, b.virtualTime)
+		}
+	}
+	if !math.IsInf(front, 1) {
+		return front
+	}
+	if !math.IsInf(tracked, 1) {
+		return tracked
+	}
+	return 0
+}
+
+// settle rebases the round against the band at its front, after service has been rendered.
+//
+// A gated band is clamped up to that position and no further: it keeps any debt it earned before
+// being held back, and it does not accumulate a claim for the cycles it sat out. Subtracting the
+// front from every band then bounds virtual time growth without changing the order.
+func (p *crossBandFairnessPolicy) settle() {
+	systemVirtualTime := math.Inf(1)
+	for _, b := range p.bands {
+		if b.eligible {
+			systemVirtualTime = math.Min(systemVirtualTime, b.virtualTime)
+		}
+	}
+	if math.IsInf(systemVirtualTime, 1) {
+		return
+	}
+	for _, b := range p.bands {
+		if !b.eligible {
+			b.virtualTime = math.Max(b.virtualTime, systemVirtualTime)
+		}
+		b.virtualTime -= systemVirtualTime
 	}
 }
 
@@ -323,7 +342,8 @@ func computeWeightsExplicit(anchors []weightAnchor, priorities []int, out []floa
 					out[i] = anchors[j+1].weight
 					break
 				}
-				ratio := float64(p-anchors[j].priority) / float64(anchors[j+1].priority-anchors[j].priority)
+				ratio := (float64(p) - float64(anchors[j].priority)) /
+					(float64(anchors[j+1].priority) - float64(anchors[j].priority))
 				out[i] = anchors[j].weight + ratio*(anchors[j+1].weight-anchors[j].weight)
 				break
 			}

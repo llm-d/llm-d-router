@@ -43,6 +43,14 @@ const (
 	defaultDistribution = distributionLinear
 )
 
+// Bounds on configured weights. A band's stride is 1/weight, so a weight near zero produces a stride
+// large enough to strand the band, and a spread wider than these bounds costs the precision that
+// keeps virtual times comparable.
+const (
+	minRatio float64 = 1e-6
+	maxRatio float64 = 1e6
+)
+
 // apiConfig represents the external configuration schema for the cross-band fairness policy.
 // It is designed to be deserialized from JSON via the plugin's raw parameters.
 type apiConfig struct {
@@ -70,7 +78,7 @@ type apiConfig struct {
 	// between weights matter, so they need not sum to any particular total. Missing priorities
 	// interpolate linearly between anchors over priority value, or clamp to boundary anchors.
 	//
-	// Required when distribution is "explicit". Every weight must be strictly positive.
+	// Required when distribution is "explicit". Every weight must be in [1e-6, 1e6].
 	// Unused and rejected when distribution is not "explicit".
 	Ratios map[int]float64 `json:"ratios,omitempty"`
 }
@@ -158,8 +166,9 @@ func validateConfig(cfg *apiConfig) error {
 		}
 	case distributionExplicit:
 		for p, w := range cfg.Ratios {
-			if w <= 0.0 {
-				errs = append(errs, fmt.Errorf("ratio for priority %d must be strictly positive, got %f", p, w))
+			if w < minRatio || w > maxRatio {
+				errs = append(errs, fmt.Errorf("ratio for priority %d must be in [%g, %g], got %g",
+					p, minRatio, maxRatio, w))
 			}
 		}
 	default:
