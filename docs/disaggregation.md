@@ -846,7 +846,11 @@ cached entry by a digest of the request fields that determine the prompt tokens
 (`model`, `cache_salt`, `tools`, `tool_choice`, `reasoning_effort`,
 `chat_template`, `chat_template_kwargs`, and similar) and of the full message history, including the reply the decoder
 generated. A follow-up gets an entry only when its messages extend the turn that
-produced it field for field. A different conversation or tenant, an edited
+produced it field for field. A message with a non-null field outside `role`,
+`name`, `content`, `tool_calls` and `tool_call_id` disables reuse for the
+request, because the engine may render that field into the prompt (an assistant
+`refusal` is rendered when `content` is empty); a `null` placeholder does not.
+A different conversation or tenant, an edited
 message or reply, or a changed tool set misses, and prefill recomputes as usual.
 An entry is used once, because the prefill engine's read releases the
 decode-side blocks, and expires after `--bidirectional-cache-ttl`.

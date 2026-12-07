@@ -239,7 +239,7 @@ func TestKVReuseReplaysOnlyAnExtendedHistory(t *testing.T) {
 	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}}
 	echoWithExtraFields := map[string]any{
 		reqcommon.FieldRole: "assistant", reqcommon.FieldContent: "hi there",
-		"refusal": nil, "annotations": []any{},
+		"refusal": nil, "annotations": nil,
 	}
 	msgs := func() []any {
 		return []any{chatMessage("user", "hello"), chatMessage("assistant", "hi there"), chatMessage("user", "more")}
@@ -252,7 +252,8 @@ func TestKVReuseReplaysOnlyAnExtendedHistory(t *testing.T) {
 		wantHit  bool
 	}{
 		{"extends the turn", chatBody(chatMessage("user", "hello"), chatMessage("assistant", "hi there"), chatMessage("user", "more")), true},
-		{"the echoed reply carries fields the decoder did not send", chatBody(chatMessage("user", "hello"), echoWithExtraFields, chatMessage("user", "more")), true},
+		{"the echoed reply carries null placeholders", chatBody(chatMessage("user", "hello"), echoWithExtraFields, chatMessage("user", "more")), true},
+		{"the echoed reply carries a non-null field", chatBody(chatMessage("user", "hello"), map[string]any{reqcommon.FieldRole: "assistant", reqcommon.FieldContent: "hi there", "annotations": []any{}}, chatMessage("user", "more")), false},
 		{"a different tenant (cache_salt)", with(map[string]any{"cache_salt": "tenant-b"}), false},
 		{"a different model", with(map[string]any{"model": "other"}), false},
 		{"a different tool set", with(map[string]any{"tools": tools}), false},
@@ -383,21 +384,22 @@ func TestKVReuseStoreRejectsIncompleteDecodeResponses(t *testing.T) {
 
 func TestInjectBidirectionalKVParamsCopiesOnlyTheNIXLContract(t *testing.T) {
 	cached, ok := completeKVParams(map[string]any{
-		"do_remote_prefill":         false,
-		"do_remote_decode":          true,
-		"remote_block_ids":          []any{[]any{1}},
-		"remote_engine_id":          "e",
-		"remote_request_id":         "r",
-		"remote_host":               "h",
-		"remote_port":               json.Number("5600"),
-		"remote_num_tokens":         json.Number("64"),
-		"remote_blocks_expiry_time": json.Number("1.5"),
-		"tp_size":                   json.Number("1"),
-		"dcp_size":                  json.Number("1"),
-		"pp_size":                   json.Number("1"),
-		"transfer_mode":             "read",
-		"remote_kv_source":          map[string]any{"remote_host": "elsewhere"},
-		"extra":                     "x",
+		"do_remote_prefill":              false,
+		"do_remote_decode":               true,
+		"remote_block_ids":               []any{[]any{1}},
+		"remote_engine_id":               "e",
+		"remote_request_id":              "r",
+		"remote_host":                    "h",
+		"remote_port":                    json.Number("5600"),
+		"remote_num_tokens":              json.Number("64"),
+		"remote_blocks_expiry_time":      json.Number("1.5"),
+		"remote_registration_generation": json.Number("3"),
+		"tp_size":                        json.Number("1"),
+		"dcp_size":                       json.Number("1"),
+		"pp_size":                        json.Number("1"),
+		"transfer_mode":                  "read",
+		"remote_kv_source":               map[string]any{"remote_host": "elsewhere"},
+		"extra":                          "x",
 	})
 	require.True(t, ok)
 
@@ -414,7 +416,7 @@ func TestInjectBidirectionalKVParamsCopiesOnlyTheNIXLContract(t *testing.T) {
 	require.Equal(t, true, prefill["do_remote_decode"])
 	require.Equal(t, false, prefill["do_remote_prefill"], "the sidecar owns the prefill leg's role flags")
 	for _, field := range []string{"remote_engine_id", "remote_request_id", "remote_host", "remote_port", "remote_block_ids",
-		"remote_num_tokens", "remote_blocks_expiry_time", "tp_size", "dcp_size", "pp_size", "transfer_mode"} {
+		"remote_num_tokens", "remote_blocks_expiry_time", "remote_registration_generation", "tp_size", "dcp_size", "pp_size", "transfer_mode"} {
 		require.Contains(t, prefill, field)
 		require.NotNil(t, prefill[field], field)
 	}
@@ -450,6 +452,47 @@ func TestCloneSharesTheKVReuseCacheAcrossRanks(t *testing.T) {
 	require.NotNil(t, second.take())
 }
 
+// TestKVReuseMissesAnEchoedRefusal pins the fail-closed rule: vLLM renders a
+// refusal into the prompt when content is empty, so an entry stored for an empty
+// reply must not replay to an echo that carries one.
+func TestKVReuseMissesAnEchoedRefusal(t *testing.T) {
+	s := newBidirectionalTestServer(t, 1)
+	token := eppSessionToken(testPodNamespace, testPodName, 0)
+	first := s.newKVReuse(requestWithSession(""), chatBody(chatMessage("user", "hello")), reqcommon.APITypeChatCompletions)
+	require.NotNil(t, first)
+	require.True(t, first.store(captureJSON(t, nixlDecodeResponse(t, chatMessage("assistant", "")))))
+
+	refusalEcho := map[string]any{reqcommon.FieldRole: "assistant", reqcommon.FieldContent: "", "refusal": "I can't help with that."}
+	followUp := chatBody(chatMessage("user", "hello"), refusalEcho, chatMessage("user", "more"))
+	require.Nil(t, s.newKVReuse(requestWithSession(token), followUp, reqcommon.APITypeChatCompletions).take())
+}
+
+// TestKVReuseReplaysTheRegistrationGeneration pins that a replayed entry carries
+// remote_registration_generation, which vLLM's pull worker needs to redo the
+// NIXL handshake, and that a retried prefill drops it with the rest of the replay.
+func TestKVReuseReplaysTheRegistrationGeneration(t *testing.T) {
+	s := newBidirectionalTestServer(t, 1)
+	token := eppSessionToken(testPodNamespace, testPodName, 0)
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(nixlDecodeResponse(t, chatMessage("assistant", "hi there")), &resp))
+	resp["kv_transfer_params"].(map[string]any)["remote_registration_generation"] = 2
+	body, err := json.Marshal(resp)
+	require.NoError(t, err)
+
+	first := s.newKVReuse(requestWithSession(""), chatBody(chatMessage("user", "hello")), reqcommon.APITypeChatCompletions)
+	require.True(t, first.store(captureJSON(t, body)))
+
+	followUp := chatBody(chatMessage("user", "hello"), chatMessage("assistant", "hi there"), chatMessage("user", "more"))
+	cached := s.newKVReuse(requestWithSession(token), followUp, reqcommon.APITypeChatCompletions).take()
+	require.NotNil(t, cached)
+
+	prefill := map[string]any{"do_remote_prefill": false}
+	injectBidirectionalKVParams(prefill, cached)
+	require.Equal(t, json.Number("2"), prefill["remote_registration_generation"])
+	dropBidirectionalKVParams(prefill)
+	require.NotContains(t, prefill, "remote_registration_generation")
+}
+
 func TestKVReuseReplaysOnlyToARoutedFollowUp(t *testing.T) {
 	s := newBidirectionalTestServer(t, 1)
 	first := s.newKVReuse(requestWithSession(""), chatBody(chatMessage("user", "hello")), reqcommon.APITypeChatCompletions)
@@ -482,6 +525,7 @@ func TestDropBidirectionalKVParamsRestoresThePlainPrefillRequest(t *testing.T) {
 	cached, ok := completeKVParams(map[string]any{
 		"do_remote_decode": true, "remote_block_ids": []any{[]any{1}}, "remote_engine_id": "e",
 		"remote_request_id": "r", "remote_host": "h", "remote_port": json.Number("1"), "remote_num_tokens": json.Number("64"),
+		"remote_registration_generation": json.Number("3"),
 	})
 	require.True(t, ok)
 	injectBidirectionalKVParams(kv, cached)

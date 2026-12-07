@@ -54,13 +54,14 @@ import (
 // request replays. reqcommon declares the remote_* fields the sidecar already
 // writes itself.
 const (
-	requestFieldRemoteRequestID        = "remote_request_id"
-	requestFieldRemoteNumTokens        = "remote_num_tokens"
-	requestFieldRemoteBlocksExpiryTime = "remote_blocks_expiry_time"
-	requestFieldTPSize                 = "tp_size"
-	requestFieldDCPSize                = "dcp_size"
-	requestFieldPPSize                 = "pp_size"
-	requestFieldTransferMode           = "transfer_mode"
+	requestFieldRemoteRequestID              = "remote_request_id"
+	requestFieldRemoteNumTokens              = "remote_num_tokens"
+	requestFieldRemoteBlocksExpiryTime       = "remote_blocks_expiry_time"
+	requestFieldRemoteRegistrationGeneration = "remote_registration_generation"
+	requestFieldTPSize                       = "tp_size"
+	requestFieldDCPSize                      = "dcp_size"
+	requestFieldPPSize                       = "pp_size"
+	requestFieldTransferMode                 = "transfer_mode"
 )
 
 // Chat message fields shared by the request-side canonical form and the
@@ -77,7 +78,9 @@ const (
 
 // bidirectionalKVParamFields lists the decode-response fields copied into the
 // prefill request. do_remote_prefill and do_remote_decode are excluded: the
-// sidecar sets both for the prefill leg itself.
+// sidecar sets both for the prefill leg itself. remote_registration_generation
+// is included because vLLM's pull worker uses it to redo the NIXL handshake
+// after the remote KV registration changes.
 var bidirectionalKVParamFields = []string{
 	reqcommon.FieldRemoteEngineID,
 	requestFieldRemoteRequestID,
@@ -86,6 +89,7 @@ var bidirectionalKVParamFields = []string{
 	reqcommon.FieldRemoteBlockIDs,
 	requestFieldRemoteNumTokens,
 	requestFieldRemoteBlocksExpiryTime,
+	requestFieldRemoteRegistrationGeneration,
 	requestFieldTPSize,
 	requestFieldDCPSize,
 	requestFieldPPSize,
@@ -323,7 +327,7 @@ func (k *kvReuse) lookupKeys() []string {
 		if !hashMessage(h, raw) {
 			return nil
 		}
-		if m, _ := raw.(map[string]any); m[reqcommon.FieldRole] == roleAssistant {
+		if m, _ := raw.(map[string]any); m[reqcommon.FieldRole] == reqcommon.RoleAssistant {
 			keys = append(keys, hex.EncodeToString(h.Sum(nil)))
 		}
 	}
@@ -382,10 +386,14 @@ func completeKVParams(params map[string]any) (map[string]any, bool) {
 	return out, true
 }
 
+// canonicalMessageFields are the chat message fields that canonicalMessage carries.
+var canonicalMessageFields = []string{reqcommon.FieldRole, messageFieldName, reqcommon.FieldContent, messageFieldToolCalls, messageFieldToolCallID}
+
 // canonicalMessage is the part of a chat message that determines the prompt
-// tokens. The decoder's reply and the client's echo of it carry different extra
-// fields (refusal, annotations), so both are reduced to this form before
-// hashing.
+// tokens. A client's echo of the decoder's reply may carry null placeholders,
+// which hashMessage drops. A non-null field outside this form disables reuse,
+// because vLLM renders an assistant refusal into the prompt when content is
+// empty, so such a message would share an entry with one that lacks the field.
 type canonicalMessage struct {
 	Role       string              `json:"role"`
 	Name       string              `json:"name,omitempty"`
@@ -401,8 +409,8 @@ type canonicalToolCall struct {
 }
 
 // hashMessage writes the canonical form of one chat message to h. It reports
-// false for a message it cannot canonicalize, which disables reuse for the
-// request.
+// false for a message it cannot canonicalize, or for one with a non-null field
+// outside canonicalMessageFields. Either disables reuse for the request.
 func hashMessage(h hash.Hash, raw any) bool {
 	m, ok := raw.(map[string]any)
 	if !ok {
@@ -411,6 +419,11 @@ func hashMessage(h hash.Hash, raw any) bool {
 	role, _ := m[reqcommon.FieldRole].(string)
 	if role == "" {
 		return false
+	}
+	for field, v := range m {
+		if v != nil && !slices.Contains(canonicalMessageFields, field) {
+			return false
+		}
 	}
 	c := canonicalMessage{Role: role}
 	c.Name, _ = m[messageFieldName].(string)

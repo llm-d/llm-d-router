@@ -287,7 +287,7 @@ func (c *decodeCapture) result() (params, reply map[string]any, ok bool) {
 	if !ok {
 		return nil, nil, false
 	}
-	reply = map[string]any{reqcommon.FieldRole: roleAssistant}
+	reply = map[string]any{reqcommon.FieldRole: reqcommon.RoleAssistant}
 	if content := c.content.String(); content != "" {
 		reply[reqcommon.FieldContent] = content
 	}
