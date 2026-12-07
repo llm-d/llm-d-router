@@ -1661,6 +1661,7 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 		{Request: headersFrame(map[string]string{
 			":method":               http.MethodGet,
 			":path":                 "/v1/realtime",
+			"x-request-id":          "test-request-id",
 			"connection":            "Upgrade",
 			"upgrade":               "websocket",
 			"sec-websocket-key":     "dGhlIHNhbXBsZSBub25jZQ==",
@@ -1688,10 +1689,15 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 		setHeaders[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 	}
 	assert.Equal(t, "1.2.3.4:80", setHeaders[metadata.DestinationEndpointKey])
-	// Envoy owns the upgrade: the mutation must neither set nor remove the
-	// hop-by-hop headers, or the pod would not see a WebSocket upgrade.
-	assert.NotContains(t, setHeaders, "connection")
-	assert.NotContains(t, setHeaders, "upgrade")
+	// The mutation carries only EPP-generated headers: every client header,
+	// including the hop-by-hop connection/upgrade pair and multi-value
+	// headers like Sec-WebSocket-Protocol, is forwarded by Envoy's original
+	// request untouched -- neither set nor removed by the mutation.
+	for _, key := range []string{
+		"connection", "upgrade", "sec-websocket-key", "sec-websocket-version", "x-request-id",
+	} {
+		assert.NotContains(t, setHeaders, key)
+	}
 	mutationHeaders := stream.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders()
 	removeHeaders := make([]string, 0, len(mutationHeaders))
 	for _, key := range mutationHeaders {
@@ -1699,9 +1705,7 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 	}
 	assert.NotContains(t, removeHeaders, "connection")
 	assert.NotContains(t, removeHeaders, "upgrade")
-	// The handshake's end-to-end headers must reach the pod unchanged.
-	assert.Equal(t, "dGhlIHNhbXBsZSBub25jZQ==", setHeaders["sec-websocket-key"])
-	assert.Equal(t, "13", setHeaders["sec-websocket-version"])
+	assert.NotContains(t, removeHeaders, "sec-websocket-key")
 }
 
 type mockDirectorRequest struct {

@@ -364,6 +364,18 @@ func (r *Request) dropClientHeader(key string) {
 	r.clientHeaderNames = slices.DeleteFunc(r.clientHeaderNames, func(k string) bool { return k == key })
 }
 
+// dropAllClientHeaders takes every collected client header out of the
+// mutation scope, so the mutation carries only EPP-generated headers and
+// Envoy forwards the client's originals untouched. Use when no client header
+// is modified on the path: the map-based echo holds one value per name, so
+// re-setting a header the client sent on several lines (Sec-WebSocket-Protocol,
+// Cookie) would collapse it to one value upstream.
+func (r *Request) dropAllClientHeaders() {
+	for _, key := range slices.Clone(r.clientHeaderNames) {
+		r.dropClientHeader(key)
+	}
+}
+
 type Response struct {
 	Headers         map[string]string
 	DynamicMetadata *structpb.Struct

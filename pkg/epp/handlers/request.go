@@ -83,12 +83,13 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		if directorErr != nil {
 			return directorErr
 		}
-		// Envoy owns the upgrade and forwards the client's connection and
-		// upgrade headers itself. Keep those two out of the mutation in both
-		// directions: setting them duplicates Envoy's handling, removing them
-		// would strip the upgrade from the upstream request.
-		reqCtx.Request.dropClientHeader("connection")
-		reqCtx.Request.dropClientHeader("upgrade")
+		// No client header is modified on this path, so the mutation carries
+		// only EPP-generated headers and Envoy forwards the client's originals
+		// untouched -- including the hop-by-hop connection and upgrade headers
+		// Envoy's upgrade machinery owns, and multi-value headers
+		// (Sec-WebSocket-Protocol, Cookie) that the map-based echo would
+		// collapse to one value.
+		reqCtx.Request.dropAllClientHeaders()
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 		// Count the upgrade in the request counter, like the body path; the
 		// zero body size stays out of the size histogram, and eviction
