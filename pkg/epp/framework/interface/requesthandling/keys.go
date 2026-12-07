@@ -29,6 +29,9 @@ import "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 // otherwise win silently.
 var (
 	// PriorityKey holds the int priority that replaces Objectives.Priority.
+	// It is also a ceiling on a resolved band (the "resolved-band" attribute):
+	// when a processor publishes a band, the Director applies the lower of the
+	// two, so a declared downgrade is never undone by band inheritance.
 	PriorityKey = plugin.NewDataKey("request-priority", "")
 	// TenantKey holds the string tenant used as the FairnessID of a request
 	// that arrived without a fairness-ID header. The header takes precedence.

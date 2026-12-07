@@ -382,10 +382,22 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	metrics.RecordFairnessIDResolution(d.poolName, reqCtx.SchedulingRequest.FairnessID, source)
 
 	// A plugin may publish a resolved band: the seeded objective priority, a
-	// parent's band, or the minimum of the two. Applying it here, before
-	// admission, finalizes the request's band: bands resolve once and queued
-	// requests never migrate across them.
+	// parent's band, or the minimum of the two. A priority a RequestHeader
+	// processor declared through PriorityKey (e.g. a qos-contract downgrade) is
+	// a ceiling on that band: the band may lower it, never raise it, so a
+	// declared downgrade holds whatever band a resolver computes. With no
+	// declared priority the band replaces the seeded objective priority, so
+	// inheritance can still raise a child above its own objective. Applying the
+	// result here, before admission, finalizes the request's band: bands resolve
+	// once and queued requests never migrate across them.
 	if resolvedBand, ok := fwksched.ReadRequestAttribute[int](reqCtx.SchedulingRequest, agentlineage.ResolvedBandKey); ok {
+		if declared, ok := fwksched.ReadRequestAttribute[int](reqCtx.SchedulingRequest, fwkrh.PriorityKey); ok {
+			// The resolver records the uncapped band for this session, and its
+			// children inherit that band. The cap holds across a tree only
+			// because each child is capped again by its own declared priority,
+			// as qos-contract declares one on every request in enforce-limits.
+			resolvedBand = min(resolvedBand, declared)
+		}
 		priority = resolvedBand
 		reqCtx.Priority = resolvedBand
 		reqCtx.SchedulingRequest.Objectives.Priority = resolvedBand
