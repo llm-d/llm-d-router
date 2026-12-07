@@ -48,6 +48,11 @@ type InFlightLoad struct {
 	// maintained with the same lifecycle as Tokens.
 	Requests int64
 
+	// BookedSequenceSlots counts the requested sequences of supported placed
+	// requests until response teardown. With cross-replica sync it includes
+	// peer observations. Zero also covers producers without slot tracking.
+	BookedSequenceSlots int64 `json:",omitempty"`
+
 	// PendingRequests is the number of in-flight requests whose tokens are still
 	// counted in Tokens: until the first chunk, or until end of stream when
 	// estimated output tokens are added.
