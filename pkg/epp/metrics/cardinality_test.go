@@ -160,6 +160,29 @@ func TestRecordRequestCounterSurvivesNonUTF8AndOversizedLabels(t *testing.T) {
 		metricsutil.OverflowValue, metricsutil.OverflowValue, metricsutil.OverflowValue, "0", reqcommon.APISurfaceUnknown.String())))
 }
 
+func TestPriorityClassMetricsFoldInvalidFairnessID(t *testing.T) {
+	Reset()
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(metricsutil.DefaultFairnessIDLabelLimit)
+	t.Cleanup(Reset)
+
+	invalid := "contract-\xff"
+	oversized := strings.Repeat("c", metricsutil.MaxLabelValueLength+1)
+
+	require.NotPanics(t, func() {
+		RecordPriorityClassRequest(invalid, "critical")
+		RecordPriorityClassRequest(oversized, "critical")
+		RecordPriorityClassRequest("tenant-a", "sheddable")
+		RecordPriorityClassShed(invalid, "sheddable")
+		RecordPriorityClassShed("tenant-a", "critical")
+	})
+
+	require.Equal(t, float64(2), promtestutil.ToFloat64(LlmdPriorityClassRequestsTotal.WithLabelValues("critical", metricsutil.OverflowValue)))
+	require.Equal(t, float64(1), promtestutil.ToFloat64(LlmdPriorityClassRequestsTotal.WithLabelValues("sheddable", "tenant-a")))
+	require.Equal(t, float64(1), promtestutil.ToFloat64(LlmdPriorityClassShedTotal.WithLabelValues("sheddable", metricsutil.OverflowValue)))
+	require.Equal(t, float64(1), promtestutil.ToFloat64(LlmdPriorityClassShedTotal.WithLabelValues("critical", "tenant-a")))
+}
+
 // The fairness_id label is populated from a client request header, so the shared limiter must
 // collapse an unbounded flood of distinct IDs into the overflow bucket instead of minting a series
 // per ID.
