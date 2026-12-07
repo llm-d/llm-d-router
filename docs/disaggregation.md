@@ -665,7 +665,7 @@ Specifies which KV transfer protocol the sidecar uses to coordinate prefill/deco
 | `--kv-connector` value | vLLM `kv_connector` | Description |
 |---|---|---|
 | `nixlv2` (default) | `NixlConnector` | NIXL-based KV transfer using RDMA/GPU-direct |
-| `shared-storage` | `SharedStorageConnector` | KV transfer via shared filesystem |
+| `shared-storage` | `ExampleConnector` (named `SharedStorageConnector` before vllm-project/vllm#30201) | KV transfer via shared filesystem |
 | `sglang` | — | SGLang disaggregation protocol |
 | `mooncake` | `MooncakeConnector` | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA |
 | `offloading` | `OffloadingConnector` | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
