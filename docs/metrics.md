@@ -616,7 +616,7 @@ multi-cluster hub and updated once per request it routes; `cluster` is the clust
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_multicluster_rendezvous_decisions_total` | Counter | `plugin_name`, `cluster`, `decision` | Requests routed, by decision: `home` (hashed cluster), `pin` (tenant's pinned cluster), `kept` (stays on its spill cluster), `spill` (home full or down, the scorers picked this cluster), `failover` (home down or without ready pods, and no cluster had room). |
-| `llm_d_epp_multicluster_rendezvous_moved_entries` | Gauge | `plugin_name` | Conversations kept on a cluster other than their home. |
+| `llm_d_epp_multicluster_rendezvous_moved_entries` | Gauge | `plugin_name` | Entries in the moved table: conversations kept on a cluster other than their home, and moved conversations that went back home. |
 
 ### Prefix cache indexer (approximate)
 
