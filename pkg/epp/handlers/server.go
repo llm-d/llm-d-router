@@ -210,6 +210,11 @@ type RequestContext struct {
 	Usage                    fwkrequest.Usage
 	// usageFromEngine is true once an engine usage object has been merged into Usage.
 	usageFromEngine bool
+	// clientRequestID is the x-request-id header as it arrived.
+	// Empty when the header was absent. A generated id is never stored here.
+	clientRequestID string
+	// requestHeadersSeen is true after Process has read the request headers.
+	requestHeadersSeen bool
 	// UsageRecord is written once, when a request finishes.
 	// A success copies Usage. A shed or an error before a body is an explicit zero.
 	UsageRecord    *UsageRecord
@@ -859,7 +864,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// Capture the client API before routing or rendering can rewrite the path.
 			reqCtx.apiSurface = reqcommon.DetectAPISurface(envoy.ExtractHeaderValue(v, ":path"))
 			reqCtx.Request.ID = uuid.NewString()
-			requestID := envoy.ExtractHeaderValue(v, reqcommon.RequestIDHeaderKey)
+			reqCtx.clientRequestID = envoy.ExtractHeaderValue(v, reqcommon.RequestIDHeaderKey)
+			reqCtx.requestHeadersSeen = true
+			requestID := reqCtx.clientRequestID
 			if len(requestID) == 0 {
 				requestID = reqCtx.Request.ID
 				loggerTrace.Info("RequestID header is not found in the request, generated a request id")

@@ -129,7 +129,7 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		reqCtx.Completion = parsedResp.Completion
 	}
 	if endOfStream && reqCtx.responseStatusCode == "" && reqCtx.UsageRecord == nil {
-		reqCtx.UsageRecord = completedUsageRecord(reqCtx.Usage, reqCtx.usageFromEngine)
+		reqCtx.UsageRecord = completedUsageRecord(reqCtx.Usage, reqCtx.usageFromEngine, usageRequestID(reqCtx))
 		fairnessID, _ := extractFairnessAndPriority(reqCtx)
 		metrics.RecordUsageRecord(fairnessID, reqCtx.UsageRecord.Outcome, reqCtx.UsageRecord.Complete())
 	}

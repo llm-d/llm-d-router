@@ -2482,7 +2482,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 					}
 					if test.wantUsage != nil {
 						require.NotNil(t, returnedReqCtx)
-						assert.Equal(t, test.wantUsage, returnedReqCtx.UsageRecord)
+						wantUsage := *test.wantUsage
+						wantUsage.RequestID = reqCtx.Request.Headers[reqcommon.RequestIDHeaderKey]
+						assert.Equal(t, &wantUsage, returnedReqCtx.UsageRecord)
 						assert.True(t, returnedReqCtx.UsageRecord.Complete(), "an explicit zero is complete")
 						assert.Zero(t, returnedReqCtx.UsageRecord.PromptTokens, "the picker does not estimate tokens from the prompt")
 					}
