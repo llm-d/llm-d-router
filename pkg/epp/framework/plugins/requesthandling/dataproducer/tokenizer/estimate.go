@@ -23,6 +23,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
 	tokenizerTypes "github.com/llm-d/llm-d-router/pkg/kvcache/tokenization/types"
@@ -240,6 +241,10 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		return estimateMultiStringCompletions(body.Completions)
 	}
 
+	if text, ok := estimateText(body); ok {
+		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: PackString(text)}}}, nil
+	}
+
 	raw, err := estimateBytes(body)
 	if err != nil {
 		return nil, err
@@ -250,29 +255,40 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 func estimateMultiStringCompletions(req *fwkrequest.CompletionsRequest) (*fwkrequest.TokenizedRequest, error) {
 	prompts := make([]fwkrequest.PromptTokens, 0, len(req.Prompt.Strings))
 	for _, s := range req.Prompt.Strings {
-		ids := PackBytes([]byte(s))
-		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: ids})
+		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: PackString(s)})
 	}
 	return &fwkrequest.TokenizedRequest{Prompts: prompts}, nil
 }
 
-// estimateBytes serializes the user input of a non-chat request body to a byte
-// stream. Coverage matches the protocols the approximate prefix-cache scorer
-// handles. The chat path is handled separately to emit multimodal features.
+// estimateText returns the prompt text of a body whose whole input is one
+// string, so it can be packed without a []byte round trip. A body that carries
+// a JSON structure instead reports false and goes through estimateBytes.
+func estimateText(body *fwkrequest.InferenceRequestBody) (string, bool) {
+	if body.Conversations != nil {
+		return "", false
+	}
+	switch {
+	case body.Completions != nil:
+		return body.Completions.Prompt.PlainText(), true
+	case body.Embeddings != nil:
+		return body.Embeddings.Input.PlainText(), true
+	case body.Generate != nil && body.Generate.Text != "":
+		return body.Generate.Text, true
+	case body.AudioGenerate != nil:
+		return audioGenerateText(body.AudioGenerate), true
+	case body.TextToSpeech != nil:
+		return ttsText(body.TextToSpeech), true
+	default:
+		return "", false
+	}
+}
+
+// estimateBytes serializes the input of a body whose prompt is not a single
+// string. Text prompts are packed by estimateText and never reach this.
 func estimateBytes(body *fwkrequest.InferenceRequestBody) ([]byte, error) {
 	switch {
 	case body.Conversations != nil:
 		return json.Marshal(body.Conversations.Items)
-	case body.Completions != nil:
-		return []byte(body.Completions.Prompt.PlainText()), nil
-	case body.Embeddings != nil:
-		return []byte(body.Embeddings.Input.PlainText()), nil
-	case body.Generate != nil && body.Generate.Text != "":
-		return []byte(body.Generate.Text), nil
-	case body.AudioGenerate != nil:
-		return []byte(audioGenerateText(body.AudioGenerate)), nil
-	case body.TextToSpeech != nil:
-		return []byte(ttsText(body.TextToSpeech)), nil
 	default:
 		return nil, errUnsupportedBody
 	}
@@ -665,6 +681,34 @@ func PackBytes(raw []byte) []uint32 {
 	out := make([]uint32, len(raw)/fwkrequest.BytesPerToken)
 	for i := range out {
 		out[i] = binary.LittleEndian.Uint32(raw[i*fwkrequest.BytesPerToken:])
+	}
+	return out
+}
+
+// PackString packs a string into the same little-endian uint32 tokens PackBytes
+// returns for its bytes, zero-padding the tail. It reads the string in place, so
+// a text prompt does not pay a full-length copy into a []byte that PackBytes
+// would then only read once, which was half of this path's allocation.
+func PackString(s string) []uint32 {
+	if s == "" {
+		return nil
+	}
+	bpt := fwkrequest.BytesPerToken
+	out := make([]uint32, (len(s)+bpt-1)/bpt)
+	// Whole tokens read the string's bytes in place, the way PackBytes reads its
+	// argument. A tail shorter than one token cannot be read that way without
+	// running past the string, so it goes through a zero-filled stack buffer.
+	full := len(s) / bpt
+	if full > 0 {
+		b := unsafe.Slice(unsafe.StringData(s), full*bpt) //#nosec G103 -- reading a string's bytes for a length-bounded copy, no pointer arithmetic
+		for i := 0; i < full; i++ {
+			out[i] = binary.LittleEndian.Uint32(b[i*bpt:])
+		}
+	}
+	if full < len(out) {
+		var tail [fwkrequest.BytesPerToken]byte
+		copy(tail[:], s[full*bpt:])
+		out[full] = binary.LittleEndian.Uint32(tail[:])
 	}
 	return out
 }

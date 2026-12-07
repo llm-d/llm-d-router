@@ -56,6 +56,68 @@ func TestPackBytes(t *testing.T) {
 	assert.Equal(t, []uint32{0x64636261, 0x65}, PackBytes([]byte("abcde")), "tail is zero-padded")
 }
 
+// TestPackString_MatchesPackBytes asserts the string path produces exactly the
+// tokens the byte path produces, including the zero-padded tail, so a prompt
+// packed either way gets the same cache keys.
+func TestPackString_MatchesPackBytes(t *testing.T) {
+	assert.Nil(t, PackString(""))
+	for _, s := range []string{
+		"a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
+		"the quick brown fox jumps over!!",
+		"", "\x00", "\x00\x00\x00\x00", "héllo wörld", "日本語のテキスト",
+		strings.Repeat("x", 1000), strings.Repeat("x", 1001),
+	} {
+		assert.Equal(t, PackBytes([]byte(s)), PackString(s), "PackString(%q)", s)
+	}
+}
+
+// TestPackString_KeyPreserving asserts the string path keeps the scorer's cache
+// keys, the property TestPackBytes_KeyPreserving pins for the byte path.
+func TestPackString_KeyPreserving(t *testing.T) {
+	s := "the quick brown fox jumps over!!" // len 32, 4-byte aligned
+	require.Zero(t, len(s)%fwkrequest.BytesPerToken, "fixture must be %d-byte aligned, got len %d", fwkrequest.BytesPerToken, len(s))
+	tokens := PackString(s)
+	require.Len(t, tokens, len(s)/fwkrequest.BytesPerToken)
+	assert.Equal(t, xxhash.Sum64String(s), hashTokens(tokens), "packed-token hash != string hash; estimate path is not key-preserving")
+}
+
+// FuzzPackString asserts every input packs to the byte path's tokens and never
+// panics on a length the tail path has not seen.
+func FuzzPackString(f *testing.F) {
+	for _, s := range []string{"", "a", "abcd", "abcde", "日本語"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		require.Equal(t, PackBytes([]byte(s)), PackString(s), "PackString(%q)", s)
+	})
+}
+
+// BenchmarkEstimateTextPrompt measures a text prompt through produce, the path
+// a completions, embeddings, or generate request with a text input takes on the
+// estimate backend.
+func BenchmarkEstimateTextPrompt(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"4KiB", 4 << 10},
+		{"128KiB", 128 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		text := strings.Repeat("the quick brown fox ", tc.size/20)
+		body := &fwkrequest.InferenceRequestBody{Generate: &fwkrequest.GenerateRequest{Text: text}}
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(text)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := (estimateBackend{}).produce(context.Background(), body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // TestPackBytes_KeyPreserving asserts packed-token hashing matches raw-byte
 // hashing, so the scorer's cache keys are unchanged.
 func TestPackBytes_KeyPreserving(t *testing.T) {
