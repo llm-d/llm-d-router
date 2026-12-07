@@ -136,6 +136,9 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 					}
 					// The prefill cache-hit count describes the handoff just dropped.
 					reqCtx.PrefillCachedTokens = nil
+					// The prefill cache-write count describes it too: decode
+					// recomputes the prompt and writes the cache itself.
+					reqCtx.PrefillCreatedCacheTokens = nil
 				}
 			}
 			forceStreamResult = result

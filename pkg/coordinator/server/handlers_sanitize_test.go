@@ -244,7 +244,7 @@ func TestHandleInference_PreservesClientTokensOnDedicatedTokenRoutes(t *testing.
 // vllm_xargs and from sampling_params, so the handler drops those copies with
 // the top-level fields.
 func TestHandleInference_DropsNestedTransferParams(t *testing.T) {
-	const clientKV = `"kv_transfer_params":{"do_remote_prefill":true},"ec_transfer_params":{"image":[]}`
+	const clientKV = `"kv_transfer_params":{"do_remote_prefill":true},"ec_transfer_params":{"image":[]},"kv_cache_report_mode":"full"`
 	tests := []struct {
 		name     string
 		path     string
@@ -335,6 +335,21 @@ func TestHandleInference_RejectPolicyRejectsECTransferParams(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), reqcommon.FieldECTransferParams)
+	require.Nil(t, step.captured)
+}
+
+func TestHandleInference_RejectPolicyRejectsKVCacheReportMode(t *testing.T) {
+	metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+	step := &capturingStep{}
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	require.NoError(t, err)
+
+	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}],"vllm_xargs":{"kv_cache_report_mode":"full"}}`
+	rec := httptest.NewRecorder()
+	srv.handleInference(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(raw)))
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "vllm_xargs.kv_cache_report_mode")
 	require.Nil(t, step.captured)
 }
 
