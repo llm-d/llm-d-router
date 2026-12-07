@@ -594,12 +594,16 @@ func (s *RedisSyncer) ensureMarker(ctx context.Context, pub *publication) {
 		return
 	}
 	hashKey := pub.hashKey
+	ttl := pub.ttl
+	if ttl <= 0 {
+		ttl = s.stateTTL
+	}
 	skey := s.streamKey(hashKey, s.replicaID)
 	pipe := s.client.Pipeline()
 	pipe.HSet(ctx, hashKey, field, formatMarker(cur))
-	pipe.HPExpire(ctx, hashKey, s.stateTTL, field)
-	pipe.PExpire(ctx, skey, s.stateTTL)
-	pipe.PExpire(ctx, hashKey, s.stateTTL)
+	pipe.HPExpire(ctx, hashKey, ttl, field)
+	pipe.PExpire(ctx, skey, ttl)
+	extendKeyExpiry(ctx, pipe, hashKey, ttl)
 	if _, err := pipe.Exec(ctx); err != nil {
 		if v := ctrl.LoggerFrom(ctx).V(logutil.DEBUG); v.Enabled() {
 			v.Info("redis-syncer: restore stream marker failed", "key", hashKey, "error", err)

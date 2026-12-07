@@ -442,7 +442,7 @@ func TestStreamSpentBudgetStillRefreshesTTL(t *testing.T) {
 	a.publish(t)
 	require.Zero(t, a.log.count("xadd"))
 	require.Equal(t, 1, a.log.count("hpexpire", "hexpire"))
-	require.Equal(t, 2, a.log.count("pexpire"))
+	require.Equal(t, 3, a.log.count("pexpire"))
 	require.Equal(t, testStateTTL, server.TTL(a.streamKey()))
 }
 
@@ -598,7 +598,7 @@ func TestFullReplicationCommandsAreUnchanged(t *testing.T) {
 			for _, cmd := range recorder.commands {
 				names = append(names, cmd.Name())
 			}
-			require.Equal(t, []string{"multi", "hset", "hpexpire", "pexpire", "hgetall", "exec"}, names)
+			require.Equal(t, []string{"multi", "hset", "hpexpire", "pexpire", "pexpire", "hgetall", "exec"}, names)
 		})
 	}
 }
