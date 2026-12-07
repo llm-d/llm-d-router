@@ -1081,3 +1081,85 @@ func TestRunPickerPluginLogsCandidateNames(t *testing.T) {
 	assert.Contains(t, buf.String(), `{"/pod1":0,"/pod2":1}`,
 		"candidate log must name each endpoint with its weighted score")
 }
+
+type unscopingScorer struct {
+	name  string
+	extra fwksched.Endpoint
+}
+
+func (s *unscopingScorer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "unscoping-scorer", Name: s.name}
+}
+
+func (s *unscopingScorer) Category() fwksched.ScorerCategory { return fwksched.Distribution }
+
+func (s *unscopingScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	out := make(map[fwksched.Endpoint]float64, len(endpoints)+1)
+	for i, ep := range endpoints {
+		// Return unwrapped endpoints to exercise the non-indexed fallback path.
+		out[datalayer.UnscopeEndpoint(ep)] = float64(i+1) / float64(len(endpoints)+1)
+	}
+	if s.extra != nil {
+		out[s.extra] = 1.0
+	}
+	return out
+}
+
+type recordingScorer struct {
+	name string
+	seen []fwksched.Endpoint
+}
+
+func (s *recordingScorer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "recording-scorer", Name: s.name}
+}
+
+func (s *recordingScorer) Category() fwksched.ScorerCategory { return fwksched.Distribution }
+
+func (s *recordingScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	s.seen = datalayer.Unscope(endpoints)
+	out := make(map[fwksched.Endpoint]float64, len(endpoints))
+	for _, ep := range endpoints {
+		out[ep] = 0.5
+	}
+	return out
+}
+
+func TestSchedulerProfileRun_ScorerFallbackForUnscopedAndExtraEndpoints(t *testing.T) {
+	ep1 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, &fwkdl.Metrics{}, nil)
+	ep2 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, &fwkdl.Metrics{}, nil)
+	extra := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-extra"}}, &fwkdl.Metrics{}, nil)
+
+	scorer1 := &unscopingScorer{name: "fallback-test", extra: extra}
+	scorer2 := &recordingScorer{name: "second-scorer"}
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "fallback-picker"}, selected: 1}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer1, scorer2, picker})
+
+	candidates := make([]fwksched.Endpoint, 2, 4)
+	candidates[0], candidates[1] = ep1, ep2
+
+	profile := NewSchedulerProfile().
+		WithScorers(
+			NewWeightedScorer(scorer1, 2),
+			NewWeightedScorer(scorer2, 1),
+		).
+		WithPicker(picker)
+
+	result, err := profile.Run(t.Context(), &fwksched.InferenceRequest{}, candidates)
+	assert.NoError(t, err)
+	if !assert.NotNil(t, result) {
+		return
+	}
+	assert.Equal(t, []fwksched.Endpoint{ep1, ep2}, scorer2.seen,
+		"an extra endpoint returned by scorer 1 must not leak into scorer 2's input")
+	assert.Len(t, result.ScoredCandidates, 3)
+	gotScores := map[fwksched.Endpoint]float64{}
+	for _, c := range result.ScoredCandidates {
+		gotScores[c.Endpoint] = c.Score
+	}
+	assert.InDelta(t, 2.0/3.0+0.5, gotScores[ep1], 1e-9)
+	assert.InDelta(t, 4.0/3.0+0.5, gotScores[ep2], 1e-9)
+	assert.InDelta(t, 2.0, gotScores[extra], 1e-9)
+	// Appending extra inside the fallback must not mutate the caller's spare capacity.
+	assert.Nil(t, candidates[:3][2])
+}
