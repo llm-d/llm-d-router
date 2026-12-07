@@ -91,6 +91,7 @@ Use when hand-tuned, per-band shares are required and the linear distribution do
 
 **Configuration Example (linear):**
 ```yaml
+featureGates: ["flowControl"]
 plugins:
   - type: cross-band-fairness-policy
     name: my-cross-band-fairness
@@ -103,6 +104,7 @@ flowControl:
 
 **Configuration Example (explicit):**
 ```yaml
+featureGates: ["flowControl"]
 plugins:
   - type: cross-band-fairness-policy
     name: my-explicit-fairness
