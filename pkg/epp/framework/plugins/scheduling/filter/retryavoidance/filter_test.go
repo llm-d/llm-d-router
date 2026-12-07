@@ -301,6 +301,28 @@ func TestTraceID(t *testing.T) {
 	assert.Empty(t, traceID(nil))
 }
 
+func TestResponseStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		code int
+		ok   bool
+	}{
+		{name: "valid", raw: "503", code: 503, ok: true},
+		{name: "not_a_number", raw: "abc"},
+		{name: "below_range", raw: "99"},
+		{name: "above_range", raw: "600"},
+		{name: "beyond_int32", raw: "9999999999"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, ok := responseStatus(map[string]string{reqcommon.PseudoHeaderStatus: tt.raw})
+			assert.Equal(t, tt.ok, ok)
+			assert.Equal(t, tt.code, code)
+		})
+	}
+}
+
 func TestFailureChargedToServedEndpoint(t *testing.T) {
 	ctx := context.Background()
 	f := newTestFilter(t, parameters{})

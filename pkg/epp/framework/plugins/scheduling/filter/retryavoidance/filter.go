@@ -287,7 +287,7 @@ type attempt struct {
 	unknownServer atomic.Bool
 	// status is the HTTP status of the response headers, or 0 before they
 	// arrive.
-	status atomic.Int32
+	status atomic.Int64
 	// progressed is set once any response body arrived.
 	progressed atomic.Bool
 	// recorded is set once the attempt's failure was recorded.
@@ -409,7 +409,7 @@ func (f *RetryAvoidanceFilter) ResponseHeader(ctx context.Context, request *fwks
 	if !ok {
 		return
 	}
-	a.status.Store(int32(code)) //#nosec G115 -- an HTTP status fits in int32
+	a.status.Store(int64(code))
 	if code == http.StatusOK && grpcResponse(response.Headers) {
 		return
 	}
@@ -586,6 +586,8 @@ func grpcResponse(headers map[string]string) bool {
 	return grpcframe.IsContentType(headers[reqcommon.HeaderContentType])
 }
 
+// responseStatus returns the response's HTTP status. A value that is not a
+// three-digit status is ignored.
 func responseStatus(headers map[string]string) (int, bool) {
 	raw, ok := headers[reqcommon.PseudoHeaderStatus]
 	if !ok {
@@ -595,7 +597,10 @@ func responseStatus(headers map[string]string) (int, bool) {
 		return 0, false
 	}
 	code, err := strconv.Atoi(raw)
-	return code, err == nil
+	if err != nil || code < 100 || code > 599 {
+		return 0, false
+	}
+	return code, true
 }
 
 // pruneLoop periodically frees expired failure records, drops failed
