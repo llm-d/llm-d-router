@@ -4241,6 +4241,56 @@ llm_d_epp_fairness_id_overflow_total{inference_pool="test-pool",source="tenant_k
 		"llm_d_epp_fairness_id_resolved_total", "llm_d_epp_fairness_id_overflow_total"))
 }
 
+// With requestHandler.composeFairnessIDs enabled, a tenant one RequestHeaderProcessor produces
+// through TenantKey composes with the agent identity another produces, and the composed ID is
+// recorded with source="tenant_key".
+func TestDirector_ComposesTenantKeyWithAgentIdentity(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	})
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(
+			&mockRequestHeaderPlugin{name: "qos-contract", attributeKey: fwkrh.TenantKey, attributeValue: "team/a"},
+			&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: "session-1"},
+		).
+		WithComposeFairnessIDs(true)
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+	headers := map[string]string{":path": "/v1/completions"}
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{ID: "req", Headers: headers, RawBody: body},
+		Parser:  openai.NewOpenAIParser(),
+	}
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, headers)
+	require.NoError(t, err)
+	reqCtx, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, "team%2Fa/session-1", reqCtx.SchedulingRequest.FairnessID,
+		"the TenantKey tenant is percent-encoded and joined with the agent identity")
+	want := `
+# HELP llm_d_epp_fairness_id_resolved_total [ALPHA] Total number of requests by resolved fairness ID and where the ID came from.
+# TYPE llm_d_epp_fairness_id_resolved_total counter
+llm_d_epp_fairness_id_resolved_total{fairness_id="team%2Fa/session-1",inference_pool="test-pool",source="tenant_key"} 1
+`
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(want),
+		"llm_d_epp_fairness_id_resolved_total"))
+}
+
 // TestDirector_AgentIdentityPublishIdentity proves publishIdentity:false is
 // routing-neutral for fairness attribution: a request carrying a session
 // header but no fairness header resolves the same FairnessID and attribution
