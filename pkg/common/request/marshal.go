@@ -28,11 +28,10 @@ import (
 const (
 	hexDigits = "0123456789abcdef"
 
-	// segmentSplitThreshold is the minimum byte length of a pre-encoded field
-	// value that MarshalRequestBodySegments emits as its own segment instead of
-	// copying into the inline buffer. It matches net/http's 4 KB bufio.Writer
-	// size so small bodies stay in one segment while large raw fields are
-	// shared without copying.
+	// segmentSplitThreshold is the minimum byte length of one pre-encoded field
+	// value emitted as its own segment instead of copied inline. A split body
+	// uses a multi-segment reader. HTTP/1.1 then writes headers separately, so
+	// smaller fields are cheaper to copy inline.
 	segmentSplitThreshold = 4 * 1024
 )
 

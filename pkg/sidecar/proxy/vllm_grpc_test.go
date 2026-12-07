@@ -196,12 +196,12 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 	segs, err := scanned.FrameSegments(opts)
 	require.NoError(t, err)
 	wantSegBytes := bytes.Join(segs, nil)
-	assert.Equal(t, int64(len(wantFrame)), grpcframe.SegmentsLen(segs))
+	assert.Equal(t, int64(len(wantFrame)), reqcommon.SegmentsLen(segs))
 	assert.Equal(t, len(wantFrame), len(wantSegBytes))
 
-	// Verify grpcframe.NewSegmentsReader matches joined segments byte-for-byte across partial chunk sizes.
+	// Verify request.NewSegmentsReader matches joined segments byte-for-byte across partial chunk sizes.
 	for _, chunkSize := range []int{1, 3, 7, 64} {
-		r := grpcframe.NewSegmentsReader(segs)
+		r := reqcommon.NewSegmentsReader(segs)
 		var out bytes.Buffer
 		buf := make([]byte, chunkSize)
 		for {

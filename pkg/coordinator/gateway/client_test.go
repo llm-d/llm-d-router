@@ -331,7 +331,7 @@ func TestClient_PlaintextGRPCUsesH2CAndJSONStaysHTTP1(t *testing.T) {
 }
 
 // StreamGRPC sends its segments in order as one body, with the total length,
-// as grpcframe.SetSegmentedBody installs it.
+// as request.SetSegmentedBody installs it.
 func TestClient_StreamGRPCSegmentedBody(t *testing.T) {
 	type got struct {
 		body          []byte
@@ -517,16 +517,21 @@ func TestClient_PostSegments(t *testing.T) {
 	}
 	wantBody := `{"image":"` + longBlob + `","model":"m"}`
 
-	var gotBody string
-	var gotContentLength int64
-	var gotTransferEncoding []string
-	var gotHeader string
+	type captured struct {
+		body             string
+		contentLength    int64
+		transferEncoding []string
+		header           string
+	}
+	gotCh := make(chan captured, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		gotBody = string(body)
-		gotContentLength = r.ContentLength
-		gotTransferEncoding = r.TransferEncoding
-		gotHeader = r.Header.Get("X-Custom")
+		gotCh <- captured{
+			body:             string(body),
+			contentLength:    r.ContentLength,
+			transferEncoding: r.TransferEncoding,
+			header:           r.Header.Get("X-Custom"),
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
@@ -541,17 +546,18 @@ func TestClient_PostSegments(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 
-		if gotBody != wantBody {
-			t.Errorf("body = %q, want %q", gotBody, wantBody)
+		got := <-gotCh
+		if got.body != wantBody {
+			t.Errorf("body = %q, want %q", got.body, wantBody)
 		}
-		if gotContentLength != int64(len(wantBody)) {
-			t.Errorf("Content-Length = %d, want %d", gotContentLength, len(wantBody))
+		if got.contentLength != int64(len(wantBody)) {
+			t.Errorf("Content-Length = %d, want %d", got.contentLength, len(wantBody))
 		}
-		if len(gotTransferEncoding) != 0 {
-			t.Errorf("Transfer-Encoding = %v, want empty (known Content-Length)", gotTransferEncoding)
+		if len(got.transferEncoding) != 0 {
+			t.Errorf("Transfer-Encoding = %v, want empty (known Content-Length)", got.transferEncoding)
 		}
-		if gotHeader != "v" {
-			t.Errorf("X-Custom = %q, want %q", gotHeader, "v")
+		if got.header != "v" {
+			t.Errorf("X-Custom = %q, want %q", got.header, "v")
 		}
 	})
 
@@ -565,6 +571,7 @@ func TestClient_PostSegments(t *testing.T) {
 			t.Fatalf("PostSegments: %v", err)
 		}
 		_ = resp.Body.Close()
+		<-gotCh
 
 		joinedLogs := strings.Join(logs, "\n")
 		if !strings.Contains(joinedLogs, `"image":"..."`) {

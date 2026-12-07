@@ -28,7 +28,8 @@ import (
 // When only one segment is non-empty, it wraps that slice in bytes.NewReader so
 // HTTP/1.1 keeps headers and body in one write instead of flushing headers
 // early. It sets ContentLength and GetBody so the HTTP/2 transport can replay
-// the body after a GOAWAY. Empty segments add nothing.
+// the body after a GOAWAY. http.NewRequest sets GetBody only for standard
+// readers such as bytes.Reader. Empty segments add nothing.
 func SetSegmentedBody(req *http.Request, segments [][]byte) int64 {
 	var total int64
 	var nonEmpty int
@@ -68,8 +69,9 @@ func SegmentsLen(segments [][]byte) int64 {
 	return total
 }
 
-// JoinSegments returns segments concatenated into one byte slice. When at most
-// one segment is non-empty, it returns that slice without copying.
+// JoinSegments returns segments concatenated into one byte slice. It returns
+// nil when every segment is empty, and returns the single non-empty segment
+// without copying.
 func JoinSegments(segments [][]byte) []byte {
 	var nonEmpty int
 	var single []byte
