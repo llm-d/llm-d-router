@@ -25,7 +25,6 @@ package picker
 
 import (
 	"hash/fnv"
-	"math"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -44,13 +43,9 @@ type PickerParameters struct {
 	MaxNumOfEndpoints int `json:"maxNumOfEndpoints"`
 }
 
-// maxTieCounters caps the per-pool state as pods come and go.
-const maxTieCounters = 1024
-
 type lockedRand struct {
-	mu       sync.Mutex
-	rand     *rand.Rand
-	counters map[uint64]int // round-robin position per candidate pool
+	mu   sync.Mutex
+	rand *rand.Rand
 }
 
 func newLockedRand() *lockedRand {
@@ -73,20 +68,6 @@ func (r *lockedRand) Shuffle(n int, swap func(i, j int)) {
 	defer r.mu.Unlock()
 
 	r.rand.Shuffle(n, swap)
-}
-
-// NextCounter returns the next round-robin position for the candidate pool poolKey.
-// Prefill and decode share one picker but rotate independently unless they see the same pods.
-func (r *lockedRand) NextCounter(poolKey uint64) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if r.counters == nil || len(r.counters) >= maxTieCounters {
-		r.counters = make(map[uint64]int)
-	}
-	c := r.counters[poolKey]
-	r.counters[poolKey] = (c + 1) % math.MaxInt
-	return c
 }
 
 // PoolKey hashes the endpoint names of a candidate set, independent of their order.
