@@ -212,14 +212,10 @@ func (r *pickTimeRig) burst(t *testing.T, n int, uncached []int64) []int {
 }
 
 // sequential schedules n identical requests one at a time.
-func (r *pickTimeRig) sequential(t *testing.T, n int, uncached []int64) []int {
-	counts := make([]int, len(r.shared))
+func (r *pickTimeRig) sequential(t *testing.T, n int, uncached []int64) {
 	for i := range n {
-		if index := r.schedule(t, fmt.Sprintf("seq-%d", i), uncached); index >= 0 {
-			counts[index]++
-		}
+		r.schedule(t, fmt.Sprintf("seq-%d", i), uncached)
 	}
-	return counts
 }
 
 // sortedTokenLoads returns every endpoint's in-flight token load (reserved
