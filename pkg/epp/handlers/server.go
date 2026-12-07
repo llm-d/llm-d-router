@@ -279,6 +279,10 @@ type RequestContext struct {
 	grpcFrameSkipRemaining uint64
 	grpcStreamCorrupted    bool
 
+	// modelNameRewriteCarry is the tail of the previous streamed response chunk that
+	// could be the start of a model-name occurrence split across chunks.
+	modelNameRewriteCarry []byte
+
 	toolCallingSurface             reqcommon.APIType
 	toolCallingRequest             bool
 	toolCallingResponseEventStream bool
@@ -290,7 +294,7 @@ type RequestContext struct {
 	toolCallingResponseRecorded    bool
 
 	// responseProcessingDuration is the EPP cost of handling the response. For a
-	// streamed response it is the sum of the per-chunk handler slices, since the
+	// streamed or opaque response it is the sum of the per-chunk handler slices, since the
 	// gaps between chunks are model server generation time. For a non-streaming
 	// response it is the single interval from responseHeadersReceivedAt onward,
 	// during which the response is entirely in EPP's hands.
@@ -306,6 +310,8 @@ type RequestContext struct {
 	requestState         streamRequestState
 	requestDroppedReason errcommon.RequestDroppedReason
 	modelServerStreaming bool
+	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
+	opaqueResponse bool
 
 	reqHeaderResp *extProcPb.ProcessingResponse
 	reqBodyResp   []*extProcPb.ProcessingResponse
@@ -1049,6 +1055,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				if reqCtx.SchedulingRequest != nil && reqCtx.SchedulingRequest.Body != nil {
 					reqCtx.modelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
 				}
+				reqCtx.opaqueResponse = parseResult.OpaqueResponse
 
 				reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 				reqCtx.reqBodyResp = envoy.GenerateRequestBodyResponses(reqCtx.Request.RawBody, !trailers)
@@ -1108,13 +1115,23 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			reqCtx = s.HandleResponseHeaders(ctx, reqCtx, v)
 			reqCtx.respHeaderResp = s.generateResponseHeaderResponse(reqCtx)
 			reqCtx.responseHeadersReceivedAt = respHeadersReceivedAt
+			// A trailers-only response, such as a gRPC error, ends with its headers and no body message follows.
+			// An opaque response completes here so its parser still gets the final call with an empty body.
+			if v.ResponseHeaders.EndOfStream && reqCtx.opaqueResponse {
+				reqCtx.responseComplete = true
+				reqCtx.responseCompleteTimestamp = respHeadersReceivedAt
+				s.HandleResponseBody(ctx, reqCtx, nil, true)
+				// No body response follows, so the headers response carries the final dynamic metadata.
+				reqCtx.respHeaderResp.DynamicMetadata = reqCtx.Response.DynamicMetadata
+			}
 			reqCtx.responseProcessingDuration += time.Since(respHeadersReceivedAt)
 
 		case *extProcPb.ProcessingRequest_ResponseBody:
 			endOfStream := v.ResponseBody.EndOfStream
 			chunk := v.ResponseBody.Body
 
-			if reqCtx.modelServerStreaming {
+			switch {
+			case reqCtx.modelServerStreaming:
 				upstreamChunk := chunk
 				respBodyStart := time.Now()
 				if endOfStream {
@@ -1125,11 +1142,25 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				s.HandleResponseBody(ctx, reqCtx, chunk, endOfStream)
 				chunk = reqCtx.dropRequestedUsageFrame(upstreamChunk, endOfStream)
 				// Rewrite the model name in response body back to the original client-facing name.
-				chunk, _ = reqCtx.rewriteModelName(chunk)
+				chunk = reqCtx.rewriteStreamedModelName(chunk, endOfStream)
 				// For streaming response, we send response chunk back to envoy every time we received it.
 				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
 				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
-			} else {
+			case reqCtx.opaqueResponse:
+				respBodyStart := time.Now()
+				reqCtx.responseSize += len(chunk)
+				if reqCtx.firstTokenTimestamp.IsZero() && len(chunk) > 0 {
+					reqCtx.firstTokenTimestamp = respBodyStart
+				}
+				reqCtx.observeToolCallingResponse(chunk, endOfStream, false, span)
+				if endOfStream {
+					reqCtx.responseComplete = true
+					reqCtx.responseCompleteTimestamp = respBodyStart
+					s.HandleResponseBody(ctx, reqCtx, nil, true)
+				}
+				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
+				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
+			default:
 				respBody = append(respBody, chunk...)
 				if endOfStream {
 					s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, true, span)
@@ -1149,11 +1180,13 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			}
 			s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, false, span)
 			// Trailers end a stream whose last body chunk had no end of stream, so
-			// the line dropRequestedUsageFrame still holds is forwarded here.
+			// the line dropRequestedUsageFrame still holds is forwarded here, behind
+			// any model-name prefix held back from the chunk before it.
 			if reqCtx.modelServerStreaming {
-				if held := reqCtx.dropRequestedUsageFrame(nil, true); len(held) > 0 {
-					held, _ = reqCtx.rewriteModelName(held)
-					reqCtx.respBodyResp = generateResponseBodyResponses(held, false, reqCtx.Response.DynamicMetadata)
+				held := reqCtx.dropRequestedUsageFrame(nil, true)
+				if len(held) > 0 || len(reqCtx.modelNameRewriteCarry) > 0 {
+					pending := reqCtx.rewriteStreamedModelName(held, true)
+					reqCtx.respBodyResp = generateResponseBodyResponses(pending, false, reqCtx.Response.DynamicMetadata)
 				}
 			}
 			reqCtx.respTrailerResp = &extProcPb.ProcessingResponse{
@@ -1239,7 +1272,7 @@ func (s *StreamingServer) finishResponse(ctx context.Context, reqCtx *RequestCon
 		// For non-streaming response, we send response back to envoy after receiving all the response body.
 		reqCtx.respBodyResp = generateResponseBodyResponses(body, setEos, reqCtx.Response.DynamicMetadata)
 	}
-	if modelStreaming || reqCtx.responseHeadersReceivedAt.IsZero() {
+	if modelStreaming || reqCtx.opaqueResponse || reqCtx.responseHeadersReceivedAt.IsZero() {
 		reqCtx.responseProcessingDuration += time.Since(start)
 	} else {
 		// Supersedes the header slice already accumulated: the interval since the
@@ -1378,6 +1411,52 @@ func (r *RequestContext) rewriteModelName(body []byte) ([]byte, bool) {
 	return r.modelRewriter.rewrite(body, r.TargetModelName, r.IncomingModelName)
 }
 
+// carryLen returns the length of the longest suffix of body that is a proper prefix of
+// a model-name occurrence, so a streamed caller can hold those bytes back: they may
+// complete a match once the next chunk arrives. It initializes the needles itself so the
+// result does not depend on rewrite having run for these names first.
+func (r *modelNameRewriter) carryLen(body []byte, targetModel, incomingModel string) int {
+	if r.targetModel != targetModel || r.incomingModel != incomingModel {
+		r.init(targetModel, incomingModel)
+	}
+	carry := 0
+	for _, pattern := range [][]byte{r.compactOld, r.spacedOld} {
+		for n := min(len(body), len(pattern)-1); n > carry; n-- {
+			if bytes.Equal(body[len(body)-n:], pattern[:n]) {
+				carry = n
+				break
+			}
+		}
+	}
+	return carry
+}
+
+// rewriteStreamedModelName applies the model-name rewrite to one streamed response chunk.
+// Envoy splits a streamed body at arbitrary offsets, so an occurrence can straddle two
+// chunks; the suffix that could start one is held back and prepended to the next chunk,
+// and flushed on the end-of-stream chunk.
+func (r *RequestContext) rewriteStreamedModelName(chunk []byte, endOfStream bool) []byte {
+	if r.TargetModelName == "" || r.IncomingModelName == "" || r.TargetModelName == r.IncomingModelName {
+		return chunk
+	}
+	body := chunk
+	if len(r.modelNameRewriteCarry) > 0 {
+		body = append(append([]byte(nil), r.modelNameRewriteCarry...), chunk...)
+		r.modelNameRewriteCarry = nil
+	}
+	rewritten, _ := r.rewriteModelName(body)
+	if endOfStream {
+		return rewritten
+	}
+	// Hold back the tail that could still become an occurrence once the next chunk
+	// arrives. Rewriting first keeps a complete occurrence at the boundary intact.
+	if carry := r.modelRewriter.carryLen(rewritten, r.TargetModelName, r.IncomingModelName); carry > 0 {
+		r.modelNameRewriteCarry = append([]byte(nil), rewritten[len(rewritten)-carry:]...)
+		return rewritten[:len(rewritten)-carry]
+	}
+	return rewritten
+}
+
 // updateStateAndSendIfNeeded checks state and can send multiple responses in a single pass, but only if ordered properly.
 // Order of requests matter in FULL_DUPLEX_STREAMING. For both request and response, the order of response sent back MUST be: Header->Body->Trailer, with trailer being optional.
 func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProcessor_ProcessServer, logger logr.Logger, span trace.Span) error {
@@ -1456,6 +1535,10 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 			return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
 		}
 		r.requestState = headerResponseResponseComplete
+		if r.responseComplete {
+			// The headers ended the response, so the forwarded response is complete with no body.
+			r.toolCallingForwardedComplete = true
+		}
 	}
 	if r.requestState == headerResponseResponseComplete {
 		loggerTrace.Info("Sending response body response(s)")

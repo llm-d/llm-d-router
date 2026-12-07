@@ -297,6 +297,13 @@ func streamGRPCToGateway(ctx context.Context, gwClient *gateway.Client, upstream
 	return resp, err
 }
 
+func streamUnsignedGRPCToGateway(ctx context.Context, gwClient *gateway.Client, upstream, path string, headers map[string]string, body ...[]byte) (*http.Response, error) {
+	call := coordmetrics.StartUpstreamCall(upstream)
+	resp, err := gwClient.StreamGRPCUnsigned(ctx, path, headers, body...)
+	call.Done()
+	return resp, err
+}
+
 func extractGRPCStatus(h http.Header) (grpcStatusWire, bool) {
 	statusStr, ok := grpcframe.Status(h)
 	if !ok {

@@ -848,6 +848,32 @@ func TestInFlightLoadProducer_ImageCompletionAfterBodyReleaseDoesNotTrainTextEst
 	require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
 }
 
+func TestInFlightLoadProducer_TranscriptionCompletionAfterBodyReleaseDoesNotTrainTextEstimate(t *testing.T) {
+	for _, path := range []string{reqcommon.PathAudioTranscriptions, reqcommon.PathAudioTranslations} {
+		t.Run(strings.TrimPrefix(path, "/v1/audio/"), func(t *testing.T) {
+			producer := newTestProducer(t)
+			body := &fwkrequest.InferenceRequestBody{
+				Transcriptions: &fwkrequest.TranscriptionRequest{Prompt: "transcript"},
+			}
+			req := &fwksched.InferenceRequest{
+				RequestID:        "req-transcription",
+				Headers:          map[string]string{":path": path},
+				Body:             body.ResponsePhaseView(),
+				SchedulingResult: &fwksched.SchedulingResult{},
+			}
+
+			producer.ResponseBody(context.Background(), req, &fwkrh.Response{
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+				Usage:            fwkrequest.Usage{CompletionTokens: 4096},
+			}, nil)
+
+			textReq := makeTokenRequest("req-text", 4)
+			require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
+		})
+	}
+}
+
 // makeTokenRequest builds a request whose tokenized prompt carries inputTokens token IDs,
 // which is what the estimator reads to derive the input token count. No outlen-bucket
 // attribute is set, so the estimator reads the request as UNKNOWN (the zero value) --
@@ -1900,6 +1926,54 @@ func TestInFlightLoadProducer_CompletionRate_PD(t *testing.T) {
 	producer.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
 	require.InDelta(t, 1.0/completionFallbackWindowSeconds, producer.completionTracker.rate(prefillID, time.Now()), 1e-9)
 	require.InDelta(t, 1.0/completionFallbackWindowSeconds, producer.completionTracker.rate(decodeID, time.Now()), 1e-9)
+}
+
+// TestInFlightLoadProducer_CompletionRate_NotObserved verifies that a request on a
+// route that skips response processing is not counted as a completion on any
+// endpoint, while its in-flight load is still released. The director closes such
+// a stream at dispatch with one ResponseBody call that is both the start and the
+// end of the stream.
+func TestInFlightLoadProducer_CompletionRate_NotObserved(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	ctx := context.Background()
+	prefillID := fullEndpointName("prefill-endpoint")
+	decodeID := fullEndpointName("decode-endpoint")
+
+	producer.completionTracker.add(prefillID)
+	producer.completionTracker.add(decodeID)
+
+	req := makeTokenRequest("rate-req-not-observed", 4)
+	res := &fwksched.SchedulingResult{
+		PrefillProfileName: "prefill",
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"prefill": {TargetEndpoints: []fwksched.Endpoint{newStubSchedulingEndpoint("prefill-endpoint")}},
+			"decode":  {TargetEndpoints: []fwksched.Endpoint{newStubSchedulingEndpoint("decode-endpoint")}},
+		},
+	}
+	require.NoError(t, producer.PreRequest(ctx, req, res))
+	req.SchedulingResult = res
+	for _, id := range []string{prefillID, decodeID} {
+		require.Equal(t, int64(1), producer.GetRequests(id))
+		require.Positive(t, producer.GetTokens(id))
+		require.Equal(t, int64(1), producer.pendingTracker.get(id))
+	}
+
+	producer.ResponseBody(ctx, req, &fwkrh.Response{
+		StartOfStream:    true,
+		EndOfStream:      true,
+		TerminationCause: fwkrh.TerminationCauseNotObserved,
+	}, nil)
+
+	require.Zero(t, producer.completionTracker.rate(prefillID, time.Now()), "an unobserved request is not a prefill completion")
+	require.Zero(t, producer.completionTracker.rate(decodeID, time.Now()), "an unobserved request is not a completion")
+	for _, id := range []string{prefillID, decodeID} {
+		require.Zero(t, producer.GetRequests(id), "an unobserved request still releases its in-flight requests")
+		require.Zero(t, producer.GetTokens(id), "an unobserved request still releases its in-flight tokens")
+		require.Zero(t, producer.pendingTracker.get(id), "an unobserved request still releases its pending count")
+	}
 }
 
 // TestInFlightLoadProducer_CompletionRate_PDAbortedBeforeFirstChunk verifies that a

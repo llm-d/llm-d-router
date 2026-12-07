@@ -22,10 +22,12 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -823,8 +825,18 @@ func TestRenderStep_RejectsTooManyTotalTokens_CompletionsTokenArray(t *testing.T
 }
 
 func TestRenderStep_UpstreamErrorCarriesStatus(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+	// A 5xx is retried once; a 4xx is the request's fault and is not.
+	for _, tc := range []struct {
+		status    int
+		wantCalls int32
+	}{
+		{status: http.StatusBadRequest, wantCalls: 1},
+		{status: http.StatusInternalServerError, wantCalls: 2},
+	} {
+		status := tc.status
+		var calls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
 			w.WriteHeader(status)
 		}))
 
@@ -854,6 +866,141 @@ func TestRenderStep_UpstreamErrorCarriesStatus(t *testing.T) {
 		if upstream.Step != RenderStepName {
 			t.Fatalf("expected step %q, got %q", RenderStepName, upstream.Step)
 		}
+		if got := calls.Load(); got != tc.wantCalls {
+			t.Fatalf("status %d: expected %d render calls, got %d", status, tc.wantCalls, got)
+		}
+	}
+}
+
+func TestRenderStep_RetriesTransientFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(w http.ResponseWriter, r *http.Request)
+	}{
+		{name: "server_error", fail: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }},
+		{name: "dropped_connection", fail: func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		}},
+		{name: "attempt_timeout", fail: func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if calls.Add(1) == 1 {
+					tc.fail(w, r)
+					return
+				}
+				if !strings.Contains(string(body), `"model":"test"`) {
+					w.WriteHeader(http.StatusTeapot)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"token_ids": []int{1, 2, 3}})
+			}))
+			defer server.Close()
+
+			step, err := NewRenderStep(nil, map[string]any{"timeout": "100ms"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			step.(*RenderStep).SetServiceAddress(server.URL)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathChatCompletions,
+				Body:         map[string]any{"model": "test"},
+			}
+
+			if err := step.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("expected 2 render calls, got %d", got)
+			}
+			if len(reqCtx.TokenIDs) != 3 {
+				t.Fatalf("expected 3 token_ids, got %d", len(reqCtx.TokenIDs))
+			}
+		})
+	}
+}
+
+func TestRenderStep_UnreachableServiceIsUnavailable(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := "http://" + ln.Addr().String()
+	_ = ln.Close()
+
+	step, err := NewRenderStep(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(addr)
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body:         map[string]any{"model": "test"},
+	}
+
+	err = step.Execute(t.Context(), reqCtx)
+	if !errors.Is(err, pipeline.ErrServiceUnavailable) {
+		t.Fatalf("expected ErrServiceUnavailable, got %v", err)
+	}
+	var upstream *pipeline.UpstreamError
+	if !errors.As(err, &upstream) || upstream.Step != RenderStepName {
+		t.Fatalf("expected an UpstreamError for step %q, got %v", RenderStepName, err)
+	}
+}
+
+func TestRenderStep_DroppedConnectionIsNotUnavailable(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer server.Close()
+
+	step, err := NewRenderStep(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(server.URL)
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body:         map[string]any{"model": "test"},
+	}
+
+	err = step.Execute(t.Context(), reqCtx)
+	if err == nil || errors.Is(err, pipeline.ErrServiceUnavailable) {
+		t.Fatalf("expected a non-ErrServiceUnavailable error, got %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 render calls, got %d", got)
+	}
+}
+
+func TestRenderStep_NonPositiveTimeoutKeepsDialing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"token_ids": []int{1, 2, 3}})
+	}))
+	defer server.Close()
+
+	step, err := NewRenderStep(nil, map[string]any{"timeout": "-1s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(server.URL)
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body:         map[string]any{"model": "test"},
+	}
+
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

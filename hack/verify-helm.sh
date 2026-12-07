@@ -1595,6 +1595,27 @@ for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_outpu
   fi
 done
 
+echo "Verifying Envoy upstreamIdleTimeout and extraRoutes..."
+for protocol in http grpc; do
+  envoy_opts_output="${TEMP_DIR}/llm-d-router-standalone-envoy-opts-${protocol}.yaml"
+  ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.modelServers.protocol=${protocol} --set router.proxy.upstreamIdleTimeout=100s --set-json 'router.proxy.extraRoutes=[{"match":{"path":"/api/hello"},"direct_response":{"status":200}}]' > "${envoy_opts_output}" || exit 1
+  envoy_opts=$(${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"' "${envoy_opts_output}")
+  for cluster in original_destination_cluster inference_pool_fallback; do
+    got=$(echo "${envoy_opts}" | CLUSTER="${cluster}" ${YQ} '.static_resources.clusters[] | select(.name == strenv(CLUSTER)) | .typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" | .common_http_protocol_options.idle_timeout + " " + (.explicit_http_config | keys | .[0])')
+    want="100s http_protocol_options"
+    if [ "${protocol}" = grpc ]; then want="100s http2_protocol_options"; fi
+    if [ "${got}" != "${want}" ]; then
+      echo "Envoy ${cluster} (${protocol}): got '${got}', want '${want}'"
+      exit 1
+    fi
+  done
+  got=$(echo "${envoy_opts}" | ${YQ} '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[0].match.path')
+  if [ "${got}" != "/api/hello" ]; then
+    echo "Envoy extraRoutes: first route is '${got}', want /api/hello"
+    exit 1
+  fi
+done
+
 echo "Verifying Envoy ext_proc message_timeout and GKE GCPBackendPolicy timeoutSec overrides..."
 envoy_timeout_output="${TEMP_DIR}/llm-d-router-standalone-envoy-timeout-render.yaml"
 ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.proxy.extProcMessageTimeout=2400s > "${envoy_timeout_output}" || exit 1

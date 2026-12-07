@@ -132,6 +132,16 @@ correlate.
 Salt isolation is enforced by the engine regardless; the above affects only
 routing accuracy for salted requests.
 
+A prompt that ends on a block boundary is matched without its last block:
+vLLM caps a prefix hit at `prompt_len - 1` tokens because it computes the last
+prompt token's logits, so it never serves that block from cache. SGLang caps the
+match at `prompt_len - 1` raw tokens before taking the bigram view, so with
+bigram keys (EAGLE) the last key is also left out whenever `prompt_len - 1` is a
+whole number of blocks. The prediction matches the engine when the router and
+engine block sizes are equal; with a smaller router block size the engine's
+coarser block granularity still shows up as a gap, which retrieval spans handle
+(see [#2899](https://github.com/llm-d/llm-d-router/pull/2899)).
+
 ### Cache tiers
 
 Each KV event names the medium that holds its blocks. The index stores the

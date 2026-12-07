@@ -135,6 +135,37 @@ func postInferenceWithRequestID(t *testing.T, srv *Server, requestID string) *ht
 	return rec
 }
 
+// A rejection carries the generated request id when the client sends none or
+// an invalid one, never the client's value.
+func TestHandleInference_RejectionCarriesGeneratedRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requestID string
+	}{
+		{name: "missing"},
+		{name: "invalid", requestID: "bad id!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{bad`))
+			if tc.requestID != "" {
+				req.Header.Set(reqcommon.RequestIDHeaderKey, tc.requestID)
+			}
+			rec := httptest.NewRecorder()
+
+			newTestServer(nil).handleInference(rec, req)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			var envelope struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope), rec.Body.String())
+			require.Regexp(t, `^invalid JSON body \(request_id: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\)$`, envelope.Error.Message)
+		})
+	}
+}
+
 func TestHandleInference_ClientErrorMapsTo400(t *testing.T) {
 	// A step that wraps ErrBadRequest signals invalid client input; the handler
 	// must surface 400, not 502.
@@ -218,6 +249,16 @@ func TestHandleInference_Upstream5xxMapsTo502(t *testing.T) {
 	}
 }
 
+func TestHandleInference_ServiceUnavailableMapsTo503(t *testing.T) {
+	stepErr := fmt.Errorf("render request failed: %w: %w: dial tcp: connection refused",
+		pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: "render"})
+	rec := postInferenceWithRequestID(t, newTestServer(stepErr), "req-1")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	require.JSONEq(t, `{"error":{"message":"render service unavailable (request_id: req-1)","type":"server_error","code":503}}`, rec.Body.String())
+}
+
 func TestHandleInference_SuccessMapsTo200(t *testing.T) {
 	rec := postInference(t, newTestServer(nil))
 	if rec.Code != http.StatusOK {
@@ -289,6 +330,7 @@ func TestHandleInference_InvalidJSONReturnsOpenAIError(t *testing.T) {
 
 					req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
 					req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+					req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 					rec := httptest.NewRecorder()
 					srv.httpServer.Handler.ServeHTTP(rec, req)
 
@@ -296,7 +338,7 @@ func TestHandleInference_InvalidJSONReturnsOpenAIError(t *testing.T) {
 					require.False(t, reached, "invalid request must not reach the pipeline")
 					require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 					require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
-					require.JSONEq(t, `{"error":{"message":"invalid JSON body","type":"invalid_request_error","code":400}}`, rec.Body.String())
+					require.JSONEq(t, `{"error":{"message":"invalid JSON body (request_id: req-1)","type":"invalid_request_error","code":400}}`, rec.Body.String())
 				})
 			}
 		})
@@ -327,7 +369,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       iotest.ErrReader(errors.New("connection reset")),
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
-			wantMsg:    "failed to read request body",
+			wantMsg:    "failed to read request body (request_id: req-1)",
 		},
 		{
 			name:       "body too large",
@@ -336,7 +378,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       strings.NewReader(`{"model":"m","pad":"` + strings.Repeat("x", int(config.BytesPerMB)) + `"}`),
 			wantStatus: http.StatusRequestEntityTooLarge,
 			wantType:   "invalid_request_error",
-			wantMsg:    "request body too large",
+			wantMsg:    "request body too large (request_id: req-1)",
 		},
 		{
 			name:       "stateful responses field",
@@ -344,7 +386,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       strings.NewReader(`{"model":"m","input":"hi","previous_response_id":"resp_1"}`),
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
-			wantMsg:    reqcommon.RejectStatefulResponsesFields(map[string]any{"previous_response_id": "resp_1"}).Error(),
+			wantMsg:    reqcommon.RejectStatefulResponsesFields(map[string]any{"previous_response_id": "resp_1"}).Error() + " (request_id: req-1)",
 		},
 		{
 			name:       "pipeline client error",
@@ -376,7 +418,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 			body:       strings.NewReader(`{bad`),
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
-			wantMsg:    "invalid JSON body",
+			wantMsg:    "invalid JSON body (request_id: req-1)",
 		},
 		{
 			name:       "messages unclassified pipeline error",
@@ -395,6 +437,7 @@ func TestHandleInference_RejectionsUseAPIEnvelope(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodPost, tc.path, tc.body)
 			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 			rec := httptest.NewRecorder()
 			srv.httpServer.Handler.ServeHTTP(rec, req)
 
@@ -531,7 +574,7 @@ func TestHandleInference_BodyKeepsNestedKeyOrder(t *testing.T) {
 	var forwarded []byte
 	step := stubStep{name: "capture", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
 		var err error
-		forwarded, err = json.Marshal(rc.Body)
+		forwarded, err = reqcommon.MarshalRequestBody(rc.Body)
 		return err
 	}}
 	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
@@ -547,6 +590,33 @@ func TestHandleInference_BodyKeepsNestedKeyOrder(t *testing.T) {
 	if string(forwarded) != body {
 		t.Fatalf("forwarded body changed:\n got: %s\nwant: %s", forwarded, body)
 	}
+}
+
+func TestHandleInference_SanitizationPreservesUntouchedRawFields(t *testing.T) {
+	body := `{"kv_transfer_params":{"do_remote_prefill":true},` +
+		`"messages":[{"role":"user","content":"<b>a&b</b>"}],` +
+		`"model":"m","seed":9007199254740993,` +
+		`"tools":{"zebra":{},"apple":{}}}`
+	want := `{"messages":[{"role":"user","content":"<b>a&b</b>"}],` +
+		`"model":"m","seed":9007199254740993,` +
+		`"tools":{"zebra":{},"apple":{}}}`
+	var origBody []byte
+	var marshaled []byte
+	step := stubStep{name: "capture", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+		origBody = append([]byte(nil), rc.OriginalBody...)
+		var err error
+		marshaled, err = reqcommon.MarshalRequestBody(rc.Body)
+		return err
+	}}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.handleInference(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, want, string(origBody))
+	require.Equal(t, want, string(marshaled))
 }
 
 func TestDecodeRequestBody(t *testing.T) {
@@ -574,7 +644,7 @@ func TestDecodeRequestBody_PreservesLargeIntegers(t *testing.T) {
 	body := `{"model":"m","response_format":{"json_schema":{"schema":{"enum":[9007199254740993]}}},"seed":9007199254740993}`
 	parsed, err := decodeRequestBody([]byte(body))
 	require.NoError(t, err)
-	out, err := json.Marshal(parsed)
+	out, err := reqcommon.MarshalRequestBody(parsed)
 	require.NoError(t, err)
 	require.Equal(t, body, string(out))
 }
@@ -652,6 +722,7 @@ func TestHandleInference_StreamRequested(t *testing.T) {
 			srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 			require.NoError(t, err)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(tc.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 			rec := httptest.NewRecorder()
 
 			srv.handleInference(rec, req)
@@ -659,7 +730,7 @@ func TestHandleInference_StreamRequested(t *testing.T) {
 			if tc.wantError {
 				require.Equal(t, http.StatusBadRequest, rec.Code)
 				require.Nil(t, step.captured, "invalid stream must not reach the pipeline")
-				require.JSONEq(t, `{"error":{"message":"stream must be a boolean","type":"invalid_request_error","code":400}}`, rec.Body.String())
+				require.JSONEq(t, `{"error":{"message":"stream must be a boolean (request_id: req-1)","type":"invalid_request_error","code":400}}`, rec.Body.String())
 				return
 			}
 			require.Equal(t, http.StatusOK, rec.Code)
