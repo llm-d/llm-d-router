@@ -17,6 +17,7 @@ limitations under the License.
 package kvblock
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -96,6 +97,36 @@ func TestEngineToRequestMapping_StraddlingStore(t *testing.T) {
 		assert.Equal(t, []BlockHash{requestKeys[i/3], EmptyBlockHash}, mappings[ek],
 			"engine block %d ends at token %d, inside a canonical block", i, (i+1)*24)
 	}
+}
+
+func TestEngineToRequestMapping_MisalignedStore(t *testing.T) {
+	// An engine block of 528 tokens ends inside a canonical block of 64 unless
+	// it is the fourth of its store: 528, 1056 and 1584 are not multiples of 64,
+	// 2112 is. A child chained on one of the first three would be hashed from
+	// the last canonical boundary instead of the engine block's end.
+	geometry := EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64}
+	requestKeys := make([]BlockHash, 33)
+	for i := range requestKeys {
+		requestKeys[i] = BlockHash(9000 + i)
+	}
+
+	oneBlock := engineToRequestMapping([]BlockHash{10}, requestKeys[:8], geometry)
+	assert.Equal(t, append(slices.Clone(requestKeys[:8]), EmptyBlockHash), oneBlock[BlockHash(10)],
+		"the block ends at token 528, inside canonical block 8")
+
+	fourBlocks := []BlockHash{20, 21, 22, 23}
+	mappings := engineToRequestMapping(fourBlocks, requestKeys, geometry)
+	require.Len(t, mappings, 4)
+	for i, ek := range fourBlocks[:3] {
+		rks := mappings[ek]
+		assert.Equal(t, EmptyBlockHash, rks[len(rks)-1], "engine block %d ends at token %d", i, (i+1)*528)
+	}
+	assert.Equal(t, requestKeys[25:], mappings[BlockHash(23)], "the fourth block ends at token 2112, a canonical boundary")
+
+	// Sizes that divide leave every block on a boundary.
+	even := engineToRequestMapping([]BlockHash{30, 31}, requestKeys[:4], EngineGeometry{BlockSize: 128, CanonicalBlockSize: 64})
+	assert.Equal(t, requestKeys[:2], even[BlockHash(30)])
+	assert.Equal(t, requestKeys[2:4], even[BlockHash(31)])
 }
 
 func TestEngineToRequestMapping_OneToMany(t *testing.T) {

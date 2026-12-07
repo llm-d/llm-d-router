@@ -594,6 +594,10 @@ func (m *InMemoryIndex) setEngineMappings(out []*engineMapping, engineKeys, requ
 	if len(geometry) > 0 {
 		sizes = geometry[0]
 	}
+	var blocks []int
+	if sizes.misaligned() {
+		blocks = engineBlockIndexes(engineKeys)
+	}
 	m.engineMappings.mu.Lock()
 	defer m.engineMappings.mu.Unlock()
 	// Runs are stored last to first, so a repeated engine key keeps its first one.
@@ -614,6 +618,10 @@ func (m *InMemoryIndex) setEngineMappings(out []*engineMapping, engineKeys, requ
 				lo = min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
 				hi = lo + 1
 			}
+		} else if sizes.misaligned() && !sizes.boundary(blocks[pe]) {
+			// A larger engine block that does not divide the canonical block
+			// ends inside one unless it ends on a boundary.
+			interior = true
 		}
 		mapping := m.engineMappings.storeLocked(engineKeys[pe:pe+1:pe+1], requestKeys[lo:hi:hi], interior, out[lo])
 		for i := lo; i < hi; i++ {

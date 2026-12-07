@@ -251,11 +251,11 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 	// chained on a block that ends inside a canonical block would be hashed from
 	// that block's offset. Mark the others for GetRequestKey; the request key they
 	// map to stays in the slice so eviction still reaches it.
+	var sizes EngineGeometry
+	if len(geometry) > 0 {
+		sizes = geometry[0]
+	}
 	if len(engineKeys) > len(requestKeys) {
-		var sizes EngineGeometry
-		if len(geometry) > 0 {
-			sizes = geometry[0]
-		}
 		for i, key := range engineKeys {
 			if !endsCanonicalBlock(i, len(engineKeys), len(requestKeys), sizes) {
 				mappings[key] = append(mappings[key], EmptyBlockHash)
@@ -269,8 +269,31 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 				mappings[key] = []BlockHash{requestKeys[ri]}
 			}
 		}
+	} else if sizes.misaligned() {
+		// An engine block larger than the canonical block also ends inside one
+		// when the sizes do not divide, and gets the same mark, once per block.
+		blocks := engineBlockIndexes(engineKeys)
+		for i, key := range engineKeys {
+			if (i == 0 || blocks[i] != blocks[i-1]) && !sizes.boundary(blocks[i]) {
+				mappings[key] = append(mappings[key], EmptyBlockHash)
+			}
+		}
 	}
 	return mappings
+}
+
+// engineBlockIndexes returns, for each position in engineKeys, the index of the
+// engine block it names. A key repeated for each of its request keys names one
+// block, so the index advances only where the key changes.
+func engineBlockIndexes(engineKeys []BlockHash) []int {
+	blocks := make([]int, len(engineKeys))
+	for i := 1; i < len(engineKeys); i++ {
+		blocks[i] = blocks[i-1]
+		if engineKeys[i] != engineKeys[i-1] {
+			blocks[i]++
+		}
+	}
+	return blocks
 }
 
 // trimInteriorMark returns the request keys of an engine key mapping without
@@ -285,6 +308,13 @@ func trimInteriorMark(rks []BlockHash) []BlockHash {
 // valid reports whether the sizes place a canonical block boundary.
 func (g EngineGeometry) valid() bool {
 	return g.BlockSize > 0 && g.BlockSize < g.CanonicalBlockSize
+}
+
+// misaligned reports whether the engine blocks are larger than the canonical
+// block and not a multiple of it, so that some of them end inside a canonical
+// block.
+func (g EngineGeometry) misaligned() bool {
+	return g.CanonicalBlockSize > 0 && g.BlockSize > g.CanonicalBlockSize && g.BlockSize%g.CanonicalBlockSize != 0
 }
 
 // boundary reports whether engine block i ends where a canonical block ends.
