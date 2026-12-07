@@ -469,3 +469,114 @@ func newPickTimeRigWithAddPlugins(t testing.TB, scoreAtPick bool, barrier *barri
 	}
 	return rig
 }
+
+// TestLockOnReserveCrossProfile verifies that a profile WITHOUT pick-time
+// scorers takes the shared pick mutex when a sibling profile has them
+// (lockOnReserve=true). The test creates a scheduler with two profiles
+// sharing one producer: a pick-time "decode" profile and a pre-pick
+// "prefill" profile. A barrier in the prefill scorer holds its requests
+// at the scoring step; a decode request then runs through
+// pickWithLiveLoad. If lockOnReserve is removed, the prefill reserves
+// race with the decode request's in-lock read, causing them to pick the
+// same endpoint (the thundering herd).
+func TestLockOnReserveCrossProfile(t *testing.T) {
+	prod, _, shared, uncachedKey := newRig(t)
+
+	pickCfg, _ := json.Marshal(map[string]any{
+		"inFlightLoadProducerName": inflightload.InFlightLoadProducerType,
+		"scoreAtPick":              true,
+	})
+	pickPlugin, err := tokenload.TokenLoadScorerFactory("decode-token-load",
+		json.NewDecoder(bytes.NewReader(pickCfg)), testutils.NewTestHandle(context.Background()))
+	require.NoError(t, err)
+
+	const prefillRequests = 4
+	barrier := newBarrierScorer(prefillRequests)
+
+	decodeProfile := scheduling.NewSchedulerProfile().
+		WithScorers(scheduling.NewWeightedScorer(pickPlugin.(fwksched.Scorer), 1)).
+		WithPicker(maxscore.NewMaxScorePicker(1))
+	prefillProfile := scheduling.NewSchedulerProfile().
+		WithScorers(scheduling.NewWeightedScorer(barrier, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(1))
+
+	// The scheduler binds both profiles; NewSchedulerWithConfig detects
+	// the pick-time scorer on decode and sets lockOnReserve=true for BOTH
+	// profiles (cross-profile serialization).
+	profiles := map[string]fwksched.SchedulerProfile{
+		"decode":  decodeProfile,
+		"prefill": prefillProfile,
+	}
+	_ = scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(
+		&twoProfileHandler{profiles: profiles}, profiles).
+		WithReservers([]fwksched.EndpointReserver{prod}))
+
+	for _, ep := range shared {
+		ep.Put(uncachedKey, &concurrency.UncachedRequestTokens{Tokens: 1500})
+	}
+
+	// Fire prefill requests (the barrier holds them at the scoring step,
+	// then releases them to pick and reserve concurrently with the decode
+	// request below).
+	var wg sync.WaitGroup
+	for i := range prefillRequests {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := prefillProfile.Run(context.Background(),
+				&fwksched.InferenceRequest{RequestID: fmt.Sprintf("prefill-%d", i)}, shared)
+			require.NoError(t, err)
+		}(i)
+	}
+
+	// Wait for the barrier to release (all prefill requests are past scoring).
+	deadline := time.Now().Add(10 * time.Second)
+	for barrier.arrived.Load() < int32(prefillRequests) {
+		if time.Now().After(deadline) {
+			t.Fatal("barrier did not fire")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Run a decode request through the pick-time profile: its scorer
+	// re-reads the live load inside pickMu. If lockOnReserve is wired,
+	// the prefill reserves are serialized against this read.
+	result, err := decodeProfile.Run(context.Background(),
+		&fwksched.InferenceRequest{RequestID: "decode-1"}, shared)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotEmpty(t, result.TargetEndpoints)
+
+	wg.Wait()
+	require.Equal(t, int32(prefillRequests), barrier.arrived.Load())
+}
+
+// twoProfileHandler is a minimal ProfileHandler that exposes both profiles
+// for test scheduling.
+type twoProfileHandler struct {
+	profiles map[string]fwksched.SchedulerProfile
+}
+
+func (h *twoProfileHandler) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "two-profile-handler", Name: "two-profile-handler"}
+}
+
+func (h *twoProfileHandler) Pick(_ context.Context, _ *fwksched.InferenceRequest,
+	_ map[string]fwksched.SchedulerProfile, _ map[string]*fwksched.ProfileRunResult,
+) map[string]fwksched.SchedulerProfile {
+	return h.profiles
+}
+
+func (h *twoProfileHandler) ProcessResults(_ context.Context, _ *fwksched.InferenceRequest,
+	results map[string]*fwksched.ProfileRunResult,
+) (*fwksched.SchedulingResult, error) {
+	for name, r := range results {
+		if r != nil && len(r.TargetEndpoints) > 0 {
+			return &fwksched.SchedulingResult{
+				PrimaryProfileName: name,
+				ProfileResults:     results,
+			}, nil
+		}
+	}
+	return &fwksched.SchedulingResult{ProfileResults: results}, nil
+}

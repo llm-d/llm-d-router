@@ -32,7 +32,7 @@ request is counted in a per-endpoint reservation tracker, and the
 reservations. This affects every reader of the attribute: the load-based
 scorers, the utilization scheduling filter's active-requests conditions,
 and the flow-control saturation detectors - scheduled-but-not-dispatched
-requests now count toward filtering and shedding thresholds. Reservations
+requests count toward filtering and shedding thresholds. Reservations
 are converted into the real counters at PreRequest and rolled back when a
 request is abandoned before dispatch.
 

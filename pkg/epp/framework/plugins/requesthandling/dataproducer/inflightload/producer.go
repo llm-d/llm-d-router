@@ -963,7 +963,7 @@ func (p *InFlightLoadProducer) GetTokens(eid string) int64 {
 }
 
 // reservationEntry is the request-scoped state backing one pick-time
-// reservation. It is written by ReserveResult and removed by PreRequest
+// reservation. It is written by ReserveProfileResult and removed by PreRequest
 // (conversion to the real counters) or by the plugin-state janitor when the
 // request is abandoned after scheduling. OnEvicted rolls the reservation back
 // exactly once.

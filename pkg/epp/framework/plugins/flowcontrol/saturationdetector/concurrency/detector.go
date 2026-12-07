@@ -248,8 +248,6 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		)
 	}
 	d.recordCapacity(stage, reqCapacity, tokCapacity)
-	pendingDispatches := d.pendingDispatches.Load()
-
 	switch d.config.mode {
 	case modeTokens:
 		return ratio(tokInflight, tokCapacity)
@@ -257,16 +255,19 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		if endpointCount == 0 {
 			return 1.0
 		}
-		// The aggregate ratios cover endpoints whose capacity exceeds the average, and the
-		// request ratio also counts pending dispatches. With uniform capacities the token
-		// ratio never exceeds the per-endpoint average.
+		// The aggregate ratios cover endpoints whose capacity exceeds the average.
+		// InFlightLoad already includes pick-time reservations (the
+		// inflight-load-producer records each pick at scheduling time), so
+		// requests between the routing decision and PreRequest are counted
+		// exactly once through the load attribute; pendingDispatches is no
+		// longer added to avoid double-counting that window.
 		return max(
 			hybridSatSum/float64(endpointCount),
-			ratio(reqInflight+pendingDispatches, reqCapacity),
+			ratio(reqInflight, reqCapacity),
 			ratio(tokInflight, tokCapacity),
 		)
 	default:
-		return ratio(reqInflight+pendingDispatches, reqCapacity)
+		return ratio(reqInflight, reqCapacity)
 	}
 }
 

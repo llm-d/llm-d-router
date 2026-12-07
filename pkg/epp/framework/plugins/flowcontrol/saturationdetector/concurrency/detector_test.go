@@ -321,7 +321,7 @@ func TestDetector_DispatchReservations(t *testing.T) {
 	reg := newLocalRegistry()
 	endpoint := newFakeEndpoint(reg, "endpoint-a")
 
-	t.Run("request mode counts pending dispatches idempotently", func(t *testing.T) {
+	t.Run("request mode dispatch reservations are idempotent but not counted", func(t *testing.T) {
 		t.Parallel()
 		detector := newDetector("test", config{mode: modeRequests, maxConcurrency: 8}, logr.Discard())
 
@@ -329,15 +329,19 @@ func TestDetector_DispatchReservations(t *testing.T) {
 			require.True(t, detector.ReserveDispatch(fmt.Sprintf("req-%d", i)))
 		}
 		require.False(t, detector.ReserveDispatch("req-0"), "duplicate reservation must be ignored")
-		require.InDelta(t, 0.75, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+		// Dispatch reservations no longer contribute to saturation: InFlightLoad
+		// (with pick-time reservations) is the sole input for the
+		// pick-to-PreRequest window, so the saturation stays at the load-based
+		// value (0 here: the fake endpoint has no in-flight load).
+		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 
 		require.True(t, detector.ReleaseDispatch("req-0"))
 		require.False(t, detector.ReleaseDispatch("req-0"), "duplicate release must be ignored")
 		require.False(t, detector.ReleaseDispatch("unknown"), "unknown release must be ignored")
-		require.InDelta(t, 0.625, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 	})
 
-	t.Run("hybrid mode uses pending request saturation as a lower bound", func(t *testing.T) {
+	t.Run("hybrid mode dispatch reservations are idempotent but not counted", func(t *testing.T) {
 		t.Parallel()
 		detector := newDetector("test", config{
 			mode:                modeHybrid,
@@ -348,7 +352,8 @@ func TestDetector_DispatchReservations(t *testing.T) {
 		for i := range 6 {
 			detector.ReserveDispatch(fmt.Sprintf("hybrid-%d", i))
 		}
-		require.InDelta(t, 0.75, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+		// Dispatch reservations no longer contribute to saturation.
+		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 	})
 
 	t.Run("token mode is unchanged", func(t *testing.T) {
@@ -867,12 +872,14 @@ func TestDetector_ConcurrencyStress(t *testing.T) {
 	reserved, outOfRange := race(detector.ReserveDispatch, func(int) bool { return true })
 	require.Equal(t, int64(numIDs), reserved, "each ID must be reserved exactly once")
 	require.False(t, outOfRange, "Saturation left [0, 1] during reservations")
-	require.InDelta(t, 1.0, detector.Saturation(ctx, endpoints), 1e-9)
+	// Dispatch reservations no longer contribute to saturation; the load-based
+	// value (0 for these endpoints) is the sole signal.
+	require.InDelta(t, 0.0, detector.Saturation(ctx, endpoints), 1e-9)
 
 	released, outOfRange := race(detector.ReleaseDispatch, func(i int) bool { return i%2 == 0 })
 	require.Equal(t, int64(numIDs/2), released, "each ID must be released exactly once")
 	require.False(t, outOfRange, "Saturation left [0, 1] during releases")
-	require.InDelta(t, 0.5, detector.Saturation(ctx, endpoints), 1e-9)
+	require.InDelta(t, 0.0, detector.Saturation(ctx, endpoints), 1e-9)
 }
 
 // TestDetector_NilMetadataEndpoint verifies that endpoints with nil metadata

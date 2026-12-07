@@ -46,7 +46,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/tokenload"
 )
 
-// fakeHandle satisfies fwkplugin.Handle for factory construction.
 const (
 	numEndpoints = 4
 	burstSize    = 64
@@ -102,7 +101,7 @@ func newRig(t testing.TB) (*inflightload.InFlightLoadProducer, fwksched.Scorer, 
 
 // runBurst fires burstSize concurrent scheduling cycles, each following the
 // director's order: record the per-request uncached estimate (the Produce
-// phase), score, pick, then optionally ReserveResult. Goroutines are
+// phase), score, pick, then optionally ReserveProfileResult. Goroutines are
 // released staggerStart apart, modeling the per-request pacing of the real
 // pipeline; without reservations nothing changes state mid-burst, so that arm
 // stays deterministic regardless of interleaving.
@@ -115,7 +114,7 @@ func runBurst(t *testing.T, withReservations bool, staggerStart time.Duration) m
 	// Pre-existing in-flight load 2/2/2/1 (in both requests and tokens:
 	// 2 prior requests x 2000 uncached tokens each): pod3 uniquely least loaded.
 	// The estimate attribute is set first, as the Produce phase would for
-	// those prior requests, so ReserveResult reserves token load too.
+	// those prior requests, so ReserveProfileResult reserves token load too.
 	for _, ep := range eps {
 		ep.Put(uncachedKey, &concurrency.UncachedRequestTokens{Tokens: 2000})
 	}
@@ -131,13 +130,33 @@ func runBurst(t *testing.T, withReservations bool, staggerStart time.Duration) m
 	counts := make(map[string]int, numEndpoints)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
+
+	// Deterministic staggering: instead of wall-clock time.Sleep, use a
+	// chain of channels that releases goroutine i only after goroutine
+	// i-1 has started. This preserves the arrival ordering (which is what
+	// the stagger models) without depending on the scheduler's timing.
+	// staggerStart > 0 means "staggered" (ordered arrival); 0 means
+	// "concurrent" (all released simultaneously).
+	var staggerChs []chan struct{}
+	if staggerStart > 0 {
+		staggerChs = make([]chan struct{}, burstSize)
+		for i := range staggerChs {
+			staggerChs[i] = make(chan struct{})
+		}
+	}
+
 	for i := 0; i < burstSize; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			if staggerStart > 0 {
-				time.Sleep(time.Duration(i) * staggerStart)
+			if staggerStart > 0 && i > 0 {
+				// Wait for the previous goroutine to signal before starting.
+				<-staggerChs[i-1]
+			}
+			if staggerStart > 0 && i < burstSize-1 {
+				// Signal the next goroutine that we have started.
+				close(staggerChs[i])
 			}
 			// Produce phase: this request's uncached-token estimate on every
 			// endpoint (~1500 tokens with per-request jitter).
