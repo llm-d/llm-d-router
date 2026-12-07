@@ -84,6 +84,8 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 		return map[string]PodMatch{}, nil
 	}
 
+	walked := k.keyWalker != nil && k.ordinalResolver != nil
+
 	tracer := tracing.Tracer(TracerScope)
 	ctx, span := tracer.Start(ctx, "match_block_keys",
 		trace.WithSpanKind(trace.SpanKindInternal),
@@ -92,7 +94,7 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 	span.SetAttributes(
 		semconv.LLMDKVCachePrefixMatchKeyCount(len(keys)),
 		semconv.LLMDKVCachePrefixMatchPodFilterCount(podFilter.Len()),
-		semconv.LLMDKVCachePrefixMatchWalked(k.keyWalker != nil),
+		semconv.LLMDKVCachePrefixMatchWalked(walked),
 	)
 
 	var hints map[string]int
@@ -102,7 +104,7 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 
 	var matches map[string]PodMatch
 	var err error
-	if k.keyWalker != nil && k.ordinalResolver != nil {
+	if walked {
 		matches, err = matchWalk(ctx, k.keyWalker, k.ordinalResolver, keys, k.tierScoring, podFilter, hints)
 	} else {
 		matches, err = matchLookup(ctx, k.kvBlockIndex, keys, k.tierScoring, podFilter, hints)
@@ -140,9 +142,27 @@ func maxMatchedBlocks(matches map[string]PodMatch) int {
 // alive. The resolver inverts the pod filter and the configured tier weights
 // into ordinal space once, so the per-entry loop compares integers only; pod
 // and tier names are resolved back at result time.
+//
+// A tier interned after the walk starts resolves to no configured weight. If
+// the walk found such a tier that is configured by name, or that is the
+// speculative tier, it retries once so the tier is seen as configured and
+// merges into the speculative chain.
 func matchWalk(ctx context.Context, walker kvblock.KeyWalker, resolver kvblock.OrdinalResolver,
 	keys []kvblock.BlockHash, ts tierScoring, filter sets.Set[string], hints map[string]int,
 ) (map[string]PodMatch, error) {
+	matches, unresolved, err := matchWalkOnce(ctx, walker, resolver, keys, ts, filter, hints)
+	if err != nil || !unresolved {
+		return matches, err
+	}
+	matches, _, err = matchWalkOnce(ctx, walker, resolver, keys, ts, filter, hints)
+	return matches, err
+}
+
+// matchWalkOnce runs one walk and reports whether a tier resolved to no
+// configured weight, which the caller may retry once.
+func matchWalkOnce(ctx context.Context, walker kvblock.KeyWalker, resolver kvblock.OrdinalResolver,
+	keys []kvblock.BlockHash, ts tierScoring, filter sets.Set[string], hints map[string]int,
+) (map[string]PodMatch, bool, error) {
 	acc := acquireAccumulator(ts, filter, hints)
 	defer releaseAccumulator(acc)
 	acc.startWalk(resolver)
@@ -151,9 +171,9 @@ func matchWalk(ctx context.Context, walker kvblock.KeyWalker, resolver kvblock.O
 		return ((found && len(entries) > 0) || acc.hinted(pos)) && acc.key(entries)
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return acc.result(), nil
+	return acc.result(), acc.hasUnresolvedTier(), nil
 }
 
 // matchLookup feeds the accumulator from a materialized Lookup result, for
@@ -351,6 +371,10 @@ type tierWeight struct {
 	// primary marks configured tiers without tailOnly and the speculative
 	// tier: the tiers whose chains bound where tail-only tiers start to score.
 	primary bool
+	// unresolved marks a walk-path tier that matched no configured weight
+	// when it was first seen, so a tier interned after the walk started can
+	// be rescored by retrying once.
+	unresolved bool
 }
 
 // matchSlot is one candidate pod's accumulated state.
@@ -493,8 +517,7 @@ func releaseAccumulator(a *prefixAccumulator) {
 	a.weights, a.tailOnly, a.filter, a.hints = nil, nil, nil, nil
 	a.resolver = nil
 	clear(a.filterOrdinals)
-	a.filterOrdinals = nil
-	a.ordinalWeights = nil
+	a.ordinalWeights = a.ordinalWeights[:0]
 	clear(a.names)
 	a.names = a.names[:0]
 	for i := range a.slots {
@@ -515,19 +538,46 @@ func releaseAccumulator(a *prefixAccumulator) {
 func (a *prefixAccumulator) startWalk(resolver kvblock.OrdinalResolver) {
 	a.resolver = resolver
 	if a.filter.Len() > 0 {
-		a.filterOrdinals = make(map[uint32]struct{}, a.filter.Len())
+		if a.filterOrdinals == nil {
+			a.filterOrdinals = make(map[uint32]struct{}, a.filter.Len())
+		}
 		for name := range a.filter {
 			if ordinal, ok := resolver.PodOrdinal(name); ok {
 				a.filterOrdinals[ordinal] = struct{}{}
 			}
 		}
 	}
+	a.ordinalWeights = a.ordinalWeights[:0]
 	for name, weight := range a.weights {
 		if ordinal, ok := resolver.TierOrdinal(name); ok {
 			a.ordinalWeights = append(a.ordinalWeights, tierWeight{ordinal: ordinal, weight: weight, primary: !a.tailOnly[name]})
 		}
 	}
 	a.specOrdinal, a.hasSpecOrdinal = resolver.TierOrdinal(SpeculativeTier)
+}
+
+// hasUnresolvedTier reports whether a walk-path tier resolved to no
+// configured weight but names a tier that is now configured, or the
+// speculative tier. A retry then scores it under the configured weight or
+// merges it into the speculative chain.
+func (a *prefixAccumulator) hasUnresolvedTier() bool {
+	for i := range a.weightCache {
+		tw := &a.weightCache[i]
+		if !tw.unresolved {
+			continue
+		}
+		name, ok := a.resolver.TierName(tw.ordinal)
+		if !ok {
+			continue
+		}
+		if name == SpeculativeTier {
+			return true
+		}
+		if _, configured := a.weights[name]; configured {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *prefixAccumulator) podOrdinal(name string) uint32 {
@@ -602,7 +652,7 @@ func (a *prefixAccumulator) key(entries []kvblock.WalkEntry) bool {
 		a.prev = a.prev[:len(entries)]
 	}
 
-	hasFilter := a.filter.Len() > 0 || a.filterOrdinals != nil
+	hasFilter := a.filter.Len() > 0
 	var prevSig entrySig
 	for i := range entries {
 		ref := &entries[i]
@@ -998,32 +1048,35 @@ func (a *prefixAccumulator) newSlot(ordinal uint32, name string) int32 {
 // caching by ordinal so the configured maps are consulted once per tier per
 // accumulation. On the walk path the resolution is ordinal-keyed against the
 // request's inverted configuration; on the materialized path it is
-// name-keyed against the entry's tier name.
+// name-keyed against the entry's tier name. A walk-path ordinal with no
+// inverted weight is cached as unresolved so the caller can retry once.
 func (a *prefixAccumulator) weightOf(ordinal uint32, tierName string) (float64, bool) {
 	for i := range a.weightCache {
 		if a.weightCache[i].ordinal == ordinal {
 			return a.weightCache[i].weight, a.weightCache[i].primary
 		}
 	}
-	w, primary := unknownTierWeight, false
+	tw := tierWeight{ordinal: ordinal, weight: unknownTierWeight}
 	switch {
 	case ordinal == kvblock.ReservedTierOrdinal:
-		w, primary = speculativeTierWeight, true
+		tw.weight, tw.primary = speculativeTierWeight, true
 		if configured, ok := a.weights[SpeculativeTier]; ok {
-			w, primary = configured, !a.tailOnly[SpeculativeTier]
+			tw.weight, tw.primary = configured, !a.tailOnly[SpeculativeTier]
 		}
 	case a.resolver != nil:
+		tw.unresolved = true
 		for i := range a.ordinalWeights {
 			if a.ordinalWeights[i].ordinal == ordinal {
-				w, primary = a.ordinalWeights[i].weight, a.ordinalWeights[i].primary
+				tw.weight, tw.primary = a.ordinalWeights[i].weight, a.ordinalWeights[i].primary
+				tw.unresolved = false
 				break
 			}
 		}
 	default:
 		if configured, ok := a.weights[tierName]; ok {
-			w, primary = configured, !a.tailOnly[tierName]
+			tw.weight, tw.primary = configured, !a.tailOnly[tierName]
 		}
 	}
-	a.weightCache = append(a.weightCache, tierWeight{ordinal: ordinal, weight: w, primary: primary})
-	return w, primary
+	a.weightCache = append(a.weightCache, tw)
+	return tw.weight, tw.primary
 }

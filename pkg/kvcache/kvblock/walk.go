@@ -127,6 +127,10 @@ const (
 	walkBatchMax = 256
 )
 
+// walkDedupeScanMax bounds the entries a grouped cache dedupes by linear
+// scan; beyond it a map keeps the per-key fold linear.
+const walkDedupeScanMax = 16
+
 // WalkKeys implements KeyWalker. Keys are peeked in batches under one
 // acquisition of the LRU's shared lock, and each key's entries are visited
 // under that key's own lock after the shared lock is released, since evicting
@@ -141,8 +145,13 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	defer func() { m.data.Promote(requestKeys[:visited]) }()
 	var buf [walkBatchMax]*PodCache
 	// scratch materializes WalkEntries from the visited PodCache
-	// generations; one buffer serves the whole walk.
-	scratch := make([]WalkEntry, 0, 8)
+	// generations; one buffer serves the whole walk, sized to the largest key
+	// it visited. It cannot stay on the stack: the visitor may retain the
+	// borrowed slice, so escape analysis moves any scratch buffer to the heap.
+	var scratch []WalkEntry
+	// seen dedupes a grouped cache's entries when a linear scan would be
+	// quadratic; it is allocated on first use and cleared between keys.
+	var seen map[WalkEntry]struct{}
 	batch := walkBatchMin
 	for start := 0; start < len(requestKeys); {
 		end := min(start+batch, len(requestKeys))
@@ -158,7 +167,7 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 				continue
 			}
 			visited = pos + 1
-			if !pc.visitEntries(pos, visit, &scratch) {
+			if !pc.visitEntries(pos, visit, &scratch, &seen) {
 				return ctx.Err()
 			}
 		}
@@ -174,8 +183,12 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 // flag under different groups) fold to one entry.
 // Duplicates can only coexist when entries differ in their group fields, so
 // the duplicate scan runs only while the cache holds such an entry; the
-// grouped flag is recomputed on the first visit after a mutation.
-func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []WalkEntry) bool, scratch *[]WalkEntry) bool {
+// grouped flag is recomputed on the first visit after a mutation. A repeated
+// triple is usually the previous entry, which a single comparison rejects;
+// larger grouped caches dedupe through a map, and only small ones scan.
+func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []WalkEntry) bool,
+	scratch *[]WalkEntry, seen *map[WalkEntry]struct{},
+) bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	if !pc.groupedKnown {
@@ -188,11 +201,43 @@ func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []WalkEntry) boo
 		}
 		pc.groupedKnown = true
 	}
+	// Size the walk buffer for the largest key once; later keys of the same
+	// size reuse it without another allocation.
+	if cap(*scratch) < len(pc.entries) {
+		*scratch = make([]WalkEntry, 0, len(pc.entries))
+	}
 	entries := (*scratch)[:0]
-	for i := range pc.entries {
-		ref := &pc.entries[i]
-		e := WalkEntry{PodOrdinal: ref.PodOrdinal, TierOrdinal: ref.TierOrdinal, Speculative: ref.Speculative}
-		if pc.grouped {
+	switch {
+	case !pc.grouped:
+		for i := range pc.entries {
+			ref := &pc.entries[i]
+			entries = append(entries, WalkEntry{PodOrdinal: ref.PodOrdinal, TierOrdinal: ref.TierOrdinal, Speculative: ref.Speculative})
+		}
+	case len(pc.entries) > walkDedupeScanMax:
+		if *seen == nil {
+			*seen = make(map[WalkEntry]struct{}, len(pc.entries))
+		} else {
+			clear(*seen)
+		}
+		for i := range pc.entries {
+			ref := &pc.entries[i]
+			e := WalkEntry{PodOrdinal: ref.PodOrdinal, TierOrdinal: ref.TierOrdinal, Speculative: ref.Speculative}
+			if len(entries) > 0 && entries[len(entries)-1] == e {
+				continue
+			}
+			if _, dup := (*seen)[e]; dup {
+				continue
+			}
+			(*seen)[e] = struct{}{}
+			entries = append(entries, e)
+		}
+	default:
+		for i := range pc.entries {
+			ref := &pc.entries[i]
+			e := WalkEntry{PodOrdinal: ref.PodOrdinal, TierOrdinal: ref.TierOrdinal, Speculative: ref.Speculative}
+			if len(entries) > 0 && entries[len(entries)-1] == e {
+				continue
+			}
 			dup := false
 			for j := range entries {
 				if entries[j] == e {
@@ -200,11 +245,10 @@ func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []WalkEntry) boo
 					break
 				}
 			}
-			if dup {
-				continue
+			if !dup {
+				entries = append(entries, e)
 			}
 		}
-		entries = append(entries, e)
 	}
 	*scratch = entries
 	return visit(pos, true, entries)

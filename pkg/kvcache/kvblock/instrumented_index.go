@@ -43,8 +43,11 @@ type instrumentedWalkerResolver struct {
 }
 
 // NewInstrumentedIndex wraps an Index and emits metrics for Add, Evict,
-// Lookup, and WalkKeys. The wrapper is a KeyWalker exactly when next is one,
-// and an OrdinalResolver exactly when next is one.
+// Lookup, and WalkKeys. The wrapper is a KeyWalker exactly when next is one.
+// It is an OrdinalResolver only when next is both a KeyWalker and an
+// OrdinalResolver: a walker without a resolver does not advertise one, so
+// the matcher falls back to materialized Lookup rather than walking with
+// ordinals it cannot interpret.
 // Read metrics count and time Lookup and WalkKeys calls; contiguous-chain
 // hit metrics are recorded by the kvcache matcher.
 func NewInstrumentedIndex(next Index) Index {

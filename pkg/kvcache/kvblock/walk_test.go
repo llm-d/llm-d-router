@@ -157,6 +157,32 @@ func TestWalkKeysVisitsOneEntryPerPodTierPair(t *testing.T) {
 	assert.ElementsMatch(t, []string{"pod-a@gpu", "pod-b@gpu"}, entryLabels(t, index, visits[0].entries))
 }
 
+// A grouped cache past the linear-scan threshold dedupes through the walk's
+// reused map; every (pod, tier, speculative) triple still folds to one entry.
+func TestWalkKeysFoldsGroupedDuplicatesAtScale(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 128, PodCacheSize: 256})
+	require.NoError(t, err)
+	const pods = 40
+	entries := make([]PodEntry, 0, 2*pods)
+	want := make([]string, 0, pods)
+	for p := range pods {
+		pod := fmt.Sprintf("pod-%d", p)
+		want = append(want, pod+"@gpu")
+		entries = append(entries,
+			PodEntry{PodIdentifier: pod, DeviceTier: "gpu", HasGroup: true, GroupIdx: GroupID(1)},
+			PodEntry{PodIdentifier: pod, DeviceTier: "gpu", HasGroup: true, GroupIdx: GroupID(2)},
+		)
+	}
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{10}, entries))
+
+	visits := walkAll(t, index, []BlockHash{10})
+
+	require.Len(t, visits, 1)
+	assert.Len(t, visits[0].entries, pods, "each grouped duplicate folds to one entry")
+	assert.ElementsMatch(t, want, entryLabels(t, index, visits[0].entries))
+}
+
 func TestWalkKeysStopsWhenVisitReturnsFalse(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	index, err := NewInMemoryIndex(nil)

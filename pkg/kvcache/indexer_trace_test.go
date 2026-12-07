@@ -143,6 +143,43 @@ func TestScoreTokensBlockHitTelemetryIgnoresEmptyEntries(t *testing.T) {
 	assert.Equal(t, int64(1), matchAttrs[semconv.LLMDKVCachePrefixMatchLongestChainKey].AsInt64())
 }
 
+// walkerOnlyIndex exposes an index's walk capability without its ordinal
+// resolution, the shape a third-party backend may take.
+type walkerOnlyIndex struct {
+	kvblock.Index
+	kvblock.KeyWalker
+}
+
+// A walker without a resolver runs the materialized Lookup path, so the span
+// must not report a walk. Advertising walked=true for a Lookup hides the
+// fallback from telemetry and makes the two paths indistinguishable.
+func TestMatchBlockKeysWalkedAttributeRequiresResolver(t *testing.T) {
+	recorder := setupSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+
+	keys := u64ToBlockKeys([]uint64{10, 20})
+	backing, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+	require.NoError(t, err)
+	populateIndex(t, backing, map[kvblock.BlockHash][]kvblock.PodEntry{
+		10: {{PodIdentifier: testPodA, DeviceTier: "gpu"}},
+		20: {{PodIdentifier: testPodA, DeviceTier: "gpu"}},
+	})
+
+	// The decorator keeps the walk capability but, because the wrapped
+	// walker resolves no ordinals, does not advertise the resolver itself.
+	idx := kvblock.NewTracedIndex(&walkerOnlyIndex{Index: backing, KeyWalker: backing})
+	tp := &mockTokenProcessor{blockKeys: keys}
+	indexer := kvcache.NewIndexerForTest(tp, idx, kvcache.DefaultKVCacheBackendConfig())
+
+	scores, err := indexer.ScoreTokens(ctx, []uint32{1, 2}, testModel, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{testPodA: 2.0}, scores)
+
+	matchAttrs := spanAttributes(t, recorder, "match_block_keys")
+	assert.False(t, matchAttrs[semconv.LLMDKVCachePrefixMatchWalkedKey].AsBool(),
+		"a walker without a resolver runs the materialized Lookup path")
+}
+
 // Early termination in Index.Lookup stops traversing at the first missing
 // key, so blocks after a miss are not looked up and do not count towards
 // blocks_found or block_hit_ratio for a [hit, miss, hit] sequence.

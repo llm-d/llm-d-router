@@ -52,7 +52,7 @@ still references it.
 |--------|------|
 | `Index` | Block-key -> pods mapping (`Add` / `Lookup` / `Evict`). |
 | `KeyWalker` / `WalkEntry` | Optional ordered walk over requested keys; borrowed entries with pod and tier ordinals. |
-| `OrdinalResolver` | Name-to-ordinal assignment for pod identifiers and device tiers; every `KeyWalker` also implements it. |
+| `OrdinalResolver` | Name-to-ordinal assignment for pod identifiers and device tiers. A walker that does not implement it does not advertise one, and the matcher falls back to `Lookup`. |
 | `TokenProcessor` | Tokens -> block keys; exposes `BlockSize`. |
 | `BlockHash` | A single block key. |
 | `PodEntry` | A pod holding a block, with its device tier. |

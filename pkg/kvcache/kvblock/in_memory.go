@@ -339,7 +339,55 @@ func (pc *PodCache) matching(podIdentifier string) []PodEntry {
 // internRecords pairs each entry with its pod and tier ordinals. A batch is
 // assigned all or nothing: when its new pods or tiers would exceed a cap, no
 // ordinal is consumed and the error names the cap.
+//
+// A batch whose names are all interned already reads its ordinals under
+// shared locks, so an Add that only refreshes existing entries does not
+// stall the matches reading the index.
 func (m *InMemoryIndex) internRecords(entries []PodEntry) ([]EntryRef, error) {
+	if !m.alreadyInterned(entries) {
+		return m.internRecordsExclusive(entries)
+	}
+	records := make([]EntryRef, len(entries))
+	m.pods.mu.RLock()
+	for i := range entries {
+		records[i] = EntryRef{PodEntry: entries[i], PodOrdinal: m.pods.ids[entries[i].PodIdentifier]}
+	}
+	m.pods.mu.RUnlock()
+	m.tiers.mu.RLock()
+	for i := range entries {
+		records[i].TierOrdinal = m.tiers.ids[entries[i].DeviceTier]
+	}
+	m.tiers.mu.RUnlock()
+	return records, nil
+}
+
+// alreadyInterned reports whether every pod and tier name in the batch has
+// an ordinal already. Interning never reclaims an ordinal, so a name found
+// here keeps its ordinal.
+func (m *InMemoryIndex) alreadyInterned(entries []PodEntry) bool {
+	m.pods.mu.RLock()
+	for i := range entries {
+		if _, ok := m.pods.ids[entries[i].PodIdentifier]; !ok {
+			m.pods.mu.RUnlock()
+			return false
+		}
+	}
+	m.pods.mu.RUnlock()
+
+	m.tiers.mu.RLock()
+	for i := range entries {
+		if _, ok := m.tiers.ids[entries[i].DeviceTier]; !ok {
+			m.tiers.mu.RUnlock()
+			return false
+		}
+	}
+	m.tiers.mu.RUnlock()
+	return true
+}
+
+// internRecordsExclusive assigns ordinals to a batch that interns new names,
+// holding both interners for writing.
+func (m *InMemoryIndex) internRecordsExclusive(entries []PodEntry) ([]EntryRef, error) {
 	m.pods.mu.Lock()
 	defer m.pods.mu.Unlock()
 	m.tiers.mu.Lock()
@@ -686,10 +734,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 	start := time.Now()
 
 	// A pod is interned by its first Add and never released.
-	m.pods.mu.Lock()
-	_, interned := m.pods.ids[podIdentifier]
-	m.pods.mu.Unlock()
-	if !interned {
+	if _, interned := m.pods.ordinalOf(podIdentifier); !interned {
 		return nil
 	}
 

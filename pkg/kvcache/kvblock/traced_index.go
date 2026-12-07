@@ -45,8 +45,11 @@ type tracedWalkerResolver struct {
 }
 
 // NewTracedIndex wraps an Index and emits OpenTelemetry traces for index
-// operations. The wrapper is a KeyWalker exactly when next is one, and an
-// OrdinalResolver exactly when next is one.
+// operations. The wrapper is a KeyWalker exactly when next is one. It is an
+// OrdinalResolver only when next is both a KeyWalker and an OrdinalResolver:
+// a walker without a resolver does not advertise one, so the matcher falls
+// back to materialized Lookup rather than walking with ordinals it cannot
+// interpret.
 func NewTracedIndex(next Index) Index {
 	t := &tracedIndex{next: next}
 	if walker, ok := next.(KeyWalker); ok {

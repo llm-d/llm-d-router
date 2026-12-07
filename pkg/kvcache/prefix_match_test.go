@@ -1093,3 +1093,93 @@ func referenceTailOnlyScores(keys []kvblock.BlockHash, keyToPods map[kvblock.Blo
 	}
 	return scores
 }
+
+// lazyResolver assigns tier ordinals on demand. The test interns a configured
+// tier after the matcher has inverted the weights, so the tier has an ordinal
+// in the walk payload but none in the matcher's request state.
+type lazyResolver struct {
+	tierOrd   map[string]uint32
+	tierNames []string
+}
+
+func newLazyResolver() *lazyResolver {
+	return &lazyResolver{tierOrd: map[string]uint32{}}
+}
+
+func (r *lazyResolver) internTier(name string) uint32 {
+	if id, ok := r.tierOrd[name]; ok {
+		return id
+	}
+	id := uint32(len(r.tierNames)) //#nosec G115 -- test data, a handful of tiers
+	r.tierOrd[name] = id
+	r.tierNames = append(r.tierNames, name)
+	return id
+}
+
+func (r *lazyResolver) TierOrdinal(name string) (uint32, bool) {
+	id, ok := r.tierOrd[name]
+	return id, ok
+}
+
+func (r *lazyResolver) TierName(ordinal uint32) (string, bool) {
+	if uint64(ordinal) >= uint64(len(r.tierNames)) {
+		return "", false
+	}
+	return r.tierNames[ordinal], true
+}
+
+func (r *lazyResolver) PodOrdinal(name string) (uint32, bool) {
+	return 0, name == "pod-a"
+}
+
+func (r *lazyResolver) PodName(ordinal uint32) (string, bool) {
+	return "pod-a", ordinal == 0
+}
+
+// interningWalker is a walk-only index emitting pod-a on one device tier at
+// every key. It interns that tier when the walk starts, after the matcher
+// captured the index's ordinal state. Its Index methods are never called
+// because the matcher walks it.
+type interningWalker struct {
+	kvblock.Index
+	resolver *lazyResolver
+	tier     string
+}
+
+func (w *interningWalker) WalkKeys(ctx context.Context, requestKeys []kvblock.BlockHash,
+	visit func(pos int, found bool, entries []kvblock.WalkEntry) bool,
+) error {
+	ordinal := w.resolver.internTier(w.tier)
+	for pos := range requestKeys {
+		if !visit(pos, true, []kvblock.WalkEntry{{PodOrdinal: 0, TierOrdinal: ordinal}}) {
+			break
+		}
+	}
+	return ctx.Err()
+}
+
+func (w *interningWalker) PodOrdinal(name string) (uint32, bool) { return w.resolver.PodOrdinal(name) }
+func (w *interningWalker) PodName(ordinal uint32) (string, bool) { return w.resolver.PodName(ordinal) }
+func (w *interningWalker) TierOrdinal(name string) (uint32, bool) {
+	return w.resolver.TierOrdinal(name)
+}
+func (w *interningWalker) TierName(ordinal uint32) (string, bool) {
+	return w.resolver.TierName(ordinal)
+}
+
+// A tier interned after the walk starts has no ordinal when the matcher
+// inverts its configured weights. Without a retry it scores 0 while
+// BlocksByTier still lists it, so the pod's score and its tier chain disagree.
+func TestMatchBlockKeysTierInternedDuringWalk(t *testing.T) {
+	ctx := t.Context()
+	keys := []kvblock.BlockHash{10, 20}
+	walker := &interningWalker{resolver: newLazyResolver(), tier: "cpu"}
+	indexer := kvcache.NewIndexerForTest(&mockTokenProcessor{}, walker, kvcache.DefaultKVCacheBackendConfig())
+
+	matches, err := indexer.MatchBlockKeys(ctx, keys, nil)
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
+	assert.InDelta(t, 1.6, matches["pod-a"].WeightedScore, 0.0001,
+		"the cpu blocks must score at the configured weight")
+	assert.Equal(t, map[string]int{"cpu": 2}, matches["pod-a"].BlocksByTier)
+}
