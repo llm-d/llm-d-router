@@ -25,6 +25,7 @@ import (
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 type objectiveStore map[string]int32
@@ -95,24 +96,28 @@ func (p *recordingBackgroundBandPlane) ApplyDesiredPriorities(priorities map[int
 }
 
 func TestProvisionObjectiveBands(t *testing.T) {
-	priorities := map[int]struct{}{10: {}, -1: {}}
+	priorities := map[int]struct{}{10: {}}
+	want := map[int]struct{}{10: {}, metadata.SheddableAdmissionPriority: {}}
 
-	// Nil plane and empty priorities are no-ops.
+	// A nil plane is a no-op when flow control is disabled.
 	ProvisionObjectiveBands(nil, priorities)
+
+	// Even without objectives, the sheddable band is provisioned synchronously.
 	bg := &recordingBackgroundBandPlane{}
 	ProvisionObjectiveBands(bg, nil)
-	ProvisionObjectiveBands(bg, map[int]struct{}{})
-	require.False(t, bg.called)
-	require.Nil(t, bg.applied)
+	require.True(t, bg.called)
+	require.Equal(t, map[int]struct{}{metadata.SheddableAdmissionPriority: {}}, bg.applied)
 
 	// FlowRegistryBackground applies synchronously.
+	bg.called = false
 	ProvisionObjectiveBands(bg, priorities)
 	require.True(t, bg.called)
-	require.Equal(t, priorities, bg.applied)
+	require.Equal(t, want, bg.applied)
 	require.Nil(t, bg.submitted)
+	require.Equal(t, map[int]struct{}{10: {}}, priorities, "caller-owned priorities must not be mutated")
 
 	// Plain PriorityBandControlPlane falls back to SubmitDesiredPriorities.
 	plain := &recordingBandPlane{}
 	ProvisionObjectiveBands(plain, priorities)
-	require.Equal(t, priorities, plain.submitted)
+	require.Equal(t, want, plain.submitted)
 }

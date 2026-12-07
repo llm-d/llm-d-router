@@ -41,6 +41,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
 	fwkapix "github.com/llm-d/llm-d-router/test/framework/apix"
 	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
@@ -707,7 +708,70 @@ func TestInferenceObjectiveBandsDefaultUnsetPriority(t *testing.T) {
 	if _, ok := last[0]; !ok {
 		t.Errorf("expected submitted bands %v to contain defaulted 0", last)
 	}
-	if len(last) != 2 {
-		t.Errorf("expected exactly the defaulted and set priorities submitted, got %v", last)
+	if _, ok := last[metadata.SheddableAdmissionPriority]; !ok {
+		t.Errorf("expected submitted bands %v to contain the sheddable band", last)
+	}
+	if len(last) != 3 {
+		t.Errorf("expected the defaulted priority, the set priority, and the sheddable band, got %v", last)
+	}
+}
+
+func TestSyncPriorityBandsKeepsSheddableBand(t *testing.T) {
+	priority := func(value int32) *int32 { return &value }
+	objective := func(name string, objectivePriority *int32) *apixv1.InferenceObjective {
+		builder := fwkapix.MakeV1InferenceObjective(name).Namespace(inferencePool.Namespace)
+		if objectivePriority != nil {
+			builder = builder.Priority(*objectivePriority)
+		}
+		return builder.ObjRef()
+	}
+
+	tests := []struct {
+		name       string
+		objectives []*apixv1.InferenceObjective
+		want       map[int]struct{}
+	}{
+		{
+			name:       "objective priority and the sheddable band",
+			objectives: []*apixv1.InferenceObjective{objective("committed", priority(10))},
+			want:       map[int]struct{}{10: {}, metadata.SheddableAdmissionPriority: {}},
+		},
+		{
+			name:       "negative objective does not replace the sheddable band",
+			objectives: []*apixv1.InferenceObjective{objective("already-negative", priority(-5))},
+			want:       map[int]struct{}{-5: {}, metadata.SheddableAdmissionPriority: {}},
+		},
+		{
+			name:       "unset priority still keeps the sheddable band",
+			objectives: []*apixv1.InferenceObjective{objective("unset", nil)},
+			want:       map[int]struct{}{metadata.SheddableAdmissionPriority: {}},
+		},
+		{
+			name: "empty store still keeps the sheddable band",
+			want: map[int]struct{}{metadata.SheddableAdmissionPriority: {}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ds := datastore.NewDatastore(t.Context(), datalayer.NewTestRuntime(t, time.Second))
+			for _, item := range test.objectives {
+				ds.ObjectiveSet(item)
+			}
+			bands := &recordingBands{}
+			reconciler := &InferenceObjectiveReconciler{
+				Datastore:                ds,
+				PriorityBandControlPlane: bands,
+			}
+
+			reconciler.syncPriorityBands()
+
+			if len(bands.submitted) != 1 {
+				t.Fatalf("expected one band submission, got %d", len(bands.submitted))
+			}
+			if diff := cmp.Diff(test.want, bands.submitted[0]); diff != "" {
+				t.Errorf("desired priorities mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
