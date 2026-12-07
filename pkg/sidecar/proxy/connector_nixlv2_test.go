@@ -1747,12 +1747,16 @@ func dpRankHeader(h *mock.ChatCompletionHandler, i int) string { //nolint:unpara
 	return hdrs[i].Get(routing.DataParallelRankHeader)
 }
 
-// GetBody lets the HTTP/2 transport replay a leg's body after a GOAWAY or a
-// REFUSED_STREAM, so it must return the body the leg sent.
+// Each NIXLv2 leg's GetBody returns the body that leg sent, not the client body.
 func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
-	for _, mode := range []string{"serial", "parallel"} {
-		t.Run(mode, func(t *testing.T) {
-			parallel := mode == "parallel"
+	for _, tc := range []struct {
+		name     string
+		parallel bool
+	}{
+		{name: "serial"},
+		{name: "parallel", parallel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var (
 				mu      sync.Mutex
 				sent    = map[string][]byte{}
@@ -1776,7 +1780,7 @@ func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
 			decoderURL, err := url.Parse("http://127.0.0.1:8000")
 			require.NoError(t, err)
 			s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorNIXLV2,
-				MoRIIOWriteMode: parallel, MoRIIOParallelDispatch: parallel,
+				MoRIIOWriteMode: tc.parallel, MoRIIOParallelDispatch: tc.parallel,
 				MoRIIODecodePodIP: "127.0.0.1", MoRIIOParallelDecodeWaitTimeout: time.Second})
 			s.allowlistValidator = &AllowlistValidator{}
 			s.prefillerProxies.Add("prefill:8000", capture("prefill", `{"kv_transfer_params":{}}`))
