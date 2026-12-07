@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -823,5 +824,137 @@ dataLayer:
 	case <-time.After(300 * time.Millisecond):
 		// Clean shutdown
 		cancel()
+	}
+}
+
+const startingPeerSyncerType = "starting-peer-syncer"
+
+// startingPeerSyncer must be started before use and consumes the peer set.
+type startingPeerSyncer struct {
+	fwkdl.CrossReplicaSyncer
+	started  chan struct{}
+	sourceMu sync.Mutex
+	source   fwkdl.PeerSource
+}
+
+func (s *startingPeerSyncer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: startingPeerSyncerType, Name: startingPeerSyncerType}
+}
+
+func (s *startingPeerSyncer) Start(context.Context) error {
+	close(s.started)
+	return nil
+}
+
+func (s *startingPeerSyncer) SetPeerSource(source fwkdl.PeerSource) {
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	s.source = source
+}
+
+// A syncer referenced only by flowControl.crossReplica is started and reads
+// the peers reported by the configured peer discovery plugin.
+func TestRunWithFileDiscovery_FlowControlSyncerAndPeerDiscovery(t *testing.T) {
+	syncer := &startingPeerSyncer{
+		CrossReplicaSyncer: localsyncer.NewLocalSyncer(startingPeerSyncerType, "test-replica"),
+		started:            make(chan struct{}),
+	}
+	fwkplugin.Register(startingPeerSyncerType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return syncer, nil
+	})
+	disc := newStubPeerDiscovery()
+	fwkplugin.Register(disc.TypedName().Type, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return disc, nil
+	})
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+
+	grpcListener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer grpcListener.Close()
+	healthListener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer healthListener.Close()
+
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.SecureServing = false
+	opts.PoolName = testPoolName
+	opts.PoolNamespace = "test-ns"
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates: [flowControl]
+plugins:
+  - name: file-discovery
+    type: file-discovery
+    parameters:
+      path: %q
+      watchFile: false
+  - name: random-picker
+    type: random-picker
+  - name: syncer
+    type: %s
+  - name: peers
+    type: %s
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+    peers:
+      pluginRef: peers
+flowControl:
+  crossReplica:
+    syncerPluginRef: syncer
+`, endpointsPath, startingPeerSyncerType, disc.TypedName().Type)
+
+	r := NewRunner()
+	r.grpcListener = grpcListener
+	r.healthListener = healthListener
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	waitStarted := func(name string, started <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-started:
+		case err := <-runErr:
+			t.Fatalf("runWithFileDiscovery exited before the %s started: %v", name, err)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timeout waiting for the %s to start", name)
+		}
+	}
+	waitStarted("syncer", syncer.started)
+	waitStarted("peer discovery", disc.started)
+
+	disc.mu.Lock()
+	notifier := disc.notifier
+	disc.mu.Unlock()
+	notifier.Upsert(&fwkdl.PeerMetadata{ID: types.NamespacedName{Namespace: "ns", Name: "epp-1"}, Address: "10.0.0.1"})
+
+	syncer.sourceMu.Lock()
+	source := syncer.source
+	syncer.sourceMu.Unlock()
+	require.NotNil(t, source, "the syncer was given the peer set")
+	assert.Len(t, source.Peers(), 1)
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runWithFileDiscovery did not return after context cancel")
 	}
 }

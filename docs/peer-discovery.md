@@ -126,14 +126,15 @@ type PeerConsumer interface {
 ```
 
 When `dataLayer.discovery.peers` is configured, the runner creates the store,
-hands it to the configured syncer if that syncer implements `PeerConsumer`, and
-starts discovery against the same store. The syncer holds the source rather than
-a snapshot, so peers discovered after startup are visible without re-wiring and
-departing replicas drop out of its view.
+hands it to each syncer referenced by `dataLayer.crossReplica` or
+`flowControl.crossReplica` that implements `PeerConsumer`, and starts discovery
+against the same store. A syncer holds the source rather than a snapshot, so
+peers discovered after startup are visible without re-wiring and departing
+replicas drop out of its view.
 
 A syncer backed by its own store, such as `redis-syncer`, does not implement
-`PeerConsumer`. Peer discovery then still runs and the set is left unread; the
-runner logs that nothing consumes it.
+`PeerConsumer`. When no referenced syncer implements it, peer discovery still
+runs and the set is left unread; the runner logs that nothing consumes it.
 
 See the `PeerDiscovery.Ready` godoc for how complete the peer set is.
 
@@ -144,7 +145,9 @@ See the `PeerDiscovery.Ready` godoc for how complete the peer set is.
 The `k8s-peer-discovery` plugin
 (`pkg/epp/framework/plugins/datalayer/discovery/k8speer`) registers a Pod
 notification extractor with the datalayer runtime. The runtime owns the
-controller-runtime watch and runs it on every EPP replica. The plugin filters
+controller-runtime watch and runs it on every EPP replica. The watch needs the
+controller manager, so the EPP fails at startup when the plugin is configured
+with [file discovery](discovery.md). The plugin filters
 Pods by namespace, label selector, readiness, and self IP. Each ready,
 non-self Pod is upserted through the `PeerNotifier` passed to `Start`; Pods
 that become unready or are deleted are removed. `Start` applies all events

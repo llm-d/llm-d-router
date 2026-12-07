@@ -305,21 +305,24 @@ func (s *startingSyncer) Start(context.Context) error {
 	return s.startErr
 }
 
-func TestStartCrossReplicaSync_StartsSyncer(t *testing.T) {
+// A syncer that flow control shares with a data layer without contributors
+// has no data layer publisher and still starts once.
+func TestStartCrossReplicaSync_SharedSyncerWithoutContributors(t *testing.T) {
 	syncer := &startingSyncer{}
-	pub := testCrossReplicaPublisher(syncer)
-	pub.interval = time.Hour
-	r := &Runtime{crossReplicaPub: pub}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	r := NewRuntime(0)
+	r.RegisterCrossReplicaSyncer(syncer)
+	src := notifications.NewEndpointDataSource(notifications.EndpointNotificationSourceType, "endpoints")
+	require.NoError(t, r.Configure(&Config{Syncer: syncer, Sources: []DataSourceConfig{{Plugin: src}}}, log.FromContext(t.Context())))
+	require.Nil(t, r.crossReplicaPub)
 
-	require.NoError(t, r.StartCrossReplicaSync(ctx))
+	require.NoError(t, r.StartCrossReplicaSync(t.Context()))
 	assert.Equal(t, 1, syncer.started)
 }
 
 func TestStartCrossReplicaSync_ReturnsStartError(t *testing.T) {
 	syncer := &startingSyncer{startErr: errors.New("address already in use")}
-	r := &Runtime{crossReplicaPub: testCrossReplicaPublisher(syncer)}
+	r := NewRuntime(0)
+	r.RegisterCrossReplicaSyncer(syncer)
 
 	err := r.StartCrossReplicaSync(context.Background())
 	require.ErrorContains(t, err, "address already in use")

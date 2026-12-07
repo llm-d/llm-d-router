@@ -155,6 +155,20 @@ func TestValidateConfig(t *testing.T) {
 			poolNamespace: "pool-ns",
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
 		},
+		{
+			name: "peer discovery missing for a flow control p2p-syncer",
+			configText: editBase(t, "\nplugins:\n", "\nplugins:\n- type: p2p-syncer\n  parameters: {port: \"9002\"}\n") +
+				"featureGates: [flowControl]\nflowControl:\n  crossReplica: {syncerPluginRef: p2p-syncer}\n",
+			poolName: "epp",
+			wantErr:  "dataLayer.discovery.peers is not configured",
+		},
+		{
+			name: "k8s-peer-discovery with file discovery",
+			configText: strings.Replace(fileDiscoveryConfig, "- name: file-disc", "- type: k8s-peer-discovery\n  parameters: {selector: app=epp, port: \"9002\", namespace: peer-ns}\n- name: file-disc", 1) +
+				"    peers: {pluginRef: k8s-peer-discovery}\n",
+			poolNamespace: "peer-ns",
+			wantErr:       `plugin "k8s-peer-discovery" needs the controller manager`,
+		},
 	}
 
 	for _, tc := range tests {

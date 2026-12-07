@@ -1061,6 +1061,10 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	// derived from its declarations on first use, with an error log.
 	datalayer.RegisterScopeSpecs(handle.GetAllPlugins())
 
+	if cfg.FlowControlConfig != nil {
+		r.dlRuntime.RegisterCrossReplicaSyncer(cfg.FlowControlConfig.CrossReplica.Syncer)
+	}
+
 	r.parserRegistry = cfg.ParserRegistry
 	r.requestControlConfig.WithPropagatePriority(cfg.PropagatePriority)
 	r.requestControlConfig.WithComposeFairnessIDs(cfg.ComposeFairnessIDs)
@@ -1204,8 +1208,8 @@ func (r *Runner) resolveDiscovery(rawConfig *configapiv1.EndpointPickerConfig) (
 
 // setupPeerDiscovery runs the PeerDiscovery plugin referenced by
 // rawConfig.DataLayer.Discovery.Peers, when set, as a manager runnable on
-// every replica. Discovered peers land in a store handed to the configured
-// cross-replica syncer when it consumes them. A syncer that consumes them
+// every replica. Discovered peers land in a store handed to each registered
+// cross-replica syncer that consumes them. A syncer that consumes them
 // fails setup without it, since it would never exchange state. The plugin is
 // expected to have been instantiated and registered in r.PluginHandle by
 // parseConfigurationPhaseTwo.
@@ -1215,26 +1219,23 @@ func (r *Runner) setupPeerDiscovery(mgr ctrl.Manager, rawConfig *configapiv1.End
 		return err
 	}
 
-	peerStore := statesync.NewMemoryPeerStore()
-	r.connectPeerStore(peerStore)
-	notifier := fwkdl.NewPeerNotifier(peerStore)
-	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
-		return disc.Start(ctx, notifier)
-	})))
+	return mgr.Add(runnable.NoLeaderElection(r.peerDiscoveryRunnable(disc)))
 }
 
 // resolvePeerDiscovery returns the PeerDiscovery plugin referenced by
 // rawConfig.DataLayer.Discovery.Peers, or nil when no peer discovery is
-// configured. It fails when peers are not configured but the cross-replica
-// syncer consumes them, or when the reference names no plugin, a plugin that
-// is not a PeerDiscovery, or a k8s-peer-discovery plugin outside poolNamespace.
+// configured. It fails when peers are not configured but a registered
+// cross-replica syncer consumes them, or when the reference names no plugin, a
+// plugin that is not a PeerDiscovery, or a k8s-peer-discovery plugin that is
+// outside poolNamespace or configured with file discovery.
 func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string) (fwkdl.PeerDiscovery, error) {
 	dl := rawConfig.DataLayer
 	if dl == nil || dl.Discovery == nil || dl.Discovery.Peers == nil {
-		syncer := r.PluginHandle.CrossReplicaSyncer()
-		if _, ok := syncer.(fwkdl.PeerConsumer); ok {
-			return nil, fmt.Errorf("peerDiscovery: cross-replica syncer %q consumes the peer set, but dataLayer.discovery.peers is not configured",
-				syncer.TypedName().Name)
+		for _, syncer := range r.dlRuntime.CrossReplicaSyncers() {
+			if _, ok := syncer.(fwkdl.PeerConsumer); ok {
+				return nil, fmt.Errorf("peerDiscovery: cross-replica syncer %q consumes the peer set, but dataLayer.discovery.peers is not configured",
+					syncer.TypedName().Name)
+			}
 		}
 		return nil, nil //nolint:nilnil // no peer discovery configured is not an error
 	}
@@ -1248,28 +1249,39 @@ func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfi
 	if !ok {
 		return nil, fmt.Errorf("peerDiscovery: plugin %q does not implement PeerDiscovery", ref)
 	}
-	if k8sPeers, ok := p.(*k8speer.Plugin); ok && k8sPeers.Namespace() != poolNamespace {
-		return nil, fmt.Errorf("peerDiscovery: plugin %q namespace %q must match pool namespace %q: the EPP Pod cache only covers the pool namespace, so peer Pods would never be seen",
-			ref, k8sPeers.Namespace(), poolNamespace)
+	if k8sPeers, ok := p.(*k8speer.Plugin); ok {
+		if dl.Discovery.Endpoints != nil {
+			return nil, fmt.Errorf("peerDiscovery: plugin %q needs the controller manager, which does not run when dataLayer.discovery.endpoints is set", ref)
+		}
+		if k8sPeers.Namespace() != poolNamespace {
+			return nil, fmt.Errorf("peerDiscovery: plugin %q namespace %q must match pool namespace %q: the EPP Pod cache only covers the pool namespace, so peer Pods would never be seen",
+				ref, k8sPeers.Namespace(), poolNamespace)
+		}
 	}
 	return disc, nil
 }
 
-// connectPeerStore hands the peer set to the configured cross-replica syncer
-// when it consumes peers. A syncer backed by its own store does not implement
-// PeerConsumer, so discovery runs and the set stays unread; the log line says
-// so, because the peer set is then maintained for nothing.
-func (r *Runner) connectPeerStore(source fwkdl.PeerSource) {
-	syncer := r.PluginHandle.CrossReplicaSyncer()
-	consumer, ok := syncer.(fwkdl.PeerConsumer)
-	if !ok {
-		setupLog.Info("Peer discovery is configured but no cross-replica syncer consumes the peer set",
-			"syncerConfigured", syncer != nil)
-		return
+// peerDiscoveryRunnable hands a new peer store to each registered
+// cross-replica syncer that consumes peers and returns the runnable that feeds
+// the store from disc. A syncer backed by its own store does not implement
+// PeerConsumer. When no syncer consumes the store, discovery still runs and
+// the log line says so, because the peer set is then maintained for nothing.
+func (r *Runner) peerDiscoveryRunnable(disc fwkdl.PeerDiscovery) manager.RunnableFunc {
+	store := statesync.NewMemoryPeerStore()
+	syncers := r.dlRuntime.CrossReplicaSyncers()
+	connected := false
+	for _, syncer := range syncers {
+		if consumer, ok := syncer.(fwkdl.PeerConsumer); ok {
+			consumer.SetPeerSource(store)
+			connected = true
+			setupLog.Info("Connected the peer set to the cross-replica syncer", "syncer", syncer.TypedName().String())
+		}
 	}
-	consumer.SetPeerSource(source)
-	setupLog.Info("Connected the peer set to the cross-replica syncer",
-		"syncer", syncer.TypedName().String())
+	if !connected {
+		setupLog.Info("Peer discovery is configured but no cross-replica syncer consumes the peer set",
+			"syncerConfigured", len(syncers) > 0)
+	}
+	return func(ctx context.Context) error { return disc.Start(ctx, fwkdl.NewPeerNotifier(store)) }
 }
 
 // initAdmissionControl builds the request admission controller, gated by the
@@ -1373,9 +1385,9 @@ func buildRequestEvictor() (*fceviction.RequestEvictor, error) {
 // validateConfig runs the configuration checks of a real start against an
 // empty datastore: the discovery flags of Kubernetes mode, the objectives
 // file of file-discovery mode, plugin instantiation and the config checks of
-// phase two, the discovery plugin of file-discovery mode, the peer discovery
-// of Kubernetes mode, plugin stability, and the data layer configuration. It
-// needs no Kubernetes cluster and starts no server or data source.
+// phase two, the discovery plugin of file-discovery mode, the data layer
+// configuration, peer discovery, and plugin stability. It needs no Kubernetes
+// cluster and starts no server or data source.
 func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1401,14 +1413,15 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 		if _, err := r.resolveDiscovery(rawConfig); err != nil {
 			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 		}
-	} else if _, err := r.resolvePeerDiscovery(rawConfig, resolvePoolNamespace(opts.PoolNamespace)); err != nil {
+	}
+	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
+		return fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+	if _, err := r.resolvePeerDiscovery(rawConfig, resolvePoolNamespace(opts.PoolNamespace)); err != nil {
 		return err
 	}
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
 		return err
-	}
-	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
-		return fmt.Errorf("failed to configure datalayer: %w", err)
 	}
 	if r.schedulerConfig == nil {
 		return errSchedulerConfigMissing
@@ -1485,10 +1498,20 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return fmt.Errorf("failed to configure datalayer: %w", err)
 	}
 
+	peers, err := r.resolvePeerDiscovery(rawConfig, namespace)
+	if err != nil {
+		return err
+	}
 	if r.schedulerConfig == nil {
 		return errSchedulerConfigMissing
 	}
 	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
+
+	// The flow control publisher built by initAdmissionControl uses the
+	// syncers, so they start first.
+	if err := r.dlRuntime.StartCrossReplicaSync(r.servingCtx); err != nil {
+		return err
+	}
 
 	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
 
@@ -1553,6 +1576,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	})
 
 	g := newRunnableGroup()
+	if peers != nil {
+		g.Add("peer-discovery", r.peerDiscoveryRunnable(peers))
+	}
 	if opts.WatchConfigFile {
 		g.Add("config-watcher", func(ctx context.Context) error {
 			return r.runConfigWatcher(ctx, opts)
@@ -1560,13 +1586,6 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	}
 	g.Add("discovery", func(ctx context.Context) error {
 		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
-	})
-	g.Add("cross-replica-sync", func(ctx context.Context) error {
-		if err := r.dlRuntime.StartCrossReplicaSync(r.servingCtx); err != nil {
-			return err
-		}
-		<-ctx.Done()
-		return nil
 	})
 	// epp-server and health wait for the discovery plugin's initial sync before
 	// going live, so requests and probes never observe an empty datastore. See
