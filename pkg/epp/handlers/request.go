@@ -83,8 +83,9 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		if directorErr != nil {
 			return directorErr
 		}
-		// No client header is modified on this path, so the mutation stays
-		// EPP-generated only; see dropAllClientHeaders for why.
+		// Keep the mutation to headers the EPP generated or overwrote (the
+		// data-parallel rank prepareRequest sets); Envoy forwards every other
+		// client original untouched. See dropAllClientHeaders for why.
 		reqCtx.Request.dropAllClientHeaders()
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 		// Count the upgrade in the request counter, like the body path; the
@@ -213,6 +214,11 @@ func collectClientHeaders(reqCtx *RequestContext, req *extProcPb.ProcessingReque
 
 	reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
 	reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
+
+	reqCtx.Request.clientHeaderValues = make(map[string]string, len(reqCtx.Request.clientHeaderNames))
+	for _, name := range reqCtx.Request.clientHeaderNames {
+		reqCtx.Request.clientHeaderValues[name] = reqCtx.Request.Headers[name]
+	}
 }
 
 // websocketUpgradeModel returns the client-facing model from the ?model=

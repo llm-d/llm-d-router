@@ -355,6 +355,10 @@ type Request struct {
 	// clientHeaderNames are the Headers keys copied from the client request,
 	// except pseudo-headers and host, which Envoy never lets ext_proc remove.
 	clientHeaderNames []string
+	// clientHeaderValues snapshots the value each collected client header had
+	// at collection time, so a later EPP overwrite (e.g. the data-parallel
+	// rank prepareRequest sets) is distinguishable from the client's original.
+	clientHeaderValues map[string]string
 }
 
 // dropClientHeader removes key from both the header map and the client-header
@@ -364,15 +368,19 @@ func (r *Request) dropClientHeader(key string) {
 	r.clientHeaderNames = slices.DeleteFunc(r.clientHeaderNames, func(k string) bool { return k == key })
 }
 
-// dropAllClientHeaders removes every collected client header from the
-// mutation scope, so the mutation carries only EPP-generated headers and
-// Envoy forwards the client's originals untouched. Use only on paths that
-// modify no client header: the map-based echo holds one value per name, so
-// re-setting a header sent on several lines (Sec-WebSocket-Protocol, Cookie)
-// would collapse it to one value upstream.
+// dropAllClientHeaders takes every collected client header the EPP did not
+// overwrite out of the mutation scope, so the mutation carries only
+// EPP-generated headers and Envoy forwards the client's originals untouched.
+// The map-based echo holds one value per name, so re-setting a header sent on
+// several lines (Sec-WebSocket-Protocol, Cookie) would collapse it to one
+// value upstream. A header the EPP overwrote after collection -- the
+// data-parallel rank prepareRequest sets -- keeps its EPP value, and a header
+// the EPP deleted stays deleted through the remove list.
 func (r *Request) dropAllClientHeaders() {
 	for _, key := range slices.Clone(r.clientHeaderNames) {
-		r.dropClientHeader(key)
+		if v, ok := r.Headers[key]; ok && v == r.clientHeaderValues[key] {
+			r.dropClientHeader(key)
+		}
 	}
 }
 
