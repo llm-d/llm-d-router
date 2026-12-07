@@ -292,10 +292,19 @@ func TestOmniStage_BothOutputAndHandoff(t *testing.T) {
 	defer gwServer.Close()
 
 	step := newStep(t, gwServer.URL, map[string]any{"stage_id": 0, "profile": "thinker"})
-	reqCtx := &pipeline.RequestContext{RequestID: "req-both", Body: map[string]any{}}
+	rec := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{RequestID: "req-both", Body: map[string]any{}, ResponseWriter: rec}
 
-	if err := step.Execute(t.Context(), reqCtx); err == nil {
-		t.Fatal("expected an error when the response has both output and stage_input, got nil")
+	// A ResponseWriter is set so that, if the both-fields guard is removed and
+	// output wins instead, the step would write the output and return
+	// ErrPipelineDone. Asserting a non-ErrPipelineDone error and an empty body
+	// makes this test fail in that case.
+	err := step.Execute(t.Context(), reqCtx)
+	if err == nil || errors.Is(err, pipeline.ErrPipelineDone) {
+		t.Fatalf("Execute error = %v, want a non-ErrPipelineDone error", err)
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("expected no body written on an ambiguous response, got %q", rec.Body.String())
 	}
 }
 
