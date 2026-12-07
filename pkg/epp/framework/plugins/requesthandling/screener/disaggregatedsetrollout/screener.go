@@ -21,6 +21,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sort"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -63,6 +64,7 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	seenRevisions := uniqueRevisions(endpoints, c.revisionLabelKey)
 	distribution := c.distributionSnapshot()
+	c.logMissingRoles(ctx, distribution.missingRoles)
 	shares := make(map[string]float64, len(seenRevisions))
 	allowedRevisions := make(map[string]struct{}, len(seenRevisions))
 	for revision := range seenRevisions {
@@ -115,6 +117,22 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 		recordStrictRevisionNoMatch(c.typedName.Name)
 	}
 	return result
+}
+
+// logMissingRoles logs once per change of the missing role set. A required
+// role absent from every revision usually means scope.labelSelector excludes
+// its Pods, and no revision can be selected until it matches them.
+func (c *Screener) logMissingRoles(ctx context.Context, missing []string) {
+	key := strings.Join(missing, ",")
+	if logged, _ := c.loggedMissingRoles.Load().(string); logged == key {
+		return
+	}
+	if previous, _ := c.loggedMissingRoles.Swap(key).(string); previous == key || key == "" {
+		return
+	}
+	log.FromContext(ctx).Info("Required roles have no Ready Pod in scope; requests without a revision header fail closed. Check that scope.labelSelector matches the Pods of every required role",
+		"plugin", c.typedName.Name, "missingRoles", missing, "requiredRoles", c.config.RevisionGating.RequiredRoles,
+		"scope", c.config.Scope.LabelSelector, "roleLabelKey", c.roleLabelKey)
 }
 
 // recordSelection is called only for a selection that kept endpoints, so the

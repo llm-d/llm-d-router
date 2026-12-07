@@ -23,14 +23,17 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -770,5 +773,44 @@ func TestResponseHeaderStampsRevisionWithGatingDisabled(t *testing.T) {
 	screener.ResponseHeader(context.Background(), nil, response, &fwkdl.EndpointMetadata{Labels: revLabels("v1")})
 	if response.Headers["x-llm-d-disagg-revision"] != "v1" {
 		t.Fatalf("revision header not stamped with gating disabled: %#v", response.Headers)
+	}
+}
+
+const missingRoleLog = "Required roles have no Ready Pod in scope"
+
+func screenCountingMissingRoleLogs(t *testing.T, screener *Screener, calls int) int {
+	t.Helper()
+	logged := 0
+	ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+		if strings.Contains(args, missingRoleLog) {
+			logged++
+		}
+	}, funcr.Options{}))
+	request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+	candidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}
+	for range calls {
+		screener.Screen(ctx, request, candidates)
+	}
+	return logged
+}
+
+// A scope that matches only the decode pool hides every prefill Pod, so no
+// revision is ever covered and every request without a revision header fails
+// closed.
+func TestScreenerLogsRequiredRoleMissingFromScopeOnce(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"decode": 2}, "v2": {"decode": 1}})
+	if got := screenCountingMissingRoleLogs(t, screener, 3); got != 1 {
+		t.Fatalf("want one log for the missing prefill role, got %d", got)
+	}
+}
+
+// During a rollout step a new revision lacks a role while the old one is
+// covered. Every required role has a Ready Pod in scope, so nothing is logged.
+func TestScreenerDoesNotLogUncoveredRevisionDuringRollout(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"prefill": 1, "decode": 1}, "v2": {"decode": 1}})
+	if got := screenCountingMissingRoleLogs(t, screener, 3); got != 0 {
+		t.Fatalf("want no missing-role log during a rollout step, got %d", got)
 	}
 }
