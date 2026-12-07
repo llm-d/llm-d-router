@@ -2098,7 +2098,7 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 			srv := &scriptedProcessServer{
 				ctx: context.Background(),
 				reqs: []*extProcPb.ProcessingRequest{
-					newRequestHeaders(map[string]string{":path": tt.path, "traceparent": upstreamTraceparent}),
+					newRequestHeaders(map[string]string{":path": tt.path, "traceparent": upstreamTraceparent, reqcommon.RequestIDHeaderKey: "req-1"}),
 					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
 						Body: []byte(tt.body[:bodySplit]),
 					}}},
@@ -2135,7 +2135,7 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 						} `json:"error"`
 					}
 					require.NoError(t, json.Unmarshal(srv.sentResponses[0].GetImmediateResponse().GetBody(), &errorBody))
-					require.Equal(t, wantErrorMessage, errorBody.Error.Message)
+					require.Equal(t, reqcommon.WithRequestID(wantErrorMessage, "req-1"), errorBody.Error.Message)
 				}
 			} else {
 				require.Len(t, srv.sentResponses, 2)

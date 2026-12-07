@@ -412,6 +412,15 @@ func (r *RequestContext) apiType() reqcommon.APIType {
 	return reqcommon.DetectAPIType(fwkrequest.GetRequestPath(headers))
 }
 
+// requestID returns the request's x-request-id, which the EPP sets when the
+// client sent none, or "" before the request headers arrive.
+func (r *RequestContext) requestID() string {
+	if r.Request == nil {
+		return ""
+	}
+	return r.Request.Headers[reqcommon.RequestIDHeaderKey]
+}
+
 // releaseRequestBody drops the request body once it has been forwarded, because
 // a streamed response can last for the whole generation. Body is replaced rather
 // than cleared: a DataProducer that outlived its timeout can still hold a copy of
@@ -1242,7 +1251,7 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 		return ctx.Err()
 	}
 	logger.Error(requestErr, "Failed to process request")
-	resp, err := errcommon.BuildErrResponse(requestErr, reqCtx.apiType())
+	resp, err := errcommon.BuildErrResponse(requestErr, reqCtx.apiType(), reqCtx.requestID())
 	if err != nil {
 		return err
 	}
@@ -1476,7 +1485,7 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		if r.requestDroppedReason != "" {
 			evicted.Headers = map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(r.requestDroppedReason)}
 		}
-		resp, err := errcommon.BuildErrResponse(evicted, r.apiType())
+		resp, err := errcommon.BuildErrResponse(evicted, r.apiType(), r.requestID())
 		if err != nil {
 			return err
 		}

@@ -163,8 +163,14 @@ const ReadRequestBodyErrorMessage = "failed to read request body"
 // give for an internal error that hides upstream detail, carrying the request
 // ID for correlation. The ID is omitted when there is none.
 func InternalErrorMessage(requestID string) string {
+	return WithRequestID("internal error", requestID)
+}
+
+// WithRequestID appends the request ID to a client-facing error message for
+// correlation. The message is returned unchanged when there is no ID.
+func WithRequestID(msg, requestID string) string {
 	if requestID == "" {
-		return "internal error"
+		return msg
 	}
-	return fmt.Sprintf("internal error (request_id: %s)", requestID)
+	return fmt.Sprintf("%s (request_id: %s)", msg, requestID)
 }
