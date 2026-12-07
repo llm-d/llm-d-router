@@ -52,12 +52,15 @@ schedulingProfiles:
 requestHandler:
   dataProducers:
   - pluginRef: tokenizer
+    phase: PreAdmission
   - pluginRef: other
 `), logging.NewTestLogger())
 	require.NoError(t, err)
 	require.NotNil(t, cfg.RequestHandler)
-	assert.Equal(t, []configapiv1.DataProducerConfig{{PluginRef: "tokenizer"}, {PluginRef: "other"}}, cfg.RequestHandler.DataProducers)
-	assert.Contains(t, cfg.RequestHandler.String(), "DataProducers: [{PluginRef: tokenizer}, {PluginRef: other}]")
+	assert.Equal(t, []configapiv1.DataProducerConfig{
+		{PluginRef: "tokenizer", Phase: "PreAdmission"}, {PluginRef: "other"}}, cfg.RequestHandler.DataProducers)
+	assert.Contains(t, cfg.RequestHandler.String(),
+		"DataProducers: [{PluginRef: tokenizer, Phase: PreAdmission}, {PluginRef: other}]")
 }
 
 func TestValidateDataProducers(t *testing.T) {
@@ -118,4 +121,32 @@ func TestBuildDataProducerPhases(t *testing.T) {
 
 	_, err = buildDataProducerPhases([]configapiv1.DataProducerConfig{{PluginRef: "missing"}}, handle)
 	assert.ErrorContains(t, err, `the configured data producer "missing" is not loaded`)
+
+	phases, err = buildDataProducerPhases([]configapiv1.DataProducerConfig{
+		{PluginRef: "tokenizer", Phase: string(fwkrh.DataProducerPhasePreAdmission)},
+		{PluginRef: "prefix", Phase: string(fwkrh.DataProducerPhaseRequestHandling)},
+	}, handle)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]fwkrh.DataProducerPhase{
+		"tokenizer": fwkrh.DataProducerPhasePreAdmission,
+		"prefix":    fwkrh.DataProducerPhaseRequestHandling,
+	}, phases)
+
+	// An entry written before the phase field existed keeps its phase next to
+	// one that names a phase.
+	phases, err = buildDataProducerPhases([]configapiv1.DataProducerConfig{
+		{PluginRef: "tokenizer", Phase: string(fwkrh.DataProducerPhasePreAdmission)},
+		{PluginRef: "prefix"},
+	}, handle)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]fwkrh.DataProducerPhase{
+		"tokenizer": fwkrh.DataProducerPhasePreAdmission,
+		"prefix":    fwkrh.DataProducerPhaseRequestHandling,
+	}, phases)
+
+	// The Scheduling phase is the resolver's fallback, not a value the
+	// configuration may pin.
+	_, err = buildDataProducerPhases([]configapiv1.DataProducerConfig{
+		{PluginRef: "tokenizer", Phase: string(fwkrh.DataProducerPhaseScheduling)}}, handle)
+	assert.ErrorContains(t, err, `the data producer "tokenizer" names an unknown phase "Scheduling"`)
 }

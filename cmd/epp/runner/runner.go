@@ -1031,8 +1031,21 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	// follow the screeners and RequestHandling producers that consume their data.
 	producerPhases := datalayer.ResolveDataProducerPhases(handle.GetAllPlugins(), cfg.DataProducerPhases)
 	r.requestControlConfig.ApplyDataProducerPhases(producerPhases)
+	pluginsByName := handle.GetAllPluginsWithNames()
 	for name, phase := range producerPhases {
-		if phase == fwkrh.DataProducerPhaseRequestHandling {
+		switch phase {
+		case fwkrh.DataProducerPhasePreAdmission:
+			logger.Info("DataProducer runs before flow control admission", "plugin", name, "phase", phase)
+			// The phase's producers share one budget rather than each keeping
+			// the one it declares, so report the lowered value once instead of
+			// leaving the operator to infer it from per-request timeouts.
+			if aware, ok := pluginsByName[name].(fwkrh.TimeoutAwareProducer); ok {
+				if declared := aware.ProduceTimeout(); declared > requestcontrol.PreAdmissionDataProducerBudget {
+					logger.Info("DataProducer execution budget lowered to the pre-admission phase budget",
+						"plugin", name, "declared", declared, "budget", requestcontrol.PreAdmissionDataProducerBudget)
+				}
+			}
+		case fwkrh.DataProducerPhaseRequestHandling:
 			logger.Info("DataProducer runs before screeners", "plugin", name, "phase", phase)
 		}
 	}

@@ -32,6 +32,7 @@ func NewConfig() *Config {
 		responders:                   []fwkrh.Responder{},
 		screeners:                    []fwkrh.Screener{},
 		admissionPlugins:             []fwkrh.Admitter{},
+		preAdmissionDataProducers:    []fwkrh.DataProducer{},
 		requestHandlingDataProducers: []fwkrh.DataProducer{},
 		dataProducerPlugins:          []fwkrh.DataProducer{},
 		preRequestPlugins:            []fwkrh.PreRequest{},
@@ -46,6 +47,7 @@ type Config struct {
 	responders                   []fwkrh.Responder
 	screeners                    []fwkrh.Screener
 	admissionPlugins             []fwkrh.Admitter
+	preAdmissionDataProducers    []fwkrh.DataProducer
 	requestHandlingDataProducers []fwkrh.DataProducer
 	dataProducerPlugins          []fwkrh.DataProducer
 	preRequestPlugins            []fwkrh.PreRequest
@@ -189,17 +191,27 @@ func (c *Config) WithRequestHandlingDataProducers(plugins ...fwkrh.DataProducer)
 	return c
 }
 
-// ApplyDataProducerPhases moves every DataProducer whose phase, keyed by
-// plugin name, is fwkrh.DataProducerPhaseRequestHandling from the Scheduling phase
-// to the RequestHandling phase. Call it after AddPlugins and before OrderPlugins.
+// WithPreAdmissionDataProducers sets the given plugins as the DataProducer
+// plugins that run in fwkrh.DataProducerPhasePreAdmission.
+func (c *Config) WithPreAdmissionDataProducers(plugins ...fwkrh.DataProducer) *Config {
+	c.preAdmissionDataProducers = plugins
+	return c
+}
+
+// ApplyDataProducerPhases moves every DataProducer out of the Scheduling phase,
+// where AddPlugins put it, and into the phase that phases names for its plugin
+// name. Call it after AddPlugins and before OrderPlugins.
 func (c *Config) ApplyDataProducerPhases(phases map[string]fwkrh.DataProducerPhase) {
 	scheduling := make([]fwkrh.DataProducer, 0, len(c.dataProducerPlugins))
 	for _, p := range c.dataProducerPlugins {
-		if phases[p.TypedName().Name] == fwkrh.DataProducerPhaseRequestHandling {
+		switch phases[p.TypedName().Name] {
+		case fwkrh.DataProducerPhasePreAdmission:
+			c.preAdmissionDataProducers = append(c.preAdmissionDataProducers, p)
+		case fwkrh.DataProducerPhaseRequestHandling:
 			c.requestHandlingDataProducers = append(c.requestHandlingDataProducers, p)
-			continue
+		default:
+			scheduling = append(scheduling, p)
 		}
-		scheduling = append(scheduling, p)
 	}
 	c.dataProducerPlugins = scheduling
 }
@@ -256,6 +268,7 @@ func (c *Config) OrderPlugins(sortedPluginNames []string) {
 	c.requestHeaderPlugins = orderByName(c.requestHeaderPlugins, rank)
 	c.screeners = orderByName(c.screeners, rank)
 	c.admissionPlugins = orderByName(c.admissionPlugins, rank)
+	c.preAdmissionDataProducers = orderByName(c.preAdmissionDataProducers, rank)
 	c.requestHandlingDataProducers = orderByName(c.requestHandlingDataProducers, rank)
 	c.dataProducerPlugins = orderByName(c.dataProducerPlugins, rank)
 	c.preRequestPlugins = orderByName(c.preRequestPlugins, rank)

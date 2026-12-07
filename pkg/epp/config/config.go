@@ -59,8 +59,9 @@ type Config struct {
 	// trusted internal callers such as the Coordinator. Nil when unconfigured.
 	TrustedCallerAuth *reqcommon.TrustedCallerAuth
 	// DataProducerPhases places the producers listed in
-	// requestHandler.dataProducers, keyed by plugin name, in
-	// DataProducerPhaseRequestHandling. Producers not listed are absent.
+	// requestHandler.dataProducers, keyed by plugin name, in the phase their
+	// entry names, defaulting to DataProducerPhaseRequestHandling. Producers not
+	// listed are absent.
 	DataProducerPhases map[string]fwkrh.DataProducerPhase
 }
 
