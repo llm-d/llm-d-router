@@ -272,7 +272,8 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 			//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
 			if port := pd.ReplaySocketPort; port > 0 {
 				log.FromContext(ctx).Info("kvEventsConfig.podDiscoveryConfig.replaySocketPort is deprecated and ignored: "+
-					"set snapshotSocketPort to recover an engine's state", "replaySocketPort", port)
+					"without snapshotSocketPort a sequence gap or engine restart is not recovered and the pod is indexed from live events only",
+					"replaySocketPort", port)
 			}
 		}
 		if config.KVEventsConfig.ZMQEndpoint != "" {

@@ -118,7 +118,8 @@ func New(ctx context.Context, name string, cfg *events.Config) (*Source, error) 
 	//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
 	if port := cfg.PodDiscoveryConfig.ReplaySocketPort; port > 0 {
 		log.FromContext(ctx).Info("podDiscoveryConfig.replaySocketPort is deprecated and ignored: "+
-			"set snapshotSocketPort to recover an engine's state", "replaySocketPort", port)
+			"without snapshotSocketPort a sequence gap or engine restart is not recovered and the pod is indexed from live events only",
+			"replaySocketPort", port)
 	}
 	selector, err := labels.Parse(cfg.PodDiscoveryConfig.PodLabelSelector)
 	if err != nil {

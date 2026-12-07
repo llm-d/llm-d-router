@@ -13,7 +13,7 @@ plugins:
     podDiscoveryConfig:
       podLabelSelector: app=vllm
       socketPort: 5557
-      snapshotSocketPort: 5558
+      snapshotSocketPort: 6557
 - type: token-producer
   parameters:
     modelName: model-name

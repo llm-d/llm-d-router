@@ -341,7 +341,8 @@ dataLayer:
 The producer dials `tcp://<address>:<socketPort + rankIndex>`. An entry whose
 socket is on another port sets `zmqPort`, which is used as the exact port.
 `snapshotSocketPort` uses the configured port plus `rankIndex`, so a `zmqPort`
-entry runs without snapshot and indexes live events only. `podLabelSelector` filters endpoints by their `labels`.
+entry runs without snapshot and indexes live events only. `podLabelSelector`
+filters endpoints by their `labels`.
 
 ```yaml
 endpoints:
