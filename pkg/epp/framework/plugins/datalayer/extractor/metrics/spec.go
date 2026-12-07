@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -196,21 +197,48 @@ const (
 // exposing one series per engine reports all of its engines. A non-finite
 // value on any matching series fails the whole family.
 func (spec *Spec) aggregateMetric(families sourcemetrics.PrometheusMetricMap, agg aggregation, rank rankFilter) (float64, error) {
+	return spec.aggregateSeries(families, agg, rank, "")
+}
+
+// aggregateSeries folds matching series like aggregateMetric. When agg is
+// aggregateSum and dedupShardLabel is non-empty, intra-shard parallelism
+// replicas (pp_rank, tp_rank, moe_ep_rank) that share every other label
+// collapse to the lowest rank tuple whenever matching series carry
+// dedupShardLabel (e.g. dp_rank). A non-finite value on any matching series
+// fails the whole family before deduplication.
+func (spec *Spec) aggregateSeries(families sourcemetrics.PrometheusMetricMap, agg aggregation, rank rankFilter, dedupShardLabel string) (float64, error) {
 	family, err := extractFamily(spec, families)
 	if err != nil {
 		return 0, err
 	}
 
-	var result float64
-	matched := 0
+	rawMetrics := family.GetMetric()
+	canDedup := agg == aggregateSum && dedupShardLabel != ""
 
-	for _, metric := range family.GetMetric() {
+	var (
+		result          float64
+		matched         int
+		hasShardLabel   bool
+		hasReplicaLabel bool
+	)
+
+	for _, metric := range rawMetrics {
 		if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
 			continue
 		}
 		value := extractValue(metric)
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return 0, fmt.Errorf("non-finite metric value %v for %q", value, spec.Name)
+		}
+		if canDedup {
+			if !hasShardLabel {
+				if v, ok := labelValue(metric, dedupShardLabel); ok && v != "" {
+					hasShardLabel = true
+				}
+			}
+			if !hasReplicaLabel && hasIntraShardRankLabel(metric) {
+				hasReplicaLabel = true
+			}
 		}
 		switch {
 		case matched == 0:
@@ -226,7 +254,128 @@ func (spec *Spec) aggregateMetric(families sourcemetrics.PrometheusMetricMap, ag
 	if matched == 0 {
 		return 0, spec.noMatchError(rank)
 	}
+	if canDedup && hasShardLabel && matched > 1 && hasReplicaLabel {
+		return spec.sumDeduplicatedReplicas(rawMetrics, rank, matched), nil
+	}
 	return result, nil
+}
+
+// intraShardRankIndex maps SGLang intra-shard parallelism labels in tie-break
+// priority order: pp_rank first so PP>1 selects stage 0 (which owns the waiting
+// queue), followed by tp_rank and moe_ep_rank.
+func intraShardRankIndex(name string) int {
+	switch name {
+	case "pp_rank":
+		return 0
+	case "tp_rank":
+		return 1
+	case "moe_ep_rank":
+		return 2
+	default:
+		return -1
+	}
+}
+
+func hasIntraShardRankLabel(metric *dto.Metric) bool {
+	for _, lp := range metric.GetLabel() {
+		if intraShardRankIndex(lp.GetName()) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// sumDeduplicatedReplicas sums matching series after collapsing intra-shard
+// replicas (pp_rank, tp_rank, moe_ep_rank) that share all other labels to
+// their lowest rank tuple. Using lowest-rank collapse instead of filtering to
+// tp_rank="0" preserves SGLang DP-Attention shards where dp_rank=k runs on
+// non-zero tp_rank=k*tp_per_dp.
+func (spec *Spec) sumDeduplicatedReplicas(metrics []*dto.Metric, rank rankFilter, matched int) float64 {
+	type replicaPick struct {
+		value float64
+		rank  [3]int
+	}
+	picks := make(map[string]replicaPick, matched)
+	order := make([]string, 0, matched)
+	for _, metric := range metrics {
+		if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
+			continue
+		}
+		key, r := replicaIdentity(metric)
+		cur, seen := picks[key]
+		if !seen {
+			order = append(order, key)
+		}
+		if !seen || lowerReplicaRank(r, cur.rank) {
+			picks[key] = replicaPick{value: extractValue(metric), rank: r}
+		}
+	}
+	var sum float64
+	for _, key := range order {
+		sum += picks[key].value
+	}
+	return sum
+}
+
+func replicaIdentity(m *dto.Metric) (string, [3]int) {
+	rank := [3]int{math.MaxInt, math.MaxInt, math.MaxInt}
+	var inlineBuf [8]*dto.LabelPair
+	nonReplica := inlineBuf[:0]
+	inOrder := true
+	totalLen := 0
+	var prevName string
+	for _, lp := range m.GetLabel() {
+		name := lp.GetName()
+		if idx := intraShardRankIndex(name); idx >= 0 {
+			rank[idx] = parseReplicaRank(lp.GetValue())
+			continue
+		}
+		if len(nonReplica) > 0 && name < prevName {
+			inOrder = false
+		}
+		prevName = name
+		totalLen += len(name) + 1 + len(lp.GetValue())
+		nonReplica = append(nonReplica, lp)
+	}
+	if len(nonReplica) == 0 {
+		return "", rank
+	}
+	if !inOrder {
+		slices.SortFunc(nonReplica, func(a, b *dto.LabelPair) int {
+			if cmp := strings.Compare(a.GetName(), b.GetName()); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.GetValue(), b.GetValue())
+		})
+	}
+	var sb strings.Builder
+	sb.Grow(totalLen + len(nonReplica) - 1)
+	for i, lp := range nonReplica {
+		if i > 0 {
+			sb.WriteByte('\xff')
+		}
+		sb.WriteString(lp.GetName())
+		sb.WriteByte('=')
+		sb.WriteString(lp.GetValue())
+	}
+	return sb.String(), rank
+}
+
+func parseReplicaRank(v string) int {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return math.MaxInt
+	}
+	return n
+}
+
+func lowerReplicaRank(a, b [3]int) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
 }
 
 // maxValue returns the largest positive integer value across the series
