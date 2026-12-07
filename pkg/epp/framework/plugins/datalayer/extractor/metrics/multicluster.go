@@ -55,6 +55,9 @@ const (
 	// mean would read 0 between departures and hide the backlog.
 	flowControlWaitWindow = 30 * time.Second
 
+	// predictedWaitMinBusy is the holding time in the window a dispatch rate needs.
+	predictedWaitMinBusy = 2 * time.Second
+
 	// readyEndpointsHold is how long a new ready-pod count must hold before it
 	// applies. A drop to 0 applies at once: the cluster has nothing to serve.
 	// Coming back from 0 only needs readyFromZeroHold, so a recovered cluster
@@ -153,12 +156,18 @@ type waitHistory struct {
 	// held is the band's held count at the previous scrape: a band that starts
 	// holding again starts its stall clock then, not at its last departure.
 	held float64
+	// ratedAt and ratedHeld are from the last scrape with the wait family, whose dispatches span since then.
+	ratedAt, ratedHeld float64
 }
 
 type waitSample struct {
 	at, sum, count float64
 	// dispatched is the part of count that was dispatched; set only on growth.
 	dispatched float64
+	// busy totals the time the band held requests, busyDispatched its dispatches meanwhile.
+	busy, busyDispatched float64
+	// drained is the dispatched growth of series diffed against their previous scrape.
+	drained float64
 }
 
 func NewMultiClusterMetricsExtractor(name string, params *multiClusterMetricsExtractorParams) (*MultiClusterMetricsExtractor, error) {
@@ -238,8 +247,8 @@ func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollI
 
 // flowControl builds the pool's per-priority flow-control bands: requests held
 // now, and from the wait histogram's growth over the last flowControlWaitWindow,
-// the mean wait of the requests that left and when a request of the band last
-// left. It returns nil when the pool reports neither family and never did.
+// the mean wait of the requests that left, the predicted wait and when a request
+// of the band last left. It returns nil when the pool reports neither family and never did.
 func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload sourcemetrics.PrometheusMetricMap) attrmetrics.MultiClusterFlowControl {
 	heldFamily, waitFamily := payload[e.flowControlQueueFamily], payload[e.flowControlWaitFamily]
 	id := endpointID(ep)
@@ -312,7 +321,7 @@ func splitByPool(held, wait *dto.MetricFamily) map[string]*poolFamilies {
 	return pools
 }
 
-// mergeBands keeps the worse of two pools per priority: the longer wait, and the oldest progress of a holding pool.
+// mergeBands keeps the worse of two pools per priority: longer waits, oldest progress of a holding pool.
 func mergeBands(bands, other attrmetrics.MultiClusterFlowControl) attrmetrics.MultiClusterFlowControl {
 	if bands == nil {
 		return other
@@ -323,7 +332,8 @@ func mergeBands(bands, other attrmetrics.MultiClusterFlowControl) attrmetrics.Mu
 			bands[p] = b
 			continue
 		}
-		m := attrmetrics.FlowControlBand{Held: a.Held + b.Held, RecentWait: max(a.RecentWait, b.RecentWait)}
+		m := attrmetrics.FlowControlBand{Held: a.Held + b.Held, RecentWait: max(a.RecentWait, b.RecentWait),
+			PredictedWait: max(a.PredictedWait, b.PredictedWait)}
 		switch {
 		case a.Held > 0 && b.Held > 0:
 			m.LastProgress = min(a.LastProgress, b.LastProgress)
@@ -378,6 +388,7 @@ func (e *MultiClusterMetricsExtractor) poolFlowControl(id string,
 		cur := waitSample{sum: metric.GetHistogram().GetSampleSum(), count: float64(metric.GetHistogram().GetSampleCount())}
 		series[key] = cur
 		var d waitSample
+		diffed := false
 		prev, seen := pool.series[key]
 		switch {
 		case !seen && !tracked:
@@ -385,12 +396,16 @@ func (e *MultiClusterMetricsExtractor) poolFlowControl(id string,
 			d = cur
 		default:
 			d = waitSample{sum: cur.sum - prev.sum, count: cur.count - prev.count}
+			diffed = true
 		}
 		g := growth[p]
 		g.sum += d.sum
 		g.count += d.count
 		if !waitedOutcomes[outcome] {
 			g.dispatched += d.count
+			if diffed {
+				g.drained += d.count
+			}
 		}
 		growth[p] = g
 	}
@@ -444,30 +459,43 @@ func (e *MultiClusterMetricsExtractor) poolFlowControl(id string,
 		if h == nil {
 			// A new band starts from zero with progress now: a held-only band
 			// has had no departure yet, and a new series' totals are growth.
-			h = &waitHistory{samples: []waitSample{{at: now}}, lastProgress: now}
+			h = &waitHistory{samples: []waitSample{{at: now}}, lastProgress: now, ratedAt: now}
 			pool.bands[p] = h
 		}
-		bands[p] = h.add(growth[p], held[p], now, window)
+		bands[p] = h.add(growth[p], held[p], now, window, waitFamily != nil)
 	}
 	return bands
 }
 
-// add records a scrape's growth in the history and returns the band.
-func (h *waitHistory) add(g waitSample, held, now, window float64) attrmetrics.FlowControlBand {
+// add records a scrape's growth in the history and returns the band; rated: the scrape had the wait family.
+func (h *waitHistory) add(g waitSample, held, now, window float64, rated bool) attrmetrics.FlowControlBand {
 	last := h.samples[len(h.samples)-1]
 	if g.dispatched > 0 || (held > 0 && h.held == 0) {
 		h.lastProgress = now
 	}
+	cur := waitSample{at: now, sum: last.sum + g.sum, count: last.count + g.count, busy: last.busy, busyDispatched: last.busyDispatched}
+	// A band holding requests is saturated: its dispatches are the drain rate.
+	if rated {
+		if h.ratedHeld > 0 {
+			cur.busy += now - h.ratedAt
+			cur.busyDispatched += g.drained
+		}
+		h.ratedAt, h.ratedHeld = now, held
+	}
 	h.held = held
-	cur := waitSample{at: now, sum: last.sum + g.sum, count: last.count + g.count}
 	h.samples = append(h.samples, cur)
 	// Keep one sample at or before the window start as the baseline.
 	for len(h.samples) > 2 && h.samples[1].at <= now-window {
 		h.samples = h.samples[1:]
 	}
 	band := attrmetrics.FlowControlBand{Held: held, LastProgress: h.lastProgress}
-	if base := h.samples[0]; cur.count > base.count {
+	base := h.samples[0]
+	if cur.count > base.count {
 		band.RecentWait = (cur.sum - base.sum) / (cur.count - base.count)
+	}
+	// No dispatch, no rate: the stall rule covers that band.
+	if busy, n := cur.busy-base.busy, cur.busyDispatched-base.busyDispatched; held > 0 && n > 0 && busy >= predictedWaitMinBusy.Seconds() {
+		band.PredictedWait = held * busy / n
 	}
 	return band
 }

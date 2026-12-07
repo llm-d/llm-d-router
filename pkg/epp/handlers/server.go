@@ -248,7 +248,12 @@ type RequestContext struct {
 	// streaming plugins' async queue drains, so response plugins can classify
 	// a gRPC stream by its final status.
 	ResponseGRPCStatus string
-	requestRunning     bool
+	// ResponseStreamErrorStatus is the HTTP status named by the error event
+	// that a 2xx event-stream response carried, or 0. The director writes it
+	// as the status on the end-of-stream response headers, so response
+	// plugins classify the request as they would a response with that status.
+	ResponseStreamErrorStatus int
+	requestRunning            bool
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
 	bodyReceived bool
 
@@ -1091,7 +1096,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 						reqCtx.responseStatusCode = code
 					}
 				} else if header.Key == reqcommon.HeaderContentType {
-					if !isEventStream(envoy.GetHeaderValue(header)) {
+					if !reqcommon.IsEventStream(envoy.GetHeaderValue(header)) {
 						continue
 					}
 					reqCtx.modelServerStreaming = true

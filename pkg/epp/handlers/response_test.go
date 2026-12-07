@@ -1483,9 +1483,6 @@ func TestCompleteSSELines(t *testing.T) {
 			}
 		})
 	}
-
-	assert.True(t, isEventStream("text/event-stream; charset=utf-8"))
-	assert.False(t, isEventStream("application/grpc"))
 }
 
 // The Anthropic streaming format reports prompt tokens in message_start and completion

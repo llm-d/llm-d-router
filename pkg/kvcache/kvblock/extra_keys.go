@@ -17,9 +17,70 @@ limitations under the License.
 package kvblock
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"math"
 	"sort"
+	"strings"
 )
+
+const (
+	// CanonicalMMToken replaces token IDs inside labeled multimodal spans when an
+	// engine replaces media placeholder tokens with content-derived pad sentinels
+	// in its KV events.
+	CanonicalMMToken uint32 = math.MaxUint32
+
+	// scopedMMCacheSaltPrefix marks a whole-request cache salt derived from the
+	// caller's salt and ordered multimodal routing labels.
+	scopedMMCacheSaltPrefix = "llm-d-mm-v1:"
+)
+
+// ComposeSGLangMMCacheSalt derives a whole-request media-scoped cache salt from
+// callerSalt and ordered multimodal routing labels. When SGLang namespaces a
+// multimodal request under sglang-mm-v1:<digest>, callers pass this scoped salt
+// to match the engine's cache namespace. Returns an empty string when labels is
+// empty or any label is empty.
+func ComposeSGLangMMCacheSalt(callerSalt string, labels []string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	for _, label := range labels {
+		if label == "" {
+			return ""
+		}
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(scopedMMCacheSaltPrefix))
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(callerSalt)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(callerSalt))
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(labels)))
+	_, _ = h.Write(lenBuf[:])
+	for _, label := range labels {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(label)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(label))
+	}
+	return scopedMMCacheSaltPrefix + hex.EncodeToString(h.Sum(nil))
+}
+
+// IsScopedSGLangMMCacheSalt reports whether salt carries the llm-d-mm-v1:
+// prefix followed by a 64-character lowercase hexadecimal SHA-256 digest.
+func IsScopedSGLangMMCacheSalt(salt string) bool {
+	digest, ok := strings.CutPrefix(salt, scopedMMCacheSaltPrefix)
+	if !ok || len(digest) != sha256.Size*2 {
+		return false
+	}
+	for i := range len(digest) {
+		c := digest[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // MMHash represents a single multimodal content hash entry.
 // This matches vLLM's per-block extra_keys format where each entry is
@@ -38,12 +99,19 @@ type BlockExtraFeatures struct {
 	// MMOffsets holds each MMHashes entry's start relative to the block start, or nil without event offsets.
 	// It is not part of the block hash.
 	MMOffsets []int
+	// MMLengths holds each MMHashes entry's token length within the block, or nil without event lengths.
+	// It is not part of the block hash.
+	MMLengths []int
 	// CacheSalt is the request's cache salt, which vLLM appends to the first
 	// block's extra keys after the MM items. The block hash takes it after
 	// MMHashes. Events whose MM items are bare identifiers can't tell the salt
 	// apart, so it stays in MMHashes there.
 	CacheSalt string
 }
+
+// CacheSaltKey marks an extra-keys entry as the request cache salt, for engines
+// whose events report the salt apart from multimodal items.
+type CacheSaltKey string
 
 // MMContinuation reports whether a block's first MM entry continues the item
 // that ends the previous block, as read from vLLM's block-relative offset.
@@ -63,13 +131,18 @@ type PlaceholderRange struct {
 }
 
 // ParseRawExtraKeys converts the raw [][]any from BlockStoredEvent.ExtraKeys
-// into typed []*BlockExtraFeatures. A first entry equal to loraName is dropped;
-// the request key carries the adapter as its model name. Each other element is
-// either:
-//   - a bare string identifier (vLLM <= v0.18.x: mm_feature.identifier), or
+// into typed []*BlockExtraFeatures. A first string entry equal to loraName is
+// dropped; the request key carries the adapter as its model name. Each other
+// element is one of:
+//   - a CacheSaltKey (the request cache salt, kept in CacheSalt),
+//   - a bare string identifier (vLLM <= v0.18.x: mm_feature.identifier),
 //   - a 2-element [string, int] tuple (vLLM v0.19.0+: identifier and
-//     block-relative offset). The offsets are kept in MMOffsets, and the
-//     first entry's sign as FirstContinuation.
+//     block-relative offset), or
+//   - a 3-element [string, int, int] tuple (SGLang: identifier,
+//     block-relative offset, and token length within the block).
+//
+// Offsets are kept in MMOffsets, positive lengths in MMLengths, and the first
+// entry's sign as FirstContinuation.
 //
 // When any entry of the event is a tuple, a bare string is the cache salt and
 // is kept as CacheSalt.
@@ -92,9 +165,13 @@ func ParseRawExtraKeys(raw [][]any, loraName string) ([]*BlockExtraFeatures, err
 
 		features := &BlockExtraFeatures{}
 		var offsets []int
+		var lengths []int
 		offsetsComplete := true
 		for _, entry := range blockKeys {
 			switch v := entry.(type) {
+			case CacheSaltKey:
+				features.CacheSalt = string(v)
+				continue
 			case string:
 				if tupleLayout {
 					features.CacheSalt = v
@@ -104,7 +181,7 @@ func ParseRawExtraKeys(raw [][]any, loraName string) ([]*BlockExtraFeatures, err
 				features.MMHashes = append(features.MMHashes, MMHash{Hash: v})
 				offsetsComplete = false
 			case []any:
-				// [identifier, offset] tuple — extract the identifier.
+				// [identifier, offset] or [identifier, offset, length] tuple.
 				if len(v) >= 1 {
 					if hash, ok := v[0].(string); ok {
 						if len(features.MMHashes) == 0 && len(v) >= 2 {
@@ -114,6 +191,9 @@ func ParseRawExtraKeys(raw [][]any, loraName string) ([]*BlockExtraFeatures, err
 						offset, ok := tupleOffset(v)
 						offsets = append(offsets, offset)
 						offsetsComplete = offsetsComplete && ok
+						if length, ok := tupleLength(v); ok {
+							lengths = append(lengths, length)
+						}
 					}
 				}
 			default:
@@ -123,6 +203,9 @@ func ParseRawExtraKeys(raw [][]any, loraName string) ([]*BlockExtraFeatures, err
 		}
 		if offsetsComplete && len(offsets) > 0 {
 			features.MMOffsets = offsets
+			if len(lengths) == len(offsets) {
+				features.MMLengths = lengths
+			}
 		}
 
 		if len(features.MMHashes) > 0 || features.CacheSalt != "" {
@@ -155,12 +238,24 @@ func continuationFromOffset(v any) MMContinuation {
 	return MMContinuationNew
 }
 
-// tupleOffset returns the offset of an [identifier, offset] tuple.
+// tupleOffset returns the offset of an [identifier, offset] or [identifier, offset, length] tuple.
 func tupleOffset(tuple []any) (int, bool) {
 	if len(tuple) < 2 {
 		return 0, false
 	}
 	return offsetValue(tuple[1])
+}
+
+// tupleLength returns the positive token length of an [identifier, offset, length] tuple.
+func tupleLength(tuple []any) (int, bool) {
+	if len(tuple) < 3 {
+		return 0, false
+	}
+	length, ok := offsetValue(tuple[2])
+	if !ok || length <= 0 {
+		return 0, false
+	}
+	return length, true
 }
 
 // offsetValue converts a msgpack-decoded integer to an int.
