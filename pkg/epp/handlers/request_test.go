@@ -1689,10 +1689,8 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 		setHeaders[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 	}
 	assert.Equal(t, "1.2.3.4:80", setHeaders[metadata.DestinationEndpointKey])
-	// The mutation carries only EPP-generated headers: every client header,
-	// including the hop-by-hop connection/upgrade pair and multi-value
-	// headers like Sec-WebSocket-Protocol, is forwarded by Envoy's original
-	// request untouched -- neither set nor removed by the mutation.
+	// Client headers are forwarded by Envoy's original request: the mutation
+	// must neither set nor remove them.
 	for _, key := range []string{
 		"connection", "upgrade", "sec-websocket-key", "sec-websocket-version", "x-request-id",
 	} {

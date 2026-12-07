@@ -318,10 +318,8 @@ dataLayer:
 				},
 				{
 					// No EndOfStream: the upgraded stream stays open with no body.
-					// The mutation carries only EPP-generated headers plus the
-					// single-valued pseudo-headers; Envoy forwards the client's
-					// originals untouched, including multi-value headers the
-					// map-based echo would collapse.
+					// The mutation stays EPP-generated only, plus the
+					// single-valued pseudo-headers.
 					name: "protocol: websocket upgrade routed at header time",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
