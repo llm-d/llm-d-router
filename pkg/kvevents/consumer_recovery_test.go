@@ -192,7 +192,8 @@ func TestFailedResyncKeepsEndpointState(t *testing.T) {
 	endpoint := listenEphemeral(t, pub)
 	defer pub.Close()
 	server, snapshotEndpoint := startSnapshotServer(t, ctx)
-	manager := kvevents.NewSubscriberManager(transport)
+	manager := kvevents.NewSubscriberManagerWithReplayTimersForTest(transport,
+		kvevents.ReplayTimersForTest{Cooldown: 150 * time.Millisecond})
 	defer manager.Shutdown(ctx)
 	require.NoError(t, manager.EnsureSubscriber(ctx, "pod", "10.0.0.1:8000", endpoint, snapshotEndpoint, "kv@", true))
 	h := &subscriberHarness{ctx: ctx, pub: pub, topic: []byte("kv@wire:8000@model")}
@@ -214,9 +215,25 @@ func TestFailedResyncKeepsEndpointState(t *testing.T) {
 		h.send(t, seq, buildEventBatchPayload(t))
 		return server.requests.Load() == 2
 	}, 5*time.Second, 20*time.Millisecond, "the resync requested a snapshot")
-	time.Sleep(100 * time.Millisecond)
+	// The endpoint's messages are processed in order, so once a later batch
+	// arrives any reset queued before it has landed.
+	batches := consumer.batches.Load()
+	require.Eventually(t, func() bool {
+		seq++
+		h.send(t, seq, buildEventBatchPayload(t))
+		return consumer.batches.Load() > batches
+	}, 5*time.Second, 20*time.Millisecond)
 	require.Equal(t, before, consumer.resets.Load(), "a failed resync resets no consumer")
 	require.Zero(t, consumer.resyncResets.Load(), "no rebuild data arrived, so nothing is reset")
+
+	// The failed resync is retried once the cooldown expires.
+	require.Eventually(t, func() bool {
+		seq++
+		server.set(int64(seq), buildEventBatchPayload(t)) //nolint:gosec // test sequence
+		h.send(t, seq, buildEventBatchPayload(t))
+		return consumer.resyncResets.Load() == 1
+	}, 5*time.Second, 20*time.Millisecond, "the resync must retry after the cooldown")
+	require.GreaterOrEqual(t, server.requests.Load(), int32(3))
 }
 
 func TestConsumerReceivesBatchZeroAfterRestartWithoutSnapshot(t *testing.T) {

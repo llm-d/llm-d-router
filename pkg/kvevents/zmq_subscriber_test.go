@@ -568,18 +568,28 @@ func TestZMQSubscriber_SnapshotCooldown(t *testing.T) {
 	t.Run("short_cooldown_allows_retry_after_expiry", func(t *testing.T) {
 		h, server := newSnapshotHarnessWithTimers(t,
 			kvevents.ReplayTimersForTest{Cooldown: 150 * time.Millisecond}, -2)
-		h.send(t, 5, buildEventBatchPayload(t))
-		require.Eventually(t, func() bool { return server.requests.Load() == 1 },
+		// The snapshot is unavailable, so the block is indexed from the live event.
+		h.send(t, 5, buildDistinctBlockStoredPayload(t, 100))
+		require.Eventually(t, func() bool { return server.requests.Load() == 1 && h.indexed(100) },
 			5*time.Second, 20*time.Millisecond)
+		liveKey, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", 100))
+		require.NoError(t, err)
 
-		server.set(5, buildDistinctBlockStoredPayload(t, 200))
+		// The retry loads a snapshot without that block. Frames sent while waiting
+		// keep the block live, and the cut is above every one of them, so no gap
+		// triggers another load.
+		server.set(1000, buildDistinctBlockStoredPayload(t, 200))
+		payload := buildDistinctBlockStoredPayload(t, 100)
 		seq := uint64(6)
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			require.NoError(c, h.pub.Send(zmq4.NewMsgFrom(h.topic, seqFrame(seq), buildEventBatchPayload(t))))
+			require.NoError(c, h.pub.Send(zmq4.NewMsgFrom(h.topic, seqFrame(seq), payload)))
 			seq++
 			assert.GreaterOrEqual(c, server.requests.Load(), int32(2))
 			assert.True(c, h.indexed(200))
 		}, 2*time.Second, 30*time.Millisecond, "the snapshot must retry after the configured cooldown expires")
+		liveHits, err := h.index.Lookup(h.ctx, []kvblock.BlockHash{liveKey}, nil)
+		require.NoError(t, err)
+		assert.Empty(t, liveHits[liveKey], "the snapshot replaces the live-only state")
 	})
 
 	t.Run("non_positive_cooldown_falls_back_to_default", func(t *testing.T) {
@@ -828,17 +838,15 @@ func TestZMQSubscriber_SnapshotSkipsProcessingLagMetric(t *testing.T) {
 		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
 	}
 
-	t.Run("snapshot_rebuild", func(t *testing.T) {
-		countBefore, sumBefore := readLag()
-		h, _ := newSnapshotHarness(t, 5, buildDistinctBlockStoredPayload(t, 100))
+	countBefore, sumBefore := readLag()
+	h, _ := newSnapshotHarness(t, 5, buildDistinctBlockStoredPayload(t, 100))
 
-		h.send(t, 5, buildDistinctBlockStoredPayload(t, 999))
-		require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
+	h.send(t, 5, buildDistinctBlockStoredPayload(t, 999))
+	require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
 
-		countAfterSnapshot, sumAfterSnapshot := readLag()
-		assert.Equal(t, countBefore, countAfterSnapshot)
-		assert.InDelta(t, sumBefore, sumAfterSnapshot, 1e-9)
-	})
+	countAfterSnapshot, sumAfterSnapshot := readLag()
+	assert.Equal(t, countBefore, countAfterSnapshot)
+	assert.InDelta(t, sumBefore, sumAfterSnapshot, 1e-9)
 }
 
 func makeTestTokens(blockHash uint64) []uint32 {

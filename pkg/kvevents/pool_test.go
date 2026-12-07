@@ -2387,7 +2387,7 @@ func TestAllBlocksCleared_Dispatch(t *testing.T) {
 
 // TestPool_RetireResetDropsGroupCatalog verifies the two reset flavors differ
 // in what per-pod state they keep:
-//   - an in-stream reset (engine cache rebuild or replay invalidation) keeps
+//   - an in-stream reset (engine cache rebuild or snapshot reload) keeps
 //     the learned group metadata
 //   - a retire reset (the source's last subscriber is gone) drops it
 func TestPool_RetireResetDropsGroupCatalog(t *testing.T) {
