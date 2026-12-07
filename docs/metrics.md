@@ -1035,7 +1035,10 @@ sliding window, per EPP replica.
 
 The `fairness_id` label carries the plugin's tracking key, built from the raw identity headers. It
 can differ from the `fairness_id` on request and flow-control series, so do not join those series
-with these on that label. The plugin README carries the cost function, accuracy bounds, sizing
+with these on that label. These series are outside the shared `fairness_id` cap the request and
+flow-control families use: their count is bounded by the plugin's own sizing instead, every heavy
+key when `heavyThreshold` is set and `metricTopK` otherwise. The plugin README carries the cost
+function, accuracy bounds, sizing
 guidance, and the PromQL for a key's share of window load.
 
 ### Predicted latency and SLO

@@ -169,8 +169,6 @@ func TestCollector_DoesNotConsumeSharedLabelCap(t *testing.T) {
 	assert.Equal(t, 5, promtestutil.CollectAndCount(newCollector("test", p), "llm_d_epp_heavy_hitter_weight"))
 }
 
-// A key that is not valid UTF-8 gets no series (MustNewConstMetric would panic), while its
-// load stays counted in the totals.
 // A key that is not valid UTF-8 folds to the overflow value and keeps a series, so its load
 // stays visible under other instead of vanishing from the per-ID metrics.
 func TestCollector_FoldsInvalidUTF8KeyToOther(t *testing.T) {

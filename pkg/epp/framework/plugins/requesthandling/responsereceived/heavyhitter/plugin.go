@@ -106,10 +106,13 @@ func defaultParameters() Parameters {
 }
 
 func (p Parameters) validate() error {
-	if err := duration.ValidateSeconds("windowSeconds", p.WindowSeconds); err != nil {
+	// FromSeconds rejects a non-positive or unrepresentable value; durations
+	// below is the one conversion the divisibility checks and the built window
+	// share.
+	if _, err := duration.FromSeconds("windowSeconds", p.WindowSeconds); err != nil {
 		return err
 	}
-	if err := duration.ValidateSeconds("sliceSeconds", p.SliceSeconds); err != nil {
+	if _, err := duration.FromSeconds("sliceSeconds", p.SliceSeconds); err != nil {
 		return err
 	}
 	window, slice := p.durations()
