@@ -135,6 +135,13 @@ type Config struct {
 
 	// MooncakeBootstrapPort is the port used to query the Mooncake bootstrap endpoint on prefill pods.
 	MooncakeBootstrapPort int
+	// MooncakeDPRankHeaderMode selects the rank space the prefill
+	// X-data-parallel-rank header addresses. "local" (default) sends the
+	// resolved engine's bootstrap registry key, which the Python input_processor
+	// validates against dp_size_local under local_engines_only. "global" sends
+	// the engine's dp rank from the engine_id _dpN suffix, which the Rust
+	// engine-core client validates against the connected engines' global ranks.
+	MooncakeDPRankHeaderMode string
 
 	// ECMooncakePort is the ec_port the Mooncake EC consumer listens on for
 	// control messages. Used with --ec-connector=ec-mooncake.

@@ -66,6 +66,7 @@ const (
 	mooncakeBootstrapPortFlag = "mooncake-bootstrap-port"
 	ecMooncakePortFlag        = "ec-mooncake-port"
 	ecMooncakePodIPFlag       = "ec-mooncake-pod-ip"
+	dpRankHeaderModeFlag      = "mooncake-dp-rank-header-mode"
 	enableP2PPull             = "enable-p2p-pull"
 	forwardPromptTokenIDs     = "forward-prompt-token-ids"
 	enableSSRFProtection      = "enable-ssrf-protection"
@@ -97,6 +98,7 @@ const (
 	envInferencePool           = "INFERENCE_POOL"
 	envEnablePrefillerSampling = "ENABLE_PREFILLER_SAMPLING"
 	envMooncakeBootstrapPort   = "MOONCAKE_BOOTSTRAP_PORT"
+	envMooncakeDPRankHeader    = "MOONCAKE_DP_RANK_HEADER_MODE"
 	envECMooncakePort          = "EC_MOONCAKE_PORT"
 
 	// Defaults
@@ -107,6 +109,13 @@ const (
 	defaultMooncakeBootstrapPort = 8998
 	// defaultECMooncakePort matches the ec_port default of vLLM's ECTransferConfig.
 	defaultECMooncakePort = 14579
+
+	// DP rank header spaces accepted by vLLM frontends. The Python
+	// input_processor validates X-data-parallel-rank against dp_size_local
+	// under local_engines_only; the Rust engine-core client validates it
+	// against the connected engines' global ranks.
+	dpRankHeaderModeLocal  = "local"
+	dpRankHeaderModeGlobal = "global"
 
 	// defaultMoRIIOParallelDecodeWaitTimeout backstops the parallel WRITE
 	// dispatch: it bounds how long the decode request waits on the prefill outcome
@@ -127,6 +136,7 @@ type yamlConfiguration struct {
 	HealthPath                 string   `json:"health-path,omitempty"`
 	ModelServerPort            int      `json:"model-server-port,omitempty"`
 	MooncakeBootstrapPort      int      `json:"mooncake-bootstrap-port,omitempty"`
+	MooncakeDPRankHeaderMode   string   `json:"mooncake-dp-rank-header-mode,omitempty"`
 	ECMooncakePort             int      `json:"ec-mooncake-port,omitempty"`
 	ECMooncakePodIP            string   `json:"ec-mooncake-pod-ip,omitempty"`
 	DataParallelSize           int      `json:"data-parallel-size,omitempty"`
@@ -232,6 +242,11 @@ func NewOptions() *Options {
 		}
 	}
 
+	dpRankHeaderMode := dpRankHeaderModeLocal
+	if mode := os.Getenv(envMooncakeDPRankHeader); mode != "" {
+		dpRankHeaderMode = mode
+	}
+
 	ecMooncakePort := defaultECMooncakePort
 	if portStr := os.Getenv(envECMooncakePort); portStr != "" {
 		if port, err := strconv.Atoi(portStr); err == nil {
@@ -241,21 +256,22 @@ func NewOptions() *Options {
 
 	return &Options{
 		Config: Config{
-			Port:                    defaultPort,
-			HealthPath:              defaultHealthPath,
-			KVConnector:             constants.KVConnectorNIXLV2,
-			DataParallelSize:        defaultDataParallelSize,
-			SecureServing:           true,
-			EnablePrefillerSampling: enablePrefillerSampling,
-			MaxIdleConnsPerHost:     defaultMaxIdleConnsPerHost,
-			PrefillMaxRetries:       0,
-			PrefillRetryBackoff:     200 * time.Millisecond,
-			MooncakeBootstrapPort:   mooncakeBootstrapPort,
-			ECMooncakePort:          ecMooncakePort,
-			ECMooncakePodIP:         os.Getenv("POD_IP"),
-			PoolGroup:               routing.InferencePoolAPIGroup,
-			DecodeChunkSize:         0,
-			Tracing:                 false,
+			Port:                     defaultPort,
+			HealthPath:               defaultHealthPath,
+			KVConnector:              constants.KVConnectorNIXLV2,
+			DataParallelSize:         defaultDataParallelSize,
+			SecureServing:            true,
+			EnablePrefillerSampling:  enablePrefillerSampling,
+			MaxIdleConnsPerHost:      defaultMaxIdleConnsPerHost,
+			PrefillMaxRetries:        0,
+			PrefillRetryBackoff:      200 * time.Millisecond,
+			MooncakeBootstrapPort:    mooncakeBootstrapPort,
+			MooncakeDPRankHeaderMode: dpRankHeaderMode,
+			ECMooncakePort:           ecMooncakePort,
+			ECMooncakePodIP:          os.Getenv("POD_IP"),
+			PoolGroup:                routing.InferencePoolAPIGroup,
+			DecodeChunkSize:          0,
+			Tracing:                  false,
 			// MoRI-IO defaults: off, preserving existing NIXLv2 behaviour.
 			// Port defaults match vLLM's MoRI-IO connector defaults.
 			MoRIIOWriteMode:           false,
@@ -305,6 +321,11 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"the EC protocol between encoder and prefiller (for EPD mode). Supported: "+supportedECConnectorNamesStr+". Leave empty to skip encoder stage.")
 	fs.IntVar(&opts.MooncakeBootstrapPort, mooncakeBootstrapPortFlag, opts.MooncakeBootstrapPort,
 		"the port used to query the Mooncake bootstrap endpoint on prefill pods (only used with --kv-connector=mooncake)")
+	fs.StringVar(&opts.MooncakeDPRankHeaderMode, dpRankHeaderModeFlag, opts.MooncakeDPRankHeaderMode,
+		"the rank space the prefill X-data-parallel-rank header addresses (only used with --kv-connector=mooncake). "+
+			"'local' sends the resolved engine's bootstrap registry key: the Python input_processor validates the header "+
+			"against dp_size_local under local_engines_only. 'global' sends the engine's dp rank from the engine_id _dpN "+
+			"suffix: the Rust engine-core client validates the header against the connected engines' global ranks")
 	fs.IntVar(&opts.ECMooncakePort, ecMooncakePortFlag, opts.ECMooncakePort,
 		"the ec_port the EC consumer (prefiller, or the local decoder without a prefiller) listens on for Mooncake EC control (only used with --ec-connector=ec-mooncake)")
 	fs.StringVar(&opts.ECMooncakePodIP, ecMooncakePodIPFlag, opts.ECMooncakePodIP,
@@ -728,6 +749,12 @@ func (opts *Options) Validate() error {
 	if opts.MooncakeBootstrapPort < 1 || opts.MooncakeBootstrapPort > 65535 {
 		return fmt.Errorf("--mooncake-bootstrap-port must be between 1 and 65535, got %d", opts.MooncakeBootstrapPort)
 	}
+	switch opts.MooncakeDPRankHeaderMode {
+	case "", dpRankHeaderModeLocal, dpRankHeaderModeGlobal:
+	default:
+		return fmt.Errorf("--mooncake-dp-rank-header-mode must be %q or %q, got %q",
+			dpRankHeaderModeLocal, dpRankHeaderModeGlobal, opts.MooncakeDPRankHeaderMode)
+	}
 
 	if opts.ECConnector == constants.ECConnectorMooncake {
 		if opts.ECMooncakePort < 1 || opts.ECMooncakePort > 65535 {
@@ -870,6 +897,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	}
 	if cfg.MooncakeBootstrapPort != 0 && !opts.isFlagSet(mooncakeBootstrapPortFlag) {
 		opts.MooncakeBootstrapPort = cfg.MooncakeBootstrapPort
+	}
+	if cfg.MooncakeDPRankHeaderMode != "" && !opts.isFlagSet(dpRankHeaderModeFlag) {
+		opts.MooncakeDPRankHeaderMode = cfg.MooncakeDPRankHeaderMode
 	}
 	if cfg.ECMooncakePort != 0 && !opts.isFlagSet(ecMooncakePortFlag) {
 		opts.ECMooncakePort = cfg.ECMooncakePort

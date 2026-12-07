@@ -201,6 +201,16 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 		}
 		headerRank = engineMap.keyFor(engineID)
 	}
+	if s.config.MooncakeDPRankHeaderMode == dpRankHeaderModeGlobal {
+		// The header must address the resolved engine in the space the
+		// frontend validates: the Rust engine-core client matches the header
+		// against the connected engines' global ranks. Deriving the rank from
+		// the resolved engine_id suffix keeps the header tied to the engine
+		// decode receives even when the registry re-keys across restarts.
+		if global, ok := mooncakeGlobalRank(engineID); ok {
+			headerRank = global
+		}
+	}
 	transferID := "xfer-" + newUUID()
 	log.FromContext(ctx).V(logging.TRACE).Info("mooncake protocol info",
 		"transfer_id", transferID,
