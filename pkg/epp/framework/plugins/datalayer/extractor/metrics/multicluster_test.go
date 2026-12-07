@@ -19,6 +19,7 @@ package metrics
 import (
 	"context"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -581,4 +582,106 @@ func TestMultiClusterPoolScalars(t *testing.T) {
 	s.extract(time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: two(0.2, 0.9),
 		defaultQueueSizeMetric: two(4, 1), defaultReadyEndpointsMetric: two(2, 0)})
 	assertAttr(t, s.ep, attrmetrics.MultiClusterReadyEndpointsDataKey, ptr.To(0.0))
+}
+
+// TestFlowControlPredictedWait: a new request waits about held / drain rate, the
+// rate counted only while the band held requests and the wait family was scraped.
+func TestFlowControlPredictedWait(t *testing.T) {
+	s := newFlowScraper(t)
+	band := func(after time.Duration, held, dispatched float64) attrmetrics.FlowControlBand {
+		b, ok := s.extract(after, flowPayload(map[string]float64{"40": held}, map[string][2]float64{"40": {dispatched, dispatched}}))
+		require.True(t, ok)
+		return b[40]
+	}
+	band(0, 0, 100)
+	require.Zero(t, band(time.Second, 10, 104).PredictedWait, "dispatches while the queue was empty are not drain rate")
+	require.Zero(t, band(time.Second, 20, 109).PredictedWait, "held for 1 s: too short for a rate")
+	require.InDelta(t, 6, band(time.Second, 30, 114).PredictedWait, 1e-9, "30 held at 5/s")
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(30.0)}}}
+	b, _ := s.scrape(10*time.Second, held, nil)
+	require.InDelta(t, 6, b[40].PredictedWait, 1e-9, "a scrape without the wait family leaves the span open")
+	require.InDelta(t, 6, band(time.Second, 30, 169).PredictedWait, 1e-9, "the next one counts the gap: 55 in 11 s")
+	require.Zero(t, band(time.Second, 0, 170).PredictedWait, "queue drained")
+}
+
+// TestFlowControlPredictedWaitExpiredNotDrained: requests that expire or are cancelled leave the
+// queue without being served, so they are not counted in the drain rate.
+func TestFlowControlPredictedWaitExpiredNotDrained(t *testing.T) {
+	s := newFlowScraper(t)
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(30.0)}}}
+	expired := func(n float64) *dto.Metric {
+		return &dto.Metric{Label: labeled("40", "fairness_id", "x", "outcome", "EvictedTTL"),
+			Histogram: &dto.Histogram{SampleSum: ptr.To(60 * n), SampleCount: ptr.To(uint64(n))}}
+	}
+	var b attrmetrics.MultiClusterFlowControl
+	for i := range 4 {
+		b, _ = s.scrape(time.Second, held, []*dto.Metric{waitSeries("40", "x", float64(5*i), float64(5*i)), expired(float64(20 * i))})
+	}
+	require.InDelta(t, 6, b[40].PredictedWait, 1e-9, "30 held at 5/s dispatched; 20/s expired are not drain (else 30/25)")
+}
+
+// TestFlowControlPredictedWaitWindow: the rate covers the last 30 s only, so it follows a change.
+func TestFlowControlPredictedWaitWindow(t *testing.T) {
+	s := newFlowScraper(t)
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(30.0)}}}
+	var b attrmetrics.MultiClusterFlowControl
+	n := 0.0
+	for i := range 76 {
+		switch {
+		case i > 40:
+			n += 5
+		case i > 0:
+			n += 10
+		}
+		b, _ = s.scrape(time.Second, held, []*dto.Metric{waitSeries("40", "x", n, n)})
+		if i == 40 {
+			require.InDelta(t, 3, b[40].PredictedWait, 1e-9, "30 held at 10/s")
+		}
+	}
+	require.InDelta(t, 6, b[40].PredictedWait, 1e-9, "35 s later at 5/s: the 10/s period is out of the window")
+}
+
+// TestFlowControlPredictedWaitReturningSeries: a series that misses a scrape (a P/D pool, a router
+// replica behind one Service) comes back with its whole totals. Read as one interval's dispatches,
+// they would make the band drain fast and its queue look empty; they are left out of the rate.
+func TestFlowControlPredictedWaitReturningSeries(t *testing.T) {
+	s := newFlowScraper(t)
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(30.0)}}}
+	scrape := func(n float64, both bool) attrmetrics.FlowControlBand {
+		waits := []*dto.Metric{waitSeries("40", "x", n, n)}
+		if both {
+			waits = append(waits, waitSeries("40", "y", n, n))
+		}
+		b, _ := s.scrape(time.Second, held, waits)
+		return b[40]
+	}
+	scrape(0, true)
+	scrape(5, true)
+	scrape(10, true)
+	require.InDelta(t, 3, scrape(15, true).PredictedWait, 1e-9, "30 held at 10/s")
+	require.InDelta(t, 30*4.0/35, scrape(20, false).PredictedWait, 1e-9, "y missed a scrape: only x's 5")
+	require.InDelta(t, 30*5.0/40, scrape(25, true).PredictedWait, 1e-9, "only x's 5: y's whole totals are not one interval's (else 30*5/65)")
+}
+
+// TestFlowControlPredictedWaitNewFlows: a new flow on every scrape (many tenants, idle flows
+// recreated) keeps its own totals out of the rate without dropping the other flows' dispatches.
+func TestFlowControlPredictedWaitNewFlows(t *testing.T) {
+	s := newFlowScraper(t)
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(30.0)}}}
+	var b attrmetrics.MultiClusterFlowControl
+	for i := range 6 {
+		waits := []*dto.Metric{waitSeries("40", "x", float64(5*i), float64(5*i))}
+		for j := 1; j <= i; j++ {
+			waits = append(waits, waitSeries("40", "new-"+strconv.Itoa(j), 3, 3))
+		}
+		b, _ = s.scrape(time.Second, held, waits)
+	}
+	require.InDelta(t, 6, b[40].PredictedWait, 1e-9, "30 held at x's 5/s")
+}
+
+// TestFlowControlPredictedWaitMergesToWorse: a P/D cluster is as full as its fuller pool.
+func TestFlowControlPredictedWaitMergesToWorse(t *testing.T) {
+	merged := mergeBands(attrmetrics.MultiClusterFlowControl{0: {Held: 4, PredictedWait: 2}},
+		attrmetrics.MultiClusterFlowControl{0: {Held: 30, PredictedWait: 15}})
+	require.InDelta(t, 15, merged[0].PredictedWait, 1e-9, "prefill 2 s, decode 15 s")
 }

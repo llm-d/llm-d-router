@@ -345,20 +345,72 @@ The coordinator writes `kv_transfer_params` into the prefill and decode requests
 sends through the gateway, and `ec_transfer_params` for a multimodal request. With
 `forward_prompt_token_ids`, a request also carries
 `kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
-an external client and drops these fields. Set
-`requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` in the config of each EPP
-that receives coordinator requests:
+an external client and drops these fields.
+
+Configure a shared HMAC-SHA256 secret on both components so the EPP preserves
+Coordinator-written fields while continuing to sanitize direct client requests
+and passthrough traffic.
+
+On the Coordinator, set `gateway.auth_secret_file` (or `gateway.auth_secret_env`):
+
+```yaml
+gateway:
+  auth_secret_file: /etc/llm-d/caller-auth/secret
+```
+
+On the EPP, set `requestHandler.trustedCallerAuth` to read the same secret:
+
+```yaml
+requestHandler:
+  bodyFieldsSanitizationPolicy: strip
+  trustedCallerAuth:
+    secretFile: /etc/llm-d/caller-auth/secret
+    # maxClockSkew: 60s
+```
+
+The Coordinator signs HTTP pipeline phase calls and transfer-bearing gRPC legs
+(`prefill` and `decode`) with `x-llm-d-trusted-caller-auth`. The signature covers
+the timestamp, `x-llm-d-epp-profile`, and the SHA-256 digest of the wire body.
+The Coordinator does not sign passthrough requests, gRPC `encode` legs, or gRPC
+`conditional-decode` probes. The EPP verifies the signature only when
+router-owned fields appear in the body and removes the header before forwarding
+upstream. Because the EPP strips `x-llm-d-trusted-caller-auth` on egress, a
+downstream cluster EPP in a Coordinator to hub EPP to cluster EPP topology
+cannot verify the Coordinator signature. Today the EPP verifies HTTP and Vertex
+AI routes and does not inspect native gRPC bodies (`vllm.Inference`,
+`sglang.api.v1`). Coordinator signing on gRPC `prefill` and `decode` legs is
+forward-looking for EPP native gRPC transfer-field sanitization.
+
+Use printable keys of at least 32 bytes, for example from
+`openssl rand -base64 32` or `openssl rand -hex 32`. Do not use raw random bytes,
+because both components split the secret on newlines and trim whitespace on each
+line.
+
+Both components read the secret once at startup. They accept newline-separated
+keys: the first line signs, and each line verifies. To rotate a key without
+downtime, run these steps in order and wait for each rollout to become ready
+before the next Secret edit:
+
+1. Append the new key as the second line, then roll out the EPPs.
+2. Move the new key to the first line, then roll out the Coordinators.
+3. Remove the old key, then roll out the EPPs.
+
+When clients cannot reach the EPP directly, you can alternatively set
+`requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` without a shared
+secret:
 
 ```yaml
 requestHandler:
   bodyFieldsSanitizationPolicy: trustCaller
 ```
 
-Without this setting, the EPP drops the fields before the request reaches the worker.
-The EPP logs each drop, and `llm_d_epp_body_fields_sanitized_total` counts each drop on a
-text route. Passthrough requests carry `x-llm-d-unsanitized-body: true`, so EPP still
-sanitizes them when `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`. Use
-`trustCaller` only when clients cannot reach the EPP directly.
+Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
+before the request reaches the worker and logs a one-time warning per distinct
+failure reason on Coordinator-profile transfer drops. When `trustedCallerAuth`
+is configured, `llm_d_epp_trusted_caller_auth_failures_total` counts each failed
+verification by `reason` (`missing`, `malformed`, `expired`, or `invalid`).
+Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
+sanitizes them under both modes.
 
 ### Per-phase scheduling profiles
 

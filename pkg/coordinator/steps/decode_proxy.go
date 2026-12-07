@@ -26,6 +26,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -43,6 +44,37 @@ import (
 // It flows from the proxy's ModifyResponse to its ErrorHandler, which swallows
 // it so the miss can fall through to the rest of the pipeline.
 var errCacheMiss = errors.New("cache miss")
+
+// decodeProxyBufferSize matches the default 32 KB copy buffer of
+// httputil.ReverseProxy.
+const decodeProxyBufferSize = 32 * 1024
+
+// proxyBufferPool implements httputil.BufferPool with a sync.Pool of fixed-size
+// slices. Both decode and conditional-decode share decodeProxyBufferPool.
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+var decodeProxyBufferPool = &proxyBufferPool{
+	pool: sync.Pool{
+		New: func() any {
+			buf := make([]byte, decodeProxyBufferSize)
+			return &buf
+		},
+	},
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *proxyBufferPool) Put(b []byte) {
+	if cap(b) != decodeProxyBufferSize {
+		return
+	}
+	b = b[:decodeProxyBufferSize]
+	p.pool.Put(&b)
+}
 
 // newDecodeProxyRequest builds the decode-phase POST to the gateway: it marshals
 // body, targets gwClient.BaseURL()+reqCtx.OriginalPath, and stamps the JSON
@@ -77,6 +109,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	for k, v := range extraHeaders {
 		proxyReq.Header.Set(k, v)
 	}
+	gwClient.SignRequest(proxyReq, bodyBytes)
 
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
 		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", len(bodyBytes), "headers", httplog.RedactedHeaders(proxyReq.Header))
@@ -128,6 +161,7 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 		Director:      func(_ *http.Request) {}, //nolint:staticcheck // SA1019: Rewrite does not append X-Forwarded-For, which Director does.
 		FlushInterval: -1,
 		Transport:     transport,
+		BufferPool:    decodeProxyBufferPool,
 		// A decode profile's response headers are otherwise copied verbatim to
 		// the client; strip coordinator-internal headers (e.g. the peer-topology
 		// header, meaningful only between the prefill and decode legs) so a

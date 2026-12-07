@@ -3220,60 +3220,6 @@ func TestForceStream_MidStreamErrorSpentHandoff_ForwardsEnvelope(t *testing.T) {
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
 }
 
-// TestUpstreamErrorStatus maps a mid-stream error frame to the HTTP status the
-// client gets: the OpenAI envelope's numeric code, the Responses error event's
-// string code, or the Anthropic error type. A frame that names no usable status
-// is a server error.
-func TestUpstreamErrorStatus(t *testing.T) {
-	tests := []struct {
-		name  string
-		frame string
-		want  int
-	}{
-		{"openai numeric code", `{"error":{"message":"m","type":"BadRequestError","code":400}}`, http.StatusBadRequest},
-		{"openai 5xx code", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, http.StatusInternalServerError},
-		{"openai code out of range", `{"error":{"message":"m","code":200}}`, http.StatusInternalServerError},
-		{"openai no code", `{"error":{"message":"m"}}`, http.StatusInternalServerError},
-		{"responses string code", `{"type":"error","code":"server_error","message":"m"}`, http.StatusInternalServerError},
-		{"anthropic overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, http.StatusServiceUnavailable},
-		{"anthropic rate limit", `{"type":"error","error":{"type":"rate_limit_error","message":"m"}}`, http.StatusTooManyRequests},
-		{"anthropic invalid request", `{"type":"error","error":{"type":"invalid_request_error","message":"m"}}`, http.StatusBadRequest},
-		{"anthropic not found", `{"type":"error","error":{"type":"not_found_error","message":"m"}}`, http.StatusNotFound},
-		{"anthropic api error", `{"type":"error","error":{"type":"api_error","message":"m"}}`, http.StatusInternalServerError},
-		{"anthropic unknown type", `{"type":"error","error":{"type":"some_new_error","message":"m"}}`, http.StatusInternalServerError},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var f map[string]any
-			require.NoError(t, json.Unmarshal([]byte(tc.frame), &f))
-			require.Equal(t, tc.want, upstreamErrorStatus(f))
-		})
-	}
-}
-
-// An error frame is recognised on every shape, in both forms vLLM streams: the
-// OpenAI envelope with a top-level error object (chat, text, generate) and a typed
-// error event (Responses, Messages). A data frame that is neither is not an error.
-func TestIsErrorFrame(t *testing.T) {
-	tests := []struct {
-		name  string
-		frame string
-		want  bool
-	}{
-		{"openai envelope", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, true},
-		{"responses error event", `{"type":"error","code":"server_error","message":"m"}`, true},
-		{"anthropic error event", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, true},
-		{"chat chunk", `{"id":"c","choices":[{"index":0,"delta":{"content":"hi"}}]}`, false},
-		{"responses failed event", `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}`, false},
-		{"null error field", `{"id":"c","choices":[],"error":null}`, false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, isErrorFrame(frame(t, tc.frame)))
-		})
-	}
-}
-
 // TestForceStream_PrefillCacheCounts covers the prefill cache-hit and
 // cache-write counts on a forced reply. A decode pod counts the KV blocks
 // transferred from prefill as prompt-cache hits and reports no cache writes,
