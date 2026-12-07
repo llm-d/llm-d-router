@@ -1634,6 +1634,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 			endpointsAPI = runserver.NewEndpointsAPIHandler(ds, func() bool {
 				select {
 				case <-disc.Ready():
+					if checker, ok := disc.(fwkplugin.ReadinessChecker); ok {
+						return checker.CheckReady() == nil
+					}
 					return true
 				default:
 					return false

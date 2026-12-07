@@ -26,6 +26,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	api "github.com/llm-d/llm-d-router/apix/discovery/v1alpha1"
@@ -55,15 +56,18 @@ type params struct {
 }
 
 type discovery struct {
-	name     fwkplugin.TypedName
-	cfg      params
-	creds    credentials.TransportCredentials
-	ready    chan struct{}
-	once     sync.Once
-	previous map[types.NamespacedName]struct{}
+	name  fwkplugin.TypedName
+	cfg   params
+	creds credentials.TransportCredentials
+	ready chan struct{}
+	once  sync.Once
+	// Ready gates startup. Track later removals until an existing pool is applied.
+	poolMissing atomic.Bool
+	previous    map[types.NamespacedName]struct{}
 }
 
 var _ fwkdl.EndpointDiscovery = (*discovery)(nil)
+var _ fwkplugin.ReadinessChecker = (*discovery)(nil)
 
 func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	var cfg params
@@ -95,6 +99,13 @@ func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplug
 
 func (d *discovery) TypedName() fwkplugin.TypedName { return d.name }
 func (d *discovery) Ready() <-chan struct{}         { return d.ready }
+func (d *discovery) CheckReady() error {
+	if d.poolMissing.Load() {
+		return errors.New("waiting for a snapshot of an existing discovery pool")
+	}
+	return nil
+}
+
 func (d *discovery) Start(ctx context.Context, n fwkdl.DiscoveryNotifier) error {
 	notifier, ok := n.(registrationNotifier)
 	if !ok {
@@ -176,6 +187,11 @@ func (d *discovery) consume(ctx context.Context, stream grpc.ServerStreamingClie
 			}
 			last = f.snapshot.Revision
 			delay = time.Second
+			if f.snapshot.PoolMissing {
+				retry = nil
+				synced = true
+				continue
+			}
 		case <-retry:
 			pending = registerEndpoints(ctx, n, pending)
 		}
@@ -186,6 +202,7 @@ func (d *discovery) consume(ctx context.Context, stream grpc.ServerStreamingClie
 		}
 		retry = nil
 		synced = true
+		d.poolMissing.Store(false)
 		d.once.Do(func() { close(d.ready) })
 		log.FromContext(ctx).Info("Applied discovery snapshot", "namespace", d.cfg.Namespace, "pool", d.cfg.PoolName, "revision", last, "endpoints", len(d.previous))
 	}
@@ -194,6 +211,12 @@ func (d *discovery) consume(ctx context.Context, stream grpc.ServerStreamingClie
 func (d *discovery) apply(ctx context.Context, s *api.Snapshot, n registrationNotifier) ([]*fwkdl.EndpointMetadata, error) {
 	if s.GetPool().GetName() != d.cfg.PoolName || s.GetPool().GetNamespace() != d.cfg.Namespace {
 		return nil, errors.New("snapshot pool mismatch")
+	}
+	if s.PoolMissing {
+		if len(s.Endpoints) != 0 {
+			return nil, errors.New("missing pool snapshot contains endpoints")
+		}
+		d.poolMissing.Store(true)
 	}
 	next := make(map[types.NamespacedName]struct{}, len(s.Endpoints))
 	entries := make([]*fwkdl.EndpointMetadata, 0, len(s.Endpoints))

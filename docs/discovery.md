@@ -269,10 +269,18 @@ dataLayer:
 ```
 
 The server sends a full snapshot of the requested pool when each subscription
-starts and whenever its endpoints change. Snapshots on one stream must have
-positive, strictly increasing revisions. An empty snapshot clears the pool.
-Return a gRPC error if the server cannot produce a snapshot so that the EPP
-can keep the last applied candidates.
+starts and whenever its pool or endpoint membership changes. Revisions must be
+positive and strictly increasing on each stream. After the source has synced:
+
+- An existing pool with zero endpoints sends an empty endpoint list and can become ready.
+- A missing or deleting pool sends `pool_missing: true` with no endpoints. The EPP
+  clears its candidates, fails readiness and keeps watching for the pool to appear.
+- If the server cannot read its source, it returns a gRPC error. The EPP retains
+  its last confirmed state and retries. Before the first snapshot of an existing
+  pool has been applied, the EPP stays unready.
+
+Older servers omit `pool_missing`, so an empty list from them retains its
+original meaning. Both peers must support the field to distinguish pool removal.
 
 The plugin becomes ready once all endpoints in a valid snapshot are registered.
 It retries failed registrations locally while the stream stays open. A newer
