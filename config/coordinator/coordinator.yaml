@@ -216,7 +216,10 @@ pipeline:
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_MAX_REQUEST_SIZE
   # force_stream_max_request_size: 256KiB
 
-  # force_stream_delivery selects how a forced reply reaches the client.
+  # force_stream_delivery selects how a forced reply reaches the client. It
+  # applies to HTTP replies; the gRPC vllm.Inference GenerateStream merge
+  # returns one response and cannot deliver incrementally, so that path
+  # ignores it.
   # buffered (default) holds the whole reply and writes it once the
   # upstream stream ends, with its Content-Length. incremental holds at
   # most one frame of it: the reply's content accumulates as the stream

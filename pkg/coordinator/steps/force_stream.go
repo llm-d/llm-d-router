@@ -942,7 +942,10 @@ func newIncrementalReply(w http.ResponseWriter, upstreamHeader http.Header, r *s
 	return &incrementalReply{w: w, rc: http.NewResponseController(w), upstreamHeader: upstreamHeader, stream: newReplyStream(r)}
 }
 
-// flush sends the folded content once a frame of it has accumulated.
+// flush sends the folded content once a frame of it has accumulated. Content
+// shorter than a frame is not sent here: it waits for the stream to end (see
+// finish), so a reply shorter than one frame reaches the client no earlier
+// than buffered delivery's.
 func (ir *incrementalReply) flush() error {
 	if ir.stream.pendingBytes() < forceStreamFrameBytes {
 		return nil
