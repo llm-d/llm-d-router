@@ -599,6 +599,19 @@ endpoint that returned no response body bytes while requests waited on it.
 | `llm_d_epp_endpoint_health_readmissions_total` | Counter | `plugin_name`, `reason` | Unhealthy marks cleared. An endpoint is readmitted once no reason marks it. |
 | `llm_d_epp_endpoint_health_fail_open_total` | Counter | `plugin_name` | Scheduling cycles in which every candidate was unhealthy and all were kept. Alert on a non-zero rate. |
 
+### Retry avoidance
+
+These metrics belong to `retry-avoidance-filter`. They are registered when the filter is configured.
+The `reason` label is `status` for a response status in `failureCodes`, and `disconnect` for a
+client disconnect before any response body arrived.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_retry_avoidance_failures_total` | Counter | `plugin_name`, `reason` | Failed attempts recorded against the endpoint that served them. |
+| `llm_d_epp_retry_avoidance_exclusions_total` | Counter | `plugin_name` | Candidates removed because an earlier attempt of the request failed on them. |
+| `llm_d_epp_retry_avoidance_keys_exhausted_total` | Counter | `plugin_name` | Retry keys whose attempts failed on more than `maxExcludedEndpoints` endpoints, after which the filter stopped excluding for them. |
+| `llm_d_epp_retry_avoidance_fail_open_total` | Counter | `plugin_name` | Scheduling cycles in which every candidate had failed an earlier attempt of the request and all were kept. |
+
 ### Models responder
 
 These metrics belong to `models-responder`. They are registered when the plugin is configured and

@@ -1,0 +1,673 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package retryavoidance
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	sessionutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+)
+
+const (
+	// traceparent is a valid W3C traceparent header; its trace ID is traceIDA.
+	traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+	traceIDA    = "0af7651916cd43dd8448eb211c80319c"
+	// retryOfTraceparent is a later attempt of the same trace: a new span ID.
+	retryOfTraceparent = "00-0af7651916cd43dd8448eb211c80319c-53995c3f42cd8ad8-01"
+)
+
+var (
+	podA = endpointAt("a", "10.0.0.1")
+	podB = endpointAt("b", "10.0.0.2")
+	podC = endpointAt("c", "10.0.0.3")
+)
+
+func endpointAt(name, address string) *fwkdl.EndpointMetadata {
+	return &fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name, Namespace: "default"}, Address: address, Port: "8000"}
+}
+
+func candidates(mds ...*fwkdl.EndpointMetadata) []fwksched.Endpoint {
+	out := make([]fwksched.Endpoint, len(mds))
+	for i, md := range mds {
+		out[i] = fwksched.NewEndpoint(md, fwkdl.NewMetrics(), fwkdl.NewAttributes())
+	}
+	return out
+}
+
+// picked returns the scheduling result of a request the EPP sent to the given
+// endpoints, first one first.
+func picked(mds ...*fwkdl.EndpointMetadata) *fwksched.SchedulingResult {
+	return &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: candidates(mds...)}},
+	}
+}
+
+func names(endpoints []fwksched.Endpoint) []string {
+	out := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		out = append(out, ep.GetMetadata().ID.Name)
+	}
+	return out
+}
+
+func hostPort(md *fwkdl.EndpointMetadata) string {
+	return net.JoinHostPort(md.GetIPAddress(), md.GetPort())
+}
+
+func servedBy(md *fwkdl.EndpointMetadata) map[string]any {
+	return map[string]any{metadata.DestinationEndpointNamespace: map[string]any{
+		metadata.DestinationEndpointServedKey: hostPort(md),
+	}}
+}
+
+// withKey returns a request attempt: requestID is the EPP's own ID, new for
+// every attempt; key is the x-request-id the client repeats on every attempt.
+func withKey(requestID, key string) *fwksched.InferenceRequest {
+	return &fwksched.InferenceRequest{RequestID: requestID, Headers: map[string]string{reqcommon.RequestIDHeaderKey: key}}
+}
+
+func metav1Duration(d time.Duration) metav1.Duration { return metav1.Duration{Duration: d} }
+
+func newTestFilter(t *testing.T, params parameters) *RetryAvoidanceFilter {
+	t.Helper()
+	resetMetrics()
+	t.Cleanup(resetMetrics)
+	f, err := NewRetryAvoidanceFilter("retry", params)
+	require.NoError(t, err)
+	return f
+}
+
+// disconnectedOn sends the attempt to target and ends it with a client
+// disconnect before any response body arrived.
+func disconnectedOn(f *RetryAvoidanceFilter, request *fwksched.InferenceRequest, target *fwkdl.EndpointMetadata) {
+	ctx := context.Background()
+	_ = f.PreRequest(ctx, request, picked(target))
+	f.ResponseBody(ctx, request, &fwkrh.Response{RequestID: request.RequestID, EndOfStream: true,
+		TerminationCause: fwkrh.TerminationCauseClientDisconnect}, target)
+}
+
+// respondedOn sends the attempt to target and completes it with status.
+func respondedOn(f *RetryAvoidanceFilter, request *fwksched.InferenceRequest, target *fwkdl.EndpointMetadata, status string) {
+	ctx := context.Background()
+	_ = f.PreRequest(ctx, request, picked(target))
+	f.ResponseHeader(ctx, request, &fwkrh.Response{RequestID: request.RequestID,
+		Headers: map[string]string{reqcommon.PseudoHeaderStatus: status}}, target)
+	f.ResponseBody(ctx, request, &fwkrh.Response{RequestID: request.RequestID, EndOfStream: true,
+		TerminationCause: fwkrh.TerminationCauseNatural}, target)
+}
+
+func filterFor(f *RetryAvoidanceFilter, request *fwksched.InferenceRequest, mds ...*fwkdl.EndpointMetadata) []string {
+	return names(f.Filter(context.Background(), request, candidates(mds...)))
+}
+
+func TestRetryAvoidsEndpointOfFailedAttempt(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+
+	assert.Equal(t, []string{"b", "c"}, filterFor(f, withKey("epp-2", "req-1"), podA, podB, podC))
+	assert.Equal(t, []string{"a", "b", "c"}, filterFor(f, withKey("epp-3", "req-2"), podA, podB, podC), "another request is not affected")
+	assert.Equal(t, 1.0, testutil.ToFloat64(failures.WithLabelValues("retry", reasonDisconnect)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(exclusions.WithLabelValues("retry")))
+}
+
+func TestAttemptOutcomes(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name   string
+		params parameters
+		status string // response status, or "" for no response headers
+		body   bool   // a response body chunk arrived before the end
+		cause  fwkrh.TerminationCause
+		// firstToken stamps the end of stream with a first-token time, as an
+		// opaque response whose chunks bypass the plugins does.
+		firstToken bool
+		excluded   bool
+	}{
+		{name: "disconnect_before_any_body", cause: fwkrh.TerminationCauseClientDisconnect, excluded: true},
+		{name: "disconnect_after_streaming_headers", status: "200", cause: fwkrh.TerminationCauseClientDisconnect, excluded: true},
+		{name: "error_before_any_body", cause: fwkrh.TerminationCauseError},
+		{name: "opaque_disconnect_after_body", status: "200", cause: fwkrh.TerminationCauseClientDisconnect, firstToken: true},
+		{name: "disconnect_after_400", status: "400", cause: fwkrh.TerminationCauseClientDisconnect},
+		{name: "disconnect_after_excluded_503", params: parameters{FailureCodes: []int{502}}, status: "503",
+			cause: fwkrh.TerminationCauseClientDisconnect},
+		{name: "disconnect_after_body", status: "200", body: true, cause: fwkrh.TerminationCauseClientDisconnect},
+		{name: "evicted_by_epp", cause: fwkrh.TerminationCauseEvicted},
+		{name: "not_observed", cause: fwkrh.TerminationCauseNotObserved},
+		{name: "success", status: "200", body: true, cause: fwkrh.TerminationCauseNatural},
+		{name: "status_503", status: "503", body: true, cause: fwkrh.TerminationCauseNatural, excluded: true},
+		{name: "status_429", status: "429", body: true, cause: fwkrh.TerminationCauseNatural, excluded: true},
+		{name: "status_500", status: "500", body: true, cause: fwkrh.TerminationCauseNatural, excluded: true},
+		{name: "status_400", status: "400", body: true, cause: fwkrh.TerminationCauseNatural},
+		{name: "custom_codes_exclude_default", params: parameters{FailureCodes: []int{502}}, status: "503", body: true,
+			cause: fwkrh.TerminationCauseNatural},
+		{name: "disconnects_not_recorded", params: parameters{RecordDisconnects: ptr.To(false)},
+			cause: fwkrh.TerminationCauseClientDisconnect},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newTestFilter(t, tt.params)
+			first := withKey("epp-1", "req-1")
+			require.NoError(t, f.PreRequest(ctx, first, picked(podA)))
+			if tt.status != "" {
+				f.ResponseHeader(ctx, first, &fwkrh.Response{RequestID: "epp-1",
+					Headers: map[string]string{reqcommon.PseudoHeaderStatus: tt.status}}, podA)
+			}
+			if tt.body {
+				f.ResponseBody(ctx, first, &fwkrh.Response{RequestID: "epp-1"}, podA)
+			}
+			end := &fwkrh.Response{RequestID: "epp-1", EndOfStream: true, TerminationCause: tt.cause}
+			if tt.firstToken {
+				end.FirstTokenTimestamp = time.Now()
+			}
+			f.ResponseBody(ctx, first, end, podA)
+
+			want := []string{"a", "b"}
+			if tt.excluded {
+				want = []string{"b"}
+			}
+			assert.Equal(t, want, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
+		})
+	}
+}
+
+func TestGRPCStatusAtEndOfStream(t *testing.T) {
+	ctx := context.Background()
+	grpcHeaders := func(status string) map[string]string {
+		headers := map[string]string{reqcommon.PseudoHeaderStatus: "200", reqcommon.HeaderContentType: grpcframe.MediaType}
+		if status != "" {
+			headers[grpcframe.HeaderStatus] = status
+		}
+		return headers
+	}
+	tests := []struct {
+		name     string
+		status   string
+		excluded bool
+	}{
+		{name: "unavailable", status: "14", excluded: true},
+		{name: "ok", status: grpcframe.StatusOK},
+		{name: "no_status", status: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newTestFilter(t, parameters{})
+			first := withKey("epp-1", "req-1")
+			require.NoError(t, f.PreRequest(ctx, first, picked(podA)))
+			f.ResponseHeader(ctx, first, &fwkrh.Response{RequestID: "epp-1", Headers: grpcHeaders("")}, podA)
+			f.ResponseBody(ctx, first, &fwkrh.Response{RequestID: "epp-1"}, podA)
+			f.ResponseBody(ctx, first, &fwkrh.Response{RequestID: "epp-1", Headers: grpcHeaders(tt.status), EndOfStream: true,
+				TerminationCause: fwkrh.TerminationCauseNatural}, podA)
+
+			want := []string{"a", "b"}
+			if tt.excluded {
+				want = []string{"b"}
+			}
+			assert.Equal(t, want, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
+		})
+	}
+}
+
+func TestKeySources(t *testing.T) {
+	attribute := fwkplugin.NewDataKey("agent-identity", "")
+	tests := []struct {
+		name    string
+		sources []keySource
+		first   map[string]string
+		retry   map[string]string
+		attr    string
+		avoided bool
+	}{
+		{name: "default_x_request_id", first: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}, retry: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}, avoided: true},
+		{name: "different_x_request_id", first: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}, retry: map[string]string{reqcommon.RequestIDHeaderKey: "r2"}},
+		{name: "no_key", first: map[string]string{}, retry: map[string]string{}},
+		{name: "custom_header_case_insensitive", sources: []keySource{{SessionIDSource: sessionutil.SessionIDSource{Header: "X-Call-ID"}}},
+			first: map[string]string{"x-call-id": "call-7"}, retry: map[string]string{"x-call-id": "call-7"}, avoided: true},
+		{name: "trace_id_across_span_ids", sources: []keySource{{TraceID: true}},
+			first: map[string]string{"traceparent": traceparent}, retry: map[string]string{"traceparent": retryOfTraceparent}, avoided: true},
+		{name: "invalid_traceparent_is_no_key", sources: []keySource{{TraceID: true}},
+			first: map[string]string{"traceparent": "00-00000000000000000000000000000000-b7ad6b7169203331-01"},
+			retry: map[string]string{"traceparent": "00-00000000000000000000000000000000-b7ad6b7169203331-01"}},
+		{name: "falls_back_to_later_source", sources: []keySource{{TraceID: true}, {SessionIDSource: sessionutil.SessionIDSource{Header: reqcommon.RequestIDHeaderKey}}},
+			first: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}, retry: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}, avoided: true},
+		{name: "first_source_wins_same_trace", sources: []keySource{{TraceID: true}, {SessionIDSource: sessionutil.SessionIDSource{Header: reqcommon.RequestIDHeaderKey}}},
+			first: map[string]string{"traceparent": traceparent, reqcommon.RequestIDHeaderKey: "r1"},
+			retry: map[string]string{"traceparent": retryOfTraceparent, reqcommon.RequestIDHeaderKey: "r2"}, avoided: true},
+		{name: "first_source_wins_other_trace", sources: []keySource{{TraceID: true}, {SessionIDSource: sessionutil.SessionIDSource{Header: reqcommon.RequestIDHeaderKey}}},
+			first: map[string]string{"traceparent": traceparent, reqcommon.RequestIDHeaderKey: "r1"},
+			retry: map[string]string{"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-53995c3f42cd8ad8-01", reqcommon.RequestIDHeaderKey: "r1"}},
+		{name: "request_attribute", sources: []keySource{{SessionIDSource: sessionutil.SessionIDSource{Attribute: "agent-identity"}}},
+			first: map[string]string{}, retry: map[string]string{}, attr: "agent-1", avoided: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newTestFilter(t, parameters{Sources: tt.sources})
+			first := &fwksched.InferenceRequest{RequestID: "epp-1", Headers: tt.first}
+			retry := &fwksched.InferenceRequest{RequestID: "epp-2", Headers: tt.retry}
+			if tt.attr != "" {
+				first.PutAttribute(attribute, tt.attr)
+				retry.PutAttribute(attribute, tt.attr)
+			}
+			disconnectedOn(f, first, podA)
+
+			want := []string{"a", "b"}
+			if tt.avoided {
+				want = []string{"b"}
+			}
+			assert.Equal(t, want, filterFor(f, retry, podA, podB))
+		})
+	}
+}
+
+func TestTraceID(t *testing.T) {
+	assert.Equal(t, traceIDA, traceID(map[string]string{"traceparent": traceparent}))
+	assert.Empty(t, traceID(map[string]string{"traceparent": "not-a-traceparent"}))
+	assert.Empty(t, traceID(nil))
+}
+
+func TestFailureChargedToServedEndpoint(t *testing.T) {
+	ctx := context.Background()
+	f := newTestFilter(t, parameters{})
+	first := withKey("epp-1", "req-1")
+	require.NoError(t, f.PreRequest(ctx, first, picked(podA, podB)))
+	f.ResponseHeader(ctx, first, &fwkrh.Response{RequestID: "epp-1",
+		Headers: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, ReqMetadata: servedBy(podB)}, podA)
+	f.ResponseBody(ctx, first, &fwkrh.Response{RequestID: "epp-1", EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}, podA)
+
+	assert.Equal(t, []string{"a", "c"}, filterFor(f, withKey("epp-2", "req-1"), podA, podB, podC))
+}
+
+func TestFailureNotChargedWhenServerUnknown(t *testing.T) {
+	ctx := context.Background()
+	f := newTestFilter(t, parameters{})
+	first := withKey("epp-1", "req-1")
+	require.NoError(t, f.PreRequest(ctx, first, picked(podA)))
+	f.ResponseHeader(ctx, first, &fwkrh.Response{RequestID: "epp-1",
+		Headers: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, ReqMetadata: servedBy(podC)}, podA)
+
+	assert.Equal(t, []string{"a", "c"}, filterFor(f, withKey("epp-2", "req-1"), podA, podC))
+	assert.Zero(t, testutil.ToFloat64(failures.WithLabelValues("retry", reasonStatus)))
+}
+
+func TestSharedAddressIdentifiesNoEndpoint(t *testing.T) {
+	ctx := context.Background()
+	f := newTestFilter(t, parameters{})
+	rank0 := endpointAt("pod-rank-0", "10.0.0.9")
+	rank1 := endpointAt("pod-rank-1", "10.0.0.9")
+	first := withKey("epp-1", "req-1")
+	require.NoError(t, f.PreRequest(ctx, first, picked(rank0, rank1)))
+	f.ResponseHeader(ctx, first, &fwkrh.Response{RequestID: "epp-1",
+		Headers: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, ReqMetadata: servedBy(rank1)}, rank0)
+
+	assert.Equal(t, []string{"pod-rank-0", "pod-rank-1"}, filterFor(f, withKey("epp-2", "req-1"), rank0, rank1))
+}
+
+func TestFailureRecordedOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newTestFilter(t, parameters{})
+	first := withKey("epp-1", "req-1")
+	require.NoError(t, f.PreRequest(ctx, first, picked(podA)))
+	// A proxy answers 503 and the trailers carry UNAVAILABLE: two failure signals for one attempt.
+	headers := map[string]string{reqcommon.PseudoHeaderStatus: "503", reqcommon.HeaderContentType: grpcframe.MediaType}
+	f.ResponseHeader(ctx, first, &fwkrh.Response{RequestID: "epp-1", Headers: headers}, podA)
+	trailers := map[string]string{reqcommon.PseudoHeaderStatus: "503", reqcommon.HeaderContentType: grpcframe.MediaType, grpcframe.HeaderStatus: "14"}
+	f.ResponseBody(ctx, first, &fwkrh.Response{RequestID: "epp-1", Headers: trailers, EndOfStream: true,
+		TerminationCause: fwkrh.TerminationCauseNatural}, podA)
+
+	assert.Equal(t, 1.0, testutil.ToFloat64(failures.WithLabelValues("retry", reasonStatus)))
+}
+
+func TestFailOpenWhenEveryCandidateFailed(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+	disconnectedOn(f, withKey("epp-2", "req-1"), podB)
+
+	assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-3", "req-1"), podA, podB))
+	assert.Equal(t, 1.0, testutil.ToFloat64(failOpens.WithLabelValues("retry")))
+}
+
+func TestStopsExcludingAfterMaxExcludedEndpoints(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+	disconnectedOn(f, withKey("epp-2", "req-1"), podB)
+	assert.Equal(t, []string{"c"}, filterFor(f, withKey("epp-3", "req-1"), podA, podB, podC))
+
+	// A failure on a third endpoint exhausts the key, which stops excluding until it expires.
+	disconnectedOn(f, withKey("epp-4", "req-1"), podC)
+	podD := endpointAt("d", "10.0.0.4")
+	assert.Equal(t, []string{"a", "b", "c", "d"}, filterFor(f, withKey("epp-5", "req-1"), podA, podB, podC, podD))
+	assert.Equal(t, 1.0, testutil.ToFloat64(exhaustions.WithLabelValues("retry")))
+}
+
+func TestRecreatedEndpointIsNotExcluded(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+	restarted := endpointAt("a", "10.0.0.7")
+
+	assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-2", "req-1"), restarted, podB))
+}
+
+func TestDisaggregatedAttemptNotRecorded(t *testing.T) {
+	ctx := context.Background()
+	f := newTestFilter(t, parameters{})
+	first := withKey("epp-1", "req-1")
+	result := picked(podA)
+	result.ProfileResults["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: candidates(podB)}
+	require.NoError(t, f.PreRequest(ctx, first, result))
+	f.ResponseBody(ctx, first, &fwkrh.Response{RequestID: "epp-1", EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect}, podA)
+
+	assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
+}
+
+func TestAttemptStateIsReleasedAtEndOfStream(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	respondedOn(f, withKey("epp-1", "req-1"), podA, "200")
+	disconnectedOn(f, withKey("epp-2", "req-1"), podA)
+
+	count := 0
+	f.attempts.Range(func(_, _ any) bool { count++; return true })
+	assert.Zero(t, count)
+}
+
+func TestPruneAttempts(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	start := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	f.now = func() time.Time { return start }
+	require.NoError(t, f.PreRequest(context.Background(), withKey("epp-1", "req-1"), picked(podA)))
+
+	f.pruneAttempts(start.Add(30*time.Minute), time.Hour)
+	_, ok := f.attempts.Load("epp-1")
+	assert.True(t, ok)
+	f.pruneAttempts(start.Add(2*time.Hour), time.Hour)
+	_, ok = f.attempts.Load("epp-1")
+	assert.False(t, ok)
+}
+
+func TestPruneDropsEndpointsThatLeftThePool(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+	disconnectedOn(f, withKey("epp-2", "req-1"), podB)
+
+	f.failures.prune([]fwkdl.ID{podB.ID, podC.ID})
+	assert.Equal(t, []string{"a", "c"}, filterFor(f, withKey("epp-3", "req-1"), podA, podB, podC))
+
+	f.failures.prune([]fwkdl.ID{podC.ID})
+	assert.Nil(t, f.failures.excluded("req-1"))
+}
+
+func TestFailuresExpireAfterTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTestFilter(t, parameters{TTL: ptr.To(metav1Duration(time.Minute))})
+		disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+
+		time.Sleep(59 * time.Second)
+		assert.Equal(t, []string{"b"}, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
+		time.Sleep(2 * time.Second)
+		assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-3", "req-1"), podA, podB))
+	})
+}
+
+func TestLeastRecentlyUsedKeyDroppedWhenFull(t *testing.T) {
+	f := newTestFilter(t, parameters{MaxKeys: ptr.To(1)})
+	disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+	disconnectedOn(f, withKey("epp-2", "req-2"), podA)
+
+	assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-3", "req-1"), podA, podB))
+	assert.Equal(t, []string{"b"}, filterFor(f, withKey("epp-4", "req-2"), podA, podB))
+}
+
+func TestFactory(t *testing.T) {
+	raw := `{"sources":[{"traceId":true},{"header":"x-call-id"},{"attribute":"agent-identity","producer":"p"}],
+		"failureCodes":[503],"recordDisconnects":false,"ttl":"30s","maxKeys":5,"maxExcludedEndpoints":1}`
+	plugin, err := Factory("retry", fwkplugin.StrictDecoder([]byte(raw)), nil)
+	require.NoError(t, err)
+	f := plugin.(*RetryAvoidanceFilter)
+
+	assert.Equal(t, fwkplugin.TypedName{Type: RetryAvoidanceFilterType, Name: "retry"}, f.TypedName())
+	assert.Equal(t, config{
+		sources: []keySource{
+			{TraceID: true},
+			{SessionIDSource: sessionutil.SessionIDSource{Header: "x-call-id"}},
+			{SessionIDSource: sessionutil.SessionIDSource{Attribute: "agent-identity", Producer: "p"}},
+		},
+		failureCodes:         map[int]struct{}{503: {}},
+		ttl:                  30 * time.Second,
+		maxKeys:              5,
+		maxExcludedEndpoints: 1,
+	}, f.cfg)
+	assert.Equal(t, map[fwkplugin.DataKey]any{fwkplugin.NewDataKey("agent-identity", "").WithNonEmptyProducerName("p"): nil},
+		f.Consumes().Optional)
+}
+
+func TestFactoryRejectsUnknownField(t *testing.T) {
+	_, err := Factory("retry", fwkplugin.StrictDecoder([]byte(`{"ttlSeconds":30}`)), nil)
+	require.ErrorContains(t, err, "ttlSeconds")
+}
+
+func TestDefaults(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	assert.Equal(t, config{
+		sources:              []keySource{{SessionIDSource: sessionutil.SessionIDSource{Header: reqcommon.RequestIDHeaderKey}}},
+		failureCodes:         map[int]struct{}{429: {}, 500: {}, 502: {}, 503: {}, 504: {}},
+		recordDisconnects:    true,
+		ttl:                  defaultTTL,
+		maxKeys:              defaultMaxKeys,
+		maxExcludedEndpoints: defaultMaxExcludedEndpoints,
+	}, f.cfg)
+	assert.Empty(t, f.Consumes().Optional)
+}
+
+func TestInvalidParameters(t *testing.T) {
+	tests := []struct {
+		name   string
+		params parameters
+		errMsg string
+	}{
+		{name: "source_with_two_kinds", params: parameters{Sources: []keySource{{SessionIDSource: sessionutil.SessionIDSource{Header: "h"}, TraceID: true}}},
+			errMsg: "sources[0]: exactly one of header, attribute or traceId must be set"},
+		{name: "empty_source", params: parameters{Sources: []keySource{{}}}, errMsg: "sources[0]"},
+		{name: "status_not_4xx_or_5xx", params: parameters{FailureCodes: []int{200}}, errMsg: "failureCodes must be 4xx or 5xx statuses, got 200"},
+		{name: "nothing_recorded", params: parameters{FailureCodes: []int{}, RecordDisconnects: ptr.To(false)}, errMsg: "would record no failure"},
+		{name: "zero_ttl", params: parameters{TTL: ptr.To(metav1Duration(0))}, errMsg: "ttl must be positive"},
+		{name: "zero_max_keys", params: parameters{MaxKeys: ptr.To(0)}, errMsg: "maxKeys must be at least 1"},
+		{name: "zero_max_excluded", params: parameters{MaxExcludedEndpoints: ptr.To(0)}, errMsg: "maxExcludedEndpoints must be at least 1"},
+		{name: "blank_header", params: parameters{Sources: []keySource{{SessionIDSource: sessionutil.SessionIDSource{Header: "  "}}}}, errMsg: "sources[0]: exactly one"},
+		{name: "blank_attribute", params: parameters{Sources: []keySource{{SessionIDSource: sessionutil.SessionIDSource{Attribute: " "}}}}, errMsg: "sources[0]: exactly one"},
+		{name: "producer_without_attribute", params: parameters{Sources: []keySource{{SessionIDSource: sessionutil.SessionIDSource{Header: "h", Producer: "p"}}}},
+			errMsg: "producer is only valid with attribute"},
+		{name: "status_above_5xx", params: parameters{FailureCodes: []int{600}}, errMsg: "got 600"},
+		{name: "negative_ttl", params: parameters{TTL: ptr.To(metav1Duration(-time.Second))}, errMsg: "ttl must be positive"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewRetryAvoidanceFilter("retry", tt.params)
+			require.ErrorContains(t, err, tt.errMsg)
+		})
+	}
+}
+
+func TestGRPCWithoutStatus(t *testing.T) {
+	ctx := context.Background()
+	grpcAccepted := map[string]string{reqcommon.PseudoHeaderStatus: "200", reqcommon.HeaderContentType: grpcframe.MediaType}
+	grpcUnavailable := map[string]string{reqcommon.PseudoHeaderStatus: "503", reqcommon.HeaderContentType: grpcframe.MediaType}
+	tests := []struct {
+		name     string
+		headers  map[string]string
+		cause    fwkrh.TerminationCause
+		excluded bool
+	}{
+		{name: "accepted_then_disconnect_before_body", headers: grpcAccepted, cause: fwkrh.TerminationCauseClientDisconnect, excluded: true},
+		{name: "http_503_from_proxy", headers: grpcUnavailable, cause: fwkrh.TerminationCauseNatural, excluded: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newTestFilter(t, parameters{})
+			first := withKey("epp-1", "req-1")
+			require.NoError(t, f.PreRequest(ctx, first, picked(podA)))
+			f.ResponseHeader(ctx, first, &fwkrh.Response{RequestID: "epp-1", Headers: tt.headers}, podA)
+			f.ResponseBody(ctx, first, &fwkrh.Response{RequestID: "epp-1", Headers: tt.headers, EndOfStream: true, TerminationCause: tt.cause}, podA)
+
+			want := []string{"a", "b"}
+			if tt.excluded {
+				want = []string{"b"}
+			}
+			assert.Equal(t, want, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
+		})
+	}
+}
+
+func TestRepeatedFailuresOnOneEndpointDoNotExhaust(t *testing.T) {
+	f := newTestFilter(t, parameters{MaxExcludedEndpoints: ptr.To(1)})
+	for i := range 3 {
+		disconnectedOn(f, withKey(fmt.Sprintf("epp-%d", i), "req-1"), podA)
+	}
+	assert.Equal(t, []string{"b"}, filterFor(f, withKey("epp-9", "req-1"), podA, podB))
+	assert.Zero(t, testutil.ToFloat64(exhaustions.WithLabelValues("retry")))
+}
+
+func TestExhaustedKeyExpiresWithoutRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTestFilter(t, parameters{TTL: ptr.To(metav1Duration(time.Minute)), MaxExcludedEndpoints: ptr.To(1)})
+		disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+		disconnectedOn(f, withKey("epp-2", "req-1"), podB) // exhausts the key
+
+		time.Sleep(50 * time.Second)
+		disconnectedOn(f, withKey("epp-3", "req-1"), podC) // does not extend the exhausted key
+		time.Sleep(11 * time.Second)
+
+		// The exhausted record expired a minute after it was exhausted, so a new
+		// failure starts a fresh history.
+		disconnectedOn(f, withKey("epp-4", "req-1"), podA)
+		assert.Equal(t, []string{"b"}, filterFor(f, withKey("epp-5", "req-1"), podA, podB))
+	})
+}
+
+func TestEPPGeneratedRequestIDIsNoKey(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	// The EPP sets x-request-id to its own request ID when the client sent none.
+	request := withKey("epp-1", "epp-1")
+	require.NoError(t, f.PreRequest(context.Background(), request, picked(podA)))
+
+	_, ok := f.attempts.Load("epp-1")
+	assert.False(t, ok)
+}
+
+func TestLongKeyIsHashed(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	key := strings.Repeat("k", 4096)
+	disconnectedOn(f, withKey("epp-1", key), podA)
+
+	assert.Equal(t, []string{"b"}, filterFor(f, withKey("epp-2", key), podA, podB))
+	assert.Len(t, boundedKey(key), len("sha256:")+64)
+	assert.Equal(t, "short-key", boundedKey("short-key"))
+}
+
+func TestOtherRankIsNotExcluded(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+	otherRank := *podA
+	otherRank.RankIndex = 1
+
+	assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-2", "req-1"), &otherRank, podB))
+}
+
+func TestConcurrentAttempts(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := fmt.Sprintf("req-%d", i%4)
+			for j := range 50 {
+				id := fmt.Sprintf("epp-%d-%d", i, j)
+				disconnectedOn(f, withKey(id, key), podA)
+				respondedOn(f, withKey(id+"-r", key), podB, "200")
+				f.Filter(context.Background(), withKey(id+"-f", key), candidates(podA, podB, podC))
+				f.failures.prune([]fwkdl.ID{podA.ID, podB.ID, podC.ID})
+				f.pruneAttempts(time.Now(), time.Hour)
+			}
+		}()
+	}
+	wg.Wait()
+	for k := range 4 {
+		assert.Equal(t, []string{"b", "c"}, filterFor(f, withKey("final", fmt.Sprintf("req-%d", k)), podA, podB, podC))
+	}
+}
+
+func TestFactoryWithCancelledContextLeavesNoGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		handle := fwkplugin.NewEppHandle(ctx, func() []k8stypes.NamespacedName { return nil })
+		_, err := Factory("retry", fwkplugin.StrictDecoder(nil), handle)
+		require.NoError(t, err)
+		// synctest.Test fails if a goroutine started here is still running.
+	})
+}
+
+func TestPruneLoopDropsEndpointsThatLeftThePool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resetMetrics()
+		t.Cleanup(resetMetrics)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pool := []k8stypes.NamespacedName{podB.ID}
+		handle := fwkplugin.NewEppHandle(ctx, func() []k8stypes.NamespacedName { return pool },
+			fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
+		plugin, err := Factory("retry", fwkplugin.StrictDecoder(nil), handle)
+		require.NoError(t, err)
+		f := plugin.(*RetryAvoidanceFilter)
+		disconnectedOn(f, withKey("epp-1", "req-1"), podA)
+		require.Equal(t, []string{"b"}, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
+
+		time.Sleep(pruneInterval)
+		synctest.Wait()
+		assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-3", "req-1"), podA, podB),
+			"the failed endpoint left the pool, so its record was pruned")
+		cancel()
+	})
+}
+
+func TestRegisterMetrics(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registerMetrics(registry))
+	require.NoError(t, registerMetrics(registry), "registering the same collectors twice is tolerated")
+	require.NoError(t, registerMetrics(nil))
+}
