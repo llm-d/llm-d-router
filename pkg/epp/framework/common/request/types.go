@@ -63,7 +63,7 @@ type PayloadMap map[string]any
 func (p PayloadMap) isRequestPayload()         {}
 func (p PayloadMap) IsParsed() bool            { return true }
 func (p PayloadMap) AsMap() (PayloadMap, bool) { return p, p != nil }
-func (p PayloadMap) Marshal() ([]byte, error)  { return json.Marshal(map[string]any(p)) }
+func (p PayloadMap) Marshal() ([]byte, error)  { return reqcommon.MarshalRequestBody(map[string]any(p)) }
 
 // PayloadProto represents a gRPC request body unmarshaled into a proto.Message.
 type PayloadProto struct {
