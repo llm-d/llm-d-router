@@ -147,12 +147,14 @@ func TestSGLangDecodeEventsThroughSharedSource(t *testing.T) {
 		}, batch))
 	}
 
-	plainPrompt := make([]uint32, 32)
-	for i := range uint32(32) {
+	plainPrompt := make([]uint32, 33)
+	for i := range uint32(33) {
 		plainPrompt[i] = 100 + i
 	}
 	// Decode pod 10.0.0.1:8080 (--disaggregation-decode-enable-radix-cache with HiCache)
 	// keeps block 0 in GPU and backs up blocks 0..1 to CPU_PINNED, salted.
+	// plainPrompt carries a 33rd trailing token so both 16-token blocks sit before
+	// the last-token cap and are servable.
 	publishSGLang("10.0.0.1:8080",
 		map[string]any{
 			"type":         "BlockStored",
@@ -223,7 +225,7 @@ func TestSGLangDecodeEventsThroughSharedSource(t *testing.T) {
 
 	// Decode pod 10.0.0.2:8080 runs EAGLE3 at --page-size 4: two 4-bigram pages
 	// span 9 raw tokens (positions 0..3 with lookahead 4, and 4..7 with lookahead 8).
-	bigramTokens := []uint32{10, 20, 30, 40, 50, 60, 70, 80, 90}
+	bigramTokens := []uint32{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}
 	pairs := func(slice []uint32) [][]uint32 {
 		out := make([][]uint32, len(slice)-1)
 		for i := range out {
@@ -251,10 +253,10 @@ func TestSGLangDecodeEventsThroughSharedSource(t *testing.T) {
 		},
 	)
 
-	// 9 tokens provide the lookahead for both 4-bigram pages (8 cached tokens).
+	// 10 tokens leave 9 raw tokens (8 bigrams) after the last-token cap, matching both 4-bigram pages.
 	fullBigramEndpoints := freshEndpoints()
 	require.NoError(t, producer.Produce(ctx, &scheduling.InferenceRequest{
-		RequestID:   "req-bigram-9",
+		RequestID:   "req-bigram-10",
 		TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{
 			TokenizedRequest: &fwkrequest.TokenizedRequest{
@@ -269,18 +271,18 @@ func TestSGLangDecodeEventsThroughSharedSource(t *testing.T) {
 	require.Equal(t, 8, bigramInfo.CachedBlockCount())
 	require.Equal(t, map[string]int{"gpu": 8}, bigramInfo.CachedBlocksByTier())
 
-	// 8 tokens span only 7 bigrams, so only the first 4-bigram page matches.
-	eightTokenEndpoints := freshEndpoints()
+	// 9 tokens leave 8 raw tokens (7 bigrams) after the last-token cap, so only the first 4-bigram page matches.
+	nineTokenEndpoints := freshEndpoints()
 	require.NoError(t, producer.Produce(ctx, &scheduling.InferenceRequest{
-		RequestID:   "req-bigram-8",
+		RequestID:   "req-bigram-9",
 		TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{
 			TokenizedRequest: &fwkrequest.TokenizedRequest{
-				Prompts: []fwkrequest.PromptTokens{{TokenIDs: bigramTokens[:8]}},
+				Prompts: []fwkrequest.PromptTokens{{TokenIDs: bigramTokens[:9]}},
 			},
 		},
-	}, eightTokenEndpoints))
-	raw, ok = eightTokenEndpoints[1].Get(dataKey)
+	}, nineTokenEndpoints))
+	raw, ok = nineTokenEndpoints[1].Get(dataKey)
 	require.True(t, ok)
 	require.Equal(t, 4, raw.(*attrprefix.PrefixCacheMatchInfo).CachedBlockCount())
 }
