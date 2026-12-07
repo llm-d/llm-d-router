@@ -1702,6 +1702,7 @@ func TestFlowControlWaitTotals(t *testing.T) {
 	require.InDelta(t, 6, got[60].Sum, 1e-9)
 	require.Equal(t, uint64(2), got[60].Count)
 	require.False(t, got[60].Last.Before(before))
+	require.True(t, FlowControlWaitTotalsByPriority("EvictedTTL")[60].Last.IsZero(), "only a dispatch sets Last")
 
 	Reset()
 	require.Empty(t, FlowControlWaitTotalsByPriority("Dispatched"))

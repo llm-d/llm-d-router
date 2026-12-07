@@ -546,7 +546,8 @@ func (e *MultiClusterMetricsExtractor) replicasFlowControl(id string, heldFamily
 		if last[p] > b.lastDispatch || (held[p] > 0 && b.held == 0) {
 			b.lastProgress = now
 		}
-		b.held, b.lastDispatch = held[p], last[p]
+		// Kept monotonic: scrapes can alternate between replicas that see different aggregates.
+		b.held, b.lastDispatch = held[p], max(b.lastDispatch, last[p])
 		bands[p] = attrmetrics.FlowControlBand{Held: held[p], RecentWait: wait[p], LastProgress: b.lastProgress}
 	}
 	for p := range pool {

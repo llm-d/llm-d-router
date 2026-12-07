@@ -658,8 +658,8 @@ func RecordFlowControlRequestQueueDuration(
 	addFlowControlWait(priority, outcome, duration)
 }
 
-// FlowControlWaitTotals are the total queue time and count of finalized requests, and when the
-// last one was recorded.
+// FlowControlWaitTotals are the total queue time and count of finalized requests, and for the
+// Dispatched outcome, when the last one was recorded.
 type FlowControlWaitTotals struct {
 	Sum   float64
 	Count uint64
@@ -677,6 +677,11 @@ func addFlowControlWait(priority, outcome string, duration time.Duration) {
 	if err != nil {
 		return
 	}
+	// Only a dispatch's time is read, and outside the lock it does not lengthen the critical section.
+	var now time.Time
+	if outcome == "Dispatched" {
+		now = time.Now()
+	}
 	flowControlWaits.Lock()
 	defer flowControlWaits.Unlock()
 	byPriority := flowControlWaits.totals[outcome]
@@ -687,7 +692,9 @@ func addFlowControlWait(priority, outcome string, duration time.Duration) {
 	t := byPriority[p]
 	t.Sum += duration.Seconds()
 	t.Count++
-	t.Last = time.Now()
+	if !now.IsZero() {
+		t.Last = now
+	}
 	byPriority[p] = t
 }
 

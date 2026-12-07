@@ -540,6 +540,8 @@ func TestFlowControlFromReplicasGauges(t *testing.T) {
 	require.InDelta(t, 12, b[60].RecentWait, 1e-9)
 	b, _ = s.extract(10*time.Second, replicas(7, 12, 95))
 	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "the last dispatcher went away: not progress")
+	b, _ = s.extract(10*time.Second, replicas(7, 12, 105))
+	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "a replica back to 105 after a lagging one: not progress")
 
 	// The registry omits a family with no series, so the last band going away removes them all.
 	b, _ = s.extract(10*time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1)})
