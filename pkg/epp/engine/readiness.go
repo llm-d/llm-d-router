@@ -130,14 +130,17 @@ func (d DiscoveryReadiness) CheckReady() error {
 	}
 }
 
-// EndpointsAPIReady returns the readiness gate for the endpoints API. With a
-// configured discovery plugin the pool is set before discovery runs, so the
-// gate follows the plugin's Ready channel; otherwise it follows the pool sync.
+// EndpointsAPIReady gates the endpoints API on pool sync or, for a configured
+// discovery plugin, on initial sync and any ongoing plugin readiness check.
 func EndpointsAPIReady(ds datastore.Datastore, disc fwkdl.EndpointDiscovery, configuredDiscovery bool) func() bool {
 	if !configuredDiscovery {
 		return ds.PoolHasSynced
 	}
-	return func() bool { return DiscoveryReadiness{EndpointDiscovery: disc}.CheckReady() == nil }
+	initial := DiscoveryReadiness{EndpointDiscovery: disc}
+	checker, _ := disc.(fwkplugin.ReadinessChecker)
+	return func() bool {
+		return initial.CheckReady() == nil && (checker == nil || checker.CheckReady() == nil)
+	}
 }
 
 // CheckLiveness checks the engine's pool sync, required request-handling

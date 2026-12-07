@@ -41,4 +41,8 @@ message Snapshot {
   // Monotonic within a server process. A new stream always starts with a full snapshot.
   uint64 revision = 2;
   repeated Endpoint endpoints = 3;
+  // True when a synced source confirms the pool is absent or deleting.
+  // Endpoints must then be empty. A source read failure is a stream error.
+  // When false or omitted, endpoints is the full set for an existing pool.
+  bool pool_missing = 4;
 }

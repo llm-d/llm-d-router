@@ -286,6 +286,26 @@ func TestEngine_Ready(t *testing.T) {
 	assert.ErrorIs(t, unconfiguredDisc.Ready(), errDiscoveryNotConfigured)
 }
 
+type discoveryWithReadiness struct {
+	stubDiscovery
+	err error
+}
+
+func (d *discoveryWithReadiness) CheckReady() error { return d.err }
+
+func TestEndpointsAPIReadyFollowsDiscoveryAfterInitialSync(t *testing.T) {
+	disc := &discoveryWithReadiness{stubDiscovery: stubDiscovery{ready: make(chan struct{})}}
+	ready := EndpointsAPIReady(nil, disc, true)
+	require.False(t, ready())
+
+	close(disc.ready)
+	require.True(t, ready())
+	disc.err = errors.New("pool missing")
+	require.False(t, ready())
+	disc.err = nil
+	require.True(t, ready())
+}
+
 func TestEngine_AdminHandlers(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

@@ -232,6 +232,48 @@ func TestNewSnapshotSupersedesPendingRegistrations(t *testing.T) {
 	})
 }
 
+func TestMissingPoolKeepsSubscriptionUntilRecreated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pool := &api.Pool{Namespace: "sandbox", Name: "demo"}
+		d := &discovery{cfg: params{Namespace: pool.Namespace, PoolName: pool.Name}, ready: make(chan struct{})}
+		ds := datastore.NewDatastore(ctx, &datalayer.FakeEndpointFactory{})
+		stream := &snapshotStream{ctx: ctx, frames: make(chan *api.Snapshot)}
+		go func() { _, _ = d.consume(ctx, stream, fwkdl.NewDiscoveryNotifier(ds).(registrationNotifier)) }()
+		send := func(rev uint64, missing bool, endpoints ...*api.Endpoint) {
+			stream.frames <- &api.Snapshot{Pool: pool, Revision: rev, PoolMissing: missing, Endpoints: endpoints}
+			synctest.Wait()
+		}
+		send(1, true)
+		require.Error(t, d.CheckReady())
+		select {
+		case <-d.Ready():
+			t.Fatal("a missing pool completed initial sync")
+		default:
+		}
+		send(2, false)
+		require.NoError(t, d.CheckReady())
+		select {
+		case <-d.Ready():
+		default:
+			t.Fatal("an existing pool with no endpoints did not complete initial sync")
+		}
+		ep := &api.Endpoint{Id: "one", PodName: "one", Address: "192.0.2.1", Port: 8000}
+		send(3, false, ep)
+		require.Len(t, ds.PodList(datastore.AllPodsPredicate), 1)
+		send(4, true)
+		require.Error(t, d.CheckReady())
+		require.Empty(t, ds.PodList(datastore.AllPodsPredicate))
+		ep.Address = "192.0.2.2"
+		send(5, false, ep)
+		require.NoError(t, d.CheckReady())
+		eps := ds.PodList(datastore.AllPodsPredicate)
+		require.Len(t, eps, 1)
+		require.Equal(t, "192.0.2.2", eps[0].GetMetadata().Address)
+	})
+}
+
 func TestInvalidSnapshotPreservesPreviousEndpoints(t *testing.T) {
 	ds := datastore.NewDatastore(t.Context(), &datalayer.FakeEndpointFactory{})
 	notifier := fwkdl.NewDiscoveryNotifier(ds).(registrationNotifier)
@@ -244,6 +286,7 @@ func TestInvalidSnapshotPreservesPreviousEndpoints(t *testing.T) {
 	require.Empty(t, pending)
 	for _, s := range []*api.Snapshot{
 		{Pool: &api.Pool{Namespace: "other", Name: "demo"}},
+		{Pool: pool, PoolMissing: true, Endpoints: []*api.Endpoint{fresh}},
 		{Pool: pool, Endpoints: []*api.Endpoint{fresh, nil}},
 		{Pool: pool, Endpoints: []*api.Endpoint{fresh, fresh}},
 		{Pool: pool, Endpoints: []*api.Endpoint{{Id: fresh.Id, PodName: fresh.PodName, Address: fresh.Address, Port: fresh.Port, Rank: math.MaxInt + 1}}},
