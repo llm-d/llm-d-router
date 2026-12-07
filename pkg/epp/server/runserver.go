@@ -82,6 +82,7 @@ type ExtProcServerRunner struct {
 	MaxRequestBodySize               int
 	EnableGRPCStreamMetrics          bool
 	EmitEndpointScores               bool
+	TraceBaggageKeys                 []string
 	EnableToolCallingTelemetry       bool
 
 	// EvictChannelLookup, when set, enables the ext_proc server to terminate in-flight requests
@@ -138,6 +139,7 @@ func NewExtProcServerRunner(
 		MaxRequestBodySize:               opts.MaxRequestBodySize,
 		EnableGRPCStreamMetrics:          opts.EnableGRPCStreamMetrics,
 		EmitEndpointScores:               opts.EmitEndpointScores,
+		TraceBaggageKeys:                 opts.TraceBaggageKeys,
 		EnableToolCallingTelemetry:       opts.EnableToolCallingTelemetry,
 		keepaliveTime:                    grpcKeepaliveTime,
 		keepaliveTimeout:                 grpcKeepaliveTimeout,
@@ -229,12 +231,17 @@ const (
 func keepaliveServerOptions(pingAfter, ackTimeout time.Duration) []grpc.ServerOption {
 	return []grpc.ServerOption{
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: pingAfter, Timeout: ackTimeout}),
-		// The default policy drops clients that ping more often than every 5 minutes.
-		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-			MinTime:             grpcKeepaliveMinTime,
-			PermitWithoutStream: true,
-		}),
+		KeepaliveEnforcementPolicy(),
 	}
+}
+
+// KeepaliveEnforcementPolicy accepts the proxy's HTTP/2 keepalive pings, including on idle
+// connections. The default policy drops clients that ping more often than every 5 minutes.
+func KeepaliveEnforcementPolicy() grpc.ServerOption {
+	return grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime:             grpcKeepaliveMinTime,
+		PermitWithoutStream: true,
+	})
 }
 
 // AsRunnable returns a Runnable that can be used to start the ext-proc gRPC server.
@@ -311,6 +318,7 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		}
 		extProcServer := handlers.NewStreamingServer(r.Datastore, r.Director, r.ParserRegistry, poolCap)
 		extProcServer.SetEmitEndpointScores(r.EmitEndpointScores)
+		extProcServer.SetTraceBaggageKeys(r.TraceBaggageKeys)
 		extProcServer.SetToolCallingTelemetryEnabled(r.EnableToolCallingTelemetry)
 		extProcServer.SetMaxRequestBodySize(r.MaxRequestBodySize)
 		extProcServer.SetResponders(r.Responders)

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -986,25 +987,7 @@ func kvFetchHints(t testing.TB, source string) *vllmpb.KVHintsEnvelope {
 	}
 }
 
-func TestScanGenerateRequestKVHints(t *testing.T) {
-	plain := &vllmpb.GenerateRequest{Model: "m", Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"}}
-	req, err := ScanGenerateRequest(mustMarshal(t, plain))
-	require.NoError(t, err)
-	require.False(t, req.HasKVHints())
-
-	hinted := proto.Clone(plain).(*vllmpb.GenerateRequest)
-	hinted.KvHints = kvFetchHints(t, "203.0.113.7:7000")
-	req, err = ScanGenerateRequest(mustMarshal(t, hinted))
-	require.NoError(t, err)
-	require.True(t, req.HasKVHints())
-
-	// The scan only records the field; frames built from it keep kv_hints.
-	framed, err := req.Frame(LegOptions{})
-	require.NoError(t, err)
-	requireProtoEqual(t, hinted, decodeRequestFrame(t, framed))
-}
-
-func TestRewriteKVHints(t *testing.T) {
+func TestDropKVHints(t *testing.T) {
 	base := &vllmpb.GenerateRequest{
 		Model:    "m",
 		Prompt:   &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
@@ -1018,21 +1001,11 @@ func TestRewriteKVHints(t *testing.T) {
 	withHints, err := grpcframe.MarshalProto(client)
 	require.NoError(t, err)
 
-	eppHints := kvFetchHints(t, "10.0.0.9:5600")
-	envelope := mustMarshal(t, eppHints)
-	want := proto.Clone(base).(*vllmpb.GenerateRequest)
-	want.KvHints = eppHints
-
-	for _, frame := range [][]byte{withHints, withoutHints} {
-		framed, err := RewriteKVHints(frame, envelope)
-		require.NoError(t, err)
-		requireProtoEqual(t, want, decodeRequestFrame(t, framed))
-	}
-
-	// An empty envelope drops the client's hints.
-	framed, err := RewriteKVHints(withHints, nil)
+	framed, dropped, err := DropKVHints(withHints)
 	require.NoError(t, err)
+	require.True(t, dropped)
 	requireProtoEqual(t, base, decodeRequestFrame(t, framed))
+	require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _, _ = DropKVHints(withHints) }))
 
 	// The engine merges repeated kv_hints fields, so every one is dropped.
 	merged, err := grpcframe.FramePayload(concat(
@@ -1040,20 +1013,21 @@ func TestRewriteKVHints(t *testing.T) {
 		mustMarshal(t, &vllmpb.GenerateRequest{KvHints: kvFetchHints(t, "198.51.100.1:7000")}),
 	))
 	require.NoError(t, err)
-	framed, err = RewriteKVHints(merged, envelope)
+	framed, dropped, err = DropKVHints(merged)
 	require.NoError(t, err)
-	requireProtoEqual(t, want, decodeRequestFrame(t, framed))
+	require.True(t, dropped)
+	requireProtoEqual(t, base, decodeRequestFrame(t, framed))
 
-	// No hints and nothing to write: the same frame, no allocation.
-	same, err := RewriteKVHints(withoutHints, nil)
+	// No hints: the same frame, no allocation.
+	same, dropped, err := DropKVHints(withoutHints)
 	require.NoError(t, err)
+	require.False(t, dropped)
 	require.Same(t, &withoutHints[0], &same[0])
-	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = RewriteKVHints(withoutHints, nil) }))
-	require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _ = RewriteKVHints(withHints, envelope) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = DropKVHints(withoutHints) }))
 
-	_, err = RewriteKVHints([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'}, envelope)
+	_, _, err = DropKVHints([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
 	require.ErrorIs(t, err, ErrMalformed)
-	_, err = RewriteKVHints([]byte{0, 0}, nil)
+	_, _, err = DropKVHints([]byte{0, 0})
 	require.Error(t, err)
 }
 
@@ -1471,5 +1445,31 @@ func BenchmarkRewritePriority(b *testing.B) {
 		if _, err := RewritePriority(frame, -2); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestSliceEncoderSpanAndEncoderTokenIDs(t *testing.T) {
+	got, err := SliceEncoderSpan([]int{1, 10, 20, 30}, 1, 1, 2, true)
+	if err != nil || !slices.Equal(got, []int{1, 10, 20}) {
+		t.Fatalf("SliceEncoderSpan valid = %v, %v", got, err)
+	}
+	emptyAllowed, err := SliceEncoderSpan([]int{1, 10}, 1, 2, 0, true)
+	if err != nil || !slices.Equal(emptyAllowed, []int{1}) {
+		t.Fatalf("SliceEncoderSpan allowEmpty = %v, %v", emptyAllowed, err)
+	}
+	if _, err := SliceEncoderSpan([]uint32{1, 10}, 1, 1, 0, false); err == nil {
+		t.Fatal("expected error for zero-length span when allowEmpty=false")
+	}
+	if _, err := SliceEncoderSpan([]uint32{1, 10}, 1, 1, math.MaxUint64, true); err == nil {
+		t.Fatal("expected overflow-safe bounds error")
+	}
+
+	item := MediaItem{HasFeatures: true, Offset: 1, Length: 2}
+	u32, err := item.EncoderTokenIDs([]uint32{9, 100, 101, 102})
+	if err != nil || !slices.Equal(u32, []uint32{9, 100, 101}) {
+		t.Fatalf("EncoderTokenIDs = %v, %v", u32, err)
+	}
+	if _, err := item.EncoderTokenIDs(nil); err == nil {
+		t.Fatal("expected error on empty prompt")
 	}
 }

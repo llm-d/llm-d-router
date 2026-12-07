@@ -15,8 +15,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package weightedrandom implements a scheduling picker that selects endpoints randomly, where the
-// probability of an endpoint being selected is proportional to its score.
+// Package weightedrandom implements weighted random selection with optional zero-score exploration.
 //
 // For detailed behavioral intent and configuration, see the package README.
 package weightedrandom
@@ -26,7 +25,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"sort"
+	"sync"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -51,11 +52,18 @@ type weightedScoredEndpoint struct {
 	key float64
 }
 
-// weightedRandomParameters extends the shared picker parameters with the temperature control
-// specific to the weighted random picker.
+// weightedRandomParameters extends the shared picker parameters with weighted sampling controls.
 type weightedRandomParameters struct {
 	picker.PickerParameters
-	Temperature float64 `json:"temperature"`
+	Temperature       float64 `json:"temperature"`
+	ExplorationBudget float64 `json:"explorationBudget"`
+}
+
+func (p weightedRandomParameters) validate() error {
+	if p.ExplorationBudget < 0 || p.ExplorationBudget > 1 || math.IsNaN(p.ExplorationBudget) || math.IsInf(p.ExplorationBudget, 0) {
+		return fmt.Errorf("picker %q: explorationBudget must be finite and in [0,1], got %g", WeightedRandomPickerType, p.ExplorationBudget)
+	}
+	return nil
 }
 
 // compile-time type validation
@@ -77,7 +85,12 @@ func WeightedRandomPickerFactory(name string, rawParameters *json.Decoder, _ fwk
 		return nil, fmt.Errorf("picker '%s': temperature must be > 0, got %g", WeightedRandomPickerType, parameters.Temperature)
 	}
 
-	return NewWeightedRandomPicker(parameters.MaxNumOfEndpoints).WithName(name).WithTemperature(parameters.Temperature), nil
+	if err := parameters.validate(); err != nil {
+		return nil, err
+	}
+	p := NewWeightedRandomPicker(parameters.MaxNumOfEndpoints).WithName(name).WithTemperature(parameters.Temperature)
+	p.explorationBudget = parameters.ExplorationBudget
+	return p, nil
 }
 
 // NewWeightedRandomPicker initializes a new WeightedRandomPicker and returns its pointer.
@@ -111,7 +124,10 @@ type WeightedRandomPicker struct {
 	typedName         fwkplugin.TypedName
 	maxNumOfEndpoints int
 	temperature       float64
+	explorationBudget float64
 	randomPicker      *random.RandomPicker // fallback for zero weights
+	mu                sync.Mutex
+	rng               rand.Source
 }
 
 // WithName sets the name of the picker.
@@ -129,13 +145,27 @@ func (p *WeightedRandomPicker) WithTemperature(temperature float64) *WeightedRan
 	return p
 }
 
+// WithRand configures a dedicated random source for this picker and consumes two Uint64() values
+// from src to deterministically seed its fallback RandomPicker. Passing nil restores the shared
+// picker.PickerRand generator for both. Call WithRand during setup before concurrent Pick calls.
+func (p *WeightedRandomPicker) WithRand(src rand.Source) *WeightedRandomPicker {
+	if src == nil {
+		p.rng = nil
+		p.randomPicker.WithRand(nil)
+		return p
+	}
+	s1, s2 := src.Uint64(), src.Uint64()
+	p.randomPicker.WithRand(rand.NewPCG(s1, s2)) //#nosec G404 -- endpoint selection, not security-sensitive
+	p.rng = src
+	return p
+}
+
 // TypedName returns the type and name tuple of this plugin instance.
 func (p *WeightedRandomPicker) TypedName() fwkplugin.TypedName {
 	return p.typedName
 }
 
-// Pick selects the endpoint(s) randomly from the list of candidates, where the probability of the endpoint to get picked is derived
-// from its weighted score.
+// Pick selects a weighted positive-score sample with optional zero-score exploration.
 func (p *WeightedRandomPicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
 	logger := log.FromContext(ctx)
 	// Largest positive score. Normalizing by it keeps log weights <= 0 so they stay finite at
@@ -163,6 +193,12 @@ func (p *WeightedRandomPicker) Pick(ctx context.Context, scoredEndpoints []*fwks
 	// A-Res algorithm: keyᵢ = Uᵢ^(1/wᵢ), sorted on the order-preserving transform
 	// log(wᵢ) - log(-log(Uᵢ)). Uᵢ^(1/wᵢ) underflows to 0 when wᵢ is small, and tied keys would
 	// fall back to input order.
+	nextFloat64 := picker.PickerRand.Float64
+	if p.rng != nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		nextFloat64 = rand.New(p.rng).Float64 //#nosec G404 -- endpoint selection, not security-sensitive
+	}
 	weightedEndpoints := make([]weightedScoredEndpoint, 0, len(scoredEndpoints))
 
 	for _, scoredEndpoint := range scoredEndpoints {
@@ -174,7 +210,7 @@ func (p *WeightedRandomPicker) Pick(ctx context.Context, scoredEndpoints []*fwks
 		logWeight := math.Log(scoredEndpoint.Score/maxScore) / p.temperature
 
 		// Generate a random number U in (0,1)
-		u := picker.PickerRand.Float64()
+		u := nextFloat64()
 		if u == 0 {
 			u = 1e-10 // Avoid 0 to ensure a finite key
 		}
@@ -190,12 +226,41 @@ func (p *WeightedRandomPicker) Pick(ctx context.Context, scoredEndpoints []*fwks
 		return weightedEndpoints[i].key > weightedEndpoints[j].key
 	})
 
-	// Select top k endpoints
-	selectedCount := min(p.maxNumOfEndpoints, len(weightedEndpoints))
+	// Admit at most one zero-score endpoint per list, independently of list size.
+	var exploration *fwksched.ScoredEndpoint
+	if p.explorationBudget > 0 && nextFloat64() < p.explorationBudget {
+		zeroCount := 0
+		for _, endpoint := range scoredEndpoints {
+			if endpoint.Score == 0 {
+				zeroCount++
+			}
+		}
+		if zeroCount > 0 {
+			index := int(nextFloat64() * float64(zeroCount))
+			for _, endpoint := range scoredEndpoints {
+				if endpoint.Score != 0 {
+					continue
+				}
+				if index == 0 {
+					exploration = endpoint
+					break
+				}
+				index--
+			}
+		}
+	}
+	offset := 0
+	if exploration != nil {
+		offset = 1
+	}
+	selectedCount := min(p.maxNumOfEndpoints-offset, len(weightedEndpoints))
 
-	targetEndpoints := make([]fwksched.Endpoint, selectedCount)
+	targetEndpoints := make([]fwksched.Endpoint, selectedCount+offset)
+	if exploration != nil {
+		targetEndpoints[0] = exploration
+	}
 	for i := range selectedCount {
-		targetEndpoints[i] = weightedEndpoints[i].ScoredEndpoint
+		targetEndpoints[i+offset] = weightedEndpoints[i].ScoredEndpoint
 	}
 
 	return &fwksched.ProfileRunResult{TargetEndpoints: targetEndpoints}

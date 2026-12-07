@@ -223,22 +223,20 @@ func ReplaceVarintField(frame []byte, num protowire.Number, value uint64, omitZe
 	return grpcframe.FinishFrame(out)
 }
 
-// ReplaceBytesField is ReplaceVarintField for a string, bytes, or message
-// field. For a message field, value is the serialized message. An empty value
-// removes the field.
-func ReplaceBytesField[V string | []byte](frame []byte, num protowire.Number, value V) ([]byte, error) {
+// ReplaceBytesField is ReplaceVarintField for a string or bytes field. An
+// empty value removes the field.
+func ReplaceBytesField(frame []byte, num protowire.Number, value string) ([]byte, error) {
 	fieldLen := 0
-	if len(value) != 0 {
+	if value != "" {
 		fieldLen = protowire.SizeTag(num) + protowire.SizeBytes(len(value))
 	}
 	out, unchanged, err := startReplace(frame, num, fieldLen)
 	if err != nil || unchanged {
 		return out, err
 	}
-	if len(value) != 0 {
+	if value != "" {
 		out = protowire.AppendTag(out, num, protowire.BytesType)
-		out = AppendLen(out, len(value))
-		out = append(out, value...)
+		out = protowire.AppendString(out, value)
 	}
 	return grpcframe.FinishFrame(out)
 }
