@@ -102,8 +102,7 @@
     "external_wire_and_engine_contracts#native-engine-render-passthrough-and-stateful-responses-rejection": {
       "applies_to": [
         "pkg/coordinator/steps/**",
-        "pkg/epp/framework/plugins/requesthandling/**",
-        "pkg/epp/framework/plugins/requestcontrol/dataproducer/**"
+        "pkg/epp/framework/plugins/requesthandling/**"
       ],
       "consequence": "Router-side prompt or response-envelope translation drifts from backend templates, ignoring background/file_id or delegating external hydration violates the stateless router boundary, and rejecting store: true breaks stateless clients.",
       "observed_prs": 25,
@@ -176,7 +175,7 @@
     "unencoded_runtime_hazards#unjoined-timed-out-dataproducer-goroutines-and-buffer-lifetimes": {
       "applies_to": [
         "pkg/epp/requestcontrol/**",
-        "pkg/epp/framework/plugins/requestcontrol/dataproducer/**"
+        "pkg/epp/framework/plugins/requesthandling/dataproducer/**"
       ],
       "consequence": "Mutating shared *InferenceRequestBody fields or shallow-copied TokenizedRequest slices after DataProducer timeout causes data races with unjoined producer goroutines.",
       "observed_prs": 46,
@@ -519,7 +518,7 @@
         "pkg/epp/flowcontrol/**",
         "pkg/epp/scheduling/**",
         "pkg/epp/framework/plugins/scheduling/**",
-        "pkg/epp/framework/plugins/requestcontrol/admitter/**"
+        "pkg/epp/framework/plugins/requesthandling/admitter/**"
       ],
       "consequence": "Capacity ceilings in Scorer plugins are overridden by other weighted scorers, Filter shedding turns admitted requests into HTTP 503, and dispatch-gate holdback ties up queued capacity until TTL expiry.",
       "observed_prs": 40,
@@ -553,7 +552,7 @@
       "applies_to": [
         "pkg/epp/datastore/**",
         "pkg/epp/scheduling/**",
-        "pkg/epp/framework/plugins/requestcontrol/responder/**"
+        "pkg/epp/framework/plugins/requesthandling/responder/**"
       ],
       "consequence": "Mixing heterogeneous base models or roles in one InferencePool breaks capacity accounting, KV-cache compatibility, and scheduling assumptions.",
       "observed_prs": 7,

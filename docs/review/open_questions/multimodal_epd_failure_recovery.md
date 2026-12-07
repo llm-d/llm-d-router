@@ -14,7 +14,7 @@ How multimodal E/P/D pipelines in Coordinator recover from KV load failures (`kv
 
 # Context
 
-Disaggregated multimodal pipelines withhold raw pixel payloads from decode workers (and sometimes prefill workers) on the happy path. When a KV transfer, EC transfer, or processor-cache lookup fails, any downstream stage that attempts local recomputation lacks the media inputs or `mm_processor_kwargs`/`media_io_kwargs` needed to match render's hashes and placeholder lengths, and M-RoPE models still require per-item grid metadata on decode even when KV transfer succeeds (`vllm#64997`).[^pr-3992-rev-5814392451]
+Disaggregated multimodal pipelines withhold raw pixel payloads from decode workers (and sometimes prefill workers) on the happy path. When a KV transfer, EC transfer, or processor-cache lookup fails, any downstream stage that attempts local recomputation lacks the media inputs or `mm_processor_kwargs`/`media_io_kwargs` needed to match render's hashes and placeholder lengths, and M-RoPE models require per-item grid metadata on decode even when KV transfer succeeds (`vllm#64997`).[^pr-3992-rev-5814392451]
 
 # Positions
 

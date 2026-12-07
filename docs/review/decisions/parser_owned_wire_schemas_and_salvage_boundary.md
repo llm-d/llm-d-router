@@ -10,7 +10,7 @@ sources:
 
 # Context
 
-Recovering SGLang token usage (`meta_info`) from dropped oversized SSE lines in `pkg/epp/handlers/usage_salvage.go` initially moved SGLang wire structs (`SGLangMetaInfo`, `SGLangMetaInfoKey`) into `pkg/epp/framework/common/request/` to share decoding between the parser and the handler.[^pr-4680-r4732719887]
+Recovering SGLang token usage (`meta_info`) from dropped oversized SSE lines in `pkg/epp/handlers/usage_salvage.go` raised whether SGLang wire structs (`SGLangMetaInfo`, `SGLangMetaInfoKey`) belong in `pkg/epp/framework/common/request/` or stay private to parser packages.[^pr-4680-r4732719887]
 
 Related rule: [SSE chunk boundaries, usage folding, and ResponseWriter Unwrap](../rules/unencoded_runtime_hazards.md#sse-chunk-boundaries-usage-folding-and-responsewriter-unwrap).
 

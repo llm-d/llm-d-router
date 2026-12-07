@@ -22,7 +22,7 @@ Related rule: [External conversation history vs bounded routing state](../rules/
 
 # Outcome
 
-Position B. Shared factual state lives in `SessionStateRegistry` (merged across #3956, #3957, and #3958, exposed via `RequestHeader` `SessionState` dynamic attributes and a read-only `SessionReader`), covering bound endpoint, committed and in-flight tokens, `TurnsTaken`, `InFlightRequests`, `LastResponseAt`, and per-endpoint capacity and bound sessions.[^issue-3796-ic-6782334362][^issue-3796-ic-7006579270] Policy state stays private to each plugin: PR #3962 was closed because LAS decayed service is policy state, and `thunder-agent` retains its paused-session set and Pick-to-PreRequest reservations.
+Position B. Shared factual state belongs in `SessionStateRegistry`: `#3956`, `#3957`, and `#3958` publish request-level session counters (`TurnsTaken`, `InFlightRequests`, `LastResponseAt`, and token totals) via `RequestHeader` dynamic `SessionState` attributes (`ReadSessionState`), while follow-up work under `#3796` covers bound endpoint, committed and in-flight tokens, per-endpoint capacity and bound sessions, and a read-only `SessionReader`.[^issue-3796-ic-6782334362][^issue-3796-ic-7006579270] Policy state stays private to each plugin: PR #3962 was closed because LAS decayed service is policy state, and `thunder-agent` retains its paused-session set and Pick-to-PreRequest reservations.
 
 [^issue-3796-ic-6782334362]: [#3796](https://github.com/llm-d/llm-d-router/issues/3796#issuecomment-6782334362) (human:zetxqx)
 [^issue-3796-ic-7006579270]: [#3796](https://github.com/llm-d/llm-d-router/issues/3796#issuecomment-7006579270) (human:helloravi)

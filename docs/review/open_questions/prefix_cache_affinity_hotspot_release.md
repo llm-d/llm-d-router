@@ -18,12 +18,12 @@ Whether `prefix-cache-affinity-filter` graduates `ttftEstimate: full` as the set
 
 # Context
 
-Surfaced in conflict audit `UNR-09`. Queue-term TTFT hotspot release with slot-bound and KV-bound guards (#3421, #3422), full uncached prefill pricing (#3514), and flipping `DefaultConfig.TTFTEstimate` to `full` with `backlog` retained as an opt-out (#4971) have merged on `main`.[^issue-3422-ic-6545951468][^pr-4971-rev-6201674577] Formal graduation to `decisions/` remains open in #4042 pending 8xH200 benchmark validation and code-owner review, alongside two unresolved cascade-mitigation questions: whether bounded `load_override` spillover (`#4275`, `maxSpillEndpoints`) is still needed when Flow Control is off, and omitting `sticky` from priced `load_override` once per-profile `injectSaturationFilter: false` decouples the post-affinity `utilization-detector` filter.[^pr-4971-rev-6201674577][^issue-4042-ic-7486000402]
+Surfaced in conflict audit `UNR-09`. Queue-term TTFT hotspot release with slot-bound and KV-bound guards (#3421, #3422), full uncached prefill pricing (#3514), and flipping `DefaultConfig.TTFTEstimate` to `full` with `backlog` retained as an opt-out (#4971) have merged on `main`.[^issue-3422-ic-6545951468][^pr-4971-rev-6201674577] Formal graduation to `decisions/` remains open in #4042 pending 8xH200 benchmark validation and code-owner review, alongside two unresolved cascade-mitigation questions: whether bounded `load_override` spillover (`#4275`, `maxSpillEndpoints`) is needed when Flow Control is off, and omitting `sticky` from priced `load_override` once per-profile `injectSaturationFilter: false` decouples the post-affinity `utilization-detector` filter.[^pr-4971-rev-6201674577][^issue-4042-ic-7486000402]
 
 # Positions
 
 - **Position A**: Rely on `ttftEstimate: full` (with `backlog` opt-out) and Flow Control without adding bounded spillover complexity if 8xH200 runs confirm cascades stay bounded, tracking sticky exclusion separately once `injectSaturationFilter: false` lands.[^pr-3278-ic-6229715180][^pr-4971-rev-6201674577][^issue-4042-ic-7486000402]
-- **Position B**: Keep queue-wait and active prefill pricing plus bounded `load_override` spillover (`#4275`, `maxSpillEndpoints`) if legitimate hotspot bursts still scatter across cold pods when Flow Control is disabled.[^pr-3421-ic-6233960957][^issue-4042-ic-7486000402]
+- **Position B**: Keep queue-wait and active prefill pricing plus bounded `load_override` spillover (`#4275`, `maxSpillEndpoints`) if legitimate hotspot bursts scatter across cold pods when Flow Control is disabled.[^pr-3421-ic-6233960957][^issue-4042-ic-7486000402]
 
 # Resolution criteria
 
