@@ -1190,7 +1190,7 @@ func TestHandleInference_NullBodyRecordsRequestSize(t *testing.T) {
 }
 
 // erroringReader returns some bytes and then fails, so a test can drive the
-// io.ReadAll error branch without racing on connection resets.
+// body read error branch without racing on connection resets.
 type erroringReader struct {
 	prefix []byte
 	pos    int
@@ -1697,7 +1697,7 @@ func TestReadRequestBody(t *testing.T) {
 		wantErr       error
 	}{
 		{
-			name:          "known length within initial cap",
+			name:          "known_length_within_initial_cap",
 			reader:        func() io.Reader { return bytes.NewReader(body64K) },
 			contentLength: int64(len(body64K)),
 			maxBytes:      4 * config.BytesPerMB,
@@ -1705,7 +1705,7 @@ func TestReadRequestBody(t *testing.T) {
 			wantCap:       len(body64K) + 1,
 		},
 		{
-			name:          "known length exact 1 MB boundary",
+			name:          "known_length_exact_1mb_boundary",
 			reader:        func() io.Reader { return bytes.NewReader(body1M) },
 			contentLength: int64(len(body1M)),
 			maxBytes:      4 * config.BytesPerMB,
@@ -1713,7 +1713,7 @@ func TestReadRequestBody(t *testing.T) {
 			wantCap:       len(body1M) + 1,
 		},
 		{
-			name:          "known length across small read chunks",
+			name:          "known_length_across_small_read_chunks",
 			reader:        func() io.Reader { return &chunkedReader{data: body64K, chunkSize: 137} },
 			contentLength: int64(len(body64K)),
 			maxBytes:      4 * config.BytesPerMB,
@@ -1721,7 +1721,7 @@ func TestReadRequestBody(t *testing.T) {
 			wantCap:       len(body64K) + 1,
 		},
 		{
-			name:          "known length larger than initial cap grows to exact size",
+			name:          "known_length_larger_than_initial_cap_grows_to_exact_size",
 			reader:        func() io.Reader { return bytes.NewReader(bodyOver1M) },
 			contentLength: int64(len(bodyOver1M)),
 			maxBytes:      4 * config.BytesPerMB,
@@ -1729,7 +1729,7 @@ func TestReadRequestBody(t *testing.T) {
 			wantCap:       len(bodyOver1M) + 1,
 		},
 		{
-			name:          "known length at exact max limit",
+			name:          "known_length_at_exact_max_limit",
 			reader:        func() io.Reader { return bytes.NewReader(body64K) },
 			contentLength: int64(len(body64K)),
 			maxBytes:      int64(len(body64K)),
@@ -1737,63 +1737,63 @@ func TestReadRequestBody(t *testing.T) {
 			wantCap:       len(body64K) + 1,
 		},
 		{
-			name:          "unknown length within limit",
+			name:          "unknown_length_within_limit",
 			reader:        func() io.Reader { return bytes.NewReader(body64K) },
 			contentLength: -1,
 			maxBytes:      4 * config.BytesPerMB,
 			want:          body64K,
 		},
 		{
-			name:          "unknown length over limit stops at limit plus one",
+			name:          "unknown_length_over_limit_stops_at_limit_plus_one",
 			reader:        func() io.Reader { return bytes.NewReader(bytes.Repeat([]byte("x"), 200)) },
 			contentLength: -1,
 			maxBytes:      100,
 			want:          bytes.Repeat([]byte("x"), 101),
 		},
 		{
-			name:          "zero length empty body",
+			name:          "zero_length_empty_body",
 			reader:        func() io.Reader { return bytes.NewReader(nil) },
 			contentLength: 0,
 			maxBytes:      100,
 			want:          []byte{},
 		},
 		{
-			name:          "zero length with non-empty body still reads body",
+			name:          "zero_length_with_non_empty_body_still_reads_body",
 			reader:        func() io.Reader { return strings.NewReader(`{"model":"m"}`) },
 			contentLength: 0,
 			maxBytes:      100,
 			want:          []byte(`{"model":"m"}`),
 		},
 		{
-			name:          "declared length over max limit reads limit plus one",
+			name:          "declared_length_over_max_limit_reads_limit_plus_one",
 			reader:        func() io.Reader { return bytes.NewReader(bytes.Repeat([]byte("x"), 200)) },
 			contentLength: 200,
 			maxBytes:      100,
 			want:          bytes.Repeat([]byte("x"), 101),
 		},
 		{
-			name:          "body longer than declared length within limit",
+			name:          "body_longer_than_declared_length_within_limit",
 			reader:        func() io.Reader { return bytes.NewReader(bytes.Repeat([]byte("d"), 256)) },
 			contentLength: 10,
 			maxBytes:      1024,
 			want:          bytes.Repeat([]byte("d"), 256),
 		},
 		{
-			name:          "body longer than declared length over limit stops at limit plus one",
+			name:          "body_longer_than_declared_length_over_limit_stops_at_limit_plus_one",
 			reader:        func() io.Reader { return bytes.NewReader(bytes.Repeat([]byte("d"), 200)) },
 			contentLength: 10,
 			maxBytes:      100,
 			want:          bytes.Repeat([]byte("d"), 101),
 		},
 		{
-			name:          "body shorter than declared length before EOF",
+			name:          "body_shorter_than_declared_length_before_eof",
 			reader:        func() io.Reader { return bytes.NewReader([]byte("short")) },
 			contentLength: 100,
 			maxBytes:      1024,
 			want:          []byte("short"),
 		},
 		{
-			name:          "partial read error returns bytes read before error",
+			name:          "partial_read_error_returns_bytes_read_before_error",
 			reader:        func() io.Reader { return &erroringReader{prefix: []byte(`{"mod`)} },
 			contentLength: 100,
 			maxBytes:      1024,

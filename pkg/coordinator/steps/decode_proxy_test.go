@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -765,18 +766,27 @@ func TestNewDecodeProxy_BufferPoolAvoids32KBAllocPerRequest(t *testing.T) {
 			Request:    req,
 		}, nil
 	})
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://example.invalid/v1/chat/completions", nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.invalid/v1/chat/completions", nil)
 	require.NoError(t, err)
 
-	res := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		w := &discardResponseWriter{header: make(http.Header)}
-		for b.Loop() {
-			clear(w.header)
-			proxy, _ := newDecodeProxy(logr.Discard(), transport, nil)
-			proxy.ServeHTTP(w, req)
-		}
-	})
-	require.Less(t, res.AllocedBytesPerOp(), int64(decodeProxyBufferSize),
+	w := &discardResponseWriter{header: make(http.Header)}
+	runOnce := func() {
+		clear(w.header)
+		proxy, _ := newDecodeProxy(logr.Discard(), transport, nil)
+		proxy.ServeHTTP(w, req)
+	}
+	// Warm the pool before measuring.
+	runOnce()
+
+	const iterations = 100
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range iterations {
+		runOnce()
+	}
+	runtime.ReadMemStats(&after)
+
+	allocBytesPerOp := (after.TotalAlloc - before.TotalAlloc) / iterations
+	require.Less(t, allocBytesPerOp, uint64(decodeProxyBufferSize),
 		"pooled ReverseProxy must not allocate a 32 KB copy buffer per request")
 }
