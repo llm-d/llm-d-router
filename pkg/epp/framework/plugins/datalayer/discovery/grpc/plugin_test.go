@@ -49,6 +49,15 @@ func TestRemoteDiscoveryRequiresTrustedCA(t *testing.T) {
 	}
 }
 
+func TestOptInPlaintextService(t *testing.T) {
+	const cfg = `{"address":"discovery.demo.svc:19090","namespace":"demo","poolName":"pool","allowPlaintext":true%s}`
+	p, err := Factory("test", json.NewDecoder(strings.NewReader(fmt.Sprintf(cfg, ""))), nil)
+	require.NoError(t, err)
+	require.Equal(t, "insecure", p.(*discovery).creds.Info().SecurityProtocol)
+	_, err = Factory("test", json.NewDecoder(strings.NewReader(fmt.Sprintf(cfg, `,"caCertPath":"ca.pem"`))), nil)
+	require.ErrorContains(t, err, "mutually exclusive")
+}
+
 func TestWatchEndpointsAppliesSnapshots(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

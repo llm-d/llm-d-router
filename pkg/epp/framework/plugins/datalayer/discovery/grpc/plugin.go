@@ -49,10 +49,11 @@ type registrationNotifier interface {
 }
 
 type params struct {
-	Address    string `json:"address"`
-	CACertPath string `json:"caCertPath"`
-	Namespace  string `json:"namespace"`
-	PoolName   string `json:"poolName"`
+	Address        string `json:"address"`
+	CACertPath     string `json:"caCertPath"`
+	AllowPlaintext bool   `json:"allowPlaintext"`
+	Namespace      string `json:"namespace"`
+	PoolName       string `json:"poolName"`
 }
 
 type discovery struct {
@@ -84,12 +85,15 @@ func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplug
 	}
 	creds := insecure.NewCredentials()
 	if cfg.CACertPath != "" {
+		if cfg.AllowPlaintext {
+			return nil, errors.New("allowPlaintext and caCertPath are mutually exclusive")
+		}
 		creds, err = credentials.NewClientTLSFromFile(cfg.CACertPath, "")
 		if err != nil {
 			return nil, fmt.Errorf("load discovery CA: %w", err)
 		}
-	} else if !net.ParseIP(host).IsLoopback() {
-		return nil, fmt.Errorf("%s requires caCertPath for non-loopback addresses", PluginType)
+	} else if !cfg.AllowPlaintext && !net.ParseIP(host).IsLoopback() {
+		return nil, fmt.Errorf("%s requires caCertPath or explicit allowPlaintext for non-loopback addresses", PluginType)
 	}
 	if name == "" {
 		name = PluginType

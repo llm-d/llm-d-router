@@ -249,8 +249,9 @@ The `grpc-discovery` plugin subscribes to an external server implementing
 `WatchEndpoints` in [the discovery API](../apix/discovery/v1alpha1/discovery.proto).
 For a Kubernetes Service, set `address` to its DNS name and port and mount the
 server's PEM CA bundle at `caCertPath`. The client verifies the certificate
-against the host in `address`. Plaintext is available only for a literal loopback
-IP with `caCertPath` omitted. Add this configuration and start the EPP with
+against the host in `address`. For a plaintext Service, omit `caCertPath` and set
+`allowPlaintext: true`. Literal loopback IPs also allow plaintext by default.
+Start the EPP with
 `--allow-experimental-plugins`:
 
 ```yaml
