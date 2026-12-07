@@ -622,6 +622,54 @@ func TestMooncakePrefillDPRankGlobalResolvesRegistryKey(t *testing.T) {
 	}
 }
 
+// With MooncakeDPRankHeaderMode "global" the prefill header carries the
+// resolved engine's dp rank from the engine_id _dpN suffix: the Rust
+// engine-core client validates the header against the connected engines'
+// global ranks, which a raw registry key does not name on pods with a
+// non-zero start rank.
+func TestMooncakePrefillDPRankGlobalModeHeader(t *testing.T) {
+	tests := []struct {
+		name            string
+		eppRank         string
+		wantPrefillRank string
+		wantEngineID    string
+	}{
+		{
+			name:            "epp_rank_six_sends_suffix_rank",
+			eppRank:         "6",
+			wantPrefillRank: "6",
+			wantEngineID:    "engine-abc_dp6",
+		},
+		{
+			name:            "auto_picked_engine_sends_its_suffix_rank",
+			eppRank:         "",
+			wantPrefillRank: "6",
+			wantEngineID:    "engine-abc_dp6",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bootstrap := startMooncakeBootstrapStub(t, `{"0": {"engine_id": "engine-abc_dp6"}, "1": {"engine_id": "engine-abc_dp7"}}`)
+			path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, bootstrap.port)
+			path.srv.config.MooncakeDPRankHeaderMode = dpRankHeaderModeGlobal
+
+			headers := map[string]string{
+				routing.PrefillEndpointHeader: path.prefillHostPort,
+			}
+			if tc.eppRank != "" {
+				headers[routing.PrefillDataParallelRankHeader] = tc.eppRank
+			}
+			resp := sendChatCompletionsRequest(t, path.baseAddr, headers)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			waitForCompletionCount(t, path.prefill, 1)
+
+			require.Equal(t, tc.wantPrefillRank, path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
+			require.Equal(t, tc.wantEngineID, decodeRemoteEngineID(t, path.decode, 0))
+		})
+	}
+}
+
 func TestMooncakePrefillDPRankRefreshCoalescesAndAppliesCooldown(t *testing.T) {
 	const (
 		rank0Body  = `{"0": {"engine_id": "engine-dp0"}}`
