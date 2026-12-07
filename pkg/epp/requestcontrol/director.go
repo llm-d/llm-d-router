@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"slices"
@@ -1199,6 +1200,16 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 				response.Headers = map[string]string{}
 			}
 			response.Headers[grpcframe.HeaderStatus] = reqCtx.ResponseGRPCStatus
+		}
+		// See fwkrh.Response.Headers. The copy leaves the request's headers
+		// with the status the client received.
+		if status := reqCtx.ResponseStreamErrorStatus; status != 0 {
+			headers := maps.Clone(response.Headers)
+			if headers == nil {
+				headers = map[string]string{}
+			}
+			headers[reqcommon.PseudoHeaderStatus] = strconv.Itoa(status)
+			response.Headers = headers
 		}
 		// Run the final chunk synchronously so DynamicMetadata is available for the response.
 		d.runResponseBodyPlugins(ctx, plugins, response, reqCtx.TargetPod)

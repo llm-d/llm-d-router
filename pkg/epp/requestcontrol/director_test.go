@@ -3223,6 +3223,61 @@ func TestDirector_HandleResponseBody_PublishesGRPCStatus(t *testing.T) {
 		"every body-phase response carries the endpoint Envoy reports it served")
 }
 
+// statusSnapshot records the :status value each ResponseBody call saw.
+type statusSnapshot struct {
+	mu       sync.Mutex
+	statuses []string
+}
+
+func (p *statusSnapshot) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "status-snapshot", Name: "snapshot"}
+}
+
+func (p *statusSnapshot) ResponseBody(_ context.Context, _ *fwksched.InferenceRequest,
+	response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.statuses = append(p.statuses, response.Headers[reqcommon.PseudoHeaderStatus])
+}
+
+// An event stream that failed after its 200 headers reports the error event's
+// status as :status on the end-of-stream response, and leaves the request's
+// own headers with the status the client received.
+func TestDirector_HandleResponseBody_PublishesStreamErrorStatus(t *testing.T) {
+	snapshot := &statusSnapshot{}
+
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+	ds := datastore.NewDatastore(t.Context(), nil)
+	director := NewDirectorWithConfig(ds, &mockScheduler{}, nil, NewDatastoreEndpointCandidates(ds),
+		NewConfig().WithResponseStreamingPlugins(snapshot), "")
+
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{ID: "stream-error-req", Headers: map[string]string{}},
+		Response: &handlers.Response{Headers: map[string]string{
+			reqcommon.PseudoHeaderStatus: "200",
+			reqcommon.HeaderContentType:  reqcommon.MediaTypeEventStream,
+		}},
+		TargetPod: &fwkdl.EndpointMetadata{
+			ID: types.NamespacedName{Namespace: "namespace1", Name: "test-pod-name"},
+		},
+	}
+
+	director.HandleResponseBody(ctx, reqCtx, false)
+	require.Eventually(t, func() bool {
+		snapshot.mu.Lock()
+		defer snapshot.mu.Unlock()
+		return len(snapshot.statuses) >= 1
+	}, time.Second, 10*time.Millisecond, "the intermediate chunk should have been processed")
+
+	reqCtx.ResponseStreamErrorStatus = 500
+	director.HandleResponseBody(ctx, reqCtx, true)
+
+	snapshot.mu.Lock()
+	defer snapshot.mu.Unlock()
+	require.Equal(t, []string{"200", "500"}, snapshot.statuses)
+	require.Equal(t, "200", reqCtx.Response.Headers[reqcommon.PseudoHeaderStatus])
+}
+
 func TestDirector_HandleResponseBody_ChunkOrdering(t *testing.T) {
 	// orderTrackingPlugin records the RequestId of each chunk it processes.
 	// Since we set a unique RequestId per chunk, the recorded order lets us
