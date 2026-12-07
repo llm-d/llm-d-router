@@ -134,6 +134,18 @@ func subCanonicalStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
 // parent resolves to no position on the canonical hash chain.
 const reasonUnresolvedSubCanonicalParent = "unresolved_sub_canonical_parent"
 
+// reasonUnresolvedMisalignedParent labels a skipped store whose engine blocks
+// are larger than the canonical block and not a multiple of it, and whose
+// parent ends inside a canonical block or was itself skipped.
+const reasonUnresolvedMisalignedParent = "unresolved_misaligned_parent"
+
+// misalignedStore reports whether ev's engine blocks are larger than the
+// canonical block and not a multiple of it.
+func misalignedStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
+	size := engineBlockSize(ev)
+	return size > canonicalBlockSize && size%canonicalBlockSize != 0
+}
+
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
 // has a position on the canonical hash chain.
@@ -1184,14 +1196,24 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Engine blocks smaller than the canonical block that end mid
 					// canonical block yield no request key, so their hashes stay
 					// unmapped and a child naming one as parent cannot resolve it.
-					if subCanonicalStore(ev, p.tokenProcessor.BlockSize()) {
+					// A larger engine block that ends mid canonical block names no
+					// request key either: its child would be hashed from the wrong
+					// offset.
+					reason := ""
+					switch {
+					case subCanonicalStore(ev, p.tokenProcessor.BlockSize()):
+						reason = reasonUnresolvedSubCanonicalParent
+					case misalignedStore(ev, p.tokenProcessor.BlockSize()):
+						reason = reasonUnresolvedMisalignedParent
+					}
+					if reason != "" {
 						metrics.KVEventStoresSkipped.WithLabelValues(
-							cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+							cacheKindLabel(specKind), reason).Inc()
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 							"podIdentifier", podIdentifier,
 							"groupIdx", ev.GroupIdx,
 							"cacheKind", specKind,
-							"reason", reasonUnresolvedSubCanonicalParent,
+							"reason", reason,
 							"parentHash", ev.ParentHash,
 							"parentEngineKey", parentEngineKey,
 							"numTokens", len(ev.Tokens),

@@ -241,11 +241,11 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 	// chained on a block that ends inside a canonical block would be hashed from
 	// that block's offset. Mark the others for GetRequestKey; the request key they
 	// map to stays in the slice so eviction still reaches it.
+	var sizes EngineGeometry
+	if len(geometry) > 0 {
+		sizes = geometry[0]
+	}
 	if len(engineKeys) > len(requestKeys) {
-		var sizes EngineGeometry
-		if len(geometry) > 0 {
-			sizes = geometry[0]
-		}
 		for i, key := range engineKeys {
 			if !endsCanonicalBlock(i, len(engineKeys), len(requestKeys), sizes) {
 				mappings[key] = append(mappings[key], EmptyBlockHash)
@@ -257,6 +257,14 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 				// canonical block its last token ends.
 				ri := min((i+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, len(requestKeys)-1)
 				mappings[key] = []BlockHash{requestKeys[ri]}
+			}
+		}
+	} else if sizes.misaligned() {
+		// An engine block larger than the canonical block also ends inside one
+		// when the sizes do not divide, and gets the same mark.
+		for i, key := range engineKeys {
+			if !sizes.boundary(i) {
+				mappings[key] = append(mappings[key], EmptyBlockHash)
 			}
 		}
 	}
@@ -275,6 +283,13 @@ func trimInteriorMark(rks []BlockHash) []BlockHash {
 // valid reports whether the sizes place a canonical block boundary.
 func (g EngineGeometry) valid() bool {
 	return g.BlockSize > 0 && g.BlockSize < g.CanonicalBlockSize
+}
+
+// misaligned reports whether the engine blocks are larger than the canonical
+// block and not a multiple of it, so that some of them end inside a canonical
+// block.
+func (g EngineGeometry) misaligned() bool {
+	return g.CanonicalBlockSize > 0 && g.BlockSize > g.CanonicalBlockSize && g.BlockSize%g.CanonicalBlockSize != 0
 }
 
 // boundary reports whether engine block i ends where a canonical block ends.

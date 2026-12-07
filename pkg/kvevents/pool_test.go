@@ -3844,3 +3844,94 @@ func TestCanonicalWritePath_StraddlingTailNamesTheCanonicalBlock(t *testing.T) {
 		assert.Equal(t, expected[8], rk)
 	})
 }
+
+// misalignedChain stores blocks engine blocks of 528 tokens for pod, one event
+// per run of perEvent blocks, each event naming the block before it as parent.
+func misalignedChain(ctx context.Context, pool *Pool, pod string, tokens []uint32, blocks, perEvent int) {
+	const engineBlock = 528
+	groupIdx := 0
+	for from := 0; from < blocks; from += perEvent {
+		hashes := make([]uint64, 0, perEvent)
+		for i := from; i < from+perEvent; i++ {
+			hashes = append(hashes, uint64(i+1)) //#nosec G115 -- test data, i is small
+		}
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes:     hashes,
+			ParentHash:      uint64(from), //#nosec G115 -- test data, from is small
+			Tokens:          tokens[from*engineBlock : (from+perEvent)*engineBlock],
+			BlockSize:       engineBlock,
+			GroupIdx:        &groupIdx,
+			KVCacheSpecKind: KVCacheSpecKindFullAttention,
+		}}}, pod, "test-model")
+	}
+}
+
+// An engine block of 528 tokens is not a multiple of a 64-token canonical
+// block, so only every fourth one ends on a canonical boundary. A store chained
+// on one of the others cannot be placed on the request hash chain: it is
+// skipped and counted, and no request key is derived from the wrong offset.
+func TestProcessEventBatch_MisalignedEngineBlocks(t *testing.T) {
+	const engineBlock, blocks = 528, 4
+	tokens := makeTokens(engineBlock * (blocks + 1))
+
+	holds := func(t *testing.T, ctx context.Context, idx kvblock.Index, keys []kvblock.BlockHash, pod string) int {
+		t.Helper()
+		n := 0
+		for _, key := range keys {
+			hits, err := idx.Lookup(ctx, []kvblock.BlockHash{key}, nil)
+			require.NoError(t, err)
+			if slices.ContainsFunc(hits[key], func(e kvblock.PodEntry) bool { return e.PodIdentifier == pod }) {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("one block per event", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, tp := newTestPool(t, 64)
+		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
+			cacheKindLabel(KVCacheSpecKindFullAttention), "unresolved_misaligned_parent")
+		before := counterValue(t, skipped)
+
+		misalignedChain(ctx, pool, "pod-a", tokens, blocks, 1)
+
+		chain, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens[:engineBlock*blocks], "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, chain, 33)
+		assert.Equal(t, 8, holds(t, ctx, idx, chain, "pod-a"), "the first block is indexed up to token 512")
+		assert.Equal(t, float64(blocks-1), counterValue(t, skipped)-before,
+			"the stores chained on a block that ends inside a canonical block are skipped")
+
+		// The keys a child hashed from token 512 instead of 528 would get.
+		offChain, err := tp.TokensToKVBlockKeys(chain[7], tokens[engineBlock:2*engineBlock], "test-model", nil)
+		require.NoError(t, err)
+		assert.Zero(t, holds(t, ctx, idx, offChain, "pod-a"), "no request key is hashed from the wrong offset")
+		for hash := uint64(1); hash <= blocks; hash++ {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", hash))
+			assert.Error(t, err, "engine block %d names no parent position", hash)
+		}
+	})
+
+	t.Run("a store that ends on a canonical boundary keeps its child", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, tp := newTestPool(t, 64)
+
+		// Blocks 1 to 4 in one event end at token 2112, a multiple of 64.
+		misalignedChain(ctx, pool, "pod-a", tokens, blocks, blocks)
+		groupIdx := 0
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes:     []uint64{blocks + 1},
+			ParentHash:      blocks,
+			Tokens:          tokens[engineBlock*blocks:],
+			BlockSize:       engineBlock,
+			GroupIdx:        &groupIdx,
+			KVCacheSpecKind: KVCacheSpecKindFullAttention,
+		}}}, "pod-a", "test-model")
+
+		chain, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, chain, 41)
+		assert.Equal(t, 41, holds(t, ctx, idx, chain, "pod-a"))
+	})
+}

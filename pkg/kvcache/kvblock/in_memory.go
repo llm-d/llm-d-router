@@ -518,6 +518,8 @@ func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, g
 				ri := min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
 				rks = requestKeys[ri : ri+1]
 			}
+		} else if sizes.misaligned() && !sizes.boundary(pe) {
+			rks = append(slices.Clone(rks), EmptyBlockHash)
 		}
 		m.engineToRequestKeys.Add(engineKeys[pe], rks)
 		prev = next
