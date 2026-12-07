@@ -121,7 +121,7 @@ func requestedSequenceSlots(body *fwkrequest.InferenceRequestBody, result *fwksc
 		}
 	}
 	payload, ok := body.Payload.AsMap()
-	if !ok || prompts == 0 {
+	if !ok || prompts == 0 || payload["best_of"] != nil {
 		return 0
 	}
 	choices := 1

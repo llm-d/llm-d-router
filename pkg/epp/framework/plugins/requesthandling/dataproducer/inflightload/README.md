@@ -35,8 +35,8 @@ worker. The count is the number of prompts times the requested number of
 choices (`n`, default 1). The producer books this demand at `PreRequest` and
 holds it until the response ends or request state is evicted. The booking
 covers requests waiting in the worker's queue and holds the full fanout
-until all choices finish. Requests with invalid fanout or unsupported
-placements contribute zero.
+until all choices finish. Requests with invalid fanout, non-null `best_of`,
+or unsupported placements contribute zero.
 
 `InFlightLoad.BookedSequenceSlots` includes the local count and the latest
 peer counts when cross-replica sync is enabled. Older and disabled producers

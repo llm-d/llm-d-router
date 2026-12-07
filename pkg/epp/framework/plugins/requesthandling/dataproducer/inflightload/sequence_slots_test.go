@@ -141,6 +141,9 @@ func TestRequestedSequenceSlots(t *testing.T) {
 	}{
 		{name: "single_prompt_default", path: reqcommon.PathCompletions, body: `{"prompt":"one"}`, result: colocated, want: 1},
 		{name: "batched_text", path: reqcommon.PathCompletions, body: `{"prompt":["a","b","c"],"n":4}`, result: colocated, want: 12},
+		{name: "best_of_exceeds_choices", path: reqcommon.PathCompletions, body: `{"prompt":"one","n":2,"best_of":4}`, result: colocated},
+		{name: "best_of_default_choices", path: reqcommon.PathCompletions, body: `{"prompt":"one","best_of":4}`, result: colocated},
+		{name: "null_best_of", path: reqcommon.PathCompletions, body: `{"prompt":"one","n":2,"best_of":null}`, result: colocated, want: 2},
 		{name: "single_token_array", path: reqcommon.PathCompletions, body: `{"prompt":[1,2,3],"n":2}`, result: colocated, want: 2},
 		{name: "batched_token_arrays", path: reqcommon.PathCompletions, body: `{"prompt":[[1,2,3],[4]],"n":3}`, result: colocated, want: 6},
 		{name: "chat_choices", path: reqcommon.PathChatCompletions, body: `{"messages":[{"role":"user","content":"hello"}],"n":4}`, result: colocated, want: 4},
