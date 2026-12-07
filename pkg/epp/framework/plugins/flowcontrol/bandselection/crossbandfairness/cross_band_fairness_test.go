@@ -111,6 +111,20 @@ func TestPolicyFactory(t *testing.T) {
 			wantError: true,
 		},
 		{
+			name:      "ratio below the permitted range",
+			config:    []byte(`{"activationThreshold": 0.8, "distribution": "explicit", "ratios": {"100": 1, "10": 1e-9}}`),
+			wantError: true,
+		},
+		{
+			name:      "ratio above the permitted range",
+			config:    []byte(`{"activationThreshold": 0.8, "distribution": "explicit", "ratios": {"100": 1e9, "10": 1}}`),
+			wantError: true,
+		},
+		{
+			name:   "ratios at the bounds of the permitted range",
+			config: []byte(`{"activationThreshold": 0.8, "distribution": "explicit", "ratios": {"100": 1e6, "10": 1e-6}}`),
+		},
+		{
 			name:      "invalid JSON",
 			config:    []byte(`{not json}`),
 			wantError: true,
@@ -246,6 +260,18 @@ func longestRun(seq []int, priority int) int {
 	return longest
 }
 
+// setCeiling overrides the usage limit ceiling of one band.
+func (s *sim) setCeiling(priority int, ceiling float64) {
+	s.t.Helper()
+	for i, p := range s.priorities {
+		if p == priority {
+			s.ceilings[i] = ceiling
+			return
+		}
+	}
+	s.t.Fatalf("priority %d is not active", priority)
+}
+
 // gate marks the band at the given priority as held back by the usage limit policy.
 func (s *sim) gate(priority int) {
 	s.t.Helper()
@@ -317,6 +343,84 @@ func TestRank_VirtualTimeSurvivesDeactivation(t *testing.T) {
 
 	s.saturation = 0.9
 	assert.Equal(t, 10, s.dispatch(), "the lower band keeps the claim it held before deactivation")
+}
+
+// ---------------------------------------------------------------------------
+// Accounting across cycles that dispatch nothing
+// ---------------------------------------------------------------------------
+
+// The processor ranks on every tick, including ticks where the pool is too saturated to dispatch.
+// Those ticks must leave the accounting alone: a band that has already been served stays in debt.
+func TestRank_FullSaturationTickPreservesVirtualTime(t *testing.T) {
+	t.Parallel()
+
+	s := newSim(t, `{"activationThreshold": 0.8}`, 100, 10)
+	s.saturation = 0.9
+	require.Equal(t, 100, s.dispatch(), "the first opportunity breaks the tie by priority")
+
+	s.saturation = 1.0
+	require.Equal(t, -1, s.dispatch(), "a fully saturated pool dispatches nothing")
+
+	s.saturation = 0.9
+	assert.Equal(t, 10, s.dispatch(), "the band that has not been served is still owed the next slot")
+}
+
+// A tick where the only ungated band is empty must not settle accounting for the gated one.
+func TestRank_EmptyHoldbackTickPreservesVirtualTime(t *testing.T) {
+	t.Parallel()
+
+	s := newSim(t, `{"activationThreshold": 0.5}`, 100, 10)
+	s.setCeiling(10, 0.85)
+	s.saturation = 0.80
+	require.Equal(t, 100, s.dispatch())
+
+	// Saturation crosses band 10's ceiling while band 100 runs dry.
+	s.saturation = 0.90
+	s.busy[100] = false
+	require.Equal(t, -1, s.dispatch())
+
+	s.saturation = 0.80
+	s.busy[100] = true
+	assert.Equal(t, 10, s.dispatch(), "the gated band keeps the claim it held before the tick")
+}
+
+// A released band holds no claim on the service it was held back from, so it arrives at the front of
+// the round rather than ahead of it: tied with the leading band, and behind it on priority.
+func TestRank_ReleasedBandTiesAtTheFront(t *testing.T) {
+	t.Parallel()
+
+	s := newSim(t, `{"activationThreshold": 0.8}`, 100, 10)
+	s.saturation = 0.9
+	s.gate(10)
+	s.dispatchN(5)
+
+	s.ungate(10)
+	assert.Equal(t, 100, s.dispatch(), "a tie at the front is broken by priority")
+	assert.Equal(t, 10, s.dispatch(), "the released band takes the next slot")
+}
+
+// A ceiling oscillating around the saturation level gates and releases a band on alternate ticks.
+// The band must keep the debt it earned rather than having it wiped on every gated tick.
+func TestRank_OscillatingCeilingPreservesEarnedDebt(t *testing.T) {
+	t.Parallel()
+
+	s := newSim(t, `{"activationThreshold": 0.5, "distribution": "explicit", "ratios": {"100": 1000, "10": 1}}`,
+		100, 10)
+	s.setCeiling(10, 0.80)
+
+	const ticks = 2000
+	for i := range ticks {
+		if i%2 == 0 {
+			s.saturation = 0.79
+		} else {
+			s.saturation = 0.81
+		}
+		s.dispatch()
+	}
+
+	// Band 10 carries 1/1001 of the weight, so it is owed a handful of the 1000 ungated ticks.
+	assert.Less(t, s.counts[10], 50,
+		"a band whose ceiling oscillates must not collect a share its weight does not justify")
 }
 
 // ---------------------------------------------------------------------------
@@ -552,18 +656,17 @@ func TestComputeWeightsExplicit(t *testing.T) {
 }
 
 // A configured anchor maps to its weight exactly, with no interpolation arithmetic in the path.
-// Reconstructing an interior anchor as w + 1.0*(w'-w) rounds to zero when adjacent weights differ by
-// many orders of magnitude, and a zero weight would give the band an infinite stride and strand it.
-// The ratios here are deliberately pathological: they pin the invariant that realistic inputs cannot
-// exercise.
+// Reconstructing an interior anchor as w + 1.0*(w'-w) drifts when adjacent weights sit at opposite
+// ends of the permitted range, and the drifted weight would set a stride the operator did not ask
+// for. These ratios span exactly that range, so the case is reachable from a valid configuration.
 func TestComputeWeightsExplicit_AnchorsAreExact(t *testing.T) {
 	t.Parallel()
 
 	priorities := []int{100, 50, 0}
 	weights := make([]float64, len(priorities))
-	computeWeightsExplicit(buildWeightAnchors(map[int]float64{100: 2, 50: 1, 0: 1e17}), priorities, weights)
+	computeWeightsExplicit(buildWeightAnchors(map[int]float64{100: 2, 50: minRatio, 0: maxRatio}), priorities, weights)
 
-	assert.Equal(t, []float64{2, 1, 1e17}, weights)
+	assert.Equal(t, []float64{2, minRatio, maxRatio}, weights)
 }
 
 // Shares follow the configured anchors, so a band appearing or disappearing leaves the others alone.

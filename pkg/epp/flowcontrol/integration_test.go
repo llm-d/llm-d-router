@@ -44,6 +44,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
 	evictionordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
@@ -424,6 +425,104 @@ func TestFairnessRoundRobin(t *testing.T) {
 		require.Len(t, seen, len(flows),
 			"round %d: expected all %d flows in dispatch chunk %v", round, len(flows), chunk)
 	}
+}
+
+// TestCrossBandFairnessSharesUnderSaturation drives the cross-band fairness policy through the real
+// dispatch loop. The pool returns to full saturation between completions, so the processor ranks on
+// many 1ms ticks that dispatch nothing; those ticks must not disturb the shares the weights describe.
+func TestCrossBandFairnessSharesUnderSaturation(t *testing.T) {
+	t.Parallel()
+
+	handle := testutils.NewTestHandle(t.Context())
+	oPolicy, err := fcfs.FCFSOrderingPolicyFactory("fcfs", nil, handle)
+	require.NoError(t, err)
+	fPolicy, err := globalstrict.GlobalStrictFairnessPolicyFactory("gs", nil, handle)
+	require.NoError(t, err)
+	bandPolicy, err := crossbandfairness.PolicyFactory("wfq",
+		fwkplugin.StrictDecoder([]byte(`{"activationThreshold": 0.8}`)), handle)
+	require.NoError(t, err)
+
+	defaults := registry.PriorityBandPolicyDefaults{
+		OrderingPolicy: oPolicy.(flowcontrol.OrderingPolicy),
+		FairnessPolicy: fPolicy.(flowcontrol.FairnessPolicy),
+	}
+	// Linear weights by ordinal position are 3, 2 and 1.
+	priorities := []int{20, 10, 0}
+	bands := make([]*registry.PriorityBandConfig, len(priorities))
+	for i, priority := range priorities {
+		bands[i], err = registry.NewPriorityBandConfig(priority, defaults,
+			registry.WithBandMaxBytes(10_000_000_000))
+		require.NoError(t, err)
+	}
+
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{
+		detector:            detector,
+		bands:               bands,
+		bandSelectionPolicy: bandPolicy.(flowcontrol.BandSelectionPolicy),
+	})
+
+	const perBand = 6
+	total := perBand * len(priorities)
+	results := make(chan dispatchResult, total)
+
+	for _, priority := range priorities {
+		key := flowcontrol.FlowKey{ID: fmt.Sprintf("flow-%d", priority), Priority: priority}
+		for i := range perBand {
+			id := fmt.Sprintf("p%d-req-%d", priority, i)
+			go func() {
+				req := &testRequest{id: id, key: key, byteSize: 100, ttl: 5 * time.Minute}
+				outcome, err := h.fc.EnqueueAndWait(h.ctx, req)
+				results <- dispatchResult{id: id, flowID: key.ID, outcome: outcome, err: err}
+				detector.Release()
+			}()
+		}
+	}
+
+	require.Eventually(t, func() bool {
+		return h.reg.Stats().Global.Len == clamp.Uint64(total)
+	}, 5*time.Second, time.Millisecond, "all requests should be queued before unblocking")
+
+	// Return the pool to full saturation between dispatches, the way it behaves between request
+	// completions. Those cycles rank without dispatching and must not disturb the accounting.
+	stop := make(chan struct{})
+	var toggling sync.WaitGroup
+	toggling.Go(func() {
+		for {
+			select {
+			case <-stop:
+				detector.Unblock(1)
+				return
+			default:
+			}
+			detector.Unblock(1)
+			time.Sleep(2 * time.Millisecond)
+			detector.Block()
+			time.Sleep(2 * time.Millisecond)
+		}
+	})
+	defer func() {
+		close(stop)
+		toggling.Wait()
+	}()
+
+	// Sample the first two full rounds. Each round of six opportunities splits 3:2:1.
+	const sampled = 12
+	counts := map[string]int{}
+	for i := range sampled {
+		select {
+		case r := <-results:
+			require.NoError(t, r.err)
+			require.Equal(t, fcTypes.QueueOutcomeDispatched, r.outcome)
+			counts[r.flowID]++
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for dispatch %d of %d", i, sampled)
+		}
+	}
+
+	require.Equal(t, 6, counts["flow-20"], "weight 3 of 6")
+	require.Equal(t, 4, counts["flow-10"], "weight 2 of 6")
+	require.Equal(t, 2, counts["flow-0"], "weight 1 of 6")
 }
 
 // TestUsageLimitThresholdGatesDispatch verifies that a UsageLimitPolicy with
