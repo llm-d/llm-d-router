@@ -20,6 +20,7 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -156,9 +157,10 @@ func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceR
 		}
 	}
 	// if we got here, there is at least one endpoint to score
-	weightedScorePerEndpoint := p.runScorerPlugins(ctx, request, endpoints)
+	weightedScorePerEndpoint, scoresPerScorer := p.runScorerPlugins(ctx, request, endpoints)
 
 	result := p.runPickerPlugin(ctx, request, weightedScorePerEndpoint)
+	p.recordRoutingDecision(result, weightedScorePerEndpoint, scoresPerScorer)
 
 	return result, nil
 }
@@ -231,7 +233,8 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksch
 	return filteredEndpoints, drainedBy
 }
 
-func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+// The second return value holds each scorer's raw scores, aligned with p.scorers.
+func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (map[fwksched.Endpoint]float64, []map[fwksched.Endpoint]float64) {
 	logger := log.FromContext(ctx)
 	// Cache the leveled loggers and their enabled state once. The per-endpoint
 	// Info call in the scoring loop below evaluates and boxes its variadic args
@@ -271,13 +274,15 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksch
 	for _, endpoint := range endpoints {
 		weightedScorePerEndpoint[endpoint] = float64(0) // initialize weighted score per endpoint with 0 value
 	}
+	scoresPerScorer := make([]map[fwksched.Endpoint]float64, len(p.scorers))
 	// Iterate through each scorer in the chain and accumulate the weighted scores.
-	for _, scorer := range p.scorers {
+	for i, scorer := range p.scorers {
 		typedName := scorer.TypedName()
 		if verboseEnabled {
 			verbose.Info("Running scorer plugin", "plugin", typedName)
 		}
 		scores := runScorer(ctx, tracer, tracingActive, scorer, request, endpoints)
+		scoresPerScorer[i] = scores
 		for endpoint, score := range scores { // weight is relative to the sum of weights
 			if debugEnabled {
 				debug.Info("Calculated score", "plugin", typedName, "endpoint", endpoint.GetMetadata().ID, "score", score)
@@ -292,7 +297,68 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksch
 		verbose.Info("Completed running scorer plugins successfully")
 	}
 
-	return weightedScorePerEndpoint
+	return weightedScorePerEndpoint, scoresPerScorer
+}
+
+// recordRoutingDecision records what decided the pick. The picked endpoint is
+// compared with the highest scoring other candidate, and the scorer whose
+// weighted score difference contributed most to the lead is the decision.
+func (p *SchedulerProfile) recordRoutingDecision(result *fwksched.ProfileRunResult, weighted map[fwksched.Endpoint]float64,
+	scoresPerScorer []map[fwksched.Endpoint]float64) {
+	if result == nil || len(result.TargetEndpoints) == 0 {
+		return
+	}
+	if len(weighted) == 1 {
+		metrics.RecordSchedulerRoutingDecision(p.name, metrics.RoutingDecisionSingleCandidate, "", "")
+		return
+	}
+	picked := datalayer.UnscopeEndpoint(result.TargetEndpoints[0])
+	if scored, ok := picked.(*fwksched.ScoredEndpoint); ok {
+		picked = scored.Endpoint
+	}
+	pickedScore, ok := weighted[picked]
+	if !ok {
+		return
+	}
+	var runnerUp fwksched.Endpoint
+	runnerUpScore := math.Inf(-1)
+	for endpoint, score := range weighted {
+		if endpoint != picked && score > runnerUpScore {
+			runnerUp, runnerUpScore = endpoint, score
+		}
+	}
+	switch {
+	case pickedScore < runnerUpScore:
+		metrics.RecordSchedulerRoutingDecision(p.name, metrics.RoutingDecisionPickerOverride, "", "")
+		return
+	case pickedScore == runnerUpScore:
+		metrics.RecordSchedulerRoutingDecision(p.name, metrics.RoutingDecisionTie, "", "")
+		return
+	}
+
+	var decider *WeightedScorer
+	var largest float64
+	for i, scorer := range p.scorers {
+		// Each scorer's map is keyed by the scoped endpoints it was given.
+		var pickedRaw, runnerUpRaw float64
+		for endpoint, score := range scoresPerScorer[i] {
+			switch datalayer.UnscopeEndpoint(endpoint) {
+			case picked:
+				pickedRaw = score
+			case runnerUp:
+				runnerUpRaw = score
+			}
+		}
+		share := (enforceScoreRange(pickedRaw) - enforceScoreRange(runnerUpRaw)) * scorer.Weight()
+		if share > largest {
+			decider, largest = scorer, share
+		}
+	}
+	if decider == nil {
+		return
+	}
+	typedName := decider.TypedName()
+	metrics.RecordSchedulerRoutingDecision(p.name, metrics.RoutingDecisionScorer, typedName.Type, typedName.Name)
 }
 
 // runScorer invokes a single weighted scorer and records its latency metric.

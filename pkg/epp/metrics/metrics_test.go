@@ -1593,6 +1593,26 @@ func TestRecordSchedulerFilterEliminated(t *testing.T) {
 	}
 }
 
+func TestRecordSchedulerRoutingDecision(t *testing.T) {
+	Register()
+	t.Cleanup(Reset)
+	Reset()
+
+	RecordSchedulerRoutingDecision("decode", RoutingDecisionScorer, "prefix-cache-scorer", "prefix")
+	RecordSchedulerRoutingDecision("decode", RoutingDecisionScorer, "prefix-cache-scorer", "prefix")
+	RecordSchedulerRoutingDecision("prefill", RoutingDecisionSingleCandidate, "", "")
+
+	want, err := os.Open("testdata/llm_d_routing_decision_total_metric")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Close()
+	if err := promtestutil.GatherAndCompare(metrics.Registry, want,
+		"llm_d_epp_routing_decision_total"); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestRecordSchedulerFailure(t *testing.T) {
 	Register()
 	t.Cleanup(Reset)

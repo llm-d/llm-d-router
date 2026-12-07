@@ -456,6 +456,7 @@ Other sections of this catalog are maintained manually.
 | `llm_d_epp_scheduler_e2e_duration_seconds` | Histogram | - | End-to-end scheduling latency distribution in seconds. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_scheduler_failures_total` | Counter | `reason` | Total number of failed scheduling attempts, by reason. Each attempt counted with `status="failure"` in `llm_d_epp_scheduler_attempts_total` is counted here once. |
 | `llm_d_epp_scheduler_filter_eliminated_total` | Counter | `profile`, `plugin_type`, `plugin_name` | Total number of candidate endpoints removed by scheduling filters, by scheduler profile, plugin type and plugin name. Filters after the one that removes the last candidate do not run, so that filter is the last one counted for the run. |
+| `llm_d_epp_routing_decision_total` | Counter | `profile`, `decision`, `plugin_type`, `plugin_name` | Total number of scheduler profile runs that picked an endpoint, by scheduler profile and what decided the pick. The picked endpoint is compared with the highest scoring other candidate. With `decision="scorer"`, `plugin_type` and `plugin_name` identify the scorer whose weighted score difference contributed most to the picked endpoint's lead; otherwise they are empty. |
 
 <!-- END GENERATED SCHEDULER METRICS -->
 

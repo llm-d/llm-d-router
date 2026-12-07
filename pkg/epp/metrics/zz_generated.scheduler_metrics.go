@@ -59,4 +59,12 @@ var (
 		},
 		[]string{"profile", "plugin_type", "plugin_name"},
 	)
+	llmdRoutingDecisionTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "routing_decision_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of scheduler profile runs that picked an endpoint, by scheduler profile and what decided the pick.", compbasemetrics.ALPHA),
+		},
+		[]string{"profile", "decision", "plugin_type", "plugin_name"},
+	)
 )

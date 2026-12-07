@@ -129,6 +129,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdSchedulerAttemptsTotal)
 		metrics.Registry.MustRegister(llmdSchedulerFilterEliminatedTotal)
 		metrics.Registry.MustRegister(llmdSchedulerFailuresTotal)
+		metrics.Registry.MustRegister(llmdRoutingDecisionTotal)
 		metrics.Registry.MustRegister(llmdPluginProcessingLatencies)
 		metrics.Registry.MustRegister(llmdPluginDataScopeViolations)
 		metrics.Registry.MustRegister(llmdRequestProcessingLatency)
@@ -209,6 +210,7 @@ func Reset() {
 	llmdSchedulerAttemptsTotal.Reset()
 	llmdSchedulerFilterEliminatedTotal.Reset()
 	llmdSchedulerFailuresTotal.Reset()
+	llmdRoutingDecisionTotal.Reset()
 	llmdPluginProcessingLatencies.Reset()
 	llmdPluginDataScopeViolations.Reset()
 	llmdRequestProcessingLatency.Reset()
@@ -601,6 +603,21 @@ const (
 // RecordSchedulerFailure records a failed scheduling attempt with its reason.
 func RecordSchedulerFailure(reason string) {
 	llmdSchedulerFailuresTotal.WithLabelValues(reason).Inc()
+}
+
+// Decisions for RecordSchedulerRoutingDecision.
+const (
+	RoutingDecisionScorer          = "scorer"
+	RoutingDecisionSingleCandidate = "single_candidate"
+	RoutingDecisionTie             = "tie"
+	RoutingDecisionPickerOverride  = "picker_override"
+)
+
+// RecordSchedulerRoutingDecision records what decided the endpoint a scheduler
+// profile run picked. pluginType and pluginName identify the deciding scorer
+// and are empty unless decision is RoutingDecisionScorer.
+func RecordSchedulerRoutingDecision(profile, decision, pluginType, pluginName string) {
+	llmdRoutingDecisionTotal.WithLabelValues(profile, decision, pluginType, pluginName).Inc()
 }
 
 // PluginProcessingLatencyObserver returns the histogram observer for a plugin

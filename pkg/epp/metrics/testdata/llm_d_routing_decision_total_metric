@@ -1,0 +1,4 @@
+# HELP llm_d_epp_routing_decision_total [ALPHA] Total number of scheduler profile runs that picked an endpoint, by scheduler profile and what decided the pick.
+# TYPE llm_d_epp_routing_decision_total counter
+llm_d_epp_routing_decision_total{decision="scorer",plugin_name="prefix",plugin_type="prefix-cache-scorer",profile="decode"} 2
+llm_d_epp_routing_decision_total{decision="single_candidate",plugin_name="",plugin_type="",profile="prefill"} 1

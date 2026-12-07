@@ -99,6 +99,50 @@ groups:
         annotations:
           prometheus.label_position: 2
 
+  - id: metric.llm_d.epp.scheduler.routing_decision
+    type: metric
+    metric_name: llm_d_epp_routing_decision_total
+    brief: Total number of scheduler profile runs that picked an endpoint, by scheduler profile and what decided the pick.
+    note: The picked endpoint is compared with the highest scoring other candidate. With `decision="scorer"`, `plugin_type` and `plugin_name` identify the scorer whose weighted score difference contributed most to the picked endpoint's lead; otherwise they are empty.
+    instrument: counter
+    unit: "{decision}"
+    stability: development
+    annotations:
+      go.name: llmdRoutingDecisionTotal
+    attributes:
+      - id: profile
+        type: string
+        stability: development
+        requirement_level: required
+        brief: Scheduler profile that picked the endpoint.
+        examples: [decode]
+        annotations:
+          prometheus.label_position: 0
+      - id: decision
+        type: string
+        stability: development
+        requirement_level: required
+        brief: What decided the pick. scorer when one scorer contributed most to the lead, single_candidate when only one endpoint was scored, tie when the picked endpoint shares the top weighted score, picker_override when the picker chose an endpoint with a lower weighted score.
+        examples: [scorer, single_candidate, tie, picker_override]
+        annotations:
+          prometheus.label_position: 1
+      - id: plugin_type
+        type: string
+        stability: development
+        requirement_level: required
+        brief: Type of the deciding scorer, or empty when decision is not scorer.
+        examples: [prefix-cache-scorer]
+        annotations:
+          prometheus.label_position: 2
+      - id: plugin_name
+        type: string
+        stability: development
+        requirement_level: required
+        brief: Configured name of the deciding scorer instance, or empty when decision is not scorer.
+        examples: [prefix-cache-scorer]
+        annotations:
+          prometheus.label_position: 3
+
   - id: metric.llm_d.epp.scheduler.failures
     type: metric
     metric_name: llm_d_epp_scheduler_failures_total

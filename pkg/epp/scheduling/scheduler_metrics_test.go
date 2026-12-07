@@ -41,6 +41,7 @@ const (
 	filterEliminatedMetric = "llm_d_epp_scheduler_filter_eliminated_total"
 	failuresMetric         = "llm_d_epp_scheduler_failures_total"
 	attemptsMetric         = "llm_d_epp_scheduler_attempts_total"
+	routingDecisionMetric  = "llm_d_epp_routing_decision_total"
 )
 
 func TestRunFilterPluginsRecordsEliminatedEndpoints(t *testing.T) {
@@ -103,6 +104,93 @@ func TestRunFilterPluginsRecordsEliminatedEndpoints(t *testing.T) {
 			assert.Equal(t, test.want, counterSeries(t, filterEliminatedMetric))
 		})
 	}
+}
+
+func TestRunRecordsRoutingDecision(t *testing.T) {
+	prefix := func(scores map[string]float64) *WeightedScorer {
+		return NewWeightedScorer(&fixedScoresScorer{typedName: fwkplugin.TypedName{Type: "prefix-cache-scorer", Name: "prefix"}, scores: scores}, 2)
+	}
+	queue := func(scores map[string]float64) *WeightedScorer {
+		return NewWeightedScorer(&fixedScoresScorer{typedName: fwkplugin.TypedName{Type: "queue-scorer", Name: "queue"}, scores: scores}, 1)
+	}
+	tests := []struct {
+		name      string
+		scorers   []*WeightedScorer
+		endpoints []string
+		want      map[string]float64
+	}{
+		{
+			name:      "single_candidate",
+			scorers:   []*WeightedScorer{prefix(map[string]float64{"a": 1}), queue(map[string]float64{"a": 1})},
+			endpoints: []string{"a"},
+			want:      map[string]float64{"decision=single_candidate,plugin_name=,plugin_type=,profile=decode": 1},
+		},
+		{
+			// a = 2*0.9 + 0.2 = 2.0 and b = 2*0.1 + 1.0 = 1.2: prefix adds 1.6 to the lead, queue takes away 0.8.
+			name:      "prefix_lead_outweighs_longer_queue",
+			scorers:   []*WeightedScorer{prefix(map[string]float64{"a": 0.9, "b": 0.1}), queue(map[string]float64{"a": 0.2, "b": 1.0})},
+			endpoints: []string{"a", "b"},
+			want:      map[string]float64{"decision=scorer,plugin_name=prefix,plugin_type=prefix-cache-scorer,profile=decode": 1},
+		},
+		{
+			name:      "equal_prefix_queue_decides",
+			scorers:   []*WeightedScorer{prefix(map[string]float64{"a": 0.5, "b": 0.5, "c": 0.5}), queue(map[string]float64{"a": 0.3, "b": 0.9, "c": 0.6})},
+			endpoints: []string{"a", "b", "c"},
+			want:      map[string]float64{"decision=scorer,plugin_name=queue,plugin_type=queue-scorer,profile=decode": 1},
+		},
+		{
+			// a = 2.0, c = 1.6, b = 0.9. Against c the lead comes from prefix; against b it would come from queue.
+			name:      "lead_measured_against_runner_up",
+			scorers:   []*WeightedScorer{prefix(map[string]float64{"a": 0.5, "b": 0.45, "c": 0.3}), queue(map[string]float64{"a": 1.0, "b": 0.0, "c": 1.0})},
+			endpoints: []string{"a", "b", "c"},
+			want:      map[string]float64{"decision=scorer,plugin_name=prefix,plugin_type=prefix-cache-scorer,profile=decode": 1},
+		},
+		{
+			name:      "equal_totals",
+			scorers:   []*WeightedScorer{prefix(map[string]float64{"a": 0.5, "b": 0.5}), queue(map[string]float64{"a": 0.5, "b": 0.5})},
+			endpoints: []string{"a", "b"},
+			want:      map[string]float64{"decision=tie,plugin_name=,plugin_type=,profile=decode": 1},
+		},
+		{
+			// Scores are clamped to [0, 1] before weighting: prefix adds 2*(1-0.9) = 0.2, queue adds 1.
+			name:      "scores_clamped_before_weighting",
+			scorers:   []*WeightedScorer{prefix(map[string]float64{"a": 5, "b": 0.9}), queue(map[string]float64{"a": 1, "b": 0})},
+			endpoints: []string{"a", "b"},
+			want:      map[string]float64{"decision=scorer,plugin_name=queue,plugin_type=queue-scorer,profile=decode": 1},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resetSchedulerMetrics(t)
+			profile := NewSchedulerProfile().
+				WithName("decode").
+				WithScorers(test.scorers...).
+				WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+			req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "any-model"}
+
+			_, err := profile.Run(context.Background(), req, newMetricsTestEndpoints(test.endpoints...))
+			require.NoError(t, err)
+			assert.Equal(t, test.want, counterSeries(t, routingDecisionMetric))
+		})
+	}
+}
+
+func TestRunRecordsPickerOverride(t *testing.T) {
+	resetSchedulerMetrics(t)
+	profile := NewSchedulerProfile().
+		WithName("decode").
+		WithScorers(NewWeightedScorer(&fixedScoresScorer{
+			typedName: fwkplugin.TypedName{Type: "queue-scorer", Name: "queue"},
+			scores:    map[string]float64{"a": 1, "b": 0},
+		}, 1)).
+		WithPicker(&testPlugin{TypeRes: "pick-b", PickRes: k8stypes.NamespacedName{Name: "b"}})
+	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "any-model"}
+
+	_, err := profile.Run(context.Background(), req, newMetricsTestEndpoints("a", "b"))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"decision=picker_override,plugin_name=,plugin_type=,profile=decode": 1},
+		counterSeries(t, routingDecisionMetric))
 }
 
 func TestScheduleRecordsFailureReason(t *testing.T) {
