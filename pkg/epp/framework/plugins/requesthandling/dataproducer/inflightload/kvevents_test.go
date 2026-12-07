@@ -20,7 +20,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"sync"
 	"testing"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -61,7 +63,7 @@ func newBoundProducer(t testing.TB, name string) (*InFlightLoadProducer, *srckve
 	return newBoundProducerForEngine(t, name, "")
 }
 
-func newBoundProducerForEngine(t testing.TB, name, engineType string) (*InFlightLoadProducer, *srckvevents.Source) {
+func newBoundProducerForEngine(t testing.TB, name, engineType string, opts ...srckvevents.Option) (*InFlightLoadProducer, *srckvevents.Source) {
 	raw, err := json.Marshal(Config{KVEventsSourceRef: "events"})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -73,7 +75,7 @@ func newBoundProducerForEngine(t testing.TB, name, engineType string) (*InFlight
 	cfg := kvevents.DefaultConfig()
 	cfg.EngineType = engineType
 	cfg.PodDiscoveryConfig.PodLabelSelector = ""
-	source, err := srckvevents.New(ctx, "events", cfg)
+	source, err := srckvevents.New(ctx, "events", cfg, opts...)
 	require.NoError(t, err)
 	handle := testutils.NewTestHandle(ctx)
 	handle.AddPlugin("events", source)
@@ -218,7 +220,7 @@ func TestKVEventPrefillCompletion_ReleasesWhenDecodeStoresLastBlock(t *testing.T
 func TestKVEventPrefillCompletion_SGLangDecodeStore(t *testing.T) {
 	t.Parallel()
 	const name = "kv-release-sglang"
-	producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeSGLang)
+	producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeSGLang, srckvevents.WithStampSessionID(true))
 	ctx := context.Background()
 	prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
 	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
@@ -263,10 +265,70 @@ func TestKVEventPrefillCompletion_SGLangDecodeStore(t *testing.T) {
 	require.Equal(t, float64(1), completions(name, signalKVEvent))
 }
 
+func TestKVEventPrefillCompletion_SGLangDefaultSkipsBodyStamp(t *testing.T) {
+	t.Parallel()
+	const name = "kv-sglang-default-no-stamp"
+	producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeSGLang)
+	ctx := context.Background()
+	prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillID := fullEndpointName("prefill-0")
+
+	prompt := seq(0, 200)
+	req := newStampedRequest("req-sglang-default", prompt)
+	envelope, err := parserutil.UnmarshalEnvelope([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	require.NoError(t, err)
+	req.Body.Payload = fwkrequest.PayloadMap(envelope)
+	res := pdResult(prefill, decode)
+	require.NoError(t, producer.PreRequest(ctx, req, res))
+
+	require.False(t, req.Body.Mutated, "SGLang pools leave the request body unstamped by default")
+	_, hasSessionID := req.Body.Payload.(fwkrequest.PayloadMap)[sessionIDField]
+	require.False(t, hasSessionID)
+	require.Empty(t, req.Headers[sessionIDHeader])
+	require.Equal(t, float64(0), pendingWatch(name))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillID))
+
+	req.SchedulingResult = res
+	producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
+	require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
+}
+
+func TestKVEventPrefillCompletion_SGLangDefaultMatchesClientSessionID(t *testing.T) {
+	t.Parallel()
+	const name = "kv-sglang-default-client-session"
+	producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeSGLang)
+	ctx := context.Background()
+	prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillID := fullEndpointName("prefill-0")
+
+	prompt := seq(0, 200)
+	req := newStampedRequest("req-sglang-client", prompt)
+	envelope, err := parserutil.UnmarshalEnvelope([]byte(`{"model":"m","session_id":"client-sglang"}`))
+	require.NoError(t, err)
+	req.Body.Payload = fwkrequest.PayloadMap(envelope)
+	require.NoError(t, producer.PreRequest(ctx, req, pdResult(prefill, decode)))
+
+	require.False(t, req.Body.Mutated, "client session_id is observed without mutating the body")
+	require.Equal(t, float64(1), pendingWatch(name))
+
+	// A block outside the prompt under a client session must not release the entry.
+	source := kvevents.EventSource{Endpoint: decodeSource}
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("client-sglang", seq(9000, blockSize))))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillID))
+
+	// The prompt's last full block releases prefill even with body stamping off.
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("client-sglang", prompt[128:192])))
+	require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
+	require.Equal(t, float64(1), completions(name, signalKVEvent))
+	require.Equal(t, float64(0), pendingWatch(name))
+}
+
 func TestKVEventPrefillCompletion_SGLangSessionParamsFallsBackToFirstByte(t *testing.T) {
 	t.Parallel()
 	const name = "kv-sglang-session-params"
-	producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeSGLang)
+	producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeSGLang, srckvevents.WithStampSessionID(true))
 	ctx := context.Background()
 	prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
 	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
@@ -290,6 +352,76 @@ func TestKVEventPrefillCompletion_SGLangSessionParamsFallsBackToFirstByte(t *tes
 	req.SchedulingResult = res
 	producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
 	require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
+}
+
+func TestKVEventPrefillCompletion_VLLMStampDisabledSkipsHeaderStamp(t *testing.T) {
+	t.Parallel()
+	const name = "kv-vllm-no-stamp"
+	producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeVLLM, srckvevents.WithStampSessionID(false))
+	ctx := context.Background()
+	prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillID := fullEndpointName("prefill-0")
+
+	prompt := seq(0, 200)
+	unstamped := newStampedRequest("req-vllm-unstamped", prompt)
+	res := pdResult(prefill, decode)
+	require.NoError(t, producer.PreRequest(ctx, unstamped, res))
+	require.Empty(t, unstamped.Headers[sessionIDHeader], "stampSessionID=false skips header injection")
+	require.Equal(t, float64(0), pendingWatch(name))
+
+	// A client-supplied header is still observed when stamping is disabled.
+	clientReq := newStampedRequest("req-vllm-client", prompt)
+	clientReq.Headers["X-Session-ID"] = "client-vllm"
+	require.NoError(t, producer.PreRequest(ctx, clientReq, res))
+	require.Equal(t, float64(1), pendingWatch(name))
+	require.NoError(t, producer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: decodeSource}, storeBatch("client-vllm", prompt[128:192])))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillID), "only clientReq's prefill entry is released")
+	require.Equal(t, float64(1), completions(name, signalKVEvent))
+}
+
+func TestKVEventPrefillCompletion_SGLangConcurrentStampingAndEvents(t *testing.T) {
+	t.Parallel()
+	const name = "kv-sglang-concurrent"
+	producer, _ := newBoundProducerForEngine(t, name, engineadapter.EngineTypeSGLang, srckvevents.WithStampSessionID(true))
+	ctx := context.Background()
+	prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillID := fullEndpointName("prefill-0")
+
+	// Repeated token blocks across concurrent requests exercise shared-prefix matching.
+	repeatedPrefix := make([]uint32, 128)
+	for i := range repeatedPrefix {
+		repeatedPrefix[i] = uint32(i % 7) //nolint:gosec // test values
+	}
+	const numReqs = 16
+	var wg sync.WaitGroup
+	for i := range numReqs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			prompt := append(slices.Clone(repeatedPrefix), seq(1000+i*100, 72)...)
+			reqID := fmt.Sprintf("req-conc-%d", i)
+			req := newStampedRequest(reqID, prompt)
+			envelope, err := parserutil.UnmarshalEnvelope([]byte(`{"model":"m"}`))
+			if err != nil {
+				t.Errorf("unmarshal envelope: %v", err)
+				return
+			}
+			req.Body.Payload = fwkrequest.PayloadMap(envelope)
+			if err := producer.PreRequest(ctx, req, pdResult(prefill, decode)); err != nil {
+				t.Errorf("PreRequest(%s): %v", reqID, err)
+				return
+			}
+			if err := producer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: decodeSource}, storeBatch(reqID, prompt[128:192])); err != nil {
+				t.Errorf("ProcessEvents(%s): %v", reqID, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
+	require.Equal(t, float64(numReqs), completions(name, signalKVEvent))
+	require.Equal(t, float64(0), pendingWatch(name))
 }
 
 func TestKVEventPrefillCompletion_IgnoresOtherBlocks(t *testing.T) {
@@ -341,7 +473,7 @@ func TestSessionStampPrecedence(t *testing.T) {
 	header := newStampedRequest("req-h", seq(0, 64))
 	header.Headers["X-Session-ID"] = "from-header"
 	header.Body.Payload = fwkrequest.PayloadMap{extraArgsField: map[string]any{sessionIDField: "from-xargs"}}
-	stamp, own, ok := sessionStamp(header, engineadapter.EngineTypeVLLM)
+	stamp, own, ok := sessionStamp(header, engineadapter.EngineTypeVLLM, true)
 	require.True(t, ok)
 	require.False(t, own)
 	require.Equal(t, "from-header", stamp)
@@ -349,7 +481,7 @@ func TestSessionStampPrecedence(t *testing.T) {
 
 	xargs := newStampedRequest("req-x", seq(0, 64))
 	xargs.Body.Payload = fwkrequest.PayloadMap{extraArgsField: map[string]any{sessionIDField: "from-xargs"}}
-	stamp, own, ok = sessionStamp(xargs, engineadapter.EngineTypeVLLM)
+	stamp, own, ok = sessionStamp(xargs, engineadapter.EngineTypeVLLM, true)
 	require.True(t, ok)
 	require.False(t, own)
 	require.Equal(t, "from-xargs", stamp)
@@ -358,16 +490,31 @@ func TestSessionStampPrecedence(t *testing.T) {
 
 	fresh := newStampedRequest("req-f", seq(0, 64))
 	fresh.Body.Payload = fwkrequest.PayloadMap{"model": "m"}
-	stamp, own, ok = sessionStamp(fresh, engineadapter.EngineTypeVLLM)
+	stamp, own, ok = sessionStamp(fresh, engineadapter.EngineTypeVLLM, true)
 	require.True(t, ok)
 	require.True(t, own, "the producer's own stamp is the request id")
 	require.Equal(t, "req-f", stamp)
 	require.Equal(t, "req-f", fresh.Headers[sessionIDHeader])
 	require.False(t, fresh.Body.Mutated, "vLLM stamps the header without mutating the body")
 
+	disallowed := newStampedRequest("req-no-stamp", seq(0, 64))
+	disallowed.Body.Payload = fwkrequest.PayloadMap{"model": "m"}
+	stamp, own, ok = sessionStamp(disallowed, engineadapter.EngineTypeVLLM, false)
+	require.False(t, ok)
+	require.False(t, own)
+	require.Empty(t, stamp)
+	require.Empty(t, disallowed.Headers[sessionIDHeader])
+
+	clientWhileDisallowed := newStampedRequest("req-client-no-stamp", seq(0, 64))
+	clientWhileDisallowed.Headers["X-Session-ID"] = "client-hdr"
+	stamp, own, ok = sessionStamp(clientWhileDisallowed, engineadapter.EngineTypeVLLM, false)
+	require.True(t, ok)
+	require.False(t, own)
+	require.Equal(t, "client-hdr", stamp)
+
 	none := newStampedRequest("req-n", seq(0, 64))
 	none.Headers = nil
-	_, _, ok = sessionStamp(none, engineadapter.EngineTypeVLLM)
+	_, _, ok = sessionStamp(none, engineadapter.EngineTypeVLLM, true)
 	require.False(t, ok, "no header map to stamp")
 }
 
@@ -377,7 +524,7 @@ func TestSessionStampReadsEnvelopeXargs(t *testing.T) {
 	require.NoError(t, err)
 	req := newStampedRequest("req-e", seq(0, 64))
 	req.Body.Payload = fwkrequest.PayloadMap(payload)
-	stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeVLLM)
+	stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeVLLM, true)
 	require.True(t, ok)
 	require.False(t, own)
 	require.Equal(t, "from-xargs", stamp)
@@ -392,7 +539,7 @@ func TestSessionStampSGLang(t *testing.T) {
 		require.NoError(t, err)
 		req := newStampedRequest("req-sglang", seq(0, 64))
 		req.Body.Payload = fwkrequest.PayloadMap(payload)
-		stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang)
+		stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang, true)
 		require.True(t, ok)
 		require.True(t, own)
 		require.Equal(t, "req-sglang", stamp)
@@ -401,12 +548,27 @@ func TestSessionStampSGLang(t *testing.T) {
 		require.Empty(t, req.Headers[sessionIDHeader])
 	})
 
+	t.Run("skips_body_stamp_when_disabled", func(t *testing.T) {
+		payload, err := parserutil.UnmarshalEnvelope([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		require.NoError(t, err)
+		req := newStampedRequest("req-sglang-off", seq(0, 64))
+		req.Body.Payload = fwkrequest.PayloadMap(payload)
+		stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang, false)
+		require.False(t, ok)
+		require.False(t, own)
+		require.Empty(t, stamp)
+		require.False(t, req.Body.Mutated)
+		_, hasSessionID := req.Body.Payload.(fwkrequest.PayloadMap)[sessionIDField]
+		require.False(t, hasSessionID)
+		require.Empty(t, req.Headers[sessionIDHeader])
+	})
+
 	t.Run("stamps native generate body preserving raw input_ids", func(t *testing.T) {
 		payload, err := parserutil.UnmarshalMapWithRawField([]byte(`{"input_ids":[1,2,3]}`), "input_ids")
 		require.NoError(t, err)
 		req := newStampedRequest("req-gen", seq(0, 64))
 		req.Body.Payload = fwkrequest.PayloadMap(payload)
-		stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang)
+		stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang, true)
 		require.True(t, ok)
 		require.True(t, own)
 		require.Equal(t, "req-gen", stamp)
@@ -417,20 +579,22 @@ func TestSessionStampSGLang(t *testing.T) {
 	})
 
 	t.Run("keeps client body session_id without mutating", func(t *testing.T) {
-		for name, payload := range map[string]fwkrequest.PayloadMap{
-			"string":      {sessionIDField: "client-sess"},
-			"raw message": {sessionIDField: json.RawMessage(`"client-sess"`)},
-		} {
-			t.Run(name, func(t *testing.T) {
-				req := newStampedRequest("req-c", seq(0, 64))
-				req.Body.Payload = payload
-				stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang)
-				require.True(t, ok)
-				require.False(t, own)
-				require.Equal(t, "client-sess", stamp)
-				require.False(t, req.Body.Mutated)
-				require.Empty(t, req.Headers[sessionIDHeader])
-			})
+		for _, allowStamp := range []bool{false, true} {
+			for name, payload := range map[string]fwkrequest.PayloadMap{
+				"string":      {sessionIDField: "client-sess"},
+				"raw_message": {sessionIDField: json.RawMessage(`"client-sess"`)},
+			} {
+				t.Run(fmt.Sprintf("%s_allow_%t", name, allowStamp), func(t *testing.T) {
+					req := newStampedRequest("req-c", seq(0, 64))
+					req.Body.Payload = payload
+					stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang, allowStamp)
+					require.True(t, ok)
+					require.False(t, own)
+					require.Equal(t, "client-sess", stamp)
+					require.False(t, req.Body.Mutated)
+					require.Empty(t, req.Headers[sessionIDHeader])
+				})
+			}
 		}
 	})
 
@@ -443,7 +607,7 @@ func TestSessionStampSGLang(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				req := newStampedRequest("req-bad-sid", seq(0, 64))
 				req.Body.Payload = fwkrequest.PayloadMap{sessionIDField: val}
-				stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang)
+				stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang, true)
 				require.False(t, ok)
 				require.False(t, own)
 				require.Empty(t, stamp)
@@ -471,7 +635,7 @@ func TestSessionStampSGLang(t *testing.T) {
 				req := newStampedRequest("req-sp", seq(0, 64))
 				req.Body.Payload = payload
 				_, hadSessionID := payload[sessionIDField]
-				stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang)
+				stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang, true)
 				require.False(t, ok)
 				require.False(t, own)
 				require.Empty(t, stamp)
@@ -495,7 +659,7 @@ func TestSessionStampSGLang(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				req := newStampedRequest("req-null", seq(0, 64))
 				req.Body.Payload = payload
-				stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang)
+				stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang, true)
 				require.True(t, ok)
 				require.True(t, own)
 				require.Equal(t, "req-null", stamp)
@@ -512,7 +676,7 @@ func TestSessionStampSGLang(t *testing.T) {
 			"model":        "m",
 			extraArgsField: map[string]any{sessionIDField: "xargs-id"},
 		}
-		stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang)
+		stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeSGLang, true)
 		require.True(t, ok)
 		require.True(t, own)
 		require.Equal(t, "req-hdr", stamp)
@@ -524,19 +688,19 @@ func TestSessionStampSGLang(t *testing.T) {
 	t.Run("skips non-map payloads and empty request id", func(t *testing.T) {
 		grpcReq := newStampedRequest("req-grpc", seq(0, 64))
 		grpcReq.Body.Payload = fwkrequest.PayloadBytes([]byte{1, 2, 3})
-		_, _, ok := sessionStamp(grpcReq, engineadapter.EngineTypeSGLang)
+		_, _, ok := sessionStamp(grpcReq, engineadapter.EngineTypeSGLang, true)
 		require.False(t, ok)
 		require.False(t, grpcReq.Body.Mutated)
 		require.Empty(t, grpcReq.Headers[sessionIDHeader])
 
 		nilPayload := newStampedRequest("req-nil", seq(0, 64))
-		_, _, ok = sessionStamp(nilPayload, engineadapter.EngineTypeSGLang)
+		_, _, ok = sessionStamp(nilPayload, engineadapter.EngineTypeSGLang, true)
 		require.False(t, ok)
 		require.False(t, nilPayload.Body.Mutated)
 
 		emptyID := newStampedRequest("", seq(0, 64))
 		emptyID.Body.Payload = fwkrequest.PayloadMap{"model": "m"}
-		_, _, ok = sessionStamp(emptyID, engineadapter.EngineTypeSGLang)
+		_, _, ok = sessionStamp(emptyID, engineadapter.EngineTypeSGLang, true)
 		require.False(t, ok)
 		require.False(t, emptyID.Body.Mutated)
 		_, hasSessionID := emptyID.Body.Payload.(fwkrequest.PayloadMap)[sessionIDField]

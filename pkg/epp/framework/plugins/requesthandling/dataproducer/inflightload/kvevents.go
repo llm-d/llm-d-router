@@ -218,17 +218,19 @@ func (w *prefillWatch) reset(endpoint string) int {
 // sessionStamp returns the session id the engine will echo for the request.
 //
 // For SGLang, the engine reads only the top-level body session_id field and
-// rejects requests that also set session_params. When the body is a JSON
-// object carrying neither a non-null session_id nor a non-null session_params,
-// sessionStamp writes the request id into body session_id, marks the body
-// mutated, and reports own.
+// rejects requests that also set session_params. When the body carries a
+// client session_id without session_params, sessionStamp returns it without
+// mutating. When allowStamp is true and the body is a JSON object carrying
+// neither a non-null session_id nor a non-null session_params, sessionStamp
+// writes the request id into body session_id, marks the body mutated, and
+// reports own.
 //
 // For vLLM, sessionStamp follows vLLM's precedence: body session_id, then the
-// session header, then vllm_xargs.session_id. With none present it sets the
-// header to the request id and reports own.
-func sessionStamp(request *fwksched.InferenceRequest, engineType string) (stamp string, own, ok bool) {
+// session header, then vllm_xargs.session_id. With none present and allowStamp
+// true, it sets the header to the request id and reports own.
+func sessionStamp(request *fwksched.InferenceRequest, engineType string, allowStamp bool) (stamp string, own, ok bool) {
 	if engineType == engineadapter.EngineTypeSGLang {
-		return sglangSessionStamp(request)
+		return sglangSessionStamp(request, allowStamp)
 	}
 	var payload fwkrequest.PayloadMap
 	if request.Body != nil {
@@ -247,14 +249,14 @@ func sessionStamp(request *fwksched.InferenceRequest, engineType string) (stamp 
 			return s, false, true
 		}
 	}
-	if request.Headers == nil {
+	if !allowStamp || request.Headers == nil || request.RequestID == "" {
 		return "", false, false
 	}
 	request.Headers[sessionIDHeader] = request.RequestID
 	return request.RequestID, true, true
 }
 
-func sglangSessionStamp(request *fwksched.InferenceRequest) (stamp string, own, ok bool) {
+func sglangSessionStamp(request *fwksched.InferenceRequest, allowStamp bool) (stamp string, own, ok bool) {
 	if request.Body == nil {
 		return "", false, false
 	}
@@ -274,7 +276,7 @@ func sglangSessionStamp(request *fwksched.InferenceRequest) (stamp string, own, 
 		}
 		return "", false, false
 	}
-	if request.RequestID == "" {
+	if !allowStamp || request.RequestID == "" {
 		return "", false, false
 	}
 	request.Body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {

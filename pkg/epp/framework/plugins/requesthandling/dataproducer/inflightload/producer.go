@@ -123,11 +123,13 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 
 	var source *srckvevents.Source
 	var kvEventsEngineType string
+	var kvEventsStampSessionID bool
 	if cfg.KVEventsSourceRef != "" {
 		if source, err = fwkplugin.PluginByType[*srckvevents.Source](handle, cfg.KVEventsSourceRef); err != nil {
 			return nil, fmt.Errorf("inflight-load-producer kvEventsSourceRef: %w", err)
 		}
 		kvEventsEngineType = source.EngineType()
+		kvEventsStampSessionID = source.StampSessionID()
 	}
 
 	if cfg.MaxEstimatedOutputTokens != nil && *cfg.MaxEstimatedOutputTokens < 0 {
@@ -159,6 +161,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		PluginState:               fwkplugin.NewPluginState(ctx),
 		prefillFromKVEvents:       source != nil,
 		kvEventsEngineType:        kvEventsEngineType,
+		kvEventsStampSessionID:    kvEventsStampSessionID,
 		watch:                     newPrefillWatch(prefillPending.WithLabelValues(name)),
 	}
 	if source != nil {
@@ -204,6 +207,7 @@ type InFlightLoadProducer struct {
 	outlenBucketMissingWarn sync.Once
 	prefillFromKVEvents     bool
 	kvEventsEngineType      string
+	kvEventsStampSessionID  bool
 	watch                   *prefillWatch
 }
 
@@ -528,7 +532,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 	var ownStamp bool
 	var targets map[string]fwksched.Endpoint
 	if p.prefillFromKVEvents && request.Body != nil && request.Body.TokenizedRequest != nil {
-		if stamp, ownStamp, _ = sessionStamp(request, p.kvEventsEngineType); stamp != "" {
+		if stamp, ownStamp, _ = sessionStamp(request, p.kvEventsEngineType, p.kvEventsStampSessionID); stamp != "" {
 			targets = make(map[string]fwksched.Endpoint, len(result.ProfileResults))
 		}
 	}

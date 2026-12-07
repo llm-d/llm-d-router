@@ -63,6 +63,61 @@ func TestSourceEngineType(t *testing.T) {
 	require.Equal(t, engineadapter.EngineTypeSGLang, (&Source{config: &events.Config{EngineType: engineadapter.EngineTypeSGLang}}).EngineType())
 }
 
+func TestSourceStampSessionID(t *testing.T) {
+	cases := map[string]struct {
+		raw        string
+		wantEngine string
+		wantStamp  bool
+	}{
+		"vllm_default":         {raw: ``, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: true},
+		"vllm_explicit_true":   {raw: `{"engineType":"vllm","stampSessionID":true}`, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: true},
+		"vllm_explicit_false":  {raw: `{"engineType":"vllm","stampSessionID":false}`, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: false},
+		"sglang_default":       {raw: `{"engineType":"sglang"}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: false},
+		"sglang_explicit_true": {raw: `{"engineType":"sglang","stampSessionID":true}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: true},
+		"sglang_explicit_false": {
+			raw: `{"engineType":"sglang","stampSessionID":false}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: false,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			handle := plugin.NewEppHandle(ctx, nil)
+			var decoder *json.Decoder
+			if tc.raw != "" {
+				decoder = plugin.StrictDecoder(json.RawMessage(tc.raw))
+			}
+			inst, err := Factory("events", decoder, handle)
+			require.NoError(t, err)
+			src, ok := inst.(*Source)
+			require.True(t, ok)
+			require.Equal(t, tc.wantEngine, src.EngineType())
+			require.Equal(t, tc.wantStamp, src.StampSessionID())
+		})
+	}
+}
+
+func TestSourceFactoryRejectsUnknownField(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := Factory("events", plugin.StrictDecoder(json.RawMessage(`{"unknownField":true}`)), plugin.NewEppHandle(ctx, nil))
+	require.ErrorContains(t, err, "unknown field")
+}
+
+func TestSourceWithStampSessionIDOption(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := events.DefaultConfig()
+	cfg.EngineType = engineadapter.EngineTypeSGLang
+	defaultSrc, err := New(ctx, "default-sglang", cfg)
+	require.NoError(t, err)
+	require.False(t, defaultSrc.StampSessionID())
+
+	enabledSrc, err := New(ctx, "enabled-sglang", cfg, WithStampSessionID(true))
+	require.NoError(t, err)
+	require.True(t, enabledSrc.StampSessionID())
+}
+
 type recordingConsumer struct {
 	name       string
 	mu         sync.Mutex
