@@ -128,6 +128,21 @@ func TestUpdateStateAndSendIfNeeded_EvictedCarriesRequestID(t *testing.T) {
 		string(srv.sentResponses[0].GetImmediateResponse().GetBody()))
 }
 
+func TestUpdateStateAndSendIfNeeded_EvictedReplacesInvalidRequestID(t *testing.T) {
+	t.Parallel()
+	srv := &mockProcessServer{}
+
+	reqCtx := &RequestContext{
+		requestState: requestEvicted,
+		Request:      &Request{ID: "epp-1", Headers: map[string]string{"x-request-id": "bad id <script>"}},
+	}
+
+	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))
+	require.Len(t, srv.sentResponses, 1)
+	assert.Equal(t, `{"error":{"message":"request evicted by flow control (request_id: epp-1)","type":"rate_limit_error","code":429}}`,
+		string(srv.sentResponses[0].GetImmediateResponse().GetBody()))
+}
+
 func TestUpdateStateAndSendIfNeeded_NotEvicted(t *testing.T) {
 	t.Parallel()
 	srv := &mockProcessServer{}

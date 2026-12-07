@@ -412,13 +412,18 @@ func (r *RequestContext) apiType() reqcommon.APIType {
 	return reqcommon.DetectAPIType(fwkrequest.GetRequestPath(headers))
 }
 
-// requestID returns the request's x-request-id, which the EPP sets when the
-// client sent none, or "" before the request headers arrive.
+// requestID returns the ID an error response carries: the request's
+// x-request-id, which the EPP sets when the client sent none, or the EPP's own
+// request ID when the client's value fails reqcommon.ValidRequestID. It returns
+// "" before the request headers arrive.
 func (r *RequestContext) requestID() string {
 	if r.Request == nil {
 		return ""
 	}
-	return r.Request.Headers[reqcommon.RequestIDHeaderKey]
+	if id := r.Request.Headers[reqcommon.RequestIDHeaderKey]; reqcommon.ValidRequestID(id) {
+		return id
+	}
+	return r.Request.ID
 }
 
 // releaseRequestBody drops the request body once it has been forwarded, because
