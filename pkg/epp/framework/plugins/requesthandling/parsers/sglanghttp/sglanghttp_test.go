@@ -17,6 +17,7 @@ limitations under the License.
 package sglanghttp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -329,6 +330,22 @@ func TestSGLangHTTPParser_ParseRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "prefixed generate path",
+			headers: map[string]string{":path": "/proxy/v1/generate"},
+			body:    map[string]any{"input_ids": []any{1, 2, 3}},
+			want: &fwkrequest.InferenceRequestBody{
+				Generate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+			},
+		},
+		{
+			name:    "prefixed generate path with trailing slash",
+			headers: map[string]string{":path": "/proxy/generate/"},
+			body:    map[string]any{"input_ids": []any{1, 2, 3}},
+			want: &fwkrequest.InferenceRequestBody{
+				Generate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+			},
+		},
+		{
 			name:    "unsupported path",
 			headers: map[string]string{":path": "/v1/completions"},
 			body:    map[string]any{"input_ids": []any{1, 2, 3}},
@@ -349,11 +366,15 @@ func TestSGLangHTTPParser_ParseRequest(t *testing.T) {
 			if tt.wantErr {
 				return
 			}
-			wantMap, err := parserutil.UnmarshalMapWithRawField(bodyBytes, "input_ids")
+			wantMap, err := parserutil.UnmarshalEnvelope(bodyBytes, generateEnvelopeRawFields...)
 			if err != nil {
 				t.Fatalf("unmarshal body: %v", err)
 			}
 			tt.want.Payload = fwkrequest.PayloadMap(wantMap)
+			tt.want.RawBody = bodyBytes
+			if !got.JSONValidated {
+				t.Errorf("JSONValidated = false, want true")
+			}
 			if got.SkipResponseProcessing {
 				t.Errorf("SkipResponseProcessing = true, want false")
 			}
@@ -361,6 +382,37 @@ func TestSGLangHTTPParser_ParseRequest(t *testing.T) {
 				t.Errorf("Body mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestSGLangHTTPParser_EnvelopeSharesMediaInput(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	img := strings.Repeat("A", 256*1024)
+	body := []byte(`{"model":"qwen-vl","input_ids":[1,2,3],"text":"prompt","image_data":["` + img + `"],"video_data":"v.mp4","audio_data":"a.wav","sampling_params":{"max_new_tokens":8}}`)
+
+	parsed, err := parser.ParseRequest(context.Background(), body, map[string]string{":path": "/generate"})
+	if err != nil {
+		t.Fatalf("ParseRequest() error = %v", err)
+	}
+	payload, ok := parsed.Body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		t.Fatalf("Payload type = %T, want PayloadMap", parsed.Body.Payload)
+	}
+	for _, key := range append(append([]string{}, generateEnvelopeRawFields...), "sampling_params") {
+		raw, ok := payload[key].(json.RawMessage)
+		if !ok {
+			t.Fatalf("%s type = %T, want json.RawMessage", key, payload[key])
+		}
+		start := bytes.Index(body, raw)
+		if start < 0 || &raw[0] != &body[start] {
+			t.Errorf("%s is a copy, want a slice of the input buffer", key)
+		}
+		if cap(raw) != len(raw) {
+			t.Errorf("%s capacity = %d, want %d", key, cap(raw), len(raw))
+		}
+	}
+	if !bytes.Equal(parsed.Body.RawBody, body) {
+		t.Errorf("RawBody mismatch")
 	}
 }
 
@@ -392,6 +444,21 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			name:        "a non string cache_salt",
 			body:        `{"input_ids":[1,2,5],"cache_salt":7}`,
 			errContains: "cache_salt must be a string",
+		},
+		{
+			name:        "array_cache_salt",
+			body:        `{"input_ids":[1,2,5],"cache_salt":["a"]}`,
+			errContains: "cache_salt must be a string",
+		},
+		{
+			name:        "non_string_extra_key",
+			body:        `{"input_ids":[1,2,5],"extra_key":7}`,
+			errContains: "extra_key must be a string",
+		},
+		{
+			name:        "non_bool_stream",
+			body:        `{"input_ids":[1,2,5],"stream":"yes"}`,
+			errContains: "stream must be a boolean",
 		},
 		{
 			name:        "empty input_ids",
@@ -446,11 +513,12 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 	parser := NewSGLangHTTPParser()
 
 	tests := []struct {
-		name    string
-		body    string
-		headers map[string]string
-		want    *fwkrequest.Usage
-		wantErr bool
+		name               string
+		body               string
+		headers            map[string]string
+		want               *fwkrequest.Usage
+		wantStreamedEvents int
+		wantErr            bool
 	}{
 		{
 			name: "non-streaming response",
@@ -488,26 +556,48 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 			body: "data: {\"text\":\"he\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n" +
 				"data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
 				"data: [DONE]\n\n",
-			want: &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 2,
 		},
 		{
-			name:    "streaming — intermediate chunk without finish_reason returns nil",
-			headers: map[string]string{"Content-Type": "text/event-stream"},
-			body:    "data: {\"text\":\"he\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
-			want:    nil,
+			name:               "streaming — intermediate chunk without finish_reason returns nil",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"he\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+			want:               nil,
+			wantStreamedEvents: 1,
 		},
 		{
 			name:    "streaming detected from content type",
 			headers: map[string]string{"Content-Type": "text/event-stream; charset=utf-8"},
 			body: "event: generation\n" +
 				"data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n",
-			want: &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 1,
 		},
 		{
-			name:    "streaming — [DONE] only",
+			name:               "streaming — [DONE] only",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: [DONE]\n\n",
+			want:               nil,
+			wantStreamedEvents: 0,
+		},
+		{
+			name:    "streaming_crlf_line_endings",
 			headers: map[string]string{"Content-Type": "text/event-stream"},
-			body:    "data: [DONE]\n\n",
-			want:    nil,
+			body: "data: {\"text\":\"a\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\r\n\r\n" +
+				"data: {\"text\":\"ab\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\":{\"type\":\"stop\"}}}\r\n\r\n" +
+				"data: [DONE]\r\n\r\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12},
+			wantStreamedEvents: 2,
+		},
+		{
+			name:    "streaming_counts_events_after_terminal_event",
+			headers: map[string]string{"Content-Type": "text/event-stream"},
+			body: "data: {\"text\":\"a\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
+				"data: {\"text\":\"\"}\n\n" +
+				"data: [DONE]\n\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13},
+			wantStreamedEvents: 2,
 		},
 		{
 			name: "empty body",
@@ -536,11 +626,16 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 				return
 			}
 			var gotUsage *fwkrequest.Usage
+			var gotEvents int
 			if got != nil {
 				gotUsage = got.Usage
+				gotEvents = got.StreamedEvents
 			}
 			if diff := cmp.Diff(tt.want, gotUsage); diff != "" {
 				t.Errorf("Usage mismatch (-want +got):\n%s", diff)
+			}
+			if gotEvents != tt.wantStreamedEvents {
+				t.Errorf("StreamedEvents = %d, want %d", gotEvents, tt.wantStreamedEvents)
 			}
 		})
 	}
@@ -548,7 +643,7 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 
 func TestSGLangHTTPParser_RejectsPathWithoutSegmentBoundary(t *testing.T) {
 	parser := NewSGLangHTTPParser()
-	for _, path := range []string{"/regenerate", "/health_generate", "/vertex_generate", "/inference/v1/generate", "/prefix/generate"} {
+	for _, path := range []string{"/regenerate", "/health_generate", "/vertex_generate"} {
 		t.Run(path, func(t *testing.T) {
 			_, err := parser.ParseRequest(
 				context.Background(),
