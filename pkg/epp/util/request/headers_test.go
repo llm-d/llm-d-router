@@ -52,6 +52,7 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 		metadata.AudioBytesPerSecondHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
+		reqcommon.TrustedCallerAuthHeaderKey,
 		routing.EndpointPinHeader,
 		metadata.DestinationEndpointKey,
 		metadata.DestinationEndpointServedKey,
@@ -74,4 +75,8 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 	// Upstream model servers legitimately emit Retry-After on 429s; keeping it out of
 	// OutputInjectionHeaders preserves those headers in HandleResponseHeaders.
 	assert.False(t, IsSystemOwnedHeader(errcommon.RetryAfterHeaderKey))
+	// CallerAuthHeaders must not live in InputControlHeaders so a multi-cluster
+	// hub with forwardInputControlHeaders never forwards the per-hop signature.
+	assert.True(t, CallerAuthHeaders.Has(reqcommon.TrustedCallerAuthHeaderKey))
+	assert.False(t, InputControlHeaders.Has(reqcommon.TrustedCallerAuthHeaderKey))
 }

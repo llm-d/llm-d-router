@@ -18,12 +18,18 @@ package sessionaffinity
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	sessionutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 	"github.com/llm-d/llm-d-router/test/utils"
@@ -171,4 +177,31 @@ func TestSessionIDHeaderFilter_NeverNarrowsToEmpty(t *testing.T) {
 			t.Errorf("filter with empty input = %d endpoints, want 0", len(got))
 		}
 	})
+}
+
+// TestSessionAffinity_RequestOutlivesTTL checks the turn after a request that
+// outlasted the TTL is still pinned.
+func TestSessionAffinity_RequestOutlivesTTL(t *testing.T) {
+	for name, factory := range map[string]plugin.FactoryFunc{
+		"single_cluster": Factory,
+		"multi_cluster":  MultiClusterFactory,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				params := plugin.StrictDecoder(json.RawMessage(`{"strategy":"session_id","sessionIdConfig":{"sources":[{"header":"x-session-token"}]}}`))
+				p, err := factory("test", params, utils.NewTestHandle(utils.NewTestContext(t)))
+				require.NoError(t, err)
+				podA, podB := filterTestEndpoint("pod-a"), filterTestEndpoint("pod-b")
+
+				stream, endStream := context.WithCancel(t.Context())
+				require.NoError(t, p.(fwkrh.PreRequest).PreRequest(stream, filterRequest("s1"), filterResultFor(podB)))
+				time.Sleep(320 * time.Second)
+				endStream()
+				time.Sleep(290 * time.Second)
+
+				got := p.(scheduling.Filter).Filter(t.Context(), filterRequest("s1"), []scheduling.Endpoint{podA, podB})
+				assert.Equal(t, []string{"pod-b"}, filterPodNames(got))
+			})
+		})
+	}
 }

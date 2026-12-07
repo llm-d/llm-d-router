@@ -45,6 +45,10 @@ type BlockExtraFeatures struct {
 	CacheSalt string
 }
 
+// CacheSaltKey marks an extra-keys entry as the request cache salt, for engines
+// whose events report the salt apart from multimodal items.
+type CacheSaltKey string
+
 // MMContinuation reports whether a block's first MM entry continues the item
 // that ends the previous block, as read from vLLM's block-relative offset.
 type MMContinuation uint8
@@ -63,9 +67,10 @@ type PlaceholderRange struct {
 }
 
 // ParseRawExtraKeys converts the raw [][]any from BlockStoredEvent.ExtraKeys
-// into typed []*BlockExtraFeatures. A first entry equal to loraName is dropped;
-// the request key carries the adapter as its model name. Each other element is
-// either:
+// into typed []*BlockExtraFeatures. A first string entry equal to loraName is
+// dropped; the request key carries the adapter as its model name. Each other
+// element is one of:
+//   - a CacheSaltKey (the request cache salt, kept in CacheSalt),
 //   - a bare string identifier (vLLM <= v0.18.x: mm_feature.identifier), or
 //   - a 2-element [string, int] tuple (vLLM v0.19.0+: identifier and
 //     block-relative offset). The offsets are kept in MMOffsets, and the
@@ -95,6 +100,9 @@ func ParseRawExtraKeys(raw [][]any, loraName string) ([]*BlockExtraFeatures, err
 		offsetsComplete := true
 		for _, entry := range blockKeys {
 			switch v := entry.(type) {
+			case CacheSaltKey:
+				features.CacheSalt = string(v)
+				continue
 			case string:
 				if tupleLayout {
 					features.CacheSalt = v
