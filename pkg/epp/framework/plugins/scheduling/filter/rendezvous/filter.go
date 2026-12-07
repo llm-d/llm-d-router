@@ -152,9 +152,9 @@ func MultiClusterFactory(name string, raw *json.Decoder, handle plugin.Handle) (
 }
 
 // roomCheck is the built-in room check. A cluster with flow control is full for a priority-P
-// request when a band of priority P or higher (served first) waited over maxWait, or held
-// requests with no dispatch for maxWait. Without flow control, it is full when its average
-// vLLM queue per pod reaches maxQueue or is not reported.
+// request when a band of priority P or higher (served first) waited, or is predicted to make a
+// new request wait, over maxWait, or held requests with no dispatch for maxWait. Without flow
+// control, it is full when its average vLLM queue per pod reaches maxQueue or is not reported.
 type roomCheck struct {
 	maxWait float64
 	queue   scheduling.Filter
@@ -218,7 +218,7 @@ func (r *roomCheck) backedUp(bands attrmetrics.MultiClusterFlowControl, priority
 		if p < priority {
 			continue
 		}
-		if band.RecentWait > r.maxWait || (band.Held > 0 && now-band.LastProgress > r.maxWait) {
+		if band.RecentWait > r.maxWait || band.PredictedWait > r.maxWait || (band.Held > 0 && now-band.LastProgress > r.maxWait) {
 			return true
 		}
 	}
