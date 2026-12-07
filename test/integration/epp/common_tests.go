@@ -452,11 +452,11 @@ func commonTestCases(prio func(int) int) []testCase {
 		{
 			name: "request missing model field",
 			requests: fwkepp.ReqRaw(
-				map[string]string{"content-type": "application/json"},
+				map[string]string{"content-type": "application/json", reqcommon.RequestIDHeaderKey: "test-request-id"},
 				`{"prompt":"hello world"}`,
 			),
 			wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-				"model not found in request body"),
+				"model not found in request body (request_id: test-request-id)"),
 		},
 	}
 }
