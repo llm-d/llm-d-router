@@ -132,6 +132,9 @@ lifecycle handled by the router.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_request_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Requests processed after successful parsing and scheduling. |
+| `llm_d_epp_requests_total` | Counter | `priority_class`, `fairness_id` | Requests by priority class (`critical` or `sheddable`). See [Priority class](#priority-class). |
+| `llm_d_epp_priority_class_shed_total` | Counter | `priority_class`, `fairness_id` | Sheddable-band requests dropped under load. See [Priority class](#priority-class). |
+| `llm_d_epp_priority_class_unknown_total` | Counter | `reason` | Empty or unrecognized `x-llm-d-inference-priority-class` values. `reason` is `invalid`. |
 | `llm_d_epp_request_error_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `error_code` | Errored requests, including early rejections. A request evicted after dispatch is counted with `error_code="ResourceExhausted"`. A model server response with a 5xx status is counted with `error_code="ModelServerError"`, and one with a 4xx status with `error_code="ModelServerClientError"`. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_outcome_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `outcome`, `reason` | Requests by how they ended. See [Request outcomes](#request-outcomes). |
 | `llm_d_epp_request_duration_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | End-to-end request latency on response completion. Carries a trace exemplar; see [Exemplars](#exemplars). |
@@ -249,6 +252,39 @@ Longer ladders increase series cardinality and can affect rolling-upgrade query 
 - **Rolling upgrades.** Pods on the old and new layouts expose different `le` sets at the same
   time, so a query window spanning both can combine two bucket layouts until the rollout
   finishes.
+
+### Priority class
+
+`x-llm-d-inference-priority-class` selects the class. `sheddable` is admitted at priority `-1`.
+`critical`, a missing header, and an empty or unrecognized header keep the InferenceObjective
+priority. An empty or unrecognized header also increments
+`llm_d_epp_priority_class_unknown_total{reason="invalid"}`. The raw header text is not a label.
+
+`llm_d_epp_requests_total` counts each request once. `priority_class` is the class after that
+normalization, not the admission priority. `llm_d_epp_priority_class_shed_total` increments when
+the admission priority is below zero and the request is dropped under load: a saturated pool, a
+flow-control capacity reject, or a queue wait that expires. A missing pool, a client disconnect,
+and an internal error do not increment it. The label is the class, so a `critical` request that
+kept a negative objective priority and was dropped is `critical` and is not part of the sheddable
+shed rate.
+
+`fairness_id` uses the same cap as the other EPP series. A request with no fairness id is
+`default-flow`. The scheduling span carries `llm_d.epp.priority_class` beside `request_prio`.
+
+For one fairness id, the committed fraction and the excess shed rate are:
+
+```promql
+sum by (fairness_id) (rate(llm_d_epp_requests_total{priority_class="critical"}[5m]))
+/
+sum by (fairness_id) (rate(llm_d_epp_requests_total{priority_class=~"critical|sheddable"}[5m]))
+
+sum by (fairness_id) (rate(llm_d_epp_priority_class_shed_total{priority_class="sheddable"}[5m]))
+/
+sum by (fairness_id) (rate(llm_d_epp_requests_total{priority_class="sheddable"}[5m]))
+```
+
+Admission behavior, the flow-control gate, and the saturation polling window are in
+[Configure optimistic scheduling](./optimistic-scheduling.md).
 
 #### Request outcomes
 

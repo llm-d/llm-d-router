@@ -911,14 +911,21 @@ func TestDirector_HandleRequest(t *testing.T) {
 		extraRequestHeaderPlugins []fwkrh.RequestHeaderProcessor
 		requestHeaders            map[string]string // Extra headers set on the incoming request.
 		wantMutatedBody           map[string]any
-		wantRawBodyUnchanged      bool   // If true, assert reqCtx.Request.RawBody is byte-identical to the marshaled reqBodyMap.
-		propagatePriority         bool   // If true, enable requestHandler.propagatePriority on the director.
-		composeFairnessIDs        bool   // If true, enable requestHandler.composeFairnessIDs on the director.
-		requestStreamUsage        bool   // If true, enable requestHandler.requestStreamUsage on the director.
-		wantUsageRequested        bool   // Asserted against returnedReqCtx.StreamUsageRequested.
-		fairnessIDHeader          string // If non-empty, set as metadata.FlowFairnessIDKey on the incoming request.
-		wantFairnessID            string // If non-empty, asserted against returnedReqCtx.SchedulingRequest.FairnessID.
-		wantAdmitPriority         *int   // If non-nil, asserted against the priority passed to Admit and carried on the request.
+		wantRawBodyUnchanged      bool    // If true, assert reqCtx.Request.RawBody is byte-identical to the marshaled reqBodyMap.
+		propagatePriority         bool    // If true, enable requestHandler.propagatePriority on the director.
+		composeFairnessIDs        bool    // If true, enable requestHandler.composeFairnessIDs on the director.
+		requestStreamUsage        bool    // If true, enable requestHandler.requestStreamUsage on the director.
+		wantUsageRequested        bool    // Asserted against returnedReqCtx.StreamUsageRequested.
+		fairnessIDHeader          string  // If non-empty, set as metadata.FlowFairnessIDKey on the incoming request.
+		wantFairnessID            string  // If non-empty, asserted against returnedReqCtx.SchedulingRequest.FairnessID.
+		wantAdmitPriority         *int    // If non-nil, asserted against the priority passed to Admit and carried on the request.
+		priorityClassHeader       *string // When set, sent as metadata.PriorityClassKey, including an empty value.
+		wantPriorityClass         string
+		wantUnknownPriorityClass  bool
+		unknownRawLabel           string   // When set, this label must not be incremented on the unknown counter.
+		wantShed                  bool     // Sheddable drop under load increments the shed counter.
+		saturation                *float64 // When set, admission uses the legacy controller at this saturation.
+		wantErrSubstr             string
 		wantSpanFairnessID        string // If non-empty, asserted against request_orchestration span fairness ID.
 		wantSource                string // If non-empty, asserted against request_orchestration span source.
 		rewrites                  []*v1alpha2.InferenceModelRewrite
@@ -2370,6 +2377,265 @@ func TestDirector_HandleRequest(t *testing.T) {
 			wantErrCode:            errcommon.Internal,
 			inferenceObjectiveName: objectiveName,
 		},
+		{
+			name: "missing priority class keeps the objective priority",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			wantFairnessID:         reqcommon.DefaultFairnessID,
+			wantPriorityClass:      metadata.PriorityClassCritical,
+			wantAdmitPriority:      ptr.To(2),
+		},
+		{
+			name: "sheddable priority class moves admission onto the negative band",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			fairnessIDHeader:       "user-123",
+			wantFairnessID:         "user-123",
+			priorityClassHeader:    ptr.To(metadata.PriorityClassSheddable),
+			wantPriorityClass:      metadata.PriorityClassSheddable,
+			wantAdmitPriority:      ptr.To(sheddableAdmissionPriority),
+		},
+		{
+			name: "critical priority class does not promote a negative objective",
+			reqBodyMap: map[string]any{
+				"model":  modelSheddable,
+				"prompt": "sheddable prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: modelSheddable,
+			inferenceObjectiveName: objectiveNameSheddable,
+			fairnessIDHeader:       "user-123",
+			wantFairnessID:         "user-123",
+			priorityClassHeader:    ptr.To(metadata.PriorityClassCritical),
+			wantPriorityClass:      metadata.PriorityClassCritical,
+			wantAdmitPriority:      ptr.To(-1),
+		},
+		{
+			name: "full pool drops a critical request that kept a negative objective",
+			reqBodyMap: map[string]any{
+				"model":  modelSheddable,
+				"prompt": "sheddable prompt",
+			},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: modelSheddable,
+			inferenceObjectiveName: objectiveNameSheddable,
+			wantFairnessID:         reqcommon.DefaultFairnessID,
+			priorityClassHeader:    ptr.To(metadata.PriorityClassCritical),
+			wantPriorityClass:      metadata.PriorityClassCritical,
+			wantAdmitPriority:      ptr.To(-1),
+			saturation:             ptr.To(1.0),
+			wantErrCode:            errcommon.ResourceExhausted,
+			wantErrSubstr:          "system saturated, sheddable request dropped",
+			wantShed:               true,
+		},
+		{
+			name: "full pool drops a sheddable priority class",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "sheddable prompt",
+			},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			wantFairnessID:         reqcommon.DefaultFairnessID,
+			priorityClassHeader:    ptr.To(metadata.PriorityClassSheddable),
+			wantPriorityClass:      metadata.PriorityClassSheddable,
+			wantAdmitPriority:      ptr.To(sheddableAdmissionPriority),
+			saturation:             ptr.To(1.0),
+			wantErrCode:            errcommon.ResourceExhausted,
+			wantErrSubstr:          "system saturated, sheddable request dropped",
+			wantShed:               true,
+		},
+		{
+			name: "spare capacity admits a sheddable priority class",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "sheddable prompt",
+			},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			wantFairnessID:         reqcommon.DefaultFairnessID,
+			priorityClassHeader:    ptr.To(metadata.PriorityClassSheddable),
+			wantPriorityClass:      metadata.PriorityClassSheddable,
+			wantAdmitPriority:      ptr.To(sheddableAdmissionPriority),
+			saturation:             ptr.To(0.0),
+		},
+		{
+			name: "full pool still admits a critical priority class",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			wantFairnessID:         reqcommon.DefaultFairnessID,
+			priorityClassHeader:    ptr.To(metadata.PriorityClassCritical),
+			wantPriorityClass:      metadata.PriorityClassCritical,
+			wantAdmitPriority:      ptr.To(2),
+			saturation:             ptr.To(1.0),
+		},
+		{
+			name: "flow control capacity reject of a sheddable request is a shed",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "sheddable prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Msg:     "request rejected by flow control",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			}},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			fairnessIDHeader:       "tenant-a",
+			wantFairnessID:         "tenant-a",
+			priorityClassHeader:    ptr.To(metadata.PriorityClassSheddable),
+			wantPriorityClass:      metadata.PriorityClassSheddable,
+			wantAdmitPriority:      ptr.To(sheddableAdmissionPriority),
+			wantErrCode:            errcommon.ResourceExhausted,
+			wantErrSubstr:          "request rejected by flow control",
+			wantShed:               true,
+		},
+		{
+			name: "flow control queue expiry of a sheddable request is a shed",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "sheddable prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "request timed out in queue",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonTTLExpired)},
+			}},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			wantFairnessID:         reqcommon.DefaultFairnessID,
+			priorityClassHeader:    ptr.To(metadata.PriorityClassSheddable),
+			wantPriorityClass:      metadata.PriorityClassSheddable,
+			wantAdmitPriority:      ptr.To(sheddableAdmissionPriority),
+			wantErrCode:            errcommon.ServiceUnavailable,
+			wantErrSubstr:          "request timed out in queue",
+			wantShed:               true,
+		},
+		{
+			name: "client disconnect of a sheddable request is not a shed",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "sheddable prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "client disconnected",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonContextCancelled)},
+			}},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			wantFairnessID:         reqcommon.DefaultFairnessID,
+			priorityClassHeader:    ptr.To(metadata.PriorityClassSheddable),
+			wantPriorityClass:      metadata.PriorityClassSheddable,
+			wantAdmitPriority:      ptr.To(sheddableAdmissionPriority),
+			wantErrCode:            errcommon.ServiceUnavailable,
+			wantErrSubstr:          "client disconnected",
+		},
+		{
+			name: "flow control capacity reject of a critical request is not a priority-class shed",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Msg:     "request rejected by flow control",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			}},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			fairnessIDHeader:       "tenant-a",
+			wantFairnessID:         "tenant-a",
+			priorityClassHeader:    ptr.To(metadata.PriorityClassCritical),
+			wantPriorityClass:      metadata.PriorityClassCritical,
+			wantAdmitPriority:      ptr.To(2),
+			wantErrCode:            errcommon.ResourceExhausted,
+			wantErrSubstr:          "request rejected by flow control",
+		},
+		{
+			name: "empty priority class is critical and invalid",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName:   model,
+			inferenceObjectiveName:   objectiveName,
+			wantFairnessID:           reqcommon.DefaultFairnessID,
+			priorityClassHeader:      ptr.To(""),
+			wantPriorityClass:        metadata.PriorityClassCritical,
+			wantAdmitPriority:        ptr.To(2),
+			wantUnknownPriorityClass: true,
+		},
+		{
+			name: "unrecognized priority class is critical and does not label the raw value",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName:   model,
+			inferenceObjectiveName:   objectiveName,
+			wantFairnessID:           reqcommon.DefaultFairnessID,
+			priorityClassHeader:      ptr.To("excess"),
+			wantPriorityClass:        metadata.PriorityClassCritical,
+			wantAdmitPriority:        ptr.To(2),
+			wantUnknownPriorityClass: true,
+			unknownRawLabel:          "excess",
+		},
 	}
 
 	period := time.Second
@@ -2422,7 +2688,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 					config = config.WithDataProducerPlugins(test.dataProducerPlugin)
 				}
 				var recorder *tracetest.SpanRecorder
-				if test.wantSource != "" || test.wantAdmitPriority != nil {
+				if test.wantSource != "" || test.wantAdmitPriority != nil || test.wantPriorityClass != "" {
 					recorder = tracetest.NewSpanRecorder()
 					previousProvider := otel.GetTracerProvider()
 					provider := sdktrace.NewTracerProvider(
@@ -2462,7 +2728,14 @@ func TestDirector_HandleRequest(t *testing.T) {
 				}
 
 				endpointCandidates := NewDatastoreEndpointCandidates(ds)
-				director := NewDirectorWithConfig(ds, mockSched, test.mockAdmissionController, endpointCandidates, config, "")
+				admissionController := AdmissionController(test.mockAdmissionController)
+				if test.saturation != nil {
+					saturation := *test.saturation
+					admissionController = NewLegacyAdmissionController(&mockSaturationDetector{
+						SaturationFunc: func(context.Context, []fwkdl.Endpoint) float64 { return saturation },
+					}, endpointCandidates)
+				}
+				director := NewDirectorWithConfig(ds, mockSched, admissionController, endpointCandidates, config, "")
 				if test.emptyEndpoints {
 					director.endpointCandidates = &fccontractmocks.MockEndpointCandidates{}
 				}
@@ -2510,6 +2783,22 @@ func TestDirector_HandleRequest(t *testing.T) {
 				if test.fairnessIDHeader != "" {
 					reqCtx.Request.Headers[metadata.FlowFairnessIDKey] = test.fairnessIDHeader
 				}
+				if test.priorityClassHeader != nil {
+					reqCtx.Request.Headers[metadata.PriorityClassKey] = *test.priorityClassHeader
+				}
+				var beforeClass, beforeUnknown, beforeRaw, beforeShed float64
+				shedFairnessID := test.wantFairnessID
+				if shedFairnessID == "" {
+					shedFairnessID = reqcommon.DefaultFairnessID
+				}
+				if test.wantPriorityClass != "" {
+					beforeClass = promtestutil.ToFloat64(metrics.LlmdPriorityClassRequestsTotal.WithLabelValues(test.wantPriorityClass, shedFairnessID))
+					beforeUnknown = promtestutil.ToFloat64(metrics.LlmdPriorityClassUnknownTotal.WithLabelValues(metrics.PriorityClassUnknownReasonInvalid))
+					beforeShed = promtestutil.ToFloat64(metrics.LlmdPriorityClassShedTotal.WithLabelValues(test.wantPriorityClass, shedFairnessID))
+					if test.unknownRawLabel != "" {
+						beforeRaw = promtestutil.ToFloat64(metrics.LlmdPriorityClassUnknownTotal.WithLabelValues(test.unknownRawLabel))
+					}
+				}
 
 				reqCtx.Parser = test.parser
 				if reqCtx.Parser == nil {
@@ -2524,7 +2813,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 					reqTraceCtx := tracing.BeginRequestAttribution(ctx, test.fairnessIDHeader)
 					returnedReqCtx, err = director.HandleRequest(reqTraceCtx, reqCtx, parseResult.Body)
 				}
-				if parseErr == nil && (test.wantSource != "" || test.wantAdmitPriority != nil) {
+				if parseErr == nil && (test.wantSource != "" || test.wantAdmitPriority != nil || test.wantPriorityClass != "") {
 					wantID := test.wantSpanFairnessID
 					if wantID == "" {
 						wantID = reqcommon.DefaultFairnessID
@@ -2548,8 +2837,39 @@ func TestDirector_HandleRequest(t *testing.T) {
 							require.True(t, hasPriority, "request_prio attribute must be set")
 							assert.Equal(t, int64(*test.wantAdmitPriority), priority.AsInt64(), "request_prio attribute mismatch")
 						}
+						if test.wantPriorityClass != "" {
+							classAttr, hasClass := attrs.Value(attribute.Key("llm_d.epp.priority_class"))
+							require.True(t, hasClass, "span should carry llm_d.epp.priority_class")
+							assert.Equal(t, test.wantPriorityClass, classAttr.AsString())
+						}
 					}
 					require.True(t, found, "request orchestration span must exist")
+				}
+
+				if test.wantPriorityClass != "" {
+					require.NotNil(t, returnedReqCtx)
+					assert.Equal(t, test.wantPriorityClass, returnedReqCtx.PriorityClass)
+					if returnedReqCtx.SchedulingRequest != nil {
+						assert.Equal(t, test.wantPriorityClass, returnedReqCtx.SchedulingRequest.PriorityClass)
+					}
+					if test.wantAdmitPriority != nil {
+						assert.Equal(t, *test.wantAdmitPriority, returnedReqCtx.Priority)
+					}
+					wantShed := beforeShed
+					if test.wantShed {
+						wantShed++
+					}
+					assert.Equal(t, wantShed, promtestutil.ToFloat64(metrics.LlmdPriorityClassShedTotal.WithLabelValues(test.wantPriorityClass, shedFairnessID)))
+					assert.Equal(t, beforeClass+1, promtestutil.ToFloat64(metrics.LlmdPriorityClassRequestsTotal.WithLabelValues(test.wantPriorityClass, shedFairnessID)))
+					unknownAfter := promtestutil.ToFloat64(metrics.LlmdPriorityClassUnknownTotal.WithLabelValues(metrics.PriorityClassUnknownReasonInvalid))
+					if test.wantUnknownPriorityClass {
+						assert.Equal(t, beforeUnknown+1, unknownAfter)
+					} else {
+						assert.Equal(t, beforeUnknown, unknownAfter)
+					}
+					if test.unknownRawLabel != "" {
+						assert.Equal(t, beforeRaw, promtestutil.ToFloat64(metrics.LlmdPriorityClassUnknownTotal.WithLabelValues(test.unknownRawLabel)))
+					}
 				}
 
 				if test.wantErrCode != "" {
@@ -2559,6 +2879,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 						assert.Equal(t, test.wantErrCode, e.Code, "Error code mismatch")
 						if test.wantDroppedReason != "" {
 							assert.Equal(t, test.wantDroppedReason, e.Headers[errcommon.RequestDroppedReasonHeaderKey], "drop-reason header mismatch")
+						}
+						if test.wantErrSubstr != "" {
+							assert.Contains(t, e.Msg, test.wantErrSubstr, "Error message mismatch")
 						}
 					}
 					return
@@ -2596,7 +2919,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 					assert.Equal(t, test.wantFairnessID, returnedReqCtx.SchedulingRequest.FairnessID, "SchedulingRequest.FairnessID mismatch")
 				}
 
-				if test.wantAdmitPriority != nil {
+				if test.wantAdmitPriority != nil && test.mockAdmissionController != nil {
 					require.NotEmpty(t, test.mockAdmissionController.admitPriorities, "admission controller was never called")
 					assert.Equal(t, *test.wantAdmitPriority,
 						test.mockAdmissionController.admitPriorities[len(test.mockAdmissionController.admitPriorities)-1],

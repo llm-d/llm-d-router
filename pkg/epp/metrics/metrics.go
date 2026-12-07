@@ -99,6 +99,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 
 		// Register other metrics
 		metrics.Registry.MustRegister(llmdRequestCounter)
+		metrics.Registry.MustRegister(LlmdPriorityClassRequestsTotal)
+		metrics.Registry.MustRegister(LlmdPriorityClassShedTotal)
+		metrics.Registry.MustRegister(LlmdPriorityClassUnknownTotal)
 		metrics.Registry.MustRegister(llmdRequestErrCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
@@ -181,6 +184,9 @@ func Reset() {
 	configActiveGeneration.Set(0)
 	configLastReloadSuccess.Set(0)
 	llmdRequestCounter.Reset()
+	LlmdPriorityClassRequestsTotal.Reset()
+	LlmdPriorityClassShedTotal.Reset()
+	LlmdPriorityClassUnknownTotal.Reset()
 	llmdRequestErrCounter.Reset()
 	llmdFairnessIDResolvedCounter.Reset()
 	llmdFairnessIDOverflowCounter.Reset()

@@ -62,6 +62,22 @@ const (
 	TPOTSLOHeaderKey = "x-llm-d-slo-tpot-ms"
 	// OldTPOTSLOHeaderKey is the deprecated alias for TPOTSLOHeaderKey.
 	OldTPOTSLOHeaderKey = "x-slo-tpot-ms"
+	// PriorityClassKey is the header a requesting layer uses to label a request
+	// critical (within quota) or sheddable (over quota). It is a scheduling hint.
+	PriorityClassKey = "x-llm-d-inference-priority-class"
+	// PriorityClassCritical is the within-quota priority class.
+	PriorityClassCritical = "critical"
+	// PriorityClassSheddable is the over-quota priority class.
+	PriorityClassSheddable = "sheddable"
+	// SheddableAdmissionPriority is the flow-control band for a sheddable request.
+	// Any priority below zero is already sheddable. Every over-quota request shares this one band,
+	// so the control plane keeps it provisioned even when no InferenceObjective uses it.
+	SheddableAdmissionPriority = -1
+
+	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
+	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
+	// system.
+	DefaultFairnessID = "default-flow"
 	// VideoFPSHeaderKey is the header key used to specify a request's source video frame rate (frames per second).
 	VideoFPSHeaderKey = "x-llm-d-video-fps"
 	// VideoDurationHeaderKey is the header key used to specify a request's video length in seconds.
@@ -95,6 +111,7 @@ var headerAliases = map[string][]string{
 	ModelNameRewriteKey: {ModelNameRewriteKey, OldModelNameRewriteKey},
 	TTFTSLOHeaderKey:    {TTFTSLOHeaderKey, OldTTFTSLOHeaderKey},
 	TPOTSLOHeaderKey:    {TPOTSLOHeaderKey, OldTPOTSLOHeaderKey},
+	PriorityClassKey:    {PriorityClassKey},
 }
 
 // HeaderNames returns the current header name followed by deprecated aliases.

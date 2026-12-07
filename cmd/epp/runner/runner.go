@@ -181,6 +181,7 @@ import (
 	testfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/test/filter"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/thunderagent"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -1303,6 +1304,10 @@ func (r *Runner) initAdmissionControl(
 	}
 	setupLog.Info("Initializing Flow Control layer")
 	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, setupLog)
+	// Provision the sheddable band before the server accepts traffic. Reconcile
+	// keeps it in the desired set afterwards. Without this, a sheddable request
+	// that arrives first is rewritten onto band 0.
+	registry.ApplyDesiredPriorities(map[int]struct{}{metadata.SheddableAdmissionPriority: {}})
 
 	deps := fccontroller.Deps{
 		Registry:            registry,
