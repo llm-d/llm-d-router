@@ -42,6 +42,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	prefixscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
@@ -329,6 +330,231 @@ func TestProduce_BigramLookahead(t *testing.T) {
 	scores := scorer.Score(ctx, request, endpoints)
 	require.Equal(t, 0.0, scores[endpoints[0]])
 	require.Equal(t, 0.5, scores[endpoints[1]])
+}
+
+func TestProduce_SGLangAndVLLMMultimodalCoexistence(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	const (
+		blockSize          = 4
+		placeholder uint32 = 151655
+		sentinel62  uint64 = 1_000_000 + (0x1234_5678_9abc << 12)
+	)
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: blockSize})
+	require.NoError(t, err)
+	config, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	indexer, err := kvcache.NewKVCacheIndexer(ctx, config, processor)
+	require.NoError(t, err)
+	consumer := kvevents.NewIndexConsumer(indexer.KVBlockIndex(), processor)
+	indexer.SetCacheFormats(consumer.CacheFormats())
+
+	endpoints := freshEndpoints()
+	sglangPod := endpoints[0].GetMetadata().Address + ":8080"
+	vllmPod := endpoints[1].GetMetadata().Address + ":8080"
+	scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"})
+
+	// SGLang pod emits 62-bit pad sentinels + mm_routing_spans + scoped request_cache_salt.
+	sglangPayload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type":               "BlockStored",
+		"block_hashes":       []uint64{100, 101},
+		"token_ids":          []any{uint64(1), uint64(2), sentinel62, sentinel62, uint64(5), uint64(6), uint64(7), uint64(8)},
+		"block_size":         blockSize,
+		"medium":             "GPU",
+		"cache_salt":         "sglang-mm-v1:aaaa",
+		"request_cache_salt": scopedSalt,
+		"mm_routing_spans":   []any{[]any{[]any{2, 2, "img-1"}}, nil},
+	}}, nil})
+	require.NoError(t, err)
+	pod, model, sglangBatch, err := engineadapter.NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic: "kv@" + sglangPod + "@test-model", Payload: sglangPayload,
+	})
+	require.NoError(t, err)
+	require.NoError(t, consumer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, sglangBatch))
+
+	// vLLM pod emits real placeholder token IDs + 2-tuple extra_keys + bare salt string.
+	vllmPayload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type":         "BlockStored",
+		"block_hashes": []uint64{200, 201},
+		"token_ids":    []uint32{1, 2, placeholder, placeholder, 5, 6, 7, 8},
+		"block_size":   blockSize,
+		"medium":       "GPU",
+		"extra_keys":   []any{[]any{[]any{"img-1", 2}, scopedSalt}, nil},
+	}}, nil})
+	require.NoError(t, err)
+	pod, model, vllmBatch, err := engineadapter.NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic: "kv@" + vllmPod + "@test-model", Payload: vllmPayload,
+	})
+	require.NoError(t, err)
+	require.NoError(t, consumer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, vllmBatch))
+
+	p := newProducerWithIndexer(ctx, indexer)
+	p.blockSizeTokens = blockSize
+	// Include one trailing token past the second block boundary so both full
+	// cached blocks are servable (the engine recomputes the last prompt token).
+	reqTokens := []uint32{1, 2, placeholder, placeholder, 5, 6, 7, 8, 9}
+	request := &scheduling.InferenceRequest{
+		RequestID: "sglang-vllm-mm", TargetModel: "test-model",
+		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+			CacheSalt: scopedSalt,
+			Prompts: []fwkrequest.PromptTokens{{
+				TokenIDs: reqTokens,
+				MultiModalFeatures: []fwkrequest.MultiModalFeature{
+					{Modality: reqcommon.ModalityImage, Hash: "img-1", Offset: 2, Length: 2},
+				},
+			}},
+		}},
+	}
+	require.NoError(t, p.Produce(ctx, request, endpoints))
+
+	// Caller's tokens stay intact and both SGLang and vLLM pods hit all 2 blocks.
+	assert.Equal(t, []uint32{1, 2, placeholder, placeholder, 5, 6, 7, 8, 9}, reqTokens)
+	for _, ep := range endpoints {
+		value, ok := ep.Get(p.dk)
+		require.True(t, ok)
+		info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+		require.True(t, ok)
+		assert.Equal(t, 2, info.CachedBlockCount(), "pod %s", ep.GetMetadata().Address)
+	}
+}
+
+func TestProduce_TextOnlyCoalescesMaskMMTokensFormats(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	endpoints := freshEndpoints()
+	maskedPod := endpoints[0].GetMetadata().Address + ":8080"
+
+	computeCalls := 0
+	matchCalls := 0
+	fakeIdx := &fakeKVCacheIndexer{
+		cacheFormat: func(pod string) kvblock.CacheFormat {
+			return kvblock.CacheFormat{
+				BlockSize:    testBlockSize,
+				MaskMMTokens: pod == maskedPod,
+			}
+		},
+		computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			computeCalls++
+			return []kvblock.BlockHash{0x11, 0x22}, nil
+		},
+		matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+			matchCalls++
+			return map[string]kvcache.PodMatch{}, nil
+		},
+	}
+
+	p := newProducerWithIndexer(ctx, fakeIdx)
+	p.speculative = kvcache.NewSpeculativeIndex(time.Minute)
+	req := &scheduling.InferenceRequest{
+		RequestID:   "text-only-mixed-mask",
+		TargetModel: "test-model",
+		Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest: &fwkrequest.TokenizedRequest{
+				Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize*2)}},
+			},
+		},
+	}
+	require.NoError(t, p.Produce(ctx, req, endpoints))
+	assert.Equal(t, 1, computeCalls, "text-only request must hash once across masked and unmasked pods")
+	assert.Equal(t, 1, matchCalls, "text-only request must walk the index once across masked and unmasked pods")
+
+	// PreRequest must still find the coalesced keys for the MaskMMTokens=true pod.
+	res := &scheduling.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*scheduling.ProfileRunResult{
+			"default": {TargetEndpoints: []scheduling.Endpoint{endpoints[0]}},
+		},
+	}
+	require.NoError(t, p.PreRequest(ctx, req, res))
+	assert.Equal(t, map[string]int{maskedPod: 2}, p.speculative.Match([]kvblock.BlockHash{0x11, 0x22}, nil))
+}
+
+func TestProduce_SGLangHTTPParserFullPipelineParity(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	const (
+		blockSize          = 16
+		placeholder uint32 = 151655
+		sentinel62  uint64 = 1_000_000 + (0x1234_5678_9abc << 12)
+		modelName          = "qwen-vl"
+	)
+
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: blockSize})
+	require.NoError(t, err)
+	config, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	indexer, err := kvcache.NewKVCacheIndexer(ctx, config, processor)
+	require.NoError(t, err)
+	consumer := kvevents.NewIndexConsumer(indexer.KVBlockIndex(), processor)
+	indexer.SetCacheFormats(consumer.CacheFormats())
+
+	endpoints := freshEndpoints()[:1]
+	podID := endpoints[0].GetMetadata().Address + ":8080"
+
+	// Include one trailing token past block 1 so both cached blocks are servable.
+	reqTokens := make([]uint32, 33)
+	evTokens := make([]any, 32)
+	for i := range 32 {
+		reqTokens[i] = uint32(500 + i) //nolint:gosec // small fixed bound
+		evTokens[i] = uint64(reqTokens[i])
+	}
+	reqTokens[32] = 999
+	for i := 4; i < 12; i++ {
+		reqTokens[i] = placeholder
+		evTokens[i] = sentinel62 + uint64(i%4) //nolint:gosec // small fixed bound
+	}
+	scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"})
+
+	// Ingest the SGLang BlockStored event with 62-bit pad sentinels.
+	evPayload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type":               "BlockStored",
+		"block_hashes":       []uint64{900, 901},
+		"token_ids":          evTokens,
+		"block_size":         blockSize,
+		"medium":             "GPU",
+		"cache_salt":         "sglang-mm-v1:aaaa",
+		"request_cache_salt": scopedSalt,
+		"mm_routing_spans":   []any{[]any{[]any{4, 8, "img-1"}}, nil},
+	}}, nil})
+	require.NoError(t, err)
+	pod, model, batch, err := engineadapter.NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic: "kv@" + podID + "@" + modelName, Payload: evPayload,
+	})
+	require.NoError(t, err)
+	require.NoError(t, consumer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, batch))
+
+	// Parse the /generate request through sglanghttp and materialize
+	// TokenizedRequest through the tokenizer producer, then score via Produce.
+	rawReq, err := json.Marshal(map[string]any{
+		"model":             modelName,
+		"input_ids":         reqTokens,
+		"image_data":        "a.png",
+		"cache_salt":        scopedSalt,
+		"mm_routing_labels": []string{"img-1"},
+		"mm_placeholders":   []map[string]int{{"offset": 4, "length": 8}},
+	})
+	require.NoError(t, err)
+	parsed, err := sglanghttp.NewSGLangHTTPParser().ParseRequest(ctx, rawReq, map[string]string{":path": "/generate"})
+	require.NoError(t, err)
+
+	tpRaw, err := tokenproducer.PluginFactory("token-producer",
+		plugin.StrictDecoder(json.RawMessage(`{"backend":"estimate"}`)), utils.NewTestHandle(ctx))
+	require.NoError(t, err)
+	tpPlugin, ok := tpRaw.(fwkrh.DataProducer)
+	require.True(t, ok)
+	req := &scheduling.InferenceRequest{
+		RequestID:   "sglang-http-full-pipeline",
+		TargetModel: modelName,
+		Body:        parsed.Body,
+	}
+	require.NoError(t, tpPlugin.Produce(ctx, req, endpoints))
+
+	p := newProducerWithIndexer(ctx, indexer)
+	p.blockSizeTokens = blockSize
+	require.NoError(t, p.Produce(ctx, req, endpoints))
+
+	value, ok := endpoints[0].Get(p.dk)
+	require.True(t, ok)
+	info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+	require.True(t, ok)
+	assert.Equal(t, 2, info.CachedBlockCount())
 }
 
 func TestProduce_MixedCacheFormats(t *testing.T) {

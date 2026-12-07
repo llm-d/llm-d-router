@@ -300,3 +300,58 @@ func TestServableBlockKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestComputeBlockKeysForTokens_MaskMMTokens(t *testing.T) {
+	t.Parallel()
+
+	const placeholder uint32 = 151655
+	baseTokens := []uint32{1, 2, placeholder, placeholder, 5, 6, placeholder, placeholder}
+	features := []fwkrequest.MultiModalFeature{
+		{Modality: reqcommon.ModalityImage, Hash: "img-a", Offset: 2, Length: 2},
+		{Modality: reqcommon.ModalityImage, Hash: "", Offset: 6, Length: 2},
+		{Modality: reqcommon.ModalityImage, Hash: "img-overflow", Offset: 7, Length: math.MaxInt},
+		{Modality: reqcommon.ModalityImage, Hash: "img-neg", Offset: -4, Length: 2},
+		{Modality: reqcommon.ModalityImage, Hash: "img-zero", Offset: 0, Length: 0},
+	}
+
+	t.Run("masked_format_replaces_labeled_spans_without_mutating_caller_tokens", func(t *testing.T) {
+		t.Parallel()
+		callerTokens := append([]uint32(nil), baseTokens...)
+		var seenTokens []uint32
+		idx := &fakeKVCacheIndexer{
+			computeFromTokens: func(_ context.Context, ts []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+				seenTokens = append([]uint32(nil), ts...)
+				return []kvblock.BlockHash{0x1}, nil
+			},
+		}
+
+		_, _, err := computeBlockKeysForTokens(t.Context(), idx, callerTokens, features, "", "m", kvblock.CacheFormat{
+			BlockSize:    4,
+			MaskMMTokens: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, baseTokens, callerTokens, "caller token slice must not be mutated")
+		assert.Equal(t, []uint32{
+			1, 2, kvblock.CanonicalMMToken, kvblock.CanonicalMMToken,
+			5, 6, placeholder, kvblock.CanonicalMMToken,
+		}, seenTokens)
+	})
+
+	t.Run("unmasked_format_keeps_placeholder_tokens_for_vllm", func(t *testing.T) {
+		t.Parallel()
+		var seenTokens []uint32
+		idx := &fakeKVCacheIndexer{
+			computeFromTokens: func(_ context.Context, ts []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+				seenTokens = append([]uint32(nil), ts...)
+				return []kvblock.BlockHash{0x1}, nil
+			},
+		}
+
+		_, _, err := computeBlockKeysForTokens(t.Context(), idx, baseTokens, features[:1], "", "m", kvblock.CacheFormat{
+			BlockSize:    4,
+			MaskMMTokens: false,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, baseTokens, seenTokens)
+	})
+}
