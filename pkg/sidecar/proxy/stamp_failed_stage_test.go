@@ -20,6 +20,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"testing"
@@ -109,6 +111,30 @@ func TestStampFailedStage(t *testing.T) {
 	}
 }
 
+// TestStampFailedStageInformationalStatus covers which 1xx statuses take the
+// stamp: a non-final 1xx drops a preset value and leaves the stamp for the
+// final status, and 101 is a final status.
+func TestStampFailedStageInformationalStatus(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{name: "early_hints", status: http.StatusEarlyHints, want: ""},
+		{name: "switching_protocols", status: http.StatusSwitchingProtocols, want: routing.StageNone},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, summary := withRequestSummary(context.Background())
+			recorder := httptest.NewRecorder()
+			recorder.Header().Set(routing.FailedStageHeader, routing.StageDecode)
+			w := stampFailedStage(recorder, summary)
+			w.WriteHeader(tt.status)
+			assert.Equal(t, tt.want, recorder.Header().Get(routing.FailedStageHeader))
+		})
+	}
+}
+
 // TestStampFailedStageThroughHandler drives the shared-storage connector
 // through disaggregatedPrefillHandler, so the stamp reflects a real connector's
 // ordering: a stage is marked before the error response is written.
@@ -186,4 +212,57 @@ func TestStampFailedStageThroughHandler(t *testing.T) {
 		require.Equal(t, http.StatusOK, recorder.Code)
 		assert.Equal(t, routing.StageNone, recorder.Header().Get(routing.FailedStageHeader))
 	})
+}
+
+// TestStampFailedStageAfterInformationalStatus covers a decoder that sends a
+// 1xx informational response before its final status. The final status follows
+// the 1xx (RFC 9110, section 15.2), so the sidecar's value goes on the final
+// response. The client sees the decoder's value on neither the 1xx nor the
+// final response.
+func TestStampFailedStageAfterInformationalStatus(t *testing.T) {
+	prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer prefill.Close()
+	decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Link", "</style.css>; rel=preload")
+		w.Header().Set(routing.FailedStageHeader, routing.StagePrefill)
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer decoder.Close()
+
+	decodeURL, err := url.Parse(decoder.URL)
+	require.NoError(t, err)
+	srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSharedStorage})
+	srv.logger = log.Log
+	srv.allowlistValidator = &AllowlistValidator{}
+	srv.decoderProxy = srv.createDecoderProxyHandler(decodeURL, false)
+	front := httptest.NewServer(srv.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions))
+	defer front.Close()
+
+	var informational []int
+	var hints, informationalStages []string
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+			informational = append(informational, code)
+			hints = append(hints, header.Values("Link")...)
+			informationalStages = append(informationalStages, header.Values(routing.FailedStageHeader)...)
+			return nil
+		},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, front.URL+reqcommon.PathChatCompletions,
+		strings.NewReader(`{"model":"m","messages":[]}`))
+	require.NoError(t, err)
+	req.Header.Set(routing.PrefillEndpointHeader, strings.TrimPrefix(prefill.URL, "http://"))
+	resp, err := front.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	assert.Equal(t, []int{http.StatusEarlyHints}, informational)
+	assert.Equal(t, []string{"</style.css>; rel=preload"}, hints)
+	assert.Empty(t, informationalStages)
+	assert.Equal(t, []string{routing.StageNonePrefilled}, resp.Header.Values(routing.FailedStageHeader))
 }
