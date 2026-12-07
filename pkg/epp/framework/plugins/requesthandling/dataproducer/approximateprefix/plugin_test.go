@@ -1546,3 +1546,57 @@ func TestPrefixPluginMultiModalPrefixMatch(t *testing.T) {
 		})
 	}
 }
+
+func TestProduce_ExceedsStackCandidateLimitAndColdCache(t *testing.T) {
+	p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
+	assert.NoError(t, err)
+
+	const numPods = stackCandidateLimit + 12
+	pods, endpoints := benchPods(numPods)
+	tokens := benchTokens(7, 4*benchBlockSize)
+	req := &fwksched.InferenceRequest{
+		RequestID:   "cold-then-warm",
+		TargetModel: "bench-model",
+		Body:        tokenizedBody(tokens),
+	}
+
+	// Cold cache: every endpoint receives 0-block match info and maps stay nil.
+	assert.NoError(t, p.Produce(t.Context(), req, endpoints))
+	state, err := plugin.ReadPluginStateKey[*SchedulingContextState](p.PluginState(), req.RequestID, plugin.StateKey(ApproxPrefixCachePluginType))
+	assert.NoError(t, err)
+	assert.Empty(t, state.PrefixCacheServers)
+	assert.Empty(t, state.PredictedCachedTokens)
+	for i, ep := range endpoints {
+		raw, ok := ep.Get(p.dk)
+		assert.True(t, ok, "endpoint %d missing match info", i)
+		info := raw.(*attrprefix.PrefixCacheMatchInfo)
+		assert.Equal(t, 0, info.MatchBlocks())
+		assert.Equal(t, 4, info.TotalBlocks())
+	}
+
+	// Warm two pods across the stackCandidateLimit boundary with distinct prefix depths.
+	hashes := benchHashes(p, tokens)
+	p.indexerInst.Add(hashes[:2], pods[1])
+	p.indexerInst.Add(hashes[:4], pods[numPods-1])
+
+	req2 := &fwksched.InferenceRequest{
+		RequestID:   "warm-boundary",
+		TargetModel: "bench-model",
+		Body:        tokenizedBody(tokens),
+	}
+	assert.NoError(t, p.Produce(t.Context(), req2, endpoints))
+	for i, ep := range endpoints {
+		raw, ok := ep.Get(p.dk)
+		assert.True(t, ok)
+		info := raw.(*attrprefix.PrefixCacheMatchInfo)
+		want := 0
+		switch i {
+		case 1:
+			want = 2
+		case numPods - 1:
+			want = 4
+		}
+		assert.Equal(t, want, info.MatchBlocks(), "endpoint %d match blocks", i)
+		assert.Equal(t, 4, info.TotalBlocks())
+	}
+}

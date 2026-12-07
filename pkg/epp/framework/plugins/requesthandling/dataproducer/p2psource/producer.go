@@ -724,8 +724,9 @@ func (p *Producer) sourceCachedTokens(ep scheduling.Endpoint) (tokens, blockSize
 	if info == nil {
 		return 0, 0, false
 	}
-	if byTier := info.CachedBlocksByTier(); byTier != nil {
-		return byTier[cpuDeviceTier] * info.BlockSizeTokens(), info.BlockSizeTokens(), true
+	if info.HasTierData() {
+		blocks, _ := info.CachedBlocksForTier(cpuDeviceTier)
+		return blocks * info.BlockSizeTokens(), info.BlockSizeTokens(), true
 	}
 	return info.CachedBlockCount() * info.BlockSizeTokens(), info.BlockSizeTokens(), false
 }
@@ -740,9 +741,23 @@ func (p *Producer) cachedTokenCount(ep scheduling.Endpoint) int {
 	return info.ConfirmedCachedBlockCount() * info.BlockSizeTokens()
 }
 
-// matchInfo returns the endpoint's PrefixCacheMatchInfo, or nil when absent.
+// matchInfo returns the endpoint's PrefixCacheMatchInfo without cloning when
+// the endpoint supports Peek, or nil when absent. Callers must not mutate the
+// returned value.
 func (p *Producer) matchInfo(ep scheduling.Endpoint) *attrprefix.PrefixCacheMatchInfo {
-	raw, ok := ep.Get(p.prefixMatchDataKey)
+	if se, ok := ep.(*scheduling.ScoredEndpoint); ok && se != nil && se.Endpoint != nil {
+		ep = se.Endpoint
+	}
+	type peeker interface {
+		Peek(plugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	var raw fwkdl.Cloneable
+	var ok bool
+	if pk, hasPeek := ep.(peeker); hasPeek {
+		raw, ok = pk.Peek(p.prefixMatchDataKey)
+	} else {
+		raw, ok = ep.Get(p.prefixMatchDataKey)
+	}
 	if !ok {
 		return nil
 	}
