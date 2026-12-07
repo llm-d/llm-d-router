@@ -384,6 +384,7 @@ type publication struct {
 	endpointID string
 	hashKey    string
 	value      any
+	ttl        time.Duration
 	commands   []goredis.Cmder
 	result     *goredis.MapStringStringCmd
 	// stream is set when value is published as a stream.
@@ -404,7 +405,7 @@ func (s *RedisSyncer) publishChunk(ctx context.Context, key fwkdl.StateKey, aggr
 	publications := make([]*publication, 0, len(chunk))
 	for _, endpointID := range chunk {
 		value := read(endpointID)
-		pub := &publication{endpointID: endpointID, hashKey: s.hashKey(key, endpointID), value: value}
+		pub := &publication{endpointID: endpointID, hashKey: s.hashKey(key, endpointID), value: value, ttl: ttl}
 		if sequenced, ok := value.(fwkdl.SequencedValue); ok && s.incremental {
 			pub.stream, pub.commands = s.queueStream(ctx, pipe, key, pub.hashKey, sequenced, ttl)
 		} else {
