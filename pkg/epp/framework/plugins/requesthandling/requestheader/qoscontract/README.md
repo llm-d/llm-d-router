@@ -117,10 +117,10 @@ plugins:
 | `teams[].maxPromptTokens` | `0` | Estimated prompt tokens above which a request moves one class down. `0` is unlimited. |
 | `teams[].maxOutputTokens` | `0` | Output cap above which a request moves one class down, and the default reservation. A request without an output cap is not checked against it. `0` is unlimited. |
 | `teams[].dailyTokens` | `0` | Committed weighted-token budget per UTC day. `0` is unlimited. |
-| `teams[].maxReqsPerSec` | `0` | Committed request rate: at most `floor(maxReqsPerSec * rateWindow)` requests within the contract in any sliding `rateWindow`, which must be at least `1`. `0` is unlimited. |
-| `teams[].maxInputTokensPerSec` | `0` | Committed prompt-token rate: a token bucket that refills at this rate and holds `maxInputTokensPerSec * rateWindow` tokens, which must be at least `1`. See [Token Rates](#token-rates). `0` is unlimited. |
+| `teams[].maxReqsPerSec` | `0` | Committed request rate: at most `floor(maxReqsPerSec * rateWindow)` requests within the contract in any sliding `rateWindow`. That request count must be at least `1`. `0` is unlimited. |
+| `teams[].maxInputTokensPerSec` | `0` | Committed prompt-token rate: a token bucket that refills at this rate and holds `maxInputTokensPerSec * rateWindow` tokens. That burst must be at least `1` token. See [Token Rates](#token-rates). `0` is unlimited. |
 | `teams[].maxUncachedTokensPerSec` | `0` | Committed rate of prompt tokens not served from the prefix cache, a bucket like `maxInputTokensPerSec`. Needs the model server to report cached tokens. See [Token Rates](#token-rates). `0` is unlimited. |
-| `teams[].rateWindow` | plugin `rateWindow` | Sliding window for this team's `maxReqsPerSec`, and the burst of its token rates, so it requires one of them. A longer window allows larger bursts at the same average rate. |
+| `teams[].rateWindow` | plugin `rateWindow` | Sliding window for this team's `maxReqsPerSec`, and the burst of its token rates. Setting this field requires `maxReqsPerSec`, `maxInputTokensPerSec` or `maxUncachedTokensPerSec`. A longer window allows larger bursts at the same average rate. |
 
 Configure a flow-control priority band for each class priority, or rely on dynamic band provisioning from the default band templates.
 
