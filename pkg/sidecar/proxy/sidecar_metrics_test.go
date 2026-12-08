@@ -1731,6 +1731,91 @@ func TestSequentialPrefillClientDisconnectMidBody(t *testing.T) {
 	}
 }
 
+// A client that disconnects before the prefill response arrives makes the
+// reverse proxy answer 502 itself; that 502 is not a prefill failure.
+func TestSequentialPrefillClientCancelBeforePrefillResponse(t *testing.T) {
+	for name, handle := range sequentialPrefillHandlers {
+		t.Run(name, func(t *testing.T) {
+			spans := tracetest.NewSpanRecorder()
+			useTracerProviderForTest(t, sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+
+			received := make(chan struct{}, 1)
+			prefill := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case received <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+			}))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: prefillURL})
+			var mu sync.Mutex
+			var logged []string
+			s.logger = funcr.New(func(prefix, args string) {
+				mu.Lock()
+				defer mu.Unlock()
+				logged = append(logged, prefix+" "+args)
+			}, funcr.Options{Verbosity: logging.TRACE})
+			s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("decode must not run after the client disconnected")
+			})
+			handled := make(chan struct{})
+			sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(handled)
+				handle(s, w, withContextLogger(s, r), prefillURL.Host)
+			}))
+			defer sidecar.Close()
+
+			before := snapshotStageMetrics(t)
+			raw, err := json.Marshal(textChatBody())
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, sidecar.URL+reqcommon.PathChatCompletions, bytes.NewReader(raw))
+			require.NoError(t, err)
+			go func() {
+				if resp, err := sidecar.Client().Do(req); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+
+			select {
+			case <-received:
+			case <-time.After(5 * time.Second):
+				t.Fatal("prefill did not receive the request")
+			}
+			cancel()
+			select {
+			case <-handled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("sidecar handler did not return after the client disconnected")
+			}
+
+			assert.Equal(t, stageMetrics{prefillCount: 1}, snapshotStageMetrics(t).delta(before))
+			mu.Lock()
+			defer mu.Unlock()
+			for _, entry := range logged {
+				assert.NotContains(t, entry, "prefill request failed")
+			}
+			// Shared storage does not start a prefill span.
+			if name == "p2p" {
+				var prefillSpan sdktrace.ReadOnlySpan
+				for _, span := range spans.Ended() {
+					if span.Name() == "prefill" {
+						prefillSpan = span
+					}
+				}
+				require.NotNil(t, prefillSpan, "the prefill span must end")
+				assert.Equal(t, codes.Unset, prefillSpan.Status().Code)
+			}
+		})
+	}
+}
+
 func TestHandleNIXLV2SerialInterruptedPrefillErrorRetry(t *testing.T) {
 	tests := []struct {
 		name         string

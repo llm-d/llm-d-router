@@ -343,13 +343,17 @@ func (s *Server) prefill(w http.ResponseWriter, r *http.Request, prefillPodHostP
 	prefillErr := servePrefill(prefillHandler, pw, preq)
 	observeStageDuration(r.Context(), routing.StagePrefill, time.Since(prefillStart))
 
-	if prefillErr != nil {
-		// The reverse proxy also aborts the prefill body copy when the client
-		// disconnects, which is not a prefill failure.
-		if preq.Context().Err() != nil {
-			logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+	// A client that disconnects during prefill fails it without a prefill
+	// failure: the prefill proxy answers 502 itself before the response headers
+	// and aborts the body copy after them.
+	if ctxErr := preq.Context().Err(); ctxErr != nil && (prefillErr != nil || isHTTPError(pw.statusCode)) {
+		logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+		if prefillErr != nil {
 			return nil, nil, prefillErr
 		}
+		return nil, nil, ctxErr
+	}
+	if prefillErr != nil {
 		observeStageError(r.Context(), routing.StagePrefill)
 		logger.Error(prefillErr, "prefill request failed", "status", pw.statusCode)
 		if err := errorBadGateway(w, r); err != nil {
