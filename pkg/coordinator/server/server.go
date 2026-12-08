@@ -290,6 +290,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			Handler:     http.NotFoundHandler(),
 			ReadTimeout: cfg.ReadTimeout,
 		}
+		if s.workerProtocol == config.WorkerProtocolHTTP {
+			s.callbackServer.Handler = s.sglangCallbackHandler(gwClient)
+		}
 		r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
 	}
 	for _, gr := range grpcRoutes {

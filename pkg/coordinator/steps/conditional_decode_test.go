@@ -275,7 +275,7 @@ func TestConditionalDecodeStep_CompletionsFormat_RewritesPrompt(t *testing.T) {
 
 // TestConditionalDecodeStep_UnreachableFormat_ReturnsError verifies that a
 // request path for a format prepareBody's switch does not handle explicitly
-// (APITypeSGLangGenerate) fails through its default case, reporting an error
+// (APITypeAudioSpeech) fails through its default case, reporting an error
 // instead of forwarding an unprepared body.
 func TestConditionalDecodeStep_UnreachableFormat_ReturnsError(t *testing.T) {
 	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{}), nil)
@@ -284,7 +284,7 @@ func TestConditionalDecodeStep_UnreachableFormat_ReturnsError(t *testing.T) {
 	}
 
 	reqCtx := &pipeline.RequestContext{
-		OriginalPath: reqcommon.PathSGLangGenerate,
+		OriginalPath: reqcommon.PathAudioSpeech,
 		Body:         map[string]any{"model": testModelName},
 	}
 	if _, err := step.(*ConditionalDecodeStep).prepareBody(reqCtx); err == nil {

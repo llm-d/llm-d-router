@@ -49,6 +49,11 @@ import (
 var validRequestID = regexp.MustCompile(`^[a-zA-Z0-9\-]{1,128}$`)
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
+	s.serveInference(w, r, s.dispatchInference)
+}
+
+// serveInference validates ingress before handing the request to a transport.
+func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, dispatch func(*countingResponseWriter, *http.Request, *pipeline.RequestContext) error) {
 	receivedAt := time.Now()
 	cw := newCountingResponseWriter(w)
 	route := inferenceRoute(r.URL.Path)
@@ -177,6 +182,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			// the connectors and the EPP may write them. A vLLM worker also reads
 			// the transfer params from vllm_xargs and from sampling_params.
 			droppedFields = reqcommon.StripTransferParams(parsed)
+			if apiType == reqcommon.APITypeSGLangGenerate {
+				for _, field := range []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom, reqcommon.FieldDisaggPrefillDPRank} {
+					if _, ok := parsed[field]; ok {
+						delete(parsed, field)
+						droppedFields = append(droppedFields, field)
+					}
+				}
+			}
 		}
 	}
 	if len(droppedFields) > 0 {
@@ -275,12 +288,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
-	if s.loopback != nil && isLoopbackTextRequest(apiType, parsed[reqcommon.FieldPrompt]) {
-		s.loopback.forward(cw, r.WithContext(ctx), reqCtx)
-		return
-	}
-
-	if err := s.pipeline.Execute(ctx, reqCtx); err != nil {
+	if err := dispatch(cw, r.WithContext(ctx), reqCtx); err != nil {
 		if pipeline.IsClientCancellation(ctx, err) {
 			logger.V(logutil.VERBOSE).Info("pipeline aborted: client cancelled", "error", err)
 			return
@@ -298,6 +306,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		status, msg := classifyPipelineError(err, reqCtx.RequestID)
 		rejectInference(logger, cw, apiType, status, msg)
 	}
+}
+
+func (s *Server) dispatchInference(w *countingResponseWriter, r *http.Request, req *pipeline.RequestContext) error {
+	if s.loopback != nil && isLoopbackTextRequest(reqcommon.DetectAPIType(req.OriginalPath), req.Body[reqcommon.FieldPrompt]) {
+		s.loopback.forward(w, r, req)
+		return nil
+	}
+	return s.pipeline.Execute(r.Context(), req)
 }
 
 // inferenceRoute maps an inbound path onto the bounded route label used by

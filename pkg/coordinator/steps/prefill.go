@@ -21,13 +21,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"strings"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -96,6 +99,9 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 	logger := log.FromContext(ctx).WithName(PrefillStepName)
 
+	if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeSGLangGenerate {
+		return s.executeSGLangHTTP(ctx, logger, reqCtx)
+	}
 	format := resolveFormat(s.workerFormat, reqCtx.OriginalPath)
 	body, err := s.buildPrefillBody(ctx, reqCtx, format)
 	if err != nil {
@@ -142,6 +148,59 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
 	logger.V(logutil.DEFAULT).Info("complete")
+	return nil
+}
+
+func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext) error {
+	if s.kv.Name() != kv.SGLang {
+		return fmt.Errorf("prefill: SGLang HTTP Generate requires %s connector, got %s", kv.SGLang, s.kv.Name())
+	}
+
+	params := s.kv.PreparePrefillKVParams(ctx, reqCtx)
+	body := maps.Clone(reqCtx.Body)
+	for field, value := range params {
+		body[field] = value
+	}
+	// The selected prefill host is available in the response headers. The
+	// prefill worker registers its rank with its own bootstrap server.
+	body[reqcommon.FieldBootstrapHost] = "127.0.0.1"
+	body[reqcommon.FieldStream] = true
+	wire, err := reqcommon.MarshalRequestBody(body)
+	if err != nil {
+		return fmt.Errorf("prefill: marshal: %w", err)
+	}
+
+	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamPrefill)
+	resp, err := s.gwClient.PostStreaming(ctx, reqcommon.PathSGLangGenerate, wire, gatewayHeaders(reqCtx, gateway.PhasePrefill))
+	call.Done(ctx)
+	if err != nil {
+		return fmt.Errorf("prefill: request: %w", err)
+	}
+	if err := checkStatus(PrefillStepName, resp); err != nil {
+		_ = resp.Body.Close()
+		return err
+	}
+	endpoint := strings.TrimSpace(routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillEndpointHeader))
+	if endpoint == "" {
+		_ = resp.Body.Close()
+		return fmt.Errorf("prefill: response missing %s header", routing.PrefillEndpointHeader)
+	}
+	params[reqcommon.FieldBootstrapHost] = routing.ExtractHost(endpoint)
+	if rank, ok := routing.ParseDataParallelRank(routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillDataParallelRankHeader)); ok {
+		params[reqcommon.FieldDisaggPrefillDPRank] = rank
+	}
+	reqCtx.KVTransferParams = params
+	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
+	reqCtx.CaptureResponseHeaders(resp.Header)
+
+	// The prefill stream waits for decode to join its bootstrap room. The
+	// request context cancels both upstream legs on abort or disconnect.
+	go func() {
+		defer resp.Body.Close()
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil && ctx.Err() == nil {
+			logger.Error(err, "reading SGLang prefill stream")
+		}
+	}()
 	return nil
 }
 

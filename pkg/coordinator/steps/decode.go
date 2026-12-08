@@ -202,6 +202,12 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 			kvParams[reqcommon.FieldPromptTokenIDs] = reqCtx.TokenIDs
 		}
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+	case reqcommon.APITypeSGLangGenerate:
+		if s.kv.Name() == kv.SGLang {
+			for field, value := range kvParams {
+				reqCtx.Body[field] = value
+			}
+		}
 	case reqcommon.APITypeVLLMGenerate:
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:

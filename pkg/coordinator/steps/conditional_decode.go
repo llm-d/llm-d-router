@@ -235,8 +235,8 @@ func (s *ConditionalDecodeStep) prepareBody(reqCtx *pipeline.RequestContext) (ma
 		if len(reqCtx.TokenIDs) > 0 {
 			body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}
-	case reqcommon.APITypeVLLMGenerate:
-		// The client's generate body already carries token_ids.
+	case reqcommon.APITypeVLLMGenerate, reqcommon.APITypeSGLangGenerate:
+		// The native generate body already carries the input token IDs.
 	default:
 		return nil, unreachableFormatError(format)
 	}
