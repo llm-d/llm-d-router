@@ -128,9 +128,30 @@ requestHandler:
   bodyFieldsSanitizationPolicy: reject
 ```
 
+To trust an internal caller such as the Coordinator while still sanitizing
+direct client traffic, configure `requestHandler.trustedCallerAuth` with a
+shared HMAC-SHA256 secret (from `secretEnv` or `secretFile`). When a request
+carrying router-owned fields includes a valid `x-llm-d-trusted-caller-auth`
+signature covering `x-llm-d-epp-profile` and the SHA-256 digest of the raw body,
+the EPP keeps those fields. The EPP always removes `x-llm-d-trusted-caller-auth`
+before forwarding requests upstream. In multi-hop topologies such as Coordinator
+to hub EPP to cluster EPP, only the first EPP hop can verify the signature. The
+EPP reads the secret once at startup, splits it on newlines, trims whitespace on
+each line, and requires each key to be at least 32 bytes. Use printable keys
+such as `openssl rand -base64 32` rather than raw random bytes.
+
+```yaml
+requestHandler:
+  bodyFieldsSanitizationPolicy: strip
+  trustedCallerAuth:
+    secretFile: /etc/llm-d/caller-auth/secret
+    # maxClockSkew: 60s
+```
+
 The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that carries
-one of the fields gets HTTP 400 under both `strip` and `reject`. The EPP does not
-inspect native gRPC requests (`vllm.Inference`, `sglang.api.v1`).
+one of the fields gets HTTP 400 under both `strip` and `reject` unless it carries a
+valid `x-llm-d-trusted-caller-auth` signature. The EPP does not inspect or verify
+native gRPC requests (`vllm.Inference`, `sglang.api.v1`) today.
 
 #### Scheduling
 

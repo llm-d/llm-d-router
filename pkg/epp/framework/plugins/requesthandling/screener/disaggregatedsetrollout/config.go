@@ -203,9 +203,6 @@ func (g *RevisionGating) coordinationEnabled() bool {
 
 // Validate performs static config checks and fills in label-key defaults.
 func (c *Config) Validate() error {
-	if c.Scope.LabelSelector == "" {
-		return errors.New("scope.labelSelector is required")
-	}
 	if _, err := labels.Parse(c.Scope.LabelSelector); err != nil {
 		return fmt.Errorf("scope.labelSelector is not a valid label selector: %w", err)
 	}
@@ -226,6 +223,9 @@ func (c *Config) Validate() error {
 	case GatingModeDisabled:
 		// Nothing else to validate: disabled skips wiring.
 	case GatingModeSum, GatingModeMaxRole:
+		if c.Scope.LabelSelector == "" {
+			return fmt.Errorf("scope.labelSelector is required when revisionGating.mode=%s", c.RevisionGating.Mode)
+		}
 		if len(c.RevisionGating.RequiredRoles) == 0 {
 			return fmt.Errorf("revisionGating.requiredRoles must contain at least one role when revisionGating.mode=%s", c.RevisionGating.Mode)
 		}

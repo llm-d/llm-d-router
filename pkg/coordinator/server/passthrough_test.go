@@ -214,6 +214,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-a")
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-b")
 	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "false")
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, "v1=1764878400.deadbeef")
 	req.Header.Set("X-Keep", "kept")
 	doPassthrough(t, srv, req)
 
@@ -222,6 +223,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 		reqcommon.PeerTopologyHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.DisaggregatedRevisionHeaderKey,
+		reqcommon.TrustedCallerAuthHeaderKey,
 	} {
 		if got := headers.Values(name); len(got) != 0 {
 			t.Fatalf("client %s reached the gateway: %q", name, got)
@@ -250,6 +252,28 @@ func TestPassthrough_TrustCallerOmitsUnsanitizedBodyHeader(t *testing.T) {
 	_, _, _, headers, _ := cap.get()
 	if got := headers.Values(reqcommon.UnsanitizedBodyHeaderKey); len(got) != 0 {
 		t.Fatalf("%s = %q, want empty under trustCaller", reqcommon.UnsanitizedBodyHeaderKey, got)
+	}
+}
+
+func TestPassthrough_NeverSignsEvenWhenGatewayAuthConfigured(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	if err != nil {
+		t.Fatalf("NewTrustedCallerAuth: %v", err)
+	}
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+	gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL, gateway.WithTrustedCallerAuth(auth))
+	srv, err := New(config.ServerConfig{}, pipeline.New(nil), gw)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"m","kv_transfer_params":{"do_remote_prefill":true}}`))
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, "v1=1764878400.forged")
+	doPassthrough(t, srv, req)
+
+	_, _, _, headers, _ := cap.get()
+	if got := headers.Values(reqcommon.TrustedCallerAuthHeaderKey); len(got) != 0 {
+		t.Fatalf("passthrough must not emit %s, got %q", reqcommon.TrustedCallerAuthHeaderKey, got)
 	}
 }
 
@@ -426,6 +450,60 @@ func TestPassthrough_UpstreamErrorsAreForwarded(t *testing.T) {
 
 			require.Equal(t, http.StatusBadGateway, rec.Code)
 			require.Equal(t, body, rec.Body.String())
+		})
+	}
+}
+
+// An empty 5xx from the gateway (an ext_proc failure reply) on a route with an
+// error envelope is answered 502 in that envelope, carrying the request id.
+func TestPassthrough_EmptyUpstream5xxAnswersAPIError(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flush bool
+	}{
+		{name: "content_length_zero"},
+		{name: "chunked_empty", flush: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				if tc.flush {
+					w.(http.Flusher).Flush()
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, strings.NewReader(`{"model":"m"}`))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
+			require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
+		})
+	}
+}
+
+// A route without an error envelope keeps the empty 5xx: a bare 502 would carry
+// no more than the upstream reply.
+func TestPassthrough_EmptyUpstream5xxWithoutEnvelopeIsForwarded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "sglang_generate", path: reqcommon.PathSGLangGenerate},
+		{name: "messages_count_tokens", path: "/v1/messages/count_tokens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, _ := newCapturingUpstream(t, http.StatusInternalServerError, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{}`))
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusInternalServerError, rec.Code)
+			require.Empty(t, rec.Body.String())
 		})
 	}
 }

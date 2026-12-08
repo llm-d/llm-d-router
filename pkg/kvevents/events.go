@@ -131,6 +131,10 @@ type BlockStoredEvent struct {
 	KVCacheSpecKind KVCacheSpecKind
 	// KVCacheSpecSlidingWindowSize carries the SWA window size when applicable.
 	KVCacheSpecSlidingWindowSize *int
+	// MaskMMTokens reports that this engine replaces multimodal placeholder
+	// tokens with content-derived pad sentinels in KV events, so request hashing
+	// must mask labeled multimodal spans to kvblock.CanonicalMMToken.
+	MaskMMTokens bool
 }
 
 // Type returns the event type.

@@ -60,10 +60,9 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
 - TTFT load gate: if best sticky endpoint's TTFT exceeds best non-sticky by more than
   `maxTTFTPenaltyMs`, break stickiness and keep all endpoints (0 = always stick). The
   per-endpoint TTFT is estimated from in-flight tokens as
-  `inFlightTokens / peakPrefillThroughput * 1000` (ms) when `ttftSource` is
-  `prefillThroughput` (default); when `ttftEstimate` is `backlog` the numerator
-  is `inFlightTokens`, and when `ttftEstimate` is `full` it becomes
-  `inFlightTokens + uncachedRequestTokens`. With `full`, the estimate also adds
+  `(inFlightTokens + uncachedRequestTokens) / peakPrefillThroughput * 1000` (ms) when
+  `ttftSource` is `prefillThroughput` (default) and `ttftEstimate` is `full` (default);
+  when `ttftEstimate` is `backlog` the numerator is `inFlightTokens`. With `full`, the estimate also adds
   `queued / completionsPerSecond * 1000`, the time a new request waits to be admitted.
   `queued` is the EPP's in-flight requests beyond `maxNumSeqs` (when `maxNumSeqs > 0`),
   or, when KV cache usage is at or above `queueWaitKVCacheThreshold`, the model
@@ -140,7 +139,7 @@ documents the strategy and its calibration.
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
 | `p2pSourceProducerName` | `string` | No | (empty) | Name of the `p2p-source-producer` whose decision is paired with this filter's outcome per request; empty disables the pairing |
-| `ttftEstimate` | `string` | No | `backlog` | TTFT estimation method with `prefillThroughput` source: `backlog` or `full` |
+| `ttftEstimate` | `string` | No | `full` | TTFT estimation method with `prefillThroughput` source: `full` or `backlog` |
 | `maxNumSeqs` | `int` | No | `0` | Model server's running-request limit (vLLM `max_num_seqs`); with `ttftEstimate: full`, a value > 0 adds the slot queue wait to the estimate |
 | `queueWaitKVCacheThreshold` | `float64` | No | `0.95` | KV cache usage in [0, 1] at or above which waiting requests wait for KV cache; with `ttftEstimate: full`, a value > 0 adds their wait to the estimate |
 

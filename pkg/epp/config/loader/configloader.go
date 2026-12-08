@@ -147,6 +147,7 @@ func InstantiateAndConfigure(
 	if len(dataConfig.Sources) == 0 {
 		logger.Info("No data sources configured; metrics collection is disabled")
 	}
+	warnStaleScrapeIntervals(handle, dataConfig, logger)
 
 	featureGates, err := loadFeatureConfig(rawConfig.FeatureGates)
 	if err != nil {
@@ -188,6 +189,15 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("requestHandler.bodyFieldsSanitizationPolicy: %w", err)
 	}
 
+	var trustedCallerAuth *reqcommon.TrustedCallerAuth
+	if rawConfig.RequestHandler.TrustedCallerAuth != nil {
+		var err error
+		trustedCallerAuth, err = buildTrustedCallerAuth(rawConfig.RequestHandler.TrustedCallerAuth)
+		if err != nil {
+			return nil, fmt.Errorf("requestHandler.trustedCallerAuth: %w", err)
+		}
+	}
+
 	return &config.Config{
 		SchedulerConfig:              schedulerConfig,
 		SaturationDetector:           saturationDetector,
@@ -199,8 +209,17 @@ func InstantiateAndConfigure(
 		RequestStreamUsage:           rawConfig.RequestHandler.RequestStreamUsage,
 		ForwardInputControlHeaders:   rawConfig.RequestHandler.ForwardInputControlHeaders,
 		BodyFieldsSanitizationPolicy: sanitizationPolicy.Effective(),
+		TrustedCallerAuth:            trustedCallerAuth,
 		DataProducerPhases:           dataProducerPhases,
 	}, nil
+}
+
+func buildTrustedCallerAuth(cfg *configapiv1.TrustedCallerAuthConfig) (*reqcommon.TrustedCallerAuth, error) {
+	maxSkew := reqcommon.DefaultTrustedCallerAuthMaxSkew
+	if cfg.MaxClockSkew != nil {
+		maxSkew = cfg.MaxClockSkew.Duration
+	}
+	return reqcommon.NewTrustedCallerAuthFromConfig(cfg.SecretEnv, cfg.SecretFile, maxSkew)
 }
 
 // flowControlSettingsConfigured reports whether the flowControl config section carries settings

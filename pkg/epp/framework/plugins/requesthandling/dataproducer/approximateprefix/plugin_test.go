@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/google/uuid"
@@ -1081,6 +1082,35 @@ func TestFactory_RejectsUnknownField(t *testing.T) {
 	if err != nil {
 		assert.Contains(t, err.Error(), "unknownField",
 			"error message should name the offending field")
+	}
+}
+
+func TestFactory_CrossReplicaStateTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		params  string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "unset", params: `{}`},
+		{name: "zero", params: `{"crossReplicaStateTTL": "0s"}`},
+		{name: "set", params: `{"crossReplicaStateTTL": "15s"}`, want: 15 * time.Second},
+		{name: "negative", params: `{"crossReplicaStateTTL": "-1s"}`, wantErr: "CrossReplicaStateTTL"},
+		{name: "not a duration", params: `{"crossReplicaStateTTL": "abc"}`, wantErr: "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			handle := plugin.NewEppHandle(ctx, func() []k8stypes.NamespacedName { return nil }, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+
+			p, err := ApproxPrefixCacheFactory("test", plugin.StrictDecoder(json.RawMessage(tc.params)), handle)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, p.(*dataProducer).CrossReplicaState().StateTTL)
+		})
 	}
 }
 

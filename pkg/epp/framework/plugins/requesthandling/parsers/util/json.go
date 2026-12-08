@@ -110,10 +110,10 @@ func splitObject(data []byte) (map[string]json.RawMessage, bool) {
 		return fields, true
 	}
 	for {
-		keyEnd := stringEnd(data, i)
+		keyEnd, _ := stringEnd(data, i)
 		key := objectKey(data[i:keyEnd])
 		i = skipSpace(data, skipSpace(data, keyEnd)+1) // past ':'
-		valueEnd := jsonValueEnd(data, i)
+		valueEnd, _ := jsonValueEnd(data, i)
 		fields[key] = json.RawMessage(data[i:valueEnd:valueEnd])
 		i = skipSpace(data, valueEnd)
 		if data[i] == '}' {
@@ -121,6 +121,47 @@ func splitObject(data []byte) (map[string]json.RawMessage, bool) {
 		}
 		i = skipSpace(data, i+1) // past ','
 	}
+}
+
+// VisitArrayElements invokes fn with each element of a JSON array as a
+// zero-copy slice of data, with capacity capped at its length. Data must be a
+// valid JSON array (for example, a raw field slice from UnmarshalEnvelope). It
+// returns false when data does not have valid array framing; a non-nil error
+// from fn stops iteration and is returned unchanged.
+func VisitArrayElements(data []byte, fn func(elem json.RawMessage) error) (bool, error) {
+	i := skipSpace(data, 0)
+	if i >= len(data) || data[i] != '[' {
+		return false, nil
+	}
+	i = skipSpace(data, i+1)
+	if i >= len(data) {
+		return false, nil
+	}
+	if data[i] == ']' {
+		return skipSpace(data, i+1) == len(data), nil
+	}
+	for i < len(data) {
+		end, ok := jsonValueEnd(data, i)
+		if !ok {
+			return false, nil
+		}
+		if err := fn(json.RawMessage(data[i:end:end])); err != nil {
+			return true, err
+		}
+		i = skipSpace(data, end)
+		if i >= len(data) {
+			return false, nil
+		}
+		switch data[i] {
+		case ']':
+			return skipSpace(data, i+1) == len(data), nil
+		case ',':
+			i = skipSpace(data, i+1)
+		default:
+			return false, nil
+		}
+	}
+	return false, nil
 }
 
 // objectKey decodes a quoted key. A key that is plain ASCII without escapes is
@@ -158,47 +199,62 @@ func skipSpace(data []byte, i int) int {
 }
 
 // stringEnd returns the index after the closing quote of the string at i.
-func stringEnd(data []byte, i int) int {
-	for j := i + 1; ; j++ {
-		switch data[j] {
-		case '\\':
-			j++
-		case '"':
-			return j + 1
+func stringEnd(data []byte, i int) (int, bool) {
+	for j := i + 1; ; {
+		k := bytes.IndexByte(data[j:], '"')
+		if k < 0 {
+			return 0, false
 		}
+		quote := j + k
+		backslashes := 0
+		for p := quote - 1; p > i && data[p] == '\\'; p-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
+			return quote + 1, true
+		}
+		j = quote + 1
 	}
 }
 
 // jsonValueEnd returns the index after the value at i.
-func jsonValueEnd(data []byte, i int) int {
+func jsonValueEnd(data []byte, i int) (int, bool) {
+	if i >= len(data) {
+		return 0, false
+	}
 	switch data[i] {
 	case '"':
 		return stringEnd(data, i)
 	case '{', '[':
 		depth := 0
-		for j := i; ; j++ {
+		for j := i; j < len(data); j++ {
 			switch data[j] {
 			case '"':
-				j = stringEnd(data, j) - 1
+				end, ok := stringEnd(data, j)
+				if !ok {
+					return 0, false
+				}
+				j = end - 1
 			case '{', '[':
 				depth++
 			case '}', ']':
 				depth--
 				if depth == 0 {
-					return j + 1
+					return j + 1, true
 				}
 			}
 		}
+		return 0, false
 	default:
 		j := i
 		for j < len(data) {
 			switch data[j] {
 			case ',', '}', ']', ' ', '\t', '\n', '\r':
-				return j
+				return j, j > i
 			}
 			j++
 		}
-		return j
+		return j, j > i
 	}
 }
 

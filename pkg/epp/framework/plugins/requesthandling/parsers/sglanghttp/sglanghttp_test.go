@@ -17,12 +17,14 @@ limitations under the License.
 package sglanghttp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/vmihailenco/msgpack/v5"
 	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -30,6 +32,10 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/tokenization"
+	"github.com/llm-d/llm-d-router/pkg/kvevents"
+	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
 
 func TestSGLangHTTPParser_RewritePriority(t *testing.T) {
@@ -329,6 +335,22 @@ func TestSGLangHTTPParser_ParseRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "prefixed generate path",
+			headers: map[string]string{":path": "/proxy/v1/generate"},
+			body:    map[string]any{"input_ids": []any{1, 2, 3}},
+			want: &fwkrequest.InferenceRequestBody{
+				Generate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+			},
+		},
+		{
+			name:    "prefixed generate path with trailing slash",
+			headers: map[string]string{":path": "/proxy/generate/"},
+			body:    map[string]any{"input_ids": []any{1, 2, 3}},
+			want: &fwkrequest.InferenceRequestBody{
+				Generate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+			},
+		},
+		{
 			name:    "unsupported path",
 			headers: map[string]string{":path": "/v1/completions"},
 			body:    map[string]any{"input_ids": []any{1, 2, 3}},
@@ -349,11 +371,15 @@ func TestSGLangHTTPParser_ParseRequest(t *testing.T) {
 			if tt.wantErr {
 				return
 			}
-			wantMap, err := parserutil.UnmarshalMapWithRawField(bodyBytes, "input_ids")
+			wantMap, err := parserutil.UnmarshalEnvelope(bodyBytes, generateEnvelopeRawFields...)
 			if err != nil {
 				t.Fatalf("unmarshal body: %v", err)
 			}
 			tt.want.Payload = fwkrequest.PayloadMap(wantMap)
+			tt.want.RawBody = bodyBytes
+			if !got.JSONValidated {
+				t.Errorf("JSONValidated = false, want true")
+			}
 			if got.SkipResponseProcessing {
 				t.Errorf("SkipResponseProcessing = true, want false")
 			}
@@ -361,6 +387,37 @@ func TestSGLangHTTPParser_ParseRequest(t *testing.T) {
 				t.Errorf("Body mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestSGLangHTTPParser_EnvelopeSharesMediaInput(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	img := strings.Repeat("A", 256*1024)
+	body := []byte(`{"model":"qwen-vl","input_ids":[1,2,3],"text":"prompt","image_data":["` + img + `"],"video_data":"v.mp4","audio_data":"a.wav","mm_hashes":["h1"],"mm_routing_labels":["img-1","vid-1","aud-1"],"mm_placeholders":[{"offset":0,"length":1},{"offset":1,"length":1},{"offset":2,"length":1}],"sampling_params":{"max_new_tokens":8}}`)
+
+	parsed, err := parser.ParseRequest(context.Background(), body, map[string]string{":path": "/generate"})
+	if err != nil {
+		t.Fatalf("ParseRequest() error = %v", err)
+	}
+	payload, ok := parsed.Body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		t.Fatalf("Payload type = %T, want PayloadMap", parsed.Body.Payload)
+	}
+	for _, key := range append(append([]string{}, generateEnvelopeRawFields...), "sampling_params") {
+		raw, ok := payload[key].(json.RawMessage)
+		if !ok {
+			t.Fatalf("%s type = %T, want json.RawMessage", key, payload[key])
+		}
+		start := bytes.Index(body, raw)
+		if start < 0 || &raw[0] != &body[start] {
+			t.Errorf("%s is a copy, want a slice of the input buffer", key)
+		}
+		if cap(raw) != len(raw) {
+			t.Errorf("%s capacity = %d, want %d", key, cap(raw), len(raw))
+		}
+	}
+	if !bytes.Equal(parsed.Body.RawBody, body) {
+		t.Errorf("RawBody mismatch")
 	}
 }
 
@@ -394,6 +451,21 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			errContains: "cache_salt must be a string",
 		},
 		{
+			name:        "array_cache_salt",
+			body:        `{"input_ids":[1,2,5],"cache_salt":["a"]}`,
+			errContains: "cache_salt must be a string",
+		},
+		{
+			name:        "non_string_extra_key",
+			body:        `{"input_ids":[1,2,5],"extra_key":7}`,
+			errContains: "extra_key must be a string",
+		},
+		{
+			name:        "non_bool_stream",
+			body:        `{"input_ids":[1,2,5],"stream":"yes"}`,
+			errContains: "stream must be a boolean",
+		},
+		{
 			name:        "empty input_ids",
 			body:        `{"input_ids":[]}`,
 			errContains: "input_ids cannot be empty",
@@ -417,6 +489,96 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			name:        "batched input_ids are rejected",
 			body:        `{"input_ids":[[1,2],[3,4]]}`,
 			errContains: "input_ids must be an array of uint32 integers",
+		},
+		{
+			name:        "batched_image_data",
+			body:        `{"input_ids":[1,2],"image_data":[["a.png"]]}`,
+			errContains: "batched image_data is not supported",
+		},
+		{
+			name:        "batched_image_data_after_null",
+			body:        `{"input_ids":[1,2],"image_data":[null,["a.png"]]}`,
+			errContains: "batched image_data is not supported",
+		},
+		{
+			name:        "batched_video_data",
+			body:        `{"input_ids":[1,2],"video_data":[["v.mp4"]]}`,
+			errContains: "batched video_data is not supported",
+		},
+		{
+			name:        "batched_audio_data",
+			body:        `{"input_ids":[1,2],"audio_data":[["a.wav"]]}`,
+			errContains: "batched audio_data is not supported",
+		},
+		{
+			name:        "batched_mm_hashes",
+			body:        `{"input_ids":[1,2],"mm_hashes":[["h1"]]}`,
+			errContains: "batched mm_hashes is not supported",
+		},
+		{
+			name:        "batched_mm_routing_labels",
+			body:        `{"input_ids":[1,2],"image_data":"a.png","mm_routing_labels":[["lbl-1"]]}`,
+			errContains: "batched mm_routing_labels is not supported",
+		},
+		{
+			name:        "non_array_mm_routing_labels",
+			body:        `{"input_ids":[1,2],"image_data":"a.png","mm_routing_labels":"lbl-1"}`,
+			errContains: "mm_routing_labels must be an array of strings",
+		},
+		{
+			name:        "non_array_mm_hashes",
+			body:        `{"input_ids":[1,2],"mm_hashes":123}`,
+			errContains: "mm_hashes must be an array of strings",
+		},
+		{
+			name:        "null_element_in_mm_routing_labels",
+			body:        `{"input_ids":[1,2],"image_data":"a.png","mm_routing_labels":[null]}`,
+			errContains: "mm_routing_labels must be an array of strings",
+		},
+		{
+			name:        "null_element_in_mm_hashes",
+			body:        `{"input_ids":[1,2],"image_data":"a.png","mm_hashes":[null]}`,
+			errContains: "mm_hashes must be an array of strings",
+		},
+		{
+			name:        "mismatched_mm_routing_labels_count",
+			body:        `{"input_ids":[1,2],"image_data":"a.png","mm_routing_labels":["img-1","img-2"]}`,
+			errContains: "mm_routing_labels length (2) does not match media input count (1)",
+		},
+		{
+			name:        "mm_routing_labels_without_media",
+			body:        `{"input_ids":[1,2],"mm_routing_labels":["img-1"]}`,
+			errContains: "mm_routing_labels length (1) does not match media input count (0)",
+		},
+		{
+			name:        "non_array_or_object_mm_placeholders",
+			body:        `{"input_ids":[1,2],"mm_placeholders":"bad"}`,
+			errContains: "mm_placeholders must be an array or object",
+		},
+		{
+			name:        "negative_offset_mm_placeholders",
+			body:        `{"input_ids":[1,2],"mm_placeholders":[{"offset":-1,"length":2}]}`,
+			errContains: "non-negative offset and positive length",
+		},
+		{
+			name:        "zero_length_mm_placeholders",
+			body:        `{"input_ids":[1,2],"mm_placeholders":[{"offset":0,"length":0}]}`,
+			errContains: "non-negative offset and positive length",
+		},
+		{
+			name:        "missing_length_mm_placeholders",
+			body:        `{"input_ids":[1,2],"mm_placeholders":[{"offset":0}]}`,
+			errContains: "non-negative offset and positive length",
+		},
+		{
+			name:        "null_entry_mm_placeholders",
+			body:        `{"input_ids":[1,2],"mm_placeholders":[null]}`,
+			errContains: "non-negative offset and positive length",
+		},
+		{
+			name:        "overflow_mm_placeholders",
+			body:        `{"input_ids":[1,2],"mm_placeholders":[{"offset":9223372036854775807,"length":1}]}`,
+			errContains: "non-negative offset and positive length",
 		},
 		{
 			name:        "unsupported path",
@@ -446,11 +608,12 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 	parser := NewSGLangHTTPParser()
 
 	tests := []struct {
-		name    string
-		body    string
-		headers map[string]string
-		want    *fwkrequest.Usage
-		wantErr bool
+		name               string
+		body               string
+		headers            map[string]string
+		want               *fwkrequest.Usage
+		wantStreamedEvents int
+		wantErr            bool
 	}{
 		{
 			name: "non-streaming response",
@@ -488,26 +651,48 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 			body: "data: {\"text\":\"he\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n" +
 				"data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
 				"data: [DONE]\n\n",
-			want: &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 2,
 		},
 		{
-			name:    "streaming — intermediate chunk without finish_reason returns nil",
-			headers: map[string]string{"Content-Type": "text/event-stream"},
-			body:    "data: {\"text\":\"he\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
-			want:    nil,
+			name:               "streaming — intermediate chunk without finish_reason returns nil",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"he\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+			want:               nil,
+			wantStreamedEvents: 1,
 		},
 		{
 			name:    "streaming detected from content type",
 			headers: map[string]string{"Content-Type": "text/event-stream; charset=utf-8"},
 			body: "event: generation\n" +
 				"data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n",
-			want: &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 1,
 		},
 		{
-			name:    "streaming — [DONE] only",
+			name:               "streaming — [DONE] only",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: [DONE]\n\n",
+			want:               nil,
+			wantStreamedEvents: 0,
+		},
+		{
+			name:    "streaming_crlf_line_endings",
 			headers: map[string]string{"Content-Type": "text/event-stream"},
-			body:    "data: [DONE]\n\n",
-			want:    nil,
+			body: "data: {\"text\":\"a\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\r\n\r\n" +
+				"data: {\"text\":\"ab\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\":{\"type\":\"stop\"}}}\r\n\r\n" +
+				"data: [DONE]\r\n\r\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12},
+			wantStreamedEvents: 2,
+		},
+		{
+			name:    "streaming_counts_events_after_terminal_event",
+			headers: map[string]string{"Content-Type": "text/event-stream"},
+			body: "data: {\"text\":\"a\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
+				"data: {\"text\":\"\"}\n\n" +
+				"data: [DONE]\n\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13},
+			wantStreamedEvents: 2,
 		},
 		{
 			name: "empty body",
@@ -536,11 +721,16 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 				return
 			}
 			var gotUsage *fwkrequest.Usage
+			var gotEvents int
 			if got != nil {
 				gotUsage = got.Usage
+				gotEvents = got.StreamedEvents
 			}
 			if diff := cmp.Diff(tt.want, gotUsage); diff != "" {
 				t.Errorf("Usage mismatch (-want +got):\n%s", diff)
+			}
+			if gotEvents != tt.wantStreamedEvents {
+				t.Errorf("StreamedEvents = %d, want %d", gotEvents, tt.wantStreamedEvents)
 			}
 		})
 	}
@@ -548,7 +738,7 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 
 func TestSGLangHTTPParser_RejectsPathWithoutSegmentBoundary(t *testing.T) {
 	parser := NewSGLangHTTPParser()
-	for _, path := range []string{"/regenerate", "/health_generate", "/vertex_generate", "/inference/v1/generate", "/prefix/generate"} {
+	for _, path := range []string{"/regenerate", "/health_generate", "/vertex_generate"} {
 		t.Run(path, func(t *testing.T) {
 			_, err := parser.ParseRequest(
 				context.Background(),
@@ -571,5 +761,302 @@ func TestSGLangHTTPParser_Claims(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Claims() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestSGLangHTTPParser_ParseRequest_Multimodal(t *testing.T) {
+	t.Parallel()
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{":path": "/generate"}
+
+	tests := []struct {
+		name string
+		body string
+		want *tokenization.MultiModalFeatures
+	}{
+		{
+			name: "single_image_routing_label_and_flat_placeholder",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","mm_routing_labels":["img-1"],"mm_placeholders":[{"offset":1,"length":2}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes:       map[string][]string{"image": {"img-1"}},
+				MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 1, Length: 2}}},
+			},
+		},
+		{
+			name: "mixed_modalities_split_in_sglang_order_with_flat_placeholders",
+			body: `{"input_ids":[1,2,3,4,5,6],"image_data":["a.png","b.png"],"video_data":"v.mp4","audio_data":["a.wav"],"mm_routing_labels":["img-1","img-2","vid-1","aud-1"],"mm_placeholders":[{"offset":0,"length":1},{"offset":1,"length":1},{"offset":2,"length":1},{"offset":3,"length":1}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{
+					"image": {"img-1", "img-2"},
+					"video": {"vid-1"},
+					"audio": {"aud-1"},
+				},
+				MMPlaceholders: map[string][]kvblock.PlaceholderRange{
+					"image": {{Offset: 0, Length: 1}, {Offset: 1, Length: 1}},
+					"video": {{Offset: 2, Length: 1}},
+					"audio": {{Offset: 3, Length: 1}},
+				},
+			},
+		},
+		{
+			name: "mixed_modalities_with_map_placeholders",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","video_data":"v.mp4","mm_routing_labels":["img-1","vid-1"],"mm_placeholders":{"image":[{"offset":0,"length":2}],"video":[{"offset":2,"length":2}]}}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{
+					"image": {"img-1"},
+					"video": {"vid-1"},
+				},
+				MMPlaceholders: map[string][]kvblock.PlaceholderRange{
+					"image": {{Offset: 0, Length: 2}},
+					"video": {{Offset: 2, Length: 2}},
+				},
+			},
+		},
+		{
+			name: "null_media_entry_skipped_with_second_modality",
+			body: `{"input_ids":[1,2,3,4],"image_data":[null,"a.png"],"video_data":["v.mp4"],"mm_routing_labels":["img-1","vid-1"],"mm_placeholders":[{"offset":0,"length":2},{"offset":2,"length":2}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{
+					"image": {"img-1"},
+					"video": {"vid-1"},
+				},
+				MMPlaceholders: map[string][]kvblock.PlaceholderRange{
+					"image": {{Offset: 0, Length: 2}},
+					"video": {{Offset: 2, Length: 2}},
+				},
+			},
+		},
+		{
+			name: "media_objects_with_nested_arrays_and_escaped_quotes_are_not_batched",
+			body: `{"input_ids":[1,2,3,4],"image_data":[{"url":"a.png","frames":[1,2]},"data:image/png;base64,\"[[["],"mm_routing_labels":["img-1","img-2"],"mm_placeholders":[{"offset":0,"length":2},{"offset":2,"length":2}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes:       map[string][]string{"image": {"img-1", "img-2"}},
+				MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 0, Length: 2}, {Offset: 2, Length: 2}}},
+			},
+		},
+		{
+			name: "explicit_null_mm_routing_labels_accepted",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","mm_routing_labels":null}`,
+			want: nil,
+		},
+		{
+			name: "partial_empty_routing_label_preserved_for_alignment",
+			body: `{"input_ids":[1,2,3,4],"image_data":["a.png","b.png"],"mm_routing_labels":["","img-2"],"mm_placeholders":[{"offset":0,"length":2},{"offset":2,"length":2}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes:       map[string][]string{"image": {"", "img-2"}},
+				MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 0, Length: 2}, {Offset: 2, Length: 2}}},
+			},
+		},
+		{
+			name: "all_empty_routing_labels_return_nil_features",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","mm_routing_labels":[""],"mm_placeholders":[{"offset":0,"length":2}]}`,
+			want: nil,
+		},
+		{
+			name: "mm_hashes_never_pairs_mm_placeholders",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","mm_hashes":["enc-hash-1"],"mm_placeholders":[{"offset":0,"length":2}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{"image": {"enc-hash-1"}},
+			},
+		},
+		{
+			name: "mm_hashes_single_modality_video_fallback",
+			body: `{"input_ids":[1,2,3,4],"video_data":"v.mp4","mm_hashes":["v1","v2"]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{"video": {"v1", "v2"}},
+			},
+		},
+		{
+			name: "mm_hashes_single_modality_audio_fallback",
+			body: `{"input_ids":[1,2,3,4],"audio_data":"a.wav","mm_hashes":["a1","a2"]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{"audio": {"a1", "a2"}},
+			},
+		},
+		{
+			name: "mm_hashes_mixed_modality_exact_count_splits_in_order",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","audio_data":"a.wav","mm_hashes":["img-h","aud-h"]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{
+					"image": {"img-h"},
+					"audio": {"aud-h"},
+				},
+			},
+		},
+		{
+			name: "all_empty_routing_labels_falls_back_to_mm_hashes_without_placeholders",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","mm_routing_labels":[""],"mm_hashes":["enc-1"],"mm_placeholders":[{"offset":0,"length":2}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{"image": {"enc-1"}},
+			},
+		},
+		{
+			name: "all_empty_mm_hashes_return_nil_features",
+			body: `{"input_ids":[1,2,3,4],"image_data":"a.png","mm_hashes":[""]}`,
+			want: nil,
+		},
+		{
+			name: "flat_placeholder_count_mismatch_drops_placeholders_without_panicking",
+			body: `{"input_ids":[1,2,3,4],"image_data":["a.png","b.png"],"mm_routing_labels":["img-1","img-2"],"mm_placeholders":[{"offset":0,"length":2}]}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{"image": {"img-1", "img-2"}},
+			},
+		},
+		{
+			name: "map_placeholder_count_mismatch_and_unknown_modality_drop_mismatched_entries",
+			body: `{"input_ids":[1,2,3,4],"image_data":["a.png","b.png"],"video_data":"v.mp4","mm_routing_labels":["img-1","img-2","vid-1"],"mm_placeholders":{"image":[{"offset":0,"length":2}],"video":[{"offset":2,"length":2}],"other":[{"offset":0,"length":1}]}}`,
+			want: &tokenization.MultiModalFeatures{
+				MMHashes: map[string][]string{
+					"image": {"img-1", "img-2"},
+					"video": {"vid-1"},
+				},
+				MMPlaceholders: map[string][]kvblock.PlaceholderRange{
+					"video": {{Offset: 2, Length: 2}},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			parsed, err := parser.ParseRequest(t.Context(), []byte(tt.body), headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if diff := cmp.Diff(tt.want, parsed.Body.Generate.Features); diff != "" {
+				t.Errorf("Features mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestSGLangHTTPParser_KVEventParity checks that parsed sglanghttp features
+// match keys indexed from an SGLang BlockStored event at block size 16.
+// Full production request-side masking lives in preciseprefixcache tests.
+func TestSGLangHTTPParser_KVEventParity(t *testing.T) {
+	t.Parallel()
+
+	const (
+		blockSize          = 16
+		placeholder uint32 = 151655
+		sentinel62  uint64 = 1_000_000 + (0x1234_5678_9abc << 12)
+		modelName          = "qwen-vl"
+		podID              = "pod-1"
+	)
+
+	reqTokens := make([]uint32, 32)
+	evTokens := make([]any, 32)
+	for i := range 32 {
+		reqTokens[i] = uint32(500 + i) //nolint:gosec // small fixed bound
+		evTokens[i] = uint64(reqTokens[i])
+	}
+	for i := 4; i < 12; i++ {
+		reqTokens[i] = placeholder
+		evTokens[i] = sentinel62 + uint64(i%4) //nolint:gosec // small fixed bound
+	}
+	scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"})
+
+	rawReq, err := json.Marshal(map[string]any{
+		"model":             modelName,
+		"input_ids":         reqTokens,
+		"image_data":        "a.png",
+		"cache_salt":        scopedSalt,
+		"mm_routing_labels": []string{"img-1"},
+		"mm_placeholders":   []map[string]int{{"offset": 4, "length": 8}},
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	parsed, err := NewSGLangHTTPParser().ParseRequest(t.Context(), rawReq, map[string]string{":path": "/generate"})
+	if err != nil {
+		t.Fatalf("ParseRequest() error = %v", err)
+	}
+
+	// Ingest the matching SGLang BlockStored event carrying 62-bit pad sentinels.
+	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+	if err != nil {
+		t.Fatalf("NewInMemoryIndex() error = %v", err)
+	}
+	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+		BlockSizeTokens: blockSize,
+		HashSeed:        "test",
+	})
+	if err != nil {
+		t.Fatalf("NewChunkedTokenDatabase() error = %v", err)
+	}
+	consumer := kvevents.NewIndexConsumer(idx, tp)
+
+	evPayload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type":               "BlockStored",
+		"block_hashes":       []uint64{900, 901},
+		"token_ids":          evTokens,
+		"block_size":         blockSize,
+		"medium":             "GPU",
+		"cache_salt":         "sglang-mm-v1:aaaa",
+		"request_cache_salt": scopedSalt,
+		"mm_routing_spans":   []any{[]any{[]any{4, 8, "img-1"}}, nil},
+	}}, nil})
+	if err != nil {
+		t.Fatalf("marshal event: %v", err)
+	}
+	pod, model, batch, err := engineadapter.NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic: "kv@" + podID + "@" + modelName, Payload: evPayload,
+	})
+	if err != nil {
+		t.Fatalf("ParseMessage() error = %v", err)
+	}
+	if err := consumer.ProcessEvents(t.Context(), kvevents.EventSource{Endpoint: pod, ModelName: model}, batch); err != nil {
+		t.Fatalf("ProcessEvents() error = %v", err)
+	}
+
+	format, ok := consumer.CacheFormats().Get(podID)
+	if !ok || !format.MaskMMTokens {
+		t.Fatalf("CacheFormats.Get(%q) = (%+v, %v), want MaskMMTokens=true", podID, format, ok)
+	}
+
+	// Compute request block keys using the parsed features and canonical masking.
+	maskedTokens := append([]uint32(nil), parsed.Body.Generate.TokenIDs...)
+	for _, ranges := range parsed.Body.Generate.Features.MMPlaceholders {
+		for _, r := range ranges {
+			for p := r.Offset; p < r.Offset+r.Length; p++ {
+				maskedTokens[p] = kvblock.CanonicalMMToken
+			}
+		}
+	}
+	extras := kvblock.ComputeBlockExtraFeatures(
+		parsed.Body.Generate.Features.MMHashes,
+		parsed.Body.Generate.Features.MMPlaceholders,
+		blockSize, len(maskedTokens),
+	)
+	extras[0].CacheSalt = parsed.Body.Generate.CacheSalt
+	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, maskedTokens, modelName, extras)
+	if err != nil {
+		t.Fatalf("TokensToKVBlockKeys() error = %v", err)
+	}
+	found, err := idx.Lookup(t.Context(), keys, nil)
+	if err != nil {
+		t.Fatalf("Lookup() error = %v", err)
+	}
+	for i, k := range keys {
+		if len(found[k]) != 1 || found[k][0].PodIdentifier != podID {
+			t.Fatalf("block %d lookup = %v, want pod %q", i, found[k], podID)
+		}
+	}
+}
+
+func BenchmarkSGLangHTTPParser_ParseRequestMultimodal(b *testing.B) {
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{":path": "/generate"}
+	img := strings.Repeat("A", 2*1024*1024)
+	body := []byte(`{"model":"qwen-vl","input_ids":[1,2,3,4,5,6,7,8],"image_data":["` + img + `","` + img + `"],"mm_routing_labels":["img-1","img-2"],"mm_placeholders":[{"offset":0,"length":4},{"offset":4,"length":4}],"sampling_params":{"max_new_tokens":16}}`)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		result, err := parser.ParseRequest(context.Background(), body, headers)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkSGLangParseResult = result
 	}
 }

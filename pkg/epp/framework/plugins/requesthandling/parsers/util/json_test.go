@@ -138,6 +138,60 @@ func FuzzSplitObjectMatchesUnmarshal(f *testing.F) {
 	})
 }
 
+func TestVisitArrayElements(t *testing.T) {
+	t.Parallel()
+	data := []byte(` [ "plain" , "a\"b\\c][", {"k":[1,2]}, null , 42 ] `)
+	var elems []json.RawMessage
+	ok, err := VisitArrayElements(data, func(elem json.RawMessage) error {
+		elems = append(elems, elem)
+		return nil
+	})
+	if err != nil || !ok {
+		t.Fatalf("VisitArrayElements() = (%v, %v), want (true, nil)", ok, err)
+	}
+	var want []json.RawMessage
+	if err := json.Unmarshal(data, &want); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, elems); diff != "" {
+		t.Fatalf("elements mismatch (-want +got):\n%s", diff)
+	}
+	for i, elem := range elems {
+		if cap(elem) != len(elem) {
+			t.Errorf("elem[%d] cap = %d, want %d", i, cap(elem), len(elem))
+		}
+	}
+
+	// Empty array succeeds with zero elements.
+	visited := 0
+	ok, err = VisitArrayElements([]byte(" [ ] "), func(json.RawMessage) error {
+		visited++
+		return nil
+	})
+	if err != nil || !ok || visited != 0 {
+		t.Fatalf("empty array = (%v, %v, visited=%d), want (true, nil, 0)", ok, err, visited)
+	}
+
+	// Callback error stops iteration and is returned unchanged.
+	sentinel := errors.New("stop")
+	count := 0
+	ok, err = VisitArrayElements([]byte(`[1,2,3]`), func(json.RawMessage) error {
+		count++
+		return sentinel
+	})
+	if !ok || !errors.Is(err, sentinel) || count != 1 {
+		t.Fatalf("early stop = (%v, %v, count=%d), want (true, sentinel, 1)", ok, err, count)
+	}
+
+	// Malformed inputs report ok=false without panicking.
+	for _, bad := range []string{"", "{}", "[", "[1", `["unterminated`, "[1 2]", "[1,]", "[1] trailing", `["\\\"]`} {
+		ok, err := VisitArrayElements([]byte(bad), func(json.RawMessage) error { return nil })
+		if err != nil || ok {
+			t.Errorf("VisitArrayElements(%q) = (%v, %v), want (false, nil)", bad, ok, err)
+		}
+	}
+}
+
 func TestUnmarshalEnvelopeSharesInput(t *testing.T) {
 	data := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"prompt":"text"}`)
 	got, err := UnmarshalEnvelope(data, "prompt")

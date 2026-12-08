@@ -23,12 +23,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -196,6 +198,11 @@ type Director struct {
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
 	poolName string
+
+	// warnedCoordinatorStrip tracks a bitmask of distinct misconfiguration
+	// reasons already warned for sanitized Coordinator transfer parameters,
+	// ensuring each reason logs at most once per Director.
+	warnedCoordinatorStrip atomic.Uint32
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -254,7 +261,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// Remove untrusted client fields before model rewrite, token-producer, and
 	// PreRequest plugins (p2psource, forwardtokens, selectivekv) run so
 	// untrusted caller fields cannot steer tokenization or KV transfer.
-	if err := d.sanitizeClientFields(ctx, reqCtx.Request.Headers, inferenceRequestBody); err != nil {
+	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
 
@@ -375,10 +382,22 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	metrics.RecordFairnessIDResolution(d.poolName, reqCtx.SchedulingRequest.FairnessID, source)
 
 	// A plugin may publish a resolved band: the seeded objective priority, a
-	// parent's band, or the minimum of the two. Applying it here, before
-	// admission, finalizes the request's band: bands resolve once and queued
-	// requests never migrate across them.
+	// parent's band, or the minimum of the two. A priority a RequestHeader
+	// processor declared through PriorityKey (e.g. a qos-contract downgrade) is
+	// a ceiling on that band: the band may lower it, never raise it, so a
+	// declared downgrade holds whatever band a resolver computes. With no
+	// declared priority the band replaces the seeded objective priority, so
+	// inheritance can still raise a child above its own objective. Applying the
+	// result here, before admission, finalizes the request's band: bands resolve
+	// once and queued requests never migrate across them.
 	if resolvedBand, ok := fwksched.ReadRequestAttribute[int](reqCtx.SchedulingRequest, agentlineage.ResolvedBandKey); ok {
+		if declared, ok := fwksched.ReadRequestAttribute[int](reqCtx.SchedulingRequest, fwkrh.PriorityKey); ok {
+			// The resolver records the uncapped band for this session, and its
+			// children inherit that band. The cap holds across a tree only
+			// because each child is capped again by its own declared priority,
+			// as qos-contract declares one on every request in enforce-limits.
+			resolvedBand = min(resolvedBand, declared)
+		}
 		priority = resolvedBand
 		reqCtx.Priority = resolvedBand
 		reqCtx.SchedulingRequest.Objectives.Priority = resolvedBand
@@ -503,10 +522,14 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 }
 
 // sanitizeClientFields removes request fields that only a trusted caller may
-// set, before token-producer or PreRequest plugins run. An EPP behind a trusted
-// Coordinator opts out with requestHandler.bodyFieldsSanitizationPolicy set to
-// trustCaller, unless the coordinator marked the request with
-// x-llm-d-unsanitized-body (passthrough).
+// set, before token-producer or PreRequest plugins run. An EPP behind a
+// Coordinator preserves Coordinator-written fields when
+// requestHandler.trustedCallerAuth verifies x-llm-d-trusted-caller-auth, while
+// keeping sanitization active for direct clients. Alternatively,
+// requestHandler.bodyFieldsSanitizationPolicy: trustCaller disables
+// sanitization globally when clients cannot reach the EPP directly. Under both
+// modes, requests marked with x-llm-d-unsanitized-body: true (passthrough) are
+// always sanitized.
 //
 // On external text routes it strips the client-supplied prompt-token,
 // fingerprint, KV-transfer, and EC-transfer fields, or rejects the request
@@ -515,41 +538,163 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // count_tokens) it keeps any client token IDs and drops kv_transfer_params and
 // ec_transfer_params. It does not inspect native gRPC requests
 // (vllm.Inference, sglang.api.v1).
-func (d *Director) sanitizeClientFields(ctx context.Context, headers map[string]string, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
+	headers := reqCtx.Request.Headers
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
 	if policy == reqcommon.BodyFieldsSanitizationPolicyTrustCaller && !hasUnsanitizedBodyHeader(headers) {
 		return nil
 	}
 	route, ok := externalTextRouteName(body)
 	if !ok {
-		dropTransferParams(ctx, body)
+		d.dropTransferParams(ctx, reqCtx, body)
 		return nil
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return rejectHTTPBodyFields(route, body)
+		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body)
 	}
 	found := reqcommon.FindExternalTextFields(payload)
 	if len(found) == 0 {
 		return nil
 	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, headers, found, authErr)
 	if policy == reqcommon.BodyFieldsSanitizationPolicyReject {
-		return rejectClientFields(route, found)
+		return rejectClientFields(ctx, route, found, authErr)
 	}
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
 		reqcommon.StripExternalTextFields(m)
 	})
 	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
 	// Field names only: the values are client-controlled.
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", found)
+	logSanitizedClientFields(ctx, "dropped client-supplied fields", route, found, authErr)
 	return nil
 }
 
-// rejectClientFields counts the rejection and returns the 400 error. The
+// verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
+// profile and unmodified wire body when trustedCallerAuth is configured and the
+// caller did not mark the body as unsanitized passthrough traffic. It runs only
+// after protected fields are detected so clean client requests pay no HMAC cost.
+func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, error) {
+	auth := d.requestControlPlugins.TrustedCallerAuth()
+	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
+		return false, nil
+	}
+	err := auth.Verify(
+		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
+		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
+		reqCtx.Request.RawBody,
+	)
+	if err != nil {
+		metrics.RecordTrustedCallerAuthFailure(trustedCallerAuthFailureReason(err))
+		return false, err
+	}
+	return true, nil
+}
+
+func trustedCallerAuthFailureReason(err error) string {
+	switch {
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthMissing):
+		return metrics.TrustedCallerAuthFailureMissing
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthMalformed):
+		return metrics.TrustedCallerAuthFailureMalformed
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthExpired):
+		return metrics.TrustedCallerAuthFailureExpired
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthInvalid):
+		return metrics.TrustedCallerAuthFailureInvalid
+	default:
+		return metrics.TrustedCallerAuthFailureUnknown
+	}
+}
+
+const (
+	warnCoordinatorUnconfigured uint32 = 1 << iota
+	warnCoordinatorAuthMissing
+	warnCoordinatorAuthMalformed
+	warnCoordinatorAuthExpired
+	warnCoordinatorAuthInvalid
+	warnCoordinatorAuthOther
+)
+
+func coordinatorStripWarnBit(authErr error) uint32 {
+	switch {
+	case authErr == nil:
+		return warnCoordinatorUnconfigured
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthMissing):
+		return warnCoordinatorAuthMissing
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthMalformed):
+		return warnCoordinatorAuthMalformed
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthExpired):
+		return warnCoordinatorAuthExpired
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthInvalid):
+		return warnCoordinatorAuthInvalid
+	default:
+		return warnCoordinatorAuthOther
+	}
+}
+
+func logSanitizedClientFields(ctx context.Context, msg, route string, found []string, authErr error) {
+	kvs := make([]any, 0, 6)
+	if route != "" {
+		kvs = append(kvs, "route", route)
+	}
+	kvs = append(kvs, "fields", found)
+	if authErr != nil {
+		kvs = append(kvs, "trustedCallerAuthError", authErr.Error())
+	}
+	log.FromContext(ctx).V(logutil.DEFAULT).Info(msg, kvs...)
+}
+
+func hasTransferParam(fields []string) bool {
+	for _, f := range fields {
+		if f == reqcommon.FieldKVTransferParams ||
+			f == reqcommon.FieldECTransferParams ||
+			strings.HasSuffix(f, "."+reqcommon.FieldKVTransferParams) ||
+			strings.HasSuffix(f, "."+reqcommon.FieldECTransferParams) {
+			return true
+		}
+	}
+	return false
+}
+
+// warnIfCoordinatorTransferSanitized emits a warning at most once per distinct
+// failure reason when EPP strips or rejects transfer fields on a request that
+// carries x-llm-d-epp-profile without x-llm-d-unsanitized-body: true. Keying
+// by reason ensures an unauthenticated direct client cannot suppress a later
+// warning for a key mismatch or clock skew.
+func (d *Director) warnIfCoordinatorTransferSanitized(ctx context.Context, headers map[string]string, found []string, authErr error) {
+	if len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
+		return
+	}
+	if !hasTransferParam(found) {
+		return
+	}
+	bit := coordinatorStripWarnBit(authErr)
+	if d.warnedCoordinatorStrip.Or(bit)&bit != 0 {
+		return
+	}
+	logger := log.FromContext(ctx)
+	if authErr != nil {
+		logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile because trusted caller authentication failed. Check gateway.auth_secret_env or gateway.auth_secret_file on Coordinator, requestHandler.trustedCallerAuth on EPP, and clock synchronization.",
+			"fields", found,
+			"reason", authErr.Error())
+		return
+	}
+	logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile. Disaggregated transfer handoffs fail unless EPP trusts Coordinator calls. Configure requestHandler.trustedCallerAuth with the shared secret configured on Coordinator, or set requestHandler.bodyFieldsSanitizationPolicy to trustCaller when clients cannot reach EPP directly.",
+		"fields", found)
+}
+
+// rejectClientFields records the rejection metric, logs the field names and
+// any caller authentication error, and returns the 400 error. The error
 // message names a field from a fixed list, so it reflects no client-controlled
-// content. The request handler logs the error.
-func rejectClientFields(route string, found []string) error {
+// content.
+func rejectClientFields(ctx context.Context, route string, found []string, authErr error) error {
 	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
+	// Field names only: the values are client-controlled.
+	logSanitizedClientFields(ctx, "rejected client-supplied fields", route, found, authErr)
 	return errcommon.Error{
 		Code: errcommon.BadRequest,
 		Msg:  fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route),
@@ -566,8 +711,9 @@ type httpBodyCarrier interface {
 // rejectHTTPBodyFields rejects a gRPC text request whose wrapped JSON body
 // carries a forbidden field. The parser keeps such a request as a proto, and
 // the director strips fields from a PayloadMap only. It therefore rejects the
-// request under both settings and does not forward the field.
-func rejectHTTPBodyFields(route string, body *fwkrequest.InferenceRequestBody) error {
+// request under both strip and reject unless the request carries a valid
+// trusted caller signature.
+func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *handlers.RequestContext, route string, body *fwkrequest.InferenceRequestBody) error {
 	payload, ok := body.Payload.(fwkrequest.PayloadProto)
 	if !ok {
 		return nil
@@ -587,7 +733,12 @@ func rejectHTTPBodyFields(route string, body *fwkrequest.InferenceRequestBody) e
 	if len(found) == 0 {
 		return nil
 	}
-	return rejectClientFields(route, found)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, reqCtx.Request.Headers, found, authErr)
+	return rejectClientFields(ctx, route, found, authErr)
 }
 
 // externalTextRouteName returns the bounded route label when body represents
@@ -629,7 +780,7 @@ func hasUnsanitizedBodyHeader(headers map[string]string) bool {
 // model server which pod to pull KV blocks or encoder outputs from, so only the
 // Coordinator, the EPP plugins, and the sidecar may write them. The fields are
 // dropped and never rejected, as in the Coordinator.
-func dropTransferParams(ctx context.Context, body *fwkrequest.InferenceRequestBody) {
+func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) {
 	if body == nil || body.RenderRequest {
 		return
 	}
@@ -641,11 +792,16 @@ func dropTransferParams(ctx context.Context, body *fwkrequest.InferenceRequestBo
 	if len(found) == 0 {
 		return
 	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, reqCtx.Request.Headers, found, authErr)
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
 		reqcommon.StripTransferParams(m)
 	})
 	// Field names only: the values carry a host, a port and a request id.
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied fields", "fields", found)
+	logSanitizedClientFields(ctx, "dropped client-supplied fields", "", found, authErr)
 }
 
 // escapeFairnessTenant percent-encodes the characters that would otherwise make
@@ -1056,6 +1212,16 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 				response.Headers = map[string]string{}
 			}
 			response.Headers[grpcframe.HeaderStatus] = reqCtx.ResponseGRPCStatus
+		}
+		// See fwkrh.Response.Headers. The copy leaves the request's headers
+		// with the status the client received.
+		if status := reqCtx.ResponseStreamErrorStatus; status != 0 {
+			headers := maps.Clone(response.Headers)
+			if headers == nil {
+				headers = map[string]string{}
+			}
+			headers[reqcommon.PseudoHeaderStatus] = strconv.Itoa(status)
+			response.Headers = headers
 		}
 		// Run the final chunk synchronously so DynamicMetadata is available for the response.
 		d.runResponseBodyPlugins(ctx, plugins, response, reqCtx.TargetPod)

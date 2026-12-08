@@ -179,6 +179,22 @@ func TestEncodeAndPrefill_MMPayloadNoneFallsBackToContentParts(t *testing.T) {
 	require.Contains(t, body, reqcommon.FieldECTransferParams)
 }
 
+// Encode and prefill hash the media under the same cache_salt, so prefill
+// finds the encoder's output.
+func TestEncodeAndPrefill_MMPayloadNoneForwardsCacheSalt(t *testing.T) {
+	var got any
+	reqCtx := runRender(t, map[string]any{"mm_payload": mmPayloadNone}, &got)
+	reqCtx.Body[reqcommon.FieldCacheSalt] = "salt"
+	srv := &ecServer{metadata: func(string) map[string]any { return nil }}
+	encodePrefill(t, srv, reqCtx)
+
+	require.NotEmpty(t, srv.encode)
+	for _, body := range srv.encode {
+		require.Equal(t, "salt", body[reqcommon.FieldCacheSalt])
+	}
+	require.Equal(t, "salt", srv.prefill[reqcommon.FieldCacheSalt])
+}
+
 // mm_metadata the render response carried is sent as-is: the EC descriptor
 // needs no metadata for an entry render already described.
 // renderWithMetadata renders a one-image request under mm_payload none against

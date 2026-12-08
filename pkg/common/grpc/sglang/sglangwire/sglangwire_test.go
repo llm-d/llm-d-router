@@ -196,6 +196,46 @@ func TestLegEnvelopeMatchesProto(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestCountTokenIDs(t *testing.T) {
+	var unpacked []byte
+	for _, id := range []uint64{7, 300, 70000} {
+		unpacked = protowire.AppendTag(unpacked, tokenIDsIDs, protowire.VarintType)
+		unpacked = protowire.AppendVarint(unpacked, id)
+	}
+	tests := []struct {
+		name    string
+		message []byte
+		want    int
+		wantErr bool
+	}{
+		{name: "empty_message", message: nil, want: 0},
+		{name: "packed", message: mustMarshal(t, &sglangapiv1.TokenIds{Ids: []int64{7, 300, 70000, math.MaxUint32}}), want: 4},
+		{name: "unpacked", message: unpacked, want: 3},
+		{
+			name:    "packed_and_unpacked_occurrences_add_up",
+			message: append(mustMarshal(t, &sglangapiv1.TokenIds{Ids: []int64{1, 2}}), unpacked...),
+			want:    5,
+		},
+		{name: "malformed", message: []byte{0xff}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := CountTokenIDs(tt.message)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrMalformed)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+			ids, err := ScanTokenIDs(tt.message)
+			require.NoError(t, err)
+			require.Len(t, ids, tt.want, "the count must equal the number of decoded IDs")
+		})
+	}
+	packed := mustMarshal(t, &sglangapiv1.TokenIds{Ids: []int64{7, 300, 70000}})
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = CountTokenIDs(packed) }))
+}
+
 func TestScanTokenIDsMatchesProto(t *testing.T) {
 	ids := make([]int64, 1000)
 	for i := range ids {

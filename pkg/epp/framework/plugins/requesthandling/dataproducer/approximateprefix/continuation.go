@@ -18,6 +18,7 @@ package approximateprefix
 
 import (
 	"context"
+	"net"
 	"slices"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -26,6 +27,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 const continuationStateKey = plugin.StateKey("approx-prefix-continuation")
@@ -33,7 +35,10 @@ const continuationStateKey = plugin.StateKey("approx-prefix-continuation")
 // continuationState holds what ResponseBody needs to index the generated text
 // of a request for the endpoint that served it.
 type continuationState struct {
-	prompt    string
+	prompt string
+	// picked holds the primary profile's target endpoints in pick order. The
+	// proxy can serve the request from any of them. server is the first.
+	picked    []fwksched.Endpoint
 	server    server
 	blockSize int
 	// promptIndexed receives once PreRequest has inserted the request's prompt
@@ -88,7 +93,7 @@ func continuationPrompt(request *fwksched.InferenceRequest) (string, bool) {
 // target is a decode endpoint that is not recorded. For an eligible request it
 // returns the channel PreRequest sends the prompt's recent-window entry on after
 // inserting the prompt keys.
-func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.InferenceRequest, target *server, blockSize int) chan []blockHash {
+func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.InferenceRequest, picked []fwksched.Endpoint, target *server, blockSize int) chan []blockHash {
 	if !p.config.IndexCompletions || target == nil || !p.estimateTokens.Load() {
 		return nil
 	}
@@ -97,17 +102,42 @@ func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.
 		return nil
 	}
 	promptIndexed := make(chan []blockHash, 1)
-	p.pluginState.Write(request.RequestID, continuationStateKey, &continuationState{prompt: prompt, server: *target, blockSize: blockSize, promptIndexed: promptIndexed})
+	p.pluginState.Write(request.RequestID, continuationStateKey, &continuationState{prompt: prompt, picked: picked, server: *target, blockSize: blockSize, promptIndexed: promptIndexed})
 	p.pluginState.BindLiveness(ctx, request.RequestID)
 	return promptIndexed
 }
 
+// servedServer returns the picked endpoint the proxy reports it served the
+// request from, or the first picked endpoint when the proxy reports none. ok is
+// false when the reported endpoint is not one of those picked.
+func (p *dataProducer) servedServer(response *fwkrh.Response, state *continuationState) (server, bool) {
+	served, ok := metadata.ServedEndpoint(response.ReqMetadata)
+	if !ok {
+		return state.server, true
+	}
+	for i, endpoint := range state.picked {
+		md := endpoint.GetMetadata()
+		if net.JoinHostPort(md.GetIPAddress(), md.GetPort()) != served {
+			continue
+		}
+		if i == 0 {
+			return state.server, true
+		}
+		return p.makeserver(endpoint), true
+	}
+	return server{}, false
+}
+
 // indexContinuation indexes the prompt followed by the generated text for the
-// endpoint that served the request, and replaces the prompt's entry in the
-// endpoint's recent window with it. The prefill endpoint of a disaggregated
-// request is not credited.
+// endpoint that served the request. On the first picked endpoint it replaces
+// the prompt's entry in the endpoint's recent window. The prefill endpoint of a
+// disaggregated request is not credited.
 func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, response *fwkrh.Response, state *continuationState) {
 	if state == nil || response.Completion == nil || response.TerminationCause != fwkrh.TerminationCauseNatural {
+		return
+	}
+	target, ok := p.servedServer(response, state)
+	if !ok {
 		return
 	}
 	model, salt, text := request.TargetModel, request.Body.TokenizedRequest.CacheSalt, response.Completion.Text
@@ -124,14 +154,14 @@ func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, res
 			return
 		}
 		promptEntry := <-state.promptIndexed
-		p.indexerInst.Add(hashes[0], state.server)
+		p.indexerInst.Add(hashes[0], target)
 		if !p.syncerActive() {
 			return
 		}
-		if promptEntry == nil {
-			p.recent.record(state.server.String(), hashes[0])
+		if promptEntry == nil || target.ServerID != state.server.ServerID {
+			p.recent.record(target.String(), hashes[0])
 		} else {
-			p.recent.replace(state.server.String(), promptEntry, hashes[0])
+			p.recent.replace(target.String(), promptEntry, hashes[0])
 		}
 	})
 }

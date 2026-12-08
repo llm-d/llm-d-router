@@ -134,9 +134,9 @@ router:
       healthyPanicThreshold: 10.0
 
     # Active gRPC health check configuration for the ext_proc cluster.
-    healthCheckInterval: "10s"
+    healthCheckInterval: "5s"
     healthCheckTimeout: "2s"
-    healthCheckUnhealthyThreshold: 3
+    healthCheckUnhealthyThreshold: 2
     healthCheckHealthyThreshold: 1
     # Probe interval while the ext_proc cluster has not carried traffic, which
     # includes every EPP pod start. Until a probe passes, requests reaching the
@@ -338,10 +338,12 @@ router:
                                           idle_timeout: 86400s
                                           upgrade_configs:
                                             - upgrade_type: websocket
-                                        # Internal routing and screening headers (pkg/epp/util/request/headers.go).
+                                        # Internal routing, screening, and caller auth headers (pkg/epp/util/request/headers.go).
                                         # EPP removes client values on the scheduled route; this route skips EPP. The
-                                        # P/D sidecar connects to the worker addresses they carry. Removed here rather
-                                        # than before ext_proc because EPP screeners read x-llm-d-pin-host-port.
+                                        # P/D sidecar connects to the worker addresses they carry, and caller auth
+                                        # signatures must not reach model server pods or their logs. Removed here
+                                        # rather than before ext_proc because EPP reads x-llm-d-pin-host-port and
+                                        # x-llm-d-trusted-caller-auth.
                                         request_headers_to_remove:
                                           - x-llm-d-prefiller-host-port
                                           - x-prefiller-host-port
@@ -354,6 +356,7 @@ router:
                                           - x-llm-d-kv-cache-source-host-port
                                           - x-kv-cache-source-host-port
                                           - x-llm-d-pin-host-port
+                                          - x-llm-d-trusted-caller-auth
                                         typed_per_filter_config:
                                           envoy.filters.http.ext_proc:
                                             "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -434,6 +437,13 @@ router:
                         explicit_http_config:
                           {{ if $grpc }}http2_protocol_options{{ else }}http_protocol_options{{ end }}: {}
                     {{- end }}
+                    # Detects a model server or P/D sidecar that died without closing its connection;
+                    # otherwise its streams hang until the route timeout.
+                    upstream_connection_options:
+                      tcp_keepalive:
+                        keepalive_time: 30
+                        keepalive_interval: 5
+                        keepalive_probes: 3
                     original_dst_lb_config:
                       use_http_header: true
                       http_header_name: x-gateway-destination-endpoint
@@ -460,6 +470,13 @@ router:
                         explicit_http_config:
                           {{ if $grpc }}http2_protocol_options{{ else }}http_protocol_options{{ end }}: {}
                     {{- end }}
+                    # Detects a model server or P/D sidecar that died without closing its connection;
+                    # otherwise its streams hang until the route timeout.
+                    upstream_connection_options:
+                      tcp_keepalive:
+                        keepalive_time: 30
+                        keepalive_interval: 5
+                        keepalive_probes: 3
                     outlier_detection:
                       split_external_local_origin_errors: true
                       consecutive_local_origin_failure: 5
@@ -523,6 +540,10 @@ router:
                     {{- else if include "llm-d-router.proxy.discoveryServiceName" . }}
                     # Fail fast on EPP pod IPs that are gone but not yet removed by DNS refresh or health checks.
                     connect_timeout: 1s
+                    # Drop an EPP pod at the first DNS refresh after it leaves the headless Service, instead of
+                    # waiting for health checks to fail a host that last passed one.
+                    dns_refresh_rate: 1s
+                    ignore_health_on_host_removal: true
                     lb_policy: {{ .Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
                     {{- else }}
                     connect_timeout: 86400s

@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -77,6 +78,8 @@ type GatewayConfig struct {
 	MaxIdleConnsPerHost int           `mapstructure:"max_idle_conns_per_host"`
 	IdleConnTimeout     time.Duration `mapstructure:"idle_conn_timeout"`
 	Timeout             time.Duration `mapstructure:"timeout"`
+	AuthSecretEnv       string        `mapstructure:"auth_secret_env"`
+	AuthSecretFile      string        `mapstructure:"auth_secret_file"`
 }
 
 // Worker protocol values for PipelineConfig.WorkerProtocol.
@@ -195,6 +198,8 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
 	v.SetDefault("gateway.timeout", 60*time.Second)
+	v.SetDefault("gateway.auth_secret_env", "")
+	v.SetDefault("gateway.auth_secret_file", "")
 	v.SetDefault("pipeline.worker_protocol", WorkerProtocolHTTP)
 	// Bind both format keys without defaults so v.IsSet distinguishes explicit
 	// file or env values from the default for conflict and deprecation checks.
@@ -216,6 +221,10 @@ func Load(path string) (*Config, error) {
 	}
 	if v.IsSet("server.write_timeout") {
 		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, "server.write_timeout")
+	}
+
+	if cfg.Gateway.AuthSecretEnv != "" && cfg.Gateway.AuthSecretFile != "" {
+		return nil, errors.New("gateway.auth_secret_env and gateway.auth_secret_file cannot both be set")
 	}
 
 	hasFormat := v.IsSet("pipeline." + ParamWorkerFormat)

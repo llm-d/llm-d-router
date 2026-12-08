@@ -163,7 +163,9 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 		logger.V(logutil.DEFAULT).Info("probe deferred (412), continuing pipeline")
 		return nil
 	}
-	if out.TransportErr != nil {
+	// A transport error after the worker answered was counted by
+	// onProbeResponse under the answer's status.
+	if out.TransportErr != nil && out.Status == 0 {
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultTransportError)
 	}
 	if err := out.streamedError(ConditionalDecodeStepName); err != nil {
