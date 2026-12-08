@@ -70,7 +70,7 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	if len(distribution.roleCounts) == 0 && len(endpoints) > 0 {
 		missing = c.config.RevisionGating.RequiredRoles
 	}
-	c.logMissingRoles(ctx, missing)
+	c.logMissingRoles(ctx, distribution.generation, missing)
 	shares := make(map[string]float64, len(seenRevisions))
 	allowedRevisions := make(map[string]struct{}, len(seenRevisions))
 	for revision := range seenRevisions {
@@ -128,13 +128,21 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 // logMissingRoles logs once per change of the missing role set. A required
 // role absent from every revision usually means scope.labelSelector excludes
 // its Pods or they lack roleLabelKey or revisionLabelKey, and no revision can
-// be selected until that is fixed.
-func (c *Screener) logMissingRoles(ctx context.Context, missing []string) {
+// be selected until that is fixed. A snapshot older than the last recorded one
+// is dropped, so a delayed request cannot restore a resolved warning.
+func (c *Screener) logMissingRoles(ctx context.Context, generation uint64, missing []string) {
 	key := strings.Join(missing, ",")
-	if logged, _ := c.loggedMissingRoles.Load().(string); logged == key {
-		return
+	next := &loggedMissingRoles{generation: generation, key: key}
+	for {
+		current := c.loggedMissingRoles.Load()
+		if current != nil && (current.key == key || current.generation > generation) {
+			return
+		}
+		if c.loggedMissingRoles.CompareAndSwap(current, next) {
+			break
+		}
 	}
-	if previous, _ := c.loggedMissingRoles.Swap(key).(string); previous == key || key == "" {
+	if key == "" {
 		return
 	}
 	log.FromContext(ctx).Info("Required roles have no Ready Pod in scope; requests without a revision header fail closed. "+

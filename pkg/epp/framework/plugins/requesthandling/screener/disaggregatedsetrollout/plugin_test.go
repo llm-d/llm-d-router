@@ -778,14 +778,18 @@ func TestResponseHeaderStampsRevisionWithGatingDisabled(t *testing.T) {
 
 const missingRoleLog = "Required roles have no Ready Pod in scope"
 
+func missingRoleLogContext(logged *int) context.Context {
+	return log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+		if strings.Contains(args, missingRoleLog) {
+			*logged++
+		}
+	}, funcr.Options{}))
+}
+
 func screenCountingMissingRoleLogs(t *testing.T, screener *Screener, candidates []fwksched.Endpoint) int {
 	t.Helper()
 	logged := 0
-	ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) {
-		if strings.Contains(args, missingRoleLog) {
-			logged++
-		}
-	}, funcr.Options{}))
+	ctx := missingRoleLogContext(&logged)
 	request := &fwksched.InferenceRequest{Headers: map[string]string{}}
 	// Three requests: the log must appear once, not once per request.
 	for range 3 {
@@ -831,5 +835,24 @@ func TestScreenerDoesNotLogMissingRolesForEmptyPool(t *testing.T) {
 	screener := newTestScreener(validConfig())
 	if got := screenCountingMissingRoleLogs(t, screener, nil); got != 0 {
 		t.Fatalf("want no missing-role log without Pods or endpoints, got %d", got)
+	}
+}
+
+// A request that took its snapshot before recovery and logs after a newer
+// request must not restore the resolved warning.
+func TestScreenerIgnoresStaleMissingRoleSnapshot(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"decode": 1}})
+	stale := screener.distributionSnapshot()
+	seedPods(t, screener, readyPod("v1-p", "v1", "prefill"))
+	candidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}
+	request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+	logged := 0
+	ctx := missingRoleLogContext(&logged)
+	screener.Screen(ctx, request, candidates)
+	screener.logMissingRoles(ctx, stale.generation, stale.missingRoles)
+	screener.Screen(ctx, request, candidates)
+	if logged != 0 {
+		t.Fatalf("want no missing-role log from a stale snapshot, got %d", logged)
 	}
 }
