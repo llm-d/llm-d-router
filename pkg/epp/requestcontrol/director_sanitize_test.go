@@ -1789,6 +1789,8 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 		require.Equal(t, 1, strings.Count(logs, "WARNING: sanitized transfer fields"))
 		require.Contains(t, logs, "requestHandler.trustedCallerAuth")
 		require.Contains(t, logs, parser.TypedName().Type)
+		require.Equal(t, 3, strings.Count(logs, `"fields": ["bootstrap_host"]`),
+			"both the Coordinator warning and the two drop logs should name the dropped fields")
 	})
 
 	t.Run("warns_once_and_logs_auth_error_on_native_grpc", func(t *testing.T) {
@@ -1831,6 +1833,8 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 		logs := logBuf.String()
 		require.Equal(t, 1, strings.Count(logs, "WARNING: sanitized transfer fields"))
 		require.Equal(t, 2, strings.Count(logs, "dropped client-supplied transfer fields"))
+		require.Equal(t, 3, strings.Count(logs, `"fields": ["kv.kv_transfer_params"]`),
+			"both the Coordinator warning and the two drop logs should name the dropped fields")
 		require.Equal(t, 2, strings.Count(logs, `"trustedCallerAuthError": "`+reqcommon.ErrTrustedCallerAuthInvalid.Error()+`"`))
 	})
 }
@@ -1932,6 +1936,8 @@ func TestDirector_SGLangGenerateDropsClientBootstrapFields(t *testing.T) {
 	spoofed.BootstrapRoom = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{
 		One: &sglangapiv1.OptionalInt64{Value: proto.Int64(7)},
 	}}
+	spoofed.RoutedDpRank = proto.Int64(3)
+	spoofed.DisaggPrefillDpRank = proto.Int64(5)
 	frame, err := grpcframe.MarshalProto(spoofed)
 	require.NoError(t, err)
 
@@ -1977,8 +1983,8 @@ type failingDropperParser struct {
 	err error
 }
 
-func (p *failingDropperParser) DropTransferFields(fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool, error) {
-	return nil, false, p.err
+func (p *failingDropperParser) DropTransferFields(fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error) {
+	return nil, nil, p.err
 }
 
 func TestDropWireTransferFieldsMapsErrorsToCanonicalError(t *testing.T) {

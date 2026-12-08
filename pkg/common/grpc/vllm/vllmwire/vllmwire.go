@@ -114,13 +114,27 @@ var (
 
 	// clientTransferParamFields lists every KVCacheParameters field that names
 	// a remote worker or KV/EC transfer coordinate.
-	clientTransferParamFields = []protowire.Number{
-		kvTransferParams,
-		ecTransferParams,
-		kvTransferParamsJSON,
-		ecTransferParamsJSON,
+	clientTransferParamFields = []clientTransferField{
+		{num: kvTransferParams, name: "kv.kv_transfer_params"},
+		{num: ecTransferParams, name: "kv.ec_transfer_params"},
+		{num: kvTransferParamsJSON, name: "kv.kv_transfer_params_json"},
+		{num: ecTransferParamsJSON, name: "kv.ec_transfer_params_json"},
 	}
 )
+
+type clientTransferField struct {
+	num  protowire.Number
+	name string
+}
+
+func clientTransferFieldIndex(num protowire.Number) int {
+	for i, f := range clientTransferParamFields {
+		if f.num == num {
+			return i
+		}
+	}
+	return -1
+}
 
 // inlineSpans is the number of byte spans a Request stores without a heap
 // allocation. A canonical GenerateRequest has at most four base spans
@@ -320,8 +334,9 @@ func (r *Request) RequestsPerTokenExtras() bool { return r.perTokenExtras }
 // Priority returns GenerateRequest.priority and whether the client set it.
 func (r *Request) Priority() (int32, bool) { return r.priority, r.hasPriority }
 
-// HadClientTransferParams reports whether the client sent kv.kv_transfer_params
-// or kv.ec_transfer_params. Frames built from r never carry them.
+// HadClientTransferParams reports whether the client sent kv.kv_transfer_params,
+// kv.ec_transfer_params, kv.kv_transfer_params_json, or
+// kv.ec_transfer_params_json. Frames built from r never carry them.
 func (r *Request) HadClientTransferParams() bool { return r.hadClientTransfer }
 
 // ClientKVTransferParams decodes the client's kv.kv_transfer_params. The
@@ -628,7 +643,7 @@ func (r *Request) scanKV(body []byte) error {
 	r.hadClientTransfer = true
 	r.copyKVBody(len(body))
 	err = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
-		if slices.Contains(clientTransferParamFields, num) {
+		if clientTransferFieldIndex(num) >= 0 {
 			return nil
 		}
 		r.hasKV = true

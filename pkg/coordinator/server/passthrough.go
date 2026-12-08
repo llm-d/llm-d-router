@@ -217,10 +217,13 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 	}
 }
 
-// isGRPCRequest checks every Content-Type header value because Go stores
-// duplicate header lines separately and ReverseProxy forwards all of them.
+// isGRPCRequest reports whether h carries a gRPC Content-Type or a TE header
+// containing trailers. Python grpcio drops content-type without validating it
+// and keys only on te: trailers. Every header line is scanned because Go stores
+// duplicate header lines separately and ReverseProxy forwards them.
 func isGRPCRequest(h http.Header) bool {
-	return slices.ContainsFunc(h.Values(reqcommon.HeaderContentType), grpcframe.IsContentType)
+	return slices.ContainsFunc(h.Values(reqcommon.HeaderContentType), grpcframe.IsContentType) ||
+		slices.ContainsFunc(h.Values(grpcframe.HeaderTE), grpcframe.HasTETrailers)
 }
 
 // Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.

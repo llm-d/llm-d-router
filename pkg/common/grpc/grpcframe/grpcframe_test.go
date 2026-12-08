@@ -218,6 +218,29 @@ func TestIsContentType(t *testing.T) {
 	}
 }
 
+func TestHasTETrailers(t *testing.T) {
+	tests := []struct {
+		value string
+		want  bool
+	}{
+		{value: "trailers", want: true},
+		{value: "TRAILERS", want: true},
+		{value: " trailers ", want: true},
+		{value: "trailers;q=1", want: true},
+		{value: "gzip, trailers", want: true},
+		{value: "deflate, TRAILERS;q=0.5", want: true},
+		{value: "gzip", want: false},
+		{value: "trailers-extra", want: false},
+		{value: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			require.Equal(t, tt.want, HasTETrailers(tt.value))
+		})
+	}
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = HasTETrailers("gzip, trailers") }))
+}
+
 func TestStatusAndHasErrorStatus(t *testing.T) {
 	require.False(t, HasErrorStatus(nil))
 

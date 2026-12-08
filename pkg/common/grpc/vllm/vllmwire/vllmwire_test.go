@@ -1047,9 +1047,10 @@ func TestDropTransferParams(t *testing.T) {
 	require.NoError(t, err)
 	framed, dropped, err := DropTransferParams(spoofed)
 	require.NoError(t, err)
-	require.True(t, dropped)
+	require.Equal(t, []string{"kv.kv_transfer_params", "kv.ec_transfer_params"}, dropped)
 	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
-	require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(spoofed) }))
+	// Two allocations: the rewritten frame and the dropped-names slice.
+	require.Equal(t, 2.0, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(spoofed) }))
 
 	// A kv message that held only transfer params is removed.
 	onlySpoofed, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
@@ -1061,7 +1062,7 @@ func TestDropTransferParams(t *testing.T) {
 	require.NoError(t, err)
 	framed, dropped, err = DropTransferParams(onlySpoofed)
 	require.NoError(t, err)
-	require.True(t, dropped)
+	require.Equal(t, []string{"kv.ec_transfer_params"}, dropped)
 	requireProtoEqual(t, &vllmpb.GenerateRequest{
 		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
 	}, decodeRequestFrame(t, framed))
@@ -1071,11 +1072,12 @@ func TestDropTransferParams(t *testing.T) {
 	require.NoError(t, err)
 	framed, dropped, err = DropTransferParams(clean)
 	require.NoError(t, err)
-	require.False(t, dropped)
+	require.Empty(t, dropped)
 	require.Same(t, &clean[0], &framed[0])
 	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(clean) }))
 
-	// Protobuf merges repeated kv messages, so each one loses its transfer params.
+	// Protobuf merges repeated kv messages, so each one loses its transfer params
+	// and duplicate field names are reported once.
 	second := mustMarshal(t, &vllmpb.GenerateRequest{Kv: &vllmpb.KVCacheParameters{
 		KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: mustStruct(t, map[string]any{"do_remote_prefill": true})},
 	}})
@@ -1083,7 +1085,7 @@ func TestDropTransferParams(t *testing.T) {
 	require.NoError(t, err)
 	framed, dropped, err = DropTransferParams(merged)
 	require.NoError(t, err)
-	require.True(t, dropped)
+	require.Equal(t, []string{"kv.kv_transfer_params", "kv.ec_transfer_params"}, dropped)
 	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
 
 	// An untouched empty kv message before a stripped kv message is kept intact.
@@ -1092,7 +1094,7 @@ func TestDropTransferParams(t *testing.T) {
 	require.NoError(t, err)
 	framed, dropped, err = DropTransferParams(withEmpty)
 	require.NoError(t, err)
-	require.True(t, dropped)
+	require.Equal(t, []string{"kv.ec_transfer_params"}, dropped)
 	require.Equal(t, len(framed), cap(framed), "pass 1 and pass 2 sizing must match")
 	requireProtoEqual(t, &vllmpb.GenerateRequest{
 		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
@@ -1113,7 +1115,7 @@ func TestDropTransferParams(t *testing.T) {
 	require.NoError(t, err)
 	framed, dropped, err = DropTransferParams(jsonFrame)
 	require.NoError(t, err)
-	require.True(t, dropped)
+	require.Equal(t, []string{"kv.kv_transfer_params_json", "kv.ec_transfer_params_json"}, dropped)
 	requireProtoEqual(t, &vllmpb.GenerateRequest{
 		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
 		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
@@ -1132,11 +1134,11 @@ func TestDropTransferParams(t *testing.T) {
 	framed, dropped, err = DropTransferParams([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
 	require.ErrorIs(t, err, ErrMalformed)
 	require.Nil(t, framed)
-	require.False(t, dropped)
+	require.Nil(t, dropped)
 	framed, dropped, err = DropTransferParams(nil)
 	require.Error(t, err)
 	require.Nil(t, framed)
-	require.False(t, dropped)
+	require.Nil(t, dropped)
 }
 
 func TestScanGenerateResponse(t *testing.T) {

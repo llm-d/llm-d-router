@@ -323,7 +323,9 @@ A model server serves admin RPCs on its generation port (`vllm.Control`, and `Ab
 a health check (`/grpc.health.v1.Health/Check`, `/grpc.health.v1.Health/Watch`,
 `/sglang.api.v1.SglangService/HealthCheck`, `/vllm.grpc.engine.VllmEngine/HealthCheck`)
 or a method in `server.grpc_allowed_methods`, and answers every other gRPC method with
-`PERMISSION_DENIED`.
+`PERMISSION_DENIED`. Passthrough traffic routes through the gateway to the EPP, so each
+method in `server.grpc_allowed_methods` must also appear in
+`requestHandler.grpcAllowedMethods` on the EPP unless an EPP parser claims it.
 The pipeline can allowlist response headers with `forward_response_headers`;
 values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each
@@ -351,11 +353,12 @@ phase call to the configured gateway, and the EPP picks the pod for that phase.
 The coordinator writes `kv_transfer_params` into the prefill and decode requests that it
 sends through the gateway, and `ec_transfer_params` for a multimodal request. On gRPC
 workers it writes the same data as `kv.kv_transfer_params` and `kv.ec_transfer_params`
-on `vllm.Inference`, and as `bootstrap_host`, `bootstrap_port`, and `bootstrap_room` on
-`sglang.api.v1`. With
+on `vllm.Inference`, and as `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+`routed_dp_rank`, and `disagg_prefill_dp_rank` on `sglang.api.v1`. With
 `forward_prompt_token_ids`, a request also carries
 `kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
-an external client and drops these fields.
+an external client and drops these fields (along with `kv.kv_transfer_params_json`
+and `kv.ec_transfer_params_json` on `vllm.Inference`).
 
 Configure a shared HMAC-SHA256 secret on both components so the EPP preserves
 Coordinator-written fields while continuing to sanitize direct client requests

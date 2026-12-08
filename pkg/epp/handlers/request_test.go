@@ -1194,6 +1194,7 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		name        string
 		path        string
 		contentType string
+		te          string
 		endOfStream bool
 	}{
 		{name: "control_method", path: "/vllm.Control/Shutdown", contentType: "application/grpc"},
@@ -1201,6 +1202,11 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		{name: "control_method_without_a_body", path: "/vllm.Control/Shutdown", contentType: "application/grpc", endOfStream: true},
 		{name: "control_method_with_a_query", path: "/vllm.Control/Shutdown?x=1", contentType: "application/grpc"},
 		{name: "unknown_service", path: "/sglang.api.v1.SglangService/Abort", contentType: "application/grpc"},
+		{name: "te_trailers_without_content_type", path: "/vllm.Control/Shutdown", te: "trailers"},
+		{name: "te_trailers_with_text_plain", path: "/vllm.Control/Shutdown", contentType: "text/plain", te: "trailers"},
+		{name: "te_trailers_with_json", path: "/vllm.Control/Shutdown", contentType: "application/json", te: "trailers"},
+		{name: "te_trailers_with_grpc_web", path: "/vllm.Control/Shutdown", contentType: "application/grpc-web", te: "trailers"},
+		{name: "te_trailers_in_multi_token_header", path: "/vllm.Control/Shutdown", contentType: "text/plain", te: "gzip, TRAILERS;q=1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1210,9 +1216,14 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 				Request:  &Request{Headers: make(map[string]string)},
 				Response: &Response{Headers: make(map[string]string)},
 			}
-			req := headersFrame(map[string]string{
-				":method": http.MethodPost, ":path": tt.path, "content-type": tt.contentType,
-			})
+			headers := map[string]string{":method": http.MethodPost, ":path": tt.path}
+			if tt.contentType != "" {
+				headers["content-type"] = tt.contentType
+			}
+			if tt.te != "" {
+				headers["te"] = tt.te
+			}
+			req := headersFrame(headers)
 			req.RequestHeaders.EndOfStream = tt.endOfStream
 
 			err := server.HandleRequestHeaders(context.Background(), reqCtx, req)
@@ -1234,6 +1245,27 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 			[2]string{":path", "/vllm.Control/Shutdown"},
 			[2]string{"content-type", "text/plain"},
 			[2]string{"content-type", "application/grpc"},
+		)
+
+		err := server.HandleRequestHeaders(context.Background(), reqCtx, req)
+
+		assert.Equal(t, errcommon.Forbidden, errcommon.CanonicalCode(err))
+		assert.Empty(t, reqCtx.TargetEndpoint)
+	})
+
+	t.Run("duplicate_te_lines", func(t *testing.T) {
+		t.Parallel()
+		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+		reqCtx := &RequestContext{
+			Request:  &Request{Headers: make(map[string]string)},
+			Response: &Response{Headers: make(map[string]string)},
+		}
+		req := headersFrameLines(
+			[2]string{":method", http.MethodPost},
+			[2]string{":path", "/vllm.Control/Shutdown"},
+			[2]string{"content-type", "text/plain"},
+			[2]string{"te", "gzip"},
+			[2]string{"te", "trailers"},
 		)
 
 		err := server.HandleRequestHeaders(context.Background(), reqCtx, req)
@@ -1267,11 +1299,14 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 		name        string
 		path        string
 		contentType string
+		te          string
 	}{
 		{name: "method_that_a_parser_claims", path: "/vllm.Inference/GenerateStream", contentType: "application/grpc"},
 		{name: "health_check", path: "/grpc.health.v1.Health/Check", contentType: "application/grpc"},
+		{name: "health_check_with_te_trailers_only", path: "/grpc.health.v1.Health/Check", te: "trailers"},
 		{name: "configured_method", path: "/vllm.Control/GetModelInfo", contentType: "application/grpc"},
 		{name: "http_path_without_a_parser", path: "/v1/models", contentType: "application/json"},
+		{name: "http_request_with_non_trailers_te", path: "/v1/models", contentType: "application/json", te: "gzip"},
 		{name: "http_request_without_a_content_type", path: "/metrics", contentType: ""},
 	}
 	for _, tt := range tests {
@@ -1282,10 +1317,14 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 				Request:  &Request{Headers: make(map[string]string)},
 				Response: &Response{Headers: make(map[string]string)},
 			}
-
-			err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
+			headers := map[string]string{
 				":method": http.MethodPost, ":path": tt.path, "content-type": tt.contentType,
-			}))
+			}
+			if tt.te != "" {
+				headers["te"] = tt.te
+			}
+
+			err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(headers))
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.path, reqCtx.Request.Headers[":path"])

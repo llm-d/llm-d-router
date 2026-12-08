@@ -54,9 +54,10 @@ var (
 )
 
 var (
-	_ fwkrh.Parser            = &VllmInferenceParser{}
-	_ fwkrh.ModelNameRewriter = &VllmInferenceParser{}
-	_ fwkrh.PriorityRewriter  = &VllmInferenceParser{}
+	_ fwkrh.Parser                = &VllmInferenceParser{}
+	_ fwkrh.ModelNameRewriter     = &VllmInferenceParser{}
+	_ fwkrh.PriorityRewriter      = &VllmInferenceParser{}
+	_ fwkrh.TransferFieldsDropper = &VllmInferenceParser{}
 )
 
 // VllmInferenceParser implements fwkrh.Parser for vllm.Inference Generate and
@@ -404,19 +405,19 @@ func (p *VllmInferenceParser) RewritePriority(_ fwkrh.PriorityRewriteContext, pa
 // DropTransferFields removes the client's KV and EC transfer parameter fields
 // (Struct and JSON variants), which name the pod that a worker pulls KV blocks
 // or encoder outputs from.
-func (p *VllmInferenceParser) DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool, error) {
+func (p *VllmInferenceParser) DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error) {
 	raw, ok := payload.(fwkrequest.PayloadBytes)
 	if !ok {
-		return payload, false, nil
+		return nil, nil, fmt.Errorf("dropping transfer fields: unexpected payload type %T", payload)
 	}
 	framed, dropped, err := vllmwire.DropTransferParams(raw)
 	if err != nil {
-		return nil, false, fmt.Errorf("dropping transfer params: %w", err)
+		return nil, nil, fmt.Errorf("dropping transfer params: %w", err)
 	}
-	if !dropped {
-		return payload, false, nil
+	if len(dropped) == 0 {
+		return payload, nil, nil
 	}
-	return fwkrequest.PayloadBytes(framed), true, nil
+	return fwkrequest.PayloadBytes(framed), dropped, nil
 }
 
 // toVLLMPriority negates EPP priority (sourced from InferenceObjective's int32

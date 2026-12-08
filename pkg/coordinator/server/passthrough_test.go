@@ -443,12 +443,18 @@ func TestPassthrough_RejectsGRPCMethodOutsideAllowlist(t *testing.T) {
 		name         string
 		path         string
 		contentTypes []string
+		teValues     []string
 	}{
 		{name: "vllm_control_method", path: "/vllm.Control/Shutdown", contentTypes: []string{grpcframe.MediaType}},
 		{name: "sglang_abort", path: "/sglang.api.v1.SglangService/Abort", contentTypes: []string{grpcframe.MediaType}},
 		{name: "proto_subtype", path: "/vllm.Control/LoadLora", contentTypes: []string{grpcframe.MediaType + "+proto"}},
 		{name: "method_that_only_another_deployment_lists", path: "/vllm.Control/ListLoras", contentTypes: []string{grpcframe.MediaType}},
 		{name: "duplicate_content_type_headers", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain", grpcframe.MediaType}},
+		{name: "te_trailers_without_content_type", path: "/vllm.Control/Shutdown", teValues: []string{"trailers"}},
+		{name: "te_trailers_with_text_plain", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain"}, teValues: []string{"trailers"}},
+		{name: "te_trailers_with_json", path: "/vllm.Control/Shutdown", contentTypes: []string{"application/json"}, teValues: []string{"trailers"}},
+		{name: "te_trailers_with_grpc_web", path: "/vllm.Control/Shutdown", contentTypes: []string{"application/grpc-web"}, teValues: []string{"trailers"}},
+		{name: "duplicate_te_headers", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain"}, teValues: []string{"gzip", "trailers"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -460,6 +466,9 @@ func TestPassthrough_RejectsGRPCMethodOutsideAllowlist(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
 			for _, ct := range tt.contentTypes {
 				req.Header.Add(reqcommon.HeaderContentType, ct)
+			}
+			for _, te := range tt.teValues {
+				req.Header.Add(grpcframe.HeaderTE, te)
 			}
 			rec := doPassthrough(t, srv, req)
 
@@ -518,8 +527,9 @@ func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 	}
 }
 
-// The allowlist applies to gRPC calls only. A model server rejects a request
-// with another content type on its gRPC port.
+// The allowlist applies to requests carrying a gRPC content-type or
+// te: trailers. Without either, grpcio rejects the call for missing
+// te: trailers, and grpc-go and tonic reject it for a non-gRPC content-type.
 func TestPassthrough_ForwardsUnregisteredHTTPPathThatLooksLikeAMethod(t *testing.T) {
 	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
 	srv := newTestServerWithGateway(nil, upstream.URL)

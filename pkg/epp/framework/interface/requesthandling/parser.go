@@ -104,8 +104,9 @@ type TransferFieldsDropper interface {
 	// DropTransferFields removes the transfer fields that only a trusted caller
 	// may set. Taking and returning a MarshalablePayload guarantees the result
 	// is repackageable. Implementations must not mutate payload in place. The
-	// returned bool reports whether the payload was changed.
-	DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool, error)
+	// returned slice holds the canonical names of the dropped fields, or is
+	// empty when payload was unchanged.
+	DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error)
 }
 
 // StreamUsageRequester is implemented by parsers whose API reports token usage

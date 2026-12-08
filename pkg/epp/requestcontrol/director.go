@@ -537,9 +537,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // PayloadMap routes (token routes, audio, embeddings, images, conversations,
 // count_tokens) it keeps any client token IDs and drops kv_transfer_params,
 // ec_transfer_params, and the SGLang bootstrap fields. On native gRPC generate
-// routes it drops the transfer fields that the parser names:
-// kv.kv_transfer_params and kv.ec_transfer_params on vllm.Inference, and
-// bootstrap_host, bootstrap_port, and bootstrap_room on sglang.api.v1.
+// routes it drops the transfer and rank fields that the parser names:
+// kv.kv_transfer_params, kv.ec_transfer_params, kv.kv_transfer_params_json, and
+// kv.ec_transfer_params_json on vllm.Inference, and bootstrap_host,
+// bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
+// sglang.api.v1.
 func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
 	headers := reqCtx.Request.Headers
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
@@ -670,10 +672,10 @@ func (d *Director) warnIfCoordinatorTransferSanitized(ctx context.Context, heade
 	if !hasTransferParam(found) {
 		return
 	}
-	d.emitCoordinatorTransferSanitizedWarning(ctx, headers, authErr, "fields", found)
+	d.emitCoordinatorTransferSanitizedWarning(ctx, headers, found, authErr)
 }
 
-func (d *Director) emitCoordinatorTransferSanitizedWarning(ctx context.Context, headers map[string]string, authErr error, key string, val any) {
+func (d *Director) emitCoordinatorTransferSanitizedWarning(ctx context.Context, headers map[string]string, found []string, authErr error) {
 	if len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
 		return
 	}
@@ -684,12 +686,12 @@ func (d *Director) emitCoordinatorTransferSanitizedWarning(ctx context.Context, 
 	logger := log.FromContext(ctx)
 	if authErr != nil {
 		logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile because trusted caller authentication failed. Check gateway.auth_secret_env or gateway.auth_secret_file on Coordinator, requestHandler.trustedCallerAuth on EPP, and clock synchronization.",
-			key, val,
+			"fields", found,
 			"reason", authErr.Error())
 		return
 	}
 	logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile. Disaggregated transfer handoffs fail unless EPP trusts Coordinator calls. Configure requestHandler.trustedCallerAuth with the shared secret configured on Coordinator, or set requestHandler.bodyFieldsSanitizationPolicy to trustCaller when clients cannot reach EPP directly.",
-		key, val)
+		"fields", found)
 }
 
 // rejectClientFields records the rejection metric, logs the field names and
@@ -832,7 +834,7 @@ func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *handlers.
 		log.FromContext(ctx).Error(err, "failed to drop client-supplied transfer fields", "parser", reqCtx.Parser.TypedName().Type)
 		return errcommon.Error{Code: errcommon.Internal, Msg: "failed to sanitize request body"}
 	}
-	if !dropped {
+	if len(dropped) == 0 {
 		return nil
 	}
 	trusted, authErr := d.verifyTrustedCaller(reqCtx)
@@ -840,10 +842,11 @@ func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *handlers.
 		return nil
 	}
 	parserType := reqCtx.Parser.TypedName().Type
-	d.emitCoordinatorTransferSanitizedWarning(ctx, reqCtx.Request.Headers, authErr, "parser", parserType)
+	d.emitCoordinatorTransferSanitizedWarning(ctx, reqCtx.Request.Headers, dropped, authErr)
 	body.Payload = rewritten
 	body.Mutated = true
-	kvs := []any{"parser", parserType}
+	kvs := make([]any, 0, 6)
+	kvs = append(kvs, "parser", parserType, "fields", dropped)
 	if authErr != nil {
 		kvs = append(kvs, "trustedCallerAuthError", authErr.Error())
 	}

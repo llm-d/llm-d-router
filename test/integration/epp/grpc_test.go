@@ -1053,6 +1053,8 @@ func TestFullDuplexStreamed_NativeGRPCTransferFields(t *testing.T) {
 	sglangSpoofed.BootstrapRoom = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{
 		One: &sglangapiv1.OptionalInt64{Value: proto.Int64(7)},
 	}}
+	sglangSpoofed.RoutedDpRank = proto.Int64(3)
+	sglangSpoofed.DisaggPrefillDpRank = proto.Int64(5)
 	// sglanggrpc-parser writes the priority of the objective on each request,
 	// which is 0 without an objective.
 	withSGLangPriority := func(req *sglangapiv1.GenerateRequest) *sglangapiv1.GenerateRequest {

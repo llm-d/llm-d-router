@@ -132,7 +132,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 // method that no parser claims and the allowlist does not name. It runs before
 // a responder or the bodyless fallback can route the request.
 func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) error {
-	if !hasGRPCContentType(req) {
+	if !isGRPCRequest(req) {
 		return nil
 	}
 	path, _, _ := strings.Cut(envoy.ExtractHeaderValue(req, ":path"), "?")
@@ -143,14 +143,20 @@ func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *e
 	return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
 }
 
-// hasGRPCContentType scans every content-type header line because a request may
-// carry duplicate lines and HandleRequestHeaders applies last-wins semantics.
-func hasGRPCContentType(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
+// isGRPCRequest reports whether req carries a gRPC content-type or a te header
+// containing trailers. Python grpcio drops content-type without validating it
+// and keys only on te: trailers, while tonic and grpc-go require a gRPC
+// content-type. Every header line is scanned because a request may carry
+// duplicate lines.
+func isGRPCRequest(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
 	if req == nil || req.RequestHeaders == nil || req.RequestHeaders.Headers == nil {
 		return false
 	}
 	for _, h := range req.RequestHeaders.Headers.Headers {
 		if strings.EqualFold(h.Key, reqcommon.HeaderContentType) && grpcframe.IsContentType(envoy.GetHeaderValue(h)) {
+			return true
+		}
+		if strings.EqualFold(h.Key, grpcframe.HeaderTE) && grpcframe.HasTETrailers(envoy.GetHeaderValue(h)) {
 			return true
 		}
 	}

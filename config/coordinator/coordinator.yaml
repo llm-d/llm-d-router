@@ -127,8 +127,10 @@ server:
   # /sglang.api.v1.SglangService/HealthCheck, and
   # /vllm.grpc.engine.VllmEngine/HealthCheck). A model server serves admin
   # RPCs on its generation port, so the coordinator answers a call to any
-  # other gRPC method with PERMISSION_DENIED. Each entry is a full method
-  # name, for example /vllm.Control/GetModelInfo.
+  # other gRPC method with PERMISSION_DENIED. Passthrough requests also go
+  # through the EPP, so add each method to requestHandler.grpcAllowedMethods
+  # on the EPP as well unless an EPP parser claims it. Each entry is a full
+  # method name, for example /vllm.Control/GetModelInfo.
   # env: COORDINATOR_SERVER_GRPC_ALLOWED_METHODS
   # grpc_allowed_methods: []
 

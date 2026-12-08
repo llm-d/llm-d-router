@@ -48,6 +48,8 @@ const (
 	HeaderStatusDetailsBin = "grpc-status-details-bin"
 	// HeaderEncoding names the gRPC message compression header.
 	HeaderEncoding = "grpc-encoding"
+	// HeaderTE names the HTTP TE header; gRPC over HTTP/2 requires "te: trailers".
+	HeaderTE = "te"
 	// StatusOK is the wire representation of codes.OK ("0").
 	StatusOK = "0"
 	// MaxPayloadLen is the largest payload a frame can carry: the 4-byte length
@@ -99,6 +101,19 @@ func IsContentType(contentType string) bool {
 	mediaType, _, _ := strings.Cut(contentType, ";")
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 	return mediaType == MediaType || strings.HasPrefix(mediaType, MediaType+"+")
+}
+
+// HasTETrailers reports whether value contains the "trailers" TE coding
+// (case-insensitively, ignoring optional parameters). Python grpcio drops
+// content-type without validating it and keys only on te: trailers.
+func HasTETrailers(value string) bool {
+	for token := range strings.SplitSeq(value, ",") {
+		name, _, _ := strings.Cut(token, ";")
+		if strings.EqualFold(strings.TrimSpace(name), "trailers") {
+			return true
+		}
+	}
+	return false
 }
 
 // Status extracts the gRPC status code string from an HTTP header or trailer

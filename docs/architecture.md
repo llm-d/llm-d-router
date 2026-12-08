@@ -158,10 +158,12 @@ The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that c
 one of the fields gets HTTP 400 under both `strip` and `reject` unless it carries a
 valid `x-llm-d-trusted-caller-auth` signature.
 
-On a native gRPC generate route, the EPP drops client transfer fields under `strip`
-and `reject` unless the request carries a valid `x-llm-d-trusted-caller-auth` signature.
-Those fields are `kv.kv_transfer_params` and `kv.ec_transfer_params` on `vllm.Inference`,
-and `bootstrap_host`, `bootstrap_port`, and `bootstrap_room` on `sglang.api.v1`.
+On a native gRPC generate route, the EPP drops client transfer and rank fields under
+`strip` and `reject` unless the request carries a valid `x-llm-d-trusted-caller-auth`
+signature. Those fields are `kv.kv_transfer_params`, `kv.ec_transfer_params`,
+`kv.kv_transfer_params_json`, and `kv.ec_transfer_params_json` on `vllm.Inference`,
+and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `routed_dp_rank`, and
+`disagg_prefill_dp_rank` on `sglang.api.v1`.
 
 A model server serves admin RPCs on its generation port: `vllm.Control` on vLLM, and
 `Abort`, weight updates, and `SetInternalState` on `sglang.api.v1.SglangService`. The EPP

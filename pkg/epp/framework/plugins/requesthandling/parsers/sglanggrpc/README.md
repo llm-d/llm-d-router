@@ -9,7 +9,7 @@
 
 Other `sglang.api.v1.SglangService` RPCs (`HealthCheck`, `GetModelInfo`, `GetServerInfo`, `ListModels`, `Detokenize`, `Abort`, and HiCache control RPCs) are not claimed by `sglanggrpc-parser`. With `passthrough-parser` after `sglanggrpc-parser`, the EPP forwards `HealthCheck` and each method in `requestHandler.grpcAllowedMethods` without interpretation, and answers the others with `PERMISSION_DENIED`.
 
-The EPP drops the client's `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`, which name the prefill worker of a disaggregated request, unless `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`.
+The EPP drops the client's `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `routed_dp_rank`, and `disagg_prefill_dp_rank` fields, which name the prefill worker or pin a data-parallel rank. The EPP keeps them when the request carries a valid `x-llm-d-trusted-caller-auth` signature, or when `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller` without `x-llm-d-unsanitized-body: true`.
 
 ## Request and Response Behavior
 

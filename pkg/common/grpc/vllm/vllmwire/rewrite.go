@@ -17,6 +17,8 @@ limitations under the License.
 package vllmwire
 
 import (
+	"math/bits"
+
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -47,43 +49,44 @@ func RewriteLoraName(frame []byte, name string) ([]byte, error) {
 
 // DropTransferParams returns a new frame without kv.kv_transfer_params,
 // kv.ec_transfer_params, kv.kv_transfer_params_json, or
-// kv.ec_transfer_params_json, and reports whether the request carried any of
-// them. A kv message that held only these fields is removed. When the request
-// carries none of them, the result is frame itself.
-func DropTransferParams(frame []byte) ([]byte, bool, error) {
+// kv.ec_transfer_params_json, along with the canonical names of the dropped
+// fields in schema order. A kv message that held only these fields is removed.
+// When the request carries none of them, it returns frame and a nil slice
+// without allocating.
+func DropTransferParams(frame []byte) ([]byte, []string, error) {
 	payload, err := grpcframe.ParsePayload(frame)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	if grpcframe.HeaderLen+len(payload) != len(frame) {
-		return nil, false, grpcframe.ErrMalformed
+		return nil, nil, grpcframe.ErrMalformed
 	}
 	size := 0
-	dropped := false
+	var seen uint
 	err = protoscan.ForEachField(payload, func(num protowire.Number, wt protowire.Type, value, field []byte) error {
 		if num != reqKV || wt != protowire.BytesType {
 			size += len(field)
 			return nil
 		}
-		kept, err := protoscan.SizeWithout(value, clientTransferParamFields...)
+		kept, kvSeen, err := scanKVWithoutTransferParams(value)
 		if err != nil {
 			return err
 		}
-		if kept == len(value) {
+		if kvSeen == 0 {
 			size += len(field)
 			return nil
 		}
-		dropped = true
+		seen |= kvSeen
 		if kept > 0 {
 			size += protowire.SizeTag(reqKV) + protowire.SizeBytes(kept)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	if !dropped {
-		return frame, false, nil
+	if seen == 0 {
+		return frame, nil, nil
 	}
 	out := make([]byte, grpcframe.HeaderLen, grpcframe.HeaderLen+size)
 	err = protoscan.ForEachField(payload, func(num protowire.Number, wt protowire.Type, value, field []byte) error {
@@ -91,11 +94,11 @@ func DropTransferParams(frame []byte) ([]byte, bool, error) {
 			out = append(out, field...)
 			return nil
 		}
-		kept, err := protoscan.SizeWithout(value, clientTransferParamFields...)
+		kept, kvSeen, err := scanKVWithoutTransferParams(value)
 		if err != nil {
 			return err
 		}
-		if kept == len(value) {
+		if kvSeen == 0 {
 			out = append(out, field...)
 			return nil
 		}
@@ -104,12 +107,41 @@ func DropTransferParams(frame []byte) ([]byte, bool, error) {
 		}
 		out = protowire.AppendTag(out, reqKV, protowire.BytesType)
 		out = protoscan.AppendLen(out, kept)
-		out, err = protoscan.AppendWithout(out, value, clientTransferParamFields...)
-		return err
+		return protoscan.ForEachField(value, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
+			if clientTransferFieldIndex(num) < 0 {
+				out = append(out, field...)
+			}
+			return nil
+		})
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	out, err = grpcframe.FinishFrame(out)
-	return out, true, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, droppedTransferParamNames(seen), nil
+}
+
+func scanKVWithoutTransferParams(kvBody []byte) (kept int, seen uint, err error) {
+	err = protoscan.ForEachField(kvBody, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
+		if idx := clientTransferFieldIndex(num); idx >= 0 {
+			seen |= 1 << idx
+			return nil
+		}
+		kept += len(field)
+		return nil
+	})
+	return kept, seen, err
+}
+
+func droppedTransferParamNames(seen uint) []string {
+	dropped := make([]string, 0, bits.OnesCount(seen))
+	for i, f := range clientTransferParamFields {
+		if seen&(1<<i) != 0 {
+			dropped = append(dropped, f.name)
+		}
+	}
+	return dropped
 }
