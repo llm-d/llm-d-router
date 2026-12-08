@@ -360,3 +360,16 @@ func TestFactory_InvalidPrefillSteps(t *testing.T) {
 		})
 	}
 }
+
+func TestCeilDiv(t *testing.T) {
+	tests := []struct{ a, b, want int64 }{
+		{a: 0, b: 8192, want: 0},
+		{a: 1, b: 8192, want: 1},
+		{a: 8192, b: 8192, want: 1},
+		{a: 8193, b: 8192, want: 2},
+		{a: math.MaxInt64, b: 8192, want: math.MaxInt64/8192 + 1},
+	}
+	for _, tt := range tests {
+		assert.Equalf(t, tt.want, ceilDiv(tt.a, tt.b), "ceilDiv(%d, %d)", tt.a, tt.b)
+	}
+}
