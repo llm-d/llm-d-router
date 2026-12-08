@@ -145,7 +145,7 @@ func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, res
 		keyed := &fwksched.InferenceRequest{
 			TargetModel: model,
 			Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
-				Prompts:   []fwkrequest.PromptTokens{{TokenIDs: tokenproducer.PackString(state.prompt + text)}},
+				Prompts:   []fwkrequest.PromptTokens{{TokenIDs: tokenproducer.PackString(state.prompt, text)}},
 				CacheSalt: salt,
 			}},
 		}

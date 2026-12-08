@@ -50,16 +50,35 @@ func hashTokens(t []uint32) uint64 {
 	return xxhash.Sum64(unsafe.Slice((*byte)(unsafe.Pointer(&t[0])), len(t)*4)) //#nosec G103 -- mirrors HashBlock's production reinterpretation, length guarded above
 }
 
+// referencePack packs raw into little-endian tokens one 4-byte group at a time,
+// the encoding the estimate backend's cache keys depend on. It shares no code
+// with the streaming packer, so the tests can compare the two against it.
+func referencePack(raw []byte) []uint32 {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]uint32, (len(raw)+fwkrequest.BytesPerToken-1)/fwkrequest.BytesPerToken)
+	for i := range out {
+		var group [fwkrequest.BytesPerToken]byte
+		copy(group[:], raw[i*fwkrequest.BytesPerToken:])
+		out[i] = binary.LittleEndian.Uint32(group[:])
+	}
+	return out
+}
+
 func TestPackBytes(t *testing.T) {
 	assert.Nil(t, PackBytes(nil))
 	assert.Equal(t, []uint32{0x64636261}, PackBytes([]byte("abcd")))
 	assert.Equal(t, []uint32{0x64636261, 0x65}, PackBytes([]byte("abcde")), "tail is zero-padded")
+	for _, raw := range [][]byte{{}, []byte("a"), []byte("abcd"), []byte("abcde"), []byte("日本語")} {
+		assert.Equal(t, referencePack(raw), PackBytes(raw), "PackBytes(%q)", raw)
+	}
 }
 
-// TestPackString_MatchesPackBytes asserts the string path produces exactly the
-// tokens the byte path produces, including the zero-padded tail, so a prompt
-// packed either way gets the same cache keys.
-func TestPackString_MatchesPackBytes(t *testing.T) {
+// TestPackString_MatchesReferencePack asserts the string path produces exactly
+// the tokens the byte path produces, including the zero-padded tail, so a
+// prompt packed either way gets the same cache keys.
+func TestPackString_MatchesReferencePack(t *testing.T) {
 	assert.Nil(t, PackString(""))
 	for _, s := range []string{
 		"a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
@@ -67,7 +86,7 @@ func TestPackString_MatchesPackBytes(t *testing.T) {
 		"", "\x00", "\x00\x00\x00\x00", "héllo wörld", "日本語のテキスト",
 		strings.Repeat("x", 1000), strings.Repeat("x", 1001),
 	} {
-		assert.Equal(t, PackBytes([]byte(s)), PackString(s), "PackString(%q)", s)
+		assert.Equal(t, referencePack([]byte(s)), PackString(s), "PackString(%q)", s)
 	}
 }
 
@@ -81,14 +100,74 @@ func TestPackString_KeyPreserving(t *testing.T) {
 	assert.Equal(t, xxhash.Sum64String(s), hashTokens(tokens), "packed-token hash != string hash; estimate path is not key-preserving")
 }
 
-// FuzzPackString asserts every input packs to the byte path's tokens and never
-// panics on a length the tail path has not seen.
+// FuzzPackString asserts every input packs to the same tokens the reference
+// encoder produces and never panics on a length the tail path has not seen.
 func FuzzPackString(f *testing.F) {
 	for _, s := range []string{"", "a", "abcd", "abcde", "日本語"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
-		require.Equal(t, PackBytes([]byte(s)), PackString(s), "PackString(%q)", s)
+		require.Equal(t, referencePack([]byte(s)), PackString(s), "PackString(%q)", s)
+	})
+}
+
+// TestTokenPacker_SplitWrites asserts that writing a stream in pieces packs to
+// the tokens of the same bytes written at once. A token that spans two writes
+// is the case the packer's tail buffer exists for: role, text, and placeholder
+// tokens all meet at boundaries the stream does not control.
+func TestTokenPacker_SplitWrites(t *testing.T) {
+	const whole = "the quick brown fox jumps over the lazy dog"
+	want := referencePack([]byte(whole))
+	for split := 0; split <= len(whole); split++ {
+		var p tokenPacker
+		p.WriteString(whole[:split])
+		p.WriteString(whole[split:])
+		assert.Equal(t, want, p.Finish(), "string split at %d", split)
+
+		p = tokenPacker{}
+		p.WriteBytes([]byte(whole[:split]))
+		p.WriteBytes([]byte(whole[split:]))
+		assert.Equal(t, want, p.Finish(), "byte split at %d", split)
+
+		p = tokenPacker{}
+		p.WriteString(whole[:split])
+		p.WriteBytes([]byte(whole[split:]))
+		assert.Equal(t, want, p.Finish(), "mixed split at %d", split)
+	}
+}
+
+// TestTokenPacker_AlignPadsTail asserts Align finishes a short tail as one
+// zero-padded token and reports the offset the next token lands on, the
+// contract the multimodal placeholder offsets rely on.
+func TestTokenPacker_AlignPadsTail(t *testing.T) {
+	var p tokenPacker
+	p.WriteString("abcdab")
+	assert.Equal(t, 2, p.Align(), "offset is the token count the padding leaves, where the next token lands")
+	assert.Equal(t, []uint32{0x64636261, 0x6261}, p.Finish(), "the short tail is one zero-padded token")
+
+	p = tokenPacker{}
+	p.AppendToken(0x7f, 2)
+	assert.Equal(t, 2, p.Align(), "a token boundary needs no padding")
+	p.WriteString("abcd")
+	assert.Equal(t, []uint32{0x7f, 0x7f, 0x64636261}, p.Finish())
+}
+
+// FuzzTokenPacker asserts that any input, split at any point, packs to the
+// tokens the byte path produces for it whole.
+func FuzzTokenPacker(f *testing.F) {
+	f.Add("", uint(0))
+	f.Add("abcd", uint(2))
+	f.Add("abcde", uint(5))
+	f.Add("日本語のテキスト", uint(7))
+	f.Fuzz(func(t *testing.T, s string, split uint) {
+		at := 0
+		if len(s) > 0 {
+			at = int(split) % (len(s) + 1)
+		}
+		var p tokenPacker
+		p.WriteString(s[:at])
+		p.WriteString(s[at:])
+		require.Equal(t, referencePack([]byte(s)), p.Finish(), "split at %d of %q", at, s)
 	})
 }
 
@@ -108,6 +187,41 @@ func BenchmarkEstimateTextPrompt(b *testing.B) {
 		body := &fwkrequest.InferenceRequestBody{Generate: &fwkrequest.GenerateRequest{Text: text}}
 		b.Run(tc.name, func(b *testing.B) {
 			b.SetBytes(int64(len(text)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := (estimateBackend{}).produce(context.Background(), body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkEstimateChatPrompt measures a chat-completions conversation of text
+// messages through produce. This is the path that used to grow one []byte over
+// the whole conversation and then copy it into tokens; the packer writes each
+// role and text straight into the token stream instead.
+func BenchmarkEstimateChatPrompt(b *testing.B) {
+	const messages = 40
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"4KiB", 4 << 10},
+		{"128KiB", 128 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		text := strings.Repeat("the quick brown fox ", tc.size/20/messages)
+		chat := &fwkrequest.ChatCompletionsRequest{Messages: make([]fwkrequest.Message, messages)}
+		for i := range chat.Messages {
+			chat.Messages[i] = fwkrequest.Message{
+				Role:    "user",
+				Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
+			}
+		}
+		body := &fwkrequest.InferenceRequestBody{ChatCompletions: chat}
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(text) * messages))
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := (estimateBackend{}).produce(context.Background(), body); err != nil {
@@ -158,7 +272,7 @@ func TestEstimateBackend_GenerateTextEstimatesPseudoTokens(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte(prompt)), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte(prompt)), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_ImagesEstimatesPromptPseudoTokens asserts an
@@ -173,7 +287,7 @@ func TestEstimateBackend_ImagesEstimatesPromptPseudoTokens(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte(prompt)), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte(prompt)), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_ImagesIncludesNegativePrompt asserts an
@@ -186,7 +300,7 @@ func TestEstimateBackend_ImagesIncludesNegativePrompt(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("a cat wearing a hat\nblurry")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a cat wearing a hat\nblurry")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_ImagesIgnoresWhitespaceOnlyNegativePrompt asserts a
@@ -197,7 +311,7 @@ func TestEstimateBackend_ImagesIgnoresWhitespaceOnlyNegativePrompt(t *testing.T)
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("a cat wearing a hat")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a cat wearing a hat")), tp.Prompts[0].TokenIDs)
 }
 
 // pngBytes encodes a width x height PNG so a captured image head carries a
@@ -237,7 +351,7 @@ func TestImagesEstimator_CapturedImageDimensionTokens(t *testing.T) {
 	assert.Equal(t, reqcommon.ModalityImage, features[0].Modality)
 	assert.Equal(t, imageTokens(128, 64), features[0].Length)
 	assert.Equal(t, strconv.FormatUint(media.Hash, 16), features[0].Hash)
-	assert.Equal(t, len(PackBytes([]byte("add a hat"))), features[0].Offset)
+	assert.Equal(t, len(referencePack([]byte("add a hat"))), features[0].Offset)
 	assert.Equal(t, features[0].Offset+features[0].Length, tp.TokenCount())
 }
 
@@ -257,7 +371,7 @@ func TestImagesEstimator_MultipleImagesSumTokens(t *testing.T) {
 	require.Len(t, tp.Prompts, 1)
 	features := tp.Prompts[0].MultiModalFeatures
 	require.Len(t, features, 2)
-	textTokens := len(PackBytes([]byte("add a hat")))
+	textTokens := len(referencePack([]byte("add a hat")))
 	assert.Equal(t, textTokens, features[0].Offset)
 	assert.Equal(t, imageTokens(128, 64), features[0].Length)
 	assert.Equal(t, strconv.FormatUint(images[0].Hash, 16), features[0].Hash)
@@ -306,7 +420,7 @@ func TestImagesEstimator_GenerationsCarriesNoFeature(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
 	assert.Empty(t, tp.Prompts[0].MultiModalFeatures)
-	assert.Equal(t, PackBytes([]byte("a cat wearing a hat")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a cat wearing a hat")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_AudioGenerateEstimatesPromptPseudoTokens asserts an
@@ -319,7 +433,7 @@ func TestEstimateBackend_AudioGenerateEstimatesPromptPseudoTokens(t *testing.T) 
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte(prompt)), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte(prompt)), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_AudioGenerateIncludesNegativePrompt asserts an
@@ -332,7 +446,7 @@ func TestEstimateBackend_AudioGenerateIncludesNegativePrompt(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("a dog barking\nsilence")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a dog barking\nsilence")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_AudioGenerateIgnoresWhitespaceOnlyNegativePrompt
@@ -343,7 +457,7 @@ func TestEstimateBackend_AudioGenerateIgnoresWhitespaceOnlyNegativePrompt(t *tes
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("a dog barking")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a dog barking")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechEstimatesPseudoTokens asserts TTS input text
@@ -355,7 +469,7 @@ func TestEstimateBackend_TextToSpeechEstimatesPseudoTokens(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte(input)), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte(input)), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIncludesInstructions asserts TTS
@@ -367,7 +481,7 @@ func TestEstimateBackend_TextToSpeechIncludesInstructions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello\ncheerful radio voice")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello\ncheerful radio voice")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIgnoresWhitespaceOnlyInstructions asserts
@@ -380,7 +494,7 @@ func TestEstimateBackend_TextToSpeechIgnoresWhitespaceOnlyInstructions(t *testin
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIncludesRefText asserts a voice-cloning
@@ -393,7 +507,7 @@ func TestEstimateBackend_TextToSpeechIncludesRefText(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello\nthis is the reference clip")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello\nthis is the reference clip")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIncludesInstructionsAndRefText asserts
@@ -404,7 +518,7 @@ func TestEstimateBackend_TextToSpeechIncludesInstructionsAndRefText(t *testing.T
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello\ncheerful\nreference clip")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello\ncheerful\nreference clip")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIgnoresWhitespaceOnlyRefText asserts a
@@ -415,7 +529,7 @@ func TestEstimateBackend_TextToSpeechIgnoresWhitespaceOnlyRefText(t *testing.T) 
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_CompletionsTokenIDsPassthrough asserts token-ID completions
@@ -486,7 +600,7 @@ func TestEstimateBackend_EmbeddingsTextEstimatesPlainText(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Len(t, tp.Prompts, 1)
-			assert.Equal(t, PackBytes([]byte(tt.want)), tp.Prompts[0].TokenIDs)
+			assert.Equal(t, referencePack([]byte(tt.want)), tp.Prompts[0].TokenIDs)
 		})
 	}
 }
@@ -1382,7 +1496,7 @@ func TestTranscriptionsEstimator_WAVDuration(t *testing.T) {
 	assert.Equal(t, reqcommon.ModalityAudio, features[0].Modality)
 	assert.Equal(t, audioTokens(1.5), features[0].Length)
 	assert.Equal(t, strconv.FormatUint(media.Hash, 16), features[0].Hash)
-	assert.Equal(t, len(PackBytes([]byte("hint"))), features[0].Offset)
+	assert.Equal(t, len(referencePack([]byte("hint"))), features[0].Offset)
 	assert.Equal(t, features[0].Offset+features[0].Length, tp.TokenCount())
 }
 
@@ -1397,7 +1511,7 @@ func TestTranscriptionsEstimator_Hotwords(t *testing.T) {
 
 	features := tp.Prompts[0].MultiModalFeatures
 	require.Len(t, features, 1)
-	assert.Equal(t, len(PackBytes([]byte("hint\nllm-d router"))), features[0].Offset)
+	assert.Equal(t, len(referencePack([]byte("hint\nllm-d router"))), features[0].Offset)
 }
 
 // TestTranscriptionsEstimator_NonWAVUsesByteRate asserts an uploaded file that
