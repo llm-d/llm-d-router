@@ -35,6 +35,7 @@ import (
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -477,6 +478,47 @@ func TestKVEventPrefillCompletion_SharedClientSessionLongerEventSkipsShorterProm
 	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptA[:blockSize])))
 	require.Zero(t, producer.requestTracker.get(prefillAID))
 	require.Zero(t, pendingWatch(name))
+}
+
+func TestKVEventPrefillCompletion_SharedClientSessionMultimodalPositions(t *testing.T) {
+	t.Parallel()
+	const (
+		name               = "kv-shared-mm"
+		placeholder uint32 = 151655
+	)
+	producer := newKVEventsProducer(t, name)
+	ctx := t.Context()
+	prefillA := newEventEndpoint("prefill-a", bylabel.RolePrefill, prefillAddress)
+	prefillB := newEventEndpoint("prefill-b", bylabel.RolePrefill, "10.0.0.3")
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillAID, prefillBID := fullEndpointName("prefill-a"), fullEndpointName("prefill-b")
+
+	// Both prompts end in the same text block T after one image block, with
+	// different leading text; the engine reports the image positions as
+	// kvblock.CanonicalMMToken.
+	tail := seq(500, blockSize)
+	image := slices.Repeat([]uint32{placeholder}, blockSize)
+	promptA := slices.Concat(seq(0, blockSize), image, tail)
+	promptB := slices.Concat(seq(1000, blockSize), image, tail)
+	for _, r := range []struct {
+		id      string
+		prompt  []uint32
+		prefill fwksched.Endpoint
+	}{{"req-a", promptA, prefillA}, {"req-b", promptB, prefillB}} {
+		req := newStampedRequest(r.id, r.prompt)
+		req.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+		require.NoError(t, producer.PreRequest(ctx, req, pdResult(r.prefill, decode)))
+	}
+
+	event := slices.Clone(promptB)
+	for i := blockSize; i < 2*blockSize; i++ {
+		event[i] = kvblock.CanonicalMMToken
+	}
+	source := kvevents.EventSource{Endpoint: decodeSource}
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", event)))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillAID), "req-a's leading text differs from the event's")
+	require.Zero(t, producer.requestTracker.get(prefillBID), "masked image positions match req-b's placeholders")
+	require.Equal(t, float64(1), pendingWatch(name))
 }
 
 func TestKVEventPrefillCompletion_GeneratedBlockCompletesHeldPrompt(t *testing.T) {
