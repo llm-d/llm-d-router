@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,6 +92,10 @@ type asyncMirroringConfig struct {
 	// llm-d-async queues. Must not point at the same Redis database as the
 	// primary broker or another mirror.
 	RedisURL string `json:"redis_url"`
+	// Models optionally restricts this mirror to requests whose incoming model
+	// name is in this list (enabling multiple independent model A/B pairs behind
+	// one coordinator). Empty matches all models.
+	Models []string `json:"models,omitempty"`
 	// Routes selects the shadow queue and tier per (model, tenant); first match
 	// wins and empty fields match anything.
 	Routes       []asyncRoute `json:"routes,omitempty"`
@@ -129,6 +134,13 @@ func (m *asyncMirroringConfig) trafficFraction() float64 {
 
 func (m *asyncMirroringConfig) route(model, tenant string) (queue, tier string) {
 	return matchAsyncRoute(m.Routes, m.DefaultQueue, m.DefaultTier, model, tenant)
+}
+
+func (m *asyncMirroringConfig) matchesModel(model string) bool {
+	if len(m.Models) == 0 {
+		return true
+	}
+	return slices.Contains(m.Models, model)
 }
 
 // targetModel returns the rewritten model name configured via
@@ -421,6 +433,11 @@ func (c *asyncBrokerConfig) validate() error {
 				return fmt.Errorf("%s.eval_queue must differ from %s, both are %q", prefix, other, m.EvalQueue)
 			}
 			seenEvalQueues[m.EvalQueue] = prefix + ".eval_queue"
+			for idx, modelName := range m.Models {
+				if strings.TrimSpace(modelName) == "" {
+					return fmt.Errorf("%s.models[%d] must not be empty", prefix, idx)
+				}
+			}
 			for k := range m.Headers {
 				if strings.EqualFold(k, c.ModeHeader) {
 					return fmt.Errorf("%s.headers must not include %s", prefix, k)

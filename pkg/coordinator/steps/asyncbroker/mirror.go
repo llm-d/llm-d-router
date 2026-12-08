@@ -906,14 +906,19 @@ func (s *Step) mirrorRequest(
 		return nil, "", false
 	}
 	if mode == asyncModePassthrough && reqCtx.Stream {
-		for range s.mirrors.targets {
-			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusSkippedStreaming)
+		for _, t := range s.mirrors.targets {
+			if t.cfg.matchesModel(reqCtx.Model) {
+				coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusSkippedStreaming)
+			}
 		}
 		return nil, "", false
 	}
 
 	sampled := make([]*mirrorTarget, 0, len(s.mirrors.targets))
 	for _, t := range s.mirrors.targets {
+		if !t.cfg.matchesModel(reqCtx.Model) {
+			continue
+		}
 		if t.shouldSample() {
 			sampled = append(sampled, t)
 		} else {

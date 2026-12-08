@@ -991,3 +991,84 @@ func TestMirroringDeleteRemovesPendingAndSweeperPagesPastStalled(t *testing.T) {
 	assert.JSONEq(t, `{"model":"test-model","prompt":"behind-stalled"}`, pEval.RequestPayload)
 	assert.Contains(t, pEval.Payload, "swept-page-2")
 }
+
+func TestMirroringPerModelFiltering(t *testing.T) {
+	primaryMR := miniredis.RunT(t)
+	qwenShadowMR := miniredis.RunT(t)
+	gemmaShadowMR := miniredis.RunT(t)
+
+	// Empty model entry in models list must be rejected.
+	_, err := New(nil, map[string]any{
+		"redis_url":   "redis://" + primaryMR.Addr(),
+		"wakeup_mode": "poll",
+		"mirroring_config": []any{map[string]any{
+			"redis_url": "redis://" + qwenShadowMR.Addr(),
+			"models":    []any{""},
+		}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mirroring_config[0].models[0]")
+
+	rawStep, err := New(nil, map[string]any{
+		"redis_url":   "redis://" + primaryMR.Addr(),
+		"wakeup_mode": "poll",
+		"mirroring_config": []any{
+			map[string]any{
+				"redis_url":  "redis://" + qwenShadowMR.Addr(),
+				"models":     []any{"qwen"},
+				"eval_queue": "eval:qwen-v2",
+				"headers":    map[string]any{"x-llm-d-model-name-rewrite": "qwen-v2"},
+			},
+			map[string]any{
+				"redis_url":  "redis://" + gemmaShadowMR.Addr(),
+				"models":     []any{"gemma"},
+				"eval_queue": "eval:gemma-v2",
+				"headers":    map[string]any{"x-llm-d-model-name-rewrite": "gemma-v2"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	step := rawStep.(*Step)
+	t.Cleanup(func() { _ = step.Close() })
+
+	qwenRDB := redis.NewClient(&redis.Options{Addr: qwenShadowMR.Addr()})
+	gemmaRDB := redis.NewClient(&redis.Options{Addr: gemmaShadowMR.Addr()})
+	t.Cleanup(func() {
+		_ = qwenRDB.Close()
+		_ = gemmaRDB.Close()
+	})
+
+	pipe := pipeline.New([]pipeline.Step{
+		step,
+		&stubDecodeStep{status: http.StatusOK, body: `{"choices":[{"text":"ok"}]}`},
+	})
+
+	for _, tc := range []struct {
+		id    string
+		model string
+	}{
+		{id: "req-qwen", model: "qwen"},
+		{id: "req-gemma", model: "gemma"},
+		{id: "req-llama", model: "llama"},
+	} {
+		reqCtx, rec := asyncReqCtx(t, `{"model":"`+tc.model+`","prompt":"hi"}`, map[string]string{
+			defaultModeHeader:   "passthrough",
+			defaultTenantHeader: "team-a",
+		})
+		reqCtx.RequestID = tc.id
+		require.NoError(t, pipe.Execute(t.Context(), reqCtx))
+		assert.Equal(t, http.StatusOK, rec.Code)
+	}
+
+	require.NoError(t, step.Close())
+
+	qwenMembers, err := qwenRDB.ZRange(t.Context(), defaultShadowQueue, 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, qwenMembers, 1, "only qwen requests must be mirrored to qwen shadow")
+	assert.Contains(t, qwenMembers[0], "req-qwen")
+
+	gemmaMembers, err := gemmaRDB.ZRange(t.Context(), defaultShadowQueue, 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, gemmaMembers, 1, "only gemma requests must be mirrored to gemma shadow")
+	assert.Contains(t, gemmaMembers[0], "req-gemma")
+}
