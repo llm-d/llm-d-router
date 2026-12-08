@@ -187,7 +187,7 @@ func WithRequestID(msg, requestID string) string {
 var validRequestID = regexp.MustCompile(`^[a-zA-Z0-9\-]{1,128}$`)
 
 // ValidRequestID reports whether a client-supplied x-request-id may appear in
-// error responses and logs, which keeps attacker-controlled content out of both.
+// error responses, which keeps attacker-controlled content out of them.
 func ValidRequestID(id string) bool {
 	return validRequestID.MatchString(id)
 }

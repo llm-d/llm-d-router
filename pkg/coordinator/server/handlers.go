@@ -118,7 +118,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	// is logged.
 	reject := func(status int, msg string) {
 		reqLog.V(logutil.DEFAULT).Info("request rejected", "status", status, "route", route)
-		rejectInference(reqLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
+		rejectInference(reqLog, cw, apiType, status, reqcommon.WithRequestID(msg, requestID))
 	}
 
 	var err error
