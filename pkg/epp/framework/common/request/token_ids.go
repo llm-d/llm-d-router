@@ -16,8 +16,16 @@ limitations under the License.
 
 package request
 
-import "math"
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"math"
+)
 
+// parseCanonicalTokenIDArrays parses a non-empty JSON array of token-ID arrays.
+// It reads a token written as a whole decimal ("12345.0") as ParseWholeDecimalTokenIDs
+// does: both of its callers fall back through reqcommon.ParseTokenIDs.
 func parseCanonicalTokenIDArrays(data []byte) ([][]uint32, bool) {
 	i := skipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '[' {
@@ -29,7 +37,7 @@ func parseCanonicalTokenIDArrays(data []byte) ([][]uint32, bool) {
 	}
 
 	if data[i] != '[' {
-		tokenIDs, ok := ParseCanonicalTokenIDs(data)
+		tokenIDs, ok := parseCanonicalTokenIDs(data, true)
 		if !ok {
 			return nil, false
 		}
@@ -56,7 +64,7 @@ func parseCanonicalTokenIDArrays(data []byte) ([][]uint32, bool) {
 
 		start := len(tokenIDs)
 		var ok bool
-		tokenIDs, i, ok = parseCanonicalTokenIDArray(data, i+1, tokenIDs)
+		tokenIDs, i, ok = parseCanonicalTokenIDArray(data, i+1, tokenIDs, true)
 		if !ok {
 			return nil, false
 		}
@@ -81,8 +89,27 @@ func parseCanonicalTokenIDArrays(data []byte) ([][]uint32, bool) {
 	}
 }
 
-// ParseCanonicalTokenIDs parses a non-empty JSON array of canonical uint32 values.
+// ParseCanonicalTokenIDs parses a non-empty JSON array of canonical uint32 values:
+// plain decimal integers, the form a token ID has on the wire. A token written as
+// a whole decimal ("12345.0") is not canonical here; see
+// ParseWholeDecimalTokenIDs for the callers that read it.
 func ParseCanonicalTokenIDs(data []byte) ([]uint32, bool) {
+	return parseCanonicalTokenIDs(data, false)
+}
+
+// ParseWholeDecimalTokenIDs parses the same arrays as ParseCanonicalTokenIDs, plus
+// tokens written as a whole decimal ("12345.0"), the form a client that serializes
+// token IDs from float data produces.
+//
+// It is for a caller whose fallback reads that form too, which is a fallback
+// through reqcommon.ParseTokenIDs. A caller whose fallback decodes into []uint32
+// rejects every decimal form, so accepting one here would pass on input it would
+// otherwise have refused, and it must keep using ParseCanonicalTokenIDs.
+func ParseWholeDecimalTokenIDs(data []byte) ([]uint32, bool) {
+	return parseCanonicalTokenIDs(data, true)
+}
+
+func parseCanonicalTokenIDs(data []byte, allowWholeDecimal bool) ([]uint32, bool) {
 	i := skipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '[' {
 		return nil, false
@@ -98,14 +125,14 @@ func ParseCanonicalTokenIDs(data []byte) ([]uint32, bool) {
 			capacity++
 		}
 	}
-	tokenIDs, i, ok := parseCanonicalTokenIDArray(data, i, make([]uint32, 0, capacity))
+	tokenIDs, i, ok := parseCanonicalTokenIDArray(data, i, make([]uint32, 0, capacity), allowWholeDecimal)
 	if !ok || skipJSONSpace(data, i) != len(data) {
 		return nil, false
 	}
 	return tokenIDs, true
 }
 
-func parseCanonicalTokenIDArray(data []byte, i int, tokenIDs []uint32) ([]uint32, int, bool) {
+func parseCanonicalTokenIDArray(data []byte, i int, tokenIDs []uint32, allowWholeDecimal bool) ([]uint32, int, bool) {
 	i = skipJSONSpace(data, i)
 	if i >= len(data) || data[i] < '0' || data[i] > '9' {
 		return nil, 0, false
@@ -125,18 +152,19 @@ func parseCanonicalTokenIDArray(data []byte, i int, tokenIDs []uint32) ([]uint32
 			return nil, 0, false
 		}
 		// A client that serializes token IDs from float data writes "12345.0".
-		// The value is the same integer, so read it here rather than falling
-		// back to decoding the whole array into []any, which allocates a
-		// float64 and a slice slot per token.
-		if i < len(data) && data[i] == '.' {
+		// The value is the same integer, so read it here rather than let the
+		// caller fall back to decoding the whole array into []any, which
+		// allocates a float64 and a slice slot per token.
+		if allowWholeDecimal && i < len(data) && data[i] == '.' {
 			i++
 			fractionStart := i
 			for i < len(data) && data[i] == '0' {
 				i++
 			}
+			// Reject an empty fraction ("1.") or a non-zero first digit ("1.5").
+			// Digits or exponents after zeros ("1.01", "1.0e-1") fail the
+			// delimiter check below.
 			if i == fractionStart {
-				// A non-zero fraction is not a token ID; let the fallback
-				// reject it the way it rejects any other non-integer.
 				return nil, 0, false
 			}
 		}
@@ -169,4 +197,114 @@ func skipJSONSpace(data []byte, i int) int {
 		}
 	}
 	return i
+}
+
+// parseTokenIDRows decodes a non-empty JSON array of token IDs one number at a
+// time, in any form encoding/json reads — "1", "1.0", "1e0" — and keeps the values
+// reqcommon.ParseTokenIDs keeps: an integral number in [0, MaxUint32].
+//
+// It is the fallback for an array the canonical scanner refuses, and it replaces
+// decoding the array into []any, which allocates a float64 and a slice slot per
+// token: 112 MB for a million-token array whose single element is written as
+// "1e0". A flat array yields one row, a nested one a row per array, the shape
+// Prompt and EmbeddingsInput keep. Nothing is decoded for a payload of another
+// shape, so the caller still owns those.
+func parseTokenIDRows(data []byte) ([][]uint32, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if !expectJSONDelim(dec, '[') {
+		return nil, false
+	}
+	// An empty array carries no token ID, and its owners give it a meaning of
+	// their own, so it is left to them.
+	first := skipJSONSpace(data, int(dec.InputOffset()))
+	if first >= len(data) || data[first] == ']' {
+		return nil, false
+	}
+	if data[first] == '[' {
+		var rows [][]uint32
+		for dec.More() {
+			if !expectJSONDelim(dec, '[') {
+				return nil, false
+			}
+			ids, ok := decodeTokenIDNumbers(dec, 0)
+			if !ok || !expectJSONDelim(dec, ']') {
+				return nil, false
+			}
+			rows = append(rows, ids)
+		}
+		if !expectJSONDelim(dec, ']') || !jsonDrained(dec) {
+			return nil, false
+		}
+		return rows, true
+	}
+	ids, ok := decodeTokenIDNumbers(dec, jsonTokenCount(data))
+	if !ok || !expectJSONDelim(dec, ']') || !jsonDrained(dec) {
+		return nil, false
+	}
+	return [][]uint32{ids}, true
+}
+
+// parseTokenIDListTokens decodes one flat, non-empty JSON array of token IDs, for
+// a field that holds a list rather than a list of lists (token_ids).
+func parseTokenIDListTokens(data []byte) ([]uint32, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if !expectJSONDelim(dec, '[') {
+		return nil, false
+	}
+	ids, ok := decodeTokenIDNumbers(dec, jsonTokenCount(data))
+	if !ok || !expectJSONDelim(dec, ']') || !jsonDrained(dec) {
+		return nil, false
+	}
+	return ids, true
+}
+
+// jsonTokenCount is the comma count of a flat array plus one: the number of
+// elements it holds.
+func jsonTokenCount(data []byte) int {
+	return bytes.Count(data, []byte{','}) + 1
+}
+
+// decodeTokenIDNumbers reads the numbers of one array, up to the closing bracket
+// its caller consumes. capacity sizes the result; a flat array passes its own
+// token count, since growing to a million tokens reallocates the slice five times.
+func decodeTokenIDNumbers(dec *json.Decoder, capacity int) ([]uint32, bool) {
+	// The destination is reused across elements: declaring it per element makes
+	// the address handed to the decoder a heap allocation per token.
+	var f float64
+	ids := make([]uint32, 0, capacity)
+	for dec.More() {
+		// Decoding a JSON null into a number succeeds and leaves the destination
+		// untouched, so the destination starts as a NaN no number literal can
+		// produce, and a null is the value that survives.
+		f = math.NaN()
+		if err := dec.Decode(&f); err != nil || math.IsNaN(f) {
+			return nil, false
+		}
+		// The bounds reqcommon.ParseTokenIDs applies: an integral value that an
+		// int holds and that a uint32 holds. Every such value fits a float64
+		// exactly, so the conversion below cannot move it.
+		if f < 0 || f != math.Trunc(f) || f > math.MaxUint32 || f > float64(math.MaxInt) {
+			return nil, false
+		}
+		ids = append(ids, uint32(f)) //#nosec G115 -- integral and in [0, MaxUint32] above
+	}
+	if len(ids) == 0 {
+		return nil, false
+	}
+	return ids, true
+}
+
+// expectJSONDelim consumes the next token and reports whether it is delim. The
+// decoder owns the separators, so a caller reads elements in a loop and this
+// handles the brackets around them.
+func expectJSONDelim(dec *json.Decoder, delim json.Delim) bool {
+	token, err := dec.Token()
+	return err == nil && token == delim
+}
+
+// jsonDrained reports whether the decoder reached the end of its input, which
+// fails on trailing bytes the array it read does not cover.
+func jsonDrained(dec *json.Decoder) bool {
+	_, err := dec.Token()
+	return err == io.EOF
 }

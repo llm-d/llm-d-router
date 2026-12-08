@@ -99,6 +99,12 @@ func TestParseCanonicalTokenIDArrays(t *testing.T) {
 			want:      [][]uint32{{0}},
 		},
 		{
+			name:      "max uint32 as whole decimal",
+			input:     `[4294967295.0]`,
+			canonical: true,
+			want:      [][]uint32{{4294967295}},
+		},
+		{
 			name:  "fraction falls through",
 			input: `[1.5]`,
 		},
@@ -111,6 +117,18 @@ func TestParseCanonicalTokenIDArrays(t *testing.T) {
 			input: `[1.01]`,
 		},
 		{
+			name:  "fraction with a zero first digit and more digits falls through",
+			input: `[1.001]`,
+		},
+		{
+			name:  "exponent after a whole fraction falls through",
+			input: `[1.0e0]`,
+		},
+		{
+			name:  "negative exponent after a whole fraction falls through",
+			input: `[1.0e-1]`,
+		},
+		{
 			name:  "exponent falls through",
 			input: `[1e0]`,
 		},
@@ -119,8 +137,32 @@ func TestParseCanonicalTokenIDArrays(t *testing.T) {
 			input: `[-1]`,
 		},
 		{
+			name:  "negative whole decimal falls through",
+			input: `[-0.0]`,
+		},
+		{
+			name:  "dot without an integer part falls through",
+			input: `[.0]`,
+		},
+		{
+			name:  "leading zeros before a whole decimal fall through",
+			input: `[00.0]`,
+		},
+		{
 			name:  "above MaxUint32 falls through",
 			input: `[4294967296]`,
+		},
+		{
+			name:  "above MaxUint32 as whole decimal falls through",
+			input: `[4294967296.0]`,
+		},
+		{
+			name:  "truncated after the dot falls through",
+			input: `[1.`,
+		},
+		{
+			name:  "truncated after the fraction falls through",
+			input: `[1.0`,
 		},
 		{
 			name:  "leading zeros fall through",
@@ -194,6 +236,103 @@ func TestParseCanonicalTokenIDArraysMatchesLegacyPath(t *testing.T) {
 	}
 }
 
+// TestParseCanonicalTokenIDsWholeDecimalGate pins the two parsers apart: the
+// canonical one keeps its uint32 contract, and only the sibling reads a whole
+// decimal. The gate exists because a caller whose fallback decodes into []uint32
+// (sglanghttp.parseInputIDs) refuses every decimal form, so a fast path that
+// accepted one would pass on a request the fallback would have refused.
+func TestParseCanonicalTokenIDsWholeDecimalGate(t *testing.T) {
+	tests := []struct {
+		input     string
+		want      []uint32
+		canonical bool
+		whole     bool
+	}{
+		{input: `[1,2,3]`, want: []uint32{1, 2, 3}, canonical: true, whole: true},
+		{input: `[4294967295]`, want: []uint32{4294967295}, canonical: true, whole: true},
+		{input: `[12345.0]`, want: []uint32{12345}, whole: true},
+		{input: `[1,2.0,3]`, want: []uint32{1, 2, 3}, whole: true},
+		{input: `[0.0]`, want: []uint32{0}, whole: true},
+		{input: `[4294967295.0]`, want: []uint32{4294967295}, whole: true},
+		{input: `[1.5]`},
+		{input: `[1.]`},
+		{input: `[1.0e0]`},
+		{input: `[1e0]`},
+		{input: `[-0.0]`},
+		{input: `[.0]`},
+		{input: `[00.0]`},
+		{input: `[4294967296.0]`},
+		{input: `[1.0`},
+		{input: `[[1.0]]`},
+		{input: `[]`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			data := []byte(tt.input)
+			got, ok := ParseCanonicalTokenIDs(data)
+			assert.Equal(t, tt.canonical, ok, "ParseCanonicalTokenIDs")
+			if ok {
+				assert.Equal(t, tt.want, got)
+			}
+			got, ok = ParseWholeDecimalTokenIDs(data)
+			assert.Equal(t, tt.whole, ok, "ParseWholeDecimalTokenIDs")
+			if ok {
+				assert.Equal(t, tt.want, got)
+			}
+		})
+	}
+}
+
+// TestParseTokenIDRows asserts the element-by-element fallback accepts exactly
+// the token-ID payloads the []any path accepts, and reads the same values, so a
+// payload the canonical scanner refuses never needs the []any decode.
+func TestParseTokenIDRows(t *testing.T) {
+	tests := []string{
+		`[1,2,3]`, `[ 1 , 2 ]`, `[1]`, `[0]`,
+		`[1.0]`, `[12345.000]`, `[1,2.0,3]`, `[1e0]`, `[1.2345e4]`, `[1.0e0]`,
+		`[0.0]`, `[-0.0]`, `[4294967295.0]`, `[4294967296.0]`, `[1e400]`,
+		`[1.5]`, `[1.]`, `[.0]`, `[00.0]`, `[-1]`, `[-1.0]`,
+		`[null]`, `["1"]`, `[1,"2"]`, `[true]`, `[{}]`,
+		`[]`, `[[]]`, `[[1],[2.0]]`, `[[1],[]]`, `[[[1]]]`, `[[1],2]`,
+		`[1,2]x`, `[1 2]`, `[1,2,]`, `[1,,2]`, `[1,2]/*x*/`, "[1,2]\x00",
+		`1`, `"x"`, `null`, `{}`, `[1] [2]`,
+	}
+
+	for _, input := range tests {
+		t.Run(input, func(t *testing.T) {
+			// The reference is the decoding Prompt.UnmarshalJSON falls back to:
+			// the array through []any, then parseArrayInput.
+			var ref [][]uint32
+			var raw any
+			if err := json.Unmarshal([]byte(input), &raw); err == nil {
+				if arr, isArr := raw.([]any); isArr {
+					if res, err := parseArrayInput(arr, "prompt"); err == nil && res.TokenIDs != nil {
+						ref = res.TokenIDs
+					}
+				}
+			}
+
+			got, ok := parseTokenIDRows([]byte(input))
+			require.Equal(t, ref != nil, ok, "acceptance must match the []any path")
+			if ok {
+				assert.Equal(t, ref, got)
+			}
+		})
+	}
+}
+
+// TestParseTokenIDListTokensRejectsNested asserts the flat reader a token_ids
+// field uses does not read an array of arrays, which that field cannot hold.
+func TestParseTokenIDListTokensRejectsNested(t *testing.T) {
+	got, ok := parseTokenIDListTokens([]byte(`[1,2.0,3e0]`))
+	require.True(t, ok)
+	assert.Equal(t, []uint32{1, 2, 3}, got)
+
+	_, ok = parseTokenIDListTokens([]byte(`[[1,2]]`))
+	assert.False(t, ok)
+}
+
 func TestParseCanonicalTokenIDArraysUsesContiguousBackingStorage(t *testing.T) {
 	got, ok := parseCanonicalTokenIDArrays([]byte(`[[1,2],[3,4,5],[6]]`))
 	require.True(t, ok)
@@ -242,16 +381,19 @@ func referencePromptUnmarshal(data []byte) (Prompt, error) {
 	}
 }
 
-// FuzzParseCanonicalTokenIDArrays cross-checks the hand-written parser against
-// encoding/json for arbitrary bytes. It guards two properties:
-//   - safety: the parser never panics and never reports success for input that
+// FuzzParseCanonicalTokenIDArrays cross-checks the hand-written parser and the
+// element-by-element fallback against encoding/json for arbitrary bytes. It
+// guards two properties:
+//   - safety: neither path never panics and never reports success for input that
 //     encoding/json rejects (accepting invalid JSON would be an injection vector);
-//   - correctness: the fast path never changes what Prompt.UnmarshalJSON produces
-//     versus decoding through encoding/json alone.
+//   - correctness: neither path changes what Prompt.UnmarshalJSON produces versus
+//     decoding through encoding/json alone.
 func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 	seeds := []string{
 		`[1,2,3]`, `[[1,2],[3]]`, `[0]`, `[4294967295]`, `[4294967296]`,
 		`[1.0]`, `[1e0]`, `[1e10]`, `[-1]`, `[01]`, `[1,2,]`, `[1,,2]`,
+		`[1.0e0]`, `[1.0e-1]`, `[00.0]`, `[.0]`, `[-0.0]`,
+		`[4294967295.0]`, `[4294967296.0]`, `[1.`, `[1.0`,
 		`["a","b"]`, `"hello"`, `"123"`, `123`, `true`, `null`, `{}`, `[]`,
 		`[[]]`, `[[1],,[2]]`, `[1,2]/*x*/`, `foo([1,2])`, "[1,2]\x00",
 		`[1,2] [3]`, "[ 1,\n\t2 ]", `[[1,2],"x"]`, `[[[1]]]`, `[{}]`,
@@ -281,6 +423,30 @@ func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 			}
 			if !reflect.DeepEqual(legacy.TokenIDs, got) {
 				t.Fatalf("fast path %v != legacy path %v for %q", got, legacy.TokenIDs, data)
+			}
+		}
+
+		// The [][]uint32 fallback that runs when the scanner refuses must accept
+		// the same payloads for the same values, or Prompt would read a
+		// token-ID array differently depending on which path took it.
+		if rows, rowOK := parseTokenIDRows(data); rowOK {
+			if !json.Valid(data) {
+				t.Fatalf("number fallback accepted invalid JSON: %q", data)
+			}
+			var raw any
+			if err := json.Unmarshal(data, &raw); err != nil {
+				t.Fatalf("number fallback accepted but json.Unmarshal failed: %q: %v", data, err)
+			}
+			arr, isArr := raw.([]any)
+			if !isArr {
+				t.Fatalf("number fallback accepted non-array %q", data)
+			}
+			legacy, err := parseArrayInput(arr, "prompt")
+			if err != nil {
+				t.Fatalf("number fallback accepted but legacy path rejected %q: %v", data, err)
+			}
+			if !reflect.DeepEqual(legacy.TokenIDs, rows) {
+				t.Fatalf("number fallback %v != legacy path %v for %q", rows, legacy.TokenIDs, data)
 			}
 		}
 
@@ -371,13 +537,13 @@ func BenchmarkPromptUnmarshalJSONTokenIDs(b *testing.B) {
 	b.Run("Nested/1M", func(b *testing.B) {
 		benchmarkPromptUnmarshalJSON(b, benchmarkNestedTokenArray(1000, 1000))
 	})
-	// A float-serialized token used to push the whole array through the
-	// fallback; it now takes the fast path.
+	// A float-serialized token used to push the whole array through the []any
+	// decode; the canonical scanner now reads it.
 	b.Run("WholeDecimal/1M", func(b *testing.B) {
 		benchmarkPromptUnmarshalJSON(b, benchmarkTokenArray(1_000_000, "12345.0"))
 	})
-	// Exponent form is still a fallback: it is valid JSON for an integer, but
-	// the fast path does not read it.
+	// Exponent form is not canonical, so it takes the element-by-element number
+	// fallback: no allocation per token, but still the decoder's own cost.
 	b.Run("Exponent/1M", func(b *testing.B) {
 		benchmarkPromptUnmarshalJSON(b, benchmarkTokenArray(1_000_000, "1.2345e4"))
 	})

@@ -502,7 +502,7 @@ func TestPrompt_UnmarshalJSONClearsStaleFields(t *testing.T) {
 	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1, 2, 3}}}, p)
 
 	p = stale
-	require.NoError(t, p.UnmarshalJSON([]byte(`[1.0]`)))
+	require.NoError(t, p.UnmarshalJSON([]byte(`[1e0]`)))
 	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1}}}, p)
 
 	p = stale
