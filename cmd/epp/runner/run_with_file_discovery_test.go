@@ -522,8 +522,9 @@ dataLayer:
 	require.NoError(t, err)
 	defer healthListener.Close()
 
-	// The metrics server binds its port by number on the wildcard address, so
-	// a listener already holding that address makes it fail to start.
+	// With no --metrics-bind-address the metrics server binds its port on the
+	// wildcard address, so a listener already holding that address makes it
+	// fail to start.
 	heldListener, err := net.Listen("tcp", ":0") //#nosec -- wildcard address, the one serveMetrics binds
 	require.NoError(t, err)
 	defer heldListener.Close()
@@ -605,7 +606,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil) }()
 
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -656,7 +657,9 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 			port, err := fwknet.GetFreePort()
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
-			go func() { errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+			go func() {
+				errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, testutils.NewTestHandle(ctx), endpointsAPI)
+			}()
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
 			client := &http.Client{Timeout: 2 * time.Second}

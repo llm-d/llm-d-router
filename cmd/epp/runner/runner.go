@@ -530,7 +530,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	// More info:
 	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics/server
 	// - https://book.kubebuilder.io/reference/metrics.html
-	metricsServerOptions := newMetricsServerOptions(opts.MetricsPort, opts.MetricsEndpointAuth)
+	metricsServerOptions := newMetricsServerOptions(opts.MetricsAddr(), opts.MetricsEndpointAuth)
 
 	if err := runserver.ConfigureMetricsTLS(opts, &metricsServerOptions); err != nil {
 		return nil, nil, err
@@ -676,9 +676,9 @@ func metricsRegisterOptions(rawConfig *configapiv1.EndpointPickerConfig) metrics
 
 // newMetricsServerOptions configures the EPP metrics server. OpenMetrics is
 // enabled because exemplars only exist in that format.
-func newMetricsServerOptions(port uint16, authEnabled bool) metricsserver.Options {
+func newMetricsServerOptions(addr string, authEnabled bool) metricsserver.Options {
 	opts := metricsserver.Options{
-		BindAddress: fmt.Sprintf(":%d", port),
+		BindAddress: addr,
 		HandlerOpts: []func(*promhttp.HandlerOpts){
 			func(o *promhttp.HandlerOpts) { o.EnableOpenMetrics = true },
 		},
@@ -1613,7 +1613,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 				}
 			})
 		}
-		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI)
+		return serveMetrics(ctx, opts.MetricsAddr(), opts.EnablePprof, r.PluginHandle, endpointsAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -1643,7 +1643,7 @@ const metricsShutdownTimeout = 5 * time.Second
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
 // endpointsAPI is served at runserver.EndpointsAPIPath when non-nil.
-func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
+func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -1655,7 +1655,7 @@ func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fw
 	if endpointsAPI != nil {
 		mux.Handle(runserver.EndpointsAPIPath, endpointsAPI)
 	}
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsShutdownTimeout)
