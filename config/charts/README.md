@@ -360,6 +360,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.watchConfigFile` | Enable [hot reload of scheduling profiles](#hot-reload-scheduling-profiles). | `false` |
 | `router.epp.pluginsConfig` | Structured EPP configuration rendered into `pluginsConfigFile`. | `{}` |
 | `router.epp.pluginsCustomConfig` | Additional raw ConfigMap entries keyed by file name. | `{}` |
+| `router.epp.sharedPlugins` | Plugins appended to the selected `pluginsConfigFile`, keyed by plugin name: `{<name>: {type, parameters}}`. See [Shared Plugins](#shared-plugins). | `{}` |
 | `router.epp.volumes` | Extra volumes for EPP pod. | `[]` |
 | `router.epp.volumeMounts` | Extra volume mounts for EPP container. | `[]` |
 
@@ -482,6 +483,43 @@ preserves the base plugins and profiles, but replaces any base `featureGates` li
 YAML comments are not retained in the rendered structured configuration.
 `pluginsCustomConfig` can provide other raw configuration files alongside it.
 Defining the same filename through both settings is an error.
+
+#### Shared Plugins
+
+`plugins` is a list, so a values file cannot add to the plugins of another.
+`router.epp.sharedPlugins` holds plugins keyed by name, and the chart appends
+each one to the `plugins` of the selected `pluginsConfigFile`, whether that file
+is bundled, structured, or raw. Because the entries form a map, they merge
+across values files. Several releases, such as the prefill and decode routers of
+one P/D deployment, can layer one values file that holds the plugins whose
+settings must match:
+
+```yaml
+# shared.yaml
+router:
+  epp:
+    sharedPlugins:
+      token-producer:
+        type: token-producer
+        parameters:
+          modelName: my-org/my-model
+      prefill-concurrency-guard:
+        type: concurrency-detector
+        parameters:
+          maxConcurrency: 12
+```
+
+```shell
+helm template prefill config/charts/llm-d-router-standalone -f shared.yaml -f prefill.yaml
+helm template decode config/charts/llm-d-router-standalone -f shared.yaml -f decode.yaml
+```
+
+A later values file can add parameters to a shared plugin, or skip it for one
+release by setting the entry to `null`. Each entry takes `type` and optional
+`parameters`; the map key is the plugin's `name`. A plugin with the same name in
+the selected file is an error, and so is a shared `redis-syncer` together with
+`router.epp.crossReplica.enabled`. Scheduling profiles and other lists outside
+`plugins` are not shared this way.
 
 #### Hot reload scheduling profiles
 
