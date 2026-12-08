@@ -404,7 +404,7 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 		return pipeline.New([]pipeline.Step{cond, prefill, decode})
 	}
 
-	t.Run("cache hit short-circuits prefill and decode and strips media on probe", func(t *testing.T) {
+	t.Run("cache_hit_short_circuits_prefill_and_decode_and_sends_media_on_probe", func(t *testing.T) {
 		reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 		var (
 			prefillCalls, regularDecodeCalls atomic.Int32
@@ -459,7 +459,8 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 		require.Zero(t, regularDecodeCalls.Load())
 		require.Equal(t, float64(1), probeCount(t, reg, coordmetrics.ProbeResultServed))
 		mu.Lock()
-		require.Empty(t, probeReq.GetMedia(), "conditional-decode probe must strip media")
+		require.Len(t, probeReq.GetMedia(), 1)
+		require.Equal(t, []byte("pixel-bytes"), probeReq.GetMedia()[0].GetRawBytes())
 		mu.Unlock()
 	})
 

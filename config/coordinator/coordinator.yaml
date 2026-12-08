@@ -525,8 +525,7 @@ pipeline:
         # mm_payload: none
 
     # -------------------------------------------------------------------
-    # conditional-decode: optional shortcut for text-only chats. When
-    # the request has no multimodal entries, the coordinator probes the
+    # conditional-decode: optional shortcut. The coordinator probes the
     # decode worker first. If the EPP's gate does not require remote
     # prefill (the prompt is short, or little of it is uncached), the
     # worker serves the request aggregated, computing any missing prefill
