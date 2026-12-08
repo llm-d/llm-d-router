@@ -4009,7 +4009,7 @@ func TestForceStreamIncremental_CommittedAppliesForcedUsage(t *testing.T) {
 		[]string{`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`},
 		fmt.Sprintf(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":%q}}]}`, fillText),
 		`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":" end"},"finish_reason":"stop"}]}`,
-		`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7,"prompt_tokens_details":{"cached_tokens":96}}}`,
+		`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7,"prompt_tokens_details":{"cached_tokens":96,"created_cache_tokens":4096}}}`,
 		"[DONE]")
 	var calls atomic.Int32
 	server := deliveryUpstream(t, stream, deliveryPassthrough, &calls)
@@ -4017,17 +4017,18 @@ func TestForceStreamIncremental_CommittedAppliesForcedUsage(t *testing.T) {
 
 	step, reg := newDeliveryStep(t, server.URL, forceStreamDeliveryIncremental)
 	recorder := httptest.NewRecorder()
-	prefillCached := 7
+	prefillCached, prefillCreated := 7, 12
 	reqCtx := &pipeline.RequestContext{
-		RequestID:           "req-committed-usage",
-		OriginalPath:        reqcommon.PathChatCompletions,
-		Model:               "m",
-		Stream:              false,
-		TokenIDs:            []uint32{1, 2, 3},
-		KVTransferParams:    map[string]any{},
-		PrefillCachedTokens: &prefillCached,
-		Body:                cloneBody(deliveryChatBody).(map[string]any),
-		ResponseWriter:      recorder,
+		RequestID:                 "req-committed-usage",
+		OriginalPath:              reqcommon.PathChatCompletions,
+		Model:                     "m",
+		Stream:                    false,
+		TokenIDs:                  []uint32{1, 2, 3},
+		KVTransferParams:          map[string]any{},
+		PrefillCachedTokens:       &prefillCached,
+		PrefillCreatedCacheTokens: &prefillCreated,
+		Body:                      cloneBody(deliveryChatBody).(map[string]any),
+		ResponseWriter:            recorder,
 	}
 	require.NoError(t, step.Execute(t.Context(), reqCtx))
 
@@ -4038,6 +4039,7 @@ func TestForceStreamIncremental_CommittedAppliesForcedUsage(t *testing.T) {
 	usage := got["usage"].(map[string]any)
 	details := usage["prompt_tokens_details"].(map[string]any)
 	require.EqualValues(t, 7, details["cached_tokens"], "the committed reply carries prefill's cache-hit count, not the pod's 96")
+	require.EqualValues(t, 12, details["created_cache_tokens"], "the committed reply carries prefill's cache-write count, not the pod's 4096")
 	require.EqualValues(t, 5, usage["prompt_tokens"], "the pod's prompt count stays as the parity check read it")
 	require.InDelta(t, 1.0, counterValue(t, reg, parityMetric, map[string]string{"api_type": "chat_completions"}), 1e-9,
 		"the parity check read the committed reply's usage block")
