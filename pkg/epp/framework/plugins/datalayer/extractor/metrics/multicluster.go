@@ -56,7 +56,7 @@ const (
 	replicasQueueMetric        = "llm_d_epp_flow_control_replicas_queue_size"
 	replicasWaitMetric         = "llm_d_epp_flow_control_replicas_recent_wait_seconds"
 	replicasLastDispatchMetric = "llm_d_epp_flow_control_replicas_last_dispatch_timestamp_seconds"
-	replicasDrainRateMetric    = "llm_d_epp_flow_control_replicas_drain_rate"
+	replicasPredictedMetric    = "llm_d_epp_flow_control_replicas_predicted_wait_seconds"
 
 	// readyEndpointsHold is how long a new ready-pod count must hold before it
 	// applies. A drop to 0 applies at once: the cluster has nothing to serve.
@@ -263,7 +263,7 @@ func (e *MultiClusterMetricsExtractor) flowControl(ep fwkdl.Endpoint, payload so
 	heldFamily, waitFamily := payload[e.flowControlQueueFamily], payload[e.flowControlWaitFamily]
 	id := endpointID(ep)
 	pools := splitByPool(heldFamily, waitFamily,
-		payload[replicasQueueMetric], payload[replicasWaitMetric], payload[replicasLastDispatchMetric], payload[replicasDrainRateMetric])
+		payload[replicasQueueMetric], payload[replicasWaitMetric], payload[replicasLastDispatchMetric], payload[replicasPredictedMetric])
 	// A pool seen before but not in this scrape still runs, so its bands expire.
 	e.mu.Lock()
 	for _, keys := range []iter.Seq[string]{maps.Keys(e.waits), maps.Keys(e.replicas)} {
@@ -287,7 +287,7 @@ const poolKeySep = "\x00"
 
 // poolFamilies are one pool's flow-control series; the replicas ones are set only when its EPP replicas share them.
 type poolFamilies struct {
-	held, wait, replicasHeld, replicasWait, replicasLast, replicasDrain *dto.MetricFamily
+	held, wait, replicasHeld, replicasWait, replicasLast, replicasPredicted *dto.MetricFamily
 }
 
 func emptyLike(f *dto.MetricFamily) *dto.MetricFamily {
@@ -307,7 +307,7 @@ func poolOf(metric *dto.Metric) string {
 }
 
 // splitByPool groups the flow-control series by pool.
-func splitByPool(held, wait, replicasHeld, replicasWait, replicasLast, replicasDrain *dto.MetricFamily) map[string]*poolFamilies {
+func splitByPool(held, wait, replicasHeld, replicasWait, replicasLast, replicasPredicted *dto.MetricFamily) map[string]*poolFamilies {
 	pools := map[string]*poolFamilies{}
 	add := func(family *dto.MetricFamily, pick func(*poolFamilies) **dto.MetricFamily) {
 		for _, metric := range family.GetMetric() {
@@ -329,7 +329,7 @@ func splitByPool(held, wait, replicasHeld, replicasWait, replicasLast, replicasD
 	add(replicasHeld, func(f *poolFamilies) **dto.MetricFamily { return &f.replicasHeld })
 	add(replicasWait, func(f *poolFamilies) **dto.MetricFamily { return &f.replicasWait })
 	add(replicasLast, func(f *poolFamilies) **dto.MetricFamily { return &f.replicasLast })
-	add(replicasDrain, func(f *poolFamilies) **dto.MetricFamily { return &f.replicasDrain })
+	add(replicasPredicted, func(f *poolFamilies) **dto.MetricFamily { return &f.replicasPredicted })
 	for _, f := range pools {
 		if f.held == nil {
 			f.held = emptyLike(held)
@@ -370,14 +370,14 @@ func mergeBands(bands, other attrmetrics.MultiClusterFlowControl) attrmetrics.Mu
 }
 
 // poolFlowControl builds one pool's bands. When its EPP replicas export the replicas gauges, the bands come
-// from them, so any replica's scrape reads the whole pool. The gauges carry no dispatch count, so the
-// predicted wait stays the scraped replica's own (its held over its drain rate), close to the pool's
-// while the replicas share the load.
+// from them, so any replica's scrape reads the whole pool. Without the predicted wait gauge (older EPPs)
+// the predicted wait stays the scraped replica's own (its held over its drain rate), close to the
+// pool's while the replicas share the load.
 func (e *MultiClusterMetricsExtractor) poolFlowControl(id string, f *poolFamilies) attrmetrics.MultiClusterFlowControl {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	own := e.histogramFlowControl(id, f.held, f.wait)
-	shared := e.replicasFlowControl(id, f.replicasHeld, f.replicasWait, f.replicasLast, f.replicasDrain)
+	shared := e.replicasFlowControl(id, f.replicasHeld, f.replicasWait, f.replicasLast, f.replicasPredicted)
 	if shared == nil {
 		// The registry omits a family with no series, so the pool's last band went away: clear
 		// the bands from the gauges instead of keeping them.
@@ -387,8 +387,8 @@ func (e *MultiClusterMetricsExtractor) poolFlowControl(id string, f *poolFamilie
 		delete(e.replicas, id)
 		return own
 	}
-	// Replicas without the drain rate gauge: the scraped replica's own prediction is the best there is.
-	if f.replicasDrain == nil {
+	// Replicas without the predicted wait gauge: the scraped replica's own prediction is the best there is.
+	if f.replicasPredicted == nil {
 		for p, band := range shared {
 			band.PredictedWait = own[p].PredictedWait
 			shared[p] = band
@@ -517,10 +517,10 @@ func (e *MultiClusterMetricsExtractor) histogramFlowControl(id string,
 // replicasFlowControl builds the bands from the replicas gauges, or returns nil
 // when the pool does not export them. A band progresses when the replicas'
 // last dispatch time changes, as seen by this clock, or when it starts holding.
-// With the drain rate family, the predicted wait is the held requests divided by
-// the replicas' summed drain rate. Callers hold e.mu.
+// With the predicted wait family, the predicted wait is the busiest replica's.
+// Callers hold e.mu.
 func (e *MultiClusterMetricsExtractor) replicasFlowControl(id string,
-	heldFamily, waitFamily, lastFamily, drainFamily *dto.MetricFamily) attrmetrics.MultiClusterFlowControl {
+	heldFamily, waitFamily, lastFamily, predictedFamily *dto.MetricFamily) attrmetrics.MultiClusterFlowControl {
 	if heldFamily == nil || waitFamily == nil || lastFamily == nil {
 		return nil
 	}
@@ -533,7 +533,7 @@ func (e *MultiClusterMetricsExtractor) replicasFlowControl(id string,
 		}
 		return values
 	}
-	held, wait, last, drain := byPriority(heldFamily), byPriority(waitFamily), byPriority(lastFamily), byPriority(drainFamily)
+	held, wait, last, predicted := byPriority(heldFamily), byPriority(waitFamily), byPriority(lastFamily), byPriority(predictedFamily)
 	pool := e.replicas[id]
 	if pool == nil {
 		pool = map[int]*replicasBand{}
@@ -554,12 +554,7 @@ func (e *MultiClusterMetricsExtractor) replicasFlowControl(id string,
 		}
 		// Kept monotonic: scrapes can alternate between replicas that see different aggregates.
 		b.held, b.lastDispatch = held[p], max(b.lastDispatch, last[p])
-		band := attrmetrics.FlowControlBand{Held: held[p], RecentWait: wait[p], LastProgress: b.lastProgress}
-		// No dispatch, no rate: the stall rule covers that band.
-		if held[p] > 0 && drain[p] > 0 {
-			band.PredictedWait = held[p] / drain[p]
-		}
-		bands[p] = band
+		bands[p] = attrmetrics.FlowControlBand{Held: held[p], RecentWait: wait[p], PredictedWait: predicted[p], LastProgress: b.lastProgress}
 	}
 	for p := range pool {
 		if _, ok := bands[p]; !ok {
@@ -748,7 +743,7 @@ func (e *MultiClusterMetricsExtractor) MetricFamilies() []string {
 		names = append(names, m.spec.Name)
 	}
 	return append(names, e.flowControlQueueFamily, e.flowControlWaitFamily, e.readySpec.Name,
-		replicasQueueMetric, replicasWaitMetric, replicasLastDispatchMetric, replicasDrainRateMetric)
+		replicasQueueMetric, replicasWaitMetric, replicasLastDispatchMetric, replicasPredictedMetric)
 }
 
 var _ fwkplugin.ProducerPlugin = &MultiClusterMetricsExtractor{}

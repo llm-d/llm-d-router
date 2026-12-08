@@ -1718,7 +1718,7 @@ func TestFlowControlReplicasGauges(t *testing.T) {
 
 	for gauge, want := range map[*prometheus.GaugeVec]float64{
 		llmdFlowControlReplicasQueueSize: 7, llmdFlowControlReplicasRecentWait: 2.5, llmdFlowControlReplicasLastDispatch: 100,
-		llmdFlowControlReplicasDrainRate: 4,
+		llmdFlowControlReplicasPredictedWait: 4,
 	} {
 		require.Equal(t, 1, promtestutil.CollectAndCount(gauge), "only band 60 is left")
 		require.Equal(t, want, promtestutil.ToFloat64(gauge.WithLabelValues("60", "pool")))

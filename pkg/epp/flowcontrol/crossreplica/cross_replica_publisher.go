@@ -237,7 +237,7 @@ type replicasExporter struct {
 	syncer   fwkdl.CrossReplicaSyncer
 	snapshot fwkdl.CrossReplicaSpec
 	poolName string
-	record   func(priority, inferencePool string, held, recentWait, lastDispatch, drainRate float64)
+	record   func(priority, inferencePool string, held, recentWait, lastDispatch, predictedWait float64)
 	remove   func(priority, inferencePool string)
 	// exported are the priorities of the gauges set last cycle.
 	exported map[string]bool
@@ -257,7 +257,7 @@ func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Pu
 			recentWait = band.WaitSum / float64(band.WaitCount)
 		}
 		id := strconv.Itoa(band.Priority)
-		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch, band.DrainRate)
+		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch, band.PredictedWait)
 		current[id] = true
 	}
 	for id := range e.exported {
