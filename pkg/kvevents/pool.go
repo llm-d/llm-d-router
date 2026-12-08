@@ -79,11 +79,33 @@ func isPrefixIndexableSpecKind(kind KVCacheSpecKind) bool {
 	}
 }
 
-// maxCacheKindLabelValues caps the distinct cache_kind label values. The kind
-// is read from the KV event payload, so it can be any byte string.
+// maxCacheKindLabelValues caps the distinct cache_kind label values beyond the
+// pinned known kinds. The kind is read from the KV event payload, so it can be
+// any byte string.
 const maxCacheKindLabelValues = 32
 
-var cacheKindLimiter = metricsutil.NewBoundedLabel(maxCacheKindLabelValues)
+var cacheKindLimiter = newCacheKindLimiter()
+
+// newCacheKindLimiter pins the known kinds, so they keep their own label after
+// bogus kinds fill the cap.
+func newCacheKindLimiter() *metricsutil.BoundedLabel {
+	limiter := metricsutil.NewBoundedLabel(maxCacheKindLabelValues)
+	for _, kind := range []KVCacheSpecKind{
+		KVCacheSpecKindFullAttention,
+		KVCacheSpecKindMlaAttention,
+		KVCacheSpecKindSlidingWindow,
+		KVCacheSpecKindSlidingWindowMla,
+		KVCacheSpecKindMamba,
+		KVCacheSpecKindChunkedLocal,
+		KVCacheSpecKindSinkFull,
+		KVCacheSpecKindEncoder,
+		KVCacheSpecKindCross,
+		KVCacheSpecKindUnknown,
+	} {
+		limiter.Pin(string(kind))
+	}
+	return limiter
+}
 
 func cacheKindLabel(kind KVCacheSpecKind) string {
 	if kind == "" {
@@ -704,7 +726,7 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 				// cache salt, if any.
 				// The event offset, when present, tells a continuation from a new copy.
 				if prev != nil && len(hashes) > 0 && ef.FirstContinuation != kvblock.MMContinuationNew &&
-					slices.Contains(prev.MMHashes, hashes[0]) {
+					continuesFromPrevBlock(prev, hashes[0], engineBlockSize) {
 					hashes = hashes[1:]
 				}
 				canonical[canonicalIdx].MMHashes = append(canonical[canonicalIdx].MMHashes, hashes...)
@@ -719,6 +741,26 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	return canonical
 }
 
+// continuesFromPrevBlock reports whether first continues the last item of prev
+// across an engine block boundary. When prev carries offsets and lengths, first
+// continues only if it matches prev's last item and that item reaches the end
+// of prev. Without lengths, prev is searched whole because bare-identifier
+// events can trail MM hashes with a cache salt.
+func continuesFromPrevBlock(prev *kvblock.BlockExtraFeatures, first kvblock.MMHash, engineBlockSize int) bool {
+	if len(prev.MMHashes) == 0 {
+		return false
+	}
+	if len(prev.MMOffsets) == len(prev.MMHashes) && len(prev.MMLengths) == len(prev.MMHashes) {
+		last := len(prev.MMHashes) - 1
+		if prev.MMHashes[last] != first {
+			return false
+		}
+		start := max(prev.MMOffsets[last], 0)
+		return start < engineBlockSize && prev.MMLengths[last] >= engineBlockSize-start
+	}
+	return slices.Contains(prev.MMHashes, first)
+}
+
 // dropOffsetsUnlessDense clears the MM offsets unless ev declares its block size and has one entry per page.
 // vLLM skips null pages in extra_keys but not in token_ids, so a sparse event's entries are not pages.
 func dropOffsetsUnlessDense(ev *BlockStoredEvent, features []*kvblock.BlockExtraFeatures) {
@@ -728,6 +770,7 @@ func dropOffsetsUnlessDense(ev *BlockStoredEvent, features []*kvblock.BlockExtra
 	for _, f := range features {
 		if f != nil {
 			f.MMOffsets = nil
+			f.MMLengths = nil
 		}
 	}
 }
@@ -740,7 +783,7 @@ func subBlockFeatures(ef *kvblock.BlockExtraFeatures, start, size, engineBlockSi
 	}
 	sub := &kvblock.BlockExtraFeatures{}
 	for k, hash := range ef.MMHashes {
-		itemStart, itemEnd := itemSpan(ef.MMOffsets, k, engineBlockSize)
+		itemStart, itemEnd := itemSpan(ef, k, engineBlockSize)
 		if itemStart < start+size && itemEnd > start {
 			sub.MMHashes = append(sub.MMHashes, hash)
 		}
@@ -768,14 +811,19 @@ func offsetsUsable(ef *kvblock.BlockExtraFeatures, engineBlockSize int) bool {
 	return true
 }
 
-// itemSpan bounds item k of an engine block: from its offset to the next item's offset or the block end.
-// vLLM sends no length, so an item followed by text is taken to run to that bound, over-tagging the text.
-func itemSpan(offsets []int, k, engineBlockSize int) (int, int) {
+// itemSpan bounds item k of an engine block: from its offset to the end of its
+// length when present, capped by the next item's offset or the block end.
+// Without lengths, an item followed by text runs to that bound.
+func itemSpan(ef *kvblock.BlockExtraFeatures, k, engineBlockSize int) (int, int) {
+	start := max(ef.MMOffsets[k], 0)
 	end := engineBlockSize
-	if k+1 < len(offsets) {
-		end = offsets[k+1]
+	if k+1 < len(ef.MMOffsets) {
+		end = ef.MMOffsets[k+1]
 	}
-	return max(offsets[k], 0), end
+	if len(ef.MMLengths) == len(ef.MMHashes) && ef.MMLengths[k] > 0 && ef.MMLengths[k] < end-start {
+		end = start + ef.MMLengths[k]
+	}
+	return start, end
 }
 
 // handleDeviceTierUpdate handles offloading/location-only events (e.g., DeviceTier=CPU
@@ -824,6 +872,63 @@ func (p *Pool) handleDeviceTierUpdate(
 	return true
 }
 
+// addToMappedRequestKeys adds podEntries to the request keys the index already
+// maps from the engine keys of a store from another tier, and reports whether
+// it handled the store. Such a store's tokens can arrive without the extra
+// keys of the first store, and recomputing would remap the blocks.
+func (p *Pool) addToMappedRequestKeys(
+	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
+	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
+) bool {
+	requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
+	if requestKeys == nil {
+		return false
+	}
+	if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
+			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
+		return true
+	}
+	p.cacheFormats.Learn(scope.podIdentifier, format)
+	p.dedup.trackStore(scope, ev.BlockHashes)
+	return true
+}
+
+// mappedRequestKeys returns the request keys the index maps engineKeys to, for
+// the canonical blocks ev holds every token of. An engine block smaller than
+// the canonical block holds part of one, and its request key counts only when
+// ev carries the rest of that block. The result is nil unless those keys
+// account for every whole canonical block in ev's tokens.
+func (p *Pool) mappedRequestKeys(
+	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
+) []kvblock.BlockHash {
+	want := len(ev.Tokens) / canonicalBlockSize
+	size := engineBlockSize(ev)
+	if want == 0 || size <= 0 {
+		return nil
+	}
+	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
+	if err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
+		return nil
+	}
+	held := make(map[kvblock.BlockHash]int, len(engineKeys))
+	var requestKeys []kvblock.BlockHash
+	for _, rks := range groups {
+		for _, rk := range rks {
+			before := held[rk]
+			held[rk] = before + size/len(rks)
+			if before < canonicalBlockSize && held[rk] >= canonicalBlockSize {
+				requestKeys = append(requestKeys, rk)
+			}
+		}
+	}
+	if len(requestKeys) != want {
+		return nil
+	}
+	return requestKeys
+}
+
 func observeProcessingLag(timestamp float64) {
 	sec, nsec := math.Modf(timestamp)
 	eventTime := time.Unix(int64(sec), int64(nsec*float64(time.Second)))
@@ -849,7 +954,8 @@ func (p *Pool) anchoredStore(
 	size := engineBlockSize(ev)
 
 	var features []*kvblock.BlockExtraFeatures
-	if ev.ExtraKeys != nil {
+	switch {
+	case ev.ExtraKeys != nil:
 		var loraName string
 		if ev.LoraName != nil {
 			loraName = *ev.LoraName
@@ -861,6 +967,16 @@ func (p *Pool) anchoredStore(
 			return
 		}
 		features = trimFeatures(features)
+	case scope.deviceTier != defaultEventSourceDeviceTier:
+		// A store from another tier can arrive without the extra keys of the
+		// first store of its blocks. An anchored block keeps the features it
+		// was first stored with.
+		recovered, anchored := p.anchors.features(podIdentifier, engineKeys)
+		if !anchored && p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, scope,
+			kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens}) {
+			return
+		}
+		features = trimFeatures(recovered)
 	}
 
 	var head residual
@@ -921,7 +1037,7 @@ func (p *Pool) anchoredStore(
 				return
 			}
 		}
-		p.cacheFormats.Learn(podIdentifier, kvblock.CacheFormat{BlockSize: canonical})
+		p.cacheFormats.Learn(podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
 	}
 	p.anchors.record(podIdentifier, &anchorNode{
 		tokens:     ev.Tokens,
@@ -1058,6 +1174,18 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				continue
 			}
 
+			// Bigram keys follow engine pages; plain keys use canonical blocks.
+			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize(), MaskMMTokens: ev.MaskMMTokens}
+			if ev.LookaheadToken != nil {
+				format.Bigram = true
+				format.BlockSize = ev.BlockSize
+			}
+
+			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
+				p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, storeScope, format) {
+				continue
+			}
+
 			parentRequestKey := kvblock.EmptyBlockHash
 			if ev.ParentHash != 0 {
 				parentEngineKey := namespacedEngineKey(modelSeed, ev.ParentHash)
@@ -1150,12 +1278,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				}
 			}
 
-			// Bigram keys follow engine pages; plain keys use canonical blocks.
 			var requestKeys []kvblock.BlockHash
 			var err error
-			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize()}
 			if ev.LookaheadToken != nil {
-				format = kvblock.CacheFormat{Bigram: true, BlockSize: ev.BlockSize}
 				rawTokens := make([]uint32, len(ev.Tokens)+1)
 				copy(rawTokens, ev.Tokens)
 				rawTokens[len(ev.Tokens)] = *ev.LookaheadToken

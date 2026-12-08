@@ -664,7 +664,7 @@ When the render step omits the tensors (see [2.A](#response-with-mm_payload-none
 }
 ```
 
-The part type is `image_url`, `audio_url` or `video_url` by modality. `url` is the media URL from the client part; an inline `input_audio` part becomes a `data:` URL. `uuid` is the entry's render hash, so the encode response keys `ec_transfer_params` by the same hash prefill looks up.
+The part type is `image_url`, `audio_url` or `video_url` by modality. `url` is the media URL from the client part; an inline `input_audio` part becomes a `data:` URL. `uuid` is the entry's render hash, so the encode response keys `ec_transfer_params` by the same hash prefill looks up. The client's `cache_salt`, when set, is forwarded as well: vLLM scopes an item's hash to it (vllm-project/vllm#70850), and the prefill request carries it too.
 
 #### Response
 
@@ -815,7 +815,8 @@ Anthropic conversion as the prefill worker:
 `max_tokens` is the Messages output cap. The client's `mm_processor_kwargs` and
 `media_io_kwargs` are not forwarded: vLLM's `/v1/messages` accepts neither, so
 the prefill worker hashes the image at the deployment defaults and the encoder
-has to as well.
+has to as well. The client's `cache_salt` is forwarded, as in the other
+formats, because vLLM scopes the image's hash to it.
 
 #### Response
 

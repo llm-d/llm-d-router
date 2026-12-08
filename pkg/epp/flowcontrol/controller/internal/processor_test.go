@@ -39,6 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
@@ -2659,4 +2660,83 @@ func capacityStages(t *testing.T, detector string) []string {
 		}
 	}
 	return stages
+}
+
+func TestProcessor_RequestBodyRetentionLifecycle(t *testing.T) {
+	t.Parallel()
+
+	newTrackedCtx := func() (context.Context, *atomic.Int32) {
+		var refs atomic.Int32
+		ctx := fwkrequest.WithRequestBodyRetention(context.Background(), func() func() {
+			refs.Add(1)
+			return sync.OnceFunc(func() { refs.Add(-1) })
+		})
+		return ctx, &refs
+	}
+
+	t.Run("cancelled queued item stays retained until sweepFinalizedItems", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+		ctx, refs := newTrackedCtx()
+		req := fwkfcmocks.NewMockFlowControlRequest(100, "req-cancel", testFlow)
+		item := NewItem(ctx, req, testTTL, h.clock.Now(), h.clock, logr.Discard())
+		require.Equal(t, int32(1), refs.Load())
+
+		h.processor.enqueue(item)
+		require.Equal(t, int32(1), refs.Load())
+
+		// Client cancellation finalizes the item while it remains in the queue.
+		item.Finalize(context.Canceled)
+		require.Equal(t, int32(1), refs.Load(), "reservation must stay held until the processor sweeps the item")
+
+		h.processor.sweepFinalizedItems()
+		require.Zero(t, refs.Load(), "sweeping finalized item must release the reservation")
+	})
+
+	t.Run("rejected enqueue releases immediately", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+		ctx, refs := newTrackedCtx()
+		req := fwkfcmocks.NewMockFlowControlRequest(100, "req-pre-finalized", testFlow)
+		item := NewItem(ctx, req, testTTL, h.clock.Now(), h.clock, logr.Discard())
+		item.Finalize(context.Canceled)
+
+		h.processor.enqueue(item)
+		require.Zero(t, refs.Load())
+	})
+
+	t.Run("dispatchItem releases reservation on removal", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+		ctx, refs := newTrackedCtx()
+		req := fwkfcmocks.NewMockFlowControlRequest(100, "req-dispatch", testFlow)
+		item := NewItem(ctx, req, testTTL, h.clock.Now(), h.clock, logr.Discard())
+
+		h.processor.enqueue(item)
+		require.Equal(t, int32(1), refs.Load())
+		dispatched, err := h.processor.dispatchItem(item)
+		require.NoError(t, err)
+		require.True(t, dispatched)
+		require.Zero(t, refs.Load())
+	})
+
+	t.Run("shutdown releases both queued and buffered items", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		h.addQueue(testFlow)
+		ctxQueued, refsQueued := newTrackedCtx()
+		queuedItem := NewItem(ctxQueued, fwkfcmocks.NewMockFlowControlRequest(100, "req-queued", testFlow), testTTL, h.clock.Now(), h.clock, logr.Discard())
+		h.processor.enqueue(queuedItem)
+
+		ctxBuffered, refsBuffered := newTrackedCtx()
+		bufferedItem := NewItem(ctxBuffered, fwkfcmocks.NewMockFlowControlRequest(100, "req-buffered", testFlow), testTTL, h.clock.Now(), h.clock, logr.Discard())
+		require.NoError(t, h.processor.Submit(bufferedItem))
+
+		h.processor.shutdown()
+		require.Zero(t, refsQueued.Load())
+		require.Zero(t, refsBuffered.Load())
+	})
 }

@@ -35,3 +35,14 @@ func ModelEngineKey(modelName string, hash uint64) kvblock.BlockHash {
 func (p *Pool) ProcessRawMessageForTest(ctx context.Context, msg *RawMessage) {
 	p.processRawMessage(ctx, msg)
 }
+
+// ReplayTimersForTest exposes replayTimers to external package tests.
+type ReplayTimersForTest = replayTimers
+
+// NewSubscriberManagerWithReplayTimersForTest creates a SubscriberManager with
+// overridden replay timers for external package tests.
+func NewSubscriberManagerWithReplayTimersForTest(pool *Pool, timers ReplayTimersForTest) *SubscriberManager {
+	sm := NewSubscriberManager(pool)
+	sm.replayTimers = timers.withDefaults()
+	return sm
+}

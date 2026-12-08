@@ -36,19 +36,32 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/common/httplog"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 )
 
+// Option configures a Client.
+type Option func(*Client)
+
+// WithTrustedCallerAuth attaches a shared-secret HMAC signer so pipeline
+// requests carry x-llm-d-trusted-caller-auth for EPP verification.
+func WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) Option {
+	return func(c *Client) {
+		c.trustedCallerAuth = auth
+	}
+}
+
 // Client is an HTTP client configured for persistent connections to the Inference Gateway.
 type Client struct {
-	httpClient *http.Client
-	baseURL    string
+	httpClient        *http.Client
+	baseURL           string
+	trustedCallerAuth *reqcommon.TrustedCallerAuth
 }
 
 // New creates a Client from a GatewayConfig, constructing an http.Transport
 // with the configured connection pool and timeout settings.
-func New(cfg config.GatewayConfig) *Client {
-	return NewWithTransport(newTransport(cfg), cfg.Address)
+func New(cfg config.GatewayConfig, opts ...Option) *Client {
+	return NewWithTransport(newTransport(cfg), cfg.Address, opts...)
 }
 
 // newTransport builds the connection pool for gateway traffic. Proxy is left
@@ -58,6 +71,7 @@ func newTransport(cfg config.GatewayConfig) *http.Transport {
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
+			Control:   sockopt.Control,
 		}).DialContext,
 		MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
 		IdleConnTimeout:       cfg.IdleConnTimeout,
@@ -68,7 +82,7 @@ func newTransport(cfg config.GatewayConfig) *http.Transport {
 
 // NewWithTransport creates a Client using the provided transport and base URL.
 // A nil transport is valid; http.Client will fall back to http.DefaultTransport.
-func NewWithTransport(transport *http.Transport, baseURL string) *Client {
+func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option) *Client {
 	// A typed-nil *http.Transport assigned to the RoundTripper interface field
 	// yields a non-nil interface, which would defeat http.Client's own
 	// c.Transport != nil check and the wrapper's nil-guard below. Normalize
@@ -86,10 +100,28 @@ func NewWithTransport(transport *http.Transport, baseURL string) *Client {
 		// stays fixed per method: the passthrough forwards arbitrary paths.
 		rt = otelhttp.NewTransport(baseRT)
 	}
-	return &Client{
+	c := &Client{
 		httpClient: &http.Client{Transport: rt},
 		baseURL:    baseURL,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// SignRequest sets x-llm-d-trusted-caller-auth on req when trusted caller
+// authentication is configured, binding req's x-llm-d-epp-profile header and
+// wire body bytes. When unconfigured, it removes any pre-existing auth header.
+func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
+	if c.trustedCallerAuth == nil {
+		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		return
+	}
+	profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.Sign(profile, bodySegments...))
 }
 
 // Request sends an HTTP request to the gateway at the given path. The returned
@@ -113,6 +145,7 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte, 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	c.SignRequest(req, body)
 
 	logger := log.FromContext(ctx).WithName("gateway")
 	if body != nil {
@@ -164,11 +197,26 @@ func (c *Client) Post(ctx context.Context, path string, body []byte, headers map
 	return c.Request(ctx, http.MethodPost, path, body, headers)
 }
 
-// StreamGRPC sends a gRPC POST request to the gateway and returns the
+// StreamGRPC sends a signed gRPC POST request to the gateway and returns the
 // streaming response without buffering the body, regardless of log verbosity.
 // The body is sent as the concatenation of segments, which are not joined, so
-// a large segment can be shared between requests.
+// a large segment can be shared between requests. Signing native gRPC legs is
+// forward-looking: EPP does not inspect or verify native gRPC bodies yet, and
+// signing prepares Coordinator rollouts ahead of EPP gRPC transfer-field
+// sanitization.
 func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
+	return c.streamGRPC(ctx, path, headers, true, segments...)
+}
+
+// StreamGRPCUnsigned sends a gRPC POST request without computing a trusted
+// caller signature, stripping any pre-existing auth header. Use this for legs
+// that carry no router-owned transfer fields (such as encode with raw media or
+// conditional-decode probes) to avoid hashing large media payloads.
+func (c *Client) StreamGRPCUnsigned(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
+	return c.streamGRPC(ctx, path, headers, false, segments...)
+}
+
+func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string]string, sign bool, segments ...[]byte) (*http.Response, error) {
 	url := c.baseURL + path
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
@@ -180,6 +228,13 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	if sign {
+		c.SignRequest(req, segments...)
+	} else {
+		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+	}
+
+	req.Header.Set("TE", "trailers")
 
 	logger := log.FromContext(ctx).WithName("gateway")
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
@@ -191,6 +246,34 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 		return nil, fmt.Errorf("sending gRPC request to gateway: %w", err)
 	}
 	return resp, nil
+}
+
+// ErrEmptyServerError signals a 5xx with no body, such as the gateway's own
+// reply when its ext_proc call fails. A proxy's ModifyResponse returns it so
+// its ErrorHandler answers with an error body carrying the request id.
+var ErrEmptyServerError = errors.New("upstream 5xx with an empty body")
+
+// CheckServerErrorBody returns ErrEmptyServerError for a 5xx response with no
+// body, the read error when its body read fails before any byte, and nil
+// otherwise. It reads one byte of a 5xx body instead of trusting
+// Content-Length, which is -1 for a chunked reply, and puts the byte back.
+func CheckServerErrorBody(resp *http.Response) error {
+	if resp.StatusCode < http.StatusInternalServerError {
+		return nil
+	}
+	var b [1]byte
+	n, err := io.ReadFull(resp.Body, b[:])
+	if n == 0 {
+		if errors.Is(err, io.EOF) {
+			return ErrEmptyServerError
+		}
+		return err
+	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(b[:n]), resp.Body), resp.Body}
+	return nil
 }
 
 // BaseURL returns the gateway base URL (e.g. "http://inference-gateway:80").

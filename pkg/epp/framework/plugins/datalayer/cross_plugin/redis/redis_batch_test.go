@@ -100,7 +100,7 @@ func TestSetBatchMatchesSetAcrossChunks(t *testing.T) {
 		assert.Equal(t, "multi", cmds[0].Name())
 		assert.Equal(t, "exec", cmds[len(cmds)-1].Name())
 		mu.Lock()
-		sizes = append(sizes, (len(cmds)-2)/4)
+		sizes = append(sizes, (len(cmds)-2)/5)
 		mu.Unlock()
 		return next(ctx, cmds)
 	}})

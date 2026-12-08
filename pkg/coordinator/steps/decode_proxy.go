@@ -19,7 +19,6 @@ package steps
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -27,6 +26,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -45,13 +45,44 @@ import (
 // it so the miss can fall through to the rest of the pipeline.
 var errCacheMiss = errors.New("cache miss")
 
+// decodeProxyBufferSize matches the default 32 KB copy buffer of
+// httputil.ReverseProxy.
+const decodeProxyBufferSize = 32 * 1024
+
+// proxyBufferPool implements httputil.BufferPool with a sync.Pool of fixed-size
+// slices. Both decode and conditional-decode share decodeProxyBufferPool.
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+var decodeProxyBufferPool = &proxyBufferPool{
+	pool: sync.Pool{
+		New: func() any {
+			buf := make([]byte, decodeProxyBufferSize)
+			return &buf
+		},
+	},
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *proxyBufferPool) Put(b []byte) {
+	if cap(b) != decodeProxyBufferSize {
+		return
+	}
+	b = b[:decodeProxyBufferSize]
+	p.pool.Put(&b)
+}
+
 // newDecodeProxyRequest builds the decode-phase POST to the gateway: it marshals
 // body, targets gwClient.BaseURL()+reqCtx.OriginalPath, and stamps the JSON
 // content-type, forwarded headers, request id, and decode phase header. step
 // names the caller for error wrapping; extraHeaders carries step-specific
 // headers (the conditional cache probe sets Prefer).
 func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext, gwClient *gateway.Client, body map[string]any, extraHeaders map[string]string) (*http.Request, error) {
-	bodyBytes, err := json.Marshal(body)
+	bodyBytes, err := reqcommon.MarshalRequestBody(body)
 	if err != nil {
 		return nil, fmt.Errorf("%s: marshal: %w", step, err)
 	}
@@ -78,6 +109,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	for k, v := range extraHeaders {
 		proxyReq.Header.Set(k, v)
 	}
+	gwClient.SignRequest(proxyReq, bodyBytes)
 
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
 		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", len(bodyBytes), "headers", httplog.RedactedHeaders(proxyReq.Header))
@@ -113,8 +145,10 @@ type decodeOutcome struct {
 // when non-nil, inspects each upstream response (the conditional cache probe
 // uses it to detect a 412) and runs after the outcome captures the status.
 // Transport errors are logged and answered 502, except errCacheMiss, which is
-// swallowed so the miss falls through. A round trip ended by the client's
-// request context is recorded on the outcome and answered with nothing.
+// swallowed so the miss falls through. An upstream 5xx with no body is also
+// answered 502, but is not logged or recorded as a transport error (see
+// gateway.ErrEmptyServerError). A round trip ended by the client's request
+// context is recorded on the outcome and answered with nothing.
 //
 // A failure after the upstream response has started streaming cannot become a
 // 502: the 200 status and partial body are already on the wire, so the proxy
@@ -127,6 +161,7 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 		Director:      func(_ *http.Request) {}, //nolint:staticcheck // SA1019: Rewrite does not append X-Forwarded-For, which Director does.
 		FlushInterval: -1,
 		Transport:     transport,
+		BufferPool:    decodeProxyBufferPool,
 		// A decode profile's response headers are otherwise copied verbatim to
 		// the client; strip coordinator-internal headers (e.g. the peer-topology
 		// header, meaningful only between the prefill and decode legs) so a
@@ -135,9 +170,11 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 			out.Status = resp.StatusCode
 			pipeline.StripInternalHeaders(resp.Header)
 			if modifyResponse != nil {
-				return modifyResponse(resp)
+				if err := modifyResponse(resp); err != nil {
+					return err
+				}
 			}
-			return nil
+			return gateway.CheckServerErrorBody(resp)
 		},
 		ErrorLog: log.New(&proxyErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, proxyErr error) {
@@ -156,20 +193,27 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 				logger.V(logutil.VERBOSE).Info("decode proxy: client cancelled", "error", proxyErr)
 				return
 			}
-			out.TransportErr = proxyErr
-			logger.Error(proxyErr, "proxy error")
-			switch apiType := reqcommon.DetectAPIType(req.URL.Path); apiType {
-			case reqcommon.APITypeChatCompletions, reqcommon.APITypeCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:
-				msg := reqcommon.InternalErrorMessage(req.Header.Get(reqcommon.RequestIDHeaderKey))
-				if err := reqcommon.WriteAPIError(w, apiType, http.StatusBadGateway, msg); err != nil {
-					logger.Error(err, "failed to write error response")
-				}
-			default:
-				w.WriteHeader(http.StatusBadGateway)
+			if !errors.Is(proxyErr, gateway.ErrEmptyServerError) {
+				out.TransportErr = proxyErr
+				logger.Error(proxyErr, "proxy error")
 			}
+			writeGatewayError(logger, w, reqcommon.DetectAPIType(req.URL.Path), req.Header.Get(reqcommon.RequestIDHeaderKey))
 		},
 	}
 	return proxy, out
+}
+
+// writeGatewayError answers 502 in the error envelope of apiType with the
+// request id, or with no body on a route that has no envelope.
+func writeGatewayError(logger logr.Logger, w http.ResponseWriter, apiType reqcommon.APIType, requestID string) {
+	switch apiType {
+	case reqcommon.APITypeChatCompletions, reqcommon.APITypeCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:
+		if err := reqcommon.WriteAPIError(w, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)); err != nil {
+			logger.Error(err, "failed to write error response")
+		}
+	default:
+		w.WriteHeader(http.StatusBadGateway)
+	}
 }
 
 // serveDecode wraps transport with instrumentedTransport itself, so callers

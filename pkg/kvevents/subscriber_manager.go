@@ -27,9 +27,10 @@ import (
 
 // SubscriberManager manages multiple ZMQ subscribers, one per LLM engine.
 type SubscriberManager struct {
-	pool        *Pool
-	subscribers map[string]*subscriberEntry
-	mu          sync.RWMutex
+	pool         *Pool
+	subscribers  map[string]*subscriberEntry
+	replayTimers replayTimers
+	mu           sync.RWMutex
 }
 
 // subscriberEntry represents a single subscriber and its cancellation.
@@ -47,8 +48,9 @@ type subscriberEntry struct {
 // NewSubscriberManager creates a new subscriber manager.
 func NewSubscriberManager(pool *Pool) *SubscriberManager {
 	return &SubscriberManager{
-		pool:        pool,
-		subscribers: make(map[string]*subscriberEntry),
+		pool:         pool,
+		subscribers:  make(map[string]*subscriberEntry),
+		replayTimers: (replayTimers{}).withDefaults(),
 	}
 }
 
@@ -98,6 +100,7 @@ func (sm *SubscriberManager) EnsureSubscriber(
 	debugLogger.Info("Creating new subscriber", "podIdentifier", podIdentifier, "endpoint", endpoint)
 	subscriber := newZMQSubscriber(
 		sm.pool, podIdentifier, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, topicFilter, remoteSocket)
+	subscriber.replayTimers = sm.replayTimers
 
 	// Create a context and start subscriber
 	subCtx, cancel := context.WithCancel(ctx)

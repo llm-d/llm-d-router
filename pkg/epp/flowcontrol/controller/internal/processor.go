@@ -320,6 +320,12 @@ func (p *Processor) Run(ctx context.Context) {
 // enqueue processes an item received from the enqueueChan.
 // It handles capacity checks, checks for external finalization, and either admits the item to a queue or rejects it.
 func (p *Processor) enqueue(item *FlowItem) {
+	queued := false
+	defer func() {
+		if !queued {
+			item.ReleaseRequestBody()
+		}
+	}()
 
 	req := item.OriginalRequest()
 	key := req.FlowKey()
@@ -419,6 +425,7 @@ func (p *Processor) enqueue(item *FlowItem) {
 		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, finalErr))
 		return
 	}
+	queued = true
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
@@ -768,6 +775,7 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 		// Nothing to finalize on an unknown type; surface the error so the cycle moves to the next band.
 		return false, fmt.Errorf("internal error: item %q for flow %s has unexpected type %T", req.ID(), key, removedItemAcc)
 	}
+	defer removedItem.ReleaseRequestBody()
 	// The request can be finalized asynchronously while it is being removed. Do not create a
 	// reservation for work that will not proceed past flow control.
 	if finalState := removedItem.FinalState(); finalState != nil {
@@ -849,8 +857,11 @@ func (p *Processor) sweepFinalizedItems() {
 		removedItems := managedQ.Cleanup(predicate)
 		if len(removedItems) > 0 {
 			for _, itemAcc := range removedItems {
-				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil && fi.FinalState() != nil {
-					p.recordDrop(fi.FinalState().Outcome)
+				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {
+					fi.ReleaseRequestBody()
+					if fi.FinalState() != nil {
+						p.recordDrop(fi.FinalState().Outcome)
+					}
 				}
 			}
 			logger.V(logutil.TRACE).Info("Swept finalized items and released capacity.",
@@ -913,6 +924,7 @@ func (p *Processor) shutdown() {
 				}
 				// Finalize buffered items.
 				p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, types.ErrFlowControllerNotRunning))
+				item.ReleaseRequestBody()
 			default:
 				break DrainLoop
 			}
@@ -941,6 +953,7 @@ func (p *Processor) evictAll() {
 
 			// The per-request log is emitted by EnqueueAndWait when it unblocks.
 			p.finalizeAndRecordDrop(item, errShutdown)
+			item.ReleaseRequestBody()
 		}
 	}
 	p.processAllQueuesConcurrently("evictAll", processFn)
