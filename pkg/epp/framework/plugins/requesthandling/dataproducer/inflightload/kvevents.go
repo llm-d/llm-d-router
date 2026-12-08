@@ -83,7 +83,9 @@ type pendingPrefill struct {
 // engine already held in full and stored nothing new for. A client-chosen
 // stamp may be shared with other requests, whose blocks must not complete
 // this one, so the event's tokens must match the prompt's tokens that end at
-// its last full block, as far back as both reach. Prompts shorter than the
+// its last full block, as far back as both reach, and must not reach back
+// past the prompt's first token: such an event stores a longer prompt that
+// ends in the same tokens. Prompts shorter than the
 // engine block store no prompt block; a request made only of such prompts
 // never completes from events.
 func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) (matched, complete bool) {
@@ -102,7 +104,7 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) (matched, co
 		if !p.done[i] {
 			end := len(prompt) / blockSize * blockSize
 			n := min(len(tokens), end)
-			p.done[i] = slices.Equal(prompt[end-n:end], tokens[len(tokens)-n:])
+			p.done[i] = (p.ownStamp || len(tokens) <= end) && slices.Equal(prompt[end-n:end], tokens[len(tokens)-n:])
 			matched = matched || p.done[i]
 		}
 		if !p.done[i] {
