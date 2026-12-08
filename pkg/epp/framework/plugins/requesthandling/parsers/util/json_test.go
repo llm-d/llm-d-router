@@ -25,6 +25,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestUnmarshalUsesNumber(t *testing.T) {
@@ -108,18 +110,18 @@ func FuzzJSONMapAcceptance(f *testing.F) {
 	})
 }
 
-// splitObject collects scanObject's top-level members into a raw map so fuzz
+const maxJSONNestingDepth = 10000
+
+// splitObject collects VisitJSONObject's top-level members into a raw map so fuzz
 // and boundary tests can compare the fast-path scanner directly against
 // encoding/json.
 func splitObject(data []byte) (map[string]json.RawMessage, bool) {
-	start := skipSpace(data, 0)
-	if start >= len(data) || data[start] != '{' {
-		return nil, false
-	}
 	fields := make(map[string]json.RawMessage)
-	if !scanObject(data, start, func(key string, raw []byte, _ bool) {
-		fields[key] = json.RawMessage(raw)
-	}) {
+	ok, _ := reqcommon.VisitJSONObject(data, func(key string, raw json.RawMessage, _ bool) error {
+		fields[key] = raw
+		return nil
+	})
+	if !ok {
 		return nil, false
 	}
 	return fields, true
