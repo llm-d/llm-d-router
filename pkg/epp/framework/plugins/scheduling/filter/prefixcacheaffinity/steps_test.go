@@ -29,6 +29,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 )
@@ -276,15 +277,37 @@ func TestFilter_PrefillStepsMissingUncachedTokens(t *testing.T) {
 	assert.Len(t, p.Filter(context.Background(), nil, []fwksched.Endpoint{warm, idle}), 2, "missing signal keeps all endpoints")
 }
 
+// The step estimate always reads UncachedRequestTokens, and only ttftEstimate
+// full reads the deferred queue size. With the gate off it reads neither.
 func TestConsumes_PrefillSteps(t *testing.T) {
-	p := newTestPlugin(stepsConfig())
-	consumed := p.Consumes()
-	_, ok := consumed.Required[p.inFlightLoadDataKey]
-	assert.True(t, ok)
-	_, ok = consumed.Required[p.uncachedRequestDataKey]
-	assert.True(t, ok)
-	_, ok = consumed.Required[p.latencyPredictionInfoDataKey]
-	assert.False(t, ok)
+	tests := []struct {
+		name                        string
+		estimate                    TTFTEstimate
+		maxPenaltyMs                float64
+		wantLoad, wantDeferredQueue bool
+	}{
+		{name: "backlog", estimate: TTFTEstimateBackLog, maxPenaltyMs: 1000, wantLoad: true},
+		{name: "full", estimate: TTFTEstimateFull, maxPenaltyMs: 1000, wantLoad: true, wantDeferredQueue: true},
+		{name: "gate_off", estimate: TTFTEstimateFull, maxPenaltyMs: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := stepsConfig()
+			cfg.TTFTEstimate = tt.estimate
+			cfg.QueueWaitKVCacheThreshold = 0.95
+			cfg.MaxTTFTPenaltyMs = tt.maxPenaltyMs
+			p := newTestPlugin(cfg)
+			consumed := p.Consumes()
+			_, ok := consumed.Required[p.inFlightLoadDataKey]
+			assert.Equal(t, tt.wantLoad, ok, "InFlightLoad")
+			_, ok = consumed.Required[p.uncachedRequestDataKey]
+			assert.Equal(t, tt.wantLoad, ok, "UncachedRequestTokens")
+			_, ok = consumed.Optional[attrmetrics.DeferredQueueSizeDataKey]
+			assert.Equal(t, tt.wantDeferredQueue, ok, "DeferredQueueSize")
+			_, ok = consumed.Required[p.latencyPredictionInfoDataKey]
+			assert.False(t, ok)
+		})
+	}
 }
 
 func TestFactory_PrefillSteps(t *testing.T) {

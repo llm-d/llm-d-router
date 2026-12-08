@@ -270,10 +270,14 @@ func (c *Config) usesPrefillSteps() bool {
 	return c.TTFTSource == TTFTSourcePrefillSteps
 }
 
-// usesFullEstimate reports whether the estimate counts the request's own
-// uncached tokens. The step estimate always does.
 func (c *Config) usesFullEstimate() bool {
-	return c.TTFTEstimate == TTFTEstimateFull || c.usesPrefillSteps()
+	return c.TTFTEstimate == TTFTEstimateFull
+}
+
+// needsUncachedTokens reports whether the estimate counts the request's own
+// uncached tokens. The step estimate always does.
+func (c *Config) needsUncachedTokens() bool {
+	return c.usesFullEstimate() || c.usesPrefillSteps()
 }
 
 func (p *Plugin) TypedName() fwkplugin.TypedName {
@@ -399,11 +403,11 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 			required[p.latencyPredictionInfoDataKey] = attrlatency.LatencyPredictionInfo{}
 		} else {
 			required[p.inFlightLoadDataKey] = attrconcurrency.InFlightLoad{}
-			if p.config.usesFullEstimate() {
+			if p.config.needsUncachedTokens() {
 				required[p.uncachedRequestDataKey] = attrconcurrency.UncachedRequestTokens{}
-				if p.config.QueueWaitKVCacheThreshold > 0 {
-					optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
-				}
+			}
+			if p.config.usesFullEstimate() && p.config.QueueWaitKVCacheThreshold > 0 {
+				optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
 			}
 		}
 	}
@@ -518,7 +522,7 @@ func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	if !p.config.usesFullEstimate() {
+	if !p.config.needsUncachedTokens() {
 		return float64(load.Tokens) / p.config.PeakPrefillThroughput * 1000, true
 	}
 	uncachedTokens, ok := p.uncachedRequestTokens(ep)
@@ -526,7 +530,7 @@ func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 		return 0, false
 	}
 	var queued int64
-	if p.config.TTFTEstimate == TTFTEstimateFull {
+	if p.config.usesFullEstimate() {
 		queued = p.queuedRequests(ep, load)
 	}
 	if p.config.usesPrefillSteps() {
