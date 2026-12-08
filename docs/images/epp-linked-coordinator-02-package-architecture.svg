@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="650" viewBox="0 0 1120 650" role="img" aria-label="Package dependency refactor before and after extracting pkg/epp/engine">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .panel-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; }
+      .pkg-title { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 11.5px; font-weight: 700; fill: #0f172a; }
+      .pkg-sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 10.5px; fill: #475569; }
+      .edge-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 600; }
+      .legend { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11px; fill: #334155; }
+    </style>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e11d48"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="650" rx="12" fill="#ffffff"/>
+  <text x="28" y="36" class="title">Package Dependency Graph: Breaking Envoy Coupling Out of EPP Core</text>
+
+  <!-- Legend -->
+  <rect x="28" y="50" width="14" height="14" rx="3" fill="#fff1f2" stroke="#e11d48" stroke-width="1.3"/>
+  <text x="48" y="61" class="legend">Imports envoyproxy / ext_proc</text>
+  <rect x="234" y="50" width="14" height="14" rx="3" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.3"/>
+  <text x="254" y="61" class="legend">Transport-agnostic EPP core (no Envoy)</text>
+  <rect x="492" y="50" width="14" height="14" rx="3" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+  <text x="512" y="61" class="legend">Coordinator / Proxy adapter</text>
+  <rect x="690" y="50" width="14" height="14" rx="3" fill="#ecfdf5" stroke="#059669" stroke-width="1.3"/>
+  <text x="710" y="61" class="legend">Framework interfaces</text>
+
+  <!-- ==================== LEFT PANEL: CURRENT ==================== -->
+  <rect x="24" y="78" width="446" height="546" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="40" y="92" width="230" height="24" rx="12" fill="#ffe4e6" stroke="#e11d48" stroke-width="1"/>
+  <text x="54" y="108" class="panel-title" fill="#9f1239">Current (Inverted Coupling)</text>
+
+  <!-- cmd/epp/runner -->
+  <rect x="122" y="136" width="250" height="54" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="247" y="158" text-anchor="middle" class="pkg-title">cmd/epp/runner</text>
+  <text x="247" y="176" text-anchor="middle" class="pkg-sub">Owns all wiring, pflag, ExtProcServerRunner</text>
+
+  <!-- pkg/epp/config -->
+  <rect x="44" y="232" width="182" height="54" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="135" y="254" text-anchor="middle" class="pkg-title">pkg/epp/config</text>
+  <text x="135" y="272" text-anchor="middle" class="pkg-sub">Imports ParserRegistry</text>
+
+  <!-- pkg/epp/requestcontrol -->
+  <rect x="268" y="232" width="182" height="54" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="359" y="254" text-anchor="middle" class="pkg-title">pkg/epp/requestcontrol</text>
+  <text x="359" y="272" text-anchor="middle" class="pkg-sub">Imports RequestContext</text>
+
+  <!-- pkg/epp/handlers (tangled) -->
+  <rect x="74" y="340" width="346" height="72" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="2"/>
+  <text x="247" y="362" text-anchor="middle" class="pkg-title" fill="#9f1239">pkg/epp/handlers (Tangled)</text>
+  <text x="247" y="380" text-anchor="middle" class="pkg-sub">RequestContext + ParserRegistry + lifecycle</text>
+  <text x="247" y="396" text-anchor="middle" class="pkg-sub">+ StreamingServer ext_proc gRPC loop</text>
+
+  <!-- pkg/common/error -->
+  <rect x="44" y="454" width="182" height="56" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="135" y="476" text-anchor="middle" class="pkg-title">pkg/common/error</text>
+  <text x="135" y="494" text-anchor="middle" class="pkg-sub">Error + BuildErrResponse</text>
+
+  <!-- envoyproxy -->
+  <rect x="268" y="454" width="182" height="56" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="359" y="476" text-anchor="middle" class="pkg-title" fill="#92400e">envoyproxy/ext_proc</text>
+  <text x="359" y="494" text-anchor="middle" class="pkg-sub">go-control-plane + gRPC</text>
+
+  <!-- Bottom note left -->
+  <rect x="44" y="534" width="406" height="72" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="60" y="556" class="pkg-title" fill="#9f1239">Why linking fails:</text>
+  <text x="60" y="574" class="pkg-sub">- Core packages depend downward on pkg/epp/handlers (Envoy).</text>
+  <text x="60" y="590" class="pkg-sub">- Assembly lives under cmd/epp/runner and parses pflag globals.</text>
+
+  <!-- Arrows (Left panel) -->
+  <line x1="186" y1="190" x2="145" y2="230" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <line x1="308" y1="190" x2="349" y2="230" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <line x1="135" y1="286" x2="176" y2="338" stroke="#e11d48" stroke-width="1.7" marker-end="url(#arr-red)"/>
+  <text x="116" y="318" class="edge-label" fill="#e11d48">inverted</text>
+  <line x1="359" y1="286" x2="318" y2="338" stroke="#e11d48" stroke-width="1.7" marker-end="url(#arr-red)"/>
+  <text x="348" y="318" class="edge-label" fill="#e11d48">inverted</text>
+  <line x1="190" y1="412" x2="145" y2="452" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <line x1="304" y1="412" x2="349" y2="452" stroke="#e11d48" stroke-width="1.7" marker-end="url(#arr-red)"/>
+  <line x1="226" y1="482" x2="266" y2="482" stroke="#e11d48" stroke-width="1.7" marker-end="url(#arr-red)"/>
+
+  <!-- ==================== RIGHT PANEL: REFACTORED ==================== -->
+  <rect x="494" y="78" width="602" height="546" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="510" y="92" width="286" height="24" rx="12" fill="#ede9fe" stroke="#7c3aed" stroke-width="1"/>
+  <text x="524" y="108" class="panel-title" fill="#5b21b6">Refactored: Clean Layered DAG</text>
+
+  <!-- Tier 1: Thin Adapters & Binaries -->
+  <rect x="514" y="134" width="268" height="68" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="648" y="155" text-anchor="middle" class="pkg-title">cmd/epp + pkg/epp/handlers</text>
+  <text x="648" y="173" text-anchor="middle" class="pkg-sub">Thin gRPC ext_proc adapter only</text>
+  <text x="648" y="189" text-anchor="middle" class="pkg-sub">(imports pkg/common/envoy + ext_proc)</text>
+
+  <rect x="806" y="134" width="270" height="68" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="941" y="155" text-anchor="middle" class="pkg-title" fill="#1e40af">cmd/router + pkg/epp/proxy</text>
+  <text x="941" y="173" text-anchor="middle" class="pkg-sub">Coordinator + in-process RoundTripper</text>
+  <text x="941" y="189" text-anchor="middle" class="pkg-sub">(direct pod HTTP/1.1, h2c gRPC, TLS)</text>
+
+  <!-- Tier 2: Transport-Agnostic Engine -->
+  <rect x="514" y="246" width="562" height="72" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="795" y="268" text-anchor="middle" class="pkg-title" fill="#5b21b6">pkg/epp/engine  (Zero Envoy / gRPC Imports)</text>
+  <text x="795" y="287" text-anchor="middle" class="pkg-sub">Engine: New, Start, Ready, Shutdown   |   Session: Request, Response, Close</text>
+  <text x="795" y="305" text-anchor="middle" class="pkg-sub">Owns assembly, lifecycle metrics, SSE/gRPC framing, usage merge, model rewrite, Responder, EvictCh</text>
+
+  <!-- Tier 3: Core Packages -->
+  <rect x="514" y="360" width="176" height="62" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4"/>
+  <text x="602" y="381" text-anchor="middle" class="pkg-title">pkg/epp/requestcontrol</text>
+  <text x="602" y="399" text-anchor="middle" class="pkg-sub">Director, RequestContext,</text>
+  <text x="602" y="413" text-anchor="middle" class="pkg-sub">ParserRegistry, Admission</text>
+
+  <rect x="706" y="360" width="176" height="62" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4"/>
+  <text x="794" y="381" text-anchor="middle" class="pkg-title">pkg/epp/config</text>
+  <text x="794" y="399" text-anchor="middle" class="pkg-sub">Config + loader</text>
+  <text x="794" y="413" text-anchor="middle" class="pkg-sub">(imports ParserRegistry)</text>
+
+  <rect x="898" y="360" width="178" height="62" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4"/>
+  <text x="987" y="381" text-anchor="middle" class="pkg-title">scheduling / flowcontrol</text>
+  <text x="987" y="399" text-anchor="middle" class="pkg-sub">datalayer / datastore</text>
+  <text x="987" y="413" text-anchor="middle" class="pkg-sub">eviction / metrics</text>
+
+  <!-- Tier 4: Common + Framework -->
+  <rect x="514" y="464" width="218" height="58" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4"/>
+  <text x="623" y="486" text-anchor="middle" class="pkg-title">pkg/common/error</text>
+  <text x="623" y="504" text-anchor="middle" class="pkg-sub">Error + FormatError (neutral HTTP)</text>
+
+  <rect x="752" y="464" width="324" height="58" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="914" y="486" text-anchor="middle" class="pkg-title" fill="#065f46">pkg/epp/framework/interface/**</text>
+  <text x="914" y="504" text-anchor="middle" class="pkg-sub">No change in Phases 1 to 3. Plugins work unchanged.</text>
+
+  <!-- Bottom note right -->
+  <rect x="514" y="544" width="562" height="62" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="530" y="566" class="pkg-title" fill="#5b21b6">Key structural invariants:</text>
+  <text x="530" y="584" class="pkg-sub">- Envoy types live only in pkg/common/envoy, pkg/epp/handlers, and the ext_proc server setup.</text>
+  <text x="530" y="599" class="pkg-sub">- cmd/router never imports envoyproxy. cmd/coordinator keeps its dependency set.</text>
+
+  <!-- Arrows (Right panel) -->
+  <line x1="648" y1="202" x2="648" y2="244" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-purple)"/>
+  <line x1="941" y1="202" x2="941" y2="244" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+  <line x1="602" y1="318" x2="602" y2="358" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+  <line x1="794" y1="318" x2="794" y2="358" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+  <line x1="987" y1="318" x2="987" y2="358" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+  <line x1="706" y1="391" x2="692" y2="391" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <line x1="602" y1="422" x2="602" y2="462" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <line x1="794" y1="422" x2="860" y2="462" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <line x1="987" y1="422" x2="960" y2="462" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+</svg>

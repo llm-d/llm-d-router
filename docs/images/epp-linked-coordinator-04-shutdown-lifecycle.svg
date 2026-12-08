@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="482" viewBox="0 0 1120 482" role="img" aria-label="Startup and graceful shutdown ordering for the linked Coordinator and EPP process">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .sec-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; }
+      .step-num { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 700; fill: #ffffff; }
+      .box-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 700; fill: #0f172a; }
+      .box-sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 10.5px; fill: #475569; }
+      .code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 10px; fill: #334155; }
+      .bar-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 600; fill: #0f172a; }
+    </style>
+    <marker id="t-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="t-rose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e11d48"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="482" rx="12" fill="#ffffff"/>
+  <text x="28" y="34" class="title">cmd/router Lifecycle: Startup Readiness and Graceful Shutdown Order</text>
+
+  <!-- ==================== TOP: STARTUP SEQUENCE ==================== -->
+  <rect x="24" y="54" width="1072" height="162" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="40" y="68" width="246" height="24" rx="12" fill="#dbeafe" stroke="#2563eb" stroke-width="1"/>
+  <text x="54" y="84" class="sec-title" fill="#1e40af">Startup and Readiness Gating</text>
+
+  <!-- Step 1 -->
+  <rect x="40" y="106" width="184" height="92" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+  <circle cx="58" cy="124" r="10" fill="#2563eb"/>
+  <text x="58" y="128" text-anchor="middle" class="step-num">1</text>
+  <text x="76" y="128" class="box-title">Init Shared Infra</text>
+  <text x="50" y="148" class="box-sub">Load Coordinator + EPP</text>
+  <text x="50" y="163" class="box-sub">settings. Init zap + OTel.</text>
+  <text x="50" y="178" class="code">ctrlmetrics.Registry</text>
+
+  <!-- Step 2 -->
+  <rect x="252" y="106" width="194" height="92" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <circle cx="270" cy="124" r="10" fill="#7c3aed"/>
+  <text x="270" y="128" text-anchor="middle" class="step-num">2</text>
+  <text x="288" y="128" class="box-title" fill="#5b21b6">Start EPP Engine</text>
+  <text x="262" y="148" class="box-sub">Start K8s controllers or</text>
+  <text x="262" y="163" class="box-sub">file discovery + datalayer</text>
+  <text x="262" y="178" class="code">servingCtx (outlives SIGTERM)</text>
+
+  <!-- Step 3 -->
+  <rect x="474" y="106" width="194" height="92" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
+  <circle cx="492" cy="124" r="10" fill="#4f46e5"/>
+  <text x="492" y="128" text-anchor="middle" class="step-num">3</text>
+  <text x="510" y="128" class="box-title" fill="#3730a3">Wire Proxy + Server</text>
+  <text x="484" y="148" class="box-sub">Inject proxy.RoundTripper</text>
+  <text x="484" y="163" class="box-sub">and engine.Ready check</text>
+  <text x="484" y="178" class="code">gateway.Client + Server</text>
+
+  <!-- Step 4 -->
+  <rect x="696" y="106" width="184" height="92" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <circle cx="714" cy="124" r="10" fill="#059669"/>
+  <text x="714" y="128" text-anchor="middle" class="step-num">4</text>
+  <text x="732" y="128" class="box-title" fill="#065f46">Serve + Gate /readyz</text>
+  <text x="706" y="148" class="box-sub">Bind listener + /metrics.</text>
+  <text x="706" y="163" class="box-sub">/readyz returns 503 until</text>
+  <text x="706" y="178" class="code">engine.Ready() == nil</text>
+
+  <!-- Step 5 -->
+  <rect x="908" y="106" width="172" height="92" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="2"/>
+  <circle cx="926" cy="124" r="10" fill="#059669"/>
+  <text x="926" y="128" text-anchor="middle" class="step-num">5</text>
+  <text x="944" y="128" class="box-title" fill="#065f46">Serving (Ready)</text>
+  <text x="918" y="148" class="box-sub">Pool synced, initial</text>
+  <text x="918" y="163" class="box-sub">endpoints loaded.</text>
+  <text x="918" y="178" class="code">/readyz -&gt; 200 OK</text>
+
+  <!-- Startup arrows -->
+  <line x1="224" y1="152" x2="250" y2="152" stroke="#2563eb" stroke-width="1.8" marker-end="url(#t-blue)"/>
+  <line x1="446" y1="152" x2="472" y2="152" stroke="#2563eb" stroke-width="1.8" marker-end="url(#t-blue)"/>
+  <line x1="668" y1="152" x2="694" y2="152" stroke="#2563eb" stroke-width="1.8" marker-end="url(#t-blue)"/>
+  <line x1="880" y1="152" x2="906" y2="152" stroke="#2563eb" stroke-width="1.8" marker-end="url(#t-blue)"/>
+
+  <!-- ==================== BOTTOM: GRACEFUL SHUTDOWN TIMELINE ==================== -->
+  <rect x="24" y="234" width="1072" height="226" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="40" y="248" width="330" height="24" rx="12" fill="#ffe4e6" stroke="#e11d48" stroke-width="1"/>
+  <text x="54" y="264" class="sec-title" fill="#9f1239">Graceful Shutdown on SIGTERM (Drain Order)</text>
+  <text x="386" y="264" class="box-sub">EPP serving dependencies stay alive until the last in-flight request completes.</text>
+
+  <!-- Timeline axis -->
+  <line x1="220" y1="300" x2="1068" y2="300" stroke="#94a3b8" stroke-width="1.5"/>
+  <line x1="240" y1="294" x2="240" y2="444" stroke="#e11d48" stroke-width="1.8" stroke-dasharray="4,3"/>
+  <text x="240" y="290" text-anchor="middle" class="code" fill="#e11d48" font-weight="700">SIGTERM</text>
+
+  <line x1="510" y1="294" x2="510" y2="444" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <text x="510" y="290" text-anchor="middle" class="code">DrainTimeout elapsed</text>
+
+  <line x1="780" y1="294" x2="780" y2="444" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <text x="780" y="290" text-anchor="middle" class="code">HTTP Shutdown done</text>
+
+  <line x1="1040" y1="294" x2="1040" y2="444" stroke="#475569" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <text x="1040" y="290" text-anchor="middle" class="code" font-weight="700">Exit 0</text>
+
+  <!-- Row 1: /readyz -->
+  <text x="42" y="324" class="bar-label">/readyz probe</text>
+  <rect x="240" y="310" width="800" height="22" rx="4" fill="#ffe4e6" stroke="#f43f5e" stroke-width="1"/>
+  <text x="252" y="325" class="code" fill="#9f1239">503 Not Ready (StartDrain: Connection: close / HTTP2 GOAWAY)</text>
+
+  <!-- Row 2: K8s Controller Manager -->
+  <text x="42" y="354" class="bar-label">K8s Controllers</text>
+  <rect x="240" y="340" width="540" height="22" rx="4" fill="#fef3c7" stroke="#f59e0b" stroke-width="1"/>
+  <text x="252" y="355" class="code" fill="#92400e">Active: watches keep the endpoint list current during drain</text>
+  <rect x="780" y="340" width="130" height="22" rx="4" fill="#fffbeb" stroke="#f59e0b" stroke-width="1"/>
+  <text x="790" y="355" class="code" fill="#92400e">Stop watches</text>
+
+  <!-- Row 3: Coordinator HTTP/gRPC Server -->
+  <text x="42" y="384" class="bar-label">Coordinator HTTP</text>
+  <rect x="240" y="370" width="270" height="22" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1"/>
+  <text x="250" y="385" class="code" fill="#1e40af">Accept pre-DNS-refresh requests</text>
+  <rect x="510" y="370" width="270" height="22" rx="4" fill="#eff6ff" stroke="#3b82f6" stroke-width="1"/>
+  <text x="520" y="385" class="code" fill="#1e40af">srv.Shutdown(ShutdownTimeout)</text>
+
+  <!-- Row 4: EPP servingCtx (datalayer, flowcontrol, plugins) -->
+  <text x="42" y="414" class="bar-label">EPP servingCtx</text>
+  <rect x="240" y="400" width="540" height="22" rx="4" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="252" y="415" class="code" fill="#5b21b6">Active: datalayer pollers, flow control, and plugins serve in-flight requests</text>
+  <rect x="780" y="400" width="130" height="22" rx="4" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1"/>
+  <text x="790" y="415" class="code" fill="#5b21b6">cancelServing()</text>
+
+  <!-- Row 5: Metrics + OTel flush -->
+  <text x="42" y="444" class="bar-label">Metrics + OTel</text>
+  <rect x="240" y="430" width="670" height="20" rx="4" fill="#ecfdf5" stroke="#059669" stroke-width="1"/>
+  <text x="252" y="444" class="code" fill="#065f46">/metrics stays scrapeable during drain</text>
+  <rect x="910" y="430" width="130" height="20" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1"/>
+  <text x="920" y="444" class="code">Flush OTel + stop</text>
+</svg>

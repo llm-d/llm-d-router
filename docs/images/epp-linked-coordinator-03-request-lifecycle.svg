@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="898" viewBox="0 0 1140 898" role="img" aria-label="End-to-end request sequence through cmd/router with proxy.RoundTripper, engine.Session, and Worker Pods">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .actor-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 700; }
+      .actor-sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 10px; fill: #475569; }
+      .msg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 600; fill: #0f172a; }
+      .msg-sub { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 10px; fill: #334155; }
+      .phase-tag { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 700; }
+      .note { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 10.5px; fill: #334155; }
+    </style>
+    <marker id="s-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="s-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="s-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="s-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="s-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e11d48"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1140" height="898" rx="12" fill="#ffffff"/>
+  <text x="28" y="34" class="title">Request Lifecycle in cmd/router (In-Process RoundTripper, Admission for Each Worker Call)</text>
+
+  <!-- Process boundary highlight behind actors 2, 3, 4 -->
+  <rect x="206" y="48" width="698" height="830" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="555" y="64" text-anchor="middle" class="actor-sub" fill="#1e40af" font-weight="700">cmd/router Process (Single EPP Engine, In-Memory Calls, Zero ext_proc IPC)</text>
+
+  <!-- Actors (centers: 100, 315, 555, 795, 1025) -->
+  <rect x="34" y="76" width="132" height="48" rx="8" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+  <text x="100" y="97" text-anchor="middle" class="actor-title" fill="#0f172a">Client</text>
+  <text x="100" y="113" text-anchor="middle" class="actor-sub">HTTP / gRPC</text>
+
+  <rect x="224" y="76" width="182" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="315" y="97" text-anchor="middle" class="actor-title" fill="#1e40af">Coordinator Pipeline</text>
+  <text x="315" y="113" text-anchor="middle" class="actor-sub">Server + Steps</text>
+
+  <rect x="464" y="76" width="182" height="48" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
+  <text x="555" y="97" text-anchor="middle" class="actor-title" fill="#3730a3">proxy.RoundTripper</text>
+  <text x="555" y="113" text-anchor="middle" class="actor-sub">Dialer + eppResponseBody</text>
+
+  <rect x="704" y="76" width="182" height="48" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="795" y="97" text-anchor="middle" class="actor-title" fill="#5b21b6">epp/engine</text>
+  <text x="795" y="113" text-anchor="middle" class="actor-sub">Session + Flow Control</text>
+
+  <rect x="938" y="76" width="174" height="48" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="1025" y="97" text-anchor="middle" class="actor-title" fill="#065f46">Worker Pods</text>
+  <text x="1025" y="113" text-anchor="middle" class="actor-sub">Encode / Prefill / Decode</text>
+
+  <!-- Lifelines -->
+  <line x1="100" y1="124" x2="100" y2="868" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="4,4"/>
+  <line x1="315" y1="124" x2="315" y2="868" stroke="#93c5fd" stroke-width="1.5" stroke-dasharray="4,4"/>
+  <line x1="555" y1="124" x2="555" y2="868" stroke="#a5b4fc" stroke-width="1.5" stroke-dasharray="4,4"/>
+  <line x1="795" y1="124" x2="795" y2="868" stroke="#c4b5fd" stroke-width="1.5" stroke-dasharray="4,4"/>
+  <line x1="1025" y1="124" x2="1025" y2="868" stroke="#6ee7b7" stroke-width="1.5" stroke-dasharray="4,4"/>
+
+  <!-- Step 0: Client ingress -->
+  <line x1="100" y1="152" x2="311" y2="152" stroke="#475569" stroke-width="1.8" marker-end="url(#s-slate)"/>
+  <text x="206" y="145" text-anchor="middle" class="msg">POST /v1/chat/completions (or gRPC)</text>
+
+  <!-- ==================== CALL 1: LOCAL REPLY FAST PATH ==================== -->
+  <rect x="218" y="168" width="674" height="126" rx="8" fill="#fffbeb" fill-opacity="0.7" stroke="#f59e0b" stroke-width="1.2"/>
+  <rect x="226" y="174" width="430" height="20" rx="5" fill="#fef3c7"/>
+  <text x="234" y="188" class="phase-tag" fill="#92400e">Call 1: Conditional-Decode Miss (or GET /v1/models LocalReply)</text>
+
+  <line x1="315" y1="214" x2="551" y2="214" stroke="#2563eb" stroke-width="1.6" marker-end="url(#s-blue)"/>
+  <text x="435" y="208" text-anchor="middle" class="msg-sub">RoundTrip(profile=decode, Prefer: if-available)</text>
+
+  <line x1="555" y1="238" x2="791" y2="238" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#s-purple)"/>
+  <text x="675" y="232" text-anchor="middle" class="msg-sub">Session: admit + schedule decode</text>
+
+  <line x1="795" y1="262" x2="559" y2="262" stroke="#7c3aed" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-purple)"/>
+  <text x="675" y="256" text-anchor="middle" class="msg-sub">LocalReply{412, headers: [disagg-revision]}</text>
+
+  <line x1="555" y1="284" x2="319" y2="284" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-blue)"/>
+  <text x="435" y="278" text-anchor="middle" class="msg-sub">synthetic *http.Response (412, zero network I/O)</text>
+
+  <!-- ==================== CALLS 2..n: ENCODE + PREFILL ==================== -->
+  <rect x="218" y="308" width="896" height="172" rx="8" fill="#f0fdf4" fill-opacity="0.65" stroke="#10b981" stroke-width="1.2"/>
+  <rect x="226" y="314" width="446" height="20" rx="5" fill="#d1fae5"/>
+  <text x="234" y="328" class="phase-tag" fill="#065f46">Calls 2..n: Encode Fan-Out (if multimodal) and Prefill Call</text>
+
+  <line x1="315" y1="354" x2="551" y2="354" stroke="#2563eb" stroke-width="1.6" marker-end="url(#s-blue)"/>
+  <text x="435" y="348" text-anchor="middle" class="msg-sub">PostSegments / StreamGRPC (prefill)</text>
+
+  <line x1="555" y1="376" x2="791" y2="376" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#s-purple)"/>
+  <text x="675" y="370" text-anchor="middle" class="msg-sub">OnRequestBody: admit -&gt; Targets[0]</text>
+
+  <line x1="555" y1="400" x2="1021" y2="400" stroke="#059669" stroke-width="1.8" marker-end="url(#s-green)"/>
+  <text x="790" y="394" text-anchor="middle" class="msg-sub">Direct HTTP/1.1 or h2c gRPC to target pod (dial error -&gt; 502, no retry)</text>
+
+  <line x1="1025" y1="424" x2="559" y2="424" stroke="#059669" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-green)"/>
+  <text x="790" y="418" text-anchor="middle" class="msg-sub">200 OK + kv_transfer_params / ec_transfer_params</text>
+
+  <line x1="555" y1="446" x2="791" y2="446" stroke="#7c3aed" stroke-width="1.4" marker-end="url(#s-purple)"/>
+  <text x="675" y="440" text-anchor="middle" class="msg-sub">OnResponseHeaders + Body + Close()</text>
+
+  <line x1="555" y1="470" x2="319" y2="470" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-blue)"/>
+  <text x="435" y="464" text-anchor="middle" class="msg-sub">resp + stamped headers (peer-topology, prefiller)</text>
+
+  <!-- ==================== LAST CALL: STREAMING DECODE ==================== -->
+  <rect x="218" y="494" width="896" height="240" rx="8" fill="#eff6ff" fill-opacity="0.65" stroke="#3b82f6" stroke-width="1.2"/>
+  <rect x="226" y="500" width="446" height="20" rx="5" fill="#dbeafe"/>
+  <text x="234" y="514" class="phase-tag" fill="#1e40af">Last Call: Streaming Decode + Chunk Observation</text>
+
+  <line x1="315" y1="540" x2="551" y2="540" stroke="#2563eb" stroke-width="1.6" marker-end="url(#s-blue)"/>
+  <text x="435" y="534" text-anchor="middle" class="msg-sub">ReverseProxy / StreamGRPC (profile=decode)</text>
+
+  <line x1="555" y1="562" x2="791" y2="562" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#s-purple)"/>
+  <text x="675" y="556" text-anchor="middle" class="msg-sub">OnRequestBody: admit -&gt; Targets[0], EvictCh</text>
+
+  <line x1="555" y1="586" x2="1021" y2="586" stroke="#059669" stroke-width="1.8" marker-end="url(#s-green)"/>
+  <text x="790" y="580" text-anchor="middle" class="msg-sub">Direct HTTP/1.1 or h2c gRPC to decode pod (ctx bound to EvictCh)</text>
+
+  <line x1="1025" y1="610" x2="559" y2="610" stroke="#059669" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-green)"/>
+  <text x="790" y="604" text-anchor="middle" class="msg-sub">200 OK (text/event-stream or application/grpc) + headers</text>
+
+  <line x1="555" y1="632" x2="791" y2="632" stroke="#7c3aed" stroke-width="1.4" marker-end="url(#s-purple)"/>
+  <text x="675" y="626" text-anchor="middle" class="msg-sub">OnResponseHeaders(status, hdrs, served)</text>
+
+  <!-- Streaming loop bar -->
+  <rect x="232" y="642" width="868" height="44" rx="6" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="244" y="659" class="phase-tag" fill="#1e40af">Per SSE / gRPC chunk:</text>
+  <text x="394" y="659" class="note">eppResponseBody.Read() calls OnResponseBodyChunk(chunk, false) for metrics, usage, and optional model rewrite.</text>
+  <text x="244" y="676" class="note">No gRPC framing or extra copy when TargetModel == IncomingModel. Coordinator flushes chunks straight to Client.</text>
+
+  <line x1="555" y1="706" x2="791" y2="706" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#s-purple)"/>
+  <text x="675" y="700" text-anchor="middle" class="msg-sub">EOF: OnResponseTrailers(Trailer) + EOS + Close()</text>
+
+  <line x1="315" y1="724" x2="104" y2="724" stroke="#475569" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#s-slate)"/>
+  <text x="206" y="717" text-anchor="middle" class="msg">Streamed tokens + final usage</text>
+
+  <!-- ==================== FAILURE PATH: EVICTION / DISCONNECT ==================== -->
+  <rect x="218" y="750" width="896" height="106" rx="8" fill="#fff1f2" fill-opacity="0.75" stroke="#f43f5e" stroke-width="1.2"/>
+  <rect x="226" y="756" width="332" height="20" rx="5" fill="#ffe4e6"/>
+  <text x="234" y="770" class="phase-tag" fill="#9f1239">Failure Path: Flow-Control Eviction or Client Disconnect</text>
+
+  <line x1="795" y1="796" x2="559" y2="796" stroke="#e11d48" stroke-width="1.8" marker-end="url(#s-red)"/>
+  <text x="675" y="790" text-anchor="middle" class="msg-sub" fill="#9f1239">close(decision.EvictCh)</text>
+
+  <line x1="555" y1="818" x2="1021" y2="818" stroke="#e11d48" stroke-width="1.8" marker-end="url(#s-red)"/>
+  <text x="790" y="812" text-anchor="middle" class="msg-sub" fill="#9f1239">cancelUpstream() -&gt; reset HTTP/2 stream or close TCP socket to worker pod</text>
+
+  <line x1="555" y1="842" x2="319" y2="842" stroke="#e11d48" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-red)"/>
+  <text x="435" y="836" text-anchor="middle" class="msg-sub" fill="#9f1239">Pre-header: synthetic 429 | Mid-stream: abort + Close()</text>
+</svg>
