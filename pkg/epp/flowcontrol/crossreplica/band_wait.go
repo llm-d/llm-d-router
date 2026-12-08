@@ -34,28 +34,35 @@ const (
 )
 
 // waitTotals are the queue time and count of the requests that left the queue since this process
-// started, dispatched or expired, and when the last one was dispatched.
+// started, dispatched or expired, how many of them were dispatched, and when the last one was.
 type waitTotals struct {
-	sum   float64
-	count uint64
-	last  time.Time
+	sum        float64
+	count      uint64
+	dispatched uint64
+	last       time.Time
 }
 
 // waitSample is a band's totals at one publish cycle.
 type waitSample struct {
 	at time.Time
 	waitTotals
+	// busy totals the time the band held requests, busyDispatched its dispatches meanwhile.
+	busy           time.Duration
+	busyDispatched uint64
 }
 
 // bandState is one priority band of a snapshot: the requests held now, the queue time and count of
-// the requests that left the queue in the last types.RecentWaitWindow, and when one was last
-// dispatched (Unix seconds, 0 when never). Fields are exported for gob.
+// the requests that left the queue in the last types.RecentWaitWindow, when one was last
+// dispatched (Unix seconds, 0 when never), and the requests per second it dispatched while holding
+// requests in that window (0 when it held for less than types.PredictedWaitMinBusy or dispatched
+// none). Fields are exported for gob.
 type bandState struct {
 	Priority     int
 	Requests     uint64
 	WaitSum      float64
 	WaitCount    uint64
 	LastDispatch float64
+	DrainRate    float64
 }
 
 // bandSnapshot is every priority band of a replica, sorted by priority so it encodes the same way
@@ -72,6 +79,10 @@ func (s *bandSnapshot) Clone() fwkdl.Cloneable {
 type waitWindows struct {
 	mu     sync.Mutex
 	totals func() map[int]waitTotals
+	// held returns the requests a band holds now; nil reads as none.
+	held func(priority int) uint64
+	// holding is the bands that held requests at the last refresh: the time since then is busy.
+	holding map[int]bool
 	// history is kept for bands that went away too, so a band that comes back diffs against its
 	// last totals instead of counting them as recent.
 	history map[int][]waitSample
@@ -87,6 +98,7 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 		w.history = map[int][]waitSample{}
 	}
 	values := make(map[int]bandState, len(priorities))
+	holding := make(map[int]bool, len(priorities))
 	for _, priority := range priorities {
 		cur := waitSample{at: now, waitTotals: totals[priority]}
 		samples := w.history[priority]
@@ -94,6 +106,14 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 			// A band seen for the first time: all that left its queue is recent.
 			samples = []waitSample{{at: now}}
 		}
+		prev := samples[len(samples)-1]
+		cur.busy, cur.busyDispatched = prev.busy, prev.busyDispatched
+		// A band holding requests is saturated: its dispatches are the drain rate.
+		if w.holding[priority] && cur.dispatched >= prev.dispatched {
+			cur.busy += now.Sub(prev.at)
+			cur.busyDispatched += cur.dispatched - prev.dispatched
+		}
+		holding[priority] = w.held != nil && w.held(priority) > 0
 		value := bandState{Priority: priority, LastDispatch: w.values[priority].LastDispatch}
 		// Only a dispatch moves last: an expiry or a cancellation is not progress.
 		if n := len(samples); cur.last.After(samples[n-1].last) {
@@ -107,10 +127,14 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 		for len(samples) > 2 && !samples[1].at.After(now.Add(-types.RecentWaitWindow)) {
 			samples = samples[1:]
 		}
-		value.WaitSum, value.WaitCount = cur.sum-samples[0].sum, cur.count-samples[0].count
+		base := samples[0]
+		value.WaitSum, value.WaitCount = cur.sum-base.sum, cur.count-base.count
+		if busy, n := cur.busy-base.busy, cur.busyDispatched-base.busyDispatched; n > 0 && busy >= types.PredictedWaitMinBusy {
+			value.DrainRate = float64(n) / busy.Seconds()
+		}
 		w.history[priority], values[priority] = samples, value
 	}
-	w.values = values
+	w.values, w.holding = values, holding
 }
 
 // snapshot is this replica's bands with the requests each holds now and the windows of the last refresh.
@@ -132,7 +156,12 @@ func (w *waitWindows) snapshot(registry bandOccupancy) *bandSnapshot {
 // requests it holds and the wait of the requests that left its queues in the last types.RecentWaitWindow.
 func newPriorityBandSnapshotSource(registry bandOccupancy, scope string, totals func() map[int]waitTotals,
 	now func() time.Time) *crossReplicaSource {
-	windows := &waitWindows{totals: totals}
+	windows := &waitWindows{totals: totals, held: func(priority int) uint64 {
+		if c, err := registry.CapacitySnapshot(priority); err == nil {
+			return c.Band.Len
+		}
+		return 0
+	}}
 	return &crossReplicaSource{
 		spec: fwkdl.CrossReplicaSpec{
 			StateKey:  fwkdl.StateKey(priorityBandSnapshotStateKeyPrefix + scope),
@@ -147,6 +176,7 @@ func newPriorityBandSnapshotSource(registry bandOccupancy, scope string, totals 
 }
 
 // aggregateBandSnapshot sums the bands of every replica by priority, keeping the latest dispatch.
+// Replicas drain the same pool side by side, so their drain rates add up.
 func aggregateBandSnapshot(values []any) any {
 	byPriority := map[int]bandState{}
 	for _, v := range values {
@@ -161,6 +191,7 @@ func aggregateBandSnapshot(values []any) any {
 			total.WaitSum += b.WaitSum
 			total.WaitCount = saturatingAdd(total.WaitCount, b.WaitCount)
 			total.LastDispatch = max(total.LastDispatch, b.LastDispatch)
+			total.DrainRate += b.DrainRate
 			byPriority[b.Priority] = total
 		}
 	}

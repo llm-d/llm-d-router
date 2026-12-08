@@ -108,7 +108,7 @@ func (p *Publisher) PeerDemand() flowcontrol.PeerDemand {
 func recentWaitTotals() map[int]waitTotals {
 	totals := map[int]waitTotals{}
 	for priority, t := range metrics.FlowControlWaitTotalsByPriority(types.QueueOutcomeDispatched.String()) {
-		totals[priority] = waitTotals{sum: t.Sum, count: t.Count, last: t.Last}
+		totals[priority] = waitTotals{sum: t.Sum, count: t.Count, dispatched: t.Count, last: t.Last}
 	}
 	for _, outcome := range []types.QueueOutcome{types.QueueOutcomeEvictedTTL, types.QueueOutcomeEvictedContextCancelled} {
 		for priority, t := range metrics.FlowControlWaitTotalsByPriority(outcome.String()) {
@@ -237,7 +237,7 @@ type replicasExporter struct {
 	syncer   fwkdl.CrossReplicaSyncer
 	snapshot fwkdl.CrossReplicaSpec
 	poolName string
-	record   func(priority, inferencePool string, held, recentWait, lastDispatch float64)
+	record   func(priority, inferencePool string, held, recentWait, lastDispatch, drainRate float64)
 	remove   func(priority, inferencePool string)
 	// exported are the priorities of the gauges set last cycle.
 	exported map[string]bool
@@ -257,7 +257,7 @@ func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Pu
 			recentWait = band.WaitSum / float64(band.WaitCount)
 		}
 		id := strconv.Itoa(band.Priority)
-		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch)
+		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch, band.DrainRate)
 		current[id] = true
 	}
 	for id := range e.exported {

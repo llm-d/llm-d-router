@@ -602,6 +602,36 @@ func TestFlowControlReplicasGaugesKeepPredictedWait(t *testing.T) {
 	require.InDelta(t, 6, b.PredictedWait, 1e-9, "this replica's 30 held at its 5/s")
 }
 
+// TestFlowControlReplicasDrainRate: with the drain rate gauge the predicted wait is the replicas'
+// held requests divided by their summed drain rate, so a scrape that moves to another replica,
+// whose own counters jump, does not read low.
+func TestFlowControlReplicasDrainRate(t *testing.T) {
+	s := newFlowScraper(t)
+	family := func(typ dto.MetricType, metric *dto.Metric) *dto.MetricFamily {
+		metric.Label = append(metric.Label, &dto.LabelPair{Name: ptr.To("inference_pool"), Value: ptr.To("p")})
+		return &dto.MetricFamily{Type: typ.Enum(), Metric: []*dto.Metric{metric}}
+	}
+	scrape := func(after time.Duration, dispatched, held, rate float64) attrmetrics.FlowControlBand {
+		g := func(v float64) *dto.MetricFamily {
+			return family(dto.MetricType_GAUGE, &dto.Metric{Label: labeled("40"), Gauge: &dto.Gauge{Value: ptr.To(v)}})
+		}
+		b, _ := s.extract(after, sourcemetrics.PrometheusMetricMap{
+			defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+			defaultFlowControlQueueMetric: g(30),
+			defaultFlowControlWaitMetric:  family(dto.MetricType_HISTOGRAM, waitSeries("40", "x", dispatched, dispatched)),
+			replicasQueueMetric:           g(held), replicasWaitMetric: g(3), replicasLastDispatchMetric: g(dispatched),
+			replicasDrainRateMetric: g(rate),
+		})
+		return b[40]
+	}
+	scrape(0, 100, 60, 10)
+	scrape(time.Second, 105, 60, 10)
+	require.InDelta(t, 6, scrape(time.Second, 110, 60, 10).PredictedWait, 1e-9, "60 held at 10/s")
+	require.InDelta(t, 6, scrape(time.Second, 510, 60, 10).PredictedWait, 1e-9, "another replica's counters")
+	require.Zero(t, scrape(time.Second, 515, 60, 0).PredictedWait, "no drain rate, no prediction")
+	require.Zero(t, scrape(time.Second, 520, 0, 10).PredictedWait, "holds none")
+}
+
 // TestFlowControlPoolsMergeToWorse: a cluster scraped for two pools (P/D prefill and decode EPPs)
 // reads as the worse pool. Pooled together, decode's 15 s waits would average to about 2.6 s with
 // prefill's many fast ones and show room.

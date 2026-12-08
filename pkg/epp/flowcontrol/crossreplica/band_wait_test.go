@@ -54,6 +54,34 @@ func TestWaitWindow(t *testing.T) {
 	assert.Equal(t, bandState{Priority: 60, WaitSum: 5, WaitCount: 1, LastDispatch: last + 32}, at(42*time.Second, 25, 3))
 }
 
+// TestDrainRate: a band's drain rate is its dispatches per second while it held requests in the
+// window. Expired requests, time not holding, and under types.PredictedWaitMinBusy of holding do not count.
+func TestDrainRate(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	var totals waitTotals
+	var held uint64
+	w := &waitWindows{
+		totals: func() map[int]waitTotals { return map[int]waitTotals{60: totals} },
+		held:   func(int) uint64 { return held },
+	}
+	at := func(d time.Duration, count, dispatched uint64) float64 {
+		totals.count, totals.dispatched = count, dispatched
+		w.refresh(t0.Add(d), []int{60})
+		return w.values[60].DrainRate
+	}
+	at(0, 0, 0)
+	assert.Zero(t, at(10*time.Second, 50, 50), "not holding: dispatches without a queue are no drain rate")
+	held = 10
+	at(11*time.Second, 50, 50)
+	assert.Zero(t, at(12*time.Second, 55, 55), "1 s of holding is too little")
+	assert.InDelta(t, 5, at(13*time.Second, 60, 60), 1e-9, "10 dispatched in 2 s")
+	assert.InDelta(t, 5, at(14*time.Second, 70, 65), 1e-9, "5 expired are not drained")
+	held = 0
+	at(15*time.Second, 75, 70)
+	assert.InDelta(t, 5, at(25*time.Second, 175, 170), 1e-9, "dispatched while not holding")
+	assert.Zero(t, at(50*time.Second, 175, 170), "the holding left the window")
+}
+
 // TestWaitWindowNewBand: a band whose first request is dispatched before its first cycle counts it,
 // but a band that went away and came back does not count its old dispatches again.
 func TestWaitWindowNewBand(t *testing.T) {
@@ -135,15 +163,15 @@ func TestReplicasExporter(t *testing.T) {
 		snapshot.spec.StateKey: &bandSnapshot{Bands: []bandState{
 			{Priority: 0, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
 			{Priority: 50, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
-			{Priority: 100, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
+			{Priority: 100, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7, DrainRate: 1.5},
 		}},
 	}}
-	type band struct{ held, wait, last float64 }
+	type band struct{ held, wait, last, rate float64 }
 	got := map[string]band{}
 	exporter := &replicasExporter{syncer: syncer, snapshot: snapshot.spec, poolName: "pool",
-		record: func(priority, pool string, held, recentWait, lastDispatch float64) {
+		record: func(priority, pool string, held, recentWait, lastDispatch, drainRate float64) {
 			assert.Equal(t, "pool", pool, "labeled with the pool name, not the scope")
-			got[priority] = band{held, recentWait, lastDispatch}
+			got[priority] = band{held, recentWait, lastDispatch, drainRate}
 		},
 		remove: func(priority, _ string) { delete(got, priority) }}
 	p := newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, time.Hour, time.Second, clock.RealClock{})
@@ -152,7 +180,8 @@ func TestReplicasExporter(t *testing.T) {
 	p.publishAll(context.Background())                            // 100's dispatch before the first cycle counts
 	totals[100] = waitTotals{sum: 24, count: 2, last: time.Now()} // one more dispatch that waited 12s
 	p.publishAll(context.Background())
-	assert.Equal(t, band{held: 5, wait: 28.0 / 3, last: got["100"].last}, got["100"], "3+2 held; (24+4)/(2+1) waited")
+	assert.Equal(t, band{held: 5, wait: 28.0 / 3, last: got["100"].last, rate: 1.5}, got["100"],
+		"3+2 held; (24+4)/(2+1) waited; the peer's drain rate, this replica's has under 2 s of holding")
 	assert.Greater(t, got["100"].last, 7.0, "this replica dispatched last")
 	assert.Equal(t, band{held: 2, wait: 4, last: 7}, got["0"], "the peer's alone")
 	assert.Equal(t, band{held: 2, wait: 4, last: 7}, got["50"], "a band only the peer has")

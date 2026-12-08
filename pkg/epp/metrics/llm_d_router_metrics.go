@@ -423,6 +423,15 @@ var (
 		[]string{"priority", "inference_pool"},
 	)
 
+	llmdFlowControlReplicasDrainRate = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_replicas_drain_rate",
+			Help:      metricsutil.HelpMsgWithStability("Requests per second the Flow Control queues of all EPP replicas sharing the cross-replica syncer dispatched while holding requests in the last 30 seconds; 0 when a replica held for under 2 seconds or dispatched none.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlQueueBytes = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

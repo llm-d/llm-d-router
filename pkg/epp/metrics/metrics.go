@@ -141,6 +141,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlReplicasQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasRecentWait)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasLastDispatch)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasDrainRate)
 		metrics.Registry.MustRegister(llmdFlowControlPoolSaturation)
 		metrics.Registry.MustRegister(llmdFlowControlPeerQueuedRequests)
 		// No deprecated inference_extension twin: new flow control metrics are emitted under the
@@ -226,6 +227,7 @@ func Reset() {
 	llmdFlowControlReplicasQueueSize.Reset()
 	llmdFlowControlReplicasRecentWait.Reset()
 	llmdFlowControlReplicasLastDispatch.Reset()
+	llmdFlowControlReplicasDrainRate.Reset()
 	llmdFlowControlPoolSaturation.Reset()
 	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
@@ -711,10 +713,11 @@ func FlowControlWaitTotalsByPriority(outcome string) map[int]FlowControlWaitTota
 }
 
 // RecordFlowControlReplicas sets the flow control state of one band summed over the EPP replicas.
-func RecordFlowControlReplicas(priority, inferencePool string, held, recentWait, lastDispatch float64) {
+func RecordFlowControlReplicas(priority, inferencePool string, held, recentWait, lastDispatch, drainRate float64) {
 	llmdFlowControlReplicasQueueSize.WithLabelValues(priority, inferencePool).Set(held)
 	llmdFlowControlReplicasRecentWait.WithLabelValues(priority, inferencePool).Set(recentWait)
 	llmdFlowControlReplicasLastDispatch.WithLabelValues(priority, inferencePool).Set(lastDispatch)
+	llmdFlowControlReplicasDrainRate.WithLabelValues(priority, inferencePool).Set(drainRate)
 }
 
 // DeleteFlowControlReplicas removes the replicas gauges of a band that no longer exists.
@@ -722,6 +725,7 @@ func DeleteFlowControlReplicas(priority, inferencePool string) {
 	llmdFlowControlReplicasQueueSize.DeleteLabelValues(priority, inferencePool)
 	llmdFlowControlReplicasRecentWait.DeleteLabelValues(priority, inferencePool)
 	llmdFlowControlReplicasLastDispatch.DeleteLabelValues(priority, inferencePool)
+	llmdFlowControlReplicasDrainRate.DeleteLabelValues(priority, inferencePool)
 }
 
 // RecordFlowControlDispatchCycleDuration records the duration of a dispatch cycle in the Flow Control layer.

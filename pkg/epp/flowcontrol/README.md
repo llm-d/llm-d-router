@@ -208,8 +208,9 @@ flowControl:
 Each replica also publishes a snapshot of all its bands under one ID, `all`, in the state key
 `flowcontrol-priorityband-snapshot:<namespace>/<name>`: per band, the requests held, the queue
 time and count of the requests dispatched, expired (`EvictedTTL`) or cancelled while queued
-(`EvictedContextCancelled`) in the last 30 s, and when the
-last one was dispatched.
+(`EvictedContextCancelled`) in the last 30 s, when the
+last one was dispatched, and the requests per second it dispatched while holding requests in that
+window. The drain rates add up across replicas, since they drain the same pool side by side.
 Every replica then calls `Get` on that ID once per cycle and exports the sum over the replicas,
 including bands only its peers have, as the `llm_d_epp_flow_control_replicas_*` gauges labeled with
 the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster hub scrapes one
