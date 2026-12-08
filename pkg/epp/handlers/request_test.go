@@ -60,6 +60,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -1756,6 +1757,78 @@ func (d *requestIntegrityDirector) HandleRequest(ctx context.Context, reqCtx *Re
 		d.checkInboundBuffer()
 	}
 	return reqCtx, d.err
+}
+
+func TestProcessSGLangGenerate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantParser string
+	}{
+		{name: "batched_text", body: `{"text":["one", "two"],"stream":true}`, wantParser: passthrough.PassthroughParserType},
+		{name: "batched_input_ids", body: `{"input_ids":[ [1,2], [3,4] ]}`, wantParser: passthrough.PassthroughParserType},
+		{name: "one_nested_prompt", body: `{"input_ids":[[1,2]]}`, wantParser: passthrough.PassthroughParserType},
+		{name: "single_text", body: `{"text":"one"}`, wantParser: sglanghttp.SGLangHTTPParserType},
+		{name: "single_input_ids", body: `{"input_ids":[1,2]}`, wantParser: sglanghttp.SGLangHTTPParserType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, director := processGenerate(t, tc.body, sglanghttp.NewSGLangHTTPParser(), passthrough.NewPassthroughParser())
+
+			require.Nil(t, srv.sentResponses[0].GetImmediateResponse())
+			require.Equal(t, tc.wantParser, director.parser)
+			require.Equal(t, tc.body, string(director.raw))
+			require.NotNil(t, director.body)
+			require.Equal(t, tc.wantParser == sglanghttp.SGLangHTTPParserType, director.body.Generate != nil)
+		})
+	}
+}
+
+func TestProcessSGLangGenerateRejectsRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		parsers []fwkrh.Parser
+	}{
+		{name: "mixed_input_ids", body: `{"input_ids":[[1,2],3]}`, parsers: []fwkrh.Parser{sglanghttp.NewSGLangHTTPParser(), passthrough.NewPassthroughParser()}},
+		{name: "invalid_json", body: `{"text":["one","two"]`, parsers: []fwkrh.Parser{sglanghttp.NewSGLangHTTPParser(), passthrough.NewPassthroughParser()}},
+		{name: "batch_without_fallback_parser", body: `{"text":["one","two"]}`, parsers: []fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, director := processGenerate(t, tc.body, tc.parsers...)
+
+			require.Len(t, srv.sentResponses, 1)
+			require.Equal(t, envoyTypePb.StatusCode_BadRequest, srv.sentResponses[0].GetImmediateResponse().GetStatus().GetCode())
+			require.Nil(t, director.body)
+		})
+	}
+}
+
+func processGenerate(t *testing.T, body string, parsers ...fwkrh.Parser) (*scriptedProcessServer, *generateRequestDirector) {
+	t.Helper()
+	director := &generateRequestDirector{}
+	srv := &scriptedProcessServer{
+		ctx: t.Context(),
+		reqs: []*extProcPb.ProcessingRequest{
+			newRequestHeaders(map[string]string{":path": "/generate"}),
+			requestBodyMsg([]byte(body)),
+		},
+	}
+	require.NoError(t, NewStreamingServer(nil, director, NewParserRegistry(parsers, logr.Discard()), 0).Process(srv))
+	return srv, director
+}
+
+type generateRequestDirector struct {
+	mockDirector
+	parser string
+	raw    []byte
+	body   *fwkrequest.InferenceRequestBody
+}
+
+func (d *generateRequestDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	d.parser = reqCtx.Parser.TypedName().Type
+	d.raw = bytes.Clone(reqCtx.Request.RawBody)
+	d.body = body
+	return reqCtx, nil
 }
 
 func TestRequestParserJSONValidation(t *testing.T) {

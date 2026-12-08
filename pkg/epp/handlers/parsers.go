@@ -90,6 +90,11 @@ func (pr *ParserRegistry) Parsers() []fwkrh.Parser {
 	return pr.parsers
 }
 
+// FallbackParser returns the parser registered without paths, or nil.
+func (pr *ParserRegistry) FallbackParser() fwkrh.Parser {
+	return pr.fallbackParser
+}
+
 // Resolve resolves an incoming request path to the matching Parser using suffix matching.
 // When multiple parsers match, the longest matching suffix wins to ensure more-specific
 // parsers take priority regardless of registration order.

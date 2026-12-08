@@ -393,6 +393,13 @@ func (s *StreamingServer) getOrResolveParser(reqCtx *RequestContext) (fwkrh.Pars
 	return parser, nil
 }
 
+func parseRequest(ctx context.Context, parser fwkrh.Parser, reqCtx *RequestContext) (*fwkrh.ParseResult, error) {
+	before := time.Now()
+	result, err := parser.ParseRequest(ctx, reqCtx.Request.RawBody, reqCtx.Request.Headers)
+	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	return result, err
+}
+
 // FirstTokenTimestamp returns when the first response body bytes were received; zero if none were.
 func (r *RequestContext) FirstTokenTimestamp() time.Time { return r.firstTokenTimestamp }
 
@@ -966,9 +973,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				if s.toolCallingTelemetryEnabled {
 					apiType, hasToolCallingAPI = toolCallingAPIForPath(fwkrequest.GetRequestPath(reqCtx.Request.Headers))
 				}
-				before := time.Now()
-				parseResult, parseErr := parser.ParseRequest(ctx, reqCtx.Request.RawBody, reqCtx.Request.Headers)
-				metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+				parseResult, parseErr := parseRequest(ctx, parser, reqCtx)
+				if fallback := s.parserRegistry.FallbackParser(); errors.Is(parseErr, fwkrh.ErrNotHandled) && fallback != nil && fallback != parser {
+					reqCtx.Parser = fallback
+					parseResult, parseErr = parseRequest(ctx, fallback, reqCtx)
+				}
 				var inboundToolSnapshot toolcalling.RequestSnapshot
 				hasInboundToolSnapshot := false
 				if hasToolCallingAPI {

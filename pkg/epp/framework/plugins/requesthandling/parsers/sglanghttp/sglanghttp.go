@@ -167,6 +167,12 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
+	if batched, err := isPromptBatch(inputIDsRaw, textRaw); err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	} else if batched {
+		return nil, fmt.Errorf("batched generate request: %w", fwkrh.ErrNotHandled)
+	}
+
 	var tokenIDs []uint32
 	var text string
 	if hasInputIDs {
@@ -263,6 +269,53 @@ func parseText(data json.RawMessage) (string, error) {
 		return "", errors.New("text cannot be empty")
 	}
 	return value, nil
+}
+
+// isPromptBatch reports whether the prompt is a list of prompts: input_ids as an
+// array of arrays, or text as an array. Each prompt in a list must be valid.
+func isPromptBatch(inputIDs, text json.RawMessage) (bool, error) {
+	if hasJSONValue(inputIDs) {
+		items, ok := promptList(inputIDs, true)
+		if !ok {
+			return false, nil
+		}
+		for _, item := range items {
+			if _, err := parseInputIDs(item); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	}
+	items, ok := promptList(text, false)
+	if !ok {
+		return false, nil
+	}
+	for _, item := range items {
+		if !hasJSONValue(item) {
+			return true, errors.New("text must be a string")
+		}
+		if _, err := parseText(item); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// promptList returns the elements of a non-empty JSON array. With nested set, the
+// first element must be an array, so a single token array is checked without decoding it.
+func promptList(data json.RawMessage, nested bool) ([]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	if inner := bytes.TrimSpace(trimmed[1:]); nested && (len(inner) == 0 || inner[0] != '[') {
+		return nil, false
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 {
+		return nil, false
+	}
+	return items, true
 }
 
 func parseInputIDs(data json.RawMessage) ([]uint32, error) {

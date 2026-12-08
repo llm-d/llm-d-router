@@ -404,8 +404,9 @@ Scheduling:
 RequestHandler:
 - When no parsers are configured, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, and
   `systemone-parser` are used, followed by `passthrough-parser`, which forwards requests on paths
-  none of them claims without interpreting their payloads. On such a path, a gRPC call is
-  forwarded only for a health check or a method in `requestHandler.grpcAllowedMethods`.
+  none of them claims, and requests the claiming parser does not handle, without interpreting
+  their payloads. On such a path, a gRPC call is forwarded only for a health check or a method in
+  `requestHandler.grpcAllowedMethods`.
 
 FlowControl:
 - The flow control admission layer itself is off by default; enable it with
