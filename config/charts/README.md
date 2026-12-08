@@ -546,40 +546,44 @@ changing startup-only settings, or selecting a different file also triggers a
 rollout. The watcher can also use the bundled config.
 
 Before upgrading, render the proposed release using the same values as the
-upgrade and validate the file selected by the EPP container. Use the EPP binary
-and flags from the deployment. This example uses `yq` v4 and the default resource
-names for the `my-router` release.
+upgrade and validate the file and startup revision selected by the EPP container.
+Use the EPP binary and flags from the deployment. This example uses `yq` v4 and
+the default resource names for the `my-router` release.
 
 ```shell
 helm template my-router ./config/charts/llm-d-router-gateway \
   --is-upgrade -f values.yaml > rendered.yaml &&
-  config_file=$(yq -er '
+  epp_container=$(yq -er '
     select(.metadata.name == "my-router-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
-    | .spec.template.spec.containers[] | select(.name == "epp") | .args as $args
+    | .spec.template.spec.containers[] | select(.name == "epp")
+  ' rendered.yaml) &&
+  config_file=$(printf '%s\n' "$epp_container" | yq -er '
+    .args as $args
     | ($args | to_entries | .[] | select(.value == "--config-file") | .key) as $index
     | $args[$index + 1] | select(test("^/config/[^/]+$")) | sub("^/config/", "")
-  ' rendered.yaml) &&
+  ') &&
+  startup_revision=$(printf '%s\n' "$epp_container" | yq -er '
+    .env[] | select(.name == "EPP_STARTUP_CONFIG_REVISION") | .value
+    | select(test("^[0-9a-f]{64}$"))
+  ') &&
   EPP_CONFIG_FILE="$config_file" yq -er '
     select(.kind == "ConfigMap" and .metadata.name == "my-router-epp")
     | .data[strenv(EPP_CONFIG_FILE)]
   ' rendered.yaml > epp-config.yaml &&
-  epp --validate-config --watch-config-file --config-file epp-config.yaml --pool-name my-router
+  EPP_STARTUP_CONFIG_REVISION="$startup_revision" \
+    epp --validate-config --watch-config-file --config-file epp-config.yaml --pool-name my-router
 ```
 
 After the upgrade, verify that EPP applied the change in its logs or
 [reload metrics](../../docs/metrics.md#configuration-reload). A successful
 `helm upgrade --wait` confirms Kubernetes resource readiness. Running EPP
-pods retain the last valid scheduler after a rejected reload, and replacement
-pods validate the mounted file at startup. If EPP rejects a profile edit, use
+pods retain the last valid scheduler after a rejected reload. If EPP rejects a profile edit, use
 `helm rollback` to restore the last valid release revision.
 
-During a rollout for a startup-only change, a replacement pod can start with
-cached ConfigMap contents. If its logs report
-`fields outside schedulingProfiles changed` after an upgrade, check that the
-mounted file has the intended configuration. The log entry's `contentHash` is
-the first 12 hex digits of the mounted file's SHA-256 digest at reload time.
-Once the mount has caught up to the validated configuration, replace the
-affected pod so it reads those startup settings.
+With hot reload enabled, the chart records the expected startup config revision
+in the EPP pod template. EPP waits for the mounted file to match that revision
+before becoming Ready during an upgrade or rollback. Use an EPP image that
+supports startup config revisions.
 
 ---
 

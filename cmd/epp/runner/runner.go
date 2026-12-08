@@ -1008,7 +1008,7 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 	} else if opts.ConfigFile != "" { // if config was specified through a file
 		var err error
 		if opts.WatchConfigFile {
-			configBytes, err = config.ReadWatchedConfigFile(opts.ConfigFile)
+			configBytes, err = readWatchedStartupConfig(ctx, opts)
 		} else {
 			configBytes, err = os.ReadFile(opts.ConfigFile)
 		}

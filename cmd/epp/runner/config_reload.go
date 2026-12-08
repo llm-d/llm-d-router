@@ -17,11 +17,15 @@ limitations under the License.
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"os"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
@@ -32,6 +36,58 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
+
+const (
+	startupConfigRevisionEnv    = "EPP_STARTUP_CONFIG_REVISION"
+	startupConfigRevisionPrefix = "# llm-d-startup-config-revision: "
+)
+
+func readWatchedStartupConfig(ctx context.Context, opts *runserver.Options) ([]byte, error) {
+	revision := os.Getenv(startupConfigRevisionEnv)
+	if revision == "" {
+		return config.ReadWatchedConfigFile(opts.ConfigFile)
+	}
+
+	// Read the revision and configuration together so a ConfigMap symlink swap
+	// cannot pair the revision from one projection with the contents of another.
+	var content []byte
+	var reason string
+	readRevision := func(context.Context) (bool, error) {
+		data, err := config.ReadWatchedConfigFile(opts.ConfigFile)
+		if errors.Is(err, os.ErrNotExist) && !opts.ValidateConfig {
+			reason = "config file not found"
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		line, _, _ := bytes.Cut(data, []byte("\n"))
+		found, ok := bytes.CutPrefix(line, []byte(startupConfigRevisionPrefix))
+		if !ok {
+			reason = "file has no startup revision header"
+			return false, nil
+		}
+		if !bytes.Equal(found, []byte(revision)) {
+			reason = fmt.Sprintf("found revision %q", found)
+			return false, nil
+		}
+		content = data
+		return true, nil
+	}
+	matched, err := readRevision(ctx)
+	if matched || err != nil {
+		return content, err
+	}
+	if opts.ValidateConfig {
+		return nil, fmt.Errorf("expected startup config revision %q, %s", revision, reason)
+	}
+
+	log.FromContext(ctx).Info("Waiting for startup config revision", "path", opts.ConfigFile, "revision", revision, "reason", reason)
+	if err := wait.PollUntilContextCancel(ctx, time.Second, false, readRevision); err != nil {
+		return nil, fmt.Errorf("waiting for startup config revision %q: %w", revision, err)
+	}
+	return content, nil
+}
 
 func (r *Runner) newRuntimeScheduler(opts *runserver.Options, initial *scheduling.Scheduler) requestcontrol.Scheduler {
 	if !opts.WatchConfigFile {

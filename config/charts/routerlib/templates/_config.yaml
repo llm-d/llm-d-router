@@ -1,5 +1,13 @@
 {{- define "llm-d-epp.config" -}}
-{{ include "llm-d-epp.router-config" (dict "root" .) }}{{ include "llm-d-epp.latency-predictor-config" . }}
+{{- $startupRevision := "" -}}
+{{- if .Values.router.epp.watchConfigFile -}}
+  {{- $startupRevision = include "llm-d-epp.startup-config-revision" . -}}
+{{- end -}}
+{{ include "llm-d-epp.router-config" (dict "root" . "startupRevision" $startupRevision) }}{{ include "llm-d-epp.latency-predictor-config" . }}
+{{- end -}}
+
+{{- define "llm-d-epp.startup-config-revision" -}}
+{{- include "llm-d-epp.router-config" (dict "root" . "checksum" true) | sha256sum -}}
 {{- end -}}
 
 {{/*
@@ -222,7 +230,10 @@ data:
     {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
   {{- end }}
-  {{- if or $sharedPlugins $crossReplica }}
+  {{- if $.startupRevision }}
+    {{- $_ := set $files $filename (printf "# llm-d-startup-config-revision: %s\n%s" $.startupRevision (index $files $filename)) }}
+  {{- end }}
+  {{- if or $sharedPlugins $crossReplica $.startupRevision }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}

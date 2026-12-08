@@ -21,10 +21,12 @@ The Ginkgo suite applies rendered manifests directly.
 ## Helm config reload test
 
 The Helm test installs the standalone chart with two active EPP replicas. It
-checks routing through each replica, compares pod UIDs across upgrades, and
-checks that a profile-only upgrade does not restart either EPP container.
+checks routing through each replica and verifies that profile-only edits preserve
+both EPP containers. For startup-only upgrades and rollbacks, it applies the
+replacement pod template before publishing the updated ConfigMap and verifies
+that replacement pods wait for the intended config.
 
-Run the script from the repository root with Helm, kubectl, and curl available.
+Run the script from the repository root with Helm, kubectl, curl, and yq v4 available.
 Use a disposable kind cluster with a tagged EPP image built from this checkout
 and loaded into the cluster. The script creates and deletes a test namespace.
 
