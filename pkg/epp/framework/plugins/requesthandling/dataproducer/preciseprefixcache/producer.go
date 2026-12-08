@@ -652,8 +652,9 @@ func (p *Producer) publishEndpointResults(ctx context.Context, results []endpoin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, result := range results {
-		result.endpoint.Put(p.dk, result.info)
+		slot.Put(result.endpoint, result.info)
 	}
 	return nil
 }
