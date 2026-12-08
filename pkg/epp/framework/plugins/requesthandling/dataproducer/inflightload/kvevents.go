@@ -31,6 +31,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -104,7 +105,7 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) (matched, co
 		if !p.done[i] {
 			end := len(prompt) / blockSize * blockSize
 			n := min(len(tokens), end)
-			p.done[i] = (p.ownStamp || len(tokens) <= end) && slices.Equal(prompt[end-n:end], tokens[len(tokens)-n:])
+			p.done[i] = (p.ownStamp || len(tokens) <= end) && eventTokensMatch(prompt[end-n:end], tokens[len(tokens)-n:])
 			matched = matched || p.done[i]
 		}
 		if !p.done[i] {
@@ -118,6 +119,23 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) (matched, co
 		return matched, complete
 	}
 	return matched, !p.promptBlock(tail, blockSize)
+}
+
+// eventTokensMatch reports whether a store event's tokens match the prompt's,
+// position by position. Engines report multimodal positions as
+// kvblock.CanonicalMMToken (SGLang masks labeled spans to it and pad sentinels
+// clamp to it), while the prompt holds the model's placeholder ids there, so
+// such a position matches any prompt token.
+func eventTokensMatch(prompt, event []uint32) bool {
+	if len(prompt) != len(event) {
+		return false
+	}
+	for i, tok := range event {
+		if tok != prompt[i] && tok != kvblock.CanonicalMMToken {
+			return false
+		}
+	}
+	return true
 }
 
 // promptBlock reports whether tail is one of the prompts' full blocks.
