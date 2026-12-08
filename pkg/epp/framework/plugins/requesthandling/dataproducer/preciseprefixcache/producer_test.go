@@ -1802,6 +1802,18 @@ func TestPluginFactory_NullKVEventsConfigUsesDefaults(t *testing.T) {
 	require.Equal(t, kvevents.DefaultConfig(), p.kvEventsConfig)
 }
 
+// A config that still sets the deprecated replaySocketPort loads.
+func TestPluginFactory_AcceptsDeprecatedReplaySocketPort(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	handle := plugin.NewEppHandle(ctx, nil)
+	raw := json.RawMessage(`{"kvEventsConfig":{"discoverPods":true,"podDiscoveryConfig":{"socketPort":5557,"replaySocketPort":5558}}}`)
+
+	result, err := PluginFactory("test", plugin.StrictDecoder(raw), handle)
+	require.NoError(t, err)
+	p := result.(*Producer)
+	defer p.subscribersManager.Shutdown(ctx)
+}
+
 // A non-positive kvEventsConfig.concurrency fails plugin creation with a
 // config error naming the field.
 func TestPluginFactory_RejectsNonPositiveKVEventsConcurrency(t *testing.T) {
@@ -1957,19 +1969,21 @@ func TestNewAcceptsRegisteredKVEventEngineType(t *testing.T) {
 }
 
 type fakeSubscriberManager struct {
-	ids             []string
-	sourceEndpoints []string
-	endpoints       []string
-	replayEndpoints []string
+	ids               []string
+	sourceEndpoints   []string
+	endpoints         []string
+	replayEndpoints   []string
+	snapshotEndpoints []string
 }
 
 func (f *fakeSubscriberManager) EnsureSubscriber(
 	_ context.Context,
-	id, sourceEndpoint, endpoint, replayEndpoint, _, _ string,
+	id, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, _ string,
 	_ bool,
 ) error {
 	f.ids = append(f.ids, id)
 	f.replayEndpoints = append(f.replayEndpoints, replayEndpoint)
+	f.snapshotEndpoints = append(f.snapshotEndpoints, snapshotEndpoint)
 	f.sourceEndpoints = append(f.sourceEndpoints, sourceEndpoint)
 	f.endpoints = append(f.endpoints, endpoint)
 	return nil

@@ -84,31 +84,31 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 // endpoint, dialing SocketPort plus a rank offset to match standard inference-engine port offsetting
 // (one ZMQ PUB socket per DP rank on the same pod IP), or the endpoint's
 // ZMQPort when discovery sets one. A ZMQPort endpoint receives live events
-// only, without replay or snapshot.
+// only, without snapshot.
 func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMetadata) error {
 	if meta == nil || meta.Address == "" {
 		return nil
 	}
 	endpointKey := meta.ID.String()
-	zmqEndpoint, replayEndpoint, snapshotEndpoint := p.subscriberEndpoints(meta)
+	zmqEndpoint, snapshotEndpoint := p.subscriberEndpoints(meta)
 	sourceEndpoint := p.indexPodIdentifier(meta)
 
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
 	// subscriberCtx is plugin-lifetime; caller ctx would tear subscribers
 	// down on request completion.
 	if err := p.subscribersManager.EnsureSubscriber(p.subscriberCtx, endpointKey,
-		sourceEndpoint, zmqEndpoint, replayEndpoint, snapshotEndpoint, p.kvEventsConfig.TopicFilter, true); err != nil {
+		sourceEndpoint, zmqEndpoint, "", snapshotEndpoint, p.kvEventsConfig.TopicFilter, true); err != nil {
 		logger.Error(err, "Failed to ensure KV-events subscriber for endpoint",
 			"endpoint", endpointKey, "address", meta.Address)
 		return fmt.Errorf("ensure subscriber for %s: %w", endpointKey, err)
 	}
 	logger.V(logging.DEBUG).Info("Ensured KV-events subscriber",
-		"endpoint", endpointKey, "zmq", zmqEndpoint, "replay", replayEndpoint, "snapshot", snapshotEndpoint)
+		"endpoint", endpointKey, "zmq", zmqEndpoint, "snapshot", snapshotEndpoint)
 	return nil
 }
 
-// subscriberEndpoints returns the endpoint's KV-events, replay, and snapshot
-// socket addresses.
-func (p *Producer) subscriberEndpoints(meta *fwkdl.EndpointMetadata) (zmqEndpoint, replayEndpoint, snapshotEndpoint string) {
+// subscriberEndpoints returns the endpoint's KV-events and snapshot socket
+// addresses.
+func (p *Producer) subscriberEndpoints(meta *fwkdl.EndpointMetadata) (zmqEndpoint, snapshotEndpoint string) {
 	return srckvevents.SubscriberEndpoints(meta, p.kvEventsConfig.PodDiscoveryConfig)
 }
