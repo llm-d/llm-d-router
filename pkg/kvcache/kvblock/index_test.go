@@ -120,6 +120,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 		testAddMappingOneToMany(t, ctx, index)
 	})
 
+	t.Run("MisalignedMarkAcrossStoreShapes", func(t *testing.T) {
+		index := indexFactory(t)
+		testMisalignedMarkAcrossStoreShapes(t, ctx, index)
+	})
+
 	t.Run("get_request_keys", func(t *testing.T) {
 		index := indexFactory(t)
 		testGetRequestKeys(t, ctx, index)
@@ -887,6 +892,42 @@ func testAddMappingOneToMany(t *testing.T, ctx context.Context, index Index) {
 	for _, rk := range requestKeys {
 		assert.Empty(t, result[rk], "request key %d should be empty after eviction", rk)
 	}
+}
+
+// testMisalignedMarkAcrossStoreShapes stores an engine block that ends inside a
+// canonical block in two event shapes. With 528-token engine blocks over
+// 64-token canonical blocks, a store of four blocks maps nine request keys to
+// the first block and a store of that block alone maps eight. The block ends at
+// token 528 in both, so GetRequestKey must refuse it after either store.
+func testMisalignedMarkAcrossStoreShapes(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	geometry := EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64}
+	engineKeys := []BlockHash{20, 21, 22, 23}
+	requestKeys := make([]BlockHash, 4*528/64)
+	for i := range requestKeys {
+		requestKeys[i] = BlockHash(9000 + i)
+	}
+	pod := []PodEntry{{PodIdentifier: "pod-misaligned", DeviceTier: "gpu"}}
+
+	require.NoError(t, index.Add(ctx, engineKeys, requestKeys, pod, geometry))
+	_, err := index.GetRequestKey(ctx, engineKeys[0])
+	require.Error(t, err, "the first block ends at token 528, inside a canonical block")
+
+	require.NoError(t, index.Add(ctx, engineKeys[:1], requestKeys[:528/64], pod, geometry))
+	rk, err := index.GetRequestKey(ctx, engineKeys[0])
+	assert.Error(t, err, "the shorter store must not unmark the block, got request key %d", rk)
+
+	// The fourth block ends at token 2112, a canonical boundary.
+	rk, err = index.GetRequestKey(ctx, engineKeys[3])
+	require.NoError(t, err)
+	assert.Equal(t, requestKeys[len(requestKeys)-1], rk)
+
+	// The mark is not a request key: eviction resolves the block without it.
+	groups, err := index.GetRequestKeys(ctx, engineKeys[:1])
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	assert.NotContains(t, groups[0], EmptyBlockHash)
+	assert.Subset(t, groups[0], requestKeys[:528/64])
 }
 
 // testGetRequestKeys verifies the batch lookup returns every request key an
