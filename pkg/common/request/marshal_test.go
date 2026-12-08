@@ -1120,6 +1120,17 @@ func BenchmarkMarshalRequestBody(b *testing.B) {
 				_ = out
 			}
 		})
+		b.Run(w.name+"/MarshalRequestBodySegments", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(sample)))
+			for b.Loop() {
+				segs, err := MarshalRequestBodySegments(w.body)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = segs
+			}
+		})
 		b.Run(w.name+"/json.Marshal", func(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(sample)))
@@ -1130,6 +1141,218 @@ func BenchmarkMarshalRequestBody(b *testing.B) {
 				}
 				_ = out
 			}
+		})
+	}
+}
+
+func TestMarshalRequestBodySegments_ParityAndZeroCopy(t *testing.T) {
+	belowThreshold := json.RawMessage(`"` + strings.Repeat("a", segmentSplitThreshold-3) + `"`)
+	atThreshold := json.RawMessage(`"` + strings.Repeat("b", segmentSplitThreshold-2) + `"`)
+	paddedLarge := json.RawMessage(" \t\n" + `"` + strings.Repeat("c", segmentSplitThreshold+128) + `"` + "\r\n ")
+	ptrLarge := json.RawMessage(`"` + strings.Repeat("d", segmentSplitThreshold+64) + `"`)
+
+	largeComposite := map[string]any{
+		"blob": strings.Repeat("e", segmentSplitThreshold+256),
+	}
+
+	manyKeys := make(map[string]any, 20)
+	for i := range 18 {
+		manyKeys[fmt.Sprintf("k%02d", i)] = i
+	}
+	manyKeys["m_large"] = atThreshold
+	manyKeys["z_large"] = &ptrLarge
+
+	tests := []struct {
+		name      string
+		body      map[string]any
+		wantSegs  int
+		aliasRaw  []byte // when non-nil, expects this slice's backing array in one segment
+		aliasSlot int
+	}{
+		{
+			name:     "nil_map",
+			body:     nil,
+			wantSegs: 1,
+		},
+		{
+			name:     "empty_map",
+			body:     map[string]any{},
+			wantSegs: 1,
+		},
+		{
+			name: "raw_just_below_threshold_stays_single_segment",
+			body: map[string]any{
+				"messages": belowThreshold,
+				"model":    "llama-3",
+				"stream":   true,
+			},
+			wantSegs: 1,
+		},
+		{
+			name: "raw_at_threshold_splits_into_three_segments",
+			body: map[string]any{
+				"messages": atThreshold,
+				"model":    "llama-3",
+				"stream":   false,
+			},
+			wantSegs:  3,
+			aliasRaw:  atThreshold,
+			aliasSlot: 1,
+		},
+		{
+			name: "padded_raw_trimmed_and_aliased_without_copy",
+			body: map[string]any{
+				"messages": paddedLarge,
+			},
+			wantSegs:  3,
+			aliasRaw:  trimJSONSpace(paddedLarge),
+			aliasSlot: 1,
+		},
+		{
+			name: "adjacent_large_raw_and_pointer_raw",
+			body: map[string]any{
+				"a": atThreshold,
+				"b": &ptrLarge,
+			},
+			wantSegs:  5,
+			aliasRaw:  ptrLarge,
+			aliasSlot: 3,
+		},
+		{
+			name: "large_composite_fallback_emitted_as_segment",
+			body: map[string]any{
+				"extra": largeComposite,
+				"model": "llama-3",
+			},
+			wantSegs: 3,
+		},
+		{
+			name:     "more_than_16_keys_with_multiple_large_fields",
+			body:     manyKeys,
+			wantSegs: 5,
+		},
+		{
+			name:     "realistic_prefill_decode_64k",
+			body:     makePrefillDecodeBody(64 << 10),
+			wantSegs: 3,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := MarshalRequestBody(tc.body)
+			if err != nil {
+				t.Fatalf("MarshalRequestBody: %v", err)
+			}
+			segs, err := MarshalRequestBodySegments(tc.body)
+			if err != nil {
+				t.Fatalf("MarshalRequestBodySegments: %v", err)
+			}
+			if len(segs) != tc.wantSegs {
+				t.Fatalf("len(segs) = %d, want %d", len(segs), tc.wantSegs)
+			}
+			for i, s := range segs {
+				if len(s) == 0 {
+					t.Errorf("segment %d is empty", i)
+				}
+			}
+			if gotLen := SegmentsLen(segs); gotLen != int64(len(want)) {
+				t.Errorf("SegmentsLen = %d, want %d", gotLen, len(want))
+			}
+			joined := JoinSegments(segs)
+			if !bytes.Equal(joined, want) {
+				t.Errorf("joined segments differ from MarshalRequestBody (len %d vs %d)", len(joined), len(want))
+			}
+			if tc.aliasRaw != nil {
+				gotSeg := segs[tc.aliasSlot]
+				if &gotSeg[0] != &tc.aliasRaw[0] {
+					t.Errorf("segment %d copied raw payload instead of aliasing it", tc.aliasSlot)
+				}
+			}
+			if len(segs) > 1 {
+				// Inline fragment segments are at even indices; their capacities
+				// must be capped at their lengths so appending cannot overwrite
+				// the next inline fragment in the shared buffer.
+				for i := 0; i < len(segs); i += 2 {
+					if cap(segs[i]) != len(segs[i]) {
+						t.Errorf("inline segment %d cap = %d, want len %d", i, cap(segs[i]), len(segs[i]))
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMarshalRequestBodySegments_Errors(t *testing.T) {
+	emptyRaw := json.RawMessage("   \t\n")
+	cases := []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "nan_float64", body: map[string]any{"x": math.NaN()}},
+		{name: "inf_float32", body: map[string]any{"x": float32(math.Inf(1))}},
+		{name: "invalid_json_number", body: map[string]any{"x": json.Number("01")}},
+		{name: "whitespace_raw", body: map[string]any{"x": emptyRaw}},
+		{name: "whitespace_ptr_raw", body: map[string]any{"x": &emptyRaw}},
+		{name: "unmarshalable_type", body: map[string]any{"x": make(chan int)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := MarshalRequestBodySegments(tc.body); err == nil {
+				t.Fatalf("MarshalRequestBodySegments(%s): expected error, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestMarshalRequestBodySegments_AllocationsIndependentOfRawPayloadSize(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "64KiB", size: 64 << 10},
+		{name: "512KiB", size: 512 << 10},
+	} {
+		t.Run("pure_raw_and_scalar_"+tc.name, func(t *testing.T) {
+			body := map[string]any{
+				"max_tokens":  1,
+				"messages":    makeRawMessages(tc.size),
+				"model":       "meta-llama/Llama-3.1-8B-Instruct",
+				"stream":      false,
+				"temperature": 0.7,
+			}
+			var sink [][]byte
+			run := func() {
+				var err error
+				sink, err = MarshalRequestBodySegments(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			allocs := testing.AllocsPerRun(50, run)
+			if allocs != 2 {
+				t.Errorf("pure raw+scalar %s allocated %.1f allocs/run, want 2", tc.name, allocs)
+			}
+			if got := allocedBytesPerRun(run); got > 4096 {
+				t.Errorf("pure raw+scalar %s allocated %d B/run, want <= 4096 B", tc.name, got)
+			}
+			_ = sink
+		})
+
+		t.Run("prefill_decode_"+tc.name, func(t *testing.T) {
+			body := makePrefillDecodeBody(tc.size)
+			var sink [][]byte
+			run := func() {
+				var err error
+				sink, err = MarshalRequestBodySegments(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := allocedBytesPerRun(run); got > 8192 {
+				t.Errorf("prefill/decode %s allocated %d B/run, want <= 8192 B (raw payload was copied)", tc.name, got)
+			}
+			_ = sink
 		})
 	}
 }
