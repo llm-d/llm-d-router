@@ -32,8 +32,7 @@ const (
 	// MediaAll forwards every media item verbatim. Use it for the encode
 	// leg, or for prefill when no encode leg ran.
 	MediaAll MediaMode = iota
-	// MediaNone drops every media item. Use it for decode and for the
-	// conditional-decode probe.
+	// MediaNone drops every media item. Use it for decode after prefill.
 	MediaNone
 	// MediaMetadataOnly keeps uuid, modality, mime_type, and features
 	// {identifier, offset, length, mm_hash, is_embed} and drops raw_bytes,

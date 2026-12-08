@@ -404,21 +404,13 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 		return pipeline.New([]pipeline.Step{cond, prefill, decode})
 	}
 
-	t.Run("cache hit short-circuits prefill and decode and strips media on probe", func(t *testing.T) {
+	t.Run("text_only_hit_short_circuits_prefill_and_decode", func(t *testing.T) {
 		reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
-		var (
-			prefillCalls, regularDecodeCalls atomic.Int32
-			mu                               sync.Mutex
-			probeReq                         *vllmpb.GenerateRequest
-		)
+		var prefillCalls, regularDecodeCalls atomic.Int32
 
 		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			genReq := unmarshalGatewayVLLMReq(t, r)
 			phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
 			if phase == gateway.PhaseDecode && r.Header.Get("Prefer") == "if-available" {
-				mu.Lock()
-				probeReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
-				mu.Unlock()
 				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
 					Outputs: &vllmpb.SequenceOutput{
 						Text:     "cached-hit",
@@ -445,22 +437,53 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 
 		resp, err := client.Generate(testCtx(t), &vllmpb.GenerateRequest{
 			Prompt: &vllmpb.GenerateRequest_Text{Text: "hit"},
-			Media: []*vllmpb.MediaItem{
-				{
-					Modality: vllmpb.Modality_MODALITY_IMAGE,
-					Uuid:     "probe-img-1",
-					Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("pixel-bytes")},
-				},
-			},
 		})
 		require.NoError(t, err)
 		require.Equal(t, "cached-hit", resp.GetOutputs().GetText())
 		require.Zero(t, prefillCalls.Load())
 		require.Zero(t, regularDecodeCalls.Load())
 		require.Equal(t, float64(1), probeCount(t, reg, coordmetrics.ProbeResultServed))
+	})
+
+	t.Run("media_request_skips_probe", func(t *testing.T) {
+		var (
+			mu           sync.Mutex
+			phases       []string
+			prefillMedia []byte
+		)
+		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			genReq := unmarshalGatewayVLLMReq(t, r)
+			phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+			mu.Lock()
+			phases = append(phases, phase)
+			if phase == gateway.PhasePrefill && len(genReq.GetMedia()) == 1 {
+				prefillMedia = genReq.GetMedia()[0].GetRawBytes()
+			}
+			mu.Unlock()
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					Text: "from-pd", TokenIds: []uint32{88},
+					FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+				},
+			})
+		}))
+		gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+		addr := startCoordinatorH2C(t, config.ServerConfig{}, newCondPipeline(t, gwClient), gwClient)
+		client := dialVLLMClient(t, addr)
+
+		resp, err := client.Generate(testCtx(t), &vllmpb.GenerateRequest{
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+			Media: []*vllmpb.MediaItem{{
+				Modality: vllmpb.Modality_MODALITY_IMAGE,
+				Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("pixel-bytes")},
+			}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, "from-pd", resp.GetOutputs().GetText())
 		mu.Lock()
-		require.Empty(t, probeReq.GetMedia(), "conditional-decode probe must strip media")
-		mu.Unlock()
+		defer mu.Unlock()
+		require.Equal(t, []string{gateway.PhasePrefill, gateway.PhaseDecode}, phases)
+		require.Equal(t, []byte("pixel-bytes"), prefillMedia)
 	})
 
 	for _, missMode := range []string{"grpc_trailers_only", "grpc_trailing_header", "http_412"} {
@@ -1439,6 +1462,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 			encodeReq  *vllmpb.GenerateRequest
 			prefillReq *vllmpb.GenerateRequest
 			decodeReq  *vllmpb.GenerateRequest
+			probeCalls atomic.Int32
 		)
 
 		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1449,6 +1473,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 			}
 			phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
 			if phase == gateway.PhaseDecode && r.Header.Get("Prefer") == "if-available" {
+				probeCalls.Add(1)
 				grpcframe.WriteError(w, codes.FailedPrecondition, "cache miss")
 				return
 			}
@@ -1593,6 +1618,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 
 		var gotJSON map[string]any
 		require.NoError(t, json.NewDecoder(httpResp.Body).Decode(&gotJSON))
+		require.Zero(t, probeCalls.Load(), "HTTP media requests translated to gRPC must skip the probe")
 		require.Equal(t, "http-gen-1", gotJSON["request_id"])
 		require.Equal(t, "qwen-vl", gotJSON["model"])
 		choices := gotJSON["choices"].([]any)
@@ -1648,6 +1674,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Contains(t, sseStr, `"token_ids":[202]`)
 		require.Contains(t, sseStr, `"cached_tokens":3`)
 		require.True(t, strings.HasSuffix(sseStr, "data: [DONE]\n\n"))
+		require.Equal(t, int32(1), probeCalls.Load(), "text-only requests still probe")
 
 		// 3. Invalid client body (missing prompt/token_ids) -> HTTP 400.
 		badReq, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(`{"model":"m"}`))

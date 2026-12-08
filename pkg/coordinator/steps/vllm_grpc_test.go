@@ -426,7 +426,7 @@ func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
 		require.Empty(t, decodeReq.GetMedia())
 	})
 
-	t.Run("conditional-decode probe strips all media and decode-only preserves full media", func(t *testing.T) {
+	t.Run("conditional_decode_skips_media_and_decode_only_preserves_it", func(t *testing.T) {
 		var (
 			mu        sync.Mutex
 			probeReq  *vllmpb.GenerateRequest
@@ -470,7 +470,7 @@ func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
 
 		mu.Lock()
 		defer mu.Unlock()
-		require.Empty(t, probeReq.GetMedia(), "conditional-decode probe must send MediaNone")
+		require.Nil(t, probeReq, "media requests must skip the probe")
 		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve MediaAll")
 		require.Equal(t, []byte("raw-pixel-payload"), decodeReq.GetMedia()[1].GetRawBytes())
 	})
@@ -1289,6 +1289,16 @@ func TestVLLMGRPC_SignsOnlyTransferLegs(t *testing.T) {
 	decodeStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
 	require.NoError(t, err)
 
+	require.NoError(t, condStep.Execute(ctx, &pipeline.RequestContext{
+		RequestID:      "req-grpc-auth-probe",
+		ResponseWriter: httptest.NewRecorder(),
+		GRPC: &pipeline.VLLMGRPCRequest{
+			Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+				Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+			}),
+		},
+	}))
+
 	reqCtx := &pipeline.RequestContext{
 		RequestID:        "req-grpc-auth-legs",
 		KVTransferParams: map[string]any{},
@@ -1308,7 +1318,6 @@ func TestVLLMGRPC_SignsOnlyTransferLegs(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, condStep.Execute(ctx, reqCtx))
 	require.NoError(t, encodeStep.Execute(ctx, reqCtx))
 	require.NoError(t, prefillStep.Execute(ctx, reqCtx))
 	require.NoError(t, decodeStep.Execute(ctx, reqCtx))
