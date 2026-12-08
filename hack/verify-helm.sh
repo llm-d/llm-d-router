@@ -2045,13 +2045,28 @@ reload_config='{
     {"name": "default", "plugins": [{"pluginRef": "prefix-cache-scorer", "weight": 1}]}
   ]
 }'
-reload_config_expr='select(.kind == "ConfigMap" and .metadata.name == "reload-epp") | .data."default-plugins.yaml" | from_yaml'
+reload_file_expr='select(.kind == "ConfigMap" and .metadata.name == "reload-epp") | .data."default-plugins.yaml"'
+reload_config_expr="${reload_file_expr} | from_yaml"
 reload_pod_template() {
   "${YQ}" -e -N '
     select(.metadata.name == "reload-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
     | .spec.template
     | select((.metadata.annotations."checksum/config" // "") != "")
   ' "$1" || { echo "$1: expected an EPP pod template with a config checksum" >&2; return 1; }
+}
+
+reload_startup_revision() {
+  local manifest=$1 revision header
+  revision=$(reload_pod_template "$manifest" | "${YQ}" -er '
+    .spec.containers[] | select(.name == "epp") | .env[]
+    | select(.name == "EPP_STARTUP_CONFIG_REVISION") | .value
+  ') || return 1
+  header=$("${YQ}" -er "${reload_file_expr}"' | split("\n") | .[0]' "$manifest") || return 1
+  if [[ ! "$revision" =~ ^[0-9a-f]{64}$ || "$header" != "# llm-d-startup-config-revision: $revision" ]]; then
+    echo "$manifest: expected the mounted config to carry the pod's startup revision" >&2
+    return 1
+  fi
+  printf '%s\n' "$revision"
 }
 
 for chart in llm-d-router-gateway llm-d-router-standalone; do
@@ -2070,7 +2085,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_weight_arg}" > "${reload_weight}" || exit 1
   reload_template=$(reload_pod_template "${reload_base}") || exit 1
   reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
-  if grep -q -- '--watch-config-file' <<< "${reload_template}" ||
+  if grep -Eq -- '--watch-config-file|EPP_STARTUP_CONFIG_REVISION' <<< "${reload_template}" ||
      [ "${reload_template}" = "${reload_weight_template}" ]; then
     echo "${chart}: config reload must be disabled by default and profile edits must roll EPP"
     exit 1
@@ -2086,18 +2101,23 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
 
   reload_template=$(reload_pod_template "${reload_base}") || exit 1
   reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
+  reload_revision=$(reload_startup_revision "${reload_base}") || exit 1
+  reload_weight_revision=$(reload_startup_revision "${reload_weight}") || exit 1
   if ! grep -q -- '--watch-config-file=true' <<< "${reload_template}"; then
     echo "${chart}: the reload value must enable the EPP watcher"
     exit 1
   fi
   if [ "${reload_template}" != "${reload_weight_template}" ] ||
+     [ "${reload_revision}" != "${reload_weight_revision}" ] ||
      ! "${YQ}" -e "${reload_config_expr}"' | .schedulingProfiles[0].plugins[0].weight == 2' "${reload_weight}" >/dev/null; then
     echo "${chart}: a profile edit must update the mounted config without changing the EPP pod template"
     exit 1
   fi
   for changed_config in "${reload_static}" "${reload_name}"; do
     changed_template=$(reload_pod_template "${changed_config}") || exit 1
-    if [ "${reload_template}" = "${changed_template}" ]; then
+    changed_revision=$(reload_startup_revision "${changed_config}") || exit 1
+    if [ "${reload_template}" = "${changed_template}" ] ||
+       [ "${reload_revision}" = "${changed_revision}" ]; then
       echo "${chart}: startup-only changes must roll EPP"
       exit 1
     fi
@@ -2108,6 +2128,18 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     exit 1
   fi
 
+  reload_rewritten="${TEMP_DIR}/${chart}-reload-rewritten.yaml"
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
+    --set router.epp.sharedPlugins.shared-filter.type=label-selector-filter \
+    --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis \
+    --set router.epp.crossReplica.redis.address=redis.example:6379 > "${reload_rewritten}" || exit 1
+  reload_startup_revision "${reload_rewritten}" >/dev/null || exit 1
+  if ! "${YQ}" -e "${reload_config_expr}"' | .plugins[] | select(.name == "shared-filter")' "${reload_rewritten}" >/dev/null ||
+     ! "${YQ}" -e "${reload_config_expr}"' | .dataLayer.crossReplica.syncerPluginRef == "redis-syncer"' "${reload_rewritten}" >/dev/null; then
+    echo "${chart}: the pinned config must include shared plugins and cross-replica settings"
+    exit 1
+  fi
+
   for override in config-file=/config/other.yaml config-text=inline watch-config-file=false; do
     if "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "router.epp.flags.${override}" >/dev/null 2>&1; then
       echo "${chart}: watchConfigFile must reject the conflicting EPP flag ${override}"
@@ -2115,9 +2147,33 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     fi
   done
 
+  for env_source in epp latency-predictor latency-predictor-padded-name; do
+    case "${env_source}" in
+      epp)
+        revision_override=(--set-json 'router.epp.env=[{"name":"EPP_STARTUP_CONFIG_REVISION","value":"override"}]')
+        ;;
+      latency-predictor)
+        revision_override=(--set router.latencyPredictor.enabled=true
+          --set-string router.latencyPredictor.eppEnv.EPP_STARTUP_CONFIG_REVISION=override)
+        ;;
+      latency-predictor-padded-name)
+        revision_override=(--set router.latencyPredictor.enabled=true
+          --set-json 'router.latencyPredictor.eppEnv={"EPP_STARTUP_CONFIG_REVISION ":"override"}')
+        ;;
+    esac
+    revision_error="${TEMP_DIR}/${chart}-reload-revision-error.log"
+    if "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" "${revision_override[@]}" >/dev/null 2>"${revision_error}" ||
+       ! grep -Fq 'EPP_STARTUP_CONFIG_REVISION is reserved' "${revision_error}"; then
+      echo "${chart}: watchConfigFile must reject an overridden startup revision from ${env_source}"
+      cat "${revision_error}" >&2
+      exit 1
+    fi
+  done
+
   "${HELM}" template reload "${reload_chart}" --set router.modelServers.matchLabels.app=test-app \
     --set router.epp.watchConfigFile=true > "${reload_base}" || exit 1
   reload_template=$(reload_pod_template "${reload_base}") || exit 1
+  reload_startup_revision "${reload_base}" >/dev/null || exit 1
   if ! grep -q -- '--watch-config-file=true' <<< "${reload_template}"; then
     echo "${chart}: watchConfigFile must support the bundled config"
     exit 1
@@ -2129,6 +2185,27 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     exit 1
   fi
 done
+
+reload_chart="${SCRIPT_ROOT}/config/charts/llm-d-router-standalone"
+reload_proxy_args=(--set router.modelServers.matchLabels.app=test-app --set router.epp.watchConfigFile=true)
+reload_proxy_before="${TEMP_DIR}/standalone-reload-proxy-before.yaml"
+reload_proxy_after="${TEMP_DIR}/standalone-reload-proxy-after.yaml"
+"${HELM}" template reload "${reload_chart}" "${reload_proxy_args[@]}" \
+  --set-string router.proxy.configMap.data.test-value=before > "${reload_proxy_before}" || exit 1
+"${HELM}" template reload "${reload_chart}" "${reload_proxy_args[@]}" \
+  --set-string router.proxy.configMap.data.test-value=after > "${reload_proxy_after}" || exit 1
+reload_proxy_revision_before=$(reload_startup_revision "${reload_proxy_before}") || exit 1
+reload_proxy_revision_after=$(reload_startup_revision "${reload_proxy_after}") || exit 1
+if [ "${reload_proxy_revision_before}" != "${reload_proxy_revision_after}" ]; then
+  echo "llm-d-router-standalone: a proxy ConfigMap edit must preserve the EPP startup revision"
+  exit 1
+fi
+reload_checksum_before=$(reload_pod_template "${reload_proxy_before}" | "${YQ}" -er '.metadata.annotations."checksum/config"') || exit 1
+reload_checksum_after=$(reload_pod_template "${reload_proxy_after}" | "${YQ}" -er '.metadata.annotations."checksum/config"') || exit 1
+if [ "${reload_checksum_before}" = "${reload_checksum_after}" ]; then
+  echo "llm-d-router-standalone: a proxy ConfigMap edit must still change the pod rollout checksum"
+  exit 1
+fi
 
 echo "Verifying HA reference recipes in config/charts/examples/ha..."
 ha_recipes_dir="${SCRIPT_ROOT}/config/charts/examples/ha"

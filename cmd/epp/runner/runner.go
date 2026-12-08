@@ -659,7 +659,11 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 		return r.rawConfig, nil
 	}
 
-	loaded, err := engine.LoadRawConfig(ctx, &opts.Config)
+	loadRawConfig := engine.LoadRawConfig
+	if opts.ValidateConfig {
+		loadRawConfig = engine.LoadRawConfigForValidation
+	}
+	loaded, err := loadRawConfig(ctx, &opts.Config)
 	if err != nil {
 		return nil, err
 	}
