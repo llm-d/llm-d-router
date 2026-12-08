@@ -670,6 +670,14 @@ type FlowControlConfig struct {
 	EnableEviction bool `json:"enableEviction,omitempty"`
 
 	// +optional
+	// EnableBurstDrain lets each dispatch tick drain queued requests in a bounded burst instead of
+	// one request per tick. It takes effect only with a saturation detector whose dispatch
+	// reservations bound its saturation (a concurrency-detector in requests mode, or a
+	// max-saturation-detector whose children all are). See pkg/epp/flowcontrol/README.md.
+	// Defaults to false.
+	EnableBurstDrain bool `json:"enableBurstDrain,omitempty"`
+
+	// +optional
 	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
 	// EPP replicas. It is independent of dataLayer.crossReplica. Any CrossReplicaSyncer works: the
 	// publisher calls Set, or SetBatch when the syncer implements it, and Get to read the peers' band
@@ -730,6 +738,10 @@ func (fcc *FlowControlConfig) String() string {
 
 	if fcc.EnableEviction {
 		parts = append(parts, "EnableEviction: true")
+	}
+
+	if fcc.EnableBurstDrain {
+		parts = append(parts, "EnableBurstDrain: true")
 	}
 
 	if fcc.CrossReplica != nil {

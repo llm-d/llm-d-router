@@ -39,14 +39,6 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
-// pacedDetector forwards saturation and reservations to a concurrency detector but hides its
-// BurstDrainCapable implementation, so the processor drains one item per tick against an otherwise
-// identical saturation signal.
-type pacedDetector struct {
-	flowcontrol.SaturationDetector
-	flowcontrol.DispatchReservationTracker
-}
-
 // idRequest is a benchRequest with a unique ID, so each dispatch holds its own reservation.
 type idRequest struct {
 	benchRequest
@@ -57,9 +49,9 @@ func (r *idRequest) ID() string { return r.id }
 
 // BenchmarkFlowController_BurstDrainRecovery measures backlog recovery: N requests queue behind a
 // saturated pool of S endpoints, then the pool frees capacity for all N at once and the benchmark times how long
-// the FlowController takes to dispatch them. The burst variant uses the real concurrency detector
-// in requests mode (BurstDrainCapable); the paced variant wraps the same detector so the processor
-// falls back to one dispatch per tick.
+// the FlowController takes to dispatch them. Both variants use the real concurrency detector in
+// requests mode; the burst variant sets EnableBurstDrain and the paced variant leaves it unset, so
+// the processor dispatches one item per tick.
 //
 // The FlowController runs on the real clock, so the 1ms dispatch ticker is a wall-clock interval
 // and ns/op is the wall time from capacity release to the last waiter returning.
@@ -198,9 +190,6 @@ func setupRecoveryHarness(
 	}
 	detector := detectorPlugin.(flowcontrol.SaturationDetector)
 	tracker := detectorPlugin.(flowcontrol.DispatchReservationTracker)
-	if paced {
-		detector = &pacedDetector{SaturationDetector: detector, DispatchReservationTracker: tracker}
-	}
 
 	endpoints := make([]fwkdl.Endpoint, servers)
 	for i := range endpoints {
@@ -218,6 +207,7 @@ func setupRecoveryHarness(
 		DefaultRequestTTL:        5 * time.Minute,
 		ExpiryCleanupInterval:    1 * time.Hour,
 		EnqueueChannelBufferSize: 2000,
+		EnableBurstDrain:         !paced,
 	}, controller.Deps{
 		Registry:            reg,
 		SaturationDetector:  detector,

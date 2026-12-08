@@ -1551,7 +1551,7 @@ func capacityGaugeValue(t *testing.T, detectorName, stage, unit string) float64 
 	return -1 // Series absent.
 }
 
-func TestDetector_SupportsBurstDrain(t *testing.T) {
+func TestDetector_ReservationsBoundSaturation(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -1590,9 +1590,9 @@ func TestDetector_SupportsBurstDrain(t *testing.T) {
 				fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName { return nil }))
 			require.NoError(t, err)
 
-			capable, ok := p.(flowcontrol.BurstDrainCapable)
-			require.True(t, ok, "concurrency detector must implement BurstDrainCapable")
-			require.Equal(t, tc.want, capable.SupportsBurstDrain())
+			bounded, ok := p.(flowcontrol.ReservationBoundedDetector)
+			require.True(t, ok, "concurrency detector must implement ReservationBoundedDetector")
+			require.Equal(t, tc.want, bounded.ReservationsBoundSaturation())
 		})
 	}
 }

@@ -299,6 +299,7 @@ func (f *mockProcessorFactory) new(
 	_ time.Duration,
 	_ time.Duration,
 	_ int,
+	_ bool,
 	_ logr.Logger,
 	_ *internal.ReclamationController,
 ) processor {

@@ -77,10 +77,10 @@ func TestMain(m *testing.M) {
 
 type mockSaturationDetector struct {
 	flowcontrol.SaturationDetector
-	SaturationFunc         func(ctx context.Context, candidatePods []fwkdl.Endpoint) float64
-	ReserveDispatchFunc    func(requestID string) bool
-	ReleaseDispatchFunc    func(requestID string) bool
-	SupportsBurstDrainFunc func() bool
+	SaturationFunc                  func(ctx context.Context, candidatePods []fwkdl.Endpoint) float64
+	ReserveDispatchFunc             func(requestID string) bool
+	ReleaseDispatchFunc             func(requestID string) bool
+	ReservationsBoundSaturationFunc func() bool
 }
 
 func (m *mockSaturationDetector) Saturation(ctx context.Context, candidatePods []fwkdl.Endpoint) float64 {
@@ -104,9 +104,9 @@ func (m *mockSaturationDetector) ReleaseDispatch(requestID string) bool {
 	return false
 }
 
-func (m *mockSaturationDetector) SupportsBurstDrain() bool {
-	if m.SupportsBurstDrainFunc != nil {
-		return m.SupportsBurstDrainFunc()
+func (m *mockSaturationDetector) ReservationsBoundSaturation() bool {
+	if m.ReservationsBoundSaturationFunc != nil {
+		return m.ReservationsBoundSaturationFunc()
 	}
 	return false
 }
@@ -144,6 +144,13 @@ type harnessOption func(*harnessConfig)
 
 type harnessConfig struct {
 	saturationDetector flowcontrol.SaturationDetector
+	burstDrain         bool
+}
+
+func withBurstDrain() harnessOption {
+	return func(c *harnessConfig) {
+		c.burstDrain = true
+	}
 }
 
 func withSaturationDetector(sd flowcontrol.SaturationDetector) harnessOption {
@@ -205,6 +212,7 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration, opts ...h
 		testNoEndpointTTL,
 		expiryCleanupInterval,
 		100,
+		cfg.burstDrain,
 		h.logger,
 		nil)
 	require.NotNil(t, h.processor, "NewProcessor should not return nil")
@@ -2806,7 +2814,7 @@ func TestProcessor_BurstDrain(t *testing.T) {
 			tracker, ok := sd.(flowcontrol.DispatchReservationTracker)
 			require.True(t, ok)
 
-			h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+			h := newTestHarness(t, time.Hour, withSaturationDetector(sd), withBurstDrain())
 			h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
 			q := h.addQueue(testFlow)
 
@@ -2855,9 +2863,9 @@ func TestProcessor_BurstDrain(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			det := &mockSaturationDetector{
-				SupportsBurstDrainFunc: func() bool { return true },
+				ReservationsBoundSaturationFunc: func() bool { return true },
 			}
-			h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+			h := newTestHarness(t, time.Hour, withSaturationDetector(det), withBurstDrain())
 			q := h.addQueue(testFlow)
 
 			const overflow = 5
@@ -2885,7 +2893,7 @@ func TestProcessor_BurstDrain(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			sd := newConcurrencyDetectorForTest(t, "conc-zombie", `{"concurrencyMode":"requests","maxConcurrency":5}`)
-			h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+			h := newTestHarness(t, time.Hour, withSaturationDetector(sd), withBurstDrain())
 			h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
 			q := h.addQueue(testFlow)
 
@@ -2925,7 +2933,7 @@ func TestProcessor_BurstDrain(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			sd := newConcurrencyDetectorForTest(t, "conc-prio", `{"concurrencyMode":"requests","maxConcurrency":5}`)
 			bandPolicy := &fakeBandSelectionPolicy{}
-			h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+			h := newTestHarness(t, time.Hour, withSaturationDetector(sd), withBurstDrain())
 			h.processor.bandSelectionPolicy = bandPolicy
 			h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
 
@@ -2974,9 +2982,9 @@ func TestProcessor_BurstDrain(t *testing.T) {
 	t.Run("yields_when_enqueue_channel_has_pending_item", func(t *testing.T) {
 		t.Parallel()
 		det := &mockSaturationDetector{
-			SupportsBurstDrainFunc: func() bool { return true },
+			ReservationsBoundSaturationFunc: func() bool { return true },
 		}
-		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+		h := newTestHarness(t, time.Hour, withSaturationDetector(det), withBurstDrain())
 		q := h.addQueue(testFlow)
 
 		for i := range 10 {
@@ -2991,9 +2999,9 @@ func TestProcessor_BurstDrain(t *testing.T) {
 	t.Run("stops_immediately_when_context_is_canceled", func(t *testing.T) {
 		t.Parallel()
 		det := &mockSaturationDetector{
-			SupportsBurstDrainFunc: func() bool { return true },
+			ReservationsBoundSaturationFunc: func() bool { return true },
 		}
-		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+		h := newTestHarness(t, time.Hour, withSaturationDetector(det), withBurstDrain())
 		q := h.addQueue(testFlow)
 
 		for i := range 5 {
@@ -3011,7 +3019,7 @@ func TestProcessor_BurstDrain(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		var count int
 		det := &mockSaturationDetector{
-			SupportsBurstDrainFunc: func() bool { return true },
+			ReservationsBoundSaturationFunc: func() bool { return true },
 			ReserveDispatchFunc: func(string) bool {
 				count++
 				if count == 3 {
@@ -3020,7 +3028,7 @@ func TestProcessor_BurstDrain(t *testing.T) {
 				return true
 			},
 		}
-		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+		h := newTestHarness(t, time.Hour, withSaturationDetector(det), withBurstDrain())
 		q := h.addQueue(testFlow)
 
 		for i := range 10 {
@@ -3050,7 +3058,7 @@ func TestProcessor_BurstDrain_TimeBudget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			det := &mockSaturationDetector{
-				SupportsBurstDrainFunc: func() bool { return true },
+				ReservationsBoundSaturationFunc: func() bool { return true },
 			}
 			h := newTestHarness(t, time.Hour, withSaturationDetector(det))
 			det.ReserveDispatchFunc = func(string) bool {
@@ -3105,17 +3113,24 @@ func TestProcessor_BurstDrain_DetectorGating(t *testing.T) {
 	tests := []struct {
 		name               string
 		detector           flowcontrol.SaturationDetector
+		burstDrainOff      bool
 		wantDispatchedTick int
 	}{
 		{
-			name:               "non_capable_detector_paces_one_per_tick",
+			name:               "burst_drain_disabled_paces_requests_mode_one_per_tick",
+			detector:           newConcurrencyDetectorForTest(t, "conc-off", `{"concurrencyMode":"requests","maxConcurrency":4}`),
+			burstDrainOff:      true,
+			wantDispatchedTick: 1,
+		},
+		{
+			name:               "unbounded_detector_paces_one_per_tick",
 			detector:           &fwkfcmocks.MockSaturationDetector{SaturationV: 0.0},
 			wantDispatchedTick: 1,
 		},
 		{
-			name: "tracker_returning_false_paces_one_per_tick",
+			name: "reservations_not_bounding_paces_one_per_tick",
 			detector: &mockSaturationDetector{
-				SupportsBurstDrainFunc: func() bool { return false },
+				ReservationsBoundSaturationFunc: func() bool { return false },
 			},
 			wantDispatchedTick: 1,
 		},
@@ -3156,7 +3171,11 @@ func TestProcessor_BurstDrain_DetectorGating(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				h := newTestHarness(t, time.Hour, withSaturationDetector(tc.detector))
+				opts := []harnessOption{withSaturationDetector(tc.detector)}
+				if !tc.burstDrainOff {
+					opts = append(opts, withBurstDrain())
+				}
+				h := newTestHarness(t, time.Hour, opts...)
 				h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
 
 				q := h.addQueue(testFlow)
@@ -3173,7 +3192,7 @@ func TestProcessor_BurstDrain_DetectorGating(t *testing.T) {
 				synctest.Wait()
 
 				assert.Equal(t, queuedItems-tc.wantDispatchedTick, q.Len(),
-					"dispatched count in a single tick must match detector burst capability and capacity")
+					"dispatched count in a single tick must match the burst drain setting, detector, and capacity")
 			})
 		})
 	}

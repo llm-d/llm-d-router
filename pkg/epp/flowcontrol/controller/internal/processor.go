@@ -44,16 +44,15 @@ import (
 // from overwhelming the Go scheduler with too many goroutines.
 const maxCleanupWorkers = 4
 
-// maxDispatchesPerTick bounds how many dispatch steps a single tick can execute when the
-// saturation detector implements BurstDrainCapable and returns true, capping burst throughput
-// at 64,000 dispatches/s at the 1ms tick interval.
+// maxDispatchesPerTick bounds how many dispatch steps a single burst-drain tick can execute,
+// capping burst throughput at 64,000 dispatches/s at the 1ms tick interval.
 const maxDispatchesPerTick = 64
 
 // burstDrainTimeBudget ends a burst once the steps run so far have taken this long, so a burst
 // leaves part of each 1ms tick for ctx.Done(), enqueueChan, priority-band updates, and registry
 // GC. Step cost grows with the number of endpoints the saturation detector scans, so on large
 // pools this budget, not maxDispatchesPerTick, sets the burst size. The step that crosses the
-// budget completes, so a burst can overrun it by one step, and every burst dispatches at least once.
+// budget completes, so a burst can overrun it by one step, and every burst runs at least one step.
 const burstDrainTimeBudget = 500 * time.Microsecond
 
 type dispatchStepOutcome uint8
@@ -172,6 +171,7 @@ func NewProcessor(
 	noEndpointRequestTTL time.Duration,
 	cleanupSweepInterval time.Duration,
 	enqueueChannelBufferSize int,
+	enableBurstDrain bool,
 	logger logr.Logger,
 	reclamation *ReclamationController,
 ) *Processor {
@@ -180,7 +180,7 @@ func NewProcessor(
 		registryBackground:   registryBackground,
 		poolName:             poolName,
 		saturationDetector:   saturationDetector,
-		burstDrain:           supportsBurstDrain(saturationDetector),
+		burstDrain:           enableBurstDrain && reservationsBoundSaturation(saturationDetector),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,
@@ -518,8 +518,7 @@ func (p *Processor) recordCapacityUtilization() {
 	}
 }
 
-// drainBurst dispatches queued items in a bounded burst within a single dispatch tick when the
-// saturation detector synchronously accounts for local dispatch reservations. It continues past
+// drainBurst dispatches queued items in a bounded burst within a single dispatch tick. It continues past
 // finalized or swept head items within the same maxDispatchesPerTick bound, and stops early on
 // saturation, empty queues, pending arrivals on enqueueChan, context cancellation, or once the
 // burst has run for burstDrainTimeBudget.
@@ -541,9 +540,9 @@ func (p *Processor) drainBurst(ctx context.Context) {
 	}
 }
 
-func supportsBurstDrain(sd flowcontrol.SaturationDetector) bool {
-	capable, ok := sd.(flowcontrol.BurstDrainCapable)
-	return ok && capable.SupportsBurstDrain()
+func reservationsBoundSaturation(sd flowcontrol.SaturationDetector) bool {
+	bounded, ok := sd.(flowcontrol.ReservationBoundedDetector)
+	return ok && bounded.ReservationsBoundSaturation()
 }
 
 // dispatchCycle attempts to dispatch a single item by offering priority bands a dispatch opportunity in the

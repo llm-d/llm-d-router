@@ -318,7 +318,7 @@ func TestPeerDemandReachesStageScopedChildren(t *testing.T) {
 		"a peer's dispatched request counts against the child's capacity")
 }
 
-func TestSupportsBurstDrain(t *testing.T) {
+func TestReservationsBoundSaturation(t *testing.T) {
 	t.Parallel()
 
 	newConcurrency := func(t *testing.T, handle fwkplugin.Handle, name, params string) fwkplugin.Plugin {
@@ -410,16 +410,16 @@ func TestSupportsBurstDrain(t *testing.T) {
 			p, err := MaxSaturationDetectorFactory("combined", fwkplugin.StrictDecoder([]byte(tc.detectors)), handle)
 			require.NoError(t, err)
 
-			capable, ok := p.(flowcontrol.BurstDrainCapable)
-			require.True(t, ok, "composite detector must implement BurstDrainCapable")
-			assert.Equal(t, tc.want, capable.SupportsBurstDrain())
+			bounded, ok := p.(flowcontrol.ReservationBoundedDetector)
+			require.True(t, ok, "composite detector must implement ReservationBoundedDetector")
+			assert.Equal(t, tc.want, bounded.ReservationsBoundSaturation())
 		})
 	}
 }
 
-func TestSupportsBurstDrain_EmptyComposite(t *testing.T) {
+func TestReservationsBoundSaturation_EmptyComposite(t *testing.T) {
 	t.Parallel()
 
 	d := newDetector("empty", nil, nil, nil, logr.Discard())
-	assert.False(t, d.SupportsBurstDrain())
+	assert.False(t, d.ReservationsBoundSaturation())
 }
