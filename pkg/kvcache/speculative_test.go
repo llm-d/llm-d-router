@@ -25,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -569,4 +570,52 @@ func TestSpeculativeIndexRelease_ConcurrentAddReleaseMatchRun(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+func TestRedisSpeculativeRowDoesNotOutliveTTL(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	server := miniredis.RunT(t)
+	idx, err := kvblock.NewRedisIndex(&kvblock.RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	keys := []kvblock.BlockHash{1, 2, 3, 4}
+	const orphanField = `{"PodIdentifier":"10.0.0.1:8080","DeviceTier":"","Speculative":true,"HasGroup":false,"GroupIdx":0}`
+	for _, k := range keys {
+		server.HSet(k.String(), orphanField, "")
+	}
+	cpuPod := kvblock.PodEntry{PodIdentifier: hintPodB, DeviceTier: "cpu"}
+	require.NoError(t, idx.Add(ctx, nil, keys, []kvblock.PodEntry{cpuPod}))
+
+	s := kvcache.NewSpeculativeIndex(20 * time.Millisecond)
+	go s.Run(ctx)
+	m := kvcache.NewIndexerForTest(&mockTokenProcessor{}, idx, kvcache.DefaultKVCacheBackendConfig())
+	m.SetSpeculativeIndex(s)
+
+	// Re-routing the prefix gives hintPodA a live in-process hint; once that
+	// hint expires, the orphaned Redis row must not score or outrank cpuPod.
+	s.Add(keys, hintPodA)
+
+	want := kvcache.PodMatch{
+		WeightedScore:   3.2,
+		MatchedBlocks:   4,
+		ConfirmedBlocks: 4,
+		BlocksByTier:    map[string]int{"cpu": 4},
+	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, err := m.MatchBlockKeys(ctx, keys, nil)
+		if !assert.NoError(c, err) {
+			return
+		}
+		if !assert.Len(c, got, 1) {
+			return
+		}
+		match, ok := got[hintPodB]
+		if !assert.True(c, ok) {
+			return
+		}
+		assert.InDelta(c, want.WeightedScore, match.WeightedScore, 1e-9)
+		assert.Equal(c, want.MatchedBlocks, match.MatchedBlocks)
+		assert.Equal(c, want.ConfirmedBlocks, match.ConfirmedBlocks)
+		assert.Equal(c, want.BlocksByTier, match.BlocksByTier)
+	}, time.Second, 5*time.Millisecond)
 }

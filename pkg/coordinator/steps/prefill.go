@@ -102,7 +102,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		return fmt.Errorf("prefill: %w", err)
 	}
 
-	bodyBytes, err := json.Marshal(body)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
 	if err != nil {
 		return fmt.Errorf("prefill: marshal: %w", err)
 	}
@@ -115,7 +115,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		step:     PrefillStepName,
 		upstream: coordmetrics.UpstreamPrefill,
 		path:     path,
-		body:     bodyBytes,
+		body:     bodySegments,
 		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
 	})
 	if err != nil {
@@ -136,11 +136,8 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, "kv_transfer_params")
-	var cachedTokens *int
-	if n, ok := usage.CachedTokens(prefillResp.Usage); ok {
-		cachedTokens = &n
-	}
-	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens)
+	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
+	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
@@ -149,23 +146,26 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 }
 
 // recordPrefillOutcome logs a missing kv-nixl handoff and stores prefill's
-// prompt-cache hit count on reqCtx when decode will reuse prefill's KV blocks.
-func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens *int) {
+// prompt-cache counts on reqCtx when decode will reuse prefill's KV blocks.
+func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens, createdCacheTokens *int) {
 	// kv-nixl always requests a remote-decode handoff, so missing
-	// kv_transfer_params means decode will recompute the whole prompt. Older
+	// kv_transfer_params.remote_block_ids means decode will recompute the whole prompt. Older
 	// engines (< v0.29.0) silently drop top-level transfer params on this route,
 	// which is the most common cause. Empty params are not a failure for the
 	// other connectors: kv-shared-storage carries no wire fields at all.
-	decodeRecomputesPrompt := len(reqCtx.KVTransferParams) == 0 && kvName == kv.NIXL
+	decodeRecomputesPrompt := kvName == kv.NIXL && !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
 	if decodeRecomputesPrompt {
-		logger.Info("prefill returned no kv_transfer_params; decode will recompute the prompt",
+		logger.Info("prefill returned no kv_transfer_params.remote_block_ids; decode will recompute the prompt",
 			"kvConnector", kvName, "path", path)
 	}
 	// Only a prefill response that measured the prompt cache, for a request
-	// whose blocks decode will reuse, can correct the count decode reports; see
-	// RequestContext.PrefillCachedTokens for what the two states mean.
+	// whose blocks decode will reuse, can correct the counts decode reports;
+	// see RequestContext.PrefillCachedTokens for what the two states mean.
 	if cachedTokens != nil && !decodeRecomputesPrompt {
 		reqCtx.PrefillCachedTokens = cachedTokens
+	}
+	if createdCacheTokens != nil && !decodeRecomputesPrompt {
+		reqCtx.PrefillCreatedCacheTokens = createdCacheTokens
 	}
 }
 

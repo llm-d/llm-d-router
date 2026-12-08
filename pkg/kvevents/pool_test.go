@@ -1264,6 +1264,107 @@ func TestRealignExtraFeatures(t *testing.T) {
 		assert.Equal(t, []*kvblock.BlockExtraFeatures{feat, feat, nil}, result)
 	})
 
+	t.Run("one_to_many_split_uses_event_lengths", func(t *testing.T) {
+		// Engine BS 16, canonical BS 4: 3-tuples carry lengths so trailing text
+		// sub-blocks inside the same engine block stay untagged.
+		cases := []struct {
+			name         string
+			raw          [][]any
+			hashes       []string
+			placeholders []kvblock.PlaceholderRange
+		}{
+			{
+				name:         "image_followed_by_text_in_same_engine_block",
+				raw:          [][]any{{[]any{"img", int64(0), int64(4)}}, nil},
+				hashes:       []string{"img"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 0, Length: 4}},
+			},
+			{
+				name:         "continuing_image_followed_by_text",
+				raw:          [][]any{{[]any{"img", int64(12), int64(4)}}, {[]any{"img", int64(-1), int64(4)}}},
+				hashes:       []string{"img"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 12, Length: 8}},
+			},
+			{
+				name:         "text_gap_between_two_images_in_same_engine_block",
+				raw:          [][]any{{[]any{"a", int64(4), int64(4)}, []any{"b", int64(12), int64(4)}}, nil},
+				hashes:       []string{"a", "b"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 4, Length: 4}, {Offset: 12, Length: 4}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				engine, err := kvblock.ParseRawExtraKeys(tc.raw, "")
+				require.NoError(t, err)
+				want := kvblock.ComputeBlockExtraFeatures(
+					map[string][]string{"image": tc.hashes},
+					map[string][]kvblock.PlaceholderRange{"image": tc.placeholders},
+					4, 32,
+				)
+				assert.Equal(t, want, realignExtraFeatures(engine, 4, 32))
+			})
+		}
+	})
+
+	t.Run("many_to_one_merge_uses_lengths_across_child_boundary", func(t *testing.T) {
+		// Engine BS 4, canonical BS 16: child events starting at offset 0 set
+		// FirstContinuation=Continues (offset -1) without knowing the parent's
+		// tail. prev's offset and length distinguish a genuine continuation from
+		// a second copy of the same image separated by text or another image.
+		cases := []struct {
+			name         string
+			raw          [][]any
+			hashes       []string
+			placeholders []kvblock.PlaceholderRange
+		}{
+			{
+				name: "same_image_separated_by_text_not_deduplicated",
+				raw: [][]any{
+					{[]any{"img-a", int64(0), int64(2)}},
+					{[]any{"img-a", int64(-1), int64(2)}},
+					nil,
+					nil,
+				},
+				hashes:       []string{"img-a", "img-a"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 0, Length: 2}, {Offset: 4, Length: 2}},
+			},
+			{
+				name: "same_image_separated_by_other_image_not_deduplicated",
+				raw: [][]any{
+					{[]any{"img-a", int64(0), int64(2)}, []any{"img-b", int64(2), int64(2)}},
+					{[]any{"img-a", int64(-1), int64(2)}},
+					nil,
+					nil,
+				},
+				hashes:       []string{"img-a", "img-b", "img-a"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 0, Length: 2}, {Offset: 2, Length: 2}, {Offset: 4, Length: 2}},
+			},
+			{
+				name: "image_reaching_block_end_deduplicated",
+				raw: [][]any{
+					{[]any{"img-a", int64(2), int64(2)}},
+					{[]any{"img-a", int64(-1), int64(2)}},
+					nil,
+					nil,
+				},
+				hashes:       []string{"img-a"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 2, Length: 4}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				engine, err := kvblock.ParseRawExtraKeys(tc.raw, "")
+				require.NoError(t, err)
+				want := kvblock.ComputeBlockExtraFeatures(
+					map[string][]string{"image": tc.hashes},
+					map[string][]kvblock.PlaceholderRange{"image": tc.placeholders},
+					16, 16,
+				)
+				assert.Equal(t, want, realignExtraFeatures(engine, 16, 16))
+			})
+		}
+	})
+
 	t.Run("zero canonical blocks (engine BS < canonical BS)", func(t *testing.T) {
 		// 1 engine block → 0 canonical blocks: tokens < canonical block size.
 		// realignExtraFeatures returns an empty slice instead of panicking.
@@ -1276,30 +1377,141 @@ func TestRealignExtraFeatures(t *testing.T) {
 }
 
 func TestDropOffsetsUnlessDense(t *testing.T) {
+	tupleShapes := []struct {
+		name        string
+		raw         [][]any
+		wantLengths []int
+	}{
+		{name: "vllm_two_tuple", raw: [][]any{{[]any{"img", int64(4)}}, nil}},
+		{name: "sglang_three_tuple", raw: [][]any{{[]any{"img", int64(4), int64(3)}}, nil}, wantLengths: []int{3}},
+	}
 	cases := []struct {
 		name      string
 		blockSize int
 		numTokens int
 		keep      bool
 	}{
-		{"one entry per page", 8, 16, true},
-		{"null page skipped", 8, 24, false},
-		{"undeclared block size", 0, 16, false},
+		{"one_entry_per_page", 8, 16, true},
+		{"null_page_skipped", 8, 24, false},
+		{"undeclared_block_size", 0, 16, false},
 	}
+	for _, shape := range tupleShapes {
+		for _, tc := range cases {
+			t.Run(shape.name+"_"+tc.name, func(t *testing.T) {
+				features, err := kvblock.ParseRawExtraKeys(shape.raw, "")
+				require.NoError(t, err)
+				ev := &BlockStoredEvent{BlockSize: tc.blockSize, Tokens: makeTokens(tc.numTokens)}
+				dropOffsetsUnlessDense(ev, features)
+				if tc.keep {
+					assert.Equal(t, []int{4}, features[0].MMOffsets)
+					assert.Equal(t, shape.wantLengths, features[0].MMLengths)
+				} else {
+					assert.Nil(t, features[0].MMOffsets)
+					assert.Nil(t, features[0].MMLengths)
+				}
+				assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, features[0].MMHashes)
+			})
+		}
+	}
+}
+
+func TestPool_LearnsMaskMMTokensFormat(t *testing.T) {
+	t.Parallel()
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	pool, _, _ := newTestPool(t, 16)
+
+	lookahead := uint32(99)
+	cases := []struct {
+		name   string
+		podID  string
+		event  *BlockStoredEvent
+		expect kvblock.CacheFormat
+	}{
+		{
+			name:  "plain_masked_store",
+			podID: "pod-sglang-plain",
+			event: &BlockStoredEvent{
+				BlockHashes:  []uint64{101},
+				Tokens:       makeTokens(16),
+				BlockSize:    16,
+				MaskMMTokens: true,
+			},
+			expect: kvblock.CacheFormat{BlockSize: 16, MaskMMTokens: true},
+		},
+		{
+			name:  "anchored_sub_canonical_masked_store",
+			podID: "pod-sglang-anchored",
+			event: &BlockStoredEvent{
+				BlockHashes:  []uint64{201, 202, 203, 204},
+				Tokens:       makeTokens(16),
+				BlockSize:    4,
+				MaskMMTokens: true,
+			},
+			expect: kvblock.CacheFormat{BlockSize: 16, MaskMMTokens: true},
+		},
+		{
+			name:  "bigram_masked_store",
+			podID: "pod-sglang-bigram",
+			event: &BlockStoredEvent{
+				BlockHashes:    []uint64{301},
+				Tokens:         makeTokens(4),
+				LookaheadToken: &lookahead,
+				BlockSize:      4,
+				MaskMMTokens:   true,
+			},
+			expect: kvblock.CacheFormat{Bigram: true, BlockSize: 4, MaskMMTokens: true},
+		},
+		{
+			name:  "unmasked_store",
+			podID: "pod-vllm",
+			event: &BlockStoredEvent{
+				BlockHashes: []uint64{401},
+				Tokens:      makeTokens(16),
+				BlockSize:   16,
+			},
+			expect: kvblock.CacheFormat{BlockSize: 16},
+		},
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			features, err := kvblock.ParseRawExtraKeys([][]any{{[]any{"img", int64(4)}}, nil}, "")
-			require.NoError(t, err)
-			ev := &BlockStoredEvent{BlockSize: tc.blockSize, Tokens: makeTokens(tc.numTokens)}
-			dropOffsetsUnlessDense(ev, features)
-			if tc.keep {
-				assert.Equal(t, []int{4}, features[0].MMOffsets)
-			} else {
-				assert.Nil(t, features[0].MMOffsets)
-			}
-			assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, features[0].MMHashes)
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{tc.event}}, tc.podID, "test-model")
+			format, ok := pool.CacheFormats().Get(tc.podID)
+			require.True(t, ok)
+			assert.Equal(t, tc.expect, format)
 		})
 	}
+
+	t.Run("sub_canonical_non_gpu_tier_mapped_store", func(t *testing.T) {
+		// Seed the engine-to-request key mapping from another pod's GPU store,
+		// then deliver an unanchored CPU_PINNED store with ExtraKeys == nil on
+		// a new pod so anchoredStore enters addToMappedRequestKeys.
+		tokens := makeTokens(16)
+		hashes := []uint64{501, 502, 503, 504}
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes:  hashes,
+				Tokens:       tokens,
+				BlockSize:    4,
+				DeviceTier:   "GPU",
+				MaskMMTokens: true,
+			},
+		}}, "pod-sglang-gpu-seed", "test-model")
+
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes:  hashes,
+				Tokens:       tokens,
+				BlockSize:    4,
+				DeviceTier:   "CPU_PINNED",
+				MaskMMTokens: true,
+			},
+		}}, "pod-sglang-cpu-mapped", "test-model")
+
+		format, ok := pool.CacheFormats().Get("pod-sglang-cpu-mapped")
+		require.True(t, ok)
+		assert.Equal(t, kvblock.CacheFormat{BlockSize: 16, MaskMMTokens: true}, format)
+	})
 }
 
 // TestCanonicalWritePath_ExtraKeysOneToMany verifies that events with ExtraKeys

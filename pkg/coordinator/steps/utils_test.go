@@ -1142,7 +1142,7 @@ var testGatewayRequest = gatewayRequest{
 	step:     PrefillStepName,
 	upstream: coordmetrics.UpstreamPrefill,
 	path:     reqcommon.PathCompletions,
-	body:     []byte(`{}`),
+	body:     [][]byte{[]byte(`{}`)},
 }
 
 // captureLogger returns a logger and a function that returns the lines that
@@ -1183,7 +1183,7 @@ func TestPostToGateway_ReturnsResponse(t *testing.T) {
 	defer server.Close()
 
 	req := testGatewayRequest
-	req.body = []byte(`{"model":"m"}`)
+	req.body = [][]byte{[]byte(`{"model":`), []byte(`"m"}`)}
 	req.headers = map[string]string{"x-custom": "v"}
 	resp, err := postToGateway(context.Background(), logr.Discard(), gateway.New(config.GatewayConfig{Address: server.URL}), req)
 	if err != nil {
@@ -1212,7 +1212,7 @@ func TestPostToGateway_DebugRecord(t *testing.T) {
 		name        string
 		verbosity   int
 		logMsg      string
-		body        []byte
+		body        [][]byte
 		headers     map[string]string
 		wantMsg     string
 		wantKeys    []string
@@ -1222,7 +1222,7 @@ func TestPostToGateway_DebugRecord(t *testing.T) {
 			name:        "message from the caller",
 			verbosity:   logutil.DEBUG,
 			logMsg:      "sub-request body",
-			body:        []byte(`{"model":"m"}`),
+			body:        [][]byte{[]byte(`{"model":`), []byte(`"m"}`)},
 			headers:     map[string]string{reqcommon.EPPProfileHeaderKey: gateway.PhaseEncode},
 			wantMsg:     "sub-request body",
 			wantKeys:    []string{`"index"=2`, `"path"="` + reqcommon.PathCompletions + `"`, `"bodyLen"=13`},

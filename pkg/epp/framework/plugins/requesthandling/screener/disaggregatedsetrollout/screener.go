@@ -80,7 +80,12 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	source := sourceHeader
 	// A forwarded revision header is authoritative. In particular, a decode
 	// request in P/D must use the revision stamped by prefill; it must not depend
-	// on the two EPPs sharing a CrossReplicaSyncer.
+	// on the two EPPs sharing a CrossReplicaSyncer, or on this EPP's Pod watch
+	// having seen every required role of that revision turn Ready.
+	gate := allowedRevisions
+	if requestedRevision != "" {
+		gate = nil
+	}
 	if chosenRevision == "" {
 		var drawn, overflowed string
 		drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares)
@@ -103,7 +108,7 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 			recordRevisionOverflow(c.typedName.Name, drawn, overflowed)
 		}
 	}
-	result := c.filterRevisions(endpoints, allowedRevisions, chosenRevision)
+	result := c.filterRevisions(endpoints, gate, chosenRevision)
 	if len(result) > 0 {
 		c.recordSelection(ctx, request, chosenRevision, source)
 	} else if requestedRevision != "" {

@@ -114,8 +114,8 @@ type Config struct {
 	PeakPrefillThroughput float64 `json:"peakPrefillThroughput,omitempty"`
 
 	// TTFTEstimate selects how to compute the TTFT when the source is set to prefillThroughput.
-	// TTFTEstimateBackLog (default) only accounts inFlightTokens and TTFTEstimateFull also handles
-	// the request's uncached tokens.
+	// TTFTEstimateFull (default) accounts for inFlightTokens, the request's uncached tokens,
+	// and queue wait; TTFTEstimateBackLog accounts only for inFlightTokens.
 	TTFTEstimate TTFTEstimate `json:"ttftEstimate,omitempty"`
 
 	// MaxNumSeqs is the model server's limit on running requests (vLLM
@@ -147,7 +147,7 @@ var DefaultConfig = Config{
 
 	// Calibrated for Qwen 32B on 2x H100 80GB (TP=2), vLLM 0.19; see README.
 	PeakPrefillThroughput:     15928,
-	TTFTEstimate:              TTFTEstimateBackLog,
+	TTFTEstimate:              TTFTEstimateFull,
 	QueueWaitKVCacheThreshold: 0.95,
 }
 
