@@ -517,9 +517,11 @@ helm template decode config/charts/llm-d-router-standalone -f shared.yaml -f dec
 A later values file can add parameters to a shared plugin, or skip it for one
 release by setting the entry to `null`. Each entry takes `type` and optional
 `parameters`; the map key is the plugin's `name`. A plugin with the same name in
-the selected file is an error, and so is a shared `redis-syncer` together with
-`router.epp.crossReplica.enabled`. Scheduling profiles and other lists outside
-`plugins` are not shared this way.
+the selected file is an error, and so are a shared `redis-syncer` together with
+`router.epp.crossReplica.enabled` and a `config-file` or `config-text` flag
+override. The chart re-renders the selected file, so YAML comments in a raw
+`pluginsCustomConfig` file are not retained. Scheduling profiles and other lists
+outside `plugins` are not shared this way.
 
 #### Hot reload scheduling profiles
 

@@ -9,8 +9,8 @@ keyed by plugin name so values files merge them; a null entry is skipped.
 {{- if not (kindIs "map" $shared) -}}
   {{- fail "router.epp.sharedPlugins must be a map of plugin name to {type, parameters}" -}}
 {{- end -}}
-{{- if ne (toString $config.kind) "EndpointPickerConfig" -}}
-  {{- fail "router.epp.sharedPlugins requires the selected pluginsConfigFile to be an EndpointPickerConfig" -}}
+{{- if or (ne (toString $config.apiVersion) "llm-d.ai/v1") (ne (toString $config.kind) "EndpointPickerConfig") -}}
+  {{- fail "router.epp.sharedPlugins requires the selected pluginsConfigFile to be an llm-d.ai/v1 EndpointPickerConfig" -}}
 {{- end -}}
 {{- $plugins := $config.plugins | default list -}}
 {{- $names := dict -}}

@@ -135,7 +135,11 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   # The bundled default config declares queue-scorer without a name.
   assert_rejected 'sharedPlugins.queue-scorer conflicts with a plugin of the same name' --set router.epp.sharedPlugins.queue-scorer.type=queue-scorer
   assert_rejected 'already configures redis-syncer' "${sync[@]}" --set router.epp.sharedPlugins.redis-syncer.type=redis-syncer
-  assert_rejected 'requires the selected pluginsConfigFile to be an EndpointPickerConfig' -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.kind=Other -f "${TEMP_DIR}/shared.yaml"
+  assert_rejected 'requires the selected pluginsConfigFile to be an llm-d.ai/v1 EndpointPickerConfig' -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.kind=Other -f "${TEMP_DIR}/shared.yaml"
+  assert_rejected 'requires the selected pluginsConfigFile to be an llm-d.ai/v1 EndpointPickerConfig' -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.apiVersion=other/v1 -f "${TEMP_DIR}/shared.yaml"
+  for flag in config-file config-text; do
+    assert_rejected 'router.epp.sharedPlugins requires the chart-mounted config' -f "${TEMP_DIR}/shared.yaml" --set-string "router.epp.flags.${flag}=other"
+  done
   assert_rejected 'sharedPlugins requires the selected pluginsConfigFile in the chart ConfigMap' -f "${TEMP_DIR}/shared.yaml" --set router.epp.pluginsConfigFile=missing.yaml
   echo "Shared plugins checks passed for ${chart}."
 done
