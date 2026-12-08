@@ -104,12 +104,6 @@ type poolMetric struct {
 	slot *fwkdl.Slot[attrmetrics.ScalarMetricValue]
 }
 
-var (
-	flowControlSlot      = fwkdl.NewSlot[attrmetrics.MultiClusterFlowControl](attrmetrics.MultiClusterFlowControlDataKey)
-	readyEndpointsSlot   = fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterReadyEndpointsDataKey)
-	metricsUpdatedAtSlot = fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterMetricsUpdatedAtDataKey)
-)
-
 // MultiClusterMetricsExtractor writes a pool's aggregate KV-cache utilization and queue
 // size to the attributes the multicluster scorers read. The stock per-pod fields are empty
 // on a cluster-endpoint.
@@ -119,6 +113,9 @@ type MultiClusterMetricsExtractor struct {
 	flowControlQueueFamily string
 	flowControlWaitFamily  string
 	readySpec              *Spec
+	flowControlSlot        *fwkdl.Slot[attrmetrics.MultiClusterFlowControl]
+	readyEndpointsSlot     *fwkdl.Slot[attrmetrics.ScalarMetricValue]
+	metricsUpdatedAtSlot   *fwkdl.Slot[attrmetrics.ScalarMetricValue]
 	now                    func() time.Time
 
 	mu sync.Mutex
@@ -201,6 +198,9 @@ func NewMultiClusterMetricsExtractor(name string, params *multiClusterMetricsExt
 		flowControlQueueFamily: cmp.Or(params.FlowControlQueueMetric, defaultFlowControlQueueMetric),
 		flowControlWaitFamily:  cmp.Or(params.FlowControlWaitMetric, defaultFlowControlWaitMetric),
 		readySpec:              readySpec,
+		flowControlSlot:        fwkdl.NewSlot[attrmetrics.MultiClusterFlowControl](attrmetrics.MultiClusterFlowControlDataKey),
+		readyEndpointsSlot:     fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterReadyEndpointsDataKey),
+		metricsUpdatedAtSlot:   fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterMetricsUpdatedAtDataKey),
 		now:                    time.Now,
 		waits:                  map[string]*poolWaits{},
 		ready:                  map[string]*readyCount{},
@@ -230,16 +230,16 @@ func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollI
 	// The attribute stays unset on a pool that never reported them, and is
 	// emptied on one whose flows were all deleted, so old bands do not linger.
 	if bands := e.flowControl(ep, in.Payload); bands != nil {
-		flowControlSlot.Put(ep.GetAttributes(), bands)
+		e.flowControlSlot.Put(ep.GetAttributes(), bands)
 	}
 	// Ready pods are optional too: a pool that never reported them gets no
 	// attribute, one that stopped gets readyNotReported; the hub weighs both as one.
 	if ready, ok := e.readyEndpoints(ep, in.Payload); ok {
-		readyEndpointsSlot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(ready))
+		e.readyEndpointsSlot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(ready))
 	}
 	// One missing aggregate must not mark a cluster down for good; an empty scrape does.
 	if len(errs) < len(e.metrics) {
-		metricsUpdatedAtSlot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(float64(e.now().UnixNano())/1e9))
+		e.metricsUpdatedAtSlot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(float64(e.now().UnixNano())/1e9))
 	}
 	return errors.Join(errs...)
 }
