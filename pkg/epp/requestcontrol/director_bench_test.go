@@ -187,9 +187,8 @@ func makeBenchmarkDatastoreEndpoints(n, attrs int) []fwkdl.Endpoint {
 			},
 		)
 		for j := 0; j < attrs; j++ {
-			endpoints[i].GetAttributes().Put(
-				attrmetrics.ScalarMetricDataKey(fmt.Sprintf("metric_%d", j)),
-				attrmetrics.ScalarMetricValue(float64(j)))
+			slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(fmt.Sprintf("metric_%d", j)))
+			slot.Put(endpoints[i].GetAttributes(), attrmetrics.ScalarMetricValue(float64(j)))
 		}
 	}
 	return endpoints

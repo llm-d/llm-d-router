@@ -391,7 +391,7 @@ func TestDetector_SaturationIgnorePolicy(t *testing.T) {
 // would inject, under the key the detector reads for a default (unnamed)
 // producer.
 func withInFlightLoad(e fwkdl.Endpoint, requests int64) fwkdl.Endpoint {
-	e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: requests})
+	fwkdl.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(e.GetAttributes(), &attrconcurrency.InFlightLoad{Requests: requests})
 	return e
 }
 

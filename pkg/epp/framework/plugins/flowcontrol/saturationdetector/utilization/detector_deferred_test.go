@@ -54,7 +54,7 @@ func TestDetector_Saturation_QueueTermLeavesDeferredOut(t *testing.T) {
 		metrics.KVCacheUsagePercent = 0.1
 		metrics.UpdateTime = baseTime
 		e := fwkdl.NewEndpoint(meta, metrics)
-		e.GetAttributes().Put(attrmetrics.ScalarMetricDataKey("DeferredQueueSize"), attrmetrics.ScalarMetricValue(deferred))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey("DeferredQueueSize")).Put(e.GetAttributes(), attrmetrics.ScalarMetricValue(deferred))
 		return e
 	}
 

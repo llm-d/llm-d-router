@@ -114,6 +114,10 @@ func (ep *endpoint) Clone() fwkdl.AttributeMap {
 	return ep.AttributeMap.Clone()
 }
 
+func (ep *endpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
+	fwkdl.NewRawSlot(key).Put(ep.AttributeMap, value)
+}
+
 // Peek returns an uncloned attribute view when the embedded map supports it.
 // Callers must not mutate the result. Falls back to Get otherwise.
 func (ep *endpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {

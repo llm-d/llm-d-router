@@ -47,7 +47,7 @@ func TestMultiClusterScorerFactory(t *testing.T) {
 func newQueueEP(q float64, set bool) fwksched.Endpoint {
 	attr := fwkdl.NewAttributes()
 	if set {
-		attr.Put(attrmetrics.MultiClusterQueueSizeDataKey, attrmetrics.ScalarMetricValue(q))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterQueueSizeDataKey).Put(attr, attrmetrics.ScalarMetricValue(q))
 	}
 	return fwksched.NewEndpoint(nil, nil, attr)
 }

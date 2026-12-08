@@ -973,7 +973,7 @@ func TestRunScorer_ScopesTheWrappedPluginDeclarations(t *testing.T) {
 	key := fwkplugin.NewDataKey("declared", "some-producer")
 
 	attrs := fwkdl.NewAttributes()
-	attrs.Put(key, testScoreAttr("value"))
+	fwkdl.NewSlot[testScoreAttr](key).Put(attrs, testScoreAttr("value"))
 	endpoint := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "ep-1"}},
 		&fwkdl.Metrics{}, attrs)
@@ -1035,8 +1035,8 @@ func TestRunPickerPlugin_ScopesThePickerDeclarations(t *testing.T) {
 	scores := map[fwksched.Endpoint]float64{}
 	for i, name := range []string{"ep-1", "ep-2", "ep-3"} {
 		attrs := fwkdl.NewAttributes()
-		attrs.Put(declared, testScoreAttr("declared"))
-		attrs.Put(undeclared, testScoreAttr("secret"))
+		fwkdl.NewSlot[testScoreAttr](declared).Put(attrs, testScoreAttr("declared"))
+		fwkdl.NewSlot[testScoreAttr](undeclared).Put(attrs, testScoreAttr("secret"))
 		endpoint := fwksched.NewEndpoint(
 			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, &fwkdl.Metrics{}, attrs)
 		scores[endpoint] = float64(i)

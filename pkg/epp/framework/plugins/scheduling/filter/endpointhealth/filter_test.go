@@ -58,7 +58,7 @@ func id(name string) fwkdl.ID {
 func endpoint(name string, status *fwkdl.PollStatus) fwksched.Endpoint {
 	attrs := fwkdl.NewAttributes()
 	if status != nil {
-		attrs.Put(fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType), status)
+		fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType)).Put(attrs, status)
 	}
 	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: id(name)}, fwkdl.NewMetrics(), attrs)
 }
@@ -631,7 +631,7 @@ func TestPollHealth(t *testing.T) {
 func TestPollHealthReadsConfiguredSource(t *testing.T) {
 	f, clock := newTestFilter(t, parameters{PollSource: "vllm-metrics"})
 	attrs := fwkdl.NewAttributes()
-	attrs.Put(fwkdl.PollStatusDataKey("vllm-metrics"), failing(3, clock.now().Add(-time.Minute)))
+	fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey("vllm-metrics")).Put(attrs, failing(3, clock.now().Add(-time.Minute)))
 	custom := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: id("custom")}, nil, attrs)
 	otherSource := endpoint("other-source", failing(3, clock.now().Add(-time.Minute)))
 

@@ -56,7 +56,7 @@ func cluster(name string, labels map[string]string, updatedAt time.Time) schedul
 
 func clusterWith(name string, labels map[string]string, updatedAt time.Time, attrs fwkdl.AttributeMap) scheduling.Endpoint {
 	if !updatedAt.IsZero() {
-		attrs.Put(attrmetrics.MultiClusterMetricsUpdatedAtDataKey, attrmetrics.ScalarMetricValue(float64(updatedAt.Unix())))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterMetricsUpdatedAtDataKey).Put(attrs, attrmetrics.ScalarMetricValue(float64(updatedAt.Unix())))
 	}
 	return scheduling.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}, Labels: labels},
 		&fwkdl.Metrics{}, attrs)
@@ -70,7 +70,7 @@ func shared(name, share string) scheduling.Endpoint {
 		if err != nil {
 			panic(err)
 		}
-		attrs.Put(attrmetrics.MultiClusterReadyEndpointsDataKey, attrmetrics.ScalarMetricValue(ready))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterReadyEndpointsDataKey).Put(attrs, attrmetrics.ScalarMetricValue(ready))
 	}
 	return clusterWith(name, nil, fresh, attrs)
 }

@@ -49,10 +49,14 @@ func (d *anotherDummy) Clone() Cloneable {
 	return &anotherDummy{Number: d.Number}
 }
 
+func put(m AttributeMap, key fwkplugin.DataKey, value Cloneable) {
+	m.(rawPutter).putRaw(key, value)
+}
+
 func TestExpectPutThenGetToMatch(t *testing.T) {
 	attrs := NewAttributes()
 	original := &dummy{"foo"}
-	attrs.Put(keyA, original)
+	put(attrs, keyA, original)
 
 	got, ok := attrs.Get(keyA)
 	assert.True(t, ok, "expected key to exist")
@@ -70,8 +74,8 @@ func TestExpectKeysToMatchAdded(t *testing.T) {
 	attrs := NewAttributes()
 	keyX := fwkplugin.NewDataKey("x", "test-producer")
 	keyY := fwkplugin.NewDataKey("y", "test-producer")
-	attrs.Put(keyX, &dummy{"1"})
-	attrs.Put(keyY, &dummy{"2"})
+	put(attrs, keyX, &dummy{"1"})
+	put(attrs, keyY, &dummy{"2"})
 
 	keys := attrs.Keys()
 	assert.Len(t, keys, 2)
@@ -81,7 +85,7 @@ func TestExpectKeysToMatchAdded(t *testing.T) {
 func TestCloneReturnsCopy(t *testing.T) {
 	original := NewAttributes()
 	keyK := fwkplugin.NewDataKey("k", "test-producer")
-	original.Put(keyK, &dummy{"value"})
+	put(original, keyK, &dummy{"value"})
 
 	cloned := original.Clone()
 
@@ -98,7 +102,7 @@ func TestReadAttribute(t *testing.T) {
 	// successful retrieval
 	attrs := NewAttributes()
 	original := &dummy{"foo"}
-	attrs.Put(keyA, original)
+	put(attrs, keyA, original)
 
 	got, ok := ReadAttribute[*dummy](attrs, keyA)
 	assert.True(t, ok, "expected key to exist and value to be of type *dummy")
@@ -118,13 +122,13 @@ func TestReadAttribute(t *testing.T) {
 
 func TestKeysWithDifferentProducersAreDistinct(t *testing.T) {
 	attrs := NewAttributes()
-	attrs.Put(keyA, &dummy{"foo"})
+	put(attrs, keyA, &dummy{"foo"})
 
 	other := keyA.WithNonEmptyProducerName("other-producer")
 	_, ok := attrs.Get(other)
 	assert.False(t, ok, "expected key with a different producer name to be a distinct entry")
 
-	attrs.Put(other, &dummy{"bar"})
+	put(attrs, other, &dummy{"bar"})
 	got, ok := attrs.Get(keyA)
 	assert.True(t, ok)
 	assert.Equal(t, "foo", got.(*dummy).Text, "expected the original entry to be untouched")
@@ -133,7 +137,7 @@ func TestKeysWithDifferentProducersAreDistinct(t *testing.T) {
 func TestPutIsolatesFromCallerMutation(t *testing.T) {
 	attrs := NewAttributes()
 	original := &dummy{"before"}
-	attrs.Put(keyA, original)
+	put(attrs, keyA, original)
 
 	// Mutate the value the caller passed to Put after the call returns.
 	original.Text = "after"
@@ -154,7 +158,7 @@ func TestDynamicAttribute(t *testing.T) {
 	}
 
 	dynamicKey := fwkplugin.NewDataKey("dynamic", "test-producer")
-	attrs.Put(dynamicKey, dynamic)
+	put(attrs, dynamicKey, dynamic)
 
 	// First read
 	got, ok := attrs.Get(dynamicKey)
@@ -172,7 +176,7 @@ func TestDynamicAttribute(t *testing.T) {
 
 func TestOverlayAttributes_ReadThroughAndWriteIsolation(t *testing.T) {
 	base := NewAttributes()
-	base.Put(keyA, &dummy{"from-base"})
+	put(base, keyA, &dummy{"from-base"})
 
 	overlay := NewOverlayAttributes(base)
 
@@ -187,7 +191,7 @@ func TestOverlayAttributes_ReadThroughAndWriteIsolation(t *testing.T) {
 
 	// Put writes only to the overlay and isolates from caller mutation.
 	written := &dummy{"overlay-b"}
-	overlay.Put(keyB, written)
+	put(overlay, keyB, written)
 	written.Text = "mutated-after-put"
 
 	gotB, ok := overlay.Get(keyB)
@@ -198,7 +202,7 @@ func TestOverlayAttributes_ReadThroughAndWriteIsolation(t *testing.T) {
 	assert.False(t, inBase, "overlay Put must not mutate base")
 
 	// Put with nil value is a no-op and must not shadow base.
-	overlay.Put(keyA, nil)
+	put(overlay, keyA, nil)
 	gotA, ok := overlay.Get(keyA)
 	require.True(t, ok)
 	assert.Equal(t, "from-base", gotA.(*dummy).Text)
@@ -206,13 +210,13 @@ func TestOverlayAttributes_ReadThroughAndWriteIsolation(t *testing.T) {
 
 func TestOverlayAttributes_PutTypedNilClone(t *testing.T) {
 	base := NewAttributes()
-	base.Put(keyA, &dummy{"from-base"})
+	put(base, keyA, &dummy{"from-base"})
 
 	overlay := NewOverlayAttributes(base)
 
 	var typedNil *DynamicAttribute
-	overlay.Put(keyA, typedNil)
-	overlay.Put(keyB, typedNil)
+	put(overlay, keyA, typedNil)
+	put(overlay, keyB, typedNil)
 
 	assert.Nil(t, overlay.(*overlayAttributes).state.Load(), "Put with nil Clone() must not allocate overlay state")
 
@@ -233,14 +237,14 @@ func TestOverlayAttributes_PutTypedNilClone(t *testing.T) {
 func TestOverlayAttributes_ShadowingAndKeysDeduplication(t *testing.T) {
 	keyC := fwkplugin.NewDataKey("c", "test-producer")
 	base := NewAttributes()
-	base.Put(keyA, &dummy{"base-a"})
-	base.Put(keyB, &dummy{"base-b"})
+	put(base, keyA, &dummy{"base-a"})
+	put(base, keyB, &dummy{"base-b"})
 
 	overlay := NewOverlayAttributes(base)
 	assert.ElementsMatch(t, []fwkplugin.DataKey{keyA, keyB}, overlay.Keys())
 
-	overlay.Put(keyB, &dummy{"overlay-b"})
-	overlay.Put(keyC, &dummy{"overlay-c"})
+	put(overlay, keyB, &dummy{"overlay-b"})
+	put(overlay, keyC, &dummy{"overlay-c"})
 
 	gotB, ok := overlay.Get(keyB)
 	require.True(t, ok)
@@ -255,7 +259,7 @@ func TestOverlayAttributes_ShadowingAndKeysDeduplication(t *testing.T) {
 
 func TestOverlayAttributes_Peek(t *testing.T) {
 	base := NewAttributes()
-	base.Put(keyA, &dummy{"base-a"})
+	put(base, keyA, &dummy{"base-a"})
 
 	overlay := NewOverlayAttributes(base)
 	p := overlay.(peeker)
@@ -268,7 +272,7 @@ func TestOverlayAttributes_Peek(t *testing.T) {
 	assert.Same(t, basePeek, overlayPeek, "Peek on untouched overlay should return base's stored instance")
 
 	// After Put, Peek returns the overlay's stored instance without cloning.
-	overlay.Put(keyA, &dummy{"overlay-a"})
+	put(overlay, keyA, &dummy{"overlay-a"})
 	first, ok := p.Peek(keyA)
 	require.True(t, ok)
 	second, ok := p.Peek(keyA)
@@ -277,7 +281,7 @@ func TestOverlayAttributes_Peek(t *testing.T) {
 	assert.Equal(t, "overlay-a", first.(*dummy).Text)
 
 	// A DynamicAttribute in overlay that resolves to nil shadows base rather than falling through.
-	overlay.Put(keyA, &DynamicAttribute{Get: func() Cloneable { return nil }})
+	put(overlay, keyA, &DynamicAttribute{Get: func() Cloneable { return nil }})
 	_, ok = overlay.Get(keyA)
 	assert.False(t, ok)
 	_, ok = p.Peek(keyA)
@@ -294,7 +298,7 @@ func TestOverlayAttributes_NilBase(t *testing.T) {
 	assert.Empty(t, overlay.Keys())
 	assert.Empty(t, overlay.Clone().Keys())
 
-	overlay.Put(keyA, &dummy{"only-overlay"})
+	put(overlay, keyA, &dummy{"only-overlay"})
 	got, ok := overlay.Get(keyA)
 	require.True(t, ok)
 	assert.Equal(t, "only-overlay", got.(*dummy).Text)
@@ -303,17 +307,17 @@ func TestOverlayAttributes_NilBase(t *testing.T) {
 
 func TestOverlayAttributes_CloneDecouplesFromBaseAndOverlay(t *testing.T) {
 	base := NewAttributes()
-	base.Put(keyA, &dummy{"base-a"})
-	base.Put(keyB, &dummy{"base-b"})
+	put(base, keyA, &dummy{"base-a"})
+	put(base, keyB, &dummy{"base-b"})
 
 	overlay := NewOverlayAttributes(base)
-	overlay.Put(keyB, &dummy{"overlay-b"})
+	put(overlay, keyB, &dummy{"overlay-b"})
 
 	cloned := overlay.Clone()
 
 	// Mutating both base and overlay afterwards must not affect cloned.
-	base.Put(keyA, &dummy{"base-a-updated"})
-	overlay.Put(keyB, &dummy{"overlay-b-updated"})
+	put(base, keyA, &dummy{"base-a-updated"})
+	put(overlay, keyB, &dummy{"overlay-b-updated"})
 
 	gotA, ok := cloned.Get(keyA)
 	require.True(t, ok)
@@ -326,7 +330,7 @@ func TestOverlayAttributes_CloneDecouplesFromBaseAndOverlay(t *testing.T) {
 
 func TestOverlayAttributes_ConcurrentAccess(t *testing.T) {
 	base := NewAttributes()
-	base.Put(keyA, &dummy{"base"})
+	put(base, keyA, &dummy{"base"})
 
 	overlay := NewOverlayAttributes(base)
 	p := overlay.(peeker)
@@ -337,8 +341,8 @@ func TestOverlayAttributes_ConcurrentAccess(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 200 {
-				overlay.Put(keyB, &dummy{"overlay"})
-				base.Put(keyA, &dummy{"base-updated"})
+				put(overlay, keyB, &dummy{"overlay"})
+				put(base, keyA, &dummy{"base-updated"})
 				_, _ = overlay.Get(keyA)
 				_, _ = overlay.Get(keyB)
 				_, _ = p.Peek(keyA)
@@ -349,4 +353,24 @@ func TestOverlayAttributes_ConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestAttributeMapsHaveNoPublicPut(t *testing.T) {
+	type putter interface {
+		Put(fwkplugin.DataKey, Cloneable)
+	}
+	maps := map[string]AttributeMap{
+		"attributes":             NewAttributes(),
+		"attributes_clone":       NewAttributes().Clone(),
+		"overlay":                NewOverlayAttributes(NewAttributes()),
+		"overlay_nil_base":       NewOverlayAttributes(nil),
+		"overlay_clone":          NewOverlayAttributes(NewAttributes()).Clone(),
+		"overlay_nil_base_clone": NewOverlayAttributes(nil).Clone(),
+	}
+	for name, m := range maps {
+		t.Run(name, func(t *testing.T) {
+			_, ok := m.(putter)
+			assert.False(t, ok, "%T exposes Put, so a producer can write without a Slot", m)
+		})
+	}
 }

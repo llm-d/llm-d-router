@@ -70,8 +70,8 @@ func (p *producerConsumerPlugin) Consumes() fwkplugin.DataDependencies { return 
 func newEndpoint(t *testing.T) fwksched.Endpoint {
 	t.Helper()
 	attrs := fwkdl.NewAttributes()
-	attrs.Put(consumedKey, cloneableStr("consumed-value"))
-	attrs.Put(undeclaredKey, cloneableStr("secret"))
+	fwkdl.NewSlot[cloneableStr](consumedKey).Put(attrs, cloneableStr("consumed-value"))
+	fwkdl.NewSlot[cloneableStr](undeclaredKey).Put(attrs, cloneableStr("secret"))
 	return fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "ns", Name: "ep"}},
 		&fwkdl.Metrics{},
@@ -114,6 +114,18 @@ func TestScope_PutOutsideProducesIsRejectedAndReported(t *testing.T) {
 	assert.Equal(t, cloneableStr("secret"), value, "an undeclared write must not overwrite another plugin's attribute")
 	require.Error(t, violation.Write(), "an undeclared write must be reportable by the caller")
 	assert.Contains(t, violation.Write().Error(), "Produces()")
+}
+
+func TestScope_SlotPutOutsideProducesIsRejected(t *testing.T) {
+	endpoint := newEndpoint(t)
+	scoped, violation := scopeProducerConsumer(t, endpoint)
+
+	fwkdl.NewSlot[cloneableStr](undeclaredKey).Put(scoped, cloneableStr("overwritten"))
+
+	value, ok := endpoint.Get(undeclaredKey)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableStr("secret"), value, "a slot write must go through the scope check")
+	require.Error(t, violation.Write())
 }
 
 // Every wrapper from one Scope call shares its Violations, so a plugin that

@@ -62,7 +62,7 @@ func (e *nilMetadataEndpoint) GetMetadata() *fwkdl.EndpointMetadata {
 // endpointWithModels builds a scraped endpoint carrying the given models as its collected attribute.
 func endpointWithModels(models ...attrmodels.ModelData) fwkdl.Endpoint {
 	ep := fwkdl.NewEndpoint(nil, nil)
-	ep.GetAttributes().Put(attrmodels.ModelsAttributeKey, attrmodels.ModelDataCollection(models))
+	fwkdl.NewSlot[attrmodels.ModelDataCollection](attrmodels.ModelsAttributeKey).Put(ep.GetAttributes(), attrmodels.ModelDataCollection(models))
 	return ep
 }
 
@@ -70,13 +70,13 @@ func endpointWithModels(models ...attrmodels.ModelData) fwkdl.Endpoint {
 // the identity-ordered dedup winner when the same model ID is reported by multiple endpoints.
 func endpointWithIDAndModels(id string, models ...attrmodels.ModelData) fwkdl.Endpoint {
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: id}}, nil)
-	ep.GetAttributes().Put(attrmodels.ModelsAttributeKey, attrmodels.ModelDataCollection(models))
+	fwkdl.NewSlot[attrmodels.ModelDataCollection](attrmodels.ModelsAttributeKey).Put(ep.GetAttributes(), attrmodels.ModelDataCollection(models))
 	return ep
 }
 
 func endpointWithNilMetadata(models ...attrmodels.ModelData) fwkdl.Endpoint {
 	ep := fwkdl.NewEndpoint(nil, nil)
-	ep.GetAttributes().Put(attrmodels.ModelsAttributeKey, attrmodels.ModelDataCollection(models))
+	fwkdl.NewSlot[attrmodels.ModelDataCollection](attrmodels.ModelsAttributeKey).Put(ep.GetAttributes(), attrmodels.ModelDataCollection(models))
 	return &nilMetadataEndpoint{Endpoint: ep}
 }
 
@@ -89,8 +89,8 @@ func TestModelsResponderConcurrentWithPodChurn(t *testing.T) {
 	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: stableID, Address: "10.0.0.1", Port: "8000"})
 	stableEndpoints := ds.PodList(datastore.AllPodsPredicate)
 	require.Len(t, stableEndpoints, 1)
-	stableEndpoints[0].GetAttributes().Put(
-		attrmodels.ModelsAttributeKey,
+	fwkdl.NewSlot[attrmodels.ModelDataCollection](attrmodels.ModelsAttributeKey).Put(
+		stableEndpoints[0].GetAttributes(),
 		attrmodels.ModelDataCollection{{ID: "stable-model"}},
 	)
 
@@ -121,8 +121,8 @@ func TestModelsResponderConcurrentWithPodChurn(t *testing.T) {
 					for _, endpoint := range ds.PodList(func(endpoint fwkdl.Endpoint) bool {
 						return endpoint.GetMetadata().ID == id
 					}) {
-						endpoint.GetAttributes().Put(
-							attrmodels.ModelsAttributeKey,
+						fwkdl.NewSlot[attrmodels.ModelDataCollection](attrmodels.ModelsAttributeKey).Put(
+							endpoint.GetAttributes(),
 							attrmodels.ModelDataCollection{{ID: "model-" + id.Name}},
 						)
 					}
@@ -182,7 +182,7 @@ func unmarshalModelResponse(t *testing.T, body json.RawMessage) extmodels.ModelR
 func scheduledEndpoint(name string, models ...attrmodels.ModelData) fwksched.Endpoint {
 	attributes := fwkdl.NewAttributes()
 	if models != nil {
-		attributes.Put(attrmodels.ModelsAttributeKey, attrmodels.ModelDataCollection(models))
+		fwkdl.NewSlot[attrmodels.ModelDataCollection](attrmodels.ModelsAttributeKey).Put(attributes, attrmodels.ModelDataCollection(models))
 	}
 	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: name}}, nil, attributes)
 }

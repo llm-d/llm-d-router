@@ -574,7 +574,7 @@ func TestPollRecoveryClearsWaitingRequests(t *testing.T) {
 	polled := func(status *fwkdl.PollStatus) fwksched.Endpoint {
 		attrs := fwkdl.NewAttributes()
 		if status != nil {
-			attrs.Put(fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType), status)
+			fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType)).Put(attrs, status)
 		}
 		return fwksched.NewEndpoint(podA, fwkdl.NewMetrics(), attrs)
 	}

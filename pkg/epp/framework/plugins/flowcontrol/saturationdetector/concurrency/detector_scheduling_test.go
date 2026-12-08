@@ -65,7 +65,7 @@ func scheduleReleasedRequest(t *testing.T, mode concurrencyMode, failClosed bool
 	meta := &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: "pod1", Namespace: "default"}}
 	pod := datalayer.NewEndpoint(meta, nil)
 	candidateAt := func(load attrconcurrency.InFlightLoad) fwksched.Endpoint {
-		pod.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &load)
+		datalayer.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(pod.GetAttributes(), &load)
 		candidate := fwksched.NewEndpoint(meta, pod.GetMetrics(), pod.GetAttributes())
 		candidate.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: 30})
 		return candidate
