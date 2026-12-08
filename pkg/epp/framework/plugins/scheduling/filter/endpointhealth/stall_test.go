@@ -270,9 +270,8 @@ func TestMidStreamStall(t *testing.T) {
 	assert.Equal(t, []string{"b"}, kept(t, f), "both streams stopped stallDuration ago")
 }
 
-// TestEndedRequestsNoLongerWait covers callers that give up on a stalled
-// endpoint: their requests end without progress and no longer count toward a
-// stall.
+// TestEndedRequestsNoLongerWait covers requests that end before stallDuration:
+// they stop waiting and do not count toward a stall.
 func TestEndedRequestsNoLongerWait(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -488,12 +487,13 @@ func TestDisaggregatedUntrackedHeaderCases(t *testing.T) {
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
 	grpcFailedHeaders := grpcStreamHeaders("14")
 	grpcFailedHeaders[routing.FailedStageHeader] = routing.StageNonePrefilled
+	grpcTrailersOnlyOK := grpcStreamHeaders(grpcframe.StatusOK)
+	grpcTrailersOnlyOK[routing.FailedStageHeader] = routing.StageNonePrefilled
 
 	tests := []struct {
 		name        string
 		disagg      bool
 		headers     map[string]string
-		endOfStream bool
 		reqMetadata map[string]any
 	}{
 		{
@@ -512,12 +512,6 @@ func TestDisaggregatedUntrackedHeaderCases(t *testing.T) {
 			headers: pdStreamHeaders("503", routing.StageNonePrefilled),
 		},
 		{
-			name:        "end_of_stream_header",
-			disagg:      true,
-			headers:     pdStreamHeaders("200", routing.StageNonePrefilled),
-			endOfStream: true,
-		},
-		{
 			name:    "failed_stage_prefill",
 			disagg:  true,
 			headers: pdStreamHeaders("200", routing.StagePrefill),
@@ -526,6 +520,11 @@ func TestDisaggregatedUntrackedHeaderCases(t *testing.T) {
 			name:    "grpc_failed_status_header",
 			disagg:  true,
 			headers: grpcFailedHeaders,
+		},
+		{
+			name:    "grpc_trailers_only_ok_header",
+			disagg:  true,
+			headers: grpcTrailersOnlyOK,
 		},
 		{
 			name:        "served_elsewhere_at_header",
@@ -549,7 +548,6 @@ func TestDisaggregatedUntrackedHeaderCases(t *testing.T) {
 				f.ResponseHeader(t.Context(), req, &fwkrh.Response{
 					RequestID:   reqID,
 					Headers:     tt.headers,
-					EndOfStream: tt.endOfStream,
 					ReqMetadata: tt.reqMetadata,
 				}, podA)
 			}
@@ -672,13 +670,111 @@ func TestHealthyLongStreamDisconnectDoesNotAddStrike(t *testing.T) {
 	chunk(t, f, "r1", podA, httpHeaders("200"))
 	chunk(t, f, "r2", podA, httpHeaders("200"))
 
-	// Requests end after stallDuration since dispatch, but endpoint progressed recently.
+	// Requests end after stallDuration since dispatch, while the endpoint progressed within stallDuration.
 	clock.advance(2 * time.Second)
 	end(t, f, "r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
 	end(t, f, "r2", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
 
 	clock.advance(time.Hour)
 	assert.Equal(t, []string{"a", "b"}, kept(t, f))
+}
+
+func TestNonSilentTerminationsDoNotAddStallStrike(t *testing.T) {
+	tests := []struct {
+		name    string
+		headers map[string]string
+		cause   fwkrh.TerminationCause
+	}{
+		{name: "natural_400", headers: httpHeaders("400"), cause: fwkrh.TerminationCauseNatural},
+		{name: "natural_500", headers: httpHeaders("500"), cause: fwkrh.TerminationCauseNatural},
+		{name: "natural_504", headers: httpHeaders("504"), cause: fwkrh.TerminationCauseNatural},
+		{name: "flow_control_evicted", headers: httpHeaders("200"), cause: fwkrh.TerminationCauseEvicted},
+		{name: "error_status_disconnect", headers: httpHeaders("500"), cause: fwkrh.TerminationCauseClientDisconnect},
+		{name: "grpc_error_disconnect", headers: grpcStreamHeaders("14"), cause: fwkrh.TerminationCauseClientDisconnect},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, clock := newStallFilter(t, parameters{ResponseFailureThreshold: intPtr(0)})
+			for _, reqID := range []string{"r1", "r2"} {
+				dispatch(t, f, reqID, podA)
+				clock.advance(stallDuration)
+				end(t, f, reqID, podA, tt.headers, tt.cause)
+			}
+			assert.Equal(t, []string{"a", "b"}, kept(t, f))
+			assert.Empty(t, f.tracker.endpoints[podA.ID].silentStalls)
+		})
+	}
+}
+
+func TestSilentStallStrikesExpireAndAreBounded(t *testing.T) {
+	t.Run("expires_in_evaluate", func(t *testing.T) {
+		f, clock := newStallFilter(t, parameters{})
+		dispatch(t, f, "r1", podA)
+		clock.advance(stallDuration)
+		end(t, f, "r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+
+		// After 2*stallDuration, the strike from r1 expires before r2 ages.
+		clock.advance(stallDuration)
+		dispatch(t, f, "r2", podA)
+		clock.advance(stallDuration)
+		assert.Equal(t, []string{"a", "b"}, kept(t, f), "expired strike cannot combine with one aged request")
+		assert.Empty(t, f.tracker.endpoints[podA.ID].silentStalls)
+	})
+
+	t.Run("expires_in_prune_pending", func(t *testing.T) {
+		f, clock := newStallFilter(t, parameters{})
+		dispatch(t, f, "r1", podA)
+		clock.advance(stallDuration)
+		end(t, f, "r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+		require.Len(t, f.tracker.endpoints[podA.ID].silentStalls, 1)
+
+		clock.advance(2 * stallDuration)
+		f.tracker.prunePending(clock.now(), time.Hour)
+		assert.Empty(t, f.tracker.endpoints[podA.ID].silentStalls)
+	})
+
+	t.Run("bounded_under_ejection_cap_and_ignored_when_poll_unhealthy", func(t *testing.T) {
+		f, clock := newStallFilter(t, parameters{MaxEjectionPercent: intPtr(50), StallMinRequests: intPtr(2)})
+		failResponses(t, f, podB)
+		require.Equal(t, []string{"a"}, kept(t, f))
+
+		// End 5 concurrent requests at the same timestamp so all 5 are within
+		// strikeTTL and the cap at stallMinRequests (2) must evict older entries.
+		for i := range 5 {
+			prefill := &fwkdl.EndpointMetadata{
+				ID: id(fmt.Sprintf("prefill-%d", i)), Address: fmt.Sprintf("10.0.1.%d", i+1), Port: "8000",
+			}
+			req := pdRequest(podA, prefill)
+			req.RequestID = fmt.Sprintf("r%d", i)
+			f.ResponseHeader(t.Context(), req, &fwkrh.Response{
+				RequestID: req.RequestID,
+				Headers:   pdStreamHeaders("200", routing.StageNonePrefilled),
+			}, podA)
+		}
+		clock.advance(stallDuration)
+		for i := range 5 {
+			end(t, f, fmt.Sprintf("r%d", i), podA, pdStreamHeaders("200", routing.StageNonePrefilled),
+				fwkrh.TerminationCauseClientDisconnect)
+		}
+		strikes := f.tracker.endpoints[podA.ID].silentStalls
+		require.Len(t, strikes, 2, "strikes are capped at stallMinRequests")
+		assert.Equal(t, id("prefill-3"), strikes[0].peer)
+		assert.Equal(t, id("prefill-4"), strikes[1].peer)
+
+		// Mark podA poll-unhealthy and confirm further silent timeouts are ignored.
+		attrs := fwkdl.NewAttributes()
+		attrs.Put(fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType), failing(3, clock.now().Add(-time.Minute)))
+		f.Filter(t.Context(), nil, []fwksched.Endpoint{
+			fwksched.NewEndpoint(podA, fwkdl.NewMetrics(), attrs),
+			endpointAt("b", podB.Address),
+		})
+		f.tracker.endpoints[podA.ID].clearSilentStalls()
+		dispatch(t, f, "excluded-r1", podA)
+		clock.advance(stallDuration)
+		end(t, f, "excluded-r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+		assert.Empty(t, f.tracker.endpoints[podA.ID].silentStalls, "excluded endpoints do not accumulate strikes")
+	})
 }
 
 func TestReadmissionClearsSilentStallStrikes(t *testing.T) {

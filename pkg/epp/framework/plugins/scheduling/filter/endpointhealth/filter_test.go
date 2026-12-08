@@ -404,23 +404,32 @@ func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
 	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
 
 	for range 5 {
-		respond(f, "decode", "504")
-		pdRespond(f, request, decode, "504", routing.StageDecode)
-		pdRespond(f, request, decode, "504", routing.StageNone)
-		pdRespond(f, request, decode, "504", routing.StageNonePrefilled)
+		f.ResponseHeader(t.Context(), nil,
+			&fwkrh.Response{Headers: map[string]string{reqcommon.PseudoHeaderStatus: "504"}}, decode)
 	}
-	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)),
-		"non-PD and decode 504s do not eject when 504 is outside responseFailureCodes")
+	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"non-PD 504s do not eject when 504 is outside responseFailureCodes")
+	require.InDelta(t, 0, counterValue(t, ejections, "health", reasonResponse), 0)
+
+	for _, stage := range []string{routing.StageDecode, routing.StageNone, routing.StageNonePrefilled} {
+		for range 5 {
+			pdRespond(f, request, decode, "504", stage)
+		}
+		require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+			"stage %q 504s do not eject when 504 is outside responseFailureCodes", stage)
+		require.InDelta(t, 0, counterValue(t, ejections, "health", reasonResponse), 0)
+	}
 
 	for range 2 {
 		pdRespond(f, request, decode, "504", routing.StagePrefill)
 	}
-	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)),
+	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
 		"two prefill timeouts are below the threshold")
 
 	pdRespond(f, request, decode, "504", routing.StagePrefill)
-	assert.Equal(t, []string{"decode"}, names(f.Filter(context.Background(), nil, candidates)),
+	assert.Equal(t, []string{"decode"}, names(f.Filter(t.Context(), nil, candidates)),
 		"the third prefill 504 ejects the prefill endpoint while decode stays healthy")
+	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonResponse), 0)
 }
 
 // TestMarkerIgnoredWithoutDisaggregatedStage covers a pool without the sidecar,

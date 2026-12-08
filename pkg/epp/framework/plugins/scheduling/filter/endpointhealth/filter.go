@@ -89,7 +89,8 @@ type parameters struct {
 	ResponseFailureThreshold *int `json:"responseFailureThreshold,omitempty"`
 
 	// ResponseFailureCodes are the response statuses counted as failures.
-	// Defaults to 502 and 503.
+	// Defaults to 502 and 503. A 504 attributed to the prefill stage always
+	// counts against the prefill endpoint regardless of this list.
 	ResponseFailureCodes []int `json:"responseFailureCodes,omitempty"`
 
 	// EjectionDuration is how long the first response or stall ejection
@@ -418,20 +419,18 @@ func (f *EndpointHealthFilter) observeStallHeader(request *fwksched.InferenceReq
 		f.tracker.forget(targetEndpoint.ID, address, id)
 		return
 	}
-	if response.EndOfStream || id == "" {
+	if id == "" {
+		return
+	}
+	stage := failedStage(request, response)
+	if stage != routing.StageNonePrefilled && stage != routing.StageNone {
 		return
 	}
 	code, ok := responseStatus(response.Headers)
 	if !ok || code < 200 || code > 299 {
 		return
 	}
-	if grpcResponse(response.Headers) {
-		if gs := response.Headers[grpcframe.HeaderStatus]; gs != "" && gs != grpcframe.StatusOK {
-			return
-		}
-	}
-	stage := failedStage(request, response)
-	if stage != routing.StageNonePrefilled && stage != routing.StageNone {
+	if grpcResponse(response.Headers) && response.Headers[grpcframe.HeaderStatus] != "" {
 		return
 	}
 	var peer fwkdl.ID
@@ -457,7 +456,33 @@ func (f *EndpointHealthFilter) observeStallBody(request *fwksched.InferenceReque
 		f.tracker.forget(targetEndpoint.ID, address, id)
 		return
 	}
-	f.tracker.observeBody(targetEndpoint.ID, address, id, bodyProgress(response), response.EndOfStream, f.now())
+	f.tracker.observeBody(targetEndpoint.ID, address, id, bodyProgress(response),
+		response.EndOfStream, silentTermination(response), f.now())
+}
+
+// silentTermination reports whether an end-of-stream event ended without server
+// output due to a disconnect, stream error, or unobserved termination rather
+// than a natural response, flow-control eviction, or server error status.
+func silentTermination(response *fwkrh.Response) bool {
+	if !response.EndOfStream {
+		return false
+	}
+	switch response.TerminationCause {
+	case fwkrh.TerminationCauseClientDisconnect,
+		fwkrh.TerminationCauseError,
+		fwkrh.TerminationCauseNotObserved:
+	default:
+		return false
+	}
+	if code, ok := responseStatus(response.Headers); ok && (code < 200 || code > 299) {
+		return false
+	}
+	if grpcResponse(response.Headers) {
+		if gs := response.Headers[grpcframe.HeaderStatus]; gs != "" && gs != grpcframe.StatusOK {
+			return false
+		}
+	}
+	return true
 }
 
 // bodyProgress reports whether a response body event delivered output of a
