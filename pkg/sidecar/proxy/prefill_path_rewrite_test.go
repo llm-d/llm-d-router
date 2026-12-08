@@ -35,6 +35,9 @@ const (
 func TestPrefillerProxyHandler_PathRewrites(t *testing.T) {
 	chatExact := PathRewrite{Type: PathMatchExact, From: "/v1/chat/completions", To: vertexChat}
 	v1Prefix := PathRewrite{Type: PathMatchPrefix, From: "/v1", To: vertexEndpoint}
+	// apiPrefix also matches /v1/chat/completions but rewrites it to another
+	// path than chatExact does, so the rule-order rows depend on the order.
+	apiPrefix := PathRewrite{Type: PathMatchPrefix, From: "/v1", To: "/api/v1"}
 
 	tests := []struct {
 		name       string
@@ -42,21 +45,25 @@ func TestPrefillerProxyHandler_PathRewrites(t *testing.T) {
 		requestURI string
 		wantURI    string
 	}{
-		{"exact replaces the path", []PathRewrite{chatExact}, "/v1/chat/completions", vertexChat},
-		{"query string kept", []PathRewrite{chatExact}, "/v1/chat/completions?stream=false", vertexChat + "?stream=false"},
-		{"exact does not match a longer path", []PathRewrite{chatExact}, "/v1/chat/completions/x", "/v1/chat/completions/x"},
-		{"exact does not match a trailing slash", []PathRewrite{chatExact}, "/v1/chat/completions/", "/v1/chat/completions/"},
-		{"type is case-insensitive", []PathRewrite{{Type: "exact", From: "/v1/chat/completions", To: vertexChat}}, "/v1/chat/completions", vertexChat},
-		{"prefix replaces the prefix", []PathRewrite{v1Prefix}, "/v1/completions", vertexEndpoint + "/completions"},
-		{"prefix matches the prefix itself", []PathRewrite{v1Prefix}, "/v1", vertexEndpoint},
-		{"prefix matches whole path elements only", []PathRewrite{v1Prefix}, "/v10/completions", "/v10/completions"},
-		{"prefix ignores trailing slashes", []PathRewrite{{Type: PathMatchPrefix, From: "/v1/", To: vertexEndpoint + "/"}}, "/v1/messages", vertexEndpoint + "/messages"},
-		{"root prefix matches every path", []PathRewrite{{Type: PathMatchPrefix, From: "/", To: "/api"}}, "/generate", "/api/generate"},
-		{"first match wins", []PathRewrite{chatExact, v1Prefix}, "/v1/chat/completions", vertexChat},
-		{"later rule applies when earlier ones miss", []PathRewrite{chatExact, v1Prefix}, "/v1/messages", vertexEndpoint + "/messages"},
-		{"shadowed rule never applies", []PathRewrite{v1Prefix, chatExact}, "/v1/chat/completions", vertexEndpoint + "/chat/completions"},
-		{"no match keeps the path", []PathRewrite{chatExact, v1Prefix}, "/generate", "/generate"},
-		{"no rules keep the path", nil, "/v1/chat/completions", "/v1/chat/completions"},
+		{"exact_replaces_the_path", []PathRewrite{chatExact}, "/v1/chat/completions", vertexChat},
+		{"query_string_kept", []PathRewrite{chatExact}, "/v1/chat/completions?stream=false", vertexChat + "?stream=false"},
+		{"exact_does_not_match_a_longer_path", []PathRewrite{chatExact}, "/v1/chat/completions/x", "/v1/chat/completions/x"},
+		{"exact_does_not_match_a_trailing_slash", []PathRewrite{chatExact}, "/v1/chat/completions/", "/v1/chat/completions/"},
+		{"type_is_case_insensitive", []PathRewrite{{Type: "exact", From: "/v1/chat/completions", To: vertexChat}}, "/v1/chat/completions", vertexChat},
+		{"prefix_replaces_the_prefix", []PathRewrite{v1Prefix}, "/v1/completions", vertexEndpoint + "/completions"},
+		{"prefix_matches_the_prefix_itself", []PathRewrite{v1Prefix}, "/v1", vertexEndpoint},
+		{"prefix_matches_whole_path_elements_only", []PathRewrite{v1Prefix}, "/v10/completions", "/v10/completions"},
+		{"prefix_ignores_trailing_slashes", []PathRewrite{{Type: PathMatchPrefix, From: "/v1/", To: vertexEndpoint + "/"}}, "/v1/messages", vertexEndpoint + "/messages"},
+		{"root_prefix_matches_every_path", []PathRewrite{{Type: PathMatchPrefix, From: "/", To: "/api"}}, "/generate", "/api/generate"},
+		{"first_match_wins", []PathRewrite{chatExact, apiPrefix}, "/v1/chat/completions", vertexChat},
+		{"later_rule_applies_when_earlier_ones_miss", []PathRewrite{chatExact, apiPrefix}, "/v1/messages", "/api/v1/messages"},
+		{"shadowed_rule_never_applies", []PathRewrite{apiPrefix, chatExact}, "/v1/chat/completions", "/api/v1/chat/completions"},
+		{"no_match_keeps_the_path", []PathRewrite{chatExact, v1Prefix}, "/generate", "/generate"},
+		{"no_rules_keep_the_path", nil, "/v1/chat/completions", "/v1/chat/completions"},
+		// From and To are decoded paths.
+		{"from_matches_the_decoded_path", []PathRewrite{{Type: PathMatchExact, From: "/v1/a/b", To: "/c"}}, "/v1/a%2Fb", "/c"},
+		{"to_is_escaped_when_sent", []PathRewrite{{Type: PathMatchExact, From: "/v1/chat/completions", To: "/v1/a b"}}, "/v1/chat/completions", "/v1/a%20b"},
+		{"colon_in_to_sent_as_is", []PathRewrite{{Type: PathMatchExact, From: "/v1/predict", To: vertexEndpoint + ":rawPredict"}}, "/v1/predict", vertexEndpoint + ":rawPredict"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -93,10 +100,10 @@ func TestParsePathRewrite(t *testing.T) {
 	}{
 		{"exact", "exact:/v1/chat/completions=" + vertexChat, PathRewrite{Type: "exact", From: "/v1/chat/completions", To: vertexChat}, false},
 		{"prefix", "prefix:/v1=" + vertexEndpoint, PathRewrite{Type: "prefix", From: "/v1", To: vertexEndpoint}, false},
-		{"to splits at the first =", "exact:/a=/b=c", PathRewrite{Type: "exact", From: "/a", To: "/b=c"}, false},
-		{"colon in to kept", "exact:/v1/predict=" + vertexEndpoint + ":rawPredict", PathRewrite{Type: "exact", From: "/v1/predict", To: vertexEndpoint + ":rawPredict"}, false},
-		{"missing type", "/v1/chat/completions=" + vertexChat, PathRewrite{}, true},
-		{"missing =", "exact:/v1/chat/completions", PathRewrite{}, true},
+		{"to_splits_at_the_first_equals", "exact:/a=/b=c", PathRewrite{Type: "exact", From: "/a", To: "/b=c"}, false},
+		{"colon_in_to_kept", "exact:/v1/predict=" + vertexEndpoint + ":rawPredict", PathRewrite{Type: "exact", From: "/v1/predict", To: vertexEndpoint + ":rawPredict"}, false},
+		{"missing_type", "/v1/chat/completions=" + vertexChat, PathRewrite{}, true},
+		{"missing_equals", "exact:/v1/chat/completions", PathRewrite{}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -118,14 +125,19 @@ func TestValidatePathRewrites(t *testing.T) {
 		wantErr string
 	}{
 		{"none", nil, ""},
-		{"exact then prefix", []PathRewrite{{PathMatchExact, "/v1/chat/completions", vertexChat}, {PathMatchPrefix, "/v1", vertexEndpoint}}, ""},
-		{"type is case-insensitive", []PathRewrite{{"prefix", "/v1", vertexEndpoint}}, ""},
-		// As in Envoy, a rule an earlier one shadows is accepted; it never applies.
-		{"shadowed rule accepted", []PathRewrite{{PathMatchPrefix, "/v1", vertexEndpoint}, {PathMatchExact, "/v1/chat/completions", vertexChat}}, ""},
-		{"unknown type", []PathRewrite{{"regex", "/v1", vertexEndpoint}}, "type must be"},
-		{"missing type", []PathRewrite{{"", "/v1", vertexEndpoint}}, "type must be"},
-		{"relative from", []PathRewrite{{PathMatchExact, "v1/chat/completions", vertexChat}}, "must start with"},
-		{"relative to", []PathRewrite{{PathMatchExact, "/v1/chat/completions", "chat"}}, "must start with"},
+		{"exact_then_prefix", []PathRewrite{{PathMatchExact, "/v1/chat/completions", vertexChat}, {PathMatchPrefix, "/v1", vertexEndpoint}}, ""},
+		{"type_is_case_insensitive", []PathRewrite{{"prefix", "/v1", vertexEndpoint}}, ""},
+		// A rule an earlier one shadows is accepted; it never applies.
+		{"shadowed_rule_accepted", []PathRewrite{{PathMatchPrefix, "/v1", vertexEndpoint}, {PathMatchExact, "/v1/chat/completions", vertexChat}}, ""},
+		{"colon_accepted", []PathRewrite{{PathMatchExact, "/v1/predict", vertexEndpoint + ":rawPredict"}}, ""},
+		{"unknown_type", []PathRewrite{{"regex", "/v1", vertexEndpoint}}, "type must be"},
+		{"missing_type", []PathRewrite{{"", "/v1", vertexEndpoint}}, "type must be"},
+		{"relative_from", []PathRewrite{{PathMatchExact, "v1/chat/completions", vertexChat}}, "must start with"},
+		{"relative_to", []PathRewrite{{PathMatchExact, "/v1/chat/completions", "chat"}}, "must start with"},
+		{"question_mark_in_from", []PathRewrite{{PathMatchExact, "/v1/chat/completions?stream=true", vertexChat}}, "must not contain"},
+		{"question_mark_in_to", []PathRewrite{{PathMatchExact, "/v1/predict", vertexEndpoint + ":predict?alt=json"}}, "must not contain"},
+		{"hash_in_from", []PathRewrite{{PathMatchPrefix, "/v1#x", vertexEndpoint}}, "must not contain"},
+		{"hash_in_to", []PathRewrite{{PathMatchPrefix, "/v1", vertexEndpoint + "#x"}}, "must not contain"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -159,7 +171,7 @@ func TestPrefillerPathRewriteFlagsInvalid(t *testing.T) {
 		require.NoError(t, fs.Parse([]string{"--" + prefillerPathRewrite + "=/v1/chat/completions"}))
 		require.ErrorContains(t, opts.Complete(), prefillerPathRewrite)
 	})
-	t.Run("unknown type", func(t *testing.T) {
+	t.Run("unknown_type", func(t *testing.T) {
 		opts, fs := newTestOptions(t)
 		require.NoError(t, fs.Parse([]string{"--" + prefillerPathRewrite + "=regex:/v1=/x"}))
 		require.NoError(t, opts.Complete())

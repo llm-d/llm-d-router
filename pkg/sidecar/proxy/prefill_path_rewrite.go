@@ -33,6 +33,10 @@ const (
 )
 
 // PathRewrite rewrites the path of a prefill request. The query string is kept.
+// From and To are decoded paths: From is compared with the request's decoded
+// path, and To is percent-encoded where needed when the request is sent, so
+// both are written without percent-encoding ("/" rather than "%2F"). Neither
+// may contain "?" or "#".
 type PathRewrite struct {
 	// Type is PathMatchExact or PathMatchPrefix, case-insensitive.
 	Type string `json:"type"`
@@ -73,8 +77,8 @@ func parsePathRewrite(s string) (PathRewrite, error) {
 }
 
 // validatePathRewrites checks that each rule has a known type and absolute
-// paths. As in Envoy, rules are not checked against each other: a rule that an
-// earlier one always matches first never applies.
+// decoded paths without "?" or "#". Rules are not checked against each other:
+// a rule that an earlier one always matches first never applies.
 func validatePathRewrites(rules []PathRewrite) error {
 	for i, r := range rules {
 		if !strings.EqualFold(r.Type, PathMatchExact) && !strings.EqualFold(r.Type, PathMatchPrefix) {
@@ -82,6 +86,13 @@ func validatePathRewrites(rules []PathRewrite) error {
 		}
 		if !strings.HasPrefix(r.From, "/") || !strings.HasPrefix(r.To, "/") {
 			return fmt.Errorf("rule %d (%s %s=%s): from and to must start with \"/\"", i, r.Type, r.From, r.To)
+		}
+		// To is sent as a path, so a "?" or "#" in it would be escaped into
+		// the path rather than start a query or fragment, and From is compared
+		// with a path that never contains them.
+		if strings.ContainsAny(r.From, "?#") || strings.ContainsAny(r.To, "?#") {
+			return fmt.Errorf("rule %d (%s %s=%s): from and to are paths and must not contain \"?\" or \"#\"; the request's query string is kept",
+				i, r.Type, r.From, r.To)
 		}
 	}
 	return nil

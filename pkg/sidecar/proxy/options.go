@@ -381,6 +381,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 			"Rules apply in order and the first match wins, so list specific rules first. "+
 			"exact matches only the path <from> and replaces it with <to>; prefix matches <from> and every path under it "+
 			"(by path element, so /v1 does not match /v10) and replaces that prefix with <to>. "+
+			"<from> and <to> are decoded paths: write them without percent-encoding, and without \"?\" or \"#\". "+
 			"The query string is kept and decode requests are unchanged. "+
 			"Example: --prefiller-path-rewrite=exact:/v1/chat/completions=/v1/projects/P/locations/L/endpoints/E/chat/completions")
 	fs.StringVar(&opts.inlineConfiguration, inlineConfiguration, "", "Sidecar configuration in YAML provided as inline specification. Example `--configuration={port: 8085, model-server-port: 8203}. Inline configuration and file configuration are mutually exclusive.`")
