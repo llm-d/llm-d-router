@@ -226,7 +226,6 @@ data:
             tcp_keepalive:
               keepalive_time: 30
               keepalive_interval: 5
-              keepalive_probes: 3
           upstream_bind_config:
             socket_options:
               # TCP_USER_TIMEOUT (IPPROTO_TCP=6, option 18) in milliseconds.

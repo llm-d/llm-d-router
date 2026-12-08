@@ -413,17 +413,24 @@ The Envoy cluster that routes client requests to the coordinator is part of the 
     tcp_keepalive:
       keepalive_time: 30
       keepalive_interval: 5
-      keepalive_probes: 3
+  # Replaces the bootstrap cluster_manager.upstream_bind_config for this
+  # cluster; repeat any source address or socket options set there.
   upstream_bind_config:
     socket_options:
-      # TCP_USER_TIMEOUT (IPPROTO_TCP=6, option 18) in milliseconds.
+      # TCP_USER_TIMEOUT (IPPROTO_TCP=6, option 18) in milliseconds. Linux
+      # only: on other kernels the setsockopt fails and Envoy closes every
+      # upstream connection to this cluster.
       - level: 6
         name: 18
         int_value: 30000
         state: STATE_PREBIND
 ```
 
-Keepalive detects a dead peer on a connection waiting for the response; `TCP_USER_TIMEOUT` closes a connection whose sent data stays unacknowledged and bounds the keepalive probes. With these values, requests on a dead coordinator fail within about 30 to 50 seconds. A streamed response that was in progress on that coordinator is lost. The coordinator clusters in `test/e2e/artifacts/environments/dev/coordinator-e2e-infra/` use the same settings.
+Keepalive detects a dead peer on a connection waiting for the response. `TCP_USER_TIMEOUT` closes a connection whose sent data stays unacknowledged for 30s. With `TCP_USER_TIMEOUT` set, Linux ignores the keepalive probe count and closes an idle connection at the first unanswered probe after the user timeout, about `keepalive_time` plus `keepalive_interval` (35s here). With these values, requests on a dead coordinator fail within about 30 to 50 seconds. A streamed response that was in progress on that coordinator is lost.
+
+`TCP_USER_TIMEOUT` also closes a connection whose peer advertises a zero receive window for longer than the timeout. Envoy closes the connection when the coordinator stops reading a request body for 30s, and the coordinator's own timeout closes it when Envoy stops reading a streamed response for 30s because the client reads slowly. The coordinator value is fixed at 30s; the Envoy value is the one to raise for clients that upload request bodies slowly.
+
+These settings do not detect a coordinator that stays reachable and acknowledges data but produces no response; requests to it wait for the route timeout. The coordinator clusters in `test/e2e/artifacts/environments/dev/coordinator-e2e-infra/` use the same settings.
 
 ### Horizontal Pod Autoscaling (HPA)
 
