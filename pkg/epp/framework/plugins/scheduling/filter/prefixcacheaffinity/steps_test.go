@@ -234,6 +234,25 @@ func TestEndpointTTFT_PrefillStepsRestoresNothingWithoutTiers(t *testing.T) {
 	assert.InDelta(t, 50+345+500, ttft, 1e-9)
 }
 
+// An endpoint without prefix match info holds nothing cached and pays no
+// restore: the read of its 10K computed tokens, two steps and the handoff.
+func TestEndpointTTFT_PrefillStepsWithoutPrefixMatchInfo(t *testing.T) {
+	cfg := stepsConfig()
+	steps := *testSteps
+	steps.RestoreMs = 1000
+	cfg.PrefillSteps = &steps
+	p := newTestPlugin(cfg)
+
+	meta := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "bare", Namespace: "default"}}
+	ep := fwksched.NewEndpoint(meta, &fwkdl.Metrics{}, fwkdl.NewAttributes())
+	ep.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{})
+	ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: 10000})
+
+	ttft, ok := p.endpointTTFT(ep)
+	assert.True(t, ok)
+	assert.InDelta(t, 50+2*345+500, ttft, 1e-9)
+}
+
 // Requests decoding on an aggregated engine are in flight but not pending, so
 // only the 2 pending requests cost requestMs: read, 2 x 200 ms, one step and
 // the handoff.

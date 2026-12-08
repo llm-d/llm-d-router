@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -538,7 +539,10 @@ func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 	}
 	if p.config.usesPrefillSteps() {
 		steps := p.config.PrefillSteps
-		cached, outsideGPU := p.cachedRequestTokens(ep)
+		var cached, outsideGPU int64
+		if steps.RestoreMs > 0 || steps.ReadMicrosecondsPerToken > 0 {
+			cached, outsideGPU = p.cachedRequestTokens(ep)
+		}
 		var restoreMs float64
 		if outsideGPU > 0 {
 			restoreMs = steps.RestoreMs
@@ -601,7 +605,20 @@ func (p *Plugin) inFlightLoad(ep fwksched.Endpoint) (*attrconcurrency.InFlightLo
 // memory. Both are 0 when the endpoint has no prefix match info, and the
 // second is 0 when the producer supplies no tier data.
 func (p *Plugin) cachedRequestTokens(ep fwksched.Endpoint) (cached, outsideGPU int64) {
-	raw, ok := ep.Get(p.prefixMatchDataKey)
+	// The filter only reads the match info, so it skips the deep copy Get makes
+	// for every candidate endpoint.
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	var (
+		raw fwkdl.Cloneable
+		ok  bool
+	)
+	if pk, isPeeker := ep.(peeker); isPeeker {
+		raw, ok = pk.Peek(p.prefixMatchDataKey)
+	} else {
+		raw, ok = ep.Get(p.prefixMatchDataKey)
+	}
 	if !ok {
 		return 0, 0
 	}
