@@ -47,10 +47,10 @@ func walkAll(t *testing.T, walker KeyWalker, keys []BlockHash) []visit {
 	return visits
 }
 
-func podEntries(refs []EntryRef) []PodEntry {
+func podEntries(walker KeyWalker, refs []EntryRef) []PodEntry {
 	out := make([]PodEntry, len(refs))
 	for i, ref := range refs {
-		out[i] = ref.PodEntry
+		out[i] = PodEntry{PodIdentifier: walker.PodName(ref.PodOrdinal), DeviceTier: walker.TierName(ref.TierOrdinal), EntryAttrs: ref.EntryAttrs}
 	}
 	return out
 }
@@ -69,13 +69,13 @@ func TestWalkKeysVisitsEveryPositionInOrder(t *testing.T) {
 	require.Len(t, visits, 3)
 	assert.Equal(t, 0, visits[0].pos)
 	assert.True(t, visits[0].found)
-	assert.Equal(t, []PodEntry{podA}, podEntries(visits[0].entries))
+	assert.Equal(t, []PodEntry{podA}, podEntries(index, visits[0].entries))
 	assert.Equal(t, 1, visits[1].pos)
 	assert.False(t, visits[1].found)
 	assert.Empty(t, visits[1].entries)
 	assert.Equal(t, 2, visits[2].pos)
 	assert.True(t, visits[2].found)
-	assert.Equal(t, []PodEntry{podA, podB}, podEntries(visits[2].entries))
+	assert.Equal(t, []PodEntry{podA, podB}, podEntries(index, visits[2].entries))
 }
 
 // A walk longer than one peek batch visits every position once, in order,
@@ -118,7 +118,7 @@ func TestWalkKeysVisitsDuplicatePositions(t *testing.T) {
 	for i, v := range visits {
 		assert.Equal(t, i, v.pos)
 		assert.True(t, v.found)
-		assert.Equal(t, []PodEntry{podA}, podEntries(v.entries))
+		assert.Equal(t, []PodEntry{podA}, podEntries(index, v.entries))
 	}
 }
 
@@ -302,21 +302,22 @@ func TestWalkKeysOrdinalsAreStable(t *testing.T) {
 	require.NoError(t, err)
 	gpuA := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu"}
 	cpuB := PodEntry{PodIdentifier: "pod-b", DeviceTier: "cpu"}
-	specA := PodEntry{PodIdentifier: "pod-a", Speculative: true}
+	specA := PodEntry{PodIdentifier: "pod-a", EntryAttrs: EntryAttrs{Speculative: true}}
 	require.NoError(t, index.Add(ctx, nil, []BlockHash{1}, []PodEntry{gpuA, cpuB}))
 	require.NoError(t, index.Add(ctx, nil, []BlockHash{2}, []PodEntry{cpuB, gpuA, specA}))
 
 	visits := walkAll(t, index, []BlockHash{1, 2})
+	entryOf := func(v EntryRef) PodEntry { return podEntries(index, []EntryRef{v})[0] }
 	byEntry := map[PodEntry]EntryRef{}
 	for _, v := range visits[0].entries {
-		byEntry[v.PodEntry] = v
+		byEntry[entryOf(v)] = v
 	}
 	for _, v := range visits[1].entries {
-		if first, ok := byEntry[v.PodEntry]; ok {
-			assert.Equal(t, first.PodOrdinal, v.PodOrdinal, "%v pod ordinal", v.PodEntry)
-			assert.Equal(t, first.TierOrdinal, v.TierOrdinal, "%v tier ordinal", v.PodEntry)
+		if first, ok := byEntry[entryOf(v)]; ok {
+			assert.Equal(t, first.PodOrdinal, v.PodOrdinal, "%v pod ordinal", entryOf(v))
+			assert.Equal(t, first.TierOrdinal, v.TierOrdinal, "%v tier ordinal", entryOf(v))
 		} else {
-			byEntry[v.PodEntry] = v
+			byEntry[entryOf(v)] = v
 		}
 	}
 	assert.NotEqual(t, byEntry[gpuA].PodOrdinal, byEntry[cpuB].PodOrdinal)
@@ -330,8 +331,8 @@ func TestWalkKeysOrdinalsAreStable(t *testing.T) {
 	require.NoError(t, index.Evict(ctx, RequestKey, []BlockHash{1}, []PodEntry{cpuB}))
 	require.NoError(t, index.Add(ctx, nil, []BlockHash{3}, []PodEntry{gpuA, cpuB}))
 	for _, v := range walkAll(t, index, []BlockHash{3})[0].entries {
-		assert.Equal(t, byEntry[v.PodEntry].PodOrdinal, v.PodOrdinal, "%v pod ordinal after removal", v.PodEntry)
-		assert.Equal(t, byEntry[v.PodEntry].TierOrdinal, v.TierOrdinal, "%v tier ordinal after removal", v.PodEntry)
+		assert.Equal(t, byEntry[entryOf(v)].PodOrdinal, v.PodOrdinal, "%v pod ordinal after removal", entryOf(v))
+		assert.Equal(t, byEntry[entryOf(v)].TierOrdinal, v.TierOrdinal, "%v tier ordinal after removal", entryOf(v))
 	}
 }
 

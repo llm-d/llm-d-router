@@ -311,7 +311,7 @@ func TestMatchBlockKeysHintAtFullKey(t *testing.T) {
 	}
 
 	rows := newFullIndex()
-	require.NoError(t, rows.Add(ctx, nil, keys, []kvblock.PodEntry{{PodIdentifier: "pod-c", Speculative: true}}))
+	require.NoError(t, rows.Add(ctx, nil, keys, []kvblock.PodEntry{{PodIdentifier: "pod-c", EntryAttrs: kvblock.EntryAttrs{Speculative: true}}}))
 	got, err := kvcache.NewIndexerForTest(&mockTokenProcessor{}, rows, kvcache.DefaultKVCacheBackendConfig()).
 		MatchBlockKeys(ctx, keys, nil)
 	require.NoError(t, err)
@@ -410,7 +410,7 @@ func TestSpeculativeHintsMatchIndexRows(t *testing.T) {
 					}
 					for p, length := range hints {
 						for _, key := range keys[:length] {
-							out[key] = append(out[key], kvblock.PodEntry{PodIdentifier: p, Speculative: true})
+							out[key] = append(out[key], kvblock.PodEntry{PodIdentifier: p, EntryAttrs: kvblock.EntryAttrs{Speculative: true}})
 						}
 					}
 					return out

@@ -186,7 +186,7 @@ func (pc *PodCache) addAll(recs []EntryRef, capacity int) (delta, truncated, slo
 	for _, rec := range recs {
 		found := false
 		for i := range pc.entries {
-			if pc.entries[i].PodEntry == rec.PodEntry {
+			if pc.entries[i] == rec {
 				copy(pc.entries[i:], pc.entries[i+1:])
 				pc.entries[len(pc.entries)-1] = rec
 				found = true
@@ -243,12 +243,12 @@ func (pc *PodCache) overflowVictim(speculative bool) int {
 
 // removeAll deletes the given entries and reports how many it removed and
 // whether the cache is empty afterwards.
-func (pc *PodCache) removeAll(entries []PodEntry) (removed int, empty bool) {
+func (pc *PodCache) removeAll(entries []EntryRef) (removed int, empty bool) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	for _, entry := range entries {
 		for i := range pc.entries {
-			if pc.entries[i].PodEntry == entry {
+			if pc.entries[i] == entry {
 				pc.entries = append(pc.entries[:i], pc.entries[i+1:]...)
 				removed++
 				break
@@ -267,7 +267,7 @@ func (pc *PodCache) size() int {
 
 // filteredEntries returns the entries whose PodIdentifier is in allowed (all
 // entries when allowed is empty) plus the unfiltered entry count.
-func (pc *PodCache) filteredEntries(allowed sets.Set[string]) (filtered []PodEntry, total int) {
+func (pc *PodCache) filteredEntries(m *InMemoryIndex, allowed sets.Set[string]) (filtered []PodEntry, total int) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	total = len(pc.entries)
@@ -277,29 +277,60 @@ func (pc *PodCache) filteredEntries(allowed sets.Set[string]) (filtered []PodEnt
 	if allowed.Len() == 0 {
 		filtered = make([]PodEntry, 0, total)
 		for i := range pc.entries {
-			filtered = append(filtered, pc.entries[i].PodEntry)
+			filtered = append(filtered, m.podEntry(&pc.entries[i]))
 		}
 		return filtered, total
 	}
 	for i := range pc.entries {
-		if allowed.Has(pc.entries[i].PodIdentifier) {
-			filtered = append(filtered, pc.entries[i].PodEntry)
+		if allowed.Has(m.pods.name(pc.entries[i].PodOrdinal)) {
+			filtered = append(filtered, m.podEntry(&pc.entries[i]))
 		}
 	}
 	return filtered, total
 }
 
-// matching returns the entries belonging to podIdentifier.
-func (pc *PodCache) matching(podIdentifier string) []PodEntry {
+// matching returns the entries belonging to podOrdinal.
+func (pc *PodCache) matching(podOrdinal uint32) []EntryRef {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	var matched []PodEntry
+	var matched []EntryRef
 	for i := range pc.entries {
-		if pc.entries[i].PodIdentifier == podIdentifier {
-			matched = append(matched, pc.entries[i].PodEntry)
+		if pc.entries[i].PodOrdinal == podOrdinal {
+			matched = append(matched, pc.entries[i])
 		}
 	}
 	return matched
+}
+
+// podEntry resolves ref's ordinals to the names they were assigned to.
+func (m *InMemoryIndex) podEntry(ref *EntryRef) PodEntry {
+	return PodEntry{
+		PodIdentifier: m.pods.name(ref.PodOrdinal),
+		DeviceTier:    m.tiers.name(ref.TierOrdinal),
+		EntryAttrs:    ref.EntryAttrs,
+	}
+}
+
+// lookupRecords returns the records of the entries whose pod and tier were
+// assigned ordinals, without assigning any.
+func (m *InMemoryIndex) lookupRecords(entries []PodEntry) []EntryRef {
+	records := make([]EntryRef, 0, len(entries))
+	for _, entry := range entries {
+		pod, ok := m.pods.lookup(entry.PodIdentifier)
+		if !ok {
+			continue
+		}
+		tier, ok := m.tiers.lookup(entry.DeviceTier)
+		if !ok {
+			continue
+		}
+		records = append(records, EntryRef{
+			EntryAttrs:  entry.EntryAttrs,
+			PodOrdinal:  pod,
+			TierOrdinal: tier,
+		})
+	}
+	return records
 }
 
 // internRecords pairs each entry with its pod and tier ordinals. A batch is
@@ -329,7 +360,7 @@ func (m *InMemoryIndex) internRecords(entries []PodEntry) ([]EntryRef, error) {
 	records := make([]EntryRef, len(entries))
 	for i, entry := range entries {
 		records[i] = EntryRef{
-			PodEntry:    entry,
+			EntryAttrs:  entry.EntryAttrs,
 			PodOrdinal:  m.pods.internLocked(entry.PodIdentifier),
 			TierOrdinal: m.tiers.internLocked(entry.DeviceTier),
 		}
@@ -376,7 +407,7 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 		}
 		var filtered []PodEntry
 		if pods != nil {
-			filtered, _ = pods.filteredEntries(podIdentifierSet)
+			filtered, _ = pods.filteredEntries(m, podIdentifierSet)
 		}
 		visited = idx + 1
 		if len(filtered) == 0 {
@@ -601,7 +632,7 @@ func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash,
 		return
 	}
 
-	removedEntries, isEmpty := podCache.removeAll(entries)
+	removedEntries, isEmpty := podCache.removeAll(m.lookupRecords(entries))
 	m.entries.Add(-int64(removedEntries))
 
 	if traceLogger.Enabled() {
@@ -663,9 +694,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 	start := time.Now()
 
 	// A pod is interned by its first Add and never released.
-	m.pods.mu.Lock()
-	_, interned := m.pods.ids[podIdentifier]
-	m.pods.mu.Unlock()
+	podOrdinal, interned := m.pods.lookup(podIdentifier)
 	if !interned {
 		return nil
 	}
@@ -678,7 +707,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 			continue
 		}
 
-		matched := podCache.matching(podIdentifier)
+		matched := podCache.matching(podOrdinal)
 		if len(matched) == 0 {
 			continue
 		}

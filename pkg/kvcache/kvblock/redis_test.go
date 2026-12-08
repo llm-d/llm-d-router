@@ -360,7 +360,7 @@ func TestRedisLookup_SkipsSpeculativeFields(t *testing.T) {
 				1: {confirmedPod},
 			},
 			speculative: map[BlockHash][]PodEntry{
-				1: {{PodIdentifier: "orphan-add:8000", Speculative: true}},
+				1: {{PodIdentifier: "orphan-add:8000", EntryAttrs: EntryAttrs{Speculative: true}}},
 			},
 			lookupKeys: []BlockHash{1},
 			want: map[BlockHash][]PodEntry{
@@ -469,7 +469,7 @@ func TestRedisLookup_ConcurrentWithSpeculativeFields(t *testing.T) {
 	ctx := t.Context()
 	keys := []BlockHash{1, 2, 3, 4}
 	confirmed := PodEntry{PodIdentifier: "pod-gpu:8000", DeviceTier: "gpu"}
-	speculative := PodEntry{PodIdentifier: "orphan:8000", Speculative: true}
+	speculative := PodEntry{PodIdentifier: "orphan:8000", EntryAttrs: EntryAttrs{Speculative: true}}
 	require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{confirmed, speculative}))
 
 	const workers = 8

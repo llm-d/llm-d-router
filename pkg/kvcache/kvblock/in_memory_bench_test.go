@@ -432,3 +432,224 @@ func BenchmarkInMemoryIndexEvictCycle(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkInMemoryResidencyAttributionMultiplePods is
+// BenchmarkInMemoryResidencyAttribution with five pods holding every block.
+// It reports the same per-key attribution plus the absolute live-heap total
+// and the resident-key count. The pod cap of 8 fits the five pods per key
+// without truncation. Runs only under KVINDEXER_SCALE_BENCH=1.
+func BenchmarkInMemoryResidencyAttributionMultiplePods(b *testing.B) {
+	if os.Getenv("KVINDEXER_SCALE_BENCH") != "1" {
+		b.Skip("set KVINDEXER_SCALE_BENCH=1 to run the operating-point benches")
+	}
+	const (
+		numKeys    = 1 << 20
+		podsPerKey = 5
+		batchSize  = 64
+	)
+	entries := make([]kvblock.PodEntry, podsPerKey)
+	for p := range entries {
+		entries[p] = kvblock.PodEntry{
+			PodIdentifier: fmt.Sprintf("10.0.%d.%d:8000", p/256, p%256),
+			DeviceTier:    "gpu",
+		}
+	}
+	keys := make([]kvblock.BlockHash, batchSize)
+
+	for _, tc := range []struct {
+		name       string
+		engineKeys bool
+		reportAs   string
+	}{
+		{
+			name:       "with-engine-keys",
+			engineKeys: true,
+			reportAs:   "total-B/key",
+		},
+		{
+			name:       "request-keys-only",
+			engineKeys: false,
+			reportAs:   "mainstore-B/key",
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				before := workload.ReadHeap()
+				idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{
+					Size:         numKeys * 2,
+					PodCacheSize: 8,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				ctx := context.Background()
+				var eng []kvblock.BlockHash
+				if tc.engineKeys {
+					eng = keys
+				}
+				for base := uint64(1); base <= uint64(numKeys); base += batchSize {
+					for j := range keys {
+						keys[j] = kvblock.BlockHash(base + uint64(j))
+					}
+					if err := idx.Add(ctx, eng, keys, entries); err != nil {
+						b.Fatal(err)
+					}
+				}
+				after := workload.ReadHeap()
+				stats := idx.Stats()
+				if stats.ResidentKeys != numKeys {
+					b.Fatalf("resident keys %d, want %d", stats.ResidentKeys, numKeys)
+				}
+				if stats.TruncatedEntries != 0 {
+					b.Fatalf("pod cap dropped %d entries; PodCacheSize must be at least podsPerKey", stats.TruncatedEntries)
+				}
+				total := workload.Delta(after.HeapAlloc, before.HeapAlloc)
+				b.ReportMetric(float64(total)/float64(numKeys), tc.reportAs)
+				b.ReportMetric(float64(total)/(1<<20), "heap-MB")
+				b.ReportMetric(float64(stats.ResidentKeys), "resident-keys")
+			}
+		})
+	}
+}
+
+// sharingSpec describes a prefix-sharing population: conversations of
+// requests whose block sequences start with a common prefix, every block
+// held by the conversation's podsPerKey pods. The prefix length and
+// pods-per-key are exact, so each is its own average.
+type sharingSpec struct {
+	// prefixLen is the shared prefix every request of a conversation
+	// re-adds; tailLen the unique blocks each request adds beyond it.
+	prefixLen, tailLen int
+	requestsPerConv    int
+	podsPerKey         int
+	numPods            int
+	engineKeys         bool
+}
+
+// payloadBlocks is the input size: every request adds its whole
+// prefix-plus-tail sequence, shared blocks included.
+func (s sharingSpec) payloadBlocks(conversations int) int {
+	return conversations * s.requestsPerConv * (s.prefixLen + s.tailLen)
+}
+
+// residentKeys is the distinct-key count the population leaves: one shared
+// prefix per conversation plus one unique tail per request.
+func (s sharingSpec) residentKeys(conversations int) int {
+	return conversations * (s.prefixLen + s.requestsPerConv*s.tailLen)
+}
+
+// sharingKey derives a non-zero block hash from conversation and position.
+// Distinct pairs collide with negligible probability, and the resident-key
+// check in the benchmark below would catch a collision deterministically.
+func sharingKey(conv, pos uint64) kvblock.BlockHash {
+	x := (conv+1)*0x9e3779b97f4a7c15 ^ (pos+1)*0xbf58476d1ce4e5b9
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return kvblock.BlockHash(x | 1) // never EmptyBlockHash
+}
+
+// populateSharing fills idx with a sharingSpec's population in Add batches
+// of one event's worth of keys (64). Each batch is a fresh slice: the engine
+// map stores subslices of the caller's request keys, so a reused buffer
+// would corrupt earlier mappings. Returns payload blocks added and distinct
+// keys resident.
+func populateSharing(b *testing.B, idx *kvblock.InMemoryIndex, s sharingSpec, conversations int) (payload, resident int) {
+	b.Helper()
+	ctx := context.Background()
+	const batchSize = 64
+	entries := make([]kvblock.PodEntry, s.podsPerKey)
+	for c := 0; c < conversations; c++ {
+		for i := range entries {
+			entries[i] = kvblock.PodEntry{
+				PodIdentifier: workload.PodName((c*s.podsPerKey + i) % s.numPods),
+				DeviceTier:    "gpu",
+			}
+		}
+		for r := 0; r < s.requestsPerConv; r++ {
+			for pos := 0; pos < s.prefixLen+s.tailLen; pos += batchSize {
+				n := min(batchSize, s.prefixLen+s.tailLen-pos)
+				chunk := make([]kvblock.BlockHash, n)
+				for j := range chunk {
+					// Prefix positions are shared across the conversation's
+					// requests; tail positions are request-unique.
+					p := uint64(pos + j)
+					if p >= uint64(s.prefixLen) {
+						p += uint64(r) * uint64(s.tailLen)
+					}
+					chunk[j] = sharingKey(uint64(c), p)
+				}
+				var eng []kvblock.BlockHash
+				if s.engineKeys {
+					eng = chunk
+				}
+				if err := idx.Add(ctx, eng, chunk, entries); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	}
+	return s.payloadBlocks(conversations), s.residentKeys(conversations)
+}
+
+// BenchmarkInMemoryResidencySharing reports steady-state bytes per payload
+// block and per resident key for prefix-sharing populations: conversations
+// of 16 requests whose blocks each sit on podsPerKey pods, at a fixed
+// payload of 2^20 blocks added. The prefix=0 pods=1 rows reproduce
+// BenchmarkInMemoryResidencyAttribution's flat population at the same input
+// size and Add count; longer shared prefixes compress the same payload into
+// fewer resident keys. Runs only under KVINDEXER_SCALE_BENCH=1.
+func BenchmarkInMemoryResidencySharing(b *testing.B) {
+	if os.Getenv("KVINDEXER_SCALE_BENCH") != "1" {
+		b.Skip("set KVINDEXER_SCALE_BENCH=1 to run the operating-point benches")
+	}
+	const payload = 1 << 20
+	for _, prefixLen := range []int{0, 64, 512} {
+		for _, podsPerKey := range []int{1, 4} {
+			for _, engineKeys := range []bool{false, true} {
+				s := sharingSpec{
+					prefixLen:       prefixLen,
+					tailLen:         64,
+					requestsPerConv: 16,
+					podsPerKey:      podsPerKey,
+					numPods:         96,
+					engineKeys:      engineKeys,
+				}
+				name := fmt.Sprintf("prefix=%d/tail=%d/reqs=%d/pods=%d/engine=%v",
+					s.prefixLen, s.tailLen, s.requestsPerConv, s.podsPerKey, s.engineKeys)
+				b.Run(name, func(b *testing.B) {
+					conversations := payload / (s.requestsPerConv * (s.prefixLen + s.tailLen))
+					for i := 0; i < b.N; i++ {
+						before := workload.ReadHeap()
+						idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{
+							Size:         payload * 2,
+							PodCacheSize: s.podsPerKey,
+						})
+						if err != nil {
+							b.Fatal(err)
+						}
+						added, resident := populateSharing(b, idx, s, conversations)
+						after := workload.ReadHeap()
+						stats := idx.Stats()
+						if stats.ResidentKeys != resident {
+							b.Fatalf("resident keys %d, want %d", stats.ResidentKeys, resident)
+						}
+						wantMappings := 0
+						if s.engineKeys {
+							wantMappings = resident
+						}
+						if stats.EngineMappings != wantMappings {
+							b.Fatalf("engine mappings %d, want %d", stats.EngineMappings, wantMappings)
+						}
+						bytes := workload.Delta(after.HeapAlloc, before.HeapAlloc)
+						b.ReportMetric(float64(bytes)/float64(added), "payload-B/block")
+						b.ReportMetric(float64(bytes)/float64(resident), "resident-B/key")
+						b.ReportMetric(float64(resident), "resident-keys")
+					}
+				})
+			}
+		}
+	}
+}

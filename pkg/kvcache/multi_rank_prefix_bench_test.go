@@ -58,7 +58,7 @@ func multiRankIndexer(tb testing.TB) (*kvcache.Indexer, []kvblock.BlockHash) {
 		for r := range multiRankRanks {
 			entries = append(entries, kvblock.PodEntry{
 				PodIdentifier: multiRankPodID(p), DeviceTier: "gpu",
-				HasGroup: true, GroupIdx: kvblock.GroupID(r),
+				EntryAttrs: kvblock.EntryAttrs{HasGroup: true, GroupIdx: kvblock.GroupID(r)},
 			})
 		}
 	}

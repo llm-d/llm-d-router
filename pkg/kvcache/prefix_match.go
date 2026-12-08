@@ -142,6 +142,7 @@ func matchWalk(ctx context.Context, walker kvblock.KeyWalker, keys []kvblock.Blo
 ) (map[string]PodMatch, error) {
 	acc := acquireAccumulator(ts, filter, hints)
 	defer releaseAccumulator(acc)
+	acc.ordinalResolver = walker
 
 	err := walker.WalkKeys(ctx, keys, func(pos int, found bool, entries []kvblock.EntryRef) bool {
 		return ((found && len(entries) > 0) || acc.hinted(pos)) && acc.key(entries)
@@ -204,8 +205,8 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 		same := !acc.first && len(entries) == len(refs)
 		j := 0
 		for ; j < len(entries) && j < len(refs); j++ {
-			e, r := &entries[j], &refs[j].PodEntry
-			if e.PodIdentifier != r.PodIdentifier || e.DeviceTier != r.DeviceTier || e.Speculative != r.Speculative {
+			e, r := &entries[j], &refs[j]
+			if e.PodIdentifier != acc.podName(r) || e.DeviceTier != acc.tierName(r) || e.Speculative != r.Speculative {
 				same = false
 				break
 			}
@@ -218,7 +219,7 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 		for ; j < len(entries); j++ {
 			e := entries[j]
 			refs = append(refs, kvblock.EntryRef{
-				PodEntry:    e,
+				EntryAttrs:  e.EntryAttrs,
 				PodOrdinal:  acc.podOrdinal(e.PodIdentifier),
 				TierOrdinal: acc.tierOrdinal(e.DeviceTier),
 			})
@@ -414,9 +415,16 @@ type prefixAccumulator struct {
 	// scanned linearly: requests see a handful of tiers.
 	weightCache []tierWeight
 
+	// ordinalResolver resolves the ordinals of walked entries; nil when
+	// matchMaterialized assigns them.
+	ordinalResolver kvblock.OrdinalResolver
+
 	// Materialized-lookup scratch state, allocated lazily when matchMaterialized
-	// runs so walked calls allocate no extra state.
+	// runs so walked calls allocate no extra state. podNames is indexed by the
+	// ordinals pods assigns; tierOrdinals pairs each tier name with the ordinal
+	// it assigns.
 	pods         ordinalTable
+	podNames     []string
 	tierOrdinals []tierNameOrdinal
 	refs         []kvblock.EntryRef
 }
@@ -449,12 +457,13 @@ func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[strin
 	if a.pods != nil {
 		clear(a.pods)
 	}
+	a.podNames = a.podNames[:0]
 	a.tierOrdinals = a.tierOrdinals[:0]
 	return a
 }
 
 func releaseAccumulator(a *prefixAccumulator) {
-	a.weights, a.tailOnly, a.filter, a.hints = nil, nil, nil, nil
+	a.weights, a.tailOnly, a.filter, a.hints, a.ordinalResolver = nil, nil, nil, nil, nil
 	for i := range a.slots {
 		a.slots[i].pod = ""
 		clear(a.slots[i].tiers)
@@ -462,6 +471,8 @@ func releaseAccumulator(a *prefixAccumulator) {
 	if a.pods != nil {
 		clear(a.pods)
 	}
+	clear(a.podNames)
+	a.podNames = a.podNames[:0]
 	clear(a.tierOrdinals)
 	a.tierOrdinals = a.tierOrdinals[:0]
 	accumulatorPool.Put(a)
@@ -471,7 +482,29 @@ func (a *prefixAccumulator) podOrdinal(name string) uint32 {
 	if a.pods == nil {
 		a.pods = make(ordinalTable, 64)
 	}
-	return a.pods.of(name)
+	n := len(a.pods)
+	id := a.pods.of(name)
+	if len(a.pods) > n {
+		a.podNames = append(a.podNames, name)
+	}
+	return id
+}
+
+// podName returns the pod identifier of ref's pod ordinal.
+func (a *prefixAccumulator) podName(ref *kvblock.EntryRef) string {
+	if a.ordinalResolver != nil {
+		return a.ordinalResolver.PodName(ref.PodOrdinal)
+	}
+	return a.podNames[ref.PodOrdinal]
+}
+
+// tierName returns the device tier of ref's tier ordinal.
+func (a *prefixAccumulator) tierName(ref *kvblock.EntryRef) string {
+	if a.ordinalResolver != nil {
+		return a.ordinalResolver.TierName(ref.TierOrdinal)
+	}
+	// tierOrdinal assigns each local ordinal its position in tierOrdinals.
+	return a.tierOrdinals[ref.TierOrdinal].name
 }
 
 func (a *prefixAccumulator) tierOrdinal(name string) uint32 {
@@ -550,10 +583,10 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 				if s, ok = a.bindHint(ref); !ok {
 					continue
 				}
-			case hasFilter && !a.filter.Has(ref.PodIdentifier):
+			case hasFilter && !a.filter.Has(a.podName(ref)):
 				continue
 			default:
-				s = a.newSlot(ref.PodIdentifier)
+				s = a.newSlot(a.podName(ref))
 				a.table.insert(ref.PodOrdinal, s)
 			}
 		}
@@ -562,8 +595,8 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 			continue
 		}
 
-		tier, tierOrdinal := ref.DeviceTier, ref.TierOrdinal
-		if ref.Speculative || ref.DeviceTier == SpeculativeTier {
+		tier, tierOrdinal := a.tierName(ref), ref.TierOrdinal
+		if ref.Speculative || tier == SpeculativeTier {
 			tier, tierOrdinal = SpeculativeTier, speculativeTierOrdinal
 		} else {
 			slot.confirmedSeen = a.keyStamp
@@ -637,9 +670,10 @@ func (a *prefixAccumulator) bindHint(ref *kvblock.EntryRef) (int32, bool) {
 	if a.unbound == 0 {
 		return 0, false
 	}
+	pod := a.podName(ref)
 	for i := range a.hintSlots {
 		h := &a.hintSlots[i]
-		if !h.bound && a.slots[h.slot].pod == ref.PodIdentifier {
+		if !h.bound && a.slots[h.slot].pod == pod {
 			h.bound = true
 			a.unbound--
 			a.table.insert(ref.PodOrdinal, h.slot)

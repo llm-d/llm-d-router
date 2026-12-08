@@ -84,6 +84,10 @@ func (m *instrumentedWalker) WalkKeys(ctx context.Context, requestKeys []BlockHa
 	return m.walker.WalkKeys(ctx, requestKeys, visit)
 }
 
+func (m *instrumentedWalker) PodName(ordinal uint32) string { return m.walker.PodName(ordinal) }
+
+func (m *instrumentedWalker) TierName(ordinal uint32) string { return m.walker.TierName(ordinal) }
+
 // observeLookup records a Lookup or WalkKeys duration with the request's trace
 // as an exemplar.
 func observeLookup(ctx context.Context, start time.Time) {

@@ -19,7 +19,8 @@ subscriber writes.
 - **Ordered walk.** `KeyWalker` is an optional capability for callers that
   fold entries in key order: it visits the requested keys in sequence,
   reporting misses, and lends each key's entries as `EntryRef` values that
-  carry the index's pod and tier ordinals. The in-memory backend has it and
+  carry the index's pod and tier ordinals in place of their names, which
+  `PodName` and `TierName` resolve. The in-memory backend has it and
   the decorators keep it; the [`kvcache`](../README.md) prefix matcher walks
   when it can and falls back to `Lookup`.
 

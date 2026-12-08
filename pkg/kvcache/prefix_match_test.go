@@ -152,7 +152,7 @@ func TestMatchBlockKeys(t *testing.T) {
 		{
 			name: "speculative entries count under the speculative tier",
 			entries: map[kvblock.BlockHash][]kvblock.PodEntry{
-				10: {{PodIdentifier: podA, Speculative: true}},
+				10: {{PodIdentifier: podA, EntryAttrs: kvblock.EntryAttrs{Speculative: true}}},
 			},
 			requestKeys: []kvblock.BlockHash{10},
 			want: map[string]kvcache.PodMatch{
@@ -174,8 +174,8 @@ func TestMatchBlockKeys(t *testing.T) {
 		{
 			name: "speculative-only key ends the confirmed chain",
 			entries: map[kvblock.BlockHash][]kvblock.PodEntry{
-				10: {{PodIdentifier: podA, DeviceTier: "gpu"}, {PodIdentifier: podA, Speculative: true}},
-				20: {{PodIdentifier: podA, Speculative: true}},
+				10: {{PodIdentifier: podA, DeviceTier: "gpu"}, {PodIdentifier: podA, EntryAttrs: kvblock.EntryAttrs{Speculative: true}}},
+				20: {{PodIdentifier: podA, EntryAttrs: kvblock.EntryAttrs{Speculative: true}}},
 				30: {{PodIdentifier: podA, DeviceTier: "cpu"}},
 			},
 			requestKeys: keys,
@@ -322,7 +322,7 @@ func TestMatchBlockKeysDeviceTierNamedSpeculative(t *testing.T) {
 	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
 	populateIndex(t, idx, map[kvblock.BlockHash][]kvblock.PodEntry{
 		10: {{PodIdentifier: "pod-a", DeviceTier: kvcache.SpeculativeTier}},
-		20: {{PodIdentifier: "pod-a", Speculative: true}},
+		20: {{PodIdentifier: "pod-a", EntryAttrs: kvblock.EntryAttrs{Speculative: true}}},
 		30: {{PodIdentifier: "pod-a", DeviceTier: kvcache.SpeculativeTier}},
 	})
 
@@ -340,7 +340,7 @@ func TestMatchBlockKeysSpeculativeVsOrdinalZeroRun(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	walked, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
 	require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{10, 20}, []kvblock.PodEntry{{PodIdentifier: "pod-a", DeviceTier: "gpu"}}))
-	require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{30, 40}, []kvblock.PodEntry{{PodIdentifier: "pod-a", Speculative: true}}))
+	require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{30, 40}, []kvblock.PodEntry{{PodIdentifier: "pod-a", EntryAttrs: kvblock.EntryAttrs{Speculative: true}}}))
 
 	want := map[string]kvcache.PodMatch{
 		"pod-a": {WeightedScore: 4.0, MatchedBlocks: 4, ConfirmedBlocks: 2, BlocksByTier: map[string]int{"gpu": 2}},
@@ -389,7 +389,7 @@ func TestMatchBlockKeysMaterializedPrefixOrdinalReuse(t *testing.T) {
 		},
 		40: {
 			{PodIdentifier: "pod-a", DeviceTier: "gpu"},
-			{PodIdentifier: "pod-c", Speculative: true},
+			{PodIdentifier: "pod-c", EntryAttrs: kvblock.EntryAttrs{Speculative: true}},
 		},
 		50: {
 			{PodIdentifier: "pod-a", DeviceTier: "cpu"},
@@ -498,7 +498,7 @@ func TestMatchBlockKeysConfiguredTierWeights(t *testing.T) {
 		{
 			name:     "configured speculative weight overrides the speculative default",
 			backends: []*kvcache.KVCacheBackendConfig{{Name: kvcache.SpeculativeTier, Weight: 0.5}},
-			entry:    kvblock.PodEntry{PodIdentifier: "pod-a", Speculative: true},
+			entry:    kvblock.PodEntry{PodIdentifier: "pod-a", EntryAttrs: kvblock.EntryAttrs{Speculative: true}},
 			want:     0.5,
 		},
 	}

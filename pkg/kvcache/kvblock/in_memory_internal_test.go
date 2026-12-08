@@ -196,7 +196,7 @@ func TestInMemoryIndexConcurrentWritersMatchSequentialModel(t *testing.T) {
 						entry: PodEntry{PodIdentifier: id, DeviceTier: "gpu"}, engine: true, clear: !tc.speculative,
 					})
 					if tc.speculative {
-						writers = append(writers, &writer{entry: PodEntry{PodIdentifier: id, Speculative: true}})
+						writers = append(writers, &writer{entry: PodEntry{PodIdentifier: id, EntryAttrs: EntryAttrs{Speculative: true}}})
 					}
 				}
 
