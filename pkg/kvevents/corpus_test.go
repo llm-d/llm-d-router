@@ -17,7 +17,6 @@ limitations under the License.
 package kvevents_test
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -30,6 +29,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
@@ -85,7 +85,7 @@ func TestConformanceCorpus(t *testing.T) {
 			payload, err := os.ReadFile(strings.TrimSuffix(sidecarPath, ".json") + ".msgpack")
 			require.NoError(t, err)
 
-			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			ctx := logging.NewTestLoggerIntoContext(t.Context())
 			tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
 				BlockSizeTokens: fixture.CanonicalBlockSize,
 			})
@@ -102,7 +102,14 @@ func TestConformanceCorpus(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { pool.Shutdown(ctx) })
 
+			// An undecodable payload is dropped with only a counter bump, and
+			// an untouched index satisfies an empty expectation, so the replay
+			// also asserts no decode drop was counted. Drops from a message
+			// without a subscriber-bound pod identifier land on "unknown".
+			droppedBefore := readCounterVec(t, metrics.EventsDropped, "unknown", "decode_error")
 			pool.ProcessRawMessageForTest(ctx, &kvevents.RawMessage{Topic: fixture.Topic, Payload: payload})
+			require.Equal(t, droppedBefore, readCounterVec(t, metrics.EventsDropped, "unknown", "decode_error"),
+				"fixture payload must decode")
 
 			for _, want := range fixture.Expect {
 				keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, want.Tokens, fixture.Model, nil)

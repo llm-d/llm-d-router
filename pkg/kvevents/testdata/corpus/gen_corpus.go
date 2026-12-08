@@ -39,18 +39,7 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
-// fixtureTimestamp is the ts field of every batch. The pool only reports a
-// processing-lag metric from it, so a fixed synthetic value keeps the bytes
-// stable.
-const fixtureTimestamp = 1700000000.0
-
-const (
-	canonicalBlockSize = 16
-	// Hash bases sit above 2^60 so every block hash encodes as a full-width
-	// msgpack integer, as live engine hashes do.
-	vllmHashBase   = uint64(1)<<60 + 101
-	sglangHashBase = int64(1)<<60 + 501
-)
+const canonicalBlockSize = 16
 
 // field is one key/value pair of a tagged event map, in emitter declaration
 // order.
@@ -81,6 +70,13 @@ func tokens(n int) []uint32 {
 	}
 	return ts
 }
+
+// Hash bases sit above 2^60 so every block hash encodes as a full-width
+// msgpack integer, as live engine hashes do.
+const (
+	vllmHashBase   = uint64(1)<<60 + 101
+	sglangHashBase = int64(1)<<60 + 501
+)
 
 func vllmHashes(n int) []uint64 {
 	hs := make([]uint64, n)
@@ -265,6 +261,11 @@ func encodeEvent(enc *msgpack.Encoder, ev event) error {
 	}
 	return nil
 }
+
+// fixtureTimestamp is the ts field of every batch. The pool only reports a
+// processing-lag metric from it, so a fixed synthetic value keeps the bytes
+// stable.
+const fixtureTimestamp = 1700000000.0
 
 func encodeBatch(f fixture) ([]byte, error) {
 	var buf bytes.Buffer
