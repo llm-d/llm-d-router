@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -280,7 +281,7 @@ func isPromptBatch(inputIDs, text json.RawMessage) (bool, error) {
 			return false, nil
 		}
 		for _, item := range items {
-			if _, err := parseInputIDs(item); err != nil {
+			if err := checkBatchInputIDs(item); err != nil {
 				return true, err
 			}
 		}
@@ -299,6 +300,23 @@ func isPromptBatch(inputIDs, text json.RawMessage) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+var errInvalidInputIDs = errors.New("input_ids must be an array of uint32 integers")
+
+// checkBatchInputIDs also rejects null token IDs, which json.Unmarshal reads as 0.
+func checkBatchInputIDs(item json.RawMessage) error {
+	if _, ok := request.ParseCanonicalTokenIDs(item); ok {
+		return nil
+	}
+	if _, err := parseInputIDs(item); err != nil {
+		return err
+	}
+	var ids []*uint32
+	if json.Unmarshal(item, &ids) != nil || slices.Contains(ids, nil) {
+		return errInvalidInputIDs
+	}
+	return nil
 }
 
 // promptList returns the elements of a non-empty JSON array. With nested set, the
@@ -325,7 +343,7 @@ func parseInputIDs(data json.RawMessage) ([]uint32, error) {
 
 	var ids []uint32
 	if err := json.Unmarshal(data, &ids); err != nil {
-		return nil, errors.New("input_ids must be an array of uint32 integers")
+		return nil, errInvalidInputIDs
 	}
 	if len(ids) == 0 {
 		return nil, errors.New("input_ids cannot be empty")

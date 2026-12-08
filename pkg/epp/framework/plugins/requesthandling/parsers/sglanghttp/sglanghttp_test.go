@@ -497,6 +497,11 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			errContains: "input_ids must be an array of uint32 integers",
 		},
 		{
+			name:        "null_batched_token_id",
+			body:        `{"input_ids":[[1,null],[2]]}`,
+			errContains: "input_ids must be an array of uint32 integers",
+		},
+		{
 			name:        "null_batched_text",
 			body:        `{"text":["prompt",null]}`,
 			errContains: "text must be a string",

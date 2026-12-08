@@ -1790,6 +1790,7 @@ func TestProcessSGLangGenerateRejectsRequest(t *testing.T) {
 		parsers []fwkrh.Parser
 	}{
 		{name: "mixed_input_ids", body: `{"input_ids":[[1,2],3]}`, parsers: []fwkrh.Parser{sglanghttp.NewSGLangHTTPParser(), passthrough.NewPassthroughParser()}},
+		{name: "null_batched_token_id", body: `{"input_ids":[[1,null],[2]]}`, parsers: []fwkrh.Parser{sglanghttp.NewSGLangHTTPParser(), passthrough.NewPassthroughParser()}},
 		{name: "invalid_json", body: `{"text":["one","two"]`, parsers: []fwkrh.Parser{sglanghttp.NewSGLangHTTPParser(), passthrough.NewPassthroughParser()}},
 		{name: "batch_without_fallback_parser", body: `{"text":["one","two"]}`, parsers: []fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}},
 	} {
