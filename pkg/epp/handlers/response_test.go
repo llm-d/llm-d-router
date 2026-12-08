@@ -69,6 +69,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -1040,6 +1041,80 @@ func TestHandleResponseBodyModelStreaming_TokenAccumulation(t *testing.T) {
 			}
 
 			assert.Equal(t, tc.wantUsage, reqCtx.Usage, "Usage data should match expected accumulation")
+		})
+	}
+}
+
+func TestHandleResponseBody_SGLangParallelSampleUsage(t *testing.T) {
+	t.Parallel()
+
+	sample := func(completion, cached int, finish bool) string {
+		reason := ""
+		if finish {
+			reason = `,"finish_reason":{"type":"stop"}`
+		}
+		return fmt.Sprintf(
+			"data: {\"text\":\"x\",\"meta_info\":{\"prompt_tokens\":8,\"completion_tokens\":%d,\"cached_tokens\":%d%s}}\n\n",
+			completion, cached, reason,
+		)
+	}
+	want := fwkrequest.Usage{
+		PromptTokens:       8,
+		CompletionTokens:   7,
+		TotalTokens:        15,
+		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2},
+	}
+
+	type chunk struct {
+		body        []byte
+		endOfStream bool
+	}
+	tests := []struct {
+		name   string
+		chunks []chunk
+	}{
+		{
+			name: "two_samples_one_chunk",
+			chunks: []chunk{{
+				body:        []byte(sample(3, 2, true) + sample(4, 8, true) + "data: [DONE]\n\n"),
+				endOfStream: true,
+			}},
+		},
+		{
+			name: "two_samples_separate_chunks",
+			chunks: []chunk{
+				{body: []byte(sample(3, 2, true))},
+				{body: []byte(sample(4, 8, true) + "data: [DONE]\n\n"), endOfStream: true},
+			},
+		},
+		{
+			name: "intermediate_count_is_not_a_finished_sample",
+			chunks: []chunk{
+				{body: []byte(sample(1, 9, false))},
+				{body: []byte(sample(3, 2, true))},
+				{body: []byte(sample(4, 8, true)), endOfStream: true},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parser := sglanghttp.NewSGLangHTTPParser()
+			server := &StreamingServer{
+				parserRegistry: NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			reqCtx := &RequestContext{
+				Parser: parser,
+				Response: &Response{Headers: map[string]string{
+					"content-type": "text/event-stream",
+				}},
+				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			}
+			for _, chunk := range tc.chunks {
+				server.HandleResponseBody(context.Background(), reqCtx, chunk.body, chunk.endOfStream)
+			}
+			assert.Equal(t, want, reqCtx.Usage)
 		})
 	}
 }

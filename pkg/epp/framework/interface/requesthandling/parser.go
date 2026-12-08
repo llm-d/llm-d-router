@@ -150,6 +150,10 @@ type ParseResult struct {
 type ParsedResponse struct {
 	// Usage is only populate when the raw response has usage.
 	Usage *fwkrequest.Usage
+	// SumCompletionTokens reports that Usage.CompletionTokens counts the samples
+	// finished in this parse. Each sample reports its own count, so the handler
+	// adds it to the request total. A running total leaves this false.
+	SumCompletionTokens bool
 	// StreamedEvents is how many stream data events this parse observed, zero for a non-streamed
 	// response or a parser that does not count. For servers that stream one content delta per
 	// token the count approximates the tokens in the parsed chunk, but protocol events (role

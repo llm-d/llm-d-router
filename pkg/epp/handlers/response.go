@@ -120,7 +120,11 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		reqCtx.StreamedEvents += parsedResp.StreamedEvents
 	}
 	if parsedResp != nil && parsedResp.Usage != nil {
-		mergeUsage(&reqCtx.Usage, *parsedResp.Usage)
+		if parsedResp.SumCompletionTokens {
+			mergeSampledUsage(&reqCtx.Usage, *parsedResp.Usage)
+		} else {
+			mergeUsage(&reqCtx.Usage, *parsedResp.Usage)
+		}
 		if parsedResp.DisjointInputTokens != nil {
 			mergeDisjointInput(&reqCtx.Usage, &reqCtx.disjointInput, *parsedResp.DisjointInputTokens)
 		}
@@ -494,6 +498,18 @@ func mergeUsage(dst *fwkrequest.Usage, src fwkrequest.Usage) {
 		dst.TotalTokens = src.TotalTokens
 		return
 	}
+	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+}
+
+// mergeSampledUsage adds completion tokens from one parse. Prompt and cached
+// counts stay with the first sample that reported them. Each sample reports
+// its own completion count, not a running total.
+func mergeSampledUsage(dst *fwkrequest.Usage, src fwkrequest.Usage) {
+	if dst.PromptTokens == 0 && dst.CompletionTokens == 0 && dst.PromptTokenDetails == nil {
+		dst.PromptTokens = src.PromptTokens
+		dst.PromptTokenDetails = src.PromptTokenDetails
+	}
+	dst.CompletionTokens += src.CompletionTokens
 	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
 }
 

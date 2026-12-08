@@ -614,19 +614,23 @@ func parseGenerateResponseUsage(body []byte) (*request.Usage, error) {
 		if err != nil {
 			return nil, err
 		}
-		if u == nil {
-			continue
-		}
-		if usage == nil {
-			usage = u
-			continue
-		}
-		usage.CompletionTokens += u.CompletionTokens
-	}
-	if usage != nil {
-		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		usage = addSampleUsage(usage, u)
 	}
 	return usage, nil
+}
+
+// addSampleUsage keeps the first sample's prompt and cached tokens and adds
+// completion tokens. Samples of one /generate request share the prompt.
+func addSampleUsage(dst, sample *request.Usage) *request.Usage {
+	if sample == nil {
+		return dst
+	}
+	if dst == nil {
+		return sample
+	}
+	dst.CompletionTokens += sample.CompletionTokens
+	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	return dst
 }
 
 func isEventStream(headers map[string]string) bool {
@@ -640,8 +644,9 @@ func isEventStream(headers map[string]string) bool {
 }
 
 // parseStreamingResponse counts SSE data events and reads usage from terminal
-// SGLang /generate events. Cross-chunk completion_tokens summing for n > 1
-// streaming responses is left to a follow-up.
+// SGLang /generate events. A terminal event carries that sample's own
+// completion_tokens, so the counts are summed. Prompt and cached tokens stay
+// with the first finished sample.
 func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 	parsed := &fwkrh.ParsedResponse{}
 	for line := range bytes.SplitSeq(body, []byte("\n")) {
@@ -655,11 +660,10 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		if hasJSONValue(resp.MetaInfo.FinishReason) {
-			if usage := resp.MetaInfo.tokenUsage(); usage != nil {
-				parsed.Usage = usage
-			}
+			parsed.Usage = addSampleUsage(parsed.Usage, resp.MetaInfo.tokenUsage())
 		}
 	}
+	parsed.SumCompletionTokens = parsed.Usage != nil
 	return parsed
 }
 

@@ -613,6 +613,7 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 		headers            map[string]string
 		want               *fwkrequest.Usage
 		wantStreamedEvents int
+		wantSumCompletion  bool
 		wantErr            bool
 	}{
 		{
@@ -653,6 +654,7 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 				"data: [DONE]\n\n",
 			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
 			wantStreamedEvents: 2,
+			wantSumCompletion:  true,
 		},
 		{
 			name:               "streaming — intermediate chunk without finish_reason returns nil",
@@ -668,6 +670,7 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 				"data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n",
 			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
 			wantStreamedEvents: 1,
+			wantSumCompletion:  true,
 		},
 		{
 			name:               "streaming — [DONE] only",
@@ -684,6 +687,7 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 				"data: [DONE]\r\n\r\n",
 			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12},
 			wantStreamedEvents: 2,
+			wantSumCompletion:  true,
 		},
 		{
 			name:    "streaming_counts_events_after_terminal_event",
@@ -693,6 +697,24 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 				"data: [DONE]\n\n",
 			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13},
 			wantStreamedEvents: 2,
+			wantSumCompletion:  true,
+		},
+		{
+			name:    "streaming_parallel_samples",
+			headers: map[string]string{"Content-Type": "text/event-stream"},
+			body: "data: {\"text\":\"a\",\"meta_info\":{\"prompt_tokens\":8,\"completion_tokens\":3,\"cached_tokens\":2,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
+				"data: {\"text\":\"b\",\"meta_info\":{\"prompt_tokens\":8,\"completion_tokens\":4,\"cached_tokens\":8,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
+				"data: [DONE]\n\n",
+			want: &fwkrequest.Usage{
+				PromptTokens:     8,
+				CompletionTokens: 7,
+				TotalTokens:      15,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{
+					CachedTokens: 2,
+				},
+			},
+			wantStreamedEvents: 2,
+			wantSumCompletion:  true,
 		},
 		{
 			name: "empty body",
@@ -731,6 +753,9 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 			}
 			if gotEvents != tt.wantStreamedEvents {
 				t.Errorf("StreamedEvents = %d, want %d", gotEvents, tt.wantStreamedEvents)
+			}
+			if got != nil && got.SumCompletionTokens != tt.wantSumCompletion {
+				t.Errorf("SumCompletionTokens = %v, want %v", got.SumCompletionTokens, tt.wantSumCompletion)
 			}
 		})
 	}
