@@ -665,6 +665,8 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Evict")
 
+	records := m.lookupRecords(entries)
+
 	switch keyType {
 	case EngineKey:
 		// Resolve each engine key's request keys and evict the pod entries.
@@ -680,7 +682,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 				continue
 			}
 			for _, rk := range mapping.requestKeys {
-				m.evictPodsFromRequestKey(rk, key, entries, &released, traceLogger)
+				m.evictPodsFromRequestKey(rk, key, records, &released, traceLogger)
 			}
 		}
 
@@ -703,7 +705,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 	case RequestKey:
 		var released []*engineMapping
 		for _, key := range keys {
-			m.evictPodsFromRequestKey(key, EmptyBlockHash, entries, &released, traceLogger)
+			m.evictPodsFromRequestKey(key, EmptyBlockHash, records, &released, traceLogger)
 		}
 		m.releaseMappings(released)
 		m.reportResidency()
@@ -713,10 +715,10 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 	}
 }
 
-// evictPodsFromRequestKey removes the given pod entries from a single request key's cache.
+// evictPodsFromRequestKey removes the given pod records from a single request key's cache.
 // If the cache becomes empty, the request key is removed from the index. The
-// mappings of the removed entries are appended to released.
-func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, entries []PodEntry, released *[]*engineMapping, traceLogger logr.Logger) {
+// mappings of the removed records are appended to released.
+func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, records []EntryRef, released *[]*engineMapping, traceLogger logr.Logger) {
 	podCache, found := m.data.Peek(requestKey)
 	if !found || podCache == nil {
 		if traceLogger.Enabled() {
@@ -725,12 +727,12 @@ func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash,
 		return
 	}
 
-	removedEntries, slots, isEmpty := podCache.removeAll(m.lookupRecords(entries), released)
+	removedEntries, slots, isEmpty := podCache.removeAll(records, released)
 	m.entries.Add(-int64(removedEntries))
 	m.entrySlots.Add(int64(slots))
 
 	if traceLogger.Enabled() {
-		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", records)
 	}
 
 	if !isEmpty {
