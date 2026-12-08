@@ -324,8 +324,9 @@ func (pc *PodCache) size() int {
 }
 
 // filteredEntries returns the entries whose PodIdentifier is in allowed (all
-// entries when allowed is empty) plus the unfiltered entry count.
-func (pc *PodCache) filteredEntries(m *InMemoryIndex, allowed sets.Set[string]) (filtered []PodEntry, total int) {
+// entries when allowed is empty) plus the unfiltered entry count. Stored
+// ordinals resolve through names.
+func (pc *PodCache) filteredEntries(ordinalResolver OrdinalResolver, allowed sets.Set[string]) (filtered []PodEntry, total int) {
 	entries := pc.load()
 	total = len(entries)
 	if total == 0 {
@@ -333,15 +334,13 @@ func (pc *PodCache) filteredEntries(m *InMemoryIndex, allowed sets.Set[string]) 
 	}
 	if allowed.Len() == 0 {
 		filtered = make([]PodEntry, 0, total)
-		for i := range entries {
-			filtered = append(filtered, m.podEntry(&entries[i]))
-		}
-		return filtered, total
 	}
 	for i := range entries {
-		if allowed.Has(m.pods.name(entries[i].PodOrdinal)) {
-			filtered = append(filtered, m.podEntry(&entries[i]))
+		ref := &entries[i]
+		if allowed.Len() > 0 && !allowed.Has(ordinalResolver.PodName(ref.PodOrdinal)) {
+			continue
 		}
+		filtered = append(filtered, newPodEntry(ordinalResolver, ref))
 	}
 	return filtered, total
 }
@@ -358,11 +357,11 @@ func (pc *PodCache) matching(podOrdinal uint32) []EntryRef {
 	return matched
 }
 
-// podEntry resolves ref's ordinals to the names they were assigned to.
-func (m *InMemoryIndex) podEntry(ref *EntryRef) PodEntry {
+// newPodEntry resolves ref's ordinals to the names they were assigned to.
+func newPodEntry(ordinalResolver OrdinalResolver, ref *EntryRef) PodEntry {
 	return PodEntry{
-		PodIdentifier: m.pods.name(ref.PodOrdinal),
-		DeviceTier:    m.tiers.name(ref.TierOrdinal),
+		PodIdentifier: ordinalResolver.PodName(ref.PodOrdinal),
+		DeviceTier:    ordinalResolver.TierName(ref.TierOrdinal),
 		EntryAttrs:    ref.EntryAttrs,
 	}
 }
@@ -824,7 +823,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 		}
 
 		matched := slices.DeleteFunc(podCache.matching(podOrdinal), func(ref EntryRef) bool {
-			entry := m.podEntry(&ref)
+			entry := newPodEntry(m, &ref)
 			return !entry.onTiers(deviceTiers)
 		})
 		if len(matched) == 0 {
