@@ -129,28 +129,38 @@ func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
 // where it is logged and re-wrapped, and otherwise handed back as the unread
 // stream. The caller owns closing the body.
 func (c *Client) Request(ctx context.Context, method, path string, body []byte, headers map[string]string) (*http.Response, error) {
+	var segments [][]byte
+	if body != nil {
+		segments = [][]byte{body}
+	}
+	return c.RequestSegments(ctx, method, path, segments, headers)
+}
+
+// RequestSegments sends an HTTP request whose body is the concatenation of
+// segments without joining them, so large raw fields can be shared across
+// steps. At TRACE verbosity the segments are joined only to redact and log the
+// request body. The returned response body follows the same contract as Request.
+func (c *Client) RequestSegments(ctx context.Context, method, path string, segments [][]byte, headers map[string]string) (*http.Response, error) {
 	url := c.baseURL + path
 
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
+	}
+	if segments != nil {
+		reqcommon.SetSegmentedBody(req, segments)
 	}
 
 	req.Header.Set(ContentTypeHeader, reqcommon.ContentTypeJSON)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	c.SignRequest(req, body)
+	c.SignRequest(req, segments...)
 
 	logger := log.FromContext(ctx).WithName("gateway")
-	if body != nil {
+	if segments != nil {
 		if v := logger.V(logutil.TRACE); v.Enabled() {
-			v.Info("request body", "method", method, "path", path, "headers", httplog.RedactedHeaders(req.Header), logutil.HTTPBodyKey, RedactBody(body))
+			v.Info("request body", "method", method, "path", path, "headers", httplog.RedactedHeaders(req.Header), logutil.HTTPBodyKey, RedactBodySegments(segments))
 		}
 	}
 
@@ -197,6 +207,11 @@ func (c *Client) Post(ctx context.Context, path string, body []byte, headers map
 	return c.Request(ctx, http.MethodPost, path, body, headers)
 }
 
+// PostSegments is a convenience method for segmented POST requests.
+func (c *Client) PostSegments(ctx context.Context, path string, segments [][]byte, headers map[string]string) (*http.Response, error) {
+	return c.RequestSegments(ctx, http.MethodPost, path, segments, headers)
+}
+
 // StreamGRPC sends a signed gRPC POST request to the gateway and returns the
 // streaming response without buffering the body, regardless of log verbosity.
 // The body is sent as the concatenation of segments, which are not joined, so
@@ -223,7 +238,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 	if err != nil {
 		return nil, fmt.Errorf("creating gRPC request: %w", err)
 	}
-	bodyLen := grpcframe.SetSegmentedBody(req, segments)
+	bodyLen := reqcommon.SetSegmentedBody(req, segments)
 	req.Header.Set(ContentTypeHeader, grpcframe.MediaType)
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -314,6 +329,11 @@ func RedactBody(data []byte) any {
 		return string(data)
 	}
 	return redactStrings(v)
+}
+
+// RedactBodySegments joins segments and redacts the JSON body for TRACE logs.
+func RedactBodySegments(segments [][]byte) any {
+	return RedactBody(reqcommon.JoinSegments(segments))
 }
 
 func redactStrings(v any) any {

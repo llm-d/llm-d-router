@@ -97,11 +97,19 @@ func (c *SessionIDConfig) Validate() error {
 	if err := ValidateSources(c.Sources); err != nil {
 		return err
 	}
-	if _, err := duration.FromSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
-		return err
-	}
-	_, err := duration.FromSeconds("evictionSweepSeconds", c.EvictionSweepSeconds)
+	_, _, err := c.evictionDurations()
 	return err
+}
+
+// evictionDurations returns the eviction TTL and sweep interval.
+func (c *SessionIDConfig) evictionDurations() (ttl, sweep time.Duration, err error) {
+	if ttl, err = duration.FromSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
+		return 0, 0, err
+	}
+	if sweep, err = duration.FromSeconds("evictionSweepSeconds", c.EvictionSweepSeconds); err != nil {
+		return 0, 0, err
+	}
+	return ttl, sweep, nil
 }
 
 // ValidateSources rejects a source that does not set exactly one of Header or
@@ -191,19 +199,25 @@ func (b *boundPodPresence) Clone() plugin.StateData {
 
 // NewSessionIDHeader builds the shared session_id strategy implementation and
 // starts its eviction sweep for the plugin's lifetime. pluginKey is the owning
-// plugin's type, used for the PluginState handoff key and log labels.
-func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey plugin.StateKey, handle plugin.Handle) *SessionIDHeader {
+// plugin's type, used for the PluginState handoff key and log labels. It
+// returns an error when the eviction schedule does not convert to positive
+// durations.
+func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey plugin.StateKey, handle plugin.Handle) (*SessionIDHeader, error) {
+	ttl, sweep, err := config.evictionDurations()
+	if err != nil {
+		return nil, err
+	}
 	s := &SessionIDHeader{
 		sources:       config.Sources,
 		profileName:   profileName,
 		pluginKey:     pluginKey,
-		ttl:           time.Duration(config.EvictionTTLSeconds * float64(time.Second)),
-		sweepInterval: time.Duration(config.EvictionSweepSeconds * float64(time.Second)),
+		ttl:           ttl,
+		sweepInterval: sweep,
 		running:       map[placement]int{},
 		pluginState:   plugin.NewPluginState(handle.Context()),
 	}
 	go s.runEviction(handle.Context(), s.sweepInterval)
-	return s
+	return s, nil
 }
 
 // binding is the pod a session is pinned to, and when that pin was last used.

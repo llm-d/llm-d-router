@@ -111,7 +111,7 @@ func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Reque
 		return r, false
 	}
 	cloned := r.Clone(r.Context())
-	grpcframe.SetSegmentedBody(cloned, segs)
+	reqcommon.SetSegmentedBody(cloned, segs)
 	return cloned, true
 }
 
@@ -168,7 +168,7 @@ func (s *Server) rebuildSanitizedVLLMGRPCRequest(w http.ResponseWriter, r *http.
 		return r, false
 	}
 	cloned := r.Clone(r.Context())
-	grpcframe.SetSegmentedBody(cloned, segs)
+	reqcommon.SetSegmentedBody(cloned, segs)
 	return cloned, true
 }
 
@@ -352,7 +352,7 @@ func (s *Server) serveVLLMGRPCDecode(
 	segs [][]byte,
 	cachedTokens *uint32,
 ) {
-	grpcframe.SetSegmentedBody(dreq, segs)
+	reqcommon.SetSegmentedBody(dreq, segs)
 	target := w
 	var rw *vllmCachedTokensResponseWriter
 	if cachedTokens != nil {
@@ -489,8 +489,8 @@ func (l *vllmNIXLSerialLeg) preparePrefill(
 	}
 	return func(preq *http.Request) {
 		setUnaryGeneratePath(preq)
-		grpcframe.SetSegmentedBody(preq, segs)
-	}, int(grpcframe.SegmentsLen(segs)), nil, true
+		reqcommon.SetSegmentedBody(preq, segs)
+	}, int(reqcommon.SegmentsLen(segs)), nil, true
 }
 
 func (l *vllmNIXLSerialLeg) shouldRetryPrefill(pw *bufferedResponseWriter) bool {
@@ -564,7 +564,7 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	if !ok {
 		return nil, nil, nil, 0, false
 	}
-	contentLen := grpcframe.SetSegmentedBody(dreq, segs)
+	contentLen := reqcommon.SetSegmentedBody(dreq, segs)
 	wrapWriter := func(dst http.ResponseWriter, cachedTokens, _ *int, _ bool) (http.ResponseWriter, func() error) {
 		if cachedTokens == nil || *cachedTokens < 0 {
 			return dst, func() error { return nil }
@@ -590,11 +590,11 @@ type vllmNIXLParallelLeg struct {
 
 func (l *vllmNIXLParallelLeg) preparePrefill(preq *http.Request, _ trace.Span) int {
 	setUnaryGeneratePath(preq)
-	return int(grpcframe.SetSegmentedBody(preq, l.psegs))
+	return int(reqcommon.SetSegmentedBody(preq, l.psegs))
 }
 
 func (l *vllmNIXLParallelLeg) prepareDecode(dreq *http.Request) int {
-	return int(grpcframe.SetSegmentedBody(dreq, l.dsegs))
+	return int(reqcommon.SetSegmentedBody(dreq, l.dsegs))
 }
 
 func (l *vllmNIXLParallelLeg) observeDecodeSpan(trace.Span) {}
@@ -749,7 +749,7 @@ func (l *vllmSequentialPDLeg) runPrefill(
 	preq := r.Clone(prefillCtx)
 	setPrefillDPRank(preq)
 	setUnaryGeneratePath(preq)
-	grpcframe.SetSegmentedBody(preq, l.psegs)
+	reqcommon.SetSegmentedBody(preq, l.psegs)
 	return servePrefill(prefillHandler, pw, preq)
 }
 
@@ -1010,7 +1010,7 @@ func (s *Server) fanoutVLLMEncoder(
 		// The rank header of the client request names a rank of the decode worker.
 		subReq.Header.Del(routing.DataParallelRankHeader)
 		setUnaryGeneratePath(subReq)
-		grpcframe.SetSegmentedBody(subReq, segs)
+		reqcommon.SetSegmentedBody(subReq, segs)
 		subReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 		subReq.Header.Set(reqcommon.RequestIDHeaderKey, subReqID)
 

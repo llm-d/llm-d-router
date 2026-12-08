@@ -308,6 +308,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 	if request != nil && request.RequestID != "" {
 		p.pluginState.Write(request.RequestID, plugin.StateKey(ProducerType), &requestState{items: requestItems})
 	}
+	slot := fwkdl.NewSlot[*attrmm.EncoderCacheMatchInfo](p.dk)
 	for _, endpoint := range endpoints {
 		metadata := endpoint.GetMetadata()
 		if metadata == nil {
@@ -315,7 +316,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 		}
 		matchedItems := p.matchedItemsForPod(metadata.ID.String(), requestItems)
 		p.recordHitRatio(len(matchedItems), len(requestItems))
-		endpoint.Put(p.dk, attrmm.NewEncoderCacheMatchInfo(
+		slot.Put(endpoint, attrmm.NewEncoderCacheMatchInfo(
 			matchedItems,
 			requestItems,
 		))

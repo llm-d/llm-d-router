@@ -25,7 +25,15 @@ import (
 	"unicode/utf8"
 )
 
-const hexDigits = "0123456789abcdef"
+const (
+	hexDigits = "0123456789abcdef"
+
+	// segmentSplitThreshold is the minimum byte length of one pre-encoded field
+	// value emitted as its own segment instead of copied inline. A split body
+	// uses a multi-segment reader. HTTP/1.1 then writes headers separately, so
+	// smaller fields are cheaper to copy inline.
+	segmentSplitThreshold = 4 * 1024
+)
 
 var jsonNull = []byte("null")
 
@@ -72,85 +80,183 @@ func MarshalRequestBody(body map[string]any) ([]byte, error) {
 	}
 	slices.Sort(keys)
 
-	// Pass 1 validates values, trims raw payloads, pre-marshals fallback
-	// fields by key position, and computes a tight capacity so the output
-	// buffer allocates once.
-	size := 1 // '{' and '}' minus one absent trailing comma
+	size, _, err := prepareRequestBodyFields(body, keys, enc, 0)
+	if err != nil {
+		return nil, err
+	}
+	return appendEncodedObject(make([]byte, 0, size), body, keys, enc)
+}
+
+// MarshalRequestBodySegments encodes a top-level JSON request object map into
+// ordered byte segments whose concatenation is byte-identical to
+// MarshalRequestBody. Pre-encoded fields (trimmed json.RawMessage values and
+// json.Marshal fallback results) of at least segmentSplitThreshold bytes are
+// emitted as separate segments without copying them into a contiguous buffer.
+//
+// Returned segments may alias json.RawMessage values in body. Callers must not
+// mutate those raw slices while the segments are in use.
+func MarshalRequestBodySegments(body map[string]any) ([][]byte, error) {
+	if body == nil {
+		return [][]byte{[]byte("null")}, nil
+	}
+	if len(body) == 0 {
+		return [][]byte{[]byte("{}")}, nil
+	}
+
+	var stackKeys [16]string
+	var stackEnc [16][]byte
+	var keys []string
+	var enc [][]byte
+	if len(body) <= len(stackKeys) {
+		keys = stackKeys[:0]
+		enc = stackEnc[:len(body)]
+	} else {
+		keys = make([]string, 0, len(body))
+		enc = make([][]byte, len(body))
+	}
+	for k := range body {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	inlineSize, splitCount, err := prepareRequestBodyFields(body, keys, enc, segmentSplitThreshold)
+	if err != nil {
+		return nil, err
+	}
+
+	if splitCount == 0 {
+		buf, err := appendEncodedObject(make([]byte, 0, inlineSize), body, keys, enc)
+		if err != nil {
+			return nil, err
+		}
+		return [][]byte{buf}, nil
+	}
+
+	buf := make([]byte, 0, inlineSize)
+	segs := make([][]byte, 0, 2*splitCount+1)
+	fragStart := 0
+	buf = append(buf, '{')
 	for i, k := range keys {
-		size += stringEncodedLen(k) + 2 // quoted key + ':' + ','
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONString(buf, k)
+		buf = append(buf, ':')
+		if enc[i] != nil {
+			if len(enc[i]) >= segmentSplitThreshold {
+				segs = append(segs, buf[fragStart:len(buf):len(buf)], enc[i])
+				fragStart = len(buf)
+				continue
+			}
+			buf = append(buf, enc[i]...)
+			continue
+		}
+		buf, err = appendInlineValue(buf, k, body[k])
+		if err != nil {
+			return nil, err
+		}
+	}
+	buf = append(buf, '}')
+	segs = append(segs, buf[fragStart:len(buf):len(buf)])
+	return segs, nil
+}
+
+// prepareRequestBodyFields validates values, trims raw payloads, pre-marshals
+// fallback fields by key position, and computes a tight capacity for the inline
+// buffer. When splitThreshold > 0, pre-encoded values at or above
+// splitThreshold are counted in splitCount and excluded from inlineSize.
+func prepareRequestBodyFields(body map[string]any, keys []string, enc [][]byte, splitThreshold int) (inlineSize, splitCount int, err error) {
+	inlineSize = 1 // '{' and '}' minus one absent trailing comma
+	for i, k := range keys {
+		inlineSize += stringEncodedLen(k) + 2 // quoted key + ':' + ','
 		switch val := body[k].(type) {
 		case nil:
-			size += 4
+			inlineSize += 4
 		case bool:
-			size += 5
+			inlineSize += 5
 		case string:
-			size += stringEncodedLen(val)
+			inlineSize += stringEncodedLen(val)
 		case int, int64, int32, uint64, uint32:
-			size += 20
+			inlineSize += 20
 		case float64:
 			if math.IsNaN(val) || math.IsInf(val, 0) {
-				return nil, fmt.Errorf("marshal field %q: unsupported float value %v", k, val)
+				return 0, 0, fmt.Errorf("marshal field %q: unsupported float value %v", k, val)
 			}
 			// Negative values in [1e-6, 1e-5) with 17 significant digits take 25 bytes
 			// (e.g., -0.0000012345678901234567).
-			size += 25
+			inlineSize += 25
 		case float32:
 			if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
-				return nil, fmt.Errorf("marshal field %q: unsupported float value %v", k, val)
+				return 0, 0, fmt.Errorf("marshal field %q: unsupported float value %v", k, val)
 			}
-			size += 24
+			inlineSize += 24
 		case json.Number:
 			s := string(val)
 			if s == "" {
-				size++
+				inlineSize++
 			} else {
 				if !isValidJSONNumber(s) {
-					return nil, fmt.Errorf("marshal field %q: invalid json.Number", k)
+					return 0, 0, fmt.Errorf("marshal field %q: invalid json.Number", k)
 				}
-				size += len(s)
+				inlineSize += len(s)
 			}
 		case json.RawMessage:
 			if val == nil {
 				enc[i] = jsonNull
-				size += len(jsonNull)
+				inlineSize += len(jsonNull)
 			} else {
 				trimmed := trimJSONSpace(val)
 				if len(trimmed) == 0 {
-					return nil, fmt.Errorf("marshal field %q: empty json.RawMessage", k)
+					return 0, 0, fmt.Errorf("marshal field %q: empty json.RawMessage", k)
 				}
 				enc[i] = trimmed
-				size += len(trimmed)
+				if splitThreshold > 0 && len(trimmed) >= splitThreshold {
+					splitCount++
+				} else {
+					inlineSize += len(trimmed)
+				}
 			}
 		case *json.RawMessage:
 			if val == nil || *val == nil {
 				enc[i] = jsonNull
-				size += len(jsonNull)
+				inlineSize += len(jsonNull)
 			} else {
 				trimmed := trimJSONSpace(*val)
 				if len(trimmed) == 0 {
-					return nil, fmt.Errorf("marshal field %q: empty json.RawMessage", k)
+					return 0, 0, fmt.Errorf("marshal field %q: empty json.RawMessage", k)
 				}
 				enc[i] = trimmed
-				size += len(trimmed)
+				if splitThreshold > 0 && len(trimmed) >= splitThreshold {
+					splitCount++
+				} else {
+					inlineSize += len(trimmed)
+				}
 			}
 		case []uint32:
 			if val == nil {
-				size += 4
+				inlineSize += 4
 			} else {
-				size += uint32SliceEncodedLen(val)
+				inlineSize += uint32SliceEncodedLen(val)
 			}
 		default:
 			encoded, err := json.Marshal(val)
 			if err != nil {
-				return nil, fmt.Errorf("marshal field %q: %w", k, err)
+				return 0, 0, fmt.Errorf("marshal field %q: %w", k, err)
 			}
 			enc[i] = encoded
-			size += len(encoded)
+			if splitThreshold > 0 && len(encoded) >= splitThreshold {
+				splitCount++
+			} else {
+				inlineSize += len(encoded)
+			}
 		}
 	}
+	return inlineSize, splitCount, nil
+}
 
-	buf := make([]byte, 0, size)
+func appendEncodedObject(buf []byte, body map[string]any, keys []string, enc [][]byte) ([]byte, error) {
 	buf = append(buf, '{')
+	var err error
 	for i, k := range keys {
 		if i > 0 {
 			buf = append(buf, ',')
@@ -161,50 +267,57 @@ func MarshalRequestBody(body map[string]any) ([]byte, error) {
 			buf = append(buf, enc[i]...)
 			continue
 		}
-		switch val := body[k].(type) {
-		case nil:
-			buf = append(buf, "null"...)
-		case bool:
-			buf = strconv.AppendBool(buf, val)
-		case string:
-			buf = appendJSONString(buf, val)
-		case int:
-			buf = strconv.AppendInt(buf, int64(val), 10)
-		case int64:
-			buf = strconv.AppendInt(buf, val, 10)
-		case int32:
-			buf = strconv.AppendInt(buf, int64(val), 10)
-		case uint64:
-			buf = strconv.AppendUint(buf, val, 10)
-		case uint32:
-			buf = strconv.AppendUint(buf, uint64(val), 10)
-		case float64:
-			buf = appendJSONFloat(buf, val, 64)
-		case float32:
-			buf = appendJSONFloat(buf, float64(val), 32)
-		case json.Number:
-			if val == "" {
-				buf = append(buf, '0')
-			} else {
-				buf = append(buf, val...)
-			}
-		case []uint32:
-			if val == nil {
-				buf = append(buf, "null"...)
-			} else {
-				buf = append(buf, '[')
-				for j, id := range val {
-					if j > 0 {
-						buf = append(buf, ',')
-					}
-					buf = strconv.AppendUint(buf, uint64(id), 10)
-				}
-				buf = append(buf, ']')
-			}
+		buf, err = appendInlineValue(buf, k, body[k])
+		if err != nil {
+			return nil, err
 		}
 	}
 	buf = append(buf, '}')
 	return buf, nil
+}
+
+func appendInlineValue(buf []byte, key string, value any) ([]byte, error) {
+	switch val := value.(type) {
+	case nil:
+		return append(buf, "null"...), nil
+	case bool:
+		return strconv.AppendBool(buf, val), nil
+	case string:
+		return appendJSONString(buf, val), nil
+	case int:
+		return strconv.AppendInt(buf, int64(val), 10), nil
+	case int64:
+		return strconv.AppendInt(buf, val, 10), nil
+	case int32:
+		return strconv.AppendInt(buf, int64(val), 10), nil
+	case uint64:
+		return strconv.AppendUint(buf, val, 10), nil
+	case uint32:
+		return strconv.AppendUint(buf, uint64(val), 10), nil
+	case float64:
+		return appendJSONFloat(buf, val, 64), nil
+	case float32:
+		return appendJSONFloat(buf, float64(val), 32), nil
+	case json.Number:
+		if val == "" {
+			return append(buf, '0'), nil
+		}
+		return append(buf, val...), nil
+	case []uint32:
+		if val == nil {
+			return append(buf, "null"...), nil
+		}
+		buf = append(buf, '[')
+		for j, id := range val {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = strconv.AppendUint(buf, uint64(id), 10)
+		}
+		return append(buf, ']'), nil
+	default:
+		return nil, fmt.Errorf("marshal field %q: unexpected inline value type %T", key, value)
+	}
 }
 
 func isJSONSpace(b byte) bool {
