@@ -166,7 +166,7 @@ func TestStandaloneChart(t *testing.T) {
 			}
 			healthCheckInterval := tc.healthCheckInterval
 			if healthCheckInterval == "" {
-				healthCheckInterval = "10s"
+				healthCheckInterval = "5s"
 			}
 			if !strings.Contains(envoy, " interval: "+healthCheckInterval+"\n") {
 				t.Fatalf("Envoy health-check interval must be %s", healthCheckInterval)
@@ -419,6 +419,43 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 	}
 	if _, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000}); err == nil {
 		t.Fatal("expected error for negative probePeriodSeconds")
+	}
+}
+
+func TestStandaloneChartAllActiveEnvoyFailureDetection(t *testing.T) {
+	allActiveValues := filepath.Join(t.TempDir(), "values.yaml")
+	if err := os.WriteFile(allActiveValues, []byte("router:\n  epp:\n    haMode: all-active\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	originalValuesPath := valuesPath
+	valuesPath = allActiveValues
+	t.Cleanup(func() { valuesPath = originalValuesPath })
+
+	cfg := Config{
+		Namespace: "e2e-1", EPPImage: "registry.example:5000/team/router:dev", PodSelector: podSelector,
+		ReleaseName: poolName, ProxyMode: ProxyModeService, FailOpen: ptr.To(true),
+	}
+	router, err := renderRouter(context.Background(), cfg, simpleConfig, 2, []int32{8000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envoy string
+	for _, obj := range router.objects {
+		if obj.GetKind() == "ConfigMap" && obj.GetName() == cfg.ReleaseName+"-envoy" {
+			envoy, _, _ = unstructured.NestedString(obj.Object, "data", "envoy.yaml")
+		}
+	}
+	// Envoy drops an EPP pod that left the headless Service at its next DNS
+	// refresh, even though the pod last passed a health check.
+	for _, want := range []string{"-discovery.", " dns_refresh_rate: 1s\n", " ignore_health_on_host_removal: true\n"} {
+		if !strings.Contains(envoy, want) {
+			t.Errorf("all-active ext_proc cluster missing %q", want)
+		}
+	}
+	// TCP keepalive on original_destination_cluster and inference_pool_fallback
+	// fails streams to a model server that died without closing its connection.
+	if got := strings.Count(envoy, " keepalive_time: 30\n"); got != 2 {
+		t.Errorf("model-server clusters with TCP keepalive = %d, want 2", got)
 	}
 }
 
