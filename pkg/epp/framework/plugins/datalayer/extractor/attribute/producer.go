@@ -134,7 +134,7 @@ func (p *Producer) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
 
 	endpoint := event.Endpoint
 	for key, attr := range p.byKey {
-		endpoint.GetAttributes().Put(key, &fwkdl.DynamicAttribute{
+		fwkdl.NewSlot[*fwkdl.DynamicAttribute](key).Put(endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
 			Get: func() fwkdl.Cloneable {
 				meta := endpoint.GetMetadata()
 				if meta == nil {

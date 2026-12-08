@@ -101,7 +101,7 @@ type multiClusterMetricsExtractorParams struct {
 
 type poolMetric struct {
 	spec *Spec
-	key  fwkplugin.DataKey
+	slot *fwkdl.Slot[attrmetrics.ScalarMetricValue]
 }
 
 // MultiClusterMetricsExtractor writes a pool's aggregate KV-cache utilization and queue
@@ -113,6 +113,9 @@ type MultiClusterMetricsExtractor struct {
 	flowControlQueueFamily string
 	flowControlWaitFamily  string
 	readySpec              *Spec
+	flowControlSlot        *fwkdl.Slot[attrmetrics.MultiClusterFlowControl]
+	readyEndpointsSlot     *fwkdl.Slot[attrmetrics.ScalarMetricValue]
+	metricsUpdatedAtSlot   *fwkdl.Slot[attrmetrics.ScalarMetricValue]
 	now                    func() time.Time
 
 	mu sync.Mutex
@@ -189,12 +192,15 @@ func NewMultiClusterMetricsExtractor(name string, params *multiClusterMetricsExt
 	return &MultiClusterMetricsExtractor{
 		typedName: fwkplugin.TypedName{Type: MultiClusterMetricsExtractorType, Name: name},
 		metrics: []poolMetric{
-			{spec: kvSpec, key: attrmetrics.MultiClusterKVCacheUtilizationDataKey},
-			{spec: queueSpec, key: attrmetrics.MultiClusterQueueSizeDataKey},
+			{spec: kvSpec, slot: fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterKVCacheUtilizationDataKey)},
+			{spec: queueSpec, slot: fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterQueueSizeDataKey)},
 		},
 		flowControlQueueFamily: cmp.Or(params.FlowControlQueueMetric, defaultFlowControlQueueMetric),
 		flowControlWaitFamily:  cmp.Or(params.FlowControlWaitMetric, defaultFlowControlWaitMetric),
 		readySpec:              readySpec,
+		flowControlSlot:        fwkdl.NewSlot[attrmetrics.MultiClusterFlowControl](attrmetrics.MultiClusterFlowControlDataKey),
+		readyEndpointsSlot:     fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterReadyEndpointsDataKey),
+		metricsUpdatedAtSlot:   fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterMetricsUpdatedAtDataKey),
 		now:                    time.Now,
 		waits:                  map[string]*poolWaits{},
 		ready:                  map[string]*readyCount{},
@@ -208,12 +214,6 @@ func (e *MultiClusterMetricsExtractor) TypedName() fwkplugin.TypedName {
 
 // Extract writes each pool aggregate to its attribute. A missing metric is reported
 // but does not stop the others.
-//
-// Writes through the bare attribute key, not a *Slot, because the DataKey
-// form here (NewDataKey(key, "")) would String() to "key/" with a trailing
-// slash, and downstream readers (the multicluster scorers, the tests) look
-// up the bare key. The slot's typed Put would silently miss. Leaving as a
-// string-keyed write until the DataKey convention is unified.
 func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]) error {
 	ep := in.Endpoint
 	e.prune(endpointID(ep))
@@ -221,26 +221,25 @@ func (e *MultiClusterMetricsExtractor) Extract(_ context.Context, in fwkdl.PollI
 	for _, m := range e.metrics {
 		v, err := m.spec.aggregateMetric(in.Payload, aggregateMax, rankFilter{}) // the fullest pool
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", m.key, err))
+			errs = append(errs, fmt.Errorf("%s: %w", m.slot.DataKey(), err))
 			continue
 		}
-		ep.GetAttributes().Put(m.key, attrmetrics.ScalarMetricValue(v))
+		m.slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(v))
 	}
 	// Flow control is optional on a pool: missing families are not an error.
 	// The attribute stays unset on a pool that never reported them, and is
 	// emptied on one whose flows were all deleted, so old bands do not linger.
 	if bands := e.flowControl(ep, in.Payload); bands != nil {
-		ep.GetAttributes().Put(attrmetrics.MultiClusterFlowControlDataKey, bands)
+		e.flowControlSlot.Put(ep.GetAttributes(), bands)
 	}
 	// Ready pods are optional too: a pool that never reported them gets no
 	// attribute, one that stopped gets readyNotReported; the hub weighs both as one.
 	if ready, ok := e.readyEndpoints(ep, in.Payload); ok {
-		ep.GetAttributes().Put(attrmetrics.MultiClusterReadyEndpointsDataKey, attrmetrics.ScalarMetricValue(ready))
+		e.readyEndpointsSlot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(ready))
 	}
 	// One missing aggregate must not mark a cluster down for good; an empty scrape does.
 	if len(errs) < len(e.metrics) {
-		ep.GetAttributes().Put(attrmetrics.MultiClusterMetricsUpdatedAtDataKey,
-			attrmetrics.ScalarMetricValue(float64(e.now().UnixNano())/1e9))
+		e.metricsUpdatedAtSlot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(float64(e.now().UnixNano())/1e9))
 	}
 	return errors.Join(errs...)
 }
@@ -650,7 +649,7 @@ var _ fwkplugin.ProducerPlugin = &MultiClusterMetricsExtractor{}
 func (e *MultiClusterMetricsExtractor) Produces() map[fwkplugin.DataKey]any {
 	out := make(map[fwkplugin.DataKey]any, len(e.metrics)+1)
 	for _, m := range e.metrics {
-		out[m.key] = attrmetrics.ScalarMetricValue(0)
+		out[m.slot.DataKey()] = attrmetrics.ScalarMetricValue(0)
 	}
 	out[attrmetrics.MultiClusterMetricsUpdatedAtDataKey] = attrmetrics.ScalarMetricValue(0)
 	out[attrmetrics.MultiClusterFlowControlDataKey] = attrmetrics.MultiClusterFlowControl{}

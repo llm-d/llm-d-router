@@ -403,9 +403,10 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	}
 
 	bestAvailable := 0
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, pod := range pods {
 		id := ServerID(pod.GetMetadata().ID)
-		pod.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(prefixCacheServers[id], totalBlocks, blockSize))
+		slot.Put(pod, attrprefix.NewPrefixCacheMatchInfo(prefixCacheServers[id], totalBlocks, blockSize))
 		bestAvailable = max(bestAvailable, predictedCachedTokens[id])
 	}
 
@@ -892,7 +893,7 @@ func (p *dataProducer) Extract(ctx context.Context, event datalayer.EndpointEven
 		if !p.syncerActive() {
 			return nil
 		}
-		event.Endpoint.GetAttributes().Put(p.syncHashDK, &datalayer.DynamicAttribute{
+		datalayer.NewSlot[*datalayer.DynamicAttribute](p.syncHashDK).Put(event.Endpoint.GetAttributes(), &datalayer.DynamicAttribute{
 			Get: func() datalayer.Cloneable {
 				return p.CrossReplicaState().Read(endpointID)
 			},
