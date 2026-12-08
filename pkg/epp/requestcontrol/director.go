@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
@@ -65,6 +66,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -935,21 +937,27 @@ func (d *Director) applyWeightedModelRewrite(ctx context.Context, reqCtx *handle
 	if rewriteRule == nil {
 		return
 	}
-	reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets)
+	key := rand.Uint64() //#nosec G404 -- model traffic split, not security-sensitive
+	if decisionID := reqCtx.Request.Headers[reqcommon.RevisionDecisionIDHeaderKey]; decisionID != "" {
+		key = xxhash.Sum64String(decisionID)
+	}
+	reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets, key)
 	metrics.RecordInferenceModelRewriteDecision(modelRewriteName, reqCtx.IncomingModelName, reqCtx.TargetModelName)
 }
 
-func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.TargetModel) string {
+func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.TargetModel, key uint64) string {
 	if len(models) == 0 {
 		return ""
 	}
 
 	var totalWeight int32
 	var weightedTargets int
+	shares := make(map[string]float64, len(models))
 	for _, model := range models {
 		if model.Weight != nil {
 			weightedTargets++
 			totalWeight += *model.Weight
+			shares[model.ModelRewrite] += float64(*model.Weight)
 		}
 	}
 	if weightedTargets > 0 && weightedTargets < len(models) {
@@ -961,22 +969,12 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 
 	if totalWeight == 0 {
 		// If total weight is 0, distribute evenly
-		return models[rand.Intn(len(models))].ModelRewrite //#nosec G404 -- model traffic split, not security-sensitive
-	}
-
-	randomNum := rand.Intn(int(totalWeight)) //#nosec G404 -- model traffic split, not security-sensitive
-	var currentWeight int32
-	for _, model := range models {
-		if model.Weight != nil {
-			currentWeight += *model.Weight
-		}
-		if randomNum < int(currentWeight) {
-			return model.ModelRewrite
+		for _, model := range models {
+			shares[model.ModelRewrite]++
 		}
 	}
 
-	// Should not happen
-	return models[len(models)-1].ModelRewrite
+	return rendezvous.Pick(shares, key)
 }
 
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins

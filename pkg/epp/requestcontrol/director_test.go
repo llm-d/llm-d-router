@@ -2961,6 +2961,7 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 			director := NewDirectorWithConfig(mockDs, &mockScheduler{}, &mockAdmissionController{}, endpointCandidates, NewConfig(), "")
 
 			reqCtx := &handlers.RequestContext{
+				Request:           &handlers.Request{},
 				IncomingModelName: test.incomingModel,
 				TargetModelName:   test.initialTarget,
 			}
@@ -2969,6 +2970,50 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 			assert.Contains(t, test.expectedTarget, reqCtx.TargetModelName, "TargetModelName mismatch")
 		})
 	}
+}
+
+func TestDirector_ApplyWeightedModelRewrite_SameDecisionIDSameTarget(t *testing.T) {
+	rewrite := &v1alpha2.InferenceModelRewrite{
+		ObjectMeta: metav1.ObjectMeta{Name: "rewrite-split"},
+		Spec: v1alpha2.InferenceModelRewriteSpec{
+			Rules: []v1alpha2.InferenceModelRewriteRule{{
+				Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model-c"}}},
+				Targets: []v1alpha2.TargetModel{
+					{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](50)},
+					{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+				},
+			}},
+		},
+	}
+	mockDs := &mockDatastore{rewrites: []*v1alpha2.InferenceModelRewrite{rewrite}}
+	newDirector := func() *Director {
+		return NewDirectorWithConfig(mockDs, &mockScheduler{}, &mockAdmissionController{}, NewDatastoreEndpointCandidates(mockDs), NewConfig(), "")
+	}
+	pick := func(director *Director, headers map[string]string) string {
+		reqCtx := &handlers.RequestContext{
+			IncomingModelName: "model-c",
+			Request:           &handlers.Request{Headers: headers},
+		}
+		director.applyWeightedModelRewrite(t.Context(), reqCtx)
+		return reqCtx.TargetModelName
+	}
+	prefillDirector, decodeDirector := newDirector(), newDirector()
+	allTargets := sets.New("model-c-v1", "model-c-v2")
+
+	byDecisionID := sets.New[string]()
+	for i := range 40 {
+		headers := map[string]string{reqcommon.RevisionDecisionIDHeaderKey: fmt.Sprintf("decision-%d", i)}
+		prefillTarget := pick(prefillDirector, headers)
+		require.Equal(t, prefillTarget, pick(decodeDirector, headers), "phases of decision-%d got different targets", i)
+		byDecisionID.Insert(prefillTarget)
+	}
+	assert.Equal(t, allTargets, byDecisionID, "decision IDs split across targets")
+
+	withoutDecisionID := sets.New[string]()
+	for range 100 {
+		withoutDecisionID.Insert(pick(prefillDirector, map[string]string{}))
+	}
+	assert.Equal(t, allTargets, withoutDecisionID, "requests without a decision ID split across targets")
 }
 
 func TestDirector_SelectWeightedModel(t *testing.T) {
@@ -3025,8 +3070,8 @@ func TestDirector_SelectWeightedModel(t *testing.T) {
 			// Run multiple times to check distribution
 			counter := make(map[string]int)
 			numRuns := 1000
-			for range numRuns {
-				selected := director.selectWeightedModel(t.Context(), test.targets)
+			for i := range numRuns {
+				selected := director.selectWeightedModel(t.Context(), test.targets, uint64(i))
 				counter[selected]++
 			}
 

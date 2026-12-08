@@ -26,10 +26,11 @@ const (
 	// between phases of a disaggregated request.
 	DisaggregatedRevisionHeaderKey = "x-llm-d-disagg-revision"
 	// RevisionDecisionIDHeaderKey identifies requests that belong to the same
-	// rollout decision. This is needed only for roles such as encode that create
-	// several parallel subrequests from one user request (for example, one per
-	// image). The coordinator must give every subrequest the same value so they
-	// use the same revision.
+	// rollout decision. The coordinator gives every phase request of one user
+	// request the same value, including parallel subrequests such as one encode
+	// request per image, so they use the same revision. The EPP also picks a
+	// weighted InferenceModelRewrite target from it, so every phase gets the
+	// same model.
 	RevisionDecisionIDHeaderKey = "x-llm-d-revision-decision-id"
 	// PeerTopologyHeaderKey carries the prefill endpoint's encoded topology
 	// from the prefill EPP's response, through the coordinator, to the decode

@@ -519,6 +519,11 @@ Chunked decode is enabled with the deprecated pd-sidecar flag:
 An `InferenceObjective` sets request priority within a pool.
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
+Requests that carry the same `x-llm-d-revision-decision-id` get the same weighted
+target, so every coordinator phase of one request uses the same model. Requests
+without the header get a random target in proportion to the weights. Without the
+coordinator, a client that sets the header chooses its target among the rule's
+targets.
 
 ### Current Assumptions
 
