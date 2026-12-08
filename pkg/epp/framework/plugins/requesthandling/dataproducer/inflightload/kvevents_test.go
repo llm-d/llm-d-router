@@ -444,6 +444,41 @@ func TestKVEventPrefillCompletion_SharedClientSessionSameLastBlock(t *testing.T)
 	}
 }
 
+// A shorter prompt registered first under a shared client session must not
+// take a store event that carries a block before its first token: the event
+// stores the longer prompt that ends in the same block.
+func TestKVEventPrefillCompletion_SharedClientSessionLongerEventSkipsShorterPrompt(t *testing.T) {
+	const name = "kv-shared-longer-event"
+	producer := newKVEventsProducer(t, name)
+	ctx := t.Context()
+	prefillA := newEventEndpoint("prefill-a", bylabel.RolePrefill, prefillAddress)
+	prefillB := newEventEndpoint("prefill-b", bylabel.RolePrefill, "10.0.0.3")
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillAID, prefillBID := fullEndpointName("prefill-a"), fullEndpointName("prefill-b")
+
+	promptA := seq(0, blockSize+36)                     // one full block T
+	promptB := append(seq(1000, blockSize), promptA...) // full blocks P, T
+	for _, r := range []struct {
+		id      string
+		prompt  []uint32
+		prefill fwksched.Endpoint
+	}{{"req-a", promptA, prefillA}, {"req-b", promptB, prefillB}} {
+		req := newStampedRequest(r.id, r.prompt)
+		req.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+		require.NoError(t, producer.PreRequest(ctx, req, pdResult(r.prefill, decode)))
+	}
+
+	source := kvevents.EventSource{Endpoint: decodeSource}
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptB[:2*blockSize])))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillAID), "an event reaching back past req-a's prompt is not req-a's")
+	require.Zero(t, producer.requestTracker.get(prefillBID))
+	require.Equal(t, float64(1), pendingWatch(name))
+
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptA[:blockSize])))
+	require.Zero(t, producer.requestTracker.get(prefillAID))
+	require.Zero(t, pendingWatch(name))
+}
+
 func TestKVEventPrefillCompletion_GeneratedBlockCompletesHeldPrompt(t *testing.T) {
 	t.Parallel()
 	producer := newKVEventsProducer(t, "kv-generated-block")
