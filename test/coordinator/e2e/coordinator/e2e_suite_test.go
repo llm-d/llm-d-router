@@ -82,6 +82,10 @@ const (
 	coordinatorComponentDir = "../../../e2e/artifacts/coordinator"
 	rendererManifest        = "../../../e2e/artifacts/environments/dev/e2e-infra/vllm-render.yaml"
 
+	// sglangWorkersManifest holds the SGLang prefill/decode workers for the
+	// Loopback specs (test/coordinator/e2e/coordinator/loopback_test.go).
+	sglangWorkersManifest = "../../../e2e/artifacts/environments/dev/loopback-sglang/sglang-pd-workers.yaml"
+
 	envoyManifest = "../../../e2e/artifacts/environments/dev/coordinator-e2e-infra/envoy.yaml"
 
 	// sharedEnvoyManifest holds the Envoy Deployment and Service, identical
@@ -128,6 +132,16 @@ var (
 	vllmRenderPort   = env.GetEnvString("VLLM_RENDER_PORT", "8082", ginkgo.GinkgoLogr)
 	coordinatorImage = env.GetEnvString("COORDINATOR_IMAGE", "", ginkgo.GinkgoLogr)
 	modelName        = env.GetEnvString("MODEL_NAME", "Qwen/Qwen3-VL-2B-Instruct", ginkgo.GinkgoLogr)
+
+	// Loopback specs (test/coordinator/e2e/coordinator/loopback_test.go) run
+	// only with E2E_LOOPBACK_SGLANG_WORKERS=true: they need GPU nodes and
+	// real SGLang workers, which the default CPU kind cluster cannot run.
+	// sglangImage defaults to the version in
+	// config/manifests/sglang/gpu-deployment.yaml.
+	loopbackSGLangWorkers = env.GetEnvBool("E2E_LOOPBACK_SGLANG_WORKERS", false, ginkgo.GinkgoLogr)
+	sglangImage           = env.GetEnvString("SGLANG_IMAGE", "lmsysorg/sglang:v0.5.12", ginkgo.GinkgoLogr)
+	sglRouterImage        = env.GetEnvString("SGL_ROUTER_IMAGE", "lmsysorg/sgl-router:nightly", ginkgo.GinkgoLogr)
+	loopbackModelName     = env.GetEnvString("E2E_LOOPBACK_MODEL_NAME", "Qwen/Qwen3-0.6B", ginkgo.GinkgoLogr)
 
 	numProcesses = env.GetEnvInt("E2E_NUM_PROCS", 1, ginkgo.GinkgoLogr)
 
@@ -311,6 +325,9 @@ func setupK8sCluster() {
 	gomega.Eventually(session).WithTimeout(600 * time.Second).Should(gexec.Exit(0))
 
 	images := []string{vllmSimImage, eppImage, coordinatorImage}
+	if loopbackSGLangWorkers {
+		images = append(images, sglangImage, sglRouterImage)
+	}
 	if vllmRenderImage != vllmSimImage {
 		images = append(images, vllmRenderImage)
 	}

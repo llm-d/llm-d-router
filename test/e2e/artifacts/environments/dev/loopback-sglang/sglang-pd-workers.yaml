@@ -1,0 +1,154 @@
+# SGLang prefill/decode workers for the coordinator Loopback e2e specs
+# (test/coordinator/e2e/coordinator/loopback_test.go, llm-d/llm-d-router#4828).
+#
+# The Loopback callback /generate leg requires the SGLang KV connector
+# (kv-sglang) and real SGLang disaggregated workers: the prefill leg posts
+# /generate to a prefill-mode server and requires the
+# x-llm-d-prefiller-host-port response header, and the decode leg joins the
+# prefill bootstrap room. The vLLM simulator used by the other coordinator
+# specs serves neither the SGLang HTTP worker contract (/model_info,
+# /health_generate) nor the bootstrap protocol, so it cannot back these specs.
+#
+# Both workers serve the same model on port 8000. The prefill worker also
+# listens on the bootstrap port (8998, the kv-sglang connector default).
+# The transfer backend is mooncake, which works over TCP without RDMA.
+#
+# Placeholders are substituted by the suite before apply: ${POOL_NAME} is the
+# InferencePool name (the pool selects pods by the app label), ${MODEL_NAME}
+# is the loopback model, ${SGLANG_IMAGE} the SGLang image.
+# GPU scheduling (device plugin, runtime) is the cluster's job: these
+# Deployments only request one GPU each and tolerate the GPU taint, mirroring
+# config/manifests/sglang/gpu-deployment.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sglang-p
+  labels:
+    app: ${POOL_NAME}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ${POOL_NAME}
+      llm-d.ai/component: prefill
+  template:
+    metadata:
+      labels:
+        app: ${POOL_NAME}
+        llm-d.ai/component: prefill
+        llm-d.ai/role: prefill
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: sglang
+        image: ${SGLANG_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["python3", "-m", "sglang.launch_server"]
+        args:
+        - "--model-path=${MODEL_NAME}"
+        - "--host=0.0.0.0"
+        - "--port=8000"
+        - "--disaggregation-mode=prefill"
+        - "--disaggregation-bootstrap-port=8998"
+        - "--disaggregation-transfer-backend=mooncake"
+        ports:
+        - name: http
+          containerPort: 8000
+          protocol: TCP
+        - name: bootstrap
+          containerPort: 8998
+          protocol: TCP
+        # Startup gets a long budget: the first start pulls the image and
+        # downloads the model weights before the server can answer.
+        startupProbe:
+          httpGet:
+            path: /health_generate
+            port: 8000
+          failureThreshold: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /health_generate
+            port: 8000
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        resources:
+          limits:
+            nvidia.com/gpu: 1
+      tolerations:
+      - key: "nvidia.com/gpu"
+        operator: "Exists"
+        effect: "NoSchedule"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sglang-d
+  labels:
+    app: ${POOL_NAME}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ${POOL_NAME}
+      llm-d.ai/component: decode
+  template:
+    metadata:
+      labels:
+        app: ${POOL_NAME}
+        llm-d.ai/component: decode
+        llm-d.ai/role: decode
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: sglang
+        image: ${SGLANG_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["python3", "-m", "sglang.launch_server"]
+        args:
+        - "--model-path=${MODEL_NAME}"
+        - "--host=0.0.0.0"
+        - "--port=8000"
+        - "--disaggregation-mode=decode"
+        - "--disaggregation-transfer-backend=mooncake"
+        ports:
+        - name: http
+          containerPort: 8000
+          protocol: TCP
+        startupProbe:
+          httpGet:
+            path: /health_generate
+            port: 8000
+          failureThreshold: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /health_generate
+            port: 8000
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        resources:
+          limits:
+            nvidia.com/gpu: 1
+      tolerations:
+      - key: "nvidia.com/gpu"
+        operator: "Exists"
+        effect: "NoSchedule"
