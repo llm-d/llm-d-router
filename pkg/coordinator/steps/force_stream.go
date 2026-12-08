@@ -310,11 +310,11 @@ func (b *forceStreamBudget) reservationFor(n, tokenLimit int64, hasLimit bool) (
 // the others. It is reserved from the shared budget but not bounded by the
 // per-request cap, which caps the generated part only, so a large tool list does
 // not on its own keep a request from being force-streamed.
-func responsesEchoBytes(shape sseShape, bodyBytes []byte) int64 {
+func responsesEchoBytes(shape sseShape, bodyLen int64) int64 {
 	if shape != sseShapeResponses {
 		return 0
 	}
-	return int64(len(bodyBytes))
+	return bodyLen
 }
 
 // forceStreamLeg is what differs between the steps that force-stream: the step
@@ -347,15 +347,16 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	}
 	// The forced body is built before the reservation because the Responses
 	// reservation includes its size (see responsesEchoBytes).
-	bodyBytes, err := reqcommon.MarshalRequestBody(forceStreamBody(body, shape))
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(forceStreamBody(body, shape))
 	if err != nil {
 		return "", false, fmt.Errorf("%s: force-stream marshal: %w", leg.step, err)
 	}
-	reserved := generated + responsesEchoBytes(shape, bodyBytes)
+	bodyLen := reqcommon.SegmentsLen(bodySegments)
+	reserved := generated + responsesEchoBytes(shape, bodyLen)
 	if !budget.tryReserve(leg.step, reserved) {
 		return coordmetrics.ForceStreamResultFallbackBudget, false, nil
 	}
-	err = executeForceStream(ctx, logger, gwClient, budget, leg, reqCtx, shape, bodyBytes, generated, reserved, parity)
+	err = executeForceStream(ctx, logger, gwClient, budget, leg, reqCtx, shape, bodySegments, bodyLen, generated, reserved, parity)
 	if fallback, isFallback := forceStreamFallbackResult(err); isFallback {
 		// The attempt failed with nothing written to the client, so the caller's
 		// pass-through re-sends the request and the pod may run it twice.
@@ -404,7 +405,7 @@ func forceStreamFallbackResult(err error) (result string, ok bool) {
 // preserve a field the fold would drop. A reply that fails to reach the client is
 // a failure, not a forced success (see writeForcedResponse).
 func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, leg forceStreamLeg,
-	reqCtx *pipeline.RequestContext, shape sseShape, bodyBytes []byte, generated, reserved int64, parity *parityCheck) error {
+	reqCtx *pipeline.RequestContext, shape sseShape, bodySegments [][]byte, bodyLen, generated, reserved int64, parity *parityCheck) error {
 	defer budget.release(leg.step, reserved)
 
 	headers := forceStreamHeaders(reqCtx)
@@ -414,12 +415,12 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 
 	logger.V(logutil.DEFAULT).Info("force-streaming request", "path", reqCtx.OriginalPath, "reservedBytes", reserved)
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
-		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", len(bodyBytes), "headers", httplog.RedactedHeaders(headers))
+		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", bodyLen, "headers", httplog.RedactedHeaders(headers))
 	}
 
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
-	resp, err := gwClient.Post(ctx, reqCtx.OriginalPath, bodyBytes, headers)
-	call.Done()
+	resp, err := gwClient.PostSegments(ctx, reqCtx.OriginalPath, bodySegments, headers)
+	call.Done(ctx)
 	if err != nil {
 		// A round trip that failed because the client left is a cancellation, so
 		// it records no outcome.
@@ -459,7 +460,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
 	reassembler := newSSEReassembler(shape, n)
 	upstreamHeader := resp.Header
-	if err := scanForcedResponse(resp.Body, reassembler, generated, responsesEchoBytes(shape, bodyBytes)); err != nil {
+	if err := scanForcedResponse(resp.Body, reassembler, generated, responsesEchoBytes(shape, bodyLen)); err != nil {
 		var upstreamErr *forceStreamUpstreamError
 		switch {
 		case errors.As(err, &upstreamErr):

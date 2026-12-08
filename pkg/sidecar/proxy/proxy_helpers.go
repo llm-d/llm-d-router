@@ -493,11 +493,17 @@ func readBody(r *http.Request) ([]byte, error) {
 
 func cloneRequestWithBody(ctx context.Context, r *http.Request, body []byte) *http.Request {
 	cloned := r.Clone(ctx)
-	cloned.Body = io.NopCloser(bytes.NewReader(body))
-	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
-	cloned.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	cloned.ContentLength = int64(len(body))
+	setRequestBody(cloned, body)
 	return cloned
+}
+
+// setRequestBody installs body on r, replacing the Body and GetBody that
+// r.Clone copies from the original request.
+func setRequestBody(r *http.Request, body []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	r.ContentLength = int64(len(body))
 }
 
 func newUUID() string {

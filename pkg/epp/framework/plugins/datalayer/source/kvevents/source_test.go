@@ -270,6 +270,66 @@ func TestNewRejectsNonPositiveSocketPort(t *testing.T) {
 	}
 }
 
+// A config that still sets the deprecated replaySocketPort is accepted, and
+// the subscriber never sends a request to that port.
+func TestSourceIgnoresReplaySocketPort(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	replay := zmq4.NewRouter(ctx)
+	require.NoError(t, replay.Listen("tcp://127.0.0.1:0"))
+	defer replay.Close()
+	replayRequests := make(chan zmq4.Msg, 1)
+	go func() {
+		if msg, err := replay.Recv(); err == nil {
+			replayRequests <- msg
+		}
+	}()
+	pub := zmq4.NewPub(ctx)
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	defer pub.Close()
+
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.SocketPort = listenPort(t, pub.Addr())
+	cfg.PodDiscoveryConfig.ReplaySocketPort = listenPort(t, replay.Addr()) //nolint:staticcheck // SA1019: exercising the deprecated field on purpose.
+	s, err := New(ctx, "events", cfg)
+	require.NoError(t, err)
+	rec := &recordingConsumer{name: "cache"}
+	require.NoError(t, s.AddConsumer(rec.TypedName(), rec))
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: "engine"}, Address: "127.0.0.1", Port: "8000",
+	}, nil)
+	require.NoError(t, s.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+
+	payload, err := msgpack.Marshal([]any{1.0, []any{[]any{string(events.EventTypeAllBlocksCleared)}}, nil})
+	require.NoError(t, err)
+	var seq uint64
+	require.Eventually(t, func() bool {
+		seq++
+		frame := make([]byte, 8)
+		binary.BigEndian.PutUint64(frame, seq)
+		if err := pub.Send(zmq4.NewMsgFrom([]byte("kv@wire:8000@model"), frame, payload)); err != nil {
+			return false
+		}
+		return rec.lastSequence() > 0
+	}, 5*time.Second, 20*time.Millisecond)
+
+	select {
+	case msg := <-replayRequests:
+		t.Fatalf("subscriber sent a request to the replay port: %v", msg)
+	default:
+	}
+}
+
+func listenPort(t *testing.T, addr net.Addr) int {
+	t.Helper()
+	_, portStr, err := net.SplitHostPort(addr.String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+	return port
+}
+
 func TestExtractDoesNotWaitForConsumers(t *testing.T) {
 	s := &Source{subscribers: events.NewSubscriberManager(nil)}
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{}, nil)

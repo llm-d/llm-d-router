@@ -345,6 +345,7 @@ Hot reload is disabled by default. Set `--watch-config-file` with `--config-file
 supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
 and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
 and the last valid configuration remains active. `--config-text` cannot be watched.
+If EPP cannot start the file watcher, it logs the setup error and polls the file every 30 seconds.
 
 Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
 `--config-file` at the file inside it. A ConfigMap file mounted with `subPath` stays at its
