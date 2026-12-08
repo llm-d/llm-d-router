@@ -699,7 +699,7 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 			require.Equal(t, "img-uri-2", prefillReq.GetMedia()[1].GetUuid())
 			require.Empty(t, prefillReq.GetMedia()[1].GetDataUri())
 
-			require.Empty(t, decodeReq.GetMedia(), "decode after prefill must receive MediaNone")
+			require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must receive MediaNone")
 
 			if ecName == ec.NIXL {
 				require.Equal(t, map[string]any{
@@ -1622,7 +1622,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Equal(t, uint64(2), prefillReq.GetMedia()[0].GetFeatures().GetLength())
 		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetMmHash())
 		require.Empty(t, prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
-		require.Empty(t, decodeReq.GetMedia(), "decode after prefill must strip all media")
+		require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must strip all media")
 		mu.Unlock()
 
 		// 2. Streaming SSE POST /inference/v1/generate with include_usage=true.
