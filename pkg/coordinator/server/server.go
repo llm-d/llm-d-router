@@ -343,16 +343,28 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // cfg.ListenAddr itself. With secure serving enabled the listener speaks
 // TLS; ctx bounds the certificate reloader. l is closed when Serve returns.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	var callback net.Listener
 	if s.callbackServer != nil {
-		callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
+		var err error
+		callback, err = (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
 		if err != nil {
 			_ = l.Close()
 			return fmt.Errorf("bind callback listener: %w", err)
 		}
+	}
+	return s.serveListeners(ctx, l, callback)
+}
+
+func (s *Server) serveListeners(ctx context.Context, l, callback net.Listener) (err error) {
+	if callback != nil {
 		defer func() {
-			_ = s.callbackServer.Close()
-			_ = callback.Close()
-			s.loopback.transport.CloseIdleConnections()
+			// On graceful shutdown, Serve stops accepting public connections
+			// before Shutdown finishes waiting for active public handlers.
+			if !errors.Is(err, http.ErrServerClosed) {
+				_ = s.callbackServer.Close()
+				_ = callback.Close()
+				s.loopback.transport.CloseIdleConnections()
+			}
 		}()
 		go func() {
 			if err := s.callbackServer.Serve(callback); !errors.Is(err, http.ErrServerClosed) {
@@ -430,5 +442,13 @@ func (w *drainResponseWriter) FlushError() error {
 func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.httpServer.Shutdown(ctx)
+	if s.callbackServer == nil {
+		return s.httpServer.Shutdown(ctx)
+	}
+	defer s.loopback.transport.CloseIdleConnections()
+	defer s.callbackServer.Close()
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		return err
+	}
+	return s.callbackServer.Shutdown(ctx)
 }
