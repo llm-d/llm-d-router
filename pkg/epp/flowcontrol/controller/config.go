@@ -91,7 +91,7 @@ type Config struct {
 
 	// EnableBurstDrain lets each dispatch tick drain queued requests in a bounded burst when the
 	// saturation detector's reservations bound its saturation. See the flow control README.
-	// Optional: Defaults to false.
+	// Optional: Defaults to true.
 	EnableBurstDrain bool
 
 	// MaxRevocationsPerDecision caps how many revocations a single reclamation decision may issue.
@@ -162,8 +162,8 @@ func NewConfigFromAPI(apiConfig *configapiv1.FlowControlConfig) (*Config, error)
 		if apiConfig.EnableEviction {
 			opts = append(opts, WithEnableEviction(true))
 		}
-		if apiConfig.EnableBurstDrain {
-			opts = append(opts, WithEnableBurstDrain(true))
+		if apiConfig.EnableBurstDrain != nil {
+			opts = append(opts, WithEnableBurstDrain(*apiConfig.EnableBurstDrain))
 		}
 	}
 	return NewConfig(opts...)
@@ -179,6 +179,7 @@ func NewConfig(opts ...ConfigOption) (*Config, error) {
 		MaxRevocationsPerDecision:   defaultMaxRevocationsPerDecision,
 		EvictionConfirmationGrace:   defaultEvictionConfirmationGrace,
 		EvictionConfirmationTimeout: defaultEvictionConfirmationTimeout,
+		EnableBurstDrain:            true,
 	}
 
 	for _, opt := range opts {
@@ -226,7 +227,7 @@ func WithEnableEviction(enabled bool) ConfigOption {
 	}
 }
 
-// WithEnableBurstDrain enables bounded burst draining of queued requests.
+// WithEnableBurstDrain sets whether queued requests drain in bounded bursts.
 func WithEnableBurstDrain(enabled bool) ConfigOption {
 	return func(c *Config) {
 		c.EnableBurstDrain = enabled

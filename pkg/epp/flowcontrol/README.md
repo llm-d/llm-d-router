@@ -90,7 +90,8 @@ Tuning knobs, all under the `flowControl:` config section:
   admission ceiling for low-priority traffic as utilization rises, so that traffic waits in queue
   rather than being rejected; it sheds only by way of the two limits above. Configure it via
   `usageLimitPolicyPluginRef`.
-* `enableBurstDrain` lets each dispatch tick drain several queued requests. See
+* `enableBurstDrain` controls whether each dispatch tick can drain several queued requests. It
+  defaults to true; set it to `false` to dispatch one request per tick. See
   [Burst drain](#burst-drain).
 
 For example, limit each flow to 100 queued requests and 1 MiB within a band that holds up to
@@ -108,11 +109,12 @@ flowControl:
 
 ### Burst drain
 
-The processor dispatches at most one queued request per arrival and per 1ms dispatch tick, which
-caps backlog draining at about 1,000 requests per second per replica. With
-`flowControl.enableBurstDrain: true`, each tick instead runs dispatch steps until one of these holds:
+Without burst drain, the processor dispatches at most one queued request per arrival and per 1ms
+dispatch tick, which caps backlog draining at about 1,000 requests per second per replica. Burst
+drain is on by default: with a qualifying saturation detector, each tick runs dispatch steps until
+one of these holds:
 
-* 64 steps have run.
+* 8 steps have run.
 * The steps have run for 0.5ms. The step that crosses the budget completes, so every burst runs at
   least one step.
 * A step dispatches nothing because the pool is saturated or the queues are empty.
@@ -132,12 +134,11 @@ its saturation reports, so each step sees the previous step's reservation:
 * Any other detector keeps one dispatch per tick.
 
 Reservations are pool-wide, so bursting does not change pool-level accounting. Per-endpoint load
-is published by the in-flight load producer's `PreRequest`, after the request is scheduled. A burst
-hands the scheduler many requests within about a millisecond, so requests scheduled concurrently
-can score against the same per-endpoint counts and land on the same endpoint. With one dispatch per
-tick, each request's `PreRequest` usually completes before the next request is scheduled. Listing
-the `concurrency-detector` as a scheduling filter reduces how far one endpoint can exceed its
-`maxConcurrency` during a burst.
+is published by the in-flight load producer's `PreRequest`, after the request is scheduled, so
+requests dispatched in the same tick are scheduled against the same per-endpoint counts. The 8-step
+cap bounds how many requests can be scheduled against one set of counts.
+
+Set `flowControl.enableBurstDrain: false` to dispatch one request per tick with any detector.
 
 ### Multiple active replicas
 

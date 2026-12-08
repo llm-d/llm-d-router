@@ -45,8 +45,10 @@ import (
 const maxCleanupWorkers = 4
 
 // maxDispatchesPerTick bounds how many dispatch steps a single burst-drain tick can execute,
-// capping burst throughput at 64,000 dispatches/s at the 1ms tick interval.
-const maxDispatchesPerTick = 64
+// capping burst throughput at 8,000 dispatches/s at the 1ms tick interval. Requests dispatched in
+// one tick are scheduled against the same per-endpoint in-flight counts, so the cap also bounds
+// how many of them can land on one endpoint before PreRequest publishes their load.
+const maxDispatchesPerTick = 8
 
 // burstDrainTimeBudget ends a burst once the steps run so far have taken this long, so a burst
 // leaves part of each 1ms tick for ctx.Done(), enqueueChan, priority-band updates, and registry

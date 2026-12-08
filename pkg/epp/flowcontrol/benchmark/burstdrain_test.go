@@ -50,8 +50,8 @@ func (r *idRequest) ID() string { return r.id }
 // BenchmarkFlowController_BurstDrainRecovery measures backlog recovery: N requests queue behind a
 // saturated pool of S endpoints, then the pool frees capacity for all N at once and the benchmark times how long
 // the FlowController takes to dispatch them. Both variants use the real concurrency detector in
-// requests mode; the burst variant sets EnableBurstDrain and the paced variant leaves it unset, so
-// the processor dispatches one item per tick.
+// requests mode; the burst variant sets EnableBurstDrain and the paced variant sets it to false,
+// so the processor dispatches one item per tick.
 //
 // The FlowController runs on the real clock, so the 1ms dispatch ticker is a wall-clock interval
 // and ns/op is the wall time from capacity release to the last waiter returning.

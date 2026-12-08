@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 )
@@ -49,6 +50,7 @@ func TestNewConfig(t *testing.T) {
 				MaxRevocationsPerDecision:   defaultMaxRevocationsPerDecision,
 				EvictionConfirmationGrace:   defaultEvictionConfirmationGrace,
 				EvictionConfirmationTimeout: defaultEvictionConfirmationTimeout,
+				EnableBurstDrain:            true,
 			},
 		},
 		{
@@ -65,6 +67,7 @@ func TestNewConfig(t *testing.T) {
 				MaxRevocationsPerDecision:   defaultMaxRevocationsPerDecision,
 				EvictionConfirmationGrace:   defaultEvictionConfirmationGrace,
 				EvictionConfirmationTimeout: defaultEvictionConfirmationTimeout,
+				EnableBurstDrain:            true,
 			},
 		},
 		{
@@ -81,6 +84,7 @@ func TestNewConfig(t *testing.T) {
 				MaxRevocationsPerDecision:   defaultMaxRevocationsPerDecision,
 				EvictionConfirmationGrace:   defaultEvictionConfirmationGrace,
 				EvictionConfirmationTimeout: defaultEvictionConfirmationTimeout,
+				EnableBurstDrain:            true,
 			},
 		},
 		{
@@ -100,6 +104,7 @@ func TestNewConfig(t *testing.T) {
 				MaxRevocationsPerDecision:   defaultMaxRevocationsPerDecision,
 				EvictionConfirmationGrace:   defaultEvictionConfirmationGrace,
 				EvictionConfirmationTimeout: defaultEvictionConfirmationTimeout,
+				EnableBurstDrain:            true,
 			},
 		},
 		{
@@ -116,6 +121,7 @@ func TestNewConfig(t *testing.T) {
 				MaxRevocationsPerDecision:   defaultMaxRevocationsPerDecision,
 				EvictionConfirmationGrace:   defaultEvictionConfirmationGrace,
 				EvictionConfirmationTimeout: defaultEvictionConfirmationTimeout,
+				EnableBurstDrain:            true,
 			},
 		},
 		{
@@ -171,6 +177,7 @@ func TestNewConfig(t *testing.T) {
 				MaxRevocationsPerDecision:   5,
 				EvictionConfirmationGrace:   50 * time.Millisecond,
 				EvictionConfirmationTimeout: 30 * time.Second,
+				EnableBurstDrain:            true,
 			},
 		},
 		{
@@ -324,12 +331,28 @@ func TestNewConfigFromAPI(t *testing.T) {
 			},
 		},
 		{
-			name: "EnableBurstDrain_ShouldTranslate",
+			name:      "EnableBurstDrain_Unset_ShouldDefaultToTrue",
+			apiConfig: &configapiv1.FlowControlConfig{},
+			assertion: func(t *testing.T, cfg *Config) {
+				assert.True(t, cfg.EnableBurstDrain, "burst drain should be on when enableBurstDrain is unset")
+			},
+		},
+		{
+			name: "EnableBurstDrain_True_ShouldTranslate",
 			apiConfig: &configapiv1.FlowControlConfig{
-				EnableBurstDrain: true,
+				EnableBurstDrain: ptr.To(true),
 			},
 			assertion: func(t *testing.T, cfg *Config) {
-				assert.True(t, cfg.EnableBurstDrain, "EnableBurstDrain should be translated")
+				assert.True(t, cfg.EnableBurstDrain, "enableBurstDrain: true should keep burst drain on")
+			},
+		},
+		{
+			name: "EnableBurstDrain_False_ShouldTranslate",
+			apiConfig: &configapiv1.FlowControlConfig{
+				EnableBurstDrain: ptr.To(false),
+			},
+			assertion: func(t *testing.T, cfg *Config) {
+				assert.False(t, cfg.EnableBurstDrain, "enableBurstDrain: false should turn burst drain off")
 			},
 		},
 	}

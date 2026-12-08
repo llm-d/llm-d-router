@@ -289,6 +289,11 @@ func (in *FlowControlConfig) DeepCopyInto(out *FlowControlConfig) {
 		*out = new(SaturationDetectorConfig)
 		**out = **in
 	}
+	if in.EnableBurstDrain != nil {
+		in, out := &in.EnableBurstDrain, &out.EnableBurstDrain
+		*out = new(bool)
+		**out = **in
+	}
 	if in.CrossReplica != nil {
 		in, out := &in.CrossReplica, &out.CrossReplica
 		*out = new(CrossReplicaConfig)

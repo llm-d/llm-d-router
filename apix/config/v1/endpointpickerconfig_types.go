@@ -674,8 +674,8 @@ type FlowControlConfig struct {
 	// one request per tick. It takes effect only with a saturation detector whose dispatch
 	// reservations bound its saturation (a concurrency-detector in requests mode, or a
 	// max-saturation-detector whose children all are). See pkg/epp/flowcontrol/README.md.
-	// Defaults to false.
-	EnableBurstDrain bool `json:"enableBurstDrain,omitempty"`
+	// Defaults to true when omitted. Set to false to dispatch one request per tick.
+	EnableBurstDrain *bool `json:"enableBurstDrain,omitempty"`
 
 	// +optional
 	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
@@ -740,8 +740,8 @@ func (fcc *FlowControlConfig) String() string {
 		parts = append(parts, "EnableEviction: true")
 	}
 
-	if fcc.EnableBurstDrain {
-		parts = append(parts, "EnableBurstDrain: true")
+	if fcc.EnableBurstDrain != nil {
+		parts = append(parts, fmt.Sprintf("EnableBurstDrain: %t", *fcc.EnableBurstDrain))
 	}
 
 	if fcc.CrossReplica != nil {
