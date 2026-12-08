@@ -366,7 +366,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 			reqCtx.SchedulingRequest.FairnessID = tenantID
 		}
 	case tenantID != "":
-		// A request with only a tenant keys the flow on the fairness ID as sent.
+		// A tenant-only request keys the flow on the fairness ID as sent.
 	case root != "":
 		if d.requestControlPlugins.ComposeFairnessIDs() {
 			reqCtx.SchedulingRequest.FairnessID = reqcommon.DefaultTenantID + metadata.FairnessIDTenantSeparator + root
