@@ -20,15 +20,19 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
 // addOnlyManager serves setupPeerDiscovery, which calls Add and nothing else.
@@ -217,8 +221,15 @@ func (s *flowControlSyncer) Start(context.Context) error {
 	return nil
 }
 
+// podSource is a data layer source with no extractors, so no data layer publisher is built.
+func podSource() []datalayer.DataSourceConfig {
+	src := notifications.NewK8sNotificationSource(notifications.NotificationSourceType, "pods",
+		schema.GroupVersionKind{Version: "v1", Kind: "Pod"})
+	return []datalayer.DataSourceConfig{{Plugin: src}}
+}
+
 // A syncer set only under flowControl.crossReplica gets the peer set, needs peer discovery, and is
-// started by the runner, since the data layer does not know it.
+// started by the data layer runtime once the runner registers it.
 func TestFlowControlOnlySyncer(t *testing.T) {
 	syncer := &flowControlSyncer{}
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), nil)
@@ -230,18 +241,22 @@ func TestFlowControlOnlySyncer(t *testing.T) {
 	require.NoError(t, r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("my-peers"), "pool-ns"))
 	assert.NotNil(t, syncer.source, "the flow control syncer was given the peer set")
 
-	require.NoError(t, r.startFlowControlSyncer(context.Background()))
+	r.dlRuntime = datalayer.NewRuntime(time.Second)
+	require.NoError(t, r.configureDatalayer(&datalayer.Config{Sources: podSource()}))
+	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(context.Background()))
 	assert.Equal(t, 1, syncer.starts)
 }
 
-// When both sections name the same syncer, the data layer starts it, so the runner does not start
-// it a second time.
+// When both sections name the same syncer and the data layer has no contributors, so no data layer
+// publisher, the runtime still starts it, and only once.
 func TestSharedSyncerStartedOnce(t *testing.T) {
 	syncer := &flowControlSyncer{}
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), syncer)
 	r.flowControlSyncer = syncer
-
 	assert.Len(t, r.crossReplicaSyncers(), 1)
-	require.NoError(t, r.startFlowControlSyncer(context.Background()))
-	assert.Zero(t, syncer.starts)
+
+	r.dlRuntime = datalayer.NewRuntime(time.Second)
+	require.NoError(t, r.configureDatalayer(&datalayer.Config{Sources: podSource(), Syncer: syncer}))
+	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(context.Background()))
+	assert.Equal(t, 1, syncer.starts)
 }

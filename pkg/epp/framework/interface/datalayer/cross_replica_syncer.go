@@ -24,17 +24,6 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
-// Defaults shared by every cross-replica publisher, so the data layer and flow control publishers
-// keep the same crossReplica contract.
-const (
-	// DefaultCrossReplicaSyncInterval is the publish cadence when none is configured.
-	DefaultCrossReplicaSyncInterval = 200 * time.Millisecond
-	// DefaultCrossReplicaPublishTimeout bounds one publish when none is configured.
-	DefaultCrossReplicaPublishTimeout = time.Second
-	// CrossReplicaPublishFailureLogInterval is the minimum gap between two logged publish failures.
-	CrossReplicaPublishFailureLogInterval = 30 * time.Second
-)
-
 // StateKey namespaces cross-EPP shared state.
 type StateKey string
 
