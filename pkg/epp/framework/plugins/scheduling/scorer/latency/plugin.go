@@ -283,6 +283,8 @@ func (s *Plugin) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoi
 // (needed for negative headroom where "most" would incorrectly prefer the most overloaded).
 func (s *Plugin) scoreBucket(ctx context.Context, data []epData, scores map[fwksched.Endpoint]float64, forceLeast bool) {
 	logger := log.FromContext(ctx)
+	traceLogger := logger.V(logutil.TRACE)
+	traceEnabled := traceLogger.Enabled()
 
 	alpha, beta := normalizedWeights(s.config.TTFTWeight, s.config.TPOTWeight)
 
@@ -349,10 +351,12 @@ func (s *Plugin) scoreBucket(ctx context.Context, data []epData, scores map[fwks
 		// w runs from minWeight+1 to wMax+1, so divide by wMax+1 to keep the score in [0, 1].
 		scores[d.endpoint] = w / float64(wMax+1)
 
-		logger.V(logutil.TRACE).Info("LatencyScorer: scored endpoint",
-			"endpoint", d.endpoint.GetMetadata().ID.Name,
-			"ttftHeadroom", d.ttftHeadroom, "tpotHeadroom", d.tpotHeadroom,
-			"nTTFT", nTTFT, "nTPOT", nTPOT, "combined", combined, "score", scores[d.endpoint])
+		if traceEnabled {
+			traceLogger.Info("LatencyScorer: scored endpoint",
+				"endpoint", d.endpoint.GetMetadata().ID.Name,
+				"ttftHeadroom", d.ttftHeadroom, "tpotHeadroom", d.tpotHeadroom,
+				"nTTFT", nTTFT, "nTPOT", nTPOT, "combined", combined, "score", scores[d.endpoint])
+		}
 	}
 }
 
@@ -386,6 +390,8 @@ func (s *Plugin) compositeScores(ctx context.Context, endpoints []fwksched.Endpo
 	qRange := float64(maxQ)
 
 	logger := log.FromContext(ctx)
+	traceLogger := logger.V(logutil.TRACE)
+	traceEnabled := traceLogger.Enabled()
 	for _, ep := range endpoints {
 		podMetrics := ep.GetMetrics()
 		if !podMetrics.Updated() {
@@ -405,9 +411,11 @@ func (s *Plugin) compositeScores(ctx context.Context, endpoints []fwksched.Endpo
 		score := float64(w) / float64(wMax)
 
 		scores[ep] = score
-		logger.V(logutil.TRACE).Info("LatencyScorer: composite",
-			"endpoint", ep.GetMetadata().ID.Name,
-			"kvFree", kvFree, "relQueue", relQueue, "prefix", prefix, "score", score)
+		if traceEnabled {
+			traceLogger.Info("LatencyScorer: composite",
+				"endpoint", ep.GetMetadata().ID.Name,
+				"kvFree", kvFree, "relQueue", relQueue, "prefix", prefix, "score", score)
+		}
 	}
 
 	return scores
