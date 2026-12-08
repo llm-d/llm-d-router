@@ -49,7 +49,7 @@ func TestWalkKeysUnlocksAfterPanic(t *testing.T) {
 		visits++
 		assert.True(t, found)
 		require.Len(t, entries, 2)
-		assert.ElementsMatch(t, []PodEntry{first, second}, []PodEntry{entries[0].PodEntry, entries[1].PodEntry})
+		assert.ElementsMatch(t, []PodEntry{first, second}, []PodEntry{index.podEntry(&entries[0]), index.podEntry(&entries[1])})
 		return true
 	}))
 	assert.Equal(t, 1, visits)

@@ -84,6 +84,10 @@ func (t *tracedWalker) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	return nil
 }
 
+func (t *tracedWalker) PodName(ordinal uint32) string { return t.walker.PodName(ordinal) }
+
+func (t *tracedWalker) TierName(ordinal uint32) string { return t.walker.TierName(ordinal) }
+
 func (t *tracedIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
 	tracer := tracing.Tracer(TracerScope)
 	ctx, span := tracer.Start(ctx, "index_add",
