@@ -231,7 +231,7 @@ func TestUnaryTokenClientMergeIsBoundedByForceStreamBudget(t *testing.T) {
 			}
 			require.NoError(t, err)
 			if !tc.noBudget {
-				require.NoError(t, EnableForceStream([]pipeline.Step{step}, bufferSize, perRequest))
+				require.NoError(t, EnableForceStream([]pipeline.Step{step}, bufferSize, perRequest, ""))
 				budget = stepBudget(t, step)
 				if tc.fillBudget {
 					require.True(t, budget.tryReserve(DecodeStepName, budget.max), "hold the whole shared budget")
@@ -347,7 +347,7 @@ func TestUnaryTokenClientTextAndTokenIDsReplyFitsForceStreamReservation(t *testi
 				step, err = NewConditionalDecodeStep(gwClient, nil)
 			}
 			require.NoError(t, err)
-			require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1MiB", "256KiB"))
+			require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1MiB", "256KiB", ""))
 
 			rec := httptest.NewRecorder()
 			reqCtx := &pipeline.RequestContext{

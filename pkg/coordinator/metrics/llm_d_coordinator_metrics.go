@@ -231,7 +231,7 @@ var (
 				"Total number of force-stream candidate requests by model, step and outcome: "+
 					"forced (reassembled from a streamed upstream into one reply and written to the client), "+
 					"fallback_budget (budget full), "+
-					"fallback_unbounded (the reply estimate exceeds the per-request cap: a declared token limit too large for it, or an n whose per-choice overhead alone exceeds it), "+
+					"fallback_unbounded (the reply estimate exceeds the per-request cap: a declared token limit too large for it, or an n whose per-choice overhead alone exceeds it; an incremental reply that holds one frame reserves that frame instead and is not refused this way), "+
 					"fallback_unsupported (declined before any upstream call: the request declares a field the reassembler drops, the engine would not serve it as a stream, "+
 					"or, on the decode step, the kv-sglang connector, whose decode server cannot recompute a prompt on fallback), "+
 					"fallback_lossy_frame (a streamed frame carried a field the reassembler drops, such as reasoning from a server-side parser, so the request is re-sent after one upstream attempt; "+
@@ -240,10 +240,11 @@ var (
 					"fallback_unreadable (upstream 200 but a stream it could not parse), "+
 					"error_ceiling (buffered reply exceeded its reserved budget, usually a short byte estimate), "+
 					"error_upstream (upstream 4xx/5xx, or an error frame streamed after the 200, forwarded to the client), "+
-					"or error_transport (no upstream response). "+
+					"error_transport (no upstream response), "+
+					"or error_after_commit (an incremental reply failed after it began reaching the client, so the connection was aborted). "+
 					"The fallback outcomes and error_ceiling take the non-forced pass-through (with a vLLM gRPC worker, error_ceiling fails the request); when the forced attempt already "+
 					"consumed a one-shot KV block handoff, the pass-through drops it and decode recomputes the prompt; "+
-					"error_upstream and error_transport are also classified generically by step_errors_total. "+
+					"error_upstream and error_transport are also classified generically by step_errors_total, which counts the abort of an error_after_commit reply as internal. "+
 					"A conditional-decode probe the worker defers (HTTP 412) records no outcome; decode records the request's.",
 				compbasemetrics.ALPHA),
 		},

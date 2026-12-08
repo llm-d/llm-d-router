@@ -1007,7 +1007,7 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 			case "decode":
 				s, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.SharedStorage})
 				require.NoError(t, err)
-				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize))
+				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize, ""))
 				if execErr := s.Execute(ctx, reqCtx); tc.wantErr {
 					require.Error(t, execErr)
 					if tc.wantErrIs != nil {
@@ -1026,7 +1026,7 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 			case "conditional-decode":
 				s, err := NewConditionalDecodeStep(gwClient, nil)
 				require.NoError(t, err)
-				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize))
+				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize, ""))
 				if execErr := s.Execute(ctx, reqCtx); tc.wantDeferred {
 					require.NoError(t, execErr)
 				} else {
@@ -1153,7 +1153,7 @@ func TestUnaryTokenClientGetsInternalWhenMergedStreamIsMalformed(t *testing.T) {
 			coordmetrics.Reset()
 			s, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: upURL}), nil)
 			require.NoError(t, err)
-			require.NoError(t, EnableForceStream([]pipeline.Step{s}, "1GiB", "128MiB"))
+			require.NoError(t, EnableForceStream([]pipeline.Step{s}, "1GiB", "128MiB", ""))
 
 			rec := httptest.NewRecorder()
 			vllmReq := &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, textReq)}
