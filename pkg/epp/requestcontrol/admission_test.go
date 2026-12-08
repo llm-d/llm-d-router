@@ -359,27 +359,43 @@ func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
 	}
 }
 
-// Admit evaluates the stages for every sheddable request, so a pool that is a single stage must not cost an
-// allocation per endpoint.
-func TestLegacyAdmissionController_Admit_MonolithicPoolAllocations(t *testing.T) {
+// Admit evaluates the stages for every sheddable request, so a pool that is a single stage is passed to the detector
+// as is and must not cost an allocation per endpoint.
+func TestLegacyAdmissionController_Admit_SingleStagePoolAllocations(t *testing.T) {
 	ctx := context.Background()
 	reqCtx := &handlers.RequestContext{
 		SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
 		Request:           &handlers.Request{Metadata: map[string]any{}},
 	}
-	allocs := func(n int) float64 {
-		pool := make([]fwkdl.Endpoint, n)
-		for i := range pool {
-			pool[i] = fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{})
-		}
-		ac := NewLegacyAdmissionController(&mockSaturationDetector{}, &mocks.MockEndpointCandidates{Candidates: pool})
-		return testing.AllocsPerRun(100, func() {
-			if err := ac.Admit(ctx, reqCtx, -1); err != nil {
-				t.Fatal(err)
+	for name, labels := range map[string]map[string]string{
+		"unlabeled":    nil,
+		"prefill_only": {bylabel.RoleLabel: bylabel.RolePrefill},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var evaluated []fwkdl.Endpoint
+			detector := &mockSaturationDetector{SaturationFunc: func(_ context.Context, pool []fwkdl.Endpoint) float64 {
+				evaluated = pool
+				return 0
+			}}
+			allocs := func(n int) float64 {
+				pool := make([]fwkdl.Endpoint, n)
+				for i := range pool {
+					pool[i] = fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Labels: labels}, &fwkdl.Metrics{})
+				}
+				ac := NewLegacyAdmissionController(detector, &mocks.MockEndpointCandidates{
+					LocateFunc: func(context.Context, map[string]any) []fwkdl.Endpoint { return pool },
+				})
+				allocs := testing.AllocsPerRun(100, func() {
+					if err := ac.Admit(ctx, reqCtx, -1); err != nil {
+						t.Fatal(err)
+					}
+				})
+				require.Same(t, &pool[0], &evaluated[0], "the pool must reach the detector as is")
+				return allocs
 			}
+			assert.Equal(t, allocs(1), allocs(256), "allocations must not grow with the size of the pool")
 		})
 	}
-	assert.Equal(t, allocs(1), allocs(256), "allocations must not grow with the size of a monolithic pool")
 }
 
 // --- Flow Control Controller Tests ---
