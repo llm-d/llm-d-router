@@ -39,6 +39,7 @@ import (
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 const (
@@ -63,6 +64,8 @@ func completionsRequest(prompt string) *fwksched.InferenceRequest {
 type continuationFixture struct {
 	p               *dataProducer
 	decode, prefill fwksched.Endpoint
+	// other is an endpoint the decode profile can pick after decode.
+	other fwksched.Endpoint
 }
 
 // newContinuationFixture validates the producer's dependencies against a
@@ -98,10 +101,18 @@ func newContinuationFixtureWithParams(t *testing.T, tokenProducerConfig string, 
 		require.NoError(t, err)
 		require.NoError(t, reg.ValidateConsumer(p))
 	}
+	endpoint := func(name, address string) fwksched.Endpoint {
+		return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:      k8stypes.NamespacedName{Name: name, Namespace: "default"},
+			Address: address,
+			Port:    "8000",
+		}, fwkdl.NewMetrics(), fwkdl.NewAttributes())
+	}
 	return &continuationFixture{
 		p:       p,
-		decode:  fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "decode", Namespace: "default"}}, fwkdl.NewMetrics(), fwkdl.NewAttributes()),
-		prefill: fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "prefill", Namespace: "default"}}, fwkdl.NewMetrics(), fwkdl.NewAttributes()),
+		decode:  endpoint("decode", "10.0.0.1"),
+		prefill: endpoint("prefill", "10.0.0.2"),
+		other:   endpoint("other", "10.0.0.9"),
 	}
 }
 
@@ -116,13 +127,20 @@ func (f *continuationFixture) serve(t *testing.T, req *fwksched.InferenceRequest
 // schedule runs Produce and PreRequest for req on the decode and prefill endpoints.
 func (f *continuationFixture) schedule(t *testing.T, req *fwksched.InferenceRequest) {
 	t.Helper()
+	f.scheduleOn(t, req, f.decode)
+}
+
+// scheduleOn runs Produce and PreRequest for req with the decode profile
+// picking decodePicks, in order, and the prefill profile picking prefill.
+func (f *continuationFixture) scheduleOn(t *testing.T, req *fwksched.InferenceRequest, decodePicks ...fwksched.Endpoint) {
+	t.Helper()
 	ctx := context.Background()
-	require.NoError(t, f.p.Produce(ctx, req, []fwksched.Endpoint{f.decode, f.prefill}))
+	require.NoError(t, f.p.Produce(ctx, req, []fwksched.Endpoint{f.decode, f.prefill, f.other}))
 	require.NoError(t, f.p.PreRequest(ctx, req, &fwksched.SchedulingResult{
 		PrimaryProfileName: "decode",
 		PrefillProfileName: "prefill",
 		ProfileResults: map[string]*fwksched.ProfileRunResult{
-			"decode":  {TargetEndpoints: []fwksched.Endpoint{f.decode}},
+			"decode":  {TargetEndpoints: decodePicks},
 			"prefill": {TargetEndpoints: []fwksched.Endpoint{f.prefill}},
 		},
 	}))
@@ -132,9 +150,17 @@ func (f *continuationFixture) schedule(t *testing.T, req *fwksched.InferenceRequ
 // has carried output, so a non-natural cause does not roll back the prompt.
 func (f *continuationFixture) endStream(t *testing.T, req *fwksched.InferenceRequest, completion *fwkrh.Completion, cause fwkrh.TerminationCause) {
 	t.Helper()
+	f.endStreamWithMetadata(t, req, nil, completion, cause)
+}
+
+// endStreamWithMetadata is endStream with the response metadata the proxy reports.
+func (f *continuationFixture) endStreamWithMetadata(t *testing.T, req *fwksched.InferenceRequest, reqMetadata map[string]any,
+	completion *fwkrh.Completion, cause fwkrh.TerminationCause) {
+	t.Helper()
 	ctx := context.Background()
 	f.p.ResponseBody(ctx, req, &fwkrh.Response{
 		RequestID:        req.RequestID,
+		ReqMetadata:      reqMetadata,
 		EndOfStream:      true,
 		TerminationCause: cause,
 		Completion:       completion,
@@ -148,15 +174,30 @@ func (f *continuationFixture) endStream(t *testing.T, req *fwksched.InferenceReq
 // a request whose prompt is contPrompt followed by contCompletion.
 func (f *continuationFixture) nextTurn(t *testing.T) (decode, prefill int) {
 	t.Helper()
+	matched := f.nextTurnOn(t, f.decode, f.prefill)
+	return matched[0], matched[1]
+}
+
+// nextTurnOn returns the matched blocks of each endpoint for a request whose
+// prompt is contPrompt followed by contCompletion.
+func (f *continuationFixture) nextTurnOn(t *testing.T, endpoints ...fwksched.Endpoint) []int {
+	t.Helper()
 	req := completionsRequest(contPrompt + contCompletion)
-	require.NoError(t, f.p.Produce(context.Background(), req, []fwksched.Endpoint{f.decode, f.prefill}))
+	require.NoError(t, f.p.Produce(context.Background(), req, endpoints))
 	key := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(ApproxPrefixCachePluginType)
-	match := func(ep fwksched.Endpoint) int {
+	matched := make([]int, 0, len(endpoints))
+	for _, ep := range endpoints {
 		info, ok := ep.Get(key)
 		require.True(t, ok)
-		return info.(*attrprefix.PrefixCacheMatchInfo).MatchBlocks()
+		matched = append(matched, info.(*attrprefix.PrefixCacheMatchInfo).MatchBlocks())
 	}
-	return match(f.decode), match(f.prefill)
+	return matched
+}
+
+// servedAt returns response metadata in which the proxy reports it served the
+// request from hostPort.
+func servedAt(hostPort string) map[string]any {
+	return map[string]any{metadata.DestinationEndpointNamespace: map[string]any{metadata.DestinationEndpointServedKey: hostPort}}
 }
 
 // nextTurnBlocks returns the number of blocks of contPrompt followed by contCompletion.
@@ -179,6 +220,35 @@ func TestContinuationIndexedForServingEndpoint(t *testing.T) {
 	decode, prefill := f.nextTurn(t)
 	assert.Equal(t, nextTurnBlocks(), decode, "decode endpoint credited for prompt and completion")
 	assert.Equal(t, fullPromptBlocks, prefill, "prefill endpoint credited for the prompt only")
+}
+
+// TestContinuationIndexedForServedEndpoint ends a request the decode profile
+// picked decode and then other for, with the response metadata naming the
+// endpoint the proxy served it from.
+func TestContinuationIndexedForServedEndpoint(t *testing.T) {
+	tests := []struct {
+		name        string
+		reqMetadata map[string]any
+		wantDecode  int
+		wantOther   int
+	}{
+		{name: "served_not_reported", wantDecode: nextTurnBlocks()},
+		{name: "served_by_first_pick", reqMetadata: servedAt("10.0.0.1:8000"), wantDecode: nextTurnBlocks()},
+		{name: "served_by_later_pick", reqMetadata: servedAt("10.0.0.9:8000"), wantDecode: fullPromptBlocks, wantOther: nextTurnBlocks()},
+		{name: "served_by_unpicked_endpoint", reqMetadata: servedAt("10.0.0.7:8000"), wantDecode: fullPromptBlocks},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newContinuationFixture(t, estimateTokenProducer)
+			req := completionsRequest(contPrompt)
+			f.scheduleOn(t, req, f.decode, f.other)
+			f.endStreamWithMetadata(t, req, tt.reqMetadata, &fwkrh.Completion{Text: contCompletion, FinishReason: "stop"}, fwkrh.TerminationCauseNatural)
+
+			matched := f.nextTurnOn(t, f.decode, f.other)
+			assert.Equal(t, tt.wantDecode, matched[0], "decode endpoint")
+			assert.Equal(t, tt.wantOther, matched[1], "other endpoint")
+		})
+	}
 }
 
 // TestContinuationNotIndexedAfterRequestAbandoned covers a request the director
@@ -449,9 +519,10 @@ func TestContinuationOffByDefault(t *testing.T) {
 func TestContinuationOffSkipsPromptExtraction(t *testing.T) {
 	f := newContinuationFixtureWithParams(t, estimateTokenProducer, defaultLRUCapacityPerServer, `{}`, testHandle())
 	req := completionsRequest(contPrompt)
+	picked := []fwksched.Endpoint{f.decode}
 	target := f.p.makeserver(f.decode)
 	allocs := testing.AllocsPerRun(10, func() {
-		f.p.trackContinuation(context.Background(), req, &target, contBlockSize)
+		f.p.trackContinuation(context.Background(), req, picked, &target, contBlockSize)
 	})
 	assert.Zero(t, allocs)
 }
@@ -494,6 +565,19 @@ func TestContinuationReplacesPromptInRecentWindow(t *testing.T) {
 	assert.Equal(t, [][]blockHash{contKeys(contPrompt + contCompletion)}, f.window(f.decode),
 		"decode window holds the continuation in place of the prompt")
 	assert.Equal(t, [][]blockHash{contKeys(contPrompt)}, f.window(f.prefill))
+}
+
+// TestContinuationRecordedInServedEndpointWindow ends a request the proxy
+// served from the decode profile's second pick, with a CrossReplicaSyncer
+// configured. Only the first pick's window holds the request's prompt entry.
+func TestContinuationRecordedInServedEndpointWindow(t *testing.T) {
+	f := newSyncedContinuationFixture(t, 100)
+	req := completionsRequest(contPrompt)
+	f.scheduleOn(t, req, f.decode, f.other)
+	f.endStreamWithMetadata(t, req, servedAt("10.0.0.9:8000"), &fwkrh.Completion{Text: contCompletion, FinishReason: "stop"}, fwkrh.TerminationCauseNatural)
+
+	assert.Equal(t, [][]blockHash{contKeys(contPrompt + contCompletion)}, f.window(f.other), "served endpoint's window holds the continuation")
+	assert.Equal(t, [][]blockHash{contKeys(contPrompt)}, f.window(f.decode), "first pick's window keeps the prompt")
 }
 
 // TestContinuationReplacesOnlyItsOwnPromptInRecentWindow serves two requests

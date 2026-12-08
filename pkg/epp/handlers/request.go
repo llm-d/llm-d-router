@@ -272,6 +272,7 @@ func (s *StreamingServer) generateHeaders(ctx context.Context, reqCtx *RequestCo
 // eppOwnedHeaders reach the forwarded request only with a value EPP set.
 var eppOwnedHeaders = request.InputControlHeaders.
 	Union(request.ScreeningHeaders).
+	Union(request.CallerAuthHeaders).
 	Union(request.OutputInjectionHeaders).
 	Union(request.InternalRoutingHeaders).
 	Union(request.TracePropagationHeaders)

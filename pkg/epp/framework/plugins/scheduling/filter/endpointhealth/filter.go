@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -321,12 +322,14 @@ func (f *EndpointHealthFilter) Filter(ctx context.Context, _ *fwksched.Inference
 
 // ResponseHeader counts the response status toward the serving endpoint's
 // response health, and stops a request served by another endpoint from
-// counting toward the picked endpoint's stall health. A gRPC response's status
-// is not final when its headers arrive: it is carried by the trailers, or by
-// the headers of a trailers-only response, so gRPC responses are counted at
-// the end of the stream in ResponseBody instead. Counting the header-time
-// :status 200 as a success would reset the endpoint's failure run between two
-// failures that only the trailers report.
+// counting toward the picked endpoint's stall health. The status of a gRPC or
+// event-stream response is not final when its headers arrive: a gRPC status
+// is carried by the trailers, or by the headers of a trailers-only response,
+// and a model server that fails after it sent the headers of an event stream
+// reports the failure in an error event. Such responses are counted at the end
+// of the stream in ResponseBody instead. Counting the header-time :status 200
+// as a success would reset the endpoint's failure run between two failures
+// that only the end of the stream reports.
 func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwksched.InferenceRequest,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	if response == nil {
@@ -337,7 +340,7 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 			f.tracker.forget(targetEndpoint.ID, address, requestID(request, response))
 		}
 	}
-	if grpcResponse(response.Headers) {
+	if grpcResponse(response.Headers) || eventStreamResponse(response.Headers) {
 		return
 	}
 	code, ok := responseStatus(response.Headers)
@@ -348,25 +351,38 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 }
 
 // ResponseBody records the body event toward the serving endpoint's stall
-// health, and counts a gRPC response's status toward its response health once
-// the stream ended. The status is the grpc-status the headers or the trailers
-// carried, mapped to the HTTP status it corresponds to. A stream that ended
-// without a status the EPP could see, such as a disconnect before the
-// trailers arrived, counts nothing toward response health.
+// health, and counts a gRPC or event-stream response's status toward its
+// response health once the stream ended. A gRPC status is the grpc-status the
+// headers or the trailers carried, mapped to the HTTP status it corresponds
+// to. A gRPC stream that ended without a status the EPP could see, such as a
+// disconnect before the trailers arrived, counts nothing toward response
+// health. An event stream's status is the end-of-stream :status, which names
+// the status of the error event a failed stream carried. An event stream cut
+// short after its headers counts only an error status, so an aborted stream
+// does not reset the endpoint's failure run.
 func (f *EndpointHealthFilter) ResponseBody(ctx context.Context, request *fwksched.InferenceRequest,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	if response == nil {
 		return
 	}
 	f.observeStallBody(request, response, targetEndpoint)
-	if !response.EndOfStream || !grpcResponse(response.Headers) {
+	if !response.EndOfStream {
 		return
 	}
-	grpcStatus := response.Headers[grpcframe.HeaderStatus]
-	if grpcStatus == "" {
-		return
+	switch {
+	case grpcResponse(response.Headers):
+		grpcStatus := response.Headers[grpcframe.HeaderStatus]
+		if grpcStatus == "" {
+			return
+		}
+		f.observeResponseStatus(ctx, request, response, targetEndpoint, grpcframe.HTTPStatus(grpcStatus))
+	case eventStreamResponse(response.Headers):
+		code, ok := responseStatus(response.Headers)
+		if !ok || code < http.StatusBadRequest && response.TerminationCause != fwkrh.TerminationCauseNatural {
+			return
+		}
+		f.observeResponseStatus(ctx, request, response, targetEndpoint, code)
 	}
-	f.observeResponseStatus(ctx, request, response, targetEndpoint, grpcframe.HTTPStatus(grpcStatus))
 }
 
 // PreRequest records the request on the endpoint the EPP sent it to, so stall
@@ -466,6 +482,10 @@ func disaggregated(result *fwksched.SchedulingResult) bool {
 // grpcResponse reports whether the response headers describe a gRPC stream.
 func grpcResponse(headers map[string]string) bool {
 	return grpcframe.IsContentType(headers[reqcommon.HeaderContentType])
+}
+
+func eventStreamResponse(headers map[string]string) bool {
+	return reqcommon.IsEventStream(headers[reqcommon.HeaderContentType])
 }
 
 // observeResponseStatus charges code, the response status of the endpoint that

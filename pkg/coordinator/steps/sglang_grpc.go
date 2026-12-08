@@ -340,7 +340,16 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 		rewrite   frameRewriter
 		checkPeer peerFailureCheck
 	)
-	if ps != nil || reqCtx.CanRerunStep() {
+	// ingressTokens is the number of input_ids that the client sent. The worker
+	// uses them as sent, so the first frame with a count must report this
+	// number. ingressMismatch then keeps the comparison with the prefill worker
+	// from a second record for the same response.
+	ingressTokens, checkIngress := 0, false
+	if s.promptTokenParity != promptTokenParityOff {
+		ingressTokens, checkIngress = sglangIngressTokens(payload)
+	}
+	ingressMismatch := false
+	if ps != nil || reqCtx.CanRerunStep() || checkIngress {
 		var (
 			committed       bool
 			parityReported0 bool
@@ -349,6 +358,9 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 		)
 		if ps != nil && s.promptTokenParity != promptTokenParityOff {
 			onTerminal = func(index, promptTokens uint32) {
+				if ingressMismatch {
+					return
+				}
 				if index == 0 {
 					if parityReported0 {
 						return
@@ -385,6 +397,16 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 			rerunFrom = PrefillStepName
 		}
 		rewrite = func(frame []byte) ([]byte, error) {
+			if checkIngress {
+				if item, err := sglangwire.ScanStreamItem(frame[grpcframe.HeaderLen:]); err == nil && item.PromptTokens > 0 {
+					checkIngress = false
+					if got := int(item.PromptTokens); got != ingressTokens {
+						ingressMismatch = true
+						recordPromptTokenMismatch(logger, s.promptTokenParity, DecodeStepName, reqCtx.RequestID, reqCtx.Model,
+							reqcommon.APITypeSGLangGenerate, true, ingressTokens, got)
+					}
+				}
+			}
 			if ps == nil && committed {
 				return frame, nil
 			}
@@ -512,6 +534,23 @@ func sglangRetryableDecodeError(payload []byte, from string) error {
 		From:  from,
 		Cause: &pipeline.UpstreamError{Step: DecodeStepName, StatusCode: httpStatus},
 	}
+}
+
+// sglangIngressTokens returns the number of input_ids of a single text-only
+// request. A batch reports one count for each item, and the worker pads the
+// IDs of a request with media, so neither has one count to compare with.
+func sglangIngressTokens(payload []byte) (int, bool) {
+	fields, err := sglangwire.ScanRequestFields(payload)
+	if err != nil || !fields.InputIDs.Present || fields.InputIDs.Many {
+		return 0, false
+	}
+	for _, media := range []sglangwire.MediaScan{fields.ImageData, fields.VideoData, fields.AudioData} {
+		if media.Present || media.Nested {
+			return 0, false
+		}
+	}
+	n, err := sglangwire.CountTokenIDs(fields.InputIDs.One)
+	return n, err == nil && n > 0
 }
 
 func sglangPayloadHasInputIDs(payload []byte) bool {

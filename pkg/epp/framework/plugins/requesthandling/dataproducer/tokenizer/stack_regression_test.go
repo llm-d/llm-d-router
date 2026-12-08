@@ -91,6 +91,11 @@ func TestSuppliedTokensReachScheduling(t *testing.T) {
 			body: []byte(`{"input_ids":[1,2,3],"cache_salt":"tenant-a","sampling_params":{"max_new_tokens":1}}`),
 		},
 		{
+			name: "sglang multimodal", path: "/generate", salt: "tenant-a", parser: sglanghttp.NewSGLangHTTPParser(),
+			body:     []byte(`{"input_ids":[1,2,3],"image_data":"a.png","cache_salt":"tenant-a","mm_routing_labels":["image-hash"],"mm_placeholders":[{"offset":1,"length":2}],"sampling_params":{"max_new_tokens":1}}`),
+			features: features,
+		},
+		{
 			name: "sglang gRPC", path: sglangapiv1.SglangService_Generate_FullMethodName, salt: "tenant-a", parser: sglanggrpc.NewSGLangGRPCParser(),
 			body: sglangFramed,
 		},

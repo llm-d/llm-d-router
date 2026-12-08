@@ -18,12 +18,21 @@ package request
 
 import (
 	"bytes"
+	"encoding/json"
+	"math"
+	"net/http"
 	"strings"
 )
 
 // sseDataField is the SSE data field name. SSEDataPrefix is the wire form
 // servers emit, with the one optional space the spec allows after the colon.
 var sseDataField = []byte(strings.TrimSuffix(SSEDataPrefix, " "))
+
+// IsEventStream reports whether a content-type header value is text/event-stream.
+func IsEventStream(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), MediaTypeEventStream)
+}
 
 // SSEDataPayload cuts the data-field prefix off one SSE line, reporting the
 // payload. The spec names the field "data:" followed by one optional space, so
@@ -43,4 +52,103 @@ func SSEDataPayload(line []byte) ([]byte, bool) {
 // an OpenAI-compatible stream, tolerating the padding a server may emit.
 func SSEIsDone(payload []byte) bool {
 	return bytes.Equal(bytes.TrimSpace(payload), []byte(SSEDoneMarker))
+}
+
+// An error frame a model server streams after its 200 headers takes one of two
+// forms. The vLLM and SGLang chat, completions, and generate streams send the
+// OpenAI envelope, an error object holding the HTTP status as code, and then
+// [DONE]. The Responses API's error event and the Anthropic Messages error
+// event carry type "error" instead.
+var (
+	sseErrorName = []byte(`"error"`)
+	sseTypeName  = []byte(`"type"`)
+)
+
+// jsonSpace is the whitespace JSON allows between tokens.
+const jsonSpace = " \t\r\n"
+
+type sseErrorFrame struct {
+	Type  json.RawMessage `json:"type"`
+	Error json.RawMessage `json:"error"`
+}
+
+type sseErrorObject struct {
+	Type any `json:"type"`
+	Code any `json:"code"`
+}
+
+// sseMayHoldErrorFrame reports whether data holds the name error as a key
+// whose value is an object or as the value of a type key. Only such data is
+// decoded: a generated token reads "content":"error" and a Responses lifecycle
+// event reads "error":null, and neither matches.
+func sseMayHoldErrorFrame(data []byte) bool {
+	for off := 0; ; {
+		i := bytes.Index(data[off:], sseErrorName)
+		if i < 0 {
+			return false
+		}
+		start := off + i
+		off = start + len(sseErrorName)
+		if rest := bytes.TrimLeft(data[off:], jsonSpace); len(rest) > 0 && rest[0] == ':' {
+			if value := bytes.TrimLeft(rest[1:], jsonSpace); len(value) > 0 && value[0] == '{' {
+				return true
+			}
+			continue
+		}
+		if key, ok := bytes.CutSuffix(bytes.TrimRight(data[:start], jsonSpace), []byte{':'}); ok &&
+			bytes.HasSuffix(bytes.TrimRight(key, jsonSpace), sseTypeName) {
+			return true
+		}
+	}
+}
+
+// SSEPayloadErrorStatus returns the HTTP status that a data payload naming a
+// streamed error reports, and 0 for any other payload. The status is the
+// OpenAI envelope's numeric code when it is a 4xx or 5xx, else the status of
+// an Anthropic error type, else 500: a Responses error event's code is a
+// string such as server_error.
+func SSEPayloadErrorStatus(payload []byte) int {
+	if !sseMayHoldErrorFrame(payload) {
+		return 0
+	}
+	var frame sseErrorFrame
+	if err := json.Unmarshal(payload, &frame); err != nil {
+		return 0
+	}
+	if !bytes.HasPrefix(frame.Error, []byte{'{'}) {
+		if bytes.Equal(frame.Type, sseErrorName) {
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	var errObj sseErrorObject
+	if err := json.Unmarshal(frame.Error, &errObj); err != nil {
+		return http.StatusInternalServerError
+	}
+	if code, ok := errObj.Code.(float64); ok && code == math.Trunc(code) &&
+		code >= http.StatusBadRequest && code <= 599 {
+		return int(code)
+	}
+	if errType, ok := errObj.Type.(string); ok {
+		return AnthropicErrorStatus(errType)
+	}
+	return http.StatusInternalServerError
+}
+
+// SSEChunkErrorStatus returns the SSEPayloadErrorStatus of the first data line
+// in a chunk of whole SSE lines that names an error, and 0 when none does.
+func SSEChunkErrorStatus(chunk []byte) int {
+	if !sseMayHoldErrorFrame(chunk) {
+		return 0
+	}
+	for len(chunk) > 0 {
+		line, rest, _ := bytes.Cut(chunk, []byte{'\n'})
+		chunk = rest
+		if payload, ok := SSEDataPayload(bytes.TrimSuffix(line, []byte{'\r'})); ok {
+			if status := SSEPayloadErrorStatus(payload); status != 0 {
+				return status
+			}
+		}
+	}
+	return 0
 }

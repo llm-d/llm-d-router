@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"go.opentelemetry.io/otel/codes"
@@ -52,6 +53,20 @@ func setPrefillDPRank(preq *http.Request) {
 		return
 	}
 	preq.Header.Set(routing.DataParallelRankHeader, rank)
+}
+
+// prefillDPRank returns the data-parallel rank setPrefillDPRank leaves on the
+// prefill request built from r, or 0 when that request carries no valid rank.
+func prefillDPRank(r *http.Request) int {
+	rank := r.Header.Get(routing.DataParallelRankHeader)
+	if v, ok := r.Context().Value(prefillDPRankKey).(string); ok {
+		rank = v
+	}
+	n, err := strconv.Atoi(rank)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 // concurrentPrefillGrace limits how long prefill may continue after a

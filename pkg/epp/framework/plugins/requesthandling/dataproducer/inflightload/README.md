@@ -54,6 +54,11 @@ pixels x `n`, in token-equivalent units); they are not read from the bucket and
 are not bounded by these caps. Layered image requests denoise `layers + 1`
 frames and use `resolution`, or the 640px layered default, when `size` is
 absent or `auto`.
+Transcription and translation requests are estimated from the uploaded audio
+duration at four output tokens per second, capped at 16,384, and do not use the
+bucket. Their prompt and hotwords contribute input tokens, and
+`max_completion_tokens` is applied per 30-second audio chunk with a 1-second
+split window, matching vLLM's chunking.
 When the `outlen-bucket` plugin is not enabled, every request reads as UNKNOWN and the producer
 logs a one-time warning.
 

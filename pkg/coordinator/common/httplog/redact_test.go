@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestRedactedHeaders_LowercasesAndFlattensHTTPHeader(t *testing.T) {
@@ -73,9 +75,10 @@ func TestRedactedHeaders_LowercasesStringMap(t *testing.T) {
 
 func TestRedactedHeaders_RedactsSensitiveRegardlessOfInputCase(t *testing.T) {
 	out := RedactedHeaders(http.Header{
-		"Authorization": {"Bearer secret"},
-		"X-Api-Key":     {"key"},
-		"Accept":        {"*/*"},
+		"Authorization":               {"Bearer secret"},
+		"X-Api-Key":                   {"key"},
+		"X-Llm-D-Trusted-Caller-Auth": {"v1=1764878400.deadbeef"},
+		"Accept":                      {"*/*"},
 	})
 
 	if got := out["authorization"]; got != redactedValue {
@@ -83,6 +86,9 @@ func TestRedactedHeaders_RedactsSensitiveRegardlessOfInputCase(t *testing.T) {
 	}
 	if got := out["x-api-key"]; got != redactedValue {
 		t.Errorf("x-api-key = %q, want %q", got, redactedValue)
+	}
+	if got := out[reqcommon.TrustedCallerAuthHeaderKey]; got != redactedValue {
+		t.Errorf("%s = %q, want %q", reqcommon.TrustedCallerAuthHeaderKey, got, redactedValue)
 	}
 	if got := out["accept"]; got != "*/*" {
 		t.Errorf("accept = %q, want %q", got, "*/*")

@@ -57,7 +57,9 @@ const (
 type Response struct {
 	// RequestID is the unique identifier for the request; see scheduling.InferenceRequest.RequestID.
 	RequestID string
-	// Headers is a map of the response headers. Nil during body processing
+	// Headers is a map of the response headers.
+	// At end of stream, a 2xx event stream that carried an error event reports the event's status
+	// as :status, so a plugin classifies it as it would the same failure without streaming.
 	Headers map[string]string
 	// StartOfStream when true indicates that this invocation contains the first chunk of the response
 	StartOfStream bool

@@ -26,6 +26,8 @@
       {{- $parsers = list "vllminference-parser" "vllmgrpc-parser" "passthrough-parser" }}
     {{- else if and (eq $modelServerType "sglang") (eq $modelServerProtocol "grpc") }}
       {{- $parsers = list "sglanggrpc-parser" "passthrough-parser" }}
+    {{- else if and (eq $modelServerType "sglang") (eq $modelServerProtocol "http") }}
+      {{- $parsers = list "openai-parser" "anthropic-parser" "sglanghttp-parser" "systemone-parser" "passthrough-parser" }}
     {{- else if eq $modelServerType "triton" }}
       {{- $parsers = append $parsers "passthrough-parser" }}
     {{- end }}

@@ -171,6 +171,10 @@ func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRe
 	}
 	v, _ := p.statuses.LoadAndDelete(request.RequestID)
 	status, _ := v.(string)
+	// A 2xx stream that carried an error event reports the event's status at end of stream.
+	if end := response.Headers[":status"]; end != "" && errcommon.ModelServerStatusCode(end) != "" {
+		status = end
+	}
 	// llm_d_epp_request_outcome_total leaves out a request whose ending the EPP did not see.
 	if response.TerminationCause == requesthandling.TerminationCauseNotObserved {
 		return

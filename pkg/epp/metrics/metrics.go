@@ -104,6 +104,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
 		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
+		metrics.Registry.MustRegister(llmdTrustedCallerAuthFailuresTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
 		metrics.Registry.MustRegister(llmdRequestBodyBufferedBytes)
@@ -185,6 +186,7 @@ func Reset() {
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
 	llmdBodyFieldsSanitizedTotal.Reset()
+	llmdTrustedCallerAuthFailuresTotal.Reset()
 	llmdRequestLatencies.Reset()
 	llmdRequestSizes.Reset()
 	llmdResponseSizes.Reset()
@@ -299,6 +301,31 @@ func RecordRequestOutcome(modelName, targetModelName string, apiSurface reqcommo
 // strips or rejects forbidden client-supplied fields on an external text route.
 func RecordBodyFieldsSanitized(route, action string) {
 	llmdBodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentEPP, route, action).Inc()
+}
+
+// Bounded reason label values for trusted_caller_auth_failures_total.
+const (
+	TrustedCallerAuthFailureMissing   = "missing"
+	TrustedCallerAuthFailureMalformed = "malformed"
+	TrustedCallerAuthFailureExpired   = "expired"
+	TrustedCallerAuthFailureInvalid   = "invalid"
+	TrustedCallerAuthFailureUnknown   = "unknown"
+)
+
+// RecordTrustedCallerAuthFailure increments trusted_caller_auth_failures_total
+// when a request carrying router-owned body fields fails trusted caller
+// authentication. Unrecognized reasons map to TrustedCallerAuthFailureUnknown
+// to bound series cardinality.
+func RecordTrustedCallerAuthFailure(reason string) {
+	switch reason {
+	case TrustedCallerAuthFailureMissing,
+		TrustedCallerAuthFailureMalformed,
+		TrustedCallerAuthFailureExpired,
+		TrustedCallerAuthFailureInvalid:
+	default:
+		reason = TrustedCallerAuthFailureUnknown
+	}
+	llmdTrustedCallerAuthFailuresTotal.WithLabelValues(reason).Inc()
 }
 
 // RecordRequestSizes records the request sizes.

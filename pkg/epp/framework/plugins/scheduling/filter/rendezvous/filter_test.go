@@ -439,7 +439,14 @@ func countMoved(f *Filter) int {
 	if f.moved == nil {
 		return 0
 	}
-	return f.moved.Len()
+	n := 0
+	f.moved.Range(func(item *ttlcache.Item[uint64, movedEntry]) bool {
+		if !item.Value().Home {
+			n++
+		}
+		return true
+	})
+	return n
 }
 
 // stickTTL reads the moved table's TTL (0 when spilled keys are not remembered).
@@ -448,7 +455,7 @@ func stickTTL(f *Filter) time.Duration {
 		return 0
 	}
 	probe := ^uint64(0)
-	ttl := f.moved.Set(probe, "", ttlcache.DefaultTTL).TTL()
+	ttl := f.moved.Set(probe, movedEntry{}, ttlcache.DefaultTTL).TTL()
 	f.moved.Delete(probe)
 	return ttl
 }
@@ -496,6 +503,7 @@ func TestRoomCheckLimits(t *testing.T) {
 	ok := band{Held: 2, RecentWait: 1, LastProgress: now - 2}         // moving, short waits
 	slow := band{Held: 30, RecentWait: 12, LastProgress: now - 1}     // waits over 10 s
 	stalled := band{Held: 200, RecentWait: 0, LastProgress: now - 60} // nothing left for a minute
+	queued := band{Held: 60, PredictedWait: 12, LastProgress: now}    // short waits so far, long queue
 	endpoint := func(name string, queue float64, bands attrmetrics.MultiClusterFlowControl) scheduling.Endpoint {
 		e := cluster(name, nil, fresh)
 		if queue >= 0 { // -1: no queue metric
@@ -526,6 +534,9 @@ func TestRoomCheckLimits(t *testing.T) {
 		"own band waits too long":              {`{}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: slow}, "b"},
 		"higher band backs up a low request":   {`{}`, 20, 0, attrmetrics.MultiClusterFlowControl{60: slow, 20: ok}, "b"},
 		"own band stalled":                     {`{}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: {Held: 5, LastProgress: now - 20}}, "b"},
+		"queue predicts a long wait":           {`{}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: queued}, "b"},
+		"predicted wait under the limit":       {`{"maxWaitSeconds":15}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: queued}, "a"},
+		"low band queued, high request":        {`{}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: ok, 40: queued}, "a"},
 		"maxWaitSeconds raised":                {`{"maxWaitSeconds":30}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: slow}, "a"},
 		"vLLM queue ignored with flow control": {`{}`, 60, 9, attrmetrics.MultiClusterFlowControl{60: ok}, "a"},
 	} {
@@ -659,7 +670,7 @@ func TestZeroReadyPodsHasNoRoom(t *testing.T) {
 				t.Fatalf("pinned tenant went to a cluster with no ready pods: %s", got)
 			}
 			key, _ := rendezvousutil.Key(t.Context(), withSession("s2"), sessionSources)
-			f.moved.Set(key, "/main", ttlcache.DefaultTTL)
+			f.moved.Set(key, movedEntry{Cluster: "/main"}, ttlcache.DefaultTTL)
 			if got := pick(t, f, withSession("s2"), endpoints); got != "secondary" {
 				t.Fatalf("spilled key went to a cluster with no ready pods: %s", got)
 			}
@@ -697,7 +708,7 @@ func TestSpillLifecycle(t *testing.T) {
 	// Wait for the entry to expire, reading it without refreshing its TTL.
 	key, _ := rendezvousutil.Key(t.Context(), withSession(s), sessionSources)
 	expired := func() bool {
-		return f.moved.Get(key, ttlcache.WithDisableTouchOnHit[uint64, string]()) == nil
+		return f.moved.Get(key, ttlcache.WithDisableTouchOnHit[uint64, movedEntry]()) == nil
 	}
 	for deadline := time.Now().Add(5 * time.Second); !expired(); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
@@ -806,5 +817,81 @@ func TestPreRequestWithoutPick(t *testing.T) {
 	guard.full = map[string]bool{}
 	if got := pick(t, f, withSession(s), endpoints); got != "c" {
 		t.Fatalf("conversation lost its spill cluster: went to %s", got)
+	}
+}
+
+// TestMovedSharedAcrossHubReplicas: a spill on one hub replica holds on the other,
+// and going home on the other replaces the spill on the first. sync stands in for
+// the cross-replica syncer: it gives to the replica the merged entries of both.
+func TestMovedSharedAcrossHubReplicas(t *testing.T) {
+	guard := newGuard()
+	hubA, hubB := newFilter(t, baseConfig(), guard), newFilter(t, baseConfig(), guard)
+	now := t0
+	hubA.now = func() time.Time { return now }
+	hubB.now = hubA.now
+	endpointsA := []scheduling.Endpoint{shared("a", "1"), shared("b", "1")}
+	endpointsB := []scheduling.Endpoint{shared("a", "1"), shared("b", "1")}
+	sync := func(to *Filter, endpoints []scheduling.Endpoint) {
+		for _, endpoint := range endpoints {
+			id := endpoint.GetMetadata().ID.String()
+			merged := hubA.CrossReplicaState().Aggregate([]any{
+				hubA.CrossReplicaState().Read(id), hubB.CrossReplicaState().Read(id)})
+			endpoint.Put(movedDataKey, merged.(movedKeys))
+		}
+		to.adoptedAt.Store(0)
+	}
+	s := sessionOnA(t, hubA, endpointsA)
+
+	guard.full = newGuard("a").full
+	if got := pick(t, hubA, withSession(s), endpointsA); got != "b" {
+		t.Fatalf("hub A: spill went to %s, want b", got)
+	}
+	guard.full = map[string]bool{}
+	if got := pick(t, hubB, withSession(s), endpointsB); got != "a" {
+		t.Fatalf("hub B before sync: went to %s, want home a", got)
+	}
+	sync(hubB, endpointsB)
+	// Scoped like the scheduler does, so the filter only sees the keys it declares.
+	scopedB, _ := datalayer.Scope(logr.Discard(), "Filter", hubB, endpointsB)
+	if got := pick(t, hubB, withSession(s), scopedB); got != "b" {
+		t.Fatalf("hub B after sync: went to %s, want b", got)
+	}
+
+	now = now.Add(time.Second)
+	guard.full = newGuard("b").full
+	if got := pick(t, hubB, withSession(s), endpointsB); got != "a" {
+		t.Fatalf("hub B with b full: went to %s, want home a", got)
+	}
+	guard.full = map[string]bool{}
+	sync(hubA, endpointsA)
+	if got := pick(t, hubA, withSession(s), endpointsA); got != "a" {
+		t.Fatalf("hub A after sync: went to %s, want home a", got)
+	}
+}
+
+// TestMovedImportedOffRequestPath: with a syncer that gives the data layer the peers' entries, the
+// spill from hub A reaches hub B through ImportCrossReplica, and hub B no longer reads the attribute.
+func TestMovedImportedOffRequestPath(t *testing.T) {
+	guard := newGuard()
+	hubA, hubB := newFilter(t, baseConfig(), guard), newFilter(t, baseConfig(), guard)
+	endpoints := []scheduling.Endpoint{shared("a", "1"), shared("b", "1")}
+	s := sessionOnA(t, hubA, endpoints)
+	guard.full = newGuard("a").full
+	if got := pick(t, hubA, withSession(s), endpoints); got != "b" {
+		t.Fatalf("hub A: spill went to %s, want b", got)
+	}
+	guard.full = map[string]bool{}
+	b := endpoints[1].GetMetadata().ID.String()
+	if err := hubB.ImportCrossReplica(t.Context(), b, hubA.CrossReplicaState().Read(b)); err != nil {
+		t.Fatal(err)
+	}
+	if got := pick(t, hubB, withSession(s), endpoints); got != "b" {
+		t.Fatalf("hub B after import: went to %s, want b", got)
+	}
+	if hubB.adoptedAt.Load() != 0 {
+		t.Fatal("hub B copied the peers' entries on the request path although imports run")
+	}
+	if err := hubB.ImportCrossReplica(t.Context(), b, "bad"); err == nil {
+		t.Fatal("want an error for a peer value of the wrong type")
 	}
 }

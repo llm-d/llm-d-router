@@ -181,7 +181,7 @@ func (s *EncodeStep) executeOne(
 ) (map[string]any, http.Header, error) {
 	logger = logger.WithValues("index", index)
 
-	bodyBytes, err := json.Marshal(body)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
 	if err != nil {
 		err = fmt.Errorf("encode[%d]: marshal: %w", index, err)
 		logger.Error(err, "encode fanout marshal")
@@ -195,7 +195,7 @@ func (s *EncodeStep) executeOne(
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,
 		path:     path,
-		body:     bodyBytes,
+		body:     bodySegments,
 		headers:  gatewayHeaders(reqCtx, gateway.PhaseEncode),
 	})
 	if err != nil {
@@ -322,6 +322,11 @@ func (s *EncodeStep) buildEncodeContentPartsBody(reqCtx *pipeline.RequestContext
 		"model":         reqCtx.Model,
 		"token_ids":     tokenIDs,
 		"content_parts": []map[string]any{part},
+	}
+	// The worker scopes the item's hash to cache_salt, as the prefill request
+	// that carries the same salt does.
+	if salt, ok := reqCtx.Body[reqcommon.FieldCacheSalt]; ok {
+		body[reqcommon.FieldCacheSalt] = salt
 	}
 	reqcommon.CapSingleToken(body, reqcommon.APITypeVLLMGenerate)
 	return body, nil

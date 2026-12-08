@@ -71,6 +71,7 @@ func parseSpeculativeTTL(raw string) (time.Duration, error) {
 // via PluginState, avoiding a second hash on the same request.
 type blockKeysState struct {
 	perFormatKeys map[kvblock.CacheFormat][][]kvblock.BlockHash
+	maskMM        bool
 }
 
 // Clone implements plugin.StateData.
@@ -83,7 +84,7 @@ func (s *blockKeysState) Clone() plugin.StateData {
 		}
 		cp[format] = keys
 	}
-	return &blockKeysState{perFormatKeys: cp}
+	return &blockKeysState{perFormatKeys: cp, maskMM: s.maskMM}
 }
 
 // bestAvailableState carries candidate predictions and their maxima from
@@ -304,6 +305,9 @@ func (p *Producer) PreRequest(ctx context.Context,
 		}
 		podID := p.indexPodIdentifier(md)
 		format := p.kvCacheIndexer.CacheFormat(podID)
+		if !state.maskMM {
+			format.MaskMMTokens = false
+		}
 		engineBlockSize := 0
 		if metrics := target.GetMetrics(); metrics != nil {
 			engineBlockSize = metrics.CacheBlockSize

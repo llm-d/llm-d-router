@@ -373,6 +373,23 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
 }
 
+// extProcReadiness keeps readiness NOT_SERVING until the ext_proc server has
+// finished TLS setup and is serving on its port.
+type extProcReadiness struct {
+	sr *runserver.ExtProcServerRunner
+}
+
+func (extProcReadiness) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "ext-proc", Name: "server"}
+}
+
+func (c extProcReadiness) CheckReady() error {
+	if !c.sr.Serving() {
+		return errors.New("ext-proc server is not serving")
+	}
+	return nil
+}
+
 func (r *Runner) stopServing() {
 	if r.cancelServing != nil {
 		r.cancelServing()
@@ -629,7 +646,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.serverRunner = serverRunner
 	r.healthGRPCPort = opts.GRPCHealthPort
 	readinessCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
-	readinessCheckers = append(readinessCheckers, r.dlRuntime)
+	readinessCheckers = append(readinessCheckers, r.dlRuntime, extProcReadiness{serverRunner})
 	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, supporters, readinessCheckers)
 	if opts.WatchConfigFile {
 		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
@@ -787,6 +804,10 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.RegisterWithPluginDependencies(disagg.DisaggProfileHandlerType, fwkplugin.StabilityBeta, disagg.HandlerFactory, disagg.DisaggProfileHandlerConfigParser)
 	fwkplugin.Register(disagg.AlwaysDisaggPDDeciderPluginType, fwkplugin.StabilityBeta, disagg.AlwaysDisaggPDDeciderPluginFactory)
 	fwkplugin.Register(disagg.PrefixBasedPDDeciderPluginType, fwkplugin.StabilityBeta, disagg.PrefixBasedPDDeciderPluginFactory)
+	fwkplugin.RegisterWithPluginDependencies(disagg.KVCompatPDDeciderPluginType, fwkplugin.StabilityAlpha,
+		disagg.KVCompatPDDeciderPluginFactory, disagg.KVCompatPDDeciderConfigParser)
+	fwkplugin.RegisterWithPluginDependencies(disagg.KVCompatFilterPluginType, fwkplugin.StabilityAlpha,
+		disagg.KVCompatFilterPluginFactory, disagg.KVCompatFilterConfigParser)
 	fwkplugin.Register(disagg.AlwaysDisaggMulimodalPluginType, fwkplugin.StabilityBeta, disagg.AlwaysDisaggMulimodalDeciderPluginFactory)
 	fwkplugin.Register(kvcacheutilization.KvCacheUtilizationScorerType, fwkplugin.StabilityBeta, kvcacheutilization.KvCacheUtilizationScorerFactory)
 	fwkplugin.Register(queuedepth.QueueScorerType, fwkplugin.StabilityBeta, queuedepth.QueueScorerFactory)
@@ -1039,6 +1060,13 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	// The plugins will be executed in topologically sorted order to ensure that data is produced before it is consumed.
 	r.requestControlConfig.OrderPlugins(dag)
 
+	// Reject a configuration where two RequestHeaderProcessors would fight over the
+	// same request-override key: the Director applies the declared value after each
+	// processor runs, so a second producer would silently overwrite the first.
+	if err := r.requestControlConfig.Validate(); err != nil {
+		return nil, fmt.Errorf("failed to load the configuration - %w", err)
+	}
+
 	// Derive the scope allowed-key sets while the full plugin set, including
 	// auto-created producers, is known. A plugin missing here has its set
 	// derived from its declarations on first use, with an error log.
@@ -1049,6 +1077,7 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	r.requestControlConfig.WithComposeFairnessIDs(cfg.ComposeFairnessIDs)
 	r.requestControlConfig.WithRequestStreamUsage(cfg.RequestStreamUsage)
 	r.requestControlConfig.WithBodyFieldsSanitizationPolicy(cfg.BodyFieldsSanitizationPolicy)
+	r.requestControlConfig.WithTrustedCallerAuth(cfg.TrustedCallerAuth)
 	logger.Info("loaded configuration from file/text successfully")
 
 	return cfg, nil
@@ -1530,7 +1559,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		isLeader:              isLeader,
 		leaderElectionEnabled: false,
 		supporters:            ps,
-		readinessCheckers:     pluginReadinessCheckers(r.PluginHandle.GetAllPlugins()),
+		readinessCheckers: append(pluginReadinessCheckers(r.PluginHandle.GetAllPlugins()),
+			extProcReadiness{serverRunner}),
 	})
 
 	g := newRunnableGroup()

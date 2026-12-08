@@ -427,6 +427,7 @@ func (p *Producer) Produce(ctx context.Context,
 		return nil
 	}
 
+	maskMM := hasLabeledMMFeatures(request)
 	groups := make(map[kvblock.CacheFormat][]endpointWithPodID)
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
@@ -435,6 +436,9 @@ func (p *Producer) Produce(ctx context.Context,
 		if md := endpoint.GetMetadata(); md != nil {
 			podID := p.indexPodIdentifier(md)
 			format := p.kvCacheIndexer.CacheFormat(podID)
+			if !maskMM {
+				format.MaskMMTokens = false
+			}
 			groups[format] = append(groups[format], endpointWithPodID{endpoint: endpoint, podID: podID})
 		}
 	}
@@ -445,7 +449,7 @@ func (p *Producer) Produce(ctx context.Context,
 	keysByFormat := make(map[kvblock.CacheFormat][][]kvblock.BlockHash, len(groups))
 	var results []endpointResult
 	for format, group := range groups {
-		perPromptKeys, perPromptMMContent, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
+		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -455,7 +459,7 @@ func (p *Producer) Produce(ctx context.Context,
 		}
 		keysByFormat[format] = perPromptKeys
 		groupResults, err := p.matchEndpointBlockKeys(ctx, span, request, group,
-			perPromptKeys, perPromptMMContent, format)
+			perPromptKeys, perPromptMMContent, perPromptServable, format)
 		if err != nil {
 			return err
 		}
@@ -494,7 +498,7 @@ func (p *Producer) Produce(ctx context.Context,
 	p.pluginState.Write(request.RequestID, bestAvailableStateKey, state)
 	if p.speculative != nil {
 		p.pluginState.Write(request.RequestID, blockKeysStateKey,
-			&blockKeysState{perFormatKeys: keysByFormat})
+			&blockKeysState{perFormatKeys: keysByFormat, maskMM: maskMM})
 	}
 	span.SetAttributes(
 		semconv.LLMDEPPProducerTotalBlocks(totalBlocks),
@@ -513,7 +517,7 @@ func (p *Producer) Produce(ctx context.Context,
 func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	format kvblock.CacheFormat,
+	perPromptServable []int, format kvblock.CacheFormat,
 ) ([]endpointResult, error) {
 	blockSizeTokens := format.BlockSize
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
@@ -531,12 +535,18 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 	mmTracked := false
 	totalBlocks := 0
 	for i, blockKeys := range perPromptKeys {
-		promptMatches, err := p.kvCacheIndexer.MatchBlockKeys(ctx, blockKeys, endpointSet)
-		if err != nil {
-			span.SetStatus(codes.Error, err.Error())
-			return nil, fmt.Errorf("failed to match block keys: %w", err)
-		}
+		// Match only the blocks the engine can serve; the total still counts
+		// every block of the prompt.
 		totalBlocks += len(blockKeys)
+		promptMatches := map[string]kvcache.PodMatch{}
+		if servable := blockKeys[:perPromptServable[i]]; len(servable) > 0 {
+			var err error
+			promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, servable, endpointSet)
+			if err != nil {
+				span.SetStatus(codes.Error, err.Error())
+				return nil, fmt.Errorf("failed to match block keys: %w", err)
+			}
+		}
 		if mm := perPromptMMContent[i]; mm != nil {
 			mmTracked = true
 			if mmMatches == nil {
