@@ -378,11 +378,11 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 // other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
-		return http.StatusBadRequest, fmt.Sprintf("bad request (request_id: %s)", requestID)
+		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)
 	}
 	var upstream *pipeline.UpstreamError
 	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
-		return http.StatusServiceUnavailable, fmt.Sprintf("%s service unavailable (request_id: %s)", upstream.Step, requestID)
+		return http.StatusServiceUnavailable, reqcommon.WithRequestID(upstream.Step+" service unavailable", requestID)
 	}
 	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
 		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
