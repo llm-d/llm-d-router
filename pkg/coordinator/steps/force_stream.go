@@ -32,6 +32,7 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/go-logr/logr"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -152,26 +153,6 @@ func abortCommitted(err error) {
 	if errors.Is(err, errForceStreamAborted) {
 		panic(http.ErrAbortHandler)
 	}
-}
-
-// Fields of an error frame a pod streams after its 200 headers. The vLLM and
-// SGLang chat and completions streams send the OpenAI envelope, an error object
-// holding the HTTP status as code, and then [DONE]. The Responses API's error
-// event and the Anthropic Messages error event carry type "error" instead.
-const (
-	eventTypeError = "error"
-	fieldError     = "error"
-	fieldCode      = "code"
-)
-
-// isErrorFrame reports whether a data frame is a streamed error rather than a
-// piece of the reply.
-func isErrorFrame(frame map[string]any) bool {
-	if frame[reqcommon.FieldType] == eventTypeError {
-		return true
-	}
-	_, ok := frame[fieldError].(map[string]any)
-	return ok
 }
 
 // forceStreamUpstreamError marks a forced stream that carried an error frame.
@@ -332,20 +313,37 @@ func parseForceStreamPerRequest(sizeStr string, budgetMax int64) (int64, error) 
 // pass-through, never past the budget.
 func (b *forceStreamBudget) estimateReservation(reqCtx *pipeline.RequestContext) (int64, bool) {
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	tokenLimit, ok := reqcommon.OutputTokenLimit(reqCtx.Body, apiType)
+	return b.reservationFor(int64(reqcommon.OutputChoiceCount(reqCtx.Body, apiType)), int64(tokenLimit), ok)
+}
 
+// estimateVLLMReservation is estimateReservation for a vLLM gRPC request, whose
+// stopping.max_new_tokens and sampling.num_sequences stand in for the token limit
+// and n. Each token is charged two units: the merge counts frame payloads, and a
+// stream of one token per frame repeats up to 15 bytes of protobuf framing, index,
+// num_tokens and a varint token id next to the token's text.
+func (b *forceStreamBudget) estimateVLLMReservation(req *vllmwire.Request) (int64, bool) {
+	n := int64(1)
+	if seqs, ok := req.NumSequences(); ok && seqs > 0 {
+		n = int64(seqs)
+	}
+	tokenLimit, ok := req.MaxNewTokens()
+	// proto3 max_new_tokens 0 means the server default, not a zero limit.
+	return b.reservationFor(n, 2*int64(tokenLimit), ok && tokenLimit > 0)
+}
+
+func (b *forceStreamBudget) reservationFor(n, tokenLimit int64, hasLimit bool) (int64, bool) {
 	maxBytes := b.perRequestMax
 	// parseForceStreamPerRequest rejects a cap at or below the envelope overhead,
 	// so contentBudget is always positive once the budget is built.
 	contentBudget := maxBytes - forceStreamBaseOverheadBytes
 
-	n := reqcommon.OutputChoiceCount(reqCtx.Body, apiType)
-	tokenLimit, ok := reqcommon.OutputTokenLimit(reqCtx.Body, apiType)
-	if !ok {
+	if !hasLimit {
 		// No declared limit, so reserve the whole per-request budget and let the
 		// ceiling abort a reply that runs past it. The choice count is still
 		// guarded: each choice the reassembler keeps is charged its envelope
 		// overhead, so an n the cap cannot hold at that rate is refused.
-		if int64(n) > contentBudget/forceStreamPerChoiceOverheadBytes {
+		if n > contentBudget/forceStreamPerChoiceOverheadBytes {
 			return 0, false
 		}
 		return maxBytes, true
@@ -354,14 +352,14 @@ func (b *forceStreamBudget) estimateReservation(reqCtx *pipeline.RequestContext)
 	// Each guard below both enforces the budget ceiling and keeps the following
 	// multiplication inside int64: a client-supplied tokenLimit or n large
 	// enough to overflow first exceeds contentBudget here and returns false.
-	if int64(tokenLimit) > (contentBudget-forceStreamPerChoiceOverheadBytes)/forceStreamBytesPerToken {
+	if tokenLimit > (contentBudget-forceStreamPerChoiceOverheadBytes)/forceStreamBytesPerToken {
 		return 0, false
 	}
-	perChoice := int64(tokenLimit)*forceStreamBytesPerToken + forceStreamPerChoiceOverheadBytes
-	if int64(n) > contentBudget/perChoice {
+	perChoice := tokenLimit*forceStreamBytesPerToken + forceStreamPerChoiceOverheadBytes
+	if n > contentBudget/perChoice {
 		return 0, false
 	}
-	return int64(n)*perChoice + forceStreamBaseOverheadBytes, true
+	return n*perChoice + forceStreamBaseOverheadBytes, true
 }
 
 // holdsOneFrame reports whether an incremental reply of shape with n choices
@@ -447,7 +445,7 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	}
 	// The forced body is built before the reservation because the Responses
 	// reservation includes its size (see responsesEchoBytes).
-	bodyBytes, err := json.Marshal(forceStreamBody(body, shape))
+	bodyBytes, err := reqcommon.MarshalRequestBody(forceStreamBody(body, shape))
 	if err != nil {
 		return "", false, fmt.Errorf("%s: force-stream marshal: %w", leg.step, err)
 	}
@@ -527,7 +525,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
 	resp, err := gwClient.Post(ctx, reqCtx.OriginalPath, bodyBytes, headers)
-	call.Done()
+	call.Done(ctx)
 	if err != nil {
 		// A round trip that failed because the client left is a cancellation, so
 		// it records no outcome.
@@ -549,8 +547,19 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		}
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		// A 5xx whose body read fails before any byte is a transport failure, as
+		// it is on the pass-through (see gateway.CheckServerErrorBody).
+		if resp.StatusCode >= http.StatusInternalServerError && len(respBody) == 0 && readErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				logger.V(logutil.VERBOSE).Info("force-stream: client cancelled", "error", readErr)
+				return fmt.Errorf("%s: %w", leg.step, ctxErr)
+			}
+			coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorTransport)
+			return fmt.Errorf("force-stream response body: %w: %w", &pipeline.UpstreamError{Step: leg.step}, readErr)
+		}
 		coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorUpstream)
-		return forwardUpstreamError(leg.step, reqCtx, resp)
+		return forwardUpstreamError(logger, leg.step, reqCtx, resp, respBody)
 	}
 
 	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
@@ -558,7 +567,13 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 	upstreamHeader := resp.Header
 	var incremental *incrementalReply
 	var onFrame func() error
-	if delivery == forceStreamDeliveryIncremental {
+	// Only a reply that holds one frame is delivered incrementally: with several
+	// choices the later ones are held until the stream ends, so sending choice 0
+	// early would commit the response without lowering the reservation, trading
+	// the buffered fallback for nothing. Such a reply, and a Responses reply,
+	// arrive whole in their terminal frame and are written as buffered delivery
+	// writes them.
+	if delivery == forceStreamDeliveryIncremental && holdsOneFrame(shape, n) {
 		incremental = newIncrementalReply(reqCtx.ResponseWriter, upstreamHeader, reassembler)
 		onFrame = incremental.flush
 	}
@@ -817,7 +832,7 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 	scanner := bufio.NewScanner(r)
 	frameCap := maxFrameBytes(reassembler.shape, generated, echoBytes)
 	start := initialScanBuf(frameCap)
-	if onFrame != nil && holdsOneFrame(reassembler.shape, reassembler.maxChoices) {
+	if onFrame != nil {
 		start = min(start, forceStreamFrameScanStartBytes)
 	}
 	scanner.Buffer(make([]byte, 0, start), frameCap)
@@ -844,8 +859,8 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 		// The chat, text, and generate streams follow an error frame with [DONE],
 		// so it is caught here, before the marker could pass the partial reply off
 		// as complete.
-		if isErrorFrame(frame) {
-			return &forceStreamUpstreamError{status: upstreamErrorStatus(frame), payload: bytes.Clone(payload)}
+		if status := reqcommon.SSEPayloadErrorStatus(payload); status != 0 {
+			return &forceStreamUpstreamError{status: status, payload: bytes.Clone(payload)}
 		}
 		reassembler.add(frame)
 		if reassembler.lossyFrame {
@@ -1012,11 +1027,16 @@ func finishCommitted(ctx context.Context, logger logr.Logger, step string, reqCt
 }
 
 // forwardUpstreamError relays an upstream 4xx/5xx response to the client with
-// its status and body, matching what the non-forced pass-through would stream.
-// It returns UpstreamStreamedError so the server records the failure without
-// writing another response.
-func forwardUpstreamError(step string, reqCtx *pipeline.RequestContext, resp *http.Response) error {
-	respBody := readErrorBody(resp.Body)
+// its status and respBody, the body the caller read, matching what the
+// non-forced pass-through would stream; a 5xx with an empty body gets the
+// pass-through's 502 (see gateway.ErrEmptyServerError). It returns
+// UpstreamStreamedError so the server records the failure without writing
+// another response.
+func forwardUpstreamError(logger logr.Logger, step string, reqCtx *pipeline.RequestContext, resp *http.Response, respBody []byte) error {
+	if resp.StatusCode >= http.StatusInternalServerError && len(respBody) == 0 {
+		writeGatewayError(logger, reqCtx.ResponseWriter, reqcommon.DetectAPIType(reqCtx.OriginalPath), reqCtx.RequestID)
+		return &pipeline.UpstreamStreamedError{Step: step, StatusCode: resp.StatusCode}
+	}
 	contentType := resp.Header.Get(gateway.ContentTypeHeader)
 	if contentType == "" {
 		contentType = reqcommon.ContentTypeJSON
@@ -1058,23 +1078,4 @@ func writeUpstreamError(step string, reqCtx *pipeline.RequestContext, status int
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 	return &pipeline.UpstreamStreamedError{Step: step, StatusCode: status}
-}
-
-// upstreamErrorStatus returns the HTTP status a streamed error frame names: the
-// OpenAI envelope's numeric code, or the status of an Anthropic error type. A
-// frame naming neither (a Responses error event's code is a string such as
-// server_error) is a server error.
-func upstreamErrorStatus(frame map[string]any) int {
-	errObj, ok := frame[fieldError].(map[string]any)
-	if !ok {
-		return http.StatusInternalServerError
-	}
-	if code, ok := errObj[fieldCode].(float64); ok && code == math.Trunc(code) &&
-		code >= http.StatusBadRequest && code <= 599 {
-		return int(code)
-	}
-	if errType, ok := errObj[reqcommon.FieldType].(string); ok {
-		return reqcommon.AnthropicErrorStatus(errType)
-	}
-	return http.StatusInternalServerError
 }

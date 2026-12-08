@@ -41,6 +41,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	schedplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling"
 )
@@ -80,6 +81,11 @@ const (
 	TTFTEstimateFull TTFTEstimate = "full"
 )
 
+// minCompletionsPerSecond is the lowest completion rate assumed for an endpoint
+// with queued requests, so that an endpoint that finished nothing in the
+// inflight-load-producer's window still gets a finite queue wait.
+const minCompletionsPerSecond = 1.0 / 30
+
 type Config struct {
 	// AffinityThreshold is the prefix cache score threshold. Endpoints with
 	// score >= this value are considered "sticky" (prompt is cached). Default: 0.80.
@@ -108,9 +114,19 @@ type Config struct {
 	PeakPrefillThroughput float64 `json:"peakPrefillThroughput,omitempty"`
 
 	// TTFTEstimate selects how to compute the TTFT when the source is set to prefillThroughput.
-	// TTFTEstimateBackLog (default) only accounts inFlightTokens and TTFTEstimateFull also handles
-	// the request's uncached tokens.
+	// TTFTEstimateFull (default) accounts for inFlightTokens, the request's uncached tokens,
+	// and queue wait; TTFTEstimateBackLog accounts only for inFlightTokens.
 	TTFTEstimate TTFTEstimate `json:"ttftEstimate,omitempty"`
+
+	// MaxNumSeqs is the model server's limit on running requests (vLLM
+	// max_num_seqs). With TTFTEstimateFull, a value > 0 adds the wait for a
+	// running slot for the EPP's in-flight requests beyond it; 0 leaves it out.
+	MaxNumSeqs int `json:"maxNumSeqs,omitempty"`
+
+	// QueueWaitKVCacheThreshold is the KV cache usage, in [0, 1], at or above which
+	// an endpoint's waiting requests wait for KV cache. With TTFTEstimateFull, a
+	// value > 0 adds their wait to the estimate; 0 leaves it out. Default: 0.95.
+	QueueWaitKVCacheThreshold float64 `json:"queueWaitKVCacheThreshold,omitempty"`
 
 	PrefixMatchInfoProducerName       string `json:"prefixMatchInfoProducerName,omitempty"`
 	LatencyPredictionInfoProducerName string `json:"latencyPredictionInfoProducerName,omitempty"`
@@ -130,8 +146,9 @@ var DefaultConfig = Config{
 	TTFTSource:             TTFTSourcePrefillThroughput,
 
 	// Calibrated for Qwen 32B on 2x H100 80GB (TP=2), vLLM 0.19; see README.
-	PeakPrefillThroughput: 15928,
-	TTFTEstimate:          TTFTEstimateBackLog,
+	PeakPrefillThroughput:     15928,
+	TTFTEstimate:              TTFTEstimateFull,
+	QueueWaitKVCacheThreshold: 0.95,
 }
 
 type Plugin struct {
@@ -207,6 +224,12 @@ func (c *Config) validate() error {
 	case TTFTEstimateBackLog, TTFTEstimateFull:
 	default:
 		return fmt.Errorf("ttftEstimate must be %q or %q, got %q", TTFTEstimateBackLog, TTFTEstimateFull, c.TTFTEstimate)
+	}
+	if c.MaxNumSeqs < 0 {
+		return fmt.Errorf("maxNumSeqs must be >= 0, got %d", c.MaxNumSeqs)
+	}
+	if c.QueueWaitKVCacheThreshold < 0 || c.QueueWaitKVCacheThreshold > 1.0 {
+		return fmt.Errorf("queueWaitKVCacheThreshold must be in [0, 1], got %f", c.QueueWaitKVCacheThreshold)
 	}
 	if !c.usesLatencyPredictor() && c.MaxTTFTPenaltyMs > 0 && c.PeakPrefillThroughput == 0 {
 		return errors.New("peakPrefillThroughput must be > 0 when ttftSource is prefillThroughput")
@@ -333,6 +356,7 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 	required := map[fwkplugin.DataKey]any{
 		p.prefixMatchDataKey: attrprefix.PrefixCacheMatchInfo{},
 	}
+	var optional map[fwkplugin.DataKey]any
 	if p.config.MaxTTFTPenaltyMs > 0 {
 		if p.config.usesLatencyPredictor() {
 			required[p.latencyPredictionInfoDataKey] = attrlatency.LatencyPredictionInfo{}
@@ -340,10 +364,13 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 			required[p.inFlightLoadDataKey] = attrconcurrency.InFlightLoad{}
 			if p.config.usesFullEstimate() {
 				required[p.uncachedRequestDataKey] = attrconcurrency.UncachedRequestTokens{}
+				if p.config.QueueWaitKVCacheThreshold > 0 {
+					optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
+				}
 			}
 		}
 	}
-	return fwkplugin.DataDependencies{Required: required}
+	return fwkplugin.DataDependencies{Required: required, Optional: optional}
 }
 
 // Consumes adds the p2p-source-producer's decision as optional: the filter
@@ -351,7 +378,10 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 // producer's PreRequest before this one.
 func (p *pairedPlugin) Consumes() fwkplugin.DataDependencies {
 	deps := p.Plugin.Consumes()
-	deps.Optional = map[fwkplugin.DataKey]any{p.p2pDecisionDataKey: attrprefix.P2PSourceDecision{}}
+	if deps.Optional == nil {
+		deps.Optional = make(map[fwkplugin.DataKey]any, 1)
+	}
+	deps.Optional[p.p2pDecisionDataKey] = attrprefix.P2PSourceDecision{}
 	return deps
 }
 
@@ -418,29 +448,65 @@ func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 		}
 		return math.MaxFloat64, false
 	}
-	tokens, ok := p.inFlightTokens(ep)
+	load, ok := p.inFlightLoad(ep)
 	if !ok {
 		return 0, false
 	}
-	if p.config.usesFullEstimate() {
-		uncachedTokens, ok := p.uncachedRequestTokens(ep)
-		if !ok {
-			return 0, false
-		}
-		tokens += uncachedTokens
+	if !p.config.usesFullEstimate() {
+		return float64(load.Tokens) / p.config.PeakPrefillThroughput * 1000, true
 	}
-	return float64(tokens) / p.config.PeakPrefillThroughput * 1000, true
+	uncachedTokens, ok := p.uncachedRequestTokens(ep)
+	if !ok {
+		return 0, false
+	}
+	queued := p.queuedRequests(ep, load)
+	tokens := float64(load.Tokens)
+	if queued > 0 && load.PendingRequests > 0 {
+		// The queued requests' prefill comes after their wait, which the queue
+		// term already covers. Their tokens are taken as the average pending share.
+		tokens *= float64(max(load.PendingRequests-queued, 0)) / float64(load.PendingRequests)
+	}
+	ttft := (tokens + float64(uncachedTokens)) / p.config.PeakPrefillThroughput * 1000
+	return ttft + queueWaitMs(load, queued), true
 }
 
-// inFlightTokens returns an endpoint's in-flight token count. If the attribute is
-// absent, it returns ok=false so the caller can treat the signal as missing.
-func (p *Plugin) inFlightTokens(ep fwksched.Endpoint) (int64, bool) {
-	if raw, ok := ep.Get(p.inFlightLoadDataKey); ok {
-		if load, ok := raw.(*attrconcurrency.InFlightLoad); ok && load != nil {
-			return load.Tokens, true
+// queueWaitMs returns the time (ms) for queued requests to be admitted at the
+// endpoint's completion rate. The filter reads CompletionsPerSecond only here.
+func queueWaitMs(load *attrconcurrency.InFlightLoad, queued int64) float64 {
+	if queued <= 0 {
+		return 0
+	}
+	rate := max(load.CompletionsPerSecond, minCompletionsPerSecond)
+	return float64(queued) / rate * 1000
+}
+
+// queuedRequests returns the number of requests on the endpoint that wait to be
+// admitted: the EPP's in-flight requests beyond MaxNumSeqs, or, when KV cache
+// usage is at or above QueueWaitKVCacheThreshold, the model server's waiting
+// queue if that is larger. Requests waiting for prefill token budget are not
+// counted, since their tokens are part of the in-flight tokens.
+func (p *Plugin) queuedRequests(ep fwksched.Endpoint, load *attrconcurrency.InFlightLoad) int64 {
+	var queued int64
+	if p.config.MaxNumSeqs > 0 {
+		queued = max(load.Requests-int64(p.config.MaxNumSeqs), 0)
+	}
+	if p.config.QueueWaitKVCacheThreshold > 0 {
+		if metrics := ep.GetMetrics(); metrics != nil && metrics.KVCacheUsagePercent >= p.config.QueueWaitKVCacheThreshold {
+			queued = max(queued, int64(attrmetrics.EffectiveWaitingQueueSize(metrics.WaitingQueueSize, ep)))
 		}
 	}
-	return 0, false
+	return queued
+}
+
+// inFlightLoad returns an endpoint's in-flight load. If the attribute is absent,
+// it returns ok=false so the caller can treat the signal as missing.
+func (p *Plugin) inFlightLoad(ep fwksched.Endpoint) (*attrconcurrency.InFlightLoad, bool) {
+	if raw, ok := ep.Get(p.inFlightLoadDataKey); ok {
+		if load, ok := raw.(*attrconcurrency.InFlightLoad); ok && load != nil {
+			return load, true
+		}
+	}
+	return nil, false
 }
 
 // uncachedRequestTokens returns the number of tokens from the current request

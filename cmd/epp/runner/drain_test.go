@@ -285,7 +285,7 @@ featureGates:
 			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 			require.NoError(t, err)
 			candidates := &drainEndpointCandidates{}
-			_, admission, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, candidates)
+			_, admission, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, candidates, "")
 
 			admit := func(id string) error {
 				reqCtx := &handlers.RequestContext{

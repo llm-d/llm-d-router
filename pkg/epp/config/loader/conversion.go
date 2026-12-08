@@ -200,11 +200,12 @@ func convertRequestHandler(in *configapiv1alpha1.RequestHandlerConfig) *configap
 	}
 
 	out := &configapiv1.RequestHandlerConfig{
-		PropagatePriority:  in.PropagatePriority,
-		ComposeFairnessIDs: in.ComposeFairnessIDs,
-		RequestStreamUsage: in.RequestStreamUsage,
-
-		ForwardInputControlHeaders: in.ForwardInputControlHeaders,
+		PropagatePriority:            in.PropagatePriority,
+		ComposeFairnessIDs:           in.ComposeFairnessIDs,
+		RequestStreamUsage:           in.RequestStreamUsage,
+		ForwardInputControlHeaders:   in.ForwardInputControlHeaders,
+		BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicy(in.BodyFieldsSanitizationPolicy),
+		TrustedCallerAuth:            convertTrustedCallerAuth(in.TrustedCallerAuth),
 	}
 	if in.Parsers != nil {
 		out.Parsers = make([]configapiv1.ParserConfig, len(in.Parsers))
@@ -213,6 +214,17 @@ func convertRequestHandler(in *configapiv1alpha1.RequestHandlerConfig) *configap
 		}
 	}
 	return out
+}
+
+func convertTrustedCallerAuth(in *configapiv1alpha1.TrustedCallerAuthConfig) *configapiv1.TrustedCallerAuthConfig {
+	if in == nil {
+		return nil
+	}
+	return &configapiv1.TrustedCallerAuthConfig{
+		SecretEnv:    in.SecretEnv,
+		SecretFile:   in.SecretFile,
+		MaxClockSkew: copyDuration(in.MaxClockSkew),
+	}
 }
 
 func copyQuantity(in *resource.Quantity) *resource.Quantity {

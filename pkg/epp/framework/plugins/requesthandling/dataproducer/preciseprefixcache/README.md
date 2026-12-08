@@ -20,7 +20,7 @@ Pipeline per request:
 - Consume `TokenizedPrompt` from `token-producer`.
 - Hash tokens → KV-block keys → `kvblock.Index.Lookup`.
 - Write `PrefixCacheMatchInfo(matchBlocks, totalBlocks, blockSizeTokens)` per endpoint, including the unweighted cached-block count and its per-device-tier breakdown.
-- (`PreRequest`) Speculative-index the selected endpoint(s) with TTL eviction.
+- (`PreRequest`) Hint the request's block keys as held by the selected endpoint(s) for `speculativeTTL`.
 - (`EndpointExtractor`) Per-pod ZMQ subscriber lifecycle on add/delete.
 
 Requires `TokenizedPrompt` on the request from a `token-producer` that emits exact
@@ -37,9 +37,10 @@ no `TokenizedPrompt` is a no-op.
 | `indexerConfig` | object | `kvcache.NewDefaultConfig()` | `kvcache.Indexer` config. |
 | `kvEventsConfig` | object | `kvevents.DefaultConfig()` | KV-events pool config. |
 | `kvEventsSourceRef` | string | _(none)_ | Name of a `kv-events-source` whose decoded batches this producer indexes. The producer then opens no subscribers of its own, and `kvEventsConfig` is rejected. |
-| `speculativeIndexing` | bool | `false` | Seed predicted entries on routing decisions, covering only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. |
-| `speculativeTTL` | duration | `2s` | TTL for speculative entries. |
-| `seedDecodeWhenDisaggregated` | bool | `false` | Also seed a disaggregated request's speculative entries on its decode endpoint. By default only the prefill endpoint is seeded: the decode endpoint holds no KV until the P/D transfer lands, so a same-prefix request inside the TTL would see a full hit there, `prefix-based-pd-decider` would skip prefill, and the decode endpoint would recompute the whole prompt. Decode-side affinity for those requests comes from confirmed KV events. |
+| `speculativeIndexing` | bool | `false` | Hint the selected endpoint(s) as holding the request's blocks on routing decisions, so a same-prefix request matches them before the engine's KV-events arrive. A hint scores as the `speculative` tier and covers only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. Hints are held in EPP memory next to the KV-block index, so they are not shared between EPP replicas. |
+| `speculativeTTL` | duration | `2s` | Lifetime of a hint. A request routed to the same endpoint with the same blocks renews it. |
+| `speculativeLifecycleRelease` | bool | `false` | Release a request's speculative hints immediately when the request is abandoned, returns an HTTP 4xx/5xx or non-zero gRPC error status, or terminates abnormally before the first token, while keeping `speculativeTTL` on successful natural completions and mid-decode aborts after the first token so engine KV-event flushes are not raced. Registers no response-body hook unless both `speculativeIndexing` and `speculativeLifecycleRelease` are `true`. |
+| `seedDecodeWhenDisaggregated` | bool | `false` | Also hint a disaggregated request's decode endpoint. By default only the prefill endpoint is hinted: the decode endpoint holds no KV until the P/D transfer lands, so a same-prefix request inside the TTL would see a full hit there, `prefix-based-pd-decider` would skip prefill, and the decode endpoint would recompute the whole prompt. Decode-side affinity for those requests comes from confirmed KV events. |
 
 Set `kvEventsConfig.engineType` to `sglang` for SGLang KV-events. It defaults
 to `vllm` when omitted. SGLang publishes the configured `topic` verbatim without
@@ -126,10 +127,72 @@ correlate.
 | Engine | `extra_keys` in KV-events | `cache_salt` |
 |--------|---------------------------|--------------|
 | vLLM | emitted | in block-0 `extra_keys`; salted prefixes isolated and precise-routed |
-| SGLang | not emitted | baked into engine block hashes but not surfaced; salted requests are precise-cache misses until SGLang emits `extra_keys` |
+| SGLang | `mm_routing_spans` with `"format": "dynamo"` | emitted as `cache_salt` and `request_cache_salt`. Salted text prefixes and media-scoped multimodal prefixes are isolated and precise-routed |
 
-Salt isolation is enforced by the engine regardless; the above affects only
-routing accuracy for salted requests.
+Salt isolation is enforced by the engine regardless. The table above covers
+routing accuracy.
+
+A prompt that ends on a block boundary is matched without its last block:
+vLLM caps a prefix hit at `prompt_len - 1` tokens because it computes the last
+prompt token's logits, so it never serves that block from cache. SGLang caps the
+match at `prompt_len - 1` raw tokens before taking the bigram view, so with
+bigram keys (EAGLE) the last key is also left out whenever `prompt_len - 1` is a
+whole number of blocks. The prediction matches the engine when the router and
+engine block sizes are equal; with a smaller router block size the engine's
+coarser block granularity still shows up as a gap, which retrieval spans handle
+(see [#2899](https://github.com/llm-d/llm-d-router/pull/2899)).
+
+### SGLang multimodal routing
+
+Configure `"format": "dynamo"` in SGLang `--kv-events-config` so `BlockStored`
+events carry `mm_routing_spans` and `request_cache_salt`. SGLang builds from
+`main` at or after `d41c86fbca` emit `request_cache_salt`. Earlier builds,
+including `v1.0.0`, omit `request_cache_salt`. On those builds, events carrying
+`sglang-mm-v1:<digest>` keep the opaque engine salt and multimodal lookups miss.
+
+SGLang uses two salt modes for multimodal requests. With the default radix cache
+and causal media (no disaggregation, no session, and no `input_embeds`), SGLang
+keeps the caller's plain `cache_salt`, so a plain salt matches without a scoped
+salt. Under disaggregation, sessions, `input_embeds`, or caches without media
+prefix support, SGLang namespaces the full request under `sglang-mm-v1:<digest>`.
+
+When an event carries `sglang-mm-v1:<digest>`, the adapter swaps to
+`request_cache_salt` only when the caller sends a media-scoped salt with prefix
+`llm-d-mm-v1:` and a 64-character lowercase hexadecimal SHA-256 digest:
+
+```text
+cache_salt = "llm-d-mm-v1:" + lowercase_hex(SHA-256(
+    "llm-d-mm-v1:" || u64le(len(salt)) || salt ||
+    u64le(len(labels)) || for each label: u64le(len(label)) || label))
+```
+
+`kvblock.ComposeSGLangMMCacheSalt` implements this layout. No llm-d component
+computes or rewrites this salt on incoming requests, so callers that expect
+prefix hits under `sglang-mm-v1:<digest>` must send it directly. Without it, the
+adapter keeps the opaque engine salt so leading text cannot alias text-only or
+different-media branches on lookup or eviction.
+
+SGLang replaces multimodal placeholder tokens with 62-bit pad sentinels in
+`BlockStored.token_ids`. The adapter replaces tokens inside labeled
+`mm_routing_spans` with `kvblock.CanonicalMMToken` and sets
+`CacheFormat.MaskMMTokens` on non-bigram events. Request hashing masks labeled
+`mm_placeholders` to the same canonical value for those pods without altering
+vLLM pods.
+
+Both `input_ids` and `mm_placeholders` must use SGLang's expanded engine token
+positions. `mm_placeholders` is an llm-d `/generate` routing field that SGLang
+ignores. SGLang keeps caller `input_ids` only for preprocessed media. For raw
+media, SGLang decodes `input_ids` to text and runs the model processor again,
+which changes token positions and causes cache misses from the first media block.
+
+Known SGLang limits:
+
+- **Speculative decoding (EAGLE/MTP):** Bigram events omit `mm_routing_spans`,
+  so the adapter leaves `MaskMMTokens` off and multimodal blocks do not match.
+- **Adjacent identical labels:** SGLang collapses two copies of one item with no
+  separating token into one span run, so lookups miss from that block.
+- **Content-based labels:** SGLang keeps the first label for a repeated pad
+  value, so callers must derive deterministic labels from media content.
 
 ### Cache tiers
 

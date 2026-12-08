@@ -104,6 +104,24 @@ router:
     # Envoy ext_proc message_timeout: how long Envoy waits for each EPP response.
     extProcMessageTimeout: "1000s"
 
+    # How long Envoy keeps an idle connection to a model server. Keep it below the
+    # model server's HTTP keep-alive: when the server closes first, a request sent on
+    # the connection as it closes fails with a 503. Empty uses Envoy's default (1h).
+    upstreamIdleTimeout: ""
+
+    # Envoy routes matched before the default route, rendered verbatim. Envoy
+    # sends a route's requests to EPP unless the route disables the ext_proc
+    # filter. For example, to answer a client's connection warm-up without EPP
+    # or a model server:
+    # extraRoutes:
+    #   - match: {path: /api/hello}
+    #     direct_response: {status: 200}
+    #     typed_per_filter_config:
+    #       envoy.filters.http.ext_proc:
+    #         "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+    #         disabled: true
+    extraRoutes: []
+
     # Priority Routing configuration for Envoy ext_proc cluster (only supported in mode: service).
     priorityRouting:
       enabled: false
@@ -116,9 +134,9 @@ router:
       healthyPanicThreshold: 10.0
 
     # Active gRPC health check configuration for the ext_proc cluster.
-    healthCheckInterval: "10s"
+    healthCheckInterval: "5s"
     healthCheckTimeout: "2s"
-    healthCheckUnhealthyThreshold: 3
+    healthCheckUnhealthyThreshold: 2
     healthCheckHealthyThreshold: 1
     # Probe interval while the ext_proc cluster has not carried traffic, which
     # includes every EPP pod start. Until a probe passes, requests reaching the
@@ -159,6 +177,8 @@ router:
               {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
               {{- $fallback := eq (include "llm-d-router.proxy.failOpenFallback.enabled" .) "true" -}}
               {{- $tracing := .Values.router.proxy.tracing | default dict -}}
+              {{- $grpc := eq (lower ((.Values.router.modelServers | default dict).protocol | default "http")) "grpc" -}}
+              {{- $upstreamIdleTimeout := .Values.router.proxy.upstreamIdleTimeout -}}
               {{- $accessLogFormat := dict
                 "start_time" "%START_TIME%"
                 "method" "%REQ(:METHOD)%"
@@ -285,6 +305,9 @@ router:
                                   - name: vllm-default
                                     domains: ["*"]
                                     routes:
+                                      {{- with .Values.router.proxy.extraRoutes }}
+                                      {{- toYaml . | nindent 24 }}
+                                      {{- end }}
                                       - match:
                                           prefix: "/"
                                           {{- if $fallback }}
@@ -315,13 +338,16 @@ router:
                                           idle_timeout: 86400s
                                           upgrade_configs:
                                             - upgrade_type: websocket
-                                        # Internal routing and screening headers (pkg/epp/util/request/headers.go).
+                                        # Internal routing, screening, and caller auth headers (pkg/epp/util/request/headers.go).
                                         # EPP removes client values on the scheduled route; this route skips EPP. The
-                                        # P/D sidecar connects to the worker addresses they carry. Removed here rather
-                                        # than before ext_proc because EPP screeners read x-llm-d-pin-host-port.
+                                        # P/D sidecar connects to the worker addresses they carry, and caller auth
+                                        # signatures must not reach model server pods or their logs. Removed here
+                                        # rather than before ext_proc because EPP reads x-llm-d-pin-host-port and
+                                        # x-llm-d-trusted-caller-auth.
                                         request_headers_to_remove:
                                           - x-llm-d-prefiller-host-port
                                           - x-prefiller-host-port
+                                          - x-llm-d-prefiller-data-parallel-rank
                                           - x-llm-d-encoder-hosts-ports
                                           - x-encoder-hosts-ports
                                           - x-data-parallel-host-port
@@ -330,6 +356,7 @@ router:
                                           - x-llm-d-kv-cache-source-host-port
                                           - x-kv-cache-source-host-port
                                           - x-llm-d-pin-host-port
+                                          - x-llm-d-trusted-caller-auth
                                         typed_per_filter_config:
                                           envoy.filters.http.ext_proc:
                                             "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -399,13 +426,24 @@ router:
                         - max_connections: 40000
                           max_pending_requests: 40000
                           max_requests: 40000
-                    {{- if eq (lower ((.Values.router.modelServers | default dict).protocol | default "http")) "grpc" }}
+                    {{- if or $grpc $upstreamIdleTimeout }}
                     typed_extension_protocol_options:
                       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
                         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+                        {{- with $upstreamIdleTimeout }}
+                        common_http_protocol_options:
+                          idle_timeout: {{ . }}
+                        {{- end }}
                         explicit_http_config:
-                          http2_protocol_options: {}
+                          {{ if $grpc }}http2_protocol_options{{ else }}http_protocol_options{{ end }}: {}
                     {{- end }}
+                    # Detects a model server or P/D sidecar that died without closing its connection;
+                    # otherwise its streams hang until the route timeout.
+                    upstream_connection_options:
+                      tcp_keepalive:
+                        keepalive_time: 30
+                        keepalive_interval: 5
+                        keepalive_probes: 3
                     original_dst_lb_config:
                       use_http_header: true
                       http_header_name: x-gateway-destination-endpoint
@@ -421,13 +459,24 @@ router:
                         - max_connections: 40000
                           max_pending_requests: 40000
                           max_requests: 40000
-                    {{- if eq (lower ((.Values.router.modelServers | default dict).protocol | default "http")) "grpc" }}
+                    {{- if or $grpc $upstreamIdleTimeout }}
                     typed_extension_protocol_options:
                       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
                         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+                        {{- with $upstreamIdleTimeout }}
+                        common_http_protocol_options:
+                          idle_timeout: {{ . }}
+                        {{- end }}
                         explicit_http_config:
-                          http2_protocol_options: {}
+                          {{ if $grpc }}http2_protocol_options{{ else }}http_protocol_options{{ end }}: {}
                     {{- end }}
+                    # Detects a model server or P/D sidecar that died without closing its connection;
+                    # otherwise its streams hang until the route timeout.
+                    upstream_connection_options:
+                      tcp_keepalive:
+                        keepalive_time: 30
+                        keepalive_interval: 5
+                        keepalive_probes: 3
                     outlier_detection:
                       split_external_local_origin_errors: true
                       consecutive_local_origin_failure: 5
@@ -491,6 +540,10 @@ router:
                     {{- else if include "llm-d-router.proxy.discoveryServiceName" . }}
                     # Fail fast on EPP pod IPs that are gone but not yet removed by DNS refresh or health checks.
                     connect_timeout: 1s
+                    # Drop an EPP pod at the first DNS refresh after it leaves the headless Service, instead of
+                    # waiting for health checks to fail a host that last passed one.
+                    dns_refresh_rate: 1s
+                    ignore_health_on_host_removal: true
                     lb_policy: {{ .Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
                     {{- else }}
                     connect_timeout: 86400s

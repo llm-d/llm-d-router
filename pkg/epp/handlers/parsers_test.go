@@ -26,6 +26,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 )
 
@@ -265,5 +266,38 @@ func TestParserRegistryDuplicateTypes(t *testing.T) {
 	_, err := registry.Resolve("/v1/completions")
 	if err == nil {
 		t.Error("expected error resolving path for skipped parser type, but succeeded")
+	}
+}
+
+func TestParserRegistrySGLangHTTPPaths(t *testing.T) {
+	registry := NewParserRegistry([]fwkrh.Parser{
+		openai.NewOpenAIParser(),
+		anthropic.NewAnthropicParser(),
+		sglanghttp.NewSGLangHTTPParser(),
+		passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "generate", path: "/generate", want: sglanghttp.SGLangHTTPParserType},
+		{name: "generate_trailing_slash", path: "/generate/", want: sglanghttp.SGLangHTTPParserType},
+		{name: "prefixed_generate", path: "/proxy/generate", want: sglanghttp.SGLangHTTPParserType},
+		{name: "vertex_generate_falls_through", path: "/vertex_generate", want: passthrough.PassthroughParserType},
+		{name: "health_generate_falls_through", path: "/health_generate", want: passthrough.PassthroughParserType},
+		{name: "regenerate_falls_through", path: "/regenerate", want: passthrough.PassthroughParserType},
+		{name: "openai_audio_generate_wins", path: "/v1/audio/generate", want: openai.OpenAIParserType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parser, err := registry.Resolve(tc.path)
+			if err != nil {
+				t.Fatalf("Resolve(%q) error = %v", tc.path, err)
+			}
+			if got := parser.TypedName().Type; got != tc.want {
+				t.Errorf("Resolve(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
 	}
 }

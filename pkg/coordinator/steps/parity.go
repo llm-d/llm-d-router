@@ -126,7 +126,7 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 // untouched; with only a check the writer is a passthrough that reads usage on
 // the side.
 func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) (http.ResponseWriter, func() error) {
-	if reqCtx.PrefillCachedTokens == nil && check == nil {
+	if reqCtx.PrefillCachedTokens == nil && reqCtx.PrefillCreatedCacheTokens == nil && check == nil {
 		return reqCtx.ResponseWriter, func() error { return nil }
 	}
 	return usage.NewResponseWriter(reqCtx.ResponseWriter, usageOptions(reqCtx, check, injected), reqCtx.Stream)
@@ -139,6 +139,7 @@ func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, i
 func usageOptions(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) usage.Options {
 	opts := usage.Options{
 		CachedTokens:       reqCtx.PrefillCachedTokens,
+		CreatedCacheTokens: reqCtx.PrefillCreatedCacheTokens,
 		DropUsageOnlyFrame: injected,
 	}
 	if check != nil {
@@ -147,9 +148,12 @@ func usageOptions(reqCtx *pipeline.RequestContext, check *parityCheck, injected 
 	return opts
 }
 
-// applyForcedUsage applies to a forced reply's usage block the options
-// parityResponseWriter gives a pass-through reply. A forced reply is encoded
-// from its fold, so its block is rewritten in place before encoding.
+// applyForcedUsage does for a forced reply's usage block what
+// parityResponseWriter does for a pass-through reply's, in the same order: the
+// parity check reads the block as the pod reported it, then the cached-token
+// and cache-write counts are overwritten with prefill's. A forced reply is
+// encoded from its fold, so its block is read and rewritten in place before
+// encoding.
 func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block map[string]any) {
 	usageOptions(reqCtx, check, false).Apply(block)
 }
@@ -174,8 +178,8 @@ func (p *parityCheck) onUsage(block map[string]any) {
 
 // recordPromptTokenMismatch compares got against expected and records the
 // prompt_token_mismatch_total metric and log entry when they differ. On HTTP
-// paths expected is the render step's token count; on gRPC P/D paths expected
-// is the prefill worker's reported prompt token count.
+// paths expected is the render step's token count. On gRPC legs it is the
+// number of token IDs in the client request, or the prefill worker's count.
 func recordPromptTokenMismatch(
 	logger logr.Logger,
 	mode, step, requestID, model string,
@@ -190,15 +194,15 @@ func recordPromptTokenMismatch(
 	keysAndValues := []any{
 		"request_id", requestID,
 		"step", step,
-		"rendered_tokens", expected,
+		"expected_tokens", expected,
 		"worker_prompt_tokens", got,
 		"api_type", apiType,
 		"ids_forwarded", idsForwarded,
 	}
 	if mode == promptTokenParityError {
 		coordmetrics.IncStepErrorTotal(step, coordmetrics.ErrorCodePromptTokenMismatch)
-		logger.Error(nil, "prompt token mismatch between render and worker", keysAndValues...)
+		logger.Error(nil, "prompt token mismatch", keysAndValues...)
 		return
 	}
-	logger.Info("prompt token mismatch between render and worker", keysAndValues...)
+	logger.Info("prompt token mismatch", keysAndValues...)
 }

@@ -62,6 +62,32 @@ in the request body as `kv_transfer_params.remote_kv_source`, the form vLLM read
 its header is the signal that the body carries it, so the sidecar reads the body
 only then.
 
+When the Prefill Worker serves several data-parallel ranks behind its port (see [Data-parallel ranks behind one port](data-parallel-ranks.md)), EPP also sends
+`x-llm-d-prefiller-data-parallel-rank` with the data-parallel rank it picked on
+the Prefill Worker. The sidecar sends that rank to the Prefill Worker as
+`x-data-parallel-rank`. When only the Decode Worker is a rank endpoint, EPP
+sends `x-llm-d-prefiller-data-parallel-rank: none`, and the sidecar removes
+`x-data-parallel-rank` from the prefill request so the decode rank does not
+reach the Prefill Worker. When neither worker is a rank endpoint, EPP omits the
+header and the sidecar leaves any client or gateway `x-data-parallel-rank`
+header unchanged on both legs. With `--moriio-dp-size` above 1, the sidecar
+picks both ranks itself and ignores the header. With the Mooncake connector,
+when the header is absent or `none`, the sidecar picks a prefill rank from the
+prefill pod's bootstrap map so `x-data-parallel-rank` matches the
+`remote_engine_id` sent to decode. With `--kv-connector=sglang`,
+the sidecar sets `disagg_prefill_dp_rank` on both legs and `routed_dp_rank` on
+prefill from `x-llm-d-prefiller-data-parallel-rank`, and sets `routed_dp_rank` on
+decode from `x-data-parallel-rank` in the JSON body or gRPC `GenerateRequest`.
+When `x-llm-d-prefiller-data-parallel-rank` is absent or `none`, the sidecar
+omits `disagg_prefill_dp_rank` and prefill `routed_dp_rank`. Without
+`disagg_prefill_dp_rank` (and without
+`SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1`), SGLang's prefill
+defaults to rank `bootstrap_room % dp_size`, and its decode reads
+`disagg_prefill_dp_rank` to find the prefill rank.
+
+The sidecar sends no `x-data-parallel-rank` to Encode Workers. The header on
+the client request is the rank of the Decode Worker.
+
 The sidecar strips every spelling before forwarding, and EPP drops any value a
 client supplies, so these headers are internal to the EPP-to-sidecar hop and are
 never read from or passed to a model server.
@@ -929,7 +955,7 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 | `ec-mooncake` | `--ec-mooncake-pod-ip` | `POD_IP` | — | Address of the local decoder as encoder pods reach it, named to the encoders as the EC consumer when a request has no prefiller. |
 | `sglang` | — | `SGLANG_BOOTSTRAP_PORT` | `8998` | Port used for the SGLang bootstrap endpoint on prefill pods. |
 | `nixlv2` | `--enable-p2p-pull` | — | `false` | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag. |
-| `nixlv2` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
+| `nixlv2`, `mooncake`, `sglang` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. `mooncake` and `sglang` send decode alongside prefill and do not retry prefill: a prefill that times out before the client response starts also cancels decode, which would otherwise wait for KV until the engine's own KV-wait timeout, and the client gets the same `504`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
 
 ---
 

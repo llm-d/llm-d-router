@@ -92,6 +92,22 @@ func TestCoreLegacyMetricFamiliesAreNotRegistered(t *testing.T) {
 	}
 }
 
+func TestRequestBodyBudgetMetrics(t *testing.T) {
+	var current int64 = 4096
+	SetRequestBodyBufferedBytesProvider(func() int64 { return current })
+	t.Cleanup(func() { SetRequestBodyBufferedBytesProvider(nil) })
+
+	require.Equal(t, float64(4096), promtestutil.ToFloat64(llmdRequestBodyBufferedBytes))
+	current = 0
+	require.Equal(t, float64(0), promtestutil.ToFloat64(llmdRequestBodyBufferedBytes))
+	SetRequestBodyBufferedBytesProvider(nil)
+	require.Equal(t, float64(0), promtestutil.ToFloat64(llmdRequestBodyBufferedBytes))
+
+	before := promtestutil.ToFloat64(llmdRequestBodyBudgetRejections)
+	RecordRequestBodyBudgetRejection()
+	require.Equal(t, before+1, promtestutil.ToFloat64(llmdRequestBodyBudgetRejections))
+}
+
 func TestRecordRequestCounterandSizes(t *testing.T) {
 	Reset()
 	type requests struct {

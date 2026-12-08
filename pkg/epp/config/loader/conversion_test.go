@@ -62,6 +62,9 @@ flowControl:
   defaultRequestTTL: 30s
 requestHandler:
   propagatePriority: true
+  trustedCallerAuth:
+    secretEnv: SHARED_SECRET
+    maxClockSkew: 30s
 `
 
 const equivalentV1Text = `
@@ -92,6 +95,9 @@ flowControl:
   defaultRequestTTL: 30s
 requestHandler:
   propagatePriority: true
+  trustedCallerAuth:
+    secretEnv: SHARED_SECRET
+    maxClockSkew: 30s
 `
 
 // TestV1alpha1LoadsAsV1 pins the migration contract: a v1alpha1 configuration and
@@ -237,12 +243,17 @@ func fullyPopulatedV1alpha1() *configapiv1alpha1.EndpointPickerConfig {
 			EnableEviction:               true,
 		},
 		RequestHandler: &configapiv1alpha1.RequestHandlerConfig{
-			Parsers:            []configapiv1alpha1.ParserConfig{{PluginRef: "parser"}},
-			PropagatePriority:  true,
-			ComposeFairnessIDs: true,
-			RequestStreamUsage: true,
-
-			ForwardInputControlHeaders: true,
+			Parsers:                      []configapiv1alpha1.ParserConfig{{PluginRef: "parser"}},
+			PropagatePriority:            true,
+			ComposeFairnessIDs:           true,
+			RequestStreamUsage:           true,
+			ForwardInputControlHeaders:   true,
+			BodyFieldsSanitizationPolicy: configapiv1alpha1.BodyFieldsSanitizationPolicyReject,
+			TrustedCallerAuth: &configapiv1alpha1.TrustedCallerAuthConfig{
+				SecretEnv:    "CALLER_AUTH_SECRET",
+				SecretFile:   "/etc/secrets/caller-auth",
+				MaxClockSkew: &metav1.Duration{Duration: 45 * time.Second},
+			},
 		},
 	}
 }
