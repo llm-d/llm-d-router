@@ -126,7 +126,7 @@ endpoints:
 
 When the peers are cluster EPPs (a multi-cluster hub), set `requestHandler.forwardInputControlHeaders: true` so the hub passes the client's objective, fairness ID and other input-control headers to them unchanged; otherwise every request reaches the cluster as priority 0 with no tenant. Leave it off when the peers are model servers.
 
-A peer may serve its pool metrics on a different host or port than its routable address. Set a `metricsAddress` label (and an optional `metricsPort` label, defaulting to the endpoint port) on the entry, and the metrics source scrapes there instead of the endpoint address.
+A peer may serve its pool metrics on a different host or port than its routable address. Set a `metricsAddress` label (and an optional `metricsPort` label, defaulting to the endpoint port) on the entry, and the metrics source scrapes there instead of the endpoint address. A `metricsPaths` label lists one path per EPP pool (P/D), all scraped on the metrics address and port, so one host must serve every pool's EPP.
 
 A `pins` label (comma-separated tenants, matched against `x-llm-d-inference-fairness-id`) sends those tenants to that cluster; see the [rendezvous filter](../../../scheduling/filter/rendezvous/README.md).
 

@@ -23,6 +23,8 @@ approve changes across the repository.
 - @vMaroon
 - @liu-cong
 - @roytman
+- @kaushikmitr
+
 
 Per-component ownership is defined in
 [CODEOWNERS](CODEOWNERS) and enforced by GitHub branch

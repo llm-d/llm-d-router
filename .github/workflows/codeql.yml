@@ -73,7 +73,39 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      # Use the same module cache path as CI - Test / test so
+      # actions/cache/restore extracts gomod-* into the directory Go reads.
+      - name: Resolve Go cache paths
+        id: go-cache
+        if: matrix.language == 'go'
+        run: |
+          mkdir -p "$HOME/.cache/llm-d-gomodcache" "$HOME/.cache/llm-d-gobuildcache"
+          echo "mod=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_OUTPUT"
+          echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
+          echo "goversion=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+          echo "GOMODCACHE=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_ENV"
+          echo "GOCACHE=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_ENV"
+
+      - name: Restore Go modules
+        if: matrix.language == 'go'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.go-cache.outputs.mod }}
+          key: gomod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+
+      - name: Restore Go build cache
+        id: go-build-cache
+        if: matrix.language == 'go'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: gobuild-codeql-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ hashFiles('**/*.go', '!**/*_test.go', 'go.mod', 'go.sum') }}
+          restore-keys: |
+            gobuild-codeql-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
@@ -114,3 +146,10 @@ jobs:
           sarif-file: ${{ steps.analyze.outputs.sarif-output }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Save Go build cache (main branch only)
+        if: matrix.language == 'go' && github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}

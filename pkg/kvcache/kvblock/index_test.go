@@ -1039,7 +1039,7 @@ func testEvictEmptyInput(t *testing.T, ctx context.Context, index Index) {
 func testAddWithNilEngineKeys(t *testing.T, ctx context.Context, index Index) {
 	t.Helper()
 	requestKey := BlockHash(55555555)
-	pod := PodEntry{PodIdentifier: "10.0.0.3:8080", Speculative: true}
+	pod := PodEntry{PodIdentifier: "10.0.0.3:8080", DeviceTier: "cpu"}
 
 	// Add with nil engineKeys should not panic or error
 	err := index.Add(ctx, nil, []BlockHash{requestKey}, []PodEntry{pod})

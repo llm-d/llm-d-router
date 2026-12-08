@@ -221,6 +221,104 @@ func TestDetector_Configuration(t *testing.T) {
 	})
 }
 
+// A headroom that float64 stores inexactly must not lower the burst limit Capacity * (1 + Headroom)
+// below its integer value: each endpoint carries one unit less than that limit and must be kept.
+func TestDetector_FilterInexactHeadroom(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name   string
+		config config
+		load   attrconcurrency.InFlightLoad
+	}{
+		{
+			name:   "requests_100_headroom_0_15",
+			config: config{mode: modeRequests, maxConcurrency: 100, headroom: 0.15},
+			load:   attrconcurrency.InFlightLoad{Requests: 114},
+		},
+		{
+			name:   "requests_100_headroom_0_13",
+			config: config{mode: modeRequests, maxConcurrency: 100, headroom: 0.13},
+			load:   attrconcurrency.InFlightLoad{Requests: 112},
+		},
+		{
+			name:   "tokens_1000000_headroom_0_36",
+			config: config{mode: modeTokens, maxTokenConcurrency: 1000000, headroom: 0.36},
+			load:   attrconcurrency.InFlightLoad{Tokens: 1359999},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newLocalRegistry()
+			detector := newDetector("test-detector", tc.config, logr.Discard())
+			endpointName := "inexact-headroom-endpoint"
+			reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) {
+				*load = tc.load
+			})
+
+			kept := detector.Filter(t.Context(), nil, []fwksched.Endpoint{
+				newStubSchedulingEndpoint(reg, endpointName),
+				newStubSchedulingEndpoint(reg, cleanEndpoint),
+			})
+			require.Len(t, kept, 2, "endpoint below the burst limit should be kept")
+		})
+	}
+}
+
+// An endpoint at the burst limit is filtered, including a limit whose product has a fraction
+// (8192 * 1.15 = 9420.8), which rounds down.
+func TestDetector_FilterAtHeadroomLimit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name   string
+		config config
+		load   attrconcurrency.InFlightLoad
+	}{
+		{
+			name:   "requests_100_headroom_0_15",
+			config: config{mode: modeRequests, maxConcurrency: 100, headroom: 0.15},
+			load:   attrconcurrency.InFlightLoad{Requests: 115},
+		},
+		{
+			name:   "requests_8192_headroom_0_15",
+			config: config{mode: modeRequests, maxConcurrency: 8192, headroom: 0.15},
+			load:   attrconcurrency.InFlightLoad{Requests: 9420},
+		},
+		{
+			name:   "tokens_1999999_headroom_0_001",
+			config: config{mode: modeTokens, maxTokenConcurrency: 1999999, headroom: 0.001},
+			load:   attrconcurrency.InFlightLoad{Tokens: 2001998},
+		},
+		{
+			name:   "requests_500000001_headroom_0_5",
+			config: config{mode: modeRequests, maxConcurrency: 500000001, headroom: 0.5},
+			load:   attrconcurrency.InFlightLoad{Requests: 750000001},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newLocalRegistry()
+			detector := newDetector("test-detector", tc.config, logr.Discard())
+			endpointName := "at-limit-endpoint"
+			reg.update(fullEndpointName(endpointName), func(load *attrconcurrency.InFlightLoad) {
+				*load = tc.load
+			})
+
+			kept := detector.Filter(t.Context(), nil, []fwksched.Endpoint{
+				newStubSchedulingEndpoint(reg, endpointName),
+				newStubSchedulingEndpoint(reg, cleanEndpoint),
+			})
+			require.Len(t, kept, 1, "endpoint at the burst limit should be filtered")
+			require.Equal(t, cleanEndpoint, kept[0].GetMetadata().ID.Name)
+		})
+	}
+}
+
 // TestDetector_TypedName verifies that the runtime type identification of the plugin is populated
 func TestDetector_TypedName(t *testing.T) {
 	t.Parallel()

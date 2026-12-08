@@ -71,6 +71,7 @@ test_cases_llm_d_router_gateway["vllm-grpc-gke"]="--set provider.name=gke --set 
 test_cases_llm_d_router_gateway["vllm-grpc-override-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=GRPC --set router.modelServers.grpcServiceName=vllm.grpc.engine.VllmEngine --set router.epp.parsers[0]=vllmgrpc-parser --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-empty-service-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.grpcServiceName= --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["sglang-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["sglang-http"]="--set router.modelServers.type=sglang --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["pdb"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
 test_cases_llm_d_router_gateway["multiple-replicas"]="--set router.replicas=3 --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["latency-predictor"]="--set router.latencyPredictor.enabled=true --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -174,6 +175,16 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
       echo "Validation failed: default SGLang gRPC HealthCheckPolicy did not omit grpcServiceName for test: ${key}"
       exit 1
     fi
+  fi
+
+  if [ "${key}" == "sglang-http" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    for parser in openai-parser anthropic-parser sglanghttp-parser systemone-parser passthrough-parser; do
+      if ! grep -q "pluginRef: ${parser}" "${epp_yaml}"; then
+        echo "Validation failed: ${parser} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
   fi
 
   if [ "${key}" == "pdb" ]; then
@@ -363,6 +374,7 @@ test_cases_llm_d_router_standalone["agentgateway-service"]="--set router.proxy.p
 test_cases_llm_d_router_standalone["triton"]="--set router.modelServers.type=triton --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["vllm-grpc"]="--set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.targetPorts[0].number=50051 --set router.epp.metricsDataSource.port=8000 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["sglang-grpc"]="--set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["sglang-http"]="--set router.modelServers.type=sglang --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
@@ -435,6 +447,15 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       echo "Validation failed: sglanggrpc-parser and passthrough-parser not found in rendered output for test: ${key}"
       exit 1
     fi
+  fi
+  if [ "${key}" == "sglang-http" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    for parser in openai-parser anthropic-parser sglanghttp-parser systemone-parser passthrough-parser; do
+      if ! grep -q "pluginRef: ${parser}" "${epp_yaml}"; then
+        echo "Validation failed: ${parser} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
   fi
   if [ "${key}" == "pdb" ]; then
     epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
@@ -990,6 +1011,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   for engine_case in \
     "vLLM:GRPC:absent:vllminference-parser,vllmgrpc-parser,passthrough-parser" \
     "SGLang:GRPC:sglang:sglanggrpc-parser,passthrough-parser" \
+    "SGLang:HTTP:sglang:openai-parser,anthropic-parser,sglanghttp-parser,systemone-parser,passthrough-parser" \
     "Triton:HTTP:triton:passthrough-parser"; do
     IFS=: read -r engine_set protocol_set engine_want parsers_want <<< "${engine_case}"
     engine_render_output="${TEMP_DIR}/${chart}-model-server-type-${engine_set}-${protocol_set}-render.yaml"
@@ -1591,6 +1613,27 @@ for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_outpu
   got=$(${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"' "${file}" | ${YQ} '.static_resources.clusters[] | select(.name == "ext_proc") | .typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".explicit_http_config.http2_protocol_options.connection_keepalive | (.interval // "null") + ":" + (.timeout // "null")')
   if [ "${got}" != "15s:3s" ]; then
     echo "Envoy ext_proc connection_keepalive for ${name}: got ${got}, want 15s:3s"
+    exit 1
+  fi
+done
+
+echo "Verifying Envoy upstreamIdleTimeout and extraRoutes..."
+for protocol in http grpc; do
+  envoy_opts_output="${TEMP_DIR}/llm-d-router-standalone-envoy-opts-${protocol}.yaml"
+  ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.modelServers.protocol=${protocol} --set router.proxy.upstreamIdleTimeout=100s --set-json 'router.proxy.extraRoutes=[{"match":{"path":"/api/hello"},"direct_response":{"status":200}}]' > "${envoy_opts_output}" || exit 1
+  envoy_opts=$(${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"' "${envoy_opts_output}")
+  for cluster in original_destination_cluster inference_pool_fallback; do
+    got=$(echo "${envoy_opts}" | CLUSTER="${cluster}" ${YQ} '.static_resources.clusters[] | select(.name == strenv(CLUSTER)) | .typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" | .common_http_protocol_options.idle_timeout + " " + (.explicit_http_config | keys | .[0])')
+    want="100s http_protocol_options"
+    if [ "${protocol}" = grpc ]; then want="100s http2_protocol_options"; fi
+    if [ "${got}" != "${want}" ]; then
+      echo "Envoy ${cluster} (${protocol}): got '${got}', want '${want}'"
+      exit 1
+    fi
+  done
+  got=$(echo "${envoy_opts}" | ${YQ} '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[0].match.path')
+  if [ "${got}" != "/api/hello" ]; then
+    echo "Envoy extraRoutes: first route is '${got}', want /api/hello"
     exit 1
   fi
 done

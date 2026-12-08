@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -330,8 +331,8 @@ func (d *detector) Filter(
 			continue
 		}
 		reqCap, tokCap := d.capacityFor(e.GetMetadata())
-		reqLimit := int64(float64(reqCap) * (1.0 + d.config.headroom))
-		tokLimit := int64(float64(tokCap) * (1.0 + d.config.headroom))
+		reqLimit := burstLimit(reqCap, d.config.headroom)
+		tokLimit := burstLimit(tokCap, d.config.headroom)
 		load := d.getLoad(e)
 		var incomingTokens int64
 		if countIncoming {
@@ -356,6 +357,18 @@ func (d *detector) Filter(
 // their limit, which hides from a caller that no endpoint has room.
 func (d *detector) FailsOpen() bool {
 	return !d.config.failClosed
+}
+
+// burstLimit returns capacity * (1 + headroom) rounded down. float64 stores a headroom such as 0.15
+// slightly low, so 100 * 1.15 evaluates to 114.99999999999999. The float64 error of the product is
+// below 1e-15 of its value, so a product within 1e-14 of its value from an integer is taken as that
+// integer, and any larger fraction is rounded down.
+func burstLimit(capacity int64, headroom float64) int64 {
+	limit := float64(capacity) * (1.0 + headroom)
+	if rounded := math.Round(limit); math.Abs(limit-rounded) <= 1e-14*limit {
+		return int64(rounded)
+	}
+	return int64(limit)
 }
 
 // admits reports whether an endpoint can take the request within its safety limit for the active mode.

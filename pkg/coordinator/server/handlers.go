@@ -17,10 +17,10 @@ limitations under the License.
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"time"
@@ -114,23 +114,39 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
+	clientRequestID := requestID
+	requestIDReplaced := !validRequestID.MatchString(requestID)
+	if requestIDReplaced {
+		requestID = uuid.New().String()
+	}
+
+	reqLog := serverLog.WithValues(reqcommon.RequestIDHeaderKey, requestID)
+	// msg can echo client-supplied field names and values, so only the status
+	// is logged.
+	reject := func(status int, msg string) {
+		reqLog.V(logutil.DEFAULT).Info("request rejected", "status", status, "route", route)
+		rejectInference(reqLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
+	}
+
 	var err error
-	body, err = io.ReadAll(io.LimitReader(r.Body, s.maxRequestBodySize*config.BytesPerMB+1))
+	maxBytes := s.maxRequestBodySize * config.BytesPerMB
+	body, err = readRequestBody(r.Body, r.ContentLength, maxBytes)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
+		reject(http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
 		return
 	}
-	if int64(len(body)) > s.maxRequestBodySize*config.BytesPerMB {
+	if int64(len(body)) > maxBytes {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusRequestEntityTooLarge, "request body too large")
+		reject(http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
 
 	parsed, err := decodeRequestBody(body)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, "invalid JSON body")
+		reject(http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	if m, ok := parsed["model"].(string); ok && m != "" {
@@ -147,9 +163,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
 					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
 					// Field names only: the values are client-controlled.
-					serverLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
-					rejectInference(serverLog, cw, apiType, http.StatusBadRequest,
-						fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
+					reqLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
+					reject(http.StatusBadRequest, fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
 					return
 				}
 				droppedFields = reqcommon.StripExternalTextFields(parsed)
@@ -166,10 +181,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(droppedFields) > 0 {
 		// OriginalBody must not keep the dropped fields either.
-		sanitizedBody, err := json.Marshal(parsed)
+		sanitizedBody, err := reqcommon.MarshalRequestBody(parsed)
 		if err != nil {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
-			rejectInference(serverLog, cw, apiType, http.StatusInternalServerError, "failed to sanitize request body")
+			reject(http.StatusInternalServerError, "failed to sanitize request body")
 			return
 		}
 		body = sanitizedBody
@@ -180,7 +195,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	stream, err = reqcommon.StreamRequested(parsed)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		rejectInference(serverLog, cw, apiType, http.StatusBadRequest, err.Error())
+		reject(http.StatusBadRequest, err.Error())
 		return
 	}
 	if model != inflightModel {
@@ -199,16 +214,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		// a fixed list, so echoing it reflects no client-controlled content.
 		if err := reqcommon.RejectStatefulResponsesFields(parsed); err != nil {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-			rejectInference(serverLog, cw, apiType, http.StatusBadRequest, err.Error())
+			reject(http.StatusBadRequest, err.Error())
 			return
 		}
-	}
-
-	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
-	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
-	if requestIDReplaced {
-		requestID = uuid.New().String()
 	}
 
 	headers := r.Header.Clone()
@@ -233,7 +241,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		converted, convErr := prepareVLLMGenerateFromHTTP(parsed, requestID)
 		if convErr != nil {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-			rejectInference(serverLog, cw, apiType, http.StatusBadRequest, convErr.Error())
+			reject(http.StatusBadRequest, convErr.Error())
 			return
 		}
 		if converted.droppedTransferParams {
@@ -322,6 +330,50 @@ var inspectedRequestFields = map[string]struct{}{
 	"features":                    {},
 }
 
+// readBodyInitialCap bounds the first buffer allocated from a client-declared
+// Content-Length. A stalled upload then cannot reserve up to maxRequestBodySize
+// before sending bytes. The extra byte lets an exact 1 MB body hit EOF without
+// growing.
+const readBodyInitialCap = config.BytesPerMB + 1
+
+// readRequestBody reads at most maxBytes+1 bytes from r. When contentLength is
+// positive and at most maxBytes, it pre-sizes the buffer up to
+// readBodyInitialCap and grows toward contentLength+1 as bytes arrive. When a
+// read fails, it returns the bytes read before the error.
+func readRequestBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
+	limit := maxBytes + 1
+	if contentLength <= 0 || contentLength > maxBytes || maxBytes >= int64(math.MaxInt) {
+		return io.ReadAll(io.LimitReader(r, limit))
+	}
+
+	lr := io.LimitedReader{R: r, N: limit}
+	target := contentLength + 1
+	buf := make([]byte, 0, min(target, readBodyInitialCap))
+	for {
+		if len(buf) == cap(buf) {
+			growBy := min(int64(cap(buf)), limit-int64(cap(buf)))
+			nextCap := int64(cap(buf)) + growBy
+			if int64(len(buf)) < target {
+				nextCap = min(nextCap, target)
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+		if int64(len(buf)) == limit {
+			return buf, nil
+		}
+	}
+}
+
 // decodeRequestBody parses a JSON object body, applying inspectedRequestFields.
 func decodeRequestBody(raw []byte) (map[string]any, error) {
 	return reqcommon.DecodeRequestBody(raw, inspectedRequestFields)
@@ -329,13 +381,17 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
-// status and message (the request was the root cause); any other upstream
-// status, and every other error, is a 502 gateway fault.
+// status and message (the request was the root cause). An upstream service
+// that no connection reached is 503. Any other upstream status, and every
+// other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, fmt.Sprintf("bad request (request_id: %s)", requestID)
 	}
 	var upstream *pipeline.UpstreamError
+	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
+		return http.StatusServiceUnavailable, fmt.Sprintf("%s service unavailable (request_id: %s)", upstream.Step, requestID)
+	}
 	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
 		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
 	}

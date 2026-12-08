@@ -14,25 +14,45 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package grpcframe
+package request
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 )
 
 // SetSegmentedBody installs the concatenation of segments as the body of req
-// and returns its length. It does not join the segments, so a large segment
-// can be shared between requests. It sets ContentLength, and GetBody so the
-// HTTP/2 transport can replay the body after a GOAWAY. http.NewRequest does
-// that only for a bytes.Reader body. Empty segments add nothing.
+// and returns its total length. Multiple non-empty segments are streamed in
+// order without joining them, so large slices can be shared across requests.
+// When only one segment is non-empty, it wraps that slice in bytes.NewReader so
+// HTTP/1.1 keeps headers and body in one write instead of flushing headers
+// early. It sets ContentLength and GetBody so the HTTP/2 transport can replay
+// the body after a GOAWAY. http.NewRequest sets GetBody only for standard
+// readers such as bytes.Reader. Empty segments add nothing.
 func SetSegmentedBody(req *http.Request, segments [][]byte) int64 {
-	total := SegmentsLen(segments)
+	var total int64
+	var nonEmpty int
+	var single []byte
+	for _, s := range segments {
+		if len(s) == 0 {
+			continue
+		}
+		total += int64(len(s))
+		nonEmpty++
+		single = s
+	}
 	if total == 0 {
 		req.Body = http.NoBody
 		req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
 		req.ContentLength = 0
 		return 0
+	}
+	if nonEmpty == 1 {
+		req.Body = io.NopCloser(bytes.NewReader(single))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(single)), nil }
+		req.ContentLength = total
+		return total
 	}
 	req.Body = NewSegmentsReader(segments)
 	req.GetBody = func() (io.ReadCloser, error) { return NewSegmentsReader(segments), nil }
@@ -47,6 +67,28 @@ func SegmentsLen(segments [][]byte) int64 {
 		total += int64(len(s))
 	}
 	return total
+}
+
+// JoinSegments returns segments concatenated into one byte slice. It returns
+// nil when every segment is empty, and returns the single non-empty segment
+// without copying.
+func JoinSegments(segments [][]byte) []byte {
+	var nonEmpty int
+	var single []byte
+	for _, s := range segments {
+		if len(s) == 0 {
+			continue
+		}
+		nonEmpty++
+		single = s
+	}
+	if nonEmpty == 0 {
+		return nil
+	}
+	if nonEmpty == 1 {
+		return single
+	}
+	return bytes.Join(segments, nil)
 }
 
 // NewSegmentsReader returns a reader over the concatenation of segments. It

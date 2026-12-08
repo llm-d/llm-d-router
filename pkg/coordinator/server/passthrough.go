@@ -113,9 +113,10 @@ var forwardedHeaderKeys = []struct {
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
 // The rewrite routes the outbound scheme/host to the gateway, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
-// request id. Transport errors return 502; a failure after the upstream
-// response has started can only surface through ErrorLog, so it is wired to
-// the request-scoped logger.
+// request id. Transport errors return 502, as does an empty 5xx on a route
+// with an error envelope (see gateway.ErrEmptyServerError); a failure after
+// the upstream response has started can only surface through ErrorLog, so it
+// is wired to the request-scoped logger.
 func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string, markUnsanitizedBody bool) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -154,9 +155,13 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			}
 		},
 		// A plugin on the decode profile can stamp coordinator-owned headers on
-		// the response.
+		// the response. An empty 5xx is rewritten only on a route with an error
+		// envelope; elsewhere a bare 502 would carry no more than the reply.
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
+			if isOpenAIPassthroughPath(resp.Request.URL.Path) {
+				return gateway.CheckServerErrorBody(resp)
+			}
 			return nil
 		},
 		FlushInterval: -1,
@@ -186,7 +191,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			// a client cancellation.
 			if ctxErr := req.Context().Err(); ctxErr != nil {
 				logger.V(logutil.VERBOSE).Info("passthrough proxy: client cancelled", "error", ctxErr)
-			} else {
+			} else if !errors.Is(err, gateway.ErrEmptyServerError) {
 				logger.Error(err, "passthrough proxy error")
 			}
 			switch {
