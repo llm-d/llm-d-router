@@ -275,6 +275,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
+	if s.loopback != nil && isLoopbackTextRequest(apiType, parsed[reqcommon.FieldPrompt]) {
+		s.loopback.forward(cw, r.WithContext(ctx), reqCtx)
+		return
+	}
+
 	if err := s.pipeline.Execute(ctx, reqCtx); err != nil {
 		if pipeline.IsClientCancellation(ctx, err) {
 			logger.V(logutil.VERBOSE).Info("pipeline aborted: client cancelled", "error", err)

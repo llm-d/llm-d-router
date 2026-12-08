@@ -129,8 +129,11 @@ table.
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
 | any method chi recognizes | `/v1/files` and its sub-paths, `/v1/embeddings`, any other path | passthrough | passthrough | no route |
 
-1. The coordinator pipeline does not handle HTTP `POST /generate` requests. The
-   request reaches a decode pod's sidecar, which serves it.
+1. With SGLang Loopback enabled, the coordinator sends chat completions,
+   string-prompt completions, Messages, and Responses to the local
+   `sgl-router` after ingress validation. HTTP `POST /generate`, token-array
+   completions, and gRPC Generate use the direct pipeline. With Loopback
+   disabled, HTTP `POST /generate` passes through to the decode pod's sidecar.
 2. Stateful. Without the agentic-api gateway, the request reaches whichever
    decode pod EPP selects, and any state the engine keeps exists on that pod
    only. The router does not support these requests without the gateway.

@@ -51,6 +51,8 @@ func TestLoadDefaults(t *testing.T) {
 	}{
 		{"log_level", cfg.LogLevel, 2},
 		{"server.listen_addr", cfg.Server.ListenAddr, ":8080"},
+		{"server.sgl_router_addr", cfg.Server.SGLRouterAddr, "127.0.0.1:30000"},
+		{"server.callback_listen_addr", cfg.Server.CallbackListenAddr, "127.0.0.1:8081"},
 		{"server.metrics_port", cfg.Server.MetricsPort, 9090},
 		{"server.metrics_cert_dir", cfg.Server.MetricsCertDir, ""},
 		{"server.secure_serving", cfg.Server.SecureServing, true},
@@ -517,5 +519,31 @@ func TestLoadMaxStepReruns(t *testing.T) {
 func TestLoadMissingFile(t *testing.T) {
 	if _, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yaml")); err == nil {
 		t.Fatal("Load() of missing file: got nil error, want failure")
+	}
+}
+
+func TestLoadRejectsNonLoopbackCallback(t *testing.T) {
+	_, err := Load(writeConfig(t, "server:\n  callback_listen_addr: 0.0.0.0:8081\n"))
+	if err == nil {
+		t.Fatal("Load accepted a wildcard callback listener")
+	}
+}
+
+func TestLoadDisablesLoopbackWithEmptyRouterAddress(t *testing.T) {
+	for _, name := range []string{"yaml", "environment"} {
+		t.Run(name, func(t *testing.T) {
+			body := "server:\n  sgl_router_addr: \"\"\n"
+			if name == "environment" {
+				body = ""
+				t.Setenv("COORDINATOR_SERVER_SGL_ROUTER_ADDR", "")
+			}
+			cfg, err := Load(writeConfig(t, body))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Server.SGLRouterAddr != "" {
+				t.Errorf("router address = %q, want empty", cfg.Server.SGLRouterAddr)
+			}
+		})
 	}
 }

@@ -18,6 +18,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -196,6 +197,8 @@ func WithWorkerProtocol(protocol string) Option {
 
 type Server struct {
 	httpServer                   *http.Server
+	callbackServer               *http.Server
+	loopback                     *loopbackForwarder
 	pipeline                     *pipeline.Pipeline
 	workerProtocol               string
 	maxRequestBodySize           int64
@@ -208,6 +211,9 @@ type Server struct {
 }
 
 func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client, opts ...Option) (*Server, error) {
+	if err := cfg.ValidateLoopback(); err != nil {
+		return nil, err
+	}
 	maxBodySize := cfg.MaxRequestBodySize
 	if maxBodySize == 0 {
 		// Zero means unset; Viper fills this from the config default in
@@ -277,7 +283,15 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	r.Post(reqcommon.PathResponses, s.handleInference)
 	r.Post(reqcommon.PathMessages, s.handleInference)
 	r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-	// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	if cfg.SGLRouterAddr != "" {
+		s.loopback = newLoopbackForwarder(cfg.SGLRouterAddr)
+		s.callbackServer = &http.Server{
+			Addr:        cfg.CallbackListenAddr,
+			Handler:     http.NotFoundHandler(),
+			ReadTimeout: cfg.ReadTimeout,
+		}
+		r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	}
 	for _, gr := range grpcRoutes {
 		scan := gr.scan
 		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
@@ -326,6 +340,24 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // cfg.ListenAddr itself. With secure serving enabled the listener speaks
 // TLS; ctx bounds the certificate reloader. l is closed when Serve returns.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	if s.callbackServer != nil {
+		callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
+		if err != nil {
+			_ = l.Close()
+			return fmt.Errorf("bind callback listener: %w", err)
+		}
+		defer func() {
+			_ = s.callbackServer.Close()
+			_ = callback.Close()
+			s.loopback.transport.CloseIdleConnections()
+		}()
+		go func() {
+			if err := s.callbackServer.Serve(callback); !errors.Is(err, http.ErrServerClosed) {
+				serverLog.Error(err, "callback listener stopped")
+				_ = l.Close()
+			}
+		}()
+	}
 	if !s.secureServing {
 		return s.httpServer.Serve(l)
 	}

@@ -19,6 +19,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +62,8 @@ const BytesPerMB = 1024 * 1024
 const DefaultMaxRequestBodySize = 64 // 64 MB
 
 type ServerConfig struct {
+	SGLRouterAddr                string                               `mapstructure:"sgl_router_addr"`
+	CallbackListenAddr           string                               `mapstructure:"callback_listen_addr"`
 	ListenAddr                   string                               `mapstructure:"listen_addr"`
 	MetricsPort                  int                                  `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
 	MetricsCertDir               string                               `mapstructure:"metrics_cert_dir"`
@@ -72,6 +77,31 @@ type ServerConfig struct {
 	MaxRequestBodySize           int64                                `mapstructure:"max_request_body_size"`
 	BodyFieldsSanitizationPolicy request.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
+}
+
+// ValidateLoopback checks the addresses before either listener is started.
+func (s ServerConfig) ValidateLoopback() error {
+	if s.SGLRouterAddr != "" {
+		if err := validateLoopbackAddr("server.sgl_router_addr", s.SGLRouterAddr, false); err != nil {
+			return err
+		}
+	}
+	if s.CallbackListenAddr != "" || s.SGLRouterAddr != "" {
+		return validateLoopbackAddr("server.callback_listen_addr", s.CallbackListenAddr, true)
+	}
+	return nil
+}
+
+func validateLoopbackAddr(key, addr string, allowEphemeralPort bool) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		return fmt.Errorf("%s must be 127.0.0.1 with a TCP port, got %q", key, addr)
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || (number == 0 && !allowEphemeralPort) {
+		return fmt.Errorf("%s has an invalid TCP port in %q", key, addr)
+	}
+	return nil
 }
 
 type GatewayConfig struct {
@@ -185,6 +215,8 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("log_level", 2)
 	v.SetDefault("tracing", false)
 	v.SetDefault("server.listen_addr", ":8080")
+	v.SetDefault("server.sgl_router_addr", "127.0.0.1:30000")
+	v.SetDefault("server.callback_listen_addr", "127.0.0.1:8081")
 	v.SetDefault("server.metrics_port", 9090)
 	v.SetDefault("server.metrics_cert_dir", "")
 	v.SetDefault("server.secure_serving", true)
@@ -220,6 +252,13 @@ func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
+	}
+	// Viper ignores empty environment values. An empty router address disables Loopback.
+	if addr, ok := os.LookupEnv("COORDINATOR_SERVER_SGL_ROUTER_ADDR"); ok {
+		cfg.Server.SGLRouterAddr = addr
+	}
+	if err := cfg.Server.ValidateLoopback(); err != nil {
+		return nil, err
 	}
 	if v.IsSet("server.write_timeout") {
 		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, "server.write_timeout")
