@@ -31,6 +31,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -358,7 +359,7 @@ func TestGRPCStallProgress(t *testing.T) {
 		"one failed status is below responseFailureThreshold")
 }
 
-func TestDisaggregatedRequestsAreNotTracked(t *testing.T) {
+func TestDisaggregatedRequestsAreNotTrackedAtPreRequest(t *testing.T) {
 	f, clock := newStallFilter(t, parameters{})
 	prefill := &fwkdl.EndpointMetadata{ID: id("p"), Address: "10.0.0.3", Port: "8000"}
 	for _, requestID := range []string{"r1", "r2"} {
@@ -366,10 +367,383 @@ func TestDisaggregatedRequestsAreNotTracked(t *testing.T) {
 		request.RequestID = requestID
 		require.NoError(t, f.PreRequest(t.Context(), request, request.SchedulingResult))
 	}
-	require.Empty(t, f.tracker.endpoints, "nothing was recorded")
+	require.Empty(t, f.tracker.endpoints, "nothing was recorded at PreRequest")
 
 	clock.advance(time.Hour)
 	assert.Equal(t, []string{"a", "b"}, kept(t, f))
+}
+
+func pdStreamHeaders(status, stage string) map[string]string {
+	h := map[string]string{
+		reqcommon.PseudoHeaderStatus: status,
+		reqcommon.HeaderContentType:  "text/event-stream; charset=utf-8",
+	}
+	if stage != "" {
+		h[routing.FailedStageHeader] = stage
+	}
+	return h
+}
+
+func TestDisaggregatedStreamingHandoffStallEjectsDecode(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
+
+	for _, reqID := range []string{"r1", "r2"} {
+		req := pdRequest(podA, prefill)
+		req.RequestID = reqID
+		require.NoError(t, f.PreRequest(t.Context(), req, req.SchedulingResult))
+		f.ResponseHeader(t.Context(), req, &fwkrh.Response{
+			RequestID: reqID,
+			Headers:   pdStreamHeaders("200", routing.StageNonePrefilled),
+		}, podA)
+	}
+
+	clock.advance(stallDuration - time.Millisecond)
+	require.Equal(t, []string{"a", "b"}, kept(t, f), "requests have not waited stallDuration since handoff")
+
+	clock.advance(time.Millisecond)
+	assert.Equal(t, []string{"b"}, kept(t, f))
+	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonStall), 0)
+}
+
+func TestDisaggregatedStreamingStallEjectsSingleDecode(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
+
+	for _, reqID := range []string{"r1", "r2"} {
+		req := pdRequest(podA, prefill)
+		req.RequestID = reqID
+		require.NoError(t, f.PreRequest(t.Context(), req, req.SchedulingResult))
+		f.ResponseHeader(t.Context(), req, &fwkrh.Response{
+			RequestID: reqID,
+			Headers:   pdStreamHeaders("200", routing.StageNonePrefilled),
+		}, podA)
+	}
+
+	clock.advance(stallDuration)
+	assert.Equal(t, []string{"a"}, kept(t, f, endpointAt("a", podA.Address)),
+		"1P+1D fails open on the sole decode candidate")
+	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonStall), 0,
+		"the decode endpoint was still stall-ejected")
+	assert.InDelta(t, 1, counterValue(t, failOpens, "health"), 0)
+}
+
+func TestDisaggregatedLongPrefillPromptFirstByteDoesNotEject(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
+
+	reqs := make([]*fwksched.InferenceRequest, 2)
+	for i, reqID := range []string{"r1", "r2"} {
+		req := pdRequest(podA, prefill)
+		req.RequestID = reqID
+		require.NoError(t, f.PreRequest(t.Context(), req, req.SchedulingResult))
+		reqs[i] = req
+	}
+
+	// Prefill takes longer than stallDuration.
+	clock.advance(3 * stallDuration)
+
+	for _, req := range reqs {
+		f.ResponseHeader(t.Context(), req, &fwkrh.Response{
+			RequestID: req.RequestID,
+			Headers:   pdStreamHeaders("200", routing.StageNonePrefilled),
+		}, podA)
+	}
+	require.Equal(t, []string{"a", "b"}, kept(t, f),
+		"wait starts at header time so prefill latency is not charged to decode")
+
+	clock.advance(stallDuration - time.Millisecond)
+	chunk(t, f, "r1", podA, pdStreamHeaders("200", routing.StageNonePrefilled))
+	clock.advance(2 * time.Second)
+	assert.Equal(t, []string{"a", "b"}, kept(t, f),
+		"prompt first byte after handoff prevents decode ejection")
+}
+
+func TestDisaggregatedNonStreamingDoesNotEjectDecode(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
+
+	for _, reqID := range []string{"r1", "r2"} {
+		req := pdRequest(podA, prefill)
+		req.RequestID = reqID
+		require.NoError(t, f.PreRequest(t.Context(), req, req.SchedulingResult))
+		clock.advance(2 * stallDuration)
+		headers := map[string]string{
+			reqcommon.PseudoHeaderStatus: "200",
+			reqcommon.HeaderContentType:  "application/json",
+			routing.FailedStageHeader:    routing.StageNonePrefilled,
+		}
+		f.ResponseHeader(t.Context(), req, &fwkrh.Response{RequestID: reqID, Headers: headers}, podA)
+		f.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID: reqID, Headers: headers, EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural,
+		}, podA)
+	}
+
+	clock.advance(time.Hour)
+	assert.Equal(t, []string{"a", "b"}, kept(t, f))
+	assert.Empty(t, f.tracker.endpoints[podA.ID].pending)
+}
+
+func TestDisaggregatedUntrackedHeaderCases(t *testing.T) {
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
+	grpcFailedHeaders := grpcStreamHeaders("14")
+	grpcFailedHeaders[routing.FailedStageHeader] = routing.StageNonePrefilled
+
+	tests := []struct {
+		name        string
+		disagg      bool
+		headers     map[string]string
+		endOfStream bool
+		reqMetadata map[string]any
+	}{
+		{
+			name:    "legacy_sidecar_missing_marker",
+			disagg:  true,
+			headers: pdStreamHeaders("200", ""),
+		},
+		{
+			name:    "non_pd_spoofed_marker",
+			disagg:  false,
+			headers: pdStreamHeaders("200", routing.StageNonePrefilled),
+		},
+		{
+			name:    "non_2xx_status",
+			disagg:  true,
+			headers: pdStreamHeaders("503", routing.StageNonePrefilled),
+		},
+		{
+			name:        "end_of_stream_header",
+			disagg:      true,
+			headers:     pdStreamHeaders("200", routing.StageNonePrefilled),
+			endOfStream: true,
+		},
+		{
+			name:    "failed_stage_prefill",
+			disagg:  true,
+			headers: pdStreamHeaders("200", routing.StagePrefill),
+		},
+		{
+			name:    "grpc_failed_status_header",
+			disagg:  true,
+			headers: grpcFailedHeaders,
+		},
+		{
+			name:        "served_elsewhere_at_header",
+			disagg:      true,
+			headers:     pdStreamHeaders("200", routing.StageNonePrefilled),
+			reqMetadata: servedBy(podB),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, clock := newStallFilter(t, parameters{ResponseFailureThreshold: intPtr(0)})
+			for _, reqID := range []string{"r1", "r2"} {
+				var req *fwksched.InferenceRequest
+				if tt.disagg {
+					req = pdRequest(podA, prefill)
+					req.RequestID = reqID
+				} else {
+					req = &fwksched.InferenceRequest{RequestID: reqID, Headers: map[string]string{}}
+				}
+				f.ResponseHeader(t.Context(), req, &fwkrh.Response{
+					RequestID:   reqID,
+					Headers:     tt.headers,
+					EndOfStream: tt.endOfStream,
+					ReqMetadata: tt.reqMetadata,
+				}, podA)
+			}
+			clock.advance(time.Hour)
+			assert.Equal(t, []string{"a", "b"}, kept(t, f))
+		})
+	}
+}
+
+func TestNonPDSpoofedMarkerDoesNotResetPreRequestClock(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	for _, reqID := range []string{"r1", "r2"} {
+		dispatch(t, f, reqID, podA)
+	}
+	clock.advance(4 * time.Second)
+	for _, reqID := range []string{"r1", "r2"} {
+		req := &fwksched.InferenceRequest{RequestID: reqID, Headers: map[string]string{}}
+		f.ResponseHeader(t.Context(), req, &fwkrh.Response{
+			RequestID: reqID,
+			Headers:   pdStreamHeaders("200", routing.StageNonePrefilled),
+		}, podA)
+	}
+
+	clock.advance(time.Second)
+	assert.Equal(t, []string{"b"}, kept(t, f),
+		"spoofed marker on a non-PD request must not reset its PreRequest timestamp")
+}
+
+func TestDisaggregatedDecodeFirstCacheHitTracksStall(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
+
+	for _, reqID := range []string{"r1", "r2"} {
+		req := pdRequest(podA, prefill)
+		req.RequestID = reqID
+		require.NoError(t, f.PreRequest(t.Context(), req, req.SchedulingResult))
+		f.ResponseHeader(t.Context(), req, &fwkrh.Response{
+			RequestID: reqID,
+			Headers:   pdStreamHeaders("200", routing.StageNone),
+		}, podA)
+	}
+
+	clock.advance(stallDuration)
+	assert.Equal(t, []string{"b"}, kept(t, f))
+}
+
+func TestDisaggregatedGRPCStreamingStallEjectsDecode(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
+
+	for _, reqID := range []string{"r1", "r2"} {
+		req := pdRequest(podA, prefill)
+		req.RequestID = reqID
+		require.NoError(t, f.PreRequest(t.Context(), req, req.SchedulingResult))
+		h := grpcStreamHeaders("")
+		h[routing.FailedStageHeader] = routing.StageNonePrefilled
+		f.ResponseHeader(t.Context(), req, &fwkrh.Response{RequestID: reqID, Headers: h}, podA)
+	}
+
+	clock.advance(stallDuration)
+	assert.Equal(t, []string{"b"}, kept(t, f))
+}
+
+func TestSilentTimeoutRetainsStallStrike(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	dispatch(t, f, "r1", podA)
+	clock.advance(stallDuration)
+	end(t, f, "r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+
+	dispatch(t, f, "r2", podA)
+	clock.advance(stallDuration - time.Millisecond)
+	require.Equal(t, []string{"a", "b"}, kept(t, f), "only one strike and one young request")
+
+	clock.advance(time.Millisecond)
+	end(t, f, "r2", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+	assert.Equal(t, []string{"b"}, kept(t, f),
+		"two retained silent-timeout strikes eject even after pending empties")
+}
+
+func TestSilentStrikeCombinesWithPendingRequest(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	dispatch(t, f, "r1", podA)
+	clock.advance(stallDuration)
+	end(t, f, "r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+
+	dispatch(t, f, "r2", podA)
+	clock.advance(stallDuration - time.Millisecond)
+	require.Equal(t, []string{"a", "b"}, kept(t, f), "one strike and one young request stay below stallMinRequests")
+
+	clock.advance(time.Millisecond)
+	assert.Equal(t, []string{"b"}, kept(t, f), "one retained strike plus one aged pending request ejects")
+}
+
+func TestProgressResetsSilentStallStrike(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	dispatch(t, f, "r1", podA)
+	clock.advance(stallDuration)
+	end(t, f, "r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+
+	// Body progress clears the retained strike.
+	dispatch(t, f, "r2", podA)
+	chunk(t, f, "r2", podA, httpHeaders("200"))
+	end(t, f, "r2", podA, httpHeaders("200"), fwkrh.TerminationCauseNatural)
+
+	clock.advance(stallDuration)
+	dispatch(t, f, "r3", podA)
+	clock.advance(stallDuration)
+	end(t, f, "r3", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+
+	assert.Equal(t, []string{"a", "b"}, kept(t, f),
+		"only one strike remains after progress reset the prior strike")
+}
+
+func TestHealthyLongStreamDisconnectDoesNotAddStrike(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	dispatch(t, f, "r1", podA)
+	dispatch(t, f, "r2", podA)
+
+	clock.advance(4 * time.Second)
+	chunk(t, f, "r1", podA, httpHeaders("200"))
+	chunk(t, f, "r2", podA, httpHeaders("200"))
+
+	// Requests end after stallDuration since dispatch, but endpoint progressed recently.
+	clock.advance(2 * time.Second)
+	end(t, f, "r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+	end(t, f, "r2", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+
+	clock.advance(time.Hour)
+	assert.Equal(t, []string{"a", "b"}, kept(t, f))
+}
+
+func TestReadmissionClearsSilentStallStrikes(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	dispatch(t, f, "r1", podA)
+	dispatch(t, f, "r2", podA)
+	clock.advance(stallDuration)
+	end(t, f, "r1", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+	end(t, f, "r2", podA, httpHeaders("200"), fwkrh.TerminationCauseClientDisconnect)
+	require.Equal(t, []string{"b"}, kept(t, f))
+
+	clock.advance(defaultEjectionDuration)
+	require.Equal(t, []string{"a", "b"}, kept(t, f))
+	clock.advance(time.Hour)
+	assert.Equal(t, []string{"a", "b"}, kept(t, f),
+		"prior strikes do not re-eject after readmission")
+}
+
+func TestDisaggregatedStallEjectionLogsPrefillPeers(t *testing.T) {
+	var lines []string
+	logger := funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{})
+	ctx := log.IntoContext(t.Context(), logger)
+	f, clock := newStallFilter(t, parameters{})
+	candidates := []fwksched.Endpoint{endpointAt("a", podA.Address), endpointAt("b", podB.Address)}
+	prefillA := &fwkdl.EndpointMetadata{ID: id("prefill-a"), Address: "10.0.0.3", Port: "8000"}
+	prefillB := &fwkdl.EndpointMetadata{ID: id("prefill-b"), Address: "10.0.0.4", Port: "8000"}
+
+	for _, pair := range []struct {
+		reqID   string
+		prefill *fwkdl.EndpointMetadata
+	}{
+		{"r1", prefillB},
+		{"r2", prefillA},
+	} {
+		req := pdRequest(podA, pair.prefill)
+		req.RequestID = pair.reqID
+		f.ResponseHeader(ctx, req, &fwkrh.Response{
+			RequestID: pair.reqID,
+			Headers:   pdStreamHeaders("200", routing.StageNonePrefilled),
+		}, podA)
+	}
+
+	clock.advance(stallDuration)
+	f.Filter(ctx, nil, candidates)
+	require.Len(t, lines, 1)
+	assert.Contains(t, lines[0], "made no progress while requests waited on it, ejecting it")
+	assert.Contains(t, lines[0], `"prefillPeers"=["default/prefill-a" "default/prefill-b"]`)
+
+	// Silent-timeout PD ejection also logs paired prefill peers.
+	clock.advance(defaultEjectionDuration)
+	f.Filter(ctx, nil, candidates)
+	req1 := pdRequest(podA, prefillA)
+	req1.RequestID = "r3"
+	req2 := pdRequest(podA, prefillA)
+	req2.RequestID = "r4"
+	f.ResponseHeader(ctx, req1, &fwkrh.Response{RequestID: "r3", Headers: pdStreamHeaders("200", routing.StageNonePrefilled)}, podA)
+	f.ResponseHeader(ctx, req2, &fwkrh.Response{RequestID: "r4", Headers: pdStreamHeaders("200", routing.StageNonePrefilled)}, podA)
+	clock.advance(stallDuration)
+	end(t, f, "r3", podA, pdStreamHeaders("200", routing.StageNonePrefilled), fwkrh.TerminationCauseClientDisconnect)
+	end(t, f, "r4", podA, pdStreamHeaders("200", routing.StageNonePrefilled), fwkrh.TerminationCauseClientDisconnect)
+
+	f.Filter(ctx, nil, candidates)
+	require.Len(t, lines, 3)
+	assert.Contains(t, lines[2], `"silentStalls"=2`)
+	assert.Contains(t, lines[2], `"prefillPeers"=["default/prefill-a"]`)
 }
 
 // TestProgressOfUntrackedRequestsCounts covers output of a request the filter
