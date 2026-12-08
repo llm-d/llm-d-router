@@ -175,10 +175,11 @@ func TestSelectDiscovery_KubernetesBackedPlugin(t *testing.T) {
 	cfg := discoveryConfigWithPlugin("disc", configapiv1.PluginSpec{Name: "disc", Type: testKubernetesDiscoveryType})
 
 	source, mode, err := selectDiscovery(runserver.NewOptions(), cfg)
-	require.NoError(t, err)
-	assert.Equal(t, discoverySourceConfig, source)
-	assert.Equal(t, runModeK8s, mode)
+	require.ErrorIs(t, err, errKubernetesDiscoveryPluginUnsupported)
+	assert.Equal(t, discoverySourceUnknown, source)
+	assert.Equal(t, runModeUnknown, mode)
 
+	// The flag checks run first, so a flag the plugin rejects is reported.
 	opts := runserver.NewOptions()
 	opts.PoolName = "pool"
 	source, mode, err = selectDiscovery(opts, cfg)

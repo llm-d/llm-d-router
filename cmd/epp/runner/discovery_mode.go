@@ -75,9 +75,10 @@ const (
 
 // selectDiscovery returns the discovery source and run mode selected by the
 // configuration and flags. A configured endpoint discovery plugin takes
-// precedence and runs under the controller manager when its type is
-// registered with RegisterKubernetesDiscovery; otherwise the flags must select
-// exactly one of --pool-name and --endpoint-selector.
+// precedence and runs without a controller manager; one whose type is
+// registered with RegisterKubernetesDiscovery is rejected. Otherwise the flags
+// must select exactly one of --pool-name and --endpoint-selector. Run and
+// validateConfig both call it, so they accept the same configurations.
 func selectDiscovery(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) (discoverySource, runMode, error) {
 	if endpointDiscoveryConfigured(rawConfig) {
 		if !kubernetesDiscoveryPlugin(rawConfig) {
@@ -86,13 +87,24 @@ func selectDiscovery(opts *runserver.Options, rawConfig *configapiv1.EndpointPic
 		if err := validateKubernetesDiscoveryPluginFlags(opts); err != nil {
 			return discoverySourceUnknown, runModeUnknown, err
 		}
-		return discoverySourceConfig, runModeK8s, nil
+		// Setup builds discovery only from --pool-name or --endpoint-selector,
+		// and the check above rejects both flags for such a plugin, so setup
+		// would ignore the plugin and have no discovery to run. No in-tree
+		// plugin carries the mark, so this rejects only out-of-tree
+		// registrations.
+		return discoverySourceUnknown, runModeUnknown, errKubernetesDiscoveryPluginUnsupported
 	}
 	if err := validateKubernetesDiscoveryFlags(opts); err != nil {
 		return discoverySourceUnknown, runModeUnknown, err
 	}
 	return flagDiscoverySource(opts), runModeK8s, nil
 }
+
+// errKubernetesDiscoveryPluginUnsupported is returned by selectDiscovery for a
+// configured discovery plugin whose type is registered with
+// RegisterKubernetesDiscovery.
+var errKubernetesDiscoveryPluginUnsupported = errors.New("configured Kubernetes-backed discovery plugins are not supported: " +
+	"setup runs only the discovery selected by --pool-name or --endpoint-selector")
 
 // endpointDiscoveryConfigured reports whether the configuration references an
 // endpoint discovery plugin.
