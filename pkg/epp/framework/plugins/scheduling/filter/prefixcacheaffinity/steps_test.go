@@ -22,6 +22,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -289,11 +290,50 @@ func TestEndpointTTFT_PrefillStepsAddsQueueWait(t *testing.T) {
 	assert.InDelta(t, base+10*200, ttft, 1e-9)
 }
 
+// With KV cache usage at the threshold, the model server's waiting requests
+// are queued: each costs its wait at 2 completions per second in place of
+// requestMs. A waiting queue longer than the EPP's pending requests leaves no
+// pending request to charge.
+func TestEndpointTTFT_PrefillStepsKVCacheFullQueueWait(t *testing.T) {
+	tests := []struct {
+		name             string
+		pending, waiting int64
+		want             float64
+	}{
+		{name: "queue_within_pending", pending: 6, waiting: 4, want: 50 + 2*200 + 345 + 500 + 2000},
+		{name: "queue_beyond_pending", pending: 3, waiting: 10, want: 50 + 345 + 500 + 5000},
+	}
+	cfg := stepsConfig()
+	cfg.TTFTEstimate = TTFTEstimateFull
+	cfg.QueueWaitKVCacheThreshold = 0.95
+	p := newTestPlugin(cfg)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "warm", Namespace: "default"}}
+			ep := fwksched.NewEndpoint(meta, &fwkdl.Metrics{KVCacheUsagePercent: 0.95, WaitingQueueSize: int(tt.waiting)}, fwkdl.NewAttributes())
+			ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(100, 100, 100))
+			ep.Put(attrconcurrency.InFlightLoadDataKey,
+				&attrconcurrency.InFlightLoad{Requests: tt.pending, PendingRequests: tt.pending, CompletionsPerSecond: 2})
+			ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{})
+
+			ttft, ok := p.endpointTTFT(ep)
+			assert.True(t, ok)
+			assert.InDelta(t, tt.want, ttft, 1e-9)
+		})
+	}
+}
+
+// The idle endpoint has no UncachedRequestTokens, so the gate is skipped. An
+// idle warm endpoint would win a gate that ran and be kept alone.
 func TestFilter_PrefillStepsMissingUncachedTokens(t *testing.T) {
+	resetMetrics()
+	t.Cleanup(resetMetrics)
+
 	p := newTestPlugin(stepsConfig())
-	warm := makeStepEndpoint("warm", 100, 12, 2400)
+	warm := makeStepEndpoint("warm", 100, 0, 0)
 	idle := makeEndpoint("idle", 0, -1, 0, -1)
 	assert.Len(t, p.Filter(context.Background(), nil, []fwksched.Endpoint{warm, idle}), 2, "missing signal keeps all endpoints")
+	assert.Equal(t, float64(1), testutil.ToFloat64(filterDecisions.WithLabelValues("test", outcomeMissingSignal)))
 }
 
 // The step estimate always reads UncachedRequestTokens, and only ttftEstimate
