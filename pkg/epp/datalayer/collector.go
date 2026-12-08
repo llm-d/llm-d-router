@@ -129,7 +129,7 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 
 	statuses := make([]pollStatusRecorder, len(dispatchers))
 	for i, disp := range dispatchers {
-		statuses[i].key = fwkdl.PollStatusDataKey(disp.TypedName().Name)
+		statuses[i].slot = fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(disp.TypedName().Name))
 	}
 
 	for {
@@ -196,7 +196,7 @@ func pollOutcome(err error, timedOut bool) string {
 // writes it to the endpoint as a PollStatus attribute. It writes only when the
 // status changes, so a source that keeps succeeding costs nothing.
 type pollStatusRecorder struct {
-	key    fwkplugin.DataKey
+	slot   *fwkdl.Slot[*fwkdl.PollStatus]
 	status fwkdl.PollStatus
 }
 
@@ -215,7 +215,7 @@ func (r *pollStatusRecorder) record(ep fwkdl.Endpoint, err error, now time.Time)
 	// AttributeMap does not require Put to clone, so pass a copy the next
 	// record cannot modify.
 	status := r.status
-	ep.GetAttributes().Put(r.key, &status)
+	r.slot.Put(ep.GetAttributes(), &status)
 }
 
 const pollStatusProducerName = "datalayer-poll-status"

@@ -17,12 +17,10 @@ limitations under the License.
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -110,8 +108,7 @@ func (l *httpNIXLSerialLeg) preparePrefill(w http.ResponseWriter, r *http.Reques
 		return nil, 0, nil, false
 	}
 	return func(preq *http.Request) {
-			preq.Body = io.NopCloser(bytes.NewReader(pbody))
-			preq.ContentLength = int64(len(pbody))
+			setRequestBody(preq, pbody)
 		}, len(pbody), func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(pbody, span)
 		}, true
@@ -239,8 +236,7 @@ func (l *httpNIXLSerialLeg) prepareDecode(
 		}
 		return nil, nil, nil, 0, false
 	}
-	dreq.Body = io.NopCloser(bytes.NewReader(dbody))
-	dreq.ContentLength = int64(len(dbody))
+	setRequestBody(dreq, dbody)
 	return decodeResponseWriter,
 		func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(dbody, span)
@@ -333,6 +329,10 @@ func (s *Server) runNIXLV2Serial(
 	)
 	if s.config.MoRIIODPSize > 1 {
 		preq.Header.Set(routing.DataParallelRankHeader, strconv.Itoa(localDPRank))
+	} else {
+		// The sidecar picks no rank, so the KV metadata names the rank the
+		// prefill request carries.
+		globalDPRank = prefillDPRank(preq)
 	}
 
 	prefillKV := s.buildNIXLV2SerialPrefillKVParams(ctx, uuidStr, globalDPRank, source)
@@ -464,7 +464,7 @@ retryLoop:
 	dreq := r.Clone(dCtx)
 	dreq.Header.Add(reqcommon.RequestIDHeaderKey, uuidStr)
 
-	decodeLocalRank, err := s.prepareNIXLV2SerialDecodeKVParams(ctx, logger, pKVTransferParams, uuidStr, prefillPodHostPort, localDPRank)
+	decodeLocalRank, err := s.prepareNIXLV2SerialDecodeKVParams(ctx, logger, pKVTransferParams, uuidStr, prefillPodHostPort, globalDPRank, localDPRank)
 	if err != nil {
 		logger.Error(err, "failed to route MoRI-IO decode notify", "request_id", uuidStr)
 		if err := errorBadGateway(w, r); err != nil {
@@ -619,15 +619,13 @@ type httpNIXLParallelLeg struct {
 }
 
 func (l *httpNIXLParallelLeg) preparePrefill(preq *http.Request, span trace.Span) int {
-	preq.Body = io.NopCloser(bytes.NewReader(l.pbody))
-	preq.ContentLength = int64(len(l.pbody))
+	setRequestBody(preq, l.pbody)
 	l.toolFields.compareValidatedDispatchedForSpan(l.pbody, span)
 	return len(l.pbody)
 }
 
 func (l *httpNIXLParallelLeg) prepareDecode(dreq *http.Request) int {
-	dreq.Body = io.NopCloser(bytes.NewReader(l.dbody))
-	dreq.ContentLength = int64(len(l.dbody))
+	setRequestBody(dreq, l.dbody)
 	return len(l.dbody)
 }
 
@@ -692,8 +690,7 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 	logger.V(logging.DEBUG).Info("running NIXL protocol V2 (concurrent dispatch)",
 		"url", prefillPodHostPort, "request_id", uuidStr)
 
-	parentCtx := r.Context()
-	dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(parentCtx, uuidStr, transferID, prefillPodHostPort, source)
+	dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferID, prefillPodHostPort, source)
 
 	// Keeps the client's body intact for the decode request built below.
 	prefillRequest := maps.Clone(body)
@@ -1065,12 +1062,12 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 	logger logr.Logger,
 	pKVTransferParams any,
 	uuidStr, prefillPodHostPort string,
-	localDPRank int,
+	globalDPRank, localDPRank int,
 ) (string, error) {
 	if !s.config.MoRIIOWriteMode {
 		return "", nil
 	}
-	decodeDPRank, usedReturned := resolveDecodeDPRank(pKVTransferParams, uuidStr, s.config.MoRIIODPSize)
+	decodeDPRank, usedReturned := resolveDecodeDPRank(pKVTransferParams, globalDPRank, s.config.MoRIIODPSize)
 	if pkv, ok := pKVTransferParams.(map[string]any); ok {
 		if !usedReturned && s.config.MoRIIODPSizeLocal > 0 && s.config.MoRIIODPSize > s.config.MoRIIODPSizeLocal {
 			prefillHost := s.resolver().resolveOne(ctx, routing.ExtractHost(prefillPodHostPort))
@@ -1080,16 +1077,16 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 			}
 			decodeDPRank = podIndex*s.config.MoRIIODPSizeLocal + localDPRank
 		}
-		if rv, present := pkv[requestFieldRemoteDPRank]; present && !usedReturned && s.config.MoRIIODPSize > 1 {
+		if rv, present := pkv[requestFieldRemoteDPRank]; present && !usedReturned {
 			logger.Info("prefill returned invalid/out-of-range remote_dp_rank; using fallback DP rank",
 				"request_id", uuidStr, "returned", rv,
 				"dp_size", s.config.MoRIIODPSize, "rank", decodeDPRank)
 		}
 		pkv[requestFieldRemoteDPRank] = decodeDPRank
 		pkv[requestFieldRemoteDPRankOverride] = true
-		if s.config.MoRIIODPSize > 1 {
-			pkv["is_request_leader"] = true
-		}
+		// vLLM's decode worker notifies prefill only when its global rank equals
+		// remote_dp_rank or is_request_leader is set, and the two ranks can differ.
+		pkv["is_request_leader"] = true
 		if _, present := pkv[requestFieldTransferID]; !present {
 			pkv[requestFieldTransferID] = "tx" + uuidStr
 		}
@@ -1129,10 +1126,11 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 }
 
 func (s *Server) buildNIXLV2ParallelKVParams(
-	ctx context.Context,
+	r *http.Request,
 	uuidStr, transferID, prefillPodHostPort string,
 	source *kvSource,
 ) (dpRank int, prefillKV, decodeKV map[string]any) {
+	ctx := r.Context()
 	dpLocal := s.config.MoRIIODPSizeLocal
 	if dpLocal <= 0 {
 		dpLocal = s.config.MoRIIODPSize
@@ -1140,11 +1138,17 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 	if dpLocal <= 0 {
 		dpLocal = 1
 	}
-	_, dpRank = pickDPRanks(
-		uuidStr,
-		s.config.MoRIIODPSize,
-		s.config.MoRIIODPSizeLocal,
-	)
+	if s.config.MoRIIODPSize > 1 {
+		_, dpRank = pickDPRanks(
+			uuidStr,
+			s.config.MoRIIODPSize,
+			s.config.MoRIIODPSizeLocal,
+		)
+	} else {
+		// The sidecar picks no rank, so the KV metadata names the rank the
+		// prefill request carries.
+		dpRank = prefillDPRank(r)
+	}
 
 	decodePodIP := s.currentDecodePodIP(ctx)
 	decodeHosts := s.currentDecodeHosts(ctx)

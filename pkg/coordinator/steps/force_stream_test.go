@@ -22,9 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -2699,10 +2701,10 @@ func TestForceStream_Responses_EchoBudgetFull_FallsBack(t *testing.T) {
 // TestResponsesEchoBytes verifies only the Responses shape reserves its body
 // size; the shapes that reassemble the reply from deltas echo nothing back.
 func TestResponsesEchoBytes(t *testing.T) {
-	body := []byte(`{"model":"m","instructions":"long"}`)
-	require.EqualValues(t, len(body), responsesEchoBytes(sseShapeResponses, body))
+	bodyLen := int64(len(`{"model":"m","instructions":"long"}`))
+	require.Equal(t, bodyLen, responsesEchoBytes(sseShapeResponses, bodyLen))
 	for _, shape := range []sseShape{sseShapeChat, sseShapeText, sseShapeGenerate, sseShapeMessages} {
-		require.Zero(t, responsesEchoBytes(shape, body), "shape %d", shape)
+		require.Zero(t, responsesEchoBytes(shape, bodyLen), "shape %d", shape)
 	}
 }
 
@@ -3220,60 +3222,6 @@ func TestForceStream_MidStreamErrorSpentHandoff_ForwardsEnvelope(t *testing.T) {
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
 }
 
-// TestUpstreamErrorStatus maps a mid-stream error frame to the HTTP status the
-// client gets: the OpenAI envelope's numeric code, the Responses error event's
-// string code, or the Anthropic error type. A frame that names no usable status
-// is a server error.
-func TestUpstreamErrorStatus(t *testing.T) {
-	tests := []struct {
-		name  string
-		frame string
-		want  int
-	}{
-		{"openai numeric code", `{"error":{"message":"m","type":"BadRequestError","code":400}}`, http.StatusBadRequest},
-		{"openai 5xx code", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, http.StatusInternalServerError},
-		{"openai code out of range", `{"error":{"message":"m","code":200}}`, http.StatusInternalServerError},
-		{"openai no code", `{"error":{"message":"m"}}`, http.StatusInternalServerError},
-		{"responses string code", `{"type":"error","code":"server_error","message":"m"}`, http.StatusInternalServerError},
-		{"anthropic overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, http.StatusServiceUnavailable},
-		{"anthropic rate limit", `{"type":"error","error":{"type":"rate_limit_error","message":"m"}}`, http.StatusTooManyRequests},
-		{"anthropic invalid request", `{"type":"error","error":{"type":"invalid_request_error","message":"m"}}`, http.StatusBadRequest},
-		{"anthropic not found", `{"type":"error","error":{"type":"not_found_error","message":"m"}}`, http.StatusNotFound},
-		{"anthropic api error", `{"type":"error","error":{"type":"api_error","message":"m"}}`, http.StatusInternalServerError},
-		{"anthropic unknown type", `{"type":"error","error":{"type":"some_new_error","message":"m"}}`, http.StatusInternalServerError},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var f map[string]any
-			require.NoError(t, json.Unmarshal([]byte(tc.frame), &f))
-			require.Equal(t, tc.want, upstreamErrorStatus(f))
-		})
-	}
-}
-
-// An error frame is recognised on every shape, in both forms vLLM streams: the
-// OpenAI envelope with a top-level error object (chat, text, generate) and a typed
-// error event (Responses, Messages). A data frame that is neither is not an error.
-func TestIsErrorFrame(t *testing.T) {
-	tests := []struct {
-		name  string
-		frame string
-		want  bool
-	}{
-		{"openai envelope", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, true},
-		{"responses error event", `{"type":"error","code":"server_error","message":"m"}`, true},
-		{"anthropic error event", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, true},
-		{"chat chunk", `{"id":"c","choices":[{"index":0,"delta":{"content":"hi"}}]}`, false},
-		{"responses failed event", `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}`, false},
-		{"null error field", `{"id":"c","choices":[],"error":null}`, false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, isErrorFrame(frame(t, tc.frame)))
-		})
-	}
-}
-
 // TestForceStream_PrefillCacheCounts covers the prefill cache-hit and
 // cache-write counts on a forced reply. A decode pod counts the KV blocks
 // transferred from prefill as prompt-cache hits and reports no cache writes,
@@ -3442,4 +3390,94 @@ func TestForceStream_PromptTokenParity(t *testing.T) {
 			require.EqualValues(t, 5, got["usage"].(map[string]any)[tc.promptKey], "the check does not change the reply")
 		})
 	}
+}
+
+func TestForceStream_Responses_SegmentedRawInput(t *testing.T) {
+	// Exceed forceStreamScanStartBytes (64 KiB) so the fixed SSE scanner buffer
+	// sits well below the copy budget for rawInput.
+	rawInput := json.RawMessage(fmt.Sprintf("%q", strings.Repeat("f", 256*1024)))
+	segmentsReaderType := reflect.TypeOf(reqcommon.NewSegmentsReader(nil))
+	ssePayload := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"model\":\"m\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}\n\n"
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	capture := true
+	var gotBody []byte
+	var gotContentLength int64
+	var gotBodyType reflect.Type
+	var gotHasGetBody bool
+	var gaugeDuringRequest float64
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if capture {
+			gaugeDuringRequest = forceStreamGauge(t, reg)
+			gotBodyType = reflect.TypeOf(r.Body)
+			gotContentLength = r.ContentLength
+			gotHasGetBody = r.GetBody != nil
+			var err error
+			gotBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(ssePayload)),
+		}, nil
+	})
+	withStubDefaultTransport(t, rt)
+
+	gwClient := gateway.NewWithTransport(nil, "http://example.invalid")
+	rawStep, err := newForcedDecodeStep(t, gwClient, "1GiB", "", map[string]any{})
+	require.NoError(t, err)
+	step := rawStep.(*DecodeStep)
+
+	baseBody := map[string]any{
+		"model":             "m",
+		"stream":            false,
+		"max_output_tokens": 16,
+		"input":             rawInput,
+	}
+	newReqCtx := func() *pipeline.RequestContext {
+		return &pipeline.RequestContext{
+			RequestID:        "req-resp-seg",
+			OriginalPath:     reqcommon.PathResponses,
+			Model:            "m",
+			Stream:           false,
+			KVTransferParams: map[string]any{},
+			Body:             maps.Clone(baseBody),
+			ResponseWriter:   httptest.NewRecorder(),
+		}
+	}
+
+	wantCtx := newReqCtx()
+	require.NoError(t, step.prepareDecodeBody(context.Background(), wantCtx))
+	wantBytes, err := reqcommon.MarshalRequestBody(forceStreamBody(wantCtx.Body, sseShapeResponses))
+	require.NoError(t, err)
+
+	probe := newReqCtx()
+	generated, ok := step.budget.estimateReservation(probe)
+	require.True(t, ok)
+
+	require.NoError(t, step.Execute(context.Background(), probe))
+	require.Equal(t, segmentsReaderType, gotBodyType, "force-stream must install a multi-segment reader for large raw input")
+	require.True(t, gotHasGetBody, "force-stream must populate GetBody for retries")
+	require.Equal(t, int64(len(wantBytes)), gotContentLength)
+	require.Equal(t, wantBytes, gotBody)
+	require.InDelta(t, float64(generated+int64(len(wantBytes))), gaugeDuringRequest, 1e-9,
+		"reservation must include the full multi-segment body length")
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "reservation must be released after completion")
+
+	capture = false
+	bytesPerRun := allocedBytesPerRun(func() {
+		if runErr := step.Execute(context.Background(), newReqCtx()); runErr != nil {
+			t.Fatal(runErr)
+		}
+	})
+	require.Less(t, bytesPerRun, uint64(len(rawInput)/2),
+		"force-stream must not copy the 256 KB raw input field")
 }

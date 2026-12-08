@@ -141,6 +141,27 @@ gateway:
   # streaming is not bounded by this.
   timeout: 60s
 
+  # auth_secret_env names an environment variable holding a shared HMAC-SHA256
+  # secret used to sign x-llm-d-trusted-caller-auth on outbound pipeline calls.
+  # Pair this with requestHandler.trustedCallerAuth on the EPP so EPP preserves
+  # Coordinator-written body fields without disabling sanitization for direct
+  # callers. Coordinator signs HTTP phase calls and (forward-looking) gRPC
+  # prefill and decode legs. EPP verifies HTTP and Vertex AI routes today and
+  # does not inspect native gRPC bodies yet. Passthrough requests and
+  # non-transfer gRPC legs are not signed. Read once at startup. The loader
+  # splits on newlines, trims whitespace, and requires each key to be at least
+  # 32 bytes. Use printable keys such as `openssl rand -base64 32`. The first
+  # line signs and each line verifies. Mutually exclusive with auth_secret_file.
+  # env: COORDINATOR_GATEWAY_AUTH_SECRET_ENV
+  # auth_secret_env: ""
+
+  # auth_secret_file is the path to a file holding the shared HMAC-SHA256
+  # secret (for example, a mounted Kubernetes Secret). Read once at startup.
+  # Each key line must be at least 32 bytes. Mutually exclusive with
+  # auth_secret_env.
+  # env: COORDINATOR_GATEWAY_AUTH_SECRET_FILE
+  # auth_secret_file: ""
+
 # ---------------------------------------------------------------------------
 # pipeline: ordered list of steps that process every request.
 # ---------------------------------------------------------------------------
@@ -566,23 +587,29 @@ pipeline:
       #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
       #
       #   prompt_token_parity compares the prompt token count the decode
-      #   worker reports in its usage block with the number of token IDs the
-      #   render step produced. It needs a render step ahead of it: without
-      #   rendered token IDs there is nothing to compare and the parameter
-      #   does nothing. The same
-      #   parameter exists on conditional-decode, whose served probes
-      #   are checked the same way. A difference
-      #   means decode rendered a different prompt than prefill did: the
-      #   worker ignored forwarded token IDs, or the render service and the
-      #   worker disagree (tokenizer, chat template, processor version,
-      #   chat_template_kwargs). Prefill's KV cache then does not match and
-      #   decode recomputes the prompt; the request still succeeds. Streamed
-      #   chat and completions legs are asked for include_usage when the
-      #   client did not, and that trailing frame is dropped from the
-      #   client's stream; a client that set continuous_usage_stats is left
-      #   alone and not checked. On Messages the cached part of the prompt
-      #   (cache_read_input_tokens, cache_creation_input_tokens) counts
-      #   toward the prompt. The response is never changed otherwise.
+      #   worker reports with the expected count. On HTTP worker legs, it
+      #   compares the worker's usage block with the number of token IDs the
+      #   render step produced. Those legs need a render step ahead of decode:
+      #   without rendered token IDs there is nothing to compare and the
+      #   parameter does nothing. On gRPC worker legs, it needs no render
+      #   step: the reference is the number of token IDs in the client
+      #   request, or the prefill worker's count when the request has no fixed
+      #   client count (text prompts, media, vLLM truncate_prompt_tokens, or
+      #   SGLang batches). When prefill ran, decode is also compared with the
+      #   prefill worker's count. The same parameter exists on
+      #   conditional-decode, whose served probes are checked the same way. A
+      #   difference means decode processed a different prompt than expected:
+      #   the worker ignored forwarded token IDs, or on HTTP legs the render
+      #   service and the worker disagree (tokenizer, chat template, processor
+      #   version, chat_template_kwargs). Prefill's KV cache then does not
+      #   match and decode recomputes the prompt. The request still succeeds.
+      #   On HTTP legs, streamed chat and completions requests are asked for
+      #   include_usage when the client did not, and that trailing frame is
+      #   dropped from the client's stream. A client that set
+      #   continuous_usage_stats is left alone and not checked. On Messages
+      #   the cached part of the prompt (cache_read_input_tokens,
+      #   cache_creation_input_tokens) counts toward the prompt. The response
+      #   is never changed otherwise.
       #     off   - no check
       #     warn  - count (prompt_token_mismatch_total) and log   (default)
       #     error - also record a decode step error

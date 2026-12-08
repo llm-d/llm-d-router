@@ -331,7 +331,7 @@ func TestClient_PlaintextGRPCUsesH2CAndJSONStaysHTTP1(t *testing.T) {
 }
 
 // StreamGRPC sends its segments in order as one body, with the total length,
-// as grpcframe.SetSegmentedBody installs it.
+// as request.SetSegmentedBody installs it.
 func TestClient_StreamGRPCSegmentedBody(t *testing.T) {
 	type got struct {
 		body          []byte
@@ -399,3 +399,186 @@ func TestCheckServerErrorBody(t *testing.T) {
 type failingReader struct{ err error }
 
 func (r *failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	if err != nil {
+		t.Fatalf("NewTrustedCallerAuth: %v", err)
+	}
+
+	type captured struct {
+		profile string
+		authHdr string
+		body    []byte
+	}
+	gotCh := make(chan captured, 2)
+	srv := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotCh <- captured{
+			profile: r.Header.Get(reqcommon.EPPProfileHeaderKey),
+			authHdr: r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			body:    body,
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	c := New(config.GatewayConfig{Address: srv.URL}, WithTrustedCallerAuth(auth))
+
+	t.Run("http_post_signs_and_overwrites_forged_header", func(t *testing.T) {
+		body := []byte(`{"model":"m","kv_transfer_params":{"do_remote_prefill":true}}`)
+		resp, err := c.Post(context.Background(), "/v1/chat/completions", body, map[string]string{
+			reqcommon.EPPProfileHeaderKey:        PhasePrefill,
+			reqcommon.TrustedCallerAuthHeaderKey: "v1=0.forged",
+		})
+		if err != nil {
+			t.Fatalf("Post: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := <-gotCh
+		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
+			t.Fatalf("Verify(Post) failed: %v", err)
+		}
+	})
+
+	t.Run("http_post_segments_signs_and_overwrites_forged_header", func(t *testing.T) {
+		segments := [][]byte{
+			[]byte(`{"messages":`),
+			[]byte(`[{"role":"user","content":"` + strings.Repeat("a", 4096) + `"}]`),
+			[]byte(`,"kv_transfer_params":{"do_remote_prefill":true}}`),
+		}
+		resp, err := c.PostSegments(t.Context(), "/v1/chat/completions", segments, map[string]string{
+			reqcommon.EPPProfileHeaderKey:        PhasePrefill,
+			reqcommon.TrustedCallerAuthHeaderKey: "v1=0.forged",
+		})
+		if err != nil {
+			t.Fatalf("PostSegments: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := <-gotCh
+		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
+			t.Fatalf("Verify(PostSegments) failed: %v", err)
+		}
+	})
+
+	t.Run("grpc_stream_signs_segmented_body", func(t *testing.T) {
+		seg1, seg2 := []byte{0, 0, 0, 0, 5}, []byte("hello")
+		resp, err := c.StreamGRPC(context.Background(), "/vllm.Inference/Generate", map[string]string{
+			reqcommon.EPPProfileHeaderKey: PhaseDecode,
+		}, seg1, seg2)
+		if err != nil {
+			t.Fatalf("StreamGRPC: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := <-gotCh
+		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
+			t.Fatalf("Verify(StreamGRPC) failed: %v", err)
+		}
+	})
+
+	t.Run("grpc_stream_unsigned_skips_signing_and_strips_forged_header", func(t *testing.T) {
+		seg1, seg2 := []byte{0, 0, 0, 0, 5}, []byte("hello")
+		resp, err := c.StreamGRPCUnsigned(context.Background(), "/vllm.Inference/Generate", map[string]string{
+			reqcommon.EPPProfileHeaderKey:        PhaseEncode,
+			reqcommon.TrustedCallerAuthHeaderKey: "v1=0.forged",
+		}, seg1, seg2)
+		if err != nil {
+			t.Fatalf("StreamGRPCUnsigned: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := <-gotCh
+		if got.authHdr != "" {
+			t.Fatalf("%s = %q, want empty on StreamGRPCUnsigned", reqcommon.TrustedCallerAuthHeaderKey, got.authHdr)
+		}
+	})
+
+	t.Run("unconfigured_client_strips_preexisting_auth_header", func(t *testing.T) {
+		plain := New(config.GatewayConfig{Address: srv.URL})
+		resp, err := plain.Post(context.Background(), "/v1/chat/completions", []byte(`{}`), map[string]string{
+			reqcommon.EPPProfileHeaderKey:        PhasePrefill,
+			reqcommon.TrustedCallerAuthHeaderKey: "v1=0.forged",
+		})
+		if err != nil {
+			t.Fatalf("Post: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := <-gotCh
+		if got.authHdr != "" {
+			t.Fatalf("%s = %q, want empty when auth is unconfigured", reqcommon.TrustedCallerAuthHeaderKey, got.authHdr)
+		}
+	})
+}
+
+func TestClient_PostSegments(t *testing.T) {
+	longBlob := strings.Repeat("x", 60)
+	segments := [][]byte{
+		[]byte(`{"image":"`),
+		[]byte(longBlob),
+		[]byte(`","model":"m"}`),
+	}
+	wantBody := `{"image":"` + longBlob + `","model":"m"}`
+
+	type captured struct {
+		body             string
+		contentLength    int64
+		transferEncoding []string
+		header           string
+	}
+	gotCh := make(chan captured, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotCh <- captured{
+			body:             string(body),
+			contentLength:    r.ContentLength,
+			transferEncoding: r.TransferEncoding,
+			header:           r.Header.Get("X-Custom"),
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	c := New(config.GatewayConfig{Address: srv.URL})
+
+	t.Run("sends_exact_content_length_without_chunking", func(t *testing.T) {
+		resp, err := c.PostSegments(context.Background(), "/v1/chat/completions", segments, map[string]string{"X-Custom": "v"})
+		if err != nil {
+			t.Fatalf("PostSegments: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		got := <-gotCh
+		if got.body != wantBody {
+			t.Errorf("body = %q, want %q", got.body, wantBody)
+		}
+		if got.contentLength != int64(len(wantBody)) {
+			t.Errorf("Content-Length = %d, want %d", got.contentLength, len(wantBody))
+		}
+		if len(got.transferEncoding) != 0 {
+			t.Errorf("Transfer-Encoding = %v, want empty (known Content-Length)", got.transferEncoding)
+		}
+		if got.header != "v" {
+			t.Errorf("X-Custom = %q, want %q", got.header, "v")
+		}
+	})
+
+	t.Run("trace_joins_and_redacts_segments", func(t *testing.T) {
+		var logs []string
+		logger := funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{Verbosity: logutil.TRACE})
+		ctx := log.IntoContext(context.Background(), logger)
+
+		resp, err := c.PostSegments(ctx, "/v1/chat/completions", segments, nil)
+		if err != nil {
+			t.Fatalf("PostSegments: %v", err)
+		}
+		_ = resp.Body.Close()
+		<-gotCh
+
+		joinedLogs := strings.Join(logs, "\n")
+		if !strings.Contains(joinedLogs, `"image":"..."`) {
+			t.Errorf("TRACE log did not redact segmented body: %s", joinedLogs)
+		}
+		if strings.Contains(joinedLogs, longBlob) {
+			t.Errorf("TRACE log leaked unredacted blob: %s", joinedLogs)
+		}
+	})
+}
