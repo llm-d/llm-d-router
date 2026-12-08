@@ -1538,6 +1538,23 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	if err != nil {
 		return err
 	}
+	// File mode has no controller manager, so the Pod notification source that feeds
+	// k8s-peer-discovery never binds: the plugin watches its peer Pods itself.
+	if runPeerDiscovery != nil {
+		if k8sPeers, ok := r.PluginHandle.Plugin(rawConfig.DataLayer.Discovery.Peers.PluginRef).(*k8speer.Plugin); ok {
+			start := runPeerDiscovery
+			runPeerDiscovery = func(ctx context.Context) error {
+				cfg, err := ctrl.GetConfig()
+				if err != nil {
+					return fmt.Errorf("peer discovery: kubernetes config: %w", err)
+				}
+				errs := make(chan error, 2)
+				go func() { errs <- start(ctx) }()
+				go func() { errs <- k8sPeers.WatchPods(ctx, cfg) }()
+				return <-errs
+			}
+		}
+	}
 
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
 		return fmt.Errorf("plugin stability validation failed: %w", err)
