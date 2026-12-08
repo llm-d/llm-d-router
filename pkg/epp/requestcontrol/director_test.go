@@ -1703,6 +1703,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 			},
 			wantAdmitPriority: ptr.To(0),
 		},
+		// The band is below the declared priority, so this case yields 0 with or without
+		// the cap and stays green if the cap is removed. It guards against the cap
+		// using max instead of min; the two neighboring cases detect a revert.
 		{
 			name: "a resolved band lowers a declared priority",
 			reqBodyMap: map[string]any{
