@@ -88,8 +88,9 @@ func validatePathRewrites(rules []PathRewrite) error {
 			return fmt.Errorf("rule %d (%s %s=%s): from and to must start with \"/\"", i, r.Type, r.From, r.To)
 		}
 		// To is sent as a path, so a "?" or "#" in it would be escaped into
-		// the path rather than start a query or fragment, and From is compared
-		// with a path that never contains them.
+		// the path rather than start a query or fragment. A From with them
+		// could only match a request that percent-encodes them, which is
+		// almost certainly a mistake.
 		if strings.ContainsAny(r.From, "?#") || strings.ContainsAny(r.To, "?#") {
 			return fmt.Errorf("rule %d (%s %s=%s): from and to are paths and must not contain \"?\" or \"#\"; the request's query string is kept",
 				i, r.Type, r.From, r.To)
