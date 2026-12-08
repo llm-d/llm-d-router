@@ -232,6 +232,9 @@ func (c *Config) validate() error {
 	}
 	switch c.TTFTSource {
 	case TTFTSourceLatencyPredictor, TTFTSourcePrefillThroughput:
+		if c.PrefillSteps != nil {
+			return fmt.Errorf("prefillSteps cannot be set when ttftSource is %q", c.TTFTSource)
+		}
 	case TTFTSourcePrefillSteps:
 		if err := c.PrefillSteps.validate(); err != nil {
 			return err

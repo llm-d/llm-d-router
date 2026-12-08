@@ -324,6 +324,8 @@ func TestFactory_PrefillStepsNeedsNoPeakThroughput(t *testing.T) {
 func TestFactory_InvalidPrefillSteps(t *testing.T) {
 	tests := []struct{ name, params, want string }{
 		{"profile missing", `{"ttftSource": "prefillSteps"}`, "prefillSteps must be set"},
+		{"profile without source", `{"prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4, "stepMs": 345}}`, `prefillSteps cannot be set when ttftSource is "prefillThroughput"`},
+		{"profile with predictor", `{"ttftSource": "latencyPredictor", "prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4, "stepMs": 345}}`, `prefillSteps cannot be set when ttftSource is "latencyPredictor"`},
 		{"no tokens per step", `{"ttftSource": "prefillSteps", "prefillSteps": {"requestsPerStep": 4, "stepMs": 345}}`, "tokensPerStep must be > 0"},
 		{"no requests per step", `{"ttftSource": "prefillSteps", "prefillSteps": {"tokensPerStep": 8192, "stepMs": 345}}`, "requestsPerStep must be > 0"},
 		{"no step time", `{"ttftSource": "prefillSteps", "prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4}}`, "stepMs must be > 0"},
