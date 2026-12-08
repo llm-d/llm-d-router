@@ -65,7 +65,7 @@ Stall health cannot see a stall of a server that writes body bytes before its en
 
 | Parameter                  | Required | Description |
 |----------------------------|----------|-------------|
-| `pollSource`               | no       | Name of the polling data source whose polls decide poll health. Default `metrics-data-source`, the default metrics source. |
+| `pollSource`               | no       | Name of the polling data source whose polls decide poll health. Default `metrics-data-source`, the default metrics source. Set it to a [`health-data-source`](../../../datalayer/source/health/README.md) to decide poll health from a health URL instead of metric scrapes. |
 | `pollFailureThreshold`     | no       | Consecutive failed polls needed to mark an endpoint unhealthy. `0` disables poll health. Default `3`. |
 | `pollFailureDuration`      | no       | How long polls must keep failing to mark an endpoint unhealthy. Must cover several poll intervals of `pollSource`. Default `10s`. |
 | `responseFailureThreshold` | no       | Consecutive failed responses that eject an endpoint. `0` disables response health. Default `5`. |
