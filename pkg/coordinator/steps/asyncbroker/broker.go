@@ -437,8 +437,12 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 func (s *Step) cancelAbandoned(ctx context.Context, tenant, id string) {
 	cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelFn()
-	if err := s.sub.CancelRequests(cancelCtx, []string{envelopeID(tenant, id)}); err != nil {
+	eid := envelopeID(tenant, id)
+	if err := s.sub.CancelRequests(cancelCtx, []string{eid}); err != nil {
 		log.FromContext(ctx).WithName(StepName).Error(err, "failed to cancel abandoned request", "id", id)
+	}
+	if s.mirrors != nil {
+		s.mirrors.removePendingPrimary(cancelCtx, eid)
 	}
 }
 

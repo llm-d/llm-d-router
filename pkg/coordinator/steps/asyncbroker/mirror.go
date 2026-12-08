@@ -42,6 +42,7 @@ import (
 const (
 	shadowClaimReclaimInterval = 50 * time.Millisecond
 	evalStoreTimeout           = 5 * time.Second
+	mirrorDrainTimeout         = 5 * time.Second
 	mirrorSubmitQueueSize      = 1024
 	mirrorSubmitWorkers        = 4
 	evalWriteQueueSize         = 1024
@@ -49,6 +50,7 @@ const (
 	evalWriteMaxAttempts       = 3
 	primarySweepInterval       = 250 * time.Millisecond
 	primarySweepBatchSize      = 100
+	primarySweepMaxPages       = 100
 	mirrorMetaGrace            = 10 * time.Minute
 	mirrorMetaKeyPrefix        = "mirror:meta:"
 	mirrorPrimaryPendingKey    = "mirror:primary:pending"
@@ -321,9 +323,13 @@ type mirrorManager struct {
 	submitCh    chan mirrorSubmitJob
 	evalWriteCh chan evalWriteJob
 
-	stopOnce sync.Once
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	stopOnce     sync.Once
+	bgCancel     context.CancelFunc
+	bgWG         sync.WaitGroup
+	draining     chan struct{}
+	workerCancel context.CancelFunc
+	workerWG     sync.WaitGroup
+	drainTimeout time.Duration
 }
 
 func newMirrorManager(
@@ -372,7 +378,8 @@ func newMirrorManager(
 		})
 	}
 
-	bgCtx, cancel := context.WithCancel(context.Background())
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	workerCtx, workerCancel := context.WithCancel(context.Background())
 	m := &mirrorManager{
 		targets:          targets,
 		primaryRDB:       primaryRDB,
@@ -381,36 +388,39 @@ func newMirrorManager(
 		logger:           logger.WithName("mirror"),
 		submitCh:         make(chan mirrorSubmitJob, mirrorSubmitQueueSize),
 		evalWriteCh:      make(chan evalWriteJob, evalWriteQueueSize),
-		cancel:           cancel,
+		bgCancel:         bgCancel,
+		draining:         make(chan struct{}),
+		workerCancel:     workerCancel,
+		drainTimeout:     mirrorDrainTimeout,
 	}
 
 	for _, t := range targets {
 		target := t
-		m.wg.Add(1)
+		m.bgWG.Add(1)
 		go func() {
-			defer m.wg.Done()
+			defer m.bgWG.Done()
 			target.collectShadowResults(bgCtx)
 		}()
 	}
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		m.sweepPrimaryPending(bgCtx)
+	}()
 	for range mirrorSubmitWorkers {
-		m.wg.Add(1)
+		m.workerWG.Add(1)
 		go func() {
-			defer m.wg.Done()
-			m.runSubmitWorker(bgCtx)
+			defer m.workerWG.Done()
+			m.runSubmitWorker(workerCtx)
 		}()
 	}
 	for range evalWriteWorkers {
-		m.wg.Add(1)
+		m.workerWG.Add(1)
 		go func() {
-			defer m.wg.Done()
-			m.runEvalWriteWorker(bgCtx)
+			defer m.workerWG.Done()
+			m.runEvalWriteWorker(workerCtx)
 		}()
 	}
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		m.sweepPrimaryPending(bgCtx)
-	}()
 
 	return m, nil
 }
@@ -418,8 +428,30 @@ func newMirrorManager(
 func (m *mirrorManager) close() error {
 	var errs []error
 	m.stopOnce.Do(func() {
-		m.cancel()
-		m.wg.Wait()
+		// 1. Stop shadow collectors and the pending sweeper so no further
+		// background jobs are enqueued onto evalWriteCh.
+		m.bgCancel()
+		m.bgWG.Wait()
+
+		// 2. Signal submit and eval-write workers to drain queued items,
+		// bounded by m.drainTimeout before cancelling in-flight worker ops.
+		close(m.draining)
+		drained := make(chan struct{})
+		go func() {
+			m.workerWG.Wait()
+			close(drained)
+		}()
+		timer := time.NewTimer(m.drainTimeout)
+		defer timer.Stop()
+		select {
+		case <-drained:
+		case <-timer.C:
+			m.logger.Info("mirror worker drain timed out, cancelling remaining background writes", "timeout", m.drainTimeout)
+			m.workerCancel()
+			<-drained
+		}
+		m.workerCancel()
+
 		for _, t := range m.targets {
 			if err := t.rdb.Close(); err != nil {
 				errs = append(errs, err)
@@ -441,10 +473,22 @@ func (m *mirrorManager) hasWaitTargets() bool {
 func (m *mirrorManager) runSubmitWorker(ctx context.Context) {
 	for {
 		select {
-		case <-ctx.Done():
-			return
 		case job := <-m.submitCh:
 			m.executeSubmitJob(ctx, job)
+		case <-m.draining:
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case job := <-m.submitCh:
+					m.executeSubmitJob(ctx, job)
+				default:
+					return
+				}
+			}
+		case <-ctx.Done():
+			return
 		}
 	}
 }
@@ -533,10 +577,22 @@ func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJo
 func (m *mirrorManager) runEvalWriteWorker(ctx context.Context) {
 	for {
 		select {
-		case <-ctx.Done():
-			return
 		case job := <-m.evalWriteCh:
 			m.executeEvalWriteJob(ctx, job)
+		case <-m.draining:
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case job := <-m.evalWriteCh:
+					m.executeEvalWriteJob(ctx, job)
+				default:
+					return
+				}
+			}
+		case <-ctx.Done():
+			return
 		}
 	}
 }
@@ -644,6 +700,19 @@ func (m *mirrorManager) trackPendingPrimary(entryKey string, deadlineUnix int64)
 	select {
 	case m.evalWriteCh <- evalWriteJob{entryKey: entryKey, trackPendingUntil: deadlineUnix}:
 	default:
+		m.logger.Error(errors.New("eval write queue full"), "dropped primary pending tracking", "entry_key", entryKey)
+		coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreError)
+	}
+}
+
+// removePendingPrimary removes a cancelled or deleted request from
+// mirror:primary:pending so it does not linger in the pending set until its
+// deadline expires.
+func (m *mirrorManager) removePendingPrimary(ctx context.Context, entryKey string) {
+	remCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+	defer cancel()
+	if err := m.primaryRDB.ZRem(remCtx, mirrorPrimaryPendingKey, entryKey).Err(); err != nil && ctx.Err() == nil {
+		m.logger.Error(err, "failed to remove cancelled request from primary pending set", "entry_key", entryKey)
 	}
 }
 
@@ -671,53 +740,68 @@ func (m *mirrorManager) sweepPrimaryPendingOnce(ctx context.Context) {
 	now := time.Now().Unix()
 	_ = m.primaryRDB.ZRemRangeByScore(sweepCtx, mirrorPrimaryPendingKey, "-inf", strconv.FormatInt(now, 10)).Err()
 
-	entries, err := m.primaryRDB.ZRange(sweepCtx, mirrorPrimaryPendingKey, 0, primarySweepBatchSize-1).Result()
-	if err != nil || len(entries) == 0 {
-		return
-	}
+	var offset int64
+	for range primarySweepMaxPages {
+		if sweepCtx.Err() != nil {
+			return
+		}
+		entries, err := m.primaryRDB.ZRange(sweepCtx, mirrorPrimaryPendingKey, offset, offset+primarySweepBatchSize-1).Result()
+		if err != nil || len(entries) == 0 {
+			return
+		}
 
-	pipe := m.primaryRDB.Pipeline()
-	cmds := make([]*redis.StringCmd, len(entries))
-	for i, eid := range entries {
-		cmds[i] = pipe.LIndex(sweepCtx, resultKeyPrefix+eid, 0)
-	}
-	_, _ = pipe.Exec(sweepCtx)
+		pipe := m.primaryRDB.Pipeline()
+		cmds := make([]*redis.StringCmd, len(entries))
+		for i, eid := range entries {
+			cmds[i] = pipe.LIndex(sweepCtx, resultKeyPrefix+eid, 0)
+		}
+		_, _ = pipe.Exec(sweepCtx)
 
-	for i, eid := range entries {
-		raw, err := cmds[i].Result()
-		if err != nil || raw == "" {
-			continue
+		var claimed int64
+		for i, eid := range entries {
+			raw, err := cmds[i].Result()
+			if err != nil || raw == "" {
+				continue
+			}
+			var res api.ResultMessage
+			if err := json.Unmarshal([]byte(raw), &res); err != nil {
+				continue
+			}
+			// Atomically claim the pending entry so only one replica (or
+			// handleFetch) records it, preventing duplicate metric counts.
+			removed, err := m.primaryRDB.ZRem(sweepCtx, mirrorPrimaryPendingKey, eid).Result()
+			if err != nil || removed == 0 {
+				continue
+			}
+			claimed++
+			tenant, reqID := parseEnvelopeID(eid)
+			meta, _ := loadMirrorMeta(sweepCtx, m.primaryRDB, eid)
+			if tenant == "" {
+				tenant = meta.Tenant
+			}
+			rec := EvalRecord{
+				RequestID:      reqID,
+				Tenant:         tenant,
+				Model:          meta.Model,
+				TargetModel:    meta.Model,
+				Mode:           string(meta.Mode),
+				Pool:           coordmetrics.MirrorPoolPrimary,
+				RequestPayload: meta.RequestPayload,
+				StatusCode:     res.StatusCode,
+				Payload:        res.Payload,
+				ErrorCode:      res.ErrorCode,
+				ErrorMessage:   res.ErrorMessage,
+				RecordedAt:     time.Now().Unix(),
+			}
+			m.enqueuePrimaryEval(eid, rec)
 		}
-		var res api.ResultMessage
-		if err := json.Unmarshal([]byte(raw), &res); err != nil {
-			continue
+
+		if len(entries) < primarySweepBatchSize {
+			return
 		}
-		// Atomically claim the pending entry so only one replica (or
-		// handleFetch) records it, preventing duplicate metric counts.
-		removed, err := m.primaryRDB.ZRem(sweepCtx, mirrorPrimaryPendingKey, eid).Result()
-		if err != nil || removed == 0 {
-			continue
-		}
-		tenant, reqID := parseEnvelopeID(eid)
-		meta, _ := loadMirrorMeta(sweepCtx, m.primaryRDB, eid)
-		if tenant == "" {
-			tenant = meta.Tenant
-		}
-		rec := EvalRecord{
-			RequestID:      reqID,
-			Tenant:         tenant,
-			Model:          meta.Model,
-			TargetModel:    meta.Model,
-			Mode:           string(meta.Mode),
-			Pool:           coordmetrics.MirrorPoolPrimary,
-			RequestPayload: meta.RequestPayload,
-			StatusCode:     res.StatusCode,
-			Payload:        res.Payload,
-			ErrorCode:      res.ErrorCode,
-			ErrorMessage:   res.ErrorMessage,
-			RecordedAt:     time.Now().Unix(),
-		}
-		m.enqueuePrimaryEval(eid, rec)
+		// Advance past unready entries only; claimed entries were removed from
+		// this slice, shifting subsequent entries left by `claimed`.
+		offset += int64(len(entries)) - claimed
 	}
 }
 

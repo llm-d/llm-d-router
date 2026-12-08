@@ -218,17 +218,24 @@ func RecordMirrorShadowDuration(modelName string, d time.Duration) {
 	mirrorShadowDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
 }
 
-// IncMirrorWaitOutcomes increments mirror_wait_outcomes_total for waitForResponse waits.
+// IncMirrorWaitOutcomes increments mirror_wait_outcomes_total for wait_for_response waits.
 func IncMirrorWaitOutcomes(outcome string) {
 	mirrorWaitOutcomesTotal.WithLabelValues(outcome).Inc()
 }
 
-// IncMirrorInflight increments the in-flight mirrored shadow request gauge.
+// AddMirrorEvalEvicted adds evicted unread evaluation records to mirror_eval_evicted_total.
+func AddMirrorEvalEvicted(pool string, count int64) {
+	if count > 0 {
+		mirrorEvalEvictedTotal.WithLabelValues(pool).Add(float64(count))
+	}
+}
+
+// IncMirrorInflight increments the in-flight mirrored shadow submission gauge.
 func IncMirrorInflight() {
 	mirrorInflight.WithLabelValues().Inc()
 }
 
-// DecMirrorInflight decrements the in-flight mirrored shadow request gauge.
+// DecMirrorInflight decrements the in-flight mirrored shadow submission gauge.
 func DecMirrorInflight() {
 	mirrorInflight.WithLabelValues().Dec()
 }

@@ -24,6 +24,8 @@ import (
 	"fmt"
 
 	"github.com/redis/go-redis/v9"
+
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 )
 
 const defaultEvalMaxEntries int64 = 10000
@@ -44,6 +46,7 @@ local isNew = redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 if isNew == 1 then
   redis.call("LPUSH", KEYS[2], ARGV[1])
 end
+local evictedCount = 0
 local maxEntries = tonumber(ARGV[3])
 if maxEntries and maxEntries > 0 then
   local curLen = redis.call("LLEN", KEYS[2])
@@ -53,6 +56,7 @@ if maxEntries and maxEntries > 0 then
       break
     end
     redis.call("HDEL", KEYS[1], evicted)
+    evictedCount = evictedCount + 1
     curLen = curLen - 1
   end
 end
@@ -61,7 +65,7 @@ if ttlSeconds and ttlSeconds > 0 then
   redis.call("EXPIRE", KEYS[1], ttlSeconds)
   redis.call("EXPIRE", KEYS[2], ttlSeconds)
 end
-return isNew
+return evictedCount
 `)
 
 func evalReadyListKey(evalQueue string) string {
@@ -144,7 +148,12 @@ func (t *redisEvalTransport) store(ctx context.Context, queue, entryKey string, 
 	if err != nil {
 		return fmt.Errorf("marshal eval record: %w", err)
 	}
-	return storeEvalScript.Run(ctx, t.rdb, []string{queue, evalReadyListKey(queue)}, entryKey, string(raw), t.maxEntries, t.ttlSeconds).Err()
+	evicted, err := storeEvalScript.Run(ctx, t.rdb, []string{queue, evalReadyListKey(queue)}, entryKey, string(raw), t.maxEntries, t.ttlSeconds).Int64()
+	if err != nil {
+		return err
+	}
+	coordmetrics.AddMirrorEvalEvicted(rec.Pool, evicted)
+	return nil
 }
 
 func (t *redisEvalTransport) exists(ctx context.Context, queue, entryKey string) (bool, error) {

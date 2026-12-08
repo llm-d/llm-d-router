@@ -358,16 +358,25 @@ var (
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,
 			Name:      "mirror_wait_outcomes_total",
-			Help:      metricsutil.HelpMsgWithStability("Total number of wait-mode shadow waits (when waitForResponse is enabled) by outcome (completed, timeout).", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Total number of wait-mode shadow waits (when wait_for_response is enabled) by outcome (completed, timeout).", compbasemetrics.ALPHA),
 		},
 		[]string{"outcome"},
+	)
+
+	mirrorEvalEvictedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_eval_evicted_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of unread evaluation records evicted when an evaluation queue exceeds max_entries, by pool (primary, shadow).", compbasemetrics.ALPHA),
+		},
+		[]string{"pool"},
 	)
 
 	mirrorInflight = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,
 			Name:      "mirror_inflight",
-			Help:      metricsutil.HelpMsgWithStability("Mirrored shadow requests currently awaiting shadow async results.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Mirrored shadow requests currently queued or in flight for shadow submission.", compbasemetrics.ALPHA),
 		},
 		[]string{},
 	)

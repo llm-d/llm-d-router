@@ -223,6 +223,7 @@ func allCollectors() []resettableCollector {
 		mirrorResultsStoredTotal,
 		mirrorShadowDuration,
 		mirrorWaitOutcomesTotal,
+		mirrorEvalEvictedTotal,
 		mirrorInflight,
 	}
 }

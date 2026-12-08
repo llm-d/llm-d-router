@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -744,6 +745,10 @@ func (m *memoryEvalTransport) get(queue, tenant, requestID string) (EvalRecord, 
 
 func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 	t.Run("dedicated redis eval_transport bounds max_entries and applies ttl_seconds", func(t *testing.T) {
+		coordmetrics.Reset()
+		reg := prometheus.NewRegistry()
+		require.NoError(t, coordmetrics.Register(reg))
+
 		evalMR := miniredis.RunT(t)
 		evalRDB := redis.NewClient(&redis.Options{Addr: evalMR.Addr()})
 		t.Cleanup(func() { _ = evalRDB.Close() })
@@ -787,6 +792,9 @@ func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 		evicted, err := evalRDB.HExists(t.Context(), defaultPrimaryEvalQueue, envelopeID("team-a", "req-dedicated-1")).Result()
 		require.NoError(t, err)
 		assert.False(t, evicted, "oldest entry must be evicted when max_entries is exceeded")
+		assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_eval_evicted_total", map[string]string{
+			"pool": "primary",
+		}), 1e-9)
 
 		ttl, err := evalRDB.TTL(t.Context(), defaultPrimaryEvalQueue).Result()
 		require.NoError(t, err)
@@ -890,4 +898,96 @@ func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 		assert.Contains(t, err.Error(), "unknown eval_transport.type")
 		assert.Contains(t, err.Error(), evalTransportTypeRedis)
 	})
+}
+
+func TestMirroringCloseDrainsQueuedJobs(t *testing.T) {
+	step, primaryRDB, shadowRDB := newMirrorTestStep(t, nil, nil)
+	pipe := pipeline.New([]pipeline.Step{
+		step,
+		&stubDecodeStep{status: http.StatusOK, body: `{"choices":[{"text":"drain-primary"}]}`},
+	})
+
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"drain-me"}`, map[string]string{
+		defaultModeHeader:   "passthrough",
+		defaultTenantHeader: "team-a",
+	})
+	reqCtx.RequestID = "req-drain-1"
+
+	require.NoError(t, pipe.Execute(t.Context(), reqCtx))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Immediately close; close() must drain submitCh and evalWriteCh before returning.
+	require.NoError(t, step.Close())
+
+	// Primary eval record and shadow queue submission must both be persisted.
+	raw, err := primaryRDB.HGet(t.Context(), defaultPrimaryEvalQueue, envelopeID("team-a", "req-drain-1")).Result()
+	require.NoError(t, err)
+	assert.Contains(t, raw, "drain-primary")
+	assert.Contains(t, raw, "drain-me")
+
+	sMembers, err := shadowRDB.ZRange(t.Context(), "shadow-team-a", 0, -1).Result()
+	require.NoError(t, err)
+	assert.Len(t, sMembers, 1)
+}
+
+func TestMirroringDeleteRemovesPendingAndSweeperPagesPastStalled(t *testing.T) {
+	step, primaryRDB, _ := newMirrorTestStep(t, nil, nil)
+	r := chi.NewRouter()
+	step.RegisterRoutes(r)
+
+	// 1. DELETE /v1/requests/{id} removes the entry from mirror:primary:pending.
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"cancel-me"}`, map[string]string{
+		defaultModeHeader:   "enqueue",
+		defaultTenantHeader: "team-a",
+	})
+	reqCtx.RequestID = "req-cancel-1"
+	err := step.Execute(t.Context(), reqCtx)
+	require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
+	require.Equal(t, http.StatusAccepted, rec.Code)
+
+	cancelKey := envelopeID("team-a", "req-cancel-1")
+	require.Eventually(t, func() bool {
+		_, err := primaryRDB.ZScore(t.Context(), mirrorPrimaryPendingKey, cancelKey).Result()
+		return err == nil
+	}, 2*time.Second, 20*time.Millisecond)
+
+	delReq := httptest.NewRequest(http.MethodDelete, "/v1/requests/req-cancel-1", nil)
+	delReq.Header.Set(defaultTenantHeader, "team-a")
+	delRec := httptest.NewRecorder()
+	r.ServeHTTP(delRec, delReq)
+	assert.Equal(t, http.StatusNoContent, delRec.Code)
+
+	_, err = primaryRDB.ZScore(t.Context(), mirrorPrimaryPendingKey, cancelKey).Result()
+	assert.ErrorIs(t, err, redis.Nil, "DELETE must remove entry from mirror:primary:pending")
+
+	// 2. Seed >primarySweepBatchSize stalled entries at the front of mirror:primary:pending
+	//    and one ready entry behind them; sweeper must page past stalled entries and record it.
+	baseScore := float64(time.Now().Add(30 * time.Minute).Unix())
+	for i := range primarySweepBatchSize + 5 {
+		require.NoError(t, primaryRDB.ZAdd(t.Context(), mirrorPrimaryPendingKey, redis.Z{
+			Score:  baseScore + float64(i),
+			Member: envelopeID("team-a", "stalled-"+strconv.Itoa(i)),
+		}).Err())
+	}
+	readyID := "req-behind-stalled"
+	readyKey := envelopeID("team-a", readyID)
+	require.NoError(t, primaryRDB.ZAdd(t.Context(), mirrorPrimaryPendingKey, redis.Z{
+		Score:  baseScore + float64(primarySweepBatchSize+50),
+		Member: readyKey,
+	}).Err())
+	metaRaw, err := json.Marshal(mirroredReqMeta{
+		Tenant:         "team-a",
+		Model:          "test-model",
+		Mode:           asyncModeEnqueue,
+		RequestPayload: `{"model":"test-model","prompt":"behind-stalled"}`,
+	})
+	require.NoError(t, err)
+	require.NoError(t, primaryRDB.Set(t.Context(), mirrorMetaKey(readyKey), metaRaw, time.Hour).Err())
+	pRes, err := json.Marshal(api.ResultMessage{StatusCode: http.StatusOK, Payload: `{"choices":[{"text":"swept-page-2"}]}`})
+	require.NoError(t, err)
+	require.NoError(t, primaryRDB.LPush(t.Context(), resultKey("team-a", readyID), string(pRes)).Err())
+
+	pEval := readEvalRecord(t, primaryRDB, defaultPrimaryEvalQueue, "team-a", readyID)
+	assert.JSONEq(t, `{"model":"test-model","prompt":"behind-stalled"}`, pEval.RequestPayload)
+	assert.Contains(t, pEval.Payload, "swept-page-2")
 }

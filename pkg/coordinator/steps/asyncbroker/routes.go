@@ -135,6 +135,9 @@ func (s *Step) handleDelete(w http.ResponseWriter, r *http.Request) {
 	if err := s.sub.CancelRequests(r.Context(), []string{envelopeID(tenant, id)}); err != nil {
 		s.logger.Error(err, "failed to cancel request on delete", "id", id)
 	}
+	if s.mirrors != nil {
+		s.mirrors.removePendingPrimary(r.Context(), envelopeID(tenant, id))
+	}
 	if err := s.rdb.Del(r.Context(), resultKey(tenant, id)).Err(); err != nil {
 		s.logger.Error(err, "failed to delete result", "id", id)
 		writeOpenAIError(w, http.StatusInternalServerError, "api_error", "DELETE_FAILED",
