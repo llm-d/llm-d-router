@@ -1046,6 +1046,11 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "Error (Scheduling) - Duplicate PluginRef in One Profile",
+			configText: errorDuplicatePluginRefInProfileText,
+			wantErr:    true,
+		},
+		{
 			name:       "Error (Scheduling) - Multiple Profile Handlers",
 			configText: errorTwoProfileHandlersText,
 			wantErr:    true,
