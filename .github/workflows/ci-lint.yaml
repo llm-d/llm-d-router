@@ -52,6 +52,7 @@ jobs:
           filters: |
             src:
               - '**/*.go'
+              - '**/*.sh'
               - Dockerfile.*
               - Makefile*
               - go.mod
@@ -67,6 +68,7 @@ jobs:
               - test/**
               - .github/actions/merge-pr-onto-base/action.yml
               - .github/scripts/merge-pr-onto-base.*
+              - .github/scripts/verify-dockerfile-copy-coverage.*
               - .github/workflows/ci-lint.yaml
 
   lint:
@@ -92,10 +94,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
-
-      - name: Verify go.mod and go.sum are tidy
-        run: go mod tidy -diff
+          cache: false
 
       - name: Create Go cache dirs
         id: go-cache
@@ -113,6 +112,11 @@ jobs:
           restore-keys: |
             gomod-${{ runner.os }}-
 
+      - name: Verify go.mod and go.sum are tidy
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: go mod tidy -diff
+
       - name: Restore Go build cache
         id: go-build-cache
         uses: actions/cache/restore@v6
@@ -124,6 +128,14 @@ jobs:
 
       - name: Test merge-pr-onto-base script
         run: bash .github/scripts/merge-pr-onto-base.test.sh
+
+      - name: Test verify-dockerfile-copy-coverage script
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: bash .github/scripts/verify-dockerfile-copy-coverage.test.sh
+
+      - name: Verify copyright notices
+        run: make verify-boilerplate
 
       - name: Verify telemetry generation and contracts
         env:
@@ -145,9 +157,10 @@ jobs:
         run: make lint
 
       - name: Run govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.3.0
-          govulncheck ./...
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make vulncheck
 
       # A lint or govulncheck failure would otherwise skip gosec, leaving the
       # SARIF upload below with no file for that commit. Gated on the build
@@ -209,12 +222,35 @@ jobs:
       # Pinned to a commit SHA rather than a tag, unlike other actions in this
       # workflow, per GitHub's guidance for actions that write security data.
       - name: Upload gosec SARIF
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: gosec.sarif
           category: gosec
           ref: ${{ github.ref }}
           sha: ${{ github.sha }}
+
+  # The bundle under docs/review/ links to files and routes paths across the
+  # repository, so a change anywhere can break it and no path filter applies.
+  # The script needs only the Python standard library, so it runs on the
+  # runner instead of in the builder that make verify-review-playbook uses.
+  review-playbook:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      # Independent single job with no cross-job artifacts; unpinned resolution is safe.
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+
+      - name: Verify review playbook
+        run: |
+          python3 hack/render_playbook.py --check || {
+            echo "::error::Review bundle check failed. A new package under cmd/, pkg/, or internal/ needs a row in docs/review/playbooks/review_a_pull_request.md. See docs/review/playbooks/maintain_review_bundle.md."
+            exit 1
+          }
 
   # The configs under test/testdata/plugins/stable/ are the written-down form of the
   # backwards-compatibility promise made when a plugin is promoted to Stable. Editing

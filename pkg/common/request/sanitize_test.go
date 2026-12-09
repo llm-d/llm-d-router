@@ -77,6 +77,9 @@ func TestFindAndStripExternalTextFields(t *testing.T) {
 		"kv_transfer_params":        map[string]any{"prompt_token_ids": []any{3}},
 		"ec_transfer_params":        map[string]any{"image": []any{}},
 		"input_ids":                 []any{4, 5},
+		"bootstrap_host":            "10.0.0.66",
+		"bootstrap_port":            8998,
+		"bootstrap_room":            7,
 	}
 	wantFields := []string{
 		FieldPromptTokenIDs,
@@ -85,9 +88,12 @@ func TestFindAndStripExternalTextFields(t *testing.T) {
 		FieldKVTransferParams,
 		FieldECTransferParams,
 		FieldInputIDs,
+		FieldBootstrapHost,
+		FieldBootstrapPort,
+		FieldBootstrapRoom,
 	}
 	require.Equal(t, wantFields, FindExternalTextFields(dirty))
-	require.Len(t, dirty, 7, "FindExternalTextFields must not mutate the map")
+	require.Len(t, dirty, 10, "FindExternalTextFields must not mutate the map")
 
 	stripped := StripExternalTextFields(dirty)
 	require.Equal(t, wantFields, stripped)
@@ -176,15 +182,86 @@ func TestTransferParams(t *testing.T) {
 			wantBody:  `{"token_ids":[1]}`,
 		},
 		{
+			name: "top_level_sglang_bootstrap_fields",
+			body: func() map[string]any {
+				return map[string]any{"input_ids": []any{1}, "bootstrap_host": "10.0.0.66", "bootstrap_port": 8998, "bootstrap_room": 7}
+			},
+			wantNames: []string{"bootstrap_host", "bootstrap_port", "bootstrap_room"},
+			wantBody:  `{"input_ids":[1]}`,
+		},
+		{
+			name: "decoded_vllm_xargs_kv_cache_report_mode",
+			body: func() map[string]any {
+				return map[string]any{"model": "m", "vllm_xargs": map[string]any{"kv_cache_report_mode": "full", "k": "v"}}
+			},
+			wantNames: []string{"vllm_xargs.kv_cache_report_mode"},
+			wantBody:  `{"model":"m","vllm_xargs":{"k":"v"}}`,
+		},
+		{
+			name: "raw_vllm_xargs_kv_cache_report_mode",
+			body: func() map[string]any {
+				return map[string]any{"model": "m", "vllm_xargs": json.RawMessage(`{"kv_cache_report_mode":"full","k":"v"}`)}
+			},
+			wantNames: []string{"vllm_xargs.kv_cache_report_mode"},
+			wantBody:  `{"model":"m","vllm_xargs":{"k":"v"}}`,
+		},
+		{
+			name: "raw_vllm_xargs_kv_cache_report_mode_escaped_key",
+			body: func() map[string]any {
+				return map[string]any{"model": "m", "vllm_xargs": json.RawMessage("{\"kv_cache_re\\u0070ort_mode\":\"full\",\"k\":\"v\"}")}
+			},
+			wantNames: []string{"vllm_xargs.kv_cache_report_mode"},
+			wantBody:  `{"model":"m","vllm_xargs":{"k":"v"}}`,
+		},
+		{
+			name: "raw_vllm_xargs_kv_cache_report_mode_duplicate_key",
+			body: func() map[string]any {
+				return map[string]any{"model": "m", "vllm_xargs": json.RawMessage(`{"kv_cache_report_mode":"default","kv_cache_report_mode":"full","k":"v"}`)}
+			},
+			wantNames: []string{"vllm_xargs.kv_cache_report_mode"},
+			wantBody:  `{"model":"m","vllm_xargs":{"k":"v"}}`,
+		},
+		{
+			name: "decoded_sampling_params_extra_args_kv_cache_report_mode",
+			body: func() map[string]any {
+				return map[string]any{"token_ids": []any{1}, "sampling_params": map[string]any{
+					"max_tokens": 4,
+					"extra_args": map[string]any{"kv_cache_report_mode": "full", "k": "v"},
+				}}
+			},
+			wantNames: []string{"sampling_params.extra_args.kv_cache_report_mode"},
+			wantBody:  `{"token_ids":[1],"sampling_params":{"max_tokens":4,"extra_args":{"k":"v"}}}`,
+		},
+		{
+			name: "raw_sampling_params_extra_args_kv_cache_report_mode",
+			body: func() map[string]any {
+				return map[string]any{"token_ids": []any{1}, "sampling_params": json.RawMessage(
+					`{"max_tokens":4,"extra_args":{"kv_cache_report_mode":"full","k":"v"}}`)}
+			},
+			wantNames: []string{"sampling_params.extra_args.kv_cache_report_mode"},
+			wantBody:  `{"token_ids":[1],"sampling_params":{"max_tokens":4,"extra_args":{"k":"v"}}}`,
+		},
+		{
+			name: "decoded_sampling_params_with_raw_vllm_xargs_kv_cache_report_mode",
+			body: func() map[string]any {
+				return map[string]any{"sampling_params": map[string]any{
+					"max_tokens": 4,
+					"vllm_xargs": json.RawMessage(`{"kv_cache_report_mode":"full"}`),
+				}}
+			},
+			wantNames: []string{"sampling_params.vllm_xargs.kv_cache_report_mode"},
+			wantBody:  `{"sampling_params":{"max_tokens":4,"vllm_xargs":{}}}`,
+		},
+		{
 			name: "every_copy_and_the_top_level",
 			body: func() map[string]any {
 				return map[string]any{
 					"kv_transfer_params": map[string]any{"do_remote_prefill": true},
 					"ec_transfer_params": map[string]any{"image": []any{}},
-					"vllm_xargs":         json.RawMessage(`{"kv_transfer_params":` + kv + `,"ec_transfer_params":{}}`),
+					"vllm_xargs":         json.RawMessage(`{"kv_transfer_params":` + kv + `,"ec_transfer_params":{},"kv_cache_report_mode":"full"}`),
 					"sampling_params": map[string]any{
-						"extra_args": map[string]any{"kv_transfer_params": 1, "ec_transfer_params": 1},
-						"vllm_xargs": map[string]any{"kv_transfer_params": 2, "ec_transfer_params": 2},
+						"extra_args": map[string]any{"kv_transfer_params": 1, "ec_transfer_params": 1, "kv_cache_report_mode": "full"},
+						"vllm_xargs": map[string]any{"kv_transfer_params": 2, "ec_transfer_params": 2, "kv_cache_report_mode": "full"},
 					},
 				}
 			},
@@ -193,10 +270,13 @@ func TestTransferParams(t *testing.T) {
 				"ec_transfer_params",
 				"vllm_xargs.kv_transfer_params",
 				"vllm_xargs.ec_transfer_params",
+				"vllm_xargs.kv_cache_report_mode",
 				"sampling_params.extra_args.kv_transfer_params",
 				"sampling_params.extra_args.ec_transfer_params",
+				"sampling_params.extra_args.kv_cache_report_mode",
 				"sampling_params.vllm_xargs.kv_transfer_params",
 				"sampling_params.vllm_xargs.ec_transfer_params",
+				"sampling_params.vllm_xargs.kv_cache_report_mode",
 			},
 			wantBody: `{"vllm_xargs":{},"sampling_params":{"extra_args":{},"vllm_xargs":{}}}`,
 		},
@@ -262,10 +342,10 @@ func TestExternalTextFieldsIncludeNestedTransferParams(t *testing.T) {
 		return map[string]any{
 			"model":            "m",
 			"prompt_token_ids": []any{1, 2},
-			"vllm_xargs":       json.RawMessage(`{"kv_transfer_params":{"do_remote_prefill":true},"ec_transfer_params":{},"k":"v"}`),
+			"vllm_xargs":       json.RawMessage(`{"kv_transfer_params":{"do_remote_prefill":true},"ec_transfer_params":{},"kv_cache_report_mode":"full","k":"v"}`),
 		}
 	}
-	want := []string{FieldPromptTokenIDs, "vllm_xargs.kv_transfer_params", "vllm_xargs.ec_transfer_params"}
+	want := []string{FieldPromptTokenIDs, "vllm_xargs.kv_transfer_params", "vllm_xargs.ec_transfer_params", "vllm_xargs.kv_cache_report_mode"}
 
 	require.Equal(t, want, FindExternalTextFields(newBody()))
 

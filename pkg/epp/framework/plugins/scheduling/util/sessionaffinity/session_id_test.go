@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -53,10 +54,14 @@ func newTestSessionIDHeader(t *testing.T, overrides func(*testOptions)) *Session
 		EvictionTTLSeconds:   opts.evictionTTLSeconds,
 		EvictionSweepSeconds: 10,
 	}
-	return NewSessionIDHeader(
+	s, err := NewSessionIDHeader(
 		config, opts.profileName, testPluginKey,
 		utils.NewTestHandle(utils.NewTestContext(t)),
 	)
+	if err != nil {
+		t.Fatalf("NewSessionIDHeader: %v", err)
+	}
+	return s
 }
 
 // newTestEndpoint returns an endpoint whose pod key (NamespacedName.String())
@@ -404,6 +409,143 @@ func TestSessionIDHeader_RunEvictionSparesRefreshedBinding(t *testing.T) {
 	}
 }
 
+// With the default TTL of 300s and sweep of 10s, pastTTL expires any binding
+// that is not in use and withinTTL expires none.
+const (
+	withinTTL = 290 * time.Second
+	pastTTL   = 320 * time.Second
+)
+
+// startRequest runs PreRequest for a request of session s1 routed to pod and
+// returns the function that ends its stream.
+func startRequest(t *testing.T, s *SessionIDHeader, pod string) (end func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	s.PreRequest(ctx, requestWithSession("s1"), schedulingResultFor(newTestEndpoint(pod)))
+	return func() {
+		cancel()
+		synctest.Wait()
+	}
+}
+
+func TestSessionIDHeader_RunningRequestHoldsBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSessionIDHeader(t, nil)
+		end := startRequest(t, s, "pod-a")
+
+		time.Sleep(pastTTL)
+		if got, want := s.boundPod("s1"), podKey("pod-a"); got != want {
+			t.Errorf("boundPod while the request runs = %q, want %q", got, want)
+		}
+
+		end()
+		time.Sleep(withinTTL)
+		if got, want := s.boundPod("s1"), podKey("pod-a"); got != want {
+			t.Errorf("boundPod within the TTL from the end of the request = %q, want %q", got, want)
+		}
+
+		time.Sleep(pastTTL - withinTTL)
+		if got := s.boundPod("s1"); got != "" {
+			t.Errorf("boundPod past the TTL from the end of the request = %q, want unbound", got)
+		}
+	})
+}
+
+func TestSessionIDHeader_LastRunningRequestReleasesBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSessionIDHeader(t, nil)
+		endLong := startRequest(t, s, "pod-a")
+		endShort := startRequest(t, s, "pod-a")
+
+		endShort()
+		time.Sleep(pastTTL)
+		if got, want := s.boundPod("s1"), podKey("pod-a"); got != want {
+			t.Errorf("boundPod with one request running = %q, want %q", got, want)
+		}
+
+		endLong()
+		time.Sleep(pastTTL)
+		if got := s.boundPod("s1"); got != "" {
+			t.Errorf("boundPod with no request running = %q, want unbound", got)
+		}
+		if len(s.running) != 0 {
+			t.Errorf("running = %v, want empty", s.running)
+		}
+	})
+}
+
+// A request still running on the pod the session left neither holds nor
+// refreshes the binding to the pod the session migrated to.
+func TestSessionIDHeader_RequestOnPreviousPodDoesNotHoldBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSessionIDHeader(t, nil)
+		startRequest(t, s, "pod-a")
+		endEarlier := startRequest(t, s, "pod-a")
+		s.Choose(t.Context(), requestWithSession("s1"), []scheduling.Endpoint{newTestEndpoint("pod-b")})
+		endOnB := startRequest(t, s, "pod-b")
+		if got, want := s.boundPod("s1"), podKey("pod-b"); got != want {
+			t.Fatalf("boundPod after migration = %q, want %q", got, want)
+		}
+
+		endOnB()
+		time.Sleep(withinTTL)
+		endEarlier()
+		time.Sleep(pastTTL - withinTTL)
+		if got := s.boundPod("s1"); got != "" {
+			t.Errorf("boundPod past the TTL = %q, want unbound", got)
+		}
+	})
+}
+
+// A request that ran on another pod than the one its session was bound to does
+// not bind the session when it ends after the binding expired.
+func TestSessionIDHeader_RequestEndDoesNotBind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSessionIDHeader(t, nil)
+		endOnA := startRequest(t, s, "pod-a")
+		endOutvoted := startRequest(t, s, "pod-b")
+		endOnA()
+		time.Sleep(pastTTL)
+
+		endOutvoted()
+		if got := s.boundPod("s1"); got != "" {
+			t.Errorf("boundPod = %q, want unbound", got)
+		}
+	})
+}
+
+// A context that is never done gives no request end, so the request does not
+// hold its binding.
+func TestSessionIDHeader_UncancellableContextDoesNotHoldBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSessionIDHeader(t, nil)
+		s.PreRequest(context.Background(), requestWithSession("s1"), schedulingResultFor(newTestEndpoint("pod-a")))
+
+		time.Sleep(pastTTL)
+		if got := s.boundPod("s1"); got != "" {
+			t.Errorf("boundPod = %q, want unbound", got)
+		}
+	})
+}
+
+// NewSessionIDHeader rejects an eviction schedule that does not convert to
+// positive durations, since the sweep ticker panics on a zero interval.
+func TestNewSessionIDHeader_RejectsUnrepresentableSchedule(t *testing.T) {
+	for _, tt := range []struct {
+		config  SessionIDConfig
+		wantErr string
+	}{
+		{SessionIDConfig{EvictionTTLSeconds: 300}, "evictionSweepSeconds must be > 0, got 0"},
+		{SessionIDConfig{EvictionTTLSeconds: 1e-10, EvictionSweepSeconds: 10}, "evictionTtlSeconds 1e-10 is too small to represent as a duration"},
+		{SessionIDConfig{EvictionTTLSeconds: 300, EvictionSweepSeconds: 1e300}, "evictionSweepSeconds 1e+300 exceeds the representable duration"},
+	} {
+		_, err := NewSessionIDHeader(tt.config, "", testPluginKey, utils.NewTestHandle(utils.NewTestContext(t)))
+		if err == nil || err.Error() != tt.wantErr {
+			t.Errorf("NewSessionIDHeader(%+v) error = %v, want %q", tt.config, err, tt.wantErr)
+		}
+	}
+}
+
 func TestSessionIDHeader_ResponseHeader_IsNoOp(t *testing.T) {
 	s := newTestSessionIDHeader(t, nil)
 	s.ResponseHeader(context.Background(), nil, nil, nil)
@@ -413,10 +555,14 @@ func TestSessionIDHeader_ResponseHeader_IsNoOp(t *testing.T) {
 // for exercising resolveSessionID in isolation.
 func headerWithSources(t *testing.T, sources ...SessionIDSource) *SessionIDHeader {
 	t.Helper()
-	return NewSessionIDHeader(
+	s, err := NewSessionIDHeader(
 		SessionIDConfig{Sources: sources, EvictionTTLSeconds: 300, EvictionSweepSeconds: 10},
 		"", testPluginKey, utils.NewTestHandle(utils.NewTestContext(t)),
 	)
+	if err != nil {
+		t.Fatalf("NewSessionIDHeader: %v", err)
+	}
+	return s
 }
 
 // namedSessionID mimics a producer publishing its identifier under a named
@@ -698,10 +844,13 @@ func TestSessionIDHeader_Consumes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := NewSessionIDHeader(
+			s, err := NewSessionIDHeader(
 				SessionIDConfig{Sources: tt.sources, EvictionTTLSeconds: 300, EvictionSweepSeconds: 10},
 				"", testPluginKey, handle,
 			)
+			if err != nil {
+				t.Fatalf("NewSessionIDHeader: %v", err)
+			}
 
 			consumes := s.Consumes()
 			if len(consumes.Required) != 0 {

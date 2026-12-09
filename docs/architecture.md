@@ -103,16 +103,23 @@ Before request control starts, the EPP drops client copies of router-owned body 
 
 - On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
   `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
-  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, and `input_ids`. A
-  worker uses client token IDs in place of the chat template.
+  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, `input_ids`,
+  `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`. A worker uses client token IDs
+  in place of the chat template.
 - On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
-  `/generate`) it keeps the token IDs and drops `kv_transfer_params` and
-  `ec_transfer_params`.
+  `/generate`) it keeps the token IDs and drops `kv_transfer_params`,
+  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`.
 
 `kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
-or encoder outputs from. A vLLM worker also reads both fields from `vllm_xargs`,
-`sampling_params.extra_args`, and `sampling_params.vllm_xargs`. On each route, the EPP
-handles those copies as it handles the top-level fields.
+or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
+vLLM worker reads these fields from `vllm_xargs`, `sampling_params.extra_args`, and
+`sampling_params.vllm_xargs`. On each route, the EPP handles those copies as it handles
+the top-level transfer fields.
+`bootstrap_host`, `bootstrap_port`, and `bootstrap_room` name the prefill pod and room
+that an SGLang decode worker pulls KV blocks from. The sidecar writes its own values on
+P/D requests. On decoder-only HTTP requests it removes client copies, as it removes
+`do_remote_prefill` and `do_remote_decode`, under every
+`bodyFieldsSanitizationPolicy`, including `trustCaller`.
 
 EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
 the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
@@ -127,9 +134,30 @@ requestHandler:
   bodyFieldsSanitizationPolicy: reject
 ```
 
+To trust an internal caller such as the Coordinator while still sanitizing
+direct client traffic, configure `requestHandler.trustedCallerAuth` with a
+shared HMAC-SHA256 secret (from `secretEnv` or `secretFile`). When a request
+carrying router-owned fields includes a valid `x-llm-d-trusted-caller-auth`
+signature covering `x-llm-d-epp-profile` and the SHA-256 digest of the raw body,
+the EPP keeps those fields. The EPP always removes `x-llm-d-trusted-caller-auth`
+before forwarding requests upstream. In multi-hop topologies such as Coordinator
+to hub EPP to cluster EPP, only the first EPP hop can verify the signature. The
+EPP reads the secret once at startup, splits it on newlines, trims whitespace on
+each line, and requires each key to be at least 32 bytes. Use printable keys
+such as `openssl rand -base64 32` rather than raw random bytes.
+
+```yaml
+requestHandler:
+  bodyFieldsSanitizationPolicy: strip
+  trustedCallerAuth:
+    secretFile: /etc/llm-d/caller-auth/secret
+    # maxClockSkew: 60s
+```
+
 The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that carries
-one of the fields gets HTTP 400 under both `strip` and `reject`. The EPP does not
-inspect native gRPC requests (`vllm.Inference`, `sglang.api.v1`).
+one of the fields gets HTTP 400 under both `strip` and `reject` unless it carries a
+valid `x-llm-d-trusted-caller-auth` signature. The EPP does not inspect or verify
+native gRPC requests (`vllm.Inference`, `sglang.api.v1`) today.
 
 #### Scheduling
 
@@ -274,6 +302,9 @@ A complete configuration might look like this:
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
+- type: token-producer
+  parameters:
+    modelName: model-name
 - type: precise-prefix-cache-producer
   parameters:
     tokenProcessorConfig:
@@ -315,6 +346,16 @@ epp --validate-config --config-file epp-config.yaml --pool-name my-pool
 Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
  `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
  `--objectives-file` is loaded and checked too.
+
+Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
+supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
+and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
+and the last valid configuration remains active. `--config-text` cannot be watched.
+If EPP cannot start the file watcher, it logs the setup error and polls the file every 30 seconds.
+
+Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
+`--config-file` at the file inside it. A ConfigMap file mounted with `subPath` stays at its
+initial version. For Helm upgrades, see [Hot reload scheduling profiles](../config/charts/README.md#hot-reload-scheduling-profiles).
 
 Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These

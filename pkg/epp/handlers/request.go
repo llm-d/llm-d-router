@@ -19,6 +19,7 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
@@ -93,6 +94,28 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 
 	reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
 	reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
+
+	if s.maxRequestBodySize > 0 || s.requestBodyBudget != nil {
+		if cl, ok := reqCtx.Request.Headers["content-length"]; ok {
+			if n, parseErr := strconv.ParseInt(strings.TrimSpace(cl), 10, 64); parseErr == nil {
+				if n == 0 {
+					return nil
+				}
+				if s.maxRequestBodySize > 0 && n > int64(s.maxRequestBodySize) {
+					return errcommon.Error{
+						Code: errcommon.PayloadTooLarge,
+						Msg:  fmt.Sprintf("request body exceeds the %d-byte limit", s.maxRequestBodySize),
+					}
+				}
+				if s.requestBodyBudget != nil && n > 0 && !s.requestBodyBudget.canFit(n) {
+					return rejectRequestBodyBudget()
+				}
+			}
+		}
+	}
+	if s.requestBodyBudget != nil && s.requestBodyBudget.isFull() {
+		return rejectRequestBodyBudget()
+	}
 
 	return nil
 }
@@ -249,6 +272,7 @@ func (s *StreamingServer) generateHeaders(ctx context.Context, reqCtx *RequestCo
 // eppOwnedHeaders reach the forwarded request only with a value EPP set.
 var eppOwnedHeaders = request.InputControlHeaders.
 	Union(request.ScreeningHeaders).
+	Union(request.CallerAuthHeaders).
 	Union(request.OutputInjectionHeaders).
 	Union(request.InternalRoutingHeaders).
 	Union(request.TracePropagationHeaders)

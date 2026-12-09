@@ -82,3 +82,42 @@ func TestMultiClusterMetricsDataSourceFactoryFiltersFamilies(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"selected"}, sortedKeys(got))
 }
+
+// A cluster's metricsPaths label lists one path per pool, scraped into one payload; one failing
+// path fails the poll. A cluster without the label is scraped on the source's path.
+func TestMultiClusterMetricsDataSourceEndpointPaths(t *testing.T) {
+	bodies := map[string]string{"/metrics": `held{inference_pool="one"} 3`,
+		"/metrics/prefill": `held 1`, "/metrics/decode": `held 7`} // no inference_pool: pools are named by path
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, ok := bodies[r.URL.Path]; ok {
+			_, _ = w.Write([]byte("# TYPE held gauge\n" + body + "\n"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	p, err := MultiClusterMetricsDataSourceFactory("mc", json.NewDecoder(strings.NewReader(`{"scheme":"http"}`)), nil)
+	require.NoError(t, err)
+	src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
+	poll := func(paths string) (map[string]float64, error) {
+		got, err := src.Poll(context.Background(), fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host,
+			Labels: map[string]string{MetricsPathsLabel: paths}}, nil))
+		pools := map[string]float64{}
+		for _, m := range got["held"].GetMetric() {
+			l := m.GetLabel()
+			pools[l[len(l)-1].GetValue()] = m.GetGauge().GetValue()
+		}
+		return pools, err
+	}
+
+	pools, err := poll("/metrics/prefill, /metrics/decode")
+	require.NoError(t, err)
+	require.Equal(t, map[string]float64{"/metrics/prefill": 1, "/metrics/decode": 7}, pools)
+	pools, err = poll("")
+	require.NoError(t, err)
+	require.Equal(t, map[string]float64{"one": 3}, pools)
+	_, err = poll("/metrics/prefill,/metrics/missing")
+	require.Error(t, err)
+}

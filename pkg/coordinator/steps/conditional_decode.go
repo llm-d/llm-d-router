@@ -53,7 +53,7 @@ func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (
 	if gwClient == nil {
 		return nil, errors.New("conditional-decode: gateway client is required")
 	}
-	if err := rejectUseOpenAIFormatOverride(ConditionalDecodeStepName, params); err != nil {
+	if err := rejectWorkerFormatOverride(ConditionalDecodeStepName, params); err != nil {
 		return nil, err
 	}
 	if err := rejectForceStreamParams(ConditionalDecodeStepName, params); err != nil {
@@ -164,7 +164,9 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 		logCacheMiss(logger, out.Status)
 		return nil
 	}
-	if out.TransportErr != nil {
+	// A transport error after the worker answered was counted by
+	// onProbeResponse under the answer's status.
+	if out.TransportErr != nil && out.Status == 0 {
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultTransportError)
 	}
 	if err := out.streamedError(ConditionalDecodeStepName); err != nil {

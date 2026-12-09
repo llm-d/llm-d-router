@@ -3,6 +3,7 @@ router:
     create: true
   epp:
     pluginsConfigFile: epp-config.yaml
+    lifecycle: {}
     flags:
       v: 4
       allow-experimental-plugins: true
@@ -24,6 +25,7 @@ router:
         memory: 1Gi
   proxy:
     failOpen: false
+    lifecycle: {}
     resources:
       requests:
         cpu: 100m

@@ -80,6 +80,7 @@ const (
 	NotFound           = "NotFound"
 	PreconditionFailed = "PreconditionFailed"
 	PayloadTooLarge    = "PayloadTooLarge"
+	RequestTimeout     = "RequestTimeout"
 	Internal           = "Internal"
 	ServiceUnavailable = "ServiceUnavailable"
 	ModelServerError   = "ModelServerError"
@@ -126,6 +127,7 @@ var httpCodes = map[string]envoyTypePb.StatusCode{
 	NotFound:           envoyTypePb.StatusCode_NotFound,
 	PreconditionFailed: envoyTypePb.StatusCode_PreconditionFailed,
 	PayloadTooLarge:    envoyTypePb.StatusCode_PayloadTooLarge,
+	RequestTimeout:     envoyTypePb.StatusCode_RequestTimeout,
 	ResourceExhausted:  envoyTypePb.StatusCode_TooManyRequests,
 	Internal:           envoyTypePb.StatusCode_InternalServerError,
 	ServiceUnavailable: envoyTypePb.StatusCode_ServiceUnavailable,
