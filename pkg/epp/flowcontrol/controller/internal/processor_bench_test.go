@@ -78,7 +78,7 @@ func runDrainBurstTick(b *testing.B, servers int) {
 	p := NewProcessor(ctx, "bench-pool", reg, nil, sd,
 		&mocks.MockEndpointCandidates{Candidates: endpoints},
 		usagelimits.DefaultPolicy(), bandselection.DefaultPolicy(),
-		clock.RealClock{}, time.Minute, time.Hour, 100, true, logr.Discard(), nil)
+		clock.RealClock{}, time.Minute, time.Hour, 100, logr.Discard(), nil)
 	if !p.burstDrain {
 		b.Fatal("requests-mode concurrency detector must enable burst drain")
 	}

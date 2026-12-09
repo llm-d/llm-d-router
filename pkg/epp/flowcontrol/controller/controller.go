@@ -57,7 +57,6 @@ type processorFactory func(
 	noEndpointRequestTTL time.Duration,
 	cleanupSweepInterval time.Duration,
 	enqueueChannelBufferSize int,
-	enableBurstDrain bool,
 	logger logr.Logger,
 	reclamation *internal.ReclamationController,
 ) processor
@@ -162,7 +161,6 @@ func NewFlowController(
 			noEndpointRequestTTL time.Duration,
 			cleanupSweepInterval time.Duration,
 			enqueueChannelBufferSize int,
-			enableBurstDrain bool,
 			logger logr.Logger,
 			reclamation *internal.ReclamationController,
 		) processor {
@@ -179,7 +177,6 @@ func NewFlowController(
 				noEndpointRequestTTL,
 				cleanupSweepInterval,
 				enqueueChannelBufferSize,
-				enableBurstDrain,
 				logger,
 				reclamation,
 			)
@@ -224,7 +221,6 @@ func NewFlowController(
 		fc.config.NoEndpointRequestTTL,
 		fc.config.ExpiryCleanupInterval,
 		fc.config.EnqueueChannelBufferSize,
-		fc.config.EnableBurstDrain,
 		fc.logger,
 		reclamation,
 	)

@@ -173,7 +173,6 @@ func NewProcessor(
 	noEndpointRequestTTL time.Duration,
 	cleanupSweepInterval time.Duration,
 	enqueueChannelBufferSize int,
-	enableBurstDrain bool,
 	logger logr.Logger,
 	reclamation *ReclamationController,
 ) *Processor {
@@ -182,7 +181,7 @@ func NewProcessor(
 		registryBackground:   registryBackground,
 		poolName:             poolName,
 		saturationDetector:   saturationDetector,
-		burstDrain:           enableBurstDrain && reservationsBoundSaturation(saturationDetector),
+		burstDrain:           reservationsBoundSaturation(saturationDetector),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,

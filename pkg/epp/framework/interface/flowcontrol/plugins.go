@@ -169,10 +169,10 @@ type DispatchReservationTracker interface {
 // ReservationBoundedDetector is an optional interface for a SaturationDetector whose
 // Saturation can be bounded by its local dispatch reservations.
 //
-// When flowControl.enableBurstDrain is set and ReservationsBoundSaturation returns true, the flow
-// controller drains queued requests in bounded bursts per dispatch tick instead of one dispatch
-// per tick. ReservationsBoundSaturation is queried once at processor initialization and must
-// return a constant value for the detector's lifetime.
+// When ReservationsBoundSaturation returns true, the flow controller drains queued requests in
+// bounded bursts per dispatch tick instead of one dispatch per tick. ReservationsBoundSaturation
+// is queried once at processor initialization and must return a constant value for the detector's
+// lifetime.
 type ReservationBoundedDetector interface {
 	DispatchReservationTracker
 
