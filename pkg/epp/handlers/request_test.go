@@ -1623,9 +1623,8 @@ func TestDropAllClientHeaders(t *testing.T) {
 	})
 }
 
-// The data-parallel rank is EPP-owned: the model server obeys it as a
-// routing command, so a client value must never be collected, and an EPP
-// write is the only value that can reach the mutation.
+// The data-parallel rank is EPP-owned (InternalRoutingHeaders): a client
+// value must never be collected.
 func TestCollectClientHeadersSkipsDataParallelRank(t *testing.T) {
 	t.Parallel()
 

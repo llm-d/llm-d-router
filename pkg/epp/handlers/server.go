@@ -378,8 +378,7 @@ func (r *Request) dropClientHeader(key string) {
 // value upstream. A header the EPP overwrote after collection keeps its EPP
 // value, and a header the EPP deleted stays deleted through the remove list.
 // Keys in keep stay set regardless (e.g. input-control headers a hub
-// forwards). Headers only the EPP may set, like the data-parallel rank, are
-// never collected from the client and need no handling here.
+// forwards).
 func (r *Request) dropAllClientHeaders(keep sets.Set[string]) {
 	for _, key := range slices.Clone(r.clientHeaderNames) {
 		if keep.Has(key) {
