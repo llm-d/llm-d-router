@@ -1000,6 +1000,19 @@ type ContentBlock struct {
 	AudioURL   AudioURLBlock `json:"audio_url"`
 	InputAudio AudioBlock    `json:"input_audio"`
 	VideoURL   VideoBlock    `json:"video_url"`
+	// UndecodedMediaKey reports that the part carried a vLLM media key this
+	// type does not decode: input_image, image_embeds, audio_embeds,
+	// video_embeds, image_pil or prompt_embeds. vLLM treats a part with one of
+	// these keys as media whatever the part's type or the key's value.
+	UndecodedMediaKey bool `json:"-"`
+}
+
+// keyPresence records that a JSON key is present without decoding its value.
+type keyPresence bool
+
+func (p *keyPresence) UnmarshalJSON([]byte) error {
+	*p = true
+	return nil
 }
 
 type ImageBlock struct {
@@ -1023,9 +1036,20 @@ type VideoBlock struct {
 // the order vLLM checks them, since vLLM serves parts such as {"image_url": "<url>"}.
 func (b *ContentBlock) UnmarshalJSON(data []byte) error {
 	type contentBlock ContentBlock
-	if err := json.Unmarshal(data, (*contentBlock)(b)); err != nil {
+	wire := struct {
+		*contentBlock
+		InputImage   keyPresence `json:"input_image"`
+		ImageEmbeds  keyPresence `json:"image_embeds"`
+		AudioEmbeds  keyPresence `json:"audio_embeds"`
+		VideoEmbeds  keyPresence `json:"video_embeds"`
+		ImagePIL     keyPresence `json:"image_pil"`
+		PromptEmbeds keyPresence `json:"prompt_embeds"`
+	}{contentBlock: (*contentBlock)(b)}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
+	b.UndecodedMediaKey = bool(wire.InputImage || wire.ImageEmbeds || wire.AudioEmbeds ||
+		wire.VideoEmbeds || wire.ImagePIL || wire.PromptEmbeds)
 	if b.Type == "" {
 		switch {
 		case b.ImageURL.URL != "":

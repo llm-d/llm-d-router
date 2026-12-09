@@ -19,9 +19,9 @@ The plugin is idempotent: if
 producer, tokenization is skipped. A request that already carries prompt token
 IDs is not rendered either. This covers a token-array Completions `prompt`
 without a non-null `truncate_prompt_tokens`, and
-`kv_transfer_params.prompt_token_ids` on a text-only Chat Completions,
-Messages, or Responses request, which vLLM's chat path consumes in place of
-templating and tokenizing the messages. The EPP drops a client-supplied
+`kv_transfer_params.prompt_token_ids` on a Chat Completions, Messages, or
+Responses request with no media part, which vLLM's chat path consumes in place
+of templating and tokenizing the messages. The EPP drops a client-supplied
 `kv_transfer_params` before this plugin runs unless
 `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`, so only a
 trusted caller or an EPP plugin supplies these IDs. A request with media content or `echo`

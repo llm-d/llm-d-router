@@ -105,13 +105,15 @@ func kvPromptTokenIDs(payload fwkrequest.PayloadMap) (any, bool) {
 // (chat completions, Messages, Responses) and carries no media part. vLLM's chat
 // path consumes prompt_token_ids in place of templating and tokenizing the
 // messages, but renders them when a part carries media, and only a render
-// yields the multimodal features downstream plugins read.
+// yields the multimodal features downstream plugins read. A chat part carries
+// media when its type is not a text type or when it has a media field, whatever
+// its type.
 func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 	switch {
 	case body.ChatCompletions != nil:
 		for _, msg := range body.ChatCompletions.Messages {
 			for _, block := range msg.Content.Structured {
-				if !isTextPartType(block.Type) {
+				if !isTextPartType(block.Type) || hasMediaField(block) {
 					return false
 				}
 			}
@@ -158,15 +160,25 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 }
 
 // isTextPartType reports whether a chat or Responses content part of this type
-// counts as text for the prompt_token_ids check. The set matches vLLM's
-// TEXT_PART_TYPES. The ContentBlock decoder types an untyped part by its media
-// field, so an untyped media part is not text here.
+// counts as text for the prompt_token_ids check. The set holds vLLM's
+// TEXT_PART_TYPES and tool_reference, which names a tool and carries no media.
+// The ContentBlock decoder types an untyped part by its media field, so an
+// untyped media part is not text here.
 func isTextPartType(partType string) bool {
 	switch partType {
-	case reqcommon.PartTypeText, reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText, reqcommon.PartTypeRefusal, blockTypeThinking:
+	case reqcommon.PartTypeText, reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText, reqcommon.PartTypeRefusal,
+		reqcommon.PartTypeToolReference, blockTypeThinking:
 		return true
 	}
 	return false
+}
+
+// hasMediaField reports whether a chat content part has a non-empty media field
+// ContentBlock decodes, or a media key it does not decode. vLLM renders a
+// request with such a part even when the part's type is a text type.
+func hasMediaField(block fwkrequest.ContentBlock) bool {
+	return block.ImageURL.URL != "" || block.AudioURL.URL != "" || block.InputAudio.Data != "" || block.VideoURL.URL != "" ||
+		block.UndecodedMediaKey
 }
 
 // parseTokenIDList converts a prompt_token_ids value to token IDs. The value is
