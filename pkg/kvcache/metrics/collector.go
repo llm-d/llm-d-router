@@ -165,14 +165,6 @@ var (
 		Help: metricsutil.HelpMsgWithStability(
 			"Total number of messages received from ZMQ subscribers", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel})
-	// TopicPodMismatches counts messages a per-pod subscription dropped because
-	// their topic names an address other than the host it dialed.
-	TopicPodMismatches = prometheus.NewCounter(prometheus.CounterOpts{
-		Subsystem: routerSubsystem, Name: "kv_cache_events_topic_pod_mismatches_total",
-		Help: metricsutil.HelpMsgWithStability(
-			"Total number of KV-event messages dropped because their topic names an address other than the dialed host",
-			compbasemetrics.ALPHA),
-	})
 	// ZMQErrors counts errors encountered by ZMQ subscribers, labeled by the
 	// pod identifier and the operation that failed (e.g. "connect", "recv").
 	ZMQErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -225,7 +217,8 @@ var (
 			"Total number of missed KV-event messages inferred from sequence gaps", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel})
 	// EventsDropped counts KV-event messages dropped before indexing, labeled by
-	// pod identifier and drop reason (e.g. "malformed_frame", "replay_cooldown", "decode_error").
+	// pod identifier and drop reason (e.g. "malformed_frame", "replay_cooldown", "decode_error",
+	// "topic_pod_mismatch").
 	EventsDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_dropped_total",
 		Help: metricsutil.HelpMsgWithStability(
@@ -248,7 +241,7 @@ func Collectors() []prometheus.Collector {
 		LookupRequests, LookupHits, LookupLatency, MaxPodHitCount,
 		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded,
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
-		SubscriberActive, SubscriberReconnections, MessagesReceived, TopicPodMismatches, ZMQErrors,
+		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,
 		PoolQueueDepth, PoolCapacity,
 		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,

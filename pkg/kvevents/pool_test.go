@@ -440,12 +440,15 @@ func TestProcessRawMessage_DropsTopicNamingAnotherPod(t *testing.T) {
 			ctx := logging.NewTestLoggerIntoContext(context.Background())
 			pool, idx, tokenProcessor := newTestPool(t, 16)
 			pool.adapter = topicPodAdapter{}
-			dropped := counterValue(t, metrics.TopicPodMismatches)
+			const subscriber = "default/pod-a"
+			t.Cleanup(func() { metrics.CleanupSubscriber(subscriber) })
+			dropped := counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch")
 
 			pool.processRawMessage(ctx, &RawMessage{
 				Topic:          "kv@" + tc.topicPod + "@test-model",
 				Payload:        []byte{1},
 				SourceEndpoint: tc.source,
+				PodIdentifier:  subscriber,
 			})
 
 			keys, err := tokenProcessor.TokensToKVBlockKeys(
@@ -455,14 +458,31 @@ func TestProcessRawMessage_DropsTopicNamingAnotherPod(t *testing.T) {
 			require.NoError(t, err)
 			if tc.wantPod == "" {
 				assert.Empty(t, result[keys[0]])
-				assert.Equal(t, dropped+1, counterValue(t, metrics.TopicPodMismatches))
+				assert.Equal(t, dropped+1, counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch"))
 				return
 			}
 			require.Len(t, result[keys[0]], 1)
 			assert.Equal(t, tc.wantPod, result[keys[0]][0].PodIdentifier)
-			assert.Equal(t, dropped, counterValue(t, metrics.TopicPodMismatches))
+			assert.Equal(t, dropped, counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch"))
 		})
 	}
+
+	// Without a subscriber-bound PodIdentifier the drop is counted under
+	// "unknown", as a decode failure is.
+	t.Run("no pod identifier", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, _, _ := newTestPool(t, 16)
+		pool.adapter = topicPodAdapter{}
+		dropped := counterVecValue(t, metrics.EventsDropped, "unknown", "topic_pod_mismatch")
+
+		pool.processRawMessage(ctx, &RawMessage{
+			Topic:          "kv@10.0.0.2:8000@test-model",
+			Payload:        []byte{1},
+			SourceEndpoint: "10.0.0.1:8000",
+		})
+
+		assert.Equal(t, dropped+1, counterVecValue(t, metrics.EventsDropped, "unknown", "topic_pod_mismatch"))
+	})
 }
 
 // TestCanonicalWritePath_FallbackLegacy verifies that when BlockSize equals

@@ -65,7 +65,6 @@ func TestCollectorsIncludesAllMetrics(t *testing.T) {
 		{"SubscriberActive", SubscriberActive},
 		{"SubscriberReconnections", SubscriberReconnections},
 		{"MessagesReceived", MessagesReceived},
-		{"TopicPodMismatches", TopicPodMismatches},
 		{"ZMQErrors", ZMQErrors},
 		{"LiveOnlySubscribers", LiveOnlySubscribers},
 		{"SnapshotLoadDuration", SnapshotLoadDuration},
@@ -91,8 +90,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	kvevents := []prometheus.Collector{
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
 		SubscriberActive, SubscriberReconnections, MessagesReceived,
-		TopicPodMismatches, ZMQErrors, LiveOnlySubscribers, SnapshotLoadDuration,
-		PoolQueueDepth, PoolCapacity,
+		ZMQErrors, LiveOnlySubscribers, SnapshotLoadDuration, PoolQueueDepth, PoolCapacity,
 		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
 	}
 	for _, c := range kvevents {
@@ -103,7 +101,6 @@ func TestKVEventsMetricNames(t *testing.T) {
 	SubscriberActive.Set(1)
 	SubscriberReconnections.WithLabelValues("pod-a").Inc()
 	MessagesReceived.WithLabelValues("pod-a").Inc()
-	TopicPodMismatches.Inc()
 	ZMQErrors.WithLabelValues("pod-a", "recv").Inc()
 	LiveOnlySubscribers.Set(1)
 	SnapshotLoadDuration.Observe(1)
@@ -131,7 +128,6 @@ func TestKVEventsMetricNames(t *testing.T) {
 		"llm_d_epp_kv_cache_events_active_subscribers",
 		"llm_d_epp_kv_cache_events_subscriber_reconnections_total",
 		"llm_d_epp_kv_cache_events_messages_received_total",
-		"llm_d_epp_kv_cache_events_topic_pod_mismatches_total",
 		"llm_d_epp_kv_cache_events_zmq_errors_total",
 		"llm_d_epp_kv_cache_events_live_only_subscribers",
 		"llm_d_epp_kv_cache_events_snapshot_load_duration_seconds",

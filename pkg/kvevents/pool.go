@@ -543,7 +543,11 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	if msg.SourceEndpoint != "" {
 		if !topicNamesSource(podID, msg.SourceEndpoint) {
-			metrics.TopicPodMismatches.Inc()
+			dropPodID := msg.PodIdentifier
+			if dropPodID == "" {
+				dropPodID = "unknown"
+			}
+			metrics.EventsDropped.WithLabelValues(dropPodID, "topic_pod_mismatch").Inc()
 			if tracingActive {
 				span.SetStatus(codes.Error, "topic names another pod")
 			}
