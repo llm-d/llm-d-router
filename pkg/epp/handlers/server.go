@@ -57,6 +57,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -377,11 +378,13 @@ func (r *Request) dropClientHeader(key string) {
 // several lines (Sec-WebSocket-Protocol, Cookie) would collapse it to one
 // value upstream. A header the EPP overwrote after collection keeps its EPP
 // value, and a header the EPP deleted stays deleted through the remove list.
-// Keys in keep stay set regardless (e.g. input-control headers a hub
-// forwards).
+// The data-parallel rank always stays set even when its value matches the
+// client's: it is server-authoritative, and re-setting it collapses a
+// multi-value client header to the single rank the scheduler picked. Keys in
+// keep stay set regardless (e.g. input-control headers a hub forwards).
 func (r *Request) dropAllClientHeaders(keep sets.Set[string]) {
 	for _, key := range slices.Clone(r.clientHeaderNames) {
-		if keep.Has(key) {
+		if key == routing.DataParallelRankHeader || keep.Has(key) {
 			continue
 		}
 		if v, ok := r.Headers[key]; ok && v == r.clientHeaderValues[key] {
