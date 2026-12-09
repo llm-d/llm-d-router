@@ -547,7 +547,9 @@ client that asks for one response, they call `Generate`, unless the pipeline set
 `force_stream_max_request_size`; a request that does not fit, or whose response options
 ask for prompt token ids, logprobs, or candidates, calls `Generate`. A merge that outgrows
 its reservation fails the request. On `conditional-decode`, the coordinator sends `Prefer: if-available`
-to decode and treats HTTP `412` or gRPC `FAILED_PRECONDITION` as a deferral. On a
+to decode. The router's cache-miss answer (HTTP 204, or 412 without a gate plugin) reaches a
+gRPC request as the gRPC status `FAILED_PRECONDITION`. The coordinator treats that status,
+or an HTTP `412`, as a deferral. On a
 deferral, the pipeline continues through `encode`, `prefill`, and `decode`. The `encode`
 step runs only when the request carries `media` items. The `render`,
 `replace-media-urls`, and `async-broker` steps do nothing on native `vllm.Inference`
