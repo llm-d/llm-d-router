@@ -455,6 +455,7 @@ func TestPassthrough_RejectsGRPCMethodOutsideAllowlist(t *testing.T) {
 		{name: "te_trailers_with_json", path: "/vllm.Control/Shutdown", contentTypes: []string{"application/json"}, teValues: []string{"trailers"}},
 		{name: "te_trailers_with_grpc_web", path: "/vllm.Control/Shutdown", contentTypes: []string{"application/grpc-web"}, teValues: []string{"trailers"}},
 		{name: "duplicate_te_headers", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain"}, teValues: []string{"gzip", "trailers"}},
+		{name: "prefixed_control_method_with_te_trailers", path: "/openai/vllm.Control/Shutdown", contentTypes: []string{"text/plain"}, teValues: []string{"trailers"}},
 		{name: "unqualified_path_with_grpc_content_type", path: reqcommon.PathModels, contentTypes: []string{grpcframe.MediaType}},
 	}
 	for _, tt := range tests {
@@ -529,9 +530,9 @@ func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 }
 
 // The allowlist applies to requests carrying a gRPC content-type or
-// te: trailers on a package-qualified method path. Without either, grpcio
-// rejects the call for missing te: trailers, and grpc-go and tonic reject it
-// for a non-gRPC content-type.
+// te: trailers on a package-qualified method path suffix. Without either,
+// grpcio rejects the call for missing te: trailers, and grpc-go and tonic
+// reject it for a non-gRPC content-type.
 func TestPassthrough_ForwardsUnregisteredHTTPPathThatLooksLikeAMethod(t *testing.T) {
 	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
 	srv := newTestServerWithGateway(nil, upstream.URL)
@@ -553,6 +554,7 @@ func TestPassthrough_ForwardsHTTPRequestsWithTETrailers(t *testing.T) {
 		body        string
 	}{
 		{name: "get_models", method: http.MethodGet, path: reqcommon.PathModels},
+		{name: "get_model_by_id_with_dot", method: http.MethodGet, path: "/v1/models/gpt-4.1"},
 		{name: "post_embeddings", method: http.MethodPost, path: reqcommon.PathEmbeddings, contentType: reqcommon.ContentTypeJSON, body: `{"model":"m","input":"hi"}`},
 	}
 	for _, tt := range tests {

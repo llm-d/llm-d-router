@@ -137,7 +137,7 @@ func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *e
 		return nil
 	}
 	path, _, _ := strings.Cut(envoy.ExtractHeaderValue(req, ":path"), "?")
-	if !hasContentType && !grpcframe.IsPackageQualifiedMethodPath(path) {
+	if !hasContentType && !grpcframe.HasPackageQualifiedMethodPath(path) {
 		return nil
 	}
 	if s.parserRegistry.AllowsGRPCMethod(path) {

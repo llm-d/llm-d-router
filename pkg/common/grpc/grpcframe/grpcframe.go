@@ -116,21 +116,26 @@ func HasTETrailers(value string) bool {
 	return false
 }
 
-// IsPackageQualifiedMethodPath reports whether path has the gRPC full method
-// form "/package.Service/Method" (two non-empty segments, with "." inside the
-// first segment). Paired with HasTETrailers so HTTP requests on non-gRPC paths
-// such as /v1/models or /v1/embeddings that carry "te: trailers" are not
-// classified as gRPC calls.
-func IsPackageQualifiedMethodPath(path string) bool {
-	rest, ok := strings.CutPrefix(path, "/")
-	if !ok {
+// HasPackageQualifiedMethodPath reports whether path ends with a
+// package-qualified gRPC full method suffix "/package.Service/Method" (two
+// non-empty trailing segments, with "." inside the service segment). Checking
+// the last two segments covers routes where a gateway strips a path prefix
+// after ext_proc runs, while keeping HTTP paths such as /v1/models or
+// /v1/embeddings with "te: trailers" out of the gRPC allowlist.
+func HasPackageQualifiedMethodPath(path string) bool {
+	if !strings.HasPrefix(path, "/") {
 		return false
 	}
-	service, method, ok := strings.Cut(rest, "/")
-	if !ok || service == "" || method == "" || strings.Contains(method, "/") {
+	lastSlash := strings.LastIndexByte(path, '/')
+	if lastSlash <= 0 || lastSlash == len(path)-1 {
 		return false
 	}
-	return service[0] != '.' && service[len(service)-1] != '.' && strings.Contains(service, ".")
+	prevSlash := strings.LastIndexByte(path[:lastSlash], '/')
+	if prevSlash < 0 {
+		return false
+	}
+	service := path[prevSlash+1 : lastSlash]
+	return len(service) >= 3 && service[0] != '.' && service[len(service)-1] != '.' && strings.Contains(service, ".")
 }
 
 // Status extracts the gRPC status code string from an HTTP header or trailer

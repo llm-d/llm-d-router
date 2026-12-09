@@ -1208,6 +1208,7 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		{name: "te_trailers_with_grpc_web", path: "/vllm.Control/Shutdown", contentType: "application/grpc-web", te: "trailers"},
 		{name: "te_trailers_in_multi_token_header", path: "/vllm.Control/Shutdown", contentType: "text/plain", te: "gzip, TRAILERS;q=1"},
 		{name: "te_trailers_with_query", path: "/vllm.Control/Shutdown?x=1", te: "trailers"},
+		{name: "prefixed_control_method_with_te_trailers", path: "/openai/vllm.Control/Shutdown", contentType: "text/plain", te: "trailers"},
 		{name: "unqualified_path_with_grpc_content_type", path: "/v1/models", contentType: "application/grpc"},
 	}
 	for _, tt := range tests {
@@ -1330,6 +1331,8 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 		{name: "http_path_without_a_parser", path: "/v1/models", contentType: "application/json"},
 		{name: "http_request_with_non_trailers_te", path: "/v1/models", contentType: "application/json", te: "gzip"},
 		{name: "http_models_with_te_trailers", path: "/v1/models", te: "trailers"},
+		{name: "prefixed_http_models_with_te_trailers", path: "/openai/v1/models", te: "trailers"},
+		{name: "http_model_id_with_dot_and_te_trailers", path: "/v1/models/gpt-4.1", te: "trailers"},
 		{name: "http_embeddings_with_te_trailers", path: "/v1/embeddings", contentType: "application/json", te: "trailers"},
 		{name: "http_request_without_a_content_type", path: "/metrics", contentType: ""},
 	}

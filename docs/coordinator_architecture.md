@@ -320,7 +320,7 @@ and EPP removes the header before forwarding to the worker.
 [Caller fields](#caller-fields) describes the EPP setting for pipeline calls.
 A model server serves admin RPCs on its generation port (`vllm.Control`, and `Abort` on
 `sglang.api.v1.SglangService`). The passthrough treats a request as gRPC when it carries a
-gRPC `content-type`, or `te: trailers` on a `/package.Service/Method` path. It forwards a
+gRPC `content-type`, or `te: trailers` on a `/package.Service/Method` path suffix. It forwards a
 gRPC call only for a health check (`/grpc.health.v1.Health/Check`,
 `/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`,
 `/vllm.grpc.engine.VllmEngine/HealthCheck`) or a method in `server.grpc_allowed_methods`,

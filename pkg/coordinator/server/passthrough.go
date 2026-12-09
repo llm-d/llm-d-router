@@ -218,17 +218,17 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 }
 
 // isGRPCRequest reports whether r carries a gRPC Content-Type, or a TE header
-// containing trailers on a package-qualified gRPC method path. Python grpcio
-// drops content-type without validating it and keys only on te: trailers.
-// Requiring a package-qualified path for the te-only case keeps HTTP requests
-// such as /v1/models and /v1/embeddings out of the gRPC allowlist. Every header
-// line is scanned because Go stores duplicate header lines separately and
-// ReverseProxy forwards them.
+// containing trailers on a package-qualified gRPC method path suffix. Python
+// grpcio drops content-type without validating it and keys only on
+// te: trailers. Requiring a package-qualified method suffix for the te-only
+// case keeps HTTP requests such as /v1/models and /v1/embeddings out of the
+// gRPC allowlist. Every header line is scanned because Go stores duplicate
+// header lines separately and ReverseProxy forwards them.
 func isGRPCRequest(r *http.Request) bool {
 	if slices.ContainsFunc(r.Header.Values(reqcommon.HeaderContentType), grpcframe.IsContentType) {
 		return true
 	}
-	return grpcframe.IsPackageQualifiedMethodPath(r.URL.Path) &&
+	return grpcframe.HasPackageQualifiedMethodPath(r.URL.Path) &&
 		slices.ContainsFunc(r.Header.Values(grpcframe.HeaderTE), grpcframe.HasTETrailers)
 }
 
