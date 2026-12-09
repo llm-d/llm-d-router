@@ -75,9 +75,11 @@ func newEventRecorder(path string) (*eventRecorder, error) {
 	return &eventRecorder{f: f, w: bufio.NewWriterSize(f, recorderBufSize)}, nil
 }
 
-// record appends one message. Control messages are not wire events.
+// record appends one message. Control messages and resync rebuilds are not
+// live wire events: resync batches repeat stream history that the recording
+// already holds, and replaying them would deliver that history again as live.
 func (r *eventRecorder) record(msg *RawMessage) {
-	if msg.reset {
+	if msg.reset || msg.resync {
 		return
 	}
 	// Build the frame before taking the lock. The length prefix is filled
@@ -95,7 +97,7 @@ func (r *eventRecorder) record(msg *RawMessage) {
 		return
 	}
 
-	frame := make([]byte, 4, 4+2*binary.MaxVarintLen64+8+len(msg.Topic)+len(msg.SourceEndpoint)+len(msg.Payload))
+	frame := make([]byte, 4, 4+bodyLen)
 	n := binary.PutUvarint(head[:], uint64(len(msg.Topic)))
 	frame = append(frame, head[:n]...)
 	frame = append(frame, msg.Topic...)

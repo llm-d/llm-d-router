@@ -200,8 +200,6 @@ func BenchmarkInMemoryIndexWalkKeys(b *testing.B) {
 	}
 }
 
-// BenchmarkInMemoryIndexGetRequestKey isolates the engine-key map's read
-// path (parent-hash resolution) over a million 1:1 mappings.
 // populateEngineMappedKeys fills idx with numKeys 1:1 engine and request
 // keys in Add batches, and returns every key in order.
 func populateEngineMappedKeys(b *testing.B, idx *kvblock.InMemoryIndex, numKeys int) []kvblock.BlockHash {
@@ -225,6 +223,8 @@ func populateEngineMappedKeys(b *testing.B, idx *kvblock.InMemoryIndex, numKeys 
 	return allKeys
 }
 
+// BenchmarkInMemoryIndexGetRequestKey isolates the engine-key map's read
+// path (parent-hash resolution) over a million 1:1 mappings.
 func BenchmarkInMemoryIndexGetRequestKey(b *testing.B) {
 	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 21, PodCacheSize: 8})
 	if err != nil {

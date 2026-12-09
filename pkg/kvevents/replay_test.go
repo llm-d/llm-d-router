@@ -80,6 +80,8 @@ func TestEventRecorderRoundTrip(t *testing.T) {
 		// Control messages are transport state, not wire events.
 		{Topic: "kv@", reset: true},
 		{Topic: "kv@", reset: true, retire: true},
+		// A resync batch repeats history the recording already holds.
+		{Topic: "kv@pod-1@model-1", Sequence: 7, Payload: []byte{1, 2, 3}, resync: true},
 	}
 	for _, msg := range messages {
 		pool.AddTask(msg)
@@ -87,7 +89,7 @@ func TestEventRecorderRoundTrip(t *testing.T) {
 	pool.Shutdown(context.Background())
 
 	got := recordedMessages(t, path)
-	require.Len(t, got, 3, "control messages must not be recorded")
+	require.Len(t, got, 3, "control and resync messages must not be recorded")
 	for i, want := range messages[:3] {
 		assert.Equal(t, want.Topic, got[i].Topic)
 		assert.Equal(t, want.Sequence, got[i].Sequence)
