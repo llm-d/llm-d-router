@@ -77,6 +77,13 @@ func TestStringers(t *testing.T) {
 			want: "{MaxBytes: 1024, MaxRequests: unlimited, DefaultRequestTTL: 30s, PriorityBands: [{Priority: 10, MaxBytes: 512, DefaultRequestTTL: 5s}], SaturationDetector: {PluginRef: test-plugin}}",
 		},
 		{
+			name: "FlowControlConfig with CrossReplica",
+			obj: &FlowControlConfig{
+				CrossReplica: &CrossReplicaConfig{SyncerPluginRef: "redis"},
+			},
+			want: "{MaxBytes: unlimited, MaxRequests: unlimited, CrossReplica: {SyncerPluginRef: redis}}",
+		},
+		{
 			name: "RequestHandlerConfig",
 			obj: &RequestHandlerConfig{
 				Parsers: []ParserConfig{
@@ -84,6 +91,14 @@ func TestStringers(t *testing.T) {
 				},
 			},
 			want: "{Parsers: [{PluginRef: test-parser}]}",
+		},
+		{
+			name: "RequestHandlerConfig with GRPCAllowedMethods",
+			obj: &RequestHandlerConfig{
+				Parsers:            []ParserConfig{{PluginRef: "test-parser"}},
+				GRPCAllowedMethods: []string{"/vllm.Control/GetModelInfo", "/vllm.Control/ListLoras"},
+			},
+			want: "{Parsers: [{PluginRef: test-parser}], GRPCAllowedMethods: [/vllm.Control/GetModelInfo, /vllm.Control/ListLoras]}",
 		},
 		{
 			name: "CrossReplicaConfig",

@@ -26,7 +26,9 @@ package coordinate2e
 import (
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +37,7 @@ import (
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/gexec"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	k8slog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -49,7 +52,7 @@ const (
 	kindClusterName = "e2e-coordinator-tests"
 
 	defaultReadyTimeout    = 10 * time.Minute
-	defaultInterval        = time.Second * 2
+	defaultInterval        = 250 * time.Millisecond
 	defaultGatewayHostPort = 30080
 
 	poolNameBase = "qwen3-vl-2b-instruct-inference-pool"
@@ -120,7 +123,7 @@ var (
 
 	containerRuntime = env.GetEnvString("CONTAINER_RUNTIME", "docker", ginkgo.GinkgoLogr)
 	eppImage         = env.GetEnvString("EPP_IMAGE", "ghcr.io/llm-d/llm-d-router-endpoint-picker:dev", ginkgo.GinkgoLogr)
-	vllmSimImage     = env.GetEnvString("VLLM_IMAGE", "ghcr.io/llm-d/llm-d-inference-sim:v1.2.0", ginkgo.GinkgoLogr)
+	vllmSimImage     = env.GetEnvString("VLLM_IMAGE", "ghcr.io/llm-d/llm-d-inference-sim:v1.1.0", ginkgo.GinkgoLogr)
 	vllmRenderImage  = env.GetEnvString("VLLM_RENDER_IMAGE", vllmSimImage, ginkgo.GinkgoLogr)
 	vllmRenderPort   = env.GetEnvString("VLLM_RENDER_PORT", "8082", ginkgo.GinkgoLogr)
 	coordinatorImage = env.GetEnvString("COORDINATOR_IMAGE", "", ginkgo.GinkgoLogr)
@@ -129,8 +132,16 @@ var (
 	numProcesses = env.GetEnvInt("E2E_NUM_PROCS", 1, ginkgo.GinkgoLogr)
 
 	// baseNsName is the base of the namespace in which the K8S objects will be created.
-	baseNsName = env.GetEnvString("NAMESPACE", testutils.DefaultNsName(numProcesses, "e2e-coordinator"), ginkgo.GinkgoLogr)
-	k8sContext = env.GetEnvString("K8S_CONTEXT", "", ginkgo.GinkgoLogr)
+	baseNsName        = env.GetEnvString("NAMESPACE", testutils.DefaultNsName(numProcesses, "e2e-coordinator"), ginkgo.GinkgoLogr)
+	explicitNamespace = os.Getenv("NAMESPACE") != ""
+	k8sContext        = env.GetEnvString("K8S_CONTEXT", "", ginkgo.GinkgoLogr)
+
+	// activeNamespace and groupSeq track the current Ordered group's namespace
+	// on this process. Giving each suite-owned group a distinct namespace name
+	// prevents CoreDNS's 30s cache from serving a deleted group's ClusterIP to
+	// the next group on the same process.
+	activeNamespace string
+	groupSeq        int
 
 	readyTimeout = env.GetEnvDuration("READY_TIMEOUT", defaultReadyTimeout, ginkgo.GinkgoLogr)
 
@@ -223,9 +234,25 @@ var _ = ginkgo.ReportAfterSuite("cleanup", func(report ginkgo.Report) {
 		// includes specs interrupted by --fail-fast) and its AfterAll then
 		// deletes it.
 		testutils.DumpPodsAndLogs(testConfig, baseNsName)
-		for idx := range numProcesses {
-			if nsName := testutils.NamespaceForProcess(baseNsName, numProcesses, idx+1); nsName != baseNsName {
-				testutils.DumpPodsAndLogs(testConfig, nsName)
+		if explicitNamespace {
+			for idx := range numProcesses {
+				if nsName := testutils.NamespaceForProcess(baseNsName, numProcesses, idx+1); nsName != baseNsName {
+					testutils.DumpPodsAndLogs(testConfig, nsName)
+				}
+			}
+		} else if testConfig != nil && testConfig.KubeCli != nil {
+			// Group namespaces are <base>-<group> or <base>-<process>-<group>
+			// (see nextGroupNamespace), so find them by listing.
+			groupNamespace := regexp.MustCompile(`^` + regexp.QuoteMeta(baseNsName) + `(-\d+){1,2}$`)
+			nsList, err := testConfig.KubeCli.CoreV1().Namespaces().List(testConfig.Context, metav1.ListOptions{})
+			if err != nil {
+				ginkgo.GinkgoLogr.Error(err, "Failed to list namespaces for the failure dump")
+			} else {
+				for _, ns := range nsList.Items {
+					if groupNamespace.MatchString(ns.Name) {
+						testutils.DumpPodsAndLogs(testConfig, ns.Name)
+					}
+				}
 			}
 		}
 	}
@@ -347,11 +374,25 @@ func getGatewayNodePort() int {
 	return testutils.ProcessPort(defaultGatewayHostPort)
 }
 
-// getNamespace returns the namespace being used by the current process. Each
-// parallel process is assigned its own namespace to provide isolation between
-// the tests running in it. See testutils.Namespace.
+// nextGroupNamespace assigns and returns the namespace for the next Ordered
+// group on this process. When NAMESPACE is unset, each group receives a
+// monotonic suffix so Service DNS records do not collide with CoreDNS's 30s
+// cache for a just-deleted group. An explicit NAMESPACE keeps its names, which
+// the caller may have provisioned.
+func nextGroupNamespace() string {
+	ns := testutils.Namespace(baseNsName, numProcesses)
+	if !explicitNamespace {
+		groupSeq++
+		ns = fmt.Sprintf("%s-%d", ns, groupSeq)
+	}
+	activeNamespace = ns
+	return ns
+}
+
+// getNamespace returns the namespace active for the current Ordered group on
+// this process.
 func getNamespace() string {
-	return testutils.Namespace(baseNsName, numProcesses)
+	return activeNamespace
 }
 
 func gatewayBaseURL() string {

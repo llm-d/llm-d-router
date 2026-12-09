@@ -25,6 +25,7 @@ The plugin config supports:
 -   `path` (default "/metrics"): The URL path to use for metrics retrieval. The path can have a
     query string, for example `/v1/loads?format=prometheus` (see
     [SGLang load for each rank](#sglang-load-for-each-rank)).
+-   `port` (int, optional): Override the endpoint inference port for metrics scrapes. On multi-port pools, set this only when one shared port exports per-rank series. Pair it with `filterByRank: true` on `core-metrics-extractor`.
 -   `insecureSkipVerify` (default true): Whether to skip TLS certificate verification when using the "https" scheme.
 -   `caCertPath`: PEM CA bundle to verify the target's server cert. Setting it enables verification regardless of `insecureSkipVerify`.
 -   `clientCertPath` / `clientKeyPath`: client certificate for mTLS. Set both together. A rotated
@@ -34,9 +35,11 @@ The plugin config supports:
     such as a local sidecar that adds mTLS. The request still names the endpoint, so the proxy
     reads the target from it. With the `https` scheme the proxy must accept `CONNECT`. Omit to
     dial endpoints directly.
--   `interval` (string, optional): Scrape period (e.g. `"1s"`). Rounded to the nearest
+-   `interval` (string, optional): Scrape period (e.g. `"100ms"`). Rounded to the nearest
     multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
-    base tick.
+    base tick. When the source runs `core-metrics-extractor`, keep the period at or below the
+    `metricsStalenessThreshold` of the
+    [utilization detector](../../../flowcontrol/saturationdetector/utilization/README.md).
 -   `families` (list of strings, optional): Metric families to keep in addition to the ones
     the source's extractors declare. Every other line of the response is dropped before
     parsing, which cuts the scrape's CPU and allocations when the model server exposes far
@@ -55,7 +58,7 @@ parameters:
   scheme: "http"
   path: "/metrics"
   insecureSkipVerify: true
-  interval: "1s"
+  interval: "100ms"
 ```
 
 Keeping a vLLM counter for an extractor that does not declare its families, along with the
@@ -93,7 +96,13 @@ every rank:
       queuedRequestsSpec: "sglang_num_waiting_reqs"
       runningRequestsSpec: "sglang_num_running_reqs"
       kvUsageSpec: "sglang_token_usage"
+      rankLabelName: "dp_rank"
 ```
+
+An `engineConfigs` entry replaces the built-in config of the same name, so the entry sets
+`rankLabelName` itself. Without it, an endpoint that is one rank of the server reads the total of
+all ranks (see
+[Families with several series](../../extractor/metrics/README.md#families-with-several-series)).
 
 `/v1/loads` has no page size and no page count. With this config, the extractor does not set
 `CacheBlockSize` and `CacheNumBlocks`.
@@ -101,3 +110,5 @@ every rank:
 ## Multi-cluster support
 
 `multicluster-metrics-data-source` is the cluster-scoped variant. It scrapes a peer cluster's metrics like the pod source, and a distinct type lets a config pair it with `multicluster-metrics-extractor` independently of the pod pipeline. Because it crosses a cluster trust boundary it verifies the peer certificate by default, unlike the pod source. Set a `caCertPath` for a private cluster CA, or `insecureSkipVerify` to opt out. See the [wiring example](../../../README.md#example).
+
+A cluster with several EPP pools (P/D) lists one path per pool in a `metricsPaths` label (e.g. `/metrics/prefill,/metrics/decode`); the cluster is full when any pool is.

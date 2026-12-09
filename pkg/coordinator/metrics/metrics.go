@@ -49,8 +49,9 @@ const (
 	ErrorCodeUpstreamTransport = "upstream_transport"
 	ErrorCodeInternal          = "internal"
 	// ErrorCodePromptTokenMismatch is recorded on step_errors_total by the
-	// decode step when prompt_token_parity is "error" and the decode worker
-	// reported a prompt token count different from the rendered one.
+	// decode and conditional-decode steps when prompt_token_parity is "error"
+	// and the worker reported a prompt token count different from the expected
+	// one.
 	ErrorCodePromptTokenMismatch = "prompt_token_mismatch"
 )
 
@@ -64,6 +65,7 @@ const (
 	UpstreamPrefill           = "prefill"
 	UpstreamConditionalDecode = "conditional-decode"
 	UpstreamDecode            = "decode"
+	UpstreamOmniStage         = "omni-stage"
 )
 
 // Result label values for conditional_decode_probes_total. Served covers 2xx/3xx
@@ -179,6 +181,7 @@ func allCollectors() []resettableCollector {
 		requestTotal,
 		requestErrorTotal,
 		requestDuration,
+		requestTTFT,
 		requestSize,
 		requestInputTokens,
 		requestRunning,
@@ -198,6 +201,7 @@ func allCollectors() []resettableCollector {
 		mediaDownloadDuration,
 		responseSize,
 		promptTokenMismatchTotal,
+		bodyFieldsSanitizedTotal,
 	}
 }
 

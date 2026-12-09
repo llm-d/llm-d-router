@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -808,6 +809,38 @@ func TestVllmInferenceParser_RewriteModelName(t *testing.T) {
 	})
 }
 
+func TestVllmInferenceParser_DropTransferFields(t *testing.T) {
+	parser := NewVllmInferenceParser()
+
+	t.Run("non-PayloadBytes payload fails closed", func(t *testing.T) {
+		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadMap{"a": 1})
+		require.ErrorContains(t, err, "unexpected payload type")
+		require.Nil(t, rewritten)
+		require.Nil(t, dropped)
+	})
+
+	t.Run("drops transfer params and reports field names", func(t *testing.T) {
+		framed, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+			Model:  "meta-llama/Llama-3.1-8B",
+			Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+			Kv: &vllmpb.KVCacheParameters{
+				CacheSalt:                "tenant-a",
+				KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParamsJson{KvTransferParamsJson: `{"do_remote_prefill":true}`},
+			},
+		})
+		require.NoError(t, err)
+
+		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadBytes(framed))
+		require.NoError(t, err)
+		require.Equal(t, []string{"kv.kv_transfer_params_json"}, dropped)
+
+		var out vllmpb.GenerateRequest
+		grpctest.Unmarshal(t, rewritten.(fwkrequest.PayloadBytes), &out)
+		require.Nil(t, out.GetKv().GetKvTransferParamsEncoding())
+		require.Equal(t, "tenant-a", out.GetKv().GetCacheSalt())
+	})
+}
+
 func TestVllmInferenceParser_RewriteModelName_BaseModelsConfig(t *testing.T) {
 	newConfigured := func(t *testing.T) *VllmInferenceParser {
 		t.Helper()
@@ -1129,20 +1162,28 @@ func TestVllmInferenceParser_ParseRequestAllocations(t *testing.T) {
 	framed := largeRequestFrame(t)
 	parser := NewVllmInferenceParser()
 	headers := map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}
-	require.LessOrEqual(t, testing.AllocsPerRun(20, func() {
+	parse := func() {
 		if _, err := parser.ParseRequest(context.Background(), framed, headers); err != nil {
 			t.Fatal(err)
 		}
-	}), 11.0)
-	bytesPerOp := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, err := parser.ParseRequest(context.Background(), framed, headers); err != nil {
-				b.Fatal(err)
-			}
-		}
-	}).AllocedBytesPerOp()
-	require.Less(t, bytesPerOp, int64(64<<10), "a copy of the 1 MiB media would show here")
+	}
+	require.LessOrEqual(t, testing.AllocsPerRun(20, parse), 11.0)
+	require.Less(t, allocedBytesPerRun(20, parse), uint64(64<<10), "a copy of the 1 MiB media would show here")
+}
+
+// allocedBytesPerRun is the byte-count counterpart of testing.AllocsPerRun: it
+// returns the average heap bytes allocated per call of f, without the cost of
+// running a full testing.Benchmark inside a unit test.
+func allocedBytesPerRun(runs int, f func()) uint64 {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	f() // warm up
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		f()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
 }
 
 func BenchmarkVllmInferenceParser_ParseRequest8KTokens1MBMedia(b *testing.B) {

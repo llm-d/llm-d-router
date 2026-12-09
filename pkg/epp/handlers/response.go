@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/binary"
 	"strconv"
-	"strings"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -31,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -63,8 +63,6 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		debug.Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
 	}
 
-	fairnessID, priority := extractFairnessAndPriority(reqCtx)
-
 	reqCtx.responseSize += len(responseBytes)
 
 	if reqCtx.firstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
@@ -75,26 +73,45 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		now := time.Now()
 		if !reqCtx.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(reqCtx.lastChunkReceivedTimestamp).Seconds()
-			metrics.RecordInterTokenLatency(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, itl)
+			if itl >= 0 && reqCtx.itlObserver == nil {
+				fairnessID, priority := extractFairnessAndPriority(reqCtx)
+				reqCtx.itlObserver = metrics.InterTokenLatencyObserver(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority)
+			}
+			metrics.ObserveInterTokenLatency(ctx, reqCtx.itlObserver, itl)
 		}
 		reqCtx.lastChunkReceivedTimestamp = now
 	}
 
+	// Oversized SSE lines use the selected parser's usage field.
+	parser, err := s.getOrResolveParser(reqCtx)
 	var parsedResp *fwkrh.ParsedResponse
 	parseBytes := responseBytes
 	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
-	if isEventStream(contentType) {
+	if reqcommon.IsEventStream(contentType) {
 		parseBytes = completeSSELines(ctx, reqCtx, responseBytes, endOfStream)
+		// A model server that fails after it sent the headers of a streamed response
+		// reports the failure in an error event, so the request is counted like a
+		// response that carried the event's status.
+		if reqCtx.responseStatusCode == "" {
+			if status := reqcommon.SSEChunkErrorStatus(parseBytes); status != 0 {
+				reqCtx.ResponseStreamErrorStatus = status
+				reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+			}
+		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
 	}
-	parser, err := s.getOrResolveParser(reqCtx)
 	if err != nil {
 		logger.Error(err, "parsing response: failed to resolve parser")
 	} else if len(parseBytes) > 0 || endOfStream {
 		before := time.Now()
 		parsedResp, err = parser.ParseResponse(ctx, parseBytes, reqCtx.Response.Headers, endOfStream)
-		metrics.RecordPluginProcessingLatency(fwkrh.ResponseParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+		elapsed := time.Since(before).Seconds()
+		if reqCtx.responseParserLatencyObserver == nil {
+			name := parser.TypedName()
+			reqCtx.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
+		}
+		reqCtx.responseParserLatencyObserver.Observe(elapsed)
 		if err != nil {
 			logger.Error(err, "parsing response")
 		}
@@ -108,10 +125,18 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 			mergeDisjointInput(&reqCtx.Usage, &reqCtx.disjointInput, *parsedResp.DisjointInputTokens)
 		}
 	}
+	// Usage salvaged from dropped oversized SSE lines is merged after the parser
+	// so a dropped line that follows a parsed usage line in the same chunk still
+	// wins, matching the parsers' "last usage event in a chunk wins" rule.
+	if reqCtx.salvagedUsage != nil {
+		mergeUsage(&reqCtx.Usage, *reqCtx.salvagedUsage)
+		reqCtx.salvagedUsage = nil
+	}
 	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" {
 		reqCtx.Completion = parsedResp.Completion
 	}
 	if endOfStream {
+		fairnessID, priority := extractFairnessAndPriority(reqCtx)
 		// Recorded once here rather than per chunk: a server reporting cumulative
 		// usage on more than one chunk would otherwise be observed once per chunk.
 		// A stream that ends without reaching end of stream records no token counts,
@@ -127,6 +152,11 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
 		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
 	}
+	// Plugins treat their first body call as the first response byte, so a
+	// frame without bytes reaches them only when it ends the stream.
+	if !endOfStream && len(responseBytes) == 0 {
+		return reqCtx
+	}
 	return s.director.HandleResponseBody(ctx, reqCtx, endOfStream)
 }
 
@@ -134,26 +164,27 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 // because response.completed repeats the request's instructions and tools plus all output.
 const maxSSELineBytes = 4 << 20
 
-// isEventStream reports whether a content-type header value is text/event-stream.
-func isEventStream(contentType string) bool {
-	mediaType, _, _ := strings.Cut(contentType, ";")
-	return strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream)
-}
-
 // completeSSELines returns only whole lines, carrying a partial last line to the next chunk.
-// A line longer than maxSSELineBytes is dropped up to its newline.
+// A line longer than maxSSELineBytes is dropped up to its newline, its usage salvaged.
 func completeSSELines(ctx context.Context, reqCtx *RequestContext, chunk []byte, endOfStream bool) []byte {
 	if reqCtx.sseLineDiscarding {
 		lineEnd := bytes.IndexByte(chunk, '\n')
 		if lineEnd < 0 {
+			salvageDroppedSSELine(ctx, reqCtx, chunk, endOfStream)
 			return nil
 		}
 		reqCtx.sseLineDiscarding = false
+		salvageDroppedSSELine(ctx, reqCtx, chunk[:lineEnd], true)
 		chunk = chunk[lineEnd+1:]
 	}
 	lineEnd := bytes.LastIndexByte(chunk, '\n')
 	if lineEnd < 0 {
 		if len(reqCtx.sseLineCarry)+len(chunk) > maxSSELineBytes {
+			// This chunk has no newline, so every byte still belongs to the
+			// dropped line. The newline that ends it arrives in a later chunk
+			// and finishes the salvage there.
+			salvageDroppedSSELine(ctx, reqCtx, reqCtx.sseLineCarry, false)
+			salvageDroppedSSELine(ctx, reqCtx, chunk, endOfStream)
 			dropSSELine(ctx, reqCtx, endOfStream)
 			return nil
 		}
@@ -172,19 +203,27 @@ func completeSSELines(ctx context.Context, reqCtx *RequestContext, chunk []byte,
 	}
 	reqCtx.sseLineCarry = nil
 	tail := chunk[lineEnd+1:]
+	// Drop oversized lines in data before salvaging the tail. The tail and the
+	// oversized lines inside data share one salvager, and the tail is fed first;
+	// running dropOversizedLines first lets each salvager see exactly one line
+	// instead of flushing a following oversized line into the still-open tail
+	// scan and losing both usages.
+	kept := dropOversizedLines(ctx, reqCtx, data)
 	switch {
 	case len(tail) > maxSSELineBytes:
+		salvageDroppedSSELine(ctx, reqCtx, tail, endOfStream)
 		dropSSELine(ctx, reqCtx, endOfStream)
 	case endOfStream:
-		data = append(data, tail...)
+		kept = append(kept, tail...)
 	case len(tail) > 0:
 		reqCtx.sseLineCarry = bytes.Clone(tail)
 	}
-	return dropOversizedLines(ctx, data)
+	return kept
 }
 
 // dropOversizedLines removes the lines of data longer than maxSSELineBytes, copying only when one is dropped.
-func dropOversizedLines(ctx context.Context, data []byte) []byte {
+// Each dropped line's usage is salvaged first.
+func dropOversizedLines(ctx context.Context, reqCtx *RequestContext, data []byte) []byte {
 	if len(data) <= maxSSELineBytes {
 		return data
 	}
@@ -197,6 +236,7 @@ func dropOversizedLines(ctx context.Context, data []byte) []byte {
 		}
 		line := data[start:end]
 		if len(bytes.TrimSuffix(line, []byte("\n"))) > maxSSELineBytes {
+			salvageDroppedSSELine(ctx, reqCtx, line, true)
 			if !dropped {
 				logSSELineDrop(ctx)
 				kept = append(kept, data[:start]...)
@@ -233,7 +273,7 @@ const maxUsageFrameBytes = 64 << 10
 // client receives. When the director requested usage the client did not ask
 // for, the usage-only frame the model server adds is removed.
 func (r *RequestContext) dropRequestedUsageFrame(chunk []byte, endOfStream bool) []byte {
-	if !r.StreamUsageRequested || !isEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
+	if !r.StreamUsageRequested || !reqcommon.IsEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
 		return chunk
 	}
 	return r.usageFrames.filter(chunk, endOfStream)

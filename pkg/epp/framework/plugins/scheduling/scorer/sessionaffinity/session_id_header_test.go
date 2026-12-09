@@ -18,12 +18,17 @@ package sessionaffinity
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	sessionutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 	"github.com/llm-d/llm-d-router/test/utils"
@@ -31,7 +36,7 @@ import (
 
 func newTestScorerStrategy(t *testing.T) *sessionIDHeaderStrategy {
 	t.Helper()
-	built := newSessionIDHeaderStrategy(parameters{
+	built, err := newSessionIDHeaderStrategy(parameters{
 		Strategy: StrategySessionID,
 		SessionIDConfig: sessionutil.SessionIDConfig{
 			Sources:              []sessionutil.SessionIDSource{{Header: sessionutil.DefaultHeader}},
@@ -39,6 +44,9 @@ func newTestScorerStrategy(t *testing.T) *sessionIDHeaderStrategy {
 			EvictionSweepSeconds: 10,
 		},
 	}, utils.NewTestHandle(utils.NewTestContext(t)))
+	if err != nil {
+		t.Fatalf("newSessionIDHeaderStrategy: %v", err)
+	}
 	return built.(*sessionIDHeaderStrategy)
 }
 
@@ -119,4 +127,30 @@ func TestSessionIDHeaderScorer_UnboundAbstains(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("unexpected scores (-want +got):\n%s", diff)
 	}
+}
+
+// TestSessionAffinity_RequestOutlivesTTL checks the turn after a request that
+// outlasted the TTL still prefers the bound pod.
+func TestSessionAffinity_RequestOutlivesTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		params := plugin.StrictDecoder(json.RawMessage(`{"strategy":"session_id","sessionIdConfig":{"sources":[{"header":"x-session-token"}]}}`))
+		p, err := Factory("test", params, utils.NewTestHandle(utils.NewTestContext(t)))
+		if err != nil {
+			t.Fatalf("Factory: %v", err)
+		}
+		podA, podB := scorerTestEndpoint("pod-a"), scorerTestEndpoint("pod-b")
+
+		stream, endStream := context.WithCancel(t.Context())
+		if err := p.(fwkrh.PreRequest).PreRequest(stream, scorerRequest("s1"), scorerResultFor(podB)); err != nil {
+			t.Fatalf("PreRequest: %v", err)
+		}
+		time.Sleep(320 * time.Second)
+		endStream()
+		time.Sleep(290 * time.Second)
+
+		got := p.(scheduling.Scorer).Score(t.Context(), scorerRequest("s1"), []scheduling.Endpoint{podA, podB})
+		if got[podA] != 0 || got[podB] != 1 {
+			t.Errorf("scores (pod-a, pod-b) = (%v, %v), want (0, 1)", got[podA], got[podB])
+		}
+	})
 }

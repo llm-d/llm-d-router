@@ -45,15 +45,18 @@ func testRequest() *sglangapiv1.GenerateRequest {
 		Rid:      &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "rid-1"}},
 		InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 300000}}}},
 		Stream:   proto.Bool(true),
-		// Client-supplied bootstrap_host, bootstrap_port, and bootstrap_room
-		// must never reach a worker: the coordinator sets them. Other
-		// bootstrap_* fields, such as bootstrap_pair_key, pass through.
-		BootstrapHost:    optStr("spoofed"),
-		BootstrapPort:    optInt(1),
-		BootstrapRoom:    optInt(2),
-		BootstrapPairKey: optStr("pair"),
-		Priority:         proto.Int64(5),
-		CustomLabels:     map[string]string{"k": "v"},
+		// Client-supplied bootstrap_host, bootstrap_port, bootstrap_room,
+		// routed_dp_rank, and disagg_prefill_dp_rank must never reach a worker:
+		// the router sets them. Other bootstrap_* fields, such as
+		// bootstrap_pair_key, pass through.
+		BootstrapHost:       optStr("spoofed"),
+		BootstrapPort:       optInt(1),
+		BootstrapRoom:       optInt(2),
+		BootstrapPairKey:    optStr("pair"),
+		RoutedDpRank:        proto.Int64(7),
+		DisaggPrefillDpRank: proto.Int64(9),
+		Priority:            proto.Int64(5),
+		CustomLabels:        map[string]string{"k": "v"},
 	}
 }
 
@@ -89,7 +92,7 @@ func TestScanGenerateRequestStripsClientBootstrapFields(t *testing.T) {
 	require.True(t, req.Stream)
 
 	want := testRequest()
-	want.BootstrapHost, want.BootstrapPort, want.BootstrapRoom = nil, nil, nil
+	want.BootstrapHost, want.BootstrapPort, want.BootstrapRoom, want.RoutedDpRank, want.DisaggPrefillDpRank = nil, nil, nil, nil, nil
 	var got sglangapiv1.GenerateRequest
 	require.NoError(t, proto.Unmarshal(req.Payload, &got))
 	if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
@@ -102,7 +105,7 @@ func TestScanGenerateRequestStripsClientBootstrapFields(t *testing.T) {
 	// Without client bootstrap fields (the normal case), Payload aliases the
 	// input and the scan does not allocate.
 	clean := testRequest()
-	clean.BootstrapHost, clean.BootstrapPort, clean.BootstrapRoom = nil, nil, nil
+	clean.BootstrapHost, clean.BootstrapPort, clean.BootstrapRoom, clean.RoutedDpRank, clean.DisaggPrefillDpRank = nil, nil, nil, nil, nil
 	cleanPayload := mustMarshal(t, clean)
 	req, err = ScanGenerateRequest(cleanPayload)
 	require.NoError(t, err)
@@ -135,21 +138,36 @@ func TestLegEnvelopeMatchesProto(t *testing.T) {
 		{
 			name: "no bootstrap (decode-only)",
 			want: func(r *sglangapiv1.GenerateRequest) {
-				r.BootstrapHost, r.BootstrapPort, r.BootstrapRoom = nil, nil, nil
+				r.BootstrapHost, r.BootstrapPort, r.BootstrapRoom, r.RoutedDpRank, r.DisaggPrefillDpRank = nil, nil, nil, nil, nil
 			},
 		},
 		{
 			name: "port and room (prefill)",
 			b:    &Bootstrap{Port: 8998, Room: -123456789012345},
 			want: func(r *sglangapiv1.GenerateRequest) {
-				r.BootstrapHost, r.BootstrapPort, r.BootstrapRoom = nil, optInt(8998), optInt(-123456789012345)
+				r.BootstrapHost, r.BootstrapPort, r.BootstrapRoom, r.RoutedDpRank, r.DisaggPrefillDpRank = nil, optInt(8998), optInt(-123456789012345), nil, nil
 			},
 		},
 		{
 			name: "host, port, and room (decode)",
 			b:    &Bootstrap{Host: "10.2.3.4", Port: 8998, Room: 0},
 			want: func(r *sglangapiv1.GenerateRequest) {
-				r.BootstrapHost, r.BootstrapPort, r.BootstrapRoom = optStr("10.2.3.4"), optInt(8998), optInt(0)
+				r.BootstrapHost, r.BootstrapPort, r.BootstrapRoom, r.RoutedDpRank, r.DisaggPrefillDpRank = optStr("10.2.3.4"), optInt(8998), optInt(0), nil, nil
+			},
+		},
+		{
+			name: "host, port, room, and DP ranks",
+			b: &Bootstrap{
+				Host:                "10.2.3.4",
+				Port:                8998,
+				Room:                42,
+				RoutedDPRank:        proto.Int64(0),
+				DisaggPrefillDPRank: proto.Int64(3),
+			},
+			want: func(r *sglangapiv1.GenerateRequest) {
+				r.BootstrapHost, r.BootstrapPort, r.BootstrapRoom = optStr("10.2.3.4"), optInt(8998), optInt(42)
+				r.RoutedDpRank = proto.Int64(0)
+				r.DisaggPrefillDpRank = proto.Int64(3)
 			},
 		},
 	}
@@ -176,6 +194,46 @@ func TestLegEnvelopeMatchesProto(t *testing.T) {
 
 	_, _, err = LegEnvelope(-1, nil)
 	require.Error(t, err)
+}
+
+func TestCountTokenIDs(t *testing.T) {
+	var unpacked []byte
+	for _, id := range []uint64{7, 300, 70000} {
+		unpacked = protowire.AppendTag(unpacked, tokenIDsIDs, protowire.VarintType)
+		unpacked = protowire.AppendVarint(unpacked, id)
+	}
+	tests := []struct {
+		name    string
+		message []byte
+		want    int
+		wantErr bool
+	}{
+		{name: "empty_message", message: nil, want: 0},
+		{name: "packed", message: mustMarshal(t, &sglangapiv1.TokenIds{Ids: []int64{7, 300, 70000, math.MaxUint32}}), want: 4},
+		{name: "unpacked", message: unpacked, want: 3},
+		{
+			name:    "packed_and_unpacked_occurrences_add_up",
+			message: append(mustMarshal(t, &sglangapiv1.TokenIds{Ids: []int64{1, 2}}), unpacked...),
+			want:    5,
+		},
+		{name: "malformed", message: []byte{0xff}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := CountTokenIDs(tt.message)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrMalformed)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+			ids, err := ScanTokenIDs(tt.message)
+			require.NoError(t, err)
+			require.Len(t, ids, tt.want, "the count must equal the number of decoded IDs")
+		})
+	}
+	packed := mustMarshal(t, &sglangapiv1.TokenIds{Ids: []int64{7, 300, 70000}})
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = CountTokenIDs(packed) }))
 }
 
 func TestScanTokenIDsMatchesProto(t *testing.T) {
@@ -419,6 +477,84 @@ func TestScanRequestFieldsSubmessageMerge(t *testing.T) {
 		require.Equal(t, "keep-me", string(fields.Text.One))
 		require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = ScanRequestFields(merged) }))
 	})
+}
+
+func TestDropBootstrap(t *testing.T) {
+	spoofed, err := grpcframe.FramePayload(mustMarshal(t, testRequest()))
+	require.NoError(t, err)
+	framed, dropped, err := DropBootstrap(spoofed)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"bootstrap_host",
+		"bootstrap_port",
+		"bootstrap_room",
+		"routed_dp_rank",
+		"disagg_prefill_dp_rank",
+	}, dropped)
+	body, err := grpcframe.ParsePayload(framed)
+	require.NoError(t, err)
+	require.Len(t, framed, grpcframe.HeaderLen+len(body))
+	want := testRequest()
+	want.BootstrapHost, want.BootstrapPort, want.BootstrapRoom = nil, nil, nil
+	want.RoutedDpRank, want.DisaggPrefillDpRank = nil, nil
+	var got sglangapiv1.GenerateRequest
+	require.NoError(t, proto.Unmarshal(body, &got))
+	if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
+		t.Fatalf("mismatch (-want +got):\n%s", diff)
+	}
+	// Two allocations: the rewritten frame and the dropped-names slice.
+	require.Equal(t, 2.0, testing.AllocsPerRun(100, func() { _, _, _ = DropBootstrap(spoofed) }))
+
+	// Targeted checks for DP-rank fields (fields 17 and 18) on their own.
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*sglangapiv1.GenerateRequest)
+		wantDrop []string
+	}{
+		{
+			name:     "routed_dp_rank_only",
+			mutate:   func(r *sglangapiv1.GenerateRequest) { r.RoutedDpRank = proto.Int64(3) },
+			wantDrop: []string{"routed_dp_rank"},
+		},
+		{
+			name:     "disagg_prefill_dp_rank_only",
+			mutate:   func(r *sglangapiv1.GenerateRequest) { r.DisaggPrefillDpRank = proto.Int64(5) },
+			wantDrop: []string{"disagg_prefill_dp_rank"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := proto.Clone(want).(*sglangapiv1.GenerateRequest)
+			tc.mutate(req)
+			in, err := grpcframe.FramePayload(mustMarshal(t, req))
+			require.NoError(t, err)
+			outFrame, droppedFields, err := DropBootstrap(in)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantDrop, droppedFields)
+			outBody, err := grpcframe.ParsePayload(outFrame)
+			require.NoError(t, err)
+			var decoded sglangapiv1.GenerateRequest
+			require.NoError(t, proto.Unmarshal(outBody, &decoded))
+			if diff := cmp.Diff(want, &decoded, protocmp.Transform()); diff != "" {
+				t.Fatalf("mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	// A request without any of the five fields comes back as the same frame.
+	clean, err := grpcframe.FramePayload(mustMarshal(t, want))
+	require.NoError(t, err)
+	framed, dropped, err = DropBootstrap(clean)
+	require.NoError(t, err)
+	require.Empty(t, dropped)
+	require.Same(t, &clean[0], &framed[0])
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = DropBootstrap(clean) }))
+
+	malformed, err := grpcframe.FramePayload([]byte{0xff})
+	require.NoError(t, err)
+	_, _, err = DropBootstrap(malformed)
+	require.Error(t, err)
+	_, _, err = DropBootstrap(nil)
+	require.Error(t, err)
 }
 
 func TestRewritePriority(t *testing.T) {

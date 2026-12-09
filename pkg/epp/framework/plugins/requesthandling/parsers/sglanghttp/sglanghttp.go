@@ -25,16 +25,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/tokenization"
 )
 
 const (
@@ -50,6 +55,7 @@ var (
 	_ fwkrh.Parser            = &SGLangHTTPParser{}
 	_ fwkrh.ModelNameRewriter = &SGLangHTTPParser{}
 	_ fwkrh.PriorityRewriter  = &SGLangHTTPParser{}
+	_ fwkrh.SSEUsageSalvager  = &SGLangHTTPParser{}
 )
 
 // SGLangHTTPParser implements fwkrh.Parser for SGLang's native /generate
@@ -91,49 +97,63 @@ func (p *SGLangHTTPParser) Claims() fwkrh.Claims {
 	}
 }
 
-// sgLangGenerateWire is the subset of /generate fields this parser reads.
-type sgLangGenerateWire struct {
-	InputIDs       json.RawMessage `json:"input_ids"`
-	CacheSalt      json.RawMessage `json:"cache_salt"`
-	Text           json.RawMessage `json:"text"`
-	ExtraKey       json.RawMessage `json:"extra_key"`
-	SamplingParams json.RawMessage `json:"sampling_params"`
-	Stream         bool            `json:"stream"`
+// generateEnvelopeRawFields lists the /generate fields kept as zero-copy slices
+// of the request body so token arrays, prompts, inline media, and multimodal
+// metadata are not copied into decoded Go values in PayloadMap.
+var generateEnvelopeRawFields = []string{
+	"input_ids",
+	"text",
+	"image_data",
+	"video_data",
+	"audio_data",
+	"mm_hashes",
+	"mm_routing_labels",
+	"mm_placeholders",
 }
 
 type sgLangSamplingParams struct {
 	MaxNewTokens *int64 `json:"max_new_tokens"`
 }
 
-// ParseRequest handles /generate and rejects other paths.
+type sgLangPlaceholderRange struct {
+	Offset int `json:"offset"`
+	Length int `json:"length"`
+}
+
+// ParseRequest handles /generate (including prefixed .../generate paths with an
+// optional trailing slash) and rejects other paths.
 // It returns a ParseResult containing the decoded InferenceRequestBody.
-func (p *SGLangHTTPParser) ParseRequest(_ context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
-	path := strings.TrimSuffix(strings.TrimSpace(request.GetRequestPath(headers)), "/")
-	if path != generatePathSuffix && path != "/"+generatePathSuffix {
-		return nil, fmt.Errorf("unsupported path: %s", path)
+func (p *SGLangHTTPParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
+	if request.MatchPathSuffix(request.GetRequestPath(headers), generatePathSuffix) {
+		return p.parseGenerateRequest(ctx, body)
 	}
-	return p.parseGenerateRequest(body)
+	return nil, fmt.Errorf("unsupported path: %s", request.GetRequestPath(headers))
 }
 
 // parseGenerateRequest decodes a /generate body into an InferenceRequestBody.
-// input_ids or text are required. Multimodal inputs are not supported.
-func (p *SGLangHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResult, error) {
-	var wire sgLangGenerateWire
-	if err := json.Unmarshal(rawBody, &wire); err != nil {
+// input_ids or text are required.
+func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []byte) (*fwkrh.ParseResult, error) {
+	// Keep the full body as a map so model or priority can be injected; when
+	// nothing is mutated, WirePayload forwards RawBody unchanged. Large token,
+	// text, and media fields stay as raw JSON slices of rawBody.
+	bodyMap, err := parserutil.UnmarshalEnvelope(rawBody, generateEnvelopeRawFields...)
+	if err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
-	hasInputIDs := hasJSONValue(wire.InputIDs)
-	hasText := hasJSONValue(wire.Text)
+	inputIDsRaw := rawJSONField(bodyMap, "input_ids")
+	textRaw := rawJSONField(bodyMap, "text")
+	hasInputIDs := hasJSONValue(inputIDsRaw)
+	hasText := hasJSONValue(textRaw)
 	if !hasInputIDs && !hasText {
 		return nil, errors.New("invalid generate request: input_ids or text must be provided")
 	}
 
-	cacheSalt, err := parseCacheSalt("cache_salt", wire.CacheSalt)
+	cacheSalt, err := parseCacheSalt("cache_salt", bodyMap["cache_salt"])
 	if err != nil {
 		return nil, fmt.Errorf("unsupported generate request: %w", err)
 	}
-	extraKey, err := parseCacheSalt("extra_key", wire.ExtraKey)
+	extraKey, err := parseCacheSalt("extra_key", bodyMap["extra_key"])
 	if err != nil {
 		return nil, fmt.Errorf("unsupported generate request: %w", err)
 	}
@@ -142,26 +162,28 @@ func (p *SGLangHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseRes
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
+	stream, err := parseStream(bodyMap["stream"])
+	if err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+
 	var tokenIDs []uint32
 	var text string
 	if hasInputIDs {
-		tokenIDs, err = parseInputIDs(wire.InputIDs)
+		tokenIDs, err = parseInputIDs(inputIDsRaw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
 		}
 	} else {
-		text, err = parseText(wire.Text)
+		text, err = parseText(textRaw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
 		}
 	}
 
-	// Keep the full body as a map so priority can be injected; when nothing is
-	// mutated, repackage still forwards the original bytes unchanged. input_ids
-	// stays raw because decoding it into []any allocates per token.
-	bodyMap, err := parserutil.UnmarshalMapWithRawField(rawBody, "input_ids")
+	features, err := extractMMFeatures(ctx, bodyMap)
 	if err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
+		return nil, err
 	}
 
 	body := &request.InferenceRequestBody{
@@ -169,15 +191,17 @@ func (p *SGLangHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseRes
 			TokenIDs:  tokenIDs,
 			Text:      text,
 			CacheSalt: cacheSalt,
+			Features:  features,
 		},
 		Payload:         request.PayloadMap(bodyMap),
-		MaxOutputTokens: maxOutputTokens(wire.SamplingParams),
-		Stream:          wire.Stream,
+		RawBody:         rawBody,
+		MaxOutputTokens: maxOutputTokens(rawJSONField(bodyMap, "sampling_params")),
+		Stream:          stream,
 	}
 	if model, ok := bodyMap["model"].(string); ok {
 		body.Model = model
 	}
-	return &fwkrh.ParseResult{Body: body, SkipResponseProcessing: false}, nil
+	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
 }
 
 // RewriteModelName writes the resolved model into the request payload map.
@@ -198,19 +222,36 @@ func (p *SGLangHTTPParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, pay
 	return parsers.RewritePriority(ctx, payload, priority)
 }
 
-func hasJSONValue(data json.RawMessage) bool {
-	return len(data) > 0 && strings.TrimSpace(string(data)) != "null"
+func rawJSONField(bodyMap map[string]any, key string) json.RawMessage {
+	raw, _ := bodyMap[key].(json.RawMessage)
+	return raw
 }
 
-func parseCacheSalt(field string, data json.RawMessage) (string, error) {
-	if !hasJSONValue(data) {
+func hasJSONValue(data json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(data)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseCacheSalt(field string, value any) (string, error) {
+	if value == nil {
 		return "", nil
 	}
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
+	s, ok := value.(string)
+	if !ok {
 		return "", fmt.Errorf("%s must be a string", field)
 	}
-	return value, nil
+	return s, nil
+}
+
+func parseStream(value any) (bool, error) {
+	if value == nil {
+		return false, nil
+	}
+	b, ok := value.(bool)
+	if !ok {
+		return false, errors.New("stream must be a boolean")
+	}
+	return b, nil
 }
 
 func parseText(data json.RawMessage) (string, error) {
@@ -252,26 +293,301 @@ func maxOutputTokens(data json.RawMessage) *int64 {
 	return single.MaxNewTokens
 }
 
-// sgLangResponse is the /generate response wire format.
-// Usage lives under meta_info, not under usage like the OpenAI format.
-type sgLangResponse struct {
-	MetaInfo struct {
-		// FinishReason is parsed to identify the last meta_info of a finished stream;
-		// null on intermediate chunks, non-null on the final chunk
-		FinishReason     json.RawMessage `json:"finish_reason"`
-		PromptTokens     *int            `json:"prompt_tokens"`
-		CompletionTokens *int            `json:"completion_tokens"`
-		CachedTokens     *int            `json:"cached_tokens"`
-	} `json:"meta_info"`
+func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenization.MultiModalFeatures, error) {
+	imageCount, err := countMediaInputs("image_data", rawJSONField(bodyMap, "image_data"))
+	if err != nil {
+		return nil, err
+	}
+	videoCount, err := countMediaInputs("video_data", rawJSONField(bodyMap, "video_data"))
+	if err != nil {
+		return nil, err
+	}
+	audioCount, err := countMediaInputs("audio_data", rawJSONField(bodyMap, "audio_data"))
+	if err != nil {
+		return nil, err
+	}
+
+	routingLabels, err := parseStringListField("mm_routing_labels", rawJSONField(bodyMap, "mm_routing_labels"))
+	if err != nil {
+		return nil, err
+	}
+	mmHashes, err := parseStringListField("mm_hashes", rawJSONField(bodyMap, "mm_hashes"))
+	if err != nil {
+		return nil, err
+	}
+	flatPlaceholders, mapPlaceholders, err := parseMMPlaceholders(rawJSONField(bodyMap, "mm_placeholders"))
+	if err != nil {
+		return nil, err
+	}
+
+	totalMedia := imageCount + videoCount + audioCount
+	if len(routingLabels) > 0 {
+		if totalMedia != len(routingLabels) {
+			return nil, fmt.Errorf("invalid generate request: mm_routing_labels length (%d) does not match media input count (%d)", len(routingLabels), totalMedia)
+		}
+		if hasAnyNonEmptyString(routingLabels) {
+			hashesByModality, placeholdersByModality := groupRoutingLabels(
+				ctx, routingLabels, flatPlaceholders, mapPlaceholders, imageCount, videoCount, audioCount,
+			)
+			return &tokenization.MultiModalFeatures{
+				MMHashes:       hashesByModality,
+				MMPlaceholders: placeholdersByModality,
+			}, nil
+		}
+	}
+
+	// SGLang reports mm_routing_labels, not mm_hashes, in BlockStored events.
+	// Keep mm_hashes without placeholders so encoder-cache affinity reads
+	// MMHashes while KV-block hashing skips it.
+	if hasAnyNonEmptyString(mmHashes) {
+		return &tokenization.MultiModalFeatures{
+			MMHashes: groupMMHashes(mmHashes, imageCount, videoCount, audioCount),
+		}, nil
+	}
+
+	return nil, nil //nolint:nilnil
 }
 
-// ParseResponse extracts token usage from a /generate response.
+// countMediaInputs counts non-null media entries in place without copying
+// inline base64 payloads. Nested arrays at element position are rejected as
+// batched inputs.
+func countMediaInputs(field string, data json.RawMessage) (int, error) {
+	if !hasJSONValue(data) {
+		return 0, nil
+	}
+	trimmed := bytes.TrimSpace(data)
+	if trimmed[0] != '[' {
+		return 1, nil
+	}
+	count := 0
+	ok, err := parserutil.VisitArrayElements(trimmed, func(elem json.RawMessage) error {
+		if len(elem) > 0 && elem[0] == '[' {
+			return fmt.Errorf("unsupported generate request: batched %s is not supported", field)
+		}
+		if !bytes.Equal(elem, []byte("null")) {
+			count++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("invalid generate request: %s: malformed JSON array", field)
+	}
+	return count, nil
+}
+
+func parseStringListField(field string, data json.RawMessage) ([]string, error) {
+	if !hasJSONValue(data) {
+		return nil, nil
+	}
+	trimmed := bytes.TrimSpace(data)
+	if trimmed[0] != '[' {
+		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+	}
+	values := make([]string, 0, len(rawItems))
+	for _, item := range rawItems {
+		it := bytes.TrimSpace(item)
+		if len(it) > 0 && it[0] == '[' {
+			return nil, fmt.Errorf("unsupported generate request: batched %s is not supported", field)
+		}
+		// Reject JSON null and non-string items because json.Unmarshal decodes
+		// null into an empty string.
+		if len(it) == 0 || it[0] != '"' {
+			return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+		}
+		var s string
+		if err := json.Unmarshal(it, &s); err != nil {
+			return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+		}
+		values = append(values, s)
+	}
+	return values, nil
+}
+
+func parseMMPlaceholders(data json.RawMessage) ([]kvblock.PlaceholderRange, map[string][]kvblock.PlaceholderRange, error) {
+	if !hasJSONValue(data) {
+		return nil, nil, nil
+	}
+	trimmed := bytes.TrimSpace(data)
+	switch trimmed[0] {
+	case '[':
+		var wireRanges []sgLangPlaceholderRange
+		if err := json.Unmarshal(trimmed, &wireRanges); err != nil {
+			return nil, nil, fmt.Errorf("invalid generate request: mm_placeholders: %w", err)
+		}
+		ranges, err := convertPlaceholderRanges(wireRanges)
+		if err != nil {
+			return nil, nil, err
+		}
+		return ranges, nil, nil
+	case '{':
+		var wireMap map[string][]sgLangPlaceholderRange
+		if err := json.Unmarshal(trimmed, &wireMap); err != nil {
+			return nil, nil, fmt.Errorf("invalid generate request: mm_placeholders: %w", err)
+		}
+		out := make(map[string][]kvblock.PlaceholderRange, len(wireMap))
+		for modality, wireRanges := range wireMap {
+			ranges, err := convertPlaceholderRanges(wireRanges)
+			if err != nil {
+				return nil, nil, err
+			}
+			out[modality] = ranges
+		}
+		return nil, out, nil
+	default:
+		return nil, nil, errors.New("invalid generate request: mm_placeholders must be an array or object")
+	}
+}
+
+func convertPlaceholderRanges(wireRanges []sgLangPlaceholderRange) ([]kvblock.PlaceholderRange, error) {
+	out := make([]kvblock.PlaceholderRange, len(wireRanges))
+	for i, r := range wireRanges {
+		if r.Offset < 0 || r.Length <= 0 || r.Offset > math.MaxInt-r.Length {
+			return nil, errors.New("invalid generate request: mm_placeholders entries must have non-negative offset and positive length")
+		}
+		out[i] = kvblock.PlaceholderRange{Offset: r.Offset, Length: r.Length}
+	}
+	return out, nil
+}
+
+// groupRoutingLabels splits SGLang's flat mm_routing_labels list in SGLang's
+// modality order (image, video, audio) and pairs matching mm_placeholders.
+func groupRoutingLabels(
+	ctx context.Context,
+	labels []string,
+	flatPlaceholders []kvblock.PlaceholderRange,
+	mapPlaceholders map[string][]kvblock.PlaceholderRange,
+	imageCount, videoCount, audioCount int,
+) (map[string][]string, map[string][]kvblock.PlaceholderRange) {
+	hashes := make(map[string][]string, 1)
+	var placeholders map[string][]kvblock.PlaceholderRange
+	pairFlat := len(flatPlaceholders) == len(labels) && len(flatPlaceholders) > 0
+	if len(flatPlaceholders) > 0 && !pairFlat {
+		log.FromContext(ctx).V(logging.DEBUG).Info("mm_routing_labels and mm_placeholders lengths differ; dropping placeholders",
+			"labels", len(labels), "placeholders", len(flatPlaceholders))
+	}
+	if pairFlat {
+		placeholders = make(map[string][]kvblock.PlaceholderRange, 1)
+	}
+
+	start := 0
+	for _, entry := range []struct {
+		modality reqcommon.Modality
+		count    int
+	}{
+		{reqcommon.ModalityImage, imageCount},
+		{reqcommon.ModalityVideo, videoCount},
+		{reqcommon.ModalityAudio, audioCount},
+	} {
+		if entry.count == 0 {
+			continue
+		}
+		key := string(entry.modality)
+		hashes[key] = labels[start : start+entry.count]
+		if pairFlat {
+			placeholders[key] = flatPlaceholders[start : start+entry.count]
+		}
+		start += entry.count
+	}
+
+	for modality, ranges := range mapPlaceholders {
+		if len(ranges) == 0 {
+			continue
+		}
+		if len(ranges) != len(hashes[modality]) {
+			log.FromContext(ctx).V(logging.DEBUG).Info("mm_placeholders modality count differs from mm_routing_labels; dropping modality placeholders",
+				"modality", modality, "labels", len(hashes[modality]), "placeholders", len(ranges))
+			continue
+		}
+		if placeholders == nil {
+			placeholders = make(map[string][]kvblock.PlaceholderRange, 1)
+		}
+		placeholders[modality] = ranges
+	}
+	return hashes, placeholders
+}
+
+// groupMMHashes groups SGLang's flat mm_hashes list by modality. When media
+// counts match len(mmHashes), hashes split in SGLang's order (image, video,
+// audio). Otherwise a single modality is inferred from present media fields.
+func groupMMHashes(mmHashes []string, imageCount, videoCount, audioCount int) map[string][]string {
+	hashes := make(map[string][]string, 1)
+	if total := imageCount + videoCount + audioCount; total > 0 && total == len(mmHashes) {
+		start := 0
+		for _, entry := range []struct {
+			modality reqcommon.Modality
+			count    int
+		}{
+			{reqcommon.ModalityImage, imageCount},
+			{reqcommon.ModalityVideo, videoCount},
+			{reqcommon.ModalityAudio, audioCount},
+		} {
+			if entry.count == 0 {
+				continue
+			}
+			hashes[string(entry.modality)] = mmHashes[start : start+entry.count]
+			start += entry.count
+		}
+		return hashes
+	}
+
+	modality := reqcommon.ModalityImage
+	switch {
+	case videoCount > 0 && imageCount == 0 && audioCount == 0:
+		modality = reqcommon.ModalityVideo
+	case audioCount > 0 && imageCount == 0 && videoCount == 0:
+		modality = reqcommon.ModalityAudio
+	}
+	hashes[string(modality)] = mmHashes
+	return hashes
+}
+
+func hasAnyNonEmptyString(values []string) bool {
+	for _, v := range values {
+		if v != "" {
+			return true
+		}
+	}
+	return false
+}
+
+type sgLangResponse struct {
+	MetaInfo metaInfo `json:"meta_info"`
+}
+
+type metaInfo struct {
+	FinishReason     json.RawMessage `json:"finish_reason"`
+	PromptTokens     *int            `json:"prompt_tokens"`
+	CompletionTokens *int            `json:"completion_tokens"`
+	CachedTokens     *int            `json:"cached_tokens"`
+}
+
+// SSEUsageSalvage recovers the final token counts from an oversized /generate event.
+func (*SGLangHTTPParser) SSEUsageSalvage() (string, func([]byte) *request.Usage) {
+	return "meta_info", salvageMetaInfo
+}
+
+func salvageMetaInfo(obj []byte) *request.Usage {
+	var meta metaInfo
+	if err := json.Unmarshal(obj, &meta); err != nil || !hasJSONValue(meta.FinishReason) {
+		return nil
+	}
+	return meta.tokenUsage()
+}
+
+// ParseResponse extracts token usage and stream event counts from a /generate response.
 func (p *SGLangHTTPParser) ParseResponse(_ context.Context, body []byte, headers map[string]string, _ bool) (*fwkrh.ParsedResponse, error) {
 	if len(body) == 0 {
 		return nil, nil //nolint:nilnil
 	}
 	if isEventStream(headers) {
-		return &fwkrh.ParsedResponse{Usage: extractStreamingUsage(body)}, nil
+		return parseStreamingResponse(body), nil
 	}
 	usage, err := parseGenerateResponseUsage(body)
 	if err != nil {
@@ -323,25 +639,28 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
-// extractStreamingUsage reads usage from SGLang SSE data lines.
-func extractStreamingUsage(body []byte) *request.Usage {
+// parseStreamingResponse counts SSE data events and reads usage from terminal
+// SGLang /generate events. Cross-chunk completion_tokens summing for n > 1
+// streaming responses is left to a follow-up.
+func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
+	parsed := &fwkrh.ParsedResponse{}
 	for line := range bytes.SplitSeq(body, []byte("\n")) {
-		data, ok := reqcommon.SSEDataPayload(bytes.TrimSpace(line))
+		data, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
 		if !ok || reqcommon.SSEIsDone(data) {
 			continue
 		}
+		parsed.StreamedEvents++
 		var resp sgLangResponse
 		if err := json.Unmarshal(data, &resp); err != nil {
 			continue
 		}
-		// skip intermediate chunks; only the final chunk has a non-null finish_reason
-		if !hasJSONValue(resp.MetaInfo.FinishReason) {
-			continue
+		if hasJSONValue(resp.MetaInfo.FinishReason) {
+			if usage := resp.MetaInfo.tokenUsage(); usage != nil {
+				parsed.Usage = usage
+			}
 		}
-		usage, _ := parseMetaInfoUsage(data)
-		return usage
 	}
-	return nil
+	return parsed
 }
 
 func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
@@ -349,25 +668,23 @@ func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, err
 	}
-	if resp.MetaInfo.PromptTokens == nil && resp.MetaInfo.CompletionTokens == nil {
-		return nil, nil //nolint:nilnil
-	}
-	u := &request.Usage{
-		PromptTokens:     intValue(resp.MetaInfo.PromptTokens),
-		CompletionTokens: intValue(resp.MetaInfo.CompletionTokens),
-	}
-	u.TotalTokens = u.PromptTokens + u.CompletionTokens
-	if resp.MetaInfo.CachedTokens != nil {
-		u.PromptTokenDetails = &request.PromptTokenDetails{
-			CachedTokens: *resp.MetaInfo.CachedTokens,
-		}
-	}
-	return u, nil
+	return resp.MetaInfo.tokenUsage(), nil
 }
 
-func intValue(value *int) int {
-	if value == nil {
-		return 0
+func (m metaInfo) tokenUsage() *request.Usage {
+	if m.PromptTokens == nil && m.CompletionTokens == nil {
+		return nil
 	}
-	return *value
+	u := &request.Usage{}
+	if m.PromptTokens != nil {
+		u.PromptTokens = *m.PromptTokens
+	}
+	if m.CompletionTokens != nil {
+		u.CompletionTokens = *m.CompletionTokens
+	}
+	u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	if m.CachedTokens != nil {
+		u.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: *m.CachedTokens}
+	}
+	return u
 }

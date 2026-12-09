@@ -22,6 +22,8 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
@@ -36,6 +38,8 @@ type ParserRegistry struct {
 	entries        []parserEntry
 	fallbackParser fwkrh.Parser
 	parsers        []fwkrh.Parser
+	// grpcMethods names the gRPC methods that the fallback parser may take.
+	grpcMethods reqcommon.GRPCMethodAllowlist
 }
 
 // NewParserRegistry builds a central resolution table from a list of active parsers.
@@ -90,6 +94,18 @@ func (pr *ParserRegistry) Parsers() []fwkrh.Parser {
 // When multiple parsers match, the longest matching suffix wins to ensure more-specific
 // parsers take priority regardless of registration order.
 func (pr *ParserRegistry) Resolve(path string) (fwkrh.Parser, error) {
+	if claiming := pr.claiming(path); claiming != nil {
+		return claiming, nil
+	}
+	if pr.fallbackParser != nil {
+		return pr.fallbackParser, nil
+	}
+
+	return nil, fmt.Errorf("no parser registered matching path suffix for: %s", path)
+}
+
+// claiming returns the parser whose claimed paths match path, or nil.
+func (pr *ParserRegistry) claiming(path string) fwkrh.Parser {
 	var longestMatched fwkrh.Parser
 	var longestMatchLen int
 	for _, entry := range pr.entries {
@@ -100,14 +116,24 @@ func (pr *ParserRegistry) Resolve(path string) (fwkrh.Parser, error) {
 			}
 		}
 	}
-	if longestMatched != nil {
-		return longestMatched, nil
-	}
-	if pr.fallbackParser != nil {
-		return pr.fallbackParser, nil
-	}
+	return longestMatched
+}
 
-	return nil, fmt.Errorf("no parser registered matching path suffix for: %s", path)
+// SetGRPCMethodAllowlist replaces the gRPC methods that the fallback parser
+// may take. The default list holds the health checks.
+func (pr *ParserRegistry) SetGRPCMethodAllowlist(methods reqcommon.GRPCMethodAllowlist) {
+	pr.grpcMethods = methods
+}
+
+// AllowsGRPCMethod reports whether a client may call the gRPC method at path:
+// a parser claims it, or the allowlist names it. The fallback parser forwards
+// a request without inspection, and a model server serves admin RPCs on its
+// generation port, so the fallback takes a gRPC method only from the list.
+func (pr *ParserRegistry) AllowsGRPCMethod(path string) bool {
+	if pr == nil {
+		return false
+	}
+	return pr.claiming(path) != nil || pr.grpcMethods.Allows(path)
 }
 
 // normalizeSuffix cleans up a suffix by removing leading and trailing slashes.

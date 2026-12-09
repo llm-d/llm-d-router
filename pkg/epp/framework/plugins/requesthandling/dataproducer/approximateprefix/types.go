@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -237,6 +238,13 @@ type config struct {
 	// Aggregate does not re-apply this cap to the union of replicas. Unset or
 	// <= 0 defaults to defaultMaxSyncedTokens.
 	MaxSyncedTokens int `json:"maxSyncedTokens,omitempty"`
+	// CrossReplicaStateTTL keeps this replica's published recent window in
+	// redis-syncer for at least this long after its last refresh, so an EPP
+	// restarted in place can still import the window of the process it
+	// replaced. Other syncers ignore it. Values at or below the syncer's state
+	// TTL have no effect. Unset keeps the syncer's TTL. Set it only after every
+	// EPP replica supports it.
+	CrossReplicaStateTTL *metav1.Duration `json:"crossReplicaStateTTL,omitempty"`
 	// ExcludeDecodeWhenDisaggregated records a disaggregated request on the prefill endpoint only,
 	// for hybrid Mamba/GDN models whose decode endpoints cannot reuse KV received over the P/D
 	// transfer. It also removes decode-side prefix affinity for disaggregated requests.

@@ -130,7 +130,7 @@ the request to the chosen endpoint.
 // pkg/epp/framework/interface/datalayer/discovery.go
 
 type EndpointDiscovery interface {
-    plugin.Plugin   // provides TypedName() TypedName
+    fwkplugin.Plugin   // provides TypedName() TypedName
 
     // Start begins discovery and blocks until ctx is cancelled or a fatal
     // error occurs. It must be called in a dedicated goroutine.
@@ -139,6 +139,10 @@ type EndpointDiscovery interface {
     // notifier.Upsert before entering the watch loop to avoid serving an
     // empty datastore at startup.
     Start(ctx context.Context, notifier DiscoveryNotifier) error
+
+    // Ready returns a channel that is closed once after initial reconciliation
+    // completes. Callers wait on it before serving requests.
+    Ready() <-chan struct{}
 }
 ```
 
@@ -161,7 +165,7 @@ type DiscoveryNotifier interface {
 | `Name` | `string` | Name of the workload behind the endpoint. |
 | `Address` | `string` | IP address of the inference server. |
 | `Port` | `string` | Port as a string (e.g. `"8000"`). |
-| `MetricsHost` | `string` | `host:port` for metrics scraping. Defaults to `address:port` if empty. |
+| `MetricsHost` | `string` | `host:port` for metrics scraping. Built-in discovery sources populate it as `address:port`. |
 | `Labels` | `map[string]string` | Arbitrary labels available to scheduler plugins. |
 
 ### Ordering contract
@@ -181,7 +185,7 @@ disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
 ```
 
 `NewDiscoveryNotifier` accepts any value that implements
-`DiscoveryBackendStore` (i.e. has `BackendUpsert` and `BackendDelete`),
+`DiscoveryEndpointStore` (i.e. has `EndpointUpsert` and `EndpointDelete`),
 which the production `Datastore` satisfies.
 
 ---
@@ -240,6 +244,7 @@ endpoints:
     address: <IPv4>             # required -- must be a valid IPv4 address
     port: <string>              # required -- integer 1-65535 as a string
     rankIndex: <int>            # optional -- defaults to 0, must be >= 0
+    rankByHeader: <bool>        # optional -- defaults to false
     zmqPort: <int>              # optional -- KV-events socket port, 1-65535
     labels:                     # optional -- arbitrary key/value labels
       <key>: <value>
@@ -305,6 +310,10 @@ endpoints:
     rankIndex: 1
 ```
 
+When the ranks of a model server share one port, list one entry for each rank
+with the same `port`, the rank in `rankIndex`, and `rankByHeader: true`. See
+[Data-parallel ranks behind one port](data-parallel-ranks.md).
+
 #### Per-worker KV events
 
 With `kvEventsConfig.discoverPods: true`, the `precise-prefix-cache-producer`
@@ -317,6 +326,9 @@ KV index from the same endpoints file. Wire the producer as an extractor of an
 ```yaml
 plugins:
   - type: endpoint-notification-source
+  - type: token-producer
+    parameters:
+      modelName: model-name
   - type: precise-prefix-cache-producer
     parameters:
       kvEventsConfig:
@@ -332,9 +344,9 @@ dataLayer:
 
 The producer dials `tcp://<address>:<socketPort + rankIndex>`. An entry whose
 socket is on another port sets `zmqPort`, which is used as the exact port.
-`replaySocketPort` and `snapshotSocketPort` use the configured port plus
-`rankIndex`, so a `zmqPort` entry runs without replay and snapshot and indexes
-live events only. `podLabelSelector` filters endpoints by their `labels`.
+`snapshotSocketPort` uses the configured port plus `rankIndex`, so a `zmqPort`
+entry runs without snapshot and indexes live events only. `podLabelSelector`
+filters endpoints by their `labels`.
 
 ```yaml
 endpoints:
@@ -348,15 +360,28 @@ endpoints:
     zmqPort: 7002
 ```
 
+`kvEventsConfig.eventRecordingPath` appends every event message the
+subscribers hand to the pool to that file as a length-delimited record.
+Control messages are not captured. The recording is what
+`Pool.ReplayFile` feeds back through a pool, so a captured session can be
+replayed against an index change; set it only for a capture session, since
+it writes every event to disk. `Pool.Shutdown` flushes the final buffered
+records, but the `precise-prefix-cache-producer` creates a pool and does not
+call `Pool.Shutdown` on `ctx.Done()`, so following the example loses the
+buffered tail on EPP exit unless the producer is wired to shut the pool down.
+
 **Constraints:**
 
 - `address` must be a literal IPv4 address (IPv6 is not supported).
 - `port` must be a decimal integer in the range 1-65535.
 - `rankIndex` must be an integer greater than or equal to 0.
+- Entries with `rankByHeader: true` must not repeat an `address`, `port` and
+  `rankIndex` combination.
 - `zmqPort`, when set, must be an integer in the range 1-65535.
 - The file must not exceed 1 MiB.
-- Duplicate names within the same namespace result in the last `Upsert`
-  winning (the file is processed top-to-bottom).
+- Duplicate names within the same namespace are an error. The first entry is
+  kept and the duplicate is skipped; the error fails startup and is logged on
+  reload.
 
 ### Live reload
 
@@ -670,7 +695,7 @@ package myplugin
 import (
     "context"
     "encoding/json"
-    "fmt"
+    "sync"
 
     "k8s.io/apimachinery/pkg/types"
 
@@ -682,6 +707,8 @@ const PluginType = "my-discovery"
 
 type MyDiscovery struct {
     typedName fwkplugin.TypedName
+    ready     chan struct{}
+    readyOnce sync.Once
     // ... plugin state ...
 }
 
@@ -693,10 +720,12 @@ func Factory(name string, params *json.Decoder, _ fwkplugin.Handle) (fwkplugin.P
     }
     return &MyDiscovery{
         typedName: fwkplugin.TypedName{Type: PluginType, Name: name},
+        ready:     make(chan struct{}),
     }, nil
 }
 
 func (d *MyDiscovery) TypedName() fwkplugin.TypedName { return d.typedName }
+func (d *MyDiscovery) Ready() <-chan struct{}           { return d.ready }
 
 func (d *MyDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotifier) error {
     // 1. Enumerate existing endpoints.
@@ -706,6 +735,7 @@ func (d *MyDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotifie
         Port:    "8000",
         MetricsHost:    "10.0.0.1:8000",
     })
+    d.readyOnce.Do(func() { close(d.ready) })
 
     // 2. Watch for changes and call Upsert/Delete as endpoints come and go.
     //    All calls must be from this goroutine (DiscoveryNotifier is not goroutine-safe).

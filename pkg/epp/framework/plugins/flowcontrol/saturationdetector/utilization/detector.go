@@ -38,7 +38,6 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
-	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -134,30 +133,23 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Optional: map[fwkplugin.DataKey]any{
-			d.inFlightLoadDataKey:    attrconcurrency.InFlightLoad{},
-			deferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
+			d.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
+			attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
 		},
 	}
 }
 
-var deferredQueueSizeDataKey = attrmetrics.ScalarMetricDataKey(extractormetrics.DeferredQueueSizeKey)
-
-// queueDepth returns the scraped waiting queue less DeferredQueueSize, plus
-// the in-flight requests the scrape does not yet reflect (see Saturation). A
-// deferred count above the waiting queue comes from series scraped out of
-// step and leaves the queue term unchanged.
-func (d *Detector) queueDepth(m *datalayer.Metrics, attrs datalayer.AttributeMap) int64 {
-	waiting := int64(m.WaitingQueueSize)
+// queueDepth returns the scraped waiting queue less DeferredQueueSize (see
+// attrmetrics.EffectiveWaitingQueueSize), plus the in-flight requests the
+// scrape does not yet reflect (see Saturation).
+func (d *Detector) queueDepth(m *datalayer.Metrics, attrs datalayer.AttributeMap) float64 {
 	if attrs == nil {
-		return waiting
+		return float64(m.WaitingQueueSize)
 	}
-	queued := waiting
-	if deferred, ok := attrmetrics.ReadScalarMetricValue(attrs, deferredQueueSizeDataKey); ok && deferred >= 0 && float64(deferred) <= float64(waiting) {
-		queued = waiting - int64(deferred)
-	}
+	queued := attrmetrics.EffectiveWaitingQueueSize(m.WaitingQueueSize, attrs)
 	if val, ok := attrs.Get(d.inFlightLoadDataKey); ok {
 		if load, ok := val.(*attrconcurrency.InFlightLoad); ok {
-			queued += max(0, load.Requests-waiting-int64(m.RunningRequestsSize))
+			queued += float64(max(0, load.Requests-int64(m.WaitingQueueSize)-int64(m.RunningRequestsSize)))
 		}
 	}
 	return queued
@@ -166,6 +158,12 @@ func (d *Detector) queueDepth(m *datalayer.Metrics, attrs datalayer.AttributeMap
 // TypedName returns the type and name tuple of this plugin instance.
 func (d *Detector) TypedName() fwkplugin.TypedName {
 	return d.typedName
+}
+
+// MetricsStalenessThreshold returns how old an endpoint's metrics can be before the detector
+// treats them as stale.
+func (d *Detector) MetricsStalenessThreshold() time.Duration {
+	return d.config.MetricsStalenessThreshold
 }
 
 // Saturation calculates the saturation level of the pool.
@@ -230,7 +228,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			continue
 		}
 
-		qRatio := float64(d.queueDepth(podMetrics, e.GetAttributes())) / float64(d.config.QueueDepthThreshold)
+		qRatio := d.queueDepth(podMetrics, e.GetAttributes()) / float64(d.config.QueueDepthThreshold)
 		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
 
 		// Roofline Analysis: The pod is saturated if either resource is exhausted.
@@ -296,7 +294,7 @@ func (d *Detector) Filter(
 			continue
 		}
 
-		if float64(d.queueDepth(podMetrics, endpoint)) < qLimit && podMetrics.KVCacheUsagePercent < kvLimit {
+		if d.queueDepth(podMetrics, endpoint) < qLimit && podMetrics.KVCacheUsagePercent < kvLimit {
 			filtered = append(filtered, endpoint)
 		}
 	}

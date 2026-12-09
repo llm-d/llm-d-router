@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -35,6 +36,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 )
@@ -71,6 +73,14 @@ type Screener struct {
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
 	distribution revisionDistribution
+
+	// loggedMissingRoles holds the missing role set last logged by Screen.
+	loggedMissingRoles atomic.Pointer[loggedMissingRoles]
+}
+
+type loggedMissingRoles struct {
+	generation uint64
+	key        string
 }
 
 type podInfo struct {
@@ -83,6 +93,12 @@ type revisionDistribution struct {
 	roleCounts        map[string]map[string]int
 	shares            map[string]float64
 	needsCoordination bool
+	// generation increases on every rebuild so Screen can drop a stale
+	// snapshot's missing roles.
+	generation uint64
+	// missingRoles lists the required roles with no Ready Pod in scope in
+	// any revision while another role has one.
+	missingRoles []string
 }
 
 var (
@@ -181,24 +197,8 @@ func (c *Screener) Consumes() fwkplugin.DataDependencies {
 	}
 	// The overflow guard runs inside Screen, on the endpoints scoped to this
 	// declaration, so it reads through what the Screener declares.
-	if guard, ok := c.overflowGuard.(fwkplugin.ConsumerPlugin); ok {
-		guardDeps := guard.Consumes()
-		for key, witness := range guardDeps.Required {
-			if deps.Required == nil {
-				deps.Required = map[fwkplugin.DataKey]any{}
-			}
-			deps.Required[key] = witness
-			delete(deps.Optional, key)
-		}
-		for key, witness := range guardDeps.Optional {
-			if _, required := deps.Required[key]; required {
-				continue
-			}
-			if deps.Optional == nil {
-				deps.Optional = map[fwkplugin.DataKey]any{}
-			}
-			deps.Optional[key] = witness
-		}
+	if c.overflowGuard != nil {
+		deps = rendezvous.MergeGuardConsumes(deps, c.overflowGuard)
 	}
 	return deps
 }
@@ -310,8 +310,30 @@ func (c *Screener) rebuildDistributionLocked() {
 	previous := c.distribution
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode)
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
+	next.missingRoles = missingRoles(roleCounts, requiredRoles)
+	next.generation = previous.generation + 1
 	c.distribution = next
 	recordRevisionGatingShares(c.typedName.Name, mode, previous, c.distribution)
+}
+
+func missingRoles(roleCounts map[string]map[string]int, requiredRoles []string) []string {
+	if len(roleCounts) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, role := range requiredRoles {
+		found := false
+		for _, perRole := range roleCounts {
+			if perRole[role] > 0 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, role)
+		}
+	}
+	return missing
 }
 
 func incrementRoleCount(counts map[string]map[string]int, pod podInfo) {

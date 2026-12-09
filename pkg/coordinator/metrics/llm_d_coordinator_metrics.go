@@ -64,6 +64,16 @@ var (
 		modelLabel,
 	)
 
+	requestTTFT = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_ttft_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Time to first token in seconds for streamed client requests, measured from request received to the first response body byte written to the client with a 2xx status.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		modelLabel,
+	)
+
 	requestSize = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,
@@ -91,6 +101,15 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Requests currently being processed by the coordinator.", compbasemetrics.ALPHA),
 		},
 		modelLabel,
+	)
+
+	bodyFieldsSanitizedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "body_fields_sanitized_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.", compbasemetrics.ALPHA),
+		},
+		[]string{"component", "route", "action"},
 	)
 )
 
@@ -222,7 +241,7 @@ var (
 					"error_ceiling (buffered reply exceeded its reserved budget, usually a short byte estimate), "+
 					"error_upstream (upstream 4xx/5xx, or an error frame streamed after the 200, forwarded to the client), "+
 					"or error_transport (no upstream response). "+
-					"The fallback outcomes and error_ceiling take the non-forced pass-through; when the forced attempt already "+
+					"The fallback outcomes and error_ceiling take the non-forced pass-through (with a vLLM gRPC worker, error_ceiling fails the request); when the forced attempt already "+
 					"consumed a one-shot KV block handoff, the pass-through drops it and decode recomputes the prompt; "+
 					"error_upstream and error_transport are also classified generically by step_errors_total. "+
 					"A conditional-decode probe the worker defers (HTTP 412) records no outcome; decode records the request's.",
@@ -289,16 +308,17 @@ var (
 )
 
 // Prompt-token parity. Recorded by the decode step, and by conditional-decode
-// on a served hit, when the worker's usage reports a prompt token count
-// different from the number of token IDs the render step produced. A hit is
-// counted in upstream_request_total under upstream="conditional-decode", so
-// the rate's denominator is upstream_request_total{upstream="decode"} plus
+// on a served hit, when the worker's reported prompt token count differs from
+// the expected count (the render step's count on HTTP legs, or the client or
+// prefill worker's count on gRPC legs). A hit is counted in
+// upstream_request_total under upstream="conditional-decode", so the rate's
+// denominator is upstream_request_total{upstream="decode"} plus
 // conditional_decode_probes_total{result="served"}.
 var promptTokenMismatchTotal = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Subsystem: LLMDRouterCoordinatorSubsystem,
 		Name:      "prompt_token_mismatch_total",
-		Help:      metricsutil.HelpMsgWithStability("Total number of decode responses, including served conditional-decode hits, whose prompt token count differed from the rendered token count.", compbasemetrics.ALPHA),
+		Help:      metricsutil.HelpMsgWithStability("Total number of decode responses, including served conditional-decode hits, whose prompt token count differed from the expected token count.", compbasemetrics.ALPHA),
 	},
 	parityLabels,
 )

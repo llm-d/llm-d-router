@@ -36,6 +36,17 @@ const (
 	// EPP's request, for topology-affinity-filter and topology-affinity-scorer
 	// running in coordinator deployments.
 	PeerTopologyHeaderKey = "x-llm-d-peer-topology"
+	// UnsanitizedBodyHeaderKey tells an EPP configured with
+	// requestHandler.bodyFieldsSanitizationPolicy: trustCaller to still
+	// sanitize the request body. The coordinator sets it on passthrough
+	// requests when it does not trust its own caller, because passthrough
+	// forwards bodies verbatim without parsing.
+	UnsanitizedBodyHeaderKey = "x-llm-d-unsanitized-body"
+	// TrustedCallerAuthHeaderKey carries a per-request HMAC-SHA256 signature
+	// from a trusted internal caller such as the Coordinator. The EPP verifies
+	// it before preserving router-owned body fields and removes it before
+	// forwarding the request upstream.
+	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
@@ -85,7 +96,9 @@ const (
 	FieldToolChoice           = "tool_choice"
 	FieldResponseFormat       = "response_format"
 	FieldSamplingParams       = "sampling_params"
-	FieldExtraArgs            = "extra_args" // sampling_params field: vLLM reads kv_transfer_params from it
+	FieldExtraArgs            = "extra_args"           // sampling_params field: vLLM reads kv_transfer_params from it
+	FieldVLLMXArgs            = "vllm_xargs"           // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldKVCacheReportMode    = "kv_cache_report_mode" // vllm_xargs / sampling_params extra_args field controlling KV event reporting mode
 	FieldN                    = "n"
 	FieldCacheSalt            = "cache_salt"
 	FieldPriority             = "priority"
@@ -144,6 +157,12 @@ const (
 	FieldBootstrapHost = "bootstrap_host"
 	FieldBootstrapPort = "bootstrap_port"
 	FieldBootstrapRoom = "bootstrap_room"
+	// FieldRoutedDPRank is the SGLang request field naming the target
+	// data-parallel rank of a request leg.
+	FieldRoutedDPRank = "routed_dp_rank"
+	// FieldDisaggPrefillDPRank is the SGLang request field naming the data-parallel
+	// rank of the prefill worker in a P/D pair.
+	FieldDisaggPrefillDPRank = "disagg_prefill_dp_rank"
 )
 
 // Role values, the strings a message's FieldRole takes.
@@ -179,6 +198,8 @@ const (
 	FieldPromptTokensDetails      = "prompt_tokens_details"       //#nosec G101 -- JSON field name, not a credential
 	FieldInputTokensDetails       = "input_tokens_details"        //#nosec G101 -- JSON field name, not a credential
 	FieldCachedTokens             = "cached_tokens"               //#nosec G101 -- JSON field name, not a credential
+	FieldCreatedCacheTokens       = "created_cache_tokens"        //#nosec G101 -- JSON field name, not a credential
+	FieldCacheWriteTokens         = "cache_write_tokens"          //#nosec G101 -- JSON field name, not a credential
 	FieldCacheReadInputTokens     = "cache_read_input_tokens"     //#nosec G101 -- JSON field name, not a credential
 	FieldCacheCreationInputTokens = "cache_creation_input_tokens" //#nosec G101 -- JSON field name, not a credential
 )
