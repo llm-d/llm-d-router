@@ -383,6 +383,38 @@ func TestValueReporting(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "expression_evaluates_to_negative_one",
+			config: Config{
+				Attributes: []Attribute{
+					{
+						Key: AttributeKey{
+							Name: "token_delta",
+						},
+						Expression: "usage.completion_tokens - usage.prompt_tokens",
+					},
+				},
+			},
+			response: &fwkrh.Response{
+				Usage: fwkrequest.Usage{
+					PromptTokens:     11,
+					CompletionTokens: 10,
+				},
+			},
+			wantResult: &structpb.Struct{
+				Fields: map[string]*structpb.Value{
+					defaultNamespace: {
+						Kind: &structpb.Value_StructValue{
+							StructValue: &structpb.Struct{
+								Fields: map[string]*structpb.Value{
+									"token_delta": {Kind: &structpb.Value_NumberValue{NumberValue: -1}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
