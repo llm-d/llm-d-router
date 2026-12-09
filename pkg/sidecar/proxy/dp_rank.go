@@ -68,16 +68,14 @@ func foldDPRankToLocal(dpRank, dpSize, dpSizeLocal int) int {
 	return 0
 }
 
-// resolveDecodeDPRank prefers a valid prefill-returned global DP rank.
-// Missing or invalid values return a deterministic hash rank. The caller maps
-// that fallback to the selected prefill pod in multi-pod deployments.
+// resolveDecodeDPRank prefers a valid prefill-returned global DP rank and
+// otherwise returns fallback, the global rank the prefill request was sent to. The
+// caller maps that fallback to the selected prefill pod in multi-pod
+// deployments. A returned rank is valid when it is a non-negative whole number
+// below dpSize; with dpSize <= 1 the sidecar does not know the engines' DP
+// size, so any non-negative whole number is valid.
 // usedReturned reports whether the prefill-provided rank was accepted.
-func resolveDecodeDPRank(prefillKV any, requestID string, dpSize int) (rank int, usedReturned bool) {
-	fallback := pickDPRank(requestID, dpSize)
-	if dpSize <= 1 {
-		// Single-DP: the rank is always 0 and the header is not set.
-		return fallback, false
-	}
+func resolveDecodeDPRank(prefillKV any, fallback, dpSize int) (rank int, usedReturned bool) {
 	pkv, ok := prefillKV.(map[string]any)
 	if !ok {
 		return fallback, false
@@ -86,7 +84,7 @@ func resolveDecodeDPRank(prefillKV any, requestID string, dpSize int) (rank int,
 	if !present {
 		return fallback, false
 	}
-	if ri, ok := toWholeInt(rv); ok && ri >= 0 && ri < dpSize {
+	if ri, ok := toWholeInt(rv); ok && ri >= 0 && (dpSize <= 1 || ri < dpSize) {
 		return ri, true
 	}
 	return fallback, false

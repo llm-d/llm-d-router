@@ -166,13 +166,13 @@ func (p *Producer) finishGRPCSubscriber(
 		return nil
 	}
 
-	_, replayEndpoint, snapshotEndpoint := p.subscriberEndpoints(meta)
+	_, snapshotEndpoint := p.subscriberEndpoints(meta)
 	zmqEndpoint := "tcp://" + net.JoinHostPort(meta.Address,
 		strconv.Itoa(p.kvEventsConfig.PodDiscoveryConfig.SocketPort+int(dpRank)))
 	sourceEndpoint := fmt.Sprintf("%s:%s", meta.Address, meta.Port)
 
 	if err := p.subscribersManager.EnsureSubscriber(p.subscriberCtx, endpointKey,
-		sourceEndpoint, zmqEndpoint, replayEndpoint, snapshotEndpoint,
+		sourceEndpoint, zmqEndpoint, snapshotEndpoint,
 		p.kvEventsConfig.TopicFilter, true); err != nil {
 		logger.Error(err, "Failed to ensure KV-events subscriber for endpoint",
 			"endpoint", endpointKey, "address", meta.Address)
@@ -180,6 +180,6 @@ func (p *Producer) finishGRPCSubscriber(
 	}
 
 	logger.V(logging.DEBUG).Info("Ensured KV-events subscriber",
-		"endpoint", endpointKey, "zmq", zmqEndpoint, "replay", replayEndpoint, "snapshot", snapshotEndpoint)
+		"endpoint", endpointKey, "zmq", zmqEndpoint, "snapshot", snapshotEndpoint)
 	return nil
 }

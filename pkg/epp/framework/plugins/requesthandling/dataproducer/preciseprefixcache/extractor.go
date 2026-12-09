@@ -103,24 +103,24 @@ func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMet
 	defer p.rankMu.Unlock()
 	p.cancelRankLookupLocked(endpointKey)
 
-	zmqEndpoint, replayEndpoint, snapshotEndpoint := p.subscriberEndpoints(meta)
+	zmqEndpoint, snapshotEndpoint := p.subscriberEndpoints(meta)
 	sourceEndpoint := p.indexPodIdentifier(meta)
 
 	// subscriberCtx is plugin-lifetime; caller ctx would tear subscribers
 	// down on request completion.
 	if err := p.subscribersManager.EnsureSubscriber(p.subscriberCtx, endpointKey,
-		sourceEndpoint, zmqEndpoint, replayEndpoint, snapshotEndpoint, p.kvEventsConfig.TopicFilter, true); err != nil {
+		sourceEndpoint, zmqEndpoint, snapshotEndpoint, p.kvEventsConfig.TopicFilter, true); err != nil {
 		logger.Error(err, "Failed to ensure KV-events subscriber for endpoint",
 			"endpoint", endpointKey, "address", meta.Address)
 		return fmt.Errorf("ensure subscriber for %s: %w", endpointKey, err)
 	}
 	logger.V(logging.DEBUG).Info("Ensured KV-events subscriber",
-		"endpoint", endpointKey, "zmq", zmqEndpoint, "replay", replayEndpoint, "snapshot", snapshotEndpoint)
+		"endpoint", endpointKey, "zmq", zmqEndpoint, "snapshot", snapshotEndpoint)
 	return nil
 }
 
-// subscriberEndpoints returns the endpoint's KV-events, replay, and snapshot
-// socket addresses.
-func (p *Producer) subscriberEndpoints(meta *fwkdl.EndpointMetadata) (zmqEndpoint, replayEndpoint, snapshotEndpoint string) {
+// subscriberEndpoints returns the endpoint's KV-events and snapshot socket
+// addresses.
+func (p *Producer) subscriberEndpoints(meta *fwkdl.EndpointMetadata) (zmqEndpoint, snapshotEndpoint string) {
 	return srckvevents.SubscriberEndpoints(meta, p.kvEventsConfig.PodDiscoveryConfig)
 }

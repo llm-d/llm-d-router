@@ -448,6 +448,31 @@ func TestRankPort(t *testing.T) {
 	}
 }
 
+func TestParseDataParallelRank(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		want   int
+		wantOK bool
+	}{
+		{"rank 0", "0", 0, true},
+		{"positive rank", "2", 2, true},
+		{"whitespace trimmed", " 3 ", 3, true},
+		{"empty", "", 0, false},
+		{"none sentinel", NoDataParallelRank, 0, false},
+		{"negative", "-1", 0, false},
+		{"non-integer", "one", 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := ParseDataParallelRank(tt.raw)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("ParseDataParallelRank(%q) = %d, %v, want %d, %v", tt.raw, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
 func TestExtractHost(t *testing.T) {
 	tests := []struct {
 		input string

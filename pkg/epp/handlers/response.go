@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/binary"
 	"strconv"
-	"strings"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -31,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -87,8 +87,17 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	var parsedResp *fwkrh.ParsedResponse
 	parseBytes := responseBytes
 	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
-	if isEventStream(contentType) {
+	if reqcommon.IsEventStream(contentType) {
 		parseBytes = completeSSELines(ctx, reqCtx, responseBytes, endOfStream)
+		// A model server that fails after it sent the headers of a streamed response
+		// reports the failure in an error event, so the request is counted like a
+		// response that carried the event's status.
+		if reqCtx.responseStatusCode == "" {
+			if status := reqcommon.SSEChunkErrorStatus(parseBytes); status != 0 {
+				reqCtx.ResponseStreamErrorStatus = status
+				reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+			}
+		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
 	}
@@ -154,12 +163,6 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 // maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
 // because response.completed repeats the request's instructions and tools plus all output.
 const maxSSELineBytes = 4 << 20
-
-// isEventStream reports whether a content-type header value is text/event-stream.
-func isEventStream(contentType string) bool {
-	mediaType, _, _ := strings.Cut(contentType, ";")
-	return strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream)
-}
 
 // completeSSELines returns only whole lines, carrying a partial last line to the next chunk.
 // A line longer than maxSSELineBytes is dropped up to its newline, its usage salvaged.
@@ -270,7 +273,7 @@ const maxUsageFrameBytes = 64 << 10
 // client receives. When the director requested usage the client did not ask
 // for, the usage-only frame the model server adds is removed.
 func (r *RequestContext) dropRequestedUsageFrame(chunk []byte, endOfStream bool) []byte {
-	if !r.StreamUsageRequested || !isEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
+	if !r.StreamUsageRequested || !reqcommon.IsEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
 		return chunk
 	}
 	return r.usageFrames.filter(chunk, endOfStream)

@@ -55,6 +55,9 @@ type Config struct {
 	// requestHandler.bodyFieldsSanitizationPolicy: "strip" (default), "reject",
 	// or "trustCaller".
 	BodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+	// TrustedCallerAuth verifies x-llm-d-trusted-caller-auth headers from
+	// trusted internal callers such as the Coordinator. Nil when unconfigured.
+	TrustedCallerAuth *reqcommon.TrustedCallerAuth
 	// DataProducerPhases places the producers listed in
 	// requestHandler.dataProducers, keyed by plugin name, in
 	// DataProducerPhaseRequestHandling. Producers not listed are absent.

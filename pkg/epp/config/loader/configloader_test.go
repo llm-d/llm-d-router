@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -49,8 +51,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/prefixcacheaware"
 	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -550,9 +554,10 @@ func TestPluginsWithDependencies(t *testing.T) {
 	registerTestPlugins(t)
 
 	tests := []struct {
-		name       string
-		configText string
-		wantErr    bool
+		name        string
+		configText  string
+		wantErr     bool
+		errContains string
 	}{
 		{
 			name:       "pluginsInOrder",
@@ -569,6 +574,16 @@ func TestPluginsWithDependencies(t *testing.T) {
 		{
 			name:       "maxSaturationDetectorStageScoped",
 			configText: maxSaturationDetectorStageScopedText,
+		},
+		{
+			name:       "cacheAwareAdmitterListedBeforeItsDetector",
+			configText: cacheAwareAdmitterBeforeDetectorText,
+		},
+		{
+			name:        "cacheAwareAdmitterRefsMissingDetector",
+			configText:  cacheAwareAdmitterMissingDetectorText,
+			wantErr:     true,
+			errContains: "nowhere",
 		},
 		{
 			name:       "pluginsRefedByPointer",
@@ -594,6 +609,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			if err != nil {
 				// If we expected failure (and it failed early in Phase 1), success.
 				if tc.wantErr {
+					if tc.errContains != "" {
+						require.ErrorContains(t, err, tc.errContains)
+					}
 					return
 				}
 				require.NoError(t, err, "Setup: LoadRawConfig failed")
@@ -604,6 +622,9 @@ func TestPluginsWithDependencies(t *testing.T) {
 			err = instantiatePlugins(rawConfig.Plugins, handle, logger)
 			if tc.wantErr {
 				require.Error(t, err, "Expected instantiatePlugins to fail")
+				if tc.errContains != "" {
+					require.ErrorContains(t, err, tc.errContains)
+				}
 				return
 			}
 			require.NoError(t, err, "Expected instantiatePlugins to succeed")
@@ -753,6 +774,31 @@ func TestInstantiateAndConfigure(t *testing.T) {
 		{
 			name:       "Error - invalid bodyFieldsSanitizationPolicy",
 			configText: successSchedulerConfigText + "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: allow\n",
+			wantErr:    true,
+		},
+		{
+			name:       "Success - grpcAllowedMethods defaults to the health checks",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.Empty(t, rawCfg.RequestHandler.GRPCAllowedMethods)
+				require.True(t, cfg.ParserRegistry.AllowsGRPCMethod("/grpc.health.v1.Health/Check"))
+				require.False(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/GetModelInfo"))
+			},
+		},
+		{
+			name:       "Success - grpcAllowedMethods adds a method",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  grpcAllowedMethods:\n  - /vllm.Control/GetModelInfo\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.Equal(t, []string{"/vllm.Control/GetModelInfo"}, rawCfg.RequestHandler.GRPCAllowedMethods)
+				require.True(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/GetModelInfo"))
+				require.False(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/Shutdown"))
+			},
+		},
+		{
+			name:       "Error - grpcAllowedMethods entry without a leading slash",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  grpcAllowedMethods:\n  - vllm.Control/GetModelInfo\n",
 			wantErr:    true,
 		},
 		{
@@ -1706,6 +1752,12 @@ type mockSource struct{ mockPlugin }
 // Mock SaturationDetector
 type mockSaturationDetector struct{ mockPlugin }
 
+type mockSaturationFilter struct{ mockSaturationDetector }
+
+func (*mockSaturationFilter) Filter(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) []fwksched.Endpoint {
+	return nil
+}
+
 // compile-time type assertion
 var _ fwkfc.SaturationDetector = &mockSaturationDetector{}
 
@@ -1827,6 +1879,10 @@ func registerTestPlugins(t *testing.T) {
 
 	fwkplugin.RegisterWithPluginDependencies(composite.MaxSaturationDetectorType, fwkplugin.StabilityStable,
 		composite.MaxSaturationDetectorFactory, composite.MaxSaturationDetectorConfigParser)
+
+	fwkplugin.Register(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityStable, concurrency.ConcurrencyDetectorFactory)
+	fwkplugin.RegisterWithPluginDependencies(prefixcacheaware.PluginType, fwkplugin.StabilityStable,
+		prefixcacheaware.Factory, prefixcacheaware.ConfigParser)
 
 	fwkplugin.RegisterWithPluginDependencies(testWithDependencies, fwkplugin.StabilityStable,
 		func(name string, decoder *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -2159,4 +2215,199 @@ func TestAllowExperimentalPluginsFlag(t *testing.T) {
 	// 2. With flag enabled (allowExperimentalPlugins = true) -> should succeed
 	err = fwkplugin.ValidatePluginStability(handle, true)
 	require.NoError(t, err)
+}
+
+func TestInstantiatePluginsDeprecationWarning(t *testing.T) {
+	// Not parallel because it modifies global plugin registry.
+	const (
+		deprecatedType = "test-deprecated-plugin"
+		activeType     = "test-active-plugin"
+	)
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, deprecatedType)
+		delete(fwkplugin.RegistryMetadata, deprecatedType)
+		delete(fwkplugin.Registry, activeType)
+		delete(fwkplugin.RegistryMetadata, activeType)
+	})
+	fwkplugin.RegisterDeprecated(deprecatedType, fwkplugin.StabilityBeta,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &mockPlugin{t: fwkplugin.TypedName{Name: name, Type: deprecatedType}}, nil
+		}, "v1.1.0", "v1.3.0", activeType)
+	fwkplugin.Register(activeType, fwkplugin.StabilityBeta,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &mockPlugin{t: fwkplugin.TypedName{Name: name, Type: activeType}}, nil
+		})
+
+	t.Run("deprecated plugin logs replacement and versions", func(t *testing.T) {
+		writer := &strings.Builder{}
+		logger := logging.NewTestLoggerWithWriter(writer)
+		handle := testutils.NewTestHandle(context.Background())
+
+		err := instantiatePlugins([]configapiv1.PluginSpec{{Name: "old-inst", Type: deprecatedType}}, handle, logger)
+		require.NoError(t, err)
+
+		logged := writer.String()
+		require.Contains(t, logged, "DEPRECATION warning: plugin is deprecated")
+		require.Contains(t, logged, deprecatedType)
+		require.Contains(t, logged, activeType)
+		require.Contains(t, logged, "v1.1.0")
+		require.Contains(t, logged, "v1.3.0")
+	})
+
+	t.Run("non-deprecated plugin logs no deprecation warning", func(t *testing.T) {
+		writer := &strings.Builder{}
+		logger := logging.NewTestLoggerWithWriter(writer)
+		handle := testutils.NewTestHandle(context.Background())
+
+		err := instantiatePlugins([]configapiv1.PluginSpec{{Name: "new-inst", Type: activeType}}, handle, logger)
+		require.NoError(t, err)
+		require.NotContains(t, writer.String(), "DEPRECATION")
+	})
+}
+
+func TestLoadTrustedCallerAuth_Success(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	const (
+		keyOne  = "test-epp-trusted-caller-key-0001"
+		keyTwo  = "test-epp-trusted-caller-key-0002"
+		fileKey = "test-epp-trusted-caller-file-001"
+	)
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_SECRET", keyOne+"\n"+keyTwo+"\n")
+	secretFile := filepath.Join(t.TempDir(), "secret")
+	require.NoError(t, os.WriteFile(secretFile, []byte(fileKey+"\n"), 0o600))
+
+	tests := []struct {
+		name         string
+		configSuffix string
+		wantSkew     time.Duration
+		verifyKey    []byte
+	}{
+		{
+			name:         "secret_env_default_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SECRET\n",
+			wantSkew:     reqcommon.DefaultTrustedCallerAuthMaxSkew,
+			verifyKey:    []byte(keyTwo),
+		},
+		{
+			name:         "secret_env_custom_skew_with_reject",
+			configSuffix: "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: reject\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SECRET\n    maxClockSkew: 30s\n",
+			wantSkew:     30 * time.Second,
+			verifyKey:    []byte(keyOne),
+		},
+		{
+			name:         "secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + secretFile + "\n    maxClockSkew: 90s\n",
+			wantSkew:     90 * time.Second,
+			verifyKey:    []byte(fileKey),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			rawCfg, _, err := LoadRawConfig([]byte(successSchedulerConfigText+tc.configSuffix), logger)
+			require.NoError(t, err)
+
+			handle := testutils.NewTestHandle(t.Context())
+			cfg, err := InstantiateAndConfigure(rawCfg, handle, logger)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.TrustedCallerAuth)
+			require.Equal(t, tc.wantSkew, cfg.TrustedCallerAuth.MaxClockSkew())
+
+			signer, err := reqcommon.NewTrustedCallerAuth([][]byte{tc.verifyKey}, tc.wantSkew)
+			require.NoError(t, err)
+			now := time.Unix(1764878400, 0)
+			sig := signer.SignAt("decode", now, []byte(`{"model":"m"}`))
+			require.NoError(t, cfg.TrustedCallerAuth.VerifyAt(sig, "decode", []byte(`{"model":"m"}`), now))
+		})
+	}
+}
+
+func TestLoadTrustedCallerAuth_Errors(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	const validKey = "test-epp-trusted-caller-valid-01"
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_VALID", validKey)
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_EMPTY", "   \n")
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_SHORT", "too-short")
+	tmpDir := t.TempDir()
+	validFile := filepath.Join(tmpDir, "valid-secret")
+	require.NoError(t, os.WriteFile(validFile, []byte(validKey+"\n"), 0o600))
+	emptyFile := filepath.Join(tmpDir, "empty-secret")
+	require.NoError(t, os.WriteFile(emptyFile, []byte("\n"), 0o600))
+	missingFile := filepath.Join(tmpDir, "missing-secret")
+
+	tests := []struct {
+		name         string
+		configSuffix string
+		wantErr      string
+	}{
+		{
+			name:         "neither_secret_env_nor_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth: {}\n",
+			wantErr:      "requires secretEnv or secretFile",
+		},
+		{
+			name:         "both_secret_env_and_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    secretFile: " + validFile + "\n",
+			wantErr:      "mutually exclusive",
+		},
+		{
+			name:         "combined_with_trust_caller_policy",
+			configSuffix: "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: trustCaller\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n",
+			wantErr:      "cannot be combined with bodyFieldsSanitizationPolicy: trustCaller",
+		},
+		{
+			name:         "zero_max_clock_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    maxClockSkew: 0s\n",
+			wantErr:      "maxClockSkew must be at least",
+		},
+		{
+			name:         "sub_second_max_clock_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    maxClockSkew: 500ms\n",
+			wantErr:      "maxClockSkew must be at least",
+		},
+		{
+			name:         "unset_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_UNSET_4824\n",
+			wantErr:      "is not set",
+		},
+		{
+			name:         "empty_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_EMPTY\n",
+			wantErr:      "secret is empty",
+		},
+		{
+			name:         "short_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SHORT\n",
+			wantErr:      "at least 32 bytes",
+		},
+		{
+			name:         "missing_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + missingFile + "\n",
+			wantErr:      "read trusted caller auth secret file",
+		},
+		{
+			name:         "empty_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + emptyFile + "\n",
+			wantErr:      "secret is empty",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			rawCfg, _, err := LoadRawConfig([]byte(successSchedulerConfigText+tc.configSuffix), logger)
+			require.NoError(t, err)
+
+			handle := testutils.NewTestHandle(t.Context())
+			_, err = InstantiateAndConfigure(rawCfg, handle, logger)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

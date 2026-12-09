@@ -20,8 +20,9 @@ import "sync"
 
 // CacheFormat describes the token matching condition and page geometry.
 type CacheFormat struct {
-	Bigram    bool
-	BlockSize int
+	Bigram       bool
+	BlockSize    int
+	MaskMMTokens bool
 }
 
 // CacheFormatCatalog holds per-pod formats learned from KV events.
