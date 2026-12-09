@@ -130,7 +130,7 @@ the request to the chosen endpoint.
 // pkg/epp/framework/interface/datalayer/discovery.go
 
 type EndpointDiscovery interface {
-    plugin.Plugin   // provides TypedName() TypedName
+    fwkplugin.Plugin   // provides TypedName() TypedName
 
     // Start begins discovery and blocks until ctx is cancelled or a fatal
     // error occurs. It must be called in a dedicated goroutine.
@@ -139,6 +139,10 @@ type EndpointDiscovery interface {
     // notifier.Upsert before entering the watch loop to avoid serving an
     // empty datastore at startup.
     Start(ctx context.Context, notifier DiscoveryNotifier) error
+
+    // Ready returns a channel that is closed once after initial reconciliation
+    // completes. Callers wait on it before serving requests.
+    Ready() <-chan struct{}
 }
 ```
 
@@ -161,7 +165,7 @@ type DiscoveryNotifier interface {
 | `Name` | `string` | Name of the workload behind the endpoint. |
 | `Address` | `string` | IP address of the inference server. |
 | `Port` | `string` | Port as a string (e.g. `"8000"`). |
-| `MetricsHost` | `string` | `host:port` for metrics scraping. Defaults to `address:port` if empty. |
+| `MetricsHost` | `string` | `host:port` for metrics scraping. Built-in discovery sources populate it as `address:port`. |
 | `Labels` | `map[string]string` | Arbitrary labels available to scheduler plugins. |
 
 ### Ordering contract
@@ -181,7 +185,7 @@ disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
 ```
 
 `NewDiscoveryNotifier` accepts any value that implements
-`DiscoveryBackendStore` (i.e. has `BackendUpsert` and `BackendDelete`),
+`DiscoveryEndpointStore` (i.e. has `EndpointUpsert` and `EndpointDelete`),
 which the production `Datastore` satisfies.
 
 ---
@@ -681,7 +685,7 @@ package myplugin
 import (
     "context"
     "encoding/json"
-    "fmt"
+    "sync"
 
     "k8s.io/apimachinery/pkg/types"
 
@@ -693,6 +697,8 @@ const PluginType = "my-discovery"
 
 type MyDiscovery struct {
     typedName fwkplugin.TypedName
+    ready     chan struct{}
+    readyOnce sync.Once
     // ... plugin state ...
 }
 
@@ -704,10 +710,12 @@ func Factory(name string, params *json.Decoder, _ fwkplugin.Handle) (fwkplugin.P
     }
     return &MyDiscovery{
         typedName: fwkplugin.TypedName{Type: PluginType, Name: name},
+        ready:     make(chan struct{}),
     }, nil
 }
 
 func (d *MyDiscovery) TypedName() fwkplugin.TypedName { return d.typedName }
+func (d *MyDiscovery) Ready() <-chan struct{}           { return d.ready }
 
 func (d *MyDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotifier) error {
     // 1. Enumerate existing endpoints.
@@ -717,6 +725,7 @@ func (d *MyDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotifie
         Port:    "8000",
         MetricsHost:    "10.0.0.1:8000",
     })
+    d.readyOnce.Do(func() { close(d.ready) })
 
     // 2. Watch for changes and call Upsert/Delete as endpoints come and go.
     //    All calls must be from this goroutine (DiscoveryNotifier is not goroutine-safe).
