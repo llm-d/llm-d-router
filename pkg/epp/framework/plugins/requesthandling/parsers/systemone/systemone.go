@@ -99,9 +99,12 @@ func (p *SystemOneParser) ParseRequest(_ context.Context, body []byte, headers m
 	if !ok || len(questions) == 0 || questions[0] != '{' {
 		return nil, errors.New("invalid systemone request: questions must be a JSON object")
 	}
+	questionCount, _ := reqcommon.CountJSONObjectKeys(questions)
 
 	decisions := &request.DecisionsRequest{
-		Protocol: request.SystemOnePathSuffix,
+		Protocol:       request.SystemOnePathSuffix,
+		QuestionCount:  questionCount,
+		QuestionsBytes: len(questions),
 	}
 	if state, ok := bodyMap["state"].(json.RawMessage); ok && !bytes.Equal(state, jsonNull) && !bytes.Equal(state, jsonEmptyString) {
 		decisions.SharedInput = state

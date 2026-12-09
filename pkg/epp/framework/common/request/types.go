@@ -584,9 +584,9 @@ func (r *AudioGenerateRequest) String() string {
 
 // DecisionsRequest represents the routing-relevant fields of a structured
 // decisions request (POST /v1/decisions or POST /v1/systemone). The engine
-// renders one prompt per question over a shared input/state. Raw JSON fields
-// are zero-copy slices of the incoming request body and are never round-tripped
-// back to wire.
+// renders one prompt per question over a shared input/state and scores a single
+// label token per question. Raw JSON fields are zero-copy slices of the
+// incoming request body and are never round-tripped back to wire.
 type DecisionsRequest struct {
 	// Protocol identifies the endpoint ("decisions" or "systemone"), matching
 	// DecisionsPathSuffix or SystemOnePathSuffix.
@@ -594,6 +594,10 @@ type DecisionsRequest struct {
 	// SharedInput holds the raw JSON of "input" (/v1/decisions) or "state"
 	// (/v1/systemone), shared across all questions in the request.
 	SharedInput json.RawMessage `json:"shared_input,omitempty"`
+	// QuestionCount is the number of questions in the request.
+	QuestionCount int `json:"question_count,omitempty"`
+	// QuestionsBytes is the raw byte length of the "questions" JSON field.
+	QuestionsBytes int `json:"questions_bytes,omitempty"`
 	// CacheSalt is an optional client-supplied cache_salt to isolate prefix caches.
 	CacheSalt string `json:"cache_salt,omitempty"`
 	// ChatTemplateKwargs holds the optional raw JSON of chat_template_kwargs.
@@ -604,7 +608,8 @@ func (r *DecisionsRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{Protocol: %s, SharedInputLength: %d}", r.Protocol, len(r.SharedInput))
+	return fmt.Sprintf("{Protocol: %s, SharedInputLength: %d, QuestionCount: %d, QuestionsBytes: %d}",
+		r.Protocol, len(r.SharedInput), r.QuestionCount, r.QuestionsBytes)
 }
 
 // ConversationsRequest represents the OpenAI /v1/conversations request body structure

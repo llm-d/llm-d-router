@@ -91,9 +91,12 @@ func TestSystemOneParser_ParseRequest(t *testing.T) {
 	if !bytes.Equal(body.RawBody, []byte(sampleRequest)) {
 		t.Errorf("RawBody = %s, want the request bytes", body.RawBody)
 	}
+	wantQuestions := `{"team":{"type":"choice","instructions":"Which team?","criteria":{"billing":null,"shipping":null}},"urgent":{"type":"noul","instructions":"Is it urgent?"}}`
 	wantDecisions := &fwkrequest.DecisionsRequest{
 		Protocol:           fwkrequest.SystemOnePathSuffix,
 		SharedInput:        json.RawMessage(`{"ticket":"Charged twice","z":9007199254740993,"a":1e0}`),
+		QuestionCount:      2,
+		QuestionsBytes:     len(wantQuestions),
 		CacheSalt:          "tenant-a",
 		ChatTemplateKwargs: json.RawMessage(`{"enable_thinking":false}`),
 	}
@@ -132,6 +135,10 @@ func TestSystemOneParser_ParseRequest_StateShapes(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.wantSharedInput, result.Body.Decisions.SharedInput); diff != "" {
 				t.Errorf("Decisions.SharedInput mismatch (-want +got):\n%s", diff)
+			}
+			if result.Body.Decisions.QuestionCount != 1 || result.Body.Decisions.QuestionsBytes != len(`{"q":{"type":"noul"}}`) {
+				t.Errorf("questions = {count:%d bytes:%d}, want 1, %d",
+					result.Body.Decisions.QuestionCount, result.Body.Decisions.QuestionsBytes, len(`{"q":{"type":"noul"}}`))
 			}
 		})
 	}

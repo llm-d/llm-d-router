@@ -286,3 +286,40 @@ func TestVisitJSONArrayElements(t *testing.T) {
 		}
 	}
 }
+
+func TestCountJSONObjectKeys(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+		want  int
+	}{
+		{name: "empty_object", input: `{}`, want: 0},
+		{name: "empty_object_with_whitespace", input: " \t{\n\r }\n ", want: 0},
+		{name: "single_key", input: `{"a":1}`, want: 1},
+		{name: "multiple_scalar_keys", input: `{"a":1,"b":"two","c":true,"d":null}`, want: 4},
+		{name: "duplicate_keys_counted_as_raw_members", input: `{"a":1,"a":2}`, want: 2},
+		{name: "nested_objects_and_arrays", input: `{"team":{"type":"choice","criteria":{"billing":null,"shipping":[1,2,{"x":"}"}]}},"urgent":{"type":"noul"}}`, want: 2},
+		{name: "escaped_quotes_and_backslashes", input: `{"k\"1":"a\"b\\c}{","k\\2":"\\\"","k3":42}`, want: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := CountJSONObjectKeys([]byte(tt.input))
+			if !ok || got != tt.want {
+				t.Errorf("CountJSONObjectKeys(%q) = (%d, %v), want (%d, true)", tt.input, got, ok, tt.want)
+			}
+		})
+	}
+
+	for _, bad := range []string{
+		"", "[]", "{", `{"a"`, `{"a":`, `{"a":1`, `{"a":}`, `{1:2}`,
+		`{"a":1,}`, `{"a":1 "b":2}`, `{"unterminated`, `{} trailing`, `{"a":1} trailing`,
+		`{"k":"\\\"}`,
+	} {
+		got, ok := CountJSONObjectKeys([]byte(bad))
+		if ok || got != 0 {
+			t.Errorf("CountJSONObjectKeys(%q) = (%d, %v), want (0, false)", bad, got, ok)
+		}
+	}
+}

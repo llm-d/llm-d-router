@@ -111,6 +111,11 @@ func EstimateOutlen(body *fwkrequest.InferenceRequestBody) Bucket {
 	if body.Transcriptions != nil {
 		return Unknown
 	}
+	// Decision requests score a single label token per question, not an
+	// autoregressive text completion.
+	if body.Decisions != nil {
+		return Unknown
+	}
 
 	var enableThinking *bool
 	var thinkingBudget *int64

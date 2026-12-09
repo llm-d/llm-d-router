@@ -93,6 +93,10 @@ const (
 	// values belong in per-pool configuration.
 	asrDefaultClipSeconds    = 30.0
 	asrDefaultOverlapSeconds = 1.0
+
+	// decisionMaxOutputTokens caps the per-question output estimate for a
+	// structured decisions request, matching ttsMaxFrames and asrMaxOutputTokens.
+	decisionMaxOutputTokens int64 = 1024
 )
 
 // SimpleTokenEstimator reads input tokens from the tokenized prompt and maps the
@@ -121,12 +125,34 @@ func NewSimpleTokenEstimator(maxOutput *int64) TokenEstimator {
 }
 
 // EstimateInput returns the input token count read from the tokenized prompt,
-// or 0 when no tokenization is available.
+// or 0 when no tokenization is available. For structured decision requests,
+// the per-question suffix byte estimate is added on top of the shared-input
+// tokens (falling back to the raw SharedInput byte length when tokenization
+// was skipped, e.g. under the vllm /render backend).
 func (e *SimpleTokenEstimator) EstimateInput(request *fwksched.InferenceRequest) int64 {
-	if request == nil || request.Body == nil || request.Body.TokenizedRequest == nil {
+	if request == nil || request.Body == nil {
+		return 0
+	}
+	if d := request.Body.Decisions; d != nil {
+		questions := decisionBytesToTokens(d.QuestionsBytes)
+		if request.Body.TokenizedRequest != nil {
+			return int64(request.Body.TokenizedRequest.TokenCount()) + questions
+		}
+		return decisionBytesToTokens(len(d.SharedInput)) + questions
+	}
+	if request.Body.TokenizedRequest == nil {
 		return 0
 	}
 	return int64(request.Body.TokenizedRequest.TokenCount())
+}
+
+// decisionBytesToTokens converts raw JSON bytes to an estimated token count
+// using ceiling division by BytesPerToken, matching PackBytes.
+func decisionBytesToTokens(n int) int64 {
+	if n <= 0 {
+		return 0
+	}
+	return (int64(n) + fwkrequest.BytesPerToken - 1) / fwkrequest.BytesPerToken
 }
 
 // EstimateOutputFromRequest returns the estimated output work for a request:
@@ -169,6 +195,13 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 	// not a text prompt.
 	if tr := request.Body.Transcriptions; tr != nil {
 		return e.clampOutput(transcriptionOutputTokens(tr, request.Body.MaxOutputTokens, request.Headers), nil)
+	}
+
+	// Decision requests score a single label token per question with no
+	// autoregressive decode loop.
+	if d := request.Body.Decisions; d != nil {
+		questions := min(max(int64(d.QuestionCount), 1), decisionMaxOutputTokens)
+		return e.clampOutput(questions, nil)
 	}
 
 	// An absent attribute reads as the zero value (Unknown) and is handled by the

@@ -3060,10 +3060,15 @@ func TestOpenAIParser_ParseDecisionsRequest(t *testing.T) {
 	if !bytes.Equal(body.RawBody, []byte(decisionsRequest)) {
 		t.Errorf("RawBody = %s, want the request bytes", body.RawBody)
 	}
+	wantQuestions := `[{"type":"predicate","name":"urgent","instructions":"Is it urgent?"},` +
+		`{"type":"choice","name":"team","instructions":"Which team?","choices":[{"value":"billing"},{"value":true}]},` +
+		`{"type":"score","name":"tone","instructions":"How upset?","levels":[{"label":"calm"},{"label":"furious"}]}]`
 	wantDecisions := &request.DecisionsRequest{
-		Protocol:    request.DecisionsPathSuffix,
-		SharedInput: json.RawMessage(`[{"role":"user","content":[{"type":"input_text","text":"Charged twice"}]}]`),
-		CacheSalt:   "tenant-a",
+		Protocol:       request.DecisionsPathSuffix,
+		SharedInput:    json.RawMessage(`[{"role":"user","content":[{"type":"input_text","text":"Charged twice"}]}]`),
+		QuestionCount:  3,
+		QuestionsBytes: len(wantQuestions),
+		CacheSalt:      "tenant-a",
 	}
 	if diff := cmp.Diff(wantDecisions, body.Decisions); diff != "" {
 		t.Errorf("Decisions mismatch (-want +got):\n%s", diff)
@@ -3072,6 +3077,8 @@ func TestOpenAIParser_ParseDecisionsRequest(t *testing.T) {
 
 func TestOpenAIParser_ParseDecisionsRequest_Shapes(t *testing.T) {
 	parser := NewOpenAIParser()
+	const oneQuestion = `[{"type":"predicate","instructions":"q"}]`
+	const twoQuestions = `[{"name":"q1"},{"name":"q2"}]`
 	tests := []struct {
 		name      string
 		body      string
@@ -3080,37 +3087,39 @@ func TestOpenAIParser_ParseDecisionsRequest_Shapes(t *testing.T) {
 	}{
 		{
 			name:      "string_input_with_escapes",
-			body:      `{"model":"m","input":"Charged \"twice\"","questions":[{"type":"predicate","instructions":"q"}]}`,
+			body:      `{"model":"m","input":"Charged \"twice\"","questions":` + oneQuestion + `}`,
 			wantInput: json.RawMessage(`"Charged \"twice\""`),
-			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix, SharedInput: json.RawMessage(`"Charged \"twice\""`)},
+			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix, SharedInput: json.RawMessage(`"Charged \"twice\""`), QuestionCount: 1, QuestionsBytes: len(oneQuestion)},
 		},
 		{
 			name:      "object_input_with_chat_template_kwargs",
-			body:      `{"model":"m","input":{"ticket":"Charged twice","id":42},"questions":[{"name":"q1"},{"name":"q2"}],"cache_salt":"s1","chat_template_kwargs":{"enable_thinking":false}}`,
+			body:      `{"model":"m","input":{"ticket":"Charged twice","id":42},"questions":` + twoQuestions + `,"cache_salt":"s1","chat_template_kwargs":{"enable_thinking":false}}`,
 			wantInput: json.RawMessage(`{"ticket":"Charged twice","id":42}`),
 			want: &request.DecisionsRequest{
 				Protocol:           request.DecisionsPathSuffix,
 				SharedInput:        json.RawMessage(`{"ticket":"Charged twice","id":42}`),
+				QuestionCount:      2,
+				QuestionsBytes:     len(twoQuestions),
 				CacheSalt:          "s1",
 				ChatTemplateKwargs: json.RawMessage(`{"enable_thinking":false}`),
 			},
 		},
 		{
 			name:      "null_input",
-			body:      `{"model":"m","input":null,"questions":[{"type":"predicate","instructions":"q"}]}`,
+			body:      `{"model":"m","input":null,"questions":` + oneQuestion + `}`,
 			wantInput: json.RawMessage(`null`),
-			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix},
+			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix, QuestionCount: 1, QuestionsBytes: len(oneQuestion)},
 		},
 		{
 			name:      "empty_string_input",
-			body:      `{"model":"m","input":"","questions":[{"type":"predicate","instructions":"q"}]}`,
+			body:      `{"model":"m","input":"","questions":` + oneQuestion + `}`,
 			wantInput: json.RawMessage(`""`),
-			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix},
+			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix, QuestionCount: 1, QuestionsBytes: len(oneQuestion)},
 		},
 		{
 			name: "missing_input",
 			body: `{"model":"m","questions":[]}`,
-			want: &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix},
+			want: &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix, QuestionCount: 0, QuestionsBytes: len(`[]`)},
 		},
 	}
 	for _, tt := range tests {

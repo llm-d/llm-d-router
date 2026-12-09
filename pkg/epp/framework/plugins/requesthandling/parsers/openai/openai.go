@@ -669,8 +669,15 @@ func parseDecisionsRequest(body []byte) (*fwkrh.ParseResult, error) {
 	if !ok || len(questions) == 0 || questions[0] != '[' {
 		return nil, errors.New("invalid decisions request: questions must be a JSON array")
 	}
+	questionCount := 0
+	_, _ = reqcommon.VisitJSONArrayElements(questions, func(json.RawMessage) error {
+		questionCount++
+		return nil
+	})
 	decisions := &request.DecisionsRequest{
-		Protocol: request.DecisionsPathSuffix,
+		Protocol:       request.DecisionsPathSuffix,
+		QuestionCount:  questionCount,
+		QuestionsBytes: len(questions),
 	}
 	if input, ok := bodyMap[reqcommon.FieldInput].(json.RawMessage); ok && !bytes.Equal(input, jsonNull) && !bytes.Equal(input, jsonEmptyString) {
 		decisions.SharedInput = input

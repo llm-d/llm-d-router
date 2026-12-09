@@ -800,6 +800,18 @@ func TestEstimateOutlenIgnoresTranscriptions(t *testing.T) {
 	require.Equal(t, Unknown, EstimateOutlen(body))
 }
 
+func TestEstimateOutlenIgnoresDecisions(t *testing.T) {
+	body := &fwkrequest.InferenceRequestBody{
+		Decisions: &fwkrequest.DecisionsRequest{
+			Protocol:      fwkrequest.SystemOnePathSuffix,
+			QuestionCount: 2,
+		},
+		MaxOutputTokens: ptr.To(int64(100)),
+		Payload:         fwkrequest.PayloadMap{"tool_choice": "required"},
+	}
+	require.Equal(t, Unknown, EstimateOutlen(body))
+}
+
 func TestResponsesThinking(t *testing.T) {
 	require.Equal(t, true, *responsesThinking(map[string]any{"effort": "high"}))
 	require.Equal(t, true, *responsesThinking(map[string]any{"effort": "medium"}))

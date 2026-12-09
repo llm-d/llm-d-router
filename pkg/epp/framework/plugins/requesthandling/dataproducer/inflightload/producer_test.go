@@ -47,6 +47,8 @@ import (
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -870,6 +872,194 @@ func TestInFlightLoadProducer_TranscriptionCompletionAfterBodyReleaseDoesNotTrai
 
 			textReq := makeTokenRequest("req-text", 4)
 			require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
+		})
+	}
+}
+
+func TestInFlightLoadProducer_DecisionCompletionDoesNotTrainTextEstimate(t *testing.T) {
+	t.Run("with_decisions_body", func(t *testing.T) {
+		producer := newTestProducer(t)
+		req := &fwksched.InferenceRequest{
+			RequestID: "req-decision",
+			Body: &fwkrequest.InferenceRequestBody{
+				Decisions: &fwkrequest.DecisionsRequest{
+					Protocol:      fwkrequest.SystemOnePathSuffix,
+					QuestionCount: 2,
+				},
+			},
+			SchedulingResult: &fwksched.SchedulingResult{},
+		}
+
+		producer.ResponseBody(t.Context(), req, &fwkrh.Response{
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseNatural,
+			Usage:            fwkrequest.Usage{CompletionTokens: 2},
+		}, nil)
+
+		textReq := makeTokenRequest("req-text", 4)
+		require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
+	})
+
+	for _, tc := range []struct {
+		name     string
+		path     string
+		protocol string
+	}{
+		{name: "after_body_release_decisions", path: "/v1/decisions", protocol: fwkrequest.DecisionsPathSuffix},
+		{name: "after_body_release_systemone", path: "/v1/systemone", protocol: fwkrequest.SystemOnePathSuffix},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			producer := newTestProducer(t)
+			body := &fwkrequest.InferenceRequestBody{
+				Decisions: &fwkrequest.DecisionsRequest{
+					Protocol:      tc.protocol,
+					QuestionCount: 3,
+				},
+			}
+			req := &fwksched.InferenceRequest{
+				RequestID:        "req-decision-released",
+				Headers:          map[string]string{":path": tc.path},
+				Body:             body.ResponsePhaseView(),
+				SchedulingResult: &fwksched.SchedulingResult{},
+			}
+
+			producer.ResponseBody(t.Context(), req, &fwkrh.Response{
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+				Usage:            fwkrequest.Usage{CompletionTokens: 3},
+			}, nil)
+
+			textReq := makeTokenRequest("req-text", 4)
+			require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
+		})
+	}
+}
+
+func TestInFlightLoadProducer_DecisionsPrefixDiscountPreservesQuestions(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	// Shared input: 65 tokens -> 2 blocks of 64 (128 indexed, 63 tokens of
+	// partial-block slack matching approx-prefix-cache-producer's minBlockSizeTokens).
+	// Questions: 200 bytes -> 50 tokens; 3 questions -> 3 output tokens.
+	req := &fwksched.InferenceRequest{
+		RequestID: "req-decisions-discount",
+		Body: &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:       fwkrequest.SystemOnePathSuffix,
+				SharedInput:    json.RawMessage(`{"ticket":"shared"}`),
+				QuestionCount:  3,
+				QuestionsBytes: 200,
+			},
+			TokenizedRequest: &fwkrequest.TokenizedRequest{
+				Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 65)}},
+			},
+		},
+	}
+
+	inputTokens := producer.tokenEstimator.EstimateInput(req)
+	require.Equal(t, int64(65+50), inputTokens)
+
+	t.Run("full_cache_hit_preserves_question_tokens", func(t *testing.T) {
+		ep := newStubSchedulingEndpoint("decisions-ep-full")
+		ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(2, 2, 64))
+		// All 2 shared-input blocks cached (0 uncached shared) + 50 question tokens + 3 output tokens.
+		require.Equal(t, int64(50+3), producer.estimateRequestTokens(ep, req, inputTokens))
+	})
+
+	t.Run("partial_cache_hit_discounts_only_shared_input", func(t *testing.T) {
+		ep := newStubSchedulingEndpoint("decisions-ep-partial")
+		ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 64))
+		// 1 uncached shared block (64) + 50 question tokens + 3 output tokens.
+		require.Equal(t, int64(64+50+3), producer.estimateRequestTokens(ep, req, inputTokens))
+	})
+
+	t.Run("cold_miss_caps_shared_at_estimate_plus_questions", func(t *testing.T) {
+		ep := newStubSchedulingEndpoint("decisions-ep-cold")
+		ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(0, 2, 64))
+		// 2 uncached shared blocks (128) cap at the 65-token shared estimate + 50 question tokens + 3 output tokens.
+		require.Equal(t, int64(65+50+3), producer.estimateRequestTokens(ep, req, inputTokens))
+	})
+
+	t.Run("unindexed_endpoint_charges_estimated_shared_plus_questions", func(t *testing.T) {
+		ep := newStubSchedulingEndpoint("decisions-ep-unindexed")
+		// No PrefixCacheMatchInfo: 65 shared + 50 question + 3 output.
+		require.Equal(t, int64(65+50+3), producer.estimateRequestTokens(ep, req, inputTokens))
+	})
+}
+
+func TestInFlightLoadProducer_DecisionsDoesNotWarnMissingOutlenBucket(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	var warnings int
+	logger := funcr.New(func(_, args string) {
+		if strings.Contains(args, "no outlen-bucket attribute is present") {
+			warnings++
+		}
+	}, funcr.Options{Verbosity: logutil.DEFAULT})
+	ctx := log.IntoContext(t.Context(), logger)
+
+	res := makeSchedulingResult("decisions-warn-ep")
+	req := &fwksched.InferenceRequest{
+		RequestID: "req-decisions-no-warn",
+		Body: &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:       fwkrequest.SystemOnePathSuffix,
+				SharedInput:    json.RawMessage(`{"ticket":"shared"}`),
+				QuestionCount:  2,
+				QuestionsBytes: 40,
+			},
+		},
+	}
+	require.NoError(t, producer.PreRequest(ctx, req, res))
+	require.Zero(t, warnings, "decisions requests must not trigger the missing outlen-bucket warning")
+}
+
+func TestInFlightLoadProducer_DecisionsEmptySharedStringEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tokPlugin, err := tokenproducer.PluginFactory("tokens", fwkplugin.StrictDecoder(nil), testutils.NewTestHandle(ctx))
+	require.NoError(t, err)
+	tok := tokPlugin.(*tokenproducer.Plugin)
+	estimator := NewSimpleTokenEstimator(nil)
+
+	for _, tc := range []struct {
+		name      string
+		path      string
+		body      string
+		questions string
+		parser    fwkrh.Parser
+	}{
+		{
+			name:      "decisions_empty_input",
+			path:      "/v1/decisions",
+			questions: `[{"type":"predicate","instructions":"q"}]`,
+			body:      `{"model":"m","input":"","questions":[{"type":"predicate","instructions":"q"}]}`,
+			parser:    openai.NewOpenAIParser(),
+		},
+		{
+			name:      "systemone_empty_state",
+			path:      "/v1/systemone",
+			questions: `{"q":{"type":"noul"}}`,
+			body:      `{"model":"m","state":"","questions":{"q":{"type":"noul"}}}`,
+			parser:    systemone.NewSystemOneParser(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := tc.parser.ParseRequest(ctx, []byte(tc.body), map[string]string{":path": tc.path})
+			require.NoError(t, err)
+			req := &fwksched.InferenceRequest{
+				TargetModel: "m",
+				Headers:     map[string]string{":path": tc.path},
+				Body:        parsed.Body,
+			}
+			require.NoError(t, tok.Produce(ctx, req, nil))
+			require.Nil(t, req.Body.TokenizedRequest, "empty shared string must skip tokenization")
+			// Input estimate must charge only the question bytes, with zero spurious shared-input tokens.
+			want := decisionBytesToTokens(len(tc.questions))
+			require.Equal(t, want, estimator.EstimateInput(req))
 		})
 	}
 }

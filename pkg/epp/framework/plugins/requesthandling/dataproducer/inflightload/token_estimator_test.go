@@ -18,6 +18,7 @@ limitations under the License.
 package inflightload
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -121,6 +122,50 @@ func TestSimpleTokenEstimator_EstimateInput(t *testing.T) {
 			name:     "Several tokens",
 			request:  tokenizedRequest(7),
 			expected: 7,
+		},
+		{
+			name: "decisions_tokenized_shared_plus_questions",
+			request: &fwksched.InferenceRequest{
+				Body: &fwkrequest.InferenceRequestBody{
+					Decisions: &fwkrequest.DecisionsRequest{
+						Protocol:       fwkrequest.SystemOnePathSuffix,
+						SharedInput:    json.RawMessage(`{"ticket":"Charged twice"}`),
+						QuestionCount:  2,
+						QuestionsBytes: 81, // ceil(81 / 4) = 21
+					},
+					TokenizedRequest: &fwkrequest.TokenizedRequest{
+						Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 64)}},
+					},
+				},
+			},
+			expected: 64 + 21,
+		},
+		{
+			name: "decisions_untokenized_fallback",
+			request: &fwksched.InferenceRequest{
+				Body: &fwkrequest.InferenceRequestBody{
+					Decisions: &fwkrequest.DecisionsRequest{
+						Protocol:       fwkrequest.DecisionsPathSuffix,
+						SharedInput:    json.RawMessage(`"0123456789"`), // 12 bytes -> ceil(12/4) = 3
+						QuestionCount:  3,
+						QuestionsBytes: 17, // ceil(17/4) = 5
+					},
+				},
+			},
+			expected: 3 + 5,
+		},
+		{
+			name: "decisions_empty_shared_and_questions",
+			request: &fwksched.InferenceRequest{
+				Body: &fwkrequest.InferenceRequestBody{
+					Decisions: &fwkrequest.DecisionsRequest{
+						Protocol:       fwkrequest.DecisionsPathSuffix,
+						QuestionCount:  0,
+						QuestionsBytes: 0,
+					},
+				},
+			},
+			expected: 0,
 		},
 	}
 
@@ -387,5 +432,46 @@ func TestEstimateOutputFromRequest_TTS(t *testing.T) {
 
 	t.Run("clamped to the audio frame ceiling", func(t *testing.T) {
 		require.Equal(t, int64(4096), e.EstimateOutputFromRequest(ttsRequest(strings.Repeat("a", 5000), "", "", nil)))
+	})
+}
+
+func TestEstimateOutputFromRequest_Decisions(t *testing.T) {
+	decisionsReq := func(questionCount int) *fwksched.InferenceRequest {
+		return &fwksched.InferenceRequest{
+			Body: &fwkrequest.InferenceRequestBody{
+				Decisions: &fwkrequest.DecisionsRequest{
+					Protocol:      fwkrequest.SystemOnePathSuffix,
+					QuestionCount: questionCount,
+				},
+			},
+		}
+	}
+
+	e := NewSimpleTokenEstimator(nil)
+
+	t.Run("one_question", func(t *testing.T) {
+		require.Equal(t, int64(1), e.EstimateOutputFromRequest(decisionsReq(1)))
+	})
+	t.Run("multiple_questions", func(t *testing.T) {
+		require.Equal(t, int64(7), e.EstimateOutputFromRequest(decisionsReq(7)))
+	})
+	t.Run("zero_questions_floors_to_one", func(t *testing.T) {
+		require.Equal(t, int64(1), e.EstimateOutputFromRequest(decisionsReq(0)))
+	})
+	t.Run("oversized_questions_clamped_to_ceiling", func(t *testing.T) {
+		require.Equal(t, decisionMaxOutputTokens, e.EstimateOutputFromRequest(decisionsReq(10000)))
+	})
+	t.Run("ignores_text_outlen_bucket", func(t *testing.T) {
+		req := decisionsReq(3)
+		req.PutAttribute(outlenbucket.AttributeKey, outlenbucket.Long)
+		require.Equal(t, int64(3), e.EstimateOutputFromRequest(req))
+	})
+	t.Run("operator_cap_applies", func(t *testing.T) {
+		capped := NewSimpleTokenEstimator(ptr.To(int64(2)))
+		require.Equal(t, int64(2), capped.EstimateOutputFromRequest(decisionsReq(5)))
+	})
+	t.Run("operator_cap_zero_clamps_to_zero", func(t *testing.T) {
+		capped := NewSimpleTokenEstimator(ptr.To(int64(0)))
+		require.Equal(t, int64(0), capped.EstimateOutputFromRequest(decisionsReq(5)))
 	})
 }
