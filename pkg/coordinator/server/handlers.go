@@ -186,19 +186,12 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, public b
 			}
 		} else {
 			// A token route keeps the client token IDs. kv_transfer_params,
-			// ec_transfer_params, and the SGLang bootstrap fields tell a model
-			// server which pod to pull KV blocks or encoder outputs from, so only
-			// the connectors and the EPP may write them. A vLLM worker also reads
-			// the transfer params from vllm_xargs and from sampling_params.
+			// ec_transfer_params, the SGLang bootstrap fields, and the SGLang
+			// data-parallel rank fields name the peer or rank a model server
+			// uses, so only the connectors and the EPP may write them. A vLLM
+			// worker also reads the transfer params from vllm_xargs and from
+			// sampling_params.
 			droppedFields = reqcommon.StripTransferParams(parsed)
-			if apiType == reqcommon.APITypeSGLangGenerate || apiType == reqcommon.APITypeCompletions {
-				for _, field := range []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom, reqcommon.FieldDisaggPrefillDPRank, reqcommon.FieldRoutedDPRank} {
-					if _, ok := parsed[field]; ok {
-						delete(parsed, field)
-						droppedFields = append(droppedFields, field)
-					}
-				}
-			}
 		}
 	}
 	if len(droppedFields) > 0 {

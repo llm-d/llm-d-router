@@ -298,8 +298,9 @@ any other leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
-every inference route, and the top-level `bootstrap_host`, `bootstrap_port`, and
-`bootstrap_room` that an SGLang decode worker reads. The fields name the pod a model
+every inference route, and the top-level `bootstrap_host`, `bootstrap_port`,
+`bootstrap_room`, `routed_dp_rank`, and `disagg_prefill_dp_rank` that an SGLang decode
+worker reads. The fields name the pod a model
 server pulls KV blocks or encoder outputs from, and `p2p-source-producer` treats a request
 that carries `remote_prefiller` as a decode request.
 A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and

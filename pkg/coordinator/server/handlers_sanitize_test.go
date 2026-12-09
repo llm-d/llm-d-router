@@ -65,7 +65,8 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 				`,"kv_transfer_params":{"prompt_token_ids":[4,5],"do_remote_prefill":true}` +
 				`,"ec_transfer_params":{"image":[]}` +
 				`,"input_ids":[6,7]` +
-				`,"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`
+				`,"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7` +
+				`,"routed_dp_rank":9,"disagg_prefill_dp_rank":3}`
 			rec := httptest.NewRecorder()
 			lines := handlerLogLines(t, func() {
 				srv.handleInference(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(raw)))
@@ -204,13 +205,13 @@ func TestHandleInference_PreservesClientTokensOnDedicatedTokenRoutes(t *testing.
 		{
 			name:           "SGLang HTTP generate preserves input_ids",
 			path:           reqcommon.PathSGLangGenerate,
-			body:           `{"model":"m","input_ids":[10,20,30],"kv_transfer_params":{"do_remote_prefill":true},"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`,
+			body:           `{"model":"m","input_ids":[10,20,30],"kv_transfer_params":{"do_remote_prefill":true},"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7,"routed_dp_rank":9,"disagg_prefill_dp_rank":3}`,
 			preservedField: "input_ids",
 		},
 		{
 			name:           "token-array completions preserves prompt token array",
 			path:           reqcommon.PathCompletions,
-			body:           `{"model":"m","prompt":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true},"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`,
+			body:           `{"model":"m","prompt":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true},"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7,"routed_dp_rank":9,"disagg_prefill_dp_rank":3}`,
 			preservedField: "prompt",
 		},
 		{
@@ -239,8 +240,8 @@ func TestHandleInference_PreservesClientTokensOnDedicatedTokenRoutes(t *testing.
 				require.NotNil(t, step.captured)
 				require.Contains(t, step.captured.Body, tc.preservedField)
 				require.NotContains(t, step.captured.Body, reqcommon.FieldKVTransferParams, "kv_transfer_params is still dropped on token routes")
-				for _, field := range []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom} {
-					require.NotContains(t, step.captured.Body, field, "SGLang bootstrap fields are dropped on token routes")
+				for _, field := range []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom, reqcommon.FieldRoutedDPRank, reqcommon.FieldDisaggPrefillDPRank} {
+					require.NotContains(t, step.captured.Body, field, "SGLang bootstrap and data-parallel rank fields are dropped on token routes")
 				}
 				require.Zero(t, seriesCount(t, reg, bodyFieldsSanitizedMetric))
 			})

@@ -104,11 +104,13 @@ Before request control starts, the EPP drops client copies of router-owned body 
 - On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
   `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
   `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, `input_ids`,
-  `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`. A worker uses client token IDs
+  `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `routed_dp_rank`, and
+  `disagg_prefill_dp_rank`. A worker uses client token IDs
   in place of the chat template.
 - On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
   `/generate`) it keeps the token IDs and drops `kv_transfer_params`,
-  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`.
+  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+  `routed_dp_rank`, and `disagg_prefill_dp_rank`.
 
 `kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
 or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
