@@ -34,6 +34,7 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -166,13 +167,14 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 
 	total := totalBlocks(hashes)
 	matched := false
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, pod := range pods {
 		matchLen := 0
 		if e.assigned != nil && pod.GetMetadata().ID == e.assigned.GetMetadata().ID {
 			matchLen = total
 			matched = true
 		}
-		pod.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(matchLen, total, p.config.BlockSizeTokens))
+		slot.Put(pod, attrprefix.NewPrefixCacheMatchInfo(matchLen, total, p.config.BlockSizeTokens))
 	}
 	if e.assigned != nil && !matched {
 		// The endpoint set changed between batching and release (rolling update or

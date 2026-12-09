@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,6 +64,8 @@ func TestLoadDefaults(t *testing.T) {
 		{"gateway.max_idle_conns_per_host", cfg.Gateway.MaxIdleConnsPerHost, 100},
 		{"gateway.idle_conn_timeout", cfg.Gateway.IdleConnTimeout, 90 * time.Second},
 		{"gateway.timeout", cfg.Gateway.Timeout, 60 * time.Second},
+		{"gateway.auth_secret_env", cfg.Gateway.AuthSecretEnv, ""},
+		{"gateway.auth_secret_file", cfg.Gateway.AuthSecretFile, ""},
 		{"pipeline.worker_protocol", cfg.Pipeline.WorkerProtocol, "http"},
 		{"pipeline.worker_format", cfg.Pipeline.WorkerFormat, WorkerFormatPassthrough},
 		{"pipeline.max_step_reruns", cfg.Pipeline.MaxStepReruns, 0},
@@ -86,6 +89,17 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if len(cfg.DeprecatedAliases) != 0 {
 		t.Errorf("DeprecatedAliases = %v, want empty", cfg.DeprecatedAliases)
+	}
+}
+
+func TestLoadGatewayAuthSecretConflict(t *testing.T) {
+	body := "gateway:\n  auth_secret_env: MY_SECRET\n  auth_secret_file: /etc/secret\n"
+	_, err := Load(writeConfig(t, body))
+	if err == nil {
+		t.Fatal("Load() succeeded with both gateway.auth_secret_env and gateway.auth_secret_file set, want error")
+	}
+	if !strings.Contains(err.Error(), "cannot both be set") {
+		t.Fatalf("Load() error = %q, want substring %q", err.Error(), "cannot both be set")
 	}
 }
 
@@ -261,6 +275,22 @@ func TestLoadEnvOverride(t *testing.T) {
 			envVal: "reject",
 			check: func(c *Config) (any, any) {
 				return c.Server.BodyFieldsSanitizationPolicy, request.BodyFieldsSanitizationPolicyReject
+			},
+		},
+		{
+			name:   "gateway.auth_secret_env",
+			envKey: "COORDINATOR_GATEWAY_AUTH_SECRET_ENV",
+			envVal: "CALLER_AUTH_SECRET",
+			check: func(c *Config) (any, any) {
+				return c.Gateway.AuthSecretEnv, "CALLER_AUTH_SECRET"
+			},
+		},
+		{
+			name:   "gateway.auth_secret_file",
+			envKey: "COORDINATOR_GATEWAY_AUTH_SECRET_FILE",
+			envVal: "/etc/secrets/caller-auth",
+			check: func(c *Config) (any, any) {
+				return c.Gateway.AuthSecretFile, "/etc/secrets/caller-auth"
 			},
 		},
 		{

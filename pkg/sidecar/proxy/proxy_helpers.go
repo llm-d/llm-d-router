@@ -343,11 +343,7 @@ func deleteExtraArgsPDFlags(body map[string]any) bool {
 	case map[string]any:
 		extraArgs, _ := samplingParams[reqcommon.FieldExtraArgs].(map[string]any)
 		params, _ := extraArgs[reqcommon.FieldKVTransferParams].(map[string]any)
-		_, hasPrefill := params[reqcommon.FieldDoRemotePrefill]
-		_, hasDecode := params[reqcommon.FieldDoRemoteDecode]
-		delete(params, reqcommon.FieldDoRemotePrefill)
-		delete(params, reqcommon.FieldDoRemoteDecode)
-		return hasPrefill || hasDecode
+		return deletePDFlags(params)
 	case json.RawMessage:
 		var samplingFields, extraArgs map[string]json.RawMessage
 		if json.Unmarshal(samplingParams, &samplingFields) != nil ||
@@ -378,6 +374,16 @@ func deleteExtraArgsPDFlags(body map[string]any) bool {
 	return false
 }
 
+// deletePDFlags removes do_remote_prefill and do_remote_decode from params and
+// reports whether either was present.
+func deletePDFlags[V any](params map[string]V) bool {
+	_, hasPrefill := params[reqcommon.FieldDoRemotePrefill]
+	_, hasDecode := params[reqcommon.FieldDoRemoteDecode]
+	delete(params, reqcommon.FieldDoRemotePrefill)
+	delete(params, reqcommon.FieldDoRemoteDecode)
+	return hasPrefill || hasDecode
+}
+
 // stripPDFlags returns params without do_remote_prefill and do_remote_decode,
 // or nil when no other key is left, and whether either flag was present. Params
 // that cannot name a flag, such as one holding only prompt_token_ids, are not decoded.
@@ -390,13 +396,9 @@ func stripPDFlags(params json.RawMessage) (json.RawMessage, bool) {
 	if json.Unmarshal(params, &fields) != nil {
 		return params, false
 	}
-	_, hasPrefill := fields[reqcommon.FieldDoRemotePrefill]
-	_, hasDecode := fields[reqcommon.FieldDoRemoteDecode]
-	if !hasPrefill && !hasDecode {
+	if !deletePDFlags(fields) {
 		return params, false
 	}
-	delete(fields, reqcommon.FieldDoRemotePrefill)
-	delete(fields, reqcommon.FieldDoRemoteDecode)
 	if len(fields) == 0 {
 		return nil, true
 	}
@@ -491,11 +493,17 @@ func readBody(r *http.Request) ([]byte, error) {
 
 func cloneRequestWithBody(ctx context.Context, r *http.Request, body []byte) *http.Request {
 	cloned := r.Clone(ctx)
-	cloned.Body = io.NopCloser(bytes.NewReader(body))
-	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
-	cloned.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	cloned.ContentLength = int64(len(body))
+	setRequestBody(cloned, body)
 	return cloned
+}
+
+// setRequestBody installs body on r, replacing the Body and GetBody that
+// r.Clone copies from the original request.
+func setRequestBody(r *http.Request, body []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	r.ContentLength = int64(len(body))
 }
 
 func newUUID() string {

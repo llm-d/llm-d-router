@@ -42,6 +42,11 @@ const (
 	// requests when it does not trust its own caller, because passthrough
 	// forwards bodies verbatim without parsing.
 	UnsanitizedBodyHeaderKey = "x-llm-d-unsanitized-body"
+	// TrustedCallerAuthHeaderKey carries a per-request HMAC-SHA256 signature
+	// from a trusted internal caller such as the Coordinator. The EPP verifies
+	// it before preserving router-owned body fields and removes it before
+	// forwarding the request upstream.
+	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
@@ -91,8 +96,9 @@ const (
 	FieldToolChoice           = "tool_choice"
 	FieldResponseFormat       = "response_format"
 	FieldSamplingParams       = "sampling_params"
-	FieldExtraArgs            = "extra_args" // sampling_params field: vLLM reads kv_transfer_params from it
-	FieldVLLMXArgs            = "vllm_xargs" // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldExtraArgs            = "extra_args"           // sampling_params field: vLLM reads kv_transfer_params from it
+	FieldVLLMXArgs            = "vllm_xargs"           // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldKVCacheReportMode    = "kv_cache_report_mode" // vllm_xargs / sampling_params extra_args field controlling KV event reporting mode
 	FieldN                    = "n"
 	FieldCacheSalt            = "cache_salt"
 	FieldPriority             = "priority"

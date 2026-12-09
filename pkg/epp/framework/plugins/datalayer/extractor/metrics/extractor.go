@@ -283,7 +283,8 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			}
 			continue
 		}
-		ep.GetAttributes().Put(attrmetrics.ScalarMetricDataKey(custom.AttributeKey), attrmetrics.ScalarMetricValue(value))
+		slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(custom.AttributeKey))
+		slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
 		samples.ObserveCustom(custom.AttributeKey, value)
 		updated = true
 	}
@@ -322,7 +323,8 @@ func putBuiltinScalarAttribute(ep fwkdl.Endpoint, mapping *Mapping, key string, 
 	if mapping.hasCustomMetric(key) {
 		return
 	}
-	ep.GetAttributes().Put(attrmetrics.ScalarMetricDataKey(key), attrmetrics.ScalarMetricValue(value))
+	slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(key))
+	slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
 }
 
 // getEngineTypeFromEndpoint extracts the engine type from endpoint metadata labels.

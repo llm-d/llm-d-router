@@ -340,9 +340,9 @@ dataLayer:
 
 The producer dials `tcp://<address>:<socketPort + rankIndex>`. An entry whose
 socket is on another port sets `zmqPort`, which is used as the exact port.
-`replaySocketPort` and `snapshotSocketPort` use the configured port plus
-`rankIndex`, so a `zmqPort` entry runs without replay and snapshot and indexes
-live events only. `podLabelSelector` filters endpoints by their `labels`.
+`snapshotSocketPort` uses the configured port plus `rankIndex`, so a `zmqPort`
+entry runs without snapshot and indexes live events only. `podLabelSelector`
+filters endpoints by their `labels`.
 
 ```yaml
 endpoints:
@@ -365,8 +365,9 @@ endpoints:
   `rankIndex` combination.
 - `zmqPort`, when set, must be an integer in the range 1-65535.
 - The file must not exceed 1 MiB.
-- Duplicate names within the same namespace result in the last `Upsert`
-  winning (the file is processed top-to-bottom).
+- Duplicate names within the same namespace are an error. The first entry is
+  kept and the duplicate is skipped; the error fails startup and is logged on
+  reload.
 
 ### Live reload
 

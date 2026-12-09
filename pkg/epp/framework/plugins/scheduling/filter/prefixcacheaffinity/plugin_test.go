@@ -555,3 +555,31 @@ func TestFactory_DefaultsToPrefillThroughput(t *testing.T) {
 	assert.Error(t, err, "default throughput source needs a non-zero peakPrefillThroughput")
 	assert.Contains(t, err.Error(), "peakPrefillThroughput must be > 0")
 }
+
+// The default TTFT estimate is full, so an unset ttftEstimate consumes
+// UncachedRequestTokens and DeferredQueueSizeDataKey; setting backlog opts out.
+func TestFactory_DefaultsToFullEstimate(t *testing.T) {
+	assert.Equal(t, TTFTEstimateFull, DefaultConfig.TTFTEstimate)
+
+	plugin, err := Factory("test", fwkplugin.StrictDecoder(nil), nil)
+	assert.NoError(t, err)
+	p := plugin.(*Plugin)
+	assert.Equal(t, TTFTEstimateFull, p.config.TTFTEstimate)
+	consumed := p.Consumes()
+	assert.Contains(t, consumed.Required, p.inFlightLoadDataKey)
+	assert.Contains(t, consumed.Required, p.uncachedRequestDataKey)
+	assert.Contains(t, consumed.Optional, attrmetrics.DeferredQueueSizeDataKey)
+
+	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftEstimate": "backlog"}`)), nil)
+	assert.NoError(t, err)
+	p = plugin.(*Plugin)
+	assert.Equal(t, TTFTEstimateBackLog, p.config.TTFTEstimate)
+	consumed = p.Consumes()
+	assert.Contains(t, consumed.Required, p.inFlightLoadDataKey)
+	assert.NotContains(t, consumed.Required, p.uncachedRequestDataKey)
+	assert.NotContains(t, consumed.Optional, attrmetrics.DeferredQueueSizeDataKey)
+
+	_, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftEstimate": ""}`)), nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "ttftEstimate must be")
+}

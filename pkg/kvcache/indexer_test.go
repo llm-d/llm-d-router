@@ -262,3 +262,49 @@ func TestNewKVCacheIndexerNilIndexConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, scores)
 }
+
+func TestIndexer_CacheFormat(t *testing.T) {
+	t.Parallel()
+
+	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 16})
+	require.NoError(t, err)
+	indexer := newTestIndexer(t, tp)
+	catalog := kvblock.NewCacheFormatCatalog()
+	indexer.SetCacheFormats(catalog)
+
+	catalog.Learn("sglang-plain", kvblock.CacheFormat{MaskMMTokens: true})
+	catalog.Learn("sglang-bigram", kvblock.CacheFormat{Bigram: true, BlockSize: 4, MaskMMTokens: true})
+	catalog.Learn("vllm-plain", kvblock.CacheFormat{BlockSize: 16})
+
+	for _, tt := range []struct {
+		name  string
+		podID string
+		want  kvblock.CacheFormat
+	}{
+		{
+			name:  "unknown_pod_defaults_to_canonical_unmasked",
+			podID: "unknown",
+			want:  kvblock.CacheFormat{BlockSize: 16},
+		},
+		{
+			name:  "plain_pod_preserves_mask_mm_tokens_and_canonical_block_size",
+			podID: "sglang-plain",
+			want:  kvblock.CacheFormat{BlockSize: 16, MaskMMTokens: true},
+		},
+		{
+			name:  "bigram_pod_preserves_learned_block_size_and_mask_mm_tokens",
+			podID: "sglang-bigram",
+			want:  kvblock.CacheFormat{Bigram: true, BlockSize: 4, MaskMMTokens: true},
+		},
+		{
+			name:  "vllm_pod_stays_unmasked",
+			podID: "vllm-plain",
+			want:  kvblock.CacheFormat{BlockSize: 16},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, indexer.CacheFormat(tt.podID))
+		})
+	}
+}

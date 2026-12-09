@@ -248,7 +248,12 @@ type RequestContext struct {
 	// streaming plugins' async queue drains, so response plugins can classify
 	// a gRPC stream by its final status.
 	ResponseGRPCStatus string
-	requestRunning     bool
+	// ResponseStreamErrorStatus is the HTTP status named by the error event
+	// that a 2xx event-stream response carried, or 0. The director writes it
+	// as the status on the end-of-stream response headers, so response
+	// plugins classify the request as they would a response with that status.
+	ResponseStreamErrorStatus int
+	requestRunning            bool
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
 	bodyReceived bool
 
@@ -294,7 +299,7 @@ type RequestContext struct {
 	toolCallingResponseRecorded    bool
 
 	// responseProcessingDuration is the EPP cost of handling the response. For a
-	// streamed response it is the sum of the per-chunk handler slices, since the
+	// streamed or opaque response it is the sum of the per-chunk handler slices, since the
 	// gaps between chunks are model server generation time. For a non-streaming
 	// response it is the single interval from responseHeadersReceivedAt onward,
 	// during which the response is entirely in EPP's hands.
@@ -310,6 +315,8 @@ type RequestContext struct {
 	requestState         streamRequestState
 	requestDroppedReason errcommon.RequestDroppedReason
 	modelServerStreaming bool
+	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
+	opaqueResponse bool
 
 	reqHeaderResp *extProcPb.ProcessingResponse
 	reqBodyResp   []*extProcPb.ProcessingResponse
@@ -1053,6 +1060,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				if reqCtx.SchedulingRequest != nil && reqCtx.SchedulingRequest.Body != nil {
 					reqCtx.modelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
 				}
+				reqCtx.opaqueResponse = parseResult.OpaqueResponse
 
 				reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 				reqCtx.reqBodyResp = envoy.GenerateRequestBodyResponses(reqCtx.Request.RawBody, !trailers)
@@ -1088,7 +1096,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 						reqCtx.responseStatusCode = code
 					}
 				} else if header.Key == reqcommon.HeaderContentType {
-					if !isEventStream(envoy.GetHeaderValue(header)) {
+					if !reqcommon.IsEventStream(envoy.GetHeaderValue(header)) {
 						continue
 					}
 					reqCtx.modelServerStreaming = true
@@ -1112,13 +1120,23 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			reqCtx = s.HandleResponseHeaders(ctx, reqCtx, v)
 			reqCtx.respHeaderResp = s.generateResponseHeaderResponse(reqCtx)
 			reqCtx.responseHeadersReceivedAt = respHeadersReceivedAt
+			// A trailers-only response, such as a gRPC error, ends with its headers and no body message follows.
+			// An opaque response completes here so its parser still gets the final call with an empty body.
+			if v.ResponseHeaders.EndOfStream && reqCtx.opaqueResponse {
+				reqCtx.responseComplete = true
+				reqCtx.responseCompleteTimestamp = respHeadersReceivedAt
+				s.HandleResponseBody(ctx, reqCtx, nil, true)
+				// No body response follows, so the headers response carries the final dynamic metadata.
+				reqCtx.respHeaderResp.DynamicMetadata = reqCtx.Response.DynamicMetadata
+			}
 			reqCtx.responseProcessingDuration += time.Since(respHeadersReceivedAt)
 
 		case *extProcPb.ProcessingRequest_ResponseBody:
 			endOfStream := v.ResponseBody.EndOfStream
 			chunk := v.ResponseBody.Body
 
-			if reqCtx.modelServerStreaming {
+			switch {
+			case reqCtx.modelServerStreaming:
 				upstreamChunk := chunk
 				respBodyStart := time.Now()
 				if endOfStream {
@@ -1133,7 +1151,21 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				// For streaming response, we send response chunk back to envoy every time we received it.
 				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
 				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
-			} else {
+			case reqCtx.opaqueResponse:
+				respBodyStart := time.Now()
+				reqCtx.responseSize += len(chunk)
+				if reqCtx.firstTokenTimestamp.IsZero() && len(chunk) > 0 {
+					reqCtx.firstTokenTimestamp = respBodyStart
+				}
+				reqCtx.observeToolCallingResponse(chunk, endOfStream, false, span)
+				if endOfStream {
+					reqCtx.responseComplete = true
+					reqCtx.responseCompleteTimestamp = respBodyStart
+					s.HandleResponseBody(ctx, reqCtx, nil, true)
+				}
+				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
+				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
+			default:
 				respBody = append(respBody, chunk...)
 				if endOfStream {
 					s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, true, span)
@@ -1245,7 +1277,7 @@ func (s *StreamingServer) finishResponse(ctx context.Context, reqCtx *RequestCon
 		// For non-streaming response, we send response back to envoy after receiving all the response body.
 		reqCtx.respBodyResp = generateResponseBodyResponses(body, setEos, reqCtx.Response.DynamicMetadata)
 	}
-	if modelStreaming || reqCtx.responseHeadersReceivedAt.IsZero() {
+	if modelStreaming || reqCtx.opaqueResponse || reqCtx.responseHeadersReceivedAt.IsZero() {
 		reqCtx.responseProcessingDuration += time.Since(start)
 	} else {
 		// Supersedes the header slice already accumulated: the interval since the
@@ -1508,6 +1540,10 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 			return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
 		}
 		r.requestState = headerResponseResponseComplete
+		if r.responseComplete {
+			// The headers ended the response, so the forwarded response is complete with no body.
+			r.toolCallingForwardedComplete = true
+		}
 	}
 	if r.requestState == headerResponseResponseComplete {
 		loggerTrace.Info("Sending response body response(s)")

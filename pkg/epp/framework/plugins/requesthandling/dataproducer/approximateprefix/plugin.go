@@ -227,6 +227,9 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 			return nil, fmt.Errorf("invalid configuration: CapacityTiers entries must be %q or %q (current value: %q)", capacityTierHBM, capacityTierCPU, tier)
 		}
 	}
+	if config.CrossReplicaStateTTL != nil && config.CrossReplicaStateTTL.Duration < 0 {
+		return nil, fmt.Errorf("invalid configuration: CrossReplicaStateTTL must be >= 0 (current value: %s)", config.CrossReplicaStateTTL.Duration)
+	}
 	if handle == nil {
 		return nil, errors.New("plugin handle is required")
 	}
@@ -400,9 +403,10 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	}
 
 	bestAvailable := 0
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, pod := range pods {
 		id := ServerID(pod.GetMetadata().ID)
-		pod.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(prefixCacheServers[id], totalBlocks, blockSize))
+		slot.Put(pod, attrprefix.NewPrefixCacheMatchInfo(prefixCacheServers[id], totalBlocks, blockSize))
 		bestAvailable = max(bestAvailable, predictedCachedTokens[id])
 	}
 
@@ -647,7 +651,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		p.pluginState.Delete(request.RequestID)
 		return nil
 	}
-	promptIndexed := p.trackContinuation(ctx, request, decode, state.BlockSize)
+	promptIndexed := p.trackContinuation(ctx, request, primaryProfileResult.TargetEndpoints, decode, state.BlockSize)
 
 	record := &indexUpdateRecord{
 		servers:         servers,
@@ -804,12 +808,20 @@ func (p *dataProducer) RegisterDependencies(r datalayer.Registrar) error {
 	})
 }
 
+func (p *dataProducer) crossReplicaStateTTL() time.Duration {
+	if p.config.CrossReplicaStateTTL == nil {
+		return 0
+	}
+	return p.config.CrossReplicaStateTTL.Duration
+}
+
 // CrossReplicaState publishes recent prefix hashes for peer EPPs to merge.
 func (p *dataProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 	return datalayer.CrossReplicaSpec{
 		StateKey:     datalayer.StateKey("approx-prefix:" + p.typedName.Name),
 		AttributeKey: p.syncHashDK,
 		SyncDisabled: !p.syncCrossReplicaState,
+		StateTTL:     p.crossReplicaStateTTL(),
 		Read: func(endpointID string) datalayer.Cloneable {
 			return &attrprefix.PrefixHashSet{Prompts: promptsToUint64(p.recent.snapshot(endpointID))}
 		},
@@ -881,7 +893,7 @@ func (p *dataProducer) Extract(ctx context.Context, event datalayer.EndpointEven
 		if !p.syncerActive() {
 			return nil
 		}
-		event.Endpoint.GetAttributes().Put(p.syncHashDK, &datalayer.DynamicAttribute{
+		datalayer.NewSlot[*datalayer.DynamicAttribute](p.syncHashDK).Put(event.Endpoint.GetAttributes(), &datalayer.DynamicAttribute{
 			Get: func() datalayer.Cloneable {
 				return p.CrossReplicaState().Read(endpointID)
 			},
