@@ -173,6 +173,57 @@ Fixed shares have these costs:
   positive integer, so the remainder of a limit that the replica count does not divide goes unused,
   and a limit lower than the replica count cannot be enforced.
 
+#### Publishing priority band demand
+
+`flowControl.crossReplica` publishes each replica's queued requests and bytes per priority band to
+the other replicas of the same EPP deployment. It takes the same fields as `dataLayer.crossReplica`
+(`syncerPluginRef`, `syncInterval`, `publishTimeout`) and is configured independently of it; both can
+reference the same syncer instance. If `syncerPluginRef` is unset, nothing is published.
+
+Any `CrossReplicaSyncer` works. The publisher calls `Set`, or `SetBatch` when the syncer
+implements it, and never deletes: a band the registry removes is idle, so its last published value
+is zero and expires after the syncer's state TTL. After each publish that wrote every band it calls
+`Get` once per band to read the peers' demand. A cycle with a failed write reads nothing, since a
+syncer can answer `Get` from a local cache while its store is unreachable, and the peer view ages
+out after five sync intervals without a read. `publishTimeout` bounds one band write, or one
+batch chunk when the syncer batches; each syncer's README describes how it applies the timeout.
+Every priority band is published on each cycle, including idle bands. Values are shared under the
+state key `flowcontrol-priorityband-demand:<namespace>/<name>`, where `<name>` is the InferencePool,
+the EPP Deployment in `--endpoint-selector` mode, or `--pool-name` (default `epp`) in file-discovery
+mode, so separate EPP deployments on one syncer do not mix their demand.
+
+```yaml
+featureGates: ["flowControl"]
+plugins:
+- type: redis-syncer
+  parameters:
+    address: redis.example:6379
+flowControl:
+  crossReplica:
+    syncerPluginRef: redis-syncer
+    syncInterval: 200ms
+    publishTimeout: 1s
+```
+
+The published values do not change dispatch: queues, capacity limits, and fairness stay per replica
+as described above. Publish outcomes and staleness are reported under the state key by the
+[cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).
+
+### Per-team QoS classes
+
+Flow control dispatches by priority band, then by fairness flow within a band. Three plugins layer
+per-team service classes onto that hierarchy:
+
+* [`qos-contract`](../framework/plugins/requesthandling/requestheader/qoscontract/README.md) maps
+  each team to a class's band priority and moves traffic outside the team's contract one class down.
+* `program-aware-fairness` with `strategy: las` shares a band between teams by least attained
+  service.
+* `latency-reporter` records TTFT and TPOT per class, prompt-length bucket and prefill/decode
+  path; latency targets are applied in PromQL.
+
+A sample is shipped at
+[`test/e2e/artifacts/config/qos-epp-config.yaml`](../../../test/e2e/artifacts/config/qos-epp-config.yaml).
+
 ### High Level Architecture
 
 The following diagram illustrates the high-level dependency model and request flow for the system. It shows how

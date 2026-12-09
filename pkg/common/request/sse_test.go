@@ -1,0 +1,180 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package request
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestIsEventStream(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		want        bool
+	}{
+		{name: "with_charset", contentType: "text/event-stream; charset=utf-8", want: true},
+		{name: "upper_case", contentType: "Text/Event-Stream", want: true},
+		{name: "grpc", contentType: "application/grpc", want: false},
+		{name: "empty", contentType: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsEventStream(tt.contentType); got != tt.want {
+				t.Fatalf("IsEventStream(%q) = %v, want %v", tt.contentType, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSSEDataPayload(t *testing.T) {
+	tests := []struct {
+		name   string
+		line   string
+		want   string
+		wantOK bool
+	}{
+		{name: "wire form", line: `data: {"a":1}`, want: `{"a":1}`, wantOK: true},
+		{name: "no space after colon", line: `data:{"a":1}`, want: `{"a":1}`, wantOK: true},
+		{name: "second space stays in the payload", line: `data:  x`, want: ` x`, wantOK: true},
+		{name: "empty payload", line: `data: `, want: ``, wantOK: true},
+		{name: "empty payload without space", line: `data:`, want: ``, wantOK: true},
+		{name: "terminator is a payload", line: `data: [DONE]`, want: `[DONE]`, wantOK: true},
+		{name: "another field", line: `event: message`, wantOK: false},
+		{name: "comment", line: `: keep-alive`, wantOK: false},
+		{name: "empty line", line: ``, wantOK: false},
+		{name: "field whose name starts with data", line: `database: x`, wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := SSEDataPayload([]byte(tt.line))
+			if ok != tt.wantOK || string(got) != tt.want {
+				t.Fatalf("SSEDataPayload(%q) = (%q, %v), want (%q, %v)", tt.line, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestSSEIsDone(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{name: "terminator", payload: "[DONE]", want: true},
+		{name: "terminator with padding", payload: " [DONE] ", want: true},
+		{name: "json", payload: `{"a":1}`, want: false},
+		{name: "empty", payload: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SSEIsDone([]byte(tt.payload)); got != tt.want {
+				t.Fatalf("SSEIsDone(%q) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestSSEErrorStatus maps a mid-stream error frame to the HTTP status it
+// names: the OpenAI envelope's numeric code, the Responses error event's
+// string code, or the Anthropic error type. A frame that names no usable
+// status is a server error.
+// An error frame is recognised in both forms model servers stream: the OpenAI
+// envelope with a top-level error object (chat, text, generate) and a typed
+// error event (Responses, Messages). It reports the status it names, and any
+// other data frame reports 0.
+func TestSSEPayloadErrorStatus(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    int
+	}{
+		{"openai_numeric_code", `{"error":{"message":"m","type":"BadRequestError","code":400}}`, http.StatusBadRequest},
+		{"openai_5xx_code", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, http.StatusInternalServerError},
+		{"openai_code_out_of_range", `{"error":{"message":"m","code":200}}`, http.StatusInternalServerError},
+		{"openai_no_code", `{"error":{"message":"m"}}`, http.StatusInternalServerError},
+		{"vllm_chat_error", `{"error":{"message":"Internal server error","type":"InternalServerError","param":null,"code":500}}`, http.StatusInternalServerError},
+		{"sglang_spaced_envelope", `{"error": {"message": "m", "type": "InternalServerError", "code": 503}}`, http.StatusServiceUnavailable},
+		{"responses_string_code", `{"type":"error","code":"server_error","message":"m"}`, http.StatusInternalServerError},
+		{"anthropic_overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, http.StatusServiceUnavailable},
+		{"anthropic_rate_limit", `{"type":"error","error":{"type":"rate_limit_error","message":"m"}}`, http.StatusTooManyRequests},
+		{"anthropic_invalid_request", `{"type":"error","error":{"type":"invalid_request_error","message":"m"}}`, http.StatusBadRequest},
+		{"anthropic_not_found", `{"type":"error","error":{"type":"not_found_error","message":"m"}}`, http.StatusNotFound},
+		{"anthropic_api_error", `{"type":"error","error":{"type":"api_error","message":"m"}}`, http.StatusInternalServerError},
+		{"anthropic_unknown_type", `{"type":"error","error":{"type":"some_new_error","message":"m"}}`, http.StatusInternalServerError},
+		{"spaced_type_error_event", `{"type" : "error", "error": {"type": "overloaded_error", "message": "m"}}`, http.StatusServiceUnavailable},
+		{"chat_chunk", `{"id":"c","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`, 0},
+		{"generated_error_token", `{"id":"c","choices":[{"index":0,"delta":{"content":"error"}}]}`, 0},
+		{"content_quoting_error", `{"id":"c","choices":[{"index":0,"delta":{"content":"\"error\": {}"}}]}`, 0},
+		{"finish_reason_error", `{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, 0},
+		{"null_error_field", `{"id":"c","choices":[],"error":null}`, 0},
+		{"responses_lifecycle_event", `{"type":"response.completed","response":{"id":"r","status":"completed","error":null}}`, 0},
+		{"responses_failed_event", `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}`, 0},
+		{"not_json", `"error" {`, 0},
+		{"done", `[DONE]`, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SSEPayloadErrorStatus([]byte(tt.payload)); got != tt.want {
+				t.Fatalf("SSEPayloadErrorStatus(%s) = %d, want %d", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSSEChunkErrorStatus(t *testing.T) {
+	tests := []struct {
+		name  string
+		chunk string
+		want  int
+	}{
+		{"error_after_reply_chunk", "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"error\":{\"message\":\"m\",\"code\":500}}\n\ndata: [DONE]\n\n", http.StatusInternalServerError},
+		{"crlf_lines", "data: {\"error\":{\"message\":\"m\",\"code\":400}}\r\n\r\n", http.StatusBadRequest},
+		{"anthropic_error_event", "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"m\"}}\n\n", http.StatusServiceUnavailable},
+		{"event_name_only", "event: error\n", 0},
+		{"error_object_outside_data_line", ": {\"error\":{\"code\":500}}\n", 0},
+		{"no_error", "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n", 0},
+		{"empty", "", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SSEChunkErrorStatus([]byte(tt.chunk)); got != tt.want {
+				t.Fatalf("SSEChunkErrorStatus(%q) = %d, want %d", tt.chunk, got, tt.want)
+			}
+		})
+	}
+}
+
+// A healthy chunk that holds the name error is rejected before any decoding.
+func TestSSEChunkErrorStatusHealthyChunkAllocs(t *testing.T) {
+	tests := []struct {
+		name  string
+		chunk string
+	}{
+		{"generated_error_token", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"error\"}}]}\n\n"},
+		{"finish_reason_error", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n"},
+		{"responses_lifecycle_event", "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"error\":null,\"output\":[]}}\n\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chunk := []byte(tt.chunk)
+			if allocs := testing.AllocsPerRun(100, func() { SSEChunkErrorStatus(chunk) }); allocs != 0 {
+				t.Fatalf("SSEChunkErrorStatus allocated %v times, want 0", allocs)
+			}
+		})
+	}
+}

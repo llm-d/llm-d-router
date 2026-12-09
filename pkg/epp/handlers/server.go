@@ -26,11 +26,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/baggage"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -86,6 +90,17 @@ func (s *StreamingServer) SetEvictChannelLookup(lookup EvictChannelLookup) {
 	s.evictionLookup = lookup
 }
 
+// SetTraceBaggageKeys sets the W3C Baggage keys whose entries are recorded as
+// attributes on the request span. Empty by default, which records none.
+func (s *StreamingServer) SetTraceBaggageKeys(keys []string) {
+	s.traceBaggageKeys = nil
+	for _, key := range keys {
+		if key = strings.TrimSpace(key); key != "" {
+			s.traceBaggageKeys = append(s.traceBaggageKeys, key)
+		}
+	}
+}
+
 // SetEmitEndpointScores controls whether the per-endpoint scheduler scores are emitted in the
 // request-path dynamic metadata under metadata.DestinationEndpointScoresKey. Off by default.
 func (s *StreamingServer) SetEmitEndpointScores(enabled bool) {
@@ -101,6 +116,23 @@ func (s *StreamingServer) SetToolCallingTelemetryEnabled(enabled bool) {
 // Zero disables the cap.
 func (s *StreamingServer) SetMaxRequestBodySize(n int) {
 	s.maxRequestBodySize = n
+}
+
+// SetRequestBodyMemoryLimit caps total buffered request body bytes across concurrent streams.
+// Zero disables the shared budget.
+func (s *StreamingServer) SetRequestBodyMemoryLimit(limit int64) {
+	s.requestBodyBudget = newRequestBodyBudget(limit)
+	if s.requestBodyBudget != nil {
+		metrics.SetRequestBodyBufferedBytesProvider(s.requestBodyBudget.usedBytes)
+	} else {
+		metrics.SetRequestBodyBufferedBytesProvider(nil)
+	}
+}
+
+// SetRequestBodyTimeout rejects a request with 408 when the full request body does not arrive
+// within d, releasing any buffered bytes it holds. Zero disables the timeout.
+func (s *StreamingServer) SetRequestBodyTimeout(d time.Duration) {
+	s.requestBodyTimeout = d
 }
 
 // SetResponders sets the plugins that may answer a request instead of routing it. They are
@@ -135,10 +167,27 @@ type StreamingServer struct {
 	// dynamic metadata. Off by default; set via SetEmitEndpointScores.
 	emitEndpointScores          bool
 	toolCallingTelemetryEnabled bool
+	// traceBaggageKeys allowlists the W3C Baggage entries recorded on the request
+	// span. Empty unless set via SetTraceBaggageKeys.
+	traceBaggageKeys []string
 	// maxRequestBodySize caps the buffered request body in bytes; 0 disables the cap.
 	maxRequestBodySize int
+	requestBodyBudget  *requestBodyBudget
+	// requestBodyTimeout bounds total time to receive the full request body; 0 disables it.
+	requestBodyTimeout time.Duration
 	// responders may answer a request instead of routing it. Empty unless set via SetResponders.
 	responders []fwkrh.Responder
+	// forwardInputControlHeaders passes the client's input-control headers
+	// (objective, fairness ID, ...) to the chosen endpoint instead of stripping
+	// them. Set on a multi-cluster hub, whose endpoints are other EPPs that read
+	// them. Off by default: a model server has no use for them.
+	forwardInputControlHeaders bool
+}
+
+// SetForwardInputControlHeaders makes the server forward the client's
+// input-control headers to the chosen endpoint.
+func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
+	s.forwardInputControlHeaders = forward
 }
 
 // RequestContext stores context information during the life time of an HTTP request.
@@ -162,6 +211,10 @@ type RequestContext struct {
 	StreamedEvents           int
 	// Completion is set at end of stream from a response with a 200 status.
 	Completion *fwkrh.Completion
+	// StreamUsageRequested is set when the director asked the model server for
+	// usage the client did not ask for; the usage-only frame is then removed
+	// from the streamed response before it reaches the client.
+	StreamUsageRequested bool
 	// ResponseBodyStarted is maintained by the director for start-of-stream detection.
 	ResponseBodyStarted bool
 	Request             *Request
@@ -189,7 +242,18 @@ type RequestContext struct {
 	responseSize               int
 	responseComplete           bool
 	responseStatusCode         string
-	requestRunning             bool
+	// ResponseGRPCStatus is the grpc-status the response carried, in its
+	// headers for a trailers-only response or in its trailers otherwise. The
+	// director writes it onto the end-of-stream response headers, after the
+	// streaming plugins' async queue drains, so response plugins can classify
+	// a gRPC stream by its final status.
+	ResponseGRPCStatus string
+	// ResponseStreamErrorStatus is the HTTP status named by the error event
+	// that a 2xx event-stream response carried, or 0. The director writes it
+	// as the status on the end-of-stream response headers, so response
+	// plugins classify the request as they would a response with that status.
+	ResponseStreamErrorStatus int
+	requestRunning            bool
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
 	bodyReceived bool
 
@@ -200,11 +264,29 @@ type RequestContext struct {
 	// sseLineCarry is the partial last SSE line of the previous response chunk.
 	sseLineCarry      []byte
 	sseLineDiscarding bool
+	// sseSalvage scans the bytes of the oversized SSE line being dropped for
+	// its usage object, which is merged when the line ends.
+	sseSalvage *usageSalvager
+	// salvagedUsage accumulates usage folded out of dropped oversized SSE lines
+	// this chunk. It is merged into Usage after the parser runs so a dropped
+	// line that follows a parsed usage line still wins (last usage event in a
+	// chunk wins), rather than being clobbered by the earlier parser merge.
+	salvagedUsage *fwkrequest.Usage
+
+	// usageFrames removes the usage-only frame when StreamUsageRequested is set.
+	usageFrames usageFrameFilter
+
+	// modelRewriter caches model-name needles and a scratch buffer across response chunks.
+	modelRewriter modelNameRewriter
 
 	// grpcFrameCarry holds trailing bytes of an incomplete gRPC frame across response chunks.
 	grpcFrameCarry         []byte
 	grpcFrameSkipRemaining uint64
 	grpcStreamCorrupted    bool
+
+	// modelNameRewriteCarry is the tail of the previous streamed response chunk that
+	// could be the start of a model-name occurrence split across chunks.
+	modelNameRewriteCarry []byte
 
 	toolCallingSurface             reqcommon.APIType
 	toolCallingRequest             bool
@@ -217,17 +299,24 @@ type RequestContext struct {
 	toolCallingResponseRecorded    bool
 
 	// responseProcessingDuration is the EPP cost of handling the response. For a
-	// streamed response it is the sum of the per-chunk handler slices, since the
+	// streamed or opaque response it is the sum of the per-chunk handler slices, since the
 	// gaps between chunks are model server generation time. For a non-streaming
 	// response it is the single interval from responseHeadersReceivedAt onward,
 	// during which the response is entirely in EPP's hands.
 	responseProcessingDuration time.Duration
 	responseHeadersReceivedAt  time.Time
 
+	// Per-request metric observers cached across streaming chunks; scoped to
+	// RequestContext so metrics.Reset does not leave stale series references.
+	itlObserver                   prometheus.Observer
+	responseParserLatencyObserver prometheus.Observer
+
 	// Envoy ext_proc protocol state.
 	requestState         streamRequestState
 	requestDroppedReason errcommon.RequestDroppedReason
 	modelServerStreaming bool
+	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
+	opaqueResponse bool
 
 	reqHeaderResp *extProcPb.ProcessingResponse
 	reqBodyResp   []*extProcPb.ProcessingResponse
@@ -386,6 +475,37 @@ func extractTraceContext(ctx context.Context, req *extProcPb.ProcessingRequest_R
 	return tracing.BeginRequestAttribution(ctx, id)
 }
 
+// maxBaggageAttributeValueLen caps a recorded baggage value in bytes. Baggage is
+// client-controlled, and the W3C limit applies to the whole header, not one entry.
+const maxBaggageAttributeValueLen = 256
+
+// baggageAttributes returns the baggage entries in ctx whose key is in keys as
+// span attributes named after the key.
+func baggageAttributes(ctx context.Context, keys []string) []attribute.KeyValue {
+	if len(keys) == 0 {
+		return nil
+	}
+
+	bag := baggage.FromContext(ctx)
+	var attrs []attribute.KeyValue
+	for _, key := range keys {
+		member := bag.Member(key)
+		if member.Key() == "" {
+			continue
+		}
+		value := member.Value()
+		if len(value) > maxBaggageAttributeValueLen {
+			end := maxBaggageAttributeValueLen
+			for end > 0 && !utf8.RuneStart(value[end]) {
+				end--
+			}
+			value = value[:end]
+		}
+		attrs = append(attrs, attribute.String(key, value))
+	}
+	return attrs
+}
+
 // terminationCause classifies a stream that ended without completing. ctxErr is the request
 // context's error, which is non-nil once Envoy has torn the stream down under the EPP.
 func terminationCause(reqCtx *RequestContext, ctxErr error) fwkrh.TerminationCause {
@@ -401,20 +521,47 @@ func terminationCause(reqCtx *RequestContext, ctxErr error) fwkrh.TerminationCau
 	}
 }
 
-func terminationCauseFromGRPCTrailers(trailers *extProcPb.HttpTrailers) fwkrh.TerminationCause {
+// grpcStatusFromTrailers returns the grpc-status value the response trailers
+// carry, or "" when they carry none.
+func grpcStatusFromTrailers(trailers *extProcPb.HttpTrailers) string {
 	if trailers == nil || trailers.GetTrailers() == nil {
 		return ""
 	}
 
 	for _, header := range trailers.GetTrailers().GetHeaders() {
 		if header.Key == grpcframe.HeaderStatus {
-			if grpcStatus := envoy.GetHeaderValue(header); grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
-				return fwkrh.TerminationCauseError
-			}
-			return ""
+			return envoy.GetHeaderValue(header)
 		}
 	}
 	return ""
+}
+
+// grpcStatusFromHeaders returns the grpc-status value the response headers
+// carry, or "" when they carry none. A response that fails before streaming
+// any frame carries its status in the only HEADERS frame it has, so the value
+// arrives here rather than in trailers.
+func grpcStatusFromHeaders(headers *extProcPb.HttpHeaders) string {
+	if headers == nil || headers.GetHeaders() == nil {
+		return ""
+	}
+
+	for _, header := range headers.GetHeaders().GetHeaders() {
+		if header.Key == grpcframe.HeaderStatus {
+			return envoy.GetHeaderValue(header)
+		}
+	}
+	return ""
+}
+
+// setGRPCStatusError records a non-OK grpc-status the way an HTTP error status
+// is recorded: the mapped HTTP status classifies the request's error code, and
+// the stream's termination is an error rather than a natural end.
+func setGRPCStatusError(reqCtx *RequestContext, grpcStatus string) {
+	if reqCtx.responseStatusCode == "" {
+		reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(
+			strconv.Itoa(grpcframe.HTTPStatus(grpcStatus)))
+	}
+	reqCtx.TerminationCause = fwkrh.TerminationCauseError
 }
 
 // Values of the outcome label on llm_d_epp_request_outcome_total.
@@ -532,7 +679,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	// Flow-control rejections carry the queue wait and are the slowest samples;
 	// dropping them would bias the histogram low.
 	recordRequestProcessing := sync.OnceFunc(func() {
-		metrics.RecordRequestProcessingLatency(reqCtx.apiSurface, time.Since(reqCtx.RequestReceivedTimestamp))
+		if !reqCtx.RequestReceivedTimestamp.IsZero() {
+			metrics.RecordRequestProcessingLatency(reqCtx.apiSurface, time.Since(reqCtx.RequestReceivedTimestamp))
+		}
 	})
 
 	// Record EPP response processing latency once when the stream ends. Using a
@@ -552,21 +701,54 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			s.putBuffer(buf)
 		}
 	}()
+	var reserved int64
+	var reservation *requestBodyReservation
+	releaseBody := func() {
+		if reservation != nil {
+			reservation.release()
+			reservation = nil
+		}
+		if reserved > 0 && s.requestBodyBudget != nil {
+			s.requestBodyBudget.release(reserved)
+			reserved = 0
+		}
+	}
+	defer releaseBody()
+
+	var bodyTimer *time.Timer
+	var bodyTimeoutC <-chan time.Time
+	if s.requestBodyTimeout > 0 {
+		bodyTimer = time.NewTimer(s.requestBodyTimeout)
+		bodyTimeoutC = bodyTimer.C
+	}
+	stopBodyTimer := func() {
+		if bodyTimer != nil {
+			bodyTimer.Stop()
+			bodyTimer = nil
+		}
+		bodyTimeoutC = nil
+	}
+	defer stopBodyTimer()
+
+	var headersReceived bool
+	var requestEnded bool
 	var respBody []byte
 	var evictionRequestID string
 
 	// Start a single reader goroutine for the lifetime of the stream.
-	// This avoids spawning a new goroutine per message and allows the main loop to
-	// select on both incoming messages and the eviction channel.
-	recvCh := make(chan recvResult, 1)
-	// Capture the stream context's Done channel before ctx is reassigned in the main loop.
-	// This avoids a data race between the reader goroutine reading ctx and the main loop writing it.
+	// Using an unbuffered handoff bounds in-flight decoded chunks to one per stream
+	// so bursts of large uploads cannot pile up extra frames ahead of budget checks.
+	recvCh := make(chan recvResult)
+	readerDone := make(chan struct{})
+	defer close(readerDone)
 	streamDone := srv.Context().Done()
 	go func() {
 		for {
 			req, err := srv.Recv()
 			select {
 			case recvCh <- recvResult{req: req, err: err}:
+			case <-readerDone:
+				return
 			case <-streamDone:
 				return
 			}
@@ -632,6 +814,14 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		case result := <-recvCh:
 			req = result.req
 			recvErr = result.err
+		case <-bodyTimeoutC:
+			stopBodyTimer()
+			err = errcommon.Error{
+				Code: errcommon.RequestTimeout,
+				Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
+			}
+			recordRequestProcessing()
+			return sendRequestError(ctx, srv, reqCtx, logger, err)
 		case <-evictCh:
 			// Skip if the response already completed — sending ImmediateResponse
 			// after the final body chunk would be a protocol violation.
@@ -664,6 +854,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 
 		switch v := req.Request.(type) {
 		case *extProcPb.ProcessingRequest_RequestHeaders:
+			if headersReceived || requestEnded || buf != nil {
+				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request headers"}
+				break
+			}
+			headersReceived = true
 			// Capture the client API before routing or rendering can rewrite the path.
 			reqCtx.apiSurface = reqcommon.DetectAPISurface(envoy.ExtractHeaderValue(v, ":path"))
 			reqCtx.Request.ID = uuid.NewString()
@@ -683,8 +878,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			ctx = extractTraceContext(ctx, v)
 			ctx, span = tracer.Start(ctx, "request",
 				trace.WithSpanKind(trace.SpanKindServer),
-				trace.WithAttributes(semconv.LLMDEPPAPISurface(reqCtx.apiSurface.String())),
 			)
+			if span.IsRecording() {
+				// Baggage attributes go first: a later duplicate key wins, so a client
+				// cannot replace an attribute the EPP sets.
+				if attrs := baggageAttributes(ctx, s.traceBaggageKeys); len(attrs) > 0 {
+					span.SetAttributes(attrs...)
+				}
+				span.SetAttributes(semconv.LLMDEPPAPISurface(reqCtx.apiSurface.String()))
+				tracing.AttributeRequest(ctx, span)
+			}
 
 			// Tag every log line of this request with the trace it belongs to.
 			ctx = tracing.LoggerWithSpanContext(ctx, span)
@@ -692,8 +895,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			loggerTrace = logger.V(logutil.TRACE)
 			logger.V(logutil.DEFAULT).Info("EPP received request") // Request ID and trace fields are logged as logger context values.
 
+			if v.RequestHeaders.GetEndOfStream() {
+				requestEnded = true
+				stopBodyTimer()
+			}
 			err = s.HandleRequestHeaders(ctx, reqCtx, v)
 		case *extProcPb.ProcessingRequest_RequestBody, *extProcPb.ProcessingRequest_RequestTrailers:
+			if requestEnded {
+				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request message after end of body"}
+				break
+			}
 			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
 			trailers := req.GetRequestTrailers() != nil
 			chunk := req.GetRequestBody().GetBody()
@@ -702,18 +913,30 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				buf = s.bufferPool.Get().(*bytes.Buffer)
 				buf.Reset()
 			}
-			if s.maxRequestBodySize > 0 && buf.Len()+len(chunk) > s.maxRequestBodySize {
+			if s.maxRequestBodySize > 0 && len(chunk) > s.maxRequestBodySize-buf.Len() {
 				err = errcommon.Error{
 					Code: errcommon.PayloadTooLarge,
 					Msg:  fmt.Sprintf("request body exceeds the %d-byte limit", s.maxRequestBodySize),
 				}
 				break
 			}
+			if s.requestBodyBudget != nil && len(chunk) > 0 {
+				if !s.requestBodyBudget.tryReserve(int64(len(chunk))) {
+					err = rejectRequestBodyBudget()
+					break
+				}
+				reserved += int64(len(chunk))
+			}
 			// In the stream case, we can receive multiple request bodies.
 			buf.Write(chunk)
+			if rb := req.GetRequestBody(); rb != nil {
+				rb.Body = nil
+			}
 
 			// Message is buffered, we can read and decode.
 			if req.GetRequestBody().GetEndOfStream() || trailers {
+				requestEnded = true
+				stopBodyTimer()
 				loggerTrace.Info("decoding")
 				reqCtx.Request.Metadata = envoy.ExtractMetadataValues(req)
 				inboundBody := buf.Bytes()
@@ -782,10 +1005,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				if s.toolCallingTelemetryEnabled {
 					ctx = toolcalling.WithTelemetryEnabled(ctx)
 				}
+				directorCtx := ctx
 				if hasInboundToolSnapshot {
-					ctx = toolcalling.WithRequestSnapshot(ctx, inboundBody, inboundToolSnapshot)
+					directorCtx = toolcalling.WithRequestSnapshot(directorCtx, inboundBody, inboundToolSnapshot)
 				}
-				reqCtx, err = s.director.HandleRequest(ctx, reqCtx, parseResult.Body)
+				if reserved > 0 && s.requestBodyBudget != nil {
+					reservation = s.requestBodyBudget.newReservation(reserved)
+					reserved = 0
+					directorCtx = fwkrequest.WithRequestBodyRetention(directorCtx, reservation.retain)
+				}
+				reqCtx, err = s.director.HandleRequest(directorCtx, reqCtx, parseResult.Body)
 				// The Director may resolve agent identity after this request span opened.
 				tracing.AttributeRequest(ctx, span)
 				if err != nil {
@@ -831,6 +1060,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				if reqCtx.SchedulingRequest != nil && reqCtx.SchedulingRequest.Body != nil {
 					reqCtx.modelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
 				}
+				reqCtx.opaqueResponse = parseResult.OpaqueResponse
 
 				reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 				reqCtx.reqBodyResp = envoy.GenerateRequestBodyResponses(reqCtx.Request.RawBody, !trailers)
@@ -866,7 +1096,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 						reqCtx.responseStatusCode = code
 					}
 				} else if header.Key == reqcommon.HeaderContentType {
-					if !isEventStream(envoy.GetHeaderValue(header)) {
+					if !reqcommon.IsEventStream(envoy.GetHeaderValue(header)) {
 						continue
 					}
 					reqCtx.modelServerStreaming = true
@@ -876,17 +1106,37 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					}
 				}
 			}
+			// A gRPC response that fails before streaming a frame is
+			// trailers-only: its grpc-status arrives in the headers, and no
+			// trailers message follows. Classify it here so the request is
+			// counted like the HTTP status the code maps to.
+			if grpcStatus := grpcStatusFromHeaders(v.ResponseHeaders); grpcStatus != "" {
+				reqCtx.ResponseGRPCStatus = grpcStatus
+				if grpcStatus != grpcframe.StatusOK {
+					setGRPCStatusError(reqCtx, grpcStatus)
+				}
+			}
 			reqCtx.requestState = responseReceived
 			reqCtx = s.HandleResponseHeaders(ctx, reqCtx, v)
 			reqCtx.respHeaderResp = s.generateResponseHeaderResponse(reqCtx)
 			reqCtx.responseHeadersReceivedAt = respHeadersReceivedAt
+			// A trailers-only response, such as a gRPC error, ends with its headers and no body message follows.
+			// An opaque response completes here so its parser still gets the final call with an empty body.
+			if v.ResponseHeaders.EndOfStream && reqCtx.opaqueResponse {
+				reqCtx.responseComplete = true
+				reqCtx.responseCompleteTimestamp = respHeadersReceivedAt
+				s.HandleResponseBody(ctx, reqCtx, nil, true)
+				// No body response follows, so the headers response carries the final dynamic metadata.
+				reqCtx.respHeaderResp.DynamicMetadata = reqCtx.Response.DynamicMetadata
+			}
 			reqCtx.responseProcessingDuration += time.Since(respHeadersReceivedAt)
 
 		case *extProcPb.ProcessingRequest_ResponseBody:
 			endOfStream := v.ResponseBody.EndOfStream
 			chunk := v.ResponseBody.Body
 
-			if reqCtx.modelServerStreaming {
+			switch {
+			case reqCtx.modelServerStreaming:
 				upstreamChunk := chunk
 				respBodyStart := time.Now()
 				if endOfStream {
@@ -895,26 +1145,55 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				}
 				reqCtx.observeToolCallingResponse(upstreamChunk, endOfStream, false, span)
 				s.HandleResponseBody(ctx, reqCtx, chunk, endOfStream)
+				chunk = reqCtx.dropRequestedUsageFrame(upstreamChunk, endOfStream)
 				// Rewrite the model name in response body back to the original client-facing name.
-				chunk, _ = rewriteModelName(upstreamChunk, reqCtx.TargetModelName, reqCtx.IncomingModelName)
+				chunk = reqCtx.rewriteStreamedModelName(chunk, endOfStream)
 				// For streaming response, we send response chunk back to envoy every time we received it.
 				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
 				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
-			} else {
+			case reqCtx.opaqueResponse:
+				respBodyStart := time.Now()
+				reqCtx.responseSize += len(chunk)
+				if reqCtx.firstTokenTimestamp.IsZero() && len(chunk) > 0 {
+					reqCtx.firstTokenTimestamp = respBodyStart
+				}
+				reqCtx.observeToolCallingResponse(chunk, endOfStream, false, span)
+				if endOfStream {
+					reqCtx.responseComplete = true
+					reqCtx.responseCompleteTimestamp = respBodyStart
+					s.HandleResponseBody(ctx, reqCtx, nil, true)
+				}
+				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
+				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
+			default:
 				respBody = append(respBody, chunk...)
 				if endOfStream {
 					s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, true, span)
 				}
 			}
 		case *extProcPb.ProcessingRequest_ResponseTrailers:
-			// A non-zero grpc-status indicates a gRPC error. Record the error cause before
-			// finishResponse marks the response complete so the end-of-stream record is not
-			// reported as a natural termination.
+			// A non-zero grpc-status indicates a gRPC error. Record the error cause and
+			// the mapped HTTP status before finishResponse marks the response complete,
+			// so the end-of-stream record is not reported as a natural termination and
+			// the request is counted like the HTTP status the code maps to.
 			// More info: https://chromium.googlesource.com/external/github.com/grpc/grpc/+/HEAD/doc/PROTOCOL-HTTP2.md#responses
-			if cause := terminationCauseFromGRPCTrailers(v.ResponseTrailers); cause != "" {
-				reqCtx.TerminationCause = cause
+			if grpcStatus := grpcStatusFromTrailers(v.ResponseTrailers); grpcStatus != "" {
+				reqCtx.ResponseGRPCStatus = grpcStatus
+				if grpcStatus != grpcframe.StatusOK {
+					setGRPCStatusError(reqCtx, grpcStatus)
+				}
 			}
 			s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, false, span)
+			// Trailers end a stream whose last body chunk had no end of stream, so
+			// the line dropRequestedUsageFrame still holds is forwarded here, behind
+			// any model-name prefix held back from the chunk before it.
+			if reqCtx.modelServerStreaming {
+				held := reqCtx.dropRequestedUsageFrame(nil, true)
+				if len(held) > 0 || len(reqCtx.modelNameRewriteCarry) > 0 {
+					pending := reqCtx.rewriteStreamedModelName(held, true)
+					reqCtx.respBodyResp = generateResponseBodyResponses(pending, false, reqCtx.Response.DynamicMetadata)
+				}
+			}
 			reqCtx.respTrailerResp = &extProcPb.ProcessingResponse{
 				Response: &extProcPb.ProcessingResponse_ResponseTrailers{
 					ResponseTrailers: &extProcPb.TrailersResponse{},
@@ -925,28 +1204,14 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		// Handle the err and fire an immediate response.
 		if err != nil {
 			recordRequestProcessing()
-			if ctx.Err() == context.Canceled {
-				logger.V(logutil.DEBUG).Info("Request stream cancelled")
-				return ctx.Err()
-			}
-			logger.Error(err, "Failed to process request")
-			resp, err := errcommon.BuildErrResponse(err, reqCtx.apiType())
-			if err != nil {
-				return err
-			}
-			if err := srv.Send(resp); err != nil {
-				if ctx.Err() == context.Canceled {
-					logger.V(logutil.DEBUG).Info("Request stream cancelled while sending response")
-					return ctx.Err()
-				}
-				logger.Error(err, "Send failed")
-				return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
-			}
-			return nil
+			return sendRequestError(ctx, srv, reqCtx, logger, err)
 		}
 		loggerTrace.Info("checking", "request state", reqCtx.requestState)
 		if err := reqCtx.updateStateAndSendIfNeeded(srv, logger, span); err != nil {
 			return err
+		}
+		if reqCtx.requestState == bodyRequestResponsesComplete {
+			releaseBody()
 		}
 		if reqCtx.requestState == requestResponseProcessingSkipped {
 			// A header-time skip (e.g. a WebSocket upgrade) never reaches the body
@@ -971,6 +1236,27 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	}
 }
 
+func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, reqCtx *RequestContext, logger logr.Logger, requestErr error) error {
+	if ctx.Err() == context.Canceled {
+		logger.V(logutil.DEBUG).Info("Request stream cancelled")
+		return ctx.Err()
+	}
+	logger.Error(requestErr, "Failed to process request")
+	resp, err := errcommon.BuildErrResponse(requestErr, reqCtx.apiType())
+	if err != nil {
+		return err
+	}
+	if err := srv.Send(resp); err != nil {
+		if ctx.Err() == context.Canceled {
+			logger.V(logutil.DEBUG).Info("Request stream cancelled while sending response")
+			return ctx.Err()
+		}
+		logger.Error(err, "Send failed")
+		return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
+	}
+	return nil
+}
+
 // finishResponse ensures all post-response logic, such as metric recording
 // and state updates, is executed exactly once for the request lifecycle.
 func (s *StreamingServer) finishResponse(ctx context.Context, reqCtx *RequestContext, body []byte, modelStreaming bool, setEos bool, span trace.Span) {
@@ -987,11 +1273,11 @@ func (s *StreamingServer) finishResponse(ctx context.Context, reqCtx *RequestCon
 	reqCtx = s.HandleResponseBody(ctx, reqCtx, body, true)
 	if !modelStreaming {
 		// Rewrite the model name in response body back to the original client-facing name.
-		body, _ = rewriteModelName(body, reqCtx.TargetModelName, reqCtx.IncomingModelName)
+		body, _ = reqCtx.rewriteModelName(body)
 		// For non-streaming response, we send response back to envoy after receiving all the response body.
 		reqCtx.respBodyResp = generateResponseBodyResponses(body, setEos, reqCtx.Response.DynamicMetadata)
 	}
-	if modelStreaming || reqCtx.responseHeadersReceivedAt.IsZero() {
+	if modelStreaming || reqCtx.opaqueResponse || reqCtx.responseHeadersReceivedAt.IsZero() {
 		reqCtx.responseProcessingDuration += time.Since(start)
 	} else {
 		// Supersedes the header slice already accumulated: the interval since the
@@ -1049,29 +1335,131 @@ func (r *RequestContext) clearToolCallingResponseDetectors() {
 	}
 }
 
-// rewriteModelName replaces occurrences of the target (internal) model name with the
-// incoming (client-facing) model name in the response body bytes. This ensures clients
-// see the model name they originally requested, not the internal backend model name.
-// It is a no-op when the names are identical or either is empty.
-// rewriteModelName replaces the target model name with the client-facing incoming model
-// name in body. It reports whether it mutated body, so callers can skip re-sending a copy
-// when nothing changed.
-func rewriteModelName(body []byte, targetModel, incomingModel string) ([]byte, bool) {
-	if targetModel == "" || incomingModel == "" || targetModel == incomingModel {
+// modelNameRewriter precomputes the JSON model-field needles for one request and
+// reuses a scratch buffer across response chunks when target and incoming names differ
+// in length. Returned slices may alias body or the scratch buffer and stay valid until
+// the next rewrite call.
+type modelNameRewriter struct {
+	targetModel   string
+	incomingModel string
+	compactOld    []byte
+	compactNew    []byte
+	spacedOld     []byte
+	spacedNew     []byte
+	buf           []byte
+}
+
+func (r *modelNameRewriter) init(targetModel, incomingModel string) {
+	r.targetModel = targetModel
+	r.incomingModel = incomingModel
+	r.compactOld = []byte(`"model":"` + targetModel + `"`)
+	r.compactNew = []byte(`"model":"` + incomingModel + `"`)
+	r.spacedOld = []byte(`"model": "` + targetModel + `"`)
+	r.spacedNew = []byte(`"model": "` + incomingModel + `"`)
+}
+
+func (r *modelNameRewriter) rewrite(body []byte, targetModel, incomingModel string) ([]byte, bool) {
+	if targetModel == "" || incomingModel == "" || targetModel == incomingModel || len(body) == 0 {
 		return body, false
 	}
-	old := []byte(`"model":"` + targetModel + `"`)
-	new := []byte(`"model":"` + incomingModel + `"`)
-	if bytes.Contains(body, old) {
-		return bytes.ReplaceAll(body, old, new), true
+	if r.targetModel != targetModel || r.incomingModel != incomingModel {
+		r.init(targetModel, incomingModel)
 	}
-	// Also handle the case where JSON has spaces after the colon: "model": "..."
-	old = []byte(`"model": "` + targetModel + `"`)
-	new = []byte(`"model": "` + incomingModel + `"`)
-	if bytes.Contains(body, old) {
-		return bytes.ReplaceAll(body, old, new), true
+	if out, ok := r.replace(body, r.compactOld, r.compactNew); ok {
+		return out, true
+	}
+	if out, ok := r.replace(body, r.spacedOld, r.spacedNew); ok {
+		return out, true
 	}
 	return body, false
+}
+
+func (r *modelNameRewriter) replace(body, from, to []byte) ([]byte, bool) {
+	idx := bytes.Index(body, from)
+	if idx < 0 {
+		return body, false
+	}
+	if len(from) == len(to) {
+		for {
+			copy(body[idx:], to)
+			next := idx + len(from)
+			rel := bytes.Index(body[next:], from)
+			if rel < 0 {
+				return body, true
+			}
+			idx = next + rel
+		}
+	}
+	needed := len(body) + len(to) - len(from)
+	if cap(r.buf) < needed {
+		r.buf = make([]byte, 0, needed)
+	} else {
+		r.buf = r.buf[:0]
+	}
+	start := 0
+	for {
+		r.buf = append(r.buf, body[start:idx]...)
+		r.buf = append(r.buf, to...)
+		start = idx + len(from)
+		rel := bytes.Index(body[start:], from)
+		if rel < 0 {
+			r.buf = append(r.buf, body[start:]...)
+			return r.buf, true
+		}
+		idx = start + rel
+	}
+}
+
+// rewriteModelName replaces the target model name with the client-facing incoming model
+// name in body. It reports whether body changed.
+func (r *RequestContext) rewriteModelName(body []byte) ([]byte, bool) {
+	return r.modelRewriter.rewrite(body, r.TargetModelName, r.IncomingModelName)
+}
+
+// carryLen returns the length of the longest suffix of body that is a proper prefix of
+// a model-name occurrence, so a streamed caller can hold those bytes back: they may
+// complete a match once the next chunk arrives. It initializes the needles itself so the
+// result does not depend on rewrite having run for these names first.
+func (r *modelNameRewriter) carryLen(body []byte, targetModel, incomingModel string) int {
+	if r.targetModel != targetModel || r.incomingModel != incomingModel {
+		r.init(targetModel, incomingModel)
+	}
+	carry := 0
+	for _, pattern := range [][]byte{r.compactOld, r.spacedOld} {
+		for n := min(len(body), len(pattern)-1); n > carry; n-- {
+			if bytes.Equal(body[len(body)-n:], pattern[:n]) {
+				carry = n
+				break
+			}
+		}
+	}
+	return carry
+}
+
+// rewriteStreamedModelName applies the model-name rewrite to one streamed response chunk.
+// Envoy splits a streamed body at arbitrary offsets, so an occurrence can straddle two
+// chunks; the suffix that could start one is held back and prepended to the next chunk,
+// and flushed on the end-of-stream chunk.
+func (r *RequestContext) rewriteStreamedModelName(chunk []byte, endOfStream bool) []byte {
+	if r.TargetModelName == "" || r.IncomingModelName == "" || r.TargetModelName == r.IncomingModelName {
+		return chunk
+	}
+	body := chunk
+	if len(r.modelNameRewriteCarry) > 0 {
+		body = append(append([]byte(nil), r.modelNameRewriteCarry...), chunk...)
+		r.modelNameRewriteCarry = nil
+	}
+	rewritten, _ := r.rewriteModelName(body)
+	if endOfStream {
+		return rewritten
+	}
+	// Hold back the tail that could still become an occurrence once the next chunk
+	// arrives. Rewriting first keeps a complete occurrence at the boundary intact.
+	if carry := r.modelRewriter.carryLen(rewritten, r.TargetModelName, r.IncomingModelName); carry > 0 {
+		r.modelNameRewriteCarry = append([]byte(nil), rewritten[len(rewritten)-carry:]...)
+		return rewritten[:len(rewritten)-carry]
+	}
+	return rewritten
 }
 
 // updateStateAndSendIfNeeded checks state and can send multiple responses in a single pass, but only if ordered properly.
@@ -1152,6 +1540,10 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 			return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
 		}
 		r.requestState = headerResponseResponseComplete
+		if r.responseComplete {
+			// The headers ended the response, so the forwarded response is complete with no body.
+			r.toolCallingForwardedComplete = true
+		}
 	}
 	if r.requestState == headerResponseResponseComplete {
 		loggerTrace.Info("Sending response body response(s)")

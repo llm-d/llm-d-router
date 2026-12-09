@@ -40,9 +40,22 @@ func IncRequestErrorTotal(modelName, errorCode string) {
 	requestErrorTotal.WithLabelValues(boundModel(modelName), errorCode).Inc()
 }
 
+// IncBodyFieldsSanitized increments body_fields_sanitized_total when ingress
+// strips or rejects client-supplied prompt-token, fingerprint, KV-transfer, or
+// EC-transfer fields on an external text route.
+func IncBodyFieldsSanitized(route, action string) {
+	bodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentCoordinator, boundRoute(route), action).Inc()
+}
+
 // RecordRequestDuration observes an end-to-end request latency.
 func RecordRequestDuration(modelName string, d time.Duration) {
 	requestDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
+}
+
+// RecordRequestTTFT observes the time to the first response body byte of one
+// streamed client request.
+func RecordRequestTTFT(modelName string, d time.Duration) {
+	requestTTFT.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
 }
 
 // RecordRequestSize observes a request body size in bytes.
@@ -181,10 +194,9 @@ func streamLabelValue(stream bool) string {
 }
 
 // IncPromptTokenMismatch increments prompt_token_mismatch_total for one decode
-// or served conditional-decode response whose usage.prompt_tokens (or
-// input_tokens) did not equal the rendered token count. idsForwarded says whether the decode leg carried the
-// rendered IDs, in which case the worker ignored them, or rendered the prompt
-// itself, in which case the renderers disagree.
+// or served conditional-decode response whose prompt token count did not equal
+// the expected count. idsForwarded reports whether the decode leg carried token
+// IDs (rendered IDs on HTTP legs, or client IDs on gRPC legs) or forwarded text.
 func IncPromptTokenMismatch(modelName, apiType string, idsForwarded bool) {
 	promptTokenMismatchTotal.WithLabelValues(boundModel(modelName), apiType, strconv.FormatBool(idsForwarded)).Inc()
 }

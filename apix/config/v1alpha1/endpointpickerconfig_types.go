@@ -344,6 +344,56 @@ func (dle DataLayerExtractor) String() string {
 	return fmt.Sprintf("{PluginRef: %s}", dle.PluginRef)
 }
 
+// BodyFieldsSanitizationPolicy controls how caller-supplied router-owned body
+// fields are handled on incoming requests.
+// +kubebuilder:validation:Enum=strip;reject;trustCaller
+type BodyFieldsSanitizationPolicy string
+
+const (
+	BodyFieldsSanitizationPolicyStrip       BodyFieldsSanitizationPolicy = "strip"
+	BodyFieldsSanitizationPolicyReject      BodyFieldsSanitizationPolicy = "reject"
+	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
+)
+
+// TrustedCallerAuthConfig configures HMAC-SHA256 caller authentication so the
+// EPP can preserve router-owned body fields from a trusted caller such as the
+// Coordinator while still sanitizing requests from other callers.
+type TrustedCallerAuthConfig struct {
+	// +optional
+	// SecretEnv names the environment variable holding the shared HMAC secret.
+	// Each newline-separated key must be at least 32 bytes. Mutually exclusive
+	// with SecretFile.
+	SecretEnv string `json:"secretEnv,omitempty"`
+
+	// +optional
+	// SecretFile is the path to a file holding the shared HMAC secret. Each
+	// newline-separated key must be at least 32 bytes. Mutually exclusive with
+	// SecretEnv.
+	SecretFile string `json:"secretFile,omitempty"`
+
+	// +optional
+	// MaxClockSkew bounds the allowed timestamp difference between the signing
+	// caller and the EPP. Defaults to 60s when omitted. Must be at least 1s.
+	MaxClockSkew *metav1.Duration `json:"maxClockSkew,omitempty"`
+}
+
+func (tcac *TrustedCallerAuthConfig) String() string {
+	if tcac == nil {
+		return nilString
+	}
+	var parts []string
+	if tcac.SecretEnv != "" {
+		parts = append(parts, "SecretEnv: "+tcac.SecretEnv)
+	}
+	if tcac.SecretFile != "" {
+		parts = append(parts, "SecretFile: "+tcac.SecretFile)
+	}
+	if tcac.MaxClockSkew != nil {
+		parts = append(parts, fmt.Sprintf("MaxClockSkew: %s", tcac.MaxClockSkew.Duration))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -366,6 +416,36 @@ type RequestHandlerConfig struct {
 	// not key the flow. When enabled, "%" and "/" in the header are
 	// percent-encoded so the tenant part stays unambiguous.
 	ComposeFairnessIDs bool `json:"composeFairnessIDs,omitempty"`
+
+	// +optional
+	// RequestStreamUsage, when true, lets the EPP add
+	// stream_options.include_usage to a streamed OpenAI chat completions or
+	// completions request that does not ask for usage, so the model server
+	// reports the token usage that the EPP's token metrics and usage-reading
+	// plugins depend on. The EPP removes the usage-only frame this adds from the
+	// response before it reaches the client. It is off by default: when disabled
+	// the request body is forwarded unchanged.
+	RequestStreamUsage bool `json:"requestStreamUsage,omitempty"`
+
+	// +optional
+	// ForwardInputControlHeaders, when true, lets the EPP pass the client's
+	// input-control headers (objective, fairness ID, TTL, ...) to the chosen
+	// endpoint unchanged instead of stripping them. Set it only on a multi-cluster
+	// hub, whose endpoints are cluster EPPs that apply those headers themselves.
+	// It is off by default: a model server has no use for them.
+	ForwardInputControlHeaders bool `json:"forwardInputControlHeaders,omitempty"`
+
+	// +optional
+	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
+	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// Valid values are "strip" (default), "reject", and "trustCaller".
+	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
+
+	// +optional
+	// TrustedCallerAuth configures shared-secret HMAC verification for trusted
+	// internal callers such as the Coordinator.
+	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -385,6 +465,18 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.ComposeFairnessIDs {
 		parts = append(parts, "ComposeFairnessIDs: true")
+	}
+	if rhc.RequestStreamUsage {
+		parts = append(parts, "RequestStreamUsage: true")
+	}
+	if rhc.ForwardInputControlHeaders {
+		parts = append(parts, "ForwardInputControlHeaders: true")
+	}
+	if rhc.BodyFieldsSanitizationPolicy != "" {
+		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
+	}
+	if rhc.TrustedCallerAuth != nil {
+		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }

@@ -57,6 +57,7 @@ type reqSpec struct {
 	decode     time.Duration
 	streaming  bool
 	status     string
+	endStatus  string
 	cause      fwkrh.TerminationCause
 	scheduling *fwksched.SchedulingResult
 }
@@ -87,6 +88,9 @@ func run(p *Plugin, id string, s reqSpec) {
 		FirstTokenTimestamp: received.Add(s.ttft),
 		CompleteTimestamp:   received.Add(s.ttft + s.decode),
 		Streaming:           s.streaming,
+	}
+	if s.endStatus != "" {
+		resp.Headers = map[string]string{":status": s.endStatus}
 	}
 	resp.Usage.PromptTokens = s.prompt
 	resp.Usage.CompletionTokens = s.completion
@@ -125,7 +129,28 @@ func TestFactory_NoParameters(t *testing.T) {
 	require.NoError(t, err)
 	p := got.(*Plugin)
 	assert.Equal(t, "all", p.bucket(50000))
-	assert.Equal(t, disagg.DefaultPrefillProfile, p.prefillProfile)
+	assert.Equal(t, "", p.prefillProfile)
+}
+
+// An unset prefillProfileName follows the profile the scheduling result names; an
+// explicit one still wins.
+func TestPath_PrefillProfileNameResolution(t *testing.T) {
+	result := func(prefill string) *fwksched.SchedulingResult {
+		return &fwksched.SchedulingResult{
+			PrefillProfileName: prefill,
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"decode":       {TargetEndpoints: []fwksched.Endpoint{nil}},
+				"prefill-h200": {TargetEndpoints: []fwksched.Endpoint{nil}},
+			},
+		}
+	}
+
+	following := newTestPlugin(t, testConfig)
+	assert.Equal(t, pathRemote, following.path(&fwksched.InferenceRequest{SchedulingResult: result("prefill-h200")}))
+	assert.Equal(t, pathLocal, following.path(&fwksched.InferenceRequest{SchedulingResult: result("")}))
+
+	pinned := newTestPlugin(t, `{"prefillProfileName": "decode"}`)
+	assert.Equal(t, pathRemote, pinned.path(&fwksched.InferenceRequest{SchedulingResult: result("prefill-h200")}))
 }
 
 func TestBucketLabels(t *testing.T) {
@@ -176,6 +201,20 @@ func TestOutcomeAndPath(t *testing.T) {
 		{
 			name:        "2xx other than 200 is completed",
 			spec:        reqSpec{prompt: 100, status: "202"},
+			bucket:      "le1024",
+			path:        pathLocal,
+			wantOutcome: outcomeCompleted,
+		},
+		{
+			name:        "streamed error event is failed",
+			spec:        reqSpec{prompt: 100, ttft: 100 * time.Millisecond, streaming: true, endStatus: "500"},
+			bucket:      "le1024",
+			path:        pathLocal,
+			wantOutcome: outcomeFailed,
+		},
+		{
+			name:        "streamed success is completed",
+			spec:        reqSpec{prompt: 100, ttft: 100 * time.Millisecond, streaming: true, endStatus: "200"},
 			bucket:      "le1024",
 			path:        pathLocal,
 			wantOutcome: outcomeCompleted,

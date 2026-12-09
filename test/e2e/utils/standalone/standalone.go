@@ -80,6 +80,10 @@ type Config struct {
 	FailOpen                     *bool
 	HealthCheckInterval          string
 	HealthCheckNoTrafficInterval string
+	// DeploymentOverrides mutates rendered router Deployments (EPP and, in
+	// service mode, proxy) in memory before creation. Zero leaves chart
+	// defaults unchanged.
+	DeploymentOverrides testutils.DeploymentOverrides
 }
 
 // ProxyMode is the chart's router.proxy.mode.
@@ -249,6 +253,9 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	for _, obj := range objects {
 		switch obj.GetKind() {
 		case "Deployment":
+			if err := testutils.ApplyDeploymentOverrides(obj, cfg.DeploymentOverrides); err != nil {
+				return nil, fmt.Errorf("apply deployment overrides to %s: %w", obj.GetName(), err)
+			}
 			selector, _, err := unstructured.NestedStringMap(obj.Object, "spec", "selector", "matchLabels")
 			if err != nil {
 				return nil, err

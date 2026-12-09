@@ -18,8 +18,12 @@ limitations under the License.
 package requestcontrol
 
 import (
+	"errors"
+	"fmt"
 	"sort"
+	"strings"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
@@ -59,6 +63,20 @@ type Config struct {
 	// header with the agent identity into "<tenant>/<session>". Off by default:
 	// the fairness-ID header keys the flow on its own.
 	composeFairnessIDs bool
+
+	// requestStreamUsage gates whether the director asks for usage in a
+	// streamed response whose client did not. Off by default so the body is
+	// untouched.
+	requestStreamUsage bool
+
+	// bodyFieldsSanitizationPolicy controls how the director handles
+	// caller-supplied router-owned body fields: "strip" (default), "reject",
+	// or "trustCaller".
+	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+
+	// trustedCallerAuth verifies per-request HMAC signatures from trusted
+	// internal callers such as the Coordinator. Nil when unconfigured.
+	trustedCallerAuth *reqcommon.TrustedCallerAuth
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request
@@ -81,10 +99,86 @@ func (c *Config) WithComposeFairnessIDs(composeFairnessIDs bool) *Config {
 	return c
 }
 
+// WithRequestStreamUsage enables or disables asking for usage in a streamed
+// response whose client did not.
+func (c *Config) WithRequestStreamUsage(requestStreamUsage bool) *Config {
+	c.requestStreamUsage = requestStreamUsage
+	return c
+}
+
+// BodyFieldsSanitizationPolicy returns the effective body-field sanitization
+// policy ("strip" when unset).
+func (c *Config) BodyFieldsSanitizationPolicy() reqcommon.BodyFieldsSanitizationPolicy {
+	return c.bodyFieldsSanitizationPolicy.Effective()
+}
+
+// WithBodyFieldsSanitizationPolicy sets how the director handles
+// caller-supplied router-owned body fields.
+func (c *Config) WithBodyFieldsSanitizationPolicy(policy reqcommon.BodyFieldsSanitizationPolicy) *Config {
+	c.bodyFieldsSanitizationPolicy = policy
+	return c
+}
+
+// TrustedCallerAuth returns the verifier for x-llm-d-trusted-caller-auth
+// headers, or nil when unconfigured.
+func (c *Config) TrustedCallerAuth() *reqcommon.TrustedCallerAuth {
+	return c.trustedCallerAuth
+}
+
+// WithTrustedCallerAuth configures per-request HMAC verification for trusted
+// internal callers.
+func (c *Config) WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) *Config {
+	c.trustedCallerAuth = auth
+	return c
+}
+
 // WithRequestHeaderPlugins sets the given plugins as the RequestHeaderProcessor plugins.
 func (c *Config) WithRequestHeaderPlugins(plugins ...fwkrh.RequestHeaderProcessor) *Config {
 	c.requestHeaderPlugins = plugins
 	return c
+}
+
+// Validate rejects a configuration in which more than one RequestHeaderProcessor
+// declares the same request-override key in Produces(). The Director copies the
+// value of PriorityKey and TenantKey onto the request after every processor runs,
+// so with two producers the last processor in execution order wins and reordering
+// the plugins silently changes the result. Failing at config load makes that an
+// explicit error instead.
+//
+// Call Validate after OrderPlugins so the processors named in an error are listed
+// in the order they actually run.
+func (c *Config) Validate() error {
+	var errs []error
+	for _, override := range []struct {
+		label string
+		key   plugin.DataKey
+	}{
+		{"requesthandling.PriorityKey", fwkrh.PriorityKey},
+		{"requesthandling.TenantKey", fwkrh.TenantKey},
+	} {
+		if producers := requestHeaderProducers(c.requestHeaderPlugins, override.key); len(producers) > 1 {
+			errs = append(errs, fmt.Errorf(
+				"%s is declared in Produces() by more than one RequestHeaderProcessor (%s); at most one may produce it",
+				override.label, strings.Join(producers, ", ")))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// requestHeaderProducers returns the names of the RequestHeaderProcessor plugins
+// that declare key in Produces(), in the order the processors run.
+func requestHeaderProducers(processors []fwkrh.RequestHeaderProcessor, key plugin.DataKey) []string {
+	var producers []string
+	for _, processor := range processors {
+		producer, ok := processor.(plugin.ProducerPlugin)
+		if !ok {
+			continue
+		}
+		if _, ok := producer.Produces()[key]; ok {
+			producers = append(producers, processor.TypedName().String())
+		}
+	}
+	return producers
 }
 
 // Responders returns the plugins that may answer a request instead of routing it. The

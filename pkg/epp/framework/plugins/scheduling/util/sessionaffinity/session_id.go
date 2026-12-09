@@ -45,7 +45,9 @@ type SessionIDConfig struct {
 	// non-empty match wins. When empty, a single header source
 	// DefaultSessionIDHeader is used.
 	Sources []SessionIDSource `json:"sources"`
-	// EvictionTTLSeconds is how long a session binding survives unused.
+	// EvictionTTLSeconds is how long a session binding survives unused. A
+	// request of the session running on the bound pod uses the binding until its
+	// stream ends.
 	EvictionTTLSeconds float64 `json:"evictionTtlSeconds"`
 	// EvictionSweepSeconds is how often expired bindings are swept.
 	EvictionSweepSeconds float64 `json:"evictionSweepSeconds"`
@@ -95,10 +97,11 @@ func (c *SessionIDConfig) Validate() error {
 	if err := ValidateSources(c.Sources); err != nil {
 		return err
 	}
-	if err := duration.ValidateSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
+	if _, err := duration.FromSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
 		return err
 	}
-	return duration.ValidateSeconds("evictionSweepSeconds", c.EvictionSweepSeconds)
+	_, err := duration.FromSeconds("evictionSweepSeconds", c.EvictionSweepSeconds)
+	return err
 }
 
 // ValidateSources rejects a source that does not set exactly one of Header or
@@ -138,10 +141,12 @@ type SessionIDHeader struct {
 	pluginKey     plugin.StateKey
 	ttl           time.Duration
 	sweepInterval time.Duration
-	// mu serializes each bind/migrate/evict sequence so a first-bind cannot race
-	// a concurrent sweep and leave the binding store inconsistent.
-	mu          sync.Mutex
-	bindings    sync.Map // session identifier -> binding
+	// mu serializes each bind/migrate/refresh/evict sequence so a first-bind
+	// cannot race a concurrent sweep and leave the binding store inconsistent.
+	mu       sync.Mutex
+	bindings sync.Map // session identifier -> binding
+	// running counts the requests running for a session on a pod. Guarded by mu.
+	running     map[placement]int
 	pluginState *plugin.PluginState
 }
 
@@ -194,6 +199,7 @@ func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey pl
 		pluginKey:     pluginKey,
 		ttl:           time.Duration(config.EvictionTTLSeconds * float64(time.Second)),
 		sweepInterval: time.Duration(config.EvictionSweepSeconds * float64(time.Second)),
+		running:       map[placement]int{},
 		pluginState:   plugin.NewPluginState(handle.Context()),
 	}
 	go s.runEviction(handle.Context(), s.sweepInterval)
@@ -204,6 +210,12 @@ func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey pl
 type binding struct {
 	podName  string
 	lastSeen time.Time
+}
+
+// placement is a session and a pod one of its requests runs on.
+type placement struct {
+	sessionID string
+	podName   string
 }
 
 // resolveSessionID returns the session identifier from the first configured
@@ -311,8 +323,10 @@ func (s *SessionIDHeader) boundPod(sessionID string) string {
 	return b.podName
 }
 
-// PreRequest is the only place bindings are mutated. A session migrates only
-// when its bound pod is absent from the candidate set.
+// PreRequest is the only place a session is bound or migrated. A session
+// migrates only when its bound pod is absent from the candidate set. The request
+// counts as running on the picked pod until ctx, the ext_proc stream context,
+// is done.
 func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.InferenceRequest, schedulingResult *scheduling.SchedulingResult) {
 	sessionID := s.resolveSessionID(ctx, request)
 	if sessionID == "" {
@@ -325,6 +339,13 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// A context that is never done would count the request forever.
+	if ctx.Done() != nil {
+		p := placement{sessionID: sessionID, podName: podName}
+		s.running[p]++
+		context.AfterFunc(ctx, func() { s.requestDone(p) })
+	}
 
 	fresh := binding{podName: podName, lastSeen: time.Now()}
 	existingValue, loaded := s.bindings.LoadOrStore(sessionID, fresh)
@@ -360,6 +381,26 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 		"plugin", string(s.pluginKey), "from", existing.podName, "to", podName)
 }
 
+// requestDone ends a request PreRequest counted and, when the session is still
+// bound to the pod it ran on, restarts the binding's TTL.
+func (s *SessionIDHeader) requestDone(p placement) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.running[p]--
+	if s.running[p] == 0 {
+		delete(s.running, p)
+	}
+
+	value, ok := s.bindings.Load(p.sessionID)
+	if !ok {
+		return
+	}
+	if b, ok := value.(binding); ok && b.podName == p.podName {
+		s.bindings.Store(p.sessionID, binding{podName: p.podName, lastSeen: time.Now()})
+	}
+}
+
 // pickedPodName returns the pod chosen for this instance's profile, or "" when
 // that profile was not scheduled. An empty profileName selects the primary
 // (decode) profile.
@@ -391,7 +432,8 @@ func (s *SessionIDHeader) expired(lastSeen, now time.Time) bool {
 	return s.ttl > 0 && now.Sub(lastSeen) > s.ttl
 }
 
-// runEviction drops bindings unused for longer than the TTL until ctx is cancelled.
+// runEviction drops bindings unused for longer than the TTL until ctx is
+// cancelled. A binding with a request running on its pod is in use.
 func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -413,11 +455,14 @@ func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duratio
 				if !s.expired(b.lastSeen, now) {
 					return true
 				}
-				// Re-check under the lock: a concurrent preRequest may have
-				// refreshed this binding since Range snapshotted it, in which
-				// case CompareAndDelete correctly declines to remove it.
+				// Re-check under the lock: a concurrent PreRequest or request end
+				// may have refreshed this binding since Range snapshotted it, in
+				// which case CompareAndDelete correctly declines to remove it.
+				sessionID, _ := key.(string)
 				s.mu.Lock()
-				s.bindings.CompareAndDelete(key, value)
+				if s.running[placement{sessionID: sessionID, podName: b.podName}] == 0 {
+					s.bindings.CompareAndDelete(key, value)
+				}
 				s.mu.Unlock()
 				return true
 			})

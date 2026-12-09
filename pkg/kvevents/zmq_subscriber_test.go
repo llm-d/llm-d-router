@@ -27,6 +27,7 @@ import (
 	"time"
 
 	zmq4 "github.com/go-zeromq/zmq4"
+	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,40 +48,17 @@ func buildEventBatchPayload(t *testing.T) []byte {
 
 func buildEventPayload(t *testing.T, events ...[]any) []byte {
 	t.Helper()
-
-	rawEvents := make([]msgpack.RawMessage, 0, len(events))
-	for _, event := range events {
-		rawEvent, err := msgpack.Marshal(event)
-		require.NoError(t, err)
-		rawEvents = append(rawEvents, rawEvent)
-	}
-
-	// EventBatch is array-encoded: [TS, Events, DataParallelRank]
-	batch := []any{
-		1234567890.0, // TS
-		rawEvents,    // Events
-		nil,          // DataParallelRank
-	}
-
-	var buf bytes.Buffer
-	enc := msgpack.NewEncoder(&buf)
-	enc.UseArrayEncodedStructs(true)
-	require.NoError(t, enc.Encode(batch))
-	return buf.Bytes()
+	return buildEventPayloadAt(t, 1234567890.0, events...)
 }
 
 func buildDistinctBlockStoredPayload(t *testing.T, blockHash uint64) []byte {
 	t.Helper()
 
-	tokens := make([]uint32, 64)
-	for i := range tokens {
-		tokens[i] = uint32(blockHash) + uint32(i) + 1 //#nosec G115 -- test data is small
-	}
 	return buildEventPayload(t, []any{
 		string(kvevents.EventTypeBlockStored),
 		[]uint64{blockHash},
 		uint64(0),
-		tokens,
+		makeTestTokens(blockHash),
 		64,
 	})
 }
@@ -155,8 +133,32 @@ type replayMessage struct {
 	payload []byte
 }
 
+func newTestPool(t *testing.T, ctx context.Context) (kvblock.Index, kvblock.TokenProcessor, *kvevents.Pool) {
+	t.Helper()
+
+	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
+	require.NoError(t, err)
+	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
+	require.NoError(t, err)
+	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
+	require.NoError(t, err)
+	pool.Start(ctx)
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		pool.Shutdown(shutdownCtx)
+	})
+	return index, tokenProcessor, pool
+}
+
+func shutdownSubscriberManager(ctx context.Context, sm *kvevents.SubscriberManager) {
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	sm.Shutdown(shutdownCtx)
+}
+
 const (
-	testReplayAttemptIdleTimeout = 2 * time.Second
+	testReplayAttemptIdleTimeout = 150 * time.Millisecond
 	testMaxNoProgressAttempts    = 3
 )
 
@@ -170,6 +172,16 @@ type replayBuffer struct {
 	silent       bool
 	requests     atomic.Int32
 	lastStartSeq atomic.Uint64
+	requestTimes []time.Time
+}
+
+func (b *replayBuffer) requestTime(idx int) time.Time {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if idx < 0 || idx >= len(b.requestTimes) {
+		return time.Time{}
+	}
+	return b.requestTimes[idx]
 }
 
 func (b *replayBuffer) set(messages ...replayMessage) {
@@ -191,6 +203,9 @@ func startReplayBuffer(t *testing.T, ctx context.Context) (*replayBuffer, string
 	// response rather than the loop: subscribers close a replay socket as soon
 	// as their attempt idle timer fires, and later requests must still be served.
 	serve := func(msg zmq4.Msg) {
+		buffer.mu.Lock()
+		buffer.requestTimes = append(buffer.requestTimes, time.Now())
+		buffer.mu.Unlock()
 		buffer.requests.Add(1)
 		if len(msg.Frames) != 3 {
 			return
@@ -258,24 +273,17 @@ func TestZMQPubSub(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	endpoint := "tcp://127.0.0.1:15558"
 	filter := "kv@"
 
 	// Subscriber binds (Listen), publisher connects (Dial).
 	sub := zmq4.NewSub(ctx)
 	defer sub.Close()
-	require.NoError(t, sub.Listen(endpoint))
+	endpoint := listenEphemeral(t, sub)
 	require.NoError(t, sub.SetOption(zmq4.OptionSubscribe, filter))
-
-	// Give subscriber time to bind.
-	time.Sleep(50 * time.Millisecond)
 
 	pub := zmq4.NewPub(ctx)
 	defer pub.Close()
 	require.NoError(t, pub.Dial(endpoint))
-
-	// Give the connection time to establish.
-	time.Sleep(50 * time.Millisecond)
 
 	// Build a 3-frame message: [topic, seqBytes, payload]
 	topic := "kv@10.0.0.1@TestModel"
@@ -283,9 +291,7 @@ func TestZMQPubSub(t *testing.T) {
 	binary.BigEndian.PutUint64(seqBytes, 42)
 	payload := []byte("hello")
 
-	require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte(topic), seqBytes, payload)))
-
-	// Receive with timeout.
+	// Receive with timeout, retrying send to handle ZMQ slow-joiner propagation.
 	recvDone := make(chan zmq4.Msg, 1)
 	go func() {
 		msg, err := sub.Recv()
@@ -294,77 +300,68 @@ func TestZMQPubSub(t *testing.T) {
 		}
 	}()
 
-	select {
-	case msg := <-recvDone:
-		require.Len(t, msg.Frames, 3)
-		assert.Equal(t, topic, string(msg.Frames[0]))
-		assert.Equal(t, seqBytes, msg.Frames[1])
-		assert.Equal(t, payload, msg.Frames[2])
-	case <-ctx.Done():
-		t.Fatal("timeout waiting for ZMQ message")
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte(topic), seqBytes, payload)))
+	for {
+		select {
+		case msg := <-recvDone:
+			require.Len(t, msg.Frames, 3)
+			assert.Equal(t, topic, string(msg.Frames[0]))
+			assert.Equal(t, seqBytes, msg.Frames[1])
+			assert.Equal(t, payload, msg.Frames[2])
+			return
+		case <-ticker.C:
+			require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte(topic), seqBytes, payload)))
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for ZMQ message")
+		}
 	}
 }
 
 // TestZMQSubscriber_ReceivesMessages verifies the full message path:
-// publisher → zmqSubscriber → pool (end-to-end without mocks).
+// publisher -> zmqSubscriber -> pool (end-to-end without mocks).
 func TestZMQSubscriber_ReceivesMessages(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
-	// Setup pool.
-	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
-	require.NoError(t, err)
-	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
-	require.NoError(t, err)
-	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
-	require.NoError(t, err)
-	pool.Start(ctx)
+	index, _, pool := newTestPool(t, ctx)
 
-	// Start subscriber — remote=false means it binds (Listen).
-	endpoint := "tcp://127.0.0.1:15559"
+	// Start subscriber - remote=false means it binds (Listen).
+	endpoint := availableEndpoint(t, ctx)
 	subManager := kvevents.NewSubscriberManager(pool)
-	err = subManager.EnsureSubscriber(ctx, "test-pod", "", endpoint, "", "", "kv@", false)
-	require.NoError(t, err)
-
-	// Give subscriber time to bind.
-	time.Sleep(100 * time.Millisecond)
+	t.Cleanup(func() { shutdownSubscriberManager(ctx, subManager) })
+	require.NoError(t, subManager.EnsureSubscriber(ctx, "test-pod", "", endpoint, "", "", "kv@", false))
 
 	// Publisher dials into the subscriber's bound address.
 	pub := zmq4.NewPub(ctx)
-	defer pub.Close()
+	t.Cleanup(func() { _ = pub.Close() })
 	require.NoError(t, pub.Dial(endpoint))
 
-	// Give the connection time to establish and subscription filter to propagate.
-	time.Sleep(100 * time.Millisecond)
-
-	// Send a valid 3-frame ZMQ message.
-	topic := "kv@10.0.0.1@TestModel"
-	seqBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(seqBytes, 1)
-	payload := buildEventBatchPayload(t)
-
-	require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte(topic), seqBytes, payload)))
-
-	// Allow time for the message to be received and processed.
-	time.Sleep(200 * time.Millisecond)
-
-	subManager.Shutdown(ctx)
+	// Send a valid 3-frame ZMQ message, retrying until the subscription propagates.
+	topic := []byte("kv@10.0.0.1@TestModel")
+	payload := buildDistinctBlockStoredPayload(t, 100)
+	var seq uint64
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		seq++
+		require.NoError(c, pub.Send(zmq4.NewMsgFrom(topic, seqFrame(seq), payload)))
+		key, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
+		require.NoError(c, err)
+		hits, err := index.Lookup(ctx, []kvblock.BlockHash{key}, nil)
+		require.NoError(c, err)
+		require.Len(c, hits[key], 1)
+		assert.Equal(c, "10.0.0.1", hits[key][0].PodIdentifier)
+	}, 5*time.Second, 20*time.Millisecond)
 }
 
 func TestZMQSubscribers_SameTopicUsesServingEndpointIdentity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
-	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
-	require.NoError(t, err)
-	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
-	require.NoError(t, err)
-	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
-	require.NoError(t, err)
-	pool.Start(ctx)
+	index, tokenProcessor, pool := newTestPool(t, ctx)
 
 	subManager := kvevents.NewSubscriberManager(pool)
-	defer subManager.Shutdown(ctx)
+	t.Cleanup(func() { shutdownSubscriberManager(ctx, subManager) })
 
 	sourceEndpoints := []string{"10.0.0.1:8000", "10.0.0.1:8003"}
 	zmqEndpoints := []string{availableEndpoint(t, ctx), availableEndpoint(t, ctx)}
@@ -432,52 +429,43 @@ func TestZMQSubscribers_SameTopicUsesServingEndpointIdentity(t *testing.T) {
 }
 
 // TestZMQSubscriber_ShortSequenceFrameSkipped verifies that a message with a
-// truncated sequence frame (< 8 bytes) is skipped instead of panicking.
+// truncated sequence frame (< 8 bytes) is skipped and the subscriber keeps
+// processing the messages that follow it.
 func TestZMQSubscriber_ShortSequenceFrameSkipped(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
-	// Setup pool.
-	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
-	require.NoError(t, err)
-	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
-	require.NoError(t, err)
-	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
-	require.NoError(t, err)
-	pool.Start(ctx)
+	index, _, pool := newTestPool(t, ctx)
 
-	// Pick an available ephemeral port to avoid conflicts with parallel tests or CI.
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	endpoint := fmt.Sprintf("tcp://%s", ln.Addr().String())
-	ln.Close()
+	endpoint := availableEndpoint(t, ctx)
 	subManager := kvevents.NewSubscriberManager(pool)
-	err = subManager.EnsureSubscriber(ctx, "test-pod", "", endpoint, "", "", "kv@", false)
-	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
+	t.Cleanup(func() { shutdownSubscriberManager(ctx, subManager) })
+	require.NoError(t, subManager.EnsureSubscriber(ctx, "test-pod", "", endpoint, "", "", "kv@", false))
 
 	// Publisher dials into the subscriber's bound address.
 	pub := zmq4.NewPub(ctx)
-	defer pub.Close()
+	t.Cleanup(func() { _ = pub.Close() })
 	require.NoError(t, pub.Dial(endpoint))
-	time.Sleep(100 * time.Millisecond)
 
-	// Send malformed messages with a truncated sequence frame (3 bytes instead of 8).
-	// Before the fix this would panic with index-out-of-range in binary.BigEndian.Uint64.
-	// Retry sending for a short window to mitigate ZMQ "slow joiner" behavior where
-	// early sends can be dropped before the subscription is fully established.
+	topic := []byte("kv@10.0.0.1@TestModel")
 	shortSeq := []byte{0x01, 0x02, 0x03}
-	sendDeadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(sendDeadline) {
-		require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte("kv@10.0.0.1@TestModel"), shortSeq, []byte("bad"))))
-		time.Sleep(10 * time.Millisecond)
+	var seq uint64
+	// Each tick publishes a truncated-sequence message ahead of a valid one.
+	sendUntilIndexed := func(hash uint64) {
+		payload := buildDistinctBlockStoredPayload(t, hash)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			seq++
+			require.NoError(c, pub.Send(zmq4.NewMsgFrom(topic, shortSeq, []byte("bad"))))
+			require.NoError(c, pub.Send(zmq4.NewMsgFrom(topic, seqFrame(seq), payload)))
+			_, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", hash))
+			require.NoError(c, err)
+		}, 5*time.Second, 20*time.Millisecond)
 	}
 
-	// Allow a brief moment for any in-flight message to be processed before shutdown.
-	time.Sleep(100 * time.Millisecond)
-
-	// If we reach here without a panic, the short frame was correctly skipped.
-	subManager.Shutdown(ctx)
+	// Indexing the first block shows the subscription is established, so the
+	// truncated messages sent for the second block reach the subscriber.
+	sendUntilIndexed(100)
+	sendUntilIndexed(200)
 }
 
 type replayHarness struct {
@@ -504,15 +492,24 @@ func newReplayHarnessWithBehavior(
 	messageDelay time.Duration, silent bool,
 ) *replayHarness {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	return newReplayHarnessWithTimers(
+		t, messages, fail, partialAfter, messageDelay, silent,
+		kvevents.ReplayTimersForTest{
+			AttemptIdleTimeout: testReplayAttemptIdleTimeout,
+			RetryBackoff:       20 * time.Millisecond,
+		},
+	)
+}
 
-	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
-	require.NoError(t, err)
-	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
-	require.NoError(t, err)
-	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
-	require.NoError(t, err)
-	pool.Start(ctx)
+func newReplayHarnessWithTimers(
+	t *testing.T, messages []replayMessage, fail bool, partialAfter int,
+	messageDelay time.Duration, silent bool, timers kvevents.ReplayTimersForTest,
+) *replayHarness {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+
+	index, _, pool := newTestPool(t, ctx)
 
 	// The subscriber connects, as production subscribers with a replay endpoint
 	// do, so every listener in the harness binds its own port.
@@ -528,19 +525,17 @@ func newReplayHarnessWithBehavior(
 	buffer.mu.Unlock()
 	buffer.partialOnce.Store(partialAfter > 0)
 
-	subManager := kvevents.NewSubscriberManager(pool)
+	subManager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
+	t.Cleanup(func() {
+		_ = pub.Close()
+		shutdownSubscriberManager(ctx, subManager)
+	})
 	require.NoError(t, subManager.EnsureSubscriber(
 		ctx, "test-pod", "10.0.0.1:8000", pubEndpoint, replayEndpoint, "", "kv@", true))
 	require.Eventually(t, func() bool { return buffer.requests.Load() >= 1 },
 		5*time.Second, 50*time.Millisecond, "proactive replay expected")
 	time.Sleep(100 * time.Millisecond)
 
-	t.Cleanup(func() {
-		pub.Close()
-		subManager.Shutdown(ctx)
-		pool.Shutdown(ctx)
-		cancel()
-	})
 	return &replayHarness{
 		ctx:        ctx,
 		index:      index,
@@ -680,18 +675,23 @@ func TestZMQSubscriber_ProactiveReplayClearsPartialHistoryOnGap(t *testing.T) {
 }
 
 func TestZMQSubscriber_ProactiveReplayUsesInactivityDeadline(t *testing.T) {
-	started := time.Now()
-	h := newReplayHarnessWithBehavior(t, []replayMessage{
+	const attemptIdleTimeout = 500 * time.Millisecond
+	h := newReplayHarnessWithTimers(t, []replayMessage{
 		{seq: 0, payload: buildDistinctBlockStoredPayload(t, 100)},
 		{seq: 1, payload: buildDistinctBlockStoredPayload(t, 200)},
 		{seq: 2, payload: buildDistinctBlockStoredPayload(t, 300)},
-	}, false, 0, 1100*time.Millisecond, false)
+	}, false, 0, 200*time.Millisecond, false, kvevents.ReplayTimersForTest{
+		AttemptIdleTimeout: attemptIdleTimeout,
+		RetryBackoff:       20 * time.Millisecond,
+	})
 
 	require.Eventually(t, func() bool {
 		_, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", 300))
 		return err == nil
 	}, 5*time.Second, 50*time.Millisecond)
-	require.Greater(t, time.Since(started), testReplayAttemptIdleTimeout)
+	firstReq := h.buffer.requestTime(0)
+	require.False(t, firstReq.IsZero())
+	require.Greater(t, time.Since(firstReq), attemptIdleTimeout)
 	require.Equal(t, int32(1), h.buffer.requests.Load(), "progressing replay must not reconnect")
 }
 
@@ -701,8 +701,108 @@ func TestZMQSubscriber_ProactiveReplayStopsAfterNoProgress(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return h.buffer.requests.Load() == testMaxNoProgressAttempts
 	}, 8*time.Second, 50*time.Millisecond)
-	time.Sleep(testReplayAttemptIdleTimeout + 200*time.Millisecond)
+	time.Sleep(testReplayAttemptIdleTimeout + 100*time.Millisecond)
 	require.Equal(t, int32(testMaxNoProgressAttempts), h.buffer.requests.Load())
+}
+
+func TestZMQSubscriber_ReplayTimers(t *testing.T) {
+	t.Run("short_cooldown_allows_retry_after_expiry", func(t *testing.T) {
+		h := newReplayHarnessWithTimers(
+			t, nil, true, 0, 0, false,
+			kvevents.ReplayTimersForTest{
+				AttemptIdleTimeout: testReplayAttemptIdleTimeout,
+				RetryBackoff:       20 * time.Millisecond,
+				Cooldown:           150 * time.Millisecond,
+			},
+		)
+
+		h.buffer.set(replayMessage{seq: 0, payload: buildDistinctBlockStoredPayload(t, 200)})
+		h.buffer.fail.Store(false)
+
+		payload := buildEventBatchPayload(t)
+		seq := uint64(5)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			require.NoError(c, h.pub.Send(zmq4.NewMsgFrom(h.topic, seqFrame(seq), payload)))
+			seq++
+			assert.GreaterOrEqual(c, h.buffer.requests.Load(), int32(2))
+			assert.True(c, h.indexed(200))
+		}, 2*time.Second, 30*time.Millisecond, "replay must retry after configured cooldown expires")
+	})
+
+	t.Run("short_timeout_aborts_stalled_replay", func(t *testing.T) {
+		h := newReplayHarnessWithTimers(
+			t, nil, false, 0, 0, true,
+			kvevents.ReplayTimersForTest{
+				Timeout:            150 * time.Millisecond,
+				AttemptIdleTimeout: 2 * time.Second,
+				RetryBackoff:       20 * time.Millisecond,
+			},
+		)
+
+		payload := buildDistinctBlockStoredPayload(t, 100)
+		seq := uint64(5)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			require.NoError(c, h.pub.Send(zmq4.NewMsgFrom(h.topic, seqFrame(seq), payload)))
+			seq++
+			assert.True(c, h.indexed(100))
+		}, 1500*time.Millisecond, 30*time.Millisecond, "replay must abort once Timeout expires")
+		assert.Equal(t, int32(1), h.buffer.requests.Load())
+	})
+
+	t.Run("non_positive_timeout_and_idle_fall_back_to_defaults", func(t *testing.T) {
+		h := newReplayHarnessWithTimers(
+			t,
+			[]replayMessage{{seq: 0, payload: buildDistinctBlockStoredPayload(t, 100)}},
+			false, 0, 50*time.Millisecond, false,
+			kvevents.ReplayTimersForTest{
+				Timeout:            -time.Second,
+				AttemptIdleTimeout: 0,
+				RetryBackoff:       -time.Millisecond,
+				Cooldown:           -time.Second,
+			},
+		)
+
+		require.Eventually(t, func() bool { return h.indexed(100) },
+			5*time.Second, 20*time.Millisecond, "non-positive timeout and idle timeout must fall back to defaults")
+		assert.Equal(t, int32(1), h.buffer.requests.Load())
+	})
+
+	t.Run("non_positive_retry_backoff_falls_back_to_default", func(t *testing.T) {
+		h := newReplayHarnessWithTimers(
+			t,
+			[]replayMessage{
+				{seq: 0, payload: buildDistinctBlockStoredPayload(t, 100)},
+				{seq: 1, payload: buildDistinctBlockStoredPayload(t, 200)},
+			},
+			false, 1, 0, false,
+			kvevents.ReplayTimersForTest{
+				AttemptIdleTimeout: 50 * time.Millisecond,
+				RetryBackoff:       -time.Millisecond,
+			},
+		)
+
+		require.Eventually(t, func() bool {
+			return h.buffer.requests.Load() == 2 && h.indexed(200)
+		}, 5*time.Second, 20*time.Millisecond)
+		elapsed := h.buffer.requestTime(1).Sub(h.buffer.requestTime(0))
+		require.GreaterOrEqual(t, elapsed, 120*time.Millisecond,
+			"non-positive retry backoff must fall back to default")
+	})
+
+	t.Run("non_positive_cooldown_falls_back_to_default", func(t *testing.T) {
+		h := newReplayHarnessWithTimers(
+			t, nil, true, 0, 0, false,
+			kvevents.ReplayTimersForTest{
+				Cooldown: -time.Second,
+			},
+		)
+
+		h.send(t, 5, buildDistinctBlockStoredPayload(t, 100))
+		h.send(t, 6, buildDistinctBlockStoredPayload(t, 200))
+		require.Eventually(t, func() bool { return h.indexed(100) && h.indexed(200) },
+			5*time.Second, 50*time.Millisecond)
+		assert.Equal(t, int32(1), h.buffer.requests.Load(), "non-positive cooldown must fall back to default")
+	})
 }
 
 func (h *replayHarness) send(t *testing.T, seq uint64, payload []byte) {
@@ -777,6 +877,35 @@ func TestZMQSubscriber_UnavailableReplayIndexesLiveEvents(t *testing.T) {
 	assert.Equal(t, int32(1), h.buffer.requests.Load(), "the replay is retried only after the cooldown")
 }
 
+// TestZMQSubscriber_FullReplayReplacesLiveState verifies that a full replay
+// replaces live-indexed state, so one BlockRemoved evicts the block.
+func TestZMQSubscriber_FullReplayReplacesLiveState(t *testing.T) {
+	h := newReplayHarness(t, nil, false)
+
+	// The replay buffer is empty, so the full replay succeeds without events and the frame is indexed.
+	h.send(t, 5, buildDistinctBlockStoredPayload(t, 50))
+	require.Eventually(t, func() bool { return h.indexed(50) },
+		5*time.Second, 50*time.Millisecond, "the first frame must be indexed")
+
+	// A backwards sequence restarts the stream, and the empty rebuild leaves it live-only.
+	h.send(t, 3, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool { return h.indexed(100) },
+		5*time.Second, 50*time.Millisecond, "the restarted frame must be indexed")
+
+	// The next frame finds the buffer filled, so the full replay announces block 100 again.
+	h.buffer.set(
+		replayMessage{seq: 3, payload: buildDistinctBlockStoredPayload(t, 100)},
+		replayMessage{seq: 4, payload: buildDistinctBlockStoredPayload(t, 200)},
+	)
+	h.send(t, 4, buildDistinctBlockStoredPayload(t, 200))
+	require.Eventually(t, func() bool { return h.indexed(200) },
+		5*time.Second, 50*time.Millisecond, "the replayed frames must be indexed")
+
+	h.send(t, 5, buildBlockRemovedPayload(t, 100))
+	require.Eventually(t, func() bool { return !h.indexed(100) },
+		5*time.Second, 50*time.Millisecond, "one remove must evict a block that is resident once")
+}
+
 func TestZMQSubscriber_SequenceResetClearsAndRebuildsPod(t *testing.T) {
 	h := newReplayHarness(t, nil, false)
 	h.send(t, 0, buildDistinctBlockStoredPayload(t, 100))
@@ -803,22 +932,15 @@ func TestZMQSubscriber_SequenceResetClearsAndRebuildsPod(t *testing.T) {
 
 func TestZMQSubscriber_SequenceResetWithoutReplayClearsPod(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
-	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
-	require.NoError(t, err)
-	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
-	require.NoError(t, err)
-	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
-	require.NoError(t, err)
-	pool.Start(ctx)
-	defer pool.Shutdown(ctx)
+	index, _, pool := newTestPool(t, ctx)
 
 	pubEndpoint := availableEndpoint(t, ctx)
 	subManager := kvevents.NewSubscriberManager(pool)
+	t.Cleanup(func() { shutdownSubscriberManager(ctx, subManager) })
 	require.NoError(t, subManager.EnsureSubscriber(
 		ctx, "test-pod", "10.0.0.1:8000", pubEndpoint, "", "", "kv@", false))
-	defer subManager.Shutdown(ctx)
 
 	pub := zmq4.NewPub(ctx)
 	defer pub.Close()
@@ -938,14 +1060,9 @@ func newSnapshotReplayHarness(
 ) (*replayHarness, *snapshotServer) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
 
-	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
-	require.NoError(t, err)
-	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
-	require.NoError(t, err)
-	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
-	require.NoError(t, err)
-	pool.Start(ctx)
+	index, _, pool := newTestPool(t, ctx)
 
 	pub := zmq4.NewPub(ctx)
 	pubEndpoint := listenEphemeral(t, pub)
@@ -959,16 +1076,14 @@ func newSnapshotReplayHarness(
 	}
 
 	subManager := kvevents.NewSubscriberManager(pool)
+	t.Cleanup(func() {
+		_ = pub.Close()
+		shutdownSubscriberManager(ctx, subManager)
+	})
 	require.NoError(t, subManager.EnsureSubscriber(
 		ctx, t.Name(), "10.0.0.1:8000", pubEndpoint, replayEndpoint, snapshotEndpoint, "kv@", true))
 	time.Sleep(100 * time.Millisecond)
 
-	t.Cleanup(func() {
-		pub.Close()
-		subManager.Shutdown(ctx)
-		pool.Shutdown(ctx)
-		cancel()
-	})
 	return &replayHarness{
 		ctx: ctx, index: index, buffer: buffer, pub: pub, subManager: subManager,
 		topic: []byte("kv@10.0.0.1:8000@TestModel"),
@@ -1172,4 +1287,211 @@ func TestZMQSubscriber_SnapshotFromAnotherPublisherIsNotApplied(t *testing.T) {
 		return lookupErr == nil && len(oldHits[oldRequestKey]) == 0 && h.indexed(100) && h.indexed(300)
 	}, 5*time.Second, 50*time.Millisecond, "the restarted publisher's snapshot must replace the old blocks")
 	assert.Equal(t, int32(2), server.requests.Load())
+}
+
+func readCounterVec(t *testing.T, vec *prometheus.CounterVec, labels ...string) float64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, vec.WithLabelValues(labels...).Write(&m))
+	return m.GetCounter().GetValue()
+}
+
+func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
+	h := newReplayHarness(t, nil, true)
+	const podID = "test-pod"
+	gapsBefore := readCounterVec(t, metrics.EventsSequenceGaps, podID)
+	missedBefore := readCounterVec(t, metrics.EventsMissed, podID)
+	droppedBefore := readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown")
+
+	h.send(t, 0, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool { return h.indexed(100) },
+		5*time.Second, 50*time.Millisecond)
+
+	// Proactive replay on connect failed (replay fail=true), so cooldown is active.
+	// Sending seq 4 creates a gap of 3 missed events (seq 1, 2, 3).
+	h.send(t, 4, buildDistinctBlockStoredPayload(t, 400))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsSequenceGaps, podID) >= gapsBefore+1
+	}, 5*time.Second, 50*time.Millisecond)
+
+	assert.Equal(t, missedBefore+3, readCounterVec(t, metrics.EventsMissed, podID))
+	assert.Equal(t, droppedBefore+1, readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown"))
+}
+
+func TestZMQSubscriber_MalformedFrameIncrementsDroppedMetric(t *testing.T) {
+	h := newReplayHarness(t, nil, false)
+	const podID = "test-pod"
+	droppedBefore := readCounterVec(t, metrics.EventsDropped, podID, "malformed_frame")
+
+	// Send a 2-frame message (missing payload frame) with the subscribed topic.
+	require.NoError(t, h.pub.Send(zmq4.NewMsgFrom(h.topic, seqFrame(0))))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsDropped, podID, "malformed_frame") >= droppedBefore+1
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestZMQSubscriber_DecodeErrorSeriesCleanedUpOnRemove(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const (
+		podID          = "default/pod-decode-cleanup"
+		sourceEndpoint = "10.0.9.5:8000"
+	)
+	t.Cleanup(func() { metrics.CleanupSubscriber(podID) })
+
+	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
+	require.NoError(t, err)
+	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
+	require.NoError(t, err)
+	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
+	require.NoError(t, err)
+	pool.Start(ctx)
+	defer pool.Shutdown(ctx)
+
+	pub := zmq4.NewPub(ctx)
+	pubEndpoint := listenEphemeral(t, pub)
+	defer pub.Close()
+	_, replayEndpoint := startReplayBuffer(t, ctx)
+
+	subManager := kvevents.NewSubscriberManager(pool)
+	defer subManager.Shutdown(ctx)
+	require.NoError(t, subManager.EnsureSubscriber(
+		ctx, podID, sourceEndpoint, pubEndpoint, replayEndpoint, "", "kv@", true))
+
+	topic := []byte("kv@" + sourceEndpoint + "@TestModel")
+	require.Eventually(t, func() bool {
+		if readCounterVec(t, metrics.EventsDropped, podID, "decode_error") >= 1 {
+			return true
+		}
+		_ = pub.Send(zmq4.NewMsgFrom(topic, seqFrame(0), []byte{0xff}))
+		return false
+	}, 5*time.Second, 20*time.Millisecond)
+
+	gatherDropped := func(tb require.TestingT) map[string]map[string]float64 {
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(metrics.EventsDropped)
+		mfs, gatherErr := reg.Gather()
+		require.NoError(tb, gatherErr)
+		got := make(map[string]map[string]float64)
+		for _, mf := range mfs {
+			for _, m := range mf.GetMetric() {
+				var labelPod, labelReason string
+				for _, l := range m.GetLabel() {
+					switch l.GetName() {
+					case "pod_identifier":
+						labelPod = l.GetValue()
+					case "reason":
+						labelReason = l.GetValue()
+					}
+				}
+				if got[labelPod] == nil {
+					got[labelPod] = make(map[string]float64)
+				}
+				got[labelPod][labelReason] = m.GetCounter().GetValue()
+			}
+		}
+		return got
+	}
+
+	series := gatherDropped(t)
+	assert.Equal(t, 1.0, series[podID]["decode_error"])
+	assert.Empty(t, series[sourceEndpoint])
+
+	require.True(t, subManager.RemoveSubscriber(ctx, podID))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Empty(c, gatherDropped(c)[podID])
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestZMQSubscriber_ReplayAndSnapshotSkipProcessingLagMetric(t *testing.T) {
+	readLag := func() (uint64, float64) {
+		var m dto.Metric
+		require.NoError(t, metrics.EventsProcessingLag.Write(&m))
+		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
+	}
+
+	t.Run("gap_replay", func(t *testing.T) {
+		h := newReplayHarness(t, nil, false)
+		countBefore, sumBefore := readLag()
+
+		// Live seq=0 with timestamp 0 skips lag so only the post-replay live frame increments it.
+		h.send(t, 0, buildEventPayloadAt(t, 0, []any{
+			string(kvevents.EventTypeBlockStored),
+			[]uint64{100},
+			uint64(0),
+			makeTestTokens(100),
+			64,
+		}))
+		require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
+
+		h.buffer.set(
+			replayMessage{seq: 1, payload: buildDistinctBlockStoredPayload(t, 200)},
+			replayMessage{seq: 2, payload: buildDistinctBlockStoredPayload(t, 300)},
+		)
+		h.send(t, 2, buildDistinctBlockStoredPayload(t, 300))
+		require.Eventually(t, func() bool { return h.indexed(200) && h.indexed(300) },
+			5*time.Second, 50*time.Millisecond)
+
+		countAfterReplay, sumAfterReplay := readLag()
+		assert.Equal(t, countBefore, countAfterReplay)
+		assert.InDelta(t, sumBefore, sumAfterReplay, 1e-9)
+
+		recentTS := float64(time.Now().UnixNano()) / 1e9
+		h.send(t, 3, buildEventPayloadAt(t, recentTS, []any{
+			string(kvevents.EventTypeBlockStored),
+			[]uint64{400},
+			uint64(0),
+			makeTestTokens(400),
+			64,
+		}))
+		require.Eventually(t, func() bool { return h.indexed(400) }, 5*time.Second, 50*time.Millisecond)
+
+		countAfterLive, sumAfterLive := readLag()
+		assert.Equal(t, countAfterReplay+1, countAfterLive)
+		assert.Less(t, sumAfterLive-sumAfterReplay, 10.0)
+	})
+
+	t.Run("snapshot_rebuild", func(t *testing.T) {
+		countBefore, sumBefore := readLag()
+		h, _ := newSnapshotHarness(t, 5, buildDistinctBlockStoredPayload(t, 100))
+
+		h.send(t, 5, buildDistinctBlockStoredPayload(t, 999))
+		require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
+
+		countAfterSnapshot, sumAfterSnapshot := readLag()
+		assert.Equal(t, countBefore, countAfterSnapshot)
+		assert.InDelta(t, sumBefore, sumAfterSnapshot, 1e-9)
+	})
+}
+
+func makeTestTokens(blockHash uint64) []uint32 {
+	tokens := make([]uint32, 64)
+	for i := range tokens {
+		tokens[i] = uint32(blockHash) + uint32(i) + 1 //#nosec G115 -- test data is small
+	}
+	return tokens
+}
+
+func buildEventPayloadAt(t *testing.T, timestamp float64, events ...[]any) []byte {
+	t.Helper()
+
+	rawEvents := make([]msgpack.RawMessage, 0, len(events))
+	for _, event := range events {
+		rawEvent, err := msgpack.Marshal(event)
+		require.NoError(t, err)
+		rawEvents = append(rawEvents, rawEvent)
+	}
+
+	batch := []any{
+		timestamp,
+		rawEvents,
+		nil,
+	}
+
+	var buf bytes.Buffer
+	enc := msgpack.NewEncoder(&buf)
+	enc.UseArrayEncodedStructs(true)
+	require.NoError(t, enc.Encode(batch))
+	return buf.Bytes()
 }

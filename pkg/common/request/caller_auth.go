@@ -1,0 +1,264 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package request
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// DefaultTrustedCallerAuthMaxSkew is the default allowed clock skew between
+	// the caller that signs x-llm-d-trusted-caller-auth and the EPP that
+	// verifies it.
+	DefaultTrustedCallerAuthMaxSkew = 60 * time.Second
+	// MinTrustedCallerAuthMaxSkew is the smallest allowed clock skew, matching
+	// the 1-second resolution of the signature timestamp.
+	MinTrustedCallerAuthMaxSkew = time.Second
+	// MinTrustedCallerAuthKeyLen is the minimum accepted secret key length in
+	// bytes, matching the HMAC-SHA256 output size (RFC 7518 section 3.2).
+	MinTrustedCallerAuthKeyLen = sha256.Size
+
+	trustedCallerAuthVersionPrefix = "v1="
+	trustedCallerAuthDomain        = "llm-d-trusted-caller-v1"
+)
+
+var (
+	// ErrTrustedCallerAuthMissing indicates the request carried no signature header.
+	ErrTrustedCallerAuthMissing = errors.New("trusted caller auth header is missing")
+	// ErrTrustedCallerAuthMalformed indicates the header value did not match the v1 format.
+	ErrTrustedCallerAuthMalformed = errors.New("trusted caller auth header is malformed")
+	// ErrTrustedCallerAuthExpired indicates the signature timestamp fell outside the allowed clock skew.
+	ErrTrustedCallerAuthExpired = errors.New("trusted caller auth timestamp is outside allowed clock skew")
+	// ErrTrustedCallerAuthInvalid indicates the signature did not match any configured key.
+	ErrTrustedCallerAuthInvalid = errors.New("trusted caller auth signature is invalid")
+)
+
+// TrustedCallerAuth signs and verifies per-request HMAC-SHA256 headers for
+// trusted internal callers such as the Coordinator. It is immutable after
+// construction and safe for concurrent use.
+type TrustedCallerAuth struct {
+	keys    [][]byte
+	maxSkew time.Duration
+}
+
+// ResolveTrustedCallerKeys loads one or more shared secret keys from either an
+// environment variable or a file. Newline-separated non-empty lines become
+// distinct keys so operators can rotate keys without downtime: the first key
+// signs outbound requests and every key verifies inbound requests.
+func ResolveTrustedCallerKeys(secretEnv, secretFile string) ([][]byte, error) {
+	if secretEnv == "" && secretFile == "" {
+		return nil, errors.New("trusted caller auth requires secretEnv or secretFile")
+	}
+	if secretEnv != "" && secretFile != "" {
+		return nil, errors.New("trusted caller auth secretEnv and secretFile are mutually exclusive")
+	}
+
+	var raw string
+	if secretEnv != "" {
+		val, ok := os.LookupEnv(secretEnv)
+		if !ok {
+			return nil, fmt.Errorf("trusted caller auth secret environment variable %q is not set", secretEnv)
+		}
+		raw = val
+	} else {
+		data, err := os.ReadFile(secretFile) //#nosec G304 -- secret file path comes from operator config
+		if err != nil {
+			return nil, fmt.Errorf("read trusted caller auth secret file %q: %w", secretFile, err)
+		}
+		raw = string(data)
+	}
+
+	lines := strings.Split(raw, "\n")
+	keys := make([][]byte, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			keys = append(keys, []byte(trimmed))
+		}
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("trusted caller auth secret is empty")
+	}
+	return keys, nil
+}
+
+// NewTrustedCallerAuth constructs a TrustedCallerAuth from explicit keys and a
+// clock skew tolerance. A zero maxSkew selects DefaultTrustedCallerAuthMaxSkew.
+func NewTrustedCallerAuth(keys [][]byte, maxSkew time.Duration) (*TrustedCallerAuth, error) {
+	if len(keys) == 0 {
+		return nil, errors.New("trusted caller auth requires at least one key")
+	}
+	copied := make([][]byte, len(keys))
+	for i, k := range keys {
+		if len(k) < MinTrustedCallerAuthKeyLen {
+			return nil, fmt.Errorf("trusted caller auth key %d must be at least %d bytes, got %d", i, MinTrustedCallerAuthKeyLen, len(k))
+		}
+		copied[i] = append([]byte(nil), k...)
+	}
+	if maxSkew == 0 {
+		maxSkew = DefaultTrustedCallerAuthMaxSkew
+	}
+	if maxSkew < MinTrustedCallerAuthMaxSkew {
+		return nil, fmt.Errorf("trusted caller auth maxClockSkew must be at least %s, got %s", MinTrustedCallerAuthMaxSkew, maxSkew)
+	}
+	return &TrustedCallerAuth{
+		keys:    copied,
+		maxSkew: maxSkew,
+	}, nil
+}
+
+// NewTrustedCallerAuthFromConfig loads keys from secretEnv or secretFile and
+// constructs a TrustedCallerAuth.
+func NewTrustedCallerAuthFromConfig(secretEnv, secretFile string, maxSkew time.Duration) (*TrustedCallerAuth, error) {
+	keys, err := ResolveTrustedCallerKeys(secretEnv, secretFile)
+	if err != nil {
+		return nil, err
+	}
+	return NewTrustedCallerAuth(keys, maxSkew)
+}
+
+// MaxClockSkew returns the configured clock skew tolerance.
+func (a *TrustedCallerAuth) MaxClockSkew() time.Duration {
+	if a == nil {
+		return 0
+	}
+	return a.maxSkew
+}
+
+// String formats metadata without exposing secret key material.
+func (a *TrustedCallerAuth) String() string {
+	if a == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("{keys: %d, maxClockSkew: %s}", len(a.keys), a.maxSkew)
+}
+
+// GoString formats metadata without exposing secret key material.
+func (a *TrustedCallerAuth) GoString() string {
+	return a.String()
+}
+
+// Sign computes the x-llm-d-trusted-caller-auth header value for eppProfile and
+// the concatenation of bodySegments at the current wall-clock time.
+func (a *TrustedCallerAuth) Sign(eppProfile string, bodySegments ...[]byte) string {
+	return a.SignAt(eppProfile, time.Now(), bodySegments...)
+}
+
+// SignAt computes the x-llm-d-trusted-caller-auth header value at timestamp now.
+func (a *TrustedCallerAuth) SignAt(eppProfile string, now time.Time, bodySegments ...[]byte) string {
+	ts := now.Unix()
+	bodyDigest := computeBodyDigest(bodySegments...)
+	mac := computeTrustedCallerMAC(a.keys[0], ts, eppProfile, bodyDigest)
+	var out strings.Builder
+	out.Grow(len(trustedCallerAuthVersionPrefix) + 20 + 1 + hex.EncodedLen(len(mac)))
+	out.WriteString(trustedCallerAuthVersionPrefix)
+	out.WriteString(strconv.FormatInt(ts, 10))
+	out.WriteByte('.')
+	out.WriteString(hex.EncodeToString(mac))
+	return out.String()
+}
+
+// Verify validates headerValue against eppProfile and body at the current time.
+func (a *TrustedCallerAuth) Verify(headerValue, eppProfile string, body []byte) error {
+	return a.VerifyAt(headerValue, eppProfile, body, time.Now())
+}
+
+// VerifyAt validates headerValue against eppProfile and body at timestamp now.
+func (a *TrustedCallerAuth) VerifyAt(headerValue, eppProfile string, body []byte, now time.Time) error {
+	trimmed := strings.TrimSpace(headerValue)
+	if trimmed == "" {
+		return ErrTrustedCallerAuthMissing
+	}
+	rest, ok := strings.CutPrefix(trimmed, trustedCallerAuthVersionPrefix)
+	if !ok {
+		return ErrTrustedCallerAuthMalformed
+	}
+	tsStr, macHex, ok := strings.Cut(rest, ".")
+	if !ok || tsStr == "" || len(macHex) != hex.EncodedLen(sha256.Size) {
+		return ErrTrustedCallerAuthMalformed
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || strconv.FormatInt(ts, 10) != tsStr {
+		return ErrTrustedCallerAuthMalformed
+	}
+	gotMAC, err := hex.DecodeString(macHex)
+	if err != nil || len(gotMAC) != sha256.Size {
+		return ErrTrustedCallerAuthMalformed
+	}
+
+	// Truncate now to whole seconds to match the header's 1-second timestamp
+	// resolution, and use Time.Before/After to avoid int64 duration overflow on
+	// extreme attacker-supplied timestamps.
+	nowSec := time.Unix(now.Unix(), 0)
+	tsTime := time.Unix(ts, 0)
+	if tsTime.Before(nowSec.Add(-a.maxSkew)) || tsTime.After(nowSec.Add(a.maxSkew)) {
+		return ErrTrustedCallerAuthExpired
+	}
+
+	// Hash the body once so multi-key verification during rotation does not
+	// rescan large payloads per key.
+	bodyDigest := sha256.Sum256(body)
+	for _, key := range a.keys {
+		expected := computeTrustedCallerMAC(key, ts, eppProfile, bodyDigest)
+		if hmac.Equal(gotMAC, expected) {
+			return nil
+		}
+	}
+	return ErrTrustedCallerAuthInvalid
+}
+
+func computeBodyDigest(bodySegments ...[]byte) [sha256.Size]byte {
+	if len(bodySegments) == 1 {
+		return sha256.Sum256(bodySegments[0])
+	}
+	h := sha256.New()
+	for _, seg := range bodySegments {
+		if len(seg) > 0 {
+			h.Write(seg)
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func computeTrustedCallerMAC(key []byte, ts int64, eppProfile string, bodyDigest [sha256.Size]byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	// Match header-profile-handler: trim whitespace, keep profile case.
+	normalizedProfile := strings.TrimSpace(eppProfile)
+	var buf [64]byte
+	var zero = [1]byte{0}
+
+	mac.Write([]byte(trustedCallerAuthDomain))
+	mac.Write(zero[:])
+	mac.Write(strconv.AppendInt(buf[:0], ts, 10))
+	mac.Write(zero[:])
+	mac.Write(strconv.AppendInt(buf[:0], int64(len(normalizedProfile)), 10))
+	mac.Write([]byte{':'})
+	mac.Write([]byte(normalizedProfile))
+	mac.Write(zero[:])
+	mac.Write(bodyDigest[:])
+	return mac.Sum(nil)
+}

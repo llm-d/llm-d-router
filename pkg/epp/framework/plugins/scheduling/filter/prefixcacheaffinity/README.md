@@ -60,11 +60,28 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
 - TTFT load gate: if best sticky endpoint's TTFT exceeds best non-sticky by more than
   `maxTTFTPenaltyMs`, break stickiness and keep all endpoints (0 = always stick). The
   per-endpoint TTFT is estimated from in-flight tokens as
-  `inFlightTokens / peakPrefillThroughput * 1000` (ms) when `ttftSource` is
-  `prefillThroughput` (default); when `ttftEstimate` is `backlog` the numerator
-  is `inFlightTokens`, and when `ttftEstimate` is `full` it becomes
-  `inFlightTokens + uncachedRequestTokens`. The TTFT comes
-  from the latency predictor when `ttftSource` is `latencyPredictor`
+  `(inFlightTokens + uncachedRequestTokens) / peakPrefillThroughput * 1000` (ms) when
+  `ttftSource` is `prefillThroughput` (default) and `ttftEstimate` is `full` (default);
+  when `ttftEstimate` is `backlog` the numerator is `inFlightTokens`. With `full`, the estimate also adds
+  `queued / completionsPerSecond * 1000`, the time a new request waits to be admitted.
+  `queued` is the EPP's in-flight requests beyond `maxNumSeqs` (when `maxNumSeqs > 0`),
+  or, when KV cache usage is at or above `queueWaitKVCacheThreshold`, the model
+  server's `waitingQueueSize` if that is larger. `maxNumSeqs` must match the model
+  server's `--max-num-seqs`. The queued requests' own prefill follows their wait, so
+  their share of `inFlightTokens` is left out, taken as `queued` of the requests whose
+  tokens are still counted. `completionsPerSecond` counts requests routed by the EPP
+  that finished, failed or were cancelled on the endpoint, over the last 30 s, or over
+  the last 120 s when the 30 s window holds fewer than 5; a rate below one completion in
+  30 s is taken as one completion in 30 s. The KV-bound wait is approximate: it assumes that each completion
+  admits one waiting request, which holds for slots. Under KV pressure, freed blocks go
+  first to running requests' decode growth, shared prefix blocks stay referenced, a long
+  request at the front of the queue can need several completions, and preemptions put
+  running requests back in the queue, so the real wait is usually longer. At the start
+  of a burst, when few requests have completed, the rate lags and the queue wait can be
+  overestimated, even with the 120 s window. With the queue wait, `maxTTFTPenaltyMs` acts as a budget for
+  queueing on the sticky endpoint: its queue grows until its wait exceeds the other
+  endpoints' by about that much, then requests spill over. The TTFT comes from the latency predictor when
+  `ttftSource` is `latencyPredictor`
 - If either the sticky or non-sticky set has no endpoint with the TTFT source attribute
   (`LatencyPredictionInfo` or `InFlightLoad`, plus `UncachedRequestTokens` when
   `ttftEstimate` is `full`), the TTFT load gate is skipped and all
@@ -122,7 +139,9 @@ documents the strategy and its calibration.
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
 | `p2pSourceProducerName` | `string` | No | (empty) | Name of the `p2p-source-producer` whose decision is paired with this filter's outcome per request; empty disables the pairing |
-| `ttftEstimate` | `string` | No | `backlog` | TTFT estimation method with `prefillThroughput` source: `backlog` or `full` |
+| `ttftEstimate` | `string` | No | `full` | TTFT estimation method with `prefillThroughput` source: `full` or `backlog` |
+| `maxNumSeqs` | `int` | No | `0` | Model server's running-request limit (vLLM `max_num_seqs`); with `ttftEstimate: full`, a value > 0 adds the slot queue wait to the estimate |
+| `queueWaitKVCacheThreshold` | `float64` | No | `0.95` | KV cache usage in [0, 1] at or above which waiting requests wait for KV cache; with `ttftEstimate: full`, a value > 0 adds their wait to the estimate |
 
 The `peakPrefillThroughput` default of `15928` tokens/sec is calibrated for Qwen 32B on
 2x H100 80GB (TP=2) with vLLM 0.19, measured as the prefill throughput of a single
@@ -141,7 +160,7 @@ stickiness later than intended. With `full`, set `maxTTFTPenaltyMs` lower than a
 ## Dependencies
 
 - Reads `PrefixCacheMatchInfo` from endpoint attributes (from `prefix-cache-scorer`)
-- Reads `InFlightLoad` for the TTFT load gate when `ttftSource` is `prefillThroughput` (from `in-flight-load-producer`)
+- Reads `InFlightLoad` for the TTFT load gate when `ttftSource` is `prefillThroughput`, and with `ttftEstimate: full` the endpoint's `WaitingQueueSize` and `KVCacheUsagePercent` metrics (from `in-flight-load-producer` and the metrics extractor)
 - Reads `UncachedRequestTokens` for the TTFT load gate when `ttftEstimate` is `full` (from `in-flight-load-producer`)
 - Reads `LatencyPredictionInfo` for the TTFT load gate when `ttftSource` is `latencyPredictor` (from `predicted-latency-producer`)
 - Reads `P2PSourceDecision` in `PreRequest` when `p2pSourceProducerName` is set (from `p2p-source-producer`; optional)

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/google/uuid"
@@ -214,9 +215,10 @@ func dispatchPrompt(p *dataProducer, cfg config, decode, prefill fwksched.Endpoi
 	_ = p.Produce(context.Background(), req, []fwksched.Endpoint{decode, prefill})
 	res := &fwksched.SchedulingResult{
 		PrimaryProfileName: "default",
+		PrefillProfileName: "prefill",
 		ProfileResults: map[string]*fwksched.ProfileRunResult{
-			"default":                         {TargetEndpoints: []fwksched.Endpoint{decode}},
-			experimentalDefaultPrefillProfile: {TargetEndpoints: []fwksched.Endpoint{prefill}},
+			"default": {TargetEndpoints: []fwksched.Endpoint{decode}},
+			"prefill": {TargetEndpoints: []fwksched.Endpoint{prefill}},
 		},
 	}
 	_ = p.PreRequest(context.Background(), req, res)
@@ -428,9 +430,10 @@ func TestPrefixPluginPartialPrefixMatch(t *testing.T) {
 	// Simulate pod1 was picked and pod3 was picked as a prefill node.
 	schedulingResult := &fwksched.SchedulingResult{
 		PrimaryProfileName: "default",
+		PrefillProfileName: "prefill",
 		ProfileResults: map[string]*fwksched.ProfileRunResult{
-			"default":                         {TargetEndpoints: []fwksched.Endpoint{endpoint1}},
-			experimentalDefaultPrefillProfile: {TargetEndpoints: []fwksched.Endpoint{endpoint3}},
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint1}},
+			"prefill": {TargetEndpoints: []fwksched.Endpoint{endpoint3}},
 		},
 	}
 	_ = p.PreRequest(context.Background(), req1, schedulingResult)
@@ -488,9 +491,13 @@ func TestPrefixPluginExcludeDecodeWhenDisaggregated(t *testing.T) {
 				_ = p.Produce(context.Background(), req, endpoints)
 				results := map[string]*fwksched.ProfileRunResult{"decode": {TargetEndpoints: []fwksched.Endpoint{decode}}}
 				if withPrefill {
-					results[experimentalDefaultPrefillProfile] = &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{prefill}}
+					results["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{prefill}}
 				}
-				_ = p.PreRequest(context.Background(), req, &fwksched.SchedulingResult{PrimaryProfileName: "decode", ProfileResults: results})
+				result := &fwksched.SchedulingResult{PrimaryProfileName: "decode", ProfileResults: results}
+				if withPrefill {
+					result.PrefillProfileName = "prefill"
+				}
+				_ = p.PreRequest(context.Background(), req, result)
 				p.wg.Wait()
 			}
 
@@ -1075,6 +1082,35 @@ func TestFactory_RejectsUnknownField(t *testing.T) {
 	if err != nil {
 		assert.Contains(t, err.Error(), "unknownField",
 			"error message should name the offending field")
+	}
+}
+
+func TestFactory_CrossReplicaStateTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		params  string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "unset", params: `{}`},
+		{name: "zero", params: `{"crossReplicaStateTTL": "0s"}`},
+		{name: "set", params: `{"crossReplicaStateTTL": "15s"}`, want: 15 * time.Second},
+		{name: "negative", params: `{"crossReplicaStateTTL": "-1s"}`, wantErr: "CrossReplicaStateTTL"},
+		{name: "not a duration", params: `{"crossReplicaStateTTL": "abc"}`, wantErr: "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			handle := plugin.NewEppHandle(ctx, func() []k8stypes.NamespacedName { return nil }, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+
+			p, err := ApproxPrefixCacheFactory("test", plugin.StrictDecoder(json.RawMessage(tc.params)), handle)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, p.(*dataProducer).CrossReplicaState().StateTTL)
+		})
 	}
 }
 

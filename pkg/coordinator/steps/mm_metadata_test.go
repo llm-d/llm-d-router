@@ -128,7 +128,7 @@ func encodePrefill(t *testing.T, srv *ecServer, reqCtx *pipeline.RequestContext)
 	server := httptest.NewServer(srv)
 	t.Cleanup(server.Close)
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	params := map[string]any{"use_openai_format": false, ParamECConnector: ec.NIXL}
+	params := map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL}
 	encode, err := NewEncodeStep(gwClient, params)
 	require.NoError(t, err)
 	require.NoError(t, encode.Execute(context.Background(), reqCtx))
@@ -177,6 +177,22 @@ func TestEncodeAndPrefill_MMPayloadNoneFallsBackToContentParts(t *testing.T) {
 	require.Len(t, body["content_parts"], 2)
 	require.Equal(t, []any{float64(1), float64(9), float64(7), float64(8), float64(2)}, body["token_ids"])
 	require.Contains(t, body, reqcommon.FieldECTransferParams)
+}
+
+// Encode and prefill hash the media under the same cache_salt, so prefill
+// finds the encoder's output.
+func TestEncodeAndPrefill_MMPayloadNoneForwardsCacheSalt(t *testing.T) {
+	var got any
+	reqCtx := runRender(t, map[string]any{"mm_payload": mmPayloadNone}, &got)
+	reqCtx.Body[reqcommon.FieldCacheSalt] = "salt"
+	srv := &ecServer{metadata: func(string) map[string]any { return nil }}
+	encodePrefill(t, srv, reqCtx)
+
+	require.NotEmpty(t, srv.encode)
+	for _, body := range srv.encode {
+		require.Equal(t, "salt", body[reqcommon.FieldCacheSalt])
+	}
+	require.Equal(t, "salt", srv.prefill[reqcommon.FieldCacheSalt])
 }
 
 // mm_metadata the render response carried is sent as-is: the EC descriptor

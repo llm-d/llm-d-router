@@ -255,10 +255,10 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 				Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 64, MinNewTokens: 8},
 				Response:  &vllmpb.ResponseOptions{OutputTokenIds: true, OutputText: proto.Bool(true)},
 				Kv: &vllmpb.KVCacheParameters{
-					CacheSalt:         "tenant-salt",
-					BypassPrefixCache: true,
-					KvTransferParams:  attackerKV,
-					EcTransferParams:  attackerEC,
+					CacheSalt:                "tenant-salt",
+					BypassPrefixCache:        true,
+					KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: attackerKV},
+					EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: attackerEC},
 				},
 			}
 
@@ -622,10 +622,10 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 			gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
 			cfg := &config.Config{
 				Pipeline: config.PipelineConfig{
-					WorkerProtocol:  config.WorkerProtocolGRPC,
-					KVConnector:     kv.NIXL,
-					ECConnector:     ecName,
-					UseOpenAIFormat: false,
+					WorkerProtocol: config.WorkerProtocolGRPC,
+					KVConnector:    kv.NIXL,
+					ECConnector:    ecName,
+					WorkerFormat:   config.WorkerFormatTokens,
 					Steps: []config.StepConfig{
 						{
 							Type: asyncbroker.StepName,
@@ -812,7 +812,7 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 
 	unaryResp, err := infClient.Generate(testCtx(t), &vllmpb.GenerateRequest{
 		Prompt: &vllmpb.GenerateRequest_Text{Text: "tls-check"},
-		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s1", KvTransferParams: evilKV},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "s1", KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: evilKV}},
 	})
 	require.NoError(t, err)
 	require.Equal(t, "unary:tls-check", unaryResp.GetOutputs().GetText())
@@ -1120,6 +1120,318 @@ func TestVLLMGRPC_PromptTokenParityMismatch(t *testing.T) {
 	require.Equal(t, float64(2), stepErrors(t, reg, steps.DecodeStepName))
 }
 
+// A decode worker uses the token IDs of a request as sent (unless media or
+// truncate_prompt_tokens changes the prompt length), so the count that it
+// reports must equal the number of IDs that the client sent. The check also
+// keeps the comparison with the prefill worker's count.
+func TestVLLMGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
+	// Each token request below carries the IDs {1, 2, 3}.
+	const (
+		ingressTokens = 3
+		otherTokens   = 7
+	)
+	type paritySetup struct {
+		parity                           string
+		withPrefill, withProbe, probeHit bool
+		prefillTokens, decodeTokens      uint32
+		// repeatPromptInfo sends PromptInfo on both stream frames to verify
+		// that parity is recorded at most once per stream.
+		repeatPromptInfo bool
+		wantMismatches   float64
+		wantStep         string
+		wantIDsForwarded bool
+	}
+	startAndCheck := func(t *testing.T, s paritySetup, send func(t *testing.T, addr string)) {
+		t.Helper()
+		reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+
+		// A stream reports the prompt in its first frame and the output in
+		// the next one. A unary reply holds both in one message.
+		decodeReply := func(w http.ResponseWriter, r *http.Request) {
+			promptInfo := &vllmpb.PromptInfo{NumPromptTokens: s.decodeTokens}
+			outputs := &vllmpb.SequenceOutput{
+				Text:       "out",
+				TokenIds:   []uint32{5},
+				FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+			}
+			if r.URL.Path == vllmpb.Inference_GenerateStream_FullMethodName {
+				second := &vllmpb.GenerateResponse{Outputs: outputs}
+				if s.repeatPromptInfo {
+					second.PromptInfo = promptInfo
+				}
+				writeGatewayVLLMFrames(t, w,
+					&vllmpb.GenerateResponse{PromptInfo: promptInfo},
+					second)
+				return
+			}
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{PromptInfo: promptInfo, Outputs: outputs})
+		}
+		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+			switch {
+			case phase == gateway.PhasePrefill:
+				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: s.prefillTokens},
+					Outputs: &vllmpb.SequenceOutput{
+						FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1},
+					},
+				})
+			case r.Header.Get("Prefer") == "if-available" && !s.probeHit:
+				grpcframe.WriteError(w, codes.FailedPrecondition, "cache miss")
+			default:
+				decodeReply(w, r)
+			}
+		}))
+
+		gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+		parity := s.parity
+		if parity == "" {
+			parity = "error"
+		}
+		var pipelineSteps []pipeline.Step
+		if s.withProbe {
+			cond, err := steps.NewConditionalDecodeStep(gwClient, map[string]any{steps.ParamPromptTokenParity: parity})
+			require.NoError(t, err)
+			pipelineSteps = append(pipelineSteps, cond)
+		}
+		if s.withPrefill {
+			prefill, err := steps.NewPrefillStep(gwClient, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
+			require.NoError(t, err)
+			pipelineSteps = append(pipelineSteps, prefill)
+		}
+		decode, err := steps.NewDecodeStep(gwClient, map[string]any{
+			steps.ParamKVConnector:       kv.SharedStorage,
+			steps.ParamPromptTokenParity: parity,
+		})
+		require.NoError(t, err)
+		pipelineSteps = append(pipelineSteps, decode)
+		addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New(pipelineSteps), gwClient,
+			server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+		send(t, addr)
+
+		require.Equal(t, s.wantMismatches, promptMismatchCount(t, reg, reqcommon.APITypeVLLMGenerate.String(), s.wantIDsForwarded))
+		require.Zero(t, promptMismatchCount(t, reg, reqcommon.APITypeVLLMGenerate.String(), !s.wantIDsForwarded))
+		for _, step := range []string{steps.DecodeStepName, steps.ConditionalDecodeStepName, steps.PrefillStepName} {
+			want := 0.0
+			if step == s.wantStep {
+				want = s.wantMismatches
+			}
+			require.Equal(t, want, stepErrors(t, reg, step), "step_errors_total of %s", step)
+		}
+	}
+
+	t.Run("native_grpc", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			stream bool
+			// withMedia attaches an image URL whose placeholder vLLM expands in
+			// place, so the ingress token count does not match the expanded prompt.
+			withMedia bool
+			// truncatePromptTokens sets GenerateRequest.truncate_prompt_tokens.
+			truncatePromptTokens             uint32
+			parity                           string
+			withPrefill, withProbe, probeHit bool
+			prefillTokens, decodeTokens      uint32
+			repeatPromptInfo                 bool
+			wantMismatches                   float64
+			wantStep                         string
+		}{
+			{name: "decode_only_unary_match", decodeTokens: ingressTokens},
+			{name: "decode_only_unary_mismatch", decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
+			// A worker that adds or drops one token, such as a start-of-sequence token.
+			{name: "decode_only_one_extra_token", decodeTokens: ingressTokens + 1, wantMismatches: 1, wantStep: steps.DecodeStepName},
+			{name: "decode_only_one_token_short", decodeTokens: ingressTokens - 1, wantMismatches: 1, wantStep: steps.DecodeStepName},
+			{name: "decode_only_stream_match", stream: true, decodeTokens: ingressTokens},
+			{name: "decode_only_stream_mismatch", stream: true, decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
+			{
+				name: "decode_only_stream_records_mismatch_once", stream: true,
+				repeatPromptInfo: true, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{name: "decode_only_mismatch_with_parity_off", parity: "off", decodeTokens: otherTokens},
+			{name: "decode_only_media_request_has_no_count", withMedia: true, decodeTokens: otherTokens},
+			{name: "decode_only_stream_media_request_has_no_count", stream: true, withMedia: true, decodeTokens: otherTokens},
+			{name: "decode_only_truncate_prompt_tokens_has_no_count", truncatePromptTokens: 2, decodeTokens: 2},
+			{
+				name:        "conditional_decode_hit_match",
+				withPrefill: true, withProbe: true, probeHit: true, decodeTokens: ingressTokens,
+			},
+			{
+				name:        "conditional_decode_hit_mismatch",
+				withPrefill: true, withProbe: true, probeHit: true, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.ConditionalDecodeStepName,
+			},
+			{
+				name: "conditional_decode_hit_stream_mismatch", stream: true,
+				withPrefill: true, withProbe: true, probeHit: true, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.ConditionalDecodeStepName,
+			},
+			{
+				name:        "conditional_decode_hit_truncate_prompt_tokens_has_no_count",
+				withPrefill: true, withProbe: true, probeHit: true, truncatePromptTokens: 2, decodeTokens: 2,
+			},
+			{
+				name:        "conditional_decode_miss_then_decode_mismatch",
+				withPrefill: true, withProbe: true, prefillTokens: ingressTokens, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{
+				name:        "prefill_and_decode_match",
+				withPrefill: true, prefillTokens: ingressTokens, decodeTokens: ingressTokens,
+			},
+			{
+				name:        "prefill_and_decode_agree_and_differ_from_ingress",
+				withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{
+				name:        "decode_matches_ingress_and_prefill_differs",
+				withPrefill: true, prefillTokens: otherTokens, decodeTokens: ingressTokens,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{
+				name:        "decode_differs_from_ingress_and_from_prefill_once",
+				withPrefill: true, prefillTokens: 5, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{
+				name: "media_request_keeps_the_prefill_comparison", stream: true, withMedia: true,
+				withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens + 1,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{
+				name: "media_request_prefill_and_decode_agree", withMedia: true,
+				withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+			},
+			{
+				name: "truncate_prompt_tokens_keeps_the_prefill_comparison", truncatePromptTokens: 2,
+				withPrefill: true, prefillTokens: 2, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{
+				name: "truncate_prompt_tokens_prefill_and_decode_agree", truncatePromptTokens: 2,
+				withPrefill: true, prefillTokens: 2, decodeTokens: 2,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				startAndCheck(t, paritySetup{
+					parity:           tt.parity,
+					withPrefill:      tt.withPrefill,
+					withProbe:        tt.withProbe,
+					probeHit:         tt.probeHit,
+					prefillTokens:    tt.prefillTokens,
+					decodeTokens:     tt.decodeTokens,
+					repeatPromptInfo: tt.repeatPromptInfo,
+					wantMismatches:   tt.wantMismatches,
+					wantStep:         tt.wantStep,
+					wantIDsForwarded: true,
+				}, func(t *testing.T, addr string) {
+					req := &vllmpb.GenerateRequest{
+						Model:                "llama",
+						Prompt:               &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+						TruncatePromptTokens: tt.truncatePromptTokens,
+					}
+					if tt.withMedia {
+						req.Media = []*vllmpb.MediaItem{
+							{
+								Modality: vllmpb.Modality_MODALITY_IMAGE,
+								Source:   &vllmpb.MediaItem_Url{Url: "https://example.com/image.png"},
+							},
+						}
+					}
+					client := dialVLLMClient(t, addr)
+					if !tt.stream {
+						_, err := client.Generate(testCtx(t), req)
+						require.NoError(t, err)
+						return
+					}
+					stream, err := client.GenerateStream(testCtx(t), req)
+					require.NoError(t, err)
+					for {
+						if _, err := stream.Recv(); err != nil {
+							require.ErrorIs(t, err, io.EOF)
+							break
+						}
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("http_generate", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			stream bool
+			// textPrompt sends a text prompt, for which the coordinator has no
+			// token count of its own.
+			textPrompt                  bool
+			truncatePromptTokens        uint32
+			withPrefill                 bool
+			prefillTokens, decodeTokens uint32
+			repeatPromptInfo            bool
+			wantMismatches              float64
+			wantStep                    string
+		}{
+			{name: "decode_only_unary_match", decodeTokens: ingressTokens},
+			{name: "decode_only_unary_mismatch", decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
+			{name: "decode_only_stream_match", stream: true, decodeTokens: ingressTokens},
+			{name: "decode_only_stream_mismatch", stream: true, decodeTokens: otherTokens, wantMismatches: 1, wantStep: steps.DecodeStepName},
+			{
+				name: "decode_only_stream_records_mismatch_once", stream: true,
+				repeatPromptInfo: true, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{name: "decode_only_text_prompt_has_no_count", textPrompt: true, decodeTokens: otherTokens},
+			{name: "decode_only_truncate_prompt_tokens_has_no_count", truncatePromptTokens: 2, decodeTokens: 2},
+			{name: "decode_only_stream_truncate_prompt_tokens_has_no_count", stream: true, truncatePromptTokens: 2, decodeTokens: 2},
+			{
+				name: "text_prompt_keeps_the_prefill_comparison", textPrompt: true,
+				withPrefill: true, prefillTokens: ingressTokens, decodeTokens: otherTokens,
+				wantMismatches: 1, wantStep: steps.DecodeStepName,
+			},
+			{
+				name: "text_prompt_prefill_and_decode_agree", stream: true, textPrompt: true,
+				withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				startAndCheck(t, paritySetup{
+					withPrefill:      tt.withPrefill,
+					prefillTokens:    tt.prefillTokens,
+					decodeTokens:     tt.decodeTokens,
+					repeatPromptInfo: tt.repeatPromptInfo,
+					wantMismatches:   tt.wantMismatches,
+					wantStep:         tt.wantStep,
+					wantIDsForwarded: !tt.textPrompt,
+				}, func(t *testing.T, addr string) {
+					body := map[string]any{"model": "llama", "stream": tt.stream}
+					if tt.textPrompt {
+						body["prompt"] = "hello"
+					} else {
+						body["token_ids"] = []int{1, 2, 3}
+					}
+					if tt.truncatePromptTokens > 0 {
+						body["truncate_prompt_tokens"] = tt.truncatePromptTokens
+					}
+					raw, err := json.Marshal(body)
+					require.NoError(t, err)
+					httpReq, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, bytes.NewReader(raw))
+					require.NoError(t, err)
+					resp, err := (&http.Client{}).Do(httpReq)
+					require.NoError(t, err)
+					_, err = io.Copy(io.Discard, resp.Body)
+					require.NoError(t, err)
+					require.NoError(t, resp.Body.Close())
+					require.Equal(t, http.StatusOK, resp.StatusCode)
+				})
+			})
+		}
+	})
+}
+
 func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 	t.Run("worker_protocol grpc maps HTTP /inference/v1/generate unary and SSE onto vllm.Inference", func(t *testing.T) {
 		var (
@@ -1225,10 +1537,10 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
 		cfg := &config.Config{
 			Pipeline: config.PipelineConfig{
-				WorkerProtocol:  config.WorkerProtocolGRPC,
-				KVConnector:     kv.NIXL,
-				ECConnector:     ec.NIXL,
-				UseOpenAIFormat: false,
+				WorkerProtocol: config.WorkerProtocolGRPC,
+				KVConnector:    kv.NIXL,
+				ECConnector:    ec.NIXL,
+				WorkerFormat:   config.WorkerFormatTokens,
 				Steps: []config.StepConfig{
 					{Type: steps.RenderStepName, Params: map[string]any{"address": "http://127.0.0.1:1"}},
 					{Type: steps.ConditionalDecodeStepName},
@@ -1367,7 +1679,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
 		cfg := &config.Config{
 			Pipeline: config.PipelineConfig{
-				UseOpenAIFormat: false,
+				WorkerFormat: config.WorkerFormatTokens,
 				Steps: []config.StepConfig{
 					{Type: steps.RenderStepName},
 					{Type: steps.DecodeStepName},
@@ -1503,6 +1815,10 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	require.Equal(t, int64(128), pbReq.GetStopping().GetThinkingTokenBudget())
 	require.True(t, pbReq.GetStopping().GetIncludeStopStrings())
 	require.True(t, pbReq.GetStopping().GetIgnoreEos())
+	require.NotNil(t, pbReq.GetDecoding().PresencePenalty)
+	require.InDelta(t, 0.25, pbReq.GetDecoding().GetPresencePenalty(), 1e-5)
+	require.NotNil(t, pbReq.GetDecoding().FrequencyPenalty)
+	require.InDelta(t, 0.5, pbReq.GetDecoding().GetFrequencyPenalty(), 1e-5)
 	require.InDelta(t, 1.5, pbReq.GetDecoding().GetLogitBias()[10], 1e-5)
 	require.InDelta(t, -2.0, pbReq.GetDecoding().GetLogitBias()[20], 1e-5)
 	require.Equal(t, []uint32{99, 100}, pbReq.GetDecoding().GetAllowedTokenIds())
@@ -1592,9 +1908,20 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		{
 			name: "n equals 1",
 			sp:   map[string]any{"n": 1},
-			check: func(t *testing.T, _ *vllmpb.DecodingParameters) {
+			check: func(t *testing.T, d *vllmpb.DecodingParameters) {
 				last, _ := upstream.LastCall()
 				require.Equal(t, uint32(1), last.Request.GetSampling().GetNumSequences())
+				require.Nil(t, d)
+			},
+		},
+		{
+			name: "explicit zero penalties",
+			sp:   map[string]any{"presence_penalty": 0.0, "frequency_penalty": 0.0},
+			check: func(t *testing.T, d *vllmpb.DecodingParameters) {
+				require.NotNil(t, d.PresencePenalty)
+				require.Zero(t, d.GetPresencePenalty())
+				require.NotNil(t, d.FrequencyPenalty)
+				require.Zero(t, d.GetFrequencyPenalty())
 			},
 		},
 	}

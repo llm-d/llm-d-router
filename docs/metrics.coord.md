@@ -66,7 +66,7 @@ The `error_code` label on `request_error_total` and `step_errors_total` uses six
 - **`upstream_5xx`**: 5xx errors from upstream.
 - **`upstream_transport`**: The round trip failed before a response arrived (connection refused, timeout, TCP reset), so no status code was received.
 - **`internal`**: All other coordinator-internal faults. Not used for reachability failures, which are `upstream_transport`.
-- **`prompt_token_mismatch`**: Recorded on `step_errors_total` only, by the decode and conditional-decode steps with `prompt_token_parity: error`, when the worker's prompt token count differed from the rendered one. The request itself succeeds; see `prompt_token_mismatch_total`.
+- **`prompt_token_mismatch`**: Recorded on `step_errors_total` only, by the decode and conditional-decode steps with `prompt_token_parity: error`, when the worker's prompt token count differed from the expected count. The request itself succeeds. See `prompt_token_mismatch_total`.
 
 **Key behaviors:**
 - The conditional-decode probe's HTTP 412 (the worker declined to serve it) is handled internally and is **not** an error. It is tracked separately by [`conditional_decode_probes_total`](#conditional_decode_probes_total-counter).
@@ -98,9 +98,17 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 | `request_total` | Counter | Every inbound client request, including malformed ones. |
 | `request_error_total` | Counter | Failed requests; adds label `error_code`. |
 | `request_duration_seconds` | Histogram | End-to-end request latency; `GeneralLatencyBuckets` (5 ms to 1 h). |
+| `request_ttft_seconds` | Histogram | Time to first token of a streamed request; `GeneralLatencyBuckets` (5 ms to 1 h). |
 | `request_size_bytes` | Histogram | Request body size; `RequestSizeBuckets` (64 B to 1 GiB, powers of two). |
 | `request_input_tokens` | Histogram | Prompt token count, recorded after the render step; `TokenCountBuckets` (1 to ~1 M). |
 | `request_running` | Gauge | Requests in flight. |
+| `body_fields_sanitized_total` | Counter | External text requests where the coordinator stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. Uses labels `component`, `route`, and `action`. |
+
+**Key details:**
+*   `request_ttft_seconds` runs from the coordinator receiving the request to the first response body byte it writes to the client, so it covers the body read, every step ahead of decode, and the decode worker's wait for its first token.
+*   It is recorded for a request with `stream: true`, a vLLM gRPC `GenerateStream` call, or an SGLang gRPC `Generate` call with `stream: true`, whose response has a 2xx status. SGLang's `Generate` streams its response on the wire for every request, so the request's `stream` field decides. A non-streamed request, an error response, and a stream that ends before its first body byte record no observation, so its count is below `request_total`.
+*   The first body byte stands for the first token, as it does for `llm_d_epp_request_ttft_seconds`, and the stream is not parsed. A worker that sends a frame ahead of its first generated token is timed at that frame.
+*   It is observed when the request ends, together with `request_duration_seconds`.
 
 ### Pipeline step family
 
@@ -153,8 +161,10 @@ Recorded by every step that calls out: render to the renderer service, replace-m
 *   **Note:** Not redundant with `execution_path_total` since a deferred probe does not indicate whether the subsequent path was `prefill-decode` or `encode-prefill-decode`.
 
 #### `prompt_token_mismatch_total` (Counter)
-*   **Labels:** `model_name`, `api_type` (`chat_completions`, `completions`, `responses`, `messages`, `vllm_generate`; the values of `APIType.String()` for the routes the coordinator serves), `ids_forwarded` (`true` when the leg's body carried the rendered token IDs: the generate route, completions with the IDs as the prompt, or `kv_transfer_params.prompt_token_ids` on the chat-shaped routes; `false` when it forwarded the client's text)
-*   **Description:** Decode responses whose `usage` prompt token count (`prompt_tokens`; `input_tokens` on Responses; on Messages `input_tokens` plus `cache_read_input_tokens` and `cache_creation_input_tokens`, since vLLM reports the cached part separately there) differed from the number of token IDs the render step produced. With `ids_forwarded=true` the worker ignored the IDs; with `false` the render service and the worker rendered the prompt differently. Either way the worker computed a prompt other than the rendered one, so a prefilled KV cache did not match it. Recorded by the decode step, and by conditional-decode on a served probe, when the step's `prompt_token_parity` parameter is `warn` (default) or `error`; `error` also records `step_errors_total{error_code="prompt_token_mismatch"}` under the step's own `step` label. The check needs a `render` step ahead of it: without rendered token IDs there is nothing to compare and the parameter does nothing. For a rate, divide by `upstream_request_total{upstream="decode"}` plus `conditional_decode_probes_total{result="served"}`: a served probe is counted under `upstream="conditional-decode"`, together with the deferred probes, so `upstream="decode"` alone undercounts the checked responses.
+*   **Labels:** `model_name`, `api_type` (`chat_completions`, `completions`, `responses`, `messages`, `vllm_generate`, `sglang_generate`: the values of `APIType.String()` for the routes the coordinator serves), `ids_forwarded` (`true` when the leg's body carried token IDs: on HTTP legs, the rendered token IDs on the generate route, completions with the IDs as the prompt, or `kv_transfer_params.prompt_token_ids` on the chat-shaped routes, and on gRPC legs, client token IDs. `false` when the leg forwarded text)
+*   **Description:** Decode responses whose reported prompt token count differed from the expected count. The decode step, and conditional-decode on a served probe, record this counter when `prompt_token_parity` is `warn` (default) or `error`. In `error` mode, the step also records `step_errors_total{error_code="prompt_token_mismatch"}` under its own `step` label. For a rate, divide by `upstream_request_total{upstream="decode"}` plus `conditional_decode_probes_total{result="served"}`: a served probe counts under `upstream="conditional-decode"`, together with deferred probes, so `upstream="decode"` alone undercounts the checked responses.
+*   **HTTP worker legs:** The check compares the worker's `usage` prompt token count (`prompt_tokens`, `input_tokens` on Responses, or on Messages `input_tokens` plus `cache_read_input_tokens` and `cache_creation_input_tokens`, since vLLM reports the cached part separately there) with the number of token IDs the `render` step produced. With `ids_forwarded=true`, the worker ignored the IDs. With `false`, the render service and the worker rendered the prompt differently. Either way, the worker computed a prompt other than the rendered one, so a prefilled KV cache did not match it. On HTTP legs, the check needs a `render` step ahead of it: without rendered token IDs, there is nothing to compare and the parameter does nothing.
+*   **gRPC worker legs:** The check needs no `render` step. The reference is the number of token IDs in the client request. When prefill ran, a worker that matches that count is also compared with the prefill worker's count. Some requests have no fixed client token count and keep only the comparison with the prefill worker: a text prompt or a request with media on both engines, a request that sets `truncate_prompt_tokens` on `vllm.Inference`, and a batch on `sglang.api.v1`. The decode step runs the check on both engines. On `vllm.Inference`, a served conditional-decode probe runs it too.
 
 ### Force-stream
 
@@ -165,6 +175,7 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 *   **Description:** Counts force-stream candidates, the non-streaming requests on a route the step can reassemble, by outcome. The metric's Help string defines each `result` value. `forced` is a reassembled reply. The `fallback_*` values and `error_ceiling` take the non-forced pass-through. `error_upstream` (an upstream 4xx/5xx, or an error frame streamed after the 200) and `error_transport` fail the request and are also counted by `step_errors_total`.
 *   When the forced attempt already consumed a one-shot KV block handoff (`kv-nixl`, `kv-offloading`), the fallback pass-through drops the handoff and the decode worker recomputes the prompt. The request is slower but still served, and is counted under its fallback outcome.
 *   A decline or fallback outcome is recorded once the worker answers the pass-through, so a request whose client leaves before then records none.
+*   With a vLLM gRPC worker (native vLLM gRPC, or `/inference/v1/generate` with `worker_protocol: grpc`), `error_ceiling` fails the request instead of taking the pass-through, and a forced call that fails for another reason records no outcome here; `step_errors_total` counts it.
 *   conditional-decode records an outcome only for a probe the worker serves or fails. A deferred probe (HTTP 412) records none, including one deferred after a decline or fallback, so a request that continues to decode is counted once, by decode.
 
 #### `force_stream_buffered_bytes` (Gauge)
@@ -179,21 +190,13 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 | `llm_d_coordinator_execution_path_total` | `llm_d_epp_disagg_decision_total` | Coordinator observes the phases that actually ran on the client request; EPP records the routing decision that was made and adds plugin labels. The coordinator's `path` and the EPP's `decision_type` take the same values. |
 | `llm_d_coordinator_step_*`, `llm_d_coordinator_upstream_request_*`, `llm_d_coordinator_conditional_decode_probes_total`, `llm_d_coordinator_force_stream_*` | None | Unique to coordinator. |
 
-**EPP-only metrics:** Scheduling, flow control, and pool aggregates have no coordinator counterpart. EPP's token counts and TTFT do, but they are per request: the same prompt reaches EPP on more than one request, and decode-request TTFT starts after render, encode, and prefill have finished, so neither describes a client request. Only the coordinator sees a client request as one request. See [Deliberate omissions](#deliberate-omissions) for what it could report and why it does not today.
+**EPP-only metrics:** Scheduling, flow control, and pool aggregates have no coordinator counterpart. EPP's token counts and TTFT do, but they are per request: the same prompt reaches EPP on more than one request, and decode-request TTFT starts after render, encode, and prefill have finished, so neither describes a client request. Only the coordinator sees a client request as one request: its `request_ttft_seconds` and `request_input_tokens` describe that request. See [Deliberate omissions](#deliberate-omissions) for what else it could report and why it does not today.
 
 ## Deliberate omissions
 
 ### Output and cached token counts
 
 The coordinator emits no output or cached token-count metrics. Those values live in the vLLM `usage` block, and reading them means parsing the streamed SSE response. The decode step parses the usage frame only on a disaggregated request, and only to rewrite the cached-token count, in the schema the route documents, to the prefill worker's; every other frame is proxied straight to the client and no count is extracted. A force-streamed request is parsed whole to reassemble it, but its usage block is passed to the client without recording a count. Input tokens are recorded (see [`request_input_tokens`](#request-family)): the renderer returns the token IDs, so the count is in hand after render, with no response parsing and no dependency on EPP.
-
-### Time to first token
-
-The coordinator emits no TTFT metric. Identifying the first token requires parsing the streamed
-response, which the decode step does not do: it proxies bytes straight to the client. EPP measures
-TTFT, but only per request, since each phase reaches it as a separate request, so its decode-step
-`request_ttft_seconds` starts after render, encode, and prefill have already finished. Neither
-component reports the client's full wait for output.
 
 ### Per-request image visibility
 

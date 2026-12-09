@@ -25,6 +25,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -68,18 +70,24 @@ func DefaultConfig() Config {
 	}
 }
 
-func (c Config) validate() error {
+// evictionDurations returns the eviction TTL and sweep interval. A zero TTL
+// turns eviction off.
+func (c Config) evictionDurations() (ttl, sweep time.Duration, err error) {
 	if c.EvictionTTLSeconds < 0 {
-		return fmt.Errorf("evictionTtlSeconds must be >= 0, got %v", c.EvictionTTLSeconds)
+		return 0, 0, fmt.Errorf("evictionTtlSeconds must be >= 0, got %v", c.EvictionTTLSeconds)
 	}
 	if c.EvictionTTLSeconds > 0 {
-		if err := duration.ValidateSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
-			return err
+		if ttl, err = duration.FromSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
+			return 0, 0, err
 		}
 	}
-	if err := duration.ValidateSeconds("evictionSweepSeconds", c.EvictionSweepSeconds); err != nil {
-		return err
+	if sweep, err = duration.FromSeconds("evictionSweepSeconds", c.EvictionSweepSeconds); err != nil {
+		return 0, 0, err
 	}
+	return ttl, sweep, nil
+}
+
+func (c Config) validate() error {
 	if c.LASWeightService < 0 {
 		return fmt.Errorf("lasWeightService must be >= 0, got %v", c.LASWeightService)
 	}
@@ -114,35 +122,45 @@ func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plu
 			return nil, fmt.Errorf("invalid config for %s plugin %q: %w", ProgramAwarePluginType, name, err)
 		}
 	}
-	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
-	}
-	strategy, err := newStrategy(cfg)
+	ttl, sweep, err := cfg.evictionDurations()
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
 	}
-	p := &ProgramAwarePlugin{name: name, strategy: strategy}
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
+	}
+	if name == "" {
+		name = ProgramAwarePluginType
+	}
+	labels := prometheus.Labels{"policy": name}
+	strategy, err := newStrategy(cfg, labels)
+	if err != nil {
+		return nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
+	}
+	fairnessIndex, avgWaitTimeMs := newCollectors(labels)
+	fairnessIndex.Set(1)
+	p := &ProgramAwarePlugin{name: name, strategy: strategy, fairnessIndex: fairnessIndex, avgWaitTimeMs: avgWaitTimeMs}
 	if handle != nil {
 		if reg := handle.Metrics(); reg != nil {
-			for _, c := range GetCollectors() {
-				reg.MustRegister(c)
-			}
-			for _, c := range strategy.Collectors() {
-				reg.MustRegister(c)
+			collectors := append([]prometheus.Collector{fairnessIndex, avgWaitTimeMs}, strategy.Collectors()...)
+			for _, c := range collectors {
+				if err := reg.Register(c); err != nil {
+					return nil, fmt.Errorf("%s plugin %q: registering metrics: %w", ProgramAwarePluginType, name, err)
+				}
 			}
 		}
-		if cfg.EvictionTTLSeconds > 0 {
-			interval := time.Duration(cfg.EvictionSweepSeconds * float64(time.Second))
-			ttl := time.Duration(cfg.EvictionTTLSeconds * float64(time.Second))
-			go p.runEviction(handle.Context(), interval, ttl)
+		if ttl > 0 {
+			go p.runEviction(handle.Context(), sweep, ttl)
 		}
 	}
 	return p, nil
 }
 
 type ProgramAwarePlugin struct {
-	name     string
-	strategy Strategy
+	name          string
+	strategy      Strategy
+	fairnessIndex prometheus.Gauge
+	avgWaitTimeMs *prometheus.GaugeVec
 
 	programMetrics sync.Map // key: program ID (string), value: *ProgramMetrics
 }
@@ -205,7 +223,7 @@ func (p *ProgramAwarePlugin) DumpState() (json.RawMessage, error) {
 // instances constructed in tests.
 func (p *ProgramAwarePlugin) getStrategy() Strategy {
 	if p.strategy == nil {
-		s, _ := newStrategy(DefaultConfig())
+		s, _ := newStrategy(DefaultConfig(), nil)
 		return s
 	}
 	return p.strategy
@@ -272,7 +290,9 @@ func (p *ProgramAwarePlugin) Pick(_ context.Context, band flowcontrol.PriorityBa
 		}
 	}
 
-	fairnessIndex.Set(p.computeFairnessIndex())
+	if p.fairnessIndex != nil {
+		p.fairnessIndex.Set(p.computeFairnessIndex())
+	}
 	return best, nil
 }
 
@@ -285,7 +305,7 @@ func (p *ProgramAwarePlugin) PreRequest(_ context.Context, request *fwksched.Inf
 
 	enqueueTime, _ := fwksched.ReadRequestAttribute[time.Time](request, enqueueTimeAttributeKey)
 	metrics.RecordDispatched(enqueueTime)
-	setProgramGauge(avgWaitTimeMs, id, metrics.AverageWaitTime())
+	setProgramGauge(p.avgWaitTimeMs, id, metrics.AverageWaitTime())
 
 	p.getStrategy().OnPreRequest(metrics, request)
 	return nil
@@ -342,7 +362,9 @@ func (p *ProgramAwarePlugin) evictKey(key any) {
 	p.programMetrics.Delete(key)
 	if id, ok := key.(string); ok {
 		p.getStrategy().EvictProgram(id)
-		DeleteSharedSeries(id)
+		if p.avgWaitTimeMs != nil {
+			p.avgWaitTimeMs.DeleteLabelValues(id)
+		}
 	}
 }
 

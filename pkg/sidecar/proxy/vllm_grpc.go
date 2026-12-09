@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -53,22 +54,65 @@ func setUnaryGeneratePath(req *http.Request) {
 // readVLLMGRPCRequest reads a single-frame vllm.Inference GenerateRequest from
 // r.Body and scans its protobuf wire structure without decoding untouched fields.
 func (s *Server) readVLLMGRPCRequest(r *http.Request, w http.ResponseWriter) (*vllmwire.Request, bool) {
+	_, scanned, ok := s.readVLLMGRPCFrame(r, w)
+	return scanned, ok
+}
+
+// readVLLMGRPCFrame is readVLLMGRPCRequest that also returns the frame as read.
+func (s *Server) readVLLMGRPCFrame(r *http.Request, w http.ResponseWriter) ([]byte, *vllmwire.Request, bool) {
 	logger := log.FromContext(r.Context())
 
 	frame, code, err := grpcframe.ReadUnaryRequest(r, grpcframe.MaxPayloadLen)
 	if err != nil {
 		logger.V(logging.DEBUG).Info("invalid gRPC request frame", "error", err)
 		grpcframe.WriteError(w, code, grpcframe.ReadErrorMessage(err))
-		return nil, false
+		return nil, nil, false
 	}
 
 	scanned, err := vllmwire.ScanGenerateRequest(frame[grpcframe.HeaderLen:])
 	if err != nil {
 		logger.V(logging.DEBUG).Info("invalid vllm.Inference request payload", "error", err)
 		grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
-		return nil, false
+		return nil, nil, false
 	}
-	return &scanned, true
+	return frame, &scanned, true
+}
+
+// decoderOnlyVLLMGRPCRequest is decoderOnlyRequest for a vLLM gRPC request.
+// A caller's do_remote_prefill makes vLLM's NIXL scheduler assert and takes
+// the engine down, so the frame is rebuilt without the caller's P/D flags in
+// kv.kv_transfer_params. Other keys are kept. A frame without the flags is
+// forwarded as read.
+func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	frame, scanned, ok := s.readVLLMGRPCFrame(r, w)
+	if !ok {
+		return r, false
+	}
+	params, _, err := scanned.ClientKVTransferParams()
+	if err != nil {
+		log.FromContext(r.Context()).V(logging.DEBUG).Info("invalid kv_transfer_params Struct in gRPC request", "error", err)
+		grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
+		return r, false
+	}
+	if !deletePDFlags(params) {
+		return cloneRequestWithBody(r.Context(), r, frame), true
+	}
+	// A value the rebuild cannot encode, such as NaN, is caller input.
+	if _, err := protoscan.SizeStruct(params); err != nil {
+		log.FromContext(r.Context()).V(logging.DEBUG).Info("invalid kv_transfer_params value in gRPC request", "error", err)
+		grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
+		return r, false
+	}
+	segs, ok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+		Media:            vllmwire.MediaAll,
+		KVTransferParams: params,
+	})
+	if !ok {
+		return r, false
+	}
+	cloned := r.Clone(r.Context())
+	grpcframe.SetSegmentedBody(cloned, segs)
+	return cloned, true
 }
 
 func (s *Server) requestVLLMGRPC(r *http.Request, w http.ResponseWriter, p2p p2pRouting) (*vllmwire.Request, bool) {
@@ -460,7 +504,7 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 	pw *bufferedResponseWriter,
 	prefillErr error,
 	prefillSpan trace.Span,
-) (any, int, bool, bool) {
+) (any, *int, *int, bool) {
 	logger := log.FromContext(r.Context())
 	outcome, extractErr := extractVLLMPrefillFinishInfo(pw, prefillErr)
 	if extractErr != nil {
@@ -472,7 +516,7 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 		prefillSpan.SetStatus(otelcodes.Error, "prefill request failed")
 		prefillSpan.End()
 		l.s.relayVLLMPrefillFailure(w, r, pw, outcome)
-		return nil, 0, false, false
+		return nil, nil, nil, false
 	}
 	prefillSpan.End()
 
@@ -483,12 +527,14 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 	if outcome.kvTransferParams != nil {
 		pKVAny = outcome.kvTransferParams
 	}
-	cached := 0
-	rewrite := len(outcome.kvTransferParams) > 0 && outcome.numCachedTokens != nil
-	if rewrite {
-		cached = int(*outcome.numCachedTokens)
+	var cachedTokens *int
+	if outcome.numCachedTokens != nil && len(outcome.kvTransferParams) > 0 {
+		c := int(*outcome.numCachedTokens)
+		cachedTokens = &c
 	}
-	return pKVAny, cached, rewrite, true
+	// The gRPC FinishInfo reports no cache-write count, so none applies: the
+	// decode worker's own usage reaches the client unchanged.
+	return pKVAny, cachedTokens, nil, true
 }
 
 func (l *vllmNIXLSerialLeg) streamingEnabled(r *http.Request) bool {
@@ -502,7 +548,7 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	uuidStr string,
 	pKVTransferParams any,
 ) (
-	func(http.ResponseWriter, int, bool, bool) (http.ResponseWriter, func() error),
+	func(http.ResponseWriter, *int, *int, bool) (http.ResponseWriter, func() error),
 	func(trace.Span),
 	func(http.ResponseWriter, *http.Request),
 	int,
@@ -519,11 +565,11 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 		return nil, nil, nil, 0, false
 	}
 	contentLen := grpcframe.SetSegmentedBody(dreq, segs)
-	wrapWriter := func(dst http.ResponseWriter, cachedTokens int, rewrite, _ bool) (http.ResponseWriter, func() error) {
-		if !rewrite || cachedTokens < 0 {
+	wrapWriter := func(dst http.ResponseWriter, cachedTokens, _ *int, _ bool) (http.ResponseWriter, func() error) {
+		if cachedTokens == nil || *cachedTokens < 0 {
 			return dst, func() error { return nil }
 		}
-		rw := newVLLMCachedTokensResponseWriter(dst, uint32(cachedTokens)) //#nosec G115 -- guarded by cachedTokens >= 0 and sourced from uint32
+		rw := newVLLMCachedTokensResponseWriter(dst, uint32(*cachedTokens)) //#nosec G115 -- guarded by cachedTokens >= 0 and sourced from uint32
 		return rw, func() error {
 			rw.finish(dreq)
 			return nil
@@ -605,7 +651,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 
 	if s.config.MoRIIOParallelDispatch && s.config.MoRIIOWriteMode {
 		transferID := "tx" + uuidStr
-		dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r.Context(), uuidStr, transferID, prefillPodHostPort, source)
+		dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferID, prefillPodHostPort, source)
 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   true,
@@ -675,7 +721,9 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, func(prefillReq, _ *http.Request) {
+	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
+	defer evictIfFailed()
+	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, false, func(prefillReq, _ *http.Request) {
 		setUnaryGeneratePath(prefillReq)
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 	}, nil)
@@ -699,6 +747,7 @@ func (l *vllmSequentialPDLeg) runPrefill(
 	_ trace.Span,
 ) error {
 	preq := r.Clone(prefillCtx)
+	setPrefillDPRank(preq)
 	setUnaryGeneratePath(preq)
 	grpcframe.SetSegmentedBody(preq, l.psegs)
 	return servePrefill(prefillHandler, pw, preq)
@@ -958,6 +1007,8 @@ func (s *Server) fanoutVLLMEncoder(
 			return fmt.Errorf("build raw media encoder frame: %w", err)
 		}
 		subReq := baseReq.Clone(ctx)
+		// The rank header of the client request names a rank of the decode worker.
+		subReq.Header.Del(routing.DataParallelRankHeader)
 		setUnaryGeneratePath(subReq)
 		grpcframe.SetSegmentedBody(subReq, segs)
 		subReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -1008,6 +1059,7 @@ func (s *Server) fanoutVLLMEncoder(
 			}
 
 			subReq := cloneRequestWithBody(grpCtx, baseReq, frame)
+			subReq.Header.Del(routing.DataParallelRankHeader)
 			setUnaryGeneratePath(subReq)
 			subReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 			subReq.Header.Set(reqcommon.RequestIDHeaderKey, subReqID)

@@ -290,7 +290,7 @@ func (f *failingIndex) Lookup(
 	return nil, f.err
 }
 
-func (f *failingIndex) Add(context.Context, []kvblock.BlockHash, []kvblock.BlockHash, []kvblock.PodEntry) error {
+func (f *failingIndex) Add(context.Context, []kvblock.BlockHash, []kvblock.BlockHash, []kvblock.PodEntry, ...kvblock.EngineGeometry) error {
 	return f.err
 }
 
@@ -300,6 +300,10 @@ func (f *failingIndex) Evict(context.Context, kvblock.KeyType, []kvblock.BlockHa
 
 func (f *failingIndex) GetRequestKey(context.Context, kvblock.BlockHash) (kvblock.BlockHash, error) {
 	return kvblock.EmptyBlockHash, f.err
+}
+
+func (f *failingIndex) GetRequestKeys(context.Context, []kvblock.BlockHash) ([][]kvblock.BlockHash, error) {
+	return nil, f.err
 }
 
 func (f *failingIndex) Clear(context.Context, string) error {
