@@ -41,6 +41,9 @@ type continuationState struct {
 	picked    []fwksched.Endpoint
 	server    server
 	blockSize int
+	// registrations holds the Endpoint registered for each candidate when the
+	// request was scheduled (SchedulingContextState.Registrations).
+	registrations map[ServerID]any
 	// promptIndexed receives once PreRequest has inserted the request's prompt
 	// keys. At LRU capacity, a later prompt insert would evict continuation
 	// blocks with the prompt's zero-padded last block. The value is the prompt's
@@ -93,7 +96,7 @@ func continuationPrompt(request *fwksched.InferenceRequest) (string, bool) {
 // target is a decode endpoint that is not recorded. For an eligible request it
 // returns the channel PreRequest sends the prompt's recent-window entry on after
 // inserting the prompt keys.
-func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.InferenceRequest, picked []fwksched.Endpoint, target *server, blockSize int) chan []blockHash {
+func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.InferenceRequest, picked []fwksched.Endpoint, target *server, blockSize int, registrations map[ServerID]any) chan []blockHash {
 	if !p.config.IndexCompletions || target == nil || !p.estimateTokens.Load() {
 		return nil
 	}
@@ -102,7 +105,7 @@ func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.
 		return nil
 	}
 	promptIndexed := make(chan []blockHash, 1)
-	p.pluginState.Write(request.RequestID, continuationStateKey, &continuationState{prompt: prompt, picked: picked, server: *target, blockSize: blockSize, promptIndexed: promptIndexed})
+	p.pluginState.Write(request.RequestID, continuationStateKey, &continuationState{prompt: prompt, picked: picked, server: *target, blockSize: blockSize, registrations: registrations, promptIndexed: promptIndexed})
 	p.pluginState.BindLiveness(ctx, request.RequestID)
 	return promptIndexed
 }
@@ -154,14 +157,16 @@ func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, res
 			return
 		}
 		promptEntry := <-state.promptIndexed
-		p.indexerInst.Add(hashes[0], target)
-		if !p.syncerActive() {
-			return
-		}
-		if promptEntry == nil || target.ServerID != state.server.ServerID {
-			p.recent.record(target.String(), hashes[0])
-		} else {
-			p.recent.replace(target.String(), promptEntry, hashes[0])
-		}
+		p.writeForRegistration(target.ServerID, state.registrations[target.ServerID], func() {
+			p.indexerInst.Add(hashes[0], target)
+			if !p.syncerActive() {
+				return
+			}
+			if promptEntry == nil || target.ServerID != state.server.ServerID {
+				p.recent.record(target.String(), hashes[0])
+			} else {
+				p.recent.replace(target.String(), promptEntry, hashes[0])
+			}
+		})
 	})
 }

@@ -18,6 +18,7 @@ limitations under the License.
 package approximateprefix
 
 import (
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -102,6 +103,10 @@ type SchedulingContextState struct {
 	BestAvailableCachedTokens int
 	// BlockSize is the block size in tokens the hashes were derived at.
 	BlockSize int
+	// Registrations maps each candidate to the Endpoint registered for it when
+	// the request was scheduled. A write for the request is dropped when that
+	// registration has since been deleted or replaced.
+	Registrations map[ServerID]any
 }
 
 // Clone creates a deep copy of the SchedulingContextState.
@@ -126,6 +131,7 @@ func (s *SchedulingContextState) Clone() plugin.StateData {
 		PredictedCachedTokens:     predictedCachedTokens,
 		BestAvailableCachedTokens: s.BestAvailableCachedTokens,
 		BlockSize:                 s.BlockSize,
+		Registrations:             maps.Clone(s.Registrations),
 	}
 }
 
