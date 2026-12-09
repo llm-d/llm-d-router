@@ -49,6 +49,7 @@ type Parser interface {
 	// where 'endOfStream' is set to true only for the final chunk.
 	// For non-streaming responses, this method is invoked exactly once with the full
 	// buffered response body and 'endOfStream' set to true.
+	// For a request whose ParseResult set OpaqueResponse, see ParseResult.OpaqueResponse.
 	ParseResponse(ctx context.Context, body []byte, headers map[string]string, endofStream bool) (*ParsedResponse, error)
 
 	// Claims returns the paths and protocols claimed by this parser.
@@ -96,6 +97,18 @@ type PriorityRewriter interface {
 	RewritePriority(ctx PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error)
 }
 
+// TransferFieldsDropper is implemented by parsers of a wire format that names
+// the peer of a KV or encoder transfer in fields that are not part of a JSON
+// payload map.
+type TransferFieldsDropper interface {
+	// DropTransferFields removes the transfer fields that only a trusted caller
+	// may set. Taking and returning a MarshalablePayload guarantees the result
+	// is repackageable. Implementations must not mutate payload in place. The
+	// returned slice holds the canonical names of the dropped fields, or is
+	// empty when payload was unchanged.
+	DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error)
+}
+
 // StreamUsageRequester is implemented by parsers whose API reports token usage
 // in a streamed response only when the request asks for it.
 type StreamUsageRequester interface {
@@ -139,6 +152,11 @@ type ParseResult struct {
 	// This allows fallback or non-standard requests to be routed using the configured
 	// policies without paying the overhead of response-phase interception.
 	SkipResponseProcessing bool
+	// OpaqueResponse reports that the parser neither reads nor rewrites the response body.
+	// The EPP then forwards each response body chunk unchanged as it arrives instead of buffering the body,
+	// and calls ParseResponse once, at the end of the response, with an empty body.
+	// A response the EPP already streams, such as text/event-stream, is handled as a stream.
+	OpaqueResponse bool
 }
 
 type ParsedResponse struct {

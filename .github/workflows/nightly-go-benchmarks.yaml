@@ -23,6 +23,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
       # An artifact, because this repo's cache use is over quota and evicts entries within hours.
       # The artifacts API, because a run with an alert has failed and still holds the newest history.

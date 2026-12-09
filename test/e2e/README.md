@@ -16,7 +16,22 @@ disaggregation sidecars, and the shared renderer use the development Kustomize m
 metrics, and KV event port. Each case supplies its plugin configuration, EPP image, replica count,
 and model target ports. The suite creates all rendered objects before waiting for readiness.
 With three EPP replicas, exactly one router Pod must be Ready and two must remain standbys.
-These tests exercise rendered chart workloads; they do not exercise Helm release upgrades or rollbacks.
+The Ginkgo suite applies rendered manifests directly.
+
+## Helm config reload test
+
+The Helm test installs the standalone chart with two active EPP replicas. It
+checks routing through each replica, compares pod UIDs across upgrades, and
+checks that a profile-only upgrade does not restart either EPP container.
+
+Run the script from the repository root with Helm, kubectl, and curl available.
+Use a disposable kind cluster with a tagged EPP image built from this checkout
+and loaded into the cluster. The script creates and deletes a test namespace.
+
+```sh
+K8S_CONTEXT=kind-helm-reload EPP_IMAGE=localhost/epp:reload \
+  test/scripts/test-helm-config-reload.sh
+```
 
 ## Prerequisites
 

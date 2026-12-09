@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"go.opentelemetry.io/otel/codes"
@@ -52,6 +53,20 @@ func setPrefillDPRank(preq *http.Request) {
 		return
 	}
 	preq.Header.Set(routing.DataParallelRankHeader, rank)
+}
+
+// prefillDPRank returns the data-parallel rank setPrefillDPRank leaves on the
+// prefill request built from r, or 0 when that request carries no valid rank.
+func prefillDPRank(r *http.Request) int {
+	rank := r.Header.Get(routing.DataParallelRankHeader)
+	if v, ok := r.Context().Value(prefillDPRankKey).(string); ok {
+		rank = v
+	}
+	n, err := strconv.Atoi(rank)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 // concurrentPrefillGrace limits how long prefill may continue after a
@@ -173,7 +188,9 @@ func (s *Server) runConcurrentPD(
 			}
 		}()
 		pw := &bufferedResponseWriter{}
-		prefillErr := servePrefill(prefillHandler, pw, prefillReq)
+		// A prefill timeout also fails decode, which otherwise waits for this
+		// prefill's KV until the engine's own KV-wait timeout.
+		prefillTimedOut, prefillErr := s.servePrefillAttempt(prefillHandler, pw, prefillReq, func(*http.Request) {})
 		prefillDuration := time.Since(prefillStart)
 		prefillSpan.SetAttributes(
 			semconv.LLMDPDProxyPrefillStatusCode(pw.statusCode),
@@ -182,7 +199,13 @@ func (s *Server) runConcurrentPD(
 		// Record prefill before committing headers so the stage marker sees it.
 		observeStageDuration(r.Context(), routing.StagePrefill, prefillDuration)
 		if prefillCtx.Err() == nil {
-			if failed, relay := s.concurrentPrefillFailed(prefillReq, pw, prefillErr); failed {
+			if prefillTimedOut {
+				log.FromContext(prefillCtx).Error(context.DeadlineExceeded, "concurrent-dispatch prefill request timed out",
+					"connector", connector, "timeout", s.config.PrefillTimeout.String())
+				relay := &bufferedResponseWriter{}
+				_ = s.sendPrefillTimeout(relay, prefillReq)
+				failPrefill(relay)
+			} else if failed, relay := s.concurrentPrefillFailed(prefillReq, pw, prefillErr); failed {
 				failPrefill(relay)
 			} else if streaming {
 				if prefillErr != nil {
@@ -225,8 +248,8 @@ func (s *Server) runConcurrentPD(
 			<-prefillDone
 			return
 		}
-		// Prefill has no deadline of its own; one that never responds would
-		// hold the goroutine and connection indefinitely.
+		// Without Config.PrefillTimeout, prefill has no deadline of its own; one
+		// that never responds would hold the goroutine and connection indefinitely.
 		// Not awaited: the client's response must not wait on the prefill response.
 		graceTimer := time.AfterFunc(concurrentPrefillGrace, func() {
 			log.FromContext(prefillCtx).Error(nil, "concurrent-dispatch prefill did not complete within the grace period after decode; cancelled",

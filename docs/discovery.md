@@ -322,6 +322,9 @@ KV index from the same endpoints file. Wire the producer as an extractor of an
 ```yaml
 plugins:
   - type: endpoint-notification-source
+  - type: token-producer
+    parameters:
+      modelName: model-name
   - type: precise-prefix-cache-producer
     parameters:
       kvEventsConfig:
@@ -337,9 +340,9 @@ dataLayer:
 
 The producer dials `tcp://<address>:<socketPort + rankIndex>`. An entry whose
 socket is on another port sets `zmqPort`, which is used as the exact port.
-`replaySocketPort` and `snapshotSocketPort` use the configured port plus
-`rankIndex`, so a `zmqPort` entry runs without replay and snapshot and indexes
-live events only. `podLabelSelector` filters endpoints by their `labels`.
+`snapshotSocketPort` uses the configured port plus `rankIndex`, so a `zmqPort`
+entry runs without snapshot and indexes live events only. `podLabelSelector`
+filters endpoints by their `labels`.
 
 ```yaml
 endpoints:
@@ -353,6 +356,16 @@ endpoints:
     zmqPort: 7002
 ```
 
+`kvEventsConfig.eventRecordingPath` appends every event message the
+subscribers hand to the pool to that file as a length-delimited record.
+Control messages are not captured. The recording is what
+`Pool.ReplayFile` feeds back through a pool, so a captured session can be
+replayed against an index change; set it only for a capture session, since
+it writes every event to disk. `Pool.Shutdown` flushes the final buffered
+records, but the `precise-prefix-cache-producer` creates a pool and does not
+call `Pool.Shutdown` on `ctx.Done()`, so following the example loses the
+buffered tail on EPP exit unless the producer is wired to shut the pool down.
+
 **Constraints:**
 
 - `address` must be a literal IPv4 address (IPv6 is not supported).
@@ -362,8 +375,9 @@ endpoints:
   `rankIndex` combination.
 - `zmqPort`, when set, must be an integer in the range 1-65535.
 - The file must not exceed 1 MiB.
-- Duplicate names within the same namespace result in the last `Upsert`
-  winning (the file is processed top-to-bottom).
+- Duplicate names within the same namespace are an error. The first entry is
+  kept and the duplicate is skipped; the error fails startup and is logged on
+  reload.
 
 ### Live reload
 

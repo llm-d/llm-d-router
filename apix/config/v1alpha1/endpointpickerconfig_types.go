@@ -355,6 +355,45 @@ const (
 	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
 )
 
+// TrustedCallerAuthConfig configures HMAC-SHA256 caller authentication so the
+// EPP can preserve router-owned body fields from a trusted caller such as the
+// Coordinator while still sanitizing requests from other callers.
+type TrustedCallerAuthConfig struct {
+	// +optional
+	// SecretEnv names the environment variable holding the shared HMAC secret.
+	// Each newline-separated key must be at least 32 bytes. Mutually exclusive
+	// with SecretFile.
+	SecretEnv string `json:"secretEnv,omitempty"`
+
+	// +optional
+	// SecretFile is the path to a file holding the shared HMAC secret. Each
+	// newline-separated key must be at least 32 bytes. Mutually exclusive with
+	// SecretEnv.
+	SecretFile string `json:"secretFile,omitempty"`
+
+	// +optional
+	// MaxClockSkew bounds the allowed timestamp difference between the signing
+	// caller and the EPP. Defaults to 60s when omitted. Must be at least 1s.
+	MaxClockSkew *metav1.Duration `json:"maxClockSkew,omitempty"`
+}
+
+func (tcac *TrustedCallerAuthConfig) String() string {
+	if tcac == nil {
+		return nilString
+	}
+	var parts []string
+	if tcac.SecretEnv != "" {
+		parts = append(parts, "SecretEnv: "+tcac.SecretEnv)
+	}
+	if tcac.SecretFile != "" {
+		parts = append(parts, "SecretFile: "+tcac.SecretFile)
+	}
+	if tcac.MaxClockSkew != nil {
+		parts = append(parts, fmt.Sprintf("MaxClockSkew: %s", tcac.MaxClockSkew.Duration))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -399,9 +438,21 @@ type RequestHandlerConfig struct {
 	// +optional
 	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
 	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, input_ids,
+	// bootstrap_host, bootstrap_port, and bootstrap_room).
 	// Valid values are "strip" (default), "reject", and "trustCaller".
 	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
+
+	// +optional
+	// TrustedCallerAuth configures shared-secret HMAC verification for trusted
+	// internal callers such as the Coordinator.
+	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
+
+	// +optional
+	// GRPCAllowedMethods names gRPC methods that a client may call in addition
+	// to the methods that a parser claims and the health checks. Each entry is
+	// a full method name, for example "/vllm.Control/GetModelInfo".
+	GRPCAllowedMethods []string `json:"grpcAllowedMethods,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -430,6 +481,12 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.BodyFieldsSanitizationPolicy != "" {
 		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
+	}
+	if rhc.TrustedCallerAuth != nil {
+		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
+	}
+	if len(rhc.GRPCAllowedMethods) > 0 {
+		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }

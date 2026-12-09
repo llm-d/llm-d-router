@@ -35,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -195,8 +196,15 @@ func (p *SchedulerProfile) String() string {
 // with the picker and the reservation, in one critical section (see pickWithLiveLoad).
 // After completing all, it returns the result.
 func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
-	endpoints := p.runFilterPlugins(ctx, request, candidateEndpoints)
+	endpoints, drainedBy := p.runFilterPlugins(ctx, request, candidateEndpoints)
 	if len(endpoints) == 0 {
+		if _, ok := drainedBy.(fwkfc.SaturationDetector); ok {
+			return nil, errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Msg:     "no candidate endpoint can accept the request within its capacity limit",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			}
+		}
 		return nil, errcommon.Error{
 			Code:    errcommon.ServiceUnavailable,
 			Msg:     "no endpoints available for the given request",
@@ -261,9 +269,12 @@ func (p *SchedulerProfile) reserve(ctx context.Context, request *fwksched.Infere
 	}
 }
 
-func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+// runFilterPlugins returns the endpoints left by the filters and, when none are
+// left, the filter that removed the last of them.
+func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, fwksched.Filter) {
 	logger := log.FromContext(ctx)
 	filteredEndpoints := endpoints
+	var drainedBy fwksched.Filter
 	debug := logger.V(logutil.DEBUG)
 	debugEnabled := debug.Enabled()
 	verbose := logger.V(logutil.VERBOSE)
@@ -307,6 +318,9 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksch
 			debug.Info("Completed running filter plugin successfully", "plugin", typedName, "endpoints", filteredEndpoints)
 		}
 		if len(filteredEndpoints) == 0 {
+			if candidates > 0 {
+				drainedBy = filter
+			}
 			if verboseEnabled {
 				verbose.Info("Filter eliminated all endpoints", "plugin", typedName, "endpointsBefore", len(endpoints))
 			}
@@ -320,7 +334,7 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksch
 		verbose.Info("Completed running filter plugins", "remainingEndpoints", len(filteredEndpoints))
 	}
 
-	return filteredEndpoints
+	return filteredEndpoints, drainedBy
 }
 
 // runScorerPlugins runs the scorers that do not run at pick time and returns
