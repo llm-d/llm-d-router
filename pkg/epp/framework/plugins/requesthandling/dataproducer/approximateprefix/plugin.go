@@ -99,8 +99,10 @@ type dataProducer struct {
 	registeredEndpoints sync.Map
 	// lifecycleMu orders Extract's registration changes with
 	// CleanUpInactivePods, so the cleanup never removes an endpoint that was
-	// registered after it checked.
-	lifecycleMu sync.Mutex
+	// registered after it checked. Index writes for a scheduled request hold it
+	// for reading, so a delete cannot land between their registration check and
+	// the write.
+	lifecycleMu sync.RWMutex
 	// peerMerged tracks peer prompt keys already folded into the indexer per
 	// endpoint so a stable peer window does not re-Add (and LRU-touch) on every
 	// request. Each merge replaces the set with the active peer-only window so
@@ -358,6 +360,35 @@ func (p *dataProducer) removeInactivePods(ctx context.Context, podNames []k8styp
 	}
 }
 
+// registrations returns the Endpoint registered for each of ids. Ids without a
+// registration are absent.
+func (p *dataProducer) registrations(ids []ServerID) map[ServerID]any {
+	registered := make(map[ServerID]any, len(ids))
+	for _, id := range ids {
+		if endpoint, ok := p.registeredEndpoints.Load(id.String()); ok {
+			registered[id] = endpoint
+		}
+	}
+	return registered
+}
+
+// writeForRegistration runs write, which indexes a scheduled request for id,
+// unless seen, the Endpoint registered for id when the request was scheduled,
+// has since been deleted or replaced. An endpoint that returns under the same
+// name may have restarted with an empty KV cache, and its delete already
+// cleared what the request indexed before it. A nil seen (an endpoint that was
+// not registered) always writes.
+func (p *dataProducer) writeForRegistration(id ServerID, seen any, write func()) {
+	p.lifecycleMu.RLock()
+	defer p.lifecycleMu.RUnlock()
+	if seen != nil {
+		if current, _ := p.registeredEndpoints.Load(id.String()); current != seen {
+			return
+		}
+	}
+	write()
+}
+
 // indexer returns the shared indexer.
 func (p *dataProducer) indexer() indexerInterface {
 	return p.indexerInst
@@ -416,6 +447,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		PredictedCachedTokens:     predictedCachedTokens,
 		BestAvailableCachedTokens: bestAvailable,
 		BlockSize:                 blockSize,
+		Registrations:             p.registrations(candidates),
 	}
 
 	p.pluginState.Write(request.RequestID, plugin.StateKey(p.typedName.Name), state)
@@ -651,7 +683,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		p.pluginState.Delete(request.RequestID)
 		return nil
 	}
-	promptIndexed := p.trackContinuation(ctx, request, primaryProfileResult.TargetEndpoints, decode, state.BlockSize)
+	promptIndexed := p.trackContinuation(ctx, request, primaryProfileResult.TargetEndpoints, decode, state.BlockSize, state.Registrations)
 
 	record := &indexUpdateRecord{
 		servers:         servers,
@@ -674,15 +706,17 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			return
 		}
 		for i, s := range servers {
-			for _, hashes := range state.PerPromptHashes {
-				record.inserted[s.ServerID] = append(record.inserted[s.ServerID], p.indexerInst.Add(hashes, s))
-				if p.syncerActive() {
-					entry := p.recent.record(s.String(), hashes)
-					if i == 0 && decode != nil {
-						decodeEntry = entry
+			p.writeForRegistration(s.ServerID, state.Registrations[s.ServerID], func() {
+				for _, hashes := range state.PerPromptHashes {
+					record.inserted[s.ServerID] = append(record.inserted[s.ServerID], p.indexerInst.Add(hashes, s))
+					if p.syncerActive() {
+						entry := p.recent.record(s.String(), hashes)
+						if i == 0 && decode != nil {
+							decodeEntry = entry
+						}
 					}
 				}
-			}
+			})
 		}
 	})
 
