@@ -134,9 +134,13 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 	running := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n" +
 		`data: {"text":"x","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n"
 
+	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
+
 	for name, stream := range map[string]string{
 		"oversized sample last":  running + small + big + "data: [DONE]\n\n",
 		"oversized sample first": running + big + small + "data: [DONE]\n\n",
+		// No chunk lists a sample, so only the salvaged counts can be summed.
+		"every sample oversized": running + big0 + big + "data: [DONE]\n\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
