@@ -324,8 +324,8 @@ func (pc *PodCache) size() int {
 }
 
 // filteredEntries returns the entries whose PodIdentifier is in allowed (all
-// entries when allowed is empty) plus the unfiltered entry count. Stored
-// ordinals resolve through names.
+// entries when allowed is empty) plus the unfiltered entry count.
+// Entries are returned with their ordinals resolved through ordinalResolver.
 func (pc *PodCache) filteredEntries(ordinalResolver OrdinalResolver, allowed sets.Set[string]) (filtered []PodEntry, total int) {
 	entries := pc.load()
 	total = len(entries)
