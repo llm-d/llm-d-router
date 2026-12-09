@@ -93,10 +93,11 @@ func (c *Config) Validate() error {
 	case c.MaxThreads < 1:
 		return fmt.Errorf("maxThreads must be >= 1, got %d", c.MaxThreads)
 	}
-	if err := duration.ValidateSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
+	if _, err := duration.FromSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
 		return err
 	}
-	return duration.ValidateSeconds("evictionSweepSeconds", c.EvictionSweepSeconds)
+	_, err := duration.FromSeconds("evictionSweepSeconds", c.EvictionSweepSeconds)
+	return err
 }
 
 // SweepInterval is how often EvictIdle should run.
