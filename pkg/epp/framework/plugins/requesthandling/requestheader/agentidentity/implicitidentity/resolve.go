@@ -18,6 +18,7 @@ package implicitidentity
 
 import (
 	"context"
+	"encoding/binary"
 	"slices"
 	"sort"
 	"time"
@@ -190,7 +191,7 @@ func hashTokens(ts []uint32) uint64 {
 		b = make([]byte, n)
 	}
 	for i, t := range ts {
-		b[4*i], b[4*i+1], b[4*i+2], b[4*i+3] = byte(t), byte(t>>8), byte(t>>16), byte(t>>24)
+		binary.LittleEndian.PutUint32(b[4*i:], t)
 	}
 	return xxhash.Sum64(b)
 }
