@@ -119,7 +119,8 @@ func TestUpdateStateAndSendIfNeeded_EvictedCarriesRequestID(t *testing.T) {
 
 	reqCtx := &RequestContext{
 		requestState: requestEvicted,
-		Request:      &Request{Headers: map[string]string{"x-request-id": "req-1"}},
+		xRequestID:   "req-1",
+		Request:      &Request{},
 	}
 
 	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))
@@ -134,7 +135,8 @@ func TestUpdateStateAndSendIfNeeded_EvictedReplacesInvalidRequestID(t *testing.T
 
 	reqCtx := &RequestContext{
 		requestState: requestEvicted,
-		Request:      &Request{ID: "epp-1", Headers: map[string]string{"x-request-id": "bad id <script>"}},
+		xRequestID:   "bad id <script>",
+		Request:      &Request{ID: "epp-1"},
 	}
 
 	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))

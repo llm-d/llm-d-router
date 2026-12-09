@@ -1386,6 +1386,42 @@ func TestHandleRequestHeadersResponderAnswersModelsGetWithTETrailers(t *testing.
 	assert.Equal(t, envoyTypePb.StatusCode_OK, reqCtx.localResp.GetImmediateResponse().GetStatus().GetCode())
 }
 
+// The non-GET upgrade rejection returns before the header copy loop, so the
+// reply's id must come from the RequestHeaders branch of Process.
+func TestProcessEarlyRejectionCarriesRequestID(t *testing.T) {
+	tests := []struct {
+		name      string
+		requestID string
+		wantID    string
+	}{
+		{name: "client_id", requestID: "client-id", wantID: `client-id`},
+		{name: "omitted_header", wantID: `[0-9a-f-]{36}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			headers := map[string]string{
+				":method":    http.MethodPost,
+				":path":      "/v1/realtime",
+				"connection": "Upgrade",
+				"upgrade":    "websocket",
+			}
+			if tt.requestID != "" {
+				headers[reqcommon.RequestIDHeaderKey] = tt.requestID
+			}
+			srv := &replayProcessServer{ctx: context.Background(), reqs: []*extProcPb.ProcessingRequest{{Request: headersFrame(headers)}}}
+			server := NewStreamingServer(nil, &mockDirectorRequest{}, nil, 0)
+
+			require.NoError(t, server.Process(srv))
+
+			require.Len(t, srv.sentResponses, 1)
+			resp := srv.sentResponses[0].GetImmediateResponse()
+			require.Equal(t, envoyTypePb.StatusCode_BadRequest, resp.GetStatus().GetCode())
+			assert.Regexp(t, `WebSocket upgrade requires the GET method \(request_id: `+tt.wantID+`\)`, string(resp.GetBody()))
+		})
+	}
+}
+
 func headersFrameLines(lines ...[2]string) *extProcPb.ProcessingRequest_RequestHeaders {
 	hv := make([]*configPb.HeaderValue, 0, len(lines))
 	for _, l := range lines {

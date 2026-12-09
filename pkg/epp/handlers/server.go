@@ -234,6 +234,11 @@ type RequestContext struct {
 	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
 	FlowControlQueueDuration time.Duration
 
+	// xRequestID is the client's x-request-id, or the generated one when the
+	// client sent none. It is set when the request headers arrive, before any
+	// early reply.
+	xRequestID string
+
 	// Lifecycle bookkeeping.
 	apiSurface                 reqcommon.APISurface
 	firstTokenTimestamp        time.Time
@@ -412,16 +417,15 @@ func (r *RequestContext) apiType() reqcommon.APIType {
 	return reqcommon.DetectAPIType(fwkrequest.GetRequestPath(headers))
 }
 
-// requestID returns the ID an error response carries: the request's
-// x-request-id, which the EPP sets when the client sent none, or the EPP's own
-// request ID when the client's value fails reqcommon.ValidRequestID. It returns
-// "" before the request headers arrive.
+// requestID returns the ID an error response carries: xRequestID, or the EPP's
+// own request ID when xRequestID fails reqcommon.ValidRequestID. It returns ""
+// before the request headers arrive.
 func (r *RequestContext) requestID() string {
+	if reqcommon.ValidRequestID(r.xRequestID) {
+		return r.xRequestID
+	}
 	if r.Request == nil {
 		return ""
-	}
-	if id := r.Request.Headers[reqcommon.RequestIDHeaderKey]; reqcommon.ValidRequestID(id) {
-		return id
 	}
 	return r.Request.ID
 }
@@ -882,6 +886,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				loggerTrace.Info("RequestID header is not found in the request, generated a request id")
 				reqCtx.Request.Headers[reqcommon.RequestIDHeaderKey] = requestID
 			}
+			reqCtx.xRequestID = requestID
 			logger = logger.WithValues(reqcommon.RequestIDHeaderKey, requestID, logKeyEPPRequestID, reqCtx.Request.ID)
 			ctx = log.IntoContext(ctx, logger)
 
