@@ -682,7 +682,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 				continue
 			}
 			for _, rk := range mapping.requestKeys {
-				m.evictPodsFromRequestKey(rk, key, records, &released, traceLogger)
+				m.evictPodsFromRequestKey(rk, key, records, entries, &released, traceLogger)
 			}
 		}
 
@@ -705,7 +705,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 	case RequestKey:
 		var released []*engineMapping
 		for _, key := range keys {
-			m.evictPodsFromRequestKey(key, EmptyBlockHash, records, &released, traceLogger)
+			m.evictPodsFromRequestKey(key, EmptyBlockHash, records, entries, &released, traceLogger)
 		}
 		m.releaseMappings(released)
 		m.reportResidency()
@@ -718,7 +718,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 // evictPodsFromRequestKey removes the given pod records from a single request key's cache.
 // If the cache becomes empty, the request key is removed from the index. The
 // mappings of the removed records are appended to released.
-func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, records []EntryRef, released *[]*engineMapping, traceLogger logr.Logger) {
+func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, records []EntryRef, entries []PodEntry, released *[]*engineMapping, traceLogger logr.Logger) {
 	podCache, found := m.data.Peek(requestKey)
 	if !found || podCache == nil {
 		if traceLogger.Enabled() {
