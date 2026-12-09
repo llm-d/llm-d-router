@@ -318,7 +318,8 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		}
 	}()
 
-	if err := d.runRequestHeaderProcessors(ctx, reqCtx.SchedulingRequest); err != nil {
+	tenantFromKey, err := d.runRequestHeaderProcessors(ctx, reqCtx.SchedulingRequest)
+	if err != nil {
 		return reqCtx, err
 	}
 	// A RequestHeaderProcessor may set the priority through PriorityKey (e.g. a QoS class
@@ -346,6 +347,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// alone, and a request carrying neither identity falls back to the
 	// default flow.
 	source := tracing.AttributionSourceHeader
+	if tenantFromKey {
+		source = tracing.AttributionSourceTenantKey
+	}
 	tenantID := reqCtx.SchedulingRequest.FairnessID
 	root, _ := fwksched.ReadRequestAttribute[string](reqCtx.SchedulingRequest, agentlineage.DerivedRootKey)
 	agentID, _ := fwksched.ReadRequestAttribute[string](reqCtx.SchedulingRequest, agentidentity.AgentIdentityKey)
@@ -362,7 +366,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 			reqCtx.SchedulingRequest.FairnessID = tenantID
 		}
 	case tenantID != "":
-		// Header-only traffic keys the flow on the tenant fairness ID as sent.
+		// A tenant-only request keys the flow on the fairness ID as sent.
 	case root != "":
 		if d.requestControlPlugins.ComposeFairnessIDs() {
 			reqCtx.SchedulingRequest.FairnessID = reqcommon.DefaultTenantID + metadata.FairnessIDTenantSeparator + root
@@ -535,9 +539,13 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // fingerprint, KV-transfer, and EC-transfer fields, or rejects the request
 // with 400 when bodyFieldsSanitizationPolicy is reject. On all other non-render JSON
 // PayloadMap routes (token routes, audio, embeddings, images, conversations,
-// count_tokens) it keeps any client token IDs and drops kv_transfer_params and
-// ec_transfer_params. It does not inspect native gRPC requests
-// (vllm.Inference, sglang.api.v1).
+// count_tokens) it keeps any client token IDs and drops kv_transfer_params,
+// ec_transfer_params, and the SGLang bootstrap fields. On native gRPC generate
+// routes it drops the transfer and rank fields that the parser names:
+// kv.kv_transfer_params, kv.ec_transfer_params, kv.kv_transfer_params_json, and
+// kv.ec_transfer_params_json on vllm.Inference, and bootstrap_host,
+// bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
+// sglang.api.v1.
 func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
 	headers := reqCtx.Request.Headers
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
@@ -546,8 +554,7 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.Re
 	}
 	route, ok := externalTextRouteName(body)
 	if !ok {
-		d.dropTransferParams(ctx, reqCtx, body)
-		return nil
+		return d.dropTransferParams(ctx, reqCtx, body)
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
@@ -666,10 +673,14 @@ func hasTransferParam(fields []string) bool {
 // by reason ensures an unauthenticated direct client cannot suppress a later
 // warning for a key mismatch or clock skew.
 func (d *Director) warnIfCoordinatorTransferSanitized(ctx context.Context, headers map[string]string, found []string, authErr error) {
-	if len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
+	if !hasTransferParam(found) {
 		return
 	}
-	if !hasTransferParam(found) {
+	d.emitCoordinatorTransferSanitizedWarning(ctx, headers, found, authErr)
+}
+
+func (d *Director) emitCoordinatorTransferSanitizedWarning(ctx context.Context, headers map[string]string, found []string, authErr error) {
+	if len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
 		return
 	}
 	bit := coordinatorStripWarnBit(authErr)
@@ -775,26 +786,28 @@ func hasUnsanitizedBodyHeader(headers map[string]string) bool {
 // dropTransferParams removes each client-supplied copy of kv_transfer_params
 // and ec_transfer_params on non-render JSON PayloadMap routes: the top-level
 // fields and the copies in vllm_xargs and sampling_params, from which a vLLM
-// worker also reads them. On dedicated token routes, client token IDs stay
-// because sending them is the purpose of the route. The transfer fields tell a
-// model server which pod to pull KV blocks or encoder outputs from, so only the
+// worker also reads them. It also removes the top-level SGLang bootstrap
+// fields. On dedicated token routes, client token IDs stay because sending
+// them is the purpose of the route. The transfer fields tell a model server
+// which pod to pull KV blocks or encoder outputs from, so only the
 // Coordinator, the EPP plugins, and the sidecar may write them. The fields are
-// dropped and never rejected, as in the Coordinator.
-func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) {
+// dropped and never rejected, as in the Coordinator. A payload that is not a
+// map goes to the parser when it implements TransferFieldsDropper.
+func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
 	if body == nil || body.RenderRequest {
-		return
+		return nil
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return
+		return d.dropWireTransferFields(ctx, reqCtx, body)
 	}
 	found := reqcommon.FindTransferParams(payload)
 	if len(found) == 0 {
-		return
+		return nil
 	}
 	trusted, authErr := d.verifyTrustedCaller(reqCtx)
 	if trusted {
-		return
+		return nil
 	}
 	d.warnIfCoordinatorTransferSanitized(ctx, reqCtx.Request.Headers, found, authErr)
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
@@ -802,6 +815,47 @@ func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.Requ
 	})
 	// Field names only: the values carry a host, a port and a request id.
 	logSanitizedClientFields(ctx, "dropped client-supplied fields", "", found, authErr)
+	return nil
+}
+
+// dropWireTransferFields removes the client's transfer fields from a native
+// gRPC generate request through the parser that owns its wire format.
+func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
+	dropper, ok := reqCtx.Parser.(fwkrh.TransferFieldsDropper)
+	if !ok {
+		return nil
+	}
+	payload, ok := body.Payload.(fwkrequest.MarshalablePayload)
+	if !ok {
+		return nil
+	}
+	rewritten, dropped, err := dropper.DropTransferFields(payload)
+	if err != nil {
+		var e errcommon.Error
+		if errors.As(err, &e) {
+			return e
+		}
+		log.FromContext(ctx).Error(err, "failed to drop client-supplied transfer fields", "parser", reqCtx.Parser.TypedName().Type)
+		return errcommon.Error{Code: errcommon.Internal, Msg: "failed to sanitize request body"}
+	}
+	if len(dropped) == 0 {
+		return nil
+	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	parserType := reqCtx.Parser.TypedName().Type
+	d.emitCoordinatorTransferSanitizedWarning(ctx, reqCtx.Request.Headers, dropped, authErr)
+	body.Payload = rewritten
+	body.Mutated = true
+	kvs := make([]any, 0, 6)
+	kvs = append(kvs, "parser", parserType, "fields", dropped)
+	if authErr != nil {
+		kvs = append(kvs, "trustedCallerAuthError", authErr.Error())
+	}
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied transfer fields", kvs...)
+	return nil
 }
 
 // escapeFairnessTenant percent-encodes the characters that would otherwise make
@@ -1332,15 +1386,18 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 	return errors.Join(errs...)
 }
 
-func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwksched.InferenceRequest) error {
+// runRequestHeaderProcessors runs the RequestHeaderProcessor plugins. It reports whether one of
+// them set the request's fairness ID by producing a TenantKey.
+func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwksched.InferenceRequest) (bool, error) {
 	if len(d.requestControlPlugins.requestHeaderPlugins) == 0 {
-		return nil
+		return false, nil
 	}
 	logger := log.FromContext(ctx)
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
 	// The fairness-ID header takes precedence over a produced TenantKey.
 	hadHeaderTenant := request.FairnessID != ""
+	tenantFromKey := false
 	for _, plugin := range d.requestControlPlugins.requestHeaderPlugins {
 		name := plugin.TypedName()
 		if debugEnabled {
@@ -1349,25 +1406,28 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 		scopedRequest, violations := datalayer.ScopeRequest(logger, fwkrh.RequestHeaderExtensionPoint, plugin, request)
 		before := time.Now()
 		if err := plugin.RequestHeader(ctx, scopedRequest); err != nil {
-			return err
+			return tenantFromKey, err
 		}
 		metrics.RecordPluginProcessingLatency(fwkrh.RequestHeaderExtensionPoint, name.Type, name.Name, time.Since(before))
 		if err := violations.Write(); err != nil {
-			return errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("RequestHeader %q failed: %w", name.String(), err).Error()}
+			return tenantFromKey, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("RequestHeader %q failed: %w", name.String(), err).Error()}
 		}
-		applyDeclaredOverrides(logger, request, hadHeaderTenant)
+		if applyDeclaredOverrides(logger, request, hadHeaderTenant) {
+			tenantFromKey = true
+		}
 		if debugEnabled {
 			loggerDebug.Info("Completed running RequestHeaderProcessor plugin successfully", "plugin", name)
 		}
 	}
-	return nil
+	return tenantFromKey, nil
 }
 
 // applyDeclaredOverrides copies the priority and tenant that RequestHeaderProcessors produced
 // through PriorityKey and TenantKey onto the request, so later processors and flow control see
 // them. The scope already rejected undeclared writes. The tenant applies only to a request that
-// arrived without a fairness-ID header. A value of the wrong type is ignored.
-func applyDeclaredOverrides(logger logr.Logger, request *fwksched.InferenceRequest, hadHeaderTenant bool) {
+// arrived without a fairness-ID header. A value of the wrong type is ignored. It reports whether
+// a non-empty tenant was copied from TenantKey.
+func applyDeclaredOverrides(logger logr.Logger, request *fwksched.InferenceRequest, hadHeaderTenant bool) bool {
 	if v, ok := request.GetAttribute(fwkrh.PriorityKey); ok {
 		if priority, ok := v.(int); ok {
 			request.Objectives.Priority = priority
@@ -1376,15 +1436,16 @@ func applyDeclaredOverrides(logger logr.Logger, request *fwksched.InferenceReque
 		}
 	}
 	if hadHeaderTenant {
-		return
+		return false
 	}
 	if v, ok := request.GetAttribute(fwkrh.TenantKey); ok {
 		if tenant, ok := v.(string); ok {
 			request.FairnessID = tenant
-		} else {
-			logger.Info("Warning: ignoring a request tenant that is not a string", "dataKey", fwkrh.TenantKey.String(), "type", fmt.Sprintf("%T", v))
+			return tenant != ""
 		}
+		logger.Info("Warning: ignoring a request tenant that is not a string", "dataKey", fwkrh.TenantKey.String(), "type", fmt.Sprintf("%T", v))
 	}
+	return false
 }
 
 // runDataProducers runs one phase's producers. missing holds the keys of

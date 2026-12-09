@@ -230,7 +230,7 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	}
 	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
 	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
-		zmqEndpoint, "", snapshot, s.config.TopicFilter, true)
+		zmqEndpoint, snapshot, s.config.TopicFilter, true)
 }
 
 // PodIdentifier returns the per-endpoint KV-block index key for pod-discovery
@@ -295,26 +295,16 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 
 // Reset resets every consumer of the endpoint. A resync reset resets the
 // consumers that requested the resync and starts delivering the rebuild to
-// them. An aborted resync resets the consumers that hold its partial rebuild
-// and returns them to pending.
+// them.
 func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var targets map[int]bool
 	if source.Resync {
 		state := s.resyncState(source.Endpoint, true)
-		if source.ResyncAborted {
-			targets, state.active = state.active, map[int]bool{}
-		} else {
-			targets, state.active, state.pending = state.pending, state.pending, map[int]bool{}
-		}
+		targets, state.active, state.pending = state.pending, state.pending, map[int]bool{}
 		for i := range targets {
-			if source.ResyncAborted {
-				state.pending[i] = true
-				delete(state.skipThrough, i)
-			} else {
-				state.skipThrough[i] = source.Sequence
-			}
+			state.skipThrough[i] = source.Sequence
 		}
 	} else {
 		s.resyncMu.Lock()

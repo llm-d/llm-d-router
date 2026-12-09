@@ -228,7 +228,11 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, fmt.Errorf("server: %w", err)
 	}
 	sanitizationPolicy := cfg.BodyFieldsSanitizationPolicy.Effective()
-	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller)
+	grpcMethods, err := reqcommon.NewGRPCMethodAllowlist(cfg.GRPCAllowedMethods)
+	if err != nil {
+		return nil, fmt.Errorf("server: grpc_allowed_methods: %w", err)
+	}
+	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller, grpcMethods)
 	if err != nil {
 		return nil, err
 	}

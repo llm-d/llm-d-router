@@ -428,6 +428,7 @@ func TestFactory_PartialConfigPreservesDefaults(t *testing.T) {
 	assert.Equal(t, DefaultConfig.TTFTSource, p.config.TTFTSource)
 	assert.Equal(t, DefaultConfig.PeakPrefillThroughput, p.config.PeakPrefillThroughput)
 	assert.Equal(t, DefaultConfig.TTFTEstimate, p.config.TTFTEstimate)
+	assert.Equal(t, DefaultConfig.MaxColdKVCacheUsage, p.config.MaxColdKVCacheUsage)
 }
 
 func TestFactory_InvalidAffinityThreshold(t *testing.T) {
@@ -519,6 +520,201 @@ func TestFactory_DefaultQueueWaitKVCacheThreshold(t *testing.T) {
 	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"queueWaitKVCacheThreshold": 0}`)), nil)
 	assert.NoError(t, err)
 	assert.Zero(t, plugin.(*Plugin).config.QueueWaitKVCacheThreshold, "an explicit 0 turns the KV queue wait off")
+}
+
+func TestFactory_InvalidMaxColdKVCacheUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "below_zero", raw: `{"maxColdKVCacheUsage": -0.1}`},
+		{name: "above_one", raw: `{"maxColdKVCacheUsage": 1.1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Factory("test", fwkplugin.StrictDecoder([]byte(tc.raw)), nil)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "maxColdKVCacheUsage must be in [0, 1]")
+		})
+	}
+}
+
+func TestFactory_DefaultMaxColdKVCacheUsage(t *testing.T) {
+	plugin, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{}`)), nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 0.85, plugin.(*Plugin).config.MaxColdKVCacheUsage)
+
+	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"maxColdKVCacheUsage": 0}`)), nil)
+	assert.NoError(t, err)
+	assert.Zero(t, plugin.(*Plugin).config.MaxColdKVCacheUsage, "an explicit 0 disables the cold-target KV guard")
+
+	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"maxColdKVCacheUsage": 1}`)), nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 1.0, plugin.(*Plugin).config.MaxColdKVCacheUsage)
+}
+
+func endpointNames(endpoints []fwksched.Endpoint) []string {
+	names := make([]string, len(endpoints))
+	for i, ep := range endpoints {
+		names[i] = ep.GetMetadata().ID.Name
+	}
+	return names
+}
+
+func makeEndpointWithKV(name string, prefixMatch int, ttft float64, tokens int64, uncached int64, kv float64) fwksched.Endpoint {
+	ep := makeEndpoint(name, prefixMatch, ttft, tokens, uncached)
+	ep.GetMetrics().KVCacheUsagePercent = kv
+	return ep
+}
+
+func makeEndpointNilMetrics(name string, prefixMatch int, tokens int64, uncached int64) fwksched.Endpoint {
+	meta := &fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: name, Namespace: "default"},
+	}
+	ep := fwksched.NewEndpoint(meta, nil, fwkdl.NewAttributes())
+	ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(prefixMatch, 100, 16))
+	ep.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Tokens: tokens})
+	ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: uncached})
+	return ep
+}
+
+func TestFilter_MaxColdKVCacheUsage(t *testing.T) {
+	fullCfg := Config{
+		AffinityThreshold:         0.80,
+		MaxTTFTPenaltyMs:          5000,
+		TTFTSource:                TTFTSourcePrefillThroughput,
+		PeakPrefillThroughput:     1000,
+		TTFTEstimate:              TTFTEstimateFull,
+		QueueWaitKVCacheThreshold: 0.95,
+		MaxColdKVCacheUsage:       0.85,
+	}
+	disabledCfg := fullCfg
+	disabledCfg.MaxColdKVCacheUsage = 0
+
+	predictorCfg := Config{
+		AffinityThreshold:   0.80,
+		MaxTTFTPenaltyMs:    100,
+		TTFTSource:          TTFTSourceLatencyPredictor,
+		MaxColdKVCacheUsage: 0.85,
+	}
+
+	tightCfg := Config{
+		AffinityThreshold:     0.80,
+		MaxTTFTPenaltyMs:      500,
+		TTFTSource:            TTFTSourcePrefillThroughput,
+		PeakPrefillThroughput: 1000,
+		TTFTEstimate:          TTFTEstimateFull,
+		MaxColdKVCacheUsage:   0.85,
+	}
+
+	outageEndpoints := func() []fwksched.Endpoint {
+		return []fwksched.Endpoint{
+			makeQueuedEndpoint("a", 90, attrconcurrency.InFlightLoad{Tokens: 100, CompletionsPerSecond: 2}, 60, 0.96),
+			makeQueuedEndpoint("b", 10, attrconcurrency.InFlightLoad{Tokens: 100, CompletionsPerSecond: 2}, 55, 0.94),
+			makeQueuedEndpoint("c", 10, attrconcurrency.InFlightLoad{Tokens: 100, CompletionsPerSecond: 2}, 40, 0.98),
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		config    Config
+		endpoints []fwksched.Endpoint
+		want      []string
+	}{
+		{
+			name:      "all_cold_congested_keeps_sticky",
+			config:    fullCfg,
+			endpoints: outageEndpoints(),
+			want:      []string{"a"},
+		},
+		{
+			name:      "disabled_when_zero_allows_override",
+			config:    disabledCfg,
+			endpoints: outageEndpoints(),
+			want:      []string{"a", "b", "c"},
+		},
+		{
+			name:   "exact_threshold_excluded",
+			config: tightCfg,
+			endpoints: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, -1, 1000, 0, 0.96),
+				makeEndpointWithKV("b", 10, -1, 50, 0, 0.85),
+			},
+			want: []string{"a"},
+		},
+		{
+			name:   "below_threshold_allows_override",
+			config: tightCfg,
+			endpoints: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, -1, 1000, 0, 0.96),
+				makeEndpointWithKV("b", 10, -1, 50, 0, 0.84),
+			},
+			want: []string{"a", "b"},
+		},
+		{
+			name:   "mixed_cold_targets_excludes_congested",
+			config: fullCfg,
+			endpoints: []fwksched.Endpoint{
+				makeQueuedEndpoint("a", 90, attrconcurrency.InFlightLoad{Tokens: 100, CompletionsPerSecond: 2}, 60, 0.98),
+				makeQueuedEndpoint("b", 10, attrconcurrency.InFlightLoad{Tokens: 0, CompletionsPerSecond: 2}, 0, 0.92),
+				makeQueuedEndpoint("c", 10, attrconcurrency.InFlightLoad{Tokens: 200, CompletionsPerSecond: 2}, 0, 0.30),
+			},
+			want: []string{"a", "c"},
+		},
+		{
+			name:   "mixed_first_cold_eligible_second_congested",
+			config: tightCfg,
+			endpoints: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, -1, 1000, 0, 0.96),
+				makeEndpointWithKV("b", 10, -1, 50, 0, 0.30),
+				makeEndpointWithKV("c", 10, -1, 50, 0, 0.90),
+			},
+			want: []string{"a", "b"},
+		},
+		{
+			name:   "congested_fast_cold_cannot_override_slow_eligible_cold",
+			config: tightCfg,
+			endpoints: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, -1, 1000, 0, 0.96),
+				makeEndpointWithKV("b", 10, -1, 0, 0, 0.90),
+				makeEndpointWithKV("c", 10, -1, 800, 0, 0.30),
+			},
+			want: []string{"a"},
+		},
+		{
+			name:   "nil_metrics_stays_eligible",
+			config: tightCfg,
+			endpoints: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, -1, 1000, 0, 0.96),
+				makeEndpointNilMetrics("b", 10, 50, 0),
+			},
+			want: []string{"a", "b"},
+		},
+		{
+			name:   "latency_predictor_source_honors_guard",
+			config: predictorCfg,
+			endpoints: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, 500, 0, -1, 0.96),
+				makeEndpointWithKV("b", 10, 50, 0, -1, 0.90),
+				makeEndpointWithKV("c", 10, 80, 0, -1, 0.40),
+			},
+			want: []string{"a", "c"},
+		},
+		{
+			name:   "no_sticky_match_keeps_all_even_when_congested",
+			config: fullCfg,
+			endpoints: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 10, -1, 100, 0, 0.95),
+				makeEndpointWithKV("b", 10, -1, 100, 0, 0.96),
+			},
+			want: []string{"a", "b"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPlugin(tc.config)
+			got := p.Filter(context.Background(), nil, tc.endpoints)
+			assert.Equal(t, tc.want, endpointNames(got))
+		})
+	}
 }
 
 // An empty ttftSource is rejected rather than silently defaulted: the default is

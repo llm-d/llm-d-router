@@ -784,7 +784,10 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 	require.NoError(t, err)
 	p := pipeline.New([]pipeline.Step{decodeStep})
 
-	srv, err := server.New(config.ServerConfig{SecureServing: true}, p, gwClient)
+	srv, err := server.New(config.ServerConfig{
+		SecureServing:      true,
+		GRPCAllowedMethods: []string{vllmpb.Control_GetServerInfo_FullMethodName},
+	}, p, gwClient)
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -835,10 +838,15 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 
-	// Auxiliary vllm.Control RPC passes through to the backend via passthrough.
-	ctrlResp, err := vllmpb.NewControlClient(conn).GetServerInfo(testCtx(t), &vllmpb.GetServerInfoRequest{})
+	// A vllm.Control RPC in server.grpc_allowed_methods passes through to the backend.
+	ctrlClient := vllmpb.NewControlClient(conn)
+	ctrlResp, err := ctrlClient.GetServerInfo(testCtx(t), &vllmpb.GetServerInfoRequest{})
 	require.NoError(t, err)
 	require.Equal(t, "vllm-grpc", ctrlResp.GetEngineVersion())
+
+	// Every other vllm.Control RPC stays at the coordinator.
+	_, err = ctrlClient.GetModelInfo(testCtx(t), &vllmpb.GetModelInfoRequest{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
 }
 
 func TestVLLMGRPC_ErrorPropagationTruncationAndCancellation(t *testing.T) {

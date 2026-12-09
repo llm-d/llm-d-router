@@ -1,38 +1,38 @@
 {
   "corpus": {
     "window_start": "2026-04-26",
-    "window_end": "2026-10-30",
-    "pull_requests": 1868,
-    "maintainer_pr_items": 6909,
-    "issues": 1125,
-    "maintainer_issue_items": 1641,
-    "mined_through_pr": 3534,
-    "mined_through_issue": 3744,
-    "mined_through_date": "2026-10-30"
+    "window_end": "2026-12-07",
+    "pull_requests": 2785,
+    "maintainer_pr_items": 9495,
+    "issues": 1357,
+    "maintainer_issue_items": 2207,
+    "mined_through_pr": 3587,
+    "mined_through_issue": 5035,
+    "mined_through_date": "2026-12-07"
   },
   "sections": {
     "external_wire_and_engine_contracts": {
       "title": "External wire and engine contracts",
       "kind": "failure-class",
-      "stale_after": "2027-04-26T00:00:00Z",
-      "description": "External API token semantics, engine streaming and render wire contracts, HTTP header invariants, router-built P/D transfer params, and ZMQ KV-event sequence recovery not visible in router Go structs."
+      "stale_after": "2027-06-07T00:00:00Z",
+      "description": "External API token semantics, engine streaming and render wire contracts, HTTP header invariants, router-built P/D transfer params, ZMQ KV-event sequence recovery, and prefix-cache hit caps and hybrid residency not visible in router Go structs."
     },
     "unencoded_runtime_hazards": {
       "title": "Unencoded runtime hazards",
       "kind": "failure-class",
-      "stale_after": "2027-04-26T00:00:00Z",
+      "stale_after": "2027-06-07T00:00:00Z",
       "description": "Non-local concurrency, Envoy ext_proc skip-path, SSE chunk-boundary accumulation, ResponseWriter wrapper, multi-worker DP endpoint-key, metric cardinality, and lock-across-network hazards not visible in local function signatures."
     },
     "governance_and_compatibility_policy": {
       "title": "Governance and compatibility policy",
       "kind": "process",
-      "stale_after": "2027-04-26T00:00:00Z",
+      "stale_after": "2027-06-07T00:00:00Z",
       "description": "Release deprecation policy, plugin graduation tiers and frozen Stable v1 fixtures, upstream engine and GIE CRD coupling rules, and shipped Helm vs local Kustomize boundaries."
     },
     "settled_architectural_boundaries": {
       "title": "Settled architectural boundaries",
       "kind": "direction",
-      "stale_after": "2027-04-26T00:00:00Z",
+      "stale_after": "2027-06-07T00:00:00Z",
       "description": "Maintainer-settled subsystem boundaries across overload shedding, pool homogeneity, session state, coordinator vs sidecar responsibilities, and ingress trust boundaries."
     }
   },
@@ -43,26 +43,26 @@
         "pkg/epp/handlers/**",
         "pkg/common/usage/**"
       ],
-      "consequence": "Ignoring Anthropic cache token fields undercounts prompt tokens, and injecting include_usage alongside continuous_usage_stats duplicates or corrupts streaming usage.",
-      "observed_prs": 63,
+      "consequence": "Ignoring Anthropic cache token fields undercounts prompt tokens, assuming OpenAI Responses fields like total_tokens or input_tokens_details breaks Anthropic usage rewriting, and injecting include_usage alongside continuous_usage_stats alters vLLM stream shape.",
+      "observed_prs": 65,
       "examples": [
         {
-          "id": "issue-848",
-          "url": "https://github.com/llm-d/llm-d-router/issues/848",
-          "author": "human:elevran",
-          "last_modified": "2026-04-20T09:27:44Z"
-        },
-        {
-          "id": "pr-932-r3178050269",
-          "url": "https://github.com/llm-d/llm-d-router/pull/932#discussion_r3178050269",
+          "id": "pr-4206-r4765206205",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4206#discussion_r4765206205",
           "author": "human:ahg-g",
-          "last_modified": "2026-05-03T11:37:43Z"
+          "last_modified": "2026-12-02T21:59:41Z"
         },
         {
           "id": "pr-2391-r3798712574",
           "url": "https://github.com/llm-d/llm-d-router/pull/2391#discussion_r3798712574",
           "author": "human:sagearc",
           "last_modified": "2026-08-17T20:51:12Z"
+        },
+        {
+          "id": "issue-848",
+          "url": "https://github.com/llm-d/llm-d-router/issues/848",
+          "author": "human:elevran",
+          "last_modified": "2026-04-20T09:27:44Z"
         }
       ]
     },
@@ -73,26 +73,26 @@
         "pkg/coordinator/server/**",
         "pkg/sidecar/proxy/**"
       ],
-      "consequence": "Full-struct JSON re-serialization drops unknown client fields, stale Content-Length headers truncate or hang streams after body rewrites, single-line Connection checks miss RFC 9110 upgrades, and a forwarded client Accept-Encoding lets upstreams return gzip the router then fails to decode.",
-      "observed_prs": 52,
+      "consequence": "Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, and forwarding Accept-Encoding breaks router decoding.",
+      "observed_prs": 59,
       "examples": [
         {
-          "id": "issue-1045",
-          "url": "https://github.com/llm-d/llm-d-router/issues/1045",
-          "author": "human:yankay",
-          "last_modified": "2026-05-11T04:56:45Z"
+          "id": "pr-4988-r4816345199",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4988#discussion_r4816345199",
+          "author": "human:nilig",
+          "last_modified": "2026-12-07T14:50:44Z"
         },
         {
-          "id": "issue-1092",
-          "url": "https://github.com/llm-d/llm-d-router/issues/1092",
+          "id": "pr-4928-rev-6220996514",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4928#pullrequestreview-6220996514",
+          "author": "human:roytman",
+          "last_modified": "2026-12-07T12:13:29Z"
+        },
+        {
+          "id": "pr-4508-r4691940170",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4508#discussion_r4691940170",
           "author": "human:ahg-g",
-          "last_modified": "2026-05-13T18:36:03Z"
-        },
-        {
-          "id": "pr-3638-rev-5665600572",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3638#pullrequestreview-5665600572",
-          "author": "human:blacksoxx",
-          "last_modified": "2026-10-27T10:29:20Z"
+          "last_modified": "2026-11-25T19:38:53Z"
         }
       ],
       "decisions": [
@@ -102,23 +102,22 @@
     "external_wire_and_engine_contracts#native-engine-render-passthrough-and-stateful-responses-rejection": {
       "applies_to": [
         "pkg/coordinator/steps/**",
-        "pkg/epp/framework/plugins/requesthandling/**",
-        "pkg/epp/framework/plugins/requestcontrol/dataproducer/**"
+        "pkg/epp/framework/plugins/requesthandling/**"
       ],
-      "consequence": "Router-side prompt translation drifts from backend tokenizer templates, and silently ignoring previous_response_id or conversation fields drops prior multi-turn context.",
-      "observed_prs": 23,
+      "consequence": "Router-side prompt or response-envelope translation drifts from backend templates, ignoring background/file_id or delegating external hydration violates the stateless router boundary, and rejecting store: true breaks stateless clients.",
+      "observed_prs": 25,
       "examples": [
         {
-          "id": "issue-850",
-          "url": "https://github.com/llm-d/llm-d-router/issues/850",
-          "author": "human:vMaroon",
-          "last_modified": "2026-04-20T11:00:58Z"
+          "id": "issue-2596-ic-6806972531",
+          "url": "https://github.com/llm-d/llm-d-router/issues/2596#issuecomment-6806972531",
+          "author": "human:Mohammad-nassar10",
+          "last_modified": "2026-11-11T21:03:04Z"
         },
         {
-          "id": "pr-860-r3279332668",
-          "url": "https://github.com/llm-d/llm-d-router/pull/860#discussion_r3279332668",
-          "author": "human:ahg-g",
-          "last_modified": "2026-05-21T07:16:29Z"
+          "id": "pr-3992-r4505293227",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3992#discussion_r4505293227",
+          "author": "human:roytman",
+          "last_modified": "2026-11-10T12:43:40Z"
         },
         {
           "id": "issue-1364-ic-4587275492",
@@ -147,54 +146,57 @@
         "pkg/kvevents/**",
         "pkg/kvcache/**"
       ],
-      "consequence": "Applying KV-event deltas across dropped packets or worker restarts leaves stale block hashes in the prefix-cache index and misroutes requests.",
-      "observed_prs": 27,
+      "consequence": "Purging on unrecovered forward PUB/SUB gaps wipes warm prefix indexes and shared consumers, lastSeq+1 overflows uint64, failing to purge before snapshot load leaves stale blocks if snapshot fails, and dropping whole batches on unknown msgpack tags breaks forward compatibility.",
+      "observed_prs": 33,
       "examples": [
         {
-          "id": "issue-1737",
-          "url": "https://github.com/llm-d/llm-d-router/issues/1737",
-          "author": "human:RishabhSaini",
-          "last_modified": "2026-06-24T15:48:04Z"
+          "id": "pr-4982-r4814143159",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4982#discussion_r4814143159",
+          "author": "human:vito-lin-dev",
+          "last_modified": "2026-12-06T11:31:00Z"
+        },
+        {
+          "id": "pr-4942-r4810516528",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4942#discussion_r4810516528",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-05T10:34:10Z"
         },
         {
           "id": "pr-1887-r3684757376",
           "url": "https://github.com/llm-d/llm-d-router/pull/1887#discussion_r3684757376",
           "author": "human:bongwoobak",
           "last_modified": "2026-07-30T17:10:47Z"
-        },
-        {
-          "id": "pr-2946-rev-5438730630",
-          "url": "https://github.com/llm-d/llm-d-router/pull/2946#pullrequestreview-5438730630",
-          "author": "human:ahg-g",
-          "last_modified": "2026-10-07T06:59:11Z"
         }
+      ],
+      "decisions": [
+        "decisions/datalayer_validation_and_typed_kv_event_consumers.md"
       ]
     },
     "unencoded_runtime_hazards#unjoined-timed-out-dataproducer-goroutines-and-buffer-lifetimes": {
       "applies_to": [
         "pkg/epp/requestcontrol/**",
-        "pkg/epp/framework/plugins/requestcontrol/dataproducer/**"
+        "pkg/epp/framework/plugins/requesthandling/dataproducer/**"
       ],
-      "consequence": "Unjoined producer goroutines that outlive timeout mutate request bodies or recycled sync.Pool buffers concurrently with downstream scheduling.",
-      "observed_prs": 44,
+      "consequence": "Mutating shared *InferenceRequestBody fields or shallow-copied TokenizedRequest slices after DataProducer timeout causes data races with unjoined producer goroutines.",
+      "observed_prs": 46,
       "examples": [
+        {
+          "id": "pr-4732-r4736740625",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4732#discussion_r4736740625",
+          "author": "human:satyamg1620",
+          "last_modified": "2026-11-30T10:11:07Z"
+        },
+        {
+          "id": "pr-3884-r4451933613",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3884#discussion_r4451933613",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-03T22:27:17Z"
+        },
         {
           "id": "pr-822-r3182740756",
           "url": "https://github.com/llm-d/llm-d-router/pull/822#discussion_r3182740756",
           "author": "human:elevran",
           "last_modified": "2026-05-04T15:46:55Z"
-        },
-        {
-          "id": "pr-890-r3149928582",
-          "url": "https://github.com/llm-d/llm-d-router/pull/890#discussion_r3149928582",
-          "author": "human:hexfusion",
-          "last_modified": "2026-04-27T20:16:05Z"
-        },
-        {
-          "id": "pr-1002-r3403097625",
-          "url": "https://github.com/llm-d/llm-d-router/pull/1002#discussion_r3403097625",
-          "author": "human:ahg-g",
-          "last_modified": "2026-06-12T11:48:40Z"
         }
       ],
       "open_question": {
@@ -226,26 +228,26 @@
         "pkg/epp/handlers/**",
         "pkg/epp/requestcontrol/**"
       ],
-      "consequence": "Skipping latency recording on header-only exit branches skews request histograms, and unfiltered fallback selection can route client traffic to prefill-only pods.",
-      "observed_prs": 37,
+      "consequence": "SkipResponseProcessing releases InFlightLoadProducer at dispatch, skipping unmodified body echoes under FULL_DUPLEX_STREAMED sends empty bodies upstream, and unmapped Go errors abort ext_proc and fail open under failure_mode_allow.",
+      "observed_prs": 41,
       "examples": [
         {
-          "id": "issue-1553",
-          "url": "https://github.com/llm-d/llm-d-router/issues/1553",
-          "author": "human:liu-cong",
-          "last_modified": "2026-06-08T23:54:33Z"
+          "id": "pr-4463-r4694293201",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4463#discussion_r4694293201",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-25T11:36:08Z"
         },
         {
-          "id": "pr-1658-r3618566988",
-          "url": "https://github.com/llm-d/llm-d-router/pull/1658#discussion_r3618566988",
-          "author": "human:liu-cong",
-          "last_modified": "2026-07-21T00:39:19Z"
+          "id": "pr-4193-r4548968813",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4193#discussion_r4548968813",
+          "author": "human:blacksoxx",
+          "last_modified": "2026-11-13T11:45:40Z"
         },
         {
-          "id": "pr-1444-r3346561765",
-          "url": "https://github.com/llm-d/llm-d-router/pull/1444#discussion_r3346561765",
-          "author": "human:shmuelk",
-          "last_modified": "2026-06-03T07:05:32Z"
+          "id": "pr-3964-r4519395325",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3964#discussion_r4519395325",
+          "author": "human:zetxqx",
+          "last_modified": "2026-11-10T15:28:51Z"
         }
       ]
     },
@@ -256,27 +258,30 @@
         "pkg/coordinator/server/**",
         "pkg/sidecar/proxy/**"
       ],
-      "consequence": "SSE events split across ext_proc chunks or several usage events in one chunk record zero or stale token usage, unbounded carry buffers grow on malformed streams, and missing Unwrap breaks SSE flushing.",
-      "observed_prs": 17,
+      "consequence": "Keying stream parser state by context.Context leaks request bodies on aborted streams, uncapped single-chunk lines allow unbounded memory growth, and overwriting usage across coalesced gRPC/SSE frames drops token counts.",
+      "observed_prs": 20,
       "examples": [
         {
-          "id": "pr-3650-r4402061735",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3650#discussion_r4402061735",
-          "author": "human:elevran",
-          "last_modified": "2026-10-28T17:52:55Z"
+          "id": "pr-4189-r4575189054",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4189#discussion_r4575189054",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-14T18:55:13Z"
         },
         {
-          "id": "pr-3650-r4402061747",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3650#discussion_r4402061747",
-          "author": "human:elevran",
-          "last_modified": "2026-10-28T17:52:57Z"
+          "id": "pr-4030-r4503817243",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4030#discussion_r4503817243",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-07T21:30:47Z"
         },
         {
-          "id": "pr-822-r3182740743",
-          "url": "https://github.com/llm-d/llm-d-router/pull/822#discussion_r3182740743",
+          "id": "pr-3650-rev-5684616751",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3650#pullrequestreview-5684616751",
           "author": "human:elevran",
-          "last_modified": "2026-05-04T15:46:55Z"
+          "last_modified": "2026-10-28T14:59:34Z"
         }
+      ],
+      "decisions": [
+        "decisions/parser_owned_wire_schemas_and_salvage_boundary.md"
       ]
     },
     "unencoded_runtime_hazards#multi-worker-dp-endpoint-keys-by-host-port-and-rank": {
@@ -287,20 +292,20 @@
         "pkg/kvevents/**",
         "pkg/sidecar/proxy/**"
       ],
-      "consequence": "Keying endpoint state by pod IP alone collides across multi-worker data-parallel ranks sharing one pod network namespace.",
-      "observed_prs": 13,
+      "consequence": "Keying per-endpoint maps or KV-event watches by Address:Port collides across DP ranks sharing a pod IP, and Envoy applies a single x-data-parallel-rank header to every fallback destination.",
+      "observed_prs": 15,
       "examples": [
         {
-          "id": "issue-841",
-          "url": "https://github.com/llm-d/llm-d-router/issues/841",
-          "author": "human:zetxqx",
-          "last_modified": "2026-04-18T01:21:08Z"
+          "id": "pr-3820-r4691044085",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3820#discussion_r4691044085",
+          "author": "human:vMaroon",
+          "last_modified": "2026-11-25T06:06:48Z"
         },
         {
-          "id": "pr-1112-r3242332547",
-          "url": "https://github.com/llm-d/llm-d-router/pull/1112#discussion_r3242332547",
-          "author": "human:bongwoobak",
-          "last_modified": "2026-05-14T15:15:07Z"
+          "id": "pr-3761-r4427523726",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3761#discussion_r4427523726",
+          "author": "human:vMaroon",
+          "last_modified": "2026-10-31T13:23:44Z"
         },
         {
           "id": "pr-2831-r4033597903",
@@ -308,6 +313,9 @@
           "author": "human:nilig",
           "last_modified": "2026-09-17T05:49:10Z"
         }
+      ],
+      "decisions": [
+        "decisions/sglang_dp_rank_explicit_endpoints.md"
       ]
     },
     "governance_and_compatibility_policy#n2-deprecation-for-shipped-surfaces-and-zero-shims-for-unshipped-surfaces": {
@@ -317,31 +325,45 @@
         "pkg/coordinator/config/**",
         "config/charts/**"
       ],
-      "consequence": "Removing shipped flags or config fields without a two-release shim breaks upgrades, while keeping shims for unshipped surfaces leaves dead compatibility code.",
-      "observed_prs": 68,
+      "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.",
+      "observed_prs": 73,
       "examples": [
         {
-          "id": "pr-820-ic-4395649694",
-          "url": "https://github.com/llm-d/llm-d-router/pull/820#issuecomment-4395649694",
-          "author": "human:elevran",
-          "last_modified": "2026-05-07T08:56:21Z"
+          "id": "pr-4676-r4810159731",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4676#discussion_r4810159731",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-05T08:59:54Z"
         },
         {
-          "id": "pr-842-r3180806498",
-          "url": "https://github.com/llm-d/llm-d-router/pull/842#discussion_r3180806498",
-          "author": "human:ahg-g",
-          "last_modified": "2026-05-04T10:14:01Z"
+          "id": "pr-4583-r4744035343",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4583#discussion_r4744035343",
+          "author": "human:vMaroon",
+          "last_modified": "2026-11-30T19:03:18Z"
         },
         {
-          "id": "pr-894-r3151838341",
-          "url": "https://github.com/llm-d/llm-d-router/pull/894#discussion_r3151838341",
+          "id": "pr-3535-r4427213643",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3535#discussion_r4427213643",
           "author": "human:ahg-g",
-          "last_modified": "2026-04-28T05:49:19Z"
+          "last_modified": "2026-10-30T18:34:03Z"
         }
       ],
       "decisions": [
         "decisions/two_release_deprecation_shims_for_pre_v1_config.md",
         "decisions/delete_stranded_deprecation_helpers_immediately.md"
+      ],
+      "accept_examples": [
+        {
+          "id": "pr-4106-r4516280144",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4516280144",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-09T18:15:50Z"
+        },
+        {
+          "id": "pr-4106-r4614940274",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4614940274",
+          "author": "human:vMaroon",
+          "last_modified": "2026-11-18T13:45:13Z"
+        }
       ]
     },
     "governance_and_compatibility_policy#plugin-alpha-beta-and-stable-graduation-and-frozen-v1-fixtures": {
@@ -349,30 +371,44 @@
         "pkg/epp/framework/plugins/**",
         "test/testdata/plugins/stable/**"
       ],
-      "consequence": "Graduating plugins without tier gates or editing frozen Stable v1 fixtures silently breaks production EndpointPickerConfig manifests.",
-      "observed_prs": 12,
+      "consequence": "Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.",
+      "observed_prs": 18,
       "examples": [
+        {
+          "id": "pr-4298-r4785852877",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4298#discussion_r4785852877",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-03T14:04:40Z"
+        },
+        {
+          "id": "issue-2059-ic-7336991308",
+          "url": "https://github.com/llm-d/llm-d-router/issues/2059#issuecomment-7336991308",
+          "author": "human:MicheleCampi",
+          "last_modified": "2026-12-02T06:25:06Z"
+        },
         {
           "id": "pr-905-ic-4351689606",
           "url": "https://github.com/llm-d/llm-d-router/pull/905#issuecomment-4351689606",
           "author": "human:elevran",
           "last_modified": "2026-04-30T10:29:29Z"
-        },
-        {
-          "id": "pr-2365-r4241052101",
-          "url": "https://github.com/llm-d/llm-d-router/pull/2365#discussion_r4241052101",
-          "author": "human:roytman",
-          "last_modified": "2026-10-11T09:26:35Z"
-        },
-        {
-          "id": "pr-3511-r4379506333",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3511#discussion_r4379506333",
-          "author": "human:sagearc",
-          "last_modified": "2026-10-26T16:04:27Z"
         }
       ],
       "decisions": [
         "decisions/plugin_graduation_tiers.md"
+      ],
+      "accept_examples": [
+        {
+          "id": "pr-3904-r4486242071",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071",
+          "author": "human:liu-cong",
+          "last_modified": "2026-11-05T21:23:54Z"
+        },
+        {
+          "id": "pr-4008-r4500491355",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-07T06:32:27Z"
+        }
       ]
     },
     "governance_and_compatibility_policy#unmerged-upstream-engine-contracts-and-versioned-gie-crds": {
@@ -384,20 +420,20 @@
         "pkg/coordinator/**",
         "pkg/sidecar/**"
       ],
-      "consequence": "Merging router support against unmerged engine flags or vendored upstream CRDs strands incompatible wire shapes when upstream lands differently.",
-      "observed_prs": 20,
+      "consequence": "Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge.",
+      "observed_prs": 26,
       "examples": [
         {
-          "id": "pr-3359-r4361817276",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3359#discussion_r4361817276",
-          "author": "human:liu-cong",
-          "last_modified": "2026-10-23T16:26:24Z"
+          "id": "issue-4828-ic-7488601113",
+          "url": "https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-07T16:25:17Z"
         },
         {
-          "id": "issue-968-ic-4602495714",
-          "url": "https://github.com/llm-d/llm-d-router/issues/968#issuecomment-4602495714",
-          "author": "human:elevran",
-          "last_modified": "2026-06-02T12:44:42Z"
+          "id": "pr-4566-rev-6070012567",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567",
+          "author": "human:vMaroon",
+          "last_modified": "2026-11-26T07:25:18Z"
         },
         {
           "id": "pr-1035-r3244818645",
@@ -422,7 +458,11 @@
             "last_modified": "2026-06-09T15:23:11Z"
           }
         ]
-      }
+      },
+      "decisions": [
+        "decisions/remote_buf_proto_generation_without_vendoring.md",
+        "decisions/vllm_coord_text_tok_loopback_over_stage_rpc.md"
+      ]
     },
     "governance_and_compatibility_policy#helm-charts-in-configcharts-and-local-kustomize-in-teste2eartifacts": {
       "applies_to": [
@@ -431,25 +471,25 @@
         "test/e2e/artifacts/**"
       ],
       "consequence": "Shipping production flags only in test/e2e/artifacts/ Kustomize overlays leaves Helm chart installations missing supported configuration.",
-      "observed_prs": 30,
+      "observed_prs": 31,
       "examples": [
         {
-          "id": "issue-634",
-          "url": "https://github.com/llm-d/llm-d-router/issues/634",
-          "author": "human:elevran",
-          "last_modified": "2026-02-19T17:30:46Z"
-        },
-        {
-          "id": "pr-930-ic-4366069128",
-          "url": "https://github.com/llm-d/llm-d-router/pull/930#issuecomment-4366069128",
+          "id": "pr-3804-r4433555812",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3804#discussion_r4433555812",
           "author": "human:ahg-g",
-          "last_modified": "2026-05-03T11:34:24Z"
+          "last_modified": "2026-11-01T06:24:39Z"
         },
         {
           "id": "pr-1550-ic-4656209920",
           "url": "https://github.com/llm-d/llm-d-router/pull/1550#issuecomment-4656209920",
           "author": "human:ahg-g",
           "last_modified": "2026-06-09T04:43:18Z"
+        },
+        {
+          "id": "issue-634",
+          "url": "https://github.com/llm-d/llm-d-router/issues/634",
+          "author": "human:elevran",
+          "last_modified": "2026-02-19T17:30:46Z"
         }
       ],
       "accept_decisions": [
@@ -475,11 +515,17 @@
         "pkg/epp/flowcontrol/**",
         "pkg/epp/scheduling/**",
         "pkg/epp/framework/plugins/scheduling/**",
-        "pkg/epp/framework/plugins/requestcontrol/admitter/**"
+        "pkg/epp/framework/plugins/requesthandling/admitter/**"
       ],
-      "consequence": "Shedding load inside scheduling Filter plugins bypasses flow-control queuing, priority fairness, and admission metrics.",
-      "observed_prs": 37,
+      "consequence": "Filter shedding turns admitted requests into HTTP 503, and Flow Control dispatch-gate holdback plugins split queues and break fairness policies.",
+      "observed_prs": 39,
       "examples": [
+        {
+          "id": "pr-4161-rev-5949622134",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4161#pullrequestreview-5949622134",
+          "author": "human:LukeAVanDrie",
+          "last_modified": "2026-11-18T18:09:45Z"
+        },
         {
           "id": "issue-545-ic-5194281537",
           "url": "https://github.com/llm-d/llm-d-router/issues/545#issuecomment-5194281537",
@@ -491,24 +537,19 @@
           "url": "https://github.com/llm-d/llm-d-router/issues/837",
           "author": "human:elevran",
           "last_modified": "2026-04-16T16:22:26Z"
-        },
-        {
-          "id": "issue-977",
-          "url": "https://github.com/llm-d/llm-d-router/issues/977",
-          "author": "human:liu-cong",
-          "last_modified": "2026-05-03T18:45:41Z"
         }
       ],
       "decisions": [
         "decisions/scorer_internal_fallback_over_fallback_profiles.md",
-        "decisions/request_header_extractor_before_admission.md"
+        "decisions/request_header_extractor_before_admission.md",
+        "decisions/drop_endpoint_subsetting_over_flow_control_gating.md"
       ]
     },
     "settled_architectural_boundaries#homogeneous-base-model-and-role-per-inferencepool": {
       "applies_to": [
         "pkg/epp/datastore/**",
         "pkg/epp/scheduling/**",
-        "pkg/epp/framework/plugins/requestcontrol/responder/**"
+        "pkg/epp/framework/plugins/requesthandling/responder/**"
       ],
       "consequence": "Mixing heterogeneous base models or roles in one InferencePool breaks capacity accounting, KV-cache compatibility, and scheduling assumptions.",
       "observed_prs": 7,
@@ -549,23 +590,9 @@
           "last_modified": "2026-10-11T14:20:56Z"
         }
       ],
-      "open_question": {
-        "file": "open_questions/non_kubernetes_objectives_schema.md",
-        "citations": [
-          {
-            "id": "pr-3502",
-            "url": "https://github.com/llm-d/llm-d-router/pull/3502",
-            "author": "human:aistackdev",
-            "last_modified": "2026-10-19T04:45:22Z"
-          },
-          {
-            "id": "pr-3502-rev-5649007338",
-            "url": "https://github.com/llm-d/llm-d-router/pull/3502#pullrequestreview-5649007338",
-            "author": "human:elevran",
-            "last_modified": "2026-10-26T08:45:37Z"
-          }
-        ]
-      }
+      "decisions": [
+        "decisions/non_kubernetes_objectives_schema.md"
+      ]
     },
     "settled_architectural_boundaries#external-conversation-history-vs-bounded-routing-state": {
       "applies_to": [
@@ -596,7 +623,8 @@
         }
       ],
       "decisions": [
-        "decisions/session_affinity_shared_helper.md"
+        "decisions/session_affinity_shared_helper.md",
+        "decisions/session_state_registry_facts_vs_plugin_policy.md"
       ]
     },
     "settled_architectural_boundaries#cluster-orchestration-in-pkgcoordinator-and-pod-proxy-in-pkgsidecar": {
@@ -610,10 +638,10 @@
       "observed_prs": 14,
       "examples": [
         {
-          "id": "issue-1104-ic-4449848790",
-          "url": "https://github.com/llm-d/llm-d-router/issues/1104#issuecomment-4449848790",
-          "author": "human:elevran",
-          "last_modified": "2026-05-14T10:29:32Z"
+          "id": "pr-1653-r3412845630",
+          "url": "https://github.com/llm-d/llm-d-router/pull/1653#discussion_r3412845630",
+          "author": "human:roytman",
+          "last_modified": "2026-06-15T10:44:51Z"
         },
         {
           "id": "pr-1145-ic-4489027953",
@@ -622,10 +650,10 @@
           "last_modified": "2026-05-19T14:55:39Z"
         },
         {
-          "id": "pr-1653-r3412845630",
-          "url": "https://github.com/llm-d/llm-d-router/pull/1653#discussion_r3412845630",
-          "author": "human:roytman",
-          "last_modified": "2026-06-15T10:44:51Z"
+          "id": "issue-1104-ic-4449848790",
+          "url": "https://github.com/llm-d/llm-d-router/issues/1104#issuecomment-4449848790",
+          "author": "human:elevran",
+          "last_modified": "2026-05-14T10:29:32Z"
         }
       ],
       "open_question": {
@@ -654,26 +682,26 @@
         "pkg/coordinator/**",
         "pkg/sidecar/proxy/**"
       ],
-      "consequence": "Failing to strip internal headers at client ingress enables routing spoofing, while stripping kv_transfer_params on internal hops breaks disaggregated KV transfer.",
-      "observed_prs": 35,
+      "consequence": "Leaving SGLang bootstrap_* or prompt_token_ids unsanitized at external HTTP/gRPC entries enables SSRF or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.",
+      "observed_prs": 48,
       "examples": [
         {
-          "id": "pr-3523-rev-5584533523",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3523#pullrequestreview-5584533523",
+          "id": "pr-4843-rev-6197035412",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4843#pullrequestreview-6197035412",
           "author": "human:roytman",
-          "last_modified": "2026-10-20T11:45:13Z"
+          "last_modified": "2026-12-04T21:34:44Z"
         },
         {
-          "id": "issue-979-ic-5944114560",
-          "url": "https://github.com/llm-d/llm-d-router/issues/979#issuecomment-5944114560",
-          "author": "human:LukeAVanDrie",
-          "last_modified": "2026-10-02T01:52:22Z"
+          "id": "pr-4347-r4767381289",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4347#discussion_r4767381289",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-02T09:28:26Z"
         },
         {
-          "id": "pr-2319-r3758140767",
-          "url": "https://github.com/llm-d/llm-d-router/pull/2319#discussion_r3758140767",
-          "author": "human:roytman",
-          "last_modified": "2026-08-11T12:58:38Z"
+          "id": "pr-4533-r4761230301",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4533#discussion_r4761230301",
+          "author": "human:vMaroon",
+          "last_modified": "2026-12-02T09:17:09Z"
         }
       ],
       "open_question": {
@@ -692,7 +720,21 @@
             "last_modified": "2026-04-28T19:04:29Z"
           }
         ]
-      }
+      },
+      "accept_examples": [
+        {
+          "id": "pr-3818-r4690879408",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3818#discussion_r4690879408",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-25T05:43:17Z"
+        },
+        {
+          "id": "pr-3939-r4476464970",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3939#discussion_r4476464970",
+          "author": "human:LukeAVanDrie",
+          "last_modified": "2026-11-05T04:02:18Z"
+        }
+      ]
     },
     "external_wire_and_engine_contracts#router-built-pd-transfer-params": {
       "applies_to": [
@@ -700,26 +742,26 @@
         "pkg/coordinator/connectors/**",
         "pkg/coordinator/steps/**"
       ],
-      "consequence": "Router-built decode params that omit a key the engine connector reads unconditionally, or carry another engine's keys, crash the decode engine or break its KV transfer, and forwarded encoder ec_transfer_params trigger connector errors on decode workers.",
-      "observed_prs": 2,
+      "consequence": "Setting do_remote_prefill without remote_block_ids crashes vLLM NIXL, omitting SGLang 1.0 bootstrap_host or P2P DP-rank port offsets breaks KV transfer, and reusing x-request-id for MoRI-IO transfer_id overwrites in-flight mappings.",
+      "observed_prs": 6,
       "examples": [
         {
-          "id": "issue-3607",
-          "url": "https://github.com/llm-d/llm-d-router/issues/3607",
-          "author": "human:xintin",
-          "last_modified": "2026-10-25T07:34:00Z"
+          "id": "pr-4734-r4780018274",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4734#discussion_r4780018274",
+          "author": "human:nilig",
+          "last_modified": "2026-12-06T05:27:10Z"
         },
         {
-          "id": "pr-3608-rev-5627567379",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3608#pullrequestreview-5627567379",
-          "author": "human:blacksoxx",
-          "last_modified": "2026-10-23T11:25:51Z"
+          "id": "pr-4533-r4761230314",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4533#discussion_r4761230314",
+          "author": "human:vMaroon",
+          "last_modified": "2026-12-02T09:17:12Z"
         },
         {
-          "id": "pr-3732-rev-5701261477",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3732#pullrequestreview-5701261477",
-          "author": "human:liu-cong",
-          "last_modified": "2026-10-29T16:26:49Z"
+          "id": "pr-4181-rev-5859643295",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4181#pullrequestreview-5859643295",
+          "author": "human:roytman",
+          "last_modified": "2026-11-11T13:52:30Z"
         }
       ]
     },
@@ -730,26 +772,26 @@
         "pkg/epp/framework/plugins/**",
         "pkg/epp/flowcontrol/**"
       ],
-      "consequence": "Caller-controlled label values, series never deleted after endpoint or flow removal, and unbounded configurable buckets grow Prometheus series without limit and freeze stale values in aggregates.",
-      "observed_prs": 4,
+      "consequence": "Unpinned constants collapse into other under cap exhaustion, GaugeVec overflow corrupts shared other gauges, and per-pod GaugeVec labels churn remote TSDB indexes across rollouts even with DeleteLabelValues.",
+      "observed_prs": 11,
       "examples": [
         {
-          "id": "issue-2106",
-          "url": "https://github.com/llm-d/llm-d-router/issues/2106",
-          "author": "human:LukeAVanDrie",
-          "last_modified": "2026-07-21T21:48:37Z"
+          "id": "pr-4711-r4732628607",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4711#discussion_r4732628607",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-29T18:34:31Z"
         },
         {
-          "id": "issue-2529",
-          "url": "https://github.com/llm-d/llm-d-router/issues/2529",
-          "author": "human:asm582",
-          "last_modified": "2026-08-27T14:29:33Z"
+          "id": "pr-3694-r4395951470",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3694#discussion_r4395951470",
+          "author": "human:liu-cong",
+          "last_modified": "2026-11-18T15:12:25Z"
         },
         {
-          "id": "pr-3539-r4347141065",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3539#discussion_r4347141065",
-          "author": "human:elevran",
-          "last_modified": "2026-10-22T10:54:41Z"
+          "id": "pr-4185-rev-5872510390",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4185#pullrequestreview-5872510390",
+          "author": "human:blacksoxx",
+          "last_modified": "2026-11-12T10:03:18Z"
         }
       ]
     },
@@ -760,21 +802,59 @@
         "pkg/epp/statesync/**",
         "pkg/kvcache/**"
       ],
-      "consequence": "Holding a scheduling-path mutex across a Redis or network round trip queues every reader behind a waiting writer and turns backend latency or outages into request latency.",
-      "observed_prs": 1,
+      "consequence": "Holding a shared scheduling mutex in TTL-expiry callbacks or across polymorphic kvblock.Index calls stalls request readers behind Redis network round trips.",
+      "observed_prs": 2,
       "examples": [
+        {
+          "id": "pr-3701-r4453079679",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3701#discussion_r4453079679",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-06T06:40:40Z"
+        },
+        {
+          "id": "pr-3701-r4414852205",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3701#discussion_r4414852205",
+          "author": "human:bongwoobak",
+          "last_modified": "2026-11-03T09:35:01Z"
+        },
         {
           "id": "pr-2837-r4225473471",
           "url": "https://github.com/llm-d/llm-d-router/pull/2837#discussion_r4225473471",
           "author": "human:kaushikmitr",
           "last_modified": "2026-10-09T00:24:56Z"
+        }
+      ]
+    },
+    "external_wire_and_engine_contracts#vllm-and-sglang-prefix-cache-hit-caps-and-hybrid-residency": {
+      "applies_to": [
+        "pkg/kvcache/**",
+        "pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/**",
+        "pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/**"
+      ],
+      "consequence": "Truncating index seeding instead of match-time lookup loses valid prefixes, reading prefix_match_unit outside align mode miscomputes hybrid SWA/Mamba blocks, and excluding decode pods by default breaks standard-attention P/D cache affinity.",
+      "observed_prs": 4,
+      "examples": [
+        {
+          "id": "pr-3912-r4670386392",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3912#discussion_r4670386392",
+          "author": "human:bongwoobak",
+          "last_modified": "2026-12-01T17:12:47Z"
         },
         {
-          "id": "pr-2837-r4225473477",
-          "url": "https://github.com/llm-d/llm-d-router/pull/2837#discussion_r4225473477",
-          "author": "human:kaushikmitr",
-          "last_modified": "2026-10-09T00:24:56Z"
+          "id": "pr-4525-r4691739739",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4525#discussion_r4691739739",
+          "author": "human:vMaroon",
+          "last_modified": "2026-11-25T07:34:48Z"
+        },
+        {
+          "id": "pr-3760-r4435738983",
+          "url": "https://github.com/llm-d/llm-d-router/pull/3760#discussion_r4435738983",
+          "author": "human:ahg-g",
+          "last_modified": "2026-11-02T22:54:11Z"
         }
+      ],
+      "decisions": [
+        "decisions/fixed_prefixhash_packing_over_bytes_per_token_knobs.md"
       ]
     }
   }

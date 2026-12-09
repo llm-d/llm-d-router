@@ -20,15 +20,18 @@ package epp
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
+	"google.golang.org/protobuf/types/known/structpb"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -944,9 +947,11 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 		})
 	})
 
-	t.Run("vllm.Control RPC routes via passthrough-parser", func(t *testing.T) {
+	t.Run("vllm.Control RPC in grpcAllowedMethods routes via passthrough-parser", func(t *testing.T) {
 		ctx := t.Context()
-		h := eppharness.NewTestHarness(ctx, t, eppharness.WithStandardMode(), eppharness.WithConfigText(testConfigWithVllmInferenceParser)).WithBaseResources()
+		configText := strings.Replace(testConfigWithVllmInferenceParser, "requestHandler:\n",
+			"requestHandler:\n  grpcAllowedMethods:\n  - "+vllmpb.Control_GetModelInfo_FullMethodName+"\n", 1)
+		h := eppharness.NewTestHarness(ctx, t, eppharness.WithStandardMode(), eppharness.WithConfigText(configText)).WithBaseResources()
 		pods := []eppharness.PodState{eppharness.P(0, 0, 0.1)}
 		h.WithPods(pods).WaitForSync(len(pods), modelMyModel)
 		h.WaitForReadyPodsMetric(len(pods))
@@ -958,6 +963,7 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 				"hi":                         "mom",
 				reqcommon.RequestIDHeaderKey: "test-request-id",
 				":path":                      vllmpb.Control_GetModelInfo_FullMethodName,
+				reqcommon.HeaderContentType:  grpcframe.MediaType,
 			},
 			string(ctrlPayload),
 		)
@@ -973,6 +979,10 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 				Key:      ":path",
 				RawValue: []byte(vllmpb.Control_GetModelInfo_FullMethodName),
 			}},
+			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+				Key:      reqcommon.HeaderContentType,
+				RawValue: []byte(grpcframe.MediaType),
+			}},
 		)
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
@@ -986,4 +996,158 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 			t.Fatalf("Response mismatch (-want +got): %v", diff)
 		}
 	})
+
+	t.Run("vllm.Control RPC outside grpcAllowedMethods is denied", func(t *testing.T) {
+		ctx := t.Context()
+		h := eppharness.NewTestHarness(ctx, t, eppharness.WithStandardMode(), eppharness.WithConfigText(testConfigWithVllmInferenceParser)).WithBaseResources()
+		pods := []eppharness.PodState{eppharness.P(0, 0, 0.1)}
+		h.WithPods(pods).WaitForSync(len(pods), modelMyModel)
+		h.WaitForReadyPodsMetric(len(pods))
+
+		ctrlPayload, err := grpcframe.MarshalProto(&vllmpb.GetModelInfoRequest{})
+		require.NoError(t, err)
+		reqs := fwkepp.ReqRaw(
+			map[string]string{
+				reqcommon.RequestIDHeaderKey: "test-request-id",
+				":path":                      vllmpb.Control_GetModelInfo_FullMethodName,
+				reqcommon.HeaderContentType:  grpcframe.MediaType,
+			},
+			string(ctrlPayload),
+		)
+		wantResponses := ExpectReject(envoyTypePb.StatusCode_Forbidden, "gRPC method is not allowed")
+		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
+		require.NoError(t, err)
+		if diff := cmp.Diff(wantResponses, responses, protocmp.Transform()); diff != "" {
+			t.Fatalf("Response mismatch (-want +got): %v", diff)
+		}
+	})
+}
+
+// TestFullDuplexStreamed_NativeGRPCTransferFields checks the frame that the EPP
+// forwards when a client sets the transfer fields of a native gRPC generate
+// request, which name the peer that a worker pulls KV blocks from.
+func TestFullDuplexStreamed_NativeGRPCTransferFields(t *testing.T) {
+	const trustCaller = "requestHandler:\n  bodyFieldsSanitizationPolicy: trustCaller\n"
+
+	transferParams, err := structpb.NewStruct(map[string]any{"do_remote_prefill": true})
+	require.NoError(t, err)
+	vllmClean := &vllmpb.GenerateRequest{
+		Model:  modelMyModel,
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{11, 22, 33}}},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
+	}
+	vllmSpoofed := proto.Clone(vllmClean).(*vllmpb.GenerateRequest)
+	vllmSpoofed.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: transferParams}
+	vllmSpoofed.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: transferParams}
+
+	sglangClean := &sglangapiv1.GenerateRequest{
+		InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{11, 22, 33}}}},
+	}
+	sglangSpoofed := proto.Clone(sglangClean).(*sglangapiv1.GenerateRequest)
+	sglangSpoofed.BootstrapHost = &sglangapiv1.OptionalStringOrList{Value: &sglangapiv1.OptionalStringOrList_One{
+		One: &sglangapiv1.OptionalString{Value: proto.String("10.0.0.9")},
+	}}
+	sglangSpoofed.BootstrapPort = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{
+		One: &sglangapiv1.OptionalInt64{Value: proto.Int64(8998)},
+	}}
+	sglangSpoofed.BootstrapRoom = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{
+		One: &sglangapiv1.OptionalInt64{Value: proto.Int64(7)},
+	}}
+	sglangSpoofed.RoutedDpRank = proto.Int64(3)
+	sglangSpoofed.DisaggPrefillDpRank = proto.Int64(5)
+	// sglanggrpc-parser writes the priority of the objective on each request,
+	// which is 0 without an objective.
+	withSGLangPriority := func(req *sglangapiv1.GenerateRequest) *sglangapiv1.GenerateRequest {
+		out := proto.Clone(req).(*sglangapiv1.GenerateRequest)
+		out.Priority = proto.Int64(0)
+		return out
+	}
+
+	tests := []struct {
+		name       string
+		configText string
+		path       string
+		request    proto.Message
+		// wantForwarded is the request that the worker gets.
+		wantForwarded proto.Message
+	}{
+		{
+			name:          "vllm_inference_default_policy_drops",
+			configText:    testConfigWithVllmInferenceParser,
+			path:          vllmpb.Inference_Generate_FullMethodName,
+			request:       vllmSpoofed,
+			wantForwarded: vllmClean,
+		},
+		{
+			name:          "vllm_inference_trust_caller_keeps",
+			configText:    strings.Replace(testConfigWithVllmInferenceParser, "requestHandler:\n", trustCaller, 1),
+			path:          vllmpb.Inference_Generate_FullMethodName,
+			request:       vllmSpoofed,
+			wantForwarded: vllmSpoofed,
+		},
+		{
+			name:          "sglang_default_policy_drops",
+			configText:    testConfigWithSGLangGRPCParser,
+			path:          sglangapiv1.SglangService_Generate_FullMethodName,
+			request:       sglangSpoofed,
+			wantForwarded: withSGLangPriority(sglangClean),
+		},
+		{
+			name:          "sglang_trust_caller_keeps",
+			configText:    strings.Replace(testConfigWithSGLangGRPCParser, "requestHandler:\n", trustCaller, 1),
+			path:          sglangapiv1.SglangService_Generate_FullMethodName,
+			request:       sglangSpoofed,
+			wantForwarded: withSGLangPriority(sglangSpoofed),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Contains(t, tc.configText, "requestHandler:\n")
+			h := eppharness.NewTestHarness(t.Context(), t, eppharness.WithStandardMode(), eppharness.WithConfigText(tc.configText)).WithBaseResources()
+			pods := []eppharness.PodState{eppharness.P(0, 0, 0.1)}
+			h.WithPods(pods).WaitForSync(len(pods), modelMyModel)
+			h.WaitForReadyPodsMetric(len(pods))
+
+			frame, err := grpcframe.MarshalProto(tc.request)
+			require.NoError(t, err)
+			wantFrame, err := grpcframe.MarshalProto(tc.wantForwarded)
+			require.NoError(t, err)
+
+			reqs := fwkepp.ReqRaw(
+				map[string]string{
+					reqcommon.RequestIDHeaderKey: "test-request-id",
+					":path":                      tc.path,
+					reqcommon.HeaderContentType:  grpcframe.MediaType,
+				},
+				string(frame),
+			)
+			wantResponses := fwkepp.NewRequestBufferedResponse(
+				"192.168.1.1:8000",
+				wantFrame,
+				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+					Key:      reqcommon.RequestIDHeaderKey,
+					RawValue: []byte("test-request-id"),
+				}},
+				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+					Key:      ":path",
+					RawValue: []byte(tc.path),
+				}},
+				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+					Key:      reqcommon.HeaderContentType,
+					RawValue: []byte(grpcframe.MediaType),
+				}},
+			)
+			responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
+			require.NoError(t, err)
+			if diff := cmp.Diff(wantResponses, responses,
+				protocmp.Transform(),
+				protocmp.SortRepeated(func(a, b *configPb.HeaderValueOption) bool {
+					return a.GetHeader().GetKey() < b.GetHeader().GetKey()
+				}),
+				protocmp.SortRepeated(func(a, b string) bool { return a < b }),
+			); diff != "" {
+				t.Fatalf("Response mismatch (-want +got): %v", diff)
+			}
+		})
+	}
 }

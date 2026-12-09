@@ -889,7 +889,8 @@ included. Requests that fail earlier, such as a body that cannot be parsed, are 
   `requestHandler.composeFairnessIDs` is enabled.
 - `derived_root`: no header, and the agent-lineage plugin derived a program root.
 - `agent_identity`: no header, and the agent identity plugin supplied an ID.
-- `default`: neither, so the request uses `default-flow`.
+- `tenant_key`: no header, and a RequestHeaderProcessor produced a tenant through `TenantKey`.
+- `default`: none of the above, so the request uses `default-flow`.
 
 `inference_pool` is the pool the EPP serves, the same value as the `name` label on the inference
 pool metrics. Flow Control metrics leave `inference_pool` empty when the EPP runs without
@@ -901,21 +902,23 @@ identity or `default-flow`. A gateway in front of the EPP should set the fairnes
 overwrite any client-supplied value under both header names.
 
 When `requestHandler.composeFairnessIDs` is enabled, a request carrying both the header and an
-agent identity is recorded under the composed `<tenant>/<session>` ID with `source="header"`. The
-tenant part is percent-encoded (`%` to `%25`, `/` to `%2F`), so the first segment is always the
-whole tenant. On such a pool, `llm_d:epp_named_fairness_ids:count5m` counts distinct composed IDs,
-which are sessions rather than tenants, `llm_d:epp_request_running:ratio` splits a tenant's share
-across its sessions, and `llm_d:epp_agent_sessions:count5m` does not count tenant-stamped sessions
-because those requests resolve with `source="header"`.
+agent identity is recorded under the composed `<tenant>/<session>` ID with `source="header"`. A
+tenant produced through `TenantKey` composes the same way and is recorded with
+`source="tenant_key"`. The tenant part is percent-encoded (`%` to `%25`, `/` to `%2F`), so the
+first segment is always the whole tenant. On such a pool, `llm_d:epp_named_fairness_ids:count5m`
+counts distinct composed IDs, which are sessions rather than tenants,
+`llm_d:epp_request_running:ratio` splits a tenant's share across its sessions, and
+`llm_d:epp_agent_sessions:count5m` does not count tenant-stamped sessions
+because those requests resolve with `source="header"` or `source="tenant_key"`.
 
 The `fairness_id` label uses the shared cap described in [Metrics catalog](#metrics-catalog).
 Scheduling and Flow Control always use the original ID; only the label is folded. Per replica:
 
 - `fairness_id` takes at most cap + 2 values (`default-flow` and `other` on top of the cap), plus
   at most one for each distinct fairness ID named in a `flowWeights` table.
-  `llm_d_epp_fairness_id_resolved_total` has about cap + 3 series, and at most 2 × cap + 5 when
-  the same IDs arrive from both the header and agent identity, plus one for each `flowWeights` ID
-  and source it arrives from.
+  `llm_d_epp_fairness_id_resolved_total` has about cap + 3 series, at most 2 × cap + 5 when the
+  same IDs arrive from both the header and agent identity, and one more cap for each further
+  source the same IDs arrive from, plus one for each `flowWeights` ID and source it arrives from.
 - Cap slots are not freed until the EPP restarts. Short-lived agent session IDs can fill the cap,
   after which new header IDs are folded too.
 - A client that sends `default-flow` or `other` as its ID is counted with `source="header"`. A
@@ -936,9 +939,9 @@ in-flight requests:
 
 | Rule | Value |
 |---|---|
-| `llm_d:epp_named_fairness_ids:count5m` | Header IDs, including composed `<tenant>/<session>` IDs, that sent at least one request in the last 5 minutes. `default-flow` and `other` are excluded. |
-| `llm_d:epp_named_fairness_ids:incomplete5m` | 1 when header IDs were folded in the same window, so the count is a lower bound; otherwise 0. |
-| `llm_d:epp_agent_sessions:count5m` | Agent identity or derived-root IDs that sent at least one request in the last 5 minutes. A lower bound once `llm_d_epp_fairness_id_overflow_total{source=~"agent_identity\|derived_root"}` increases. With `requestHandler.composeFairnessIDs` enabled, tenant-stamped sessions resolve with `source="header"` and are not counted here. |
+| `llm_d:epp_named_fairness_ids:count5m` | Header and `TenantKey` IDs, including composed `<tenant>/<session>` IDs, that sent at least one request in the last 5 minutes. An ID that arrives from both sources counts once. `default-flow` and `other` are excluded. |
+| `llm_d:epp_named_fairness_ids:incomplete5m` | 1 when header or `TenantKey` IDs were folded in the same window, so the count is a lower bound; otherwise 0. |
+| `llm_d:epp_agent_sessions:count5m` | Agent identity or derived-root IDs that sent at least one request in the last 5 minutes. A lower bound once `llm_d_epp_fairness_id_overflow_total{source=~"agent_identity\|derived_root"}` increases. With `requestHandler.composeFairnessIDs` enabled, tenant-stamped sessions resolve with `source="header"` or `source="tenant_key"` and are not counted here. |
 | `llm_d:epp_request_running:ratio` | Each fairness ID's share of `llm_d_epp_request_running` (dispatched, unfinished requests) per pool, summed across EPP replicas before dividing. `other` and `default-flow` count in the total, so the values in a pool sum to 1, and an ID's share is a lower bound while `other` is above 0. Queued requests are not included. While the pool is busy, an ID a replica has served reports 0 when nothing is in flight; an idle pool has no sample. |
 
 The rules group by `namespace` and `inference_pool`, so the scrape must attach a `namespace`
@@ -1151,6 +1154,9 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
 | `llm_d_epp_flow_control_pending_reclaim` | Gauge | `inference_pool` | Outstanding and cooling reclamation debit. |
 | `llm_d_epp_flow_control_revocation_confirmation_seconds` | Histogram | `inference_pool` | Time from revocation to confirmed stream termination. |
+| `llm_d_epp_flow_control_replicas_queue_size` | Gauge | `priority`, `inference_pool` | Requests held across all EPP replicas of the pool. Exported only when `flowControl.crossReplica` is set; every replica reports the same pool-wide value. |
+| `llm_d_epp_flow_control_replicas_recent_wait_seconds` | Gauge | `priority`, `inference_pool` | Mean queue wait of requests that left the queue in the last 30 s, dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`), across all EPP replicas. A band where most requests expire or are cancelled shows a long wait even when a few dispatch fast. Exported only when `flowControl.crossReplica` is set. |
+| `llm_d_epp_flow_control_replicas_last_dispatch_timestamp_seconds` | Gauge | `priority`, `inference_pool` | Latest time any EPP replica saw a dispatch from the band, Unix seconds. Exported only when `flowControl.crossReplica` is set. |
 
 #### `llm_d_epp_flow_control_request_queue_duration_seconds`
 
@@ -1225,8 +1231,9 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Description:** Number of candidate endpoints whose metrics are missing or older than the
     staleness threshold, as of the most recent saturation evaluation. Recorded by the utilization
     saturation detector; emitted under the `llm_d_epp` prefix only (no deprecated
-    `inference_extension_*` twin). `stage` is `prefill` or `decode` when flow control evaluates a
-    pipeline stage separately, and empty when the detector is evaluated without stage partitioning.
+    `inference_extension_*` twin). `stage` is `prefill` or `decode` when a pipeline stage is
+    evaluated separately, in the flow control dispatch cycle or on the default admission path, and
+    empty when the detector is evaluated without stage partitioning.
 *   **Usage:** A nonzero value during a dispatch stall indicates a model server metrics collection
     problem (endpoint path, port, TLS, or authentication) rather than genuine overload. Check the
     `stage` label to localize the collection problem to one pipeline stage.
@@ -1415,14 +1422,14 @@ opts in.
 | `llm_d_epp_kv_cache_events_subscriber_reconnections_total` | Counter | `pod_identifier` | ZMQ subscriber reconnection attempts. |
 | `llm_d_epp_kv_cache_events_messages_received_total` | Counter | `pod_identifier` | Messages received from ZMQ subscribers. |
 | `llm_d_epp_kv_cache_events_zmq_errors_total` | Counter | `pod_identifier`, `operation` | ZMQ subscriber errors. |
-| `llm_d_epp_kv_cache_events_live_only_subscribers` | Gauge | - | ZMQ subscribers indexing from live events only after a failed snapshot or replay load, until they follow a complete event sequence again or are removed. The failed load is logged with the pod identifier. |
+| `llm_d_epp_kv_cache_events_live_only_subscribers` | Gauge | - | ZMQ subscribers indexing from live events only after a failed snapshot load, until they follow a complete event sequence again or are removed. The failed load is logged with the pod identifier. |
 | `llm_d_epp_kv_cache_events_snapshot_load_duration_seconds` | Histogram | - | Successful snapshot loads, from the request until the batches are queued for indexing. Failed and unavailable snapshots are counted in `llm_d_epp_kv_cache_events_zmq_errors_total` with `operation="snapshot"`. |
 | `llm_d_epp_kv_cache_events_pool_queue_depth` | Gauge | - | Messages queued across event-pool workers. |
 | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
 | `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream (`seq > lastSeq + 1`). |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
 | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
-| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Replayed and snapshot rebuild batches are excluded. |
+| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Snapshot rebuild batches are excluded. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |

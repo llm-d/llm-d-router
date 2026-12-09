@@ -217,6 +217,14 @@ type Config struct {
 	// per-pod subscriber management. When enabled, the reconciler watches
 	// Kubernetes pods and creates/removes ZMQ subscribers dynamically.
 	DiscoverPods bool `json:"discoverPods"`
+	// EventRecordingPath enables wire-event recording when set: every event
+	// message the subscribers hand to the pool is appended to this file as a
+	// length-delimited record, capturing the stream Pool.ReplayFile feeds
+	// back. Records buffer and flush in batches; the final buffered bytes
+	// reach the file when the pool shuts down, so a pool whose owner never
+	// calls Shutdown loses the tail of its recording. Leave it unset outside
+	// a capture or replay session.
+	EventRecordingPath string `json:"eventRecordingPath,omitempty"`
 	// PodDiscoveryConfig holds the configuration for pod discovery.
 	// Only used when DiscoverPods is true.
 	PodDiscoveryConfig *PodDiscoveryConfig `json:"podDiscoveryConfig,omitempty"`
@@ -315,10 +323,13 @@ type Pool struct {
 	// span construction on the default path.
 	tracer trace.Tracer
 	// replayLimiter is shared by every subscriber of the pool, so a burst of
-	// joining pods does not load all of their snapshots or replays at once.
+	// joining pods does not load all of their snapshots at once.
 	replayLimiter   *semaphore.Weighted
 	snapshotTimeout time.Duration
-	wg              sync.WaitGroup
+	// recorder appends every received wire event to a file sink when event
+	// recording is configured; nil otherwise.
+	recorder *eventRecorder
+	wg       sync.WaitGroup
 	// queueDepth mirrors the number of tasks queued across all shards. It is
 	// tracked incrementally rather than by summing queue.Len() so that the
 	// depth gauge stays O(1) on the enqueue/dequeue hot path.
@@ -373,6 +384,13 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		tracer:          newEventTracer(cfg.Tracing),
 		replayLimiter:   semaphore.NewWeighted(int64(maxConcurrentReplays)),
 		snapshotTimeout: snapshotTimeout,
+	}
+	if cfg.EventRecordingPath != "" {
+		recorder, err := newEventRecorder(cfg.EventRecordingPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open event recording sink: %w", err)
+		}
+		p.recorder = recorder
 	}
 
 	for i := 0; i < p.concurrency; i++ {
@@ -459,6 +477,12 @@ func (p *Pool) Shutdown(ctx context.Context) {
 
 	p.wg.Wait()
 
+	if p.recorder != nil {
+		if err := p.recorder.Close(); err != nil {
+			logger.Error(err, "Failed to flush the event recording sink")
+		}
+	}
+
 	// Tasks still queued at shutdown are dropped with the queues, so reset the
 	// depth rather than leaving the gauge pinned at the undrained count.
 	p.queueDepth.Store(0)
@@ -468,9 +492,18 @@ func (p *Pool) Shutdown(ctx context.Context) {
 }
 
 // AddTask is called by the subscriber to add a message to the processing queue.
-// It hashes the sharding key to select a queue, ensuring messages for the
-// same source endpoint always go to the same worker (ordered queue).
+// It records the message when event recording is configured, then dispatches
+// it to a queue.
 func (p *Pool) AddTask(task *RawMessage) {
+	if p.recorder != nil {
+		p.recorder.record(task)
+	}
+	p.dispatch(task)
+}
+
+// dispatch hashes the sharding key to select a queue, ensuring messages for
+// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) dispatch(task *RawMessage) {
 	key := task.SourceEndpoint
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
@@ -527,7 +560,7 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		if p.consumer != nil {
 			source := EventSource{
 				Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
-				Resync: msg.resync, ResyncAborted: msg.resyncAbort,
+				Resync: msg.resync,
 			}
 			if err := p.consumer.Reset(ctx, source); err != nil {
 				logger.Error(err, "Failed to reset KV event consumer", "endpoint", podID)

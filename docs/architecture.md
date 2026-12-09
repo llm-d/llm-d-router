@@ -103,17 +103,23 @@ Before request control starts, the EPP drops client copies of router-owned body 
 
 - On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
   `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
-  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, and `input_ids`. A
-  worker uses client token IDs in place of the chat template.
+  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, `input_ids`,
+  `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`. A worker uses client token IDs
+  in place of the chat template.
 - On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
-  `/generate`) it keeps the token IDs and drops `kv_transfer_params` and
-  `ec_transfer_params`.
+  `/generate`) it keeps the token IDs and drops `kv_transfer_params`,
+  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`.
 
 `kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
 or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
 vLLM worker reads these fields from `vllm_xargs`, `sampling_params.extra_args`, and
 `sampling_params.vllm_xargs`. On each route, the EPP handles those copies as it handles
 the top-level transfer fields.
+`bootstrap_host`, `bootstrap_port`, and `bootstrap_room` name the prefill pod and room
+that an SGLang decode worker pulls KV blocks from. The sidecar writes its own values on
+P/D requests. On decoder-only HTTP requests it removes client copies, as it removes
+`do_remote_prefill` and `do_remote_decode`, under every
+`bodyFieldsSanitizationPolicy`, including `trustCaller`.
 
 EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
 the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
@@ -150,8 +156,29 @@ requestHandler:
 
 The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that carries
 one of the fields gets HTTP 400 under both `strip` and `reject` unless it carries a
-valid `x-llm-d-trusted-caller-auth` signature. The EPP does not inspect or verify
-native gRPC requests (`vllm.Inference`, `sglang.api.v1`) today.
+valid `x-llm-d-trusted-caller-auth` signature.
+
+On a native gRPC generate route, the EPP drops client transfer and rank fields under
+`strip` and `reject` unless the request carries a valid `x-llm-d-trusted-caller-auth`
+signature. Those fields are `kv.kv_transfer_params`, `kv.ec_transfer_params`,
+`kv.kv_transfer_params_json`, and `kv.ec_transfer_params_json` on `vllm.Inference`,
+and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `routed_dp_rank`, and
+`disagg_prefill_dp_rank` on `sglang.api.v1`.
+
+A model server serves admin RPCs on its generation port: `vllm.Control` on vLLM, and
+`Abort`, weight updates, and `SetInternalState` on `sglang.api.v1.SglangService`. The EPP
+treats a request as gRPC when it carries a gRPC `content-type`, or `te: trailers` on a
+`/package.Service/Method` path suffix. It answers a gRPC call with `PERMISSION_DENIED` unless a
+parser claims the method or the method is a health check (`/grpc.health.v1.Health/Check`,
+`/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`,
+`/vllm.grpc.engine.VllmEngine/HealthCheck`). `requestHandler.grpcAllowedMethods` adds
+methods by full name:
+
+```yaml
+requestHandler:
+  grpcAllowedMethods:
+  - /vllm.Control/GetModelInfo
+```
 
 #### Scheduling
 
@@ -372,7 +399,8 @@ Scheduling:
 RequestHandler:
 - When no parsers are configured, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, and
   `systemone-parser` are used, followed by `passthrough-parser`, which forwards requests on paths
-  none of them claims without interpreting their payloads.
+  none of them claims without interpreting their payloads. On such a path, a gRPC call is
+  forwarded only for a health check or a method in `requestHandler.grpcAllowedMethods`.
 
 FlowControl:
 - The flow control admission layer itself is off by default; enable it with

@@ -171,11 +171,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 				coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
 			}
 		} else {
-			// A token route keeps the client token IDs. kv_transfer_params and
-			// ec_transfer_params tell a model server which pod to pull KV blocks
-			// or encoder outputs from, so only the connectors and the EPP may
-			// write them. A worker also reads them from vllm_xargs and from
-			// sampling_params.
+			// A token route keeps the client token IDs. kv_transfer_params,
+			// ec_transfer_params, and the SGLang bootstrap fields tell a model
+			// server which pod to pull KV blocks or encoder outputs from, so only
+			// the connectors and the EPP may write them. A vLLM worker also reads
+			// the transfer params from vllm_xargs and from sampling_params.
 			droppedFields = reqcommon.StripTransferParams(parsed)
 		}
 	}
