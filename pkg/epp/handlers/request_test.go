@@ -739,6 +739,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
+		routing.DataParallelRankHeader,
 		routing.EndpointPinHeader,
 	}
 	allRoutingHeaders := make([]string, 0, 2*len(canonical))
@@ -772,6 +773,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 			wantRemoved: []string{
 				routing.PrefillDataParallelRankHeader,
 				routing.EncoderEndpointsHeader,
+				routing.DataParallelRankHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
 				routing.KVCachePrefillHeader,
@@ -795,6 +797,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 			},
 			wantRemoved: []string{
 				routing.EncoderEndpointsHeader,
+				routing.DataParallelRankHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
 				routing.KVCachePrefillHeader,
@@ -816,6 +819,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
+				routing.DataParallelRankHeader,
 				routing.KVCachePrefillHeader,
 				routing.KVCacheSourceHeader,
 				routing.LegacyKVCacheSourceHeaders[0],
@@ -1596,21 +1600,11 @@ func TestDropAllClientHeaders(t *testing.T) {
 	})
 
 	t.Run("EPP-overwritten header keeps the EPP value", func(t *testing.T) {
-		req := newRequest(map[string]string{"x-data-parallel-rank": "3"}, []string{"x-data-parallel-rank"})
-		req.Headers["x-data-parallel-rank"] = "1" // prepareRequest's scheduler pick
+		req := newRequest(map[string]string{"x-custom-rank-like": "3"}, []string{"x-custom-rank-like"})
+		req.Headers["x-custom-rank-like"] = "1" // an EPP write after collection
 		req.dropAllClientHeaders(nil)
-		assert.Equal(t, "1", req.Headers["x-data-parallel-rank"])
-		assert.Contains(t, req.clientHeaderNames, "x-data-parallel-rank")
-	})
-
-	t.Run("rank stays set even when the scheduler picks the client's value", func(t *testing.T) {
-		// The value comparison cannot tell an EPP write from a client value it
-		// happens to equal; the rank is server-authoritative, so it must stay
-		// set regardless, collapsing any multi-value client header.
-		req := newRequest(map[string]string{"x-data-parallel-rank": "5"}, []string{"x-data-parallel-rank"})
-		req.dropAllClientHeaders(nil)
-		assert.Equal(t, "5", req.Headers["x-data-parallel-rank"])
-		assert.Contains(t, req.clientHeaderNames, "x-data-parallel-rank")
+		assert.Equal(t, "1", req.Headers["x-custom-rank-like"])
+		assert.Contains(t, req.clientHeaderNames, "x-custom-rank-like")
 	})
 
 	t.Run("kept keys stay set even when unchanged", func(t *testing.T) {
@@ -1627,6 +1621,25 @@ func TestDropAllClientHeaders(t *testing.T) {
 		assert.NotContains(t, req.Headers, "x-custom")
 		assert.Contains(t, req.clientHeaderNames, "x-custom") // unsetRoutingHeaders removes it upstream
 	})
+}
+
+// The data-parallel rank is EPP-owned: the model server obeys it as a
+// routing command, so a client value must never be collected, and an EPP
+// write is the only value that can reach the mutation.
+func TestCollectClientHeadersSkipsDataParallelRank(t *testing.T) {
+	t.Parallel()
+
+	reqCtx := &RequestContext{Request: &Request{Headers: make(map[string]string)}}
+	collectClientHeaders(reqCtx, headersFrame(map[string]string{
+		routing.DataParallelRankHeader: "3",
+		"x-session-id":                 "sess-1",
+	}))
+
+	assert.NotContains(t, reqCtx.Request.Headers, routing.DataParallelRankHeader,
+		"a client-supplied rank must never enter the header map")
+	assert.NotContains(t, reqCtx.Request.clientHeaderNames, routing.DataParallelRankHeader)
+	assert.Equal(t, "sess-1", reqCtx.Request.Headers["x-session-id"],
+		"unrelated client headers are still collected")
 }
 
 func TestHandleRequestHeaders_WebSocketUpgradeKeepsRewriteTargetOutOfIncomingModel(t *testing.T) {
