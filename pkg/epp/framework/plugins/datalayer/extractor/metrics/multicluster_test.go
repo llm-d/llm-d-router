@@ -606,9 +606,9 @@ func TestFlowControlReplicasGaugesKeepPredictedWait(t *testing.T) {
 // scrape that moves to another replica, whose own counters jump, does not read low.
 func TestFlowControlReplicasPredictedWait(t *testing.T) {
 	s := newFlowScraper(t)
-	family := func(typ dto.MetricType, metric *dto.Metric) *dto.MetricFamily {
+	family := func(metricType dto.MetricType, metric *dto.Metric) *dto.MetricFamily {
 		metric.Label = append(metric.Label, &dto.LabelPair{Name: ptr.To("inference_pool"), Value: ptr.To("p")})
-		return &dto.MetricFamily{Type: typ.Enum(), Metric: []*dto.Metric{metric}}
+		return &dto.MetricFamily{Type: metricType.Enum(), Metric: []*dto.Metric{metric}}
 	}
 	scrape := func(after time.Duration, dispatched, predicted float64) attrmetrics.FlowControlBand {
 		g := func(v float64) *dto.MetricFamily {
