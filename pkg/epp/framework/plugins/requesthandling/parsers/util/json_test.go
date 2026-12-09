@@ -67,7 +67,7 @@ func TestUnmarshalEnvelope(t *testing.T) {
 }
 
 func TestUnmarshalEnvelopeScalars(t *testing.T) {
-	const input = `{"prompt":"line\n\"quoted\" \\ \uD83D\uDE00","stream":false,"max_tokens":8,"seed":-9007199254740993,"large":1e1000,"fraction":-1.50e-2,"empty":"","null":null}`
+	input := `{"prompt":"line\n\"quoted\" \\ \uD83D\uDE00","greeting":"café","clé":"plain","bad_utf8":"a` + "\xff" + `b","stream":false,"max_tokens":8,"seed":-9007199254740993,"large":1e1000,"fraction":-1.50e-2,"empty":"","null":null}`
 	var want map[string]any
 	if err := Unmarshal([]byte(input), &want); err != nil {
 		t.Fatal(err)
@@ -106,6 +106,23 @@ func FuzzJSONMapAcceptance(f *testing.F) {
 			}
 		}
 	})
+}
+
+// splitObject collects scanObject's top-level members into a raw map so fuzz
+// and boundary tests can compare the fast-path scanner directly against
+// encoding/json.
+func splitObject(data []byte) (map[string]json.RawMessage, bool) {
+	start := skipSpace(data, 0)
+	if start >= len(data) || data[start] != '{' {
+		return nil, false
+	}
+	fields := make(map[string]json.RawMessage)
+	if !scanObject(data, start, func(key string, raw []byte, _ bool) {
+		fields[key] = json.RawMessage(raw)
+	}) {
+		return nil, false
+	}
+	return fields, true
 }
 
 func FuzzSplitObjectMatchesUnmarshal(f *testing.F) {
@@ -376,6 +393,87 @@ func TestObjectField(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Fatalf("ObjectField() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSplitObject_ValidationBoundaries(t *testing.T) {
+	invalid := []struct {
+		name  string
+		input string
+	}{
+		{name: "empty", input: ""},
+		{name: "control_char_in_string", input: "{\"a\":\"x\x01y\"}"},
+		{name: "control_char_in_key", input: "{\"a\nb\":1}"},
+		{name: "invalid_escape", input: `{"a":"\x20"}`},
+		{name: "short_unicode_escape", input: `{"a":"\u123"}`},
+		{name: "non_hex_unicode_escape", input: `{"a":"\u123g"}`},
+		{name: "unterminated_escape", input: `{"a":"\`},
+		{name: "leading_zero_number", input: `{"a":01}`},
+		{name: "negative_leading_zero", input: `{"a":-01}`},
+		{name: "bare_minus", input: `{"a":-}`},
+		{name: "leading_plus", input: `{"a":+1}`},
+		{name: "trailing_decimal_point", input: `{"a":1.}`},
+		{name: "missing_exponent_digits", input: `{"a":1e+}`},
+		{name: "bad_true_literal", input: `{"a":trux}`},
+		{name: "bad_false_literal", input: `{"a":falsx}`},
+		{name: "bad_null_literal", input: `{"a":nulx}`},
+		{name: "adjacent_number_and_literal", input: `{"a":1true}`},
+		{name: "double_decimal_number", input: `{"a":1.2.3}`},
+		{name: "adjacent_zeroes", input: `{"a":00}`},
+		{name: "double_exponent", input: `{"a":1e2e3}`},
+		{name: "nested_adjacent_number_and_literal", input: `{"a":[1true]}`},
+		{name: "mismatched_closing_brace", input: `{"a":[1}`},
+		{name: "mismatched_closing_bracket", input: `{"a":{"b":1]}`},
+		{name: "trailing_comma_object", input: `{"a":1,}`},
+		{name: "trailing_comma_array", input: `{"a":[1,]}`},
+		{name: "missing_colon", input: `{"a" 1}`},
+		{name: "non_string_key", input: `{1:2}`},
+		{name: "trailing_token", input: `{"a":1} true`},
+		{name: "exceeds_max_nesting_depth_array", input: `{"a":` + strings.Repeat("[", maxJSONNestingDepth) + strings.Repeat("]", maxJSONNestingDepth) + `}`},
+		{name: "exceeds_max_nesting_depth_object", input: `{"a":` + strings.Repeat(`{"a":`, maxJSONNestingDepth) + `1` + strings.Repeat(`}`, maxJSONNestingDepth) + `}`},
+		{name: "exceeds_max_nesting_depth_empty_array", input: `{"a":` + strings.Repeat("[", maxJSONNestingDepth-1) + `[]` + strings.Repeat("]", maxJSONNestingDepth-1) + `}`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.input)
+			if json.Valid(data) {
+				t.Fatalf("encoding/json accepted expected-invalid input %q", tc.input)
+			}
+			if _, ok := splitObject(data); ok {
+				t.Fatalf("splitObject accepted invalid input %q", tc.input)
+			}
+			if _, err := UnmarshalEnvelope(data, "prompt"); err == nil {
+				t.Fatalf("UnmarshalEnvelope accepted invalid input %q", tc.input)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "nested_arrays",
+			input: `{"a":` + strings.Repeat("[", maxJSONNestingDepth-1) + strings.Repeat("]", maxJSONNestingDepth-1) + `}`,
+		},
+		{
+			name:  "nested_objects",
+			input: `{"a":` + strings.Repeat(`{"a":`, maxJSONNestingDepth-1) + `1` + strings.Repeat(`}`, maxJSONNestingDepth-1) + `}`,
+		},
+		{
+			name:  "nested_empty_objects",
+			input: `{"a":` + strings.Repeat(`{"a":`, maxJSONNestingDepth-2) + `{}` + strings.Repeat(`}`, maxJSONNestingDepth-2) + `}`,
+		},
+	} {
+		t.Run("at_limit_"+tc.name, func(t *testing.T) {
+			data := []byte(tc.input)
+			if !json.Valid(data) {
+				t.Fatalf("encoding/json rejected input at maxJSONNestingDepth=%d", maxJSONNestingDepth)
+			}
+			if _, ok := splitObject(data); !ok {
+				t.Fatalf("splitObject rejected valid input at maxJSONNestingDepth=%d", maxJSONNestingDepth)
 			}
 		})
 	}

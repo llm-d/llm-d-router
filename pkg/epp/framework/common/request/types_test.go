@@ -19,6 +19,7 @@ package request
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -804,4 +805,52 @@ func TestCompletionsRequestEchoDisabled(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(raw), &r), raw)
 		assert.Equal(t, want, r.EchoDisabled(), raw)
 	}
+}
+
+func TestPayloadMap_MarshalSplicesRawFields(t *testing.T) {
+	rawMessages := json.RawMessage(`[{"z":"<b>a&b</b>","a":9007199254740993}]`)
+	payload := PayloadMap{
+		"messages":   rawMessages,
+		"model":      "rewritten-model",
+		"stream":     true,
+		"max_tokens": json.Number("128"),
+	}
+
+	got, err := payload.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t,
+		`{"max_tokens":128,"messages":[{"z":"<b>a&b</b>","a":9007199254740993}],"model":"rewritten-model","stream":true}`,
+		string(got),
+	)
+
+	largePayload := PayloadMap{
+		"messages":   json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("x", 64<<10) + `"}]`),
+		"model":      "rewritten-model",
+		"stream":     true,
+		"max_tokens": json.Number("128"),
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		out, mErr := largePayload.Marshal()
+		if mErr != nil || len(out) == 0 {
+			t.Fatalf("Marshal failed: len=%d err=%v", len(out), mErr)
+		}
+	})
+	assert.Equal(t, 1.0, allocs, "PayloadMap.Marshal must allocate once for raw and scalar fields")
+}
+
+func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
+	got, err := PayloadMap(nil).Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, "null", string(got))
+
+	got, err = PayloadMap{}.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, "{}", string(got))
+
+	got, err = PayloadMap{"a": json.RawMessage(nil)}.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, `{"a":null}`, string(got))
+
+	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
+	require.Error(t, err)
 }
