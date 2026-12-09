@@ -586,7 +586,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 			}
 			groups[i] = rks
 			for _, rk := range rks {
-				m.evictPodsFromRequestKey(rk, key, records, traceLogger)
+				m.evictPodsFromRequestKey(rk, key, records, entries, traceLogger)
 			}
 		}
 
@@ -613,7 +613,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		return nil
 	case RequestKey:
 		for _, key := range keys {
-			m.evictPodsFromRequestKey(key, EmptyBlockHash, records, traceLogger)
+			m.evictPodsFromRequestKey(key, EmptyBlockHash, records, entries, traceLogger)
 		}
 		m.reportResidency()
 		return nil
@@ -624,7 +624,8 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 
 // evictPodsFromRequestKey removes the given pod records from a single request key's cache.
 // If the cache becomes empty, the request key is removed from the index.
-func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, records []EntryRef, traceLogger logr.Logger) {
+// entries carries the pod and tier names for the trace log, records the ordinals used for removal.
+func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, records []EntryRef, entries []PodEntry, traceLogger logr.Logger) {
 	podCache, found := m.data.Peek(requestKey)
 	if !found || podCache == nil {
 		if traceLogger.Enabled() {
