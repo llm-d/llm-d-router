@@ -336,7 +336,7 @@ type tierChain struct {
 // tierInfo is one tier's request-local record: the name its ordinal resolves
 // to, whether that name is the speculative tier, and the weight and primacy
 // the tier scores with. It is keyed by the ordinal entries carry, so a tier
-// resolves its name once per accumulation rather than once per entry.
+// resolves its name once per accumulation.
 type tierInfo struct {
 	ordinal uint32
 	name    string
@@ -419,9 +419,9 @@ type prefixAccumulator struct {
 
 	// tierCache holds a record for every tier seen in this accumulation,
 	// scanned linearly: requests see a handful of tiers.
+	tierCache []tierInfo
 	// specWeight and specPrimary score speculative entries, resolved on first use;
 	// the configured maps are fixed for the accumulation.
-	tierCache    []tierInfo
 	specWeight   float64
 	specPrimary  bool
 	specResolved bool

@@ -346,7 +346,6 @@ func BenchmarkInMemoryResidencyAttribution(b *testing.B) {
 	const numKeys = 1 << 20
 	entries := []kvblock.PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}}
 	const batchSize = 64
-	keys := make([]kvblock.BlockHash, batchSize)
 
 	for _, tc := range []struct {
 		name       string
@@ -369,13 +368,16 @@ func BenchmarkInMemoryResidencyAttribution(b *testing.B) {
 					b.Fatal(err)
 				}
 				ctx := context.Background()
-				var eng []kvblock.BlockHash
-				if tc.engineKeys {
-					eng = keys
-				}
 				for base := uint64(1); base <= uint64(numKeys); base += batchSize {
+					// The engine map stores subslices of keys, so each batch
+					// needs its own backing array.
+					keys := make([]kvblock.BlockHash, batchSize)
 					for j := range keys {
 						keys[j] = kvblock.BlockHash(base + uint64(j))
+					}
+					var eng []kvblock.BlockHash
+					if tc.engineKeys {
+						eng = keys
 					}
 					if err := idx.Add(ctx, eng, keys, entries); err != nil {
 						b.Fatal(err)
@@ -454,7 +456,6 @@ func BenchmarkInMemoryResidencyAttributionMultiplePods(b *testing.B) {
 			DeviceTier:    "gpu",
 		}
 	}
-	keys := make([]kvblock.BlockHash, batchSize)
 
 	for _, tc := range []struct {
 		name       string
@@ -483,13 +484,16 @@ func BenchmarkInMemoryResidencyAttributionMultiplePods(b *testing.B) {
 					b.Fatal(err)
 				}
 				ctx := context.Background()
-				var eng []kvblock.BlockHash
-				if tc.engineKeys {
-					eng = keys
-				}
 				for base := uint64(1); base <= uint64(numKeys); base += batchSize {
+					// The engine map stores subslices of keys, so each batch
+					// needs its own backing array.
+					keys := make([]kvblock.BlockHash, batchSize)
 					for j := range keys {
 						keys[j] = kvblock.BlockHash(base + uint64(j))
+					}
+					var eng []kvblock.BlockHash
+					if tc.engineKeys {
+						eng = keys
 					}
 					if err := idx.Add(ctx, eng, keys, entries); err != nil {
 						b.Fatal(err)
