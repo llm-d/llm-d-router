@@ -89,6 +89,9 @@ type FlowController struct {
 	logger              logr.Logger
 	processorFactory    processorFactory
 	processor           processor
+	// dispatching is set when the band demand publisher runs, so peers count a dispatched request as band demand
+	// until ReleaseDispatchReservation.
+	dispatching *crossreplica.Dispatching
 
 	// --- Lifecycle state ---
 
@@ -225,9 +228,28 @@ func NewFlowController(
 	if cr := deps.CrossReplica; cr.Syncer != nil {
 		publisher := crossreplica.NewPublisher(cr.Syncer, fc.flowRegistry, cr.Scope,
 			cr.SyncInterval, cr.PublishTimeout, fc.clock)
+		fc.dispatching = publisher.Dispatching()
+		consumer, readsPeers := fc.usageLimitPolicy.(flowcontrol.PeerDemandConsumer)
+		if readsPeers {
+			consumer.SetPeerDemand(publisher.PeerDemand())
+		}
+		detector, detectorReadsPeers := fc.saturationDetector.(flowcontrol.PeerDemandConsumer)
+		if detectorReadsPeers {
+			detector.SetPeerDemand(publisher.PeerDemand())
+		}
 		fc.logger.V(logutil.DEFAULT).Info("Starting the cross-replica band demand publisher.",
-			"syncer", cr.Syncer.TypedName(), "scope", cr.Scope)
+			"syncer", cr.Syncer.TypedName(), "scope", cr.Scope, "peerDemandConsumer", readsPeers,
+			"saturationDetectorPeerDemandConsumer", detectorReadsPeers)
 		go publisher.Run(fc.parentCtx)
+	} else {
+		if _, ok := fc.usageLimitPolicy.(flowcontrol.PeerDemandConsumer); ok {
+			fc.logger.Info("The usage limit policy reads peer demand, but flowControl.crossReplica is not set; "+
+				"it acts on local state alone.", "policy", fc.usageLimitPolicy.TypedName())
+		}
+		if _, ok := fc.saturationDetector.(flowcontrol.PeerDemandConsumer); ok {
+			fc.logger.Info("The saturation detector reads peer demand, but flowControl.crossReplica is not set; "+
+				"it acts on local state alone.", "detector", fc.saturationDetector.TypedName())
+		}
 	}
 
 	fc.logger.V(logutil.DEFAULT).Info("Starting the Processor.")
@@ -324,6 +346,9 @@ func (fc *FlowController) EnqueueAndWait(
 		err = fmt.Errorf("%w: %w", types.ErrRejected, err)
 	}
 
+	if finalOutcome == types.QueueOutcomeDispatched && fc.dispatching != nil {
+		fc.dispatching.Add(req.ID(), flowKey.Priority)
+	}
 	if finalOutcome != types.QueueOutcomeDispatched {
 		fc.logger.V(logutil.VERBOSE).Info("Request dropped",
 			"requestID", req.ID(), "flowKey", flowKey, "outcome", finalOutcome, "err", err)
@@ -337,6 +362,9 @@ func (fc *FlowController) EnqueueAndWait(
 // ReleaseDispatchReservation marks the end of the gap between flow-control dispatch and
 // publication by request lifecycle hooks.
 func (fc *FlowController) ReleaseDispatchReservation(requestID string) {
+	if fc.dispatching != nil {
+		fc.dispatching.Remove(requestID)
+	}
 	if tracker, ok := fc.saturationDetector.(flowcontrol.DispatchReservationTracker); ok {
 		tracker.ReleaseDispatch(requestID)
 	}
@@ -403,6 +431,12 @@ func (fc *FlowController) tryDistribution(
 ) (*internal.FlowItem, error) {
 	// We must create a fresh FlowItem on each attempt as finalization is per-lifecycle.
 	item := internal.NewItem(reqCtx, req, saturationTTL, enqueueTime, fc.clock, fc.logger)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			item.ReleaseRequestBody()
+		}
+	}()
 
 	dp := conn.GetDataPlane()
 	_, err := dp.ManagedQueue(conn.FlowKey())
@@ -433,6 +467,7 @@ func (fc *FlowController) tryDistribution(
 	err = fc.distributeRequest(distributeCtx, item)
 	if err == nil {
 		// Success: Ownership of the item has been transferred to the processor.
+		handedOff = true
 		return item, nil
 	}
 
@@ -447,6 +482,7 @@ func (fc *FlowController) tryDistribution(
 
 func finalizeOnControllerShutdown(item *internal.FlowItem) error {
 	item.Finalize(types.ErrFlowControllerNotRunning)
+	item.ReleaseRequestBody()
 	return item.FinalState().Err
 }
 

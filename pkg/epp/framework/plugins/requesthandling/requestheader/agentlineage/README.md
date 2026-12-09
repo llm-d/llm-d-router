@@ -7,7 +7,7 @@ Derives the program root of a request — the session ID of the root request of 
 
 ## What It Does
 
-The plugin runs after request assembly and before admission control. It resolves the request's own session ID and its parent ID (one hop up) from lineage headers, records a per-session node — the parent link and the resolved band — plus a live-child count per parent in a per-replica, tenant-scoped map, and publishes the root reached by walking that map together with the resolved band. The Director reads `"derived-root"` when deriving `FairnessID` (preferred over `"agent-identity"`) and applies `"resolved-band"` as the request's priority before admission.
+The plugin runs after request assembly and before admission control. It resolves the request's own session ID and its parent ID (one hop up) from lineage headers, records a per-session node — the parent link and the resolved band — plus a live-child count per parent in a per-replica, tenant-scoped map, and publishes the root reached by walking that map together with the resolved band. The Director reads `"derived-root"` when deriving `FairnessID` (preferred over `"agent-identity"`) and applies `"resolved-band"` as the request's priority before admission. A priority an earlier RequestHeader processor declared through `request-priority` is a ceiling on that band: the Director applies the lower of the two, so inheritance can lower a declared priority but never raise it.
 
 ## How It Works
 
@@ -35,7 +35,7 @@ The plugin runs after request assembly and before admission control. It resolves
 
 The node map is scoped by the request's fairness ID (the tenant, `""` when absent), so records never cross tenants. A request without a fairness-ID header takes the tenant a RequestHeader processor produced through `request-tenant`, if any. Reading a record refreshes it — including the terminal root of a walk, so an idle root with active children stays alive — so an in-use program never expires; a record unused for `parentEntryTtlSeconds` is dropped. At `maxParentEntries` the insert scan deletes every expired node it passes. If the map is still full, it evicts the oldest standalone node (no parent and no live child), then the oldest leaf link (a linked node with no live child), and finally the oldest node with a live child, whether a root or an interior node. The arriving request's own parent is never evicted. A parentless arrival is dropped only when every slot holds a live linked node or a node with a live child. A child counts toward its parent only while its node exists; the count drops when the child expires or is evicted. A key already in the map is refreshed rather than inserted, since harnesses resend both headers every turn. A lineage cycle ends the walk at the current node with a stable result, and the walk follows at most 64 links, so a client chaining links up to the map bound cannot extend the walk's cost.
 
-After the plugin returns, the Director applies the resolved band as the request's priority once, before admission: bands resolve once and queued requests never migrate across them.
+After the plugin returns, the Director applies the resolved band as the request's priority once, before admission: bands resolve once and queued requests never migrate across them. A priority an earlier RequestHeader processor declared through `request-priority` is a ceiling: the Director applies the lower of that priority and the resolved band, so inheritance can lower a declared priority but not raise it. This keeps a [qos-contract](../qoscontract/README.md) downgrade in force.
 
 After the plugin returns, the Director derives `FairnessID` (`requestHandler.composeFairnessIDs` opt-in):
 
@@ -60,7 +60,7 @@ The tenant part is percent-encoded (`%` becomes `%25`, `/` becomes `%2F`) so the
 ## Outputs Produced
 
 - `scheduling.InferenceRequest` attribute `"derived-root"` (`string`) — set when the request carries a session or parent header.
-- `scheduling.InferenceRequest` attribute `"resolved-band"` (`int`) — set when lineage resolves a band different from the seeded priority; the Director applies it as the request's priority before admission.
+- `scheduling.InferenceRequest` attribute `"resolved-band"` (`int`) — set when lineage resolves a band different from the seeded priority; the Director applies it as the request's priority before admission, lowered to a `request-priority` an earlier processor declared when that is lower.
 
 The plugin does not read or write the `"agent-identity"` attribute: for opencode that attribute carries the parent one hop up (the cache-affinity value), which is not the session's own ID and would corrupt the parent map's child keys.
 

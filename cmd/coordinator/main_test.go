@@ -23,11 +23,14 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +38,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -402,4 +407,109 @@ func TestRun_DrainTimeout_ServesWithConnectionCloseThenShutsDown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return within 5s after cancel")
 	}
+}
+
+func TestNewGatewayClient_TrustedCallerAuth(t *testing.T) {
+	const testKey = "test-coordinator-main-secret-001"
+
+	verifier, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte(testKey)}, 0)
+	require.NoError(t, err)
+
+	type captured struct {
+		profile string
+		authHdr string
+		body    []byte
+	}
+	gotCh := make(chan captured, 1)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Errorf("read request body: %v", readErr)
+			return
+		}
+		gotCh <- captured{
+			profile: r.Header.Get(reqcommon.EPPProfileHeaderKey),
+			authHdr: r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			body:    body,
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gw.Close()
+
+	t.Run("env_secret_signs_requests_and_logs_without_secret", func(t *testing.T) {
+		t.Setenv("TEST_COORD_MAIN_CALLER_SECRET", testKey)
+		logBuf := &strings.Builder{}
+		client, err := newGatewayClient(config.GatewayConfig{
+			Address:       gw.URL,
+			AuthSecretEnv: "TEST_COORD_MAIN_CALLER_SECRET",
+		}, logutil.NewTestLoggerWithWriter(logBuf))
+		require.NoError(t, err)
+
+		resp, err := client.Post(t.Context(), "/v1/chat/completions", []byte(`{"model":"m"}`), map[string]string{
+			reqcommon.EPPProfileHeaderKey: gateway.PhasePrefill,
+		})
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		got := <-gotCh
+		require.NoError(t, verifier.Verify(got.authHdr, got.profile, got.body))
+		require.Contains(t, logBuf.String(), "gateway trusted caller authentication enabled")
+		require.NotContains(t, logBuf.String(), testKey)
+	})
+
+	t.Run("file_secret_signs_requests", func(t *testing.T) {
+		secretPath := filepath.Join(t.TempDir(), "secret")
+		require.NoError(t, os.WriteFile(secretPath, []byte(testKey+"\n"), 0o600))
+		client, err := newGatewayClient(config.GatewayConfig{
+			Address:        gw.URL,
+			AuthSecretFile: secretPath,
+		}, logr.Discard())
+		require.NoError(t, err)
+
+		resp, err := client.Post(t.Context(), "/v1/chat/completions", []byte(`{"model":"m"}`), map[string]string{
+			reqcommon.EPPProfileHeaderKey: gateway.PhaseDecode,
+		})
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		got := <-gotCh
+		require.NoError(t, verifier.Verify(got.authHdr, got.profile, got.body))
+	})
+
+	t.Run("unconfigured_omits_auth_header", func(t *testing.T) {
+		logBuf := &strings.Builder{}
+		client, err := newGatewayClient(config.GatewayConfig{
+			Address: gw.URL,
+		}, logutil.NewTestLoggerWithWriter(logBuf))
+		require.NoError(t, err)
+
+		resp, err := client.Post(t.Context(), "/v1/chat/completions", []byte(`{}`), map[string]string{
+			reqcommon.EPPProfileHeaderKey:        gateway.PhasePrefill,
+			reqcommon.TrustedCallerAuthHeaderKey: "v1=0.forged",
+		})
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		got := <-gotCh
+		require.Empty(t, got.authHdr)
+		require.Contains(t, logBuf.String(), "gateway trusted caller authentication disabled")
+		require.NotContains(t, logBuf.String(), "gateway trusted caller authentication enabled")
+	})
+
+	t.Run("missing_env_returns_error", func(t *testing.T) {
+		_, err := newGatewayClient(config.GatewayConfig{
+			Address:       gw.URL,
+			AuthSecretEnv: "TEST_COORD_MAIN_UNSET_SECRET_4824",
+		}, logr.Discard())
+		require.ErrorContains(t, err, "is not set")
+	})
+
+	t.Run("short_secret_returns_error", func(t *testing.T) {
+		t.Setenv("TEST_COORD_MAIN_SHORT_SECRET", "too-short")
+		_, err := newGatewayClient(config.GatewayConfig{
+			Address:       gw.URL,
+			AuthSecretEnv: "TEST_COORD_MAIN_SHORT_SECRET",
+		}, logr.Discard())
+		require.ErrorContains(t, err, "at least 32 bytes")
+	})
 }

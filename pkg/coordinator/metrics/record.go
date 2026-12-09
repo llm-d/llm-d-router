@@ -52,6 +52,12 @@ func RecordRequestDuration(modelName string, d time.Duration) {
 	requestDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
 }
 
+// RecordRequestTTFT observes the time to the first response body byte of one
+// streamed client request.
+func RecordRequestTTFT(modelName string, d time.Duration) {
+	requestTTFT.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
+}
+
 // RecordRequestSize observes a request body size in bytes.
 func RecordRequestSize(modelName string, bytes int) {
 	requestSize.WithLabelValues(boundModel(modelName)).Observe(float64(bytes))
@@ -103,9 +109,11 @@ func IncUpstreamRequestTotal(upstream string) {
 	upstreamRequestTotal.WithLabelValues(upstream).Inc()
 }
 
-// RecordUpstreamRequestDuration observes the latency of one outbound call.
-func RecordUpstreamRequestDuration(upstream string, d time.Duration) {
-	upstreamRequestDuration.WithLabelValues(upstream).Observe(d.Seconds())
+// RecordUpstreamRequestDuration observes the latency of one outbound call and
+// attaches the calling step's trace as an exemplar, so a point on an upstream
+// latency graph links to the span that made the call.
+func RecordUpstreamRequestDuration(ctx context.Context, upstream string, d time.Duration) {
+	metricsutil.ObserveWithTraceExemplar(ctx, upstreamRequestDuration.WithLabelValues(upstream), d.Seconds())
 }
 
 // RecordRequestInputTokens observes the render-derived prompt token count for
@@ -188,10 +196,9 @@ func streamLabelValue(stream bool) string {
 }
 
 // IncPromptTokenMismatch increments prompt_token_mismatch_total for one decode
-// or served conditional-decode response whose usage.prompt_tokens (or
-// input_tokens) did not equal the rendered token count. idsForwarded says whether the decode leg carried the
-// rendered IDs, in which case the worker ignored them, or rendered the prompt
-// itself, in which case the renderers disagree.
+// or served conditional-decode response whose prompt token count did not equal
+// the expected count. idsForwarded reports whether the decode leg carried token
+// IDs (rendered IDs on HTTP legs, or client IDs on gRPC legs) or forwarded text.
 func IncPromptTokenMismatch(modelName, apiType string, idsForwarded bool) {
 	promptTokenMismatchTotal.WithLabelValues(boundModel(modelName), apiType, strconv.FormatBool(idsForwarded)).Inc()
 }

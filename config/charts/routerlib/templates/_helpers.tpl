@@ -836,20 +836,16 @@ Deprecation validations
 {{/*
 Annotations for the EPP pod template.
 
-The EPP parses its plugin configuration once at startup and never re-reads the
-mounted file, so a helm upgrade that touches only a ConfigMap has to change the
-pod template or the running pod keeps its old configuration. Hash the whole
-config partial rather than one ConfigMap: it renders the plugins, proxy and
-latency-predictor ConfigMaps. In service mode the latency-predictor ConfigMaps
-belong to the predictor Deployments, so they are left out and a
-predictor-only change does not restart EPP.
+The checksum rolls EPP for startup config changes. With file watching enabled,
+the structured config's existing profiles can reload their plugin lists.
+In service mode, separate Deployments own the latency predictor ConfigMaps.
 */}}
 {{- define "llm-d-epp.podAnnotations" -}}
-{{- if eq (include "llm-d-router.latencyPredictor.mode" .) "service" -}}
-checksum/config: {{ include "llm-d-epp.router-config" . | sha256sum }}
-{{- else -}}
-checksum/config: {{ include "llm-d-epp.config" . | sha256sum }}
-{{- end }}
+{{- $config := include "llm-d-epp.router-config" (dict "root" . "checksum" .Values.router.epp.watchConfigFile) -}}
+{{- if ne (include "llm-d-router.latencyPredictor.mode" .) "service" -}}
+  {{- $config = print $config (include "llm-d-epp.latency-predictor-config" .) -}}
+{{- end -}}
+checksum/config: {{ $config | sha256sum }}
 {{- with .Values.router.epp.podAnnotations }}
 {{- toYaml . | nindent 0 }}
 {{- end }}
