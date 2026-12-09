@@ -86,15 +86,15 @@ When parsing streams, folding usage, or wrapping `http.ResponseWriter`: `ext_pro
 
 - **Why it matters:** Keying stream parser state by context.Context leaks request bodies on aborted streams, uncapped single-chunk lines allow unbounded memory growth, and overwriting usage across coalesced gRPC/SSE frames drops token counts.
 - **Settled decision:** [Engine-specific wire schemas stay private to parsers and decoupled from handlers salvage](review/decisions/parser_owned_wire_schemas_and_salvage_boundary.md).
-- **Examples:** Observed in 21 PRs: [#4189](https://github.com/llm-d/llm-d-router/pull/4189#discussion_r4575189054), [#3650](https://github.com/llm-d/llm-d-router/pull/3650#pullrequestreview-5684616751), [#3651](https://github.com/llm-d/llm-d-router/pull/3651#discussion_r4378965939)
+- **Examples:** Observed in 20 PRs: [#4189](https://github.com/llm-d/llm-d-router/pull/4189#discussion_r4575189054), [#4030](https://github.com/llm-d/llm-d-router/pull/4030#discussion_r4503817243), [#3650](https://github.com/llm-d/llm-d-router/pull/3650#pullrequestreview-5684616751)
 
 ### Multi-worker DP endpoint keys by host, port, and rank
 
-When keying per-endpoint maps, prefix indexes, ZMQ sockets, allowlists, or DP routing: key by `(host, port, rank)` (ranks share a pod IP), coalesce `/metrics` and `/v1/models` scrapes by URL, and omit fallbacks under `x-data-parallel-rank`.
+When keying per-endpoint maps, prefix indexes, ZMQ sockets, allowlists, or DP routing: key by `(host, port, rank)` (ranks share a pod IP), and omit fallbacks under `x-data-parallel-rank`.
 
-- **Why it matters:** Per-rank collectors multiply /metrics and /v1/models scrapes by N on shared MetricsHost pods, and Envoy applies a single x-data-parallel-rank header to every fallback destination.
+- **Why it matters:** Keying per-endpoint maps or KV-event watches by Address:Port collides across DP ranks sharing a pod IP, and Envoy applies a single x-data-parallel-rank header to every fallback destination.
 - **Settled decision:** [Explicit per-rank endpoints for SGLang internal DP/DEP disaggregation](review/decisions/sglang_dp_rank_explicit_endpoints.md).
-- **Examples:** Observed in 15 PRs: [#3818](https://github.com/llm-d/llm-d-router/pull/3818#discussion_r4701440226), [#3761](https://github.com/llm-d/llm-d-router/pull/3761#discussion_r4427523726), [#2831](https://github.com/llm-d/llm-d-router/pull/2831#discussion_r4033597903)
+- **Examples:** Observed in 15 PRs: [#3820](https://github.com/llm-d/llm-d-router/pull/3820#discussion_r4691044085), [#3761](https://github.com/llm-d/llm-d-router/pull/3761#discussion_r4427523726), [#2831](https://github.com/llm-d/llm-d-router/pull/2831#discussion_r4033597903)
 
 ### Bounded metric labels and series cleanup
 
@@ -116,39 +116,38 @@ Release deprecation policy, plugin graduation tiers and frozen Stable v1 fixture
 
 ### N+2 deprecation for shipped surfaces and zero shims for unshipped surfaces
 
-When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), migrate configs and new tests to `llm-d.ai/v1`, hold unvalidated `apix/config/v1` fields, pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
+When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), migrate configs and new tests to `llm-d.ai/v1`, pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
 
-- **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, unvalidated v1 fields lock in N+2 debt, and uncoordinated default changes break llm-d/llm-d main guides.
+- **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.
 - **Reviewers accept:** Failing closed behind an opt-in flag for a shipped security exposure ([#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4516280144), [#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4614940274)).
 - **Settled decisions:** [Two-release deprecation shims required even during pre-1.0 config refactors](review/decisions/two_release_deprecation_shims_for_pre_v1_config.md), [Delete stranded deprecation helpers in the removal pull request](review/decisions/delete_stranded_deprecation_helpers_immediately.md).
-- **Examples:** Observed in 74 PRs: [#4518](https://github.com/llm-d/llm-d-router/pull/4518#discussion_r4825382624), [#4676](https://github.com/llm-d/llm-d-router/pull/4676#discussion_r4810159731), [#4583](https://github.com/llm-d/llm-d-router/pull/4583#discussion_r4744035343)
+- **Examples:** Observed in 73 PRs: [#4676](https://github.com/llm-d/llm-d-router/pull/4676#discussion_r4810159731), [#4583](https://github.com/llm-d/llm-d-router/pull/4583#discussion_r4744035343), [#3535](https://github.com/llm-d/llm-d-router/pull/3535#discussion_r4427213643)
 
 ### Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures
 
-When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/stable/v1/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/`, do not bolt experimental roles onto `Beta`/`Stable` plugins, keep two minor versions at `Beta` (defer no-op params), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures.
+When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/stable/v1/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/`, keep two minor versions at `Beta` (defer no-op params), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures.
 
-- **Why it matters:** Putting Alpha fields in apix/config/v1/ or experimental roles on Beta/Stable plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.
+- **Why it matters:** Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.
 - **Reviewers accept:** Registering parameterless or sibling model-server parsers at `Beta` when they parallel `Beta` parsers or default charts wire them ([#3904](https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071), [#4008](https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355)).
 - **Settled decision:** [Plugin graduation path across Alpha, Beta, and Stable tiers](review/decisions/plugin_graduation_tiers.md).
-- **Examples:** Observed in 19 PRs: [#4753](https://github.com/llm-d/llm-d-router/pull/4753#discussion_r4794874037), [#4298](https://github.com/llm-d/llm-d-router/pull/4298#discussion_r4785852877), [#2059](https://github.com/llm-d/llm-d-router/issues/2059#issuecomment-7336991308)
+- **Examples:** Observed in 18 PRs: [#4298](https://github.com/llm-d/llm-d-router/pull/4298#discussion_r4785852877), [#2059](https://github.com/llm-d/llm-d-router/issues/2059#issuecomment-7336991308), [#905](https://github.com/llm-d/llm-d-router/pull/905#issuecomment-4351689606)
 
 ### Unmerged upstream engine contracts and versioned GIE CRDs
 
-When targeting engine flags, endpoints, transports, or wire formats, or updating GIE CRDs/protos: hold or split router changes coupled to unmerged upstream contracts (gate coarse fallbacks opt-in), and consume versioned GIE CRDs/protos without vendoring (`test/e2e/artifacts/components/crds-istio` is the sole local-dev exception).
+When targeting engine flags, endpoints, transports, or wire formats, or updating GIE CRDs/protos: hold or split router changes coupled to unmerged upstream contracts, and consume versioned GIE CRDs/protos without vendoring (`test/e2e/artifacts/components/crds-istio` is the sole local-dev exception).
 
 - **Why it matters:** Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge.
 - **Settled decisions:** [Remote buf generation without vendoring upstream engine proto trees](review/decisions/remote_buf_proto_generation_without_vendoring.md), [vLLM Coord-Text-Tok Loopback frontend over dropped StageRPC UDS path](review/decisions/vllm_coord_text_tok_loopback_over_stage_rpc.md).
 - **Open question:** Whether unmodified upstream CRDs used by tests are fetched from GitHub on every run ([#1482](https://github.com/llm-d/llm-d-router/pull/1482#issuecomment-4633716490)) or cached in the repository to avoid rate-limited fetch failures ([#1482](https://github.com/llm-d/llm-d-router/pull/1482#issuecomment-4661288603)) ([details](review/open_questions/upstream_test_crd_caching.md)).
-- **Examples:** Observed in 27 PRs: [#4828](https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113), [#4878](https://github.com/llm-d/llm-d-router/pull/4878#discussion_r4815286942), [#4566](https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567)
+- **Examples:** Observed in 26 PRs: [#4828](https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113), [#4566](https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567), [#1035](https://github.com/llm-d/llm-d-router/pull/1035#discussion_r3244818645)
 
 ### Helm charts in config/charts/ and local Kustomize in test/e2e/artifacts/
 
-When changing deployment manifests or flags (`config/charts/`, `test/e2e/artifacts/`, or top-level dirs like `deploy/`): ship end-user surfaces solely via `config/charts/` Helm charts and structured config, keeping `test/e2e/artifacts/` Kustomize for local kind/E2E only and rejecting parallel top-level stacks.
+When changing deployment manifests or flags under `config/charts/` or `test/e2e/artifacts/`: ship end-user deployment surfaces solely via `config/charts/` Helm charts and structured config, keeping `test/e2e/artifacts/` Kustomize for local kind and E2E only.
 
-- **Why it matters:** Parallel top-level manifest directories fragment user-facing deployment surfaces and drift from config/charts/ Helm templates.
+- **Why it matters:** Shipping production flags only in test/e2e/artifacts/ Kustomize overlays leaves Helm chart installations missing supported configuration.
 - **Reviewers accept:** Updating `test/e2e/artifacts/` Kustomize manifests for local kind and E2E suites ([Helm charts for end-user releases and test/e2e/artifacts Kustomize manifests for local kind and E2E](review/decisions/helm_release_charts_with_dev_kustomize_manifests.md), [#1177](https://github.com/llm-d/llm-d-router/issues/1177#issuecomment-4478503514), [#2048](https://github.com/llm-d/llm-d-router/pull/2048#discussion_r3596786577)).
-- **Settled decision:** [Model-server calibration jobs in umbrella llm-d recipes rather than router Helm hooks](review/decisions/calibration_jobs_in_umbrella_recipes.md).
-- **Examples:** Observed in 32 PRs: [#3692](https://github.com/llm-d/llm-d-router/pull/3692#discussion_r4667669328), [#3804](https://github.com/llm-d/llm-d-router/pull/3804#discussion_r4433555812), [#634](https://github.com/llm-d/llm-d-router/issues/634)
+- **Examples:** Observed in 31 PRs: [#3804](https://github.com/llm-d/llm-d-router/pull/3804#discussion_r4433555812), [#1550](https://github.com/llm-d/llm-d-router/pull/1550#issuecomment-4656209920), [#634](https://github.com/llm-d/llm-d-router/issues/634)
 
 ## Settled architectural boundaries
 
@@ -156,11 +155,11 @@ Maintainer-settled subsystem boundaries across overload shedding, pool homogenei
 
 ### Capacity shedding in SaturationDetector or AdmissionPlugin
 
-When implementing overload shedding, capacity ceilings, or scheduling filters/scorers: place shedding in `SaturationDetector`, `AdmissionPlugin` (`Admitter`), or core band controls rather than `Filter`, `Scorer`, or Flow Control dispatch-gate holdback plugins.
+When implementing overload shedding or scheduling filters: place shedding in `SaturationDetector`, `AdmissionPlugin` (`Admitter`), or core Flow Control capacity checks rather than `Filter` plugins or Flow Control dispatch-gate holdback plugins.
 
-- **Why it matters:** Capacity ceilings in Scorer plugins are overridden by other weighted scorers, Filter shedding turns admitted requests into HTTP 503, and dispatch-gate holdback ties up queued capacity until TTL expiry.
+- **Why it matters:** Filter shedding turns admitted requests into HTTP 503, and Flow Control dispatch-gate holdback plugins split queues and break fairness policies.
 - **Settled decisions:** [Scorer-internal fallback over scheduler fallback profiles](review/decisions/scorer_internal_fallback_over_fallback_profiles.md), [Pre-admission header attribute extraction via dedicated plugin extension point](review/decisions/request_header_extractor_before_admission.md), [Drop endpoint subsetting under N+2 deprecation over flow-control subset gating](review/decisions/drop_endpoint_subsetting_over_flow_control_gating.md).
-- **Examples:** Observed in 40 PRs: [#4590](https://github.com/llm-d/llm-d-router/pull/4590#discussion_r4729968624), [#545](https://github.com/llm-d/llm-d-router/issues/545#issuecomment-5194281537), [#837](https://github.com/llm-d/llm-d-router/issues/837)
+- **Examples:** Observed in 39 PRs: [#4161](https://github.com/llm-d/llm-d-router/pull/4161#pullrequestreview-5949622134), [#545](https://github.com/llm-d/llm-d-router/issues/545#issuecomment-5194281537), [#837](https://github.com/llm-d/llm-d-router/issues/837)
 
 ### Homogeneous base model and role per InferencePool
 
@@ -185,7 +184,7 @@ When placing disaggregated multi-stage logic across `pkg/coordinator` and `pkg/s
 
 - **Why it matters:** Placing cluster-wide stage orchestration inside the pod-local sidecar couples worker proxies to cluster routing state and control-plane watches.
 - **Open question:** Whether the disaggregation sidecar should watch `InferencePool` and `Pod` objects from every decode pod to build its SSRF allowlist ([#1145](https://github.com/llm-d/llm-d-router/pull/1145#issuecomment-4479522771)) or avoid API-server watches from workload pods ([#1145](https://github.com/llm-d/llm-d-router/pull/1145#issuecomment-4489027953)) ([details](review/open_questions/sidecar_ssrf_allowlist_watches.md)).
-- **Examples:** Observed in 15 PRs: [#3692](https://github.com/llm-d/llm-d-router/pull/3692#discussion_r4667669276), [#1653](https://github.com/llm-d/llm-d-router/pull/1653#discussion_r3412845630), [#1145](https://github.com/llm-d/llm-d-router/pull/1145#issuecomment-4489027953)
+- **Examples:** Observed in 14 PRs: [#1653](https://github.com/llm-d/llm-d-router/pull/1653#discussion_r3412845630), [#1145](https://github.com/llm-d/llm-d-router/pull/1145#issuecomment-4489027953), [#1104](https://github.com/llm-d/llm-d-router/issues/1104#issuecomment-4449848790)
 
 ### Ingress-only header stripping
 

@@ -17,7 +17,7 @@ Related rule: [Unmerged upstream engine contracts and versioned GIE CRDs](../rul
 # Positions considered
 
 - **Position A**: Vendor copied upstream `.proto` files in-repo alongside a hardcoded file list, a downloaded `protoc` binary, and a curl sync script.[^pr-3903-rev-5766794124]
-- **Position B**: Run `buf generate` against pinned upstream git refs (`VLLM_REF`, `SGLANG_REF`) with directory-level `--path` filters and commit only the generated `.pb.go` files.[^pr-3903-rev-5766794124]
+- **Position B**: Run `buf generate` against pinned upstream git refs (`VLLM_REF`, `SGLANG_REF`) with scoped `--path` filters and commit only the generated `.pb.go` files.[^pr-3903-rev-5766794124]
 
 # Outcome
 

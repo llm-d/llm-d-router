@@ -1,7 +1,7 @@
 # Settled architectural boundaries
 
 ## Capacity shedding in SaturationDetector or AdmissionPlugin
-When implementing overload shedding, capacity ceilings, or scheduling filters/scorers: place shedding in `SaturationDetector`, `AdmissionPlugin` (`Admitter`), or core band controls rather than `Filter`, `Scorer`, or Flow Control dispatch-gate holdback plugins.
+When implementing overload shedding or scheduling filters: place shedding in `SaturationDetector`, `AdmissionPlugin` (`Admitter`), or core Flow Control capacity checks rather than `Filter` plugins or Flow Control dispatch-gate holdback plugins.
 
 ## Homogeneous base model and role per InferencePool
 When routing across models or disaggregated roles in an `InferencePool` or EPP: scope each pool and EPP to one homogeneous base model and role, routing distinct base models to separate pools via Gateway `HTTPRoute`.
