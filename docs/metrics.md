@@ -1192,8 +1192,10 @@ the count reported for a replacement endpoint with the same labels.
 *   **Release Stage:** ALPHA
 *   **Description:** P2P KV cache pulls this EPP replica has directed at each source endpoint
     that are still in flight. A pull counts from the request's `PreRequest` until its first
-    response chunk, or until its end of stream if the request ends without one. A source's
-    series is removed when its count returns to zero or the source endpoint leaves the pool.
+    response chunk, or until its end of stream if the request ends without one. That window
+    includes the computing endpoint's queue wait and the rest of prefill, so the gauge is an
+    upper bound on the transfers in flight. A source's series is removed when its count
+    returns to zero or the source endpoint leaves the pool.
 *   **Usage:** Pull load per source under a shared hot prefix. Sum across EPP replicas for the
     fleet-wide count.
 
