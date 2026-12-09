@@ -109,6 +109,24 @@ func TestDecodeRequestBody(t *testing.T) {
 				"tools": json.RawMessage(`{"a":"b\"}\\\""}`),
 			},
 		},
+		{
+			name:      "duplicate_inspected_overflow_then_valid",
+			raw:       `{"model":1e1000,"model":"ok"}`,
+			inspected: map[string]struct{}{"model": {}},
+			want:      map[string]any{"model": "ok"},
+		},
+		{
+			name:      "escaped_duplicate_inspected_overflow_then_valid",
+			raw:       `{"\u006dodel":1e1000,"model":"ok"}`,
+			inspected: map[string]struct{}{"model": {}},
+			want:      map[string]any{"model": "ok"},
+		},
+		{
+			name:      "inspected_field_overflow_errors",
+			raw:       `{"model":1e1000}`,
+			inspected: map[string]struct{}{"model": {}},
+			wantErr:   true,
+		},
 		{name: "array body errors", raw: `[1,2]`, wantErr: true},
 		{name: "null body errors", raw: `null`, wantErr: true},
 		{name: "string body errors", raw: `"text"`, wantErr: true},
@@ -227,11 +245,118 @@ func TestVisitJSONObjectCallbackErrorStops(t *testing.T) {
 	}
 }
 
+func splitJSONObject(data []byte) (map[string]json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	ok, _ := VisitJSONObject(data, func(key string, raw json.RawMessage, _ bool) error {
+		if fields == nil {
+			fields = make(map[string]json.RawMessage, 8)
+		}
+		fields[key] = raw
+		return nil
+	})
+	if !ok {
+		return nil, false
+	}
+	if fields == nil {
+		return make(map[string]json.RawMessage), true
+	}
+	return fields, true
+}
+
+func TestSplitJSONObject(t *testing.T) {
+	t.Parallel()
+
+	data := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	fields, ok := splitJSONObject(data)
+	if !ok {
+		t.Fatalf("splitJSONObject() ok = false, want true")
+	}
+	want := map[string]json.RawMessage{
+		"model":    json.RawMessage(`"m"`),
+		"messages": json.RawMessage(`[{"role":"user","content":"hi"}]`),
+	}
+	if diff := cmp.Diff(want, fields); diff != "" {
+		t.Fatalf("splitJSONObject() mismatch (-want +got):\n%s", diff)
+	}
+	raw := fields["messages"]
+	start := bytes.Index(data, raw)
+	if &raw[0] != &data[start] || cap(raw) != len(raw) {
+		t.Errorf("messages slice does not alias data with capped capacity")
+	}
+
+	empty, ok := splitJSONObject([]byte(" { } "))
+	if !ok || empty == nil || len(empty) != 0 {
+		t.Fatalf("splitJSONObject(empty) = (%v, %v), want (non-nil empty map, true)", empty, ok)
+	}
+
+	for _, bad := range []string{"", "null", "[]", `"s"`, "{", `{} {}`} {
+		if got, ok := splitJSONObject([]byte(bad)); ok || got != nil {
+			t.Errorf("splitJSONObject(%q) = (%v, %v), want (nil, false)", bad, got, ok)
+		}
+	}
+}
+
+func TestVisitJSONArrayElements(t *testing.T) {
+	t.Parallel()
+
+	data := []byte(` [ "plain" , "a\"b\\c][", {"k":[1,2]}, null , 42 ] `)
+	var elems []json.RawMessage
+	ok, err := VisitJSONArrayElements(data, func(elem json.RawMessage) error {
+		elems = append(elems, elem)
+		return nil
+	})
+	if err != nil || !ok {
+		t.Fatalf("VisitJSONArrayElements() = (%v, %v), want (true, nil)", ok, err)
+	}
+	var want []json.RawMessage
+	if err := json.Unmarshal(data, &want); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, elems); diff != "" {
+		t.Fatalf("elements mismatch (-want +got):\n%s", diff)
+	}
+	for i, elem := range elems {
+		start := bytes.Index(data, elem)
+		if start < 0 || &elem[0] != &data[start] || cap(elem) != len(elem) {
+			t.Errorf("elem[%d] does not alias input with capped capacity", i)
+		}
+	}
+
+	visited := 0
+	ok, err = VisitJSONArrayElements([]byte(" [ ] "), func(json.RawMessage) error {
+		visited++
+		return nil
+	})
+	if err != nil || !ok || visited != 0 {
+		t.Fatalf("empty array = (%v, %v, visited=%d), want (true, nil, 0)", ok, err, visited)
+	}
+
+	sentinel := errors.New("stop")
+	count := 0
+	ok, err = VisitJSONArrayElements([]byte(`[1,2,3]`), func(json.RawMessage) error {
+		count++
+		return sentinel
+	})
+	if !ok || !errors.Is(err, sentinel) || count != 1 {
+		t.Fatalf("early stop = (%v, %v, count=%d), want (true, sentinel, 1)", ok, err, count)
+	}
+
+	for _, bad := range []string{"", "{}", "[", "[1", `["unterminated`, "[1 2]", "[1,]", "[1] trailing", `["\\\"]`} {
+		ok, err := VisitJSONArrayElements([]byte(bad), func(json.RawMessage) error { return nil })
+		if err != nil || ok {
+			t.Errorf("VisitJSONArrayElements(%q) = (%v, %v), want (false, nil)", bad, ok, err)
+		}
+	}
+}
+
 func FuzzDecodeRequestBodyMatchesUnmarshal(f *testing.F) {
 	inspected := map[string]struct{}{"model": {}, "stream": {}, "max_tokens": {}}
 	for _, input := range []string{
 		`{}`, ` { } `, `null`, `[]`, `"text"`, `{`, `{} {}`,
 		`{"model":"a","model":"b","a":1,"a":2}`,
+		`{"model":1e1000}`,
+		`{"model":1e1000,"model":"ok"}`,
+		`{"\u006dodel":1e1000,"model":"ok"}`,
 		`{"\u006dodel":"x","é":1,"\ud800":2}`,
 		"{\"k\xff\":1}",
 		"{\"model\":\"v\xff\",\"raw\":\"a\xffb\"}",

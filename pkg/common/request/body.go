@@ -48,10 +48,7 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 		parsed[k] = decoded
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	if ok {
+	if ok && err == nil {
 		if parsed == nil {
 			return make(map[string]any), nil
 		}
