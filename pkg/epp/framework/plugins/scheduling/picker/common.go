@@ -85,8 +85,8 @@ func PoolKey(scoredEndpoints []*fwksched.ScoredEndpoint) uint64 {
 	return key
 }
 
-// PickerRand is a thread-safe random number generator shared by all pickers to avoid seeding
-// overhead and ensure controlled randomization.
+// PickerRand is a thread-safe random number generator shared by the random-picker and
+// weighted-random-picker instances that have no dedicated source, to avoid seeding overhead.
 var PickerRand = newLockedRand()
 
 // ShuffleScoredEndpoints randomly shuffles the scored endpoints.
