@@ -85,29 +85,53 @@ func TestSystemOneParser_ParseRequest(t *testing.T) {
 		t.Errorf("SkipResponseProcessing = %v, JSONValidated = %v, want false, true", result.SkipResponseProcessing, result.JSONValidated)
 	}
 	body := result.Body
-	if body.Model != "Qwen/Qwen3-0.6B" || !body.RenderRequest {
-		t.Errorf("body = {Model:%q RenderRequest:%v}, want model set and render request", body.Model, body.RenderRequest)
+	if body.Model != "Qwen/Qwen3-0.6B" || body.RenderRequest {
+		t.Errorf("body = {Model:%q RenderRequest:%v}, want model set and RenderRequest false", body.Model, body.RenderRequest)
 	}
 	if !bytes.Equal(body.RawBody, []byte(sampleRequest)) {
 		t.Errorf("RawBody = %s, want the request bytes", body.RawBody)
+	}
+	wantDecisions := &fwkrequest.DecisionsRequest{
+		Protocol:           fwkrequest.SystemOnePathSuffix,
+		SharedInput:        json.RawMessage(`{"ticket":"Charged twice","z":9007199254740993,"a":1e0}`),
+		CacheSalt:          "tenant-a",
+		ChatTemplateKwargs: json.RawMessage(`{"enable_thinking":false}`),
+	}
+	if diff := cmp.Diff(wantDecisions, body.Decisions); diff != "" {
+		t.Errorf("Decisions mismatch (-want +got):\n%s", diff)
 	}
 }
 
 func TestSystemOneParser_ParseRequest_StateShapes(t *testing.T) {
 	parser := NewSystemOneParser()
-	for name, state := range map[string]string{
-		"string": `"Charged twice"`,
-		"array":  `[1,2,3]`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			raw := `{"model":"m","state":` + state + `,"questions":{"q":{"type":"noul"}}}`
-			result, err := parser.ParseRequest(context.Background(), []byte(raw), systemOneHeaders)
+	tests := []struct {
+		name            string
+		raw             string
+		wantPayload     json.RawMessage
+		wantSharedInput json.RawMessage
+	}{
+		{name: "string", raw: `{"model":"m","state":"Charged twice","questions":{"q":{"type":"noul"}}}`, wantPayload: json.RawMessage(`"Charged twice"`), wantSharedInput: json.RawMessage(`"Charged twice"`)},
+		{name: "object", raw: `{"model":"m","state":{"ticket":"Charged twice"},"questions":{"q":{"type":"noul"}}}`, wantPayload: json.RawMessage(`{"ticket":"Charged twice"}`), wantSharedInput: json.RawMessage(`{"ticket":"Charged twice"}`)},
+		{name: "array", raw: `{"model":"m","state":[1,2,3],"questions":{"q":{"type":"noul"}}}`, wantPayload: json.RawMessage(`[1,2,3]`), wantSharedInput: json.RawMessage(`[1,2,3]`)},
+		{name: "null", raw: `{"model":"m","state":null,"questions":{"q":{"type":"noul"}}}`, wantPayload: json.RawMessage(`null`)},
+		{name: "empty_string", raw: `{"model":"m","state":"","questions":{"q":{"type":"noul"}}}`, wantPayload: json.RawMessage(`""`)},
+		{name: "missing", raw: `{"model":"m","questions":{"q":{"type":"noul"}}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := parser.ParseRequest(t.Context(), []byte(tt.raw), systemOneHeaders)
 			if err != nil {
 				t.Fatalf("ParseRequest() error = %v", err)
 			}
-			got := result.Body.Payload.(fwkrequest.PayloadMap)["state"]
-			if diff := cmp.Diff(json.RawMessage(state), got); diff != "" {
-				t.Errorf("state mismatch (-want +got):\n%s", diff)
+			gotPayload, _ := result.Body.Payload.(fwkrequest.PayloadMap)["state"].(json.RawMessage)
+			if diff := cmp.Diff(tt.wantPayload, gotPayload); diff != "" {
+				t.Errorf("payload state mismatch (-want +got):\n%s", diff)
+			}
+			if result.Body.Decisions == nil {
+				t.Fatal("Decisions = nil, want populated")
+			}
+			if diff := cmp.Diff(tt.wantSharedInput, result.Body.Decisions.SharedInput); diff != "" {
+				t.Errorf("Decisions.SharedInput mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

@@ -2240,3 +2240,186 @@ func TestSpeechPrefixFingerprint_UseRandomIsolatesRequests(t *testing.T) {
 	}
 	assert.Equal(t, speechPrefixHashes(t, stable), speechPrefixHashes(t, stable), "use_random false must fingerprint stably")
 }
+
+// decisionsPrefixHashes estimates a decisions body and returns its prefix block
+// hashes, applying the cache salt and domain the way Plugin.Produce does.
+func decisionsPrefixHashes(t *testing.T, decisions *fwkrequest.DecisionsRequest) [][]prefixhash.BlockHash {
+	t.Helper()
+	ctx := t.Context()
+	body := &fwkrequest.InferenceRequestBody{Decisions: decisions}
+	tp, err := estimateBackend{}.produce(ctx, body)
+	require.NoError(t, err)
+	body.TokenizedRequest = tp
+	tp.CacheSalt = CacheSaltFromBody(body)
+	tp.CacheSaltDomain = CacheSaltDomainFromBody(body)
+	return prefixhash.GetBlockHashes(ctx, &fwksched.InferenceRequest{
+		TargetModel: "Qwen/Qwen3-0.6B",
+		Body:        body,
+	}, 16, 2048)
+}
+
+func TestEstimateBackend_DecisionsSharedInput(t *testing.T) {
+	t.Run("string_unquoted_to_utf8", func(t *testing.T) {
+		plain, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:    fwkrequest.DecisionsPathSuffix,
+				SharedInput: json.RawMessage(`"Charged twice"`),
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PackBytes([]byte("Charged twice")), plain.Prompts[0].TokenIDs)
+
+		escaped, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:    fwkrequest.DecisionsPathSuffix,
+				SharedInput: json.RawMessage(`"Charged \u0074wice"`),
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, plain.Prompts[0].TokenIDs, escaped.Prompts[0].TokenIDs)
+	})
+
+	t.Run("structured_canonicalizes_keys_and_preserves_numbers", func(t *testing.T) {
+		a, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:    fwkrequest.SystemOnePathSuffix,
+				SharedInput: json.RawMessage(`{ "z": 9007199254740993, "nested": { "b": 2, "a": 1 }, "a": 1e0 }`),
+			},
+		})
+		require.NoError(t, err)
+		b, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:    fwkrequest.SystemOnePathSuffix,
+				SharedInput: json.RawMessage(`{"a":1e0,"nested":{"a":1,"b":2},"z":9007199254740993}`),
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, a.Prompts[0].TokenIDs, b.Prompts[0].TokenIDs)
+		assert.Equal(t, PackBytes([]byte(`{"a":1e0,"nested":{"a":1,"b":2},"z":9007199254740993}`)), a.Prompts[0].TokenIDs)
+	})
+
+	t.Run("structured_does_not_escape_html_chars", func(t *testing.T) {
+		tp, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:    fwkrequest.SystemOnePathSuffix,
+				SharedInput: json.RawMessage(`{"b":"<tag>&</tag>","a":1}`),
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PackBytes([]byte(`{"a":1,"b":"<tag>&</tag>"}`)), tp.Prompts[0].TokenIDs)
+	})
+
+	t.Run("trailing_whitespace_does_not_mutate_backing_slice", func(t *testing.T) {
+		for _, original := range []string{
+			`  {"a":1}  `,
+			`  {"z":"` + strings.Repeat("a", maxDecisionCanonicalJSONBytes+1) + `"}  `,
+		} {
+			buf := []byte(original)
+			_, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+				Decisions: &fwkrequest.DecisionsRequest{
+					Protocol:    fwkrequest.SystemOnePathSuffix,
+					SharedInput: json.RawMessage(buf),
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, original, string(buf), "packing must not overwrite caller-owned SharedInput bytes")
+		}
+	})
+
+	t.Run("oversized_structured_uses_bounded_fallback", func(t *testing.T) {
+		// Exceeds maxDecisionCanonicalJSONBytes: keeps raw bytes without tree decode.
+		payload := `{"z":"` + strings.Repeat("a", maxDecisionCanonicalJSONBytes) + `","a":1}`
+		tp, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:    fwkrequest.SystemOnePathSuffix,
+				SharedInput: json.RawMessage(payload),
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PackBytes([]byte(payload)), tp.Prompts[0].TokenIDs)
+
+		// Exceeds maxDecisionInputBytes: capped to maxEstimatedPromptTokens.
+		huge := `{"z":"` + strings.Repeat("b", maxDecisionInputBytes+1024) + `"}`
+		hugeTP, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:    fwkrequest.SystemOnePathSuffix,
+				SharedInput: json.RawMessage(huge),
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, maxEstimatedPromptTokens, hugeTP.TokenCount())
+	})
+
+	t.Run("empty_null_and_empty_string_produce_zero_tokens", func(t *testing.T) {
+		for _, raw := range []json.RawMessage{nil, json.RawMessage(`null`), json.RawMessage(`""`)} {
+			tp, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+				Decisions: &fwkrequest.DecisionsRequest{
+					Protocol:    fwkrequest.SystemOnePathSuffix,
+					SharedInput: raw,
+				},
+			})
+			require.NoError(t, err)
+			assert.Zero(t, tp.TokenCount())
+		}
+	})
+
+	t.Run("canceled_context_aborts_before_canonicalization", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := estimateBackend{}.produce(ctx, &fwkrequest.InferenceRequestBody{
+			Decisions: &fwkrequest.DecisionsRequest{
+				Protocol:    fwkrequest.SystemOnePathSuffix,
+				SharedInput: json.RawMessage(`{"a":1}`),
+			},
+		})
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+func TestDecisionsPrefixFingerprint_IsolationAndStability(t *testing.T) {
+	shared := json.RawMessage(`"` + strings.Repeat("customer billing ticket context ", 4) + `"`)
+
+	base := func() *fwkrequest.DecisionsRequest {
+		return &fwkrequest.DecisionsRequest{
+			Protocol:           fwkrequest.SystemOnePathSuffix,
+			SharedInput:        shared,
+			ChatTemplateKwargs: json.RawMessage(`{"enable_thinking":false,"mode":"fast"}`),
+			CacheSalt:          "tenant-a",
+		}
+	}
+
+	sysHashes := decisionsPrefixHashes(t, base())
+	require.NotEmpty(t, sysHashes)
+	require.NotEmpty(t, sysHashes[0])
+
+	// Reordered whitespace/keys in chat_template_kwargs over the same shared
+	// input must hit the exact same prefix blocks.
+	reordered := base()
+	reordered.ChatTemplateKwargs = json.RawMessage(`{ "mode": "fast", "enable_thinking": false }`)
+	assert.Equal(t, sysHashes, decisionsPrefixHashes(t, reordered))
+
+	// /v1/decisions and /v1/systemone must never collide on the same model.
+	decisionsProto := base()
+	decisionsProto.Protocol = fwkrequest.DecisionsPathSuffix
+	assert.NotEqual(t, sysHashes, decisionsPrefixHashes(t, decisionsProto))
+
+	// Different cache_salt must produce a distinct prefix-cache partition.
+	otherSalt := base()
+	otherSalt.CacheSalt = "tenant-b"
+	assert.NotEqual(t, sysHashes, decisionsPrefixHashes(t, otherSalt))
+
+	// Different chat_template_kwargs must produce a distinct partition.
+	otherKwargs := base()
+	otherKwargs.ChatTemplateKwargs = json.RawMessage(`{"enable_thinking":true,"mode":"fast"}`)
+	assert.NotEqual(t, sysHashes, decisionsPrefixHashes(t, otherKwargs))
+
+	// Absent, null, and empty object chat_template_kwargs must hash identically.
+	noKwargs := base()
+	noKwargs.ChatTemplateKwargs = nil
+	nullKwargs := base()
+	nullKwargs.ChatTemplateKwargs = json.RawMessage(`null`)
+	emptyObjKwargs := base()
+	emptyObjKwargs.ChatTemplateKwargs = json.RawMessage(`{ }`)
+	assert.Equal(t, decisionsPrefixHashes(t, noKwargs), decisionsPrefixHashes(t, nullKwargs))
+	assert.Equal(t, decisionsPrefixHashes(t, noKwargs), decisionsPrefixHashes(t, emptyObjKwargs))
+}

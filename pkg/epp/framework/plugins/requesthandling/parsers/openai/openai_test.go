@@ -3054,22 +3054,82 @@ func TestOpenAIParser_ParseDecisionsRequest(t *testing.T) {
 		t.Errorf("SkipResponseProcessing = %v, JSONValidated = %v, want false, true", result.SkipResponseProcessing, result.JSONValidated)
 	}
 	body := result.Body
-	if body.Model != "Qwen/Qwen3-0.6B" || !body.RenderRequest {
-		t.Errorf("body = {Model:%q RenderRequest:%v}, want model set and render request", body.Model, body.RenderRequest)
+	if body.Model != "Qwen/Qwen3-0.6B" || body.RenderRequest {
+		t.Errorf("body = {Model:%q RenderRequest:%v}, want model set and RenderRequest false", body.Model, body.RenderRequest)
 	}
 	if !bytes.Equal(body.RawBody, []byte(decisionsRequest)) {
 		t.Errorf("RawBody = %s, want the request bytes", body.RawBody)
 	}
+	wantDecisions := &request.DecisionsRequest{
+		Protocol:    request.DecisionsPathSuffix,
+		SharedInput: json.RawMessage(`[{"role":"user","content":[{"type":"input_text","text":"Charged twice"}]}]`),
+		CacheSalt:   "tenant-a",
+	}
+	if diff := cmp.Diff(wantDecisions, body.Decisions); diff != "" {
+		t.Errorf("Decisions mismatch (-want +got):\n%s", diff)
+	}
 }
 
-func TestOpenAIParser_ParseDecisionsRequest_StringInput(t *testing.T) {
-	body := `{"model":"m","input":"Charged \"twice\"","questions":[{"type":"predicate","instructions":"q"}]}`
-	result, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), decisionsHeaders)
-	if err != nil {
-		t.Fatalf("ParseRequest() error = %v", err)
+func TestOpenAIParser_ParseDecisionsRequest_Shapes(t *testing.T) {
+	parser := NewOpenAIParser()
+	tests := []struct {
+		name      string
+		body      string
+		wantInput json.RawMessage
+		want      *request.DecisionsRequest
+	}{
+		{
+			name:      "string_input_with_escapes",
+			body:      `{"model":"m","input":"Charged \"twice\"","questions":[{"type":"predicate","instructions":"q"}]}`,
+			wantInput: json.RawMessage(`"Charged \"twice\""`),
+			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix, SharedInput: json.RawMessage(`"Charged \"twice\""`)},
+		},
+		{
+			name:      "object_input_with_chat_template_kwargs",
+			body:      `{"model":"m","input":{"ticket":"Charged twice","id":42},"questions":[{"name":"q1"},{"name":"q2"}],"cache_salt":"s1","chat_template_kwargs":{"enable_thinking":false}}`,
+			wantInput: json.RawMessage(`{"ticket":"Charged twice","id":42}`),
+			want: &request.DecisionsRequest{
+				Protocol:           request.DecisionsPathSuffix,
+				SharedInput:        json.RawMessage(`{"ticket":"Charged twice","id":42}`),
+				CacheSalt:          "s1",
+				ChatTemplateKwargs: json.RawMessage(`{"enable_thinking":false}`),
+			},
+		},
+		{
+			name:      "null_input",
+			body:      `{"model":"m","input":null,"questions":[{"type":"predicate","instructions":"q"}]}`,
+			wantInput: json.RawMessage(`null`),
+			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix},
+		},
+		{
+			name:      "empty_string_input",
+			body:      `{"model":"m","input":"","questions":[{"type":"predicate","instructions":"q"}]}`,
+			wantInput: json.RawMessage(`""`),
+			want:      &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix},
+		},
+		{
+			name: "missing_input",
+			body: `{"model":"m","questions":[]}`,
+			want: &request.DecisionsRequest{Protocol: request.DecisionsPathSuffix},
+		},
 	}
-	if got := string(result.Body.Payload.(request.PayloadMap)[reqcommon.FieldInput].(json.RawMessage)); got != `"Charged \"twice\""` {
-		t.Errorf("input = %s, want it kept opaque", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := parser.ParseRequest(t.Context(), []byte(tt.body), decisionsHeaders)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if result.Body.RenderRequest {
+				t.Errorf("RenderRequest = true, want false")
+			}
+			gotInput, _ := result.Body.Payload.(request.PayloadMap)[reqcommon.FieldInput].(json.RawMessage)
+			if diff := cmp.Diff(tt.wantInput, gotInput); diff != "" {
+				t.Errorf("payload input mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.want, result.Body.Decisions); diff != "" {
+				t.Errorf("Decisions mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

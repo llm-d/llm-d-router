@@ -215,6 +215,10 @@ func TestWriteConversationPrefixUnkeyed(t *testing.T) {
 		{"conversations", &InferenceRequestBody{Conversations: &ConversationsRequest{
 			Items: []ConversationItem{{Type: "message", Role: "user", Content: "hi"}},
 		}}},
+		{"decisions", &InferenceRequestBody{Decisions: &DecisionsRequest{
+			Protocol:    DecisionsPathSuffix,
+			SharedInput: json.RawMessage(`"hi"`),
+		}}},
 		{"chat no messages", chatBody()},
 		{"chat system without user", chatBody(chatText("system", "preamble"))},
 		{"chat empty user text", chatBody(chatText("user", ""))},
@@ -283,6 +287,7 @@ func TestEveryRequestTypeDecidesConversationPrefix(t *testing.T) {
 		"Images":         "single-shot",
 		"Videos":         "single-shot",
 		"Transcriptions": "single-shot",
+		"Decisions":      "single-shot",
 		"Conversations":  "creates a conversation object; no generation",
 	}
 	prefixer := reflect.TypeFor[interface {

@@ -52,6 +52,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
@@ -2016,4 +2017,65 @@ func TestDropWireTransferFieldsMapsErrorsToCanonicalError(t *testing.T) {
 		err := dir.dropWireTransferFields(t.Context(), reqCtx, body)
 		require.Equal(t, want, err)
 	})
+}
+
+func TestDirector_DecisionsRoutesDropTransferParams(t *testing.T) {
+	metrics.Register()
+
+	const clientTransfer = `,"kv_transfer_params":{"do_remote_prefill":true},"ec_transfer_params":{"image":[]},"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7`
+	cases := []struct {
+		name      string
+		path      string
+		parser    fwkrh.Parser
+		body      string
+		keptField string
+	}{
+		{
+			name:      "decisions",
+			path:      "/v1/decisions",
+			parser:    openai.NewOpenAIParser(),
+			body:      `{"model":"llama-3-8b","input":"Charged twice","questions":[{"type":"predicate","instructions":"urgent?"}]`,
+			keptField: "questions",
+		},
+		{
+			name:      "systemone",
+			path:      "/v1/systemone",
+			parser:    systemone.NewSystemOneParser(),
+			body:      `{"model":"llama-3-8b","state":{"ticket":"Charged twice"},"questions":{"q":{"type":"noul","instructions":"urgent?"}}`,
+			keptField: "questions",
+		},
+	}
+
+	for _, tc := range cases {
+		for _, policy := range []reqcommon.BodyFieldsSanitizationPolicy{
+			reqcommon.BodyFieldsSanitizationPolicyStrip,
+			reqcommon.BodyFieldsSanitizationPolicyReject,
+		} {
+			t.Run(tc.name+"_"+string(policy)+"_drops_transfer_params", func(t *testing.T) {
+				cfg := NewConfig().WithBodyFieldsSanitizationPolicy(policy)
+				reqCtx, body, err := handleSanitizeRequest(t, cfg, tc.parser, tc.path, []byte(tc.body+clientTransfer+"}"))
+
+				require.NoError(t, err)
+				require.True(t, body.Mutated)
+				out := forwardedBody(t, reqCtx)
+				require.NotContains(t, out, reqcommon.FieldKVTransferParams)
+				require.NotContains(t, out, reqcommon.FieldECTransferParams)
+				require.NotContains(t, out, reqcommon.FieldBootstrapHost)
+				require.NotContains(t, out, reqcommon.FieldBootstrapPort)
+				require.NotContains(t, out, reqcommon.FieldBootstrapRoom)
+				require.Contains(t, out, tc.keptField)
+				requireNoSanitizeMetric(t)
+			})
+		}
+
+		t.Run(tc.name+"_clean_request_forwards_original_bytes", func(t *testing.T) {
+			raw := []byte(tc.body + "}")
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig(), tc.parser, tc.path, raw)
+
+			require.NoError(t, err)
+			require.False(t, body.Mutated)
+			require.Equal(t, raw, reqCtx.Request.RawBody)
+			requireNoSanitizeMetric(t)
+		})
+	}
 }
