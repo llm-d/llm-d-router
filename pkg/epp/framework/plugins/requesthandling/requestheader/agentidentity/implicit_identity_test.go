@@ -170,7 +170,7 @@ func TestImplicitIdentityConfig(t *testing.T) {
 		wantImplicit bool
 	}{
 		{name: "defaults", params: `{"implicitIdentity": true}`, wantImplicit: true},
-		{name: "zero_slack", params: `{"implicitIdentity": true, "implicitIdentityConfig": {"continuationSlackBlocks": 0}}`, wantImplicit: true},
+		{name: "zero_slack", params: `{"implicitIdentity": true, "implicitIdentityConfig": {"continuationSlackTokens": 0}}`, wantImplicit: true},
 		{name: "config_not_read_when_disabled", params: `{"implicitIdentityConfig": {"blockSizeTokens": -1}}`},
 	}
 	for _, tt := range tests {
@@ -193,7 +193,7 @@ func TestImplicitIdentityConfigRejected(t *testing.T) {
 	}{
 		{name: "publish_identity_false", params: `{"publishIdentity": false, "metrics": true, "implicitIdentity": true}`},
 		{name: "negative_block_size", params: `{"implicitIdentity": true, "implicitIdentityConfig": {"blockSizeTokens": -1}}`},
-		{name: "negative_slack", params: `{"implicitIdentity": true, "implicitIdentityConfig": {"continuationSlackBlocks": -1}}`},
+		{name: "negative_slack", params: `{"implicitIdentity": true, "implicitIdentityConfig": {"continuationSlackTokens": -1}}`},
 		{name: "negative_max_threads", params: `{"implicitIdentity": true, "implicitIdentityConfig": {"maxThreads": -1}}`},
 		{name: "negative_eviction_ttl", params: `{"implicitIdentity": true, "implicitIdentityConfig": {"evictionTtlSeconds": -1}}`},
 	}

@@ -18,6 +18,7 @@ package implicitidentity
 
 import (
 	"context"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -50,7 +51,7 @@ func (ix *Index) ResolveRequest(ctx context.Context, request *scheduling.Inferen
 		// A match within the slack can be shorter than the tip. The tip only
 		// moves forward, so a thread never shrinks onto another thread's
 		// prefix; the shorter request already holds the tip's prefix.
-		if ix.requiredPrefixLen(rc.fullBlocks) >= rec.prefixLen {
+		if ix.requiredPrefixLen(rc) >= rec.prefixLen {
 			ix.setTipLocked(rec, rc)
 		}
 	} else {
@@ -80,23 +81,33 @@ func (ix *Index) findContinuedThreadLocked(rc requestChain) *threadRecord {
 
 // setTipLocked makes the request the record's tip and updates byPrefix.
 //
-// The next request must match the tip's full blocks except the last
-// ContinuationSlackBlocks. The end of a prompt is not always rendered the same
-// way once it becomes history (the generation prompt, empty think tags, token
-// merges at the boundary), and the partial block alone does not absorb that
-// when the prompt ends on a block edge. At least one block must always match,
-// so an empty prefix never matches every request.
+// The next request must match every full block that ends before the tip's
+// last ContinuationSlackTokens tokens. The end of a prompt is not always
+// rendered the same way once it becomes history (the generation prompt,
+// empty think tags, token merges at the boundary), and those differences are
+// only a few tokens, so the slack is counted in tokens, not whole blocks. At
+// least one block must always match, so an empty prefix never matches every
+// request.
 func (ix *Index) setTipLocked(rec *threadRecord, rc requestChain) {
 	ix.removePrefixLocked(rec)
-	rec.prefixLen = ix.requiredPrefixLen(rc.fullBlocks)
+	rec.prefixLen = ix.requiredPrefixLen(rc)
 	rec.prefixKey = rc.hashes[rec.prefixLen-1]
 	ix.byPrefix[rec.prefixKey] = rec
 }
 
-// requiredPrefixLen is how many leading blocks of a tip with fullBlocks full
-// blocks the next request must match.
-func (ix *Index) requiredPrefixLen(fullBlocks int) int {
-	return max(fullBlocks-ix.slack, 1)
+// requiredPrefixLen is how many leading blocks of a tip the next request
+// must match: the full blocks that end at or before the tip's total token
+// count minus ContinuationSlackTokens. Block ends are absolute token
+// positions, so unaligned prompt boundaries cannot make a block inside the
+// slack required.
+func (ix *Index) requiredPrefixLen(rc requestChain) int {
+	limit := rc.tokens - ix.slackTokens
+	// blockEnds is increasing, so Search finds the number of blocks that end
+	// at or before the limit.
+	required := sort.Search(len(rc.blockEnds), func(i int) bool {
+		return rc.blockEnds[i] > limit
+	})
+	return min(max(required, 1), rc.fullBlocks)
 }
 
 // removePrefixLocked removes the record from byPrefix, unless a newer tip has

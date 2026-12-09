@@ -37,9 +37,14 @@ const maxBlocks = 1 << 20
 type requestChain struct {
 	// hashes holds one hash per block; each covers every block before it.
 	hashes []prefixhash.BlockHash
+	// blockEnds holds, parallel to hashes, the absolute token position at
+	// which each block ends, counted over all prompts.
+	blockEnds []int
 	// fullBlocks counts the blocks a later request can be matched on: every
 	// block except a trailing partial block of the last prompt.
 	fullBlocks int
+	// tokens is the total number of prompt tokens.
+	tokens int
 }
 
 // getChainHashes hashes the request's tokens into one chain of block
@@ -54,24 +59,36 @@ func getChainHashes(ctx context.Context, request *scheduling.InferenceRequest, b
 	if len(perPrompt) == 0 {
 		return requestChain{}
 	}
+	totalTokens := 0
 	total := 0
 	for _, prompt := range perPrompt {
 		total += len(prompt)
 	}
+	for _, n := range promptTokens {
+		totalTokens += n
+	}
 	hashes := make([]prefixhash.BlockHash, 0, total)
+	blockEnds := make([]int, 0, total)
+	// promptStart is the absolute token position at which the current prompt
+	// begins. Blocks are aligned to their own prompt's start, and a prompt's
+	// trailing partial tokens belong to no block, so a block's end position
+	// cannot be recovered from its index alone.
+	promptStart := 0
 	for i, prompt := range perPrompt {
-		for _, h := range prompt {
+		for j, h := range prompt {
 			if i > 0 {
 				h = rechainHash(h, hashes[len(hashes)-1])
 			}
 			hashes = append(hashes, h)
+			blockEnds = append(blockEnds, promptStart+(j+1)*blockSize)
 		}
+		promptStart += promptTokens[i]
 	}
 	fullBlocks := len(hashes)
 	if promptTokens[len(promptTokens)-1]%blockSize != 0 {
 		fullBlocks--
 	}
-	return requestChain{hashes: hashes, fullBlocks: fullBlocks}
+	return requestChain{hashes: hashes, blockEnds: blockEnds, fullBlocks: fullBlocks, tokens: totalTokens}
 }
 
 // rechainHash chains a block hash onto the previous one, with the same

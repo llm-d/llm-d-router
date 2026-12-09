@@ -95,7 +95,7 @@ func TestResolveSlack(t *testing.T) {
 
 func TestResolveZeroSlack(t *testing.T) {
 	zero := 0
-	ix := testIndex(Config{ContinuationSlackBlocks: &zero})
+	ix := testIndex(Config{ContinuationSlackTokens: &zero})
 	tip := tokens(0, 20)
 
 	a := resolve(t, ix, tip)
@@ -104,6 +104,53 @@ func TestResolveZeroSlack(t *testing.T) {
 	}
 	if got := resolve(t, ix, join(tip, tokens(600, 8))); got != a {
 		t.Errorf("with no slack, a request extending the tip got thread %q, want %q", got, a)
+	}
+}
+
+// TestResolveTokenSlack: a slack smaller than a block forgives only the
+// tip's trailing tokens, not its whole last block.
+func TestResolveTokenSlack(t *testing.T) {
+	two := 2
+	ix := testIndex(Config{ContinuationSlackTokens: &two})
+	tip := tokens(0, 22) // 5 full blocks + 2 tokens; the first 5 blocks (20 tokens) are required
+
+	a := resolve(t, ix, tip)
+	// A request changing the tip's last full block does not continue the
+	// thread: the slack covers only the 2 trailing tokens.
+	if got := resolve(t, ix, join(tip[:16], tokens(500, 8))); got == a {
+		t.Error("request changing the last full block continued the thread under a sub-block slack")
+	}
+	// Changing only the trailing 2 tokens stays within the slack: the first
+	// 5 blocks still match.
+	if got := resolve(t, ix, join(tip[:20], tokens(700, 8))); got != a {
+		t.Errorf("request changing only the trailing tokens got thread %q, want %q", got, a)
+	}
+	// A request extending that request continues the thread.
+	if got := resolve(t, ix, join(tip[:20], tokens(700, 8), tokens(600, 8))); got != a {
+		t.Errorf("request extending the tip got thread %q, want %q", got, a)
+	}
+}
+
+// TestResolveMultiPromptTokenSlack: earlier prompts' partial tails shift
+// block end positions, so the slack cut must use absolute token positions,
+// not the block count. Two 2-token prompts before a 12-token prompt make the
+// last block end at token 16 of 16: with the default 4-token slack it is
+// inside the slack and must not be required.
+func TestResolveMultiPromptTokenSlack(t *testing.T) {
+	ix := testIndex(Config{})
+	head := tokens(0, 2)
+	mid := tokens(10, 2)
+	tail := tokens(20, 12) // 3 blocks, ending at absolute tokens 8, 12, 16
+
+	a := resolve(t, ix, head, mid, tail)
+	// The last block of the third prompt ends inside the slack, so changing
+	// it still continues the thread.
+	if got := resolve(t, ix, head, mid, join(tail[:8], tokens(500, 4))); got != a {
+		t.Errorf("request changing a block inside the slack got thread %q, want %q", got, a)
+	}
+	// The block ending at token 12 is required: changing it forks.
+	if got := resolve(t, ix, head, mid, join(tail[:4], tokens(600, 8))); got == a {
+		t.Error("request changing a block below the slack continued the thread")
 	}
 }
 
