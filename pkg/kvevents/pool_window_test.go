@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -227,6 +228,27 @@ func TestWindowIndex_StoreBeforeFullAttention(t *testing.T) {
 			requireGroups(ctx, t, pool.WindowIndex(), keys[3:], 0)
 		})
 	}
+}
+
+// The residency gauges are unlabeled and describe the prefix index: a window
+// index add, the last write of this batch, leaves them alone.
+func TestWindowIndex_LeavesResidencyGauges(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, _ := newWindowTestPool(t)
+	window := 16
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(4, 4300)
+
+	process(ctx, pool,
+		groupStore(0, KVCacheSpecKindSlidingWindow, &window, tokens, engineKeys[3:], 0),
+		groupStore(1, KVCacheSpecKindFullAttention, nil, tokens, engineKeys, 0))
+
+	prefix, ok := idx.(*kvblock.InMemoryIndex)
+	require.True(t, ok)
+	stats := prefix.Stats()
+	require.Equal(t, 4, stats.ResidentKeys)
+	assert.Equal(t, float64(stats.ResidentKeys), testutil.ToFloat64(metrics.IndexResidentKeys))
+	assert.Equal(t, float64(stats.ResidentBytes), testutil.ToFloat64(metrics.IndexResidentBytes))
 }
 
 // A sliding-window removal later in the batch applies after the store.

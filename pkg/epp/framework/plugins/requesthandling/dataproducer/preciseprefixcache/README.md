@@ -84,7 +84,10 @@ a store whose engine blocks are larger than `blockSizeTokens` is skipped too,
 since the prefix index resolves such a block to only its last canonical block.
 `kvEventsConfig.windowIndexConfig` sizes the window index (`size` and
 `podCacheSize`, as in `inMemoryConfig`); it defaults to
-`indexerConfig.kvBlockIndexConfig.inMemoryConfig`.
+`indexerConfig.kvBlockIndexConfig.inMemoryConfig`. The residency
+gauges (`llm_d_epp_kv_cache_index_resident_keys` and
+`llm_d_epp_kv_cache_index_resident_bytes`) keep describing the prefix index;
+the memory backend's counters include the window index.
 
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)

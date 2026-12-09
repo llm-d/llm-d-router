@@ -401,6 +401,8 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		if err != nil {
 			return nil, fmt.Errorf("failed to create the sliding-window index: %w", err)
 		}
+		// The residency gauges are unlabeled and describe the prefix index.
+		windowIndex.LeaveResidencyGauges()
 		p.windowIndex = windowIndex
 	}
 
@@ -990,7 +992,7 @@ func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIde
 			requestKeys = append(requestKeys, rk)
 		}
 		if len(requestKeys) == 0 {
-			metrics.KVEventStoresSkipped.WithLabelValues(string(KVCacheSpecKindSlidingWindow), "unresolved_window_blocks").Inc()
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(KVCacheSpecKindSlidingWindow), "unresolved_window_blocks").Inc()
 			continue
 		}
 		if err := p.windowIndex.Add(ctx, engineKeys, requestKeys, s.entries); err != nil {
