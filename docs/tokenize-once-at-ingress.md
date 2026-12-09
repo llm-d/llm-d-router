@@ -7,7 +7,7 @@ By default today, `llm-d` renders and tokenizes every text prompt twice. On ingr
 This proposal tokenizes every prompt **at most once, at ingress**, across **vLLM** and **SGLang** over **`Tokens -> Tokens` model servers**:
 
 1. **Coordinator + EPP (default deployment):** In `Coord-Text-Tok` (text client, token-out worker), each pod runs a local Rust engine frontend sidecar (`vllm-rs` over `GrpcLlm`, or `sgl-router`) in **`Loopback`** mode ([Section 3.5](#35-frontend-loopback-and-rejected-alternatives)). Coordinator forwards text requests to the frontend sidecar, which tokenizes each prompt once and sends a token `Generate` callback to Coordinator. Coordinator runs worker stages (`conditional-decode` on vLLM, `encode`, `prefill`, `decode`) over gRPC (`vllm.Inference` or `sglang.api.v1.SglangService`) with token IDs. Workers return output token IDs, and the frontend sidecar formats the client response. In `Coord-Tok-Tok` (token client, token-out worker), Coordinator forwards client token IDs over gRPC without sidecar calls. EPP reads token IDs from the gRPC payload and skips its tokenizer.
-2. **EPP alone (`EPP-Tok-Tok`):** For pre-tokenized requests on vLLM and SGLang, EPP scores prefix-cache affinity from client token IDs and forwards the request unchanged. Single tokenization for text clients in `EPP alone` mode stays out of scope ([Section 3.2](#32-decision-focus-on-tokens---tokens-model-servers)).
+2. **EPP alone (`EPP-Tok-Tok`):** For pre-tokenized requests on vLLM and SGLang, EPP scores prefix-cache affinity from client token IDs, drops client transfer and rank fields, and forwards the token payload. Single tokenization for text clients in `EPP alone` mode stays out of scope ([Section 3.2](#32-decision-focus-on-tokens---tokens-model-servers)).
 
 Execution progress, open upstream gaps, and milestone checklists live in the tracking issues ([Section 6](#6-execution-and-tracking)).
 
@@ -60,9 +60,9 @@ As `llm-d` adopts `Coordinator + EPP` as its default deployment, this proposal s
 - **No single tokenization in `EPP alone` text deployments:** Standalone EPP text pools still render prompts on the worker unless they use tactical HTTP token forwarding.
 - **Sidecar round trip per token chunk:** In `Coord-Text-Tok`, each output frame crosses two pod-local streams (`client <-> Coordinator <-> sidecar <-> Coordinator <-> worker`). Non-streaming requests take the same streaming path, so EPP reads the first output frame of every request ([Section 4.1](#41-coordinator--epp)).
 - **Remote generation client surface upstream:** Each engine frontend needs a remote token gRPC client (`GrpcLlm` in `vllm-rs`, and `sglang.api.v1` forwarding in `sgl-router`).
-- **Output decode on workers:** Workers match stop strings on their decoded output, which keeps stop strings in the engine. SGLang workers decode every output stream and send text next to the token IDs. On vLLM, the frontend decodes token IDs itself because its parsers read token-attributed text. A vLLM worker therefore decodes only requests with stop strings, which limits worker CPU and frame size to those requests.
+- **Output decode on workers:** Workers load a tokenizer to match stop strings in the engine. SGLang decodes every stream, while vLLM decodes only requests with stop strings because its frontend decodes token IDs itself ([Section 5.4](#54-skew-detection-parity-and-pool-topology)).
 
-**Fallback:** The phased delivery order limits risk when upstream dependencies lag. Passthrough modes need no frontend sidecar, and any API without `Loopback` support keeps its HTTP route. On SGLang, the worker renders the prompt on that route. On vLLM, Coordinator can forward rendered `prompt_token_ids` over HTTP while the worker builds the response.
+**Fallback:** The phased delivery order limits risk when upstream dependencies lag. Passthrough modes need no frontend sidecar. Any API or pool without `Loopback` support stays on the existing HTTP worker path (outside **P2**) until its upstream dependencies land.
 
 **Unsupported options:** Strict lowering rejects any request option that the `Loopback` frontend cannot lower to token gRPC. No worker generates for a rejected request.
 
@@ -78,7 +78,7 @@ The remaining six combinations form three `<Router>-<Client>-<ServerOut>` modes 
 | :--- | :--- | :--- | :--- | :--- |
 | **`Coord-Text-Tok`** (`Loopback`) | [`Coordinator + EPP`](#41-coordinator--epp) | `Text -> Text` | `Tokens -> Tokens` | Coordinator forwards text requests to a pod-local Rust frontend sidecar (`vllm-rs` or `sgl-router`), receives token gRPC callbacks, and disaggregates worker calls over `vllm.Inference` or `sglang.api.v1`. |
 | **`Coord-Tok-Tok`** *(passthrough)* | [`Coordinator + EPP`](#41-coordinator--epp) | `Tokens -> Tokens` | `Tokens -> Tokens` | Coordinator bypasses the frontend sidecar and disaggregates client token requests directly over gRPC. |
-| **`EPP-Tok-Tok`** *(passthrough)* | [`EPP alone`](#42-epp-alone) | `Tokens -> Tokens` | `Tokens -> Tokens` | EPP scores prefix-cache affinity from client token IDs and forwards requests unchanged to workers or `pd-sidecar`. |
+| **`EPP-Tok-Tok`** *(passthrough)* | [`EPP alone`](#42-epp-alone) | `Tokens -> Tokens` | `Tokens -> Tokens` | EPP scores prefix-cache affinity from client token IDs, drops client transfer and rank fields, and forwards the token payload to workers or `pd-sidecar`. |
 
 Frontend policy across these six combinations:
 
@@ -140,7 +140,7 @@ sequenceDiagram
 - **Disaggregated P/D:** Coordinator reuses the callback `token_ids` slice across stages. On vLLM, EPP returns gRPC `FAILED_PRECONDITION` before any worker call when `conditional-decode` (`Prefer: if-available`) misses the prefix cache. Coordinator then runs vLLM `encode -> prefill -> decode` via `GenerateRequest.kv`. On SGLang, Coordinator runs `prefill` and `decode` concurrently over `sglang.api.v1` (`prefill` calls `--encoder-urls` in EPD).
 - **Stop strings:** Workers match stop strings on their decoded output and end the stream themselves ([Section 4.1.2](#412-generate-stage-rpc-requirements-vllminference-sglangapiv1-on-workers)).
 - **Worker stream:** The frontend sidecar calls the streaming `Generate` RPC (`vllm.Inference/GenerateStream`, or `sglang.api.v1` with `stream = true`) for every request, including non-streaming clients (`stream: false`). EPP then reads the first output frame of every request so `inflight-load-producer`, `latency-observer-producer-hub`, and TTFT/TPOT metrics observe prefill completion.
-- **Stream cancellation:** When a client disconnects, Coordinator cancels active worker gRPC streams directly through the request-ID join ([Section 4.1.3](#413-stream-cancellation)).
+- **Stream cancellation:** When a client disconnects, Coordinator cancels active worker gRPC streams directly through the correlation-ID join ([Section 4.1.3](#413-stream-cancellation)).
 - **Token passthrough (`Coord-Tok-Tok`):** Token clients bypass the frontend sidecar. Coordinator runs `Generate(token_ids)` directly and can stream unary token calls and merge frames in Coordinator.
 - **One stage implementation per engine:** In the modes of this proposal, every client route becomes a token request before worker stages run. Text routes pass through the frontend sidecar, vLLM HTTP `/inference/v1/generate` maps to gRPC under `worker_protocol: grpc`, and gRPC token routes arrive in that form. `encode`, `prefill`, and `decode` then run the gRPC implementation of the engine for every route.
 - **Ingress tokenizer routes:** Coordinator can forward `/tokenize`, `/detokenize`, and `/v1/messages/count_tokens` to the local `Loopback` sidecar on token-only pools ([Section 4.1.4](#414-ingress-routes)).
@@ -157,13 +157,13 @@ The table below defines the contract of each side for **Chat** (`/v1/chat/comple
 | **Token request** | Frontend | Send the token `Generate` calls of each request to the callback listener as streams (`vllm.Inference/GenerateStream`, or `sglang.api.v1` with `stream = true`). Carry every lowered parameter of the client APIs. Reject requests that cannot be lowered without falling back to worker text routes. |
 | **Stop strings & output** | Frontend | Send stop strings with the token request so the worker matches them ([Section 4.1.2](#412-generate-stage-rpc-requirements-vllminference-sglangapiv1-on-workers)). Build the client SSE or JSON response from worker frames and end at the stop reason that the worker reports. |
 | **Media** | Frontend | Read media from the `data:` URIs of the forwarded request. Send each item with its `mm_hash` and placeholder span, as a metadata-only item or with raw bytes, and send no pixel tensors. |
-| **Request context** | Frontend | Send the client request ID and trace headers with each callback call. Optionally forward a configured list of client headers as call metadata. End the callback call when the client disconnects. |
+| **Request context** | Frontend | Return the `x-request-id` correlation ID and trace headers with each callback call. Optionally forward a configured list of client headers as call metadata. End the callback call when the client disconnects. |
 | **Skew & LoRA** | Frontend | Send `render_fingerprint` as `x-render-fingerprint` metadata and map `RENDER_FINGERPRINT_MISMATCH` to HTTP `409 Conflict`. Accept vLLM adapter names without a local engine. |
-| **Ingress steps** | Coordinator | Before forwarding, strip client token and transfer fields ([Section 5.2](#52-security-and-trust-boundaries)) and reject stateful Responses fields ([Section 5.3](#53-stateful-responses-and-conversations)). Validate `x-request-id`, strip internal and client `x-render-fingerprint` headers, and inline media URLs as `data:` URIs ([Section 5.1](#51-multimodal-requests)). |
+| **Ingress steps** | Coordinator | Before forwarding, strip client token and transfer fields ([Section 5.2](#52-security-and-trust-boundaries)) and reject stateful Responses fields ([Section 5.3](#53-stateful-responses-and-conversations)). Validate the client `x-request-id`, mint a unique per-request correlation ID to send to the frontend in `x-request-id`, strip internal and client `x-render-fingerprint` headers, and inline media URLs as `data:` URIs ([Section 5.1](#51-multimodal-requests)). |
 | **Callback listener** | Coordinator | Serve the worker contract of the frontend on `127.0.0.1` (or optional UDS): token `Generate` methods, health, aborts, and model metadata. Reject un-lowered text routes. Run each call through `conditional-decode`, `encode`, `prefill`, and `decode`. |
-| **Request join** | Coordinator | Join each callback call to its client request by request ID. Forward client headers to EPP, keep one trace, cancel worker streams directly when the client disconnects, and reject unmatched callback calls. |
+| **Request join** | Coordinator | Join each callback call to its client request by the minted correlation ID, and restore the validated client `x-request-id` on outbound worker calls and responses. Forward client headers to EPP, keep one trace, cancel worker streams directly when the client disconnects, and reject unmatched callback calls. |
 
-The request context reaches the callback call in two ways. The frontend can forward a configured list of client headers as call metadata, which needs no state in Coordinator but covers listed headers only. The request-ID join needs only the request ID from the frontend and covers every client header. It also rejects unmatched local calls on `127.0.0.1` and lets Coordinator cancel worker streams directly.
+The request context reaches the callback call in two ways. The frontend can forward a configured list of client headers as call metadata, which needs no state in Coordinator but covers listed headers only. The correlation-ID join needs only the minted `x-request-id` from the frontend, prevents collisions when concurrent clients send the same `x-request-id`, and covers every client header. It also rejects unmatched local calls on `127.0.0.1` and lets Coordinator cancel worker streams directly.
 
 Token clients bypass the frontend sidecar. Coordinator serves `Coord-Tok-Tok` routes directly ([Section 4.1.4](#414-ingress-routes)).
 
@@ -184,7 +184,7 @@ The table below lists each trigger that ends a worker gRPC stream early in `Coor
 | Trigger | Coordinator Action | Client Result |
 | :--- | :--- | :--- |
 | **Client disconnect** | Cancel every open worker gRPC stream of the request (`encode`, `prefill`, `decode`) when the joined client request ends or the frontend ends the callback call. | None. |
-| **Sidecar crash mid-stream** | Cancel worker gRPC streams of every open `Coord-Text-Tok` request and fail `/readyz` until kubelet restarts the sidecar ([Section 5.5](#55-sidecar-health-and-failure-modes)). | The response ends with an error. |
+| **Sidecar crash mid-stream** | Cancel worker gRPC streams of every open `Coord-Text-Tok` request ([Section 5.5](#55-sidecar-health-and-failure-modes)). | The response ends with an error. |
 | **Retryable KV or EC load failure before the first output token** (vLLM `UNAVAILABLE`, or an SGLang stream error with `retryable = true`) | Re-run that stage and the stage before it (or both P/D legs on SGLang) with bounded attempts ([Section 5.1](#51-multimodal-requests)). After the last attempt, apply the next row. | None when a re-run succeeds. |
 | **Other worker error or abort** | Cancel the other open worker gRPC streams of the request and end the callback call. Do not re-run a stage. | The response ends with the error or abort finish reason. |
 
@@ -199,7 +199,7 @@ The table below names the owner of each client route in `Coordinator + EPP`. [`d
 | Route | Owner | Behavior |
 | :--- | :--- | :--- |
 | `POST /v1/chat/completions`, string `/v1/completions`, `/v1/messages`, `/v1/responses` | Coordinator | Run pre-forward ingress checks and forward the request to the `Loopback` frontend sidecar (`Coord-Text-Tok`). Reject stateful Responses fields with `400` ([Section 5.3](#53-stateful-responses-and-conversations)). |
-| `POST /inference/v1/generate`, `/generate`, token-array `/v1/completions`, and gRPC `Generate` methods | Coordinator | Bypass the frontend sidecar and run `Generate` directly (`Coord-Tok-Tok`). |
+| `POST /inference/v1/generate`, `/generate`, token-array `/v1/completions`, and gRPC `Generate` methods | Coordinator | Bypass the frontend sidecar and run `Generate` directly (`Coord-Tok-Tok`). SGLang `/generate` and `sglang.api.v1` requests that carry `text` instead of `input_ids` also bypass the sidecar. Workers tokenize `text` (or reject it under `--skip-tokenizer-init`), and EPP scores prefix cache from tokens only when `input_ids` is set. |
 | Other gRPC methods | Gateway route, EPP, Coordinator | Allow claimed generate methods, health checks, and explicitly configured methods. Reject all other gRPC methods with `PERMISSION_DENIED` ([Section 5.2](#52-security-and-trust-boundaries)). |
 | `POST /tokenize`, `/detokenize`, `/v1/messages/count_tokens` | Coordinator | Forward to the local `Loopback` sidecar on token-only pools, or proxy to decode pods on HTTP pools. |
 | `GET /healthz`, `/readyz` | Coordinator | Answer without a worker call. `/readyz` fails while the sidecar is unhealthy ([Section 5.5](#55-sidecar-health-and-failure-modes)). |
@@ -212,7 +212,7 @@ Coordinator serves its own Prometheus metrics on a separate port (`--metrics-por
 
 Without Coordinator, Envoy routes pre-tokenized client traffic directly to the `InferencePool` (aggregated workers or decode pods with `pd-sidecar`) and calls EPP over `ext_proc`. Under Principles **P4** and **P5**, EPP never changes the request path or wire protocol and never proxies worker calls:
 
-- **Token passthrough (`EPP-Tok-Tok`):** EPP extracts client token IDs and `mm_hashes`, skips `token-producer`, scores prefix-cache affinity, and forwards the body unchanged.
+- **Token passthrough (`EPP-Tok-Tok`):** EPP extracts client token IDs and `mm_hashes`, skips `token-producer`, scores prefix-cache affinity, drops client transfer and rank fields ([Section 5.2](#52-security-and-trust-boundaries)), and forwards the token payload.
 - **Disaggregated P/D (`pd-sidecar`):** When EPP selects a prefill endpoint, Envoy sends the token request to `pd-sidecar` with `x-llm-d-prefiller-host-port`. `pd-sidecar` then runs prefill and decode in token space.
 
 ---
@@ -240,7 +240,7 @@ Untrusted token IDs on Chat, Messages, or Responses let callers bypass system pr
 - **Cluster-internal worker gRPC:** Kubernetes `NetworkPolicy` or service-mesh mTLS restricts worker gRPC ports (`vllm.Inference` and `sglang.api.v1`) to Envoy, Coordinator, and `pd-sidecar`. Network isolation blocks direct external access and unauthenticated admin calls.
 - **Client gRPC routes:** Worker gRPC ports serve admin RPCs next to generation (`vllm.Control` on vLLM, and `Abort`, weight updates, `SetInternalState`, and text RPCs on `sglang.api.v1`). EPP and Coordinator passthrough allow only claimed generate methods, health checks (`/grpc.health.v1.Health/Check`, `/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`, `/vllm.grpc.engine.VllmEngine/HealthCheck`), and configured methods. Both answer all other gRPC calls (matching gRPC `content-type` or `te: trailers`) with `PERMISSION_DENIED`.
 - **Media URLs on token routes:** `replace-media-urls` does not apply in `Coord-Tok-Tok` and `EPP-Tok-Tok`. Workers fetch client media URLs directly and rely on worker-side private-IP blocking and domain allowlists.
-- **Callback listener (`Loopback`):** The callback listener binds pod-local `127.0.0.1` (or an optional Unix socket) and enforces an explicit route allowlist that rejects un-lowered text routes. Coordinator uses the request-ID join to reject unmatched local calls.
+- **Callback listener (`Loopback`):** The callback listener binds pod-local `127.0.0.1` (or an optional Unix socket) and enforces an explicit route allowlist that rejects un-lowered text routes. Coordinator uses the correlation-ID join to reject unmatched local calls.
 
 ### 5.3 Stateful Responses and Conversations
 
@@ -266,7 +266,7 @@ On vLLM, EPP namespaces LoRA KV-cache blocks by `TargetModel`, and `vllminferenc
 In `Coord-Text-Tok`, workers run no chat template and no output parser, so the local `Loopback` frontend sidecar handles prompt rendering, validation errors, and response formatting. Helm runs the frontend as a Kubernetes native sidecar container in the Coordinator pod:
 
 - **Health gating:** Coordinator gates `/readyz` on the frontend sidecar's HTTP health endpoint (`/health` on `vllm-rs`, `/healthz` on `sgl-router`) and handles startup ordering before traffic arrives.
-- **Mid-stream crash recovery:** When the sidecar crashes mid-stream, Coordinator aborts open `Coord-Text-Tok` streams and cancels their worker streams. Coordinator fails `/readyz` until kubelet restarts the sidecar.
+- **Mid-stream crash recovery:** When the sidecar crashes, Coordinator fails `/readyz` until kubelet restarts it and cancels open `Coord-Text-Tok` worker streams ([Section 4.1.3](#413-stream-cancellation)).
 - **Admission control:** Coordinator bounds in-flight requests per sidecar and sheds excess with `503` and `Retry-After`. It also exports `render_inflight` and `render_queue_depth` metrics so long-context bursts add no TTFT tail latency.
 
 ### 5.6 Helm, Capacity, and Rollout
