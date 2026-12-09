@@ -19,6 +19,7 @@ package kvblock_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -370,20 +371,25 @@ func TestWalkCapabilityThroughDecorators(t *testing.T) {
 }
 
 // Concurrent walks and writes on one index must each see complete per-key
-// entries.
+// entries, and resolving a visited ordinal must stay safe while a writer
+// interns a new name.
 func TestWalkKeysConcurrentReadersAndWriters(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 1 << 12, PodCacheSize: 16})
 	require.NoError(t, err)
 
 	const numKeys, numPods = 200, 4
+	churnKey := BlockHash(1 << 40)
 	keys := make([]BlockHash, numKeys)
 	for i := range keys {
 		keys[i] = BlockHash(i + 1)
 	}
+	walkKeys := append(append([]BlockHash{}, keys...), churnKey)
 	entries := make([]PodEntry, numPods)
+	podNames := make(map[string]struct{}, numPods)
 	for p := range entries {
 		entries[p] = PodEntry{PodIdentifier: fmt.Sprintf("pod-%d", p), DeviceTier: "gpu"}
+		podNames[entries[p].PodIdentifier] = struct{}{}
 	}
 	require.NoError(t, index.Add(ctx, nil, keys, entries))
 
@@ -391,16 +397,20 @@ func TestWalkKeysConcurrentReadersAndWriters(t *testing.T) {
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
+		prevChurn := ""
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			_ = index.Add(ctx, nil, keys, entries) // refreshes recency only
-			churn := fmt.Sprintf("10.9.0.%d:8000", i%256)
-			_ = index.Add(ctx, nil, []BlockHash{1 << 40}, []PodEntry{{PodIdentifier: churn, DeviceTier: "gpu"}})
-			_ = index.Clear(ctx, churn)
+			_ = index.Add(ctx, nil, keys[i%numKeys:i%numKeys+1], entries) // rotate writes across the walked keys
+			churn := fmt.Sprintf("10.9.0.%d:8000", i)
+			_ = index.Add(ctx, nil, []BlockHash{churnKey}, []PodEntry{{PodIdentifier: churn, DeviceTier: "gpu"}})
+			if prevChurn != "" {
+				_ = index.Evict(ctx, RequestKey, []BlockHash{churnKey}, []PodEntry{{PodIdentifier: prevChurn, DeviceTier: "gpu"}})
+			}
+			prevChurn = churn
 		}
 	}()
 
@@ -413,10 +423,30 @@ func TestWalkKeysConcurrentReadersAndWriters(t *testing.T) {
 			defer wg.Done()
 			for range iterations {
 				var visitErr error
-				err := index.WalkKeys(ctx, keys, func(pos int, found bool, entries []EntryRef) bool {
+				err := index.WalkKeys(ctx, walkKeys, func(pos int, found bool, entries []EntryRef) bool {
+					if pos == len(keys) {
+						if !found {
+							return true
+						}
+						for _, entry := range entries {
+							pod, tier := index.PodName(entry.PodOrdinal), index.TierName(entry.TierOrdinal)
+							if !strings.HasPrefix(pod, "10.9.0.") || tier != "gpu" {
+								visitErr = fmt.Errorf("churn key: pod=%q tier=%q", pod, tier)
+								return false
+							}
+						}
+						return true
+					}
 					if !found || len(entries) != numPods {
 						visitErr = fmt.Errorf("position %d: found=%v entries=%d, want %d", pos, found, len(entries), numPods)
 						return false
+					}
+					for _, entry := range entries {
+						pod, tier := index.PodName(entry.PodOrdinal), index.TierName(entry.TierOrdinal)
+						if _, ok := podNames[pod]; !ok || tier != "gpu" {
+							visitErr = fmt.Errorf("position %d: pod=%q tier=%q", pos, pod, tier)
+							return false
+						}
 					}
 					return true
 				})
