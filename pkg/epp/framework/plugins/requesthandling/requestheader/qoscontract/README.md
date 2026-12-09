@@ -22,6 +22,7 @@ A request that leaves before it is dispatched (a flow-control rejection, a clien
 | Error status (non-2xx) from the model server, no usage | Nothing |
 | Usage reported or events streamed, however the stream ended | `input + outputTokenWeight * output`: `input` is `promptTokens`, else the prompt estimate; `output` is `completionTokens`, else the streamed events |
 | Stream cut short (`client-disconnect`, `evicted`, `error`), no usage and nothing streamed | Nothing |
+| Answered by the EPP without forwarding (`answered`), such as a conditional-decode cache miss | Nothing |
 | Natural end, no usage and nothing streamed | The reservation |
 | Response not observed (the route skips response processing) | The reservation |
 

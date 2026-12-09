@@ -356,9 +356,10 @@ type speculativeLifecycleReleaser struct {
 }
 
 // ResponseBody implements fwkrh.ResponseBodyProcessor. An EndOfStream carrying
-// an HTTP 4xx/5xx or non-zero gRPC error status, or a pre-first-token abnormal
-// termination (ClientDisconnect, Error, Evicted), immediately releases this
-// request's speculative hints instead of waiting for speculativeTTL. Successful
+// an HTTP 4xx/5xx or non-zero gRPC error status, a pre-first-token abnormal
+// termination (ClientDisconnect, Error, Evicted), or a request the EPP answered
+// itself (Answered) immediately releases this request's speculative hints
+// instead of waiting for speculativeTTL. Successful
 // natural completions and mid-decode aborts after the first token keep
 // speculativeTTL so periodic engine KV-event flushes are not raced.
 func (r *speculativeLifecycleReleaser) ResponseBody(_ context.Context, request *scheduling.InferenceRequest,
@@ -373,6 +374,8 @@ func (r *speculativeLifecycleReleaser) ResponseBody(_ context.Context, request *
 			if !response.FirstTokenTimestamp.IsZero() {
 				return
 			}
+		case fwkrh.TerminationCauseAnswered:
+			// The picked endpoint did not receive the prompt.
 		default:
 			return
 		}

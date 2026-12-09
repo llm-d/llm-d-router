@@ -1502,6 +1502,7 @@ func TestSpeculativeLifecycleRelease_AbortEvictsWhileNaturalKeepsTTL(t *testing.
 		{name: "client_disconnect_pre_first_token_evicts", cause: fwkrh.TerminationCauseClientDisconnect, expectEarlyEvict: true},
 		{name: "evicted_pre_first_token_evicts", cause: fwkrh.TerminationCauseEvicted, expectEarlyEvict: true},
 		{name: "error_pre_first_token_evicts", cause: fwkrh.TerminationCauseError, expectEarlyEvict: true},
+		{name: "answered_evicts", cause: fwkrh.TerminationCauseAnswered, expectEarlyEvict: true},
 		{name: "client_disconnect_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseClientDisconnect, hasFirstToken: true, expectEarlyEvict: false},
 		{name: "evicted_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseEvicted, hasFirstToken: true, expectEarlyEvict: false},
 		{name: "error_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseError, hasFirstToken: true, expectEarlyEvict: false},

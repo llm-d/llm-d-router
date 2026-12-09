@@ -358,7 +358,8 @@ func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRe
 //     however the stream ended. Usage can be partial: an Anthropic stream reports input tokens in
 //     message_start and output tokens only in the final message_delta, so a stream cut between
 //     them falls back to the streamed events for its output;
-//   - a stream cut short (client disconnect, eviction, error) with neither is charged nothing;
+//   - a stream cut short (client disconnect, eviction, error) with neither is charged nothing,
+//     and so is a request the EPP answered itself, which no model server received;
 //   - a natural end with neither, or a request whose response the EPP does not observe, keeps
 //     the reservation, the only estimate available.
 func (p *Plugin) settledCost(rec *hold, response *requesthandling.Response) float64 {
@@ -379,7 +380,8 @@ func (p *Plugin) settledCost(rec *hold, response *requesthandling.Response) floa
 		return prompt + p.outputWeight*float64(output)
 	case response.TerminationCause == requesthandling.TerminationCauseClientDisconnect,
 		response.TerminationCause == requesthandling.TerminationCauseEvicted,
-		response.TerminationCause == requesthandling.TerminationCauseError:
+		response.TerminationCause == requesthandling.TerminationCauseError,
+		response.TerminationCause == requesthandling.TerminationCauseAnswered:
 		return 0
 	default:
 		return rec.reserved
