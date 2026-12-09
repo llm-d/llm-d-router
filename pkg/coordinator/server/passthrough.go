@@ -100,7 +100,7 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
 
-	if isGRPCRequest(r.Header) && !h.grpcMethods.Allows(r.URL.Path) {
+	if isGRPCRequest(r) && !h.grpcMethods.Allows(r.URL.Path) {
 		logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
 		grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
 		return
@@ -179,7 +179,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		Transport:     transport,
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
-			isGRPC := isGRPCRequest(req.Header)
+			isGRPC := isGRPCRequest(req)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
@@ -217,13 +217,19 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 	}
 }
 
-// isGRPCRequest reports whether h carries a gRPC Content-Type or a TE header
-// containing trailers. Python grpcio drops content-type without validating it
-// and keys only on te: trailers. Every header line is scanned because Go stores
-// duplicate header lines separately and ReverseProxy forwards them.
-func isGRPCRequest(h http.Header) bool {
-	return slices.ContainsFunc(h.Values(reqcommon.HeaderContentType), grpcframe.IsContentType) ||
-		slices.ContainsFunc(h.Values(grpcframe.HeaderTE), grpcframe.HasTETrailers)
+// isGRPCRequest reports whether r carries a gRPC Content-Type, or a TE header
+// containing trailers on a package-qualified gRPC method path. Python grpcio
+// drops content-type without validating it and keys only on te: trailers.
+// Requiring a package-qualified path for the te-only case keeps HTTP requests
+// such as /v1/models and /v1/embeddings out of the gRPC allowlist. Every header
+// line is scanned because Go stores duplicate header lines separately and
+// ReverseProxy forwards them.
+func isGRPCRequest(r *http.Request) bool {
+	if slices.ContainsFunc(r.Header.Values(reqcommon.HeaderContentType), grpcframe.IsContentType) {
+		return true
+	}
+	return grpcframe.IsPackageQualifiedMethodPath(r.URL.Path) &&
+		slices.ContainsFunc(r.Header.Values(grpcframe.HeaderTE), grpcframe.HasTETrailers)
 }
 
 // Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.

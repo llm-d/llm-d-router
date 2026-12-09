@@ -1207,6 +1207,8 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		{name: "te_trailers_with_json", path: "/vllm.Control/Shutdown", contentType: "application/json", te: "trailers"},
 		{name: "te_trailers_with_grpc_web", path: "/vllm.Control/Shutdown", contentType: "application/grpc-web", te: "trailers"},
 		{name: "te_trailers_in_multi_token_header", path: "/vllm.Control/Shutdown", contentType: "text/plain", te: "gzip, TRAILERS;q=1"},
+		{name: "te_trailers_with_query", path: "/vllm.Control/Shutdown?x=1", te: "trailers"},
+		{name: "unqualified_path_with_grpc_content_type", path: "/v1/models", contentType: "application/grpc"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1274,6 +1276,26 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		assert.Empty(t, reqCtx.TargetEndpoint)
 	})
 
+	t.Run("te_before_grpc_content_type_on_unqualified_path", func(t *testing.T) {
+		t.Parallel()
+		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+		reqCtx := &RequestContext{
+			Request:  &Request{Headers: make(map[string]string)},
+			Response: &Response{Headers: make(map[string]string)},
+		}
+		req := headersFrameLines(
+			[2]string{":method", http.MethodPost},
+			[2]string{":path", "/v1/models"},
+			[2]string{"te", "trailers"},
+			[2]string{"content-type", "application/grpc"},
+		)
+
+		err := server.HandleRequestHeaders(context.Background(), reqCtx, req)
+
+		assert.Equal(t, errcommon.Forbidden, errcommon.CanonicalCode(err))
+		assert.Empty(t, reqCtx.TargetEndpoint)
+	})
+
 	t.Run("nil_parser_registry_fails_closed", func(t *testing.T) {
 		t.Parallel()
 		server := &StreamingServer{director: &mockDirectorRequest{}}
@@ -1307,6 +1329,8 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 		{name: "configured_method", path: "/vllm.Control/GetModelInfo", contentType: "application/grpc"},
 		{name: "http_path_without_a_parser", path: "/v1/models", contentType: "application/json"},
 		{name: "http_request_with_non_trailers_te", path: "/v1/models", contentType: "application/json", te: "gzip"},
+		{name: "http_models_with_te_trailers", path: "/v1/models", te: "trailers"},
+		{name: "http_embeddings_with_te_trailers", path: "/v1/embeddings", contentType: "application/json", te: "trailers"},
 		{name: "http_request_without_a_content_type", path: "/metrics", contentType: ""},
 	}
 	for _, tt := range tests {
@@ -1330,6 +1354,33 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 			assert.Equal(t, tt.path, reqCtx.Request.Headers[":path"])
 		})
 	}
+}
+
+func TestHandleRequestHeadersResponderAnswersModelsGetWithTETrailers(t *testing.T) {
+	t.Parallel()
+
+	responder := &testResponder{response: &fwkrh.LocalResponse{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{"content-type": "application/json"},
+		Body:       []byte(`{"object":"list"}`),
+	}}
+	server := NewStreamingServer(&responderTestDatastore{}, &mockDirector{}, grpcTestRegistry(t), 0)
+	server.SetResponders([]fwkrh.Responder{responder})
+	reqCtx := newResponderRequestContext()
+	req := headersFrame(map[string]string{
+		":method": http.MethodGet,
+		":path":   reqcommon.PathModels,
+		"te":      "trailers",
+	})
+	req.RequestHeaders.EndOfStream = true
+
+	err := server.HandleRequestHeaders(context.Background(), reqCtx, req)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, responder.calls)
+	assert.Equal(t, requestAnsweredLocal, reqCtx.requestState)
+	require.NotNil(t, reqCtx.localResp)
+	assert.Equal(t, envoyTypePb.StatusCode_OK, reqCtx.localResp.GetImmediateResponse().GetStatus().GetCode())
 }
 
 func headersFrameLines(lines ...[2]string) *extProcPb.ProcessingRequest_RequestHeaders {

@@ -167,10 +167,12 @@ and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `routed_dp_rank`, and
 
 A model server serves admin RPCs on its generation port: `vllm.Control` on vLLM, and
 `Abort`, weight updates, and `SetInternalState` on `sglang.api.v1.SglangService`. The EPP
-answers a gRPC call with `PERMISSION_DENIED` unless a parser claims the method or the
-method is a health check (`/grpc.health.v1.Health/Check`, `/grpc.health.v1.Health/Watch`,
-`/sglang.api.v1.SglangService/HealthCheck`, `/vllm.grpc.engine.VllmEngine/HealthCheck`).
-`requestHandler.grpcAllowedMethods` adds methods by full name:
+treats a request as gRPC when it carries a gRPC `content-type`, or `te: trailers` on a
+`/package.Service/Method` path. It answers a gRPC call with `PERMISSION_DENIED` unless a
+parser claims the method or the method is a health check (`/grpc.health.v1.Health/Check`,
+`/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`,
+`/vllm.grpc.engine.VllmEngine/HealthCheck`). `requestHandler.grpcAllowedMethods` adds
+methods by full name:
 
 ```yaml
 requestHandler:

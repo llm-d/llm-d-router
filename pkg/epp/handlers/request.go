@@ -132,10 +132,14 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 // method that no parser claims and the allowlist does not name. It runs before
 // a responder or the bodyless fallback can route the request.
 func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) error {
-	if !isGRPCRequest(req) {
+	hasContentType, hasTETrailers := detectGRPCHeaders(req)
+	if !hasContentType && !hasTETrailers {
 		return nil
 	}
 	path, _, _ := strings.Cut(envoy.ExtractHeaderValue(req, ":path"), "?")
+	if !hasContentType && !grpcframe.IsPackageQualifiedMethodPath(path) {
+		return nil
+	}
 	if s.parserRegistry.AllowsGRPCMethod(path) {
 		return nil
 	}
@@ -143,24 +147,24 @@ func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *e
 	return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
 }
 
-// isGRPCRequest reports whether req carries a gRPC content-type or a te header
-// containing trailers. Python grpcio drops content-type without validating it
-// and keys only on te: trailers, while tonic and grpc-go require a gRPC
-// content-type. Every header line is scanned because a request may carry
-// duplicate lines.
-func isGRPCRequest(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
+// detectGRPCHeaders reports whether req carries a gRPC content-type or a te
+// header containing trailers. Python grpcio drops content-type without
+// validating it and keys only on te: trailers, while tonic and grpc-go require
+// a gRPC content-type. Every header line is scanned until a gRPC content-type
+// is seen because a request may carry duplicate lines.
+func detectGRPCHeaders(req *extProcPb.ProcessingRequest_RequestHeaders) (hasContentType, hasTETrailers bool) {
 	if req == nil || req.RequestHeaders == nil || req.RequestHeaders.Headers == nil {
-		return false
+		return false, false
 	}
 	for _, h := range req.RequestHeaders.Headers.Headers {
 		if strings.EqualFold(h.Key, reqcommon.HeaderContentType) && grpcframe.IsContentType(envoy.GetHeaderValue(h)) {
-			return true
+			return true, false
 		}
-		if strings.EqualFold(h.Key, grpcframe.HeaderTE) && grpcframe.HasTETrailers(envoy.GetHeaderValue(h)) {
-			return true
+		if !hasTETrailers && strings.EqualFold(h.Key, grpcframe.HeaderTE) && grpcframe.HasTETrailers(envoy.GetHeaderValue(h)) {
+			hasTETrailers = true
 		}
 	}
-	return false
+	return false, hasTETrailers
 }
 
 // isWebSocketUpgrade reports whether req asks to upgrade to WebSocket (RFC 6455

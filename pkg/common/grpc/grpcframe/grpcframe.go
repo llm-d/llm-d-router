@@ -116,6 +116,23 @@ func HasTETrailers(value string) bool {
 	return false
 }
 
+// IsPackageQualifiedMethodPath reports whether path has the gRPC full method
+// form "/package.Service/Method" (two non-empty segments, with "." inside the
+// first segment). Paired with HasTETrailers so HTTP requests on non-gRPC paths
+// such as /v1/models or /v1/embeddings that carry "te: trailers" are not
+// classified as gRPC calls.
+func IsPackageQualifiedMethodPath(path string) bool {
+	rest, ok := strings.CutPrefix(path, "/")
+	if !ok {
+		return false
+	}
+	service, method, ok := strings.Cut(rest, "/")
+	if !ok || service == "" || method == "" || strings.Contains(method, "/") {
+		return false
+	}
+	return service[0] != '.' && service[len(service)-1] != '.' && strings.Contains(service, ".")
+}
+
 // Status extracts the gRPC status code string from an HTTP header or trailer
 // map, including unannounced HTTP/2 trailers prefixed with http.TrailerPrefix.
 func Status(h http.Header) (string, bool) {

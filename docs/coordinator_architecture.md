@@ -319,13 +319,14 @@ requests even when EPP sets `requestHandler.bodyFieldsSanitizationPolicy: trustC
 and EPP removes the header before forwarding to the worker.
 [Caller fields](#caller-fields) describes the EPP setting for pipeline calls.
 A model server serves admin RPCs on its generation port (`vllm.Control`, and `Abort` on
-`sglang.api.v1.SglangService`). The passthrough therefore forwards a gRPC call only for
-a health check (`/grpc.health.v1.Health/Check`, `/grpc.health.v1.Health/Watch`,
-`/sglang.api.v1.SglangService/HealthCheck`, `/vllm.grpc.engine.VllmEngine/HealthCheck`)
-or a method in `server.grpc_allowed_methods`, and answers every other gRPC method with
-`PERMISSION_DENIED`. Passthrough traffic routes through the gateway to the EPP, so each
-method in `server.grpc_allowed_methods` must also appear in
-`requestHandler.grpcAllowedMethods` on the EPP unless an EPP parser claims it.
+`sglang.api.v1.SglangService`). The passthrough treats a request as gRPC when it carries a
+gRPC `content-type`, or `te: trailers` on a `/package.Service/Method` path. It forwards a
+gRPC call only for a health check (`/grpc.health.v1.Health/Check`,
+`/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`,
+`/vllm.grpc.engine.VllmEngine/HealthCheck`) or a method in `server.grpc_allowed_methods`,
+and answers every other gRPC method with `PERMISSION_DENIED`. Passthrough traffic routes
+through the gateway to the EPP, so each method in `server.grpc_allowed_methods` must also
+appear in `requestHandler.grpcAllowedMethods` on the EPP unless an EPP parser claims it.
 The pipeline can allowlist response headers with `forward_response_headers`;
 values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each

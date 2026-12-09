@@ -455,6 +455,7 @@ func TestPassthrough_RejectsGRPCMethodOutsideAllowlist(t *testing.T) {
 		{name: "te_trailers_with_json", path: "/vllm.Control/Shutdown", contentTypes: []string{"application/json"}, teValues: []string{"trailers"}},
 		{name: "te_trailers_with_grpc_web", path: "/vllm.Control/Shutdown", contentTypes: []string{"application/grpc-web"}, teValues: []string{"trailers"}},
 		{name: "duplicate_te_headers", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain"}, teValues: []string{"gzip", "trailers"}},
+		{name: "unqualified_path_with_grpc_content_type", path: reqcommon.PathModels, contentTypes: []string{grpcframe.MediaType}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -528,8 +529,9 @@ func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 }
 
 // The allowlist applies to requests carrying a gRPC content-type or
-// te: trailers. Without either, grpcio rejects the call for missing
-// te: trailers, and grpc-go and tonic reject it for a non-gRPC content-type.
+// te: trailers on a package-qualified method path. Without either, grpcio
+// rejects the call for missing te: trailers, and grpc-go and tonic reject it
+// for a non-gRPC content-type.
 func TestPassthrough_ForwardsUnregisteredHTTPPathThatLooksLikeAMethod(t *testing.T) {
 	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
 	srv := newTestServerWithGateway(nil, upstream.URL)
@@ -540,6 +542,61 @@ func TestPassthrough_ForwardsUnregisteredHTTPPathThatLooksLikeAMethod(t *testing
 
 	_, path, _, _, _ := cap.get()
 	require.Equal(t, "/vllm.Control/Shutdown", path)
+}
+
+func TestPassthrough_ForwardsHTTPRequestsWithTETrailers(t *testing.T) {
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		contentType string
+		body        string
+	}{
+		{name: "get_models", method: http.MethodGet, path: reqcommon.PathModels},
+		{name: "post_embeddings", method: http.MethodPost, path: reqcommon.PathEmbeddings, contentType: reqcommon.ContentTypeJSON, body: `{"model":"m","input":"hi"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, `{"ok":true}`)
+			srv := newTestServerWithGateway(nil, upstream.URL)
+
+			var body io.Reader
+			if tt.body != "" {
+				body = strings.NewReader(tt.body)
+			}
+			req := httptest.NewRequest(tt.method, tt.path, body)
+			if tt.contentType != "" {
+				req.Header.Set(reqcommon.HeaderContentType, tt.contentType)
+			}
+			req.Header.Set(grpcframe.HeaderTE, "trailers")
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus))
+			require.Equal(t, `{"ok":true}`, rec.Body.String())
+			gotMethod, gotPath, _, _, _ := cap.get()
+			require.Equal(t, tt.method, gotMethod)
+			require.Equal(t, tt.path, gotPath)
+		})
+	}
+}
+
+func TestPassthrough_HTTPErrorEnvelopeWithTETrailers(t *testing.T) {
+	gwURL, err := url.Parse("http://gw:80")
+	require.NoError(t, err)
+	proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, nil)
+	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	req.Header.Set(grpcframe.HeaderTE, "trailers")
+
+	proxy.ErrorHandler(rec, req, errors.New("connection refused"))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus))
+	require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
+	require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
 }
 
 func TestNewRejectsMalformedGRPCAllowedMethod(t *testing.T) {
