@@ -53,6 +53,8 @@ var ConditionalDecodeHandledAttributeKey = plugin.NewDataKey("conditional-decode
 // DataProducerPhaseRequestHandling producers and before DataProducerPhaseScheduling
 // producers, admission, and scheduling profiles run. Every screener sees the
 // same input set, and the framework intersects their results.
+// Do not retain the endpoints slice or its Endpoint elements after Screen
+// returns. The framework may reuse them across invocations.
 type Screener interface {
 	plugin.Plugin
 	Screen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint
@@ -159,6 +161,8 @@ type RequestAbandoned interface {
 // Admitter is called by the director after the data producer and before scheduling.
 // When a request has to go through multiple Admitter,
 // the request is admitted only if all plugins say that the request should be admitted.
+// Do not retain the pods slice or its Endpoint elements after Admit returns.
+// The framework may reuse them across invocations.
 type Admitter interface {
 	plugin.Plugin
 	// Admit returns the denial reason, wrapped as error if the request is denied.

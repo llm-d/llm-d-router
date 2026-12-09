@@ -1208,3 +1208,67 @@ func TestSchedulerProfileRun_ScorerFallbackForUnscopedAndExtraEndpoints(t *testi
 	// Appending extra inside the fallback must not mutate the caller's spare capacity.
 	assert.Nil(t, candidates[:3][2])
 }
+
+type foreignScopedScorer struct {
+	name   string
+	scores map[fwksched.Endpoint]float64
+}
+
+func (s *foreignScopedScorer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "foreign-scoped-scorer", Name: s.name}
+}
+
+func (s *foreignScopedScorer) Category() fwksched.ScorerCategory { return fwksched.Distribution }
+
+func (s *foreignScopedScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, _ []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	return s.scores
+}
+
+func TestSchedulerProfileRun_ScorerForeignScopedEndpointWithCollidingIndex(t *testing.T) {
+	ep1 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, &fwkdl.Metrics{}, nil)
+	ep2 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, &fwkdl.Metrics{}, nil)
+	extra := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-extra"}}, &fwkdl.Metrics{}, nil)
+
+	scorer1 := &foreignScopedScorer{name: "foreign-scoped"}
+	scorer2 := &recordingScorer{name: "second-scorer-foreign"}
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "foreign-picker"}, selected: 1}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer1, scorer2, picker})
+
+	// Scope [ep2, ep1] and [extra] independently so their ScopedEndpoint.Index()
+	// values collide with the profile's [ep1, ep2] slots: ep2 gets index 0 (ep1's
+	// slot), ep1 gets index 1 (ep2's slot), and extra gets index 0.
+	logger := log.FromContext(t.Context())
+	swappedForeign, _ := datalayer.Scope(logger, scorerExtensionPoint, scorer1, []fwksched.Endpoint{ep2, ep1})
+	extraForeign, _ := datalayer.Scope(logger, scorerExtensionPoint, scorer1, []fwksched.Endpoint{extra})
+	scorer1.scores = map[fwksched.Endpoint]float64{
+		swappedForeign[0]: 0.9, // ep2 at foreign index 0
+		swappedForeign[1]: 0.2, // ep1 at foreign index 1
+		extraForeign[0]:   0.7, // extra at foreign index 0
+	}
+
+	profile := NewSchedulerProfile().
+		WithScorers(
+			NewWeightedScorer(scorer1, 2),
+			NewWeightedScorer(scorer2, 1),
+		).
+		WithPicker(picker)
+
+	result, err := profile.Run(t.Context(), &fwksched.InferenceRequest{}, []fwksched.Endpoint{ep1, ep2})
+	assert.NoError(t, err)
+	if !assert.NotNil(t, result) {
+		return
+	}
+	assert.Equal(t, []fwksched.Endpoint{ep1, ep2}, scorer2.seen,
+		"foreign extra endpoint must not leak into subsequent scorers")
+	assert.Len(t, result.ScoredCandidates, 3)
+
+	gotScores := map[fwksched.Endpoint]float64{}
+	for _, c := range result.ScoredCandidates {
+		gotScores[c.Endpoint] = c.Score
+	}
+	// If ScopeBuffer.Owns failed to reject foreign wrappers, ep1 would receive
+	// ep2's and extra's scores via index 0 and ep2 would receive ep1's via index 1.
+	assert.InDelta(t, 0.2*2+0.5, gotScores[ep1], 1e-9)
+	assert.InDelta(t, 0.9*2+0.5, gotScores[ep2], 1e-9)
+	assert.InDelta(t, 0.7*2, gotScores[extra], 1e-9)
+}
