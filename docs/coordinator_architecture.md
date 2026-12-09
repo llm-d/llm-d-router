@@ -407,14 +407,17 @@ before the next Secret edit:
 2. Move the new key to the first line, then roll out the Coordinators.
 3. Remove the old key, then roll out the EPPs.
 
-When clients cannot reach the EPP directly, you can alternatively set
-`requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` without a shared
-secret:
+When only the Coordinator can send requests to the gateway or standalone proxy
+in front of this EPP, set `requestHandler.bodyFieldsSanitizationPolicy` to
+`trustCaller`. This mode needs no shared secret:
 
 ```yaml
 requestHandler:
   bodyFieldsSanitizationPolicy: trustCaller
 ```
+
+With a built-in config of the Helm charts, the chart value
+`router.epp.bodyFieldsSanitizationPolicy: trustCaller` writes this setting.
 
 Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
 before the request reaches the worker and logs a one-time warning per distinct
