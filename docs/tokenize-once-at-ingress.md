@@ -1,12 +1,5 @@
 # Tokenize Once at Ingress
 
-- **Status:** Proposal
-- **Date:** 2026-11-04
-- **Tracking issues:** [llm-d-router#3991](https://github.com/llm-d/llm-d-router/issues/3991) (index), [llm-d-router#4837](https://github.com/llm-d/llm-d-router/issues/4837) (token passthrough), [llm-d-router#4838](https://github.com/llm-d/llm-d-router/issues/4838) (vLLM `Coord-Text-Tok`, upstream [vllm#71356](https://github.com/vllm-project/vllm/issues/71356)), [llm-d-router#4839](https://github.com/llm-d/llm-d-router/issues/4839) (SGLang `Coord-Text-Tok`, upstream [sglang#55024](https://github.com/sgl-project/sglang/issues/55024))
-- **Target components:** `llm-d-router` (Coordinator, Endpoint Picker [EPP], prefill/decode [P/D] sidecar), upstream `vllm-project/vllm`, upstream `sgl-project/sglang`
-
----
-
 ## 1. Summary
 
 By default today, `llm-d` renders and tokenizes every text prompt twice. On ingress, EPP's `token-producer` plugin or Coordinator's `render` step tokenizes the prompt to score prefix-cache affinity. Before inference, the GPU worker renders and tokenizes the same prompt again. Duplicate tokenization wastes CPU, adds time-to-first-token (TTFT) latency on long multi-turn contexts, and lets router and worker token IDs drift.
