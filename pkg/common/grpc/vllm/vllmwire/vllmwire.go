@@ -57,9 +57,21 @@ var (
 	reqSampling  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "sampling")
 	reqStopping  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "stopping")
 	reqKV        = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "kv")
+	reqTruncate  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "truncate_prompt_tokens")
 	reqPriority  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "priority")
 	reqMedia     = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "media")
 	reqLoraName  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "lora_name")
+	reqResponse  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "response")
+
+	// respPerTokenFields are the ResponseOptions fields that add per-token or
+	// per-prompt-token data to the reply.
+	respPerTokenFields = []protowire.Number{
+		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_token_ids"),
+		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_logprobs"),
+		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_candidates"),
+		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "output_logprobs"),
+		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "output_candidates"),
+	}
 
 	tokenIDsIDs = protoscan.FieldNum(&vllmpb.TokenIds{}, "ids")
 
@@ -68,10 +80,12 @@ var (
 	stopMaxNewTokens = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "max_new_tokens")
 	stopMinNewTokens = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "min_new_tokens")
 
-	kvBypassPrefixCache = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "bypass_prefix_cache")
-	kvCacheSalt         = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "cache_salt")
-	kvTransferParams    = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params")
-	ecTransferParams    = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params")
+	kvBypassPrefixCache  = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "bypass_prefix_cache")
+	kvCacheSalt          = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "cache_salt")
+	kvTransferParams     = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params")
+	ecTransferParams     = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params")
+	kvTransferParamsJSON = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params_json")
+	ecTransferParamsJSON = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params_json")
 
 	mediaModality = protoscan.FieldNum(&vllmpb.MediaItem{}, "modality")
 	mediaURL      = protoscan.FieldNum(&vllmpb.MediaItem{}, "url")
@@ -97,7 +111,30 @@ var (
 	finishKVTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params")
 	finishECTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "ec_transfer_params")
 	finishNumCachedTokens  = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_cached_tokens")
+
+	// clientTransferParamFields lists every KVCacheParameters field that names
+	// a remote worker or KV/EC transfer coordinate.
+	clientTransferParamFields = []clientTransferField{
+		{num: kvTransferParams, name: "kv.kv_transfer_params"},
+		{num: ecTransferParams, name: "kv.ec_transfer_params"},
+		{num: kvTransferParamsJSON, name: "kv.kv_transfer_params_json"},
+		{num: ecTransferParamsJSON, name: "kv.ec_transfer_params_json"},
+	}
 )
+
+type clientTransferField struct {
+	num  protowire.Number
+	name string
+}
+
+func clientTransferFieldIndex(num protowire.Number) int {
+	for i, f := range clientTransferParamFields {
+		if f.num == num {
+			return i
+		}
+	}
+	return -1
+}
 
 // inlineSpans is the number of byte spans a Request stores without a heap
 // allocation. A canonical GenerateRequest has at most four base spans
@@ -154,12 +191,16 @@ type Request struct {
 	tokenIDs       []uint32
 	tokenIDsCached bool
 
+	truncatePromptTokens uint32
+
 	hasNumSequences bool
 	numSequences    uint32
 	hasMaxNewTokens bool
 	maxNewTokens    uint32
 	hasPriority     bool
 	priority        int32
+
+	perTokenExtras bool
 
 	bypassPrefixCache bool
 	hasCacheSalt      bool
@@ -216,7 +257,7 @@ func (r *Request) TokenIDs() ([]uint32, error) {
 	if r.tokenIDsCached {
 		return r.tokenIDs, nil
 	}
-	ids := make([]uint32, 0, r.tokenCount())
+	ids := make([]uint32, 0, r.TokenCount())
 	var err error
 	if ids, err = appendTokenIDs(ids, r.tokenIDsFirst); err != nil {
 		return nil, err
@@ -245,9 +286,9 @@ func appendTokenIDs(dst []uint32, body []byte) ([]uint32, error) {
 	return dst, walkErr
 }
 
-// tokenCount returns the number of prompt token IDs without decoding them.
+// TokenCount returns the number of prompt token IDs without decoding them.
 // It returns 0 when the prompt is not token_ids.
-func (r *Request) tokenCount() int {
+func (r *Request) TokenCount() int {
 	if r.Prompt != PromptTokenIDs {
 		return 0
 	}
@@ -285,11 +326,17 @@ func (r *Request) MaxNewTokens() (uint32, bool) { return r.maxNewTokens, r.hasMa
 // NumSequences returns sampling.num_sequences and whether the client set it.
 func (r *Request) NumSequences() (uint32, bool) { return r.numSequences, r.hasNumSequences }
 
+// RequestsPerTokenExtras reports whether response options ask for prompt token
+// ids, prompt or output logprobs, or candidates. A field present with a zero
+// value counts too.
+func (r *Request) RequestsPerTokenExtras() bool { return r.perTokenExtras }
+
 // Priority returns GenerateRequest.priority and whether the client set it.
 func (r *Request) Priority() (int32, bool) { return r.priority, r.hasPriority }
 
-// HadClientTransferParams reports whether the client sent kv.kv_transfer_params
-// or kv.ec_transfer_params. Frames built from r never carry them.
+// HadClientTransferParams reports whether the client sent kv.kv_transfer_params,
+// kv.ec_transfer_params, kv.kv_transfer_params_json, or
+// kv.ec_transfer_params_json. Frames built from r never carry them.
 func (r *Request) HadClientTransferParams() bool { return r.hadClientTransfer }
 
 // ClientKVTransferParams decodes the client's kv.kv_transfer_params. The
@@ -325,6 +372,10 @@ func totalLen(bufs [][]byte) int {
 
 // HasMedia reports whether the request carries at least one media item.
 func (r *Request) HasMedia() bool { return r.media.count > 0 }
+
+// HasTruncatePromptTokens reports whether GenerateRequest.truncate_prompt_tokens
+// is non-zero (0 means no truncation).
+func (r *Request) HasTruncatePromptTokens() bool { return r.truncatePromptTokens > 0 }
 
 // ScanGenerateRequest validates payload at the top level (plus the stopping,
 // kv, token_ids, media, and media features submessages) and indexes the fields that the
@@ -444,6 +495,16 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 		} else {
 			r.tokenIDsMore = append(r.tokenIDsMore, value)
 		}
+	case reqResponse:
+		if wt != protowire.BytesType {
+			return ErrMalformed
+		}
+		return protoscan.ForEachField(value, func(num protowire.Number, _ protowire.Type, _, _ []byte) error {
+			if slices.Contains(respPerTokenFields, num) {
+				r.perTokenExtras = true
+			}
+			return nil
+		})
 	case reqSampling:
 		if wt != protowire.BytesType {
 			return ErrMalformed
@@ -467,6 +528,12 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 		v, _ := protowire.ConsumeVarint(value)
 		r.hasPriority = true
 		r.priority = int32(uint32(v)) //#nosec G115 -- int32 field, protobuf truncates the same way
+	case reqTruncate:
+		if wt != protowire.VarintType {
+			return ErrMalformed
+		}
+		v, _ := protowire.ConsumeVarint(value)
+		r.truncatePromptTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
 	}
 	return nil
 }
@@ -550,6 +617,11 @@ func (r *Request) scanKV(body []byte) error {
 				return err
 			}
 			hasTransfer = true
+		case kvTransferParamsJSON, ecTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			hasTransfer = true
 		}
 		return nil
 	})
@@ -571,7 +643,7 @@ func (r *Request) scanKV(body []byte) error {
 	r.hadClientTransfer = true
 	r.copyKVBody(len(body))
 	err = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
-		if num == kvTransferParams || num == ecTransferParams {
+		if clientTransferFieldIndex(num) >= 0 {
 			return nil
 		}
 		r.hasKV = true

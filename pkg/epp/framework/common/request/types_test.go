@@ -19,6 +19,7 @@ package request
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -490,7 +491,7 @@ func TestAnthropicContentBlock_ToolResultContent(t *testing.T) {
 	}
 }
 
-func TestPrompt_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
+func TestPrompt_UnmarshalJSONClearsStaleFields(t *testing.T) {
 	stale := Prompt{
 		Raw:      "stale",
 		Strings:  []string{"stale"},
@@ -499,15 +500,19 @@ func TestPrompt_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
 
 	p := stale
 	require.NoError(t, p.UnmarshalJSON([]byte(`[1,2,3]`)))
-	assert.Equal(t, Prompt{Raw: "stale", TokenIDs: [][]uint32{{1, 2, 3}}}, p)
+	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1, 2, 3}}}, p)
 
 	p = stale
 	require.NoError(t, p.UnmarshalJSON([]byte(`[1.0]`)))
-	assert.Equal(t, Prompt{Raw: "stale", TokenIDs: [][]uint32{{1}}}, p)
+	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1}}}, p)
 
 	p = stale
 	require.NoError(t, p.UnmarshalJSON([]byte(`"hello"`)))
-	assert.Equal(t, Prompt{Raw: "hello", Strings: []string{"stale"}, TokenIDs: [][]uint32{{99}}}, p)
+	assert.Equal(t, Prompt{Raw: "hello"}, p)
+
+	p = stale
+	require.NoError(t, p.UnmarshalJSON([]byte(`null`)))
+	assert.Equal(t, Prompt{}, p)
 }
 
 func TestEmbeddingsInput_UnmarshalJSON(t *testing.T) {
@@ -569,7 +574,7 @@ func TestEmbeddingsInput_UnmarshalJSON(t *testing.T) {
 	}
 }
 
-func TestEmbeddingsInput_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
+func TestEmbeddingsInput_UnmarshalJSONClearsStaleFields(t *testing.T) {
 	stale := EmbeddingsInput{
 		Raw:      "stale",
 		Strings:  []string{"stale"},
@@ -578,15 +583,15 @@ func TestEmbeddingsInput_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
 
 	e := stale
 	require.NoError(t, e.UnmarshalJSON([]byte(`[1,2,3]`)))
-	assert.Equal(t, EmbeddingsInput{Raw: "stale", TokenIDs: [][]uint32{{1, 2, 3}}}, e)
+	assert.Equal(t, EmbeddingsInput{TokenIDs: [][]uint32{{1, 2, 3}}}, e)
 
 	e = stale
 	require.NoError(t, e.UnmarshalJSON([]byte(`[1e0]`)))
-	assert.Equal(t, EmbeddingsInput{Raw: "stale", TokenIDs: [][]uint32{{1}}}, e)
+	assert.Equal(t, EmbeddingsInput{TokenIDs: [][]uint32{{1}}}, e)
 
 	e = stale
 	require.NoError(t, e.UnmarshalJSON([]byte(`"hello"`)))
-	assert.Equal(t, EmbeddingsInput{Raw: "hello", Strings: []string{"stale"}, TokenIDs: [][]uint32{{99}}}, e)
+	assert.Equal(t, EmbeddingsInput{Raw: "hello"}, e)
 }
 
 func TestPrompt_PlainText(t *testing.T) {
@@ -800,4 +805,52 @@ func TestCompletionsRequestEchoDisabled(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(raw), &r), raw)
 		assert.Equal(t, want, r.EchoDisabled(), raw)
 	}
+}
+
+func TestPayloadMap_MarshalSplicesRawFields(t *testing.T) {
+	rawMessages := json.RawMessage(`[{"z":"<b>a&b</b>","a":9007199254740993}]`)
+	payload := PayloadMap{
+		"messages":   rawMessages,
+		"model":      "rewritten-model",
+		"stream":     true,
+		"max_tokens": json.Number("128"),
+	}
+
+	got, err := payload.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t,
+		`{"max_tokens":128,"messages":[{"z":"<b>a&b</b>","a":9007199254740993}],"model":"rewritten-model","stream":true}`,
+		string(got),
+	)
+
+	largePayload := PayloadMap{
+		"messages":   json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("x", 64<<10) + `"}]`),
+		"model":      "rewritten-model",
+		"stream":     true,
+		"max_tokens": json.Number("128"),
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		out, mErr := largePayload.Marshal()
+		if mErr != nil || len(out) == 0 {
+			t.Fatalf("Marshal failed: len=%d err=%v", len(out), mErr)
+		}
+	})
+	assert.Equal(t, 1.0, allocs, "PayloadMap.Marshal must allocate once for raw and scalar fields")
+}
+
+func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
+	got, err := PayloadMap(nil).Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, "null", string(got))
+
+	got, err = PayloadMap{}.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, "{}", string(got))
+
+	got, err = PayloadMap{"a": json.RawMessage(nil)}.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, `{"a":null}`, string(got))
+
+	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
+	require.Error(t, err)
 }

@@ -10,8 +10,9 @@ Admitter
 
 Use this plugin when you need gradual, probabilistic load shedding for lower-priority traffic
 rather than a hard binary gate. It complements flow-control by shedding requests *before* they
-enter the scheduling pipeline, reducing queuing pressure on the cluster. Flow-control operates
-after scheduling; this plugin operates before.
+enter the scheduling pipeline, reducing queuing pressure on the cluster. The EPP runs admitters
+after its admission control, which is flow control when that is enabled, so a request can wait in
+a flow-control queue and still be shed here once flow control dispatches it.
 
 ## Behavior
 
@@ -34,10 +35,10 @@ attribute, or with a count that is negative or above its waiting queue, contribu
 | `priority >= 0` | Always admit |
 | `len(pods) == 0` | Admit (safe default) |
 | `request == nil` | Admit |
-| Pod has nil metrics | Treated as fully saturated (score = 1.0) |
+| Pod whose metrics were never scraped | Left out of the average; if no pod has scraped metrics, saturation is 0 and the request is admitted |
 
 With defaults (`power=5, k=300`), shedding is ~2.3% at saturation 0.15 and reaches 100% at
-saturation ≈ 0.34. This creates a dead zone at low load with a steep ramp at moderate overload.
+saturation ≈ 0.32. This creates a dead zone at low load with a steep ramp at moderate overload.
 
 ## Config
 
@@ -46,7 +47,7 @@ saturation ≈ 0.34. This creates a dead zone at low load with a steep ramp at m
 | `queueDepthThreshold` | `5` | Per-pod waiting queue depth at which saturation contribution = 1.0 |
 | `kvCacheUtilThreshold` | `0.8` | Per-pod KV cache fraction (0.0–1.0) at which saturation contribution = 1.0 |
 | `power` | `5.0` | Controls the steepness of the shedding curve. Higher values create a longer dead zone at low saturation with a sharper ramp-up. Must be > 0. |
-| `k` | `300.0` | Controls where the shedding gate kicks in on the saturation axis. 100% shed occurs at `saturation = (1/k)^(1/power)`. With defaults: `(1/300)^(1/5) ≈ 0.34`. Must be > 0. |
+| `k` | `300.0` | Controls where the shedding gate kicks in on the saturation axis. 100% shed occurs at `saturation = (1/k)^(1/power)`. With defaults: `(1/300)^(1/5) ≈ 0.32`. Must be > 0. |
 
 ### Tuning Guidance
 
@@ -56,7 +57,7 @@ saturation ≈ 0.34. This creates a dead zone at low load with a steep ramp at m
 - **`k`**: Determines the saturation point at which all sheddable traffic is dropped. The
   relationship is `saturation_100pct = (1/k)^(1/power)`. For the default power=5:
   - `k=100` → 100% shed at saturation ≈ 0.40
-  - `k=300` → 100% shed at saturation ≈ 0.34
+  - `k=300` → 100% shed at saturation ≈ 0.32
   - `k=1000` → 100% shed at saturation ≈ 0.25
 - **`queueDepthThreshold` / `kvCacheUtilThreshold`**: Set these to the point at which a single
   pod should be considered "fully loaded." The defaults (QD=5, KV=0.8) work for typical vLLM
@@ -99,7 +100,8 @@ registered - you can't omit it, only neuter it.
 
 ### 1. Create InferenceObjective resources
 
-Define one `InferenceObjective` per traffic tier pointing to the same model and pool.
+Define one `InferenceObjective` per traffic tier pointing to the same pool. Clients pick a tier by
+setting the `x-llm-d-inference-objective` request header to the `InferenceObjective` name.
 
 **Sheddable tier** - batch jobs, background processing, non-interactive workloads:
 
@@ -110,7 +112,6 @@ metadata:
   name: batch-workload
   namespace: default
 spec:
-  modelName: my-model
   poolRef:
     name: my-inference-pool
   priority: -1
@@ -125,7 +126,6 @@ metadata:
   name: interactive-workload
   namespace: default
 spec:
-  modelName: my-model
   poolRef:
     name: my-inference-pool
   priority: 1
@@ -153,11 +153,11 @@ With the default parameters (`power=5`, `k=300`, `queueDepthThreshold=5`,
 
 | Cluster Saturation | Shedding Probability | Effect |
 |--------------------|----------------------|--------|
-| 0.00 – 0.08 | < 0.01% | Dead zone - no observable shedding |
+| 0.00 – 0.05 | < 0.01% | Dead zone - no observable shedding |
 | 0.15 | ~2.3% | Onset - occasional shed, negligible impact on throughput |
 | 0.20 | ~9.6% | Moderate shedding begins |
 | 0.30 | ~73% | Heavy shedding - most sheddable traffic rejected |
-| 0.34+ | 100% | Full shed - all sheddable traffic rejected |
+| 0.32+ | 100% | Full shed - all sheddable traffic rejected |
 
 This curve is intentionally steep: it preserves throughput for sheddable traffic under normal
 load and ramps aggressively only when the cluster is approaching capacity, leaving headroom
@@ -239,7 +239,7 @@ that participates in a broader admission and rate-limiting pipeline.
 |----------|---------|----------------|
 | Interactive + batch on a shared cluster | A chatbot serving live users (`priority=1`) shares a GPU pool with nightly summarization jobs (`priority=-1`). During peak hours the cluster saturates. | Use now. The admitter sheds summarization requests as saturation rises, keeping chatbot P99 TTFT low without manual scaling. |
 | Code completion + bulk embedding | An IDE code-completion endpoint (`priority=1`) coexists with a bulk document-embedding pipeline (`priority=-1`) on the same inference pool. | Use now. Embedding requests are shed first under load, protecting the latency-sensitive completion path that directly affects developer experience. |
-| Single-tier API with no priority split | A single model serves one class of traffic with no sheddable tier, but you want a safety valve against traffic spikes. | Consider using with aggressive thresholds (`k >= 1000`) so shedding only kicks in near full saturation. This provides a backstop until flow control is available. |
+| Single-tier API with no priority split | A single model serves one class of traffic with no sheddable tier, but you want a safety valve against traffic spikes. | The plugin never sheds requests with priority >= 0, so give that traffic a negative priority first. Then use a small `k` (`k=1` reaches 100% shed only at saturation 1.0) so shedding only kicks in near full saturation; a larger `k` sheds earlier. This provides a backstop until flow control is available. |
 | Flow control is deployed | The flow-control framework is finalized and managing admission and rate-limiting across the pipeline. | Migrate this plugin's shedding behavior into the flow-control configuration. The probabilistic curve parameters (`power`, `k`) carry over directly. |
 
 ## Dependencies

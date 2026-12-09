@@ -20,6 +20,7 @@ package config
 import (
 	"fmt"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -50,6 +51,13 @@ type Config struct {
 	// when true the EPP passes the client's input-control headers to the chosen
 	// endpoint (a multi-cluster hub's cluster EPPs).
 	ForwardInputControlHeaders bool
+	// BodyFieldsSanitizationPolicy mirrors
+	// requestHandler.bodyFieldsSanitizationPolicy: "strip" (default), "reject",
+	// or "trustCaller".
+	BodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+	// TrustedCallerAuth verifies x-llm-d-trusted-caller-auth headers from
+	// trusted internal callers such as the Coordinator. Nil when unconfigured.
+	TrustedCallerAuth *reqcommon.TrustedCallerAuth
 	// DataProducerPhases places the producers listed in
 	// requestHandler.dataProducers, keyed by plugin name, in
 	// DataProducerPhaseRequestHandling. Producers not listed are absent.

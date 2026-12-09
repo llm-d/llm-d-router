@@ -1,0 +1,146 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package loader
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+
+	"github.com/go-logr/logr"
+
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+)
+
+// ErrUnsupportedReload indicates that a candidate changes startup-only configuration.
+var ErrUnsupportedReload = errors.New("unsupported configuration reload")
+
+// BuildSchedulerForReload validates a candidate against startup configuration and reuses the existing plugin handle.
+func BuildSchedulerForReload(
+	configBytes []byte,
+	startupSource *configapiv1.EndpointPickerConfig,
+	startupProfiles []configapiv1.SchedulingProfile,
+	handle fwkplugin.Handle,
+	extraGates ...string,
+) (*scheduling.Scheduler, *scheduling.SchedulerConfig, error) {
+	if len(configBytes) == 0 {
+		return nil, nil, errors.New("configuration file is empty")
+	}
+	candidate, _, err := LoadRawConfig(configBytes, logr.Discard(), extraGates...)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := validateStaticReloadConfig(candidate, startupSource); err != nil {
+		return nil, nil, err
+	}
+	if err := applySchedulingDefaultsForReload(candidate, startupProfiles, handle); err != nil {
+		return nil, nil, fmt.Errorf("scheduling defaults: %w", err)
+	}
+	if err := ensureSaturationDetectorWithRegistration(candidate, handle, handle.GetAllPluginsWithNames(), false); err != nil {
+		return nil, nil, fmt.Errorf("saturation detector defaults: %w", err)
+	}
+	if err := validateReloadProfileChanges(candidate.SchedulingProfiles, startupProfiles); err != nil {
+		return nil, nil, err
+	}
+
+	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	return scheduling.NewSchedulerWithConfig(schedulerConfig), schedulerConfig, nil
+}
+
+func validateStaticReloadConfig(candidate, startupSource *configapiv1.EndpointPickerConfig) error {
+	staticCandidate := candidate.DeepCopy()
+	staticCandidate.SchedulingProfiles = nil
+	staticStartup := startupSource.DeepCopy()
+	staticStartup.SchedulingProfiles = nil
+	equal, err := semanticallyEqual(staticCandidate, staticStartup)
+	if err != nil {
+		return fmt.Errorf("compare reload configuration: %w", err)
+	}
+	if !equal {
+		return fmt.Errorf("%w: fields outside schedulingProfiles changed", ErrUnsupportedReload)
+	}
+	if len(candidate.SchedulingProfiles) == 0 && len(startupSource.SchedulingProfiles) != 0 {
+		return fmt.Errorf("%w: scheduling profiles removed", ErrUnsupportedReload)
+	}
+	return nil
+}
+
+func validateReloadProfileChanges(candidateProfiles, startupProfiles []configapiv1.SchedulingProfile) error {
+	wantNames := make(map[string]struct{}, len(startupProfiles))
+	for _, profile := range startupProfiles {
+		wantNames[profile.Name] = struct{}{}
+	}
+	candidateNames := make(map[string]struct{}, len(candidateProfiles))
+	for i, profile := range candidateProfiles {
+		if _, exists := candidateNames[profile.Name]; exists {
+			return fmt.Errorf("schedulingProfiles[%d] has duplicate name '%s'", i, profile.Name)
+		}
+		candidateNames[profile.Name] = struct{}{}
+	}
+	if len(candidateNames) != len(wantNames) {
+		return fmt.Errorf("%w: scheduling profile names changed", ErrUnsupportedReload)
+	}
+	for name := range candidateNames {
+		if _, ok := wantNames[name]; !ok {
+			return fmt.Errorf("%w: scheduling profile names changed", ErrUnsupportedReload)
+		}
+	}
+	return nil
+}
+
+func applySchedulingDefaultsForReload(cfg *configapiv1.EndpointPickerConfig, startupProfiles []configapiv1.SchedulingProfile, handle fwkplugin.Handle) error {
+	if len(cfg.SchedulingProfiles) == 0 {
+		cfg.SchedulingProfiles = make([]configapiv1.SchedulingProfile, len(startupProfiles))
+		for i := range startupProfiles {
+			cfg.SchedulingProfiles[i] = *startupProfiles[i].DeepCopy()
+		}
+	}
+	return ensureSchedulingLayerWithRegistration(cfg, handle, handle.GetAllPluginsWithNames(), false)
+}
+
+func semanticallyEqual(a, b *configapiv1.EndpointPickerConfig) (bool, error) {
+	canonical := func(cfg *configapiv1.EndpointPickerConfig) (any, error) {
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			return nil, err
+		}
+		var value any
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		return value, nil
+	}
+	left, err := canonical(a)
+	if err != nil {
+		return false, err
+	}
+	right, err := canonical(b)
+	if err != nil {
+		return false, err
+	}
+	return reflect.DeepEqual(left, right), nil
+}

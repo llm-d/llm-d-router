@@ -352,6 +352,16 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 			},
 		},
 		{
+			name:    "stream flag that is not a boolean is rejected",
+			headers: map[string]string{":path": "/v1/completions"},
+			body: map[string]any{
+				"model":  "test",
+				"prompt": "test prompt",
+				"stream": "true",
+			},
+			wantErr: true,
+		},
+		{
 			name:    "completions request with array of strings prompt",
 			headers: map[string]string{":path": "/v1/completions"},
 			body: map[string]any{
@@ -1963,6 +1973,70 @@ func TestOpenAIParser_ParseRequestCompletionsPromptEmbeds(t *testing.T) {
 	}
 }
 
+func TestOpenAIParser_ParseRequestCompletionsExactCasePrompt(t *testing.T) {
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": "/v1/completions"}
+
+	for _, tt := range []struct {
+		name    string
+		body    string
+		wantRaw string
+		wantIDs [][]uint32
+		wantErr bool
+	}{
+		{
+			name:    "token array overwritten by string prompt",
+			body:    `{"model":"m","prompt":[1,2,3],"prompt":"hello"}`,
+			wantRaw: "hello",
+		},
+		{
+			name: "token array overwritten by null with prompt_embeds",
+			body: `{"model":"m","prompt":[1,2,3],"prompt":null,"prompt_embeds":"AAAA"}`,
+		},
+		{
+			name:    "string prompt ignores uppercase PROMPT token array",
+			body:    `{"model":"m","prompt":"hello","PROMPT":[1,2,3]}`,
+			wantRaw: "hello",
+		},
+		{
+			name: "prompt_embeds ignores uppercase PROMPT token array",
+			body: `{"model":"m","PROMPT":[1,2,3],"prompt_embeds":"AAAA"}`,
+		},
+		{
+			name:    "token array prompt ignores uppercase PROMPT null",
+			body:    `{"model":"m","prompt":[1,2,3],"PROMPT":null}`,
+			wantIDs: [][]uint32{{1, 2, 3}},
+		},
+		{
+			name:    "uppercase PROMPT alone is rejected",
+			body:    `{"model":"m","PROMPT":"hello"}`,
+			wantErr: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("ParseRequest() error = nil, want prompt validation error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.Completions == nil {
+				t.Fatal("ParseRequest() Completions = nil")
+			}
+			if got.Body.Completions.Prompt.Raw != tt.wantRaw {
+				t.Fatalf("Prompt.Raw = %q, want %q", got.Body.Completions.Prompt.Raw, tt.wantRaw)
+			}
+			if diff := cmp.Diff(tt.wantIDs, got.Body.Completions.Prompt.TokenIDs); diff != "" {
+				t.Fatalf("Prompt.TokenIDs mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -2589,6 +2663,22 @@ func BenchmarkOpenAIParser_ParseResponse_Streaming(b *testing.B) {
 		{
 			name:  "with_usage",
 			chunk: []byte(`data: {"usage":{"prompt_tokens":7,"completion_tokens":10,"total_tokens":17}}`),
+		},
+		{
+			name:  "usage_null",
+			chunk: []byte(`data: {"id":"chatcmpl-41764c93-f9d2-4f31-be08-3ba04fa25394","object":"chat.completion.chunk","created":1740002445,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"delta":{"content":"hello"},"logprobs":null,"finish_reason":null}],"usage":null}`),
+		},
+		{
+			name:  "usage_null_spaced",
+			chunk: []byte(`data: {"id": "chatcmpl-41764c93-f9d2-4f31-be08-3ba04fa25394", "object": "chat.completion.chunk", "created": 1740002445, "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"index": 0, "delta": {"content": "hello"}, "logprobs": null, "finish_reason": null}], "usage": null}`),
+		},
+		{
+			name:  "responses_completed",
+			chunk: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":512,\"output_tokens\":128,\"total_tokens\":640,\"input_tokens_details\":{\"cached_tokens\":256}}}}\n\n"),
+		},
+		{
+			name:  "speech_audio_done",
+			chunk: []byte("event: speech.audio.done\ndata: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":12,\"output_tokens\":24,\"total_tokens\":36}}\n\n"),
 		},
 	}
 
@@ -3234,6 +3324,8 @@ func TestOpenAIParser_ParseRequestTranscriptions(t *testing.T) {
 		videoFormPart{name: "model", value: "whisper-large-v3"},
 		videoFormPart{name: "language", value: "en"},
 		videoFormPart{name: "prompt", value: "previous segment text"},
+		videoFormPart{name: "hotwords", value: "llm-d router"},
+		videoFormPart{name: "max_completion_tokens", value: "128"},
 		videoFormPart{name: "response_format", value: "verbose_json"},
 		videoFormPart{name: "stream", value: "true"},
 		videoFormPart{name: "model", value: "uploaded bytes", filename: "model.txt", mediaType: "text/plain"},
@@ -3254,6 +3346,12 @@ func TestOpenAIParser_ParseRequestTranscriptions(t *testing.T) {
 			audio := result.Body.Transcriptions.Audio
 			if result.Body.Transcriptions.Prompt != "previous segment text" {
 				t.Errorf("Prompt = %q, want the conditioning text", result.Body.Transcriptions.Prompt)
+			}
+			if result.Body.Transcriptions.Hotwords != "llm-d router" {
+				t.Errorf("Hotwords = %q, want the hotwords text", result.Body.Transcriptions.Hotwords)
+			}
+			if result.Body.MaxOutputTokens == nil || *result.Body.MaxOutputTokens != 128 {
+				t.Errorf("MaxOutputTokens = %v, want 128", result.Body.MaxOutputTokens)
 			}
 			if audio.SizeBytes != int64(len(media)) || string(audio.Head) != media {
 				t.Errorf("Audio = {SizeBytes:%d HeadLen:%d}, want the file part of %d bytes", audio.SizeBytes, len(audio.Head), len(media))

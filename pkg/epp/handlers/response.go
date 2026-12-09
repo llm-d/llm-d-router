@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/binary"
 	"strconv"
-	"strings"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -31,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -63,8 +63,6 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		debug.Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
 	}
 
-	fairnessID, priority := extractFairnessAndPriority(reqCtx)
-
 	reqCtx.responseSize += len(responseBytes)
 
 	if reqCtx.firstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
@@ -75,26 +73,45 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		now := time.Now()
 		if !reqCtx.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(reqCtx.lastChunkReceivedTimestamp).Seconds()
-			metrics.RecordInterTokenLatency(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, itl)
+			if itl >= 0 && reqCtx.itlObserver == nil {
+				fairnessID, priority := extractFairnessAndPriority(reqCtx)
+				reqCtx.itlObserver = metrics.InterTokenLatencyObserver(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority)
+			}
+			metrics.ObserveInterTokenLatency(ctx, reqCtx.itlObserver, itl)
 		}
 		reqCtx.lastChunkReceivedTimestamp = now
 	}
 
+	// Oversized SSE lines use the selected parser's usage field.
+	parser, err := s.getOrResolveParser(reqCtx)
 	var parsedResp *fwkrh.ParsedResponse
 	parseBytes := responseBytes
 	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
-	if isEventStream(contentType) {
+	if reqcommon.IsEventStream(contentType) {
 		parseBytes = completeSSELines(ctx, reqCtx, responseBytes, endOfStream)
+		// A model server that fails after it sent the headers of a streamed response
+		// reports the failure in an error event, so the request is counted like a
+		// response that carried the event's status.
+		if reqCtx.responseStatusCode == "" {
+			if status := reqcommon.SSEChunkErrorStatus(parseBytes); status != 0 {
+				reqCtx.ResponseStreamErrorStatus = status
+				reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+			}
+		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
 	}
-	parser, err := s.getOrResolveParser(reqCtx)
 	if err != nil {
 		logger.Error(err, "parsing response: failed to resolve parser")
 	} else if len(parseBytes) > 0 || endOfStream {
 		before := time.Now()
 		parsedResp, err = parser.ParseResponse(ctx, parseBytes, reqCtx.Response.Headers, endOfStream)
-		metrics.RecordPluginProcessingLatency(fwkrh.ResponseParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+		elapsed := time.Since(before).Seconds()
+		if reqCtx.responseParserLatencyObserver == nil {
+			name := parser.TypedName()
+			reqCtx.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
+		}
+		reqCtx.responseParserLatencyObserver.Observe(elapsed)
 		if err != nil {
 			logger.Error(err, "parsing response")
 		}
@@ -119,6 +136,7 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		reqCtx.Completion = parsedResp.Completion
 	}
 	if endOfStream {
+		fairnessID, priority := extractFairnessAndPriority(reqCtx)
 		// Recorded once here rather than per chunk: a server reporting cumulative
 		// usage on more than one chunk would otherwise be observed once per chunk.
 		// A stream that ends without reaching end of stream records no token counts,
@@ -134,18 +152,17 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
 		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
 	}
+	// Plugins treat their first body call as the first response byte, so a
+	// frame without bytes reaches them only when it ends the stream.
+	if !endOfStream && len(responseBytes) == 0 {
+		return reqCtx
+	}
 	return s.director.HandleResponseBody(ctx, reqCtx, endOfStream)
 }
 
 // maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
 // because response.completed repeats the request's instructions and tools plus all output.
 const maxSSELineBytes = 4 << 20
-
-// isEventStream reports whether a content-type header value is text/event-stream.
-func isEventStream(contentType string) bool {
-	mediaType, _, _ := strings.Cut(contentType, ";")
-	return strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream)
-}
 
 // completeSSELines returns only whole lines, carrying a partial last line to the next chunk.
 // A line longer than maxSSELineBytes is dropped up to its newline, its usage salvaged.
@@ -256,7 +273,7 @@ const maxUsageFrameBytes = 64 << 10
 // client receives. When the director requested usage the client did not ask
 // for, the usage-only frame the model server adds is removed.
 func (r *RequestContext) dropRequestedUsageFrame(chunk []byte, endOfStream bool) []byte {
-	if !r.StreamUsageRequested || !isEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
+	if !r.StreamUsageRequested || !reqcommon.IsEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
 		return chunk
 	}
 	return r.usageFrames.filter(chunk, endOfStream)

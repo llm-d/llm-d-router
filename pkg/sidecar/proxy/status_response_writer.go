@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"slices"
@@ -67,9 +68,10 @@ func (w *bufferedResponseWriter) bodyBytes() []byte {
 // streamed response (SSE included) can be observed for error metrics without
 // buffering its body.
 type responseStatus struct {
-	header      http.Header
-	statusCode  int
-	writeFailed bool
+	header       http.Header
+	statusCode   int
+	bytesWritten int64
+	writeFailed  bool
 }
 
 // captureResponseStatus wraps w so writes pass straight through while being
@@ -94,6 +96,7 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 			return func(b []byte) (int, error) {
 				s.implicitOK()
 				n, err := next(b)
+				s.bytesWritten += int64(n)
 				if err != nil {
 					s.writeFailed = true
 				}
@@ -104,6 +107,7 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 			return func(src io.Reader) (int64, error) {
 				s.implicitOK()
 				n, err := next(src)
+				s.bytesWritten += n
 				if err != nil {
 					s.writeFailed = true
 				}
@@ -164,6 +168,36 @@ func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.Respo
 // empty 200.
 func (s *responseStatus) failed() bool {
 	return s.statusCode == 0 || isHTTPError(s.statusCode) || s.writeFailed || grpcframe.HasErrorStatus(s.header)
+}
+
+// upstreamFailed reports whether the response is evidence that the server behind
+// the proxy is not the one the caller expects, as opposed to that server
+// rejecting the request: it answered nothing, answered with a 5xx, or its answer
+// could not be delivered. A 4xx is excluded — a malformed request, a rate limit
+// or a load-shedding rejection leaves the server's identity untouched, and a
+// caller that discards per-server state on this predicate would otherwise pay to
+// re-learn it under exactly the load that produced the rejection.
+//
+// A gRPC model server reports its outcome as a grpc-status on a 200, so a
+// non-OK status is classified by the HTTP status it corresponds to. Only the
+// server-side statuses count, for the reason above: a client error such as
+// InvalidArgument or ResourceExhausted leaves the server's identity untouched.
+func (s *responseStatus) upstreamFailed() bool {
+	if s.statusCode == 0 || s.statusCode >= http.StatusInternalServerError || s.writeFailed {
+		return true
+	}
+	status, ok := grpcframe.Status(s.header)
+	return ok && status != grpcframe.StatusOK && grpcframe.HTTPStatus(status) >= http.StatusInternalServerError
+}
+
+// abandoned reports whether the caller gave up before any part of the response
+// body reached it. A streamed response whose headers are already committed as a
+// 200 cannot be failed afterwards, so a transfer that never produced a byte —
+// for example a KV pull that never completes — ends with the client timing out
+// and no error status. The cancellation plus the empty body are then the only
+// evidence that the request made no progress.
+func (s *responseStatus) abandoned(ctx context.Context) bool {
+	return ctx.Err() != nil && s.statusCode == http.StatusOK && s.bytesWritten == 0 && !s.writeFailed
 }
 
 // deferredCommitWriter holds all writes until the caller decides the outcome
@@ -367,15 +401,17 @@ func (w *deferredCommitWriter) commit(dst http.ResponseWriter) bool {
 // abort discards buffered output and drops all future writes. It is a no-op
 // once decode's response has been relayed to the client, which the
 // concurrent-dispatch decode abort path reaches: the response is already on the
-// wire, so the caller tears the connection down instead.
-func (w *deferredCommitWriter) abort() {
+// wire, so the caller tears the connection down instead. It returns whether
+// this call discarded the response.
+func (w *deferredCommitWriter) abort() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.headerFlushed {
-		return
+	if w.headerFlushed || w.aborted {
+		return false
 	}
 	w.aborted = true
 	w.buffer.Reset()
+	return true
 }
 
 // failed reports whether decode's response carried an error status or could

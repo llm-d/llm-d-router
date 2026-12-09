@@ -173,12 +173,12 @@ var (
 			"Total number of ZMQ subscriber errors", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel, "operation"})
 	// LiveOnlySubscribers counts subscribers indexing live events without a
-	// snapshot or replay base after a load failed, from the first such event
+	// snapshot base after a load failed, from the first such event
 	// until the subscriber follows a complete event sequence again or is removed.
 	LiveOnlySubscribers = prometheus.NewGauge(prometheus.GaugeOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_live_only_subscribers",
 		Help: metricsutil.HelpMsgWithStability(
-			"Number of ZMQ subscribers indexing from live events only after a failed snapshot or replay load",
+			"Number of ZMQ subscribers indexing from live events only after a failed snapshot load",
 			compbasemetrics.ALPHA),
 	})
 	// SnapshotLoadDuration observes successful snapshot loads, from the request
@@ -232,6 +232,47 @@ var (
 			"Elapsed time between KV-event batch timestamp and worker-pool processing in seconds", compbasemetrics.ALPHA),
 		Buckets: prometheus.DefBuckets,
 	})
+
+	// IndexEvictions counts request keys removed by the memory backend's own
+	// eviction paths, labeled by cause: "capacity" (the main-store LRU
+	// bound), "clear" (a cleared pod's emptied keys), "empty"
+	// (delete-on-empty after eviction).
+	IndexEvictions = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_evictions_by_cause_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Request keys removed by the backend's eviction paths, by cause",
+			compbasemetrics.ALPHA),
+	}, []string{reasonLabel})
+	// IndexTruncatedEntries counts pods dropped by the per-key pod cap when a
+	// key holds more pods than the cap allows.
+	IndexTruncatedEntries = prometheus.NewCounter(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_truncated_entries_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Pods dropped by the index's per-key pod cap",
+			compbasemetrics.ALPHA),
+	})
+	// IndexClearDuration observes the duration of index Clear calls.
+	IndexClearDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_clear_duration_seconds",
+		Help: metricsutil.HelpMsgWithStability(
+			"Duration of index Clear calls in seconds",
+			compbasemetrics.ALPHA),
+		Buckets: prometheus.DefBuckets,
+	})
+	// IndexResidentKeys and IndexResidentBytes report the memory backend's
+	// residency, refreshed at the end of each mutating call.
+	IndexResidentKeys = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_resident_keys",
+		Help: metricsutil.HelpMsgWithStability(
+			"Request keys resident in the index",
+			compbasemetrics.ALPHA),
+	})
+	IndexResidentBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_resident_bytes",
+		Help: metricsutil.HelpMsgWithStability(
+			"Estimated bytes resident in the index's structures",
+			compbasemetrics.ALPHA),
+	})
 )
 
 // Collectors returns a slice of all registered Prometheus collectors.
@@ -245,6 +286,8 @@ func Collectors() []prometheus.Collector {
 		LiveOnlySubscribers, SnapshotLoadDuration,
 		PoolQueueDepth, PoolCapacity,
 		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
+		IndexEvictions, IndexTruncatedEntries, IndexClearDuration,
+		IndexResidentKeys, IndexResidentBytes,
 	}
 }
 

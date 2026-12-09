@@ -15,8 +15,8 @@ include Makefile.kind.mk
 include Makefile.gen.mk
 
 # Defaults
-TARGETOS ?= $(shell command -v go >/dev/null 2>&1 && go env GOOS || uname -s | tr '[:upper:]' '[:lower:]')
-TARGETARCH ?= $(shell command -v go >/dev/null 2>&1 && go env GOARCH || uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/; s/armv7l/arm/')
+TARGETOS ?= $(shell uname -s | tr '[:upper:]' '[:lower:]')
+TARGETARCH ?= $(shell uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/; s/armv7l/arm/')
 PROJECT_NAME ?= llm-d-router
 EPP_IMAGE_NAME ?= llm-d-router-endpoint-picker
 SIDECAR_IMAGE_NAME ?= llm-d-router-disagg-sidecar
@@ -33,7 +33,7 @@ SIDECAR_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(SIDECAR_IMAGE_NAME)
 SIDECAR_TAG ?= dev
 export SIDECAR_IMAGE ?= $(SIDECAR_IMAGE_TAG_BASE):$(SIDECAR_TAG)
 
-VLLM_SIMULATOR_TAG ?= v1.2.0
+VLLM_SIMULATOR_TAG ?= v1.1.0
 VLLM_SIMULATOR_TAG_BASE ?= $(IMAGE_REGISTRY)/$(VLLM_SIMULATOR_IMAGE_NAME)
 export VLLM_IMAGE ?= $(VLLM_SIMULATOR_TAG_BASE):$(VLLM_SIMULATOR_TAG)
 
@@ -176,7 +176,7 @@ LDFLAGS ?= -s -w
 BASE_IMAGE ?=
 
 # test packages
-epp_TEST_PACKAGES = $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | grep -v ./pkg/coordinator/ | grep -v ./cmd/coordinator | tr '\n' ' ')
+epp_TEST_PACKAGES = $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | grep -v ./pkg/coordinator/ | grep -v ./cmd/coordinator | tr "\n" " ")
 sidecar_TEST_PACKAGES = ./pkg/sidecar/...
 # framework is intentionally absent from the worktree coverage-compare baseline
 # block (epp+sidecar only); CI's baseline cache unions all coverage/*.out, so
@@ -184,7 +184,10 @@ sidecar_TEST_PACKAGES = ./pkg/sidecar/...
 # coverage/framework.out as a new component.
 # The EPP harness is excluded: it is envtest-driven and exercised (though not
 # measured) by make test-integration-hermetic, so unit coverage would report 0%.
-framework_TEST_PACKAGES = $$(go list ./test/framework/... | grep -vE '/test/framework/epp/harness($$|/)' | tr '\n' ' ')
+framework_TEST_PACKAGES = $$(go list ./test/framework/... | grep -vE "/test/framework/epp/harness(\$$|/)" | tr "\n" " ")
+# Separate from framework so the mostly Ginkgo-driven package does not move
+# that component's coverage.
+testutils_TEST_PACKAGES = ./test/utils/...
 
 # Internal variables for generic targets
 epp_IMAGE = $(EPP_IMAGE)
@@ -303,13 +306,13 @@ lint-security: image-build-builder ## Run security linters and write gosec.sarif
 test: test-unit test-e2e ## Run all tests (unit and e2e)
 
 .PHONY: test-unit
-test-unit: test-unit-epp test-unit-sidecar test-unit-framework ## Run unit tests
+test-unit: test-unit-epp test-unit-sidecar test-unit-framework test-unit-testutils ## Run unit tests
 
 .PHONY: test-unit-%
 test-unit-%: image-build-builder
 	@mkdir -p $(COVERAGE_DIR)
 	@printf "\033[33;1m==== Running $* Unit Tests ====\033[0m\n"
-	$(BUILDER_RUN) "go test -v -race -coverprofile=$(COVERAGE_DIR)/$*.out -covermode=atomic $($*_TEST_PACKAGES) && sed -i -E '/(\\.pb\\.go|\\/zz_generated[^/]*\\.go):/d' $(COVERAGE_DIR)/$*.out"
+	$(BUILDER_RUN) 'go test -v -race -coverprofile=$(COVERAGE_DIR)/$*.out -covermode=atomic $($*_TEST_PACKAGES) && sed -i -E "/(\.pb\.go|\/zz_generated[^/]*\.go):/d" $(COVERAGE_DIR)/$*.out'
 	$(BUILDER_RUN) 'go tool cover -func=$(COVERAGE_DIR)/$*.out | tail -1'
 
 .PHONY: test-filter
@@ -321,9 +324,9 @@ test-filter: image-build-builder ## Run filtered unit tests (usage: make test-fi
 	@TEST_TYPE="$(if $(TYPE),$(TYPE),epp)"; \
 	printf "\033[33;1m==== Running Filtered Tests (pattern: $(PATTERN), type: $$TEST_TYPE) ====\033[0m\n"; \
 	if [ "$$TEST_TYPE" = "epp" ]; then \
-		$(BUILDER_RUN) "go test -v -run \"$(PATTERN)\" $(epp_TEST_PACKAGES)"; \
+		$(BUILDER_RUN) 'go test -v -run "$(PATTERN)" $(epp_TEST_PACKAGES)'; \
 	else \
-		$(BUILDER_RUN) "go test -v -run \"$(PATTERN)\" $(sidecar_TEST_PACKAGES)"; \
+		$(BUILDER_RUN) 'go test -v -run "$(PATTERN)" $(sidecar_TEST_PACKAGES)'; \
 	fi
 
 .PHONY: test-integration
@@ -460,12 +463,12 @@ coverage-compare: image-build-builder ## Compare coverage vs baseline (BASELINE_
 	    mkdir -p "$(COVERAGE_DIR)/baseline"; \
 	    $(CONTAINER_RUNTIME) run $(BUILDER_RUN_FLAGS) \
 	        -v "$$WORKTREE":/baseline:Z \
-	        $(BUILDER_IMAGE) sh -c " \
+	        $(BUILDER_IMAGE) sh -c ' \
 	            cd /baseline && \
 	            go test -race -coverprofile=/app/$(COVERAGE_DIR)/baseline/epp.out -covermode=atomic \
-	                $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | tr '\n' ' ') && \
+	                $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | tr "\n" " ") && \
 	            go test -race -coverprofile=/app/$(COVERAGE_DIR)/baseline/sidecar.out -covermode=atomic \
-	                ./pkg/sidecar/..."; \
+	                ./pkg/sidecar/...'; \
 	    [ "$$CLEANUP" -eq 1 ] && git worktree remove --force "$$WORKTREE"; \
 	    ./scripts/compare-coverage.sh "$(COVERAGE_DIR)/baseline" "$(COVERAGE_DIR)" "$(COVERAGE_THRESHOLD)" "$(COVERAGE_LABEL)"; \
 	fi

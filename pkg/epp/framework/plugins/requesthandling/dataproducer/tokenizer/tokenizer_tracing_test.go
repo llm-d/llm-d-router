@@ -447,6 +447,12 @@ func TestProduce_RenderStatusErrorPrivacy(t *testing.T) {
 	}
 }
 
+type secretErrMarshaler string
+
+func (s secretErrMarshaler) MarshalJSON() ([]byte, error) {
+	return nil, errors.New(string(s))
+}
+
 func TestProduce_RenderRequestErrorPrivacy(t *testing.T) {
 	const privateValue = "123456789012345678901234567890e999"
 	for _, tc := range []struct {
@@ -455,7 +461,7 @@ func TestProduce_RenderRequestErrorPrivacy(t *testing.T) {
 		prefillOnly bool
 		wantError   string
 	}{
-		{"marshal", fwkrequest.PayloadMap{"tools": json.Number("private_render_tool")}, false, "marshal request"},
+		{"marshal", fwkrequest.PayloadMap{"tools": secretErrMarshaler("private_render_tool")}, false, "marshal request"},
 		{"budget", fwkrequest.RawPayload(privateValue), true, "apply render-only output budget"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

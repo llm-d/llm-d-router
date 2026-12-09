@@ -206,12 +206,15 @@ func (ds *datastore) Clear() {
 	defer ds.mu.Unlock()
 	ds.pool = nil
 	// Objectives and rewrites stay: their reconcilers own their lifecycle.
-	// stop all pods go routines before clearing the pods map.
-	ds.pods.Range(func(_, v any) bool {
-		ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
+	// Upserts store without ds.mu and can add an endpoint during this loop, so each entry is
+	// deleted and released together. An entry the loop does not visit stays for the next
+	// PoolSet resync.
+	ds.pods.Range(func(k, _ any) bool {
+		if v, ok := ds.pods.LoadAndDelete(k); ok {
+			ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
+		}
 		return true
 	})
-	ds.pods.Clear()
 	ds.podsVersion.Add(1)
 }
 
