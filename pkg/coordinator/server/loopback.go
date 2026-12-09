@@ -80,6 +80,11 @@ func newLoopbackForwarder(addr string, timeout time.Duration) *loopbackForwarder
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
+			if resp.StatusCode >= http.StatusBadRequest {
+				req := resp.Request.Context().Value(loopbackRequestKey{}).(*pipeline.RequestContext)
+				err := &pipeline.UpstreamError{StatusCode: resp.StatusCode}
+				coordmetrics.IncRequestErrorTotal(req.Model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+			}
 			return nil
 		},
 		Transport:     otelhttp.NewTransport(transport),

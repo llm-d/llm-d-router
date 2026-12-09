@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
@@ -44,15 +45,15 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 		wantRoute string
 		baseField string
 	}{
-		{name: "chat completions", path: reqcommon.PathChatCompletions, wantRoute: coordmetrics.RouteChatCompletions, baseField: `"messages":[{"role":"user","content":"hi"}]`},
-		{name: "string completions", path: reqcommon.PathCompletions, wantRoute: coordmetrics.RouteCompletions, baseField: `"prompt":"hello"`},
-		{name: "string-array completions", path: reqcommon.PathCompletions, wantRoute: coordmetrics.RouteCompletions, baseField: `"prompt":["hello","world"]`},
+		{name: "chat_completions", path: reqcommon.PathChatCompletions, wantRoute: coordmetrics.RouteChatCompletions, baseField: `"messages":[{"role":"user","content":"hi"}]`},
+		{name: "string_completions", path: reqcommon.PathCompletions, wantRoute: coordmetrics.RouteCompletions, baseField: `"prompt":"hello"`},
+		{name: "string_array_completions", path: reqcommon.PathCompletions, wantRoute: coordmetrics.RouteCompletions, baseField: `"prompt":["hello","world"]`},
 		{name: "messages", path: reqcommon.PathMessages, wantRoute: coordmetrics.RouteMessages, baseField: `"messages":[{"role":"user","content":"hi"}]`},
 		{name: "responses", path: reqcommon.PathResponses, wantRoute: coordmetrics.RouteResponses, baseField: `"input":"hi"`},
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name+"/strips all forbidden fields from Body and OriginalBody", func(t *testing.T) {
+		t.Run(tc.name+"_strip", func(t *testing.T) {
 			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 			step := &capturingStep{}
 			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
@@ -85,6 +86,10 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 				require.NotContains(t, step.captured.Body, field, "Body must not retain %s", field)
 				require.NotContains(t, origMap, field, "OriginalBody must not retain %s", field)
 			}
+			for _, field := range []string{reqcommon.FieldRoutedDPRank, reqcommon.FieldDisaggPrefillDPRank} {
+				assert.NotContains(t, step.captured.Body, field, "Body must not retain %s", field)
+				assert.NotContains(t, origMap, field, "OriginalBody must not retain %s", field)
+			}
 			require.Equal(t, "m", step.captured.Body["model"])
 			require.Equal(t, "m", origMap["model"])
 
@@ -101,7 +106,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 			require.InDelta(t, 1.0, got, 1e-9)
 		})
 
-		t.Run(tc.name+"/rejects with 400 when policy is reject", func(t *testing.T) {
+		t.Run(tc.name+"_reject", func(t *testing.T) {
 			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 			step := &capturingStep{}
 			srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))

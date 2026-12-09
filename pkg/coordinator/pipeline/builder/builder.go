@@ -117,13 +117,22 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	}
 
 	pipelineSteps := make([]pipeline.Step, 0, len(cfg.Pipeline.Steps))
-	for _, stepCfg := range cfg.Pipeline.Steps {
+	loopback := cfg.Server.Loopback.Enabled()
+	prefillIndex, decodeIndex := -1, -1
+	prefillDecodeSteps := 0
+	for i, stepCfg := range cfg.Pipeline.Steps {
 		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
-		if cfg.Server.Loopback.Enabled() {
+		if loopback {
 			switch stepCfg.Type {
 			case asyncbroker.StepName, steps.ConditionalDecodeStepName:
 				return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", stepCfg.Type)
 			case steps.PrefillStepName, steps.DecodeStepName:
+				prefillDecodeSteps++
+				if stepCfg.Type == steps.PrefillStepName {
+					prefillIndex = i
+				} else {
+					decodeIndex = i
+				}
 				if name, _ := params[steps.ParamKVConnector].(string); name != kv.SGLang {
 					return nil, fmt.Errorf("server.loopback requires %s for the %q step", kv.SGLang, stepCfg.Type)
 				}
@@ -142,6 +151,9 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 		}
 
 		pipelineSteps = append(pipelineSteps, step)
+	}
+	if loopback && (prefillDecodeSteps != 2 || prefillIndex < 0 || decodeIndex != prefillIndex+1) {
+		return nil, fmt.Errorf("server.loopback requires a single %q step immediately followed by a single %q step", steps.PrefillStepName, steps.DecodeStepName)
 	}
 	// The sizes are validated with force_stream off too, so a mistyped size fails
 	// config load rather than when the flag is turned on.

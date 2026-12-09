@@ -263,7 +263,7 @@ func drainSGLangPrefill(body io.Reader) error {
 		if !ok {
 			continue
 		}
-		if strings.TrimSpace(string(payload)) == "[DONE]" {
+		if reqcommon.SSEIsDone(payload) {
 			_, err := io.Copy(io.Discard, body)
 			return err
 		}

@@ -536,7 +536,7 @@ func TestServerLoopbackDispatch(t *testing.T) {
 		body     string
 		forwards bool
 	}{
-		{"chat", reqcommon.PathChatCompletions, `{"prompt_token_ids":[1]}`, true},
+		{"chat", reqcommon.PathChatCompletions, `{"prompt_token_ids":[1],"routed_dp_rank":9,"disagg_prefill_dp_rank":3}`, true},
 		{"text_completions", reqcommon.PathCompletions, `{"prompt":"hello"}`, true},
 		{"batched_text_completions", reqcommon.PathCompletions, `{"prompt":["hello","world"]}`, true},
 		{"missing_completions_prompt", reqcommon.PathCompletions, `{}`, true},
