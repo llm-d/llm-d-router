@@ -127,7 +127,7 @@ func (p *Producer) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
 	endpoint := event.Endpoint
 	// Resolve labels on read to reflect metadata updates.
 	for key, label := range p.labels {
-		endpoint.GetAttributes().Put(key, &fwkdl.DynamicAttribute{
+		fwkdl.NewSlot[*fwkdl.DynamicAttribute](key).Put(endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
 			Get: func() fwkdl.Cloneable {
 				meta := endpoint.GetMetadata()
 				if meta == nil {

@@ -35,6 +35,7 @@ import (
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
@@ -266,15 +267,16 @@ func TestDirector_VertexAIPrefixCache(t *testing.T) {
 				headers = append(headers, &configPb.HeaderValue{Key: metadata.ModelNameRewriteKey, RawValue: []byte(tt.headerModel)})
 			}
 
+			parser := vertexai.NewVertexAIParser()
 			reqCtx := &handlers.RequestContext{
 				Request: &handlers.Request{
 					ID:      "vertex-cache",
 					Headers: make(map[string]string),
 					RawBody: append([]byte(nil), frame...),
 				},
-				Parser: vertexai.NewVertexAIParser(),
+				Parser: parser,
 			}
-			streamingServer := &handlers.StreamingServer{}
+			streamingServer := handlers.NewStreamingServer(nil, nil, handlers.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0)
 			require.NoError(t, streamingServer.HandleRequestHeaders(requestCtx, reqCtx, &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: headers}},
 			}))
@@ -1231,6 +1233,49 @@ func TestDirector_HandleRequest(t *testing.T) {
 			wantSource:         tracing.AttributionSourceAgentIdentity,
 		},
 		{
+			name: "tenant produced through TenantKey resolves its own source",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract",
+				attributeKey:   fwkrh.TenantKey,
+				attributeValue: "team-a",
+			},
+			wantFairnessID:     "team-a",
+			wantSpanFairnessID: "team-a",
+			wantSource:         tracing.AttributionSourceTenantKey,
+		},
+		{
+			name: "fairness header source wins over a produced TenantKey",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract",
+				attributeKey:   fwkrh.TenantKey,
+				attributeValue: "team-a",
+			},
+			fairnessIDHeader:   "from-header",
+			wantFairnessID:     "from-header",
+			wantSpanFairnessID: "from-header",
+			wantSource:         tracing.AttributionSourceHeader,
+		},
+		{
 			name: "fairness header and agent-identity attribute compose into a tenant-prefixed fairness ID",
 			reqBodyMap: map[string]any{
 				"model":  model,
@@ -1660,6 +1705,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 			},
 			wantAdmitPriority: ptr.To(0),
 		},
+		// The band is below the declared priority, so this case yields 0 with or without
+		// the cap and stays green if the cap is removed. It guards against the cap
+		// using max instead of min; the two neighboring cases detect a revert.
 		{
 			name: "a resolved band lowers a declared priority",
 			reqBodyMap: map[string]any{
@@ -4174,6 +4222,10 @@ func TestDirector_RecordsFairnessIDResolution(t *testing.T) {
 		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
 		WithRequestHeaderPlugins(&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: "session-1"})
 	send("")
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(&mockRequestHeaderPlugin{name: "qos-contract", attributeKey: fwkrh.TenantKey, attributeValue: "team-key"})
+	send("")
 
 	require.Equal(t, "team-b", rejected.SchedulingRequest.FairnessID, "scheduling keeps the raw fairness ID")
 	want := `
@@ -4182,14 +4234,66 @@ func TestDirector_RecordsFairnessIDResolution(t *testing.T) {
 llm_d_epp_fairness_id_resolved_total{fairness_id="default-flow",inference_pool="test-pool",source="default"} 1
 llm_d_epp_fairness_id_resolved_total{fairness_id="other",inference_pool="test-pool",source="agent_identity"} 1
 llm_d_epp_fairness_id_resolved_total{fairness_id="other",inference_pool="test-pool",source="header"} 1
+llm_d_epp_fairness_id_resolved_total{fairness_id="other",inference_pool="test-pool",source="tenant_key"} 1
 llm_d_epp_fairness_id_resolved_total{fairness_id="team-a",inference_pool="test-pool",source="header"} 1
 # HELP llm_d_epp_fairness_id_overflow_total [ALPHA] Total number of requests whose fairness ID was folded into the overflow label value because the label cap was full.
 # TYPE llm_d_epp_fairness_id_overflow_total counter
 llm_d_epp_fairness_id_overflow_total{inference_pool="test-pool",source="agent_identity"} 1
 llm_d_epp_fairness_id_overflow_total{inference_pool="test-pool",source="header"} 1
+llm_d_epp_fairness_id_overflow_total{inference_pool="test-pool",source="tenant_key"} 1
 `
 	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(want),
 		"llm_d_epp_fairness_id_resolved_total", "llm_d_epp_fairness_id_overflow_total"))
+}
+
+// With requestHandler.composeFairnessIDs enabled, a tenant one RequestHeaderProcessor produces
+// through TenantKey composes with the agent identity another produces, and the composed ID is
+// recorded with source="tenant_key".
+func TestDirector_ComposesTenantKeyWithAgentIdentity(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	})
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(
+			&mockRequestHeaderPlugin{name: "qos-contract", attributeKey: fwkrh.TenantKey, attributeValue: "team/a"},
+			&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: "session-1"},
+		).
+		WithComposeFairnessIDs(true)
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+	headers := map[string]string{":path": "/v1/completions"}
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{ID: "req", Headers: headers, RawBody: body},
+		Parser:  openai.NewOpenAIParser(),
+	}
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, headers)
+	require.NoError(t, err)
+	reqCtx, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, "team%2Fa/session-1", reqCtx.SchedulingRequest.FairnessID,
+		"the TenantKey tenant is percent-encoded and joined with the agent identity")
+	want := `
+# HELP llm_d_epp_fairness_id_resolved_total [ALPHA] Total number of requests by resolved fairness ID and where the ID came from.
+# TYPE llm_d_epp_fairness_id_resolved_total counter
+llm_d_epp_fairness_id_resolved_total{fairness_id="team%2Fa/session-1",inference_pool="test-pool",source="tenant_key"} 1
+`
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(want),
+		"llm_d_epp_fairness_id_resolved_total"))
 }
 
 // TestDirector_AgentIdentityPublishIdentity proves publishIdentity:false is

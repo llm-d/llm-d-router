@@ -471,7 +471,8 @@ var _ = Describe("SGLang Connector", func() {
 
 		// Coordinator P/D decode legs arrive without x-llm-d-prefiller-host-port
 		// and carry coordinator-injected bootstrap fields that must pass through
-		// unread, matching JSON /generate.
+		// unread. Decoder-only JSON requests drop top-level bootstrap fields: the
+		// Coordinator's HTTP legs send them inside kv_transfer_params.
 		Expect(generateTexts(&sglangapiv1.GenerateRequest{
 			Text:          &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "CoordDecode"}},
 			BootstrapHost: &sglangapiv1.OptionalStringOrList{Value: &sglangapiv1.OptionalStringOrList_One{One: &sglangapiv1.OptionalString{Value: proto.String("10.0.0.5")}}},

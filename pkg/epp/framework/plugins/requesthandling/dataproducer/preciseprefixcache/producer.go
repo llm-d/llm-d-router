@@ -94,7 +94,7 @@ var (
 type subscriberManager interface {
 	EnsureSubscriber(
 		ctx context.Context,
-		podIdentifier, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, topicFilter string,
+		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 		remoteSocket bool,
 	) error
 	RemoveSubscriber(ctx context.Context, podIdentifier string) bool
@@ -268,13 +268,21 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)
+		if pd := config.KVEventsConfig.PodDiscoveryConfig; pd != nil {
+			//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
+			if port := pd.ReplaySocketPort; port > 0 {
+				log.FromContext(ctx).Info("kvEventsConfig.podDiscoveryConfig.replaySocketPort is deprecated and ignored: "+
+					"without snapshotSocketPort a sequence gap or engine restart is not recovered and the pod is indexed from live events only",
+					"replaySocketPort", port)
+			}
+		}
 		if config.KVEventsConfig.ZMQEndpoint != "" {
 			log.FromContext(ctx).Info("kvEventsConfig.zmqEndpoint is deprecated: the bound socket takes the pod identity from the topic; "+
 				"drop zmqEndpoint and have each engine bind its own PUB socket, which the EPP subscribes to by default",
 				"zmqEndpoint", config.KVEventsConfig.ZMQEndpoint,
 				"allowUntrustedPublishers", config.KVEventsConfig.AllowUntrustedPublishers)
 			if err := subscribersManager.EnsureSubscriber(ctx, "local-subscriber", "",
-				config.KVEventsConfig.ZMQEndpoint, "", "", config.KVEventsConfig.TopicFilter, false); err != nil {
+				config.KVEventsConfig.ZMQEndpoint, "", config.KVEventsConfig.TopicFilter, false); err != nil {
 				return nil, fmt.Errorf("failed to create local subscriber for global socket mode: %w", err)
 			}
 		}
@@ -652,8 +660,9 @@ func (p *Producer) publishEndpointResults(ctx context.Context, results []endpoin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, result := range results {
-		result.endpoint.Put(p.dk, result.info)
+		slot.Put(result.endpoint, result.info)
 	}
 	return nil
 }

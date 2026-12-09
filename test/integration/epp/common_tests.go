@@ -240,6 +240,7 @@ func ExpectRejectNoEndpoints() []*extProcPb.ProcessingResponse {
 // rejectGRPCStatus is the gRPC status the EPP sets on a rejection, by HTTP status.
 var rejectGRPCStatus = map[envoyTypePb.StatusCode]codes.Code{
 	envoyTypePb.StatusCode_BadRequest:          codes.InvalidArgument,
+	envoyTypePb.StatusCode_Forbidden:           codes.PermissionDenied,
 	envoyTypePb.StatusCode_TooManyRequests:     codes.ResourceExhausted,
 	envoyTypePb.StatusCode_InternalServerError: codes.Internal,
 	envoyTypePb.StatusCode_ServiceUnavailable:  codes.Unavailable,
@@ -278,6 +279,8 @@ func openAIErrorBody(code envoyTypePb.StatusCode, msg string) string {
 	switch code {
 	case envoyTypePb.StatusCode_BadRequest:
 		errType = "invalid_request_error"
+	case envoyTypePb.StatusCode_Forbidden:
+		errType = "permission_error"
 	case envoyTypePb.StatusCode_TooManyRequests:
 		errType = "rate_limit_error"
 	}

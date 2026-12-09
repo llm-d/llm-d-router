@@ -17,7 +17,6 @@ limitations under the License.
 package steps
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -82,7 +81,7 @@ func (p *proxyBufferPool) Put(b []byte) {
 // names the caller for error wrapping; extraHeaders carries step-specific
 // headers (the conditional cache probe sets Prefer).
 func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext, gwClient *gateway.Client, body map[string]any, extraHeaders map[string]string) (*http.Request, error) {
-	bodyBytes, err := reqcommon.MarshalRequestBody(body)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
 	if err != nil {
 		return nil, fmt.Errorf("%s: marshal: %w", step, err)
 	}
@@ -92,11 +91,11 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 		return nil, fmt.Errorf("%s: parse url: %w", step, err)
 	}
 
-	proxyReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL.String(), bytes.NewReader(bodyBytes))
+	proxyReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s: creating request: %w", step, err)
 	}
-	proxyReq.ContentLength = int64(len(bodyBytes))
+	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
 	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 	for k, v := range reqCtx.ForwardedHeaders() {
 		proxyReq.Header.Set(k, v)
@@ -109,10 +108,10 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	for k, v := range extraHeaders {
 		proxyReq.Header.Set(k, v)
 	}
-	gwClient.SignRequest(proxyReq, bodyBytes)
+	gwClient.SignRequest(proxyReq, bodySegments...)
 
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
-		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", len(bodyBytes), "headers", httplog.RedactedHeaders(proxyReq.Header))
+		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", bodyLen, "headers", httplog.RedactedHeaders(proxyReq.Header))
 	}
 
 	// The decode request is proxied straight to the gateway and never passes through
@@ -120,7 +119,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	// the prefill and encode requests. Log the redacted body here so the decode request's
 	// fields (min_tokens, max_tokens, ...) are observable at the same verbosity.
 	if v := logger.V(logutil.TRACE); v.Enabled() {
-		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "headers", httplog.RedactedHeaders(proxyReq.Header), logutil.HTTPBodyKey, gateway.RedactBody(bodyBytes))
+		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "headers", httplog.RedactedHeaders(proxyReq.Header), logutil.HTTPBodyKey, gateway.RedactBodySegments(bodySegments))
 	}
 
 	return proxyReq, nil
@@ -281,13 +280,13 @@ func (w *proxyErrorLogWriter) Write(p []byte) (int, error) {
 // into the same histogram.
 type timedRoundTripper struct {
 	inner  http.RoundTripper
-	record func(time.Duration)
+	record func(context.Context, time.Duration)
 }
 
 func (t *timedRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	start := time.Now()
 	resp, err := t.inner.RoundTrip(r)
-	t.record(time.Since(start))
+	t.record(r.Context(), time.Since(start))
 	return resp, err
 }
 
@@ -302,8 +301,8 @@ func instrumentedTransport(base http.RoundTripper, upstream string) http.RoundTr
 	coordmetrics.IncUpstreamRequestTotal(upstream)
 	return &timedRoundTripper{
 		inner: base,
-		record: func(d time.Duration) {
-			coordmetrics.RecordUpstreamRequestDuration(upstream, d)
+		record: func(ctx context.Context, d time.Duration) {
+			coordmetrics.RecordUpstreamRequestDuration(ctx, upstream, d)
 		},
 	}
 }

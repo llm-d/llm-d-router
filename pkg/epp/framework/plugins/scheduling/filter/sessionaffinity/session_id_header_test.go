@@ -37,7 +37,7 @@ import (
 
 func newTestFilterStrategy(t *testing.T) *sessionIDHeaderStrategy {
 	t.Helper()
-	built := newSessionIDHeaderStrategy(parameters{
+	built, err := newSessionIDHeaderStrategy(parameters{
 		Strategy: StrategySessionID,
 		SessionIDConfig: sessionutil.SessionIDConfig{
 			Sources:              []sessionutil.SessionIDSource{{Header: sessionutil.DefaultHeader}},
@@ -45,6 +45,9 @@ func newTestFilterStrategy(t *testing.T) *sessionIDHeaderStrategy {
 			EvictionSweepSeconds: 10,
 		},
 	}, utils.NewTestHandle(utils.NewTestContext(t)))
+	if err != nil {
+		t.Fatalf("newSessionIDHeaderStrategy: %v", err)
+	}
 	return built.(*sessionIDHeaderStrategy)
 }
 
