@@ -360,7 +360,7 @@ func countMediaInputs(field string, data json.RawMessage) (int, error) {
 		return 1, nil
 	}
 	count := 0
-	ok, err := parserutil.VisitArrayElements(trimmed, func(elem json.RawMessage) error {
+	ok, err := reqcommon.VisitJSONArrayElements(trimmed, func(elem json.RawMessage) error {
 		if len(elem) > 0 && elem[0] == '[' {
 			return fmt.Errorf("unsupported generate request: batched %s is not supported", field)
 		}

@@ -48,6 +48,8 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 		parsed[k] = decoded
 		return nil
 	})
+	// Fall through to json.Unmarshal on a callback error too. A later duplicate
+	// key can override an inspected value that failed to decode.
 	if ok && err == nil {
 		if parsed == nil {
 			return make(map[string]any), nil

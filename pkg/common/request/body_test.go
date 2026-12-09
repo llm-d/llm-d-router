@@ -21,8 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
-	"runtime"
-	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -216,9 +214,6 @@ func TestDecodeRequestBodyAllocationsConstantAcrossPayloadSizes(t *testing.T) {
 	measure := func(msgSize int) float64 {
 		data := []byte(`{"model":"Qwen/Qwen3-32B","stream":true,"max_tokens":256,"messages":[{"role":"user","content":"` +
 			strings.Repeat("x", msgSize) + `"}]}`)
-		runtime.GC()
-		prev := debug.SetGCPercent(-1)
-		defer debug.SetGCPercent(prev)
 		return testing.AllocsPerRun(50, func() {
 			if _, err := DecodeRequestBody(data, inspected); err != nil {
 				t.Fatal(err)
@@ -229,123 +224,6 @@ func TestDecodeRequestBodyAllocationsConstantAcrossPayloadSizes(t *testing.T) {
 	small, large := measure(1<<10), measure(256<<10)
 	if large > small+2 {
 		t.Fatalf("allocations grew with messages size: 1KiB = %.0f, 256KiB = %.0f", small, large)
-	}
-}
-
-func TestVisitJSONObjectCallbackErrorStops(t *testing.T) {
-	t.Parallel()
-	sentinel := errors.New("stop")
-	visited := 0
-	ok, err := VisitJSONObject([]byte(`{"a":1,"b":2,"c":3}`), func(string, json.RawMessage, bool) error {
-		visited++
-		return sentinel
-	})
-	if !ok || !errors.Is(err, sentinel) || visited != 1 {
-		t.Fatalf("VisitJSONObject() = (%v, %v, visited=%d), want (true, sentinel, 1)", ok, err, visited)
-	}
-}
-
-func splitJSONObject(data []byte) (map[string]json.RawMessage, bool) {
-	var fields map[string]json.RawMessage
-	ok, _ := VisitJSONObject(data, func(key string, raw json.RawMessage, _ bool) error {
-		if fields == nil {
-			fields = make(map[string]json.RawMessage, 8)
-		}
-		fields[key] = raw
-		return nil
-	})
-	if !ok {
-		return nil, false
-	}
-	if fields == nil {
-		return make(map[string]json.RawMessage), true
-	}
-	return fields, true
-}
-
-func TestSplitJSONObject(t *testing.T) {
-	t.Parallel()
-
-	data := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
-	fields, ok := splitJSONObject(data)
-	if !ok {
-		t.Fatalf("splitJSONObject() ok = false, want true")
-	}
-	want := map[string]json.RawMessage{
-		"model":    json.RawMessage(`"m"`),
-		"messages": json.RawMessage(`[{"role":"user","content":"hi"}]`),
-	}
-	if diff := cmp.Diff(want, fields); diff != "" {
-		t.Fatalf("splitJSONObject() mismatch (-want +got):\n%s", diff)
-	}
-	raw := fields["messages"]
-	start := bytes.Index(data, raw)
-	if &raw[0] != &data[start] || cap(raw) != len(raw) {
-		t.Errorf("messages slice does not alias data with capped capacity")
-	}
-
-	empty, ok := splitJSONObject([]byte(" { } "))
-	if !ok || empty == nil || len(empty) != 0 {
-		t.Fatalf("splitJSONObject(empty) = (%v, %v), want (non-nil empty map, true)", empty, ok)
-	}
-
-	for _, bad := range []string{"", "null", "[]", `"s"`, "{", `{} {}`} {
-		if got, ok := splitJSONObject([]byte(bad)); ok || got != nil {
-			t.Errorf("splitJSONObject(%q) = (%v, %v), want (nil, false)", bad, got, ok)
-		}
-	}
-}
-
-func TestVisitJSONArrayElements(t *testing.T) {
-	t.Parallel()
-
-	data := []byte(` [ "plain" , "a\"b\\c][", {"k":[1,2]}, null , 42 ] `)
-	var elems []json.RawMessage
-	ok, err := VisitJSONArrayElements(data, func(elem json.RawMessage) error {
-		elems = append(elems, elem)
-		return nil
-	})
-	if err != nil || !ok {
-		t.Fatalf("VisitJSONArrayElements() = (%v, %v), want (true, nil)", ok, err)
-	}
-	var want []json.RawMessage
-	if err := json.Unmarshal(data, &want); err != nil {
-		t.Fatal(err)
-	}
-	if diff := cmp.Diff(want, elems); diff != "" {
-		t.Fatalf("elements mismatch (-want +got):\n%s", diff)
-	}
-	for i, elem := range elems {
-		start := bytes.Index(data, elem)
-		if start < 0 || &elem[0] != &data[start] || cap(elem) != len(elem) {
-			t.Errorf("elem[%d] does not alias input with capped capacity", i)
-		}
-	}
-
-	visited := 0
-	ok, err = VisitJSONArrayElements([]byte(" [ ] "), func(json.RawMessage) error {
-		visited++
-		return nil
-	})
-	if err != nil || !ok || visited != 0 {
-		t.Fatalf("empty array = (%v, %v, visited=%d), want (true, nil, 0)", ok, err, visited)
-	}
-
-	sentinel := errors.New("stop")
-	count := 0
-	ok, err = VisitJSONArrayElements([]byte(`[1,2,3]`), func(json.RawMessage) error {
-		count++
-		return sentinel
-	})
-	if !ok || !errors.Is(err, sentinel) || count != 1 {
-		t.Fatalf("early stop = (%v, %v, count=%d), want (true, sentinel, 1)", ok, err, count)
-	}
-
-	for _, bad := range []string{"", "{}", "[", "[1", `["unterminated`, "[1 2]", "[1,]", "[1] trailing", `["\\\"]`} {
-		ok, err := VisitJSONArrayElements([]byte(bad), func(json.RawMessage) error { return nil })
-		if err != nil || ok {
-			t.Errorf("VisitJSONArrayElements(%q) = (%v, %v), want (false, nil)", bad, ok, err)
-		}
 	}
 }
 

@@ -126,12 +126,6 @@ func ObjectField(payload map[string]any, key string) (map[string]any, bool) {
 	return nil, false
 }
 
-
-// VisitArrayElements delegates to reqcommon.VisitJSONArrayElements.
-func VisitArrayElements(data []byte, fn func(elem json.RawMessage) error) (bool, error) {
-	return reqcommon.VisitJSONArrayElements(data, fn)
-}
-
 // Unmarshal decodes one JSON value, preserves numbers as json.Number, and rejects trailing data.
 func Unmarshal(data []byte, v any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
