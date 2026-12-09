@@ -24,6 +24,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	latencypredictor "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient"
@@ -712,14 +713,17 @@ func endOfStreamTPOT(t *testing.T, response *fwkrh.Response, chunksSoFar int, re
 	return 0
 }
 
-// Without a usage block, the decode time is divided over the streamed chunks.
+// Without a usage block or an event count, the decode time is divided over the streamed chunks.
 func TestResponseBody_TPOTFallsBackToChunksWithoutUsage(t *testing.T) {
-	received := time.Now().Add(-1000 * time.Millisecond)
-	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+	// The clock in the bubble does not advance, so the decode time is exact.
+	synctest.Test(t, func(t *testing.T) {
+		received := time.Now().Add(-1000 * time.Millisecond)
+		response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
 
-	// The final chunk is the 4th: 900ms of decode over the 3 chunks after the first.
-	got := endOfStreamTPOT(t, response, 3, received, time.Time{})
-	assert.InDelta(t, 900.0/3, got, 0.5)
+		// The final chunk is the 4th: 900ms of decode over the 3 chunks after the first.
+		got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+		assert.InDelta(t, 900.0/3, got, 1e-9)
+	})
 }
 
 // The usage count is trusted only when the model server ended the stream, so a
@@ -738,11 +742,14 @@ func TestResponseBody_TPOTIgnoresUsageOnTruncatedStream(t *testing.T) {
 // With a usage block, the decode time is divided over the generated tokens
 // rather than the streamed chunks, which can each carry several tokens.
 func TestResponseBody_TPOTDividesByCompletionTokens(t *testing.T) {
-	received := time.Now().Add(-1000 * time.Millisecond)
-	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
-	response.Usage.CompletionTokens = 9
+	// The clock in the bubble does not advance, so the decode time is exact.
+	synctest.Test(t, func(t *testing.T) {
+		received := time.Now().Add(-1000 * time.Millisecond)
+		response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+		response.Usage.CompletionTokens = 9
 
-	// 900ms of decode over the 8 tokens after the first; the 3 chunks would give 300ms.
-	got := endOfStreamTPOT(t, response, 3, received, time.Time{})
-	assert.InDelta(t, 900.0/8, got, 0.5)
+		// 900ms of decode over the 8 tokens after the first; the 3 chunks would give 300ms.
+		got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+		assert.InDelta(t, 900.0/8, got, 1e-9)
+	})
 }
