@@ -18,50 +18,63 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sync"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
+const loopbackProxyBufferSize = 32 * 1024
+
+type loopbackProxyBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *loopbackProxyBufferPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *loopbackProxyBufferPool) Put(b []byte) {
+	p.pool.Put(&b)
+}
+
 type loopbackForwarder struct {
-	target    url.URL
 	transport *http.Transport
+	proxy     *httputil.ReverseProxy
 }
 
-func newLoopbackForwarder(addr string) *loopbackForwarder {
-	return &loopbackForwarder{
-		target: url.URL{Scheme: "http", Host: addr},
-		transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
-			IdleConnTimeout:       90 * time.Second,
-			ResponseHeaderTimeout: config.DefaultGatewayTimeout,
-		},
+type loopbackRequestKey struct{}
+
+func newLoopbackForwarder(addr string, timeout time.Duration) *loopbackForwarder {
+	target := url.URL{Scheme: "http", Host: addr}
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   100,
+		ResponseHeaderTimeout: timeout,
+		DisableCompression:    true,
 	}
-}
-
-func isLoopbackTextRequest(apiType reqcommon.APIType, prompt any) bool {
-	if apiType == reqcommon.APITypeCompletions {
-		_, isString := prompt.(string)
-		return isString
-	}
-	return reqcommon.IsExternalTextRoute(apiType, prompt)
-}
-
-func (f *loopbackForwarder) forward(w http.ResponseWriter, r *http.Request, req *pipeline.RequestContext) {
-	logger := serverLog.WithValues(reqcommon.RequestIDHeaderKey, req.RequestID)
-	proxy := httputil.ReverseProxy{
+	proxy := &httputil.ReverseProxy{
+		BufferPool: &loopbackProxyBufferPool{pool: sync.Pool{New: func() any {
+			buf := make([]byte, loopbackProxyBufferSize)
+			return &buf
+		}}},
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(&f.target)
+			req := pr.In.Context().Value(loopbackRequestKey{}).(*pipeline.RequestContext)
+			pr.SetURL(&target)
+			pr.Out.Header.Del("Content-Length")
 			pr.Out.Header.Del("X-Render-Fingerprint")
 			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, req.RequestID)
 		},
@@ -69,10 +82,12 @@ func (f *loopbackForwarder) forward(w http.ResponseWriter, r *http.Request, req 
 			pipeline.StripInternalHeaders(resp.Header)
 			return nil
 		},
-		Transport:     f.transport,
+		Transport:     otelhttp.NewTransport(transport),
 		FlushInterval: -1,
-		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
+		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: serverLog}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			req := r.Context().Value(loopbackRequestKey{}).(*pipeline.RequestContext)
+			logger := serverLog.WithValues(reqcommon.RequestIDHeaderKey, req.RequestID)
 			if r.Context().Err() != nil {
 				logger.V(logutil.VERBOSE).Info("loopback forward cancelled")
 				return
@@ -83,12 +98,15 @@ func (f *loopbackForwarder) forward(w http.ResponseWriter, r *http.Request, req 
 		},
 	}
 
-	out := r.Clone(r.Context())
+	return &loopbackForwarder{transport: transport, proxy: proxy}
+}
+
+func (f *loopbackForwarder) forward(w http.ResponseWriter, r *http.Request, req *pipeline.RequestContext) {
+	out := r.Clone(context.WithValue(r.Context(), loopbackRequestKey{}, req))
 	out.Header = req.OriginalHeaders
-	out.Header.Del("Content-Length")
 	out.Body = io.NopCloser(bytes.NewReader(req.OriginalBody))
 	out.ContentLength = int64(len(req.OriginalBody))
 	out.TransferEncoding = nil
 	out.Trailer = nil
-	proxy.ServeHTTP(w, out) //#nosec G704 -- target is an operator-configured loopback address
+	f.proxy.ServeHTTP(w, out) //#nosec G704 -- target is an operator-configured loopback address
 }

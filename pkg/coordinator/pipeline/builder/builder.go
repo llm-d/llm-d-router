@@ -121,8 +121,8 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
 		if cfg.Server.Loopback.Enabled() {
 			switch stepCfg.Type {
-			case asyncbroker.StepName:
-				return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", asyncbroker.StepName)
+			case asyncbroker.StepName, steps.ConditionalDecodeStepName:
+				return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", stepCfg.Type)
 			case steps.PrefillStepName, steps.DecodeStepName:
 				if name, _ := params[steps.ParamKVConnector].(string); name != kv.SGLang {
 					return nil, fmt.Errorf("server.loopback requires %s for the %q step", kv.SGLang, stepCfg.Type)

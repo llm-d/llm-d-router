@@ -185,18 +185,22 @@ func TestValidatePipeline(t *testing.T) {
 	}
 }
 
-func TestBuildRejectsLoopbackWithAsyncBroker(t *testing.T) {
-	cfg := &config.Config{
-		Server: config.ServerConfig{Loopback: config.LoopbackConfig{
-			Engine:       config.LoopbackEngineSGLang,
-			FrontendAddr: "127.0.0.1:30000",
-			CallbackAddr: "127.0.0.1:8081",
-		}},
-		Pipeline: config.PipelineConfig{Steps: []config.StepConfig{{Type: asyncbroker.StepName}}},
-	}
-	_, err := Build(cfg, nil)
-	if err == nil || !strings.Contains(err.Error(), "server.loopback.engine") {
-		t.Fatalf("Build with Loopback and async-broker returned %v", err)
+func TestBuildRejectsIncompatibleLoopbackSteps(t *testing.T) {
+	for _, step := range []string{asyncbroker.StepName, steps.ConditionalDecodeStepName} {
+		t.Run(strings.ReplaceAll(step, "-", "_"), func(t *testing.T) {
+			cfg := &config.Config{
+				Server: config.ServerConfig{Loopback: config.LoopbackConfig{
+					Engine:       config.LoopbackEngineSGLang,
+					FrontendAddr: "127.0.0.1:30000",
+					CallbackAddr: "127.0.0.1:8081",
+				}},
+				Pipeline: config.PipelineConfig{Steps: []config.StepConfig{{Type: step}}},
+			}
+			_, err := Build(cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), "server.loopback.engine") {
+				t.Fatalf("Build with Loopback and %s returned %v", step, err)
+			}
+		})
 	}
 }
 

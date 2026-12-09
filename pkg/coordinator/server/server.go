@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"path"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -196,19 +197,27 @@ func WithWorkerProtocol(protocol string) Option {
 	}
 }
 
+// WithLoopbackResponseHeaderTimeout sets the header wait for the local frontend.
+func WithLoopbackResponseHeaderTimeout(timeout time.Duration) Option {
+	return func(s *Server) {
+		s.loopbackResponseHeaderTimeout = timeout
+	}
+}
+
 type Server struct {
-	httpServer                   *http.Server
-	callbackServer               *http.Server
-	loopback                     *loopbackForwarder
-	pipeline                     *pipeline.Pipeline
-	workerProtocol               string
-	maxRequestBodySize           int64
-	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
-	passthrough                  *passthroughHandler
-	secureServing                bool
-	certPath                     string
-	tls                          tlsProfile
-	draining                     atomic.Bool
+	httpServer                    *http.Server
+	callbackServer                *http.Server
+	loopback                      *loopbackForwarder
+	loopbackResponseHeaderTimeout time.Duration
+	pipeline                      *pipeline.Pipeline
+	workerProtocol                string
+	maxRequestBodySize            int64
+	bodyFieldsSanitizationPolicy  reqcommon.BodyFieldsSanitizationPolicy
+	passthrough                   *passthroughHandler
+	secureServing                 bool
+	certPath                      string
+	tls                           tlsProfile
+	draining                      atomic.Bool
 }
 
 func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client, opts ...Option) (*Server, error) {
@@ -248,14 +257,15 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, err
 	}
 	s := &Server{
-		pipeline:                     p,
-		workerProtocol:               config.WorkerProtocolHTTP,
-		maxRequestBodySize:           maxBodySize,
-		bodyFieldsSanitizationPolicy: sanitizationPolicy,
-		passthrough:                  passthrough,
-		secureServing:                cfg.SecureServing,
-		certPath:                     cfg.CertPath,
-		tls:                          profile,
+		pipeline:                      p,
+		workerProtocol:                config.WorkerProtocolHTTP,
+		loopbackResponseHeaderTimeout: config.DefaultGatewayTimeout,
+		maxRequestBodySize:            maxBodySize,
+		bodyFieldsSanitizationPolicy:  sanitizationPolicy,
+		passthrough:                   passthrough,
+		secureServing:                 cfg.SecureServing,
+		certPath:                      cfg.CertPath,
+		tls:                           profile,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -288,7 +298,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		if s.workerProtocol != config.WorkerProtocolHTTP {
 			return nil, fmt.Errorf("server.loopback requires worker protocol %q, got %q", config.WorkerProtocolHTTP, s.workerProtocol)
 		}
-		s.loopback = newLoopbackForwarder(cfg.Loopback.FrontendAddr)
+		s.loopback = newLoopbackForwarder(cfg.Loopback.FrontendAddr, s.loopbackResponseHeaderTimeout)
 		s.callbackServer = &http.Server{
 			Addr:        cfg.Loopback.CallbackAddr,
 			Handler:     s.sglangCallbackHandler(gwClient),

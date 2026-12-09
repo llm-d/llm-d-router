@@ -244,8 +244,16 @@ func TestSGLangTokenArrayCompletionsHandOffToDecode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	prefillRoom := make(chan int64, 1)
-	decodeJoined := make(chan struct{})
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	finishPrefill := make(chan struct{})
+	type connectionKey struct{}
+	prefillConnection := make(chan net.Conn, 1)
+	probeConnection := make(chan net.Conn, 1)
+	worker := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			probeConnection <- r.Context().Value(connectionKey{}).(net.Conn)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		var body struct {
 			InputIDs      []int  `json:"input_ids"`
 			Prompt        []int  `json:"prompt"`
@@ -265,6 +273,7 @@ func TestSGLangTokenArrayCompletionsHandOffToDecode(t *testing.T) {
 				t.Errorf("invalid prefill request to %s: %+v", r.URL.Path, body)
 			}
 			prefillRoom <- *body.BootstrapRoom
+			prefillConnection <- r.Context().Value(connectionKey{}).(net.Conn)
 			w.Header().Set(routing.PrefillEndpointHeader, "192.0.2.1:30000")
 			w.Header().Set("Content-Type", "text/event-stream")
 			if err := http.NewResponseController(w).Flush(); err != nil {
@@ -272,8 +281,9 @@ func TestSGLangTokenArrayCompletionsHandOffToDecode(t *testing.T) {
 				return
 			}
 			select {
-			case <-decodeJoined:
+			case <-finishPrefill:
 				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			case <-r.Context().Done():
 			case <-ctx.Done():
 			}
 		case gateway.PhaseDecode:
@@ -288,13 +298,17 @@ func TestSGLangTokenArrayCompletionsHandOffToDecode(t *testing.T) {
 			case <-ctx.Done():
 				return
 			}
-			close(decodeJoined)
+			w.Header().Set("Connection", "close")
 			_, _ = io.WriteString(w, `{"choices":[{"text":"generated"}]}`)
 		default:
 			t.Errorf("unexpected worker phase %q", phase)
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
+	worker.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+		return context.WithValue(ctx, connectionKey{}, conn)
+	}
+	worker.Start()
 	t.Cleanup(worker.Close)
 
 	gw := gateway.New(config.GatewayConfig{Address: worker.URL})
@@ -303,18 +317,38 @@ func TestSGLangTokenArrayCompletionsHandOffToDecode(t *testing.T) {
 	require.NoError(t, err)
 	decode, err := steps.NewDecodeStep(gw, params)
 	require.NoError(t, err)
+	var prefillStream *pipeline.SGLangPrefillStream
+	capturePrefill := stubStep{name: "capture-prefill", fn: func(_ context.Context, req *pipeline.RequestContext) error {
+		prefillStream = req.SGLangHTTPPrefillStream
+		return nil
+	}}
 	srv, err := New(config.ServerConfig{Loopback: config.LoopbackConfig{
 		Engine:       config.LoopbackEngineSGLang,
 		FrontendAddr: "127.0.0.1:30000",
 		CallbackAddr: "127.0.0.1:0",
-	}}, pipeline.New([]pipeline.Step{prefill, decode}), gw)
+	}}, pipeline.New([]pipeline.Step{prefill, capturePrefill, decode}), gw)
 	require.NoError(t, err)
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathCompletions,
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	req := httptest.NewRequestWithContext(requestCtx, http.MethodPost, reqcommon.PathCompletions,
 		strings.NewReader(`{"prompt":[1,2]}`))
 	resp := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(resp, req)
 	require.Equal(t, http.StatusOK, resp.Code)
 	require.JSONEq(t, `{"choices":[{"text":"generated"}]}`, resp.Body.String())
+
+	cancelRequest()
+	close(finishPrefill)
+	require.NotNil(t, prefillStream)
+	select {
+	case <-prefillStream.Done():
+	case <-ctx.Done():
+		t.Fatal("prefill did not finish")
+	}
+	probe, err := gw.Request(ctx, http.MethodGet, pathSGLangHealth, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, probe.Body.Close())
+	require.Same(t, <-prefillConnection, <-probeConnection, "gateway must reuse the drained prefill connection")
 }
 
 func TestSGLangCallbackPrefillStreamFailureCancelsDecode(t *testing.T) {

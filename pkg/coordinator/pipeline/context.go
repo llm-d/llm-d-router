@@ -17,7 +17,6 @@ limitations under the License.
 package pipeline
 
 import (
-	"context"
 	"net/http"
 	"net/textproto"
 	"strings"
@@ -240,8 +239,8 @@ type RequestContext struct {
 	// the first downstream stage.
 	OmniStageInput string
 
-	// CancelSGLangHTTP runs when the prefill response stream fails.
-	CancelSGLangHTTP context.CancelCauseFunc
+	// SGLangHTTPPrefillStream tracks the concurrent native HTTP prefill leg.
+	SGLangHTTPPrefillStream *SGLangPrefillStream
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
 	// reported, read from the details object its route documents:
 	// usage.prompt_tokens_details.cached_tokens, or

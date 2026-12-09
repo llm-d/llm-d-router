@@ -21,8 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
-	"slices"
 	"sync"
 
 	"github.com/go-chi/chi/v5"
@@ -35,6 +35,7 @@ import (
 )
 
 const (
+	callbackProbeDrainLimit  = 4096
 	pathSGLangServerInfo     = "/server_info"
 	pathSGLangModelInfo      = "/model_info"
 	pathSGLangHealth         = "/health"
@@ -48,7 +49,6 @@ type sglangModelInfo struct {
 }
 
 type sglangCallbackRequest struct {
-	ids    []string
 	cancel context.CancelFunc
 }
 
@@ -56,14 +56,14 @@ type sglangCallback struct {
 	server  *Server
 	gateway *gateway.Client
 	mu      sync.Mutex
-	active  map[*sglangCallbackRequest]struct{}
+	active  map[string]map[*sglangCallbackRequest]struct{}
 }
 
 func (s *Server) sglangCallbackHandler(gw *gateway.Client) http.Handler {
 	callback := &sglangCallback{
 		server:  s,
 		gateway: gw,
-		active:  make(map[*sglangCallbackRequest]struct{}),
+		active:  make(map[string]map[*sglangCallbackRequest]struct{}),
 	}
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
@@ -77,7 +77,7 @@ func (s *Server) sglangCallbackHandler(gw *gateway.Client) http.Handler {
 }
 
 func (c *sglangCallback) generate(w http.ResponseWriter, r *http.Request) {
-	c.server.serveInference(w, r, c.execute)
+	c.server.serveInference(w, r, false, c.execute)
 }
 
 func (c *sglangCallback) execute(w *countingResponseWriter, r *http.Request, req *pipeline.RequestContext) error {
@@ -100,14 +100,27 @@ func (c *sglangCallback) execute(w *countingResponseWriter, r *http.Request, req
 	}
 
 	ctx, cancel := context.WithCancel(r.Context())
-	request := &sglangCallbackRequest{ids: ids, cancel: cancel}
+	request := &sglangCallbackRequest{cancel: cancel}
+	if len(ids) == 0 {
+		ids = []string{""}
+	}
 	c.mu.Lock()
-	c.active[request] = struct{}{}
+	for _, id := range ids {
+		if c.active[id] == nil {
+			c.active[id] = make(map[*sglangCallbackRequest]struct{})
+		}
+		c.active[id][request] = struct{}{}
+	}
 	c.mu.Unlock()
 	defer func() {
 		cancel()
 		c.mu.Lock()
-		delete(c.active, request)
+		for _, id := range ids {
+			delete(c.active[id], request)
+			if len(c.active[id]) == 0 {
+				delete(c.active, id)
+			}
+		}
 		c.mu.Unlock()
 	}()
 
@@ -143,12 +156,21 @@ func (c *sglangCallback) abort(w http.ResponseWriter, r *http.Request) {
 	}
 
 	c.mu.Lock()
-	for request := range c.active {
-		if abort.All || slices.Contains(request.ids, abort.RID) {
-			request.cancel()
+	requests := c.active[abort.RID]
+	if abort.All {
+		requests = make(map[*sglangCallbackRequest]struct{})
+		for _, group := range c.active {
+			maps.Copy(requests, group)
 		}
 	}
+	cancels := make([]context.CancelFunc, 0, len(requests))
+	for request := range requests {
+		cancels = append(cancels, request.cancel)
+	}
 	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -161,6 +183,7 @@ func (c *sglangCallback) modelInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, callbackProbeDrainLimit))
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -192,6 +215,7 @@ func (c *sglangCallback) healthGenerate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, callbackProbeDrainLimit))
 	if resp.StatusCode != http.StatusOK {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

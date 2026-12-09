@@ -107,12 +107,10 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	if apiType == reqcommon.APITypeCompletions && s.kv.Name() == kv.SGLang {
 		// The native route sends headers before prefill waits for decode to join.
 		prompt := reqCtx.Body[reqcommon.FieldPrompt]
+		field := reqcommon.FieldInputIDs
 		if len(reqCtx.TokenIDs) > 0 {
 			prompt = reqCtx.TokenIDs
-		}
-		field := reqcommon.FieldInputIDs
-		switch prompt.(type) {
-		case string, []string:
+		} else if reqcommon.IsExternalTextRoute(reqcommon.APITypeCompletions, prompt) {
 			field = reqcommon.FieldText
 		}
 		body := map[string]any{field: prompt}
@@ -205,9 +203,19 @@ func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger,
 		return fmt.Errorf("prefill: marshal: %w", err)
 	}
 
+	prefillCtx, cancelPrefill := context.WithCancel(context.WithoutCancel(ctx))
+	stopAfter := context.AfterFunc(ctx, cancelPrefill)
+	ps := pipeline.NewSGLangPrefillStream(cancelPrefill, stopAfter)
+	started := false
+	defer func() {
+		if !started {
+			ps.Close()
+		}
+	}()
+
 	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamPrefill)
 	//nolint:bodyclose // the drain goroutine below owns the response body
-	resp, err := s.gwClient.PostStreaming(ctx, reqcommon.PathSGLangGenerate, wire, gatewayHeaders(reqCtx, gateway.PhasePrefill))
+	resp, err := s.gwClient.PostStreaming(prefillCtx, reqcommon.PathSGLangGenerate, wire, gatewayHeaders(reqCtx, gateway.PhasePrefill))
 	call.Done(ctx)
 	if err != nil {
 		if resp != nil {
@@ -232,16 +240,15 @@ func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger,
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
-	// The prefill stream waits for decode to join its bootstrap room. The
-	// request context cancels both upstream legs on abort or disconnect.
-	cancel := reqCtx.CancelSGLangHTTP
+	reqCtx.SGLangHTTPPrefillStream = ps
+	started = true
 	go func() {
+		defer ps.MarkDone()
+		defer ps.Close()
 		defer resp.Body.Close()
-		if err := drainSGLangPrefill(resp.Body); err != nil && ctx.Err() == nil {
+		if err := drainSGLangPrefill(resp.Body); err != nil && prefillCtx.Err() == nil {
 			logger.Error(err, "reading SGLang prefill stream")
-			if cancel != nil {
-				cancel(&pipeline.UpstreamError{Step: PrefillStepName})
-			}
+			ps.Fail(&pipeline.UpstreamError{Step: PrefillStepName}, "", "", "")
 		}
 	}()
 	return nil
@@ -257,7 +264,8 @@ func drainSGLangPrefill(body io.Reader) error {
 			continue
 		}
 		if strings.TrimSpace(string(payload)) == "[DONE]" {
-			return nil
+			_, err := io.Copy(io.Discard, body)
+			return err
 		}
 		if reqcommon.SSEPayloadErrorStatus(payload) != 0 {
 			return errors.New("SGLang prefill returned an SSE error")

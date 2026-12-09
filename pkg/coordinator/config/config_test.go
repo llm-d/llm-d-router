@@ -555,6 +555,8 @@ func TestLoadRejectsInvalidLoopback(t *testing.T) {
 		{"wrong_engine", strings.Replace(enabledLoopbackYAML, "sglang", "vllm", 1), "server.loopback.engine"},
 		{"wildcard_callback", strings.Replace(enabledLoopbackYAML, "127.0.0.1:8081", "0.0.0.0:8081", 1), "server.loopback.callback_addr"},
 		{"hostname_frontend", strings.Replace(enabledLoopbackYAML, "127.0.0.1:30000", "localhost:30000", 1), "server.loopback.frontend_addr"},
+		{"same_address", strings.Replace(enabledLoopbackYAML, "127.0.0.1:8081", "127.0.0.1:30000", 1), "server.loopback.callback_addr"},
+		{"same_port_with_leading_zero", strings.Replace(enabledLoopbackYAML, "127.0.0.1:8081", "127.0.0.1:030000", 1), "server.loopback.callback_addr"},
 		{"missing_port", strings.Replace(enabledLoopbackYAML, "127.0.0.1:30000", "127.0.0.1", 1), "server.loopback.frontend_addr"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

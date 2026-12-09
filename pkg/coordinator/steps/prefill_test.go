@@ -42,6 +42,41 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
+func TestSGLangHTTPPrefillSendsBatchedText(t *testing.T) {
+	body := make(chan map[string]json.RawMessage, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		body <- payload
+		w.Header().Set(routing.PrefillEndpointHeader, "192.0.2.1:30000")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(server.Close)
+
+	gw := gateway.New(config.GatewayConfig{Address: server.URL})
+	step, err := NewPrefillStep(gw, map[string]any{ParamKVConnector: kv.SGLang})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathCompletions,
+		Body:         map[string]any{reqcommon.FieldPrompt: []any{"hello", "world"}},
+	}
+	if err := step.Execute(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(req.SGLangHTTPPrefillStream.Close)
+
+	got := <-body
+	if string(got[reqcommon.FieldText]) != `["hello","world"]` || got[reqcommon.FieldInputIDs] != nil {
+		t.Fatalf("prefill body = %v, want string array in %s", got, reqcommon.FieldText)
+	}
+}
+
 func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	var prefillBody map[string]any
 

@@ -80,6 +80,9 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 	case *pipeline.VLLMGRPCRequest:
 		return s.executeVLLMGRPC(ctx, reqCtx, g)
 	}
+	if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeSGLangGenerate {
+		return nil
+	}
 	logger := log.FromContext(ctx).WithName(ConditionalDecodeStepName)
 
 	body, err := s.prepareBody(reqCtx)

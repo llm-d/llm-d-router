@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -91,6 +92,28 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return s.executeSGLangGRPC(ctx, reqCtx, g)
 	case *pipeline.VLLMGRPCRequest:
 		return s.executeVLLMGRPC(ctx, reqCtx, g)
+	}
+	requestCtx := ctx
+	ps := reqCtx.SGLangHTTPPrefillStream
+	reqCtx.SGLangHTTPPrefillStream = nil
+	decodeSucceeded := false
+	if ps != nil {
+		decodeCtx, cancelDecode := context.WithCancelCause(ctx)
+		defer cancelDecode(nil)
+		ps.OnFailure(cancelDecode)
+		ctx = decodeCtx
+		defer func() {
+			if !decodeSucceeded || requestCtx.Err() != nil {
+				ps.Close()
+				return
+			}
+			ps.DetachRequestContext()
+			select {
+			case <-ps.Done():
+			default:
+				time.AfterFunc(sglangPrefillGrace, ps.Close)
+			}
+		}()
 	}
 	logger := log.FromContext(ctx).WithName(DecodeStepName)
 
@@ -171,7 +194,12 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		// the body before the tail are already on the wire.
 		logger.Error(err, "flushing the rewritten usage block failed: client received a partial response")
 	}
-	return out.streamedError(DecodeStepName)
+	if out.Cancelled != nil && ps != nil && requestCtx.Err() == nil {
+		return context.Cause(ctx)
+	}
+	err = out.streamedError(DecodeStepName)
+	decodeSucceeded = err == nil
+	return err
 }
 
 // kvHandoffReplaySafe reports whether a decode body's kv_transfer_params may be

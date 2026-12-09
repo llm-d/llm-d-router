@@ -107,22 +107,30 @@ func (s ServerConfig) ValidateLoopback() error {
 	if l.Engine != LoopbackEngineSGLang {
 		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineSGLang, l.Engine)
 	}
-	if err := validateLoopbackAddr("server.loopback.frontend_addr", l.FrontendAddr, false); err != nil {
+	frontendPort, err := validateLoopbackAddr("server.loopback.frontend_addr", l.FrontendAddr, false)
+	if err != nil {
 		return err
 	}
-	return validateLoopbackAddr("server.loopback.callback_addr", l.CallbackAddr, true)
+	callbackPort, err := validateLoopbackAddr("server.loopback.callback_addr", l.CallbackAddr, true)
+	if err != nil {
+		return err
+	}
+	if frontendPort == callbackPort {
+		return errors.New("server.loopback.callback_addr must differ from server.loopback.frontend_addr")
+	}
+	return nil
 }
 
-func validateLoopbackAddr(key, addr string, allowEphemeralPort bool) error {
+func validateLoopbackAddr(key, addr string, allowEphemeralPort bool) (uint64, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || host != "127.0.0.1" {
-		return fmt.Errorf("%s must be 127.0.0.1 with a TCP port, got %q", key, addr)
+		return 0, fmt.Errorf("%s must be 127.0.0.1 with a TCP port, got %q", key, addr)
 	}
 	number, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || (number == 0 && !allowEphemeralPort) {
-		return fmt.Errorf("%s has an invalid TCP port in %q", key, addr)
+		return 0, fmt.Errorf("%s has an invalid TCP port in %q", key, addr)
 	}
-	return nil
+	return number, nil
 }
 
 type GatewayConfig struct {
