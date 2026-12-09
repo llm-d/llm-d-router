@@ -513,7 +513,7 @@ Requests carrying `Prefer: if-available` (used by the coordinator's speculative 
 
 Deployments that do not declare any conditional-decode gate plugin still reject `Prefer: if-available` requests: the director rejects unclaimed conditional-decode requests with 412 Precondition Failed by default so a missing gate plugin surfaces as the coordinator's cache-miss fallback rather than a silent forward. The router counts this 412 as an error.
 
-Envoy answers a gRPC request with HTTP 200 and a gRPC status. A `Prefer: if-available` gRPC request that the router rejects gets the status `FAILED_PRECONDITION` in place of the HTTP 412.
+Envoy answers a gRPC request with HTTP 200 and a gRPC status. A `Prefer: if-available` gRPC request that the router answers with 204 or 412 gets the status `FAILED_PRECONDITION` in place of the HTTP status.
 
 A minimal coordinator-topology configuration:
 
