@@ -284,7 +284,7 @@ func (p *PrefixCacheMatchInfo) WithCachedBlocksByTier(cachedBlocksByTier map[str
 		case kvcache.CPUTier:
 			mask |= tierHasCPU
 			cpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
-		case SpeculativeTierKey:
+		case kvcache.SpeculativeTier:
 			mask |= tierHasSpec
 			spec = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
 		default:
@@ -326,7 +326,7 @@ func (p *PrefixCacheMatchInfo) RangeCachedBlocksByTier(fn func(tier string, bloc
 		fn(kvcache.CPUTier, int(p.cpuBlocks))
 	}
 	if p.tierMask&tierHasSpec != 0 {
-		fn(SpeculativeTierKey, int(p.specBlocks))
+		fn(kvcache.SpeculativeTier, int(p.specBlocks))
 	}
 }
 
@@ -350,7 +350,7 @@ func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
 		if p.tierMask&tierHasCPU != 0 {
 			return int(p.cpuBlocks), true
 		}
-	case SpeculativeTierKey:
+	case kvcache.SpeculativeTier:
 		if p.tierMask&tierHasSpec != 0 {
 			return int(p.specBlocks), true
 		}
@@ -388,7 +388,7 @@ func (p *PrefixCacheMatchInfo) CachedBlocksByTier() map[string]int {
 		out[kvcache.CPUTier] = int(p.cpuBlocks)
 	}
 	if p.tierMask&tierHasSpec != 0 {
-		out[SpeculativeTierKey] = int(p.specBlocks)
+		out[kvcache.SpeculativeTier] = int(p.specBlocks)
 	}
 	return out
 }
