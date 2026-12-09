@@ -1042,6 +1042,105 @@ func TestRewriteModelAndLoraName(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestDropTransferParams(t *testing.T) {
+	spoofed, err := grpcframe.MarshalProto(sampleGenerateRequest(t))
+	require.NoError(t, err)
+	framed, dropped, err := DropTransferParams(spoofed)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv.kv_transfer_params", "kv.ec_transfer_params"}, dropped)
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
+	// Two allocations: the rewritten frame and the dropped-names slice.
+	require.Equal(t, 2.0, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(spoofed) }))
+
+	// A kv message that held only transfer params is removed.
+	onlySpoofed, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv: &vllmpb.KVCacheParameters{
+			EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: mustStruct(t, map[string]any{"mm_hash": "abc"})},
+		},
+	})
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(onlySpoofed)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv.ec_transfer_params"}, dropped)
+	requireProtoEqual(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+	}, decodeRequestFrame(t, framed))
+
+	// A request without transfer params comes back as the same frame.
+	clean, err := grpcframe.MarshalProto(cleanSample(t))
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(clean)
+	require.NoError(t, err)
+	require.Empty(t, dropped)
+	require.Same(t, &clean[0], &framed[0])
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(clean) }))
+
+	// Protobuf merges repeated kv messages, so each one loses its transfer params
+	// and duplicate field names are reported once.
+	second := mustMarshal(t, &vllmpb.GenerateRequest{Kv: &vllmpb.KVCacheParameters{
+		KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: mustStruct(t, map[string]any{"do_remote_prefill": true})},
+	}})
+	merged, err := grpcframe.FramePayload(concat(spoofed[grpcframe.HeaderLen:], second))
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(merged)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv.kv_transfer_params", "kv.ec_transfer_params"}, dropped)
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
+
+	// An untouched empty kv message before a stripped kv message is kept intact.
+	emptyKV := protowire.AppendBytes(protowire.AppendTag(nil, reqKV, protowire.BytesType), nil)
+	withEmpty, err := grpcframe.FramePayload(concat(emptyKV, onlySpoofed[grpcframe.HeaderLen:]))
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(withEmpty)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv.ec_transfer_params"}, dropped)
+	require.Equal(t, len(framed), cap(framed), "pass 1 and pass 2 sizing must match")
+	requireProtoEqual(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv:     &vllmpb.KVCacheParameters{},
+	}, decodeRequestFrame(t, framed))
+
+	// JSON transfer param fields are also stripped by both DropTransferParams
+	// and ScanGenerateRequest.
+	jsonPayload := mustMarshal(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv: &vllmpb.KVCacheParameters{
+			CacheSalt:                "tenant-a",
+			KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParamsJson{KvTransferParamsJson: `{"do_remote_prefill":true}`},
+			EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParamsJson{EcTransferParamsJson: `{"mm_hash":"abc"}`},
+		},
+	})
+	jsonFrame, err := grpcframe.FramePayload(jsonPayload)
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(jsonFrame)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv.kv_transfer_params_json", "kv.ec_transfer_params_json"}, dropped)
+	requireProtoEqual(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
+	}, decodeRequestFrame(t, framed))
+
+	scannedJSON, err := ScanGenerateRequest(jsonPayload)
+	require.NoError(t, err)
+	require.True(t, scannedJSON.HadClientTransferParams())
+	scannedFrame, err := scannedJSON.Frame(LegOptions{})
+	require.NoError(t, err)
+	requireProtoEqual(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
+	}, decodeRequestFrame(t, scannedFrame))
+
+	framed, dropped, err = DropTransferParams([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
+	require.ErrorIs(t, err, ErrMalformed)
+	require.Nil(t, framed)
+	require.Nil(t, dropped)
+	framed, dropped, err = DropTransferParams(nil)
+	require.Error(t, err)
+	require.Nil(t, framed)
+	require.Nil(t, dropped)
+}
+
 func TestScanGenerateResponse(t *testing.T) {
 	kvStruct := mustStruct(t, map[string]any{
 		"do_remote_prefill": true,

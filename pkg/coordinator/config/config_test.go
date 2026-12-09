@@ -406,6 +406,38 @@ func TestLoadEnvOverrideCipherSuites(t *testing.T) {
 	}
 }
 
+func TestLoadGRPCAllowedMethods(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "log_level: 2\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.Server.GRPCAllowedMethods) != 0 {
+		t.Errorf("server.grpc_allowed_methods = %v, want empty", cfg.Server.GRPCAllowedMethods)
+	}
+
+	cfg, err = Load(writeConfig(t, "server:\n  grpc_allowed_methods:\n  - /vllm.Control/GetModelInfo\n  - /vllm.Control/ListLoras\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := []string{"/vllm.Control/GetModelInfo", "/vllm.Control/ListLoras"}
+	if !slices.Equal(cfg.Server.GRPCAllowedMethods, want) {
+		t.Errorf("server.grpc_allowed_methods = %v, want %v", cfg.Server.GRPCAllowedMethods, want)
+	}
+}
+
+func TestLoadEnvOverrideGRPCAllowedMethods(t *testing.T) {
+	t.Setenv("COORDINATOR_SERVER_GRPC_ALLOWED_METHODS", "/vllm.Control/GetModelInfo,/vllm.Control/ListLoras")
+
+	cfg, err := Load(writeConfig(t, "log_level: 2\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := []string{"/vllm.Control/GetModelInfo", "/vllm.Control/ListLoras"}
+	if !slices.Equal(cfg.Server.GRPCAllowedMethods, want) {
+		t.Errorf("server.grpc_allowed_methods = %v, want %v", cfg.Server.GRPCAllowedMethods, want)
+	}
+}
+
 func TestLoadStepParams(t *testing.T) {
 	const body = `log_level: 2
 pipeline:
