@@ -129,8 +129,9 @@ behavior (`strip` by default):
 requestHandler:
   # "strip" (default): remove caller-supplied router-owned body fields.
   # "reject": return HTTP 400 for a text request that carries one of the fields.
-  # "trustCaller": keep the fields. Use this only for an EPP that clients cannot
-  # reach directly, such as an EPP behind the Coordinator.
+  # "trustCaller": keep the fields. Use this when only trusted callers, such as
+  # the Coordinator, can send requests to the gateway or standalone proxy in
+  # front of this EPP.
   bodyFieldsSanitizationPolicy: reject
 ```
 

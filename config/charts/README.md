@@ -611,7 +611,7 @@ A pool whose only parser is `passthrough-parser` has no claimed method. The char
 
 The Coordinator writes KV transfer fields into the requests that it sends through the gateway. An EPP drops these fields by default, because a client can also send them.
 
-To sanitize direct clients, set `requestHandler.trustedCallerAuth` with a shared secret in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`. When clients cannot reach the EPP directly, you can instead set `trustCaller` in a built-in config without a shared secret:
+To sanitize direct clients, set `requestHandler.trustedCallerAuth` with a shared secret in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`. When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
 
 ```yaml
 router:
@@ -650,7 +650,7 @@ spec:
           <gateway data plane pod label>
     - podSelector:
         matchLabels:
-          llm-d-router-gateway: <release>-epp
+          llm-d-router-gateway: <router.fullnameOverride or release>-epp
     ports:
     - port: 50051                     # router.modelServers.targetPorts
       protocol: TCP
@@ -668,8 +668,8 @@ A `NetworkPolicy` with `policyTypes: ["Ingress"]` closes each port of the select
 | **Peer** | **Reason** | **Selector** |
 | :--- | :--- | :--- |
 | Gateway data plane | Sends the inference requests. The Coordinator also sends its requests through the gateway. | The gateway pods. For a load balancer outside the cluster, use `ipBlock` entries with the ranges of the load balancer and of its health checks. |
-| EPP | Scrapes metrics on the target port, or on `router.epp.metricsDataSource.port` when it is set. | `llm-d-router-gateway: <release>-epp` in gateway mode, `llm-d-router-standalone: <release>-epp` in standalone mode. |
-| Standalone proxy | Sends the inference requests. In `sidecar` mode it runs in the EPP pod. | In `service` mode, `llm-d-router-proxy: <release>-proxy`. |
+| EPP | Scrapes metrics on the target port, or on `router.epp.metricsDataSource.port` when it is set. | `llm-d-router-gateway: <router.fullnameOverride or release>-epp` in gateway mode, `llm-d-router-standalone: <router.fullnameOverride or release>-epp` in standalone mode. |
+| Standalone proxy | Sends the inference requests. In `sidecar` mode it runs in the EPP pod. | In `service` mode, `llm-d-router-proxy: <router.fullnameOverride or release>-proxy`. |
 | Model server pods of another pool | Prefill, decode, and encode pods exchange KV blocks and encoder outputs. A decode pod with a P/D sidecar calls the prefill pods. | The labels of each pool. |
 | Monitoring | Scrapes the model server metrics. | The Prometheus pods or their namespace. |
 

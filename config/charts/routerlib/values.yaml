@@ -107,8 +107,9 @@ epp:
   #   - /vllm.Control/GetModelInfo
   grpcAllowedMethods: []
   # How the EPP handles client copies of router-owned body fields: strip (the
-  # EPP default), reject, or trustCaller. Use trustCaller only when clients
-  # cannot reach the EPP directly. For authenticated Coordinator calls, set
+  # EPP default), reject, or trustCaller. Use trustCaller when only the
+  # Coordinator can send requests to the gateway or standalone proxy in front
+  # of this EPP. For authenticated Coordinator calls, set
   # requestHandler.trustedCallerAuth in pluginsConfig. Applies to the built-in
   # configs.
   bodyFieldsSanitizationPolicy: ""
