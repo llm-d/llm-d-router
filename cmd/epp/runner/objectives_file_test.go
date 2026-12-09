@@ -24,8 +24,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
+	"github.com/llm-d/llm-d-router/pkg/common"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
@@ -118,6 +120,49 @@ func TestObjectivesFileWiring(t *testing.T) {
 			}
 			registry, ok := controlPlane.(*fcregistry.FlowRegistry)
 			require.True(t, ok)
+			require.Subset(t, registry.AllOrderedPriorityLevels(), []int{10, -1})
+		})
+	}
+}
+
+// TestNewServerRunnerObjectiveBands drives newServerRunner, which both
+// discovery paths build the ext_proc server with: the --objectives-file
+// priorities reach the flow registry before it returns, and the band control
+// plane reaches the server runner only when the caller exposes it.
+func TestNewServerRunnerObjectiveBands(t *testing.T) {
+	path := writeObjectivesFile(t, "objectives:\n  - name: interactive\n    priority: 10\n  - name: batch\n    priority: -1\n")
+	for _, expose := range []bool{true, false} {
+		t.Run(fmt.Sprintf("expose_control_plane_%v", expose), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			opts := runserver.NewOptions()
+			opts.ConfigText = "apiVersion: llm-d.ai/v1\nkind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n"
+			opts.PoolName = testPoolName
+
+			r := NewRunner()
+			r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
+			t.Cleanup(r.stopServing)
+			rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+			require.NoError(t, err)
+			ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
+			priorities, err := loadObjectivesFile(path, ds)
+			require.NoError(t, err)
+			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
+			require.NoError(t, err)
+			scheduler, err := r.configureServing(opts, eppConfig)
+			require.NoError(t, err)
+
+			gknn := common.GKNN{NamespacedName: types.NamespacedName{Name: testPoolName, Namespace: "default"}}
+			serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+				runserver.NewControllerConfig(false), priorities, expose)
+
+			if !expose {
+				require.Nil(t, serverRunner.PriorityBandControlPlane)
+				return
+			}
+			registry, ok := serverRunner.PriorityBandControlPlane.(*fcregistry.FlowRegistry)
+			require.True(t, ok, "control plane is %T, want the flow registry", serverRunner.PriorityBandControlPlane)
 			require.Subset(t, registry.AllOrderedPriorityLevels(), []int{10, -1})
 		})
 	}

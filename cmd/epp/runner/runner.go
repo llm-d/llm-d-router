@@ -586,7 +586,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
-	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, *gknn, controllerCfg, nil)
+	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, *gknn, controllerCfg, nil, true)
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP controllers")
@@ -653,9 +653,12 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 // newServerRunner builds admission control, the director and the ext_proc
 // server runner for the pool identified by gknn. objectivePriorities are
 // provisioned as flow control priority bands before the server runner is
-// returned.
+// returned. exposeBandControlPlane hands the band control plane to the server
+// runner for the InferenceObjective reconciler that drives it; file-discovery
+// mode has no such reconciler and passes false.
 func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
-	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
+	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{},
+	exposeBandControlPlane bool) *runserver.ExtProcServerRunner {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
@@ -666,8 +669,12 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 		director.SetRequestEvictor(requestEvictor)
 	}
 
+	runnerControlPlane := bandControlPlane
+	if !exposeBandControlPlane {
+		runnerControlPlane = nil
+	}
 	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, controllerCfg, ds, director,
-		r.parserRegistry, eppConfig.SaturationDetector, bandControlPlane)
+		r.parserRegistry, eppConfig.SaturationDetector, runnerControlPlane)
 	serverRunner.Responders = r.requestControlConfig.Responders()
 	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
 	if requestEvictor != nil {
@@ -1522,9 +1529,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// objective is not loaded gets Director.defaultPriority. Static bands from
 	// config apply at registry construction; --objectives-file bands are
 	// provisioned before the server starts serving.
-	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn, runserver.NewControllerConfig(false), objectivePriorities)
-	// nil control plane: file-discovery mode has no InferenceObjective reconciler to drive one.
-	serverRunner.PriorityBandControlPlane = nil
+	// No InferenceObjective reconciler runs in file-discovery mode, so the
+	// server runner gets no band control plane.
+	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn, runserver.NewControllerConfig(false), objectivePriorities, false)
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
 	}
