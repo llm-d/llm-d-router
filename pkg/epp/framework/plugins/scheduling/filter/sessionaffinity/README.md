@@ -112,6 +112,12 @@ stream closes immediately after, so the response phase never runs:
   response, which an upgrade never produces, so the client never learns its
   pod and sessions never pin.
 
+P/D-disaggregated pools: the profile that serves upgrades must include a role
+filter (e.g. [`bylabel`](../../bylabel/README.md) on the decode role), or an
+upgrade can pin a session to a prefill-only endpoint. A WebSocket session
+never gets a second routing decision to correct the placement. Single-pool
+deployments, where every endpoint serves every role, are unaffected.
+
 ## Multi-cluster support
 
 `multicluster-session-affinity-filter` is the cluster-scoped variant. Cluster identity comes from discovery, so it delegates to this filter unchanged and pins a session to its cluster.

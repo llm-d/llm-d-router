@@ -47,6 +47,8 @@ import (
 
 	"strconv"
 
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -55,6 +57,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -373,11 +376,17 @@ func (r *Request) dropClientHeader(key string) {
 // EPP-generated headers and Envoy forwards the client's originals untouched.
 // The map-based echo holds one value per name, so re-setting a header sent on
 // several lines (Sec-WebSocket-Protocol, Cookie) would collapse it to one
-// value upstream. A header the EPP overwrote after collection -- the
-// data-parallel rank prepareRequest sets -- keeps its EPP value, and a header
-// the EPP deleted stays deleted through the remove list.
-func (r *Request) dropAllClientHeaders() {
+// value upstream. A header the EPP overwrote after collection keeps its EPP
+// value, and a header the EPP deleted stays deleted through the remove list.
+// The data-parallel rank always stays set even when its value matches the
+// client's: it is server-authoritative, and re-setting it collapses a
+// multi-value client header to the single rank the scheduler picked. Keys in
+// keep stay set regardless (e.g. input-control headers a hub forwards).
+func (r *Request) dropAllClientHeaders(keep sets.Set[string]) {
 	for _, key := range slices.Clone(r.clientHeaderNames) {
+		if key == routing.DataParallelRankHeader || keep.Has(key) {
+			continue
+		}
 		if v, ok := r.Headers[key]; ok && v == r.clientHeaderValues[key] {
 			r.dropClientHeader(key)
 		}

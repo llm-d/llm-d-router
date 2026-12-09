@@ -85,8 +85,13 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		}
 		// Keep the mutation to headers the EPP generated or overwrote (the
 		// data-parallel rank prepareRequest sets); Envoy forwards every other
-		// client original untouched. See dropAllClientHeaders for why.
-		reqCtx.Request.dropAllClientHeaders()
+		// client original untouched. A hub keeps the input-control headers it
+		// forwards to the cluster EPP. See dropAllClientHeaders for why.
+		keep := sets.New[string]()
+		if s.forwardInputControlHeaders {
+			keep = keep.Union(request.InputControlHeaders)
+		}
+		reqCtx.Request.dropAllClientHeaders(keep)
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 		// Count the upgrade in the request counter, like the body path; the
 		// zero body size stays out of the size histogram, and eviction
