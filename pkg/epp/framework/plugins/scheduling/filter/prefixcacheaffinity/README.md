@@ -142,6 +142,7 @@ documents the strategy and its calibration.
 | `ttftEstimate` | `string` | No | `full` | TTFT estimation method with `prefillThroughput` source: `full` or `backlog` |
 | `maxNumSeqs` | `int` | No | `0` | Model server's running-request limit (vLLM `max_num_seqs`); with `ttftEstimate: full`, a value > 0 adds the slot queue wait to the estimate |
 | `queueWaitKVCacheThreshold` | `float64` | No | `0.95` | KV cache usage in [0, 1] at or above which waiting requests wait for KV cache; with `ttftEstimate: full`, a value > 0 adds their wait to the estimate |
+| `recordTTFTAccuracy` | `bool` | No | `false` | Record the load gate's TTFT estimate for the endpoint that served each request, and the measured TTFT, in two histograms (see Metrics) |
 
 The `peakPrefillThroughput` default of `15928` tokens/sec is calibrated for Qwen 32B on
 2x H100 80GB (TP=2) with vLLM 0.19, measured as the prefill throughput of a single
@@ -189,5 +190,12 @@ schedulingProfiles:
 - `llm_d_epp_prefix_cache_affinity_filter_p2p_decisions_total`: with `p2pSourceProducerName` set,
   each filtered request's outcome paired with the `p2p-source-producer`'s decision.
 
+- `llm_d_epp_prefix_cache_affinity_filter_estimated_ttft_seconds` and
+  `llm_d_epp_prefix_cache_affinity_filter_actual_ttft_seconds`: with `recordTTFTAccuracy` set, the
+  load gate's TTFT estimate for the endpoint that served the request and the TTFT measured from that
+  estimate to the first response chunk.
+
 See [Prefix-cache affinity filter and P2P](../../../../../../../docs/metrics.md#prefix-cache-affinity-filter-and-p2p)
-for the paired counter's labels.
+for the paired counter's labels, and
+[Prefix-cache affinity filter TTFT accuracy](../../../../../../../docs/metrics.md#prefix-cache-affinity-filter-ttft-accuracy)
+for when the TTFT histograms record a request.
