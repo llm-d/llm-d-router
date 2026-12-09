@@ -154,7 +154,7 @@ func (s *OmniStageStep) Execute(ctx context.Context, reqCtx *pipeline.RequestCon
 		step:     s.name,
 		upstream: coordmetrics.UpstreamOmniStage,
 		path:     omniRunPath,
-		body:     body,
+		body:     [][]byte{body},
 		headers:  gatewayHeaders(reqCtx, s.profile),
 	})
 	if err != nil {
