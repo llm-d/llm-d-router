@@ -727,29 +727,40 @@ func TestResponseBody_TPOTFallsBackToChunksWithoutUsage(t *testing.T) {
 }
 
 // The usage count is trusted only when the model server ended the stream, so a
-// truncated stream keeps dividing the decode time over the streamed chunks.
+// truncated stream divides the decode time over its stream data events.
 func TestResponseBody_TPOTIgnoresUsageOnTruncatedStream(t *testing.T) {
 	received := time.Now().Add(-1000 * time.Millisecond)
-	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect}
+	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect, StreamedEvents: 7}
 	response.Usage.CompletionTokens = 9
 
-	// The synthesized end-of-stream record adds no chunk, so the last of the 3
-	// chunks arrived at 1000ms: 900ms of decode over the 2 chunks after the first.
+	// The last chunk arrived at 1000ms: 900ms of decode over the 6 events after the first.
 	got := endOfStreamTPOT(t, response, 3, received, received.Add(1000*time.Millisecond))
-	assert.InDelta(t, 900.0/2, got, 0.01)
+	assert.InDelta(t, 900.0/6, got, 0.01)
 }
 
-// With a usage block, the decode time is divided over the generated tokens
-// rather than the streamed chunks, which can each carry several tokens.
 func TestResponseBody_TPOTDividesByCompletionTokens(t *testing.T) {
 	// The clock in the bubble does not advance, so the decode time is exact.
 	synctest.Test(t, func(t *testing.T) {
 		received := time.Now().Add(-1000 * time.Millisecond)
-		response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+		response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural, StreamedEvents: 12}
 		response.Usage.CompletionTokens = 9
 
-		// 900ms of decode over the 8 tokens after the first; the 3 chunks would give 300ms.
+		// 900ms of decode over the 8 tokens after the first; the 12 events would give about 82ms.
 		got := endOfStreamTPOT(t, response, 3, received, time.Time{})
 		assert.InDelta(t, 900.0/8, got, 1e-9)
+	})
+}
+
+// Without a usage block, the decode time is divided over the stream data events,
+// several of which can share one chunk.
+func TestResponseBody_TPOTFallsBackToStreamedEventsWithoutUsage(t *testing.T) {
+	// The clock in the bubble does not advance, so the decode time is exact.
+	synctest.Test(t, func(t *testing.T) {
+		received := time.Now().Add(-1000 * time.Millisecond)
+		response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural, StreamedEvents: 7}
+
+		// 900ms of decode over the 6 events after the first; the 3 chunks would give 300ms.
+		got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+		assert.InDelta(t, 900.0/6, got, 1e-9)
 	})
 }
