@@ -476,10 +476,12 @@ type RequestHandlerConfig struct {
 	// +optional
 	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
 	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, input_ids,
+	// bootstrap_host, bootstrap_port, and bootstrap_room).
 	//
 	// - "strip" (default): removes those fields on external text routes and
-	//   removes kv_transfer_params and ec_transfer_params on non-render routes.
+	//   removes kv_transfer_params, ec_transfer_params, bootstrap_host,
+	//   bootstrap_port, and bootstrap_room on non-render routes.
 	// - "reject": rejects external text-route requests carrying any of those
 	//   fields with 400 Bad Request, and strips transfer fields on other
 	//   non-render routes.
