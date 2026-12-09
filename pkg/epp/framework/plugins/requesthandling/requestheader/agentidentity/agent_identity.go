@@ -33,6 +33,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -248,6 +249,8 @@ func mergeHeaders(extras, defaults []string) []string {
 // compile-time interface assertions
 var (
 	_ fwkrh.RequestHeaderProcessor = &Plugin{}
+	_ fwkrh.ResponseBodyProcessor  = &Plugin{}
+	_ fwkrh.RequestAbandoned       = &Plugin{}
 	_ plugin.ProducerPlugin        = &Plugin{}
 	_ plugin.ConsumerPlugin        = &Plugin{}
 )
@@ -371,6 +374,40 @@ func (p *Plugin) RequestHeader(ctx context.Context, request *scheduling.Inferenc
 		request.PutAttribute(ParentThreadIDKey, parent)
 	}
 	return nil
+}
+
+// ResponseBody makes the request's implicit thread available again at end of
+// stream, whatever ended the stream: a completed response, a client
+// disconnect, an eviction or an error all count, because the conversation's
+// client has seen the request resolve either way. Until then a request that
+// would join the thread starts a new one, so two conversations that begin
+// with the same content do not share a thread.
+func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRequest, response *fwkrh.Response, _ *datalayer.EndpointMetadata) {
+	if p.implicit == nil || request == nil || response == nil || !response.EndOfStream {
+		return
+	}
+	p.implicit.RequestDone(p.contentThread(request), request.RequestID)
+}
+
+// RequestAbandoned makes the request's implicit thread available again when
+// the request left the director before dispatch, such as a flow-control
+// rejection, so its conversation's next request does not start a new thread.
+func (p *Plugin) RequestAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
+	if p.implicit == nil || request == nil {
+		return
+	}
+	p.implicit.RequestDone(p.contentThread(request), request.RequestID)
+}
+
+// contentThread returns the thread id this plugin published for the request,
+// content-derived or from a header; the implicit index holds only the
+// content-derived ones, so any other id is a no-op for it.
+func (p *Plugin) contentThread(request *scheduling.InferenceRequest) string {
+	id, ok := scheduling.ReadRequestAttribute[string](request, ThreadIDKey)
+	if !ok {
+		return ""
+	}
+	return id
 }
 
 // resolveSession returns the first priority header with a non-empty trimmed

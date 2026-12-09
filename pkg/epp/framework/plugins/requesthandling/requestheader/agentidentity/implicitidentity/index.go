@@ -27,10 +27,11 @@ import (
 
 // Default parameter values.
 const (
-	defaultBlockSizeTokens      = 64
-	defaultMaxThreads           = 100000
-	defaultEvictionTTLSeconds   = 3600
-	defaultEvictionSweepSeconds = 60
+	defaultBlockSizeTokens         = 64
+	defaultContinuationSlackTokens = 16
+	defaultMaxThreads              = 100000
+	defaultEvictionTTLSeconds      = 3600
+	defaultEvictionSweepSeconds    = 60
 )
 
 // Config configures implicit identity. An unset field selects its default.
@@ -39,11 +40,13 @@ type Config struct {
 	BlockSizeTokens int `json:"blockSizeTokens,omitempty"`
 	// ContinuationSlackTokens is how many of a thread tip's last prompt
 	// tokens the next request does not have to match: full blocks that end
-	// within the slack are not required. It absorbs differences in how a
-	// model's chat template renders the end of a prompt, which are only a few
-	// tokens. 0 requires every full block to match; more slack also lets two
-	// conversations that differ only in their last tokens share a thread for
-	// a turn. Default: the block size, one block.
+	// within the slack are not required, and the tokens beyond the last
+	// required block are compared as one tail hash instead of per block. The
+	// slack absorbs differences in how a model's chat template renders the
+	// end of a prompt once it becomes history: the generation prompt and
+	// empty think tags. It must cover their worst case; the tokens within it
+	// are never compared, so two requests differing only there share a
+	// thread. 0 requires every full block to match. Default 16.
 	ContinuationSlackTokens *int `json:"continuationSlackTokens,omitempty"`
 	// MaxThreads caps the threads kept. When the table is full, a request
 	// that continues no thread is not recorded. Default 100000.
@@ -65,7 +68,7 @@ func (c *Config) ApplyDefaults() {
 		c.BlockSizeTokens = defaultBlockSizeTokens
 	}
 	if c.ContinuationSlackTokens == nil {
-		slack := c.BlockSizeTokens
+		slack := defaultContinuationSlackTokens
 		c.ContinuationSlackTokens = &slack
 	}
 	if c.MaxThreads == 0 {
@@ -113,6 +116,24 @@ type threadRecord struct {
 	// match, and prefixKey is the hash of the last of them.
 	prefixLen int
 	prefixKey prefixhash.BlockHash
+	// inFlight is set while the request ResolveRequest assigned to the thread
+	// has not completed, and requestID names that request. A request arriving
+	// then cannot be that conversation's next turn, so it starts a new thread;
+	// see ResolveRequest. The completion is reported with the same request
+	// id, so a report for another request of the thread cannot clear it.
+	inFlight  bool
+	requestID string
+	// doneSeq orders idle threads by completion: the conversation that
+	// finished first tends to send its next turn first, so among otherwise
+	// indistinguishable candidates the earliest completion wins.
+	doneSeq uint64
+	// The tail check: the tip's tokens beyond the last required block, up to
+	// the slack, hashed as one sequence. Block hashes alone cannot tell two
+	// conversations apart whose first messages differ inside the region
+	// after the last required block; the tail hash can, at token granularity.
+	tailStart int
+	tailLen   int
+	tailHash  uint64
 }
 
 // Index is the thread table. It is safe for concurrent use. Methods ending
@@ -124,11 +145,14 @@ type Index struct {
 	slackTokens int
 	ttl         time.Duration
 
+	seq     uint64
 	threads map[string]*threadRecord
-	// byPrefix maps a tip's prefixKey to its thread. A chained hash covers
-	// every block before it, so one key identifies the whole prefix. Two tips
-	// share a key only on a hash collision; the newest one then holds it.
-	byPrefix map[prefixhash.BlockHash]*threadRecord
+	// byPrefix maps a tip's prefixKey to the threads whose tips hold it. A
+	// chained hash covers every block before it, so one key identifies the
+	// whole prefix. Threads that forked from identical content share a key;
+	// the matcher tells them apart by the tail hash and their in-flight
+	// state; requests identical in every compared token remain ambiguous.
+	byPrefix map[prefixhash.BlockHash][]*threadRecord
 }
 
 // NewIndex builds an empty thread table. It expects a config already passed
@@ -139,7 +163,7 @@ func NewIndex(cfg Config) *Index {
 		slackTokens: *cfg.ContinuationSlackTokens,
 		ttl:         secondsToDuration(cfg.EvictionTTLSeconds),
 		threads:     make(map[string]*threadRecord),
-		byPrefix:    make(map[prefixhash.BlockHash]*threadRecord),
+		byPrefix:    make(map[prefixhash.BlockHash][]*threadRecord),
 	}
 }
 

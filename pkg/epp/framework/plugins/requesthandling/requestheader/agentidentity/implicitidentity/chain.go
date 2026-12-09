@@ -45,6 +45,10 @@ type requestChain struct {
 	fullBlocks int
 	// tokens is the total number of prompt tokens.
 	tokens int
+	// flat is the request's tokens in one sequence, in absolute positions
+	// that match blockEnds. The tail check compares tokens beyond the last
+	// required block at a finer granularity than blocks.
+	flat []uint32
 }
 
 // getChainHashes hashes the request's tokens into one chain of block
@@ -71,8 +75,9 @@ func getChainHashes(ctx context.Context, request *scheduling.InferenceRequest, b
 	blockEnds := make([]int, 0, total)
 	// promptStart is the absolute token position at which the current prompt
 	// begins. Blocks are aligned to their own prompt's start, and a prompt's
-	// trailing partial tokens belong to no block, so a block's end position
-	// cannot be recovered from its index alone.
+	// last block may be partial, ending at the prompt's end rather than a
+	// block boundary, so a block's end position cannot be recovered from its
+	// index alone.
 	promptStart := 0
 	for i, prompt := range perPrompt {
 		for j, h := range prompt {
@@ -80,7 +85,7 @@ func getChainHashes(ctx context.Context, request *scheduling.InferenceRequest, b
 				h = rechainHash(h, hashes[len(hashes)-1])
 			}
 			hashes = append(hashes, h)
-			blockEnds = append(blockEnds, promptStart+(j+1)*blockSize)
+			blockEnds = append(blockEnds, promptStart+min((j+1)*blockSize, promptTokens[i]))
 		}
 		promptStart += promptTokens[i]
 	}
@@ -88,7 +93,17 @@ func getChainHashes(ctx context.Context, request *scheduling.InferenceRequest, b
 	if promptTokens[len(promptTokens)-1]%blockSize != 0 {
 		fullBlocks--
 	}
-	return requestChain{hashes: hashes, blockEnds: blockEnds, fullBlocks: fullBlocks, tokens: totalTokens}
+	var flat []uint32
+	if ps := request.Body.TokenizedRequest.Prompts; len(ps) == 1 {
+		// Read-only alias: no copy for the common single-prompt request.
+		flat = ps[0].TokenIDs
+	} else {
+		flat = make([]uint32, 0, totalTokens)
+		for _, p := range ps {
+			flat = append(flat, p.TokenIDs...)
+		}
+	}
+	return requestChain{hashes: hashes, blockEnds: blockEnds, fullBlocks: fullBlocks, tokens: totalTokens, flat: flat}
 }
 
 // rechainHash chains a block hash onto the previous one, with the same
