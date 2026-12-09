@@ -68,6 +68,7 @@ type zmqSubscriber struct {
 	replayTimers     replayTimers
 	queueMu          sync.Mutex
 	retired          bool
+	pendingMetrics   sync.WaitGroup
 
 	// Stream state persists across reconnections within subscriber lifetime.
 	lastSeq           uint64
@@ -379,6 +380,10 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 	defer z.queueMu.Unlock()
 	if z.retired {
 		return
+	}
+	if msg.PodIdentifier != "" {
+		z.pendingMetrics.Add(1)
+		msg.pendingMetrics = &z.pendingMetrics
 	}
 	z.pool.AddTask(msg)
 }

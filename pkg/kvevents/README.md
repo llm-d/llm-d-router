@@ -21,6 +21,10 @@ engines.
 - **Subscription.** A ZMQ subscriber receives messages from the engine pods.
   `SubscriberManager` maintains one subscription per engine endpoint and tears
   them down as pods come and go.
+  Subscribers sharing an identifier retain the same metric series across
+  replacement, including across managers. Removal releases a receiver's metric
+  reference after its receive loop exits and its queued messages are processed
+  or discarded. The final release deletes the series.
 - **Decoding.** Each message is parsed by the engine adapter for its topic,
   producing canonical block-stored / block-removed / all-blocks-cleared events.
 - **Worker pool.** `Pool` fans messages out to workers keyed by a sharding key

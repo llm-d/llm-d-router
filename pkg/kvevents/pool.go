@@ -301,6 +301,10 @@ func isLocalZMQEndpoint(endpoint string) bool {
 // Pool keeps transient event-stream state while durable key mappings are
 // delegated to the Index.
 type Pool struct {
+	// enqueueMu coordinates queue admission with shutdown so rejected messages
+	// release their subscriber's metric reference.
+	enqueueMu      sync.RWMutex
+	shuttingDown   bool
 	queues         []workqueue.TypedRateLimitingInterface[*RawMessage]
 	concurrency    int // can replace use with len(queues)
 	index          kvblock.Index
@@ -471,11 +475,25 @@ func (p *Pool) Shutdown(ctx context.Context) {
 	logger := log.FromContext(ctx)
 	logger.Info("Shutting down event processing pool...")
 
+	p.enqueueMu.Lock()
+	p.shuttingDown = true
 	for _, queue := range p.queues {
 		queue.ShutDown()
 	}
+	p.enqueueMu.Unlock()
 
 	p.wg.Wait()
+	for _, queue := range p.queues {
+		for {
+			task, shutdown := queue.Get()
+			if shutdown {
+				break
+			}
+			task.finishMetrics()
+			queue.Done(task)
+			queue.Forget(task)
+		}
+	}
 
 	if p.recorder != nil {
 		if err := p.recorder.Close(); err != nil {
@@ -504,6 +522,12 @@ func (p *Pool) AddTask(task *RawMessage) {
 // dispatch hashes the sharding key to select a queue, ensuring messages for
 // the same source endpoint always go to the same worker (ordered queue).
 func (p *Pool) dispatch(task *RawMessage) {
+	p.enqueueMu.RLock()
+	defer p.enqueueMu.RUnlock()
+	if p.shuttingDown {
+		task.finishMetrics()
+		return
+	}
 	key := task.SourceEndpoint
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
@@ -512,6 +536,7 @@ func (p *Pool) dispatch(task *RawMessage) {
 	h := fnv.New32a()
 	_, err := h.Write([]byte(key))
 	if err != nil {
+		task.finishMetrics()
 		return
 	}
 
@@ -551,6 +576,7 @@ func (p *Pool) worker(ctx context.Context, workerIndex int) {
 
 // processRawMessage decodes the raw message payload using the adapter and processes the resulting event batch.
 func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
+	defer msg.finishMetrics()
 	logger := log.FromContext(ctx)
 	if msg.reset {
 		podID := msg.SourceEndpoint

@@ -303,10 +303,34 @@ func RecordUnknownTagSkipped(tag string) string {
 	return label
 }
 
+var subscriberMetricRefs = struct {
+	sync.Mutex
+	refs map[string]int
+}{refs: make(map[string]int)}
+
+// RetainSubscriberMetrics retains shared series for one registered receiver.
+// Its release must run after removal, receiver exit, and queued metric writes.
+// Receiver exit alone does not release an active registration. Release
+// is idempotent; the final release deletes the series.
+func RetainSubscriberMetrics(podIdentifier string) func() {
+	subscriberMetricRefs.Lock()
+	subscriberMetricRefs.refs[podIdentifier]++
+	subscriberMetricRefs.Unlock()
+	return sync.OnceFunc(func() {
+		subscriberMetricRefs.Lock()
+		defer subscriberMetricRefs.Unlock()
+		subscriberMetricRefs.refs[podIdentifier]--
+		if subscriberMetricRefs.refs[podIdentifier] == 0 {
+			delete(subscriberMetricRefs.refs, podIdentifier)
+			CleanupSubscriber(podIdentifier)
+		}
+	})
+}
+
 // CleanupSubscriber drops every per-pod kvevents series for podIdentifier so
 // stale time series do not linger after a subscriber is removed. Callers must
-// invoke it only once the subscriber's goroutine has exited, otherwise a late
-// increment resurrects the series.
+// exclude all receivers using that identifier and wait for their metric writes
+// to finish. Managed subscribers use RetainSubscriberMetrics to coordinate this.
 func CleanupSubscriber(podIdentifier string) {
 	SubscriberReconnections.DeleteLabelValues(podIdentifier)
 	MessagesReceived.DeleteLabelValues(podIdentifier)
