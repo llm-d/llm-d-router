@@ -67,8 +67,8 @@ func TestLateWriteAfterDeleteDoesNotIndexReturningEndpoint(t *testing.T) {
 				ctx := context.Background()
 				f := newContinuationFixtureWithParams(t, estimateTokenProducer, defaultLRUCapacityPerServer, w.params, w.handle())
 				id := f.decode.GetMetadata().ID
-				extract := func(typ fwkdl.EventType, ep fwkdl.Endpoint) {
-					require.NoError(t, f.p.Extract(ctx, fwkdl.EndpointEvent{Type: typ, Endpoint: ep}))
+				extract := func(eventType fwkdl.EventType, ep fwkdl.Endpoint) {
+					require.NoError(t, f.p.Extract(ctx, fwkdl.EndpointEvent{Type: eventType, Endpoint: ep}))
 				}
 				live := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: id}, fwkdl.NewMetrics())
 				extract(fwkdl.EventAddOrUpdate, live)
