@@ -55,7 +55,6 @@ func TestValidateConfig(t *testing.T) {
 	// k8s-peer-discovery rejects a namespace that differs from NAMESPACE.
 	t.Setenv("NAMESPACE", "")
 	require.NoError(t, os.Unsetenv("NAMESPACE"))
-	registerTestKubernetesDiscovery(t)
 
 	endpointsFile := filepath.Join(t.TempDir(), "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsFile, []byte(`endpoints:
@@ -83,14 +82,6 @@ func TestValidateConfig(t *testing.T) {
     peers:
       pluginRef: ` + ref + "\n"
 	}
-
-	kubernetesDiscoveryConfig := editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
-		"plugins:\n- name: k8s-disc\n  type: "+testKubernetesDiscoveryType+
-			"\n- type: approx-prefix-cache-producer") + `dataLayer:
-  discovery:
-    endpoints:
-      pluginRef: k8s-disc
-`
 
 	tests := []struct {
 		name           string
@@ -163,12 +154,6 @@ func TestValidateConfig(t *testing.T) {
 			poolName:      "epp",
 			poolNamespace: "pool-ns",
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
-		},
-		{
-			// Run refuses this configuration, so validation must refuse it too.
-			name:       "kubernetes_backed_discovery_plugin",
-			configText: kubernetesDiscoveryConfig,
-			wantErr:    "configured Kubernetes-backed discovery plugins are not supported",
 		},
 	}
 

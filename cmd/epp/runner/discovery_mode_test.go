@@ -17,8 +17,6 @@ limitations under the License.
 package runner
 
 import (
-	"encoding/json"
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,8 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
-	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -45,6 +41,12 @@ func TestSelectDiscovery(t *testing.T) {
 			name:       "pool_name_selects_inference_pool",
 			poolName:   "pool",
 			rawConfig:  &configapiv1.EndpointPickerConfig{},
+			wantSource: discoverySourcePoolName,
+			wantMode:   runModeK8s,
+		},
+		{
+			name:       "nil_config_selects_flag_source",
+			poolName:   "pool",
 			wantSource: discoverySourcePoolName,
 			wantMode:   runModeK8s,
 		},
@@ -108,104 +110,4 @@ func TestSelectDiscovery_InvalidKubernetesFlags(t *testing.T) {
 	require.ErrorContains(t, err, "cannot both be set")
 	assert.Equal(t, discoverySourceUnknown, source)
 	assert.Equal(t, runModeUnknown, mode)
-}
-
-// testKubernetesDiscoveryType is a plugin type registered with
-// RegisterKubernetesDiscovery for the duration of a test.
-const testKubernetesDiscoveryType = "test-kubernetes-discovery"
-
-func registerTestKubernetesDiscovery(t *testing.T) {
-	t.Helper()
-	fwkplugin.RegisterKubernetesDiscovery(testKubernetesDiscoveryType, fwkplugin.StabilityAlpha,
-		func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
-			return nil, errors.New("not instantiated in tests")
-		})
-	t.Cleanup(func() {
-		delete(fwkplugin.Registry, testKubernetesDiscoveryType)
-		delete(fwkplugin.RegistryMetadata, testKubernetesDiscoveryType)
-	})
-}
-
-func discoveryConfigWithPlugin(ref string, plugins ...configapiv1.PluginSpec) *configapiv1.EndpointPickerConfig {
-	cfg := discoveryConfigRef(ref)
-	cfg.Plugins = plugins
-	return cfg
-}
-
-func TestKubernetesDiscoveryPlugin(t *testing.T) {
-	registerTestKubernetesDiscovery(t)
-
-	tests := []struct {
-		name string
-		cfg  *configapiv1.EndpointPickerConfig
-		want bool
-	}{
-		{name: "nil_config", cfg: nil, want: false},
-		{name: "no_discovery", cfg: &configapiv1.EndpointPickerConfig{}, want: false},
-		{
-			name: "kubernetes_backed_by_name",
-			cfg:  discoveryConfigWithPlugin("disc", configapiv1.PluginSpec{Name: "disc", Type: testKubernetesDiscoveryType}),
-			want: true,
-		},
-		{
-			name: "kubernetes_backed_by_type_when_unnamed",
-			cfg:  discoveryConfigWithPlugin(testKubernetesDiscoveryType, configapiv1.PluginSpec{Type: testKubernetesDiscoveryType}),
-			want: true,
-		},
-		{
-			name: "file_discovery",
-			cfg:  discoveryConfigWithPlugin("files", configapiv1.PluginSpec{Name: "files", Type: discoveryfile.PluginType}),
-			want: false,
-		},
-		{
-			name: "dangling_ref",
-			cfg:  discoveryConfigWithPlugin("missing", configapiv1.PluginSpec{Name: "disc", Type: testKubernetesDiscoveryType}),
-			want: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, kubernetesDiscoveryPlugin(tt.cfg))
-		})
-	}
-}
-
-func TestSelectDiscovery_KubernetesBackedPlugin(t *testing.T) {
-	registerTestKubernetesDiscovery(t)
-	cfg := discoveryConfigWithPlugin("disc", configapiv1.PluginSpec{Name: "disc", Type: testKubernetesDiscoveryType})
-
-	source, mode, err := selectDiscovery(runserver.NewOptions(), cfg)
-	require.ErrorIs(t, err, errKubernetesDiscoveryPluginUnsupported)
-	assert.Equal(t, discoverySourceUnknown, source)
-	assert.Equal(t, runModeUnknown, mode)
-
-	// The flag checks run first, so a flag the plugin rejects is reported.
-	opts := runserver.NewOptions()
-	opts.PoolName = "pool"
-	source, mode, err = selectDiscovery(opts, cfg)
-	require.ErrorContains(t, err, "pool-name cannot be set")
-	assert.Equal(t, discoverySourceUnknown, source)
-	assert.Equal(t, runModeUnknown, mode)
-}
-
-func TestValidateKubernetesDiscoveryPluginFlags(t *testing.T) {
-	require.NoError(t, validateKubernetesDiscoveryPluginFlags(runserver.NewOptions()))
-
-	opts := runserver.NewOptions()
-	opts.EnableLeaderElection = true
-	require.NoError(t, validateKubernetesDiscoveryPluginFlags(opts), "leader election needs no pool-name")
-
-	opts = runserver.NewOptions()
-	opts.PoolName = "pool"
-	require.ErrorContains(t, validateKubernetesDiscoveryPluginFlags(opts), "pool-name cannot be set")
-
-	selector, err := labels.Parse("app=vllm")
-	require.NoError(t, err)
-	opts = runserver.NewOptions()
-	opts.EndpointSelector = selector
-	require.ErrorContains(t, validateKubernetesDiscoveryPluginFlags(opts), "endpoint-selector cannot be set")
-
-	opts = runserver.NewOptions()
-	opts.ObjectivesFile = "/etc/epp/objectives.yaml"
-	require.ErrorContains(t, validateKubernetesDiscoveryPluginFlags(opts), "objectives-file requires file discovery")
 }
