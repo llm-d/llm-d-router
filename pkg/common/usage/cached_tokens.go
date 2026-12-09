@@ -30,10 +30,11 @@ import (
 )
 
 type cachedTokensUsageRewriter struct {
-	header        http.Header
-	cachedTokens  *int
-	onUsage       func(block map[string]any)
-	dropUsageOnly bool
+	header             http.Header
+	cachedTokens       *int
+	createdCacheTokens *int
+	onUsage            func(block map[string]any)
+	dropUsageOnly      bool
 	// passthrough is set when no option can change a byte: the writer then
 	// forwards every write as it arrives, keeps Content-Length, and only reads
 	// the body on the side to report usage to the observer.
@@ -58,6 +59,13 @@ type Options struct {
 	// CachedTokens, when set, is written into every usage block as its
 	// cached-token count (see NewCachedTokensResponseWriter).
 	CachedTokens *int
+	// CreatedCacheTokens, when set, is written into every usage block as its
+	// cache-write count: the tokens a prefill worker wrote to the KV/prefix
+	// cache (see CreatedCacheTokens for where vLLM reports them). A decode
+	// worker never runs the prefill, so the coordinator or sidecar sets this
+	// option with the prefiller's measurement so the client sees the writes;
+	// left unset when the prefiller measured none.
+	CreatedCacheTokens *int
 	// OnUsage is called with each usage block the response carries, decoded,
 	// before any rewrite. Streamed responses can carry more than one.
 	OnUsage func(block map[string]any)
@@ -95,12 +103,13 @@ func NewResponseWriter(
 	w http.ResponseWriter, opts Options, streaming bool,
 ) (http.ResponseWriter, func() error) {
 	rewriter := &cachedTokensUsageRewriter{
-		header:        w.Header(),
-		cachedTokens:  opts.CachedTokens,
-		onUsage:       opts.OnUsage,
-		dropUsageOnly: opts.DropUsageOnlyFrame,
-		passthrough:   opts.CachedTokens == nil && !opts.DropUsageOnlyFrame,
-		streaming:     streaming,
+		header:             w.Header(),
+		cachedTokens:       opts.CachedTokens,
+		createdCacheTokens: opts.CreatedCacheTokens,
+		onUsage:            opts.OnUsage,
+		dropUsageOnly:      opts.DropUsageOnlyFrame,
+		passthrough:        opts.CachedTokens == nil && opts.CreatedCacheTokens == nil && !opts.DropUsageOnlyFrame,
+		streaming:          streaming,
 	}
 	// httpsnoop preserves optional ResponseWriter interfaces such as
 	// http.Flusher, http.Hijacker, http.Pusher, and io.ReaderFrom.
@@ -340,15 +349,51 @@ func (r *cachedTokensUsageRewriter) flushJSONBuffer(next httpsnoop.WriteFunc) er
 // were cached, so a P/D response whose prefill leg reported none must relay
 // the decode worker's usage unchanged rather than substitute zero.
 func CachedTokens(block any) (int, bool) {
-	fields, ok := block.(map[string]any)
+	return tokenCount(block, reqcommon.FieldCachedTokens)
+}
+
+// CreatedCacheTokens reads the cache-write count out of a response's usage
+// block: the tokens a prefill worker wrote to the KV/prefix cache, which vLLM
+// reports at prompt_tokens_details.created_cache_tokens on the chat,
+// completions, and generate routes and at input_tokens_details.cache_write_tokens
+// on the Responses routes. It follows CachedTokens' conventions: a false
+// result means no measurement applies, so a P/D response whose prefill leg
+// reported none relays the decode worker's usage unchanged rather than
+// substitute zero.
+func CreatedCacheTokens(block any) (int, bool) {
+	return tokenCount(block, reqcommon.FieldCreatedCacheTokens, reqcommon.FieldCacheWriteTokens)
+}
+
+// CacheCounts reads both counts a usage block measured, either nil when the
+// block reports no measurement for it (see CachedTokens and
+// CreatedCacheTokens for what each state means).
+func CacheCounts(block any) (cachedTokens, createdCacheTokens *int) {
+	if n, ok := CachedTokens(block); ok {
+		cachedTokens = &n
+	}
+	if n, ok := CreatedCacheTokens(block); ok {
+		createdCacheTokens = &n
+	}
+	return cachedTokens, createdCacheTokens
+}
+
+// tokenCount reads a count out of the details object a usage block carries,
+// under the first of fields that holds a number.
+func tokenCount(block any, fields ...string) (int, bool) {
+	usage, ok := block.(map[string]any)
 	if !ok {
 		return 0, false
 	}
-	details, ok := tokenDetails(fields)
+	details, ok := tokenDetails(usage)
 	if !ok {
 		return 0, false
 	}
-	return intValue(details[reqcommon.FieldCachedTokens])
+	for _, field := range fields {
+		if n, ok := Count(details[field]); ok {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 // tokenDetails returns the object a usage block carries its cached-token count
@@ -365,17 +410,6 @@ func tokenDetails(block map[string]any) (map[string]any, bool) {
 		}
 	}
 	return nil, false
-}
-
-func intValue(value any) (int, bool) {
-	switch v := value.(type) {
-	case float64:
-		return int(v), true
-	case int:
-		return v, true
-	default:
-		return 0, false
-	}
 }
 
 // The replaceCachedTokens* functions are the cached-token rewrite alone, with
@@ -415,7 +449,7 @@ func (r *cachedTokensUsageRewriter) processJSON(body []byte) ([]byte, bool) {
 		return nil, false
 	}
 	block, wrapper := r.observe(response)
-	if r.cachedTokens == nil || !rewritable(wrapper) || !setCachedTokens(block, *r.cachedTokens) {
+	if !r.rewritesCounts() || !rewritable(wrapper) || !r.applyTokenCounts(block) {
 		return body, true
 	}
 	return marshalWithUsage(response, wrapper, block, body), true
@@ -483,7 +517,7 @@ func (r *cachedTokensUsageRewriter) processSSELine(line []byte) (out []byte, isD
 	if r.dropUsageOnly && block != nil && wrapper == "" && hasEmptyChoices(response) {
 		return nil, true, true
 	}
-	if r.cachedTokens == nil || !rewritable(wrapper) || !setCachedTokens(block, *r.cachedTokens) {
+	if !r.rewritesCounts() || !rewritable(wrapper) || !r.applyTokenCounts(block) {
 		return line, true, false
 	}
 	updated := make([]byte, 0, len(line))
@@ -595,25 +629,98 @@ func UsageOnlyFrame(line []byte) bool {
 	return hasEmptyChoices(response)
 }
 
-func setCachedTokens(block map[string]any, cachedTokens int) bool {
+// SetCachedTokens writes cachedTokens into a decoded usage block as its
+// cached-token count, in the details object the block's own schema documents
+// (see tokenDetails), and reports whether the block changed.
+func SetCachedTokens(block map[string]any, cachedTokens int) bool {
+	return setTokenCount(block, reqcommon.FieldCachedTokens, reqcommon.FieldCachedTokens, cachedTokens)
+}
+
+// SetCreatedCacheTokens writes createdCacheTokens into a decoded usage block
+// as its cache-write count, under the field the block's own schema documents:
+// cache_write_tokens inside input_tokens_details on the Responses routes,
+// created_cache_tokens inside prompt_tokens_details on the chat, completions,
+// and generate routes. It reports whether the block changed.
+func SetCreatedCacheTokens(block map[string]any, createdCacheTokens int) bool {
+	return setTokenCount(block, reqcommon.FieldCacheWriteTokens, reqcommon.FieldCreatedCacheTokens, createdCacheTokens)
+}
+
+// rewritesCounts reports whether any option rewrites the usage block.
+func (r *cachedTokensUsageRewriter) rewritesCounts() bool {
+	return r.cachedTokens != nil || r.createdCacheTokens != nil
+}
+
+// applyTokenCounts writes the counts the options select into block, creating
+// the details object the block's schema documents when it is absent. It
+// reports whether anything changed.
+func (r *cachedTokensUsageRewriter) applyTokenCounts(block map[string]any) bool {
+	changed := false
+	if r.cachedTokens != nil {
+		changed = setTokenCount(block, reqcommon.FieldCachedTokens, reqcommon.FieldCachedTokens, *r.cachedTokens) || changed
+	}
+	if r.createdCacheTokens != nil {
+		changed = setTokenCount(block, reqcommon.FieldCacheWriteTokens, reqcommon.FieldCreatedCacheTokens, *r.createdCacheTokens) || changed
+	}
+	return changed
+}
+
+// setTokenCount writes count into the details object block carries, under the
+// field the block's schema documents: inputField inside input_tokens_details
+// on the Responses and Conversations routes, promptField inside
+// prompt_tokens_details on the chat, completions, and generate routes. Some
+// decoder chunks report the prompt token count with the details object
+// omitted or null; the object is created then, but only on a block that
+// documents one: input_tokens and total_tokens for Responses and
+// Conversations, prompt_tokens for the chat routes. A block carrying neither
+// details object nor a documented prompt count follows another schema (the
+// Messages API reports cache_read_input_tokens or
+// cache_creation_input_tokens beside input_tokens, and never total_tokens)
+// and is left alone rather than given a field it does not define.
+func setTokenCount(block map[string]any, inputField, promptField string, count int) bool {
 	if block == nil {
 		return false
 	}
-	details, ok := tokenDetails(block)
-	if !ok {
-		// Some decoder chunks report prompt_tokens with the details object
-		// omitted or null; create the field those routes document. A block
-		// carrying neither details object nor prompt_tokens follows another
-		// schema (the Messages API reports cache_read_input_tokens) and is left
-		// alone rather than given a field it does not define.
-		if _, documented := block[reqcommon.FieldPromptTokens]; !documented {
-			return false
-		}
-		block[reqcommon.FieldPromptTokensDetails] = map[string]any{reqcommon.FieldCachedTokens: cachedTokens}
+	if details, ok := block[reqcommon.FieldInputTokensDetails].(map[string]any); ok {
+		return setDetail(details, inputField, count)
+	}
+	if details, ok := block[reqcommon.FieldPromptTokensDetails].(map[string]any); ok {
+		return setDetail(details, promptField, count)
+	}
+	if documentsInputTokensDetails(block) {
+		block[reqcommon.FieldInputTokensDetails] = map[string]any{inputField: count}
 		return true
 	}
-	if current, ok := intValue(details[reqcommon.FieldCachedTokens]); !ok || current != cachedTokens {
-		details[reqcommon.FieldCachedTokens] = cachedTokens
+	if _, documented := block[reqcommon.FieldPromptTokens]; documented {
+		block[reqcommon.FieldPromptTokensDetails] = map[string]any{promptField: count}
+		return true
+	}
+	return false
+}
+
+// documentsInputTokensDetails reports whether block's schema carries
+// input_tokens_details: Responses and Conversations report it beside
+// input_tokens and total_tokens, while the Messages API reports
+// cache_read_input_tokens or cache_creation_input_tokens beside input_tokens
+// and never total_tokens.
+func documentsInputTokensDetails(block map[string]any) bool {
+	if _, ok := block[reqcommon.FieldInputTokens]; !ok {
+		return false
+	}
+	if _, ok := block[reqcommon.FieldTotalTokens]; !ok {
+		return false
+	}
+	if _, ok := block[reqcommon.FieldCacheReadInputTokens]; ok {
+		return false
+	}
+	_, hasCacheCreation := block[reqcommon.FieldCacheCreationInputTokens]
+	return !hasCacheCreation
+}
+
+// setDetail writes count into details under field and reports whether it
+// changed.
+func setDetail(details map[string]any, field string, count int) bool {
+	if current, ok := Count(details[field]); !ok || current != count {
+		details[field] = count
 		return true
 	}
 	return false

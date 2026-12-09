@@ -496,6 +496,7 @@ func TestRoomCheckLimits(t *testing.T) {
 	ok := band{Held: 2, RecentWait: 1, LastProgress: now - 2}         // moving, short waits
 	slow := band{Held: 30, RecentWait: 12, LastProgress: now - 1}     // waits over 10 s
 	stalled := band{Held: 200, RecentWait: 0, LastProgress: now - 60} // nothing left for a minute
+	queued := band{Held: 60, PredictedWait: 12, LastProgress: now}    // short waits so far, long queue
 	endpoint := func(name string, queue float64, bands attrmetrics.MultiClusterFlowControl) scheduling.Endpoint {
 		e := cluster(name, nil, fresh)
 		if queue >= 0 { // -1: no queue metric
@@ -526,6 +527,9 @@ func TestRoomCheckLimits(t *testing.T) {
 		"own band waits too long":              {`{}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: slow}, "b"},
 		"higher band backs up a low request":   {`{}`, 20, 0, attrmetrics.MultiClusterFlowControl{60: slow, 20: ok}, "b"},
 		"own band stalled":                     {`{}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: {Held: 5, LastProgress: now - 20}}, "b"},
+		"queue predicts a long wait":           {`{}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: queued}, "b"},
+		"predicted wait under the limit":       {`{"maxWaitSeconds":15}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: queued}, "a"},
+		"low band queued, high request":        {`{}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: ok, 40: queued}, "a"},
 		"maxWaitSeconds raised":                {`{"maxWaitSeconds":30}`, 60, 0, attrmetrics.MultiClusterFlowControl{60: slow}, "a"},
 		"vLLM queue ignored with flow control": {`{}`, 60, 9, attrmetrics.MultiClusterFlowControl{60: ok}, "a"},
 	} {

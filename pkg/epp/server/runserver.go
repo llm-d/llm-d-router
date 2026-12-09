@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -80,6 +81,8 @@ type ExtProcServerRunner struct {
 	GRPCMaxRecvMsgSize               int
 	GRPCMaxSendMsgSize               int
 	MaxRequestBodySize               int
+	RequestBodyMemoryLimit           int64
+	RequestBodyTimeout               time.Duration
 	EnableGRPCStreamMetrics          bool
 	EmitEndpointScores               bool
 	TraceBaggageKeys                 []string
@@ -101,6 +104,8 @@ type ExtProcServerRunner struct {
 	// keepaliveTime and keepaliveTimeout are overridden only by tests.
 	keepaliveTime    time.Duration
 	keepaliveTimeout time.Duration
+
+	serving atomic.Bool
 }
 
 // NewExtProcServerRunner builds a runner from the runtime options plus the dependencies the
@@ -141,6 +146,8 @@ func NewExtProcServerRunner(
 		GRPCMaxRecvMsgSize:               opts.GRPCMaxRecvMsgSize,
 		GRPCMaxSendMsgSize:               opts.GRPCMaxSendMsgSize,
 		MaxRequestBodySize:               opts.MaxRequestBodySize,
+		RequestBodyMemoryLimit:           opts.RequestBodyMemoryLimit,
+		RequestBodyTimeout:               opts.RequestBodyTimeout,
 		EnableGRPCStreamMetrics:          opts.EnableGRPCStreamMetrics,
 		EmitEndpointScores:               opts.EmitEndpointScores,
 		TraceBaggageKeys:                 opts.TraceBaggageKeys,
@@ -248,6 +255,10 @@ func KeepaliveEnforcementPolicy() grpc.ServerOption {
 	})
 }
 
+// Serving reports whether the ext-proc gRPC server has finished its setup (TLS
+// credentials, gRPC server, listener) and is serving.
+func (r *ExtProcServerRunner) Serving() bool { return r.serving.Load() }
+
 // AsRunnable returns a Runnable that can be used to start the ext-proc gRPC server.
 // The runnable implements LeaderElectionRunnable with leader election disabled.
 func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
@@ -312,19 +323,31 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(streamMetricsInterceptor))
 		}
 		grpcOpts = append(grpcOpts, keepaliveServerOptions(r.keepaliveTime, r.keepaliveTimeout)...)
+		if r.RequestBodyMemoryLimit > 0 {
+			streamWin, connWin := grpcReceiveWindows(r.RequestBodyMemoryLimit)
+			grpcOpts = append(grpcOpts,
+				grpc.InitialWindowSize(streamWin),
+				grpc.InitialConnWindowSize(connWin),
+			)
+		}
 		// Note: gzip compressor is registered via blank import above.
 
 		srv = grpc.NewServer(grpcOpts...)
 
-		poolCap := r.GRPCMaxRecvMsgSize
-		if poolCap == 0 {
-			poolCap = 4 * 1024 * 1024 // gRPC default 4MB
+		// Cap pooled request buffers at 64 KiB so concurrent multi-MB uploads do not
+		// leave hundreds of MiB retained in sync.Pool between GC cycles.
+		const maxPooledRequestBufferSize = 64 << 10
+		poolCap := maxPooledRequestBufferSize
+		if r.GRPCMaxRecvMsgSize > 0 && r.GRPCMaxRecvMsgSize < poolCap {
+			poolCap = r.GRPCMaxRecvMsgSize
 		}
 		extProcServer := handlers.NewStreamingServer(r.Datastore, r.Director, r.ParserRegistry, poolCap)
 		extProcServer.SetEmitEndpointScores(r.EmitEndpointScores)
 		extProcServer.SetTraceBaggageKeys(r.TraceBaggageKeys)
 		extProcServer.SetToolCallingTelemetryEnabled(r.EnableToolCallingTelemetry)
 		extProcServer.SetMaxRequestBodySize(r.MaxRequestBodySize)
+		extProcServer.SetRequestBodyMemoryLimit(r.RequestBodyMemoryLimit)
+		extProcServer.SetRequestBodyTimeout(r.RequestBodyTimeout)
 		extProcServer.SetResponders(r.Responders)
 		extProcServer.SetForwardInputControlHeaders(r.ForwardInputControlHeaders)
 		if r.EvictChannelLookup != nil {
@@ -342,12 +365,35 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			healthcheck.SetServingStatus(svcName, healthgrpc.HealthCheckResponse_SERVING)
 		}
 
-		// Forward to the gRPC runnable.
-		if r.GrpcListener != nil {
-			return runnable.GRPCServerOnListener("ext-proc", srv, r.GrpcListener).Start(ctx)
+		// Bind only after TLS setup, so the port refuses connections until the
+		// server can answer them.
+		lis := r.GrpcListener
+		if lis == nil {
+			var err error
+			lis, err = net.Listen("tcp", fmt.Sprintf(":%d", r.GrpcPort))
+			if err != nil {
+				return fmt.Errorf("ext-proc gRPC server failed to listen - %w", err)
+			}
 		}
-		return runnable.GRPCServer("ext-proc", srv, r.GrpcPort).Start(ctx)
+		// Readiness depends on this flag.
+		r.serving.Store(true)
+		defer r.serving.Store(false)
+		return runnable.GRPCServerOnListener("ext-proc", srv, lis).Start(ctx)
 	}))
+}
+
+// grpcReceiveWindows bounds HTTP/2 transport receive windows from the shared
+// request-body budget and disables grpc-go BDP auto-inflation so concurrent
+// large uploads cannot queue unbounded wire buffers before budget checks run.
+func grpcReceiveWindows(bodyLimit int64) (streamWin, connWin int32) {
+	const (
+		minWindow    int64 = 256 << 10 // 256 KiB
+		maxStreamWin int64 = 1 << 20   // 1 MiB
+		maxConnWin   int64 = 16 << 20  // 16 MiB
+	)
+	cw := min(max(bodyLimit/8, minWindow), maxConnWin)
+	sw := min(cw, maxStreamWin)
+	return int32(sw), int32(cw) //#nosec G115 -- both values are bounded in [256 KiB, 16 MiB]
 }
 
 // applyTLSOverrides sets MinVersion, CipherSuites and client certificate

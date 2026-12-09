@@ -25,6 +25,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -42,12 +43,166 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-func vllmMethodPath(stream bool) string {
-	if stream {
-		return vllmpb.Inference_GenerateStream_FullMethodName
+// errMalformedVLLMStream marks a GenerateStream the worker finished without a
+// usable message: an unparsable frame, or no frame and an OK status. Like the
+// same fault on a unary Generate call, it maps to INTERNAL, not a retryable
+// transport error.
+var errMalformedVLLMStream = errors.New("malformed GenerateStream response")
+
+// mergeVLLMStreamBody drains a GenerateStream response and replaces its body
+// with the single frame a unary Generate would return, so the unary relay and
+// HTTP paths read it unchanged. A non-OK final grpc-status drops the frame,
+// as a failed unary call carries none. A read error, an unparsable frame or an
+// OK stream with no frame is returned by the replacement body's Read, as is a
+// stream whose frame payloads sum past limit bytes. The same error is also
+// returned.
+func mergeVLLMStreamBody(resp *http.Response, limit int64) error {
+	var body io.Reader
+	frame, err := readMergedVLLMStream(resp.Body, limit)
+	switch {
+	case err != nil:
+		// An oversize merge maps like a single oversize unary frame.
+		body = errReader{err}
+	case finalGRPCStatusIsError(resp):
+		body = bytes.NewReader(nil)
+	case frame == nil:
+		err = fmt.Errorf("%w: upstream GenerateStream returned no message", errMalformedVLLMStream)
+		body = errReader{err}
+	default:
+		body = bytes.NewReader(frame)
 	}
-	return vllmpb.Inference_Generate_FullMethodName
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{body, resp.Body}
+	return err
 }
+
+// mergeVLLMStreamWithinReservation merges resp like mergeVLLMStreamBody, with
+// the reservation as the ceiling, and records error_ceiling on an overrun. A
+// malformed stream is returned as an INTERNAL step error, already written to a
+// gRPC client; any other merge error is left to the body's Read.
+func mergeVLLMStreamWithinReservation(reqCtx *pipeline.RequestContext, step string, resp *http.Response, reserved int64) error {
+	err := mergeVLLMStreamBody(resp, min(reserved, maxGRPCFrameBytes))
+	switch {
+	case errors.Is(err, grpcframe.ErrTooLarge):
+		coordmetrics.IncForceStreamTotal(reqCtx.Model, step, coordmetrics.ForceStreamResultErrorCeiling)
+	case errors.Is(err, errMalformedVLLMStream):
+		return internalUpstreamError(step, reqCtx, fmt.Errorf("%s: %w: %w", step, &pipeline.UpstreamError{Step: step}, err))
+	}
+	return nil
+}
+
+// reserveVLLMMerge reserves the bytes a unary client's merged GenerateStream
+// reply may buffer, sized like a forced HTTP decode. reserved is 0 when the
+// step calls unary Generate instead: force_stream is off (empty result), or
+// result is the fallback to record. The caller releases a nonzero reservation.
+func reserveVLLMMerge(budget *forceStreamBudget, step string, req *vllmwire.Request) (reserved int64, result string) {
+	if budget == nil {
+		return 0, ""
+	}
+	// The estimate sizes generated text only, so a reply carrying per-token
+	// extras would overrun it, as the HTTP path declines logprobs.
+	if req.RequestsPerTokenExtras() {
+		return 0, coordmetrics.ForceStreamResultFallbackUnsupported
+	}
+	reserved, ok := budget.estimateVLLMReservation(req)
+	if !ok {
+		return 0, coordmetrics.ForceStreamResultFallbackUnbounded
+	}
+	if !budget.tryReserve(step, reserved) {
+		return 0, coordmetrics.ForceStreamResultFallbackBudget
+	}
+	return reserved, ""
+}
+
+func finalGRPCStatusIsError(resp *http.Response) bool {
+	st, ok := finalGRPCStatus(resp)
+	return ok && st.status != grpcframe.StatusOK
+}
+
+// readMergedVLLMStream returns one framed GenerateResponse merged from every
+// stream frame, or nil when the stream carried none. prompt_info comes from
+// the first frame that has it; finish_info and sampling_mask from the last
+// output that has them; the per-token fields and unknown fields are
+// concatenated and num_tokens summed.
+func readMergedVLLMStream(r io.Reader, limit int64) ([]byte, error) {
+	// Cap each frame at limit too, so a header declaring more than the
+	// reservation fails before its payload is allocated.
+	frames := grpcframe.NewReader(r, int(limit))
+	defer frames.Release()
+
+	var (
+		merged   vllmpb.GenerateResponse
+		out      vllmpb.SequenceOutput
+		text     strings.Builder
+		msg      vllmpb.GenerateResponse
+		nFrames  int
+		hasOut   bool
+		payloads int64
+	)
+	for {
+		frame, err := frames.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		payloads += int64(len(frame) - grpcframe.HeaderLen)
+		if payloads > limit {
+			return nil, fmt.Errorf("%w: merged GenerateStream response exceeds %d bytes", grpcframe.ErrTooLarge, limit)
+		}
+		msg.Reset()
+		if err := proto.Unmarshal(frame[grpcframe.HeaderLen:], &msg); err != nil {
+			return nil, fmt.Errorf("%w: invalid GenerateResponse: %w", errMalformedVLLMStream, err)
+		}
+		nFrames++
+		if merged.PromptInfo == nil {
+			merged.PromptInfo = msg.PromptInfo
+		}
+		appendUnknown(&merged, &msg)
+		seq := msg.GetOutputs()
+		if seq == nil {
+			continue
+		}
+		hasOut = true
+		appendUnknown(&out, seq)
+		out.Index = seq.GetIndex()
+		text.WriteString(seq.GetText())
+		out.NumTokens += seq.GetNumTokens()
+		out.TokenIds = append(out.TokenIds, seq.GetTokenIds()...)
+		out.Logprobs = append(out.Logprobs, seq.GetLogprobs()...)
+		out.Ranks = append(out.Ranks, seq.GetRanks()...)
+		out.CandidateTokens = append(out.CandidateTokens, seq.GetCandidateTokens()...)
+		if fi := seq.GetFinishInfo(); fi != nil {
+			out.FinishInfo = fi
+		}
+		if sm := seq.GetSamplingMask(); sm != nil {
+			out.SamplingMask = sm
+		}
+	}
+	if nFrames == 0 {
+		return nil, nil
+	}
+	if hasOut {
+		out.Text = text.String()
+		merged.Outputs = &out
+	}
+	return grpcframe.MarshalProto(&merged)
+}
+
+// appendUnknown keeps fields from a newer worker proto that dst cannot name.
+func appendUnknown(dst, src proto.Message) {
+	if u := src.ProtoReflect().GetUnknown(); len(u) > 0 {
+		d := dst.ProtoReflect()
+		d.SetUnknown(append(d.GetUnknown(), u...))
+	}
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
 // vllmUnaryResult holds the scanned fields and decoded transfer-parameter maps
 // from a unary /vllm.Inference/Generate worker response.
@@ -71,10 +226,30 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 
 	headers := gatewayHeaders(reqCtx, gateway.PhaseDecode)
 	headers["Prefer"] = "if-available"
-	path := vllmMethodPath(reqCtx.Stream)
+	path := vllmpb.Inference_GenerateStream_FullMethodName
+	var (
+		reserved int64
+		fallback string
+	)
+	if !reqCtx.Stream {
+		reserved, fallback = reserveVLLMMerge(s.budget, ConditionalDecodeStepName, &vllmReq.Req)
+		if reserved == 0 {
+			path = vllmpb.Inference_Generate_FullMethodName
+		} else {
+			defer s.budget.release(ConditionalDecodeStepName, reserved)
+		}
+	}
+	// As on the HTTP path, a decline or fallback is recorded once the worker
+	// answers the probe without deferring it: a deferred request is decode's.
+	recordFallback := func() {
+		if fallback != "" {
+			coordmetrics.IncForceStreamTotal(reqCtx.Model, ConditionalDecodeStepName, fallback)
+		}
+	}
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path, "stream", reqCtx.Stream)
 
-	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamConditionalDecode, path, headers, segs...)
+	// Conditional-decode probes carry no transfer params, so skip signing.
+	resp, err := streamUnsignedGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamConditionalDecode, path, headers, segs...)
 	if err != nil {
 		if ctx.Err() == nil {
 			coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultTransportError)
@@ -84,29 +259,40 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusPreconditionFailed {
+		reqCtx.CaptureResponseHeaders(resp.Header)
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultDeferred)
 		logger.V(logutil.DEFAULT).Info("cache miss (HTTP 412), continuing pipeline")
 		return nil
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultError)
+		recordFallback()
 		return uncommittedHTTPError(ConditionalDecodeStepName, reqCtx, resp)
 	}
 
 	pipeline.StripInternalHeaders(resp.Header)
 	if st, hasStatus := extractGRPCStatus(resp.Header); hasStatus && st.status != grpcframe.StatusOK {
 		if st.status == failedPreconditionStatus {
+			reqCtx.CaptureResponseHeaders(resp.Header)
 			coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultDeferred)
 			logger.V(logutil.DEFAULT).Info("cache miss (FAILED_PRECONDITION), continuing pipeline")
 			return nil
 		}
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultError)
+		recordFallback()
 		return upstreamGRPCError(ConditionalDecodeStepName, reqCtx, st)
+	}
+	if reserved > 0 {
+		if err := mergeVLLMStreamWithinReservation(reqCtx, ConditionalDecodeStepName, resp, reserved); err != nil {
+			coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultError)
+			return err
+		}
 	}
 
 	outcome, err := forwardVLLMDecodeResponse(ctx, logger, ConditionalDecodeStepName, reqCtx, vllmReq, resp, true, s.promptTokenParity)
 	switch {
 	case outcome.Deferred:
+		reqCtx.CaptureResponseHeaders(resp.Header)
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultDeferred)
 		logger.V(logutil.DEFAULT).Info("cache miss (FAILED_PRECONDITION trailer), continuing pipeline")
 		return nil
@@ -117,8 +303,12 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 	case err != nil && !pipeline.IsClientCancellation(ctx, err):
 		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultError)
 	}
+	recordFallback()
 	if err != nil {
 		return err
+	}
+	if reserved > 0 {
+		coordmetrics.IncForceStreamTotal(reqCtx.Model, ConditionalDecodeStepName, coordmetrics.ForceStreamResultForced)
 	}
 	logger.V(logutil.DEFAULT).Info("cache hit, response forwarded")
 	return pipeline.ErrPipelineDone
@@ -142,7 +332,8 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	path := vllmpb.Inference_Generate_FullMethodName
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path)
 
-	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamEncode, path, gatewayHeaders(reqCtx, gateway.PhaseEncode), segs...)
+	// Encode sends raw media frames and no transfer params, so skip signing.
+	resp, err := streamUnsignedGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamEncode, path, gatewayHeaders(reqCtx, gateway.PhaseEncode), segs...)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("%s: %w", EncodeStepName, ctxErr)
@@ -194,6 +385,8 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	path := vllmpb.Inference_Generate_FullMethodName
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path)
 
+	// Sign transfer-bearing gRPC legs ahead of EPP native gRPC sanitization.
+	// EPP does not inspect or verify native gRPC bodies yet.
 	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamPrefill, path, gatewayHeaders(reqCtx, gateway.PhasePrefill), segs...)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -230,7 +423,9 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 		c := int(res.info.NumCachedTokens)
 		cachedTokens = &c
 	}
-	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens)
+	// The gRPC protocol reports no cache-write count, so none applies on this
+	// path: the decode worker's own usage reaches the client unchanged.
+	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, nil)
 
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
@@ -279,20 +474,48 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	}
 
 	headers := decodeLegHeaders(reqCtx)
-	path := vllmMethodPath(reqCtx.Stream)
+	// With force_stream on, unary clients are streamed too: EPP reads the end
+	// of prefill from the first stream chunk (#3519).
+	path := vllmpb.Inference_GenerateStream_FullMethodName
+	var (
+		reserved int64
+		fallback string
+	)
+	if !reqCtx.Stream {
+		reserved, fallback = reserveVLLMMerge(s.budget, DecodeStepName, &vllmReq.Req)
+		if reserved == 0 {
+			path = vllmpb.Inference_Generate_FullMethodName
+		} else {
+			defer s.budget.release(DecodeStepName, reserved)
+		}
+	}
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path, "stream", reqCtx.Stream)
 
+	// Sign transfer-bearing gRPC legs ahead of EPP native gRPC sanitization.
+	// EPP does not inspect or verify native gRPC bodies yet.
 	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamDecode, path, headers, segs...)
 	if err != nil {
 		return legTransportError(ctx, DecodeStepName, reqCtx, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if err := checkGRPCDecodeHeaders(reqCtx, resp); err != nil {
-		return err
+	err = checkGRPCDecodeHeaders(reqCtx, resp)
+	if err == nil && reserved > 0 {
+		err = mergeVLLMStreamWithinReservation(reqCtx, DecodeStepName, resp, reserved)
 	}
-
-	_, err = forwardVLLMDecodeResponse(ctx, logger, DecodeStepName, reqCtx, vllmReq, resp, false, s.promptTokenParity)
+	if err == nil {
+		_, err = forwardVLLMDecodeResponse(ctx, logger, DecodeStepName, reqCtx, vllmReq, resp, false, s.promptTokenParity)
+	}
+	// As on the HTTP path, a decline or fallback is recorded once the worker
+	// answers; a re-run records its own outcome.
+	var rerun *pipeline.StepRerunError
+	switch {
+	case errors.As(err, &rerun):
+	case fallback != "":
+		coordmetrics.IncForceStreamTotal(reqCtx.Model, DecodeStepName, fallback)
+	case err == nil && reserved > 0:
+		coordmetrics.IncForceStreamTotal(reqCtx.Model, DecodeStepName, coordmetrics.ForceStreamResultForced)
+	}
 	return err
 }
 
@@ -374,6 +597,61 @@ func readUnaryVLLMResponse(
 	return res, nil
 }
 
+// vllmParity compares the prompt token count of a decode worker with the two
+// counts that the coordinator knows for a vllm.Inference request.
+type vllmParity struct {
+	mode string
+	// ingress is the number of token IDs in the client request. It is 0 for a
+	// text prompt, a request with media whose placeholders vLLM expands in
+	// place, or a request that sets truncate_prompt_tokens.
+	ingress int
+	// prefill is the count that the prefill worker reported, or nil.
+	prefill *uint32
+	// idsForwarded reports whether the request carries token IDs.
+	idsForwarded bool
+}
+
+// newVLLMParity returns a check without counts when mode is off, so that no
+// caller scans a response for it.
+func newVLLMParity(mode string, vllmReq *pipeline.VLLMGRPCRequest) vllmParity {
+	if mode == promptTokenParityOff {
+		return vllmParity{mode: mode}
+	}
+	ingress := 0
+	if !vllmReq.Req.HasMedia() && !vllmReq.Req.HasTruncatePromptTokens() {
+		ingress = vllmReq.Req.TokenCount()
+	}
+	return vllmParity{
+		mode:         mode,
+		ingress:      ingress,
+		prefill:      vllmReq.PrefillPromptTokens,
+		idsForwarded: vllmReq.Req.Prompt == vllmwire.PromptTokenIDs,
+	}
+}
+
+// enabled reports whether a count exists to compare the worker's count with.
+func (p vllmParity) enabled() bool {
+	return p.ingress > 0 || p.prefill != nil
+}
+
+// record records at most one mismatch for the decode worker count got. The
+// ingress count is the reference. A worker that agrees with it is still
+// compared with the prefill worker, whose KV cache the decode worker reads.
+func (p vllmParity) record(logger logr.Logger, step string, reqCtx *pipeline.RequestContext, got int) {
+	if !p.enabled() {
+		return
+	}
+	expected := got
+	switch {
+	case p.ingress > 0 && p.ingress != got:
+		expected = p.ingress
+	case p.prefill != nil:
+		expected = int(*p.prefill)
+	}
+	recordPromptTokenMismatch(logger, p.mode, step, reqCtx.RequestID, reqCtx.Model,
+		reqcommon.APITypeVLLMGenerate, p.idsForwarded, expected, got)
+}
+
 func forwardVLLMDecodeResponse(
 	ctx context.Context,
 	logger logr.Logger,
@@ -401,8 +679,8 @@ func forwardVLLMNativeGRPC(
 	parityMode string,
 ) (relayOutcome, error) {
 	rewriteCached, cachedTokens := resolveCachedTokensUint32(reqCtx.PrefillCachedTokens)
-	checkParity := parityMode != promptTokenParityOff && vllmReq.PrefillPromptTokens != nil
-	idsForwarded := vllmReq.Req.Prompt == vllmwire.PromptTokenIDs
+	parity := newVLLMParity(parityMode, vllmReq)
+	checkParity := parity.enabled()
 	parityChecked := false
 
 	var rewrite frameRewriter
@@ -412,17 +690,7 @@ func forwardVLLMNativeGRPC(
 				if payload, pErr := grpcframe.ParsePayload(frame); pErr == nil {
 					if info, sErr := vllmwire.ScanGenerateResponse(payload); sErr == nil && info.HasPromptInfo {
 						parityChecked = true
-						recordPromptTokenMismatch(
-							logger,
-							parityMode,
-							step,
-							reqCtx.RequestID,
-							reqCtx.Model,
-							reqcommon.APITypeVLLMGenerate,
-							idsForwarded,
-							int(*vllmReq.PrefillPromptTokens),
-							int(info.NumPromptTokens),
-						)
+						parity.record(logger, step, reqCtx, int(info.NumPromptTokens))
 					}
 				}
 			}
@@ -520,18 +788,8 @@ func forwardVLLMAsHTTPUnaryGenerate(
 		return out, &pipeline.UpstreamError{Step: step, StatusCode: grpcStatusToHTTPStatus(st.status)}
 	}
 
-	if parityMode != promptTokenParityOff && vllmReq.PrefillPromptTokens != nil && genResp.GetPromptInfo() != nil {
-		recordPromptTokenMismatch(
-			logger,
-			parityMode,
-			step,
-			reqCtx.RequestID,
-			reqCtx.Model,
-			reqcommon.APITypeVLLMGenerate,
-			vllmReq.Req.Prompt == vllmwire.PromptTokenIDs,
-			int(*vllmReq.PrefillPromptTokens),
-			int(genResp.GetPromptInfo().GetNumPromptTokens()),
-		)
+	if pi := genResp.GetPromptInfo(); pi != nil {
+		newVLLMParity(parityMode, vllmReq).record(logger, step, reqCtx, int(pi.GetNumPromptTokens()))
 	}
 
 	httpResp := buildHTTPGenerateResponse(reqCtx, vllmReq.HTTP, &genResp)
@@ -583,8 +841,7 @@ func forwardVLLMAsHTTPStreamGenerate(
 	outputMode := httpGenerateOutputMode(vllmReq.HTTP)
 	returnPromptIDs := vllmReq.HTTP != nil && vllmReq.HTTP.ReturnTokenIDs
 	includeUsage := vllmReq.HTTP != nil && vllmReq.HTTP.IncludeUsage
-	checkParity := parityMode != promptTokenParityOff && vllmReq.PrefillPromptTokens != nil
-	idsForwarded := vllmReq.Req.Prompt == vllmwire.PromptTokenIDs
+	parity := newVLLMParity(parityMode, vllmReq)
 	parityChecked := false
 
 	var (
@@ -642,19 +899,9 @@ func forwardVLLMAsHTTPStreamGenerate(
 
 		if pi := genResp.GetPromptInfo(); pi != nil {
 			promptTokens = int(pi.GetNumPromptTokens())
-			if checkParity && !parityChecked {
+			if !parityChecked {
 				parityChecked = true
-				recordPromptTokenMismatch(
-					logger,
-					parityMode,
-					step,
-					reqCtx.RequestID,
-					reqCtx.Model,
-					reqcommon.APITypeVLLMGenerate,
-					idsForwarded,
-					int(*vllmReq.PrefillPromptTokens),
-					promptTokens,
-				)
+				parity.record(logger, step, reqCtx, promptTokens)
 			}
 			if lp := buildHTTPPromptLogprobs(pi); lp != nil {
 				pendingPromptLogprobs = lp

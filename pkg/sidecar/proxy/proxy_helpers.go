@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
 const logBodyBytesKey = "bodyBytes"
@@ -200,10 +201,15 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			_, writeError = res.Write(prefillErr.response.bodyBytes())
 
 		case errors.Is(err, syscall.ECONNREFUSED):
-			logger.Error(err, "failed to connect to vLLM decoder",
+			// The engine name matches the configured connector's engine.
+			engine := "vLLM"
+			if s.config.KVConnector == constants.KVConnectorSGLang {
+				engine = "SGLang"
+			}
+			logger.Error(err, "failed to connect to "+engine+" decoder",
 				"decoderURL", s.config.DecoderURL.String())
 			writeError = sendError(res, r, http.StatusServiceUnavailable,
-				"The decode node is not ready. Please check that the vLLM service is running and the port configuration is correct.")
+				"The decode node is not ready. Please check that the "+engine+" service is running and the port configuration is correct.")
 
 		default:
 			logger.Error(err, "http: proxy error",
@@ -337,11 +343,7 @@ func deleteExtraArgsPDFlags(body map[string]any) bool {
 	case map[string]any:
 		extraArgs, _ := samplingParams[reqcommon.FieldExtraArgs].(map[string]any)
 		params, _ := extraArgs[reqcommon.FieldKVTransferParams].(map[string]any)
-		_, hasPrefill := params[reqcommon.FieldDoRemotePrefill]
-		_, hasDecode := params[reqcommon.FieldDoRemoteDecode]
-		delete(params, reqcommon.FieldDoRemotePrefill)
-		delete(params, reqcommon.FieldDoRemoteDecode)
-		return hasPrefill || hasDecode
+		return deletePDFlags(params)
 	case json.RawMessage:
 		var samplingFields, extraArgs map[string]json.RawMessage
 		if json.Unmarshal(samplingParams, &samplingFields) != nil ||
@@ -372,6 +374,16 @@ func deleteExtraArgsPDFlags(body map[string]any) bool {
 	return false
 }
 
+// deletePDFlags removes do_remote_prefill and do_remote_decode from params and
+// reports whether either was present.
+func deletePDFlags[V any](params map[string]V) bool {
+	_, hasPrefill := params[reqcommon.FieldDoRemotePrefill]
+	_, hasDecode := params[reqcommon.FieldDoRemoteDecode]
+	delete(params, reqcommon.FieldDoRemotePrefill)
+	delete(params, reqcommon.FieldDoRemoteDecode)
+	return hasPrefill || hasDecode
+}
+
 // stripPDFlags returns params without do_remote_prefill and do_remote_decode,
 // or nil when no other key is left, and whether either flag was present. Params
 // that cannot name a flag, such as one holding only prompt_token_ids, are not decoded.
@@ -384,13 +396,9 @@ func stripPDFlags(params json.RawMessage) (json.RawMessage, bool) {
 	if json.Unmarshal(params, &fields) != nil {
 		return params, false
 	}
-	_, hasPrefill := fields[reqcommon.FieldDoRemotePrefill]
-	_, hasDecode := fields[reqcommon.FieldDoRemoteDecode]
-	if !hasPrefill && !hasDecode {
+	if !deletePDFlags(fields) {
 		return params, false
 	}
-	delete(fields, reqcommon.FieldDoRemotePrefill)
-	delete(fields, reqcommon.FieldDoRemoteDecode)
 	if len(fields) == 0 {
 		return nil, true
 	}
@@ -486,6 +494,8 @@ func readBody(r *http.Request) ([]byte, error) {
 func cloneRequestWithBody(ctx context.Context, r *http.Request, body []byte) *http.Request {
 	cloned := r.Clone(ctx)
 	cloned.Body = io.NopCloser(bytes.NewReader(body))
+	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
+	cloned.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	cloned.ContentLength = int64(len(body))
 	return cloned
 }

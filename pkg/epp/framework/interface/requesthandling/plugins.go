@@ -113,8 +113,9 @@ type ResponseBodyProcessor interface {
 // DataProducer is implemented by data producers which produce data from different sources.
 // Produce is called by the director before scheduling requests, in the phase
 // the producer is assigned to; see DataProducerPhase.
-// Produce implementations must treat request.Headers as read-only. Producers
-// publish data through declared attributes; PreRequest plugins edit headers for forwarding.
+// Produce implementations must treat request.Headers and request.Body.Payload as
+// read-only. Producers publish data through declared attributes; PreRequest
+// plugins edit headers and payloads for forwarding.
 type DataProducer interface {
 	plugin.ProducerPlugin
 	Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error
@@ -140,15 +141,18 @@ type TimeoutAwareProducer interface {
 	ProduceTimeout() time.Duration
 }
 
-// RequestAbandoned is an optional interface for DataProducer implementations that
-// keep per-request state between RequestHeader or Produce and PreRequest. The
-// Director calls it when a request leaves HandleRequest after RequestHeader
-// without reaching PreRequest, including a flow-control rejection, so the
-// producer can release that state immediately instead of waiting for the
-// staleness janitor.
+// RequestAbandoned is an optional interface for DataProducer and
+// RequestHeaderProcessor implementations that keep per-request state between
+// RequestHeader or Produce and PreRequest. The Director calls it when a request
+// leaves HandleRequest after RequestHeader without reaching PreRequest,
+// including a flow-control rejection, so the plugin can release that state
+// immediately instead of waiting for the staleness janitor. A request that
+// reaches PreRequest has been dispatched, and its end of stream, which the
+// handler forces when the stream ends early, is where the state is released.
 type RequestAbandoned interface {
 	// RequestAbandoned releases any per-request state written by RequestHeader or
-	// Produce for the given request. It must be safe to call when no state exists.
+	// Produce for the given request. It must be safe to call when no state exists,
+	// and may be called more than once for a request.
 	RequestAbandoned(ctx context.Context, request *fwksched.InferenceRequest)
 }
 
@@ -164,7 +168,11 @@ type Admitter interface {
 
 // RequestHeaderProcessor runs after InferenceRequest creation but before admission control.
 // It processes request metadata (headers, path, method) to attach attributes to the request
-// via request.PutAttribute().
+// via request.PutAttribute(). A processor changes the request priority or tenant only by
+// producing PriorityKey or TenantKey; it cannot reassign Objectives or FairnessID directly. The
+// processors run one after another, ordered by the data keys they declare (Produces and
+// Consumes) and then by plugin name. A processor that relies on another's priority or tenant
+// must consume the key, which orders it after the producer.
 type RequestHeaderProcessor interface {
 	plugin.Plugin
 	RequestHeader(ctx context.Context, request *fwksched.InferenceRequest) error

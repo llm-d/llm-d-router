@@ -89,7 +89,7 @@ type stubBands struct {
 // a new Options flag reach only one of the two hand-written composite literals.
 func TestNewExtProcServerRunnerPopulatesEveryField(t *testing.T) {
 	// Fields the caller sets after construction, not the factory.
-	callerSet := map[string]bool{"GrpcListener": true, "EvictChannelLookup": true, "Responders": true, "ForwardInputControlHeaders": true}
+	callerSet := map[string]bool{"GrpcListener": true, "EvictChannelLookup": true, "Responders": true, "ForwardInputControlHeaders": true, "serving": true}
 
 	opts := server.NewOptions()
 	// AddFlags registers the logging flag set that Complete() dereferences.
@@ -101,9 +101,11 @@ func TestNewExtProcServerRunnerPopulatesEveryField(t *testing.T) {
 	opts.TraceBaggageKeys = []string{"workload.id"}
 	opts.ClientCAFile = writeCAFile(t)
 	opts.RefreshPrometheusMetricsInterval, opts.MetricsStalenessThreshold = 7*time.Second, 11*time.Second
+	opts.RequestBodyTimeout = 19 * time.Second
 	require.NoError(t, opts.Complete()) // parses the TLS strings and the client CA into the unexported fields
 	// Set after Complete(): the *Str flags are empty, so Complete() leaves these alone.
 	opts.GRPCMaxRecvMsgSize, opts.GRPCMaxSendMsgSize, opts.MaxRequestBodySize = 4<<20, 5<<20, 6<<20
+	opts.RequestBodyMemoryLimit = 128 << 20
 
 	ds, sd := &stubDatastore{}, &fwkfcmocks.MockSaturationDetector{}
 	director, registry, bands := &requestcontrol.Director{}, &handlers.ParserRegistry{}, &stubBands{}
@@ -111,8 +113,8 @@ func TestNewExtProcServerRunnerPopulatesEveryField(t *testing.T) {
 		common.GKNN{NamespacedName: types.NamespacedName{Name: "pool", Namespace: "ns"}},
 		server.NewControllerConfig(true), ds, director, registry, sd, bands)
 
-	v := reflect.ValueOf(*r)
-	fields := reflect.VisibleFields(reflect.TypeOf(*r))
+	v := reflect.ValueOf(r).Elem() // not a copy: the runner holds an atomic.Bool
+	fields := reflect.VisibleFields(v.Type())
 	require.NotEmpty(t, fields) // never vacuous
 	for _, f := range fields {
 		// FieldByIndex, not Field(i): VisibleFields flattens promoted fields.
@@ -128,10 +130,12 @@ func TestNewExtProcServerRunnerPopulatesEveryField(t *testing.T) {
 	require.Equal(t, 4<<20, r.GRPCMaxRecvMsgSize)
 	require.Equal(t, 5<<20, r.GRPCMaxSendMsgSize)
 	require.Equal(t, 6<<20, r.MaxRequestBodySize)
+	require.Equal(t, int64(128<<20), r.RequestBodyMemoryLimit)
 	require.Equal(t, uint16(19002), r.GrpcPort)
 	require.Equal(t, uint16(tls.VersionTLS13), r.TLSMinVersion)
 	require.Equal(t, 7*time.Second, r.RefreshPrometheusMetricsInterval)
 	require.Equal(t, 11*time.Second, r.MetricsStalenessThreshold)
+	require.Equal(t, 19*time.Second, r.RequestBodyTimeout)
 	require.Same(t, ds, r.Datastore)
 	require.Same(t, director, r.Director)
 	require.Same(t, registry, r.ParserRegistry)

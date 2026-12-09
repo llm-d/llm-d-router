@@ -106,6 +106,19 @@ server:
   # env: COORDINATOR_SERVER_MAX_REQUEST_BODY_SIZE
   # max_request_body_size: 64
 
+  # body_fields_sanitization_policy controls how the coordinator handles
+  # caller-supplied router-owned body fields (prompt_token_ids,
+  # prompt_render_fingerprint, render_fingerprint, kv_transfer_params,
+  # ec_transfer_params, and input_ids):
+  #   - strip (default): strips these fields on external text routes and strips
+  #     kv_transfer_params and ec_transfer_params on token routes.
+  #   - reject: returns HTTP 400 on external text routes carrying any of these
+  #     fields, and strips transfer fields on token routes.
+  #   - trustCaller: preserves caller-supplied fields (use only behind a
+  #     trusted ingress component that sanitizes external client requests).
+  # env: COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY
+  # body_fields_sanitization_policy: strip
+
 # ---------------------------------------------------------------------------
 # gateway: outbound HTTP client used by encode/prefill/decode to reach the
 # Inference Gateway.
@@ -128,6 +141,27 @@ gateway:
   # streaming is not bounded by this.
   timeout: 60s
 
+  # auth_secret_env names an environment variable holding a shared HMAC-SHA256
+  # secret used to sign x-llm-d-trusted-caller-auth on outbound pipeline calls.
+  # Pair this with requestHandler.trustedCallerAuth on the EPP so EPP preserves
+  # Coordinator-written body fields without disabling sanitization for direct
+  # callers. Coordinator signs HTTP phase calls and (forward-looking) gRPC
+  # prefill and decode legs. EPP verifies HTTP and Vertex AI routes today and
+  # does not inspect native gRPC bodies yet. Passthrough requests and
+  # non-transfer gRPC legs are not signed. Read once at startup. The loader
+  # splits on newlines, trims whitespace, and requires each key to be at least
+  # 32 bytes. Use printable keys such as `openssl rand -base64 32`. The first
+  # line signs and each line verifies. Mutually exclusive with auth_secret_file.
+  # env: COORDINATOR_GATEWAY_AUTH_SECRET_ENV
+  # auth_secret_env: ""
+
+  # auth_secret_file is the path to a file holding the shared HMAC-SHA256
+  # secret (for example, a mounted Kubernetes Secret). Read once at startup.
+  # Each key line must be at least 32 bytes. Mutually exclusive with
+  # auth_secret_env.
+  # env: COORDINATOR_GATEWAY_AUTH_SECRET_FILE
+  # auth_secret_file: ""
+
 # ---------------------------------------------------------------------------
 # pipeline: ordered list of steps that process every request.
 # ---------------------------------------------------------------------------
@@ -146,23 +180,26 @@ pipeline:
   #   ec-shared-storage - shared filesystem (default for non-RDMA clusters)
   ec_connector: ec-shared-storage
 
-  # use_openai_format selects the wire format for the encode and prefill steps.
-  #   true (default) - forward on the client's original path
-  #                    (/v1/chat/completions, /v1/completions, /v1/responses,
-  #                    /v1/messages).
-  #   false          - rewrite to the internal /inference/v1/generate
-  #                    token-array (tokens-in) format.
-  # false requires a render step in the pipeline (render produces the token
-  # IDs the tokens-in format sends); the coordinator fails to start otherwise.
-  # A step may override this in its own params.
-  # env: COORDINATOR_PIPELINE_USE_OPENAI_FORMAT
-  use_openai_format: true
+  # worker_format selects the wire format for the encode and prefill steps.
+  #   passthrough (default) - forward on the client's original path
+  #                           (/v1/chat/completions, /v1/completions,
+  #                           /v1/responses, /v1/messages).
+  #   tokens                - rewrite to the internal /inference/v1/generate
+  #                           token-array (tokens-in) format.
+  # tokens requires a render step in the pipeline because render produces the
+  # token IDs that the tokens-in format sends. Without a render step, the
+  # coordinator fails to start.
+  # encode and prefill may override this value in their own params.
+  # The legacy boolean key use_openai_format (true=passthrough, false=tokens)
+  # is deprecated and remains accepted as a compatibility alias.
+  # env: COORDINATOR_PIPELINE_WORKER_FORMAT
+  # worker_format: passthrough
 
   # worker_protocol selects the upstream protocol for HTTP /inference/v1/generate.
   #   http (default) - forward HTTP JSON to /inference/v1/generate on workers.
   #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference gRPC.
-  # With grpc, the coordinator accepts use_openai_format: false without a render
-  # step because callers supply token IDs or text directly.
+  # With grpc, the coordinator still requires a render step when worker_format
+  # is tokens because OpenAI text routes continue to call HTTP workers.
   # Native gRPC paths always use gRPC upstream regardless of this setting.
   # env: COORDINATOR_PIPELINE_WORKER_PROTOCOL
   # worker_protocol: http
@@ -444,7 +481,9 @@ pipeline:
         # address is the base URL of the rendering service. Required.
         address: "http://rendering-service:8080"
 
-        # timeout caps a single render HTTP call.
+        # timeout caps a single render HTTP call. The step sends the request
+        # a second time after a transport error, a timeout, or a 5xx, so one
+        # request can wait up to twice the timeout.
         timeout: 30s
 
         # max_idle_conns_per_host caps the size of the keep-alive pool to the
@@ -470,7 +509,7 @@ pipeline:
         # mm_payload selects what the rendering service returns for multimodal
         # entries. tensors: the processed tensors (kwargs_data). none: only
         # token ids, hashes and placeholders. Generate-format encode requests
-        # (use_openai_format: false) then carry the client's media as
+        # (worker_format: tokens) then carry the client's media as
         # content_parts, and the prefill request carries features whose
         # mm_metadata comes from the render response or is rebuilt from the
         # encode response's EC descriptors when every entry has metadata and
@@ -514,12 +553,12 @@ pipeline:
         # are GPU-bound or memory-tight.
         max_parallel: 8
 
-        # use_openai_format=true sends the original chat-completions body
+        # worker_format: passthrough sends the client's original API body
         # to the encoder (encoder re-preprocesses from image_url, ~16 KB
-        # per HD image). false sends features.kwargs_data with the
-        # pre-preprocessed tensor (~1 MB per HD image, no encoder CPU
-        # cost). Inherits from gateway.use_openai_format if omitted.
-        # use_openai_format: true
+        # per HD image). worker_format: tokens sends features.kwargs_data
+        # with the pre-preprocessed tensor (~1 MB per HD image, no encoder
+        # CPU cost). Inherits from pipeline.worker_format if omitted.
+        # worker_format: passthrough
 
         # ec_connector overrides pipeline.ec_connector for this step only.
         # Rarely needed.
@@ -531,15 +570,14 @@ pipeline:
     # -------------------------------------------------------------------
     - type: prefill
       # params:
-      #   use_openai_format mirrors gateway.use_openai_format but lets the
-      #   step override per-pipeline if you want a different wire format
-      #   for the text-only fast path.
-      #   use_openai_format: true
+      #   worker_format inherits from pipeline.worker_format and lets this
+      #   step override the wire format independently.
+      #   worker_format: passthrough
       #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
       #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
       #   forward_prompt_token_ids: false   # same as on the decode step;
       #                                     # rejected with
-      #                                     # use_openai_format: false
+      #                                     # worker_format: tokens
 
     # -------------------------------------------------------------------
     # decode: streams the completion back to the client. Last step.
@@ -549,23 +587,29 @@ pipeline:
       #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
       #
       #   prompt_token_parity compares the prompt token count the decode
-      #   worker reports in its usage block with the number of token IDs the
-      #   render step produced. It needs a render step ahead of it: without
-      #   rendered token IDs there is nothing to compare and the parameter
-      #   does nothing. The same
-      #   parameter exists on conditional-decode, whose served probes
-      #   are checked the same way. A difference
-      #   means decode rendered a different prompt than prefill did: the
-      #   worker ignored forwarded token IDs, or the render service and the
-      #   worker disagree (tokenizer, chat template, processor version,
-      #   chat_template_kwargs). Prefill's KV cache then does not match and
-      #   decode recomputes the prompt; the request still succeeds. Streamed
-      #   chat and completions legs are asked for include_usage when the
-      #   client did not, and that trailing frame is dropped from the
-      #   client's stream; a client that set continuous_usage_stats is left
-      #   alone and not checked. On Messages the cached part of the prompt
-      #   (cache_read_input_tokens, cache_creation_input_tokens) counts
-      #   toward the prompt. The response is never changed otherwise.
+      #   worker reports with the expected count. On HTTP worker legs, it
+      #   compares the worker's usage block with the number of token IDs the
+      #   render step produced. Those legs need a render step ahead of decode:
+      #   without rendered token IDs there is nothing to compare and the
+      #   parameter does nothing. On gRPC worker legs, it needs no render
+      #   step: the reference is the number of token IDs in the client
+      #   request, or the prefill worker's count when the request has no fixed
+      #   client count (text prompts, media, vLLM truncate_prompt_tokens, or
+      #   SGLang batches). When prefill ran, decode is also compared with the
+      #   prefill worker's count. The same parameter exists on
+      #   conditional-decode, whose served probes are checked the same way. A
+      #   difference means decode processed a different prompt than expected:
+      #   the worker ignored forwarded token IDs, or on HTTP legs the render
+      #   service and the worker disagree (tokenizer, chat template, processor
+      #   version, chat_template_kwargs). Prefill's KV cache then does not
+      #   match and decode recomputes the prompt. The request still succeeds.
+      #   On HTTP legs, streamed chat and completions requests are asked for
+      #   include_usage when the client did not, and that trailing frame is
+      #   dropped from the client's stream. A client that set
+      #   continuous_usage_stats is left alone and not checked. On Messages
+      #   the cached part of the prompt (cache_read_input_tokens,
+      #   cache_creation_input_tokens) counts toward the prompt. The response
+      #   is never changed otherwise.
       #     off   - no check
       #     warn  - count (prompt_token_mismatch_total) and log   (default)
       #     error - also record a decode step error

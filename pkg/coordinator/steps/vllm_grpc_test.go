@@ -19,16 +19,25 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -614,4 +623,709 @@ func TestBuildHTTPGenerateResponse_OutputMode(t *testing.T) {
 	txtVal, hasTxtText := txtMap["choices"].([]any)[0].(map[string]any)["text"]
 	require.True(t, hasTxtText)
 	require.Equal(t, "", txtVal)
+}
+
+func TestVLLMGRPC_ResponseHeadersFlowFromConditionalDecodeMiss(t *testing.T) {
+	for _, deferral := range []string{"http_412", "trailers_only_failed_precondition", "failed_precondition_trailer"} {
+		t.Run(deferral, func(t *testing.T) {
+			decodeFrame := grpctest.Frame(t, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					TokenIds:   []uint32{9},
+					FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+				},
+			})
+			var (
+				mu            sync.Mutex
+				decodeHeaders http.Header
+			)
+			gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.Header.Get("Prefer") == "if-available" {
+					w.Header().Set("X-LLM-D-Disagg-Revision", "revision-b")
+					switch deferral {
+					case "http_412":
+						w.WriteHeader(http.StatusPreconditionFailed)
+					case "trailers_only_failed_precondition":
+						grpcframe.WriteError(w, codes.FailedPrecondition, "cache miss")
+					case "failed_precondition_trailer":
+						w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+						grpctest.WriteStatusTrailer(w, codes.FailedPrecondition, "cache miss")
+					}
+					return
+				}
+				mu.Lock()
+				decodeHeaders = r.Header.Clone()
+				mu.Unlock()
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(decodeFrame)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			}))
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+			condStep, err := NewConditionalDecodeStep(gwClient, nil)
+			require.NoError(t, err)
+			decStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.SharedStorage})
+			require.NoError(t, err)
+			p, err := pipeline.NewWithForwardResponseHeaders(
+				[]pipeline.Step{condStep, decStep}, []string{"X-LLM-D-Disagg-Revision"})
+			require.NoError(t, err)
+
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-cond-revision",
+				OriginalPath:     vllmpb.Inference_Generate_FullMethodName,
+				KVTransferParams: map[string]any{},
+				ResponseWriter:   httptest.NewRecorder(),
+				GRPC: &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+					Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+				})},
+			}
+			require.NoError(t, p.Execute(t.Context(), reqCtx))
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotNil(t, decodeHeaders, "decode leg did not run")
+			require.Equal(t, "revision-b", decodeHeaders.Get("X-LLM-D-Disagg-Revision"))
+		})
+	}
+}
+
+func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
+	// force_stream turns the merge on. The per-request size is above the 64 MiB
+	// message limit, so that limit is the merge ceiling here.
+	const (
+		mergeBufferSize     = "1GiB"
+		mergeMaxRequestSize = "128MiB"
+	)
+	cand := func(id uint32) *vllmpb.CandidateTokenInfo {
+		return &vllmpb.CandidateTokenInfo{Tokens: []*vllmpb.CandidateTokenInfo_TokenInfo{{Id: id, Logprob: -1, Rank: 1}}}
+	}
+	finish := &vllmpb.FinishInfo{
+		FinishReason:    vllmpb.FinishInfo_STOP,
+		NumOutputTokens: 4,
+		NumCachedTokens: proto.Uint32(0),
+	}
+	// vLLM GenerateStream sends prompt_info on the first frame and
+	// finish_info / sampling_mask on the last.
+	threeFrames := []*vllmpb.GenerateResponse{
+		{
+			PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
+			Outputs: &vllmpb.SequenceOutput{
+				Text: "Hello", NumTokens: 2, TokenIds: []uint32{11, 12},
+				Logprobs: []float32{-0.1, -0.2}, Ranks: []uint32{1, 2},
+				CandidateTokens: []*vllmpb.CandidateTokenInfo{cand(11), cand(12)},
+			},
+		},
+		{
+			Outputs: &vllmpb.SequenceOutput{
+				Text: " ", NumTokens: 1, TokenIds: []uint32{13},
+				Logprobs: []float32{-0.3}, Ranks: []uint32{3},
+				CandidateTokens: []*vllmpb.CandidateTokenInfo{cand(13)},
+			},
+		},
+		{
+			Outputs: &vllmpb.SequenceOutput{
+				Text: "world", NumTokens: 1, TokenIds: []uint32{14},
+				Logprobs: []float32{-0.4}, Ranks: []uint32{4},
+				CandidateTokens: []*vllmpb.CandidateTokenInfo{cand(14)},
+				FinishInfo:      finish,
+				SamplingMask:    []*vllmpb.TokenIds{{Ids: []uint32{14, 15}}},
+			},
+		},
+	}
+	mergedThree := &vllmpb.GenerateResponse{
+		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
+		Outputs: &vllmpb.SequenceOutput{
+			Text: "Hello world", NumTokens: 4, TokenIds: []uint32{11, 12, 13, 14},
+			Logprobs: []float32{-0.1, -0.2, -0.3, -0.4}, Ranks: []uint32{1, 2, 3, 4},
+			CandidateTokens: []*vllmpb.CandidateTokenInfo{cand(11), cand(12), cand(13), cand(14)},
+			FinishInfo:      finish,
+			SamplingMask:    []*vllmpb.TokenIds{{Ids: []uint32{14, 15}}},
+		},
+	}
+	// finish_info and sampling_mask arrive on a middle frame; the last frame
+	// carries neither.
+	finishMidFrames := []*vllmpb.GenerateResponse{
+		threeFrames[0],
+		threeFrames[2],
+		{Outputs: &vllmpb.SequenceOutput{Text: "!", NumTokens: 1, TokenIds: []uint32{15}}},
+	}
+	mergedFinishMid := &vllmpb.GenerateResponse{
+		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
+		Outputs: &vllmpb.SequenceOutput{
+			Text: "Helloworld!", NumTokens: 4, TokenIds: []uint32{11, 12, 14, 15},
+			Logprobs: []float32{-0.1, -0.2, -0.4}, Ranks: []uint32{1, 2, 4},
+			CandidateTokens: []*vllmpb.CandidateTokenInfo{cand(11), cand(12), cand(14)},
+			FinishInfo:      finish,
+			SamplingMask:    []*vllmpb.TokenIds{{Ids: []uint32{14, 15}}},
+		},
+	}
+	// withUnknown returns a copy of m carrying raw unknown-field bytes, as a
+	// newer worker proto would send.
+	withUnknown := func(m proto.Message, raw []byte) proto.Message {
+		m = proto.Clone(m)
+		m.ProtoReflect().SetUnknown(raw)
+		return m
+	}
+	unknownTop := protowire.AppendVarint(protowire.AppendTag(nil, 9001, protowire.VarintType), 7)
+	unknownOut := protowire.AppendBytes(protowire.AppendTag(nil, 9002, protowire.BytesType), []byte("x"))
+	unknownFrames := []*vllmpb.GenerateResponse{
+		withUnknown(threeFrames[0], unknownTop).(*vllmpb.GenerateResponse),
+		threeFrames[1],
+		{Outputs: withUnknown(threeFrames[2].GetOutputs(), unknownOut).(*vllmpb.SequenceOutput)},
+	}
+	mergedUnknown := withUnknown(mergedThree, unknownTop).(*vllmpb.GenerateResponse)
+	mergedUnknown.Outputs = withUnknown(mergedThree.GetOutputs(), unknownOut).(*vllmpb.SequenceOutput)
+	// A truncated tag makes the frame fail to parse.
+	badFrame := withUnknown(grpctest.DefaultVLLMResponse(), []byte{0xff, 0xff}).(*vllmpb.GenerateResponse)
+	// Two frames under the per-frame limit whose sum exceeds the merge limit.
+	bigText := strings.Repeat("a", maxGRPCFrameBytes/2+1)
+	bigFrames := []*vllmpb.GenerateResponse{
+		{Outputs: &vllmpb.SequenceOutput{Text: bigText, NumTokens: 1, TokenIds: []uint32{11}}},
+		{Outputs: &vllmpb.SequenceOutput{Text: bigText, NumTokens: 1, TokenIds: []uint32{12}}},
+	}
+	// abortAfterOneFrame resets the stream after one frame, before trailers.
+	abortAfterOneFrame := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		w.WriteHeader(http.StatusOK)
+		b, err := grpcframe.MarshalProto(threeFrames[0])
+		if err != nil {
+			panic(err)
+		}
+		_, _ = w.Write(b)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	oneFrame := []*vllmpb.GenerateResponse{grpctest.DefaultVLLMResponse()}
+	prefillFrame := []*vllmpb.GenerateResponse{{
+		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
+		Outputs:    &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1}},
+	}}
+	ecOut, err := structpb.NewStruct(map[string]any{"img-1": map[string]any{"remote_host": "10.0.0.1"}})
+	require.NoError(t, err)
+	encodeFrame := []*vllmpb.GenerateResponse{{
+		Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1, EcTransferParams: ecOut}},
+	}}
+
+	textReq := &vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4, 5}}}}
+	mediaReq := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 32000, 2}}},
+		Media: []*vllmpb.MediaItem{{
+			Modality: vllmpb.Modality_MODALITY_IMAGE,
+			Uuid:     "img-1",
+			Source:   &vllmpb.MediaItem_DataUri{DataUri: "data:image/png;base64,AAAA"},
+		}},
+	}
+
+	type httpWant struct {
+		text             string
+		tokenIDs         []uint32
+		finishReason     string
+		promptTokens     int
+		completionTokens int
+	}
+
+	tests := []struct {
+		name    string
+		step    string // encode, prefill, conditional-decode, decode
+		stream  bool
+		http    bool
+		req     *vllmpb.GenerateRequest
+		frames  []*vllmpb.GenerateResponse
+		respErr error // gRPC status the worker ends the stream with
+		// handler replaces the scripted worker; the call is not recorded.
+		handler http.HandlerFunc
+
+		wantPath string
+		wantErr  bool
+		// wantCode is the grpc-status a unary gRPC client sees on error.
+		wantCode codes.Code
+		// wantStatus is the upstream HTTP status an HTTP client's error
+		// carries; 0 is a 502 transport-class failure.
+		wantStatus int
+		wantErrIs  error
+		// wantDeferred means conditional-decode leaves the request to the
+		// rest of the pipeline.
+		wantDeferred bool
+		// wantClient is the gRPC frames the client receives; nil means none.
+		wantClient []*vllmpb.GenerateResponse
+		wantHTTP   *httpWant
+	}{
+		{
+			name: "decode unary client with one worker frame gets that frame", step: "decode",
+			req: textReq, frames: oneFrame,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantClient: oneFrame,
+		},
+		{
+			name: "decode unary client with three worker frames gets one merged frame", step: "decode",
+			req: textReq, frames: threeFrames,
+			wantPath:   vllmpb.Inference_GenerateStream_FullMethodName,
+			wantClient: []*vllmpb.GenerateResponse{mergedThree},
+		},
+		{
+			name: "conditional-decode unary client with one worker frame gets that frame", step: "conditional-decode",
+			req: textReq, frames: oneFrame,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantClient: oneFrame,
+		},
+		{
+			name: "conditional-decode unary client with three worker frames gets one merged frame", step: "conditional-decode",
+			req: textReq, frames: threeFrames,
+			wantPath:   vllmpb.Inference_GenerateStream_FullMethodName,
+			wantClient: []*vllmpb.GenerateResponse{mergedThree},
+		},
+		{
+			name: "decode streaming client gets worker frames unchanged", step: "decode", stream: true,
+			req: textReq, frames: threeFrames,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantClient: threeFrames,
+		},
+		{
+			name: "decode HTTP generate stream false builds one JSON body from all frames", step: "decode", http: true,
+			req: textReq, frames: threeFrames,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName,
+			wantHTTP: &httpWant{
+				text: "Hello world", tokenIDs: []uint32{11, 12, 13, 14},
+				finishReason: "stop", promptTokens: 5, completionTokens: 4,
+			},
+		},
+		{
+			name: "decode unary client gets the worker error and no frame when the stream fails after frames", step: "decode",
+			req: textReq, frames: threeFrames[:2], respErr: status.Error(codes.Internal, "engine died"),
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantCode: codes.Internal,
+		},
+		{
+			name: "decode HTTP generate stream false writes nothing when the stream fails after frames", step: "decode", http: true,
+			req: textReq, frames: threeFrames[:2], respErr: status.Error(codes.Internal, "engine died"),
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "decode unary client fails with no worker frame and OK status", step: "decode",
+			req:      textReq,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantCode: codes.Internal,
+		},
+		{
+			name: "decode HTTP generate stream false fails with no worker frame and OK status", step: "decode", http: true,
+			req:      textReq,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true,
+		},
+		{
+			name: "decode unary client keeps unknown fields from worker frames", step: "decode",
+			req: textReq, frames: unknownFrames,
+			wantPath:   vllmpb.Inference_GenerateStream_FullMethodName,
+			wantClient: []*vllmpb.GenerateResponse{mergedUnknown},
+		},
+		{
+			name: "decode unary client keeps finish_info and sampling_mask sent before the last frame", step: "decode",
+			req: textReq, frames: finishMidFrames,
+			wantPath:   vllmpb.Inference_GenerateStream_FullMethodName,
+			wantClient: []*vllmpb.GenerateResponse{mergedFinishMid},
+		},
+		{
+			name: "decode unary client fails when a worker frame does not parse", step: "decode",
+			req: textReq, frames: []*vllmpb.GenerateResponse{threeFrames[0], badFrame},
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantCode: codes.Internal,
+		},
+		{
+			name: "decode HTTP generate stream false fails when a worker frame does not parse", step: "decode", http: true,
+			req: textReq, frames: []*vllmpb.GenerateResponse{threeFrames[0], badFrame},
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true,
+		},
+		{
+			name: "decode unary client fails when worker frames together exceed the message limit", step: "decode",
+			req: textReq, frames: bigFrames,
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantErr: true, wantCode: codes.Unavailable,
+			wantErrIs: grpcframe.ErrTooLarge,
+		},
+		{
+			name: "decode unary client fails when the worker stream resets after a frame", step: "decode",
+			req: textReq, handler: abortAfterOneFrame,
+			wantErr: true, wantCode: codes.Unavailable,
+		},
+		{
+			name: "decode HTTP generate stream false fails when the worker stream resets after a frame", step: "decode", http: true,
+			req: textReq, handler: abortAfterOneFrame,
+			wantErr: true,
+		},
+		{
+			name: "conditional-decode unary client defers on cache miss", step: "conditional-decode",
+			req: textReq, respErr: status.Error(codes.FailedPrecondition, "kv cache miss"),
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantDeferred: true,
+		},
+		{
+			name: "conditional-decode unary client defers on cache miss after frames", step: "conditional-decode",
+			req: textReq, frames: oneFrame, respErr: status.Error(codes.FailedPrecondition, "kv cache miss"),
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantDeferred: true,
+		},
+		{
+			name: "conditional-decode HTTP generate stream false defers on cache miss after frames", step: "conditional-decode", http: true,
+			req: textReq, frames: oneFrame, respErr: status.Error(codes.FailedPrecondition, "kv cache miss"),
+			wantPath: vllmpb.Inference_GenerateStream_FullMethodName, wantDeferred: true,
+		},
+		{
+			name: "prefill stays unary", step: "prefill",
+			req: textReq, frames: prefillFrame,
+			wantPath: vllmpb.Inference_Generate_FullMethodName,
+		},
+		{
+			name: "encode stays unary", step: "encode",
+			req: mediaReq, frames: encodeFrame,
+			wantPath: vllmpb.Inference_Generate_FullMethodName,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			up := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+				Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) { return tc.frames, tc.respErr },
+			})
+			upURL := up.URL()
+			if tc.handler != nil {
+				upURL = grpctest.NewH2CServer(t, tc.handler).URL
+			}
+			gwClient := gateway.New(config.GatewayConfig{Address: upURL})
+
+			rec := httptest.NewRecorder()
+			vllmReq := &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, tc.req)}
+			if tc.http {
+				vllmReq.HTTP = &pipeline.HTTPGenerateReply{OutputMode: pipeline.GenerateOutputModeText}
+			}
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-merge",
+				Model:            "llama",
+				Stream:           tc.stream,
+				KVTransferParams: map[string]any{},
+				ResponseWriter:   rec,
+				GRPC:             vllmReq,
+			}
+
+			switch tc.step {
+			case "decode":
+				s, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.SharedStorage})
+				require.NoError(t, err)
+				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize))
+				if execErr := s.Execute(ctx, reqCtx); tc.wantErr {
+					require.Error(t, execErr)
+					if tc.wantErrIs != nil {
+						require.ErrorIs(t, execErr, tc.wantErrIs)
+					}
+					if tc.http {
+						upstreamErr, ok := errors.AsType[*pipeline.UpstreamError](execErr)
+						require.True(t, ok, "HTTP client error must be an upstream error: %v", execErr)
+						require.Equal(t, tc.wantStatus, upstreamErr.StatusCode)
+					} else {
+						require.Equal(t, strconv.Itoa(int(tc.wantCode)), rec.Header().Get(grpcframe.HeaderStatus), "client grpc-status")
+					}
+				} else {
+					require.NoError(t, execErr)
+				}
+			case "conditional-decode":
+				s, err := NewConditionalDecodeStep(gwClient, nil)
+				require.NoError(t, err)
+				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize))
+				if execErr := s.Execute(ctx, reqCtx); tc.wantDeferred {
+					require.NoError(t, execErr)
+				} else {
+					require.ErrorIs(t, execErr, pipeline.ErrPipelineDone)
+				}
+			case "prefill":
+				s, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.SharedStorage})
+				require.NoError(t, err)
+				require.NoError(t, s.Execute(ctx, reqCtx))
+			case "encode":
+				s, err := NewEncodeStep(gwClient, map[string]any{ParamECConnector: ec.NIXL})
+				require.NoError(t, err)
+				require.NoError(t, s.Execute(ctx, reqCtx))
+			default:
+				t.Fatalf("unknown step %q", tc.step)
+			}
+
+			if tc.handler == nil {
+				calls := up.Calls()
+				require.Len(t, calls, 1)
+				require.Equal(t, tc.wantPath, calls[0].Path, "worker RPC method")
+			}
+
+			switch {
+			case tc.wantHTTP != nil:
+				var got httpGenerateUnaryResponse
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				choice := got.Choices[0]
+				require.NotNil(t, choice.Text)
+				require.Equal(t, tc.wantHTTP.text, *choice.Text)
+				require.Equal(t, tc.wantHTTP.tokenIDs, choice.TokenIDs)
+				require.NotNil(t, choice.FinishReason)
+				require.Equal(t, tc.wantHTTP.finishReason, *choice.FinishReason)
+				require.NotNil(t, choice.Logprobs)
+				require.Len(t, choice.Logprobs.Content, len(tc.wantHTTP.tokenIDs))
+				require.Equal(t, tc.wantHTTP.promptTokens, got.Usage.PromptTokens)
+				require.Equal(t, tc.wantHTTP.completionTokens, got.Usage.CompletionTokens)
+			case tc.wantClient != nil:
+				raw := grpctest.ReadFrames(t, rec.Body)
+				got := make([]*vllmpb.GenerateResponse, len(raw))
+				for i, f := range raw {
+					got[i] = &vllmpb.GenerateResponse{}
+					grpctest.Unmarshal(t, f, got[i])
+				}
+				require.Empty(t, cmp.Diff(tc.wantClient, got, protocmp.Transform()), "client frames (-want +got)")
+			case tc.http || tc.wantDeferred:
+				require.Zero(t, rec.Body.Len(), "step must not write to the client")
+			default:
+				require.Empty(t, grpctest.ReadFrames(t, rec.Body), "client must get no message")
+			}
+		})
+	}
+}
+
+// A merged stream that is malformed (a frame that does not parse, or no frame
+// with OK status) is an upstream fault, not a transport one: the client gets
+// INTERNAL and conditional-decode counts an error probe. A mid-stream reset
+// stays a transport error.
+func TestUnaryTokenClientGetsInternalWhenMergedStreamIsMalformed(t *testing.T) {
+	// A truncated tag makes the frame fail to parse.
+	badFrame := proto.Clone(grpctest.DefaultVLLMResponse()).(*vllmpb.GenerateResponse)
+	badFrame.ProtoReflect().SetUnknown([]byte{0xff, 0xff})
+	abortAfterOneFrame := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		w.WriteHeader(http.StatusOK)
+		b, err := grpcframe.MarshalProto(grpctest.DefaultVLLMResponse())
+		if err != nil {
+			panic(err)
+		}
+		_, _ = w.Write(b)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	textReq := &vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}}}
+
+	tests := []struct {
+		name    string
+		http    bool
+		frames  []*vllmpb.GenerateResponse
+		handler http.HandlerFunc
+		// wantProbe is the conditional-decode probe result counted once.
+		wantProbe string
+		// wantCode is the grpc-status a gRPC client sees.
+		wantCode codes.Code
+	}{
+		{
+			name:      "gRPC client gets INTERNAL when a worker frame does not parse",
+			frames:    []*vllmpb.GenerateResponse{grpctest.DefaultVLLMResponse(), badFrame},
+			wantProbe: coordmetrics.ProbeResultError, wantCode: codes.Internal,
+		},
+		{
+			name:      "gRPC client gets INTERNAL when the worker sends no frame and OK status",
+			wantProbe: coordmetrics.ProbeResultError, wantCode: codes.Internal,
+		},
+		{
+			name: "HTTP generate stream false counts an error probe when a worker frame does not parse", http: true,
+			frames:    []*vllmpb.GenerateResponse{grpctest.DefaultVLLMResponse(), badFrame},
+			wantProbe: coordmetrics.ProbeResultError,
+		},
+		{
+			name: "HTTP generate stream false counts an error probe when the worker sends no frame and OK status", http: true,
+			wantProbe: coordmetrics.ProbeResultError,
+		},
+		{
+			name:      "gRPC client still gets UNAVAILABLE when the worker stream resets after a frame",
+			handler:   abortAfterOneFrame,
+			wantProbe: coordmetrics.ProbeResultTransportError, wantCode: codes.Unavailable,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			up := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+				Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) { return tc.frames, nil },
+			})
+			upURL := up.URL()
+			if tc.handler != nil {
+				upURL = grpctest.NewH2CServer(t, tc.handler).URL
+			}
+			reg := prometheus.NewRegistry()
+			require.NoError(t, coordmetrics.Register(reg))
+			coordmetrics.Reset()
+			s, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: upURL}), nil)
+			require.NoError(t, err)
+			require.NoError(t, EnableForceStream([]pipeline.Step{s}, "1GiB", "128MiB"))
+
+			rec := httptest.NewRecorder()
+			vllmReq := &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, textReq)}
+			if tc.http {
+				vllmReq.HTTP = &pipeline.HTTPGenerateReply{OutputMode: pipeline.GenerateOutputModeText}
+			}
+			execErr := s.Execute(ctx, &pipeline.RequestContext{
+				RequestID: "req-malformed", Model: "llama", KVTransferParams: map[string]any{},
+				ResponseWriter: rec, GRPC: vllmReq,
+			})
+
+			require.Error(t, execErr, "the step must fail, not defer")
+			require.NotErrorIs(t, execErr, pipeline.ErrPipelineDone)
+			if tc.http {
+				// The HTTP handler writes the error, so the step must leave the
+				// response untouched.
+				var written *pipeline.ResponseWrittenError
+				require.False(t, errors.As(execErr, &written), "HTTP client must get an unwritten error, got %v", execErr)
+				var upstream *pipeline.UpstreamError
+				require.ErrorAs(t, execErr, &upstream)
+				require.Zero(t, rec.Body.Len(), "HTTP client body")
+				require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus), "HTTP client grpc-status")
+			} else {
+				require.Equal(t, strconv.Itoa(int(tc.wantCode)), rec.Header().Get(grpcframe.HeaderStatus), "client grpc-status")
+			}
+			for _, result := range []string{coordmetrics.ProbeResultTransportError, coordmetrics.ProbeResultError} {
+				want := 0.0
+				if result == tc.wantProbe {
+					want = 1
+				}
+				require.InDelta(t, want, probeCount(t, reg, result), 1e-9, "probe result %q", result)
+			}
+		})
+	}
+}
+
+func TestVLLMGRPC_SignsOnlyTransferLegs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+
+	type legCall struct {
+		phase   string
+		prefer  string
+		authHdr string
+		rawBody []byte
+	}
+	var (
+		mu    sync.Mutex
+		calls []legCall
+	)
+	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Errorf("read gRPC request body: %v", readErr)
+			return
+		}
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		prefer := r.Header.Get("Prefer")
+		mu.Lock()
+		calls = append(calls, legCall{
+			phase:   phase,
+			prefer:  prefer,
+			authHdr: r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			rawBody: raw,
+		})
+		mu.Unlock()
+
+		if prefer == "if-available" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		switch phase {
+		case gateway.PhaseEncode:
+			ecStruct, sErr := structpb.NewStruct(map[string]any{
+				"hash-img-1": map[string]any{"remote_host": "10.9.0.1", "remote_port": 5555},
+			})
+			if sErr != nil {
+				t.Errorf("build ec_transfer_params struct: %v", sErr)
+				return
+			}
+			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:     vllmpb.FinishInfo_LENGTH,
+						NumOutputTokens:  1,
+						EcTransferParams: ecStruct,
+					},
+				},
+			})
+		case gateway.PhasePrefill:
+			kvStruct, sErr := structpb.NewStruct(map[string]any{
+				"remote_host": "10.9.0.2",
+				"remote_port": 6666,
+			})
+			if sErr != nil {
+				t.Errorf("build kv_transfer_params struct: %v", sErr)
+				return
+			}
+			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:     vllmpb.FinishInfo_LENGTH,
+						NumOutputTokens:  1,
+						KvTransferParams: kvStruct,
+					},
+				},
+			})
+		case gateway.PhaseDecode:
+			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					TokenIds: []uint32{42},
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:    vllmpb.FinishInfo_STOP,
+						NumOutputTokens: 1,
+					},
+				},
+			})
+		default:
+			t.Errorf("unexpected phase %q", phase)
+		}
+	}))
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL}, gateway.WithTrustedCallerAuth(auth))
+	condStep, err := NewConditionalDecodeStep(gwClient, nil)
+	require.NoError(t, err)
+	encodeStep, err := NewEncodeStep(gwClient, map[string]any{ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+	prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+	decodeStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-grpc-auth-legs",
+		KVTransferParams: map[string]any{},
+		ResponseWriter:   httptest.NewRecorder(),
+		GRPC: &pipeline.VLLMGRPCRequest{
+			Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+				Prompt:   &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 32000, 2}}},
+				Stopping: &vllmpb.StoppingCriteria{MaxNewTokens: 16},
+				Media: []*vllmpb.MediaItem{
+					{
+						Modality: vllmpb.Modality_MODALITY_IMAGE,
+						Uuid:     "hash-img-1",
+						Source:   &vllmpb.MediaItem_DataUri{DataUri: "data:image/png;base64,AAAA"},
+					},
+				},
+			}),
+		},
+	}
+
+	require.NoError(t, condStep.Execute(ctx, reqCtx))
+	require.NoError(t, encodeStep.Execute(ctx, reqCtx))
+	require.NoError(t, prefillStep.Execute(ctx, reqCtx))
+	require.NoError(t, decodeStep.Execute(ctx, reqCtx))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, calls, 4)
+
+	// Conditional-decode and encode carry no transfer params and stay unsigned.
+	require.Equal(t, "if-available", calls[0].prefer)
+	require.Empty(t, calls[0].authHdr)
+	require.Equal(t, gateway.PhaseEncode, calls[1].phase)
+	require.Empty(t, calls[1].authHdr)
+
+	// Prefill and decode carry transfer params and carry valid signatures.
+	require.Equal(t, gateway.PhasePrefill, calls[2].phase)
+	require.NoError(t, auth.Verify(calls[2].authHdr, calls[2].phase, calls[2].rawBody))
+	require.Equal(t, gateway.PhaseDecode, calls[3].phase)
+	require.NoError(t, auth.Verify(calls[3].authHdr, calls[3].phase, calls[3].rawBody))
 }

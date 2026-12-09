@@ -30,6 +30,11 @@ A model server that runs several engines in one Pod exposes one series per engin
 -   `KVCacheUsagePercent` is the maximum over the matching series: the engine closest to its limit describes the Pod, and the value stays a fraction.
 -   `KvCacheMaxTokenCapacity` is the maximum over the matching series, in line with the block count, which is read from one series: each engine's offload tier is sized for that engine, and the prefix cache index is sized per engine's cache.
 -   The tiered offloading attributes are the sum over the matching series, so they cover every engine rank of the Pod. Series of the primary tier (`tier="0:primary"`) are never included.
+-   The NIXL failure counters are the sum over the matching series, so they cover every engine of the Pod.
+
+An endpoint that is one of several data-parallel ranks behind its Pod's port (see [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)) reads only its own rank's series. The extractor drops every series whose rank label names a different rank than the endpoint's data-parallel rank, then applies the rules above to the series left, which is the rank's own value for each per-engine family. Series without the rank label are kept. The engine config's `rankLabelName` sets the rank label; the built-in `vllm` config uses `engine` and the `sglang` config uses `dp_rank`, and the other built-in configs set none, so their rank endpoints read the combined Pod values.
+
+Multi-port pools whose ranks share one scraped `/metrics` port can enable per-rank filtering with `filterByRank: true`. For example, an SGLang Rust server pool serves gRPC on per-rank ports and exposes all ranks on rank 0's HTTP port. Pair `metrics-data-source` `port` with `filterByRank: true` so each rank endpoint reads only its own `dp_rank` series.
 
 A family with a single matching series yields that series' value. A NaN or infinite value on any matching series fails the extraction of that attribute, which keeps its previous value. LoRA, cache configuration, and `customMetrics` entries without `aggregation` read one series. A `customMetrics` entry with `aggregation: sum` adds every matching series.
 
@@ -87,7 +92,9 @@ The plugin config supports:
 
 -   `engineLabelKey`: The Pod label key used to identify the engine type. Defaults to `llm-d.ai/engine-type`.
 -   `defaultEngine`: The engine type to use if the label is missing. Defaults to `vllm`.
+-   `filterByRank`: Filter scraped families to each endpoint's `RankIndex` by `rankLabelName`, even when endpoints use distinct ports. Defaults to `false`. Set to `true` when multi-port ranks share one scraped `/metrics` port.
 -   `engineConfigs`: A list of engine-specific metric specifications.
+    Each engineConfig can set `rankLabelName`, the label naming the data-parallel rank of a series (see [Families with several series](#families-with-several-series)).
     Each engineConfig can include `customMetrics` entries.
     Each entry maps a scalar metric selector to an endpoint attribute key.
     Gauge, counter, and untyped samples are supported. Histogram and summary
@@ -97,7 +104,7 @@ The plugin config supports:
     A source metric missing from the scrape is an extraction error unless its
     `customMetrics` entry sets `optional: true`, which skips that entry for
     the scrape.
-    A selector supports exact label matching (`label="value"`) and excluding one label value (`label!="value"`).
+    A selector supports exact label matching (`label="value"`) and excluding one label value (`label!="value"`). As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
     Without `aggregation`, the extractor reads the latest matching series.
     With `aggregation: sum`, the extractor adds the values of every Prometheus series that matches metricSpec.
     An engineConfig named after a built-in engine replaces that built-in config, including its `customMetrics`.
@@ -244,5 +251,5 @@ parameters:
 | `llm_d_epp_average_kv_cache_utilization` (`kvCacheUtilizationMetric`) | `llm-d.ai/multicluster-kv-cache-utilization` | |
 | `llm_d_epp_average_queue_size` (`queueSizeMetric`) | `llm-d.ai/multicluster-queue-size` | |
 | `llm_d_epp_ready_endpoints` (`readyEndpointsMetric`) | `llm-d.ai/multicluster-ready-endpoints` | Optional. A new count applies after holding 5 min (from 0: 30 s); a drop to 0 at once; missing for 5 min: -1 (not reported) |
-| `llm_d_epp_flow_control_queue_size` (`flowControlQueueMetric`), `llm_d_epp_flow_control_request_queue_duration_seconds` (`flowControlWaitMetric`) | `llm-d.ai/multicluster-flow-control` | Optional. Per priority: requests held, mean wait of requests dispatched in the last 30 s, last dispatch time. Each series is diffed on its own, so a deleted idle flow is not a counter reset |
+| `llm_d_epp_flow_control_queue_size` (`flowControlQueueMetric`), `llm_d_epp_flow_control_request_queue_duration_seconds` (`flowControlWaitMetric`) | `llm-d.ai/multicluster-flow-control` | Optional. Per priority: requests held, mean wait of requests dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`) in the last 30 s, predicted wait (see `FlowControlBand.PredictedWait`), last dispatch time. Each series is diffed on its own, so a deleted idle flow is not a counter reset |
 | (written on every scrape that reads a pool aggregate) | `llm-d.ai/multicluster-metrics-updated-at` | Unix seconds; readers treat an old value as a cluster that stopped answering |

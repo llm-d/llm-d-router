@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -109,8 +110,14 @@ func TestNewPoolRejectsNonLocalGlobalSocket(t *testing.T) {
 
 type recordingIndex struct {
 	kvblock.Index
-	getRequestKeyCalls int
-	evictCalls         int
+	getRequestKeyCalls  int
+	getRequestKeysCalls int
+	evictCalls          int
+}
+
+func (i *recordingIndex) GetRequestKeys(ctx context.Context, engineKeys []kvblock.BlockHash) ([][]kvblock.BlockHash, error) {
+	i.getRequestKeysCalls++
+	return i.Index.GetRequestKeys(ctx, engineKeys)
 }
 
 func (i *recordingIndex) GetRequestKey(ctx context.Context, engineKey kvblock.BlockHash) (kvblock.BlockHash, error) {
@@ -456,21 +463,25 @@ func TestCanonicalWritePath_ManyToOne(t *testing.T) {
 		assert.Equal(t, "pod-a", result[ck][0].PodIdentifier)
 	}
 
-	// Verify engine keys are resolvable via the Index
-	// Engine keys 0-3 should resolve to canonical[0], 4-7 to canonical[1]
+	// Only the engine keys that end a canonical block name one: 3 resolves to
+	// canonical[0], 7 to canonical[1]; 0-2 and 4-6 end inside one.
 	for i, ek := range engineKeys {
 		reqKey, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", ek))
-		require.NoError(t, err, "engine key %d should be in index", ek)
-		expectedCanonical := canonicalKeys[i/4]
-		assert.Equal(t, expectedCanonical, reqKey,
+		if i%4 != 3 {
+			assert.Error(t, err, "engine key %d ends inside canonical key %d", i, i/4)
+			continue
+		}
+		require.NoError(t, err, "engine key %d ends canonical key %d", i, i/4)
+		assert.Equal(t, canonicalKeys[i/4], reqKey,
 			"engine key %d should resolve to canonical key %d", i, i/4)
 	}
 }
 
 // TestCanonicalWritePath_ManyToOneTrailingBlock covers a many:1 store that ends
 // mid canonical block: 9 engine blocks of 16 tokens against 64-token canonical
-// blocks. Each engine key maps to the canonical key holding its tokens, and the
-// trailing engine key maps to none.
+// blocks. Only an engine block that ends a canonical block names it; the
+// trailing engine block starts past the last covered canonical block and names
+// none.
 func TestCanonicalWritePath_ManyToOneTrailingBlock(t *testing.T) {
 	tokens := makeTokens(144)
 	engineKeys := makeEngineKeys(9, 100)
@@ -494,8 +505,12 @@ func TestCanonicalWritePath_ManyToOneTrailingBlock(t *testing.T) {
 		_, idx, canonicalKeys := store(t)
 		for i, ek := range engineKeys[:8] {
 			reqKey, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", ek))
-			require.NoError(t, err, "engine key %d", ek)
-			assert.Equal(t, canonicalKeys[i/4], reqKey, "engine key %d should resolve to canonical key %d", ek, i/4)
+			if i%4 != 3 {
+				assert.Error(t, err, "engine key %d ends inside canonical key %d", i, i/4)
+				continue
+			}
+			require.NoError(t, err, "engine key %d ends canonical key %d", i, i/4)
+			assert.Equal(t, canonicalKeys[i/4], reqKey, "engine key %d should resolve to canonical key %d", i, i/4)
 		}
 		_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", trailing))
 		assert.Error(t, err, "the trailing engine key holds no full canonical block")
@@ -515,21 +530,258 @@ func TestCanonicalWritePath_ManyToOneTrailingBlock(t *testing.T) {
 		}
 	})
 
-	t.Run("a child of the trailing block is skipped", func(t *testing.T) {
+	t.Run("a child of the trailing block completes its canonical block", func(t *testing.T) {
 		ctx := logging.NewTestLoggerIntoContext(context.Background())
-		pool, idx, _ := store(t)
-		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
-			cacheKindLabel(""), "unresolved_sub_canonical_parent")
-		before := counterValue(t, skipped)
+		pool, idx, tp := newTestPool(t, 64)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{BlockHashes: engineKeys, Tokens: tokens, BlockSize: 16},
+		}}, "pod-a", "test-model")
 
 		childKeys := makeEngineKeys(4, 200)
 		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
 			&BlockStoredEvent{BlockHashes: childKeys, Tokens: makeTokens(208)[144:], ParentHash: trailing, BlockSize: 16},
 		}}, "pod-a", "test-model")
 
+		canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, makeTokens(208), "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, canonicalKeys, 3)
+		result, err := idx.Lookup(ctx, canonicalKeys, nil)
+		require.NoError(t, err)
+		assert.Len(t, result[canonicalKeys[2]], 1, "the block spanning both stores should be held by pod-a")
+
+		// The trailing block and the child's first three blocks form the third
+		// canonical block, which the third names; the child's last block starts
+		// a fourth.
+		reqKey, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", childKeys[2]))
+		require.NoError(t, err, "engine key %d", childKeys[2])
+		assert.Equal(t, canonicalKeys[2], reqKey, "engine key %d", childKeys[2])
+		_, err = idx.GetRequestKey(ctx, ModelEngineKey("test-model", childKeys[3]))
+		assert.Error(t, err, "the child's last engine key holds no full canonical block")
+	})
+}
+
+// TestCanonicalWritePath_InteriorParentBlock covers the parent case a many:1
+// store leaves open: an engine block that ends inside a canonical block names
+// no request key of its own, so a child chained on it is keyed from the
+// block's anchor.
+func TestCanonicalWritePath_InteriorParentBlock(t *testing.T) {
+	// 8 engine blocks of 16 tokens against 64-token canonical blocks: blocks 3
+	// and 7 end a canonical block, the rest end inside one.
+	store := func(t *testing.T) (*Pool, kvblock.Index, []kvblock.BlockHash) {
+		t.Helper()
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, tp := newTestPool(t, 64)
+		tokens := makeTokens(128)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{BlockHashes: makeEngineKeys(8, 100), Tokens: tokens, BlockSize: 16},
+		}}, "pod-a", "test-model")
+		canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, canonicalKeys, 2)
+		return pool, idx, canonicalKeys
+	}
+
+	t.Run("an_interior_engine_block_names_no_request_key", func(t *testing.T) {
+		ctx := context.Background()
+		_, idx, canonicalKeys := store(t)
+		for _, i := range []int{0, 1, 2, 4, 5, 6} {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", 100+uint64(i)))
+			assert.Error(t, err, "engine block %d ends inside canonical block %d", i, i/4)
+		}
+		for _, i := range []int{3, 7} {
+			rk, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", 100+uint64(i)))
+			require.NoError(t, err, "engine block %d ends canonical block %d", i, i/4)
+			assert.Equal(t, canonicalKeys[i/4], rk)
+		}
+	})
+
+	t.Run("a_child_of_an_interior_block_chains_from_its_anchor", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, canonicalKeys := store(t)
+		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
+			cacheKindLabel(""), "unresolved_sub_canonical_parent")
+		before := counterValue(t, skipped)
+
+		// Engine block 2 ends at token 48, inside canonical block 0.
+		childKeys := makeEngineKeys(4, 200)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: childKeys, Tokens: makeTokens(112)[48:],
+				ParentHash: 102, BlockSize: 16,
+			},
+		}}, "pod-a", "test-model")
+
+		assert.Zero(t, counterValue(t, skipped)-before)
+		// The child's first block ends canonical block 0; the other three end
+		// inside canonical block 1.
+		rk, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", childKeys[0]))
+		require.NoError(t, err, "the child's first block ends canonical block 0")
+		assert.Equal(t, canonicalKeys[0], rk)
+		for _, ck := range childKeys[1:] {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", ck))
+			assert.Error(t, err, "engine block %d ends inside canonical block 1", ck)
+		}
+	})
+
+	t.Run("another_pods_recompute_leaves_the_boundary_block_alone", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, canonicalKeys := store(t)
+		// pod-b holds the same blocks, so canonical block 0 is shared.
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{BlockHashes: makeEngineKeys(8, 100), Tokens: makeTokens(128), BlockSize: 16},
+		}}, "pod-b", "test-model")
+
+		// pod-a drops its tail block; pod-b still holds canonical block 0.
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockRemovedEvent{BlockHashes: []uint64{107}},
+		}}, "pod-a", "test-model")
+
+		// pod-a recomputes from token 48 over its own cached blocks.
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: makeEngineKeys(5, 103), Tokens: makeTokens(128)[48:],
+				ParentHash: 102, BlockSize: 16,
+			},
+		}}, "pod-a", "test-model")
+
+		// pod-b continues from block 103, which ends canonical block 0.
+		childKeys := makeEngineKeys(4, 400)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: childKeys, Tokens: makeTokens(128)[64:],
+				ParentHash: 103, BlockSize: 16,
+			},
+		}}, "pod-b", "test-model")
+
+		// Block 103 ends canonical block 0 and keeps naming it.
+		rk, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", 103))
+		require.NoError(t, err, "block 103 ends canonical block 0")
+		assert.Equal(t, canonicalKeys[0], rk)
+
+		// The child's own canonical block is 1: the closing engine block names it.
+		rk, err = idx.GetRequestKey(ctx, ModelEngineKey("test-model", childKeys[3]))
+		require.NoError(t, err, "block 403 ends canonical block 1")
+		assert.Equal(t, canonicalKeys[1], rk, "pod-b's block belongs to canonical block 1")
+	})
+}
+
+// TestCanonicalWritePath_NonDividingInteriorParentBlock covers a sub-canonical
+// store whose block size does not divide the canonical block: 8 engine blocks
+// of 24 tokens against 64-token canonical blocks, so block 7 ends a canonical
+// block (token 192) while blocks 2 and 5 end at tokens 72 and 144, inside
+// canonical blocks 1 and 2.
+func TestCanonicalWritePath_NonDividingInteriorParentBlock(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+
+	store := func(t *testing.T) (*Pool, kvblock.Index, []kvblock.BlockHash, []uint32) {
+		t.Helper()
+		pool, idx, tp := newTestPool(t, 64)
+		tokens := makeTokens(192)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{BlockHashes: makeEngineKeys(8, 100), Tokens: tokens, BlockSize: 24},
+		}}, "pod-a", "test-model")
+		canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, canonicalKeys, 3)
+		return pool, idx, canonicalKeys, tokens
+	}
+
+	t.Run("only_the_block_that_ends_the_canonical_chain_names_one", func(t *testing.T) {
+		_, idx, canonicalKeys, _ := store(t)
+		for i := 0; i < 7; i++ {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", 100+uint64(i)))
+			assert.Error(t, err, "engine block %d ends inside a canonical block", i)
+		}
+		rk, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", 107))
+		require.NoError(t, err, "engine block 7 ends at token 192")
+		assert.Equal(t, canonicalKeys[2], rk)
+	})
+
+	t.Run("a_child_of_block_2_is_skipped", func(t *testing.T) {
+		pool, idx, _, tokens := store(t)
+		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
+			cacheKindLabel(""), "unresolved_sub_canonical_parent")
+		before := counterValue(t, skipped)
+
+		// Engine block 2 ends at token 72, inside canonical block 1.
+		childKeys := makeEngineKeys(5, 200)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: childKeys, Tokens: tokens[72:],
+				ParentHash: 102, BlockSize: 24,
+			},
+		}}, "pod-a", "test-model")
+
 		assert.Equal(t, 1.0, counterValue(t, skipped)-before)
 		_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", childKeys[0]))
-		assert.Error(t, err, "a child chained on the wrong canonical key is not indexed")
+		assert.Error(t, err, "a child chained inside a canonical block is not indexed")
+	})
+}
+
+// TestCanonicalWritePath_StraddlingParentBlock covers sub-canonical stores that
+// stop short of a canonical block boundary: 24-token engine blocks against
+// 64-token canonical blocks. coveredEngineKeys keeps the block that straddles
+// the boundary, and no block ends on one, so none names a request key.
+func TestCanonicalWritePath_StraddlingParentBlock(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+
+	store := func(t *testing.T, numBlocks int) (*Pool, kvblock.Index, []kvblock.BlockHash) {
+		t.Helper()
+		pool, idx, tp := newTestPool(t, 64)
+		tokens := makeTokens(numBlocks * 24)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{BlockHashes: makeEngineKeys(numBlocks, 100), Tokens: tokens, BlockSize: 24},
+		}}, "pod-a", "test-model")
+		canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+		require.NoError(t, err)
+		return pool, idx, canonicalKeys
+	}
+
+	t.Run("three_blocks_name_no_request_key", func(t *testing.T) {
+		_, idx, canonicalKeys := store(t, 3)
+		require.Len(t, canonicalKeys, 1)
+		for i := 0; i < 3; i++ {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", 100+uint64(i)))
+			assert.Error(t, err, "engine block %d ends at token %d, inside canonical block 0", i, (i+1)*24)
+		}
+		found, err := idx.Lookup(ctx, canonicalKeys, nil)
+		require.NoError(t, err)
+		require.Len(t, found[canonicalKeys[0]], 1, "the store still covers canonical block 0")
+	})
+
+	t.Run("a_child_of_the_straddling_block_is_skipped", func(t *testing.T) {
+		pool, idx, _ := store(t, 3)
+		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
+			cacheKindLabel(""), "unresolved_sub_canonical_parent")
+		before := counterValue(t, skipped)
+
+		childKeys := makeEngineKeys(4, 200)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: childKeys, Tokens: makeTokens(168)[72:],
+				ParentHash: 102, BlockSize: 24,
+			},
+		}}, "pod-a", "test-model")
+
+		assert.Equal(t, 1.0, counterValue(t, skipped)-before)
+		for _, ck := range childKeys {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", ck))
+			assert.Error(t, err, "a child chained on a straddling block is not indexed")
+		}
+	})
+
+	t.Run("six_blocks_stop_short_of_the_second_canonical_block", func(t *testing.T) {
+		_, idx, canonicalKeys := store(t, 6)
+		require.Len(t, canonicalKeys, 2)
+		for i := 0; i < 6; i++ {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", 100+uint64(i)))
+			assert.Error(t, err, "engine block %d ends at token %d, inside a canonical block", i, (i+1)*24)
+		}
+		found, err := idx.Lookup(ctx, canonicalKeys, nil)
+		require.NoError(t, err)
+		for _, ck := range canonicalKeys {
+			require.Len(t, found[ck], 1, "the store still covers both canonical blocks")
+		}
 	})
 }
 
@@ -1378,6 +1630,42 @@ func TestHMAGroupMetadataLearnedForSubCanonicalRejectedKinds(t *testing.T) {
 	}
 }
 
+// A KV-event publisher can send a kv_cache_spec_kind that is not valid UTF-8.
+// The store is skipped like any other unsupported kind and counted under the
+// overflow label, and the pool keeps running.
+func TestUnsupportedCacheKindNotValidUTF8(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 64)
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(metricsutil.OverflowValue, "unsupported_cache_kind")
+	before := counterValue(t, skipped)
+
+	groupIdx := 0
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: makeEngineKeys(1, 1950), Tokens: makeTokens(4), ParentHash: 999,
+		GroupIdx: &groupIdx, KVCacheSpecKind: KVCacheSpecKind("\xff"), BlockSize: 4,
+	}}}, "pod-bad-kind", "test-model")
+
+	assert.Equal(t, 1.0, counterValue(t, skipped)-before)
+}
+
+// Bogus kinds can fill the cache_kind cap; known kinds, including unknown,
+// keep their own label.
+func TestCacheKindLimiterPinsKnownKinds(t *testing.T) {
+	limiter := newCacheKindLimiter()
+	for i := 0; i < maxCacheKindLabelValues; i++ {
+		limiter.Bound(fmt.Sprintf("bogus-kind-%d", i))
+	}
+	assert.Equal(t, metricsutil.OverflowValue, limiter.Bound("one-more-bogus-kind"))
+
+	for _, kind := range []KVCacheSpecKind{
+		KVCacheSpecKindFullAttention,
+		KVCacheSpecKindSlidingWindow,
+		KVCacheSpecKindUnknown,
+	} {
+		assert.Equal(t, string(kind), limiter.Bound(string(kind)))
+	}
+}
+
 func TestHMAGroupBackfilledKindPreservesSlidingWindowMetadata(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(context.Background())
 	pool, idx, _ := newTestPool(t, 64)
@@ -2105,6 +2393,330 @@ func TestPool_DuplicateCPUOffloadRemovalSurvivesFirstRemove(t *testing.T) {
 	}
 }
 
+// TestBlockStoredEvent_TierStoreKeepsMappedRequestKeys stores an image block on
+// the GPU tier, then the CPU tier stores the same blocks with tokens but without
+// extra keys, as vLLM's offloading connector publishes them. The CPU store must
+// add residency to the image-aware request keys, and a later GPU child of those
+// blocks must chain from them.
+func TestBlockStoredEvent_TierStoreKeepsMappedRequestKeys(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(192)
+	engineKeys := makeEngineKeys(3, 700)
+	extras := []*kvblock.BlockExtraFeatures{{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}, nil, nil}
+
+	store := func(hashes []uint64, toks []uint32, parent uint64, extraKeys [][]any, tier string) {
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: hashes,
+			Tokens:      toks,
+			ParentHash:  parent,
+			ExtraKeys:   extraKeys,
+			DeviceTier:  tier,
+		}}}, "pod-a", "test-model")
+	}
+	store(engineKeys[:2], tokens[:128], 0, [][]any{{"img-1"}, nil}, "GPU")
+	store(engineKeys[:2], tokens[:128], 0, nil, "CPU")
+	store(engineKeys[2:], tokens[128:], engineKeys[1], nil, "GPU")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", extras)
+	require.NoError(t, err)
+	require.Len(t, requestKeys, 3)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		tiers := map[string]bool{}
+		for _, e := range result[key] {
+			tiers[e.DeviceTier] = true
+		}
+		assert.True(t, tiers["gpu"], "block %d: image-aware key has no gpu entry", i)
+		if i < 2 {
+			assert.True(t, tiers["cpu"], "block %d: image-aware key has no cpu entry", i)
+		}
+	}
+
+	imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens[:128], "test-model", nil)
+	require.NoError(t, err)
+	result, err = idx.Lookup(ctx, imageless[:1], nil)
+	require.NoError(t, err)
+	assert.Empty(t, result[imageless[0]], "the CPU store indexed an image-less key for an image block")
+}
+
+// TestBlockStoredEvent_TierStoreForUnmappedKeysIndexesTokens checks that a CPU
+// store with tokens for blocks the index has never mapped is indexed from its
+// tokens.
+func TestBlockStoredEvent_TierStoreForUnmappedKeysIndexesTokens(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(128)
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: makeEngineKeys(2, 800),
+		Tokens:      tokens,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		require.Len(t, result[key], 1, "block %d not indexed", i)
+		assert.Equal(t, "cpu", result[key][0].DeviceTier)
+	}
+}
+
+// TestBlockStoredEvent_TierStoreForPartlyMappedKeysIndexesTokens checks that a
+// CPU store reaching past the blocks the index maps is indexed from its tokens,
+// so the blocks the index has not seen gain an entry.
+func TestBlockStoredEvent_TierStoreForPartlyMappedKeysIndexesTokens(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(128)
+	engineKeys := makeEngineKeys(2, 820)
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys[:1], Tokens: tokens[:64], DeviceTier: "GPU"},
+		&BlockStoredEvent{BlockHashes: engineKeys, Tokens: tokens, DeviceTier: "CPU"},
+	}}, "pod-a", "test-model")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	assert.Len(t, result[requestKeys[0]], 2, "mapped block: want a gpu and a cpu entry")
+	require.Len(t, result[requestKeys[1]], 1, "unmapped block not indexed")
+	assert.Equal(t, "cpu", result[requestKeys[1]][0].DeviceTier)
+}
+
+// TestBlockStoredEvent_TierStoreResolvesEngineKeysInOneLookup checks that a CPU
+// store of mapped blocks resolves all of its engine keys in one index call.
+func TestBlockStoredEvent_TierStoreResolvesEngineKeysInOneLookup(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	recording := &recordingIndex{Index: idx}
+	pool.index = recording
+	tokens := makeTokens(256)
+	engineKeys := makeEngineKeys(4, 850)
+
+	for _, tier := range []string{"GPU", "CPU"} {
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: engineKeys,
+			Tokens:      tokens,
+			BlockSize:   64,
+			DeviceTier:  tier,
+		}}}, "pod-a", "test-model")
+	}
+
+	assert.Equal(t, 1, recording.getRequestKeysCalls)
+	assert.Zero(t, recording.getRequestKeyCalls)
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		assert.Len(t, result[key], 2, "block %d: want a gpu and a cpu entry", i)
+	}
+}
+
+// entryTiers returns the device tiers of the entries the index holds for key.
+// Lookup stops at the first key without entries, so each key is looked up alone.
+func entryTiers(t *testing.T, idx kvblock.Index, key kvblock.BlockHash) map[string]bool {
+	t.Helper()
+	result, err := idx.Lookup(context.Background(), []kvblock.BlockHash{key}, nil)
+	require.NoError(t, err)
+	tiers := map[string]bool{}
+	for _, e := range result[key] {
+		tiers[e.DeviceTier] = true
+	}
+	return tiers
+}
+
+// TestBlockStoredEvent_TierStoreKeepsImageKeys stores image blocks on the GPU
+// tier, replays CPU stores of some of their engine blocks without extra keys,
+// then evicts the GPU blocks. The CPU stores add their entry to the image's
+// request keys, none of them indexes an image-less key, and the eviction
+// leaves the CPU entries.
+func TestBlockStoredEvent_TierStoreKeepsImageKeys(t *testing.T) {
+	const canonicalBlockSize = 64
+	tests := []struct {
+		name            string
+		engineBlockSize int
+		// gpuBlocks is the number of engine blocks the GPU store holds.
+		gpuBlocks int
+		// imageBlocks lists the engine blocks whose extra keys hold the image.
+		// Every block holds it when empty.
+		imageBlocks []int
+		// cpuStores holds one [first, end) engine block range per CPU event. A
+		// store that starts inside a canonical block follows the stores of that
+		// block's earlier engine blocks, so the CPU tier holds every engine
+		// block of a canonical block it completes.
+		cpuStores [][2]int
+		// wantCPU lists the canonical blocks that end with a CPU entry.
+		wantCPU []int
+	}{
+		{name: "first_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0}},
+		{name: "second_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{1, 2}}, wantCPU: []int{1}},
+		{name: "one_event_per_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 1}, {1, 2}}, wantCPU: []int{0, 1}},
+		{name: "two_canonical_blocks", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 2}}, wantCPU: []int{0, 1}},
+		{name: "engine_block_of_two_canonical_blocks", engineBlockSize: 128, gpuBlocks: 1, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0, 1}},
+		{name: "sub_blocks_short_of_a_boundary", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 3}}},
+		{name: "sub_block_ending_a_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 3}, {3, 4}}, wantCPU: []int{0}},
+		{name: "one_event_per_sub_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}}, wantCPU: []int{0}},
+		{name: "sub_blocks_across_a_boundary", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 2}, {2, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_of_a_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 4}}, wantCPU: []int{0}},
+		{name: "sub_blocks_with_a_trailing_partial_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_past_the_last_mapped_block", engineBlockSize: 16, gpuBlocks: 6, cpuStores: [][2]int{{0, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_with_a_leading_partial_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 2}, {2, 8}}, wantCPU: []int{0, 1}},
+		{name: "sub_blocks_of_the_second_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{4, 8}}, wantCPU: []int{1}},
+		{name: "sub_blocks_of_two_canonical_blocks", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 8}}, wantCPU: []int{0, 1}},
+		{
+			name: "image_in_the_last_sub_block_only", engineBlockSize: 16, gpuBlocks: 8, imageBlocks: []int{3},
+			cpuStores: [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}}, wantCPU: []int{0},
+		},
+		{
+			name: "image_in_the_last_sub_block_of_one_event", engineBlockSize: 16, gpuBlocks: 8, imageBlocks: []int{3},
+			cpuStores: [][2]int{{0, 8}}, wantCPU: []int{0, 1},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			pool, idx, tp := newTestPool(t, canonicalBlockSize)
+			tokens := makeTokens(2 * canonicalBlockSize)
+			hashes := makeEngineKeys(len(tokens)/tt.engineBlockSize, 900)
+			image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
+			extraKeys := make([][]any, len(hashes))
+			// features holds the extra features of each canonical block.
+			features := make([]*kvblock.BlockExtraFeatures, len(tokens)/canonicalBlockSize)
+			for i := range extraKeys {
+				if len(tt.imageBlocks) > 0 && !slices.Contains(tt.imageBlocks, i) {
+					continue
+				}
+				extraKeys[i] = []any{"img-1"}
+				first := i * tt.engineBlockSize / canonicalBlockSize
+				last := ((i+1)*tt.engineBlockSize - 1) / canonicalBlockSize
+				for c := first; c <= last; c++ {
+					features[c] = image
+				}
+			}
+
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes: hashes[:tt.gpuBlocks],
+				Tokens:      tokens[:tt.gpuBlocks*tt.engineBlockSize],
+				BlockSize:   tt.engineBlockSize,
+				ExtraKeys:   extraKeys[:tt.gpuBlocks],
+				DeviceTier:  "GPU",
+			}}}, "pod-a", "test-model")
+			for _, blocks := range tt.cpuStores {
+				var parent uint64
+				if blocks[0] > 0 {
+					parent = hashes[blocks[0]-1]
+				}
+				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+					BlockHashes: hashes[blocks[0]:blocks[1]],
+					Tokens:      tokens[blocks[0]*tt.engineBlockSize : blocks[1]*tt.engineBlockSize],
+					ParentHash:  parent,
+					BlockSize:   tt.engineBlockSize,
+					DeviceTier:  "CPU",
+				}}}, "pod-a", "test-model")
+			}
+
+			requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", features)
+			require.NoError(t, err)
+			require.Len(t, requestKeys, 2)
+			imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+			require.NoError(t, err)
+
+			for i, key := range requestKeys {
+				tiers := entryTiers(t, idx, key)
+				gpuHolds := (i+1)*canonicalBlockSize <= tt.gpuBlocks*tt.engineBlockSize
+				assert.Equal(t, gpuHolds, tiers["gpu"], "canonical block %d gpu entry", i)
+				assert.Equal(t, slices.Contains(tt.wantCPU, i), tiers["cpu"], "canonical block %d cpu entry", i)
+			}
+			for i, key := range imageless {
+				assert.Empty(t, entryTiers(t, idx, key), "a CPU store indexed the image-less key of canonical block %d", i)
+			}
+
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockRemovedEvent{
+				BlockHashes: hashes[:tt.gpuBlocks],
+				DeviceTier:  "GPU",
+			}}}, "pod-a", "test-model")
+
+			for i, key := range requestKeys {
+				tiers := entryTiers(t, idx, key)
+				assert.False(t, tiers["gpu"], "canonical block %d gpu entry after the GPU eviction", i)
+				assert.Equal(t, slices.Contains(tt.wantCPU, i), tiers["cpu"],
+					"canonical block %d cpu entry after the GPU eviction", i)
+			}
+		})
+	}
+}
+
+// TestBlockStoredEvent_SubCanonicalTierStoreWithoutAnchorsKeepsMappedKeys
+// stores image blocks smaller than the canonical block on the GPU tier, then
+// replays a CPU store of them without extra keys on a pool that shares the
+// index and holds no anchors, as after a restart. The CPU store adds its entry
+// to the image's request key and indexes no image-less key.
+func TestBlockStoredEvent_SubCanonicalTierStoreWithoutAnchorsKeepsMappedKeys(t *testing.T) {
+	const (
+		canonicalBlockSize = 64
+		engineBlockSize    = 16
+	)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	first, idx, tp := newTestPool(t, canonicalBlockSize)
+	tokens := makeTokens(canonicalBlockSize)
+	hashes := makeEngineKeys(len(tokens)/engineBlockSize, 900)
+	extraKeys := make([][]any, len(hashes))
+	extraKeys[len(hashes)-1] = []any{"img-1"}
+	first.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: hashes,
+		Tokens:      tokens,
+		BlockSize:   engineBlockSize,
+		ExtraKeys:   extraKeys,
+		DeviceTier:  "GPU",
+	}}}, "pod-a", "test-model")
+
+	restarted, err := NewPool(DefaultConfig(), idx, tp, nil)
+	require.NoError(t, err)
+	restarted.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: hashes,
+		Tokens:      tokens,
+		BlockSize:   engineBlockSize,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model",
+		[]*kvblock.BlockExtraFeatures{image})
+	require.NoError(t, err)
+	require.Len(t, requestKeys, 1)
+	assert.Equal(t, map[string]bool{"gpu": true, "cpu": true}, entryTiers(t, idx, requestKeys[0]))
+
+	imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	require.Len(t, imageless, 1)
+	assert.Empty(t, entryTiers(t, idx, imageless[0]), "the CPU store indexed the image-less key")
+}
+
+// TestBlockStoredEvent_TierStoreBelowACanonicalBlockSkipsTheLookup checks that
+// a CPU store with fewer tokens than a canonical block, which can hold no whole
+// block, does not query the index for its engine keys.
+func TestBlockStoredEvent_TierStoreBelowACanonicalBlockSkipsTheLookup(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, _ := newTestPool(t, 64)
+	recording := &recordingIndex{Index: idx}
+	pool.index = recording
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: makeEngineKeys(1, 870),
+		Tokens:      makeTokens(40),
+		BlockSize:   64,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	assert.Zero(t, recording.getRequestKeysCalls)
+}
+
 // TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack pins the contract of
 // handleDeviceTierUpdate's bool return: a CPU offload for engine keys that were
 // never stored resolves nothing, so the store must NOT be reference-counted.
@@ -2131,7 +2743,7 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 		groupIdx:         noGroupIdx,
 		dataParallelRank: noDataParallelRank,
 	}
-	kept := pool.dedup.filterRemove(scope, engineKeys)
+	kept, _ := pool.dedup.filterRemove(scope, engineKeys, false)
 	assert.Equal(t, engineKeys, kept,
 		"a device-tier update that resolved no keys must not be tracked; the remove passes through")
 }
@@ -2560,6 +3172,27 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 			wantSkipped: 1,
 		},
 		{
+			name: "sub_canonical_child_of_an_unknown_parent_with_kind_from_its_group",
+			events: []GenericEvent{
+				&BlockStoredEvent{
+					BlockHashes:     []uint64{7101, 7102, 7103, 7104},
+					Tokens:          makeTokens(64),
+					GroupIdx:        &groupIdx,
+					KVCacheSpecKind: KVCacheSpecKindFullAttention,
+					BlockSize:       16,
+				},
+				&BlockStoredEvent{
+					BlockHashes: []uint64{7106, 7107, 7108, 7109},
+					Tokens:      makeTokens(144)[80:],
+					ParentHash:  7105,
+					GroupIdx:    &groupIdx,
+					BlockSize:   16,
+				},
+			},
+			childHash:   7109,
+			wantSkipped: 1,
+		},
+		{
 			name: "canonical-size child of an unknown parent",
 			events: []GenericEvent{
 				&BlockStoredEvent{
@@ -2968,4 +3601,56 @@ func counterVecValue(t *testing.T, vec *prometheus.CounterVec, labels ...string)
 	var m dto.Metric
 	require.NoError(t, vec.WithLabelValues(labels...).Write(&m))
 	return m.GetCounter().GetValue()
+}
+
+// TestCanonicalWritePath_StraddlingTailNamesTheCanonicalBlock covers a store
+// whose engine keys reach past its last request key: 10 engine blocks of 48
+// tokens give 480 tokens and 7 request keys, so coveredEngineKeys keeps a block
+// that ends at token 384, the end of canonical block 5.
+func TestCanonicalWritePath_StraddlingTailNamesTheCanonicalBlock(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+
+	store := func(t *testing.T) (*Pool, kvblock.Index, kvblock.TokenProcessor, []kvblock.BlockHash, []uint32) {
+		t.Helper()
+		pool, idx, tp := newTestPool(t, 64)
+		tokens := makeTokens(480)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{BlockHashes: makeEngineKeys(10, 100), Tokens: tokens, BlockSize: 48},
+		}}, "pod-a", "test-model")
+		canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, canonicalKeys, 7)
+		return pool, idx, tp, canonicalKeys, tokens
+	}
+
+	t.Run("a_boundary_block_names_the_canonical_block_it_ends", func(t *testing.T) {
+		_, idx, _, canonicalKeys, _ := store(t)
+		rk, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", 103))
+		require.NoError(t, err, "engine block 3 ends at token 192")
+		assert.Equal(t, canonicalKeys[2], rk)
+
+		rk, err = idx.GetRequestKey(ctx, ModelEngineKey("test-model", 107))
+		require.NoError(t, err, "engine block 7 ends at token 384")
+		assert.Equal(t, canonicalKeys[5], rk)
+	})
+
+	t.Run("a_child_chained_on_the_boundary_block_continues_the_chain", func(t *testing.T) {
+		pool, idx, tp, _, _ := store(t)
+		fullTokens := makeTokens(576)
+		expected, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, fullTokens, "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, expected, 9)
+
+		childKeys := makeEngineKeys(4, 200)
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: childKeys, Tokens: fullTokens[384:],
+				ParentHash: 107, BlockSize: 48,
+			},
+		}}, "pod-a", "test-model")
+
+		rk, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", childKeys[3]))
+		require.NoError(t, err, "the child's fourth block ends at token 576")
+		assert.Equal(t, expected[8], rk)
+	})
 }

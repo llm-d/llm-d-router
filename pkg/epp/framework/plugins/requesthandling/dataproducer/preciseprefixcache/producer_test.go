@@ -23,8 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
-	"github.com/jellydator/ttlcache/v3"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
@@ -40,6 +38,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
@@ -93,7 +92,7 @@ func (f *fakeKVBlockIndex) Lookup(_ context.Context, _ []kvblock.BlockHash, _ se
 	return map[kvblock.BlockHash][]kvblock.PodEntry{}, nil
 }
 
-func (f *fakeKVBlockIndex) Add(ctx context.Context, prevKeys, keys []kvblock.BlockHash, entries []kvblock.PodEntry) error {
+func (f *fakeKVBlockIndex) Add(ctx context.Context, prevKeys, keys []kvblock.BlockHash, entries []kvblock.PodEntry, _ ...kvblock.EngineGeometry) error {
 	if f.addFn != nil {
 		return f.addFn(ctx, prevKeys, keys, entries)
 	}
@@ -109,6 +108,10 @@ func (f *fakeKVBlockIndex) Evict(ctx context.Context, keyType kvblock.KeyType, k
 
 func (f *fakeKVBlockIndex) GetRequestKey(_ context.Context, _ kvblock.BlockHash) (kvblock.BlockHash, error) {
 	return kvblock.EmptyBlockHash, nil
+}
+
+func (f *fakeKVBlockIndex) GetRequestKeys(_ context.Context, _ []kvblock.BlockHash) ([][]kvblock.BlockHash, error) {
+	return nil, nil
 }
 
 func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string) error {
@@ -197,7 +200,7 @@ func TestMatchEndpointBlockKeys_ReusesPodID(t *testing.T) {
 			results, err := p.matchEndpointBlockKeys(ctx, trace.SpanFromContext(ctx),
 				tokenizedRequest("reuse-pod-id", 12),
 				[]endpointWithPodID{{endpoint: endpoint, podID: podID}},
-				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil},
+				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil}, []int{2},
 				kvblock.CacheFormat{Bigram: bigram, BlockSize: 4})
 			require.NoError(t, err)
 			require.Len(t, results, 1)
@@ -235,7 +238,7 @@ func TestProduce_CacheFormatLookupOncePerEndpoint(t *testing.T) {
 		},
 	}
 	p := newProducerWithIndexer(ctx, idx)
-	require.NoError(t, p.Produce(ctx, tokenizedRequest("catalog-lookups", testBlockSize), endpoints))
+	require.NoError(t, p.Produce(ctx, tokenizedRequest("catalog-lookups", testBlockSize+1), endpoints))
 	assert.Equal(t, map[string]int{"10.0.0.1:8080": 1, "10.0.0.2:8080": 1}, lookups)
 }
 
@@ -266,7 +269,7 @@ func TestProduce_EndpointsWithoutMetadata(t *testing.T) {
 				},
 			}
 			p := newProducerWithIndexer(ctx, idx)
-			require.NoError(t, p.Produce(ctx, tokenizedRequest("no-metadata", testBlockSize), endpoints))
+			require.NoError(t, p.Produce(ctx, tokenizedRequest("no-metadata", testBlockSize+1), endpoints))
 			assert.True(t, computed)
 			assert.True(t, matched)
 			for _, endpoint := range endpoints {
@@ -309,7 +312,7 @@ func TestProduce_BigramLookahead(t *testing.T) {
 	request := &scheduling.InferenceRequest{
 		RequestID: "bigram-lookahead", TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
-			Prompts: []fwkrequest.PromptTokens{{TokenIDs: []uint32{11, 22, 44}}},
+			Prompts: []fwkrequest.PromptTokens{{TokenIDs: []uint32{11, 22, 44, 55}}},
 		}},
 	}
 	require.NoError(t, p.Produce(ctx, request, endpoints))
@@ -325,7 +328,7 @@ func TestProduce_BigramLookahead(t *testing.T) {
 	require.NoError(t, err)
 	scores := scorer.Score(ctx, request, endpoints)
 	require.Equal(t, 0.0, scores[endpoints[0]])
-	require.Equal(t, 1.0, scores[endpoints[1]])
+	require.Equal(t, 0.5, scores[endpoints[1]])
 }
 
 func TestProduce_MixedCacheFormats(t *testing.T) {
@@ -357,10 +360,7 @@ func TestProduce_MixedCacheFormats(t *testing.T) {
 	}
 	p := newProducerWithIndexer(ctx, indexer)
 	p.blockSizeTokens = 2
-	p.speculativeEnabled = true
-	p.speculativeCache = ttlcache.New[string, *speculativeEntries]()
-	p.speculativeLeases = newSpeculativeLeases(indexer.KVBlockIndex(), logr.Discard())
-	p.speculativeTTL = time.Minute
+	p.speculative = kvcache.NewSpeculativeIndex(time.Minute)
 	request := &scheduling.InferenceRequest{
 		RequestID: "mixed-formats", TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
@@ -368,7 +368,11 @@ func TestProduce_MixedCacheFormats(t *testing.T) {
 		}},
 	}
 	require.NoError(t, p.Produce(ctx, request, endpoints))
-	for i, want := range []struct{ cached, total, blockSize, weighted int }{{7, 8, 1, 7}, {4, 8, 1, 3}, {4, 4, 2, 4}} {
+	// The plain endpoint holds all 4 blocks of the 8-token prompt, but the
+	// last one ends on the last prompt token, which the engine recomputes. The
+	// page-size-1 bigram endpoint holds 7 keys, and its engine caps the match at
+	// 7 raw tokens, so 6 of them can be served.
+	for i, want := range []struct{ cached, total, blockSize, weighted int }{{6, 8, 1, 6}, {4, 8, 1, 3}, {3, 4, 2, 3}} {
 		value, ok := endpoints[i].Get(p.dk)
 		require.True(t, ok)
 		info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
@@ -385,7 +389,7 @@ func TestProduce_MixedCacheFormats(t *testing.T) {
 	scorer, err := prefixscorer.New(ctx, "test-scorer", p.TypedName().Name)
 	require.NoError(t, err)
 	scores := scorer.Score(ctx, request, endpoints)
-	for i, want := range []float64{7.0 / 8, 3.0 / 8, 1} {
+	for i, want := range []float64{6.0 / 8, 3.0 / 8, 3.0 / 4} {
 		require.Equal(t, want, scores[endpoints[i]])
 	}
 	require.NoError(t, p.PreRequest(ctx, request, &scheduling.SchedulingResult{
@@ -396,10 +400,160 @@ func TestProduce_MixedCacheFormats(t *testing.T) {
 			"prefill": {TargetEndpoints: []scheduling.Endpoint{endpoints[2]}},
 		},
 	}))
-	cached := p.speculativeCache.Get(request.RequestID)
-	require.NotNil(t, cached)
-	require.Len(t, cached.Value().perPodKeys, 1)
-	require.Len(t, cached.Value().perPodKeys["10.0.0.3:8080"][0], 4)
+	// Only the prefill endpoint is hinted, with the keys of its own format.
+	prefillKeys, err := indexer.ComputeBlockKeysForFormat(ctx, tokens[:8], "test-model", nil, formats[2])
+	require.NoError(t, err)
+	require.Equal(t, map[string]int{"10.0.0.3:8080": 4}, p.speculative.Match(prefillKeys, nil))
+	require.Equal(t, 4, p.speculative.Len())
+}
+
+// vLLM caps a prefix hit at prompt_len - 1 tokens, so a prompt that ends on a
+// block boundary is never served its last block from cache, even when the
+// endpoint holds it. One more token makes every whole block servable.
+func TestProduce_LastPromptBlockIsNotCredited(t *testing.T) {
+	const blockSize = 4
+	tokens := []uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+	for _, tt := range []struct {
+		name                string
+		promptTokens        int
+		wantCached, wantAll int
+	}{
+		{name: "prompt ends on a block boundary", promptTokens: 16, wantCached: 3, wantAll: 4},
+		{name: "prompt ends past a block boundary", promptTokens: 17, wantCached: 4, wantAll: 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: blockSize})
+			require.NoError(t, err)
+			config, err := kvcache.NewDefaultConfig()
+			require.NoError(t, err)
+			indexer, err := kvcache.NewKVCacheIndexer(ctx, config, processor)
+			require.NoError(t, err)
+			endpoints := freshEndpoints()
+			format := kvblock.CacheFormat{BlockSize: blockSize}
+			keys, err := indexer.ComputeBlockKeysForFormat(ctx, tokens[:16], "test-model", nil, format)
+			require.NoError(t, err)
+			require.Len(t, keys, 4)
+			require.NoError(t, indexer.KVBlockIndex().Add(ctx, nil, keys, []kvblock.PodEntry{
+				{PodIdentifier: "10.0.0.1:8080", DeviceTier: "gpu"},
+			}))
+
+			p := newProducerWithIndexer(ctx, indexer)
+			p.blockSizeTokens = blockSize
+			request := &scheduling.InferenceRequest{
+				RequestID: "last-block", TargetModel: "test-model",
+				Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+					Prompts: []fwkrequest.PromptTokens{{TokenIDs: tokens[:tt.promptTokens]}},
+				}},
+			}
+			require.NoError(t, p.Produce(ctx, request, endpoints))
+
+			value, ok := endpoints[0].Get(p.dk)
+			require.True(t, ok)
+			info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantCached, info.CachedBlockCount())
+			assert.Equal(t, tt.wantCached, info.MatchBlocks())
+			assert.Equal(t, tt.wantAll, info.TotalBlocks())
+		})
+	}
+}
+
+// The cap applies per prompt: two prompts that both end on a block boundary
+// each lose their own last block, and the matcher is only handed the rest.
+func TestProduce_LastBlockIsCappedPerPrompt(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	const addr = "10.0.0.1:8080"
+
+	var matched []int
+	idx := &fakeKVCacheIndexer{
+		computeFromTokens: func(_ context.Context, tokens []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			return make([]kvblock.BlockHash, len(tokens)/testBlockSize), nil
+		},
+		// Matches every key it is given, so the result shows what was passed.
+		matchBlockKeys: func(_ context.Context, keys []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+			matched = append(matched, len(keys))
+			return map[string]kvcache.PodMatch{
+				addr: {WeightedScore: float64(len(keys)), MatchedBlocks: len(keys), BlocksByTier: map[string]int{"gpu": len(keys)}},
+			}, nil
+		},
+	}
+	p := newProducerWithIndexer(ctx, idx)
+	endpoints := freshEndpoints()
+	request := &scheduling.InferenceRequest{
+		RequestID: "per-prompt", TargetModel: "test-model",
+		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+			Prompts: []fwkrequest.PromptTokens{
+				{TokenIDs: make([]uint32, 4*testBlockSize)},
+				{TokenIDs: make([]uint32, 2*testBlockSize)},
+			},
+		}},
+	}
+
+	require.NoError(t, p.Produce(ctx, request, endpoints))
+
+	assert.Equal(t, []int{3, 1}, matched, "each prompt is matched without its own last block")
+	value, ok := endpoints[0].Get(p.dk)
+	require.True(t, ok)
+	info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+	require.True(t, ok)
+	assert.Equal(t, 4, info.CachedBlockCount())
+	assert.Equal(t, 6, info.TotalBlocks())
+}
+
+// A multimodal feature that sits in the last block of a prompt ending on a
+// block boundary is not credited, because that block is recomputed; one in an
+// earlier block still is.
+func TestProduce_MMInLastBlockIsNotCredited(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		offset     int
+		wantBlocks int
+		wantTokens int
+	}{
+		{name: "feature in the last block", offset: 3 * testBlockSize, wantBlocks: 0, wantTokens: 0},
+		{name: "feature in an earlier block", offset: testBlockSize, wantBlocks: 1, wantTokens: testBlockSize},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			const addr = "10.0.0.1:8080"
+			tokens := make([]uint32, 4*testBlockSize)
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return make([]kvblock.BlockHash, 4), nil
+				},
+				matchBlockKeys: func(_ context.Context, keys []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						addr: {WeightedScore: float64(len(keys)), MatchedBlocks: len(keys), BlocksByTier: map[string]int{"gpu": len(keys)}},
+					}, nil
+				},
+			}
+			p := newProducerWithIndexer(ctx, idx)
+			endpoints := freshEndpoints()
+			request := &scheduling.InferenceRequest{
+				RequestID: "mm-last-block", TargetModel: "test-model",
+				Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+					Prompts: []fwkrequest.PromptTokens{{
+						TokenIDs: tokens,
+						MultiModalFeatures: []fwkrequest.MultiModalFeature{
+							{Modality: reqcommon.ModalityImage, Hash: "img", Offset: tt.offset, Length: testBlockSize},
+						},
+					}},
+				}},
+			}
+
+			require.NoError(t, p.Produce(ctx, request, endpoints))
+
+			value, ok := endpoints[0].Get(p.dk)
+			require.True(t, ok)
+			info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+			require.True(t, ok)
+			assert.Equal(t, 3, info.CachedBlockCount())
+			require.NotNil(t, info.MM())
+			assert.Equal(t, tt.wantBlocks, info.MM().MatchBlocks)
+			assert.Equal(t, tt.wantTokens, info.MM().MatchTokens)
+		})
+	}
 }
 
 // Tokens present → Produce hashes and writes per-endpoint match info.
@@ -508,7 +662,7 @@ func TestProduce_FiltersMatchToCandidateEndpoints(t *testing.T) {
 		RequestID:   "req-filter",
 		TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{
-			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize)}}},
+			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize+1)}}},
 		},
 	}
 
@@ -533,7 +687,7 @@ func TestProduce_MatchErrorPublishesNothing(t *testing.T) {
 		RequestID:   "req-match-error",
 		TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{
-			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize)}}},
+			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize+1)}}},
 		},
 	}
 
@@ -643,7 +797,7 @@ func TestProduce_MultiPromptSkipsEmptyPromptKeys(t *testing.T) {
 	endpoints := freshEndpoints()
 
 	shortPrompt := []uint32{1, 2, 3, 4, 5, 6, 7, 8}
-	fullPrompt := []uint32{20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}
+	fullPrompt := []uint32{20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}
 	wantKey := kvblock.BlockHash(0xCAFE)
 
 	var computeCalls [][]uint32
@@ -707,7 +861,7 @@ func TestProduce_WritesCachedBlocksByTier(t *testing.T) {
 	endpoints := freshEndpoints()
 
 	promptA := []uint32{1, 2, 3, 4, 5, 6, 7, 8}
-	promptB := []uint32{20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}
+	promptB := []uint32{20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}
 	keysA := []kvblock.BlockHash{0xA1, 0xA2}
 	keysB := []kvblock.BlockHash{0xB1}
 
@@ -1619,36 +1773,30 @@ func (f *fakeSubscriberManager) GetActiveSubscribers() ([]string, []string) {
 func (f *fakeSubscriberManager) Shutdown(_ context.Context) {}
 
 func TestDumpState(t *testing.T) {
-	// Start() is intentionally not called: NoTTL entries never expire, and the
-	// enumeration helpers work on an unstarted cache.
-	specCache := ttlcache.New[string, *speculativeEntries]()
-	specCache.Set("req-2", &speculativeEntries{}, ttlcache.NoTTL)
-	specCache.Set("req-1", &speculativeEntries{}, ttlcache.NoTTL)
+	speculative := kvcache.NewSpeculativeIndex(time.Minute)
+	speculative.Add([]kvblock.BlockHash{1, 2}, "10.0.0.1:8080")
 
 	p := &Producer{
 		typedName:          plugin.TypedName{Type: PluginType, Name: "x"},
 		subscribersManager: &fakeSubscriberManager{ids: []string{"ns/pod-b", "ns/pod-a"}},
-		speculativeCache:   specCache,
-		speculativeEnabled: true,
+		speculative:        speculative,
 		blockSizeTokens:    64,
 	}
 
 	payload, err := p.DumpState()
 	require.NoError(t, err)
-	// Subscriber pod identities and live request ids are enumerated for debugging.
+	// Subscriber pod identities are enumerated for debugging.
 	assert.Contains(t, string(payload), "ns/pod-a")
 
 	var state precisePrefixState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	assert.Equal(t, precisePrefixState{
-		Subscribers:             []string{"ns/pod-a", "ns/pod-b"},
-		TotalSubscribers:        2,
-		MaxSubscribers:          maxDumpSubscribers,
-		SpeculativeIndexing:     true,
-		SpeculativeEntries:      []string{"req-1", "req-2"},
-		TotalSpeculativeEntries: 2,
-		MaxSpeculativeEntries:   maxDumpSpeculativeEntries,
-		BlockSizeTokens:         64,
+		Subscribers:         []string{"ns/pod-a", "ns/pod-b"},
+		TotalSubscribers:    2,
+		MaxSubscribers:      maxDumpSubscribers,
+		SpeculativeIndexing: true,
+		SpeculativeBlocks:   2,
+		BlockSizeTokens:     64,
 	}, state)
 }
 
@@ -1658,33 +1806,25 @@ func TestDumpStateEmpty(t *testing.T) {
 	payload, err := p.DumpState()
 	require.NoError(t, err)
 	assert.True(t, json.Valid(payload))
-	// Empty lists serialize as [] not null, matching the documented response shape.
+	// The empty list serializes as [] not null, matching the documented response shape.
 	assert.Contains(t, string(payload), `"subscribers":[]`)
-	assert.Contains(t, string(payload), `"speculativeEntries":[]`)
 
 	var state precisePrefixState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	assert.Equal(t, precisePrefixState{
-		Subscribers:           []string{},
-		SpeculativeEntries:    []string{},
-		MaxSubscribers:        maxDumpSubscribers,
-		MaxSpeculativeEntries: maxDumpSpeculativeEntries,
+		Subscribers:    []string{},
+		MaxSubscribers: maxDumpSubscribers,
 	}, state)
 }
 
 func TestDumpStateCaps(t *testing.T) {
-	specCache := ttlcache.New[string, *speculativeEntries]()
 	ids := make([]string, 0, maxDumpSubscribers+5)
 	for i := 0; i < maxDumpSubscribers+5; i++ {
 		ids = append(ids, fmt.Sprintf("ns/pod-%03d", i))
 	}
-	for i := 0; i < maxDumpSpeculativeEntries+7; i++ {
-		specCache.Set(fmt.Sprintf("req-%04d", i), &speculativeEntries{}, ttlcache.NoTTL)
-	}
 
 	p := &Producer{
 		subscribersManager: &fakeSubscriberManager{ids: ids},
-		speculativeCache:   specCache,
 	}
 
 	payload, err := p.DumpState()
@@ -1692,12 +1832,10 @@ func TestDumpStateCaps(t *testing.T) {
 
 	var state precisePrefixState
 	require.NoError(t, json.Unmarshal(payload, &state))
-	// Lists are capped, but the totals report the full counts so a consumer can
-	// tell the dump is partial from totalX > maxX.
+	// The list is capped, but the total reports the full count so a consumer can
+	// tell the dump is partial from totalSubscribers > maxSubscribers.
 	assert.Len(t, state.Subscribers, maxDumpSubscribers)
 	assert.Equal(t, maxDumpSubscribers+5, state.TotalSubscribers)
-	assert.Len(t, state.SpeculativeEntries, maxDumpSpeculativeEntries)
-	assert.Equal(t, maxDumpSpeculativeEntries+7, state.TotalSpeculativeEntries)
 }
 
 func rankEndpoints() []scheduling.Endpoint {
@@ -1738,7 +1876,7 @@ func TestProduce_RankEndpointsMatchTheirOwnRank(t *testing.T) {
 		RequestID:   "req-rank",
 		TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{
-			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize)}}},
+			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize+1)}}},
 		},
 	}
 
@@ -1775,7 +1913,7 @@ func TestProduce_RankEndpointsWithoutPodDiscoveryUseAddressAndPort(t *testing.T)
 		RequestID:   "req-rank-no-discovery",
 		TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{
-			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize)}}},
+			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, testBlockSize+1)}}},
 		},
 	}
 
@@ -1794,4 +1932,51 @@ func TestProduce_RankEndpointsWithoutPodDiscoveryUseAddressAndPort(t *testing.T)
 	p.sharedEvents = &kvevents.Pool{}
 	require.NoError(t, p.Produce(ctx, req, rankEndpoints()))
 	assert.Equal(t, sets.New("10.0.0.1:8000/rank-0", "10.0.0.1:8000/rank-1"), gotFilter)
+}
+
+func TestPluginFactory_SpeculativeLifecycleReleaseResponseBodyProcessor(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		raw                       string
+		wantResponseBodyProcessor bool
+	}{
+		{name: "default_disabled", raw: `{}`, wantResponseBodyProcessor: false},
+		{name: "speculative_only", raw: `{"speculativeIndexing":true}`, wantResponseBodyProcessor: false},
+		{name: "lifecycle_without_speculative", raw: `{"speculativeLifecycleRelease":true}`, wantResponseBodyProcessor: false},
+		{name: "both_enabled", raw: `{"speculativeIndexing":true,"speculativeLifecycleRelease":true}`, wantResponseBodyProcessor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+			t.Cleanup(cancel)
+			handle := plugin.NewEppHandle(ctx, nil)
+
+			result, err := PluginFactory("test", plugin.StrictDecoder(json.RawMessage(tc.raw)), handle)
+			require.NoError(t, err)
+			switch v := result.(type) {
+			case *Producer:
+				t.Cleanup(func() { v.subscribersManager.Shutdown(context.WithoutCancel(ctx)) })
+			case *speculativeLifecycleReleaser:
+				t.Cleanup(func() { v.subscribersManager.Shutdown(context.WithoutCancel(ctx)) })
+			}
+
+			_, isRespBody := result.(fwkrh.ResponseBodyProcessor)
+			assert.Equal(t, tc.wantResponseBodyProcessor, isRespBody)
+			_, isDataProducer := result.(fwkrh.DataProducer)
+			assert.True(t, isDataProducer)
+			_, isPreRequest := result.(fwkrh.PreRequest)
+			assert.True(t, isPreRequest)
+			_, isAbandoned := result.(fwkrh.RequestAbandoned)
+			assert.True(t, isAbandoned)
+			_, isDumper := result.(plugin.StateDumper)
+			assert.True(t, isDumper)
+			_, isExtractor := result.(fwkdl.EndpointExtractor)
+			assert.True(t, isExtractor)
+			_, isRegistrant := result.(fwkdl.Registrant)
+			assert.True(t, isRegistrant)
+			_, isProducerPlugin := result.(plugin.ProducerPlugin)
+			assert.True(t, isProducerPlugin)
+			_, isConsumerPlugin := result.(plugin.ConsumerPlugin)
+			assert.True(t, isConsumerPlugin)
+		})
+	}
 }

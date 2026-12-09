@@ -52,7 +52,7 @@ func scanVLLMGenerate(r *http.Request, payload []byte) (grpcScanResult, error) {
 	return grpcScanResult{
 		req:                   &pipeline.VLLMGRPCRequest{Req: genReq},
 		stream:                stream,
-		logStream:             stream,
+		clientStream:          stream,
 		model:                 genReq.Model(),
 		hasModel:              true,
 		droppedTransferParams: genReq.HadClientTransferParams(),
@@ -465,13 +465,13 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 		if pp, ok, err := decodeOptionalFloat32Field(sp, "presence_penalty"); err != nil {
 			return false, err
 		} else if ok {
-			decoding.PresencePenalty = pp
+			decoding.PresencePenalty = &pp
 			hasDecoding = true
 		}
 		if fp, ok, err := decodeOptionalFloat32Field(sp, "frequency_penalty"); err != nil {
 			return false, err
 		} else if ok {
-			decoding.FrequencyPenalty = fp
+			decoding.FrequencyPenalty = &fp
 			hasDecoding = true
 		}
 		if rp, ok, err := decodeOptionalFloat32Field(sp, "repetition_penalty"); err != nil {

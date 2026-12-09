@@ -18,6 +18,7 @@ package pipeline
 
 import (
 	"net/http"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -31,10 +32,23 @@ var hopByHopHeaders = map[string]bool{
 	"keep-alive":          true,
 	"proxy-authenticate":  true,
 	"proxy-authorization": true,
+	"proxy-connection":    true,
 	"te":                  true,
 	"trailer":             true,
 	"transfer-encoding":   true,
 	"upgrade":             true,
+}
+
+var canonicalHopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
 }
 
 // internalForwardingHeaders are set by the coordinator on outbound phase calls
@@ -49,11 +63,14 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.EPPProfileHeaderKey:         true,
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
+	reqcommon.UnsanitizedBodyHeaderKey:    true,
+	reqcommon.TrustedCallerAuthHeaderKey:  true,
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
+	routing.PrefillDataParallelRankHeader: true,
 }
 
 func isForwardableHeader(name string) bool {
@@ -75,8 +92,16 @@ func StripInternalHeaders(headers http.Header) {
 // StripHopByHopHeaders removes the hop-by-hop headers, which describe one
 // connection and must not be relayed to the next.
 func StripHopByHopHeaders(headers http.Header) {
-	for key := range hopByHopHeaders {
-		headers.Del(key)
+	for _, val := range headers["Connection"] {
+		for token := range strings.SplitSeq(val, ",") {
+			if token = textproto.TrimString(token); token != "" {
+				headers.Del(token)
+			}
+		}
+	}
+
+	for _, key := range canonicalHopByHopHeaders {
+		delete(headers, key)
 	}
 }
 
@@ -87,9 +112,11 @@ func StripHopByHopHeaders(headers http.Header) {
 // stamped explicitly by forwarding steps (e.g. x-request-id).
 func (rc *RequestContext) ForwardedHeaders() map[string]string {
 	out := make(map[string]string)
+	nominated := ConnectionTokens(rc.OriginalHeaders)
+
 	for key, vals := range rc.OriginalHeaders {
 		lower := strings.ToLower(key)
-		if !isForwardableHeader(lower) {
+		if !isForwardableHeader(lower) || nominated[lower] {
 			continue
 		}
 		if _, reserved := rc.forwardResponseHeaders[lower]; reserved {
@@ -227,6 +254,16 @@ type RequestContext struct {
 	// nothing inflates the count it reports. A consumer that treats nil as zero
 	// reports no cache hits for a request that had them.
 	PrefillCachedTokens *int
+	// PrefillCreatedCacheTokens is the KV/prefix-cache write count the prefill
+	// worker reported: at prompt_tokens_details.created_cache_tokens on the
+	// chat, completions, and generate routes, at
+	// input_tokens_details.cache_write_tokens on the Responses routes. The
+	// decode step substitutes it into the usage block it streams to the
+	// client, because a decode worker never runs the prefill, so the count it
+	// reports describes nothing rather than the cache writes. It follows the
+	// nil semantics of PrefillCachedTokens and is left nil under the same
+	// conditions, including a prefiller that measured no write count.
+	PrefillCreatedCacheTokens *int
 	// PeerTopology carries the prefill endpoint's encoded topology from the
 	// prefill response to the decode request, for topology-affinity-filter
 	// and topology-affinity-scorer running in the decode EPP's profile.
@@ -387,4 +424,25 @@ type MultimodalEntry struct {
 type PlaceholderRange struct {
 	Offset int `json:"offset"`
 	Length int `json:"length"`
+}
+
+// ConnectionTokens returns the lowercase header names nominated by Connection.
+func ConnectionTokens(headers http.Header) map[string]bool {
+	vals := headers["Connection"]
+	if len(vals) == 0 {
+		return nil
+	}
+
+	var tokens map[string]bool
+	for _, val := range vals {
+		for token := range strings.SplitSeq(val, ",") {
+			if token = strings.ToLower(textproto.TrimString(token)); token != "" {
+				if tokens == nil {
+					tokens = make(map[string]bool)
+				}
+				tokens[token] = true
+			}
+		}
+	}
+	return tokens
 }

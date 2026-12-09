@@ -177,6 +177,8 @@ func (b *InferenceRequestBody) WirePayload() RequestPayload {
 // MutatePayloadMap edits Payload in place via fn when Payload is a PayloadMap, and marks the
 // body Mutated in the same call so the two can't be separated by an omitted follow-up write.
 // No-op (Mutated left untouched) when Payload is not a PayloadMap.
+// Call only when the caller exclusively owns the body (for example in PreRequest), never
+// from DataProducer.Produce, where timeout detachment may range over Payload concurrently.
 func (b *InferenceRequestBody) MutatePayloadMap(fn func(PayloadMap)) {
 	m, ok := b.Payload.(PayloadMap)
 	if !ok {
@@ -352,8 +354,8 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 }
 
 func (p *Prompt) UnmarshalJSON(data []byte) error {
+	*p = Prompt{}
 	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
-		p.Strings = nil
 		p.TokenIDs = tokenIDs
 		return nil
 	}
@@ -594,8 +596,8 @@ type EmbeddingsInput struct {
 }
 
 func (e *EmbeddingsInput) UnmarshalJSON(data []byte) error {
+	*e = EmbeddingsInput{}
 	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
-		e.Strings = nil
 		e.TokenIDs = tokenIDs
 		return nil
 	}
@@ -809,12 +811,15 @@ func (v *VideoGenerationRequest) String() string {
 // TranscriptionRequest represents the routing-relevant fields of an
 // OpenAI-compatible /v1/audio/transcriptions or /v1/audio/translations
 // request. Both endpoints are served by the same handler and accept
-// multipart/form-data, so they share this shape. The uploaded audio drives
-// the engine's cost, so it is carried as UploadedMedia; the scalar fields
-// the engine validates are not modeled here.
+// multipart/form-data, so they share this shape. The uploaded audio and
+// conditioning text drive the engine's cost; only routing-relevant fields are
+// modeled here.
 type TranscriptionRequest struct {
 	// Prompt is the optional conditioning text.
 	Prompt string `json:"prompt,omitempty"`
+	// Hotwords is the optional list of important words or phrases passed to
+	// the engine's ASR prompt.
+	Hotwords string `json:"hotwords,omitempty"`
 	// Audio carries the uploaded file part. Its zero value means the request
 	// carried no file part.
 	Audio UploadedMedia `json:"-"`

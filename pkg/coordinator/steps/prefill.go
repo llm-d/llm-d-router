@@ -30,6 +30,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -44,7 +45,7 @@ func init() {
 }
 
 type PrefillStep struct {
-	useOpenAIFormat bool
+	workerFormat    string
 	forwardTokenIDs bool
 	gwClient        *gateway.Client
 	kv              kv.Connector
@@ -55,7 +56,7 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if gwClient == nil {
 		return nil, errors.New("prefill: gateway client is required")
 	}
-	useOpenAI, err := parseUseOpenAIFormat(params)
+	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
 	}
@@ -71,11 +72,12 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
 	}
-	if forwardTokenIDs && !useOpenAI {
-		return nil, fmt.Errorf("prefill: %s requires use_openai_format=true (the tokens-in format sends the token IDs as token_ids)", ParamForwardPromptTokenIDs)
+	if forwardTokenIDs && workerFormat == config.WorkerFormatTokens {
+		return nil, fmt.Errorf("prefill: %s requires %s=%s (the tokens-in format sends the token IDs as token_ids)",
+			ParamForwardPromptTokenIDs, config.ParamWorkerFormat, config.WorkerFormatPassthrough)
 	}
 	return &PrefillStep{
-		useOpenAIFormat: useOpenAI,
+		workerFormat:    workerFormat,
 		forwardTokenIDs: forwardTokenIDs,
 		gwClient:        gwClient,
 		kv:              kvConn,
@@ -94,13 +96,13 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 	logger := log.FromContext(ctx).WithName(PrefillStepName)
 
-	format := resolveFormat(s.useOpenAIFormat, reqCtx.OriginalPath)
+	format := resolveFormat(s.workerFormat, reqCtx.OriginalPath)
 	body, err := s.buildPrefillBody(ctx, reqCtx, format)
 	if err != nil {
 		return fmt.Errorf("prefill: %w", err)
 	}
 
-	bodyBytes, err := json.Marshal(body)
+	bodyBytes, err := reqcommon.MarshalRequestBody(body)
 	if err != nil {
 		return fmt.Errorf("prefill: marshal: %w", err)
 	}
@@ -134,11 +136,8 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, "kv_transfer_params")
-	var cachedTokens *int
-	if n, ok := usage.CachedTokens(prefillResp.Usage); ok {
-		cachedTokens = &n
-	}
-	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens)
+	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
+	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
@@ -147,8 +146,8 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 }
 
 // recordPrefillOutcome logs a missing kv-nixl handoff and stores prefill's
-// prompt-cache hit count on reqCtx when decode will reuse prefill's KV blocks.
-func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens *int) {
+// prompt-cache counts on reqCtx when decode will reuse prefill's KV blocks.
+func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens, createdCacheTokens *int) {
 	// kv-nixl always requests a remote-decode handoff, so missing
 	// kv_transfer_params means decode will recompute the whole prompt. Older
 	// engines (< v0.29.0) silently drop top-level transfer params on this route,
@@ -160,10 +159,13 @@ func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, k
 			"kvConnector", kvName, "path", path)
 	}
 	// Only a prefill response that measured the prompt cache, for a request
-	// whose blocks decode will reuse, can correct the count decode reports; see
-	// RequestContext.PrefillCachedTokens for what the two states mean.
+	// whose blocks decode will reuse, can correct the counts decode reports;
+	// see RequestContext.PrefillCachedTokens for what the two states mean.
 	if cachedTokens != nil && !decodeRecomputesPrompt {
 		reqCtx.PrefillCachedTokens = cachedTokens
+	}
+	if createdCacheTokens != nil && !decodeRecomputesPrompt {
+		reqCtx.PrefillCreatedCacheTokens = createdCacheTokens
 	}
 }
 

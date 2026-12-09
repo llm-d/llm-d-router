@@ -32,6 +32,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -135,10 +136,18 @@ func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, err
 			mmPayloadTensors, mmPayloadNone, mmPayload)
 	}
 
+	// Shorter than the client timeout so a dial that never completes fails
+	// as a dial error, which sendRender maps to 503. A timeout <= 0 means
+	// no client cap, so the dial keeps its own 30s bound.
+	dialTimeout := 30 * time.Second
+	if timeout > 0 {
+		dialTimeout = min(timeout/2, dialTimeout)
+	}
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
+			Timeout:   dialTimeout,
 			KeepAlive: 30 * time.Second,
+			Control:   sockopt.Control,
 		}).DialContext,
 		MaxIdleConnsPerHost: maxIdleConnsPerHost,
 		IdleConnTimeout:     idleConnTimeout,
@@ -518,7 +527,7 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 			askedToOmit = true
 		}
 	}
-	body, err := json.Marshal(renderBody)
+	body, err := reqcommon.MarshalRequestBody(renderBody)
 	if err != nil {
 		return false, fmt.Errorf("marshaling request for render: %w", err)
 	}
@@ -526,21 +535,9 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 	url := s.serviceAddress + basePath + "/render"
 	logger.V(logutil.DEFAULT).Info("sending request", "url", url)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	resp, err := s.sendRender(ctx, reqCtx, url, body)
 	if err != nil {
-		return false, fmt.Errorf("creating render request: %w", err)
-	}
-	req.ContentLength = int64(len(body))
-	req.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
-	for k, v := range reqCtx.ForwardedHeaders() {
-		req.Header.Set(k, v)
-	}
-
-	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamRender)
-	resp, err := s.client.Do(req)
-	call.Done()
-	if err != nil {
-		return false, fmt.Errorf("render request failed: %w", err)
+		return false, err
 	}
 	defer resp.Body.Close()
 
@@ -552,6 +549,50 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 		return false, fmt.Errorf("decoding render response: %w", err)
 	}
 	return askedToOmit, nil
+}
+
+// sendRender POSTs body to url. It sends the request a second time after a
+// transport error, including the client timeout, or a 5xx, since the render
+// Service can route the second attempt to another pod. A failure to connect
+// on the last attempt wraps pipeline.ErrServiceUnavailable.
+func (s *RenderStep) sendRender(ctx context.Context, reqCtx *pipeline.RequestContext, url string, body []byte) (*http.Response, error) {
+	const attempts = 2
+	for attempt := 1; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, fmt.Errorf("creating render request: %w", err)
+		}
+		req.ContentLength = int64(len(body))
+		req.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
+		for k, v := range reqCtx.ForwardedHeaders() {
+			req.Header.Set(k, v)
+		}
+
+		call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamRender)
+		resp, err := s.client.Do(req)
+		call.Done()
+		if err == nil && resp.StatusCode < http.StatusInternalServerError {
+			return resp, nil
+		}
+		if attempt == attempts || ctx.Err() != nil {
+			if err == nil {
+				return resp, nil
+			}
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Op == "dial" {
+				return nil, fmt.Errorf("render request failed: %w: %w: %w",
+					pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: RenderStepName}, err)
+			}
+			return nil, fmt.Errorf("render request failed: %w", err)
+		}
+		logger := log.FromContext(ctx).WithName(RenderStepName).V(logutil.DEFAULT)
+		if err != nil {
+			logger.Info("retrying render request", "attempt", attempt, "error", err)
+			continue
+		}
+		_ = resp.Body.Close()
+		logger.Info("retrying render request", "attempt", attempt, "status", resp.StatusCode)
+	}
 }
 
 type renderResponse struct {

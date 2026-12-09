@@ -30,7 +30,7 @@ import (
 )
 
 // createInMemoryIndexForTesting creates a new InMemoryIndex for testing.
-func createInMemoryIndexForTesting(t *testing.T) Index {
+func createInMemoryIndexForTesting(t testing.TB) Index {
 	t.Helper()
 	cfg := DefaultInMemoryIndexConfig()
 	// Set PodCacheSize to 500 to accommodate testConcurrentOperations

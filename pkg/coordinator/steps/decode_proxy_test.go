@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -105,6 +106,42 @@ func TestNewDecodeProxyRequest_PreferComesFromTheStepOnly(t *testing.T) {
 	if got := probe.Header.Get("Prefer"); got != "if-available" {
 		t.Fatalf("conditional probe Prefer = %q, want if-available", got)
 	}
+}
+
+func TestNewDecodeProxyRequest_SignsWhenTrustedCallerAuthConfigured(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:       "req-decode-sign",
+		OriginalPath:    reqcommon.PathChatCompletions,
+		OriginalHeaders: http.Header{http.CanonicalHeaderKey(reqcommon.TrustedCallerAuthHeaderKey): {"v1=0.spoofed"}},
+	}
+	body := map[string]any{
+		"model":              "llama-3-8b",
+		"kv_transfer_params": map[string]any{"do_remote_prefill": true},
+	}
+
+	t.Run("signed_when_configured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"}, gateway.WithTrustedCallerAuth(auth))
+		req, err := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+		require.NoError(t, err)
+
+		wireBody, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.NoError(t, auth.Verify(
+			req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			req.Header.Get(reqcommon.EPPProfileHeaderKey),
+			wireBody,
+		))
+	})
+
+	t.Run("omitted_when_unconfigured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"})
+		req, err := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+		require.NoError(t, err)
+		require.Empty(t, req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey))
+	})
 }
 
 // TestNewDecodeProxy_StripsPeerTopologyFromClientResponse verifies that
@@ -315,16 +352,48 @@ func TestNewDecodeProxy_GenerateTransportErrorsKeepEmptyBody(t *testing.T) {
 	}
 }
 
+// The vLLM generate route has no error envelope, so an empty 5xx gets a bare
+// 502, as a transport failure does, without being recorded as one.
+func TestNewDecodeProxy_VLLMGenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          http.NoBody,
+			ContentLength: 0,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
+
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, nil))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Empty(t, rec.Body.String())
+	require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+	require.Equal(t, http.StatusInternalServerError, outcome.Status)
+	require.NoError(t, outcome.TransportErr)
+}
+
 func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusBadGateway} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			const body = `{"upstream_error":"preserve this response"}`
+	const upstreamBody = `{"upstream_error":"preserve this response"}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "too_many_requests", status: http.StatusTooManyRequests, body: upstreamBody},
+		{name: "internal_server_error", status: http.StatusInternalServerError, body: upstreamBody},
+		{name: "bad_gateway", status: http.StatusBadGateway, body: upstreamBody},
+		{name: "empty_too_many_requests", status: http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 				return &http.Response{
-					StatusCode:    status,
+					StatusCode:    tc.status,
 					Header:        http.Header{reqcommon.HeaderContentType: {reqcommon.ContentTypeJSON}},
-					Body:          io.NopCloser(strings.NewReader(body)),
-					ContentLength: int64(len(body)),
+					Body:          io.NopCloser(strings.NewReader(tc.body)),
+					ContentLength: int64(len(tc.body)),
 				}, nil
 			})
 			proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
@@ -333,12 +402,55 @@ func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {
 
 			proxy.ServeHTTP(rec, req)
 
-			require.Equal(t, status, rec.Code)
-			require.Equal(t, body, rec.Body.String())
-			require.Equal(t, status, outcome.Status)
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, tc.body, rec.Body.String())
+			require.Equal(t, tc.status, outcome.Status)
 			require.NoError(t, outcome.TransportErr)
 		})
 	}
+}
+
+// A 5xx body is probed for emptiness; the probed byte must still reach the
+// client.
+func TestNewDecodeProxy_Probed5xxBodyIsForwarded(t *testing.T) {
+	const body = `{"upstream_error":"preserve this response"}`
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: -1,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
+
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil))
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Equal(t, body, rec.Body.String())
+	require.Equal(t, http.StatusInternalServerError, outcome.Status)
+}
+
+// A 5xx whose body read fails before any byte is a transport failure, not an
+// empty reply.
+func TestNewDecodeProxy_5xxBodyReadErrorIsTransportError(t *testing.T) {
+	readErr := errors.New("connection reset")
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          io.NopCloser(iotest.ErrReader(readErr)),
+			ContentLength: -1,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
+
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.ErrorIs(t, outcome.TransportErr, readErr)
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

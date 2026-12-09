@@ -36,6 +36,7 @@ import (
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	usagecommon "github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -197,13 +198,22 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	if err != nil {
 		return nil, fmt.Errorf("error unmarshaling request bodyMap: %w", err)
 	}
+	if apiType == completionsAPI {
+		if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+			return nil, fmt.Errorf("error extracting request body: %w", err)
+		}
+	}
 
 	extractedBody.Payload = bodyMap
 	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		extractedBody.Model = model
 	}
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
-	extractedBody.Stream = isStreamingRequest(apiType, bodyMap)
+	stream, err := isStreamingRequest(apiType, bodyMap)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
+	}
+	extractedBody.Stream = stream
 	return &fwkrh.ParseResult{Body: extractedBody, JSONValidated: true, SkipResponseProcessing: false}, nil
 }
 
@@ -220,15 +230,18 @@ var envelopeRawFields = map[string][]string{
 	audioSpeechAPI: {reqcommon.FieldInput, reqcommon.FieldInstructions, "ref_audio", "ref_audio_2"},
 }
 
-func isStreamingRequest(apiType string, bodyMap map[string]any) bool {
-	if stream, ok := bodyMap["stream"].(bool); ok && stream {
-		return true
+// isStreamingRequest also reports streaming for a speech request whose
+// stream_format names a streaming format.
+func isStreamingRequest(apiType string, bodyMap map[string]any) (bool, error) {
+	stream, err := reqcommon.StreamRequested(bodyMap)
+	if err != nil {
+		return false, err
 	}
-	if apiType != audioSpeechAPI {
-		return false
+	if stream || apiType != audioSpeechAPI {
+		return stream, nil
 	}
 	streamFormat, _ := bodyMap["stream_format"].(string)
-	return streamFormat == "sse" || streamFormat == "audio"
+	return streamFormat == "sse" || streamFormat == "audio", nil
 }
 
 func tokenInputField(body *request.InferenceRequestBody) string {
@@ -269,7 +282,13 @@ func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.Ma
 	default:
 		return payload, false
 	}
-	injected, _ := reqcommon.InjectIncludeUsage(m, isStreamingRequest(api, m), apiType)
+	// A payload whose stream field cannot be read is not streamed, so there is
+	// no usage frame to ask for; the parse rejects the request itself.
+	stream, err := isStreamingRequest(api, m)
+	if err != nil {
+		return payload, false
+	}
+	injected, _ := reqcommon.InjectIncludeUsage(m, stream, apiType)
 	return m, injected
 }
 
@@ -596,19 +615,22 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		return &request.InferenceRequestBody{ChatCompletions: &chatCompletions}, nil
 
 	case completionsAPI:
-		validationErr := errors.New("invalid completions request: must have prompt field")
+		// Prompt is decoded after UnmarshalEnvelope from exact-case bodyMap["prompt"]
+		// so encoding/json case-insensitive matching cannot let a case-variant key
+		// populate Prompt.TokenIDs when the engine reads exact-case "prompt".
 		var completions struct {
-			request.CompletionsRequest
-			// vLLM accepts prompt_embeds in place of prompt.
-			PromptEmbeds jsonPresent `json:"prompt_embeds"`
+			CacheSalt string          `json:"cache_salt,omitempty"`
+			Echo      json.RawMessage `json:"echo,omitempty"`
 		}
 		if err := json.Unmarshal(rawBody, &completions); err != nil {
-			return nil, requestBodyDecodeError(err, "completions", validationErr)
+			return nil, requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
-		if completions.Prompt.IsEmpty() && !bool(completions.PromptEmbeds) {
-			return nil, validationErr
-		}
-		return &request.InferenceRequestBody{Completions: &completions.CompletionsRequest}, nil
+		return &request.InferenceRequestBody{
+			Completions: &request.CompletionsRequest{
+				CacheSalt: completions.CacheSalt,
+				Echo:      completions.Echo,
+			},
+		}, nil
 
 	case embeddingsAPI:
 		validationErr := errors.New("invalid embeddings request: must have input field")
@@ -867,11 +889,20 @@ func parseVideosRequest(body []byte, headers map[string]string) (*fwkrh.ParseRes
 	return &fwkrh.ParseResult{Body: extractedBody, SkipResponseProcessing: false}, nil
 }
 
-// jsonPresent records whether a field holds a non-null value without copying it.
-type jsonPresent bool
+var errInvalidCompletionsPrompt = errors.New("invalid completions request: must have prompt field")
 
-func (p *jsonPresent) UnmarshalJSON(data []byte) error {
-	*p = jsonPresent(!bytes.Equal(data, []byte("null")))
+// decodeCompletionsPrompt populates req.Prompt from the exact-case "prompt"
+// entry of bodyMap (kept raw by UnmarshalEnvelope) and verifies that either
+// prompt or vLLM's prompt_embeds is non-empty.
+func decodeCompletionsPrompt(req *request.CompletionsRequest, bodyMap request.PayloadMap) error {
+	if rawPrompt, ok := bodyMap[reqcommon.FieldPrompt].(json.RawMessage); ok {
+		if err := req.Prompt.UnmarshalJSON(rawPrompt); err != nil {
+			return requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
+		}
+	}
+	if req.Prompt.IsEmpty() && bodyMap["prompt_embeds"] == nil {
+		return errInvalidCompletionsPrompt
+	}
 	return nil
 }
 
@@ -892,6 +923,14 @@ func parseTranscriptionsRequest(apiType string, body []byte, headers map[string]
 			extractedBody.Model = string(value)
 		case "prompt":
 			transcriptions.Prompt = string(value)
+		case "hotwords":
+			transcriptions.Hotwords = string(value)
+		case "max_completion_tokens":
+			maxTokens, err := strconv.ParseInt(string(value), 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid %s max_completion_tokens field: %w", apiType, err)
+			}
+			extractedBody.MaxOutputTokens = &maxTokens
 		case "stream":
 			stream, err := parseFormBool(value)
 			if err != nil {
@@ -992,25 +1031,6 @@ func voiceField(raw json.RawMessage) (string, error) {
 	return s, nil
 }
 
-// toInt coerces a JSON-decoded number-ish value into an int. JSON numbers
-// land as float64 after json.Unmarshal into map[string]any; some
-// non-conforming providers emit strings. Anything else is ignored so that
-// usage extraction stays best-effort rather than panicking.
-func toInt(v any) int {
-	switch n := v.(type) {
-	case float64:
-		return int(n)
-	case json.Number:
-		i, _ := n.Int64()
-		return int(i)
-	case string:
-		if f, err := strconv.ParseFloat(n, 64); err == nil {
-			return int(f)
-		}
-	}
-	return 0
-}
-
 // extractResponse reads usage and completion text in one decode. A type
 // mismatch outside "usage" leaves Completion nil and does not fail usage.
 func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
@@ -1030,17 +1050,6 @@ func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	return &fwkrh.ParsedResponse{Usage: usageFromFields(responseBody.Usage), Completion: completion}, nil
 }
 
-func extractUsage(responseBytes []byte) (*request.Usage, error) {
-	var responseBody struct {
-		Usage map[string]any `json:"usage"`
-	}
-	err := json.Unmarshal(responseBytes, &responseBody)
-	if err != nil {
-		return nil, err
-	}
-	return usageFromFields(responseBody.Usage), nil
-}
-
 // usageFromFields converts a decoded "usage" object, or returns nil when absent.
 func usageFromFields(fields map[string]any) *request.Usage {
 	if fields == nil {
@@ -1052,7 +1061,7 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	// Chat/Completions APIs use prompt_tokens. Responses/Conversations APIs use input_tokens.
 	for _, inputTokens := range []string{reqcommon.FieldPromptTokens, reqcommon.FieldInputTokens} {
 		if v, ok := fields[inputTokens]; ok && v != nil {
-			usage.PromptTokens = toInt(v)
+			usage.PromptTokens, _ = usagecommon.Count(v)
 			break
 		}
 	}
@@ -1060,7 +1069,7 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	// Chat/Completions APIs use completion_tokens. Responses/Conversations APIs use output_tokens.
 	for _, outputTokens := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
 		if v, ok := fields[outputTokens]; ok && v != nil {
-			usage.CompletionTokens = toInt(v)
+			usage.CompletionTokens, _ = usagecommon.Count(v)
 			break
 		}
 	}
@@ -1069,8 +1078,9 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	for _, details := range []string{reqcommon.FieldPromptTokensDetails, reqcommon.FieldInputTokensDetails} {
 		if detailsMap, ok := fields[details].(map[string]any); ok {
 			if cachedTokens, ok := detailsMap[reqcommon.FieldCachedTokens]; ok {
+				cached, _ := usagecommon.Count(cachedTokens)
 				usage.PromptTokenDetails = &request.PromptTokenDetails{
-					CachedTokens: toInt(cachedTokens),
+					CachedTokens: cached,
 				}
 			}
 		}
@@ -1078,10 +1088,49 @@ func usageFromFields(fields map[string]any) *request.Usage {
 
 	// total_tokens field name is consistent across all API types.
 	if v, ok := fields[reqcommon.FieldTotalTokens]; ok && v != nil {
-		usage.TotalTokens = toInt(v)
+		usage.TotalTokens, _ = usagecommon.Count(v)
 	}
 
 	return &usage
+}
+
+var (
+	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
+	jsonNull = []byte("null")
+)
+
+// hasUsageObject reports whether payload contains a JSON "usage" property whose
+// value starts with '{'. Scanning for the quoted key checks every occurrence so
+// an earlier "usage":null cannot hide a usage object later on the same line.
+func hasUsageObject(payload []byte) bool {
+	rest := payload
+	for {
+		idx := bytes.Index(rest, usageKey)
+		if idx < 0 {
+			return false
+		}
+		rest = trimLeadingJSONSpace(rest[idx+len(usageKey):])
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = trimLeadingJSONSpace(rest[1:])
+		if len(rest) > 0 && rest[0] == '{' {
+			return true
+		}
+	}
+}
+
+func trimLeadingJSONSpace(b []byte) []byte {
+	i := 0
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return b[i:]
+		}
+	}
+	return nil
 }
 
 // Example message if "stream_options": {"include_usage": "true"} is included in the request:
@@ -1114,8 +1163,8 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 		if !ok {
 			continue
 		}
-		// When the stream is terminated with [DONE] or there's not any usage data, skip the line
-		if reqcommon.SSEIsDone(payload) || !bytes.Contains(payload, []byte("usage")) {
+		// Skip [DONE] and chunks that carry no usage object (such as "usage":null).
+		if reqcommon.SSEIsDone(payload) || !hasUsageObject(payload) {
 			continue
 		}
 		var streamResponse struct {
@@ -1132,17 +1181,21 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 		if len(streamResponse.Usage) > 0 {
 			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
 				if streamResponse.Type == "speech.audio.done" {
+					if bytes.Equal(streamResponse.Usage, jsonNull) {
+						return nil
+					}
 					return extractRawUsage(streamResponse.Usage)
 				}
 				continue
 			}
-			var usage *request.Usage
-			if err := json.Unmarshal(streamResponse.Usage, &usage); err == nil && usage != nil {
-				result = usage
+			if !bytes.Equal(streamResponse.Usage, jsonNull) {
+				if usage := extractRawUsage(streamResponse.Usage); usage != nil {
+					result = usage
+				}
 			}
 		}
 		// Responses API streaming format
-		if len(streamResponse.Response.Usage) > 0 && isResponsesTerminalEvent(streamResponse.Type) {
+		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && isResponsesTerminalEvent(streamResponse.Type) {
 			if usage := extractRawUsage(streamResponse.Response.Usage); usage != nil {
 				result = usage
 			}
@@ -1164,12 +1217,11 @@ func isResponsesTerminalEvent(eventType string) bool {
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {
-	jsonBytes, _ := json.Marshal(map[string]any{"usage": raw})
-	usage, err := extractUsage(jsonBytes)
-	if err != nil {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil
 	}
-	return usage
+	return usageFromFields(fields)
 }
 
 // parseFormBool parses a boolean form field with the values the model servers'

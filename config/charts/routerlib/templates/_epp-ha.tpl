@@ -1,8 +1,15 @@
-{{/* Resolve HA settings once for the EPP arguments and lease RBAC. */}}
+{{/* Resolve the EPP arguments shared by the workload and lease RBAC. */}}
 {{- define "llm-d-router.epp.flags" -}}
 {{- $epp := .Values.router.epp -}}
 {{- $flags := deepCopy ($epp.flags | default dict) -}}
-{{- range $key := list "ha-enable-leader-election" "allow-experimental-plugins" -}}
+{{- if and (hasKey $epp "watchConfigFile") (not (kindIs "bool" $epp.watchConfigFile)) -}}
+  {{- fail "router.epp.watchConfigFile must be a boolean" -}}
+{{- end -}}
+{{- $booleanFlags := list "ha-enable-leader-election" "allow-experimental-plugins" -}}
+{{- if $epp.watchConfigFile -}}
+  {{- $booleanFlags = append $booleanFlags "watch-config-file" -}}
+{{- end -}}
+{{- range $key := $booleanFlags -}}
   {{- if hasKey $flags $key -}}
     {{- $value := toString (index $flags $key) -}}
     {{- $trueValues := list "1" "t" "T" "true" "TRUE" "True" -}}
@@ -12,6 +19,15 @@
     {{- end -}}
     {{- $_ := set $flags $key (has $value $trueValues) -}}
   {{- end -}}
+{{- end -}}
+{{- if $epp.watchConfigFile -}}
+  {{- if or (hasKey $flags "config-file") (hasKey $flags "config-text") -}}
+    {{- fail "router.epp.watchConfigFile requires the chart-mounted config; remove the config-file and config-text flag overrides" -}}
+  {{- end -}}
+  {{- if and (hasKey $flags "watch-config-file") (not (index $flags "watch-config-file")) -}}
+    {{- fail "router.epp.flags.watch-config-file conflicts with router.epp.watchConfigFile" -}}
+  {{- end -}}
+  {{- $_ := set $flags "watch-config-file" true -}}
 {{- end -}}
 {{- $mode := $epp.haMode | default "" -}}
 {{- $crossReplica := $epp.crossReplica | default dict -}}

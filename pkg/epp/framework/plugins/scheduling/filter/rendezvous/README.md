@@ -20,19 +20,26 @@ hub replica.
 
 ## Room
 
-A cluster has room when it has ready pods, its metrics are at most `maxMetricsAgeSeconds` (default 30 s) old, and:
+A cluster has room when it has ready pods, its metrics are at most `maxMetricsAgeSeconds` (default 30 s) old, and
+the room check does not mark it full. The default room check (replaced by `guardPluginName`):
 
-- **With flow control** (`llm_d_epp_flow_control_*`): no band of the request's
-  priority or higher has a mean wait (dispatched, last 30 s) above
-  `maxWaitSeconds`, or held requests with no dispatch for that long.
-- **Without flow control**: the average vLLM queue per pod is below `maxQueue`.
+- **With flow control** (`llm_d_epp_flow_control_*`): a cluster is full when a band of the
+  request's priority or higher has a mean wait (last 30 s) above `maxWaitSeconds`, held requests
+  with no dispatch for that long, or a predicted wait for a new request (requests held divided by
+  requests dispatched per second) above `maxWaitSeconds`.
+- **Without flow control**: full when the average vLLM queue per pod reaches `maxQueue`.
 
 Also:
 
 - Ready-pod changes are held before they apply, per hub replica; see the
   [extractor README](../../../datalayer/extractor/metrics/README.md#multi-cluster-support).
 - The scrape interval (default 50 ms) must stay well below `maxWaitSeconds`.
+- A cluster EPP with several replicas behind one Service is read one replica at a time. When the scrape
+  connection moves to another replica, the predicted wait can read low for up to 30 s.
 - `multicluster-metrics-extractor` is required, or the config fails at startup.
+- Room comes from metrics only. To also move conversations off a cluster whose requests fail (for example its
+  coordinator is down or its cert is bad), put [`endpoint-health-filter`](../endpointhealth/README.md) first in the
+  profile, with `pollSource: metrics-source`. It drops a cluster after 5 consecutive 502/503 responses, and readmits it after 30 s.
 - Give the hub the clusters' objectives with `--objectives-file`; otherwise every request is priority 0.
 - The moved table is per hub replica (not shared through a `CrossReplicaSyncer`), so with active-active replicas a spilled conversation can return home on
   another replica (measured: 30-60% of spilled sessions). Run one replica, or active-passive (chart
@@ -72,6 +79,9 @@ plugins:
   parameters: {scheme: http}   # the cluster routers' metrics port
 - type: multicluster-metrics-extractor
   name: metrics-extractor
+- type: endpoint-health-filter       # drops a cluster whose requests fail (502, 503)
+  name: health
+  parameters: {pollSource: metrics-source}
 - type: agent-identity               # keys agent sessions by their session header
 - type: multicluster-rendezvous-filter
   name: rendezvous
@@ -88,6 +98,7 @@ plugins:
 schedulingProfiles:
 - name: default
   plugins:
+  - pluginRef: health
   - pluginRef: rendezvous
   - {pluginRef: ttft, weight: 1}
   - {pluginRef: kv-cache, weight: 1}

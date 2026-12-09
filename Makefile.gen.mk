@@ -4,9 +4,9 @@
 GIE_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api-inference-extension)
 GATEWAY_API_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api)
 # Pinned vllm-project/vllm ref (tag or commit SHA) for upstream vLLM .proto schemas (rust/proto).
-VLLM_REF ?= 2e119a3e847cc88463aa600974832af1b2b85565
+VLLM_REF ?= 9ee2a58385840d2860afd6d3875aec51f306cd8d
 # Pinned sgl-project/sglang ref (tag or commit SHA) for SGLang .proto schemas.
-SGLANG_REF ?= b5554189a8b110a548930f675878b26410f859f6
+SGLANG_REF ?= 77ea01507438ee57194148696ca9c4e72b2f349e
 
 ## Location to install dependencies to
 LOCALBIN ?= $(shell pwd)/bin
@@ -57,7 +57,7 @@ generate: controller-gen code-generator yq tidy sync-upstream-versions ## Genera
 		{ echo "ERROR: v1-storage CRD must have exactly one storage version"; exit 1; }
 
 # Use same code-generator version as k8s.io/api
-CODEGEN_VERSION := $(shell go list -m -f '{{.Version}}' k8s.io/api)
+CODEGEN_VERSION ?= $(shell go list -m -f '{{.Version}}' k8s.io/api)
 CODEGEN = $(LOCALBIN)/code-generator
 CODEGEN_ROOT = $(shell go env GOMODCACHE)/k8s.io/code-generator@$(CODEGEN_VERSION)
 .PHONY: code-generator
