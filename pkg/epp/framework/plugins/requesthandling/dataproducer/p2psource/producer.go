@@ -44,6 +44,7 @@ import (
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	p2psourceconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 )
 
 const (
@@ -710,10 +711,6 @@ func (p *Producer) p2pPort(md *fwkdl.EndpointMetadata) (int, bool) {
 	return routing.RankPort(p.p2pConnectorPort, md.GetRankIndex())
 }
 
-// cpuDeviceTier is the CachedBlocksByTier key for the CPU tier (device tiers
-// are lowercased by the KV-event pipeline).
-const cpuDeviceTier = "cpu"
-
 // sourceCachedTokens returns the prompt tokens the endpoint can serve a P2P
 // pull from, and its block size. Pulls are served from the source's CPU tier,
 // so with per-tier data only the contiguous CPU-tier prefix counts; producers
@@ -725,7 +722,7 @@ func (p *Producer) sourceCachedTokens(ep scheduling.Endpoint) (tokens, blockSize
 		return 0, 0, false
 	}
 	if info.HasTierData() {
-		blocks, _ := info.CachedBlocksForTier(cpuDeviceTier)
+		blocks, _ := info.CachedBlocksForTier(kvcache.CPUTier)
 		return blocks * info.BlockSizeTokens(), info.BlockSizeTokens(), true
 	}
 	return info.CachedBlockCount() * info.BlockSizeTokens(), info.BlockSizeTokens(), false
@@ -745,19 +742,7 @@ func (p *Producer) cachedTokenCount(ep scheduling.Endpoint) int {
 // the endpoint supports Peek, or nil when absent. Callers must not mutate the
 // returned value.
 func (p *Producer) matchInfo(ep scheduling.Endpoint) *attrprefix.PrefixCacheMatchInfo {
-	if se, ok := ep.(*scheduling.ScoredEndpoint); ok && se != nil && se.Endpoint != nil {
-		ep = se.Endpoint
-	}
-	type peeker interface {
-		Peek(plugin.DataKey) (fwkdl.Cloneable, bool)
-	}
-	var raw fwkdl.Cloneable
-	var ok bool
-	if pk, hasPeek := ep.(peeker); hasPeek {
-		raw, ok = pk.Peek(p.prefixMatchDataKey)
-	} else {
-		raw, ok = ep.Get(p.prefixMatchDataKey)
-	}
+	raw, ok := attrprefix.PeekAttribute(ep, p.prefixMatchDataKey)
 	if !ok {
 		return nil
 	}

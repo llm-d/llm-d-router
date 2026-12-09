@@ -409,19 +409,7 @@ func selectedEndpoint(result *scheduling.SchedulingResult) scheduling.Endpoint {
 }
 
 func (p *Plugin) externalReusableTokens(endpoint scheduling.Endpoint) (int, bool) {
-	if se, ok := endpoint.(*scheduling.ScoredEndpoint); ok && se != nil && se.Endpoint != nil {
-		endpoint = se.Endpoint
-	}
-	type peeker interface {
-		Peek(plugin.DataKey) (fwkdl.Cloneable, bool)
-	}
-	var raw fwkdl.Cloneable
-	var ok bool
-	if pk, hasPeek := endpoint.(peeker); hasPeek {
-		raw, ok = pk.Peek(p.prefixMatchInfoDataKey)
-	} else {
-		raw, ok = endpoint.Get(p.prefixMatchInfoDataKey)
-	}
+	raw, ok := attrprefix.PeekAttribute(endpoint, p.prefixMatchInfoDataKey)
 	if !ok {
 		return 0, false
 	}

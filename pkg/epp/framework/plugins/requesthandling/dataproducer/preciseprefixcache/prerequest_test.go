@@ -1680,3 +1680,25 @@ func TestSpeculativeLifecycleRelease_RequestAbandonedAndDisabledMode(t *testing.
 		assert.Zero(t, pDisabled.speculative.Match(keys, nil)[podID])
 	})
 }
+
+func TestProduceThenPreRequest_AllocationCeiling(t *testing.T) {
+	prefixmetrics.Register()
+	const candidates = 100
+	p, req, endpoints, result := newPredictionBenchmark(t, candidates)
+	require.NoError(t, p.PreRequest(t.Context(), req, result))
+
+	// Steady-state single-format Produce + PreRequest is ~447 allocs for 100
+	// candidates (down from ~986). Any per-candidate regression adds >=100
+	// allocations and trips this ceiling.
+	const maxAllocs = 500
+	allocs := testing.AllocsPerRun(20, func() {
+		if err := p.Produce(t.Context(), req, endpoints); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.PreRequest(t.Context(), req, result); err != nil {
+			t.Fatal(err)
+		}
+	})
+	assert.LessOrEqual(t, allocs, float64(maxAllocs),
+		"Produce+PreRequest for %d candidates allocated %.0f times, ceiling is %d", candidates, allocs, maxAllocs)
+}

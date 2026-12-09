@@ -225,7 +225,7 @@ func (e *countingPeekEndpoint) Get(key plugin.DataKey) (fwkdl.Cloneable, bool) {
 
 func (e *countingPeekEndpoint) Peek(key plugin.DataKey) (fwkdl.Cloneable, bool) {
 	e.peeks++
-	return peekAttribute(e.Endpoint, key)
+	return attrprefix.PeekAttribute(e.Endpoint, key)
 }
 
 func TestPrefixPluginScoreReadsEachEndpointOnceWithTracing(t *testing.T) {

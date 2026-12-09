@@ -204,7 +204,7 @@ func (i *indexer) matchLongestPrefixInto(hashes []blockHash, candidates []Server
 	}
 	// Release i.mu before waiting on pod locks, so a pending RemovePod or new
 	// pod does not stall other queries behind an in-progress Add.
-	var stackCaches [128]*podCache
+	var stackCaches [stackCandidateLimit]*podCache
 	var caches []*podCache
 	if len(candidates) <= len(stackCaches) {
 		caches = stackCaches[:len(candidates)]

@@ -137,19 +137,7 @@ func confirmedCachedTokens(info *attrprefix.PrefixCacheMatchInfo) int {
 // matchInfo reads the match the producer attached to an endpoint without
 // cloning when the endpoint supports Peek. Callers must not mutate the result.
 func (p *Producer) matchInfo(endpoint scheduling.Endpoint) (*attrprefix.PrefixCacheMatchInfo, bool) {
-	if se, ok := endpoint.(*scheduling.ScoredEndpoint); ok && se != nil && se.Endpoint != nil {
-		endpoint = se.Endpoint
-	}
-	type peeker interface {
-		Peek(plugin.DataKey) (datalayer.Cloneable, bool)
-	}
-	var raw datalayer.Cloneable
-	var ok bool
-	if pk, hasPeek := endpoint.(peeker); hasPeek {
-		raw, ok = pk.Peek(p.dk)
-	} else {
-		raw, ok = endpoint.Get(p.dk)
-	}
+	raw, ok := attrprefix.PeekAttribute(endpoint, p.dk)
 	if !ok {
 		return nil, false
 	}

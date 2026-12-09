@@ -26,8 +26,10 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	approxprefixconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/constants"
 	p2psourceconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/constants"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 )
 
 var PrefixCacheMatchInfoDataKey = plugin.NewDataKey("PrefixCacheMatchInfoDataKey", approxprefixconstants.ApproxPrefixCachePluginType)
@@ -132,11 +134,6 @@ type P2PSourceDecision struct {
 // SpeculativeTierKey is the CachedBlocksByTier key for speculative index
 // entries, which carry no engine-reported device tier.
 const SpeculativeTierKey = "speculative"
-
-const (
-	gpuTierKey = "gpu"
-	cpuTierKey = "cpu"
-)
 
 const (
 	tierDataPresent uint8 = 1 << iota
@@ -281,10 +278,10 @@ func (p *PrefixCacheMatchInfo) WithCachedBlocksByTier(cachedBlocksByTier map[str
 			return p
 		}
 		switch tier {
-		case gpuTierKey:
+		case kvcache.GPUTier:
 			mask |= tierHasGPU
 			gpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
-		case cpuTierKey:
+		case kvcache.CPUTier:
 			mask |= tierHasCPU
 			cpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
 		case SpeculativeTierKey:
@@ -323,10 +320,10 @@ func (p *PrefixCacheMatchInfo) RangeCachedBlocksByTier(fn func(tier string, bloc
 		return
 	}
 	if p.tierMask&tierHasGPU != 0 {
-		fn(gpuTierKey, int(p.gpuBlocks))
+		fn(kvcache.GPUTier, int(p.gpuBlocks))
 	}
 	if p.tierMask&tierHasCPU != 0 {
-		fn(cpuTierKey, int(p.cpuBlocks))
+		fn(kvcache.CPUTier, int(p.cpuBlocks))
 	}
 	if p.tierMask&tierHasSpec != 0 {
 		fn(SpeculativeTierKey, int(p.specBlocks))
@@ -345,11 +342,11 @@ func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
 		return v, ok
 	}
 	switch tier {
-	case gpuTierKey:
+	case kvcache.GPUTier:
 		if p.tierMask&tierHasGPU != 0 {
 			return int(p.gpuBlocks), true
 		}
-	case cpuTierKey:
+	case kvcache.CPUTier:
 		if p.tierMask&tierHasCPU != 0 {
 			return int(p.cpuBlocks), true
 		}
@@ -364,6 +361,8 @@ func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
 // CachedBlocksByTier returns, per device tier, the unweighted count of
 // contiguous cached prefix blocks the endpoint holds in that tier. Nil means
 // the producer supplies no tier data. Callers must not mutate the map.
+// This method allocates a map when tier counts are stored inline. Hot-path
+// callers should use CachedBlocksForTier or RangeCachedBlocksByTier.
 func (p *PrefixCacheMatchInfo) CachedBlocksByTier() map[string]int {
 	if p.tierMask&tierDataPresent == 0 {
 		return nil
@@ -383,15 +382,34 @@ func (p *PrefixCacheMatchInfo) CachedBlocksByTier() map[string]int {
 	}
 	out := make(map[string]int, n)
 	if p.tierMask&tierHasGPU != 0 {
-		out[gpuTierKey] = int(p.gpuBlocks)
+		out[kvcache.GPUTier] = int(p.gpuBlocks)
 	}
 	if p.tierMask&tierHasCPU != 0 {
-		out[cpuTierKey] = int(p.cpuBlocks)
+		out[kvcache.CPUTier] = int(p.cpuBlocks)
 	}
 	if p.tierMask&tierHasSpec != 0 {
 		out[SpeculativeTierKey] = int(p.specBlocks)
 	}
 	return out
+}
+
+// PeekAttribute reads key from endpoint without cloning when endpoint (or the
+// endpoint wrapped inside a ScoredEndpoint) supports Peek, falling back to Get
+// otherwise. Callers must not mutate the returned value.
+func PeekAttribute(endpoint fwksched.Endpoint, key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	if endpoint == nil {
+		return nil, false
+	}
+	if se, ok := endpoint.(*fwksched.ScoredEndpoint); ok && se != nil && se.Endpoint != nil {
+		endpoint = se.Endpoint
+	}
+	type peeker interface {
+		Peek(plugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	if pk, ok := endpoint.(peeker); ok {
+		return pk.Peek(key)
+	}
+	return endpoint.Get(key)
 }
 
 func (p *PrefixCacheMatchInfo) Clone() fwkdl.Cloneable {

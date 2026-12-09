@@ -29,7 +29,6 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
-	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
@@ -143,7 +142,7 @@ func (p *Plugin) Score(ctx context.Context, request *fwksched.InferenceRequest, 
 	for _, endpoint := range endpoints {
 		// Default to score 0 if PrefixCacheMatchInfo is missing or invalid.
 		scores[endpoint] = 0.0
-		info, ok := peekAttribute(endpoint, p.prefixMatchDataKey)
+		info, ok := attrprefix.PeekAttribute(endpoint, p.prefixMatchDataKey)
 		if !ok {
 			missingMatchInfo++
 			continue
@@ -198,16 +197,4 @@ func (p *Plugin) Score(ctx context.Context, request *fwksched.InferenceRequest, 
 	}
 
 	return scores
-}
-
-// peekAttribute reads key without cloning when endpoint supports Peek.
-// Callers must not mutate the returned value.
-func peekAttribute(endpoint fwksched.Endpoint, key plugin.DataKey) (fwkdl.Cloneable, bool) {
-	type peeker interface {
-		Peek(plugin.DataKey) (fwkdl.Cloneable, bool)
-	}
-	if p, ok := endpoint.(peeker); ok {
-		return p.Peek(key)
-	}
-	return endpoint.Get(key)
 }

@@ -23,7 +23,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 func TestReusablePrefixTokensDataKeyUsesProducerName(t *testing.T) {
@@ -262,4 +264,48 @@ func TestPrefixCacheMatchInfo_CloneInlineSingleAlloc(t *testing.T) {
 		_ = info.Clone()
 	})
 	assert.Equal(t, float64(1), allocs, "Clone with standard tiers and MM must allocate only the struct")
+}
+
+type nonPeekingEndpoint struct {
+	fwksched.Endpoint
+	gets int
+}
+
+func (e *nonPeekingEndpoint) Get(key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	e.gets++
+	return e.Endpoint.Get(key)
+}
+
+func TestPeekAttribute(t *testing.T) {
+	key := PrefixCacheMatchInfoDataKey
+	ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: fwkdl.ID{Namespace: "default", Name: "pod-0"},
+	}, nil, nil)
+	ep.Put(key, NewPrefixCacheMatchInfo(4, 8, 16))
+
+	// Direct endpoint supports Peek and returns the same stored pointer.
+	first, ok := PeekAttribute(ep, key)
+	require.True(t, ok)
+	second, ok := PeekAttribute(ep, key)
+	require.True(t, ok)
+	assert.Same(t, first, second)
+
+	// ScoredEndpoint is unwrapped so Peek still avoids cloning.
+	scored := &fwksched.ScoredEndpoint{Endpoint: ep, Score: 1.0}
+	fromScored, ok := PeekAttribute(scored, key)
+	require.True(t, ok)
+	assert.Same(t, first, fromScored)
+
+	// Non-peeking wrapper falls back to Get.
+	fallback := &nonPeekingEndpoint{Endpoint: ep}
+	got, ok := PeekAttribute(fallback, key)
+	require.True(t, ok)
+	assert.NotSame(t, first, got)
+	assert.Equal(t, 1, fallback.gets)
+
+	// Nil endpoint and missing key return false.
+	_, ok = PeekAttribute(nil, key)
+	assert.False(t, ok)
+	_, ok = PeekAttribute(ep, ReusablePrefixTokensDataKey)
+	assert.False(t, ok)
 }

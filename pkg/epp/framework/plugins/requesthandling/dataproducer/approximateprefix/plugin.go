@@ -626,16 +626,7 @@ func (s *mergedKeySet) record(ctx context.Context, key string) bool {
 // peekPrefixHashSet returns the sync attribute without cloning when the
 // endpoint supports Peek. The result must not be mutated.
 func peekPrefixHashSet(pod fwksched.Endpoint, key plugin.DataKey) (*attrprefix.PrefixHashSet, bool) {
-	type peeker interface {
-		Peek(plugin.DataKey) (datalayer.Cloneable, bool)
-	}
-	var val datalayer.Cloneable
-	var ok bool
-	if p, okp := pod.(peeker); okp {
-		val, ok = p.Peek(key)
-	} else {
-		val, ok = pod.Get(key)
-	}
+	val, ok := attrprefix.PeekAttribute(pod, key)
 	if !ok {
 		return nil, false
 	}
