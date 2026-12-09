@@ -100,6 +100,50 @@ func BenchmarkMatchBlockKeys(b *testing.B) {
 	}
 }
 
+// BenchmarkMatchBlockKeysTierChurn matches a prefix whose device tier changes
+// at every key, so each key folds its entries instead of extending a run over
+// identical ones.
+func BenchmarkMatchBlockKeysTierChurn(b *testing.B) {
+	for _, numPods := range []int{8, 96} {
+		b.Run(fmt.Sprintf("keys=3750/pods=%d", numPods), func(b *testing.B) {
+			inner, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 20, PodCacheSize: 128})
+			if err != nil {
+				b.Fatal(err)
+			}
+			keys := make([]kvblock.BlockHash, benchKeys)
+			for i := range keys {
+				keys[i] = kvblock.BlockHash(uint64(i) + 1)
+			}
+			entries := make([]kvblock.PodEntry, numPods)
+			for p := range entries {
+				entries[p] = kvblock.PodEntry{PodIdentifier: fmt.Sprintf("10.0.%d.%d:8000", p/256, p%256)}
+			}
+			ctx := benchContext()
+			for i, key := range keys {
+				tier := "gpu"
+				if i%2 == 1 {
+					tier = "cpu"
+				}
+				for p := range entries {
+					entries[p].DeviceTier = tier
+				}
+				if err := inner.Add(ctx, nil, []kvblock.BlockHash{key}, entries); err != nil {
+					b.Fatal(err)
+				}
+			}
+			indexer := benchMatcher(b, kvblock.NewTracedIndex(kvblock.NewInstrumentedIndex(inner)))
+			b.ReportAllocs()
+			for b.Loop() {
+				matches, err := indexer.MatchBlockKeys(ctx, keys, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				requireMatches(b, matches, numPods)
+			}
+		})
+	}
+}
+
 // BenchmarkMatchBlockKeysSpeculativeHint measures the matcher over a prefix
 // one pod is hinted for: with nothing in the index, and next to eight pods
 // holding the prefix on gpu.
