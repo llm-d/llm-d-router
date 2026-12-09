@@ -206,9 +206,13 @@ func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger,
 	}
 
 	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamPrefill)
+	//nolint:bodyclose // the drain goroutine below owns the response body
 	resp, err := s.gwClient.PostStreaming(ctx, reqcommon.PathSGLangGenerate, wire, gatewayHeaders(reqCtx, gateway.PhasePrefill))
 	call.Done(ctx)
 	if err != nil {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		return fmt.Errorf("prefill: request: %w", err)
 	}
 	if err := checkStatus(PrefillStepName, resp); err != nil {
