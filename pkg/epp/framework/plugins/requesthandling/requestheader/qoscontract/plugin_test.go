@@ -610,6 +610,7 @@ func TestSettlementByTerminationCause(t *testing.T) {
 		{name: "error before output", cause: fwkrh.TerminationCauseError, want: 0, wantNote: "nothing when nothing was streamed"},
 		{name: "error mid-stream", status: "200", cause: fwkrh.TerminationCauseError, events: 5, want: 110, wantNote: "the prompt plus the streamed events"},
 		{name: "response not observed", cause: fwkrh.TerminationCauseNotObserved, want: 300, wantNote: "the reservation"},
+		{name: "answered_without_dispatch", cause: fwkrh.TerminationCauseAnswered, want: 0, wantNote: "nothing for a request no model server received"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
