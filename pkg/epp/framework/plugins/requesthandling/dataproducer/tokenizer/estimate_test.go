@@ -152,6 +152,199 @@ func TestTokenPacker_AlignPadsTail(t *testing.T) {
 	assert.Equal(t, []uint32{0x7f, 0x7f, 0x64636261}, p.Finish())
 }
 
+// packedSink keeps the packer results alive so the compiler cannot elide the
+// allocation an allocation test counts.
+var packedSink []uint32
+
+// sizeBaseline counts what reserving bytes for a stream costs, which is the
+// floor a walk that writes them along it can pay. Tests compare against it
+// rather than against 1: under -race every allocation is counted twice, so a
+// fixed count would be wrong there while an extra grow is still an extra count.
+func sizeBaseline(bytes int) float64 {
+	return testing.AllocsPerRun(3, func() {
+		var p tokenPacker
+		p.Grow(bytes)
+		packedSink = p.Finish()
+	})
+}
+
+// TestTokenPacker_ReservesTail writes into a packer that was not sized first:
+// the token a partial tail needs is reserved by the write that creates the tail,
+// so Finish pads in place instead of copying the tokens already written. A grow
+// that reserves only the whole tokens is short by one for these lengths, which a
+// size class does not round up to a spare token.
+func TestTokenPacker_ReservesTail(t *testing.T) {
+	for _, n := range []int{1025, 1026, 1027, 1153, 1<<20 + 1, 1<<20 + 2, 1<<20 + 3} {
+		s := strings.Repeat("x", n)
+		raw := []byte(s)
+		want := (n + fwkrequest.BytesPerToken - 1) / fwkrequest.BytesPerToken
+		baseline := sizeBaseline(n)
+
+		allocs := testing.AllocsPerRun(3, func() {
+			var p tokenPacker
+			p.WriteString(s)
+			packedSink = p.Finish()
+		})
+		assert.Equal(t, baseline, allocs, "WriteString of %d bytes packs in one allocation", n)
+		require.Len(t, packedSink, want, "WriteString of %d bytes", n)
+
+		allocs = testing.AllocsPerRun(3, func() {
+			var p tokenPacker
+			p.WriteBytes(raw)
+			packedSink = p.Finish()
+		})
+		assert.Equal(t, baseline, allocs, "WriteBytes of %d bytes packs in one allocation", n)
+		require.Len(t, packedSink, want, "WriteBytes of %d bytes", n)
+
+		// A write that has to flush the tail of an earlier write reserves the
+		// token the flush lands on as well.
+		for _, head := range []int{1, 2, 3} {
+			allocs = testing.AllocsPerRun(3, func() {
+				var p tokenPacker
+				p.WriteString(s[:head])
+				p.WriteString(s[head:])
+				packedSink = p.Finish()
+			})
+			assert.Equal(t, baseline, allocs, "WriteString of %d bytes after %d", n, head)
+			require.Equal(t, referencePack(raw), packedSink, "split at %d of %d bytes", head, n)
+		}
+	}
+}
+
+// TestPackString_UnalignedTailIsOneAllocation covers the tail the whole-token
+// loop leaves behind: a prompt whose length is not a multiple of BytesPerToken
+// still needs its padded token, and a grow that reserves only the whole tokens
+// makes Finish copy the entire result. The prompt sizes are the ones a size
+// class does not round up to a spare token, so an undersized grow shows as a
+// second allocation rather than hiding in slack.
+func TestPackString_UnalignedTailIsOneAllocation(t *testing.T) {
+	for _, n := range []int{1025, 1026, 1027, 1153, 1<<20 + 1, 1<<20 + 2, 1<<20 + 3} {
+		s := strings.Repeat("x", n)
+		raw := []byte(s)
+		want := (n + fwkrequest.BytesPerToken - 1) / fwkrequest.BytesPerToken
+		baseline := sizeBaseline(n)
+
+		// The closure holds the packer alone: an assertion inside it would count
+		// the allocations the assertion makes.
+		allocs := testing.AllocsPerRun(3, func() { packedSink = PackString(s) })
+		assert.Equal(t, baseline, allocs, "PackString of %d bytes packs in one allocation", n)
+		require.Len(t, packedSink, want, "PackString of %d bytes", n)
+
+		allocs = testing.AllocsPerRun(3, func() { packedSink = PackBytes(raw) })
+		assert.Equal(t, baseline, allocs, "PackBytes of %d bytes packs in one allocation", n)
+		require.Len(t, packedSink, want, "PackBytes of %d bytes", n)
+	}
+}
+
+// TestChatCompletions_OneAllocation asserts a conversation's tokens are one
+// allocation, the property a length pre-pass buys: grown per write instead, the
+// slice reallocates and copies the tokens already written, so a text-only chat
+// allocates its tokens twice over.
+func TestChatCompletions_OneAllocation(t *testing.T) {
+	const messages = 40
+	b := estimateBackend{}
+	text := strings.Repeat("the quick brown fox ", 64<<10/20/messages)
+	chat := &fwkrequest.ChatCompletionsRequest{Messages: make([]fwkrequest.Message, messages)}
+	for i := range chat.Messages {
+		chat.Messages[i] = fwkrequest.Message{
+			Role:    "user",
+			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
+		}
+	}
+	allocs := testing.AllocsPerRun(3, func() {
+		var p tokenPacker
+		_ = b.chatCompletions(&p, chat, mmMetadata{})
+		packedSink = p.Finish()
+	})
+	packed := len(packedSink) // sizeBaseline runs the packer again below
+	assert.Equal(t, sizeBaseline(b.chatMessagesSize(chat.Messages, mmMetadata{})), allocs,
+		"a text-only chat packs in one allocation")
+	require.Positive(t, packed)
+
+	msgs := &fwkrequest.MessagesRequest{Messages: make([]fwkrequest.AnthropicMessage, messages)}
+	for i := range msgs.Messages {
+		msgs.Messages[i] = fwkrequest.AnthropicMessage{
+			Role:    "user",
+			Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
+		}
+	}
+	allocs = testing.AllocsPerRun(3, func() {
+		var p tokenPacker
+		_ = b.messages(&p, msgs)
+		packedSink = p.Finish()
+	})
+	packed = len(packedSink)
+	assert.Equal(t, sizeBaseline(b.messagesSize(msgs.Messages)), allocs,
+		"a text-only messages request packs in one allocation")
+	require.Positive(t, packed)
+}
+
+// TestChatCompletions_SizeCoversEveryWrite asserts the length pre-pass accounts
+// for everything the walk writes, on the shapes whose length is not a plain
+// string: marshaled tools, tool-call arguments, and multimodal placeholders,
+// whose token count is clamped against the stream offset. A short measurement
+// shows up here as a reallocation instead of a wrong token.
+func TestChatCompletions_SizeCoversEveryWrite(t *testing.T) {
+	const text = "the quick brown fox jumps over the lazy dog"
+	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{"type": "object"}}}}
+	chat := &fwkrequest.ChatCompletionsRequest{
+		Tools: tools,
+		Messages: []fwkrequest.Message{
+			{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+				{Type: reqcommon.PartTypeText, Text: text},
+				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+			}}},
+			{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: []any{
+				map[string]any{"function": map[string]any{"name": "get_weather", "arguments": `{"city":"Paris"}`}},
+				map[string]any{"function": map[string]any{"name": "get_time", "arguments": map[string]any{"zone": "UTC"}}},
+			}},
+		},
+	}
+	rawTools, err := json.Marshal(tools)
+	require.NoError(t, err)
+
+	b := estimateBackend{}
+	var p tokenPacker
+	p.Grow(len(rawTools) + b.chatMessagesSize(chat.Messages, mmMetadata{}) + len(text))
+	before := cap(p.out)
+	_ = b.chatCompletions(&p, chat, mmMetadata{}) // the walk grows for its own size
+	packedSink = p.Finish()
+	assert.Equal(t, before, cap(p.out), "chatCompletions reallocated on top of its own size pass")
+	require.NotEmpty(t, packedSink)
+
+	req := &fwkrequest.MessagesRequest{
+		Messages: []fwkrequest.AnthropicMessage{
+			{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: reqcommon.PartTypeText, Text: text},
+				{Type: blockTypeThinking, Thinking: text},
+				{Type: blockTypeToolUse, ID: "toolu_1", Name: "get_weather", Input: json.RawMessage(`{"city":"Paris"}`)},
+			}}},
+			{Role: "assistant", Content: fwkrequest.AnthropicContent{Raw: text}},
+		},
+	}
+	var p2 tokenPacker
+	p2.Grow(len(text)*3 + b.messagesSize(req.Messages))
+	before = cap(p2.out)
+	_ = b.messages(&p2, req)
+	packedSink = p2.Finish()
+	assert.Equal(t, before, cap(p2.out), "messages reallocated on top of its own size pass")
+	require.NotEmpty(t, packedSink)
+}
+
+// TestEstimateBackend_Conversations asserts a conversations request is packed
+// from the JSON encoding of its items, the one body whose prompt is a structure
+// rather than a string.
+func TestEstimateBackend_Conversations(t *testing.T) {
+	items := []fwkrequest.ConversationItem{{Type: "message"}}
+	body := &fwkrequest.InferenceRequestBody{Conversations: &fwkrequest.ConversationsRequest{Items: items}}
+	raw, err := json.Marshal(items)
+	require.NoError(t, err)
+	tp, err := estimateBackend{}.produce(context.Background(), body)
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 1)
+	assert.Equal(t, referencePack(raw), tp.Prompts[0].TokenIDs)
+}
+
 // FuzzTokenPacker asserts that any input, split at any point, packs to the
 // tokens the byte path produces for it whole.
 func FuzzTokenPacker(f *testing.F) {
