@@ -108,6 +108,23 @@ func FuzzJSONMapAcceptance(f *testing.F) {
 	})
 }
 
+// splitObject collects scanObject's top-level members into a raw map so fuzz
+// and boundary tests can compare the fast-path scanner directly against
+// encoding/json.
+func splitObject(data []byte) (map[string]json.RawMessage, bool) {
+	start := skipSpace(data, 0)
+	if start >= len(data) || data[start] != '{' {
+		return nil, false
+	}
+	fields := make(map[string]json.RawMessage)
+	if !scanObject(data, start, func(key string, raw []byte, _ bool) {
+		fields[key] = json.RawMessage(raw)
+	}) {
+		return nil, false
+	}
+	return fields, true
+}
+
 func FuzzSplitObjectMatchesUnmarshal(f *testing.F) {
 	for _, input := range []string{
 		`{}`, ` { } `, `null`, `[]`, `"text"`, `{`, `{} {}`,

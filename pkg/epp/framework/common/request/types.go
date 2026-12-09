@@ -58,6 +58,9 @@ type MarshalablePayload interface {
 }
 
 // PayloadMap represents a JSON request body unmarshaled into a map.
+// Marshal splices json.RawMessage and *json.RawMessage values verbatim without
+// re-validating their JSON syntax. Callers must store only valid JSON in raw
+// values, such as values from UnmarshalEnvelope or json.Marshal.
 type PayloadMap map[string]any
 
 func (p PayloadMap) isRequestPayload()         {}

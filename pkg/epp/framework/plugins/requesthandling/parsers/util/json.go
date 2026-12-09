@@ -125,24 +125,6 @@ func ObjectField(payload map[string]any, key string) (map[string]any, bool) {
 	return nil, false
 }
 
-// splitObject returns the members of a valid JSON object as slices of data, so the
-// envelope does not copy message content. Each slice has its capacity capped at its
-// length, so an append cannot write into data. It reports false for invalid JSON and
-// for any top-level value that is not an object; json.Unmarshal handles those.
-func splitObject(data []byte) (map[string]json.RawMessage, bool) {
-	start := skipSpace(data, 0)
-	if start >= len(data) || data[start] != '{' {
-		return nil, false
-	}
-	fields := make(map[string]json.RawMessage)
-	if !scanObject(data, start, func(key string, raw []byte, _ bool) {
-		fields[key] = json.RawMessage(raw)
-	}) {
-		return nil, false
-	}
-	return fields, true
-}
-
 // scanObject validates data as a single RFC 8259 JSON object starting at start
 // (which must point to '{') in one pass and calls visit for each top-level member
 // with a capacity-capped slice of data. When data is invalid, it returns false and
