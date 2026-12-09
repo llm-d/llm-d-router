@@ -348,10 +348,15 @@ func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.P
 	}
 }
 
-// ScopeBuffer reuses the ScopedEndpoint backing array and endpoint slices
-// across sequential plugin invocations within one request. Callers must not
-// use a buffer concurrently or retain returned scoped endpoints past the next
-// Scope or ScopeInvocation call on the same buffer.
+// ScopeBuffer reuses ScopedEndpoint wrappers and endpoint slices across
+// sequential plugin invocations within one request. Do not use a buffer
+// concurrently.
+//
+// The next Scope or ScopeInvocation call on the buffer overwrites the returned
+// slice and every ScopedEndpoint wrapper in place. Framework callers and
+// plugins must not retain a scoped endpoint or the returned slice past the
+// current invocation. The next Unscope call reuses the slice that Unscope
+// returns, so callers must not retain it past that call.
 type ScopeBuffer struct {
 	wrappers  []ScopedEndpoint
 	scoped    []fwksched.Endpoint
@@ -376,15 +381,15 @@ func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksche
 	return b.scoped
 }
 
-// Scope confines endpoints to what plugin declares, reusing the buffer's
-// backing slices.
+// Scope confines endpoints to the plugin's declarations and reuses the
+// buffer's backing slices.
 func (b *ScopeBuffer) Scope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
 	scope := newInvocationScope(logger, extensionPoint, p)
 	return b.scopeEndpoints(scope, endpoints), &scope.violations
 }
 
-// ScopeInvocation confines both request and endpoint attributes under one
-// Violations, reusing the buffer's backing slices.
+// ScopeInvocation confines request and endpoint attributes under one
+// Violations and reuses the buffer's backing slices.
 func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 ) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
@@ -397,8 +402,10 @@ func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string,
 }
 
 // Unscope restores the underlying endpoints into the buffer's reusable
-// unscoped slice. Because unscoped is backed separately from scoped, the input
-// slice may alias the buffer's last scoped slice.
+// unscoped slice. The next Unscope call on the buffer overwrites the returned
+// slice, so callers must not retain it past that call. The unscoped slice uses
+// a separate backing array from scoped, so the input slice may alias the last
+// scoped slice.
 func (b *ScopeBuffer) Unscope(endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	n := len(endpoints)
 	if cap(b.unscoped) < n {

@@ -109,7 +109,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 				loggerVerbose.Info("Running scheduler profile", "profile", name)
 			}
 			// run the selected profiles and collect results (current code runs all profiles)
-			profileRunResult, err := runSchedulerProfileWithLoggerAndTracer(ctx, logger, tracer, name, profile, request, candidateEndpoints)
+			profileRunResult, err := runSchedulerProfile(ctx, logger, tracer, name, profile, request, candidateEndpoints)
 			if err != nil {
 				if verboseEnabled {
 					loggerVerbose.Info("failed to run scheduler profile", "profile", name, "error", err.Error())
@@ -205,13 +205,7 @@ func isSaturatedError(err error) bool {
 		e.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonSaturated)
 }
 
-func runSchedulerProfile(ctx context.Context, name string, profile fwksched.SchedulerProfile,
-	request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint,
-) (*fwksched.ProfileRunResult, error) {
-	return runSchedulerProfileWithLoggerAndTracer(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), name, profile, request, candidateEndpoints)
-}
-
-func runSchedulerProfileWithLoggerAndTracer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, name string,
+func runSchedulerProfile(ctx context.Context, logger logr.Logger, tracer trace.Tracer, name string,
 	profile fwksched.SchedulerProfile, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint,
 ) (*fwksched.ProfileRunResult, error) {
 	profileCtx, span := tracer.Start(ctx, semconv.LLMDEPPSpanRunSchedulerProfile, internalSpanOpts...)

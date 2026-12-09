@@ -37,6 +37,7 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -980,7 +981,8 @@ func TestRunScorer_ScopesTheWrappedPluginDeclarations(t *testing.T) {
 
 	scorer := &declaringScorer{key: key, reads: map[string]bool{}}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
-	scores := runScorer(context.Background(), nil, false,
+	ctx := context.Background()
+	scores := runScorer(ctx, log.FromContext(ctx), nil, false, &datalayer.ScopeBuffer{},
 		NewWeightedScorer(scorer, 1), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint})
 
 	assert.True(t, scorer.reads["ep-1"], "a weighted scorer must still reach the key it declares")
@@ -1032,19 +1034,27 @@ func TestRunPickerPlugin_ScopesThePickerDeclarations(t *testing.T) {
 	declared := fwkplugin.NewDataKey("declared", "some-producer")
 	undeclared := fwkplugin.NewDataKey("undeclared", "other-producer")
 
-	scores := map[fwksched.Endpoint]float64{}
-	for i, name := range []string{"ep-1", "ep-2", "ep-3"} {
+	names := []string{"ep-1", "ep-2", "ep-3"}
+	endpoints := make([]fwksched.Endpoint, len(names))
+	storage := make([]fwksched.ScoredEndpoint, len(names))
+	scores := make(map[fwksched.Endpoint]float64, len(names))
+	for i, name := range names {
 		attrs := fwkdl.NewAttributes()
 		attrs.Put(declared, testScoreAttr("declared"))
 		attrs.Put(undeclared, testScoreAttr("secret"))
 		endpoint := fwksched.NewEndpoint(
 			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, &fwkdl.Metrics{}, attrs)
+		endpoints[i] = endpoint
+		storage[i].Score = float64(i)
 		scores[endpoint] = float64(i)
 	}
 
 	picker := &declaringPicker{declared: declared, undeclared: undeclared}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{picker})
-	result := NewSchedulerProfile().WithPicker(picker).runPickerPlugin(context.Background(), &fwksched.InferenceRequest{}, scores)
+	ctx := context.Background()
+	result := NewSchedulerProfile().WithPicker(picker).runPickerPlugin(
+		ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+		&fwksched.InferenceRequest{}, endpoints, storage)
 
 	assert.Equal(t, []bool{true, true, true}, picker.declaredReads, "a picker must reach the key it declares")
 	assert.Equal(t, []bool{false, false, false}, picker.undeclaredReads, "an undeclared key must read as absent")
@@ -1075,11 +1085,46 @@ func TestRunPickerPluginLogsCandidateNames(t *testing.T) {
 	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "log-candidates"}, selected: 1}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{picker})
 
-	NewSchedulerProfile().WithPicker(picker).runPickerPlugin(ctx, &fwksched.InferenceRequest{}, newWeightedScores("pod1", "pod2"))
+	endpoints, storage := newWeightedScores("pod1", "pod2")
+	NewSchedulerProfile().WithPicker(picker).runPickerPlugin(
+		ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+		&fwksched.InferenceRequest{}, endpoints, storage)
 
 	// Map keys are rendered sorted, so the whole map is deterministic.
 	assert.Contains(t, buf.String(), `{"/pod1":0,"/pod2":1}`,
 		"candidate log must name each endpoint with its weighted score")
+}
+
+func TestRunPickerPlugin_MismatchedLengthsDoesNotPanic(t *testing.T) {
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "mismatch"}, selected: 1}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{picker})
+	profile := NewSchedulerProfile().WithPicker(picker)
+
+	t.Run("storage_longer_than_endpoints", func(t *testing.T) {
+		endpoints, storage := newWeightedScores("pod1", "pod2")
+		ctx := t.Context()
+		result := profile.runPickerPlugin(
+			ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+			&fwksched.InferenceRequest{}, endpoints[:1], storage)
+		if !assert.NotNil(t, result) {
+			return
+		}
+		assert.Len(t, result.ScoredCandidates, 1)
+		assert.Same(t, endpoints[0], result.ScoredCandidates[0].Endpoint)
+	})
+
+	t.Run("endpoints_longer_than_storage", func(t *testing.T) {
+		endpoints, storage := newWeightedScores("pod1", "pod2")
+		ctx := t.Context()
+		result := profile.runPickerPlugin(
+			ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+			&fwksched.InferenceRequest{}, endpoints, storage[:1])
+		if !assert.NotNil(t, result) {
+			return
+		}
+		assert.Len(t, result.ScoredCandidates, 1)
+		assert.Same(t, endpoints[0], result.ScoredCandidates[0].Endpoint)
+	})
 }
 
 type unscopingScorer struct {
