@@ -88,6 +88,20 @@ func indexedPrefixBlocks(t *testing.T, idx kvblock.Index, tp kvblock.TokenProces
 	return indexed, len(keys)
 }
 
+// tierPrefixBlocks returns how many leading canonical blocks of tokens the
+// index holds on tier.
+func tierPrefixBlocks(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor, tokens []uint32, tier string) int {
+	t.Helper()
+	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+	require.NoError(t, err)
+	for i, key := range keys {
+		if !entryTiers(t, idx, key)[tier] {
+			return i
+		}
+	}
+	return len(keys)
+}
+
 func processStores(t *testing.T, pool *Pool, events ...GenericEvent) {
 	t.Helper()
 	ctx := logging.NewTestLoggerIntoContext(context.Background())
@@ -308,6 +322,51 @@ func TestSubCanonicalStores_BlockHeldOnAnotherTier(t *testing.T) {
 	)
 	indexed, total := indexedPrefixBlocks(t, idx, tp, conversation, nil)
 	assert.Equal(t, total, indexed)
+}
+
+// A CPU store of blocks the index already maps takes the mapped request keys.
+// A pod sends one without an anchor for those blocks when its GPU removal
+// arrives before the offload store and another pod still holds them. The store
+// anchors its blocks, so the pod's next store chains from the one that ends
+// mid canonical block.
+func TestSubCanonicalStores_MappedTierStoreAnchorsItsBlocks(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 16)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	conversation := makeTokens(40)
+	prefix := func() *BlockStoredEvent { return radixNodeStore(conversation, 0, 24, 4, trunkHashBase) }
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{prefix()}}, "pod-b", anchorTestModel)
+
+	offloaded := prefix()
+	offloaded.DeviceTier = "CPU"
+	child := radixNodeStore(conversation, 24, 40, 4, trunkHashBase)
+	child.DeviceTier = "CPU"
+	processStores(t, pool,
+		prefix(),
+		&BlockRemovedEvent{BlockHashes: prefix().BlockHashes},
+		offloaded,
+		child,
+	)
+	// The child completes the block holding tokens 16..31 over tokens 16..23.
+	assert.Equal(t, 2, tierPrefixBlocks(t, idx, tp, conversation, "cpu"))
+}
+
+// A mapped CPU store whose parent ends mid canonical block completes that
+// block, and the tier holds it as it does on the token path.
+func TestSubCanonicalStores_MappedTierStoreCompletesItsParentBlock(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 16)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	conversation := makeTokens(48)
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		radixNodeStore(conversation, 0, 48, 4, trunkHashBase),
+	}}, "pod-b", anchorTestModel)
+
+	first := radixNodeStore(conversation, 0, 24, 4, trunkHashBase)
+	first.DeviceTier = "CPU"
+	second := radixNodeStore(conversation, 24, 48, 4, trunkHashBase)
+	second.DeviceTier = "CPU"
+	processStores(t, pool, first, second)
+	// The second store completes the block holding tokens 16..31.
+	assert.Equal(t, 3, tierPrefixBlocks(t, idx, tp, conversation, "cpu"))
 }
 
 // A device-tier update announces blocks without tokens. It holds their anchors
