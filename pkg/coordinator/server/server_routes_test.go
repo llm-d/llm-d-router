@@ -517,6 +517,18 @@ func TestServerDrain_HTTP2InformationalResponse(t *testing.T) {
 	}
 }
 
+func TestServerRejectsLoopbackWithGRPCWorkers(t *testing.T) {
+	cfg := config.ServerConfig{Loopback: config.LoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: "127.0.0.1:30000",
+		CallbackAddr: "127.0.0.1:8081",
+	}}
+	_, err := New(cfg, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL), WithWorkerProtocol(config.WorkerProtocolGRPC))
+	if err == nil || !strings.Contains(err.Error(), "server.loopback requires worker protocol") {
+		t.Fatalf("New with Loopback and gRPC workers returned %v", err)
+	}
+}
+
 func TestServerLoopbackDispatch(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -539,8 +551,11 @@ func TestServerLoopbackDispatch(t *testing.T) {
 				return nil
 			}}
 			cfg := config.ServerConfig{
-				SGLRouterAddr:      upstream.Listener.Addr().String(),
-				CallbackListenAddr: "127.0.0.1:0",
+				Loopback: config.LoopbackConfig{
+					Engine:       config.LoopbackEngineSGLang,
+					FrontendAddr: upstream.Listener.Addr().String(),
+					CallbackAddr: "127.0.0.1:0",
+				},
 			}
 			srv, err := New(cfg, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
 			if err != nil {
@@ -591,8 +606,11 @@ func TestServerLoopbackDispatch(t *testing.T) {
 func TestServerLoopbackRejectsStatefulResponses(t *testing.T) {
 	upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
 	cfg := config.ServerConfig{
-		SGLRouterAddr:      upstream.Listener.Addr().String(),
-		CallbackListenAddr: "127.0.0.1:0",
+		Loopback: config.LoopbackConfig{
+			Engine:       config.LoopbackEngineSGLang,
+			FrontendAddr: upstream.Listener.Addr().String(),
+			CallbackAddr: "127.0.0.1:0",
+		},
 	}
 	srv, err := New(cfg, pipeline.New(nil), gateway.NewWithTransport(nil, stubGatewayURL))
 	if err != nil {

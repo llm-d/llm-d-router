@@ -51,8 +51,7 @@ func TestLoadDefaults(t *testing.T) {
 	}{
 		{"log_level", cfg.LogLevel, 2},
 		{"server.listen_addr", cfg.Server.ListenAddr, ":8080"},
-		{"server.sgl_router_addr", cfg.Server.SGLRouterAddr, "127.0.0.1:30000"},
-		{"server.callback_listen_addr", cfg.Server.CallbackListenAddr, "127.0.0.1:8081"},
+		{"server.loopback", cfg.Server.Loopback, LoopbackConfig{}},
 		{"server.metrics_port", cfg.Server.MetricsPort, 9090},
 		{"server.metrics_cert_dir", cfg.Server.MetricsCertDir, ""},
 		{"server.secure_serving", cfg.Server.SecureServing, true},
@@ -522,28 +521,74 @@ func TestLoadMissingFile(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsNonLoopbackCallback(t *testing.T) {
-	_, err := Load(writeConfig(t, "server:\n  callback_listen_addr: 0.0.0.0:8081\n"))
-	if err == nil {
-		t.Fatal("Load accepted a wildcard callback listener")
-	}
-}
-
-func TestLoadDisablesLoopbackWithEmptyRouterAddress(t *testing.T) {
-	for _, name := range []string{"yaml", "environment"} {
-		t.Run(name, func(t *testing.T) {
-			body := "server:\n  sgl_router_addr: \"\"\n"
-			if name == "environment" {
-				body = ""
-				t.Setenv("COORDINATOR_SERVER_SGL_ROUTER_ADDR", "")
-			}
-			cfg, err := Load(writeConfig(t, body))
+func TestLoadLoopback(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		body    string
+		want    LoopbackConfig
+		enabled bool
+	}{
+		{name: "disabled", body: "    engine: ''\n    frontend_addr: ''\n    callback_addr: ''\n"},
+		{name: "enabled", body: enabledLoopbackYAML, enabled: true, want: LoopbackConfig{Engine: "sglang", FrontendAddr: "127.0.0.1:30000", CallbackAddr: "127.0.0.1:8081"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, "server:\n  loopback:\n"+tt.body))
 			if err != nil {
 				t.Fatalf("Load() error = %v", err)
 			}
-			if cfg.Server.SGLRouterAddr != "" {
-				t.Errorf("router address = %q, want empty", cfg.Server.SGLRouterAddr)
+			if got := cfg.Server.Loopback; got != tt.want || got.Enabled() != tt.enabled {
+				t.Errorf("Loopback = %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+const enabledLoopbackYAML = "    engine: sglang\n    frontend_addr: 127.0.0.1:30000\n    callback_addr: 127.0.0.1:8081\n"
+
+func TestLoadRejectsInvalidLoopback(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		key  string
+	}{
+		{"partial", "    frontend_addr: 127.0.0.1:30000\n", "server.loopback"},
+		{"wrong_engine", strings.Replace(enabledLoopbackYAML, "sglang", "vllm", 1), "server.loopback.engine"},
+		{"wildcard_callback", strings.Replace(enabledLoopbackYAML, "127.0.0.1:8081", "0.0.0.0:8081", 1), "server.loopback.callback_addr"},
+		{"hostname_frontend", strings.Replace(enabledLoopbackYAML, "127.0.0.1:30000", "localhost:30000", 1), "server.loopback.frontend_addr"},
+		{"missing_port", strings.Replace(enabledLoopbackYAML, "127.0.0.1:30000", "127.0.0.1", 1), "server.loopback.frontend_addr"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, "server:\n  loopback:\n"+tt.body))
+			if err == nil || !strings.Contains(err.Error(), tt.key) {
+				t.Fatalf("Load() error = %v, want error for %s", err, tt.key)
+			}
+		})
+	}
+}
+
+func TestLoadLoopbackEnvironment(t *testing.T) {
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_ENGINE", "sglang")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR", "127.0.0.1:30000")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR", "127.0.0.1:8081")
+	cfg, err := Load(writeConfig(t, ""))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := LoopbackConfig{Engine: "sglang", FrontendAddr: "127.0.0.1:30000", CallbackAddr: "127.0.0.1:8081"}
+	if got := cfg.Server.Loopback; got != want || !got.Enabled() {
+		t.Errorf("Loopback = %+v, want enabled with %+v", got, want)
+	}
+}
+
+func TestLoadLoopbackEmptyEnvironment(t *testing.T) {
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_ENGINE", "")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR", "")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR", "")
+	cfg, err := Load(writeConfig(t, "server:\n  loopback:\n"+enabledLoopbackYAML))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if got := cfg.Server.Loopback; got != (LoopbackConfig{}) || got.Enabled() {
+		t.Errorf("Loopback = %+v, want disabled with empty fields", got)
 	}
 }

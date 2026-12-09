@@ -58,7 +58,11 @@ func TestSGLangCallbackRoutes(t *testing.T) {
 		req.ResponseWriter.WriteHeader(http.StatusCreated)
 		return nil
 	}}
-	srv, err := New(config.ServerConfig{SGLRouterAddr: "127.0.0.1:30000", CallbackListenAddr: "127.0.0.1:0"},
+	srv, err := New(config.ServerConfig{Loopback: config.LoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: "127.0.0.1:30000",
+		CallbackAddr: "127.0.0.1:0",
+	}},
 		pipeline.New([]pipeline.Step{step}), gateway.New(config.GatewayConfig{Address: worker.URL}))
 	require.NoError(t, err)
 
@@ -67,7 +71,7 @@ func TestSGLangCallbackRoutes(t *testing.T) {
 		status                   int
 		response                 string
 	}{
-		{"generate", http.MethodPost, "/generate", `{"input_ids":[1,2],"bootstrap_host":"example.invalid"}`, http.StatusCreated, ""},
+		{"generate", http.MethodPost, "/generate", `{"input_ids":[1,2],"bootstrap_host":"example.invalid","routed_dp_rank":9}`, http.StatusCreated, ""},
 		{"server_info", http.MethodGet, "/server_info", "", http.StatusOK, `{"served_model_name":"worker-model"}`},
 		{"model_info", http.MethodGet, "/model_info", "", http.StatusOK, `{"served_model_name":"worker-model"}`},
 		{"health", http.MethodGet, "/health", "", http.StatusOK, ""},
@@ -107,12 +111,18 @@ func TestSGLangCallbackAbortsWorkerStreams(t *testing.T) {
 			RID           string `json:"rid"`
 			InputIDs      []int  `json:"input_ids"`
 			BootstrapHost string `json:"bootstrap_host"`
+			BootstrapPort int    `json:"bootstrap_port"`
+			BootstrapRoom *int64 `json:"bootstrap_room"`
+			RoutedDPRank  *int   `json:"routed_dp_rank"`
 			Stream        bool   `json:"stream"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.RID != "job-1" || len(body.InputIDs) != 2 {
 			t.Errorf("worker received unexpected generate body: %+v, error %v", body, err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		if body.BootstrapPort == 0 || body.BootstrapRoom == nil || body.RoutedDPRank != nil {
+			t.Errorf("invalid worker routing fields: %+v", body)
 		}
 		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
 		switch phase {
@@ -154,7 +164,11 @@ func TestSGLangCallbackAbortsWorkerStreams(t *testing.T) {
 		requestContext <- ctx
 		return nil
 	}}
-	srv, err := New(config.ServerConfig{SGLRouterAddr: "127.0.0.1:30000", CallbackListenAddr: "127.0.0.1:0"},
+	srv, err := New(config.ServerConfig{Loopback: config.LoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: "127.0.0.1:30000",
+		CallbackAddr: "127.0.0.1:0",
+	}},
 		pipeline.New([]pipeline.Step{capture, prefill, decode}), gw)
 	require.NoError(t, err)
 	callback := httptest.NewServer(srv.callbackServer.Handler)
@@ -168,13 +182,34 @@ func TestSGLangCallbackAbortsWorkerStreams(t *testing.T) {
 	textResp.Body.Close()
 	require.Equal(t, http.StatusNotFound, textResp.StatusCode)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, callback.URL+"/generate",
-		strings.NewReader(`{"rid":"job-1","input_ids":[1,2],"stream":true}`))
+	generateCtx, cancelGenerate := context.WithCancel(t.Context())
+	defer cancelGenerate()
+	req, err := http.NewRequestWithContext(generateCtx, http.MethodPost, callback.URL+"/generate",
+		strings.NewReader(`{"rid":"job-1","input_ids":[1,2],"routed_dp_rank":9,"stream":true}`))
 	require.NoError(t, err)
-	resp, err := callback.Client().Do(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
+	type generateResult struct {
+		status int
+		err    error
+	}
+	generated := make(chan generateResult, 1)
+	go func() {
+		resp, err := callback.Client().Do(req)
+		if err != nil {
+			generated <- generateResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		generated <- generateResult{status: resp.StatusCode}
+		// Keep the client stream open while the test checks the abort.
+		<-generateCtx.Done()
+	}()
+	select {
+	case got := <-generated:
+		require.NoError(t, got.err)
+		require.Equal(t, http.StatusOK, got.status)
+	case <-ctx.Done():
+		t.Fatal("generate did not send response headers")
+	}
 	var active context.Context
 	select {
 	case active = <-requestContext:
@@ -205,6 +240,218 @@ func TestSGLangCallbackAbortsWorkerStreams(t *testing.T) {
 	require.ElementsMatch(t, []string{gateway.PhasePrefill, gateway.PhaseDecode}, phases)
 }
 
+func TestSGLangTokenArrayCompletionsHandOffToDecode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	prefillRoom := make(chan int64, 1)
+	decodeJoined := make(chan struct{})
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			InputIDs      []int  `json:"input_ids"`
+			Prompt        []int  `json:"prompt"`
+			BootstrapHost string `json:"bootstrap_host"`
+			BootstrapPort int    `json:"bootstrap_port"`
+			BootstrapRoom *int64 `json:"bootstrap_room"`
+			Stream        bool   `json:"stream"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.BootstrapRoom == nil || body.BootstrapPort == 0 {
+			t.Errorf("invalid worker request: %+v, error %v", body, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch phase := r.Header.Get(reqcommon.EPPProfileHeaderKey); phase {
+		case gateway.PhasePrefill:
+			if r.URL.Path != reqcommon.PathSGLangGenerate || len(body.InputIDs) != 2 || !body.Stream || body.BootstrapHost != "127.0.0.1" {
+				t.Errorf("invalid prefill request to %s: %+v", r.URL.Path, body)
+			}
+			prefillRoom <- *body.BootstrapRoom
+			w.Header().Set(routing.PrefillEndpointHeader, "192.0.2.1:30000")
+			w.Header().Set("Content-Type", "text/event-stream")
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Errorf("flushing prefill headers: %v", err)
+				return
+			}
+			select {
+			case <-decodeJoined:
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			case <-ctx.Done():
+			}
+		case gateway.PhaseDecode:
+			if r.URL.Path != reqcommon.PathCompletions || len(body.Prompt) != 2 || body.Stream || body.BootstrapHost != "192.0.2.1" {
+				t.Errorf("invalid decode request to %s: %+v", r.URL.Path, body)
+			}
+			select {
+			case room := <-prefillRoom:
+				if *body.BootstrapRoom != room {
+					t.Errorf("decode used bootstrap room %d, want %d", *body.BootstrapRoom, room)
+				}
+			case <-ctx.Done():
+				return
+			}
+			close(decodeJoined)
+			_, _ = io.WriteString(w, `{"choices":[{"text":"generated"}]}`)
+		default:
+			t.Errorf("unexpected worker phase %q", phase)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(worker.Close)
+
+	gw := gateway.New(config.GatewayConfig{Address: worker.URL})
+	params := map[string]any{steps.ParamKVConnector: kv.SGLang}
+	prefill, err := steps.NewPrefillStep(gw, params)
+	require.NoError(t, err)
+	decode, err := steps.NewDecodeStep(gw, params)
+	require.NoError(t, err)
+	srv, err := New(config.ServerConfig{Loopback: config.LoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: "127.0.0.1:30000",
+		CallbackAddr: "127.0.0.1:0",
+	}}, pipeline.New([]pipeline.Step{prefill, decode}), gw)
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathCompletions,
+		strings.NewReader(`{"prompt":[1,2]}`))
+	resp := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(resp, req)
+	require.Equal(t, http.StatusOK, resp.Code)
+	require.JSONEq(t, `{"choices":[{"text":"generated"}]}`, resp.Body.String())
+}
+
+func TestSGLangCallbackPrefillStreamFailureCancelsDecode(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		sseError      bool
+		decodeHeaders bool
+	}{
+		{name: "truncated_prefill"},
+		{name: "prefill_error_event", sseError: true},
+		{name: "prefill_error_after_decode_headers", sseError: true, decodeHeaders: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSGLangCallbackPrefillStreamFailure(t, tc.sseError, tc.decodeHeaders)
+		})
+	}
+}
+
+func testSGLangCallbackPrefillStreamFailure(t *testing.T, sseError, decodeHeaders bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	decodeStarted := make(chan struct{})
+	failPrefill := make(chan struct{})
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+		case gateway.PhasePrefill:
+			w.Header().Set(routing.PrefillEndpointHeader, "192.0.2.1:30000")
+			w.Header().Set("Content-Type", "text/event-stream")
+			if !sseError {
+				w.Header().Set("Content-Length", "100")
+			}
+			w.WriteHeader(http.StatusOK)
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Errorf("flushing prefill headers: %v", err)
+				return
+			}
+			select {
+			case <-failPrefill:
+				if sseError {
+					_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"prefill failed\"}}\n\ndata: [DONE]\n\n")
+				}
+			case <-ctx.Done():
+			}
+		case gateway.PhaseDecode:
+			if decodeHeaders {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {}\n\n")
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Errorf("flushing decode headers: %v", err)
+				}
+			}
+			close(decodeStarted)
+			<-ctx.Done()
+		default:
+			t.Error("unexpected worker phase")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(worker.Close)
+
+	gw := gateway.New(config.GatewayConfig{Address: worker.URL})
+	params := map[string]any{steps.ParamKVConnector: kv.SGLang}
+	prefill, err := steps.NewPrefillStep(gw, params)
+	require.NoError(t, err)
+	decode, err := steps.NewDecodeStep(gw, params)
+	require.NoError(t, err)
+	srv, err := New(config.ServerConfig{Loopback: config.LoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: "127.0.0.1:30000",
+		CallbackAddr: "127.0.0.1:0",
+	}},
+		pipeline.New([]pipeline.Step{prefill, decode}), gw)
+	require.NoError(t, err)
+	callback := httptest.NewServer(srv.callbackServer.Handler)
+	t.Cleanup(callback.Close)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, callback.URL+reqcommon.PathSGLangGenerate,
+		strings.NewReader(`{"input_ids":[1,2]}`))
+	require.NoError(t, err)
+	if !decodeHeaders {
+		go func() {
+			select {
+			case <-decodeStarted:
+				close(failPrefill)
+			case <-ctx.Done():
+			}
+		}()
+	}
+	resp, err := callback.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	if decodeHeaders {
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		close(failPrefill)
+		body, err := io.ReadAll(resp.Body)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Contains(t, string(body), "data: {}")
+		return
+	}
+	require.Equal(t, http.StatusBadGateway, resp.StatusCode)
+	require.NoError(t, ctx.Err())
+	select {
+	case <-failPrefill:
+	default:
+		t.Fatal("callback failed before the prefill worker interrupted decode")
+	}
+}
+
+func TestServePreservesCallbackListenerError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	lc := net.ListenConfig{}
+	public, err := lc.Listen(ctx, "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer public.Close()
+	callback, err := lc.Listen(ctx, "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, callback.Close())
+
+	srv, err := New(config.ServerConfig{Loopback: config.LoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: "127.0.0.1:30000",
+		CallbackAddr: callback.Addr().String(),
+	}}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	require.NoError(t, err)
+	result := make(chan error, 1)
+	go func() { result <- srv.serveWithCallback(ctx, public, callback) }()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.ErrorContains(t, err, "callback listener")
+	case <-ctx.Done():
+		t.Fatal("callback listener failure did not stop Serve")
+	}
+}
+
 func TestSGLangCallbackStaysOpenDuringPublicShutdown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -214,7 +461,8 @@ func TestSGLangCallbackStaysOpenDuringPublicShutdown(t *testing.T) {
 	defer public.Close()
 	callback, err := lc.Listen(ctx, "tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer callback.Close()
+	callbackAddr := callback.Addr().String()
+	require.NoError(t, callback.Close())
 
 	sidecarEntered := make(chan struct{})
 	sendCallback := make(chan struct{})
@@ -222,10 +470,10 @@ func TestSGLangCallbackStaysOpenDuringPublicShutdown(t *testing.T) {
 		close(sidecarEntered)
 		select {
 		case <-sendCallback:
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		}
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://"+callback.Addr().String()+"/generate",
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://"+callbackAddr+"/generate",
 			strings.NewReader(`{"input_ids":[1,2]}`))
 		if err != nil {
 			t.Errorf("creating callback request: %v", err)
@@ -257,11 +505,16 @@ func TestSGLangCallbackStaysOpenDuringPublicShutdown(t *testing.T) {
 	gw := gateway.New(config.GatewayConfig{Address: worker.URL})
 	decode, err := steps.NewDecodeStep(gw, nil)
 	require.NoError(t, err)
-	srv, err := New(config.ServerConfig{SGLRouterAddr: sidecar.Listener.Addr().String(), CallbackListenAddr: callback.Addr().String()},
+	srv, err := New(config.ServerConfig{Loopback: config.LoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: sidecar.Listener.Addr().String(),
+		CallbackAddr: callbackAddr,
+	}},
 		pipeline.New([]pipeline.Step{decode}), gw)
 	require.NoError(t, err)
 	serveDone := make(chan error, 1)
-	go func() { serveDone <- srv.serveListeners(ctx, public, callback) }()
+	defer srv.callbackServer.Close()
+	go func() { serveDone <- srv.Serve(ctx, public) }()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+public.Addr().String()+reqcommon.PathChatCompletions,
 		strings.NewReader(`{"messages":[]}`))
@@ -289,11 +542,12 @@ func TestSGLangCallbackStaysOpenDuringPublicShutdown(t *testing.T) {
 		t.Fatal("public request did not reach the sidecar")
 	}
 	srv.StartDrain()
+	publicClosed := make(chan struct{})
+	srv.httpServer.RegisterOnShutdown(func() { close(publicClosed) })
 	shutdownDone := make(chan error, 1)
 	go func() { shutdownDone <- srv.Shutdown(ctx) }()
 	select {
-	case err := <-serveDone:
-		require.ErrorIs(t, err, http.ErrServerClosed)
+	case <-publicClosed:
 	case <-ctx.Done():
 		t.Fatal("public listener did not close")
 	}
@@ -313,7 +567,14 @@ func TestSGLangCallbackStaysOpenDuringPublicShutdown(t *testing.T) {
 		t.Fatal("shutdown did not finish")
 	}
 
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", callback.Addr().String())
+	select {
+	case err := <-serveDone:
+		require.ErrorIs(t, err, http.ErrServerClosed)
+	case <-ctx.Done():
+		t.Fatal("listeners did not stop")
+	}
+
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", callbackAddr)
 	if conn != nil {
 		_ = conn.Close()
 	}

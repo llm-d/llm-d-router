@@ -17,6 +17,7 @@ limitations under the License.
 package steps
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -99,8 +100,45 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 	logger := log.FromContext(ctx).WithName(PrefillStepName)
 
-	if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeSGLangGenerate {
-		return s.executeSGLangHTTP(ctx, logger, reqCtx)
+	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if apiType == reqcommon.APITypeSGLangGenerate {
+		return s.executeSGLangHTTP(ctx, logger, reqCtx, maps.Clone(reqCtx.Body))
+	}
+	if apiType == reqcommon.APITypeCompletions && s.kv.Name() == kv.SGLang {
+		// The native route sends headers before prefill waits for decode to join.
+		prompt := reqCtx.Body[reqcommon.FieldPrompt]
+		if len(reqCtx.TokenIDs) > 0 {
+			prompt = reqCtx.TokenIDs
+		}
+		field := reqcommon.FieldInputIDs
+		switch prompt.(type) {
+		case string, []string:
+			field = reqcommon.FieldText
+		}
+		body := map[string]any{field: prompt}
+		copyPrefillCacheFields(body, reqCtx.Body)
+		for _, key := range []string{"rid", "lora_path", reqcommon.FieldModel} {
+			if value, ok := reqCtx.Body[key]; ok {
+				body[key] = value
+			}
+		}
+		var sampling map[string]json.RawMessage
+		if value, ok := reqCtx.Body[reqcommon.FieldSamplingParams]; ok {
+			wire, err := json.Marshal(value)
+			if err != nil {
+				return fmt.Errorf("prefill: marshal sampling params: %w", err)
+			}
+			if err := json.Unmarshal(wire, &sampling); err != nil {
+				return fmt.Errorf("prefill: decode sampling params: %w", err)
+			}
+		}
+		if sampling == nil {
+			sampling = make(map[string]json.RawMessage)
+		}
+		sampling[reqcommon.FieldMaxNewTokens] = json.RawMessage("1")
+		delete(sampling, "min_new_tokens")
+		body[reqcommon.FieldSamplingParams] = sampling
+		return s.executeSGLangHTTP(ctx, logger, reqCtx, body)
 	}
 	format := resolveFormat(s.workerFormat, reqCtx.OriginalPath)
 	body, err := s.buildPrefillBody(ctx, reqCtx, format)
@@ -141,7 +179,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		return fmt.Errorf("prefill: decode response: %w", err)
 	}
 
-	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, "kv_transfer_params")
+	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, reqcommon.FieldKVTransferParams)
 	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
 	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
@@ -151,16 +189,13 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	return nil
 }
 
-func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext) error {
+func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext, body map[string]any) error {
 	if s.kv.Name() != kv.SGLang {
 		return fmt.Errorf("prefill: SGLang HTTP Generate requires %s connector, got %s", kv.SGLang, s.kv.Name())
 	}
 
 	params := s.kv.PreparePrefillKVParams(ctx, reqCtx)
-	body := maps.Clone(reqCtx.Body)
-	for field, value := range params {
-		body[field] = value
-	}
+	maps.Copy(body, params)
 	// The selected prefill host is available in the response headers. The
 	// prefill worker registers its rank with its own bootstrap server.
 	body[reqcommon.FieldBootstrapHost] = "127.0.0.1"
@@ -195,13 +230,39 @@ func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger,
 
 	// The prefill stream waits for decode to join its bootstrap room. The
 	// request context cancels both upstream legs on abort or disconnect.
+	cancel := reqCtx.CancelSGLangHTTP
 	go func() {
 		defer resp.Body.Close()
-		if _, err := io.Copy(io.Discard, resp.Body); err != nil && ctx.Err() == nil {
+		if err := drainSGLangPrefill(resp.Body); err != nil && ctx.Err() == nil {
 			logger.Error(err, "reading SGLang prefill stream")
+			if cancel != nil {
+				cancel(&pipeline.UpstreamError{Step: PrefillStepName})
+			}
 		}
 	}()
 	return nil
+}
+
+func drainSGLangPrefill(body io.Reader) error {
+	const maxLineBytes = 1 << 20
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(nil, maxLineBytes)
+	for scanner.Scan() {
+		payload, ok := reqcommon.SSEDataPayload(scanner.Bytes())
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(string(payload)) == "[DONE]" {
+			return nil
+		}
+		if reqcommon.SSEPayloadErrorStatus(payload) != 0 {
+			return errors.New("SGLang prefill returned an SSE error")
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return errors.New("SGLang prefill stream ended before [DONE]")
 }
 
 // recordPrefillOutcome logs a missing kv-nixl handoff and stores prefill's

@@ -32,6 +32,7 @@ import (
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 )
 
@@ -186,6 +187,14 @@ func NewWithForwardResponseHeaders(steps []Step, headers []string) (*Pipeline, e
 // the named steps again.
 func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	logger := log.FromContext(ctx)
+	requestCtx := ctx
+	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if !reqCtx.IsGRPC() && (apiType == reqcommon.APITypeSGLangGenerate || apiType == reqcommon.APITypeCompletions) {
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		reqCtx.CancelSGLangHTTP = cancel
+		defer cancel(nil)
+	}
 
 	ctx, span := tracing.Tracer(TracerScope).Start(ctx, pipelineSpanName,
 		trace.WithSpanKind(trace.SpanKindInternal),
@@ -250,6 +259,9 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	for idx := 0; idx < len(p.steps); idx++ {
 		step := p.steps[idx]
 		if err := ctx.Err(); err != nil {
+			if requestCtx.Err() == nil {
+				err = context.Cause(ctx)
+			}
 			cancelled := fmt.Errorf("pipeline cancelled: %w", err)
 			span.SetStatus(codes.Error, cancelled.Error())
 			return cancelled
@@ -280,8 +292,11 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 				idx = restart - 1
 				continue
 			}
+			if requestCtx.Err() == nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				err = context.Cause(ctx)
+			}
 			failed := fmt.Errorf("step %q failed: %w", name, err)
-			if IsClientCancellation(ctx, err) {
+			if IsClientCancellation(requestCtx, err) {
 				cancelledIn = name
 				return failed
 			}

@@ -61,9 +61,11 @@ const BytesPerMB = 1024 * 1024
 // inline images as data: URIs; text-only deployments can lower it.
 const DefaultMaxRequestBodySize = 64 // 64 MB
 
+// DefaultGatewayTimeout bounds the wait for upstream response headers.
+const DefaultGatewayTimeout = 60 * time.Second
+
 type ServerConfig struct {
-	SGLRouterAddr                string                               `mapstructure:"sgl_router_addr"`
-	CallbackListenAddr           string                               `mapstructure:"callback_listen_addr"`
+	Loopback                     LoopbackConfig                       `mapstructure:"loopback"`
 	ListenAddr                   string                               `mapstructure:"listen_addr"`
 	MetricsPort                  int                                  `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
 	MetricsCertDir               string                               `mapstructure:"metrics_cert_dir"`
@@ -79,17 +81,36 @@ type ServerConfig struct {
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
 }
 
-// ValidateLoopback checks the addresses before either listener is started.
+// LoopbackEngineSGLang selects the SGLang frontend.
+const LoopbackEngineSGLang = "sglang"
+
+type LoopbackConfig struct {
+	Engine       string `mapstructure:"engine"`
+	FrontendAddr string `mapstructure:"frontend_addr"`
+	CallbackAddr string `mapstructure:"callback_addr"`
+}
+
+// Enabled reports whether all Loopback settings are present.
+func (l LoopbackConfig) Enabled() bool {
+	return l.Engine != "" && l.FrontendAddr != "" && l.CallbackAddr != ""
+}
+
+// ValidateLoopback checks the configuration before either listener is started.
 func (s ServerConfig) ValidateLoopback() error {
-	if s.SGLRouterAddr != "" {
-		if err := validateLoopbackAddr("server.sgl_router_addr", s.SGLRouterAddr, false); err != nil {
-			return err
-		}
+	l := s.Loopback
+	if l == (LoopbackConfig{}) {
+		return nil
 	}
-	if s.CallbackListenAddr != "" || s.SGLRouterAddr != "" {
-		return validateLoopbackAddr("server.callback_listen_addr", s.CallbackListenAddr, true)
+	if !l.Enabled() {
+		return errors.New("server.loopback.engine, server.loopback.frontend_addr, and server.loopback.callback_addr must all be set or all be empty")
 	}
-	return nil
+	if l.Engine != LoopbackEngineSGLang {
+		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineSGLang, l.Engine)
+	}
+	if err := validateLoopbackAddr("server.loopback.frontend_addr", l.FrontendAddr, false); err != nil {
+		return err
+	}
+	return validateLoopbackAddr("server.loopback.callback_addr", l.CallbackAddr, true)
 }
 
 func validateLoopbackAddr(key, addr string, allowEphemeralPort bool) error {
@@ -215,8 +236,9 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("log_level", 2)
 	v.SetDefault("tracing", false)
 	v.SetDefault("server.listen_addr", ":8080")
-	v.SetDefault("server.sgl_router_addr", "127.0.0.1:30000")
-	v.SetDefault("server.callback_listen_addr", "127.0.0.1:8081")
+	v.SetDefault("server.loopback.engine", "")
+	v.SetDefault("server.loopback.frontend_addr", "")
+	v.SetDefault("server.loopback.callback_addr", "")
 	v.SetDefault("server.metrics_port", 9090)
 	v.SetDefault("server.metrics_cert_dir", "")
 	v.SetDefault("server.secure_serving", true)
@@ -231,7 +253,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.grpc_allowed_methods", []string{})
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
-	v.SetDefault("gateway.timeout", 60*time.Second)
+	v.SetDefault("gateway.timeout", DefaultGatewayTimeout)
 	v.SetDefault("gateway.auth_secret_env", "")
 	v.SetDefault("gateway.auth_secret_file", "")
 	v.SetDefault("pipeline.worker_protocol", WorkerProtocolHTTP)
@@ -253,9 +275,15 @@ func Load(path string) (*Config, error) {
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
 	}
-	// Viper ignores empty environment values. An empty router address disables Loopback.
-	if addr, ok := os.LookupEnv("COORDINATOR_SERVER_SGL_ROUTER_ADDR"); ok {
-		cfg.Server.SGLRouterAddr = addr
+	// Viper ignores empty environment values, which must override Loopback YAML settings.
+	if value, ok := os.LookupEnv("COORDINATOR_SERVER_LOOPBACK_ENGINE"); ok && value == "" {
+		cfg.Server.Loopback.Engine = value
+	}
+	if value, ok := os.LookupEnv("COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR"); ok && value == "" {
+		cfg.Server.Loopback.FrontendAddr = value
+	}
+	if value, ok := os.LookupEnv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR"); ok && value == "" {
+		cfg.Server.Loopback.CallbackAddr = value
 	}
 	if err := cfg.Server.ValidateLoopback(); err != nil {
 		return nil, err

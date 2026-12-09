@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 
 	"github.com/go-logr/logr"
@@ -211,7 +212,11 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 	case reqcommon.APITypeVLLMGenerate:
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:
-		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+		if s.kv.Name() == kv.SGLang {
+			maps.Copy(reqCtx.Body, kvParams)
+		} else {
+			reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+		}
 		if len(reqCtx.TokenIDs) > 0 {
 			reqCtx.Body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}

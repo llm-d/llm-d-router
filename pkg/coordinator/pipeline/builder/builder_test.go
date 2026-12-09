@@ -31,6 +31,7 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
@@ -181,6 +182,42 @@ func TestValidatePipeline(t *testing.T) {
 				t.Fatalf("validatePipeline() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestBuildRejectsLoopbackWithAsyncBroker(t *testing.T) {
+	cfg := &config.Config{
+		Server: config.ServerConfig{Loopback: config.LoopbackConfig{
+			Engine:       config.LoopbackEngineSGLang,
+			FrontendAddr: "127.0.0.1:30000",
+			CallbackAddr: "127.0.0.1:8081",
+		}},
+		Pipeline: config.PipelineConfig{Steps: []config.StepConfig{{Type: asyncbroker.StepName}}},
+	}
+	_, err := Build(cfg, nil)
+	if err == nil || !strings.Contains(err.Error(), "server.loopback.engine") {
+		t.Fatalf("Build with Loopback and async-broker returned %v", err)
+	}
+}
+
+func TestBuildRejectsLoopbackWithNonSGLangPrefillOverride(t *testing.T) {
+	cfg := &config.Config{
+		Server: config.ServerConfig{Loopback: config.LoopbackConfig{
+			Engine:       config.LoopbackEngineSGLang,
+			FrontendAddr: "127.0.0.1:30000",
+			CallbackAddr: "127.0.0.1:8081",
+		}},
+		Pipeline: config.PipelineConfig{
+			KVConnector: kv.SGLang,
+			Steps: []config.StepConfig{{
+				Type:   steps.PrefillStepName,
+				Params: map[string]any{steps.ParamKVConnector: kv.NIXL},
+			}},
+		},
+	}
+	_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+	if err == nil || !strings.Contains(err.Error(), "server.loopback requires") {
+		t.Fatalf("Build with Loopback and a non-SGLang prefill connector returned %v", err)
 	}
 }
 

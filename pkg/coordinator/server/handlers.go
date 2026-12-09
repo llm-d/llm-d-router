@@ -182,8 +182,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, dispatch
 			// the connectors and the EPP may write them. A vLLM worker also reads
 			// the transfer params from vllm_xargs and from sampling_params.
 			droppedFields = reqcommon.StripTransferParams(parsed)
-			if apiType == reqcommon.APITypeSGLangGenerate {
-				for _, field := range []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom, reqcommon.FieldDisaggPrefillDPRank} {
+			if apiType == reqcommon.APITypeSGLangGenerate || apiType == reqcommon.APITypeCompletions {
+				for _, field := range []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom, reqcommon.FieldDisaggPrefillDPRank, reqcommon.FieldRoutedDPRank} {
 					if _, ok := parsed[field]; ok {
 						delete(parsed, field)
 						droppedFields = append(droppedFields, field)

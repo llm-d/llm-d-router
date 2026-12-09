@@ -28,6 +28,7 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
@@ -41,8 +42,9 @@ func newLoopbackForwarder(addr string) *loopbackForwarder {
 	return &loopbackForwarder{
 		target: url.URL{Scheme: "http", Host: addr},
 		transport: &http.Transport{
-			DialContext:     (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
-			IdleConnTimeout: 90 * time.Second,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
+			IdleConnTimeout:       90 * time.Second,
+			ResponseHeaderTimeout: config.DefaultGatewayTimeout,
 		},
 	}
 }

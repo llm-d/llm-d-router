@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	otelsemconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -283,15 +284,15 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	r.Post(reqcommon.PathResponses, s.handleInference)
 	r.Post(reqcommon.PathMessages, s.handleInference)
 	r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-	if cfg.SGLRouterAddr != "" {
-		s.loopback = newLoopbackForwarder(cfg.SGLRouterAddr)
-		s.callbackServer = &http.Server{
-			Addr:        cfg.CallbackListenAddr,
-			Handler:     http.NotFoundHandler(),
-			ReadTimeout: cfg.ReadTimeout,
+	if cfg.Loopback.Enabled() {
+		if s.workerProtocol != config.WorkerProtocolHTTP {
+			return nil, fmt.Errorf("server.loopback requires worker protocol %q, got %q", config.WorkerProtocolHTTP, s.workerProtocol)
 		}
-		if s.workerProtocol == config.WorkerProtocolHTTP {
-			s.callbackServer.Handler = s.sglangCallbackHandler(gwClient)
+		s.loopback = newLoopbackForwarder(cfg.Loopback.FrontendAddr)
+		s.callbackServer = &http.Server{
+			Addr:        cfg.Loopback.CallbackAddr,
+			Handler:     s.sglangCallbackHandler(gwClient),
+			ReadTimeout: cfg.ReadTimeout,
 		}
 		r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
 	}
@@ -352,27 +353,42 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 			return fmt.Errorf("bind callback listener: %w", err)
 		}
 	}
-	return s.serveListeners(ctx, l, callback)
+	if callback == nil {
+		return s.servePublic(ctx, l)
+	}
+	return s.serveWithCallback(ctx, l, callback)
 }
 
-func (s *Server) serveListeners(ctx context.Context, l, callback net.Listener) (err error) {
-	if callback != nil {
-		defer func() {
-			// On graceful shutdown, Serve stops accepting public connections
-			// before Shutdown finishes waiting for active public handlers.
-			if !errors.Is(err, http.ErrServerClosed) {
-				_ = s.callbackServer.Close()
-				_ = callback.Close()
-				s.loopback.transport.CloseIdleConnections()
-			}
-		}()
-		go func() {
-			if err := s.callbackServer.Serve(callback); !errors.Is(err, http.ErrServerClosed) {
-				serverLog.Error(err, "callback listener stopped")
-				_ = l.Close()
-			}
-		}()
+func (s *Server) serveWithCallback(ctx context.Context, l, callback net.Listener) error {
+	defer l.Close()
+	defer callback.Close()
+	defer s.loopback.transport.CloseIdleConnections()
+
+	var group errgroup.Group
+	group.Go(func() error {
+		err := s.servePublic(ctx, l)
+		if errors.Is(err, http.ErrServerClosed) {
+			// Shutdown closes the callback listener after public handlers drain.
+			return nil
+		}
+		_ = s.callbackServer.Close()
+		return err
+	})
+	group.Go(func() error {
+		err := s.callbackServer.Serve(callback)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		_ = s.httpServer.Close()
+		return fmt.Errorf("callback listener: %w", err)
+	})
+	if err := group.Wait(); err != nil {
+		return err
 	}
+	return http.ErrServerClosed
+}
+
+func (s *Server) servePublic(ctx context.Context, l net.Listener) error {
 	if !s.secureServing {
 		return s.httpServer.Serve(l)
 	}

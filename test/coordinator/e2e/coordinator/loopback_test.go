@@ -18,6 +18,7 @@ package coordinate2e
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,7 +31,6 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/gexec"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -75,7 +75,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - SGLang Loopback", func() {
 				ginkgo.Skip("E2E_LOOPBACK_SGLANG_WORKERS is off: Loopback needs GPU SGLang workers")
 			}
 			nsName := getNamespace()
-			setupLoopbackTopology(nsName, coordinatorConfigLoopback, 0)
+			setupLoopbackTopology(nsName, coordinatorConfigLoopback)
 			waitForCallbackReady(nsName)
 
 			reqID := uuid.NewString()
@@ -114,7 +114,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - SGLang Loopback", func() {
 				ginkgo.Skip("E2E_LOOPBACK_SGLANG_WORKERS is off: Loopback needs GPU SGLang workers")
 			}
 			nsName := getNamespace()
-			setupLoopbackTopology(nsName, coordinatorConfigLoopback, 0)
+			setupLoopbackTopology(nsName, coordinatorConfigLoopback)
 			waitForCallbackReady(nsName)
 
 			reqID := uuid.NewString()
@@ -123,18 +123,22 @@ var _ = ginkgo.Describe("Coordinator pipeline - SGLang Loopback", func() {
 				loopbackModelName,
 			))
 			raw := postGateway(reqcommon.PathCompletions, body, reqID)
-			gomega.Expect(raw).NotTo(gomega.BeEmpty(), "completions response is empty")
+			var completion struct {
+				Choices []struct {
+					Text *string `json:"text"`
+				} `json:"choices"`
+			}
+			gomega.Expect(json.Unmarshal(raw, &completion)).To(gomega.Succeed())
+			gomega.Expect(completion.Choices).To(gomega.HaveLen(1))
+			gomega.Expect(completion.Choices[0].Text).NotTo(gomega.BeNil())
 
-			// The direct pipeline posts the completions body to prefill on
-			// its own path. No /generate leg for this id means sgl-router
-			// never saw it.
 			logs := fetchCoordinatorLogs(nsName)
 			gomega.Expect(logHasLine(logs, `"body":"request body"`, `"x-request-id":"`+reqID+`"`,
-				`"x-llm-d-epp-profile":"prefill"`, `"path":"/v1/completions"`)).To(gomega.BeTrue(),
-				"coordinator logs have no direct-pipeline prefill for token-array request %s", reqID)
+				`"x-llm-d-epp-profile":"prefill"`, `"path":"/generate"`, `"input_ids"`, `"bootstrap_room"`)).To(gomega.BeTrue(),
+				"coordinator logs have no SGLang prefill handoff for request %s", reqID)
 			gomega.Expect(logHasLine(logs, `"body":"request body"`, `"x-request-id":"`+reqID+`"`,
-				`"path":"/generate"`)).To(gomega.BeFalse(),
-				"coordinator logs show a /generate leg for token-array request %s; it should have stayed on the direct pipeline", reqID)
+				`"x-llm-d-epp-profile":"decode"`, `"path":"/v1/completions"`, `"bootstrap_room"`)).To(gomega.BeTrue(),
+				"coordinator logs have no direct completions decode for request %s", reqID)
 		})
 	}))
 
@@ -144,7 +148,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - SGLang Loopback", func() {
 				ginkgo.Skip("E2E_LOOPBACK_SGLANG_WORKERS is off: Loopback needs GPU SGLang workers")
 			}
 			nsName := getNamespace()
-			setupLoopbackTopology(nsName, coordinatorConfigLoopback, 0)
+			setupLoopbackTopology(nsName, coordinatorConfigLoopback)
 			session, callbackURL := forwardCallback(nsName)
 			defer func() {
 				_ = stopPortForward(session)
@@ -186,98 +190,125 @@ var _ = ginkgo.Describe("Coordinator pipeline - SGLang Loopback", func() {
 	}))
 
 	ginkgo.When("a streaming request is aborted through the callback listener", ginkgo.Ordered, testWrapper(func() {
-		ginkgo.It("cancels the worker streams and ends the client stream early", func() {
+		ginkgo.It("cancels the active generation by request ID", func() {
 			if !loopbackSGLangWorkers {
 				ginkgo.Skip("E2E_LOOPBACK_SGLANG_WORKERS is off: Loopback needs GPU SGLang workers")
 			}
 			nsName := getNamespace()
-			setupLoopbackTopology(nsName, coordinatorConfigLoopback, 0)
+			setupLoopbackTopology(nsName, coordinatorConfigLoopback)
 			waitForCallbackReady(nsName)
 			session, callbackURL := forwardCallback(nsName)
 			defer func() {
 				_ = stopPortForward(session)
 			}()
 
-			// abort_all is used instead of one rid: sgl-router mints the
-			// rid opaquely, and exact-rid matching is covered by the unit
-			// test TestSGLangCallbackAbortsWorkerStreams.
-			reqID := uuid.NewString()
+			ctx, cancel := context.WithTimeout(testConfig.Context, requestTimeout)
+			defer cancel()
+			rid := uuid.NewString()
 			body := []byte(fmt.Sprintf(
-				`{"model":%q,"messages":[{"role":"user","content":"count slowly"}],"max_tokens":4096,"stream":true}`,
-				loopbackModelName,
+				`{"rid":%q,"text":"count","sampling_params":{"min_new_tokens":2048,"max_new_tokens":2048,"ignore_eos":true},"stream":true}`,
+				rid,
 			))
-			firstChunk, done := postStreamChatCompletions(body, reqID)
+			firstChunk, done := postLoopbackStream(ctx, callbackURL+reqcommon.PathSGLangGenerate, body, rid)
 			select {
 			case <-firstChunk:
-			case <-time.After(requestTimeout):
-				ginkgo.Fail("streaming chat produced no chunk within the timeout")
+			case <-ctx.Done():
+				ginkgo.Fail("generate produced no chunk within the timeout")
 			}
 
-			status, _ := postCallback(callbackURL, http.MethodPost, "/abort_request", `{"abort_all":true}`)
-			gomega.Expect(status).To(gomega.Equal(http.StatusOK),
-				"callback listener answered POST /abort_request with %d, want 200", status)
+			expectLoopbackStreamActive(done)
+			status, _ := postCallback(callbackURL, http.MethodPost, "/abort_request", fmt.Sprintf(`{"rid":%q}`, rid))
+			gomega.Expect(status).To(gomega.Equal(http.StatusOK))
 
-			// The stream ends because the abort cancelled the worker legs,
-			// not because generation ran to max_tokens: far fewer than 4096
-			// chunks arrive.
 			select {
 			case got := <-done:
-				gomega.Expect(got.err).NotTo(gomega.HaveOccurred(), "streaming chat failed: %v", got.err)
-				gomega.Expect(got.status).To(gomega.Equal(http.StatusOK), "streaming chat status is %d", got.status)
-				chunks := strings.Count(string(got.body), "data:")
-				gomega.Expect(chunks).To(gomega.BeNumerically("<", 100),
-					"stream delivered %d chunks after the abort; it should have ended early", chunks)
-			case <-time.After(requestTimeout):
-				ginkgo.Fail("streaming chat did not end within the timeout after abort")
+				gomega.Expect(got.err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(got.status).To(gomega.Equal(http.StatusOK))
+				gomega.Expect(reqcommon.SSEChunkErrorStatus(got.body)).To(gomega.BeZero())
+				gomega.Expect(string(got.body)).NotTo(gomega.ContainSubstring("data: [DONE]"))
+			case <-time.After(5 * time.Second):
+				ginkgo.Fail("generate did not stop after abort")
 			}
 		})
 	}))
 
-	ginkgo.When("the coordinator pod is deleted mid-stream", ginkgo.Ordered, testWrapper(func() {
-		ginkgo.It("keeps the callback listener open until the in-flight request finishes", func() {
+	ginkgo.When("the coordinator receives SIGTERM mid-stream", ginkgo.Ordered, testWrapper(func() {
+		ginkgo.It("serves callbacks through public shutdown while a request is in flight", func() {
 			if !loopbackSGLangWorkers {
 				ginkgo.Skip("E2E_LOOPBACK_SGLANG_WORKERS is off: Loopback needs GPU SGLang workers")
 			}
 			nsName := getNamespace()
-			setupLoopbackTopology(nsName, coordinatorConfigLoopbackDrain, loopbackDrainGraceSeconds)
+			setupLoopbackTopology(nsName, coordinatorConfigLoopbackDrain)
 			waitForCallbackReady(nsName)
+
+			session, callbackURL, publicURL, podName := forwardLoopbackListeners(nsName)
+			defer func() { _ = stopPortForward(session) }()
+			ctx, cancel := context.WithTimeout(testConfig.Context, loopbackDrainTimeout)
+			defer cancel()
 
 			reqID := uuid.NewString()
 			body := []byte(fmt.Sprintf(
-				`{"model":%q,"messages":[{"role":"user","content":"hello"}],"max_tokens":256,"stream":true}`,
+				`{"model":%q,"messages":[{"role":"user","content":"count"}],"max_tokens":16384,"ignore_eos":true,"stream":true}`,
 				loopbackModelName,
 			))
-			firstChunk, done := postStreamChatCompletions(body, reqID)
+			firstChunk, done := postLoopbackStream(ctx, publicURL+reqcommon.PathChatCompletions, body, reqID)
 			select {
 			case <-firstChunk:
-			case <-time.After(requestTimeout):
+			case <-ctx.Done():
 				ginkgo.Fail("streaming chat produced no chunk within the timeout")
 			}
 
-			// Pod deletion SIGTERMs the coordinator, which drains for
-			// drain_timeout and then shuts down; the callback listener
-			// stays open while the in-flight request finishes. Deletion
-			// also SIGTERMs the sidecar, so this also depends on sgl-router
-			// letting its in-flight request finish instead of cutting it.
-			deleteCoordinatorPod(nsName)
+			open, err := publicListenerOpen(ctx, nsName, podName)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(open).To(gomega.BeTrue(), "expected public port 8080 to be listening before SIGTERM")
+			expectLoopbackStreamActive(done)
+			signalCoordinator(ctx, nsName, podName)
+			gomega.Eventually(ctx, func(ctx context.Context) (int, error) {
+				status, _, err := doCallbackWithContext(ctx, publicURL, http.MethodGet, "/readyz", "")
+				return status, err
+			}).WithPolling(defaultInterval).Should(gomega.Equal(http.StatusServiceUnavailable))
+			status, _, err := doCallbackWithContext(ctx, callbackURL, http.MethodGet, "/server_info", "")
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "probing the callback listener during drain")
+			gomega.Expect(status).To(gomega.Equal(http.StatusOK))
+			expectLoopbackStreamActive(done)
+
+			gomega.Eventually(ctx, func(ctx context.Context) (bool, error) {
+				expectLoopbackStreamActive(done)
+				return publicListenerOpen(ctx, nsName, podName)
+			}).WithPolling(defaultInterval).Should(gomega.BeFalse(),
+				"public port 8080 still has a listening socket in the coordinator pod")
+
+			expectLoopbackStreamActive(done)
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			status, _, err = doCallbackWithClient(ctx, client, callbackURL, http.MethodGet, "/server_info", "")
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "probing the callback listener during public shutdown")
+			gomega.Expect(status).To(gomega.Equal(http.StatusOK))
+			expectLoopbackStreamActive(done)
+
+			// The router assigns the worker request ID, and this topology has one active generation.
+			status, _, err = doCallbackWithClient(ctx, client, callbackURL, http.MethodPost, "/abort_request", `{"abort_all":true}`)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "aborting generation during public shutdown")
+			gomega.Expect(status).To(gomega.Equal(http.StatusOK))
 
 			select {
 			case got := <-done:
-				gomega.Expect(got.err).NotTo(gomega.HaveOccurred(), "streaming chat failed during drain: %v", got.err)
-				gomega.Expect(got.status).To(gomega.Equal(http.StatusOK), "streaming chat status during drain is %d", got.status)
-				gomega.Expect(string(got.body)).To(gomega.ContainSubstring("data: [DONE]"),
-					"streaming chat did not complete during drain: %s", string(got.body))
-			case <-time.After(loopbackDrainGraceSeconds * time.Second):
-				ginkgo.Fail("streaming chat did not finish within the drain grace period")
+				gomega.Expect(got.err).NotTo(gomega.HaveOccurred(), "streaming chat failed after abort")
+				gomega.Expect(got.status).To(gomega.Equal(http.StatusOK))
+				gomega.Expect(reqcommon.SSEChunkErrorStatus(got.body)).To(gomega.BeZero())
+				gomega.Expect(string(got.body)).NotTo(gomega.ContainSubstring("data: [DONE]"))
+			case <-time.After(5 * time.Second):
+				ginkgo.Fail("streaming chat did not stop after abort")
+			case <-ctx.Done():
+				ginkgo.Fail("drain spec deadline expired while waiting for the abort")
 			}
 		})
 	}))
 })
 
-// loopbackDrainGraceSeconds bounds the drain spec: the pod's
-// terminationGracePeriodSeconds must cover drain_timeout plus
-// shutdown_timeout, or the kubelet SIGKILLs the pod mid-drain.
-const loopbackDrainGraceSeconds = 60
+// loopbackDrainTimeout covers first-chunk latency, signal delivery and probes,
+// the 20-second drain window, and the 30-second shutdown allowance.
+const loopbackDrainTimeout = 120 * time.Second
+const loopbackDrainSeconds = 20
 
 // coordinatorConfigLoopback is coordinatorConfigNIXL with the SGLang KV
 // connector the callback /generate leg requires, explicit Loopback addresses,
@@ -287,8 +318,11 @@ const loopbackDrainGraceSeconds = 60
 const coordinatorConfigLoopback = `log_level: 5
 server:
   listen_addr: ":8080"
-  sgl_router_addr: "127.0.0.1:30000"
-  callback_listen_addr: "127.0.0.1:8081"
+  secure_serving: false
+  loopback:
+    engine: "sglang"
+    frontend_addr: "127.0.0.1:30000"
+    callback_addr: "127.0.0.1:8081"
   read_timeout: 30s
   shutdown_timeout: 30s
 
@@ -323,24 +357,19 @@ pipeline:
 // drain_timeout before shutdown starts.
 var coordinatorConfigLoopbackDrain = mustReplace(
 	coordinatorConfigLoopback, "shutdown_timeout: 30s",
-	"shutdown_timeout: 30s\n  drain_timeout: 20s")
+	fmt.Sprintf("shutdown_timeout: 30s\n  drain_timeout: %ds", loopbackDrainSeconds))
 
 // setupLoopbackTopology deploys one spec's Loopback topology (pool, EPP,
 // SGLang workers, coordinator with the sgl-router sidecar) and waits until
 // the prefill and decode phase routes and the coordinator answer. The
 // workload is tracked in specWorkload for the group's AfterEach to delete.
-// graceSeconds, when positive, raises the coordinator pod's termination
-// grace period after creation so a drain outlives the suite's 1s override.
-func setupLoopbackTopology(nsName, cfg string, graceSeconds int64) {
+func setupLoopbackTopology(nsName, cfg string) {
 	createInferencePool(nsName, true)
 	expectPoolExists()
 
 	workloads := createEndPointPickers(nsName)
 	workloads = append(workloads, createSGLangWorkers(nsName)...)
 	workloads = append(workloads, createLoopbackCoordinator(nsName, cfg)...)
-	if graceSeconds > 0 {
-		setCoordinatorGracePeriod(nsName, graceSeconds)
-	}
 	podsInDeploymentsReady(nsName, workloads)
 
 	waitForLoopbackRoutesReady()
@@ -450,20 +479,6 @@ func injectSGLRouterSidecar(docs []string) []string {
 	return out
 }
 
-// setCoordinatorGracePeriod raises the coordinator Deployment's pod
-// termination grace period. createTracked applies the suite's 1s override,
-// so this runs after creation and before the readiness wait: the template
-// change rolls the pod once, and the new pod carries the longer grace.
-func setCoordinatorGracePeriod(nsName string, graceSeconds int64) {
-	ctx := testConfig.Context
-	deploy := &appsv1.Deployment{}
-	gomega.Expect(testConfig.K8sClient.Get(ctx,
-		types.NamespacedName{Namespace: nsName, Name: "llm-d-coordinator"}, deploy)).To(gomega.Succeed())
-	deploy.Spec.Template.Spec.TerminationGracePeriodSeconds = &graceSeconds
-	gomega.Expect(testConfig.K8sClient.Update(ctx, deploy)).To(gomega.Succeed(),
-		"raising coordinator termination grace period to %ds", graceSeconds)
-}
-
 // waitForLoopbackRoutesReady polls a model server's /health through the
 // prefill and decode phase routes until each returns 200. The encode phase
 // has no worker in this topology, so unlike waitForPhaseRoutesReady it is
@@ -483,11 +498,17 @@ func waitForLoopbackRoutesReady() {
 // (127.0.0.1:8081 in the pod) to a per-process host port and returns the
 // session and the local base URL. The caller stops the session when done.
 func forwardCallback(nsName string) (*gexec.Session, string) {
+	session, callbackURL, _, _ := forwardLoopbackListeners(nsName)
+	return session, callbackURL
+}
+
+func forwardLoopbackListeners(nsName string) (*gexec.Session, string, string, string) {
 	pods := getPodNames(map[string]string{"app": "llm-d-coordinator"})
 	gomega.Expect(pods).Should(gomega.HaveLen(1), "expected one coordinator pod")
 	localPort := testutils.ProcessPort(18081)
+	publicPort := testutils.ProcessPort(18080)
 	args := []string{"port-forward", "pod/" + pods[0],
-		fmt.Sprintf("%d:8081", localPort), "--namespace=" + nsName}
+		fmt.Sprintf("%d:8081", localPort), fmt.Sprintf("%d:8080", publicPort), "--namespace=" + nsName}
 	if k8sContext != "" {
 		args = append(args, "--context="+k8sContext)
 	}
@@ -500,7 +521,7 @@ func forwardCallback(nsName string) (*gexec.Session, string) {
 		return pollReady(baseURL+"/health", nil)
 	}, readyTimeout, defaultInterval).Should(gomega.BeTrue(),
 		"callback listener should answer /health through the port-forward within the ready timeout")
-	return session, baseURL
+	return session, baseURL, fmt.Sprintf("http://127.0.0.1:%d", publicPort), pods[0]
 }
 
 // waitForCallbackReady polls /server_info through a port-forward until it
@@ -519,19 +540,47 @@ func waitForCallbackReady(nsName string) {
 		"callback listener should answer /server_info within the ready timeout")
 }
 
-// deleteCoordinatorPod deletes the coordinator pod, which SIGTERMs the
-// coordinator (and the sidecar sharing its pod) and starts the drain.
-func deleteCoordinatorPod(nsName string) {
-	pods := getPodNames(map[string]string{"app": "llm-d-coordinator"})
-	gomega.Expect(pods).Should(gomega.HaveLen(1), "expected one coordinator pod")
-	args := []string{"delete", "pod", pods[0], "--namespace=" + nsName}
+func signalCoordinator(ctx context.Context, nsName, podName string) {
+	pod := &corev1.Pod{}
+	gomega.Expect(testConfig.K8sClient.Get(ctx,
+		types.NamespacedName{Namespace: nsName, Name: podName}, pod)).To(gomega.Succeed())
+	gomega.Expect(pod.Spec.HostPID).To(gomega.BeFalse(), "coordinator requires a private PID namespace")
+	if pod.Spec.ShareProcessNamespace != nil {
+		gomega.Expect(*pod.Spec.ShareProcessNamespace).To(gomega.BeFalse(), "coordinator requires a private PID namespace")
+	}
+	// The topology appends sgl-router after the coordinator container.
+	args := []string{"exec", "--namespace=" + nsName, "--container=" + pod.Spec.Containers[0].Name}
 	if k8sContext != "" {
 		args = append(args, "--context="+k8sContext)
 	}
+	args = append(args, podName, "--", "kill", "-TERM", "1")
 	//nolint:gosec // G204: fixed kubectl executable; pod and namespace are separate argv, without a shell
-	out, err := exec.Command("kubectl", args...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, "kubectl", args...).CombinedOutput()
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(),
-		"failed to delete coordinator pod: %s", string(out))
+		"failed to signal the coordinator container: %s", string(out))
+}
+
+// publicListenerOpen checks the pod's TCP listeners because kubectl
+// port-forward accepts local connections independently of the pod listener.
+func publicListenerOpen(ctx context.Context, nsName, podName string) (bool, error) {
+	args := []string{"exec", "--namespace=" + nsName}
+	if k8sContext != "" {
+		args = append(args, "--context="+k8sContext)
+	}
+	args = append(args, podName, "--", "cat", "/proc/net/tcp", "/proc/net/tcp6")
+	//nolint:gosec // G204: fixed kubectl executable; pod and namespace are separate argv, without a shell
+	out, err := exec.CommandContext(ctx, "kubectl", args...).CombinedOutput()
+	if err != nil {
+		return false, fmt.Errorf("reading pod TCP sockets: %w: %s", err, out)
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		fields := strings.Fields(line)
+		// The local address ends in the hex port (1F90 for 8080), and 0A denotes TCP_LISTEN.
+		if len(fields) >= 4 && strings.HasSuffix(fields[1], ":1F90") && fields[3] == "0A" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // postGateway posts body to path on the gateway with the given request id
@@ -561,17 +610,21 @@ type streamResult struct {
 	err    error
 }
 
-// postStreamChatCompletions starts a streaming chat completion through the
-// gateway in a goroutine. firstChunk closes on the first SSE data line;
-// done receives the finished response. Both channels are buffered so the
-// goroutine never blocks on a test that stopped listening.
-func postStreamChatCompletions(body []byte, reqID string) (firstChunk chan struct{}, done chan streamResult) {
+func expectLoopbackStreamActive(done <-chan streamResult) {
+	select {
+	case got := <-done:
+		ginkgo.Fail(fmt.Sprintf("generation ended before the lifecycle check: status=%d, error=%v", got.status, got.err))
+	default:
+	}
+}
+
+// postLoopbackStream reports the first SSE data and the final response.
+func postLoopbackStream(ctx context.Context, url string, body []byte, reqID string) (firstChunk chan struct{}, done chan streamResult) {
 	firstChunk = make(chan struct{})
 	done = make(chan streamResult, 1)
 	go func() {
 		result := streamResult{}
-		req, err := http.NewRequest(http.MethodPost,
-			gatewayBaseURL()+reqcommon.PathChatCompletions, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			result.err = err
 			done <- result
@@ -625,18 +678,27 @@ func postCallback(baseURL, method, path, body string) (int, []byte) {
 // returns its status and body without asserting, so Eventually polls can
 // retry a refused connection instead of failing the spec.
 func doCallback(baseURL, method, path, body string) (int, []byte, error) {
+	ctx, cancel := context.WithTimeout(testConfig.Context, requestTimeout)
+	defer cancel()
+	return doCallbackWithContext(ctx, baseURL, method, path, body)
+}
+
+func doCallbackWithContext(ctx context.Context, baseURL, method, path, body string) (int, []byte, error) {
+	return doCallbackWithClient(ctx, http.DefaultClient, baseURL, method, path, body)
+}
+
+func doCallbackWithClient(ctx context.Context, client *http.Client, baseURL, method, path, body string) (int, []byte, error) {
 	var reader io.Reader
 	if body != "" {
 		reader = strings.NewReader(body)
 	}
-	req, err := http.NewRequest(method, baseURL+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, reader)
 	if err != nil {
 		return 0, nil, err
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: requestTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err

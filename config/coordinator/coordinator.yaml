@@ -39,15 +39,18 @@ server:
   # listen_addr is the address:port the coordinator binds to.
   listen_addr: ":8080"
 
-  # sgl_router_addr is the HTTP address of the local sgl-router sidecar.
-  # Set it to "" to disable Loopback.
-  # env: COORDINATOR_SERVER_SGL_ROUTER_ADDR
-  # sgl_router_addr: "127.0.0.1:30000"
-
-  # callback_listen_addr binds the HTTP callback listener when Loopback is enabled.
-  # The host must be 127.0.0.1.
-  # env: COORDINATOR_SERVER_CALLBACK_LISTEN_ADDR
-  # callback_listen_addr: "127.0.0.1:8081"
+  # Loopback is disabled when all three fields are empty (the default).
+  # To enable it, set the engine to "sglang" and supply both 127.0.0.1 addresses with TCP ports.
+  # Loopback requires HTTP workers and kv-sglang for the prefill and decode steps.
+  # loopback:
+  #   # env: COORDINATOR_SERVER_LOOPBACK_ENGINE
+  #   engine: "sglang"
+  #   # Pod-local frontend sidecar address.
+  #   # env: COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR
+  #   frontend_addr: "127.0.0.1:30000"
+  #   # Coordinator callback listener address.
+  #   # env: COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR
+  #   callback_addr: "127.0.0.1:8081"
 
   # metrics_port is the port for the Prometheus /metrics endpoint. Default 9090.
   # Non-positive disables the endpoint entirely. The --metrics-port CLI flag
