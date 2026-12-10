@@ -257,7 +257,7 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 		packedSink = p.Finish()
 	})
 	packed := len(packedSink) // sizeBaseline runs the packer again below
-	assert.Equal(t, sizeBaseline(b.chatMessagesSize(chat.Messages, mmMetadata{})), allocs,
+	assert.Equal(t, sizeBaseline(chatTextBytes(chat.Messages)), allocs,
 		"a text-only chat packs in one allocation")
 	require.Positive(t, packed)
 
@@ -274,61 +274,81 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 		packedSink = p.Finish()
 	})
 	packed = len(packedSink)
-	assert.Equal(t, sizeBaseline(b.messagesSize(msgs.Messages)), allocs,
+	assert.Equal(t, sizeBaseline(messagesTextBytes(msgs.Messages)), allocs,
 		"a text-only messages request packs in one allocation")
 	require.Positive(t, packed)
 }
 
-// TestChatCompletions_SizeCoversEveryWrite asserts the length pre-pass accounts
-// for everything the walk writes, on the shapes whose length is not a plain
-// string: marshaled tools, tool-call arguments, and multimodal placeholders,
-// whose token count is clamped against the stream offset. A short measurement
-// shows up here as a reallocation instead of a wrong token.
-func TestChatCompletions_SizeCoversEveryWrite(t *testing.T) {
+// TestTextBytes_CoversTextFields asserts the size pass sums exactly the text
+// the two walks write as plain strings or raw JSON. Multimodal assets and
+// object-valued tool arguments are excluded on purpose: they grow the packer
+// when written, and counting them here would repeat the marshal or the media
+// decode the walk already pays for once.
+func TestTextBytes_CoversTextFields(t *testing.T) {
 	const text = "the quick brown fox jumps over the lazy dog"
-	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{"type": "object"}}}}
-	chat := &fwkrequest.ChatCompletionsRequest{
-		Tools: tools,
-		Messages: []fwkrequest.Message{
-			{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-				{Type: reqcommon.PartTypeText, Text: text},
-				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
-			}}},
-			{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: []any{
-				map[string]any{"function": map[string]any{"name": "get_weather", "arguments": `{"city":"Paris"}`}},
-				map[string]any{"function": map[string]any{"name": "get_time", "arguments": map[string]any{"zone": "UTC"}}},
-			}},
-		},
+	const args = `{"city":"Paris"}`
+	msgs := []fwkrequest.Message{
+		{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: reqcommon.PartTypeText, Text: text},
+			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+		}}},
+		{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: []any{
+			map[string]any{"function": map[string]any{"name": "get_weather", "arguments": args}},
+			map[string]any{"function": map[string]any{"name": "get_time", "arguments": map[string]any{"zone": "UTC"}}},
+		}},
 	}
+	// role + text part of msg 1; role + raw content + tool name and string
+	// arguments of msg 2. The image block and the object arguments are skipped.
+	wantChat := len("user") + len(text) + len("assistant") + len(text) + len("get_weather") + len(args) + len("get_time")
+	assert.Equal(t, wantChat, chatTextBytes(msgs))
+
+	anthropic := []fwkrequest.AnthropicMessage{
+		{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+			{Type: reqcommon.PartTypeText, Text: text},
+			{Type: blockTypeThinking, Thinking: text},
+			{Type: blockTypeToolUse, ID: "toolu_1", Name: "get_weather", Input: json.RawMessage(args)},
+		}}},
+		{Role: "assistant", Content: fwkrequest.AnthropicContent{Raw: text}},
+	}
+	// role + text + thinking + tool_use ID/Name/Input of msg 1; role + raw of msg 2.
+	wantMessages := len("user") + len(text) + len(text) + len("toolu_1") + len("get_weather") + len(args) + len("assistant") + len(text)
+	assert.Equal(t, wantMessages, messagesTextBytes(anthropic))
+}
+
+// TestChatCompletions_UnalignedToolsBeforeImage pins the offset an image lands
+// on when marshaled tools leave a partial token ahead of it. The old dry-mode
+// size pass started counting at zero instead of len(tools), so Align shifted
+// by one token and the reservation came up short. The offset now comes from
+// the real stream, which referencePack computes independently.
+func TestChatCompletions_UnalignedToolsBeforeImage(t *testing.T) {
+	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{"type": "object"}}}}
 	rawTools, err := json.Marshal(tools)
 	require.NoError(t, err)
+	require.NotZero(t, len(rawTools)%fwkrequest.BytesPerToken, "tools must leave a partial token")
 
-	b := estimateBackend{}
-	var p tokenPacker
-	p.Grow(len(rawTools) + b.chatMessagesSize(chat.Messages, mmMetadata{}) + len(text))
-	before := cap(p.out)
-	_ = b.chatCompletions(&p, chat, mmMetadata{}) // the walk grows for its own size
-	packedSink = p.Finish()
-	assert.Equal(t, before, cap(p.out), "chatCompletions reallocated on top of its own size pass")
-	require.NotEmpty(t, packedSink)
-
-	req := &fwkrequest.MessagesRequest{
-		Messages: []fwkrequest.AnthropicMessage{
-			{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+	const text = "the quick brown fox jumps over the lazy dog"
+	body := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+		Tools: tools,
+		Messages: []fwkrequest.Message{{
+			Role: "user",
+			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
 				{Type: reqcommon.PartTypeText, Text: text},
-				{Type: blockTypeThinking, Thinking: text},
-				{Type: blockTypeToolUse, ID: "toolu_1", Name: "get_weather", Input: json.RawMessage(`{"city":"Paris"}`)},
-			}}},
-			{Role: "assistant", Content: fwkrequest.AnthropicContent{Raw: text}},
-		},
-	}
-	var p2 tokenPacker
-	p2.Grow(len(text)*3 + b.messagesSize(req.Messages))
-	before = cap(p2.out)
-	_ = b.messages(&p2, req)
-	packedSink = p2.Finish()
-	assert.Equal(t, before, cap(p2.out), "messages reallocated on top of its own size pass")
-	require.NotEmpty(t, packedSink)
+				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+			}},
+		}},
+	}}
+	tp, err := estimateBackend{}.produce(context.Background(), body)
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 1)
+	features := tp.Prompts[0].MultiModalFeatures
+	require.Len(t, features, 1)
+
+	// The image is aligned after tools + role + text; referencePack encodes
+	// those bytes whole, so its length is the offset the feature must report.
+	prefix := append(append([]byte{}, rawTools...), "user"...)
+	prefix = append(prefix, text...)
+	assert.Equal(t, len(referencePack(prefix)), features[0].Offset,
+		"unaligned tools must not shift the image offset")
 }
 
 // TestEstimateBackend_Conversations asserts a conversations request is packed

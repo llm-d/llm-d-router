@@ -356,9 +356,10 @@ func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.Transcrip
 // assets in on aligned boundaries. Each asset occupies N placeholder
 // pseudo-tokens (its content hash repeated N times) so it carries weight in the
 // stream, and is reported as a MultiModalFeature with its token offset and span.
-// The stream is measured first, so its tokens are one allocation: grown per
-// write instead, a 40-message conversation reallocates 14 times, and each step
-// copies the tokens already written.
+// The text bytes are summed first so a text-only stream is one allocation:
+// grown per write instead, a 40-message conversation reallocates 14 times and
+// each step copies the tokens already written. Multimodal placeholders and
+// object tool arguments grow the packer when they are written.
 func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
 	var tools []byte
 	if len(chat.Tools) > 0 {
@@ -366,21 +367,47 @@ func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCo
 			tools = raw
 		}
 	}
-	p.Grow(len(tools) + b.chatMessagesSize(chat.Messages, meta))
+	p.Grow(len(tools) + chatTextBytes(chat.Messages))
 	p.WriteBytes(tools)
 	return b.appendChatMessages(p, nil, chat.Messages, meta)
 }
 
-// chatMessagesSize reports the bytes appendChatMessages writes for messages, by
-// running that walk with a packer that counts bytes instead of encoding them.
-// The walk is shared, so the measurement cannot drift from what is written;
-// placeholders and tool calls are measured through the same code that writes
-// them, clamp included.
-func (b estimateBackend) chatMessagesSize(msgs []fwkrequest.Message, meta mmMetadata) int {
-	var p tokenPacker
-	p.dry = true
-	b.appendChatMessages(&p, nil, msgs, meta)
-	return p.size
+// chatTextBytes sums the plain-text bytes appendChatMessages writes. It reads
+// only string fields, so it never repeats the write walk's expensive work:
+// marshaling object tool-call arguments, decoding media blocks, or hashing
+// placeholders. Object arguments and multimodal assets grow the packer on
+// their own when written; text-only requests get an exact reservation.
+func chatTextBytes(msgs []fwkrequest.Message) int {
+	n := 0
+	for _, msg := range msgs {
+		n += len(msg.Role)
+		if msg.Content.Raw != "" {
+			n += len(msg.Content.Raw)
+		} else {
+			for _, block := range msg.Content.Structured {
+				if block.Type == reqcommon.PartTypeText {
+					n += len(block.Text)
+				}
+			}
+		}
+		for _, call := range msg.ToolCalls {
+			c, ok := call.(map[string]any)
+			if !ok {
+				continue
+			}
+			fn, ok := c["function"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, ok := fn["name"].(string); ok {
+				n += len(name)
+			}
+			if args, ok := fn["arguments"].(string); ok {
+				n += len(args)
+			}
+		}
+	}
+	return n
 }
 
 // appendChatMessages flattens messages into the stream.
@@ -453,7 +480,7 @@ func appendChatToolCalls(p *tokenPacker, toolCalls []any) {
 }
 
 // messages flattens an Anthropic /v1/messages request into pseudo-tokens. Like
-// chatCompletions, it measures the stream first so its tokens are one
+// chatCompletions, it sums the text bytes first so a text-only stream is one
 // allocation.
 func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesRequest) []fwkrequest.MultiModalFeature {
 	var tools []byte
@@ -463,19 +490,37 @@ func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesReques
 		}
 	}
 	sys := anthropicSystemText(req.System)
-	p.Grow(len(tools) + len(sys) + b.messagesSize(req.Messages))
+	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages))
 	p.WriteBytes(tools)
 	p.WriteString(sys)
 	return b.appendMessages(p, nil, req.Messages)
 }
 
-// messagesSize reports the bytes appendMessages writes, by running that walk
-// with a packer that counts bytes instead of encoding them.
-func (b estimateBackend) messagesSize(msgs []fwkrequest.AnthropicMessage) int {
-	var p tokenPacker
-	p.dry = true
-	b.appendMessages(&p, nil, msgs)
-	return p.size
+// messagesTextBytes sums the plain-text bytes appendMessages writes. Like
+// chatTextBytes it reads only fields already decoded on the request, so it
+// never repeats a tool_result json.Unmarshal or an image block's Source decode:
+// those blocks' text is not counted here and grows the packer when written,
+// and their placeholders are appended by AppendToken.
+func messagesTextBytes(msgs []fwkrequest.AnthropicMessage) int {
+	n := 0
+	for _, msg := range msgs {
+		n += len(msg.Role)
+		if msg.Content.Raw != "" {
+			n += len(msg.Content.Raw)
+			continue
+		}
+		for _, block := range msg.Content.Structured {
+			switch block.Type {
+			case reqcommon.PartTypeText:
+				n += len(block.Text)
+			case blockTypeThinking:
+				n += len(block.Thinking)
+			case blockTypeToolUse:
+				n += len(block.ID) + len(block.Name) + len(block.Input)
+			}
+		}
+	}
+	return n
 }
 
 // appendMessages flattens Anthropic messages into the stream.
@@ -696,19 +741,10 @@ type tokenPacker struct {
 	// Bytes past n stay zero, so finishing a short tail pads it in place.
 	tail [fwkrequest.BytesPerToken]byte
 	n    int
-	// dry makes the packer measure the stream instead of encoding it: the same
-	// walk then reports in size how many bytes it wrote, which is what a caller
-	// grows for before it writes for real.
-	dry  bool
-	size int
 }
 
 // WriteString writes s into the stream.
 func (p *tokenPacker) WriteString(s string) {
-	if p.dry {
-		p.size += len(s)
-		return
-	}
 	bpt := fwkrequest.BytesPerToken
 	// Reserve the partial token this write leaves behind as well: growing by the
 	// whole tokens it fills leaves the packer one token short when the stream
@@ -754,10 +790,6 @@ func packToken(s string, j int) uint32 {
 
 // WriteBytes writes b into the stream.
 func (p *tokenPacker) WriteBytes(b []byte) {
-	if p.dry {
-		p.size += len(b)
-		return
-	}
 	bpt := fwkrequest.BytesPerToken
 	if p.n+len(b) < bpt {
 		p.n += copy(p.tail[p.n:], b)
@@ -805,12 +837,6 @@ func (p *tokenPacker) flush() {
 // Align zero-pads the stream up to a token boundary and returns the token
 // offset the next token lands on, the offset a multimodal feature reports.
 func (p *tokenPacker) Align() int {
-	if p.dry {
-		if r := p.size % fwkrequest.BytesPerToken; r != 0 {
-			p.size += fwkrequest.BytesPerToken - r
-		}
-		return p.size / fwkrequest.BytesPerToken
-	}
 	if p.n > 0 {
 		p.flush()
 	}
@@ -822,10 +848,6 @@ func (p *tokenPacker) Align() int {
 func (p *tokenPacker) AppendToken(tok uint32, count int) {
 	p.Align()
 	if count <= 0 {
-		return
-	}
-	if p.dry {
-		p.size += count * fwkrequest.BytesPerToken
 		return
 	}
 	out := slices.Grow(p.out, count)
