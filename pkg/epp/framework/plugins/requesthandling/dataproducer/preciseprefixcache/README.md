@@ -75,6 +75,20 @@ so with a shared head sampler always-on event spans crowd request traces out of
 the exported volume. The EPP `--tracing` flag gates tracing as a whole, so this
 field has no effect while that is off.
 
+Set `kvEventsConfig.indexSlidingWindowGroups` to `true` to index the
+sliding-window KV cache groups of hybrid models (for example gpt-oss) once a
+group's events report its window size. Their stores and removals go to a
+separate in-memory window index, keyed by group, which scoring does not read.
+It defaults to `false`, and sliding-window stores are then skipped. With it on,
+a store whose engine blocks are larger than `blockSizeTokens` is skipped too,
+since the prefix index resolves such a block to only its last canonical block.
+`kvEventsConfig.windowIndexConfig` sizes the window index (`size` and
+`podCacheSize`, as in `inMemoryConfig`); it defaults to
+`indexerConfig.kvBlockIndexConfig.inMemoryConfig`. The residency
+gauges (`llm_d_epp_kv_cache_index_resident_keys` and
+`llm_d_epp_kv_cache_index_resident_bytes`) keep describing the prefix index;
+the memory backend's counters include the window index.
+
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
 to warm a pod's index from its current cache state. This is experimental: it
