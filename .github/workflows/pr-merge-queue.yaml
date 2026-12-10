@@ -36,10 +36,13 @@ on:
         type: string
 
 # Write scopes are for the github.token fallback below: enqueuePullRequest is a merge
-# action, which requires contents: write.
+# action, which requires contents: write. checks and statuses let it read the head
+# commit's check rollup for UNSTABLE PRs.
 permissions:
   contents: write
   pull-requests: write
+  checks: read
+  statuses: read
 
 # The conclusion is part of the group so a non-success workflow_run, whose job is
 # skipped, cannot cancel a success run for the same head SHA. Scheduled sweeps use
