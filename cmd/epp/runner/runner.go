@@ -1438,7 +1438,8 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 		return err
 	}
 
-	pool := datalayer.NewEndpointPool(resolvePoolNamespace(opts.PoolNamespace), "epp")
+	namespace := resolvePoolNamespace(opts.PoolNamespace)
+	pool := datalayer.NewEndpointPool(namespace, "epp")
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts)).WithEndpointPool(pool)
 	if _, err := loadObjectivesFile(opts.ObjectivesFile, ds); err != nil {
 		return err
@@ -1446,12 +1447,14 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	if mode == runModeK8s {
 		// setup adds the built-in Kubernetes discovery plugin to the handle
 		// before Configure, where it registers its notification sources, so
-		// validate the data layer with it too.
-		disc, err := newKubernetesDiscovery(opts)
-		if err != nil {
-			return err
+		// validate the data layer with it too. Use a synthetic GKNN so
+		// --validate-config works offline with --endpoint-selector when
+		// POD_NAME is unset.
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: namespace, Name: "epp"},
+			GroupKind:      schema.GroupKind{Group: opts.PoolGroup, Kind: "InferencePool"},
 		}
-		r.endpointDiscovery = disc
+		r.endpointDiscovery = newKubernetesDiscoveryForGKNN(source, gknn)
 	}
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	if err != nil {

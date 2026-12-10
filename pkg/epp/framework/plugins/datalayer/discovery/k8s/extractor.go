@@ -65,6 +65,9 @@ func (e *podExtractor) Extract(ctx context.Context, event fwkdl.NotificationEven
 	if event.Object == nil {
 		return nil
 	}
+	if event.Object.GetNamespace() != e.discovery.gknn.Namespace {
+		return nil
+	}
 	store := e.discovery.store
 	logger := log.FromContext(ctx)
 	if !store.PoolHasSynced() {

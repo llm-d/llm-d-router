@@ -172,6 +172,22 @@ func TestPodExtractor(t *testing.T) {
 			},
 			wantAddresses: map[string]string{"pod2": "address-2"},
 		},
+		{
+			name:         "ignore_pod_in_other_namespace",
+			existingPods: []*corev1.Pod{basePod1, basePod2},
+			event: func(t *testing.T) fwkdl.NotificationEvent {
+				return addOrUpdateNotification(t, fwkk8s.FromBase(basePod3).Namespace("other-ns").Labels(matchingLabels).ReadyCondition().ObjRef())
+			},
+			wantAddresses: map[string]string{"pod1": "address-1", "pod2": "address-2"},
+		},
+		{
+			name:         "ignore_delete_in_other_namespace",
+			existingPods: []*corev1.Pod{basePod1, basePod2},
+			event: func(*testing.T) fwkdl.NotificationEvent {
+				return deleteNotification(podGVK, "other-ns", "pod1")
+			},
+			wantAddresses: map[string]string{"pod1": "address-1", "pod2": "address-2"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

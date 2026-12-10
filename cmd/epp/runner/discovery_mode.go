@@ -130,8 +130,14 @@ func newKubernetesDiscovery(opts *runserver.Options) (kubernetesDiscovery, error
 	if err != nil {
 		return nil, err
 	}
-	if flagDiscoverySource(opts) == discoverySourceEndpointSelector {
-		return k8sdiscovery.NewStaticSelectorDiscovery(k8sdiscovery.StaticSelectorPluginType, *gknn), nil
+	return newKubernetesDiscoveryForGKNN(flagDiscoverySource(opts), *gknn), nil
+}
+
+// newKubernetesDiscoveryForGKNN builds the built-in Kubernetes discovery
+// plugin for source and gknn without reading POD_NAME.
+func newKubernetesDiscoveryForGKNN(source discoverySource, gknn common.GKNN) kubernetesDiscovery {
+	if source == discoverySourceEndpointSelector {
+		return k8sdiscovery.NewStaticSelectorDiscovery(k8sdiscovery.StaticSelectorPluginType, gknn)
 	}
-	return k8sdiscovery.NewInferencePoolDiscovery(k8sdiscovery.InferencePoolPluginType, *gknn), nil
+	return k8sdiscovery.NewInferencePoolDiscovery(k8sdiscovery.InferencePoolPluginType, gknn)
 }
