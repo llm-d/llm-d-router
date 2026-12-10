@@ -33,6 +33,7 @@ import (
 
 	pb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr/funcr"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -823,5 +824,95 @@ dataLayer:
 	case <-time.After(300 * time.Millisecond):
 		// Clean shutdown
 		cancel()
+	}
+}
+
+// TestRun_FileDiscoveryConfigRunsWithoutKubernetes drives Run, not
+// runWithFileDiscovery, with a file-discovery configuration and no
+// --validate-config: Run must take the file-discovery path and serve, and a
+// canceled context must end it cleanly. Reading a Kubernetes rest config fails
+// in this test, so a Run that took the Kubernetes path returns that error.
+func TestRun_FileDiscoveryConfigRunsWithoutKubernetes(t *testing.T) {
+	// Any attempt to read a Kubernetes rest config fails: no kubeconfig is
+	// readable and the process is not in a cluster.
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing-kubeconfig"))
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte(
+		"endpoints:\n  - name: stub\n    address: 127.0.0.1\n    port: \"19999\"\n"), 0o644))
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - name: file-discovery
+    type: file-discovery
+    parameters:
+      path: %q
+      watchFile: false
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+  - name: metrics-source
+    type: metrics-data-source
+  - name: metrics-extractor
+    type: core-metrics-extractor
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  injectDefaults: false
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+  sources:
+    - pluginRef: metrics-source
+      extractors:
+        - pluginRef: metrics-extractor
+`, endpointsPath)
+
+	grpcPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+	healthPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+
+	// Run parses os.Args into the global pflag.CommandLine.
+	origArgs, origFlags := os.Args, pflag.CommandLine
+	t.Cleanup(func() { os.Args, pflag.CommandLine = origArgs, origFlags })
+	os.Args = []string{"epp", "--tracing=false", "--secure-serving=false", "--metrics-port=0",
+		fmt.Sprintf("--grpc-port=%d", grpcPort), fmt.Sprintf("--grpc-health-port=%d", healthPort),
+		"--config-text=" + configText}
+	pflag.CommandLine = pflag.NewFlagSet("epp", pflag.ContinueOnError)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- NewRunner().Run(ctx) }()
+
+	healthAddr := fmt.Sprintf("127.0.0.1:%d", healthPort)
+	var earlyErr error
+	returnedEarly := false
+	require.Eventually(t, func() bool {
+		select {
+		case earlyErr = <-done:
+			returnedEarly = true
+			return true
+		default:
+		}
+		return checkHealthServing(healthAddr)
+	}, 30*time.Second, 50*time.Millisecond, "file-discovery health server never reported SERVING")
+	require.False(t, returnedEarly, "Run returned before serving: %v", earlyErr)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not return after the context was canceled")
 	}
 }

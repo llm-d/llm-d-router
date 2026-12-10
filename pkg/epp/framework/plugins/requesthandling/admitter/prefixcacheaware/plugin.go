@@ -398,14 +398,18 @@ func partitionByStage(endpoints []fwksched.Endpoint) (prefill, decode, interleav
 		}
 		wrappers[i].Endpoint = ep
 		wrapped := &wrappers[i]
-		role := ""
-		if meta := ep.GetMetadata(); meta != nil && meta.Labels != nil {
-			role = meta.Labels[bylabel.RoleLabel]
+		role, labeled := "", false
+		if meta := ep.GetMetadata(); meta != nil {
+			role, labeled = meta.Labels[bylabel.RoleLabel]
+		}
+		if !labeled {
+			decode = append(decode, wrapped)
+			continue
 		}
 		switch role {
 		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
 			prefill = append(prefill, wrapped)
-		case bylabel.RoleDecode, "":
+		case bylabel.RoleDecode:
 			decode = append(decode, wrapped)
 		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
 			interleaved = append(interleaved, wrapped)

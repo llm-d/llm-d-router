@@ -18,11 +18,13 @@ package rendezvous
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -104,6 +106,12 @@ func TestResolveGuard(t *testing.T) {
 	handle.AddPlugin("guard", filterPlugin{namedPlugin{"guard"}})
 	handle.AddPlugin("not-a-filter", namedPlugin{"not-a-filter"})
 	handle.AddPlugin("open", failOpenFilter{filterPlugin{namedPlugin{"open"}}})
+	utilizationDetector, err := utilization.UtilizationDetectorFactory("utilization",
+		json.NewDecoder(strings.NewReader(`{"queueDepthThreshold": 5}`)), handle)
+	if err != nil {
+		t.Fatalf("utilization-detector: %v", err)
+	}
+	handle.AddPlugin("utilization", utilizationDetector)
 
 	if g, err := ResolveGuard(handle, "guard", "f"); err != nil || g == nil {
 		t.Fatalf("guard: %v", err)
@@ -112,6 +120,7 @@ func TestResolveGuard(t *testing.T) {
 		"missing":      "not found",
 		"not-a-filter": "is not a scheduling filter",
 		"open":         "fails open",
+		"utilization":  "fails open",
 	} {
 		_, err := ResolveGuard(handle, name, "f")
 		if err == nil || !strings.Contains(err.Error(), want) || !strings.HasPrefix(err.Error(), "f: ") {

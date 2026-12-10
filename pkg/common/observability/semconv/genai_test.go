@@ -41,6 +41,24 @@ func TestGenAISemanticConventions(t *testing.T) {
 			wantKey:  "gen_ai.request.id",
 			wantType: attribute.STRING,
 		},
+		{
+			name:     "GenAIUsageInputTokens",
+			got:      GenAIUsageInputTokens(100),
+			wantKey:  "gen_ai.usage.input_tokens",
+			wantType: attribute.INT64,
+		},
+		{
+			name:     "GenAIUsageOutputTokens",
+			got:      GenAIUsageOutputTokens(10),
+			wantKey:  "gen_ai.usage.output_tokens",
+			wantType: attribute.INT64,
+		},
+		{
+			name:     "GenAIUsageCacheReadInputTokens",
+			got:      GenAIUsageCacheReadInputTokens(64),
+			wantKey:  "gen_ai.usage.cache_read.input_tokens",
+			wantType: attribute.INT64,
+		},
 	}
 
 	for _, tt := range tests {

@@ -92,7 +92,7 @@ func TestHandleRequestSaturatedAfterFlowControlRelease(t *testing.T) {
 	require.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
 	require.Equal(t, string(errcommon.RequestDroppedReasonSaturated), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
 
-	resp, err := errcommon.BuildErrResponse(err, reqcommon.APITypeCompletions)
+	resp, err := errcommon.BuildErrResponse(err, reqcommon.APITypeCompletions, "")
 	require.NoError(t, err)
 	require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, resp.GetImmediateResponse().GetStatus().GetCode())
 }
