@@ -23,7 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"syscall"
@@ -944,9 +944,13 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
 	mesh(a, b)
+	// A value delivered in each direction shows that both links are connected
+	// and served, so the baseline includes the goroutines of the link that the
+	// loop closes and reopens.
+	a.loads.set(testEndpointID, 2)
 	b.loads.set(testEndpointID, 1)
-	publishUntil(t, func() bool { return a.requests(testEndpointID) == 1 }, a, b)
-	baseline := runtime.NumGoroutine()
+	publishUntil(t, func() bool { return a.requests(testEndpointID) == 3 && b.requests(testEndpointID) == 3 }, a, b)
+	baseline, baselineTotal := goroutineStacks()
 
 	for range 20 {
 		a.peers.set()
@@ -954,8 +958,38 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 		a.peers.set(peerOf("b", b.address()))
 		require.Eventually(t, func() bool { l := a.link("b"); return l != nil && l.downSince.Load() == 0 }, eventually, tick)
 	}
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= baseline+2 }, eventually, 10*time.Millisecond,
-		"goroutines after 20 link closes: %d, baseline %d", runtime.NumGoroutine(), baseline)
+	drained := assert.Eventually(t, func() bool {
+		_, total := goroutineStacks()
+		return total <= baselineTotal+2
+	}, eventually, 10*time.Millisecond)
+	if !drained {
+		stacks, total := goroutineStacks()
+		var added strings.Builder
+		for stack, count := range stacks {
+			if count > baseline[stack] {
+				fmt.Fprintf(&added, "%d above baseline:\n%s\n\n", count-baseline[stack], stack)
+			}
+		}
+		t.Fatalf("goroutines after 20 link closes: %d, baseline %d\n%s", total, baselineTotal, added.String())
+	}
+}
+
+// goroutineStacks returns the number of live goroutines by stack, and their
+// total.
+func goroutineStacks() (stacks map[string]int, total int) {
+	var profile bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&profile, 1)
+	_, records, _ := strings.Cut(profile.String(), "\n")
+	stacks = map[string]int{}
+	for record := range strings.SplitSeq(records, "\n\n") {
+		header, frames, _ := strings.Cut(record, "\n")
+		var count int
+		if _, err := fmt.Sscanf(header, "%d @", &count); err == nil {
+			stacks[frames] += count
+			total += count
+		}
+	}
+	return stacks, total
 }
 
 func TestDownSinceRecordedWhenStreamEnds(t *testing.T) {
