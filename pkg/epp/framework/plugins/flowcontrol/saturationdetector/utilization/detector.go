@@ -316,3 +316,9 @@ func (d *Detector) Filter(
 	}
 	return filtered
 }
+
+// FailsOpen reports that Filter returns every endpoint when all are over their
+// limit or stale, which hides from a caller that no endpoint has room.
+func (d *Detector) FailsOpen() bool {
+	return true
+}
