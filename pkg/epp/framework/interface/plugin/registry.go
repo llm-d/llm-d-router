@@ -25,23 +25,24 @@ import (
 )
 
 // FactoryFunc is the definition of the factory functions that are used to instantiate plugins
-// specified in a configuration. The framework provides a strict decoder
-// (DisallowUnknownFields) over the plugin's raw parameters, or nil when the plugin was
-// instantiated without parameters (e.g., as a default producer). Factories that ignore
-// parameters can take the decoder as `_ *json.Decoder`.
+// specified in a configuration. The framework provides a non-nil strict decoder
+// (DisallowUnknownFields) over the plugin's raw parameters, using an empty JSON object
+// ("{}") when the plugin has no parameters (e.g., as a default plugin or default producer).
+// Factories that ignore parameters can take the decoder as `_ *json.Decoder`.
 type FactoryFunc func(name string, parameters *json.Decoder, handle Handle) (Plugin, error)
 
 // ConfigParserFunc is the definition of the factory functions that are used to parse the
 // parameters of plugins that have been registered as having dependencies on other plugins
 type ConfigParserFunc func(parameters *json.Decoder, handle Handle) (any, error)
 
-// StrictDecoder returns a *json.Decoder configured with DisallowUnknownFields over the
-// given raw plugin parameters, or nil when raw is empty. The framework uses this when
-// invoking factories so each plugin gets uniform strict parsing; tests use it to
-// construct factory arguments without duplicating the decoder boilerplate.
+// StrictDecoder returns a non-nil *json.Decoder configured with DisallowUnknownFields over
+// raw. When raw is empty or whitespace-only, it decodes an empty JSON object ("{}") so
+// factories can call Decode without nil-checking the decoder. The framework uses this when
+// invoking factories so each plugin gets uniform strict parsing; tests use it to construct
+// factory arguments without duplicating the decoder boilerplate.
 func StrictDecoder(raw json.RawMessage) *json.Decoder {
-	if len(raw) == 0 {
-		return nil
+	if len(bytes.TrimSpace(raw)) == 0 {
+		raw = json.RawMessage("{}")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
