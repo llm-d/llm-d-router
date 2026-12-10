@@ -165,8 +165,11 @@ func (m *CostAwareMemoryIndex) MaxCost() int64 {
 }
 
 // CostPodCache wraps a sync.Map of PodEntry and provides cost calculation for memory usage estimation.
+// The map key is the pod identity with RetrievalSpan cleared. The map value is
+// that entry's RetrievalSpan, so Add and Delete stay O(1) when only the span
+// changes. Readers put the value back onto the entry.
 type CostPodCache struct {
-	cache sync.Map // map[PodEntry]struct{}
+	cache sync.Map // map[PodEntry]int
 	// size tracks the number of entries in cache for O(1) Len().
 	size atomic.Int64
 	// key is the request-key string this cache is stored under. It is captured so
@@ -177,50 +180,36 @@ type CostPodCache struct {
 
 // Add inserts entry into the cache.
 //
-// An exact record, including RetrievalSpan, takes the atomic LoadOrStore fast
-// path and does not change the size. A same-identity record whose span
-// differs is replaced: the map is scanned and the older key is deleted.
-// That scan is correct only when same-identity adds are serialized.
-// CostAwareMemoryIndex.Add and Evict hold m.mu across every call, which
-// provides that serialization. Concurrent unsynchronized adds of the same
-// identity with different spans can drop both records.
+// RetrievalSpan is stored as the value, so a later add of the same pod with a
+// different span replaces that value in one Swap and does not change the size.
 func (c *CostPodCache) Add(entry PodEntry) {
-	if _, loaded := c.cache.LoadOrStore(entry, struct{}{}); loaded {
-		return
-	}
-	c.size.Add(1)
-
-	var stale []PodEntry
-	c.cache.Range(func(k, _ interface{}) bool {
-		existing, ok := k.(PodEntry)
-		if !ok || existing == entry {
-			return true
-		}
-		if existing.SameIdentity(entry) {
-			stale = append(stale, existing)
-		}
-		return true
-	})
-	for _, old := range stale {
-		if _, loaded := c.cache.LoadAndDelete(old); loaded {
-			c.size.Add(-1)
-		}
+	id := entry
+	id.RetrievalSpan = 0
+	if _, loaded := c.cache.Swap(id, entry.RetrievalSpan); !loaded {
+		c.size.Add(1)
 	}
 }
 
-// Delete removes every record with entry's identity. Evict passes entries
-// without RetrievalSpan, so the span-bearing key cannot be deleted by value.
-// Callers serialize this with Add via CostAwareMemoryIndex.m.mu.
+// Delete removes the record with entry's identity. Evict passes entries
+// without RetrievalSpan; the key is stored the same way.
 func (c *CostPodCache) Delete(entry PodEntry) {
-	c.cache.Range(func(k, _ interface{}) bool {
-		existing, ok := k.(PodEntry)
-		if ok && existing.SameIdentity(entry) {
-			if _, loaded := c.cache.LoadAndDelete(existing); loaded {
-				c.size.Add(-1)
-			}
-		}
-		return true
-	})
+	id := entry
+	id.RetrievalSpan = 0
+	if _, loaded := c.cache.LoadAndDelete(id); loaded {
+		c.size.Add(-1)
+	}
+}
+
+// podFromCache rebuilds a PodEntry from a cache key and its span value.
+func podFromCache(key, value any) (PodEntry, bool) {
+	pod, ok := key.(PodEntry)
+	if !ok {
+		return PodEntry{}, false
+	}
+	if span, ok := value.(int); ok {
+		pod.RetrievalSpan = span
+	}
+	return pod, true
 }
 
 // Len returns the number of entries in the cache.
@@ -347,7 +336,7 @@ func (m *CostAwareMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHa
 		if podIdentifierSet.Len() == 0 {
 			// If no pod identifiers are provided, return all pods
 			pods.cache.Range(func(k, value interface{}) bool {
-				if pod, ok := k.(PodEntry); ok {
+				if pod, ok := podFromCache(k, value); ok {
 					filteredPods = append(filteredPods, pod)
 				}
 				return true
@@ -355,7 +344,7 @@ func (m *CostAwareMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHa
 		} else {
 			// Filter pods based on the provided pod identifiers
 			pods.cache.Range(func(k, value interface{}) bool {
-				if pod, ok := k.(PodEntry); ok {
+				if pod, ok := podFromCache(k, value); ok {
 					if podIdentifierSet.Has(pod.PodIdentifier) {
 						filteredPods = append(filteredPods, pod)
 					}
@@ -504,8 +493,8 @@ func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, keys []string) {
 		// Collect-then-delete: sync.Map.Range tolerates deletes by f, but collecting
 		// first keeps the deletion explicit and the iteration simple.
 		var matched []PodEntry
-		podCache.cache.Range(func(k, _ any) bool {
-			if entry, ok := k.(PodEntry); ok && entry.PodIdentifier == podIdentifier {
+		podCache.cache.Range(func(k, value any) bool {
+			if entry, ok := podFromCache(k, value); ok && entry.PodIdentifier == podIdentifier {
 				matched = append(matched, entry)
 			}
 			return true

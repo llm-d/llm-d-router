@@ -1391,7 +1391,7 @@ func TestMatchBlockKeysRetrievalSpanShorterUnitCompletesFirst(t *testing.T) {
 	require.NoError(t, err)
 	assertPodMatches(t, map[string]kvcache.PodMatch{
 		pod: {
-			WeightedScore:   2.0,
+			WeightedScore:   1.6, // cpu 0.8; the unfinished gpu unit does not score
 			MatchedBlocks:   2,
 			ConfirmedBlocks: 2,
 			BlocksByTier:    map[string]int{"gpu": 0, "cpu": 2},
@@ -1407,6 +1407,51 @@ func TestMatchBlockKeysRetrievalSpanShorterUnitCompletesFirst(t *testing.T) {
 			ConfirmedBlocks: 4,
 			BlocksByTier:    map[string]int{"gpu": 4, "cpu": 2},
 		},
+	}, got)
+}
+
+// TestMatchBlockKeysRetrievalSpanTailOnly covers a storage tier whose
+// retrieval span is greater than one. Another pod's primary chain must keep
+// that storage unscored, the same rule as span-1 tail-only tiers. Storage
+// alone still scores, and only once its unit completes.
+func TestMatchBlockKeysRetrievalSpanTailOnly(t *testing.T) {
+	ctx := context.Background()
+	keys := []kvblock.BlockHash{10, 20, 30, 40}
+	gpu := kvblock.PodEntry{PodIdentifier: "gpu-pod", DeviceTier: "gpu"}
+	storage := kvblock.PodEntry{PodIdentifier: "disk-pod", DeviceTier: "storage", RetrievalSpan: 4}
+
+	indexer, idx := newMatcher(t, tailOnlyBackends())
+	for _, key := range keys {
+		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{gpu, storage}))
+	}
+
+	got, err := indexer.MatchBlockKeys(ctx, keys[:2], nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		"gpu-pod":  {WeightedScore: 2.0, MatchedBlocks: 2, ConfirmedBlocks: 2, BlocksByTier: map[string]int{"gpu": 2}},
+		"disk-pod": {WeightedScore: 0, MatchedBlocks: 0, ConfirmedBlocks: 0, BlocksByTier: map[string]int{"storage": 0}},
+	}, got)
+
+	got, err = indexer.MatchBlockKeys(ctx, keys, nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		"gpu-pod":  {WeightedScore: 4.0, MatchedBlocks: 4, ConfirmedBlocks: 4, BlocksByTier: map[string]int{"gpu": 4}},
+		"disk-pod": {WeightedScore: 0, MatchedBlocks: 4, ConfirmedBlocks: 4, BlocksByTier: map[string]int{"storage": 4}},
+	}, got)
+
+	storageOnly, storageIdx := newMatcher(t, tailOnlyBackends())
+	for _, key := range keys {
+		require.NoError(t, storageIdx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{storage}))
+	}
+	got, err = storageOnly.MatchBlockKeys(ctx, keys[:3], nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		"disk-pod": {WeightedScore: 0, MatchedBlocks: 0, ConfirmedBlocks: 0, BlocksByTier: map[string]int{"storage": 0}},
+	}, got)
+	got, err = storageOnly.MatchBlockKeys(ctx, keys, nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		"disk-pod": {WeightedScore: 2.4, MatchedBlocks: 4, ConfirmedBlocks: 4, BlocksByTier: map[string]int{"storage": 4}},
 	}, got)
 }
 

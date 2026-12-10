@@ -827,8 +827,12 @@ func itemSpan(ef *kvblock.BlockExtraFeatures, k, engineBlockSize int) (int, int)
 }
 
 // handleDeviceTierUpdate handles offloading/location-only events (e.g., DeviceTier=CPU
-// with no tokens). It expands each engine key to every mapped request key and
-// re-Adds with both key lists so RetrievalSpan is stamped for 1:many mappings.
+// with no tokens). It expands each engine key to the canonical request keys the
+// index already maps, skipping many:1 interior keys, and records those keys in
+// one Add per retrieval span. The engine keys are not passed back to Add: doing
+// so would replace a 1:many mapping with a 1:1 mapping and mark an interior
+// engine block as the end of a canonical block. RetrievalSpan is stamped on the
+// entries because a nil engine-key list would otherwise force span 1.
 //
 // It returns true only when at least one engine key resolved and the resulting
 // PodEntry was added to the index, so the caller knows the store took effect
@@ -851,17 +855,24 @@ func (p *Pool) handleDeviceTierUpdate(
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
 	}
-	added := false
-	for i, ek := range engineKeys {
+	bySpan := make(map[int][]kvblock.BlockHash)
+	var spans []int
+	for i := range engineKeys {
 		if i >= len(groups) || len(groups[i]) == 0 {
 			continue
 		}
-		// Pass the engine key with its full request-key chain so Add can
-		// stamp RetrievalSpan (nil engineKeys would force span 1).
-		if err := p.index.Add(ctx, []kvblock.BlockHash{ek}, groups[i], podEntries); err != nil {
+		span := len(groups[i])
+		if _, ok := bySpan[span]; !ok {
+			spans = append(spans, span)
+		}
+		bySpan[span] = append(bySpan[span], groups[i]...)
+	}
+	added := false
+	for _, span := range spans {
+		entries := podEntriesWithSpan(podEntries, span)
+		if err := p.index.Add(ctx, nil, bySpan[span], entries); err != nil {
 			debugLogger.Error(err, "Failed to add device-tier update to index",
-				"podIdentifier", podIdentifier, "deviceTier", deviceTier,
-				"engineKey", ek.String())
+				"podIdentifier", podIdentifier, "deviceTier", deviceTier, "retrievalSpan", span)
 			continue
 		}
 		added = true
@@ -882,11 +893,14 @@ func (p *Pool) addToMappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
 ) bool {
-	requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
+	requestKeys, span := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
 	if requestKeys == nil {
 		return false
 	}
-	if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+	// A 1:many engine block covers several canonical keys. Stamp that span;
+	// Add with a nil engine-key list would otherwise record span 1 and
+	// over-count a partial prefix.
+	if err := p.index.Add(ctx, nil, requestKeys, podEntriesWithSpan(podEntries, span)); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
@@ -897,26 +911,34 @@ func (p *Pool) addToMappedRequestKeys(
 }
 
 // mappedRequestKeys returns the request keys the index maps engineKeys to, for
-// the canonical blocks ev holds every token of. An engine block smaller than
-// the canonical block holds part of one, and its request key counts only when
-// ev carries the rest of that block. The result is nil unless those keys
-// account for every whole canonical block in ev's tokens.
+// the canonical blocks ev holds every token of, and the retrieval span of a
+// 1:many engine block (1 when every mapping is 1:1). An engine block smaller
+// than the canonical block holds part of one, and its request key counts only
+// when ev carries the rest of that block. The keys are nil unless they account
+// for every whole canonical block in ev's tokens.
 func (p *Pool) mappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
-) []kvblock.BlockHash {
+) ([]kvblock.BlockHash, int) {
 	want := len(ev.Tokens) / canonicalBlockSize
 	size := engineBlockSize(ev)
 	if want == 0 || size <= 0 {
-		return nil
+		return nil, 0
 	}
 	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
 	if err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
-		return nil
+		return nil, 0
 	}
 	held := make(map[kvblock.BlockHash]int, len(engineKeys))
 	var requestKeys []kvblock.BlockHash
+	span := 1
 	for _, rks := range groups {
+		if len(rks) == 0 {
+			continue
+		}
+		if len(rks) > span {
+			span = len(rks)
+		}
 		for _, rk := range rks {
 			before := held[rk]
 			held[rk] = before + size/len(rks)
@@ -926,9 +948,25 @@ func (p *Pool) mappedRequestKeys(
 		}
 	}
 	if len(requestKeys) != want {
-		return nil
+		return nil, 0
 	}
-	return requestKeys
+	return requestKeys, span
+}
+
+// podEntriesWithSpan copies entries and stamps RetrievalSpan when one engine
+// block covers more than one canonical key. Span 1 returns the original slice.
+func podEntriesWithSpan(entries []kvblock.PodEntry, span int) []kvblock.PodEntry {
+	if span <= 1 {
+		return entries
+	}
+	out := make([]kvblock.PodEntry, len(entries))
+	for i := range entries {
+		out[i] = entries[i]
+		if out[i].RetrievalSpan < 1 {
+			out[i].RetrievalSpan = span
+		}
+	}
+	return out
 }
 
 func observeProcessingLag(timestamp float64) {

@@ -356,14 +356,10 @@ type unitTrack struct {
 	seenSpan int
 	pending  int
 	unitSpan int
-}
-
-// deferredKey is one multi-span-only key whose weight is waiting for a
-// retrieval unit to complete. covers lists the in-progress units that still
-// include the key; the weight is dropped once every cover aborts.
-type deferredKey struct {
-	weight float64
-	covers []uint32
+	// weight and primary are the tier's scoring weight at the latest key.
+	// An incomplete unit does not fold this weight into the slot.
+	weight  float64
+	primary bool
 }
 
 // tierWeight is one tier's resolved weight, keyed by tier ordinal.
@@ -403,10 +399,11 @@ type matchSlot struct {
 	// tiers that are absent from tiers because they were not on the first key.
 	units    []unitTrack
 	unitsBuf [2]unitTrack
-	// uncredited holds per-key weights for keys the pod holds that have not
-	// yet been credited because every entry at those keys belonged to an
-	// incomplete multi-key retrieval unit.
-	uncredited []deferredKey
+	// credited[i] is the weight already added to score for request key i.
+	// NaN means the key is held only by retrieval units that have not
+	// completed, so it has not been counted yet. A completed tier raises the
+	// stored weight when it is higher and does not count the key again.
+	credited []float64
 	// keyHoldSpan1 / keyHoldMulti record how the pod holds the current key.
 	// MatchedBlocks credits span-1 holds immediately; multi-span-only holds
 	// defer credit until a retrieval unit completes.
@@ -510,10 +507,7 @@ func releaseAccumulator(a *prefixAccumulator) {
 		a.slots[i].pod = ""
 		clear(a.slots[i].tiers)
 		clear(a.slots[i].units)
-		for j := range a.slots[i].uncredited {
-			a.slots[i].uncredited[j].covers = nil
-		}
-		a.slots[i].uncredited = a.slots[i].uncredited[:0]
+		a.slots[i].credited = a.slots[i].credited[:0]
 	}
 	if a.pods != nil {
 		clear(a.pods)
@@ -643,32 +637,39 @@ func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint3
 	w, primary := a.weightOf(tier, tierOrdinal)
 	if slot.seen != a.keyStamp {
 		slot.seen = a.keyStamp
-		slot.primaryWeight, slot.otherWeight = 0, 0
-		slot.weight = w
+		slot.primaryWeight, slot.otherWeight, slot.weight = 0, 0, 0
 		slot.keyHoldSpan1 = false
 		slot.keyHoldMulti = false
-	} else if w > slot.weight {
-		slot.weight = w
 	}
-	switch {
-	case !primary:
-		slot.otherWeight = max(slot.otherWeight, w)
-	case slot.primarySeen != a.keyStamp:
-		slot.primarySeen = a.keyStamp
-		slot.primaryWeight = w
-	default:
-		slot.primaryWeight = max(slot.primaryWeight, w)
-	}
-
 	if span < 1 {
 		span = 1
 	}
-	if span == 1 {
-		slot.keyHoldSpan1 = true
-	} else {
+	// A multi-span tier is not scoreable until its retrieval unit completes.
+	// Folding its weight here would let an incomplete GPU tier outrank a
+	// finished CPU tier, and would let a tail-only tier score on every key.
+	// The primary flag is still recorded so a live primary chain keeps
+	// tail-only tiers quiet.
+	if span > 1 {
 		a.sawMulti = true
 		slot.keyHoldMulti = true
-		a.noteUnit(slot, tierOrdinal, span)
+		a.noteUnit(slot, tierOrdinal, span, w, primary)
+		if primary {
+			slot.primarySeen = a.keyStamp
+		}
+	} else {
+		slot.keyHoldSpan1 = true
+		if w > slot.weight {
+			slot.weight = w
+		}
+		switch {
+		case !primary:
+			slot.otherWeight = max(slot.otherWeight, w)
+		case slot.primarySeen != a.keyStamp:
+			slot.primarySeen = a.keyStamp
+			slot.primaryWeight = w
+		default:
+			slot.primaryWeight = max(slot.primaryWeight, w)
+		}
 	}
 	if !a.stampTier(slot, tierOrdinal, span) && a.first {
 		slot.tiers = append(slot.tiers, tierChain{
@@ -800,15 +801,19 @@ func podEntriesHaveMultiSpan(entries []kvblock.PodEntry) bool {
 
 // noteUnit records that a multi-span tier is held at the current key.
 // The tier is tracked even when it is not part of the first-key prefix.
-func (a *prefixAccumulator) noteUnit(slot *matchSlot, ordinal uint32, span int) {
+func (a *prefixAccumulator) noteUnit(slot *matchSlot, ordinal uint32, span int, weight float64, primary bool) {
 	for i := range slot.units {
 		if slot.units[i].ordinal == ordinal {
 			slot.units[i].seen = a.keyStamp
 			slot.units[i].seenSpan = span
+			slot.units[i].weight = weight
+			slot.units[i].primary = primary
 			return
 		}
 	}
-	slot.units = append(slot.units, unitTrack{ordinal: ordinal, seen: a.keyStamp, seenSpan: span})
+	slot.units = append(slot.units, unitTrack{
+		ordinal: ordinal, seen: a.keyStamp, seenSpan: span, weight: weight, primary: primary,
+	})
 }
 
 // stampTier marks tier as held at the current key with the given retrieval
@@ -832,17 +837,35 @@ func (a *prefixAccumulator) endKey() bool {
 	if !a.sawMulti {
 		return a.endKeyIndependent()
 	}
+	// Same tail-only gate as the span-1 path. A primary chain, including one
+	// held only through an unfinished multi-span tier, keeps storage from
+	// scoring at this key.
+	othersScore := true
 	if a.first {
 		a.first = false
+		if len(a.tailOnly) > 0 {
+			for i := range a.slots {
+				s := &a.slots[i]
+				s.primaryAlive = s.primarySeen == a.keyStamp
+				othersScore = othersScore && !s.primaryAlive
+			}
+		}
 		for i := range a.slots {
 			s := &a.slots[i]
 			s.alive = true
-			a.creditKey(s, true)
+			a.creditKey(s, true, othersScore)
 			a.active = append(a.active, int32(i))
 		}
 		return len(a.active) > 0
 	}
 
+	if len(a.tailOnly) > 0 {
+		for _, i := range a.active {
+			s := &a.slots[i]
+			s.primaryAlive = s.primaryAlive && s.seen == a.keyStamp && s.primarySeen == a.keyStamp
+			othersScore = othersScore && !s.primaryAlive
+		}
+	}
 	keep := a.active[:0]
 	for _, i := range a.active {
 		s := &a.slots[i]
@@ -850,7 +873,7 @@ func (a *prefixAccumulator) endKey() bool {
 			s.alive = false
 			continue // the chain ends at the first key the pod does not hold
 		}
-		a.creditKey(s, false)
+		a.creditKey(s, false, othersScore)
 		keep = append(keep, i)
 	}
 	a.active = keep
@@ -947,28 +970,27 @@ func (s *matchSlot) keyWeight(keyStamp uint32, othersScore bool) float64 {
 //
 // MatchedBlocks / WeightedScore credit a key when the pod holds it through at
 // least one span-1 entry, or when a multi-key retrieval unit completes.
-// Holding a key only through an incomplete multi-key unit defers that credit.
+// Holding a key only through an incomplete multi-key unit leaves it uncredited.
 // A unit completes even when its tier was missing from the first key or broke
-// on an earlier key. An aborted unit drops the deferred keys that no other
-// in-progress unit still covers.
+// on an earlier key. An aborted unit scores nothing. The weight applied is
+// that tier's own weight, and only when the tier is primary or tail-only
+// tiers are allowed to score at this key. A later, heavier unit can raise
+// the score of a key that was already counted.
 //
 // BlocksByTier still requires a contiguous per-tier chain among tiers present
 // on the first key: a tier that missed an earlier key stays broken.
-func (a *prefixAccumulator) creditKey(s *matchSlot, first bool) {
+func (a *prefixAccumulator) creditKey(s *matchSlot, first bool, othersScore bool) {
 	a.creditBlocksByTier(s, first)
 
-	var openBuf [4]uint32
 	var doneBuf [4]finishedUnit
-	var abortBuf [4]uint32
-	open := openBuf[:0]
 	done := doneBuf[:0]
-	aborted := abortBuf[:0]
 
 	for u := range s.units {
 		ut := &s.units[u]
 		if ut.seen != a.keyStamp {
+			// The unit aborted. Nothing was scored for it, so dropping the
+			// progress is enough: a later unit of the same tier starts clean.
 			if ut.pending > 0 {
-				aborted = append(aborted, ut.ordinal)
 				ut.pending = 0
 				ut.unitSpan = 0
 			}
@@ -983,21 +1005,14 @@ func (a *prefixAccumulator) creditKey(s *matchSlot, first bool) {
 		}
 		ut.pending++
 		if ut.pending == ut.unitSpan {
-			done = append(done, finishedUnit{ordinal: ut.ordinal, blocks: ut.unitSpan})
+			weight := ut.weight
+			if !ut.primary && !othersScore {
+				weight = 0
+			}
+			done = append(done, finishedUnit{ordinal: ut.ordinal, blocks: ut.unitSpan, weight: weight})
 			ut.pending = 0
 			ut.unitSpan = 0
-			continue
 		}
-		open = append(open, ut.ordinal)
-	}
-	// Forget aborted covers before crediting a unit that finished on this
-	// key, so a finished unit can still claim a key the aborted one shared.
-	for _, ordinal := range aborted {
-		discardUnit(s, ordinal)
-	}
-	for _, fin := range done {
-		noteTierBlocks(s, fin.ordinal, fin.blocks)
-		creditUnit(s, fin.ordinal)
 	}
 
 	// ConfirmedBlocks must stay a continuous non-speculative prefix. Update
@@ -1010,36 +1025,49 @@ func (a *prefixAccumulator) creditKey(s *matchSlot, first bool) {
 		s.confirmedAlive = false
 	}
 
-	switch {
-	case s.keyHoldSpan1:
-		s.matched++
-		s.score += s.weight
-		if keyConfirmed && s.confirmedAlive {
+	pos := int(a.pos) - 1
+	if pos < 0 {
+		pos = 0
+	}
+	if s.keyHoldSpan1 {
+		if s.applyCredit(pos, s.keyWeight(a.keyStamp, othersScore)) && keyConfirmed && s.confirmedAlive {
 			s.confirmed++
 		}
-		if len(done) > 0 {
-			if s.confirmedAlive {
-				s.confirmed = s.matched
-			}
-		} else if !unitPending(s) {
-			// No retrieval unit is in progress. Leftover weights belong to
-			// units that already aborted; len(uncredited) is not itself a
-			// reason to keep them.
-			s.uncredited = s.uncredited[:0]
+	}
+	for _, fin := range done {
+		noteTierBlocks(s, fin.ordinal, fin.blocks)
+		start := pos - fin.blocks + 1
+		if start < 0 {
+			start = 0
 		}
-	case len(done) > 0:
-		s.matched++
-		s.score += s.weight
+		for p := start; p <= pos; p++ {
+			s.applyCredit(p, fin.weight)
+		}
 		if s.confirmedAlive {
 			s.confirmed = s.matched
 		}
-	default:
-		if s.keyHoldMulti && len(open) > 0 {
-			covers := make([]uint32, len(open))
-			copy(covers, open)
-			s.uncredited = append(s.uncredited, deferredKey{weight: s.weight, covers: covers})
-		}
 	}
+}
+
+// applyCredit records weight for request key pos. The first credit counts the
+// key; a later credit only raises the score when weight is higher.
+// It reports whether this call counted a new key.
+func (s *matchSlot) applyCredit(pos int, weight float64) bool {
+	for len(s.credited) <= pos {
+		s.credited = append(s.credited, math.NaN())
+	}
+	prev := s.credited[pos]
+	if math.IsNaN(prev) {
+		s.credited[pos] = weight
+		s.score += weight
+		s.matched++
+		return true
+	}
+	if weight > prev {
+		s.score += weight - prev
+		s.credited[pos] = weight
+	}
+	return false
 }
 
 // creditBlocksByTier updates contiguous per-tier counts. Multi-span counts are
@@ -1077,6 +1105,7 @@ func (a *prefixAccumulator) creditBlocksByTier(s *matchSlot, first bool) {
 type finishedUnit struct {
 	ordinal uint32
 	blocks  int
+	weight  float64
 }
 
 // noteTierBlocks adds a completed unit to BlocksByTier when that tier's
@@ -1092,68 +1121,6 @@ func noteTierBlocks(s *matchSlot, ordinal uint32, blocks int) {
 			return
 		}
 	}
-}
-
-// unitPending reports whether any retrieval unit is still accumulating.
-// Deferred weights are not a signal: an aborted unit leaves weights behind
-// until they are discarded.
-func unitPending(s *matchSlot) bool {
-	for i := range s.units {
-		if s.units[i].pending > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// discardUnit drops one aborted unit. A deferred key is removed only when no
-// other in-progress unit still covers it.
-func discardUnit(s *matchSlot, ordinal uint32) {
-	kept := s.uncredited[:0]
-	for i := range s.uncredited {
-		covers := removeOrdinal(s.uncredited[i].covers, ordinal)
-		if len(covers) == 0 {
-			continue
-		}
-		s.uncredited[i].covers = covers
-		kept = append(kept, s.uncredited[i])
-	}
-	s.uncredited = kept
-}
-
-// creditUnit scores every deferred key still covered by a unit that just
-// finished, then removes those keys so a later unit cannot score them again.
-func creditUnit(s *matchSlot, ordinal uint32) {
-	kept := s.uncredited[:0]
-	for i := range s.uncredited {
-		if !containsOrdinal(s.uncredited[i].covers, ordinal) {
-			kept = append(kept, s.uncredited[i])
-			continue
-		}
-		s.score += s.uncredited[i].weight
-		s.matched++
-	}
-	s.uncredited = kept
-}
-
-func containsOrdinal(ids []uint32, ordinal uint32) bool {
-	for _, id := range ids {
-		if id == ordinal {
-			return true
-		}
-	}
-	return false
-}
-
-func removeOrdinal(ids []uint32, ordinal uint32) []uint32 {
-	n := 0
-	for _, id := range ids {
-		if id != ordinal {
-			ids[n] = id
-			n++
-		}
-	}
-	return ids[:n]
 }
 
 // result materializes the accumulated matches.
@@ -1189,8 +1156,8 @@ func (a *prefixAccumulator) newSlot(pod string) int32 {
 	if cap(s.units) > len(s.unitsBuf) {
 		units = s.units[:0]
 	}
-	uncredited := s.uncredited[:0]
-	*s = matchSlot{pod: pod, uncredited: uncredited}
+	credited := s.credited[:0]
+	*s = matchSlot{pod: pod, credited: credited}
 	if tiers != nil {
 		s.tiers = tiers
 	} else {

@@ -3955,3 +3955,55 @@ func TestCPUOffloadWithoutTokensStampsRetrievalSpan(t *testing.T) {
 		assert.Equal(t, 4, tiers["cpu"].RetrievalSpan, "cpu span on %v", ck)
 	}
 }
+
+// TestCPUOffloadWithTokensStampsRetrievalSpan covers a 64-token GPU block that
+// is later offloaded to CPU with the tokens still attached. That path records
+// the mapped request keys with a nil engine-key list, so the CPU entries must
+// carry RetrievalSpan=4 themselves. Span 1 would credit prefixes of 1, 2, and
+// 3 keys.
+func TestCPUOffloadWithTokensStampsRetrievalSpan(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 16)
+
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(1, 420)
+
+	pool.processEventBatch(ctx, &EventBatch{
+		Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: engineKeys,
+				BlockSize:   64,
+				Tokens:      tokens,
+				ParentHash:  0,
+			},
+		},
+	}, "pod-offload-tokens", "test-model")
+
+	pool.processEventBatch(ctx, &EventBatch{
+		Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: engineKeys,
+				BlockSize:   64,
+				Tokens:      tokens,
+				ParentHash:  0,
+				DeviceTier:  "CPU",
+			},
+		},
+	}, "pod-offload-tokens", "test-model")
+
+	canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	require.Len(t, canonicalKeys, 4)
+
+	for i, ck := range canonicalKeys {
+		looked, err := idx.Lookup(ctx, []kvblock.BlockHash{ck}, nil)
+		require.NoError(t, err)
+		require.Len(t, looked[ck], 2, "gpu and cpu entries for canonical key %v", ck)
+		tiers := map[string]kvblock.PodEntry{}
+		for _, pe := range looked[ck] {
+			tiers[pe.DeviceTier] = pe
+		}
+		require.Contains(t, tiers, "cpu")
+		assert.Equal(t, 4, tiers["cpu"].RetrievalSpan, "cpu span on key %d", i)
+	}
+}
