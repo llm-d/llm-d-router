@@ -1,0 +1,106 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package runner
+
+import (
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
+)
+
+// Endpoint discovery is selected along two axes:
+//
+//   - discoverySource: where the endpoints come from: the Kubernetes Pod
+//     discovery selected by --pool-name or --endpoint-selector, or the
+//     EndpointDiscovery plugin referenced by
+//     dataLayer.discovery.endpoints.pluginRef.
+//   - runMode: whether the EPP runs under a Kubernetes controller manager.
+//
+// Run and validateConfig resolve both with selectDiscovery. setup, which runs
+// only in Kubernetes mode, takes the source from the flags with
+// flagDiscoverySource.
+
+// discoverySource identifies where the endpoint set comes from.
+type discoverySource int
+
+const (
+	// discoverySourceUnknown is the zero value. selectDiscovery returns it
+	// only together with an error.
+	discoverySourceUnknown discoverySource = iota
+	// discoverySourcePoolName discovers the Pods selected by the InferencePool
+	// named by --pool-name.
+	discoverySourcePoolName
+	// discoverySourceEndpointSelector discovers the Pods matching
+	// --endpoint-selector.
+	discoverySourceEndpointSelector
+	// discoverySourceConfig is the plugin referenced by
+	// dataLayer.discovery.endpoints.pluginRef.
+	discoverySourceConfig
+)
+
+// runMode is how the EPP runs.
+type runMode int
+
+const (
+	// runModeUnknown is the zero value. selectDiscovery returns it only
+	// together with an error.
+	runModeUnknown runMode = iota
+	// runModeK8s runs under a Kubernetes controller manager (see
+	// setup), which provides leader election, the authenticated metrics
+	// server, graceful drain, and the watches of data layer notification
+	// sources.
+	runModeK8s
+	// runModeNonK8s runs without a controller manager or Kubernetes API
+	// server (see runFileDiscovery). It serves discovery plugins that need no
+	// Kubernetes objects, such as file-discovery.
+	runModeNonK8s
+)
+
+// selectDiscovery returns the discovery source and run mode selected by the
+// configuration and flags. A configured endpoint discovery plugin takes
+// precedence and runs without a controller manager; otherwise the flags must
+// select exactly one of --pool-name and --endpoint-selector, and the Pod
+// discovery they select runs under one. Run and validateConfig both call it,
+// so they accept the same configurations.
+func selectDiscovery(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) (discoverySource, runMode, error) {
+	if endpointDiscoveryConfigured(rawConfig) {
+		return discoverySourceConfig, runModeNonK8s, nil
+	}
+	if err := validateKubernetesDiscoveryFlags(opts); err != nil {
+		return discoverySourceUnknown, runModeUnknown, err
+	}
+	return flagDiscoverySource(opts), runModeK8s, nil
+}
+
+// endpointDiscoveryConfigured reports whether the configuration references an
+// endpoint discovery plugin. A nil configuration references none.
+func endpointDiscoveryConfigured(rawConfig *configapiv1.EndpointPickerConfig) bool {
+	if rawConfig == nil {
+		return false
+	}
+	dl := rawConfig.DataLayer
+	return dl != nil && dl.Discovery != nil && dl.Discovery.Endpoints != nil
+}
+
+// flagDiscoverySource returns the discovery source selected by the flags
+// without validating them: --endpoint-selector, when set, takes precedence
+// over --pool-name. setup uses it because callers in tests set both.
+func flagDiscoverySource(opts *runserver.Options) discoverySource {
+	if opts.EndpointSelector != nil {
+		return discoverySourceEndpointSelector
+	}
+	return discoverySourcePoolName
+}
