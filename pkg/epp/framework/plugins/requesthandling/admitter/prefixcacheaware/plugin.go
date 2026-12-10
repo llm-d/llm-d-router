@@ -75,6 +75,7 @@ type Plugin struct {
 	prefixMatchDataKey           fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
 	saturationGauge              prometheus.Gauge
+	hold                         *holdState
 }
 
 // Factory builds the admitter. The referenced detector must already be
@@ -123,6 +124,7 @@ func New(name string, config Config, det flowcontrol.SaturationDetector) (*Plugi
 		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 		saturationGauge:              observedSaturation.WithLabelValues(name),
+		hold:                         newHoldState(),
 	}, nil
 }
 
@@ -216,6 +218,10 @@ func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, 
 		return nil
 	}
 
+	if p.holdEnabled() {
+		// Hold decides before Admit; a held request is never shed.
+		return nil
+	}
 	logger := log.FromContext(ctx).V(logutil.DEBUG)
 	saturation := p.poolSaturation(ctx, endpoints)
 	p.recordSaturation(saturation)

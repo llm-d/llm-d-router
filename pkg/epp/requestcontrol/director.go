@@ -464,6 +464,18 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		logger.Error(err, "failed to prepare per request data")
 	}
 
+	if d.hasHolders() {
+		// A held request is not in flight yet; its dispatch reservation would count it
+		// against the pool for the whole hold.
+		if reservationPending {
+			reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+			reservationPending = false
+		}
+		if err := d.runHolders(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+			return reqCtx, err
+		}
+	}
+
 	// A producer timeout can detach the scheduling headers and body. Keep
 	// forwarding pointed at the copies that PreRequest and repackage update.
 	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
@@ -1540,6 +1552,48 @@ func (d *Director) runScreeners(ctx context.Context,
 		}
 	}
 	return filteredEndpoints
+}
+
+func (d *Director) hasHolders() bool {
+	for _, p := range d.requestControlPlugins.admissionPlugins {
+		if _, ok := p.(fwkrh.Holder); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// runHolders waits on every Holder until none defers the request. After each wait the
+// scheduling-phase data producers run again so the next decision sees current state.
+func (d *Director) runHolders(ctx context.Context, request *fwksched.InferenceRequest,
+	endpoints []fwksched.Endpoint, missingKeys map[string]struct{}) error {
+	for {
+		var wait <-chan struct{}
+		for _, p := range d.requestControlPlugins.admissionPlugins {
+			if h, ok := p.(fwkrh.Holder); ok {
+				if wait = h.Hold(ctx, request, endpoints); wait != nil {
+					break
+				}
+			}
+		}
+		if wait == nil {
+			return nil
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "request ended while held for admission"}
+		}
+		clear(missingKeys)
+		if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
+			request, endpoints, missingKeys); err != nil {
+			log.FromContext(ctx).Error(err, "failed to prepare request handling data after hold")
+		}
+		if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
+			request, endpoints, missingKeys); err != nil {
+			log.FromContext(ctx).Error(err, "failed to prepare per request data after hold")
+		}
+	}
 }
 
 func (d *Director) runAdmissionPlugins(ctx context.Context,

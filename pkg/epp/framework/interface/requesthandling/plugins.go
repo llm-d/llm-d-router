@@ -166,6 +166,16 @@ type Admitter interface {
 	Admit(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error
 }
 
+// Holder is an optional interface for an Admitter that defers a request instead of
+// denying it. The director calls Hold after the scheduling-phase data producers and
+// before Admit. A nil channel lets the request continue. Otherwise the director waits
+// until the channel is closed or the request context ends, then runs the
+// scheduling-phase data producers again and calls Hold again, so the decision sees
+// the cache state at release time.
+type Holder interface {
+	Hold(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) <-chan struct{}
+}
+
 // RequestHeaderProcessor runs after InferenceRequest creation but before admission control.
 // It processes request metadata (headers, path, method) to attach attributes to the request
 // via request.PutAttribute(). A processor changes the request priority or tenant only by
