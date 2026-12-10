@@ -22,17 +22,20 @@ import (
 	"context"
 	"encoding/binary"
 	"strconv"
-	"strings"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/structpb"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
@@ -42,6 +45,30 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
+
+// recordUsageOnSpan sets the token counts and TTFT on the request span under
+// the same conditions as their metrics, so a trace shows one request's values.
+// TTFT is set only for streaming responses: the span has no streaming label, and
+// the first chunk of a non-streaming response is the whole response.
+func recordUsageOnSpan(span trace.Span, reqCtx *RequestContext, ttftRecorded bool) {
+	if !span.IsRecording() {
+		return
+	}
+	attrs := make([]attribute.KeyValue, 0, 4)
+	if reqCtx.Usage.PromptTokens > 0 {
+		attrs = append(attrs, semconv.GenAIUsageInputTokens(reqCtx.Usage.PromptTokens))
+	}
+	if reqCtx.Usage.CompletionTokens > 0 {
+		attrs = append(attrs, semconv.GenAIUsageOutputTokens(reqCtx.Usage.CompletionTokens))
+	}
+	if reqCtx.Usage.PromptTokenDetails != nil {
+		attrs = append(attrs, semconv.GenAIUsageCacheReadInputTokens(reqCtx.Usage.PromptTokenDetails.CachedTokens))
+	}
+	if ttftRecorded && reqCtx.modelServerStreaming {
+		attrs = append(attrs, semconv.LLMDEPPTTFTMs(float64(reqCtx.firstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp))/float64(time.Millisecond)))
+	}
+	span.SetAttributes(attrs...)
+}
 
 // HandleResponseBody processes response data for both streaming and non-streaming models.
 //
@@ -87,8 +114,17 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	var parsedResp *fwkrh.ParsedResponse
 	parseBytes := responseBytes
 	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
-	if isEventStream(contentType) {
+	if reqcommon.IsEventStream(contentType) {
 		parseBytes = completeSSELines(ctx, reqCtx, responseBytes, endOfStream)
+		// A model server that fails after it sent the headers of a streamed response
+		// reports the failure in an error event, so the request is counted like a
+		// response that carried the event's status.
+		if reqCtx.responseStatusCode == "" {
+			if status := reqcommon.SSEChunkErrorStatus(parseBytes); status != 0 {
+				reqCtx.ResponseStreamErrorStatus = status
+				reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+			}
+		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
 	}
@@ -123,6 +159,15 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		mergeUsage(&reqCtx.Usage, *reqCtx.salvagedUsage)
 		reqCtx.salvagedUsage = nil
 	}
+	// Applied last: each sample's final event carries only that sample's count,
+	// so the last-wins merges above would keep one sample and drop the rest.
+	var samples map[int]int
+	if parsedResp != nil {
+		samples = parsedResp.SampleCompletionTokens
+	}
+	if len(samples) > 0 || reqCtx.sampleCompletionTokens != nil {
+		mergeSampleCompletionTokens(&reqCtx.Usage, &reqCtx.sampleCompletionTokens, samples, reqCtx.salvagedCompletionTokens)
+	}
 	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" {
 		reqCtx.Completion = parsedResp.Completion
 	}
@@ -140,8 +185,9 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
 		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp)
 		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.responseSize)
-		metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
+		ttftRecorded := metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
 		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		recordUsageOnSpan(trace.SpanFromContext(ctx), reqCtx, ttftRecorded)
 	}
 	// Plugins treat their first body call as the first response byte, so a
 	// frame without bytes reaches them only when it ends the stream.
@@ -154,12 +200,6 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 // maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
 // because response.completed repeats the request's instructions and tools plus all output.
 const maxSSELineBytes = 4 << 20
-
-// isEventStream reports whether a content-type header value is text/event-stream.
-func isEventStream(contentType string) bool {
-	mediaType, _, _ := strings.Cut(contentType, ";")
-	return strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream)
-}
 
 // completeSSELines returns only whole lines, carrying a partial last line to the next chunk.
 // A line longer than maxSSELineBytes is dropped up to its newline, its usage salvaged.
@@ -270,7 +310,7 @@ const maxUsageFrameBytes = 64 << 10
 // client receives. When the director requested usage the client did not ask
 // for, the usage-only frame the model server adds is removed.
 func (r *RequestContext) dropRequestedUsageFrame(chunk []byte, endOfStream bool) []byte {
-	if !r.StreamUsageRequested || !isEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
+	if !r.StreamUsageRequested || !reqcommon.IsEventStream(r.Response.Headers[reqcommon.HeaderContentType]) {
 		return chunk
 	}
 	return r.usageFrames.filter(chunk, endOfStream)
@@ -511,6 +551,27 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	if prompt := acc.Uncached + acc.CacheRead + acc.CacheCreation; prompt > 0 {
 		dst.PromptTokens = prompt
 	}
+	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+}
+
+// mergeSampleCompletionTokens records the completion tokens of the samples that
+// finished in one chunk and sets the completion and total tokens from the sum over
+// every sample seen so far. A sample reported again keeps its latest count.
+// unindexed holds the counts salvaged from final events dropped for exceeding
+// maxSSELineBytes; the salvager reads only meta_info, so those samples have no
+// index and are added to the sum rather than lost.
+func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src map[int]int, unindexed int) {
+	if *acc == nil {
+		*acc = make(map[int]int, len(src))
+	}
+	for index, tokens := range src {
+		(*acc)[index] = tokens
+	}
+	completion := unindexed
+	for _, tokens := range *acc {
+		completion += tokens
+	}
+	dst.CompletionTokens = completion
 	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
 }
 

@@ -113,13 +113,15 @@ func TestEndpointPin_NoEndpoint(t *testing.T) {
 		// The screener keeps the pod and the prefill profile's filter removes it.
 		{name: "endpoint is a decode pod", pin: pinDecodeEndpoint, wantMsg: filteredMsg},
 	}
-	for _, tt := range tests {
+	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			requestID := fmt.Sprintf("pin-no-endpoint-%d", i)
 			responses := streamRequests(t, h, newRoutedRequest(map[string]string{
 				reqcommon.EPPProfileHeaderKey: prefillProfile,
 				routing.EndpointPinHeader:     tt.pin,
+				reqcommon.RequestIDHeaderKey:  requestID,
 			}), 1)
-			want := ExpectRejectWithDropReason(envoyTypePb.StatusCode_ServiceUnavailable, tt.wantMsg, errcommon.RequestDroppedReasonNoEndpoints)
+			want := ExpectRejectWithDropReason(envoyTypePb.StatusCode_ServiceUnavailable, reqcommon.WithRequestID(tt.wantMsg, requestID), errcommon.RequestDroppedReasonNoEndpoints)
 			if diff := cmp.Diff(want, responses, protocmp.Transform()); diff != "" {
 				t.Fatalf("the EPP must answer the request and not route it (-want +got):\n%s", diff)
 			}

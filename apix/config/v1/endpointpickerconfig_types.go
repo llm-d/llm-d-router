@@ -391,6 +391,47 @@ const (
 	BodyFieldsSanitizationPolicyTrustCaller BodyFieldsSanitizationPolicy = "trustCaller"
 )
 
+// TrustedCallerAuthConfig configures HMAC-SHA256 caller authentication so the
+// EPP can preserve router-owned body fields from a trusted caller such as the
+// Coordinator while still sanitizing requests from other callers.
+type TrustedCallerAuthConfig struct {
+	// +optional
+	// SecretEnv names the environment variable holding the shared HMAC secret.
+	// Newline-separated non-empty lines (each at least 32 bytes) are accepted
+	// as distinct keys to support key rotation. Mutually exclusive with
+	// SecretFile.
+	SecretEnv string `json:"secretEnv,omitempty"`
+
+	// +optional
+	// SecretFile is the path to a file holding the shared HMAC secret, such as a
+	// mounted Kubernetes Secret. Newline-separated non-empty lines (each at
+	// least 32 bytes) are accepted as distinct keys to support key rotation.
+	// Mutually exclusive with SecretEnv.
+	SecretFile string `json:"secretFile,omitempty"`
+
+	// +optional
+	// MaxClockSkew bounds the allowed timestamp difference between the signing
+	// caller and the EPP. Defaults to 60s when omitted. Must be at least 1s.
+	MaxClockSkew *metav1.Duration `json:"maxClockSkew,omitempty"`
+}
+
+func (tcac *TrustedCallerAuthConfig) String() string {
+	if tcac == nil {
+		return nilString
+	}
+	var parts []string
+	if tcac.SecretEnv != "" {
+		parts = append(parts, "SecretEnv: "+tcac.SecretEnv)
+	}
+	if tcac.SecretFile != "" {
+		parts = append(parts, "SecretFile: "+tcac.SecretFile)
+	}
+	if tcac.MaxClockSkew != nil {
+		parts = append(parts, fmt.Sprintf("MaxClockSkew: %s", tcac.MaxClockSkew.Duration))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
 // RequestHandlerConfig contains the configuration for incoming request handling.
 type RequestHandlerConfig struct {
 	// +optional
@@ -435,10 +476,12 @@ type RequestHandlerConfig struct {
 	// +optional
 	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
 	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, input_ids,
+	// bootstrap_host, bootstrap_port, and bootstrap_room).
 	//
 	// - "strip" (default): removes those fields on external text routes and
-	//   removes kv_transfer_params and ec_transfer_params on non-render routes.
+	//   removes kv_transfer_params, ec_transfer_params, bootstrap_host,
+	//   bootstrap_port, and bootstrap_room on non-render routes.
 	// - "reject": rejects external text-route requests carrying any of those
 	//   fields with 400 Bad Request, and strips transfer fields on other
 	//   non-render routes.
@@ -446,6 +489,26 @@ type RequestHandlerConfig struct {
 	//   trusted ingress component such as the Coordinator sits in front of the
 	//   EPP and sanitizes external client requests.
 	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
+
+	// +optional
+	// TrustedCallerAuth configures shared-secret HMAC verification for trusted
+	// internal callers such as the Coordinator. When a request carrying
+	// router-owned body fields presents a valid x-llm-d-trusted-caller-auth
+	// signature, the EPP preserves those fields without disabling sanitization
+	// for other callers. Cannot be combined with bodyFieldsSanitizationPolicy:
+	// trustCaller.
+	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
+
+	// +optional
+	// GRPCAllowedMethods names gRPC methods that a client may call in addition
+	// to the methods that a parser claims and the health checks
+	// (/grpc.health.v1.Health/Check, /grpc.health.v1.Health/Watch,
+	// /sglang.api.v1.SglangService/HealthCheck, and
+	// /vllm.grpc.engine.VllmEngine/HealthCheck). The EPP answers a call to any
+	// other gRPC method with PERMISSION_DENIED, because a model server serves
+	// admin RPCs on its generation port. Each entry is a full method name, for
+	// example "/vllm.Control/GetModelInfo".
+	GRPCAllowedMethods []string `json:"grpcAllowedMethods,omitempty"`
 
 	// +optional
 	// DataProducers lists DataProducer plugins that run during request
@@ -494,6 +557,12 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.BodyFieldsSanitizationPolicy != "" {
 		parts = append(parts, fmt.Sprintf("BodyFieldsSanitizationPolicy: %s", rhc.BodyFieldsSanitizationPolicy))
+	}
+	if rhc.TrustedCallerAuth != nil {
+		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
+	}
+	if len(rhc.GRPCAllowedMethods) > 0 {
+		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
 	if len(rhc.DataProducers) > 0 {
 		producerStrs := make([]string, len(rhc.DataProducers))
@@ -672,8 +741,9 @@ type FlowControlConfig struct {
 	// +optional
 	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
 	// EPP replicas. It is independent of dataLayer.crossReplica. Any CrossReplicaSyncer works: the
-	// publisher calls only Set, or SetBatch when the syncer implements it. PublishTimeout bounds one
-	// band publish or one batch chunk. If SyncerPluginRef is unset, nothing is published.
+	// publisher calls Set, or SetBatch when the syncer implements it, and Get to read the peers' band
+	// demand after each publish. PublishTimeout bounds one band publish or one batch chunk. If
+	// SyncerPluginRef is unset, nothing is published.
 	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
 }
 

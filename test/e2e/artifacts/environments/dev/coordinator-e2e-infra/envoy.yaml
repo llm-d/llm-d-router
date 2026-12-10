@@ -218,6 +218,21 @@ data:
           # retried on a fresh connection instead of hanging until the client times out.
           connect_timeout: 5s
           lb_policy: LEAST_REQUEST
+          # Detect a coordinator that died or is unreachable without closing its
+          # connections. Keepalive covers idle connections (the response is not
+          # flowing yet); TCP_USER_TIMEOUT bounds connections with unacknowledged
+          # data and the keepalive probes themselves.
+          upstream_connection_options:
+            tcp_keepalive:
+              keepalive_time: 30
+              keepalive_interval: 5
+          upstream_bind_config:
+            socket_options:
+              # TCP_USER_TIMEOUT (IPPROTO_TCP=6, option 18) in milliseconds.
+              - level: 6
+                name: 18
+                int_value: 30000
+                state: STATE_PREBIND
           load_assignment:
             cluster_name: coordinator
             endpoints:

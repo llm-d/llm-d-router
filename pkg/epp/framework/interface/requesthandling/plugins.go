@@ -53,6 +53,8 @@ var ConditionalDecodeHandledAttributeKey = plugin.NewDataKey("conditional-decode
 // DataProducerPhaseRequestHandling producers and before DataProducerPhaseScheduling
 // producers, admission, and scheduling profiles run. Every screener sees the
 // same input set, and the framework intersects their results.
+// Do not retain the endpoints slice or its Endpoint elements after Screen
+// returns. The framework may reuse them across invocations.
 type Screener interface {
 	plugin.Plugin
 	Screen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint
@@ -113,8 +115,9 @@ type ResponseBodyProcessor interface {
 // DataProducer is implemented by data producers which produce data from different sources.
 // Produce is called by the director before scheduling requests, in the phase
 // the producer is assigned to; see DataProducerPhase.
-// Produce implementations must treat request.Headers as read-only. Producers
-// publish data through declared attributes; PreRequest plugins edit headers for forwarding.
+// Produce implementations must treat request.Headers and request.Body.Payload as
+// read-only. Producers publish data through declared attributes; PreRequest
+// plugins edit headers and payloads for forwarding.
 type DataProducer interface {
 	plugin.ProducerPlugin
 	Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error
@@ -158,6 +161,8 @@ type RequestAbandoned interface {
 // Admitter is called by the director after the data producer and before scheduling.
 // When a request has to go through multiple Admitter,
 // the request is admitted only if all plugins say that the request should be admitted.
+// Do not retain the pods slice or its Endpoint elements after Admit returns.
+// The framework may reuse them across invocations.
 type Admitter interface {
 	plugin.Plugin
 	// Admit returns the denial reason, wrapped as error if the request is denied.

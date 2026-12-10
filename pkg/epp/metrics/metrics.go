@@ -23,6 +23,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -44,6 +45,23 @@ var (
 )
 
 var registerMetrics sync.Once
+
+var requestBodyBufferedBytesProvider atomic.Pointer[func() int64]
+
+// SetRequestBodyBufferedBytesProvider registers the scrape-time reader for
+// llm_d_epp_request_body_buffered_bytes. Passing nil clears the provider.
+func SetRequestBodyBufferedBytesProvider(fn func() int64) {
+	if fn == nil {
+		requestBodyBufferedBytesProvider.Store(nil)
+		return
+	}
+	requestBodyBufferedBytesProvider.Store(&fn)
+}
+
+// RecordRequestBodyBudgetRejection counts a rejection at the shared request-body budget.
+func RecordRequestBodyBudgetRejection() {
+	llmdRequestBodyBudgetRejections.Inc()
+}
 
 // RegisterOptions carries the parts of the EPP configuration that change how
 // collectors are built rather than how they are observed. The zero value keeps
@@ -86,8 +104,11 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
 		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
+		metrics.Registry.MustRegister(llmdTrustedCallerAuthFailuresTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
+		metrics.Registry.MustRegister(llmdRequestBodyBufferedBytes)
+		metrics.Registry.MustRegister(llmdRequestBodyBudgetRejections)
 		metrics.Registry.MustRegister(llmdResponseSizes)
 		metrics.Registry.MustRegister(llmdInputTokens)
 		metrics.Registry.MustRegister(llmdOutputTokens)
@@ -117,7 +138,11 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlDispatchCycleDuration)
 		metrics.Registry.MustRegister(llmdFlowControlQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlQueueBytes)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasQueueSize)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasRecentWait)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasLastDispatch)
 		metrics.Registry.MustRegister(llmdFlowControlPoolSaturation)
+		metrics.Registry.MustRegister(llmdFlowControlPeerQueuedRequests)
 		// No deprecated inference_extension twin: new flow control metrics are emitted under the
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
@@ -164,6 +189,7 @@ func Reset() {
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
 	llmdBodyFieldsSanitizedTotal.Reset()
+	llmdTrustedCallerAuthFailuresTotal.Reset()
 	llmdRequestLatencies.Reset()
 	llmdRequestSizes.Reset()
 	llmdResponseSizes.Reset()
@@ -194,7 +220,14 @@ func Reset() {
 	llmdFlowControlRequestQueueDuration.Reset()
 	llmdFlowControlQueueSize.Reset()
 	llmdFlowControlQueueBytes.Reset()
+	flowControlWaits.Lock()
+	flowControlWaits.totals = map[string]map[int]FlowControlWaitTotals{}
+	flowControlWaits.Unlock()
+	llmdFlowControlReplicasQueueSize.Reset()
+	llmdFlowControlReplicasRecentWait.Reset()
+	llmdFlowControlReplicasLastDispatch.Reset()
 	llmdFlowControlPoolSaturation.Reset()
+	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
@@ -250,6 +283,7 @@ func InitFairnessIDResolutionMetrics(inferencePool string) {
 		tracing.AttributionSourceHeader,
 		tracing.AttributionSourceAgentIdentity,
 		tracing.AttributionSourceDerivedRoot,
+		tracing.AttributionSourceTenantKey,
 		tracing.AttributionSourceDefault,
 	} {
 		llmdFairnessIDOverflowCounter.WithLabelValues(source, inferencePool)
@@ -277,6 +311,31 @@ func RecordRequestOutcome(modelName, targetModelName string, apiSurface reqcommo
 // strips or rejects forbidden client-supplied fields on an external text route.
 func RecordBodyFieldsSanitized(route, action string) {
 	llmdBodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentEPP, route, action).Inc()
+}
+
+// Bounded reason label values for trusted_caller_auth_failures_total.
+const (
+	TrustedCallerAuthFailureMissing   = "missing"
+	TrustedCallerAuthFailureMalformed = "malformed"
+	TrustedCallerAuthFailureExpired   = "expired"
+	TrustedCallerAuthFailureInvalid   = "invalid"
+	TrustedCallerAuthFailureUnknown   = "unknown"
+)
+
+// RecordTrustedCallerAuthFailure increments trusted_caller_auth_failures_total
+// when a request carrying router-owned body fields fails trusted caller
+// authentication. Unrecognized reasons map to TrustedCallerAuthFailureUnknown
+// to bound series cardinality.
+func RecordTrustedCallerAuthFailure(reason string) {
+	switch reason {
+	case TrustedCallerAuthFailureMissing,
+		TrustedCallerAuthFailureMalformed,
+		TrustedCallerAuthFailureExpired,
+		TrustedCallerAuthFailureInvalid:
+	default:
+		reason = TrustedCallerAuthFailureUnknown
+	}
+	llmdTrustedCallerAuthFailuresTotal.WithLabelValues(reason).Inc()
 }
 
 // RecordRequestSizes records the request sizes.
@@ -597,6 +656,73 @@ func RecordFlowControlRequestQueueDuration(
 		inferencePool,
 		modelName, targetModelName,
 	), duration.Seconds())
+	addFlowControlWait(priority, outcome, duration)
+}
+
+// FlowControlWaitTotals are the total queue time and count of finalized requests, and for the
+// Dispatched outcome, when the last one was recorded.
+type FlowControlWaitTotals struct {
+	Sum   float64
+	Count uint64
+	Last  time.Time
+}
+
+// flowControlWaits accumulates FlowControlWaitTotals per outcome and priority as requests are recorded.
+var flowControlWaits = struct {
+	sync.Mutex
+	totals map[string]map[int]FlowControlWaitTotals
+}{totals: map[string]map[int]FlowControlWaitTotals{}}
+
+func addFlowControlWait(priority, outcome string, duration time.Duration) {
+	p, err := strconv.Atoi(priority)
+	if err != nil {
+		return
+	}
+	// Only a dispatch's time is read, and outside the lock it does not lengthen the critical section.
+	var now time.Time
+	if outcome == "Dispatched" {
+		now = time.Now()
+	}
+	flowControlWaits.Lock()
+	defer flowControlWaits.Unlock()
+	byPriority := flowControlWaits.totals[outcome]
+	if byPriority == nil {
+		byPriority = map[int]FlowControlWaitTotals{}
+		flowControlWaits.totals[outcome] = byPriority
+	}
+	t := byPriority[p]
+	t.Sum += duration.Seconds()
+	t.Count++
+	if !now.IsZero() {
+		t.Last = now
+	}
+	byPriority[p] = t
+}
+
+// FlowControlWaitTotalsByPriority returns, per priority, the queue time and count of the requests with
+// outcome this process recorded since it started.
+func FlowControlWaitTotalsByPriority(outcome string) map[int]FlowControlWaitTotals {
+	flowControlWaits.Lock()
+	defer flowControlWaits.Unlock()
+	totals := make(map[int]FlowControlWaitTotals, len(flowControlWaits.totals[outcome]))
+	for p, t := range flowControlWaits.totals[outcome] {
+		totals[p] = t
+	}
+	return totals
+}
+
+// RecordFlowControlReplicas sets the flow control state of one band summed over the EPP replicas.
+func RecordFlowControlReplicas(priority, inferencePool string, held, recentWait, lastDispatch float64) {
+	llmdFlowControlReplicasQueueSize.WithLabelValues(priority, inferencePool).Set(held)
+	llmdFlowControlReplicasRecentWait.WithLabelValues(priority, inferencePool).Set(recentWait)
+	llmdFlowControlReplicasLastDispatch.WithLabelValues(priority, inferencePool).Set(lastDispatch)
+}
+
+// DeleteFlowControlReplicas removes the replicas gauges of a band that no longer exists.
+func DeleteFlowControlReplicas(priority, inferencePool string) {
+	llmdFlowControlReplicasQueueSize.DeleteLabelValues(priority, inferencePool)
+	llmdFlowControlReplicasRecentWait.DeleteLabelValues(priority, inferencePool)
+	llmdFlowControlReplicasLastDispatch.DeleteLabelValues(priority, inferencePool)
 }
 
 // RecordFlowControlDispatchCycleDuration records the duration of a dispatch cycle in the Flow Control layer.
@@ -647,6 +773,11 @@ func SubFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, ta
 // partitioned by pipeline stage ("prefill", "decode", or "effective").
 func RecordFlowControlPoolSaturation(inferencePool, stage string, saturation float64) {
 	llmdFlowControlPoolSaturation.WithLabelValues(inferencePool, stage).Set(saturation)
+}
+
+// RecordFlowControlPeerQueuedRequests records the requests queued in a priority band on peer replicas.
+func RecordFlowControlPeerQueuedRequests(priority, inferencePool string, queued float64) {
+	llmdFlowControlPeerQueuedRequests.WithLabelValues(priority, inferencePool).Set(queued)
 }
 
 // DeleteFlowControlPoolSaturation removes the saturation gauge series for a pool/stage pair.

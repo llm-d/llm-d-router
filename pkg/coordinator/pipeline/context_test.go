@@ -156,18 +156,37 @@ func TestStripInternalHeaders(t *testing.T) {
 		"X-Llm-D-Prefiller-Data-Parallel-Rank":   {"2"},
 		"X-Llm-D-Peer-Topology":                  {"host=spoofed"},
 		"X-Llm-D-Unsanitized-Body":               {"true"},
+		"X-Llm-D-Trusted-Caller-Auth":            {"v1=1764878400.deadbeef"},
 		"X-Request-Id":                           {"abc-123"},
 	}
 
 	StripInternalHeaders(headers)
 
-	for _, name := range []string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey} {
+	for _, name := range []string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey} {
 		if headers.Get(name) != "" {
 			t.Fatalf("%s should be stripped: %v", name, headers)
 		}
 	}
 	if got := headers.Get("x-request-id"); got != "abc-123" {
 		t.Errorf("x-request-id = %q, want %q", got, "abc-123")
+	}
+}
+
+func TestForwardedHeaders_ExcludesTrustedCallerAuth(t *testing.T) {
+	rc := &RequestContext{
+		OriginalHeaders: http.Header{
+			"X-Llm-D-Trusted-Caller-Auth": {"v1=1764878400.deadbeef"},
+			"X-Keep":                      {"kept"},
+		},
+	}
+
+	out := rc.ForwardedHeaders()
+
+	if _, ok := out[reqcommon.TrustedCallerAuthHeaderKey]; ok {
+		t.Fatalf("%s should not be forwarded: %v", reqcommon.TrustedCallerAuthHeaderKey, out)
+	}
+	if got := out["x-keep"]; got != "kept" {
+		t.Errorf("x-keep = %q, want %q", got, "kept")
 	}
 }
 

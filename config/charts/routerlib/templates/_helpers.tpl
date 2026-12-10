@@ -736,6 +736,7 @@ true
 {{- include "llm-d-router.validations.epp.preferredBackends" . }}
 {{- include "llm-d-router.validations.epp.autoscaling" . }}
 {{- include "llm-d-router.validations.epp.podLabels" . }}
+{{- include "llm-d-router.validations.epp.requestHandler" . }}
 {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
 {{- if and $isPriorityRouting (ne (include "llm-d-router.proxyMode" .) "service") -}}
 {{- fail "priorityRouting is only supported when proxy mode is set to 'service' (router.proxy.mode=service)" -}}
@@ -754,6 +755,35 @@ true
 {{- else -}}
 {{- fail "Envoy active health checks require EPP's gRPC health service (router.epp.flags.health-checking cannot be false)" -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+requestHandler validations: reject a policy or a gRPC method name that the EPP
+rejects at startup. The values edit the built-in configs, so a selected config
+that the chart does not write would ignore them.
+*/}}
+{{- define "llm-d-router.validations.epp.requestHandler" -}}
+{{- $policy := .Values.router.epp.bodyFieldsSanitizationPolicy -}}
+{{- $methods := .Values.router.epp.grpcAllowedMethods -}}
+{{- $policySet := and (not (kindIs "invalid" $policy)) (or (not (kindIs "string" $policy)) (ne $policy "")) -}}
+{{- if and $policySet (not (and (kindIs "string" $policy) (has $policy (list "strip" "reject" "trustCaller")))) -}}
+{{- fail (printf ".Values.router.epp.bodyFieldsSanitizationPolicy must be one of [strip, reject, trustCaller], got %q" (toString $policy)) -}}
+{{- end -}}
+{{- if and (not (kindIs "invalid" $methods)) (not (kindIs "slice" $methods)) -}}
+{{- fail (printf ".Values.router.epp.grpcAllowedMethods must be a list, got %s" (kindOf $methods)) -}}
+{{- end -}}
+{{- range $methods -}}
+{{- if not (regexMatch "^/[^/?[:space:]]+/[^/?[:space:]]+$" (toString .)) -}}
+{{- fail (printf ".Values.router.epp.grpcAllowedMethods entries must have the form /package.Service/Method, got %q" (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- if or $policySet $methods -}}
+{{- $file := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
+{{- $custom := .Values.router.epp.pluginsCustomConfig | default dict -}}
+{{- if or (not (has $file (list "default-plugins.yaml" "payload-agnostic.yaml"))) .Values.router.epp.pluginsConfig (hasKey $custom $file) -}}
+{{- fail (printf "router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy apply to the built-in EPP configs only; set requestHandler.grpcAllowedMethods and requestHandler.bodyFieldsSanitizationPolicy in %q" $file) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -836,20 +866,16 @@ Deprecation validations
 {{/*
 Annotations for the EPP pod template.
 
-The EPP parses its plugin configuration once at startup and never re-reads the
-mounted file, so a helm upgrade that touches only a ConfigMap has to change the
-pod template or the running pod keeps its old configuration. Hash the whole
-config partial rather than one ConfigMap: it renders the plugins, proxy and
-latency-predictor ConfigMaps. In service mode the latency-predictor ConfigMaps
-belong to the predictor Deployments, so they are left out and a
-predictor-only change does not restart EPP.
+The checksum rolls EPP for startup config changes. With file watching enabled,
+the structured config's existing profiles can reload their plugin lists.
+In service mode, separate Deployments own the latency predictor ConfigMaps.
 */}}
 {{- define "llm-d-epp.podAnnotations" -}}
-{{- if eq (include "llm-d-router.latencyPredictor.mode" .) "service" -}}
-checksum/config: {{ include "llm-d-epp.router-config" . | sha256sum }}
-{{- else -}}
-checksum/config: {{ include "llm-d-epp.config" . | sha256sum }}
-{{- end }}
+{{- $config := include "llm-d-epp.router-config" (dict "root" . "checksum" .Values.router.epp.watchConfigFile) -}}
+{{- if ne (include "llm-d-router.latencyPredictor.mode" .) "service" -}}
+  {{- $config = print $config (include "llm-d-epp.latency-predictor-config" .) -}}
+{{- end -}}
+checksum/config: {{ $config | sha256sum }}
 {{- with .Values.router.epp.podAnnotations }}
 {{- toYaml . | nindent 0 }}
 {{- end }}

@@ -99,6 +99,20 @@ epp:
   # grpcHealthPort: 9003
 
   parsers: [] # e.g. ["openai-parser", "anthropic-parser"], or empty for auto-selection
+  # gRPC methods that a client may call in addition to the methods that a
+  # parser claims and the health checks. The EPP answers each other gRPC method
+  # with PERMISSION_DENIED. Each entry is a full method name. Applies to the
+  # built-in configs (default-plugins.yaml, payload-agnostic.yaml).
+  # grpcAllowedMethods:
+  #   - /vllm.Control/GetModelInfo
+  grpcAllowedMethods: []
+  # How the EPP handles client copies of router-owned body fields: strip (the
+  # EPP default), reject, or trustCaller. Use trustCaller when only the
+  # Coordinator can send requests to the gateway or standalone proxy in front
+  # of this EPP. For authenticated Coordinator calls, set
+  # requestHandler.trustedCallerAuth in pluginsConfig. Applies to the built-in
+  # configs.
+  bodyFieldsSanitizationPolicy: ""
 
   # Metrics DataSource Configuration
   # These values configure how the EPP scrapes metrics from model server pods.
@@ -124,11 +138,17 @@ epp:
   env: []
   
   pluginsConfigFile: "default-plugins.yaml"
+  # Enable hot reload of scheduling profiles from the mounted EPP config.
+  watchConfigFile: false
   # Structured EPP configuration rendered into pluginsConfigFile. Maps merge
   # across values files; lists are replaced according to Helm's merge rules.
   pluginsConfig: {}
   # Additional raw ConfigMap entries keyed by file name.
   pluginsCustomConfig: {}
+  # Plugins appended to pluginsConfigFile, keyed by plugin name:
+  # {<name>: {type, parameters}}. Maps merge across values files, so one values
+  # file can hold plugins shared by several releases. A null entry is skipped.
+  sharedPlugins: {}
   
   # Define additional container ports
   extraContainerPorts: []

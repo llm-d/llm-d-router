@@ -247,6 +247,9 @@ completions prompt is already a token array). See
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
+   - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
+     the render service) returns `503 Service Unavailable` with a message that names the
+     step's service;
    - any other error, including an upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
@@ -295,10 +298,12 @@ any other leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
-every inference route. The fields name the pod a model server pulls KV blocks or encoder
-outputs from, and `p2p-source-producer` treats a request that carries `remote_prefiller`
-as a decode request.
-A vLLM worker also reads both fields from `vllm_xargs`, `sampling_params.extra_args`, and
+every inference route, and the top-level `bootstrap_host`, `bootstrap_port`, and
+`bootstrap_room` that an SGLang decode worker reads. The fields name the pod a model
+server pulls KV blocks or encoder outputs from, and `p2p-source-producer` treats a request
+that carries `remote_prefiller` as a decode request.
+A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and
+`kv_cache_report_mode` from `vllm_xargs`, `sampling_params.extra_args`, and
 `sampling_params.vllm_xargs`, so the coordinator drops those copies too.
 On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
 `/v1/responses`) the coordinator also drops `prompt_token_ids`,
@@ -313,6 +318,15 @@ Under `strip` and `reject`, the passthrough forwards the body verbatim and sets
 requests even when EPP sets `requestHandler.bodyFieldsSanitizationPolicy: trustCaller`,
 and EPP removes the header before forwarding to the worker.
 [Caller fields](#caller-fields) describes the EPP setting for pipeline calls.
+A model server serves admin RPCs on its generation port (`vllm.Control`, and `Abort` on
+`sglang.api.v1.SglangService`). The passthrough treats a request as gRPC when it carries a
+gRPC `content-type`, or `te: trailers` on a `/package.Service/Method` path suffix. It forwards a
+gRPC call only for a health check (`/grpc.health.v1.Health/Check`,
+`/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`,
+`/vllm.grpc.engine.VllmEngine/HealthCheck`) or a method in `server.grpc_allowed_methods`,
+and answers every other gRPC method with `PERMISSION_DENIED`. Passthrough traffic routes
+through the gateway to the EPP, so each method in `server.grpc_allowed_methods` must also
+appear in `requestHandler.grpcAllowedMethods` on the EPP unless an EPP parser claims it.
 The pipeline can allowlist response headers with `forward_response_headers`;
 values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each
@@ -338,23 +352,80 @@ phase call to the configured gateway, and the EPP picks the pod for that phase.
 ### Caller fields
 
 The coordinator writes `kv_transfer_params` into the prefill and decode requests that it
-sends through the gateway, and `ec_transfer_params` for a multimodal request. With
+sends through the gateway, and `ec_transfer_params` for a multimodal request. On gRPC
+workers it writes the same data as `kv.kv_transfer_params` and `kv.ec_transfer_params`
+on `vllm.Inference`, and as `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+`routed_dp_rank`, and `disagg_prefill_dp_rank` on `sglang.api.v1`. With
 `forward_prompt_token_ids`, a request also carries
 `kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
-an external client and drops these fields. Set
-`requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` in the config of each EPP
-that receives coordinator requests:
+an external client and drops these fields (along with `kv.kv_transfer_params_json`
+and `kv.ec_transfer_params_json` on `vllm.Inference`).
+
+Configure a shared HMAC-SHA256 secret on both components so the EPP preserves
+Coordinator-written fields while continuing to sanitize direct client requests
+and passthrough traffic.
+
+On the Coordinator, set `gateway.auth_secret_file` (or `gateway.auth_secret_env`):
+
+```yaml
+gateway:
+  auth_secret_file: /etc/llm-d/caller-auth/secret
+```
+
+On the EPP, set `requestHandler.trustedCallerAuth` to read the same secret:
+
+```yaml
+requestHandler:
+  bodyFieldsSanitizationPolicy: strip
+  trustedCallerAuth:
+    secretFile: /etc/llm-d/caller-auth/secret
+    # maxClockSkew: 60s
+```
+
+The Coordinator signs HTTP pipeline phase calls and transfer-bearing gRPC legs
+(`prefill` and `decode`) with `x-llm-d-trusted-caller-auth`. The signature covers
+the timestamp, `x-llm-d-epp-profile`, and the SHA-256 digest of the wire body.
+The Coordinator does not sign passthrough requests, gRPC `encode` legs, or gRPC
+`conditional-decode` probes. The EPP verifies the signature only when
+router-owned fields appear in the body and removes the header before forwarding
+upstream. Because the EPP strips `x-llm-d-trusted-caller-auth` on egress, a
+downstream cluster EPP in a Coordinator to hub EPP to cluster EPP topology
+cannot verify the Coordinator signature. The EPP verifies HTTP, Vertex AI, and
+native gRPC (`vllm.Inference`, `sglang.api.v1`) routes.
+
+Use printable keys of at least 32 bytes, for example from
+`openssl rand -base64 32` or `openssl rand -hex 32`. Do not use raw random bytes,
+because both components split the secret on newlines and trim whitespace on each
+line.
+
+Both components read the secret once at startup. They accept newline-separated
+keys: the first line signs, and each line verifies. To rotate a key without
+downtime, run these steps in order and wait for each rollout to become ready
+before the next Secret edit:
+
+1. Append the new key as the second line, then roll out the EPPs.
+2. Move the new key to the first line, then roll out the Coordinators.
+3. Remove the old key, then roll out the EPPs.
+
+When only the Coordinator can send requests to the gateway or standalone proxy
+in front of this EPP, set `requestHandler.bodyFieldsSanitizationPolicy` to
+`trustCaller`. This mode needs no shared secret:
 
 ```yaml
 requestHandler:
   bodyFieldsSanitizationPolicy: trustCaller
 ```
 
-Without this setting, the EPP drops the fields before the request reaches the worker.
-The EPP logs each drop, and `llm_d_epp_body_fields_sanitized_total` counts each drop on a
-text route. Passthrough requests carry `x-llm-d-unsanitized-body: true`, so EPP still
-sanitizes them when `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`. Use
-`trustCaller` only when clients cannot reach the EPP directly.
+With a built-in config of the Helm charts, the chart value
+`router.epp.bodyFieldsSanitizationPolicy: trustCaller` writes this setting.
+
+Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
+before the request reaches the worker and logs a one-time warning per distinct
+failure reason on Coordinator-profile transfer drops. When `trustedCallerAuth`
+is configured, `llm_d_epp_trusted_caller_auth_failures_total` counts each failed
+verification by `reason` (`missing`, `malformed`, `expired`, or `invalid`).
+Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
+sanitizes them under both modes.
 
 ### Per-phase scheduling profiles
 
@@ -473,7 +544,15 @@ requests therefore runs `prefill` and `decode` on every gRPC Generate request. T
 
 On `POST /vllm.Inference/Generate` and `POST /vllm.Inference/GenerateStream`, the
 coordinator runs `conditional-decode`, `encode`, `prefill`, and `decode` in sequence
-over HTTP/2 gRPC. On `conditional-decode`, the coordinator sends `Prefer: if-available`
+over HTTP/2 gRPC. `encode` and `prefill` call the worker's unary `Generate`.
+`conditional-decode` and `decode` call `GenerateStream` for streaming clients. For a
+client that asks for one response, they call `Generate`, unless the pipeline sets
+`force_stream`: then they call `GenerateStream` and merge the stream frames into one
+`GenerateResponse` before replying. The merge reserves bytes from
+`force_stream_buffer_size`, sized from `max_new_tokens` and `num_sequences` and capped by
+`force_stream_max_request_size`; a request that does not fit, or whose response options
+ask for prompt token ids, logprobs, or candidates, calls `Generate`. A merge that outgrows
+its reservation fails the request. On `conditional-decode`, the coordinator sends `Prefer: if-available`
 to decode and treats HTTP `412` or gRPC `FAILED_PRECONDITION` as a deferral. On a
 deferral, the pipeline continues through `encode`, `prefill`, and `decode`. The `encode`
 step runs only when the request carries `media` items. The `render`,

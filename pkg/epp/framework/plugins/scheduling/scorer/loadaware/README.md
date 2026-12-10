@@ -50,7 +50,7 @@ Note that the maximum score is capped at `0.5`, not `1.0`. This reflects that an
 plugins:
   - type: load-aware-scorer
     name: load-balancer
-    config:
+    parameters:
       threshold: 100
 
 schedulingProfiles:

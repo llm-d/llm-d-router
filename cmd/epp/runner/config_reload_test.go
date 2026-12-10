@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
@@ -60,7 +61,7 @@ func (p *reloadTestPicker) Pick(_ context.Context, candidates []*fwksched.Scored
 	return nil
 }
 
-const reloadTestConfig = `apiVersion: llm-d.ai/v1alpha1
+const reloadTestConfig = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: picker-a
@@ -81,6 +82,60 @@ func TestConfigFileReloadChangesPicker(t *testing.T) {
 
 	reloadConfigWithSecondPicker(t, r, path)
 	require.Equal(t, "endpoint-b", selectedEndpoint())
+}
+
+func TestConfigFileReloadFallsBackToPolling(t *testing.T) {
+	metrics.Register()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dir := filepath.Join(t.TempDir(), "config")
+		path := filepath.Join(dir, "config.yaml")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		require.NoError(t, os.WriteFile(path, []byte(reloadTestConfig), 0o600))
+		r, opts, selectedEndpoint := newConfigWatcherTestRunner(ctx, t, path)
+
+		// Make registering the directory watch fail after the startup config is loaded.
+		require.NoError(t, os.Rename(dir, dir+".old"))
+		watchErrors := reloadCounter(t, "watch_error")
+		done := make(chan error, 1)
+		go func() { done <- r.runConfigWatcher(ctx, opts) }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("watcher returned after setup failed: %v", err)
+		default:
+		}
+		require.Equal(t, watchErrors+1, reloadCounter(t, "watch_error"))
+		require.Equal(t, "endpoint-a", selectedEndpoint())
+
+		require.NoError(t, os.Rename(dir+".old", dir))
+		candidate := strings.Replace(reloadTestConfig, "pluginRef: picker-a", "pluginRef: picker-b", 1)
+		require.NoError(t, os.WriteFile(path, []byte(candidate), 0o600))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Equal(t, uint64(2), r.reloadableScheduler.Generation())
+		require.Equal(t, "endpoint-b", selectedEndpoint())
+
+		unsupported := reloadCounter(t, "unsupported")
+		candidate = strings.Replace(candidate, "name: default", "name: renamed", 1)
+		require.NoError(t, os.WriteFile(path, []byte(candidate), 0o600))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Equal(t, unsupported+1, reloadCounter(t, "unsupported"))
+		require.Equal(t, uint64(2), r.reloadableScheduler.Generation())
+		require.Equal(t, "endpoint-b", selectedEndpoint())
+		require.Equal(t, watchErrors+1, reloadCounter(t, "watch_error"))
+
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			t.Fatal("config poller did not stop")
+		}
+	})
 }
 
 func reloadConfigWithSecondPicker(t *testing.T, r *Runner, path string) {
@@ -158,6 +213,29 @@ func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 		}
 	}, funcr.Options{})
 	ctx := log.IntoContext(t.Context(), logger)
+	r, opts, selectedEndpoint := newConfigWatcherTestRunner(ctx, t, path)
+	done := make(chan error, 1)
+	go func() {
+		done <- r.runConfigWatcher(ctx, opts)
+	}()
+	t.Cleanup(func() {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Error("config watcher did not stop")
+		}
+	})
+	select {
+	case <-watchReady:
+	case <-time.After(time.Second):
+		t.Fatal("config watcher did not start")
+	}
+	return r, path, selectedEndpoint
+}
+
+func newConfigWatcherTestRunner(ctx context.Context, t *testing.T, path string) (*Runner, *runserver.Options, func() string) {
+	t.Helper()
 	startup, _, err := loader.LoadRawConfig([]byte(reloadTestConfig), logging.NewTestLogger())
 	require.NoError(t, err)
 	pickerA := &reloadTestPicker{name: "picker-a", target: "endpoint-a"}
@@ -181,23 +259,6 @@ func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 	opts.WatchConfigFile = true
 	runtimeScheduler := r.newRuntimeScheduler(opts, initial)
 	require.NotNil(t, r.reloadableScheduler)
-	done := make(chan error, 1)
-	go func() {
-		done <- r.runConfigWatcher(ctx, opts)
-	}()
-	t.Cleanup(func() {
-		select {
-		case err := <-done:
-			require.NoError(t, err)
-		case <-time.After(time.Second):
-			t.Error("config watcher did not stop")
-		}
-	})
-	select {
-	case <-watchReady:
-	case <-time.After(time.Second):
-		t.Fatal("config watcher did not start")
-	}
 
 	endpoints := []fwksched.Endpoint{
 		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "endpoint-a"}}, nil, nil),
@@ -208,14 +269,14 @@ func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 		require.NoError(t, err)
 		return result.ProfileResults[result.PrimaryProfileName].TargetEndpoints[0].GetMetadata().ID.Name
 	}
-	return r, path, selectedEndpoint
+	return r, opts, selectedEndpoint
 }
 
 func TestConfigWatcherStopsAfterFileDiscoveryFailure(t *testing.T) {
 	dir := t.TempDir()
 	endpointsPath := filepath.Join(dir, "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: [\n"), 0o600))
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: file-discovery
@@ -238,7 +299,8 @@ schedulingProfiles:
 dataLayer:
   injectDefaults: false
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
   sources:
   - pluginRef: metrics-source
     extractors:
@@ -252,6 +314,7 @@ dataLayer:
 	opts := runserver.NewOptions()
 	opts.ConfigFile = configPath
 	opts.WatchConfigFile = true
+	opts.MetricsPort = 0
 	r := NewRunner()
 	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
 	require.NoError(t, err)

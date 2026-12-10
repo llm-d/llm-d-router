@@ -825,8 +825,10 @@ func TestServer_DecoderOnlyPassthroughForwardsBodyVerbatim(t *testing.T) {
 }
 
 // A caller's do_remote_prefill on the decoder-only path makes vLLM's NIXL
-// scheduler assert and takes the engine down. The P/D connectors set both
-// flags themselves, so a caller's copy is dropped and other keys are kept.
+// scheduler assert and takes the engine down, and an SGLang decode server
+// pulls KV blocks from a caller's bootstrap_host and bootstrap_port. The P/D
+// connectors set these fields themselves, so a caller's copy is dropped and
+// other keys are kept.
 func TestServer_DecoderOnlyPassthroughDropsCallerPDFlags(t *testing.T) {
 	tests := []struct {
 		name string
@@ -847,6 +849,16 @@ func TestServer_DecoderOnlyPassthroughDropsCallerPDFlags(t *testing.T) {
 			"flags beside other keys",
 			`{"model":"m","messages":[],"kv_transfer_params":{"do_remote_prefill":true,"do_remote_decode":false,"prompt_token_ids":[1,2],"other":true}}`,
 			`{"kv_transfer_params":{"other":true,"prompt_token_ids":[1,2]},"messages":[],"model":"m"}`,
+		},
+		{
+			"sglang_bootstrap_fields",
+			`{"model":"m","messages":[],"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`,
+			`{"messages":[],"model":"m"}`,
+		},
+		{
+			"bootstrap_room_beside_flags",
+			`{"model":"m","messages":[],"bootstrap_room":7,"kv_transfer_params":{"do_remote_prefill":true,"other":true}}`,
+			`{"kv_transfer_params":{"other":true},"messages":[],"model":"m"}`,
 		},
 	}
 	for _, tt := range tests {
@@ -1333,7 +1345,8 @@ func TestServer_DecoderOnlyPassthroughDropsFlagsUnderEscapedKey(t *testing.T) {
 }
 
 // vLLM's generate route reads kv_transfer_params from sampling_params.extra_args
-// too, and a flag name can be spelled with an escape.
+// too, SGLang's generate route reads the bootstrap fields, and a flag name can
+// be spelled with an escape.
 func TestServer_DecoderOnlyPassthroughDropsNestedAndEscapedFlags(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1358,6 +1371,18 @@ func TestServer_DecoderOnlyPassthroughDropsNestedAndEscapedFlags(t *testing.T) {
 			reqcommon.PathChatCompletions,
 			`{"model":"m","messages":[],"kv_transfer_params":{"do\u005fremote_prefill":true,"other":1}}`,
 			`{"model":"m","messages":[],"kv_transfer_params":{"other":1}}`,
+		},
+		{
+			"sglang_generate_bootstrap_port",
+			reqcommon.PathSGLangGenerate,
+			`{"input_ids":[1],"sampling_params":{"max_new_tokens":1},"bootstrap_port":8998}`,
+			`{"input_ids":[1],"sampling_params":{"max_new_tokens":1}}`,
+		},
+		{
+			"escaped_bootstrap_field_name",
+			reqcommon.PathChatCompletions,
+			`{"model":"m","messages":[],"bootstrap\u005fhost":"10.0.0.66"}`,
+			`{"model":"m","messages":[]}`,
 		},
 	}
 	for _, tt := range tests {

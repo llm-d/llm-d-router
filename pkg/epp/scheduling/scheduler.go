@@ -26,9 +26,11 @@ import (
 	"slices"
 	"time"
 
+	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -61,6 +63,7 @@ type Scheduler struct {
 // Schedule finds the target pod based on metrics and the requested lora adapter.
 func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (result *fwksched.SchedulingResult, err error) {
 	logger := log.FromContext(ctx)
+	tracer := tracing.Tracer(TracerScope)
 	loggerVerbose := logger.V(logutil.VERBOSE)
 	verboseEnabled := loggerVerbose.Enabled()
 	handlerName := s.profileHandler.TypedName()
@@ -106,7 +109,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 				loggerVerbose.Info("Running scheduler profile", "profile", name)
 			}
 			// run the selected profiles and collect results (current code runs all profiles)
-			profileRunResult, err := runSchedulerProfile(ctx, name, profile, request, candidateEndpoints)
+			profileRunResult, err := runSchedulerProfile(ctx, logger, tracer, name, profile, request, candidateEndpoints)
 			if err != nil {
 				if verboseEnabled {
 					loggerVerbose.Info("failed to run scheduler profile", "profile", name, "error", err.Error())
@@ -155,12 +158,23 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	// errcommon.Error raised inside a profile run (e.g. filters draining the
 	// candidate set) stays reachable via errors.As in the caller.
 	if err != nil && len(profileRunErrors) > 0 {
+		// The handler does not say which failed profile failed the request.
+		// The request counts as saturated only when every failed profile was
+		// drained by a saturation detector.
+		// A failed profile that the handler tolerates, such as an optional
+		// encode profile, therefore keeps a saturated profile at 503.
+		allSaturated := true
+		for _, profileErr := range profileRunErrors {
+			allSaturated = allSaturated && isSaturatedError(profileErr)
+		}
 		errs := make([]error, 0, len(profileRunErrors)+1)
 		errs = append(errs, err)
 		// Sorted so error composition, and therefore errors.As selection when
 		// profiles fail with different typed codes, is deterministic.
 		for _, name := range slices.Sorted(maps.Keys(profileRunErrors)) {
-			errs = append(errs, profileRunErrors[name])
+			if allSaturated || !isSaturatedError(profileRunErrors[name]) {
+				errs = append(errs, profileRunErrors[name])
+			}
 		}
 		err = errors.Join(errs...)
 	}
@@ -182,14 +196,26 @@ func fillDefaultPrefillProfile(result *fwksched.SchedulingResult) {
 	result.PrefillProfileName = fwksched.DefaultPrefillProfile
 }
 
-func runSchedulerProfile(ctx context.Context, name string, profile fwksched.SchedulerProfile,
-	request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint,
-) (*fwksched.ProfileRunResult, error) {
-	profileCtx, span := tracing.Tracer(TracerScope).Start(ctx, semconv.LLMDEPPSpanRunSchedulerProfile,
-		trace.WithSpanKind(trace.SpanKindInternal),
-		trace.WithAttributes(semconv.LLMDEPPProfileName(name)),
-	)
-	defer span.End()
+// isSaturatedError reports whether err is the rejection a profile run returns
+// when a saturation detector filter removes the last candidate endpoints.
+func isSaturatedError(err error) bool {
+	var e errcommon.Error
+	return errors.As(err, &e) &&
+		e.Code == errcommon.ResourceExhausted &&
+		e.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonSaturated)
+}
 
+func runSchedulerProfile(ctx context.Context, logger logr.Logger, tracer trace.Tracer, name string,
+	profile fwksched.SchedulerProfile, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint,
+) (*fwksched.ProfileRunResult, error) {
+	profileCtx, span := tracer.Start(ctx, semconv.LLMDEPPSpanRunSchedulerProfile, internalSpanOpts...)
+	defer span.End()
+	if span.IsRecording() {
+		span.SetAttributes(semconv.LLMDEPPProfileName(name))
+	}
+
+	if sp, ok := profile.(*SchedulerProfile); ok {
+		return sp.runWithLoggerAndTracer(profileCtx, logger, tracer, request, candidateEndpoints)
+	}
 	return profile.Run(profileCtx, request, candidateEndpoints)
 }

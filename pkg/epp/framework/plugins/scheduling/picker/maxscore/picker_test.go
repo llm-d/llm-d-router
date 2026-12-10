@@ -134,6 +134,30 @@ func TestEqualScoreDistribution_PoolsSharingPicker(t *testing.T) {
 	}
 }
 
+func TestEqualScoreDistribution_PickersSharingPool(t *testing.T) {
+	// Two picker instances that see the same pods each keep their own rotation, so neither
+	// moves the other's: a picker's tie-break state lives in the picker, not in the process.
+	endpoints := []fwksched.Endpoint{
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod0"}}, nil, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, nil, nil),
+	}
+	pickers := []*MaxScorePicker{NewMaxScorePicker(1), NewMaxScorePicker(1)}
+	picks := []map[string]int{{}, {}}
+
+	for range 50 {
+		for i, picker := range pickers {
+			scored := []*fwksched.ScoredEndpoint{{Endpoint: endpoints[0], Score: 50}, {Endpoint: endpoints[1], Score: 50}}
+			picks[i][picker.Pick(context.Background(), scored).TargetEndpoints[0].GetMetadata().ID.Name]++
+		}
+	}
+
+	for i := range pickers {
+		if picks[i]["pod0"] != 25 || picks[i]["pod1"] != 25 {
+			t.Errorf("picker %d: got pod0=%d, pod1=%d, want 25 each", i, picks[i]["pod0"], picks[i]["pod1"])
+		}
+	}
+}
+
 func TestEqualScoreDistribution_MultiEndpointsTieStraddlingCutoff(t *testing.T) {
 	// Verifies that when maxNumOfEndpoints > 1 and a tie group straddles the cutoff boundary,
 	// the tied candidates are rotated evenly across requests to fill the remaining slots.

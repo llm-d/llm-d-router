@@ -287,9 +287,31 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 
 #### EPP Core Configuration Parameters
 
+The EPP limits buffered request body bytes across concurrent streams to prevent
+OOM kills during large or concurrent uploads.
+
+- `router.epp.flags.request-body-memory-limit` caps total buffered request body
+  bytes across all active requests. The default is one sixteenth of
+  `GOMEMLIMIT`, or `256MiB` when `GOMEMLIMIT` is unset. Peak Go heap during
+  parsing, rewriting, and serialization is several times the buffered body
+  bytes, so leave headroom for the Go runtime, plugins, and responses. When
+  concurrent requests exhaust this budget, the EPP returns HTTP 429. If flow
+  control queueing is enabled, queued requests hold their bodies until dispatch
+  or rejection, so size flow-control queue `maxBytes` within this limit.
+- `router.epp.flags.max-request-body-size` caps a single request body. The
+  default is `32MiB` (or half of `request-body-memory-limit` if smaller). Larger
+  bodies receive HTTP 413. Set it to `0` to disable the per-request cap.
+- `router.epp.flags.request-body-timeout` bounds the total time to receive a
+  complete request body. The default is `60s`. Requests that do not finish
+  uploading within this duration receive HTTP 408 and release their buffered
+  bytes. Time after the body completes (queueing, scheduling, and response
+  streaming) is not bounded by this timeout. Set it to `0` to disable it.
+
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
 | `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
+| `router.epp.grpcAllowedMethods` | gRPC methods that a client may call in addition to the methods that a parser claims and the health checks. Each entry is a full method name, such as `/vllm.Control/GetModelInfo`. See [gRPC methods](#grpc-methods). | `[]` |
+| `router.epp.bodyFieldsSanitizationPolicy` | How the EPP handles client copies of router-owned body fields: `strip`, `reject`, or `trustCaller`. Empty keeps the EPP default, `strip`. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
 | `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
 | `router.epp.metricsDataSource.path` | URL path on model server pods that serves Prometheus metrics. | `/metrics` |
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
@@ -337,8 +359,10 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 | `router.epp.lifecycle` | Container lifecycle for the EPP container, rendered verbatim. Unset or null keeps the default preStop sleep of 5 seconds rendered on Kubernetes >= 1.30; an empty map (`{}`) disables the hook and renders no lifecycle. | `null` |
 | `router.epp.resources` | EPP container resource requests and limits. `limits.memory` also sets the EPP's `GOMEMLIMIT`, unless `router.epp.env` sets `GOMEMLIMIT`. | `requests.cpu: "8"`, `requests.memory: 8Gi`, `limits.memory: 16Gi` |
 | `router.epp.pluginsConfigFile` | EPP plugins configuration file name. | `default-plugins.yaml` |
+| `router.epp.watchConfigFile` | Enable [hot reload of scheduling profiles](#hot-reload-scheduling-profiles). | `false` |
 | `router.epp.pluginsConfig` | Structured EPP configuration rendered into `pluginsConfigFile`. | `{}` |
 | `router.epp.pluginsCustomConfig` | Additional raw ConfigMap entries keyed by file name. | `{}` |
+| `router.epp.sharedPlugins` | Plugins appended to the selected `pluginsConfigFile`, keyed by plugin name: `{<name>: {type, parameters}}`. See [Shared Plugins](#shared-plugins). | `{}` |
 | `router.epp.volumes` | Extra volumes for EPP pod. | `[]` |
 | `router.epp.volumeMounts` | Extra volume mounts for EPP container. | `[]` |
 
@@ -462,6 +486,101 @@ YAML comments are not retained in the rendered structured configuration.
 `pluginsCustomConfig` can provide other raw configuration files alongside it.
 Defining the same filename through both settings is an error.
 
+#### Shared Plugins
+
+`plugins` is a list, so a values file cannot add to the plugins of another.
+`router.epp.sharedPlugins` holds plugins keyed by name, and the chart appends
+each one to the `plugins` of the selected `pluginsConfigFile`, whether that file
+is bundled, structured, or raw. Because the entries form a map, they merge
+across values files. Several releases, such as the prefill and decode routers of
+one P/D deployment, can layer one values file that holds the plugins whose
+settings must match:
+
+```yaml
+# shared.yaml
+router:
+  epp:
+    sharedPlugins:
+      token-producer:
+        type: token-producer
+        parameters:
+          modelName: my-org/my-model
+      prefill-concurrency-guard:
+        type: concurrency-detector
+        parameters:
+          maxConcurrency: 12
+```
+
+```shell
+helm template prefill config/charts/llm-d-router-standalone -f shared.yaml -f prefill.yaml
+helm template decode config/charts/llm-d-router-standalone -f shared.yaml -f decode.yaml
+```
+
+A later values file can add parameters to a shared plugin, or skip it for one
+release by setting the entry to `null`. Each entry takes `type` and optional
+`parameters`; the map key is the plugin's `name`. A plugin with the same name in
+the selected file is an error, and so are a shared `redis-syncer` together with
+`router.epp.crossReplica.enabled` and a `config-file` or `config-text` flag
+override. The chart re-renders the selected file, so YAML comments in a raw
+`pluginsCustomConfig` file are not retained. Scheduling profiles and other lists
+outside `plugins` are not shared this way.
+
+An appended plugin runs only when the release's config references it: through a
+scheduling profile `pluginRef`, a parameter of another plugin that names it, such
+as `guardPluginName`, or another plugin's data dependency. A shared scorer or
+filter that nothing references is instantiated but stays inactive. A data
+dependency resolves the producer by its default name, the plugin type, unless a
+consumer parameter such as `inFlightLoadProducerName` names it. Key a shared
+producer whose consumers take no such parameter by its type, as `token-producer`
+is above.
+
+#### Hot reload scheduling profiles
+
+Set `router.epp.watchConfigFile: true` and provide the selected EPP config through
+`router.epp.pluginsConfig`. Supported edits to the plugin lists of existing
+scheduling profiles reload in place during `helm upgrade`.
+
+Enabling the watcher or switching from bundled config to structured values
+triggers a one-time EPP rollout. Adding, removing, or renaming a profile,
+changing startup-only settings, or selecting a different file also triggers a
+rollout. The watcher can also use the bundled config.
+
+Before upgrading, render the proposed release using the same values as the
+upgrade and validate the file selected by the EPP container. Use the EPP binary
+and flags from the deployment. This example uses `yq` v4 and the default resource
+names for the `my-router` release.
+
+```shell
+helm template my-router ./config/charts/llm-d-router-gateway \
+  --is-upgrade -f values.yaml > rendered.yaml &&
+  config_file=$(yq -er '
+    select(.metadata.name == "my-router-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
+    | .spec.template.spec.containers[] | select(.name == "epp") | .args as $args
+    | ($args | to_entries | .[] | select(.value == "--config-file") | .key) as $index
+    | $args[$index + 1] | select(test("^/config/[^/]+$")) | sub("^/config/", "")
+  ' rendered.yaml) &&
+  EPP_CONFIG_FILE="$config_file" yq -er '
+    select(.kind == "ConfigMap" and .metadata.name == "my-router-epp")
+    | .data[strenv(EPP_CONFIG_FILE)]
+  ' rendered.yaml > epp-config.yaml &&
+  epp --validate-config --watch-config-file --config-file epp-config.yaml --pool-name my-router
+```
+
+After the upgrade, verify that EPP applied the change in its logs or
+[reload metrics](../../docs/metrics.md#configuration-reload). A successful
+`helm upgrade --wait` confirms Kubernetes resource readiness. Running EPP
+pods retain the last valid scheduler after a rejected reload, and replacement
+pods validate the mounted file at startup. If EPP rejects a profile edit, use
+`helm rollback` to restore the last valid release revision.
+
+During a rollout for a startup-only change, a replacement pod can start with
+cached ConfigMap contents. If its logs report
+`fields outside schedulingProfiles changed` after an upgrade, check that the
+mounted file has the intended configuration. The log entry's `contentHash` is
+the first 12 hex digits of the mounted file's SHA-256 digest at reload time.
+Once the mount has caught up to the validated configuration, replace the
+affected pod so it reads those startup settings.
+
 ---
 
 ### 2. Model Server Configuration
@@ -517,6 +636,93 @@ metadata:
   annotations:
     llm-d.ai/data-parallel-size-local: "2"
 ```
+
+#### gRPC methods
+
+The EPP forwards a gRPC call only when a parser claims the method, the method is a health check, or `router.epp.grpcAllowedMethods` names it. The EPP answers each other gRPC method with `PERMISSION_DENIED`. [Request Control](../../docs/architecture.md#request-control) lists the health checks.
+
+The parsers that the chart selects for a vLLM or SGLang gRPC pool claim the generate methods. Add each other method by its full name:
+
+```yaml
+router:
+  modelServers:
+    type: vllm
+    protocol: grpc
+  epp:
+    grpcAllowedMethods:
+      - /vllm.Control/GetModelInfo
+      - /vllm.Control/ListLoras
+```
+
+A pool whose only parser is `passthrough-parser` has no claimed method. The chart renders such a pool for `router.modelServers.type: triton` and for `router.epp.pluginsConfigFile: payload-agnostic.yaml`. On such a pool, list each gRPC method that clients call. For example, a pool that serves the KServe gRPC protocol lists `/inference.GRPCInferenceService/ModelInfer`.
+
+#### EPP behind a Coordinator
+
+The Coordinator writes KV transfer fields into the requests that it sends through the gateway. An EPP drops these fields by default, because a client can also send them.
+
+To sanitize direct clients, set `requestHandler.trustedCallerAuth` with a shared secret in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`. When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
+
+```yaml
+router:
+  epp:
+    bodyFieldsSanitizationPolicy: trustCaller
+```
+
+[Caller fields](../../docs/coordinator_architecture.md#caller-fields) describes both modes.
+
+`router.epp.grpcAllowedMethods` and `router.epp.bodyFieldsSanitizationPolicy` apply to the built-in configs, `default-plugins.yaml` and `payload-agnostic.yaml`. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set `requestHandler.grpcAllowedMethods` and `requestHandler.bodyFieldsSanitizationPolicy` in that config. The chart rejects the two values when the selected config is not a built-in config.
+
+#### Restrict access to model server ports
+
+The EPP and the Coordinator check the requests that pass through them. They do not see a call that a client sends to a model server pod directly. A model server serves admin RPCs on its generation port, and it accepts token IDs and KV transfer fields from each caller. A `NetworkPolicy` on the model server pods closes their ports to each peer that has no reason to call them.
+
+The chart does not render this policy, because the peers and the ports differ between clusters. Start from this example and adjust the selectors and the ports:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-server-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: my-model-server            # router.modelServers.matchLabels
+  policyTypes: ["Ingress"]
+  ingress:
+  # Inference port and metrics port.
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: <gateway namespace>
+      podSelector:
+        matchLabels:
+          <gateway data plane pod label>
+    - podSelector:
+        matchLabels:
+          llm-d-router-gateway: <router.fullnameOverride or release>-epp
+    ports:
+    - port: 50051                     # router.modelServers.targetPorts
+      protocol: TCP
+    - port: 8000                      # port that the EPP scrapes for metrics
+      protocol: TCP
+  # All ports between the model server pods, for KV transfer.
+  - from:
+    - podSelector:
+        matchLabels:
+          app: my-model-server
+```
+
+A `NetworkPolicy` with `policyTypes: ["Ingress"]` closes each port of the selected pods that no rule names. Add a rule for each other peer before you apply the policy:
+
+| **Peer** | **Reason** | **Selector** |
+| :--- | :--- | :--- |
+| Gateway data plane | Sends the inference requests. The Coordinator also sends its requests through the gateway. | The gateway pods. For a load balancer outside the cluster, use `ipBlock` entries with the ranges of the load balancer and of its health checks. |
+| EPP | Scrapes metrics on the target port, or on `router.epp.metricsDataSource.port` when it is set. | `llm-d-router-gateway: <router.fullnameOverride or release>-epp` in gateway mode, `llm-d-router-standalone: <router.fullnameOverride or release>-epp` in standalone mode. |
+| Standalone proxy | Sends the inference requests. In `sidecar` mode it runs in the EPP pod. | In `service` mode, `llm-d-router-proxy: <router.fullnameOverride or release>-proxy`. |
+| Model server pods of another pool | Prefill, decode, and encode pods exchange KV blocks and encoder outputs. A decode pod with a P/D sidecar calls the prefill pods. | The labels of each pool. |
+| Monitoring | Scrapes the model server metrics. | The Prometheus pods or their namespace. |
+
+A `NetworkPolicy` takes effect only when the network plugin of the cluster enforces it. [Restrict access to the sidecar port](../../docs/disaggregation.md#restrict-access-to-the-sidecar-port) has a policy for the P/D sidecar port.
 
 ---
 
@@ -581,7 +787,8 @@ for the request, and the source records which branch resolved it: `header` for t
 `x-llm-d-inference-fairness-id` header or its deprecated alias
 `x-gateway-inference-fairness-id`, `derived_root` when the agent-lineage plugin derives a
 program root, `agent_identity` when the agent-identity plugin supplies the client's session
-identifier, or `default` for the `default-flow` sentinel. Source
+identifier, `tenant_key` when a RequestHeaderProcessor produces the tenant through `TenantKey`
+(for example qos-contract from its team header), or `default` for the `default-flow` sentinel. Source
 `header` identifies the resolution branch, not producer authentication. Requests that fail
 before the identity resolves keep the value set at ingress: the fairness header value, or
 `default-flow` with source `default` when the header is absent, even if the agent-identity
@@ -868,6 +1075,8 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.autoscaling.metrics` | Custom HPA v2 metrics override for the proxy; replaces auto-generated CPU and memory metrics. Target percentage fields remain range-validated if defined. | `[]` |
 | `router.proxy.failOpen` | Whether the proxy passes traffic through (fail-open) when EPP is unreachable. Requests EPP did not schedule are load-balanced across the model servers through a headless Service (`<release>-epp-model-servers`) selecting `router.modelServers.matchLabels` on the first `router.modelServers.targetPorts` entry, without endpoint picking. Applies to `proxyType=envoy` only; Agentgateway exposes no fail-open setting and rejects requests (fails closed) when EPP is unreachable. | `true` |
 | `router.proxy.extProcMessageTimeout` | Envoy `ext_proc` `message_timeout`: how long Envoy waits for each EPP response. Raise it above the longest time EPP can hold a request in its flow-control queue. Applies to `proxyType=envoy` only. | `1000s` |
+| `router.proxy.upstreamIdleTimeout` | How long Envoy keeps an idle connection to a model server. Keep it below the model server's HTTP keep-alive: when the server closes first, a request sent on the connection as it closes fails with a 503. Empty uses Envoy's default (1h). Applies to `proxyType=envoy` only. | `""` |
+| `router.proxy.extraRoutes` | Envoy routes matched before the default route, rendered verbatim. Envoy sends a route's requests to EPP unless the route disables the `envoy.filters.http.ext_proc` filter. Applies to `proxyType=envoy` only. | `[]` |
 | `router.proxy.tracing.enabled` | Enable OpenTelemetry tracing in Envoy. Envoy creates a span per request on the main listener and propagates the trace context on the ext_proc gRPC stream to EPP, so EPP spans (`router.tracing.enabled`) join the request trace. Applies to `proxyType=envoy` only. | `false` |
 | `router.proxy.tracing.collectorEndpoint` | OTLP gRPC collector endpoint (`host:port`, scheme optional, port defaults to `4317`) for Envoy spans. Falls back to `router.tracing.otelExporterEndpoint` when empty. | `""` |
 | `router.proxy.tracing.serviceName` | `service.name` reported on Envoy spans. | `envoy-proxy` |
