@@ -129,6 +129,9 @@ jobs:
       - name: Test merge-pr-onto-base script
         run: bash .github/scripts/merge-pr-onto-base.test.sh
 
+      - name: Test check-commits script
+        run: bash scripts/check-commits.test.sh
+
       - name: Test verify-dockerfile-copy-coverage script
         env:
           GOMODCACHE: ${{ steps.go-cache.outputs.mod }}

@@ -21,38 +21,48 @@ set -e
 # Use the first argument as the base, default to upstream/main
 BASE_BRANCH=${1:-upstream/main}
 
-# Find the merge base to define the PR range
-BASE=$(git merge-base HEAD "$BASE_BRANCH")
-RANGE="$BASE..HEAD"
+# Mirrors the DCO step in .github/workflows/ci-signed-commits.yaml, the source
+# of truth for commit requirements. Merge commits from branch updates are not
+# checked, and the commit signature is not required. CI compares against the
+# current base, so fetch the base remote first: a stale ref pulls in newer
+# base commits.
+RANGE="$BASE_BRANCH..HEAD"
+COMMITS=$(git rev-list --no-merges "$RANGE")
 
-echo "Checking $(git rev-list --first-parent --count "$RANGE") commits ($BASE..HEAD)..."
+echo "Checking $(printf '%s' "$COMMITS" | wc -w | tr -d ' ') commits ($RANGE)..."
 
-ERR_SIG=""
 ERR_DCO=""
 
-for commit in $(git rev-list --first-parent "$RANGE"); do
+for commit in $COMMITS; do
     HASH=$(git rev-parse --short "$commit")
-    
-    # 1. Check for cryptographic signature header (gpgsig)
-    # Using cat-file bypasses the SSH/GPG verification engine entirely
-    if ! git cat-file commit "$commit" | grep -q "^gpgsig"; then
-        ERR_SIG="$ERR_SIG $HASH"
-    fi
-    
-    # 2. Check for DCO Sign-off text in the commit message
-    if ! git log -1 --format="%b" "$commit" | grep -q "Signed-off-by:"; then
-        ERR_DCO="$ERR_DCO $HASH"
-    fi
+    # tr instead of ${var,,}: macOS ships bash 3.2. --no-show-signature keeps
+    # log.showSignature=true from mixing signature text into the output.
+    author_email=$(git show -s --no-show-signature --format='%ae' "$commit" | tr '[:upper:]' '[:lower:]')
+    author_name=$(git show -s --no-show-signature --format='%an' "$commit")
+    trailers=$(git show -s --no-show-signature --format='%(trailers:key=Signed-off-by,valueonly)' "$commit")
+
+    # A Signed-off-by trailer must carry the author email, compared without
+    # regard to case. dependabot signs off with an address other than its
+    # author email, so its trailer is matched by name, as CI does.
+    match=0
+    while IFS= read -r line; do
+        if [[ "$line" =~ ([][A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+) ]] &&
+            [ "$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')" = "$author_email" ]; then
+            match=1
+        fi
+        if [ "$author_name" = "dependabot[bot]" ]; then
+            case "$line" in "dependabot[bot] "*) match=1 ;; esac
+        fi
+    done <<<"$trailers"
+    [ "$match" -eq 1 ] || ERR_DCO="$ERR_DCO $HASH"
 done
 
-# Report failures
-if [ -z "$ERR_SIG" ] && [ -z "$ERR_DCO" ]; then
-    echo "All commits are cryptographically signed and have DCO sign-offs."
+if [ -z "$ERR_DCO" ]; then
+    echo "All commits have a Signed-off-by trailer matching the author email."
     exit 0
-else
-    [ -n "$ERR_SIG" ] && echo "Missing Crypto Signature (gpgsig):$ERR_SIG"
-    [ -n "$ERR_DCO" ] && echo "Missing DCO Sign-off (Signed-off-by):$ERR_DCO"
-    echo ""
-    echo "To fix, use: git rebase --exec 'git commit --amend --no-edit -S -s' -i $BASE_BRANCH"
-    exit 1
 fi
+echo "Missing Signed-off-by matching the commit author email:$ERR_DCO"
+echo ""
+echo "To fix, use: git rebase --exec 'git commit --amend --no-edit -s' $BASE_BRANCH"
+echo "This signs off as you. A commit authored by someone else needs their own Signed-off-by."
+exit 1
