@@ -145,11 +145,12 @@ See the `PeerDiscovery.Ready` godoc for how complete the peer set is.
 The `k8s-peer-discovery` plugin
 (`pkg/epp/framework/plugins/datalayer/discovery/k8speer`) registers a Pod
 notification extractor with the datalayer runtime. The runtime owns the
-controller-runtime watch and runs it on every EPP replica, including
-non-leader standbys. The plugin filters Pods by namespace, label selector,
-readiness (or running phase when `includeNotReady` is true), and self IP. Each
-matching, non-self Pod is upserted through the `PeerNotifier` passed to
-`Start`; Pods that stop matching or are deleted are removed. `Start` applies
+controller-runtime watch and runs it on every EPP replica while
+`haPopulateNonLeaderDatastore` is enabled (the default; see
+[discovery](discovery.md)). The plugin filters Pods by namespace, label
+selector, readiness (or running phase when `includeNotReady` is true), and self
+IP. Each matching, non-self Pod is upserted through the `PeerNotifier` passed
+to `Start`; Pods that stop matching or are deleted are removed. `Start` applies
 all events from its own goroutine, so the notifier's single-goroutine contract
 holds.
 
