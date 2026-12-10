@@ -37,6 +37,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
@@ -630,6 +631,10 @@ func TestConfigValidationErrors(t *testing.T) {
 		{name: "negative_tpot_step_slope", mutate: func(c *Config) { c.TPOTStepSlope = -0.001 }},
 		{name: "zero_default_prompt_tokens", mutate: func(c *Config) { c.DefaultPromptTokens = 0 }},
 		{name: "kv_reserve_gte_one", mutate: func(c *Config) { c.KVReserveFraction = 1.0 }},
+		{name: "invalid_uncached_token_source", mutate: func(c *Config) { c.UncachedTokenSource = "bogus" }},
+		{name: "negative_vllm_blend_weight", mutate: func(c *Config) { c.VLLMUncachedBlendWeight = -0.1 }},
+		{name: "gt_one_vllm_blend_weight", mutate: func(c *Config) { c.VLLMUncachedBlendWeight = 1.1 }},
+		{name: "zero_vllm_uncached_window", mutate: func(c *Config) { c.VLLMUncachedWindow = "0s" }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -675,4 +680,182 @@ func TestProduceReusesUncachedRequestTokensDataKey(t *testing.T) {
 
 	snap := p.Evaluate(*now)
 	require.InDelta(t, 120.0, snap.Roles["colocated"].MeanUncachedTokens, 1e-6)
+}
+
+func TestComputeUncachedTokensClampsPartialColdBlock(t *testing.T) {
+	ep := makeEndpoint("ep-1", 0, 0, 0)
+	// Simulate approx-prefix-cache-producer indexing 2 blocks of 64 tokens
+	// (128 indexed tokens) for a 100-token cold prompt (0 cached blocks).
+	// Upstream llm-d-router#5123: uncached tokens must not exceed promptTokens.
+	key := attrprefix.PrefixCacheMatchInfoDataKey
+	ep.Put(key, attrprefix.NewPrefixCacheMatchInfo(0, 2, 64))
+	got := computeUncachedTokens(ep, 100, attrconcurrency.UncachedRequestTokensDataKey, key)
+	require.Equal(t, int64(100), got)
+
+	// Partial hit: 1 of 2 blocks cached (64 cached), 64 uncached <= 100.
+	ep.Put(key, attrprefix.NewPrefixCacheMatchInfo(1, 2, 64))
+	got = computeUncachedTokens(ep, 100, attrconcurrency.UncachedRequestTokensDataKey, key)
+	require.Equal(t, int64(64), got)
+}
+
+func makeDLEndpointWithCustomMetrics(name, role string, scrapeTime time.Time, custom map[string]float64) fwkdl.Endpoint {
+	meta, metrics := makeEndpointParts(name, role, 1, 0, 0.2)
+	metrics.UpdateTime = scrapeTime
+	upd := fwkdl.NewScalarSampleUpdate(nil, "test-origin", scrapeTime, len(custom))
+	for k, v := range custom {
+		upd.ObserveCustom(k, v)
+	}
+	metrics.ScalarSamples = upd.Result()
+	return fwkdl.NewEndpoint(meta, metrics)
+}
+
+func TestVLLMUncachedTokenSourcesAndBlending(t *testing.T) {
+	// Prompt = 1000 tokens; approx prefix cache reports 800 uncached (0.80 fraction).
+	// vLLM exact counters report 200 local_compute / 1000 prompt_tokens (0.20 fraction).
+	// Expected effective meanUncached:
+	//   - "approx":     800
+	//   - "vllm_exact": 200
+	//   - "blend" 0.5:  500
+	cases := []struct {
+		source       string
+		weight       float64
+		wantUncached float64
+	}{
+		{source: "approx", weight: 0.5, wantUncached: 800.0},
+		{source: "vllm_exact", weight: 0.5, wantUncached: 200.0},
+		{source: "blend", weight: 0.5, wantUncached: 500.0},
+		{source: "blend", weight: 0.25, wantUncached: 650.0},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s_w%.2f", tc.source, tc.weight), func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.PersistenceDuration = "0s"
+			cfg.UncachedTokenSource = tc.source
+			cfg.VLLMUncachedBlendWeight = tc.weight
+			cfg.VLLMUncachedWindow = "60s"
+
+			p, now := newTestProducer(t, cfg)
+			// Establish baseline scrape at t=0.
+			ep0 := makeDLEndpointWithCustomMetrics("vllm-0", bylabel.RoleDecode, *now, map[string]float64{
+				vllmAttrPromptLocalCompute: 1000,
+				vllmAttrPromptTokensTotal:  5000,
+			})
+			require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep0}))
+
+			// Admit a request with 1000 prompt tokens and 800 approx uncached.
+			p.mu.Lock()
+			p.model.recordAdmitted(*now, 1000, 800)
+			p.mu.Unlock()
+
+			// Before second scrape (no delta yet), all modes fall back to approx (800).
+			snap0 := p.Evaluate(*now)
+			require.False(t, snap0.Roles["colocated"].HasVLLMUncached)
+			require.InDelta(t, 800.0, snap0.Roles["colocated"].MeanUncachedTokens, 1e-6)
+
+			// Second scrape at t=+5s: +200 local_compute, +1000 prompt_tokens_total -> f_vllm = 0.20.
+			*now = now.Add(5 * time.Second)
+			ep1 := makeDLEndpointWithCustomMetrics("vllm-0", bylabel.RoleDecode, *now, map[string]float64{
+				vllmAttrPromptLocalCompute: 1200,
+				vllmAttrPromptTokensTotal:  6000,
+			})
+			require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep1}))
+
+			// Duplicate scrape with same timestamp must not double-count.
+			require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep1}))
+
+			snap1 := p.Evaluate(*now)
+			dec := snap1.Roles["colocated"]
+			require.True(t, dec.HasVLLMUncached)
+			require.InDelta(t, 0.20, dec.VLLMUncachedFraction, 1e-6)
+			require.InDelta(t, 0.80, dec.ApproxUncachedFraction, 1e-6)
+			require.InDelta(t, tc.wantUncached, dec.MeanUncachedTokens, 1e-6)
+		})
+	}
+}
+
+func TestVLLMUncachedPrefixCacheFallbackAndCounterReset(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "0s"
+	cfg.UncachedTokenSource = "vllm_exact"
+	cfg.VLLMUncachedWindow = "60s"
+
+	p, now := newTestProducer(t, cfg)
+	// Older vLLM (e.g., vllm-tpu:v0.32.0) emits prefix_cache_hits/queries without local_compute.
+	ep0 := makeDLEndpointWithCustomMetrics("vllm-tpu-0", bylabel.RoleDecode, *now, map[string]float64{
+		vllmAttrPrefixCacheHits:    500,
+		vllmAttrPrefixCacheQueries: 1000,
+	})
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep0}))
+
+	p.mu.Lock()
+	p.model.recordAdmitted(*now, 1000, 900)
+	p.mu.Unlock()
+
+	// Next scrape: +750 hits out of +1000 queries -> uncached fraction = 0.25 -> 250 tokens.
+	*now = now.Add(5 * time.Second)
+	ep1 := makeDLEndpointWithCustomMetrics("vllm-tpu-0", bylabel.RoleDecode, *now, map[string]float64{
+		vllmAttrPrefixCacheHits:    1250,
+		vllmAttrPrefixCacheQueries: 2000,
+	})
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep1}))
+
+	snap := p.Evaluate(*now)
+	require.True(t, snap.Roles["colocated"].HasVLLMUncached)
+	require.InDelta(t, 0.25, snap.Roles["colocated"].VLLMUncachedFraction, 1e-6)
+	require.InDelta(t, 250.0, snap.Roles["colocated"].MeanUncachedTokens, 1e-6)
+
+	// Simulate pod counter reset (curr < prev): hits=100, queries=200 -> adds +100 hits, +200 queries.
+	// Cumulative window: 850 hits / 1200 queries -> uncached = 350/1200.
+	*now = now.Add(5 * time.Second)
+	ep2 := makeDLEndpointWithCustomMetrics("vllm-tpu-0", bylabel.RoleDecode, *now, map[string]float64{
+		vllmAttrPrefixCacheHits:    100,
+		vllmAttrPrefixCacheQueries: 200,
+	})
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep2}))
+
+	snap2 := p.Evaluate(*now)
+	require.InDelta(t, 350.0/1200.0, snap2.Roles["colocated"].VLLMUncachedFraction, 1e-6)
+}
+
+func TestVLLMUncachedPDPrefillRoleFilter(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Mode = "pd"
+	cfg.PersistenceDuration = "0s"
+	cfg.UncachedTokenSource = "vllm_exact"
+
+	p, now := newTestProducer(t, cfg)
+	p.mu.Lock()
+	p.model.recordAdmitted(*now, 1000, 900)
+	p.mu.Unlock()
+
+	// Baseline both prefill and decode pods.
+	pref0 := makeDLEndpointWithCustomMetrics("pref-0", bylabel.RolePrefill, *now, map[string]float64{
+		vllmAttrPromptLocalCompute: 100,
+		vllmAttrPromptTokensTotal:  1000,
+	})
+	dec0 := makeDLEndpointWithCustomMetrics("dec-0", bylabel.RoleDecode, *now, map[string]float64{
+		vllmAttrPromptLocalCompute: 100,
+		vllmAttrPromptTokensTotal:  1000,
+	})
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: pref0}))
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dec0}))
+
+	// Advance decode pod with 100% uncached (should be ignored in P/D mode),
+	// and prefill pod with 30% uncached (should be used).
+	*now = now.Add(5 * time.Second)
+	pref1 := makeDLEndpointWithCustomMetrics("pref-0", bylabel.RolePrefill, *now, map[string]float64{
+		vllmAttrPromptLocalCompute: 400,
+		vllmAttrPromptTokensTotal:  2000,
+	})
+	dec1 := makeDLEndpointWithCustomMetrics("dec-0", bylabel.RoleDecode, *now, map[string]float64{
+		vllmAttrPromptLocalCompute: 1100,
+		vllmAttrPromptTokensTotal:  2000,
+	})
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: pref1}))
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dec1}))
+
+	snap := p.Evaluate(*now)
+	require.True(t, snap.Roles["prefill"].HasVLLMUncached)
+	require.InDelta(t, 0.30, snap.Roles["prefill"].VLLMUncachedFraction, 1e-6)
+	require.InDelta(t, 300.0, snap.Roles["prefill"].MeanUncachedTokens, 1e-6)
 }

@@ -111,6 +111,17 @@ type Config struct {
 	CriticalPriorityThreshold int `json:"criticalPriorityThreshold,omitempty"`
 	// PriorityHeader names an optional HTTP header carrying "critical" or "sheddable".
 	PriorityHeader string `json:"priorityHeader,omitempty"`
+
+	// UncachedTokenSource selects how uncached prompt tokens are estimated:
+	// "approx" (default, 64-token approx-prefix-cache-producer), "vllm_exact"
+	// (vLLM-measured 16-token block counters), or "blend" (weighted combination).
+	UncachedTokenSource string `json:"uncachedTokenSource,omitempty"`
+	// VLLMUncachedBlendWeight is the weight w in [0, 1] assigned to vLLM's exact
+	// uncached fraction when UncachedTokenSource is "blend" (default 0.5).
+	VLLMUncachedBlendWeight float64 `json:"vllmUncachedBlendWeight,omitempty"`
+	// VLLMUncachedWindow is the trailing window for aggregating vLLM prompt/cache
+	// counter deltas (default "60s").
+	VLLMUncachedWindow string `json:"vllmUncachedWindow,omitempty"`
 }
 
 // DefaultConfig holds conservative production defaults.
@@ -156,6 +167,9 @@ func DefaultConfig() Config {
 		AntiWindupHeadroom:            1.15,
 		CriticalPriorityThreshold:     0,
 		PriorityHeader:                "x-llm-d-priority",
+		UncachedTokenSource:           "approx",
+		VLLMUncachedBlendWeight:       0.5,
+		VLLMUncachedWindow:            "60s",
 	}
 }
 
@@ -202,6 +216,9 @@ type resolvedConfig struct {
 	antiWindupHeadroom            float64
 	criticalPriorityThreshold     int
 	priorityHeader                string
+	uncachedTokenSource           string
+	vllmUncachedBlendWeight       float64
+	vllmUncachedWindow            time.Duration
 }
 
 func (c Config) resolve(pluginName string) (resolvedConfig, error) {
@@ -241,6 +258,19 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 		antiWindupHeadroom:            c.AntiWindupHeadroom,
 		criticalPriorityThreshold:     c.CriticalPriorityThreshold,
 		priorityHeader:                c.PriorityHeader,
+		uncachedTokenSource:           c.UncachedTokenSource,
+		vllmUncachedBlendWeight:       c.VLLMUncachedBlendWeight,
+	}
+	if out.uncachedTokenSource == "" {
+		out.uncachedTokenSource = "approx"
+	}
+	switch out.uncachedTokenSource {
+	case "approx", "vllm_exact", "blend":
+	default:
+		return out, fmt.Errorf("uncachedTokenSource must be 'approx', 'vllm_exact', or 'blend', got %q", out.uncachedTokenSource)
+	}
+	if out.vllmUncachedBlendWeight < 0 || out.vllmUncachedBlendWeight > 1.0 {
+		return out, fmt.Errorf("vllmUncachedBlendWeight must be in [0, 1], got %v", out.vllmUncachedBlendWeight)
 	}
 	if out.poolName == "" {
 		out.poolName = pluginName
@@ -262,6 +292,13 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 		return out, err
 	}
 	if out.warmupDuration, err = parseNonNegDuration("warmupDuration", c.WarmupDuration); err != nil {
+		return out, err
+	}
+	vllmWinRaw := c.VLLMUncachedWindow
+	if vllmWinRaw == "" {
+		vllmWinRaw = "60s"
+	}
+	if out.vllmUncachedWindow, err = parsePositiveDuration("vllmUncachedWindow", vllmWinRaw); err != nil {
 		return out, err
 	}
 	if out.minReplicas < 0 || out.maxReplicas < 1 || out.minReplicas > out.maxReplicas {

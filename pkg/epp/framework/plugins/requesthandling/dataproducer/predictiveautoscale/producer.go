@@ -51,6 +51,11 @@ const (
 
 	uncachedStateKey = fwkplugin.StateKey("predictive-autoscale-uncached")
 	inflightStateKey = fwkplugin.StateKey("predictive-autoscale-inflight")
+
+	vllmAttrPromptLocalCompute = "prompt_tokens_local_compute"
+	vllmAttrPromptTokensTotal  = "prompt_tokens_total"
+	vllmAttrPrefixCacheHits    = "prefix_cache_hits"
+	vllmAttrPrefixCacheQueries = "prefix_cache_queries"
 )
 
 var (
@@ -222,16 +227,17 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 		delete(p.endpoints, id)
 		log.FromContext(ctx).V(logutil.DEBUG).Info("predictive-autoscaler: endpoint deleted", "endpoint", id)
 	case fwkdl.EventAddOrUpdate:
+		now := p.nowFn()
 		ep, exists := p.endpoints[id]
 		if !exists {
 			ep = &endpointSnapshot{
 				id:        id,
-				firstSeen: p.nowFn(),
+				firstSeen: now,
 			}
 			p.endpoints[id] = ep
 		}
 		ep.role = p.classifyRole(meta.Labels)
-		p.updateEndpointMetricsLocked(ep, event.Endpoint.GetMetrics())
+		p.updateEndpointMetricsLocked(ep, event.Endpoint.GetMetrics(), now)
 	}
 	return nil
 }
@@ -277,7 +283,7 @@ func (p *Producer) Produce(ctx context.Context, request *fwksched.InferenceReque
 			p.endpoints[id] = snap
 		}
 		snap.role = p.classifyRole(meta.Labels)
-		p.updateEndpointMetricsLocked(snap, ep.GetMetrics())
+		p.updateEndpointMetricsLocked(snap, ep.GetMetrics(), now)
 
 		uncachedMap[id] = computeUncachedTokens(ep, promptTokens, p.uncachedRequestTokensDK, p.prefixMatchInfoDK)
 		inflightMap[id] = readInFlightCount(ep, p.inFlightLoadDK)
@@ -484,6 +490,11 @@ func (p *Producer) publishMetrics(snap EvaluationSnapshot) {
 		effConcurrencyGauge.WithLabelValues(pool, role).Set(dec.EffConcurrency)
 		prefillTimeGauge.WithLabelValues(pool, role).Set(dec.PrefillTimeSeconds)
 		decodeResidencyGauge.WithLabelValues(pool, role).Set(dec.DecodeResidencySec)
+		approxUncachedFractionGauge.WithLabelValues(pool, role).Set(dec.ApproxUncachedFraction)
+		effectiveUncachedTokensGauge.WithLabelValues(pool, role).Set(dec.MeanUncachedTokens)
+		if dec.HasVLLMUncached {
+			vllmUncachedFractionGauge.WithLabelValues(pool, role).Set(dec.VLLMUncachedFraction)
+		}
 
 		for scope, req := range dec.RequiredReplicas {
 			requiredReplicasGauge.WithLabelValues(pool, role, scope).Set(float64(req))
@@ -551,7 +562,7 @@ func (p *Producer) isCritical(request *fwksched.InferenceRequest) bool {
 	return request.Objectives.Priority >= p.cfg.criticalPriorityThreshold
 }
 
-func (p *Producer) updateEndpointMetricsLocked(ep *endpointSnapshot, m *fwkdl.Metrics) {
+func (p *Producer) updateEndpointMetricsLocked(ep *endpointSnapshot, m *fwkdl.Metrics, now time.Time) {
 	if m == nil {
 		return
 	}
@@ -562,6 +573,54 @@ func (p *Producer) updateEndpointMetricsLocked(ep *endpointSnapshot, m *fwkdl.Me
 		ep.kvTokenBudget = float64(m.CacheNumBlocks * m.CacheBlockSize)
 	}
 	ep.lastMetricsUpdated = m.UpdateTime
+
+	recordForRole := p.cfg.mode != "pd" || ep.role == "prefill"
+
+	if totalSample, ok := m.CustomScalarSample(vllmAttrPromptTokensTotal); ok {
+		dTotal, totalAdv := observeCounterDelta(&ep.lastPromptTotal, &ep.lastPromptTotalAt, &ep.hasPromptTotal, totalSample)
+		if computeSample, okC := m.CustomScalarSample(vllmAttrPromptLocalCompute); okC {
+			dCompute, computeAdv := observeCounterDelta(&ep.lastLocalCompute, &ep.lastLocalComputeAt, &ep.hasLocalCompute, computeSample)
+			if recordForRole && totalAdv && computeAdv && dTotal > 0 {
+				p.model.recordVLLMSourceDelta(now, dCompute, dTotal)
+			}
+		}
+	}
+
+	if querySample, ok := m.CustomScalarSample(vllmAttrPrefixCacheQueries); ok {
+		dQueries, queryAdv := observeCounterDelta(&ep.lastCacheQueries, &ep.lastCacheQueriesAt, &ep.hasCacheQueries, querySample)
+		if hitSample, okH := m.CustomScalarSample(vllmAttrPrefixCacheHits); okH {
+			dHits, hitAdv := observeCounterDelta(&ep.lastCacheHits, &ep.lastCacheHitsAt, &ep.hasCacheHits, hitSample)
+			if recordForRole && queryAdv && hitAdv && dQueries > 0 {
+				p.model.recordVLLMPrefixDelta(now, dHits, dQueries)
+			}
+		}
+	}
+}
+
+func observeCounterDelta(prevVal *float64, prevAt *time.Time, hasPrev *bool, sample fwkdl.ScalarSample) (float64, bool) {
+	if sample.ScrapeTime.IsZero() {
+		return 0, false
+	}
+	if !*hasPrev {
+		*hasPrev = true
+		*prevVal = sample.Value
+		*prevAt = sample.ScrapeTime
+		return 0, false
+	}
+	if !sample.ScrapeTime.After(*prevAt) {
+		return 0, false
+	}
+	delta := sample.Value - *prevVal
+	if delta < 0 {
+		// Counter reset (e.g. engine restart).
+		delta = sample.Value
+		if delta < 0 {
+			delta = 0
+		}
+	}
+	*prevVal = sample.Value
+	*prevAt = sample.ScrapeTime
+	return delta, true
 }
 
 func computeUncachedTokens(ep fwksched.Endpoint, promptTokens int64, uncachedKey, prefixKey fwkplugin.DataKey) int64 {
@@ -598,7 +657,11 @@ func computeUncachedTokens(ep fwksched.Endpoint, promptTokens int64, uncachedKey
 	if tail < 0 {
 		tail = 0
 	}
-	return uncached + tail
+	total := uncached + tail
+	if total > promptTokens {
+		total = promptTokens
+	}
+	return total
 }
 
 func readInFlightCount(ep fwksched.Endpoint, key fwkplugin.DataKey) int64 {

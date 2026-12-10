@@ -146,6 +146,33 @@ var (
 		},
 		[]string{"pool", "role"},
 	)
+
+	vllmUncachedFractionGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "autoscaling_vllm_uncached_fraction",
+			Help:      metricsutil.HelpMsgWithStability("vLLM-measured exact uncached prompt token fraction over the trailing vLLM counter window.", compbasemetrics.ALPHA),
+		},
+		[]string{"pool", "role"},
+	)
+
+	approxUncachedFractionGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "autoscaling_approx_uncached_fraction",
+			Help:      metricsutil.HelpMsgWithStability("Approximate uncached prompt token fraction estimated from approx-prefix-cache-producer.", compbasemetrics.ALPHA),
+		},
+		[]string{"pool", "role"},
+	)
+
+	effectiveUncachedTokensGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "autoscaling_effective_uncached_tokens",
+			Help:      metricsutil.HelpMsgWithStability("Effective mean uncached prompt tokens used in prefill work calculation.", compbasemetrics.ALPHA),
+		},
+		[]string{"pool", "role"},
+	)
 )
 
 func registerMetrics(registerer prometheus.Registerer) error {
@@ -166,6 +193,9 @@ func registerMetrics(registerer prometheus.Registerer) error {
 		effConcurrencyGauge,
 		prefillTimeGauge,
 		decodeResidencyGauge,
+		vllmUncachedFractionGauge,
+		approxUncachedFractionGauge,
+		effectiveUncachedTokensGauge,
 	}
 	for _, collector := range collectors {
 		if err := registerer.Register(collector); err != nil {
