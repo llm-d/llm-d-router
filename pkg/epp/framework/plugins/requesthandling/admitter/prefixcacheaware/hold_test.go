@@ -195,7 +195,7 @@ func TestHoldCoalescesColdRequestsOnOnePrefix(t *testing.T) {
 		synctest.Wait()
 		require.False(t, released(follower), "followers wait for the leader's response")
 
-		p.ResponseBody(ctx, leader, &fwkrh.Response{EndOfStream: true}, nil)
+		p.ResponseBody(ctx, leader, &fwkrh.Response{}, nil)
 		time.Sleep(25 * time.Millisecond)
 		synctest.Wait()
 		require.False(t, released(follower), "followers wait out the grace for KV events")

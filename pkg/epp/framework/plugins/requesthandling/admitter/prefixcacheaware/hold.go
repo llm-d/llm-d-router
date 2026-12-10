@@ -242,15 +242,15 @@ func (p *Plugin) prefixKey(request *fwksched.InferenceRequest) (uint64, bool) {
 	_, _ = h.Write([]byte{0})
 	var buf [4]byte
 	for _, t := range ids[:n] {
-		binary.LittleEndian.PutUint32(buf[:], uint32(t))
+		binary.LittleEndian.PutUint32(buf[:], t)
 		_, _ = h.Write(buf[:])
 	}
 	return h.Sum64(), true
 }
 
-// ResponseBody marks a leader's prefill as done when its response ends.
+// ResponseBody marks a leader's prefill as done on its first response chunk.
 func (p *Plugin) ResponseBody(_ context.Context, request *fwksched.InferenceRequest, response *fwkrh.Response, _ *datalayer.EndpointMetadata) {
-	if !p.holdEnabled() || response == nil || !response.EndOfStream || request == nil {
+	if !p.holdEnabled() || response == nil || request == nil {
 		return
 	}
 	s := p.hold

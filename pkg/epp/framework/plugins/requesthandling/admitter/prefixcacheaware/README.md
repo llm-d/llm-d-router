@@ -1,6 +1,6 @@
 # Prefix Cache Aware Admitter
 
-`prefix-cache-aware-admitter` implements cache-aware load shedding: while the pool is near saturation it admits sheddable requests that have a prefix cache hit on some endpoint, and denies the rest with flow control's saturation status and reason header.
+`prefix-cache-aware-admitter` implements cache-aware admission: while the pool is near saturation it admits sheddable requests that have a prefix cache hit on some endpoint. The rest are denied with flow control's saturation status and reason header, or, with `holdMaxMs` set, held until the pool has room (see [Hold mode](#hold-mode)).
 
 Stability: Alpha.
 
@@ -21,6 +21,26 @@ The decision is stateless: it depends only on `S` and the request's hit ratios a
 
 `S` is evaluated the way flow control evaluates it: per pipeline stage by the `llm-d.ai/role` label (prefill, decode; interleaved endpoints count in both), taking the maximum, so an idle decode tier cannot hide a saturated prefill tier. Endpoints without a role label are decode, so a monolithic pool is one stage. One difference remains: the admitter sees the candidate endpoints after screeners, flow control the pool before them. With screeners configured the two can differ, and `T` should be read against this plugin's `..._saturation` gauge rather than flow control's. A nil request and an empty candidate list do not update that gauge, and an empty list does not call the detector.
 
+## Hold mode
+
+With `holdMaxMs` set, the admitter never denies. A request the rule above would shed (sheddable, cold, `S >= T`) waits in a FIFO instead, and `Admit` admits every request.
+
+- A cold request is held when `S >= T`, or when older cold requests are already waiting, so a new request does not pass the queue.
+- Every `holdProbeIntervalMs` the request at the head of the queue is released as a probe. The director runs the data producers again and calls the admitter again, so the probe sees the cache and load at release time. A probe that is warm by then, or finds `S < T`, continues and the next probe is released at once. A probe that is still cold with `S >= T` goes back to the head of the queue.
+- A request is admitted at `holdMaxMs` after it was first held, whatever `S` is. A request whose context ends while held leaves the queue.
+- Warm requests are never held. The band between `T` and flow control's limit stays available to them while cold requests wait.
+
+The hold is placed after the scheduling-phase data producers and before the Admitters. A held request releases the dispatch reservation flow control took for it, so it does not count against the pool while it waits.
+
+### Coalescing
+
+With `coalesceTokens` set, a cold request whose first `coalesceTokens` prompt tokens (with the same target model and cache salt) match a cold request already admitted waits for that request instead of computing the same prefix. The first request is the leader and proceeds. The others are released when the first chunk of the leader's response arrives, which is when its prefill is done (the end of the response when it is not streamed), plus `coalesceGraceMs` for the model server to publish its KV events, and then run the producers again, find the prefix cached, and are routed to it. Followers are bounded by `holdMaxMs` too. Coalescing needs tokenized prompts; a request without token IDs is not coalesced.
+
+### Notes on hold mode
+
+- Queue and leader state are per EPP replica. With more than one replica, each replica holds and coalesces only the requests it handles, so a burst on one prefix can be computed once per replica.
+- Time spent held counts against the client and gateway timeouts. Set `holdMaxMs` below them.
+
 ## Placement
 
 Admitters run after the screeners and before the scheduler. The admitter sees each pod's prefix match. It does not change the candidate set. The hit-ratio and uncached-token checks follow the referenced detector's `Filter`, including that filter's fail-open. An admitted request is then routed by the scheduling profile. Pair it with `prefix-cache-affinity-filter` so that an admitted hot request lands on its warm endpoint. Profile filters other than the referenced detector, including `load_override` on that affinity filter, still run inside the scheduler and are not visible to this decision.
@@ -37,6 +57,10 @@ Below `T` the admitter changes nothing.
 | `minUncachedTokens` | `0` | Cost floor: a request that adds fewer uncached tokens than this on its cheapest endpoint is never shed, because its prefill is too small to matter for the TTFT or ITL of other requests. A fraction of the model server's prefill chunk (for example a quarter of `max_num_batched_tokens`) is a reasonable value. `0` disables. When set, `UncachedRequestTokens` becomes a required attribute; an endpoint without it is ignored, and a request with the count unknown on every endpoint is not exempted. A value larger than any prompt (for example `1000000000`) exempts everything and so acts as a kill switch without removing the plugin. |
 | `sheddablePriorityBelow` | `0` | A request with priority below this value is sheddable; priority at or above it is always admitted. Raise it to apply the shed rule to a pool whose traffic all runs at priority `>= 0`, for example `1` for a pool of default-priority requests. |
 | `shedStatusCode` | `429` | `429` or `503`. |
+| `holdMaxMs` | `0` | Hold cold requests instead of denying them, for at most this long. `0` denies (shedding). |
+| `holdProbeIntervalMs` | `20` | Interval between probes of the hold queue. Must be `> 0` when `holdMaxMs` is set. |
+| `coalesceTokens` | `0` | Length of the prompt prefix that makes cold requests wait for one leader. `0` disables. Requires `holdMaxMs`. |
+| `coalesceGraceMs` | `50` | Wait after a leader's response ends before its followers are released. |
 | `prefixMatchInfoProducerName` | approx producer | Producer of `PrefixCacheMatchInfo`. |
 | `inFlightLoadProducerName` | in-flight load producer | Producer of `UncachedRequestTokens` when `minUncachedTokens` is set. The admitter also declares every key the referenced detector consumes, including `InFlightLoad` and `DeferredQueueSize`, under the producer name that detector uses. A `max-saturation-detector` contributes its children's keys. |
 
@@ -80,7 +104,8 @@ Admitters are not listed in a scheduling profile; declaring the plugin is enough
 
 | Metric | Labels | Description |
 | --- | --- | --- |
-| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. A request that is not sheddable and a nil request return before a decision is recorded. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. Hold mode adds `held_saturated`, `held_coalesced`, `released_saturation`, `released_timeout` and `released_coalesced`. A request that is not sheddable and a nil request return before a decision is recorded. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_held_requests` | `plugin_name` | Requests waiting in the hold queue. |
 | `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call that had at least one endpoint, including requests that are not sheddable. A nil request and an empty candidate list leave it unchanged. |
 
 ## Relation to `failOpen: false` and to flow control
