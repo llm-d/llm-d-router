@@ -102,10 +102,8 @@ Plugins are instantiated via factory functions. The factory receives the instanc
 ```go
 func SelectorFactory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
     parameters := metav1.LabelSelector{}
-    if rawParameters != nil {
-        if err := rawParameters.Decode(&parameters); err != nil {
-            return nil, fmt.Errorf("failed to parse the parameters of the '%s' filter - %w", LabelSelectorFilterType, err)
-        }
+    if err := rawParameters.Decode(&parameters); err != nil {
+        return nil, fmt.Errorf("failed to parse the parameters of the '%s' filter - %w", LabelSelectorFilterType, err)
     }
     return NewSelector(name, &parameters)
 }

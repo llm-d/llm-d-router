@@ -195,6 +195,16 @@ func TestStrictDecoder_EmptyAndValid(t *testing.T) {
 			want: sampleParams{Name: "default", Count: 7},
 		},
 		{
+			name: "json_null_preserves_defaults",
+			raw:  json.RawMessage("null"),
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "padded_json_null_preserves_defaults",
+			raw:  json.RawMessage(" null "),
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
 			name: "valid_json_populates_fields",
 			raw:  json.RawMessage(`{"name":"custom","count":3}`),
 			want: sampleParams{Name: "custom", Count: 3},

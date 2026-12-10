@@ -31,8 +31,10 @@ import (
 // Factories that ignore parameters can take the decoder as `_ *json.Decoder`.
 type FactoryFunc func(name string, parameters *json.Decoder, handle Handle) (Plugin, error)
 
-// ConfigParserFunc is the definition of the factory functions that are used to parse the
-// parameters of plugins that have been registered as having dependencies on other plugins
+// ConfigParserFunc is the definition of the functions that parse the parameters of plugins
+// registered as having dependencies on other plugins. The framework provides a non-nil strict
+// decoder (DisallowUnknownFields) over the plugin's raw parameters, using an empty JSON object
+// ("{}") when no parameters are specified.
 type ConfigParserFunc func(parameters *json.Decoder, handle Handle) (any, error)
 
 // StrictDecoder returns a non-nil *json.Decoder configured with DisallowUnknownFields over
