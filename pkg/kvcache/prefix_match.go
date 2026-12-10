@@ -1025,10 +1025,8 @@ func (a *prefixAccumulator) creditKey(s *matchSlot, first bool, othersScore bool
 		s.confirmedAlive = false
 	}
 
-	pos := int(a.pos) - 1
-	if pos < 0 {
-		pos = 0
-	}
+	// key() increments pos before endKey, so this is the current key index.
+	pos := a.pos - 1
 	if s.keyHoldSpan1 {
 		if s.applyCredit(pos, s.keyWeight(a.keyStamp, othersScore)) && keyConfirmed && s.confirmedAlive {
 			s.confirmed++
