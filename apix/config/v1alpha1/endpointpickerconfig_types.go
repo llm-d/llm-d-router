@@ -438,7 +438,8 @@ type RequestHandlerConfig struct {
 	// +optional
 	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
 	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, input_ids,
+	// bootstrap_host, bootstrap_port, and bootstrap_room).
 	// Valid values are "strip" (default), "reject", and "trustCaller".
 	BodyFieldsSanitizationPolicy BodyFieldsSanitizationPolicy `json:"bodyFieldsSanitizationPolicy,omitempty"`
 
@@ -446,6 +447,12 @@ type RequestHandlerConfig struct {
 	// TrustedCallerAuth configures shared-secret HMAC verification for trusted
 	// internal callers such as the Coordinator.
 	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
+
+	// +optional
+	// GRPCAllowedMethods names gRPC methods that a client may call in addition
+	// to the methods that a parser claims and the health checks. Each entry is
+	// a full method name, for example "/vllm.Control/GetModelInfo".
+	GRPCAllowedMethods []string `json:"grpcAllowedMethods,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -477,6 +484,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.TrustedCallerAuth != nil {
 		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
+	}
+	if len(rhc.GRPCAllowedMethods) > 0 {
+		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }

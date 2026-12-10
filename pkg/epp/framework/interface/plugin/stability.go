@@ -36,10 +36,4 @@ type PluginMetadata struct {
 	DeprecatedIn       string
 	ScheduledRemovalIn string
 	ReplacementType    string
-	// KubernetesDiscovery marks an endpoint discovery plugin whose endpoints
-	// come from Kubernetes objects it watches through datalayer notification
-	// sources. When such a plugin is the configured discovery plugin, the EPP
-	// selects the run mode with a Kubernetes controller manager instead of the
-	// run mode without Kubernetes. See RegisterKubernetesDiscovery.
-	KubernetesDiscovery bool
 }

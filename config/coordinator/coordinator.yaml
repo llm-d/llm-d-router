@@ -109,15 +109,30 @@ server:
   # body_fields_sanitization_policy controls how the coordinator handles
   # caller-supplied router-owned body fields (prompt_token_ids,
   # prompt_render_fingerprint, render_fingerprint, kv_transfer_params,
-  # ec_transfer_params, and input_ids):
+  # ec_transfer_params, input_ids, bootstrap_host, bootstrap_port, and
+  # bootstrap_room):
   #   - strip (default): strips these fields on external text routes and strips
-  #     kv_transfer_params and ec_transfer_params on token routes.
+  #     kv_transfer_params, ec_transfer_params, bootstrap_host, bootstrap_port,
+  #     and bootstrap_room on token routes.
   #   - reject: returns HTTP 400 on external text routes carrying any of these
   #     fields, and strips transfer fields on token routes.
   #   - trustCaller: preserves caller-supplied fields (use only behind a
   #     trusted ingress component that sanitizes external client requests).
   # env: COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY
   # body_fields_sanitization_policy: strip
+
+  # grpc_allowed_methods names gRPC methods that the coordinator forwards to
+  # the gateway in addition to the generate methods that it serves and the
+  # health checks (/grpc.health.v1.Health/Check, /grpc.health.v1.Health/Watch,
+  # /sglang.api.v1.SglangService/HealthCheck, and
+  # /vllm.grpc.engine.VllmEngine/HealthCheck). A model server serves admin
+  # RPCs on its generation port, so the coordinator answers a call to any
+  # other gRPC method with PERMISSION_DENIED. Passthrough requests also go
+  # through the EPP, so add each method to requestHandler.grpcAllowedMethods
+  # on the EPP as well unless an EPP parser claims it. Each entry is a full
+  # method name, for example /vllm.Control/GetModelInfo.
+  # env: COORDINATOR_SERVER_GRPC_ALLOWED_METHODS
+  # grpc_allowed_methods: []
 
 # ---------------------------------------------------------------------------
 # gateway: outbound HTTP client used by encode/prefill/decode to reach the
@@ -145,10 +160,9 @@ gateway:
   # secret used to sign x-llm-d-trusted-caller-auth on outbound pipeline calls.
   # Pair this with requestHandler.trustedCallerAuth on the EPP so EPP preserves
   # Coordinator-written body fields without disabling sanitization for direct
-  # callers. Coordinator signs HTTP phase calls and (forward-looking) gRPC
-  # prefill and decode legs. EPP verifies HTTP and Vertex AI routes today and
-  # does not inspect native gRPC bodies yet. Passthrough requests and
-  # non-transfer gRPC legs are not signed. Read once at startup. The loader
+  # callers. Coordinator signs HTTP phase calls and gRPC prefill and decode
+  # legs. EPP verifies HTTP, Vertex AI, and native gRPC routes. Passthrough
+  # requests and non-transfer gRPC legs are not signed. Read once at startup. The loader
   # splits on newlines, trims whitespace, and requires each key to be at least
   # 32 bytes. Use printable keys such as `openssl rand -base64 32`. The first
   # line signs and each line verifies. Mutually exclusive with auth_secret_file.

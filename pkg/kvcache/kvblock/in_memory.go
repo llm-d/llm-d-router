@@ -544,7 +544,9 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		for i, key := range keys {
 			rks, found := m.engineToRequestKeys.Peek(key)
 			if !found {
-				traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				if traceLogger.Enabled() {
+					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				}
 				continue
 			}
 			groups[i] = rks
@@ -590,14 +592,18 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, entries []PodEntry, traceLogger logr.Logger) {
 	podCache, found := m.data.Peek(requestKey)
 	if !found || podCache == nil {
-		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		}
 		return
 	}
 
 	removedEntries, isEmpty := podCache.removeAll(entries)
 	m.entries.Add(-int64(removedEntries))
 
-	traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+	if traceLogger.Enabled() {
+		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+	}
 
 	if !isEmpty {
 		return

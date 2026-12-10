@@ -121,3 +121,31 @@ func TestMultiClusterMetricsDataSourceEndpointPaths(t *testing.T) {
 	_, err = poll("/metrics/prefill,/metrics/missing")
 	require.Error(t, err)
 }
+
+// A scrape goes to the configured proxy, and the request names the endpoint.
+func TestMultiClusterMetricsDataSourceFactoryHonorsProxyURL(t *testing.T) {
+	const metricsHost = "peer.invalid:9090"
+	proxied := make(chan string, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied <- r.Host
+		_, _ = w.Write([]byte("# TYPE selected gauge\nselected 1\n"))
+	}))
+	defer proxy.Close()
+
+	dec := json.NewDecoder(strings.NewReader(`{"scheme":"http","proxyURL":"` + proxy.URL + `"}`))
+	p, err := MultiClusterMetricsDataSourceFactory("multicluster-metrics", dec, nil)
+	require.NoError(t, err)
+	src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: metricsHost}, nil)
+	got, err := src.Poll(t.Context(), ep)
+	require.NoError(t, err)
+	require.Equal(t, []string{"selected"}, sortedKeys(got))
+	require.Equal(t, metricsHost, <-proxied)
+}
+
+// A proxy URL the HTTP source cannot use is rejected at construction.
+func TestMultiClusterMetricsDataSourceFactoryRejectsBadProxyURL(t *testing.T) {
+	dec := json.NewDecoder(strings.NewReader(`{"proxyURL":"socks5://127.0.0.1:1080"}`))
+	_, err := MultiClusterMetricsDataSourceFactory("multicluster-metrics", dec, nil)
+	require.Error(t, err)
+}

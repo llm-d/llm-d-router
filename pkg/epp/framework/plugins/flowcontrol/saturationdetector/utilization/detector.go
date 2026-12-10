@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -272,6 +273,18 @@ func (d *Detector) maybeLogStaleEndpoints(staleCount, total int) {
 		"metricsStalenessThreshold", d.config.MetricsStalenessThreshold.String())
 }
 
+// queueLimit returns threshold * (1 + headroom). float64 stores a headroom such as 0.1 slightly
+// high, so 100 * 1.1 evaluates to 110.00000000000001. The float64 error of the product is below
+// 1e-15 of its value, so a product within 1e-14 of its value from an integer is taken as that
+// integer, and any other product is kept as is.
+func queueLimit(threshold int, headroom float64) float64 {
+	limit := float64(threshold) * (1.0 + headroom)
+	if rounded := math.Round(limit); math.Abs(limit-rounded) <= 1e-14*limit {
+		return rounded
+	}
+	return limit
+}
+
 // Filter blocks traffic to specific pods that are physically saturated or exceeding their safety limits.
 //
 // It applies a relaxed limit (Threshold * (1 + Headroom)) to allow for scheduling flexibility and burst tolerance.
@@ -282,7 +295,7 @@ func (d *Detector) Filter(
 	_ *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 ) []fwksched.Endpoint {
-	qLimit := float64(d.config.QueueDepthThreshold) * (1.0 + d.config.Headroom)
+	qLimit := queueLimit(d.config.QueueDepthThreshold, d.config.Headroom)
 	kvLimit := min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
 
 	// Pre-allocate assuming most endpoints will pass the filter to minimize allocations.
@@ -302,4 +315,10 @@ func (d *Detector) Filter(
 		return endpoints
 	}
 	return filtered
+}
+
+// FailsOpen reports that Filter returns every endpoint when all are over their
+// limit or stale, which hides from a caller that no endpoint has room.
+func (d *Detector) FailsOpen() bool {
+	return true
 }

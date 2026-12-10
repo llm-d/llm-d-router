@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -234,6 +235,11 @@ type RequestContext struct {
 	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
 	FlowControlQueueDuration time.Duration
 
+	// xRequestID is the client's x-request-id, or the generated one when the
+	// client sent none. It is set when the request headers arrive, before any
+	// early reply.
+	xRequestID string
+
 	// Lifecycle bookkeeping.
 	apiSurface                 reqcommon.APISurface
 	firstTokenTimestamp        time.Time
@@ -260,6 +266,10 @@ type RequestContext struct {
 	// disjointInput holds the input token buckets folded from the response chunks
 	// whose parser reports them separately; Usage.PromptTokens is their sum.
 	disjointInput fwkrh.DisjointInputTokens
+	// sampleCompletionTokens holds the completion tokens of each finished sample,
+	// keyed by sample index, for parsers that report SampleCompletionTokens;
+	// Usage.CompletionTokens is their sum.
+	sampleCompletionTokens map[int]int
 
 	// sseLineCarry is the partial last SSE line of the previous response chunk.
 	sseLineCarry      []byte
@@ -272,6 +282,10 @@ type RequestContext struct {
 	// line that follows a parsed usage line still wins (last usage event in a
 	// chunk wins), rather than being clobbered by the earlier parser merge.
 	salvagedUsage *fwkrequest.Usage
+	// salvagedCompletionTokens sums the completion tokens of every usage object
+	// salvaged from a dropped line. A dropped sample event loses its index, so
+	// mergeSampleCompletionTokens adds this to the indexed samples.
+	salvagedCompletionTokens int
 
 	// usageFrames removes the usage-only frame when StreamUsageRequested is set.
 	usageFrames usageFrameFilter
@@ -412,6 +426,19 @@ func (r *RequestContext) apiType() reqcommon.APIType {
 	return reqcommon.DetectAPIType(fwkrequest.GetRequestPath(headers))
 }
 
+// requestID returns the ID an error response carries: xRequestID, or the EPP's
+// own request ID when xRequestID fails reqcommon.ValidRequestID. It returns ""
+// before the request headers arrive.
+func (r *RequestContext) requestID() string {
+	if reqcommon.ValidRequestID(r.xRequestID) {
+		return r.xRequestID
+	}
+	if r.Request == nil {
+		return ""
+	}
+	return r.Request.ID
+}
+
 // releaseRequestBody drops the request body once it has been forwarded, because
 // a streamed response can last for the whole generation. Body is replaced rather
 // than cleared: a DataProducer that outlived its timeout can still hold a copy of
@@ -464,14 +491,17 @@ func compareEPPToolCallingSnapshotToBody(surface reqcommon.APIType, inbound tool
 func extractTraceContext(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) context.Context {
 	ctx = tracing.ExtractGRPCMetadata(ctx)
 
-	carrier := make(propagation.MapCarrier)
+	headers := make(http.Header)
+	lastValues := make(map[string]string)
 	if req != nil && req.RequestHeaders != nil && req.RequestHeaders.Headers != nil {
 		for _, header := range req.RequestHeaders.Headers.Headers {
-			carrier[strings.ToLower(header.Key)] = envoy.GetHeaderValue(header)
+			value := envoy.GetHeaderValue(header)
+			headers.Add(header.Key, value)
+			lastValues[strings.ToLower(header.Key)] = value
 		}
 	}
-	ctx = otel.GetTextMapPropagator().Extract(ctx, carrier)
-	id, _ := metadata.GetLowerCaseHeaderValue(carrier, metadata.FlowFairnessIDKey)
+	ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(headers))
+	id, _ := metadata.GetLowerCaseHeaderValue(lastValues, metadata.FlowFairnessIDKey)
 	return tracing.BeginRequestAttribution(ctx, id)
 }
 
@@ -868,6 +898,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				loggerTrace.Info("RequestID header is not found in the request, generated a request id")
 				reqCtx.Request.Headers[reqcommon.RequestIDHeaderKey] = requestID
 			}
+			reqCtx.xRequestID = requestID
 			logger = logger.WithValues(reqcommon.RequestIDHeaderKey, requestID, logKeyEPPRequestID, reqCtx.Request.ID)
 			ctx = log.IntoContext(ctx, logger)
 
@@ -1242,7 +1273,7 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 		return ctx.Err()
 	}
 	logger.Error(requestErr, "Failed to process request")
-	resp, err := errcommon.BuildErrResponse(requestErr, reqCtx.apiType())
+	resp, err := errcommon.BuildErrResponse(requestErr, reqCtx.apiType(), reqCtx.requestID())
 	if err != nil {
 		return err
 	}
@@ -1476,7 +1507,7 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		if r.requestDroppedReason != "" {
 			evicted.Headers = map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(r.requestDroppedReason)}
 		}
-		resp, err := errcommon.BuildErrResponse(evicted, r.apiType())
+		resp, err := errcommon.BuildErrResponse(evicted, r.apiType(), r.requestID())
 		if err != nil {
 			return err
 		}

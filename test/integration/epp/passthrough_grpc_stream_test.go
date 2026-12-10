@@ -45,6 +45,8 @@ plugins:
         name: x-gateway-inference-request-cost
       expression: "1"
 requestHandler:
+  grpcAllowedMethods:
+  - /grpc.testing.TestService/StreamingOutputCall
   parsers:
   - pluginRef: passthrough-parser
 dataLayer:

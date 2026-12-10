@@ -331,26 +331,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		setupLog.Info("Configuration is valid")
 		return nil
 	}
-	source, mode, err := selectDiscovery(opts, rawConfig)
+	_, mode, err := selectDiscovery(opts, rawConfig)
 	if err != nil {
 		setupLog.Error(err, "Failed to validate flags")
 		return err
 	}
 	if mode == runModeNonK8s {
 		return r.runFileDiscovery(ctx, opts, rawConfig)
-	}
-	// selectDiscovery returns discoverySourceConfig in Kubernetes mode when the
-	// configured discovery plugin type is registered with
-	// RegisterKubernetesDiscovery. Setup below builds discovery only from
-	// --pool-name or --endpoint-selector, and selectDiscovery rejects both flags
-	// for such a plugin, so setup would ignore the plugin and have no discovery
-	// to run. No in-tree plugin carries the mark, so this branch only rejects
-	// out-of-tree registrations.
-	if source == discoverySourceConfig {
-		err := errors.New("configured Kubernetes-backed discovery plugins are not supported: " +
-			"setup runs only the discovery selected by --pool-name or --endpoint-selector")
-		setupLog.Error(err, "Failed to validate flags")
-		return err
 	}
 
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
@@ -1556,9 +1543,12 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// objective is not loaded gets Director.defaultPriority. Static bands from
 	// config apply at registry construction; --objectives-file bands are
 	// provisioned before the server starts serving.
-	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn, runserver.NewControllerConfig(false), objectivePriorities)
-	// nil control plane: file-discovery mode has no InferenceObjective reconciler to drive one.
-	serverRunner.PriorityBandControlPlane = nil
+	// The objectives-file bands are provisioned inside newServerRunner. The server
+	// runner's band control plane is read only by SetupWithManager, which this
+	// mode never calls, and NewControllerConfig(false) starts no
+	// InferenceObjective reconciler, so nothing updates the bands at runtime.
+	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+		runserver.NewControllerConfig(false), objectivePriorities)
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
 	}
