@@ -56,6 +56,8 @@ const (
 type Config struct {
 	// Port is the port the sidecar is listening on.
 	Port string
+	// HealthPath is the path of the sidecar's own health check. Empty means "/health".
+	HealthPath string
 	// DecoderURL is the URL of the local decoder (vLLM) instance.
 	DecoderURL *url.URL
 
@@ -602,10 +604,16 @@ func (s *Server) createRoutes() http.Handler {
 	// Configure handlers
 	mux := http.NewServeMux()
 
-	// Intercept chat requests
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+	// The sidecar's own health check. GET patterns also match HEAD.
+	hp := s.config.HealthPath
+	if hp == "" {
+		hp = defaultHealthPath
+	}
+	mux.HandleFunc("GET "+hp, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+
+	// Intercept inference requests for disaggregated prefill.
 	registerInferenceRoute := func(routePath string, apiType reqcommon.APIType) {
 		handler := s.disaggregatedPrefillHandler(apiType)
 		mux.HandleFunc("POST "+routePath, handler)
