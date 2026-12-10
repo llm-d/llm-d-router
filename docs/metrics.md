@@ -1726,3 +1726,24 @@ Broader observability work tracked separately (not part of this document):
 - Deprecate/remove legacy metrics: [#1070](https://github.com/llm-d/llm-d-router/issues/1070), [#962](https://github.com/llm-d/llm-d-router/issues/962)
 - EPP operations guide: [#1291](https://github.com/llm-d/llm-d-router/issues/1291)
 - E2E metrics stability: [#1192](https://github.com/llm-d/llm-d-router/issues/1192)
+
+#### Scaling request classifications
+
+`llm_d_epp_scaling_request_total{classification}` counts each dispatched request
+once, independently of `request_total` and request outcomes. Its four process-wide
+series initialize at zero, including before the first inference request.
+
+- `refused`: an HTTP 400 or 404 response.
+- `capacity`: an HTTP 429 or 503 response, retained conservatively even when a
+  quota or upstream failure cannot be remedied by adding model replicas.
+- `retained`: another well-formed final HTTP status.
+- `unknown`: a dispatched request ending without usable HTTP response headers,
+  or using an opaque or unsupported response protocol, including gRPC.
+
+Supported HTTP responses count at final headers; unresolved requests count at
+stream termination. Informational and repeated headers do not add observations.
+Non-streaming headers may arrive after generation. An error inside an HTTP 200
+stream remains counted. The counter excludes requests rejected before dispatch;
+consumers can retain router `ServiceUnavailable` failures separately. Existing
+request and error counters retain their semantics. Filtering out `refused`
+avoids subtracting delayed failures from an unrelated healthy arrival wave.

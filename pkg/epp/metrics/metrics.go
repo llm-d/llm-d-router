@@ -103,6 +103,8 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
+		metrics.Registry.MustRegister(llmdScalingRequestCounter)
+		initializeScalingRequests()
 		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdTrustedCallerAuthFailuresTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
@@ -188,6 +190,8 @@ func Reset() {
 	llmdFairnessIDResolvedCounter.Reset()
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
+	llmdScalingRequestCounter.Reset()
+	initializeScalingRequests()
 	llmdBodyFieldsSanitizedTotal.Reset()
 	llmdTrustedCallerAuthFailuresTotal.Reset()
 	llmdRequestLatencies.Reset()
@@ -1033,4 +1037,30 @@ func RecordToolCallingFieldStatuses(component, direction string, statuses []tool
 			string(fieldStatus.Status),
 		).Inc()
 	}
+}
+
+// ScalingRequestClass identifies the evidence available for a dispatched request.
+type ScalingRequestClass string
+
+const (
+	ScalingRequestRetained ScalingRequestClass = "retained"
+	ScalingRequestCapacity ScalingRequestClass = "capacity"
+	ScalingRequestRefused  ScalingRequestClass = "refused"
+	ScalingRequestUnknown  ScalingRequestClass = "unknown"
+)
+
+func initializeScalingRequests() {
+	for _, class := range []ScalingRequestClass{ScalingRequestRetained, ScalingRequestCapacity, ScalingRequestRefused, ScalingRequestUnknown} {
+		llmdScalingRequestCounter.WithLabelValues(string(class))
+	}
+}
+
+// RecordScalingRequest counts one dispatched request without changing arrival metrics.
+func RecordScalingRequest(class ScalingRequestClass) {
+	switch class {
+	case ScalingRequestRetained, ScalingRequestCapacity, ScalingRequestRefused:
+	default:
+		class = ScalingRequestUnknown
+	}
+	llmdScalingRequestCounter.WithLabelValues(string(class)).Inc()
 }

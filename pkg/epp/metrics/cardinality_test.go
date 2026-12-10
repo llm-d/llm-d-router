@@ -433,3 +433,16 @@ func TestInterTokenLatencyObserverBoundsLabels(t *testing.T) {
 		require.Equal(t, uint64(2), h.GetSampleCount())
 	})
 }
+
+func TestScalingRequestClassesInitializeAndRemainBounded(t *testing.T) {
+	Register()
+	Reset()
+	t.Cleanup(Reset)
+	require.Equal(t, 4, promtestutil.CollectAndCount(llmdScalingRequestCounter))
+	for _, class := range []ScalingRequestClass{ScalingRequestRetained, ScalingRequestCapacity, ScalingRequestRefused, ScalingRequestUnknown} {
+		require.Zero(t, promtestutil.ToFloat64(llmdScalingRequestCounter.WithLabelValues(string(class))))
+	}
+	RecordScalingRequest(ScalingRequestClass("unrecognized"))
+	require.Equal(t, 4, promtestutil.CollectAndCount(llmdScalingRequestCounter))
+	require.Equal(t, float64(1), promtestutil.ToFloat64(llmdScalingRequestCounter.WithLabelValues(string(ScalingRequestUnknown))))
+}

@@ -509,3 +509,159 @@ func requestErrorCount(t *testing.T, code string) float64 {
 	}
 	return total
 }
+
+func TestProcessScalingRequestClassification(t *testing.T) {
+	for _, tt := range []struct {
+		name, status, classification                               string
+		noHeaders, duplicate, conflict, noEndpoints, informational bool
+	}{
+		{name: "success", status: "200", classification: "retained"},
+		{name: "bad_request", status: "400", classification: "refused"},
+		{name: "unknown_model", status: "404", classification: "refused"},
+		{name: "overload", status: "429", classification: "capacity"},
+		{name: "unavailable", status: "503", classification: "capacity"},
+		{name: "server_error", status: "500", classification: "retained"},
+		{name: "no_response", noHeaders: true, classification: "unknown"},
+		{name: "missing_status", classification: "unknown"},
+		{name: "malformed_status", status: "oops", classification: "unknown"},
+		{name: "informational_only", status: "103", classification: "unknown"},
+		{name: "informational_then_final", status: "404", informational: true, classification: "refused"},
+		{name: "status_out_of_range", status: "600", classification: "unknown"},
+		{name: "duplicate_headers", status: "400", duplicate: true, classification: "refused"},
+		{name: "conflicting_status", status: "400", conflict: true, classification: "unknown"},
+		{name: "no_endpoints", noHeaders: true, noEndpoints: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eppmetrics.Register()
+			eppmetrics.Reset()
+			t.Cleanup(eppmetrics.Reset)
+			reqs := outcomeRequest("/v1/completions", outcomeTestBody)
+			if !tt.noHeaders {
+				if tt.informational {
+					reqs = append(reqs, outcomeResponse("103")[0])
+				}
+				response := outcomeResponse(tt.status)
+				if tt.conflict {
+					response[0].GetResponseHeaders().Headers.Headers = append(response[0].GetResponseHeaders().Headers.Headers, &configPb.HeaderValue{Key: "status", RawValue: []byte("200")})
+				}
+				reqs = append(reqs, response[0])
+				if tt.duplicate {
+					reqs = append(reqs, response[0])
+				}
+				reqs = append(reqs, response[1:]...)
+			}
+			director := &rejectingDirector{}
+			if tt.noEndpoints {
+				director.err = errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "no endpoints"}
+			}
+			srv := &replayProcessServer{ctx: context.Background(), reqs: reqs}
+			server := NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			require.NoError(t, server.Process(srv))
+			want := map[string]float64{"retained": 0, "capacity": 0, "refused": 0, "unknown": 0}
+			if tt.classification != "" {
+				want[tt.classification] = 1
+			}
+			require.Equal(t, want, scalingRequestCounts(t))
+			families, err := ctrlmetrics.Registry.Gather()
+			require.NoError(t, err)
+			var arrivals float64
+			for _, family := range families {
+				if family.GetName() == "llm_d_epp_request_total" {
+					for _, metric := range family.GetMetric() {
+						arrivals += metric.GetCounter().GetValue()
+					}
+				}
+			}
+			expectedArrivals := float64(1)
+			if tt.noEndpoints {
+				expectedArrivals = 0
+			}
+			require.Equal(t, expectedArrivals, arrivals)
+			if tt.status == "429" {
+				require.Equal(t, float64(1), requestErrorCount(t, errcommon.ModelServerClientError))
+			}
+			if tt.status == "503" {
+				require.Equal(t, float64(1), requestErrorCount(t, errcommon.ModelServerError))
+			}
+			if tt.noEndpoints {
+				require.Equal(t, float64(1), requestErrorCount(t, errcommon.ServiceUnavailable))
+			}
+		})
+	}
+}
+
+func TestProcessScalingGRPCIsUnknown(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		response []*extProcPb.ProcessingRequest
+	}{
+		{"trailers_only", outcomeGRPCTrailersOnlyResponse("3")},
+		{"late_error", outcomeGRPCResponse("3")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eppmetrics.Register()
+			eppmetrics.Reset()
+			t.Cleanup(eppmetrics.Reset)
+			tt.response[0].GetResponseHeaders().Headers.Headers = append(tt.response[0].GetResponseHeaders().Headers.Headers, &configPb.HeaderValue{Key: reqcommon.HeaderContentType, RawValue: []byte(grpcframe.MediaType)})
+			srv := &replayProcessServer{ctx: context.Background(), reqs: append(outcomeRequest("/v1/completions", outcomeTestBody), tt.response...)}
+			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0).Process(srv))
+			require.Equal(t, map[string]float64{"retained": 0, "capacity": 0, "refused": 0, "unknown": 1}, scalingRequestCounts(t))
+		})
+	}
+}
+
+func scalingRequestCounts(t *testing.T) map[string]float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	got := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_scaling_request_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "classification" {
+					got[label.GetValue()] += metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return got
+}
+
+func TestProcessScalingCountsBeforeStreamCompletion(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	_, done := startRouted(ctx, t, &mockDirector{}, registry,
+		map[string]string{":path": reqcommon.PathCompletions}, []byte(outcomeTestBody), responseHeadersMsg("text/event-stream", false))
+	require.Equal(t, map[string]float64{"retained": 1, "capacity": 0, "refused": 0, "unknown": 0}, scalingRequestCounts(t))
+	cancel()
+	_ = wait(t, done)
+	require.Equal(t, map[string]float64{"retained": 1, "capacity": 0, "refused": 0, "unknown": 0}, scalingRequestCounts(t))
+}
+
+func TestProcessScalingCancellationBeforeHeaders(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv := newPacedProcessServer(ctx)
+	done := make(chan error, 1)
+	server := NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	go func() { done <- server.Process(srv) }()
+	for _, req := range outcomeRequest(reqcommon.PathCompletions, outcomeTestBody) {
+		srv.feed(t, req)
+	}
+	require.NotNil(t, srv.next(t, "request headers").GetRequestHeaders())
+	require.NotNil(t, srv.next(t, "request body").GetRequestBody())
+	require.Equal(t, map[string]float64{"retained": 0, "capacity": 0, "refused": 0, "unknown": 0}, scalingRequestCounts(t))
+	cancel()
+	_ = wait(t, done)
+	require.Equal(t, map[string]float64{"retained": 0, "capacity": 0, "refused": 0, "unknown": 1}, scalingRequestCounts(t))
+}
