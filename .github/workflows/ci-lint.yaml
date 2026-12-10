@@ -156,7 +156,10 @@ jobs:
           GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
         run: make lint
 
+      # Runs after a lint failure so the commit still gets a govulncheck
+      # result. Gated on the build because govulncheck needs a tree that compiles.
       - name: Run govulncheck
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
           GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
