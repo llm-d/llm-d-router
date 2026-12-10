@@ -458,6 +458,74 @@ func TestDisaggregatedLongPrefillPromptFirstByteDoesNotEject(t *testing.T) {
 		"prompt first byte after handoff prevents decode ejection")
 }
 
+// TestDisaggregatedKeepaliveBodyBytesCountAsProgress pins the body-byte
+// liveness contract for disaggregated streaming decode: headers without body
+// bytes eject after stallDuration, while intermediate 2xx body chunks with
+// zero parsed SSE data events (such as SSE keepalive comments ": keepalive\n\n")
+// count as progress alongside token-bearing chunks.
+func TestDisaggregatedKeepaliveBodyBytesCountAsProgress(t *testing.T) {
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
+
+	tests := []struct {
+		name           string
+		deliverChunk   bool
+		streamedEvents int
+		wantKept       []string
+		wantEjections  float64
+	}{
+		{
+			name:          "headers_followed_by_silence",
+			wantKept:      []string{"b"},
+			wantEjections: 1,
+		},
+		{
+			name:           "headers_followed_by_sse_keepalive_only",
+			deliverChunk:   true,
+			streamedEvents: 0,
+			wantKept:       []string{"a", "b"},
+			wantEjections:  0,
+		},
+		{
+			name:           "headers_followed_by_token_stream",
+			deliverChunk:   true,
+			streamedEvents: 1,
+			wantKept:       []string{"a", "b"},
+			wantEjections:  0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, clock := newStallFilter(t, parameters{})
+			headers := pdStreamHeaders("200", routing.StageNonePrefilled)
+			reqs := make([]*fwksched.InferenceRequest, 2)
+			for i, reqID := range []string{"r1", "r2"} {
+				req := pdRequest(podA, prefill)
+				req.RequestID = reqID
+				require.NoError(t, f.PreRequest(t.Context(), req, req.SchedulingResult))
+				f.ResponseHeader(t.Context(), req, &fwkrh.Response{
+					RequestID: reqID,
+					Headers:   headers,
+				}, podA)
+				reqs[i] = req
+			}
+
+			clock.advance(stallDuration - time.Second)
+			if tt.deliverChunk {
+				f.ResponseBody(t.Context(), reqs[0], &fwkrh.Response{
+					RequestID:      reqs[0].RequestID,
+					Headers:        headers,
+					StreamedEvents: tt.streamedEvents,
+				}, podA)
+			}
+
+			clock.advance(2 * time.Second)
+			assert.Equal(t, tt.wantKept, kept(t, f))
+			assert.InDelta(t, tt.wantEjections, counterValue(t, ejections, "health", reasonStall), 0)
+		})
+	}
+}
+
 func TestDisaggregatedNonStreamingDoesNotEjectDecode(t *testing.T) {
 	f, clock := newStallFilter(t, parameters{})
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
