@@ -36,6 +36,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -1672,6 +1673,135 @@ func TestHandleResponseBodyModelStreaming_IncompleteStreamRecordsNoTokens(t *tes
 	assert.Zero(t, histogramSampleCount(t, "llm_d_epp_request_input_tokens", labels))
 	assert.Zero(t, histogramSampleCount(t, "llm_d_epp_request_cached_tokens", labels))
 	assert.Zero(t, histogramSampleCount(t, "llm_d_epp_request_output_tokens", labels))
+}
+
+func TestHandleResponseBodyRecordsUsageAndTTFTOnRequestSpan(t *testing.T) {
+	usageChunk := `data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":64}}}` + "\n"
+	tests := []struct {
+		name      string
+		chunks    []string
+		streaming bool
+		endStream bool
+		wantTTFT  bool
+		want      map[attribute.Key]attribute.Value
+	}{
+		{
+			name:      "usage with cached tokens",
+			chunks:    []string{`data: {"choices":[{"text":"Hello"}]}` + "\n", usageChunk + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:          attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey:         attribute.IntValue(10),
+				semconv.GenAIUsageCacheReadInputTokensKey: attribute.IntValue(64),
+			},
+		},
+		{
+			name:      "no usage reported",
+			chunks:    []string{`data: {"choices":[{"text":"Hello"}]}` + "\n", `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			name:      "usage without cache details",
+			chunks:    []string{`data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}` + "\n" + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:  attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey: attribute.IntValue(10),
+			},
+		},
+		{
+			name:      "zero cached tokens reported",
+			chunks:    []string{`data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":0}}}` + "\n" + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:          attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey:         attribute.IntValue(10),
+				semconv.GenAIUsageCacheReadInputTokensKey: attribute.IntValue(0),
+			},
+		},
+		{
+			name:      "stream does not reach its end",
+			chunks:    []string{usageChunk},
+			streaming: true,
+			endStream: false,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			name:      "stream ends without body bytes",
+			chunks:    []string{""},
+			streaming: true,
+			endStream: true,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			// The first chunk of a non-streaming response is the whole response.
+			name:      "non-streaming response",
+			chunks:    []string{`{"choices":[{"text":"Hello"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}`},
+			endStream: true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:  attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey: attribute.IntValue(10),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+			ctx, span := provider.Tracer("test").Start(context.Background(), "request")
+
+			server := &StreamingServer{
+				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			contentType := "application/json"
+			if tc.streaming {
+				contentType = "text/event-stream"
+			}
+			reqCtx := &RequestContext{
+				RequestReceivedTimestamp: time.Now().Add(-time.Second),
+				modelServerStreaming:     tc.streaming,
+				Response: &Response{
+					Headers: map[string]string{"content-type": contentType},
+				},
+				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			}
+			for i, chunk := range tc.chunks {
+				server.HandleResponseBody(ctx, reqCtx, []byte(chunk), tc.endStream && i == len(tc.chunks)-1)
+			}
+			span.End()
+
+			require.Len(t, recorder.Ended(), 1)
+			got := map[attribute.Key]attribute.Value{}
+			var ttft attribute.Value
+			for _, kv := range recorder.Ended()[0].Attributes() {
+				if kv.Key == semconv.LLMDEPPTTFTMsKey {
+					ttft = kv.Value
+					continue
+				}
+				got[kv.Key] = kv.Value
+			}
+			assert.Equal(t, tc.want, got)
+			if tc.wantTTFT {
+				wantTTFT := float64(reqCtx.firstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp)) / float64(time.Millisecond)
+				assert.Equal(t, attribute.FLOAT64, ttft.Type())
+				assert.InDelta(t, wantTTFT, ttft.AsFloat64(), 1e-6)
+			} else {
+				assert.Equal(t, attribute.EMPTY, ttft.Type(), "unexpected TTFT")
+			}
+		})
+	}
 }
 
 func TestGenerateResponseHeaders_Sanitization(t *testing.T) {
