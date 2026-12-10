@@ -37,15 +37,27 @@ import (
 // the pool selector is stored, and any other Pod is removed.
 type podExtractor struct {
 	discovery *discovery
+	// readyOnInitialSync closes the plugin's Ready once the Pod source has
+	// dispatched its initial list. InferencePoolDiscovery leaves it false and
+	// closes Ready once the InferencePool is stored.
+	readyOnInitialSync bool
 }
 
-var _ fwkdl.NotificationExtractor = (*podExtractor)(nil)
+var _ fwkdl.InitialSyncNotificationExtractor = (*podExtractor)(nil)
 
 func (e *podExtractor) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: e.discovery.typedName.Type + "-pod-extractor", Name: e.discovery.typedName.Name + "/pod"}
 }
 
 func (e *podExtractor) GVK() schema.GroupVersionKind { return podGVK }
+
+// InitialSyncDone closes Ready when the plugin is ready once its Pods are
+// synced.
+func (e *podExtractor) InitialSyncDone() {
+	if e.readyOnInitialSync {
+		e.discovery.markReady()
+	}
+}
 
 // Extract returns an error when a Pod endpoint registration was dropped, so
 // the notification controller retries the event.
@@ -67,11 +79,19 @@ func (e *podExtractor) Extract(ctx context.Context, event fwkdl.NotificationEven
 		return nil
 	}
 
+	// The source delivers every Pod in the namespace. Check the labels on the
+	// unstructured object first, so Pods outside the pool skip the conversion;
+	// PodDelete still removes a Pod whose labels stopped matching.
+	if !store.PoolLabelsMatch(event.Object.GetLabels()) {
+		logger.V(logutil.DEBUG).Info("Pod removed or not added", "pod", name)
+		store.PodDelete(name)
+		return nil
+	}
 	pod := &corev1.Pod{}
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(event.Object.Object, pod); err != nil {
 		return fmt.Errorf("convert Pod notification %s/%s: %w", event.Object.GetNamespace(), name, err)
 	}
-	if !podutil.IsPodReady(pod) || !store.PoolLabelsMatch(pod.Labels) {
+	if !podutil.IsPodReady(pod) {
 		logger.V(logutil.DEBUG).Info("Pod removed or not added", "pod", name)
 		store.PodDelete(name)
 		return nil

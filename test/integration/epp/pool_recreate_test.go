@@ -95,7 +95,7 @@ func TestPoolRecreateKeepsRewritesAndObjectives(t *testing.T) {
 
 	ds := datastore.NewDatastore(t.Context(), datalayer.NewTestRuntime(t, time.Second))
 	pools := k8sdiscovery.NewInferencePoolDiscovery(k8sdiscovery.InferencePoolPluginType, poolGKNN)
-	pools.Bind(ds, mgr.GetClient())
+	pools.Bind(ds, mgr.GetCache())
 	notificationRuntime := datalayer.NewRuntime(time.Second)
 	require.NoError(t, pools.RegisterDependencies(notificationRuntime), "failed to register pool discovery sources")
 	require.NoError(t, notificationRuntime.Configure(nil, logr.Discard()), "failed to configure pool discovery sources")

@@ -95,10 +95,13 @@ func (d *discovery) TypedName() fwkplugin.TypedName { return d.typedName }
 func (d *discovery) PoolGKNN() common.GKNN { return d.gknn }
 
 // Bind sets the datastore the plugin maintains and the reader it lists Pods
-// with. It must be called before the controller manager starts.
+// with, which should be the controller manager's cache: the plugin lists Pods
+// from it as unstructured objects, which reuses the Pod notification source's
+// informer. A manager client would read unstructured objects from the API
+// server instead. It must be called before the controller manager starts.
 func (d *discovery) Bind(store Store, reader client.Reader) {
 	d.store = store
-	d.reader = reader
+	d.reader = podListFromUnstructured{Reader: reader}
 }
 
 func (d *discovery) Ready() <-chan struct{} { return d.ready }
@@ -106,12 +109,13 @@ func (d *discovery) Ready() <-chan struct{} { return d.ready }
 func (d *discovery) markReady() { d.readyOnce.Do(func() { close(d.ready) }) }
 
 // registerPodSource registers the Pod notification source and the extractor
-// that applies its events to the datastore.
-func (d *discovery) registerPodSource(r fwkdl.Registrar) error {
+// that applies its events to the datastore. readyOnInitialSync closes Ready
+// once the source has dispatched its initial list.
+func (d *discovery) registerPodSource(r fwkdl.Registrar, readyOnInitialSync bool) error {
 	return r.Register(fwkdl.PendingRegistration{
 		Owner:      d.typedName,
 		SourceType: notifications.NotificationSourceType,
-		Extractor:  &podExtractor{discovery: d},
+		Extractor:  &podExtractor{discovery: d, readyOnInitialSync: readyOnInitialSync},
 		DefaultSource: notifications.NewK8sNotificationSource(
 			notifications.NotificationSourceType, d.typedName.Name+"/pod", podGVK),
 	})
@@ -144,7 +148,7 @@ func (p *InferencePoolDiscovery) RegisterDependencies(r fwkdl.Registrar) error {
 	}); err != nil {
 		return err
 	}
-	return p.registerPodSource(r)
+	return p.registerPodSource(r, false)
 }
 
 // Start blocks until ctx is done. The extractors write to the Store set by
@@ -171,13 +175,13 @@ func NewStaticSelectorDiscovery(name string, gknn common.GKNN) *StaticSelectorDi
 
 // RegisterDependencies registers the Pod notification source.
 func (p *StaticSelectorDiscovery) RegisterDependencies(r fwkdl.Registrar) error {
-	return p.registerPodSource(r)
+	return p.registerPodSource(r, true)
 }
 
-// Start closes Ready and blocks until ctx is done. The extractor writes to
-// the Store set by Bind, so notifier is unused.
+// Start blocks until ctx is done. The extractor writes to the Store set by
+// Bind, so notifier is unused. Ready closes once the Pod source has
+// dispatched its initial list.
 func (p *StaticSelectorDiscovery) Start(ctx context.Context, _ fwkdl.DiscoveryNotifier) error {
-	p.markReady()
 	<-ctx.Done()
 	return nil
 }

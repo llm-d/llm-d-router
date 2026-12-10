@@ -591,7 +591,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 	// The discovery plugin's notification sources populate the datastore, so
 	// they follow the same leader-election rule as the datastore reconcilers.
-	disc.Bind(ds, mgr.GetClient())
+	disc.Bind(ds, mgr.GetCache())
 	r.dlRuntime.RunNotificationsOnNonLeaders(controllerCfg.PopulateNonLeaderDatastore)
 	if err := r.dlRuntime.Start(servingCtx, mgr); err != nil {
 		setupLog.Error(err, "failed to initialize data layer")
@@ -1442,6 +1442,16 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts)).WithEndpointPool(pool)
 	if _, err := loadObjectivesFile(opts.ObjectivesFile, ds); err != nil {
 		return err
+	}
+	if mode == runModeK8s {
+		// setup adds the built-in Kubernetes discovery plugin to the handle
+		// before Configure, where it registers its notification sources, so
+		// validate the data layer with it too.
+		disc, err := newKubernetesDiscovery(opts)
+		if err != nil {
+			return err
+		}
+		r.endpointDiscovery = disc
 	}
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	if err != nil {

@@ -342,17 +342,56 @@ func TestRegisterDependencies(t *testing.T) {
 	assert.ElementsMatch(t, []schema.GroupVersionKind{podGVK}, registeredGVKs(t, r.registrations))
 }
 
-func TestStaticSelectorDiscovery_StartClosesReady(t *testing.T) {
+// podInitialSyncObserver returns the Pod extractor a plugin registers, as the
+// runtime sees it.
+func podInitialSyncObserver(t *testing.T, p fwkdl.Registrant) fwkdl.InitialSyncNotificationExtractor {
+	t.Helper()
+	r := &capturingRegistrar{}
+	require.NoError(t, p.RegisterDependencies(r))
+	for _, reg := range r.registrations {
+		ext, ok := reg.Extractor.(fwkdl.NotificationExtractor)
+		if ok && ext.GVK() == podGVK {
+			observer, ok := ext.(fwkdl.InitialSyncNotificationExtractor)
+			require.True(t, ok, "Pod extractor %s does not observe the initial sync", ext.TypedName())
+			return observer
+		}
+	}
+	t.Fatal("no Pod extractor registered")
+	return nil
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// Ready closes once the Pod source has dispatched its initial list, not when
+// Start begins: the EndpointDiscovery contract requires a successful initial
+// sync first.
+func TestStaticSelectorDiscovery_ReadyAfterInitialPodSync(t *testing.T) {
 	p := NewStaticSelectorDiscovery(StaticSelectorPluginType, poolGKNN)
+	observer := podInitialSyncObserver(t, p)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- p.Start(ctx, nil) }()
 
-	select {
-	case <-p.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("Ready not closed after Start")
-	}
+	require.Never(t, func() bool { return isClosed(p.Ready()) }, 100*time.Millisecond, 10*time.Millisecond,
+		"Ready closed before the initial Pod sync")
+	observer.InitialSyncDone()
+	assert.True(t, isClosed(p.Ready()), "Ready not closed after the initial Pod sync")
+
 	cancel()
 	require.NoError(t, <-done)
+}
+
+// InferencePoolDiscovery closes Ready once the InferencePool is stored, so the
+// initial Pod sync alone does not close it.
+func TestInferencePoolDiscovery_InitialPodSyncDoesNotCloseReady(t *testing.T) {
+	p := NewInferencePoolDiscovery(InferencePoolPluginType, poolGKNN)
+	podInitialSyncObserver(t, p).InitialSyncDone()
+	assert.False(t, isClosed(p.Ready()), "Ready closed before the InferencePool was stored")
 }
