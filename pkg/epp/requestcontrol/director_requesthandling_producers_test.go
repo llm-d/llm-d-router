@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -209,4 +210,71 @@ func TestDirector_ReleasesRequestHandlingProducerStateWhenScreenersEliminateAll(
 	released, abandoned := producer.counts()
 	assert.Equal(t, 0, released)
 	assert.Equal(t, 1, abandoned)
+}
+
+// holdingAdmitter holds a request the given number of times, releasing each hold at once.
+type holdingAdmitter struct {
+	*mockAdmissionPlugin
+	holds int
+	calls int
+}
+
+func (h *holdingAdmitter) Hold(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) <-chan struct{} {
+	h.calls++
+	if h.calls > h.holds {
+		return nil
+	}
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+// TestDirector_RerunsProducersAfterHold verifies that each release from a Holder runs the
+// producers again before the next Hold call.
+func TestDirector_RerunsProducersAfterHold(t *testing.T) {
+	preKey := fwkplugin.NewDataKey("pre", "recording")
+	schedKey := fwkplugin.NewDataKey("sched", "recording")
+	recorder := &phaseRecorder{}
+	pre := &recordingProducer{name: "pre", recorder: recorder, produces: preKey}
+	sched := &recordingProducer{name: "sched", recorder: recorder, produces: schedKey}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{pre, sched})
+	holder := &holdingAdmitter{mockAdmissionPlugin: newMockAdmissionPlugin("hold", nil), holds: 2}
+
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(holder).
+		WithRequestHandlingDataProducers(pre).
+		WithDataProducerPlugins(sched)
+
+	reqCtx, request := requestHandlingTestRequest(t, "held-request")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+	_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+
+	assert.Equal(t, 3, holder.calls)
+	assert.Equal(t, []string{"pre", "sched", "pre", "sched", "pre", "sched"}, recorder.order)
+}
+
+// TestDirector_HeldRequestEndsWithContext verifies that a held request returns when its
+// context ends.
+func TestDirector_HeldRequestEndsWithContext(t *testing.T) {
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	dir.requestControlPlugins = *NewConfig().WithAdmissionPlugins(&neverReleasingAdmitter{newMockAdmissionPlugin("hold", nil)})
+
+	reqCtx, request := requestHandlingTestRequest(t, "held-cancelled")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = dir.HandleRequest(cctx, reqCtx, parseResult.Body)
+	var e errcommon.Error
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, errcommon.ServiceUnavailable, e.Code)
+}
+
+type neverReleasingAdmitter struct{ *mockAdmissionPlugin }
+
+func (neverReleasingAdmitter) Hold(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) <-chan struct{} {
+	return make(chan struct{})
 }
