@@ -134,14 +134,15 @@ func (p *Plugin) Consumes() plugin.DataDependencies {
 // Score returns the scoring result for the given list of pods based on prefix cache match info.
 func (p *Plugin) Score(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
-	logger := log.FromContext(ctx)
 	missingMatchInfo := 0
 	zeroTotalBlocks := 0
+	mmTracked := false
+	mmHit := false
 
 	for _, endpoint := range endpoints {
 		// Default to score 0 if PrefixCacheMatchInfo is missing or invalid.
 		scores[endpoint] = 0.0
-		info, ok := endpoint.Get(p.prefixMatchDataKey)
+		info, ok := attrprefix.PeekAttribute(endpoint, p.prefixMatchDataKey)
 		if !ok {
 			missingMatchInfo++
 			continue
@@ -149,8 +150,15 @@ func (p *Plugin) Score(ctx context.Context, request *fwksched.InferenceRequest, 
 
 		prefixMatchInfo, ok := info.(*attrprefix.PrefixCacheMatchInfo)
 		if !ok {
-			logger.V(logutil.DEFAULT).Error(nil, "PrefixCacheMatchInfo has unexpected type, assigning score 0", "endpoint", endpoint)
+			log.FromContext(ctx).V(logutil.DEFAULT).Error(nil, "PrefixCacheMatchInfo has unexpected type, assigning score 0", "endpoint", endpoint)
 			continue
+		}
+
+		if mm := prefixMatchInfo.MM(); mm != nil {
+			mmTracked = true
+			if mm.MatchBlocks > 0 {
+				mmHit = true
+			}
 		}
 
 		matchBlocks := prefixMatchInfo.MatchBlocks()
@@ -172,46 +180,21 @@ func (p *Plugin) Score(ctx context.Context, request *fwksched.InferenceRequest, 
 		scores[endpoint] += p.matchLengthWeight*matchLengthScore + (1.0-p.matchLengthWeight)*matchRatioScore
 	}
 	if missingMatchInfo > 0 {
-		logger.V(logutil.DEFAULT).Info("PrefixCacheMatchInfo not found for endpoints, assigning score 0",
+		log.FromContext(ctx).V(logutil.DEFAULT).Info("PrefixCacheMatchInfo not found for endpoints, assigning score 0",
 			"count", missingMatchInfo, "key", p.prefixMatchDataKey.String())
 	}
 	if zeroTotalBlocks > 0 {
 		// Expected when the prompt is shorter than one block or was not tokenized.
-		logger.V(logutil.DEBUG).Info("totalBlocks is set to 0 for endpoints, assigning score 0", "count", zeroTotalBlocks)
+		log.FromContext(ctx).V(logutil.DEBUG).Info("totalBlocks is set to 0 for endpoints, assigning score 0", "count", zeroTotalBlocks)
 	}
 
 	span := trace.SpanFromContext(ctx)
 	if span.IsRecording() {
 		span.SetAttributes(mmobs.SpanAttributes(request)...)
-		if hit, tracked := anyMMHit(endpoints, p.prefixMatchDataKey); tracked {
-			span.SetAttributes(attribute.Bool("mm.hit", hit))
+		if mmTracked {
+			span.SetAttributes(attribute.Bool("mm.hit", mmHit))
 		}
 	}
 
 	return scores
-}
-
-// anyMMHit returns (hit, tracked). When no endpoint had MM tracked, the
-// caller should omit mm.hit (OTel: don't emit attributes whose value is unknown).
-func anyMMHit(endpoints []fwksched.Endpoint, key plugin.DataKey) (hit, tracked bool) {
-	for _, ep := range endpoints {
-		v, ok := ep.Get(key)
-		if !ok {
-			continue
-		}
-		info, ok := v.(*attrprefix.PrefixCacheMatchInfo)
-		if !ok {
-			continue
-		}
-		mm := info.MM()
-		if mm == nil {
-			continue
-		}
-		tracked = true
-		if mm.MatchBlocks > 0 {
-			hit = true
-			return
-		}
-	}
-	return
 }

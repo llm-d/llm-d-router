@@ -736,6 +736,47 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 	}
 }
 
+func TestSGLangHTTPParser_ParseResponse_SampleCompletionTokens(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{"Content-Type": "text/event-stream"}
+
+	tests := []struct {
+		name string
+		body string
+		want map[int]int
+	}{
+		{
+			name: "every parallel sample that finished in the chunk is listed",
+			body: "data: {\"text\":\"a\",\"index\":2,\"meta_info\":{\"prompt_tokens\":8,\"completion_tokens\":1,\"finish_reason\":null}}\n\n" +
+				"data: {\"text\":\"b\",\"index\":1,\"meta_info\":{\"prompt_tokens\":8,\"completion_tokens\":4,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
+				"data: {\"text\":\"c\",\"index\":0,\"meta_info\":{\"prompt_tokens\":8,\"completion_tokens\":6,\"finish_reason\":{\"type\":\"length\",\"length\":6}}}\n\n",
+			want: map[int]int{0: 6, 1: 4},
+		},
+		{
+			name: "single sample is listed under index 0",
+			body: "data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n",
+			want: map[int]int{0: 5},
+		},
+		{
+			name: "no sample finished",
+			body: "data: {\"text\":\"a\",\"index\":1,\"meta_info\":{\"prompt_tokens\":8,\"completion_tokens\":1,\"finish_reason\":null}}\n\n",
+			want: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseResponse(context.Background(), []byte(tt.body), headers, false)
+			if err != nil {
+				t.Fatalf("ParseResponse() error = %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got.SampleCompletionTokens); diff != "" {
+				t.Errorf("SampleCompletionTokens mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestSGLangHTTPParser_RejectsPathWithoutSegmentBoundary(t *testing.T) {
 	parser := NewSGLangHTTPParser()
 	for _, path := range []string{"/regenerate", "/health_generate", "/vertex_generate"} {

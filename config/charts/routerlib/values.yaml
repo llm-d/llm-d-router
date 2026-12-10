@@ -145,6 +145,10 @@ epp:
   pluginsConfig: {}
   # Additional raw ConfigMap entries keyed by file name.
   pluginsCustomConfig: {}
+  # Plugins appended to pluginsConfigFile, keyed by plugin name:
+  # {<name>: {type, parameters}}. Maps merge across values files, so one values
+  # file can hold plugins shared by several releases. A null entry is skipped.
+  sharedPlugins: {}
   
   # Define additional container ports
   extraContainerPorts: []

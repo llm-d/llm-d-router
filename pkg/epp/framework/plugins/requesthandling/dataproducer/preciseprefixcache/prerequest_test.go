@@ -539,18 +539,50 @@ func (e *countingGetEndpoint) Get(key plugin.DataKey) (datalayer.Cloneable, bool
 func TestBestAvailableState_Clone(t *testing.T) {
 	id := freshEndpoints()[0].GetMetadata().ID
 	state := &bestAvailableState{
-		cachedTokens:          7 * testBlockSize,
-		predictedCachedTokens: map[datalayer.ID]int{id: testBlockSize},
-		gpuCachedTokens:       map[datalayer.ID]int{id: testBlockSize},
+		cachedTokens: 7 * testBlockSize,
+		predictions:  map[datalayer.ID]endpointPrediction{id: {predicted: testBlockSize, gpu: testBlockSize}},
 	}
 	cloned, ok := state.Clone().(*bestAvailableState)
 	require.True(t, ok)
 	require.Equal(t, state, cloned)
 
-	cloned.predictedCachedTokens[id] = 0
-	cloned.gpuCachedTokens[id] = 0
-	assert.Equal(t, testBlockSize, state.predictedCachedTokens[id])
-	assert.Equal(t, testBlockSize, state.gpuCachedTokens[id])
+	cloned.predictions[id] = endpointPrediction{}
+	assert.Equal(t, endpointPrediction{predicted: testBlockSize, gpu: testBlockSize}, state.predictions[id])
+}
+
+type countingPeekEndpoint struct {
+	scheduling.Endpoint
+	gets  int
+	peeks int
+}
+
+func (e *countingPeekEndpoint) Get(key plugin.DataKey) (datalayer.Cloneable, bool) {
+	e.gets++
+	return e.Endpoint.Get(key)
+}
+
+func (e *countingPeekEndpoint) Peek(key plugin.DataKey) (datalayer.Cloneable, bool) {
+	e.peeks++
+	type peeker interface {
+		Peek(plugin.DataKey) (datalayer.Cloneable, bool)
+	}
+	if pk, ok := e.Endpoint.(peeker); ok {
+		return pk.Peek(key)
+	}
+	return e.Endpoint.Get(key)
+}
+
+func TestMatchInfo_PeeksThroughScoredEndpoint(t *testing.T) {
+	p := newProducerWithIndexer(utils.NewTestContext(t), &fakeKVCacheIndexer{})
+	inner := &countingPeekEndpoint{Endpoint: freshEndpoints()[0]}
+	inner.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(3, 8, testBlockSize))
+
+	scored := &scheduling.ScoredEndpoint{Endpoint: inner, Score: 0.75}
+	info, ok := p.matchInfo(scored)
+	require.True(t, ok)
+	assert.Equal(t, 3, info.MatchBlocks())
+	assert.Equal(t, 1, inner.peeks)
+	assert.Zero(t, inner.gets, "matchInfo must peek through ScoredEndpoint without cloning via Get")
 }
 
 // Produce captures each candidate's GPU-tier and confirmed chains before the
@@ -1647,4 +1679,26 @@ func TestSpeculativeLifecycleRelease_RequestAbandonedAndDisabledMode(t *testing.
 		synctest.Wait()
 		assert.Zero(t, pDisabled.speculative.Match(keys, nil)[podID])
 	})
+}
+
+func TestProduceThenPreRequest_AllocationCeiling(t *testing.T) {
+	prefixmetrics.Register()
+	const candidates = 100
+	p, req, endpoints, result := newPredictionBenchmark(t, candidates)
+	require.NoError(t, p.PreRequest(t.Context(), req, result))
+
+	// Steady-state single-format Produce + PreRequest is ~447 allocs for 100
+	// candidates (down from ~986). Any per-candidate regression adds >=100
+	// allocations and trips this ceiling.
+	const maxAllocs = 500
+	allocs := testing.AllocsPerRun(20, func() {
+		if err := p.Produce(t.Context(), req, endpoints); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.PreRequest(t.Context(), req, result); err != nil {
+			t.Fatal(err)
+		}
+	})
+	assert.LessOrEqual(t, allocs, float64(maxAllocs),
+		"Produce+PreRequest for %d candidates allocated %.0f times, ceiling is %d", candidates, allocs, maxAllocs)
 }

@@ -869,7 +869,8 @@ it when it writes a source, and otherwise it reaches vLLM on the decode-only pat
 Set `--enable-ssrf-protection=true` in deployments reachable by untrusted
 clients. The sidecar then accepts a prefill or encoder target only when it is the
 IP or name of a pod selected by the InferencePool on one of the pool's target
-ports. The prefill P2P address and the KV cache source are checked by host alone,
+ports. A pod in the `Failed` or `Succeeded` phase is not a target.
+The prefill P2P address and the KV cache source are checked by host alone,
 since the `OffloadingConnector` P2P tier port is not a pool target port. A request
 with a disallowed prefill target or prefill P2P address is rejected with `403`,
 disallowed encoder targets are dropped from the request, and a disallowed KV
