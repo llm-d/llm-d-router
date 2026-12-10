@@ -67,13 +67,27 @@ func schedulingResultFor(endpoint fwksched.Endpoint) *fwksched.SchedulingResult 
 // agent-identity plugin does; an empty sessionID leaves the request
 // anonymous.
 func newRequest(sessionID string, sizeBytes int) *fwksched.InferenceRequest {
+	return newThreadRequest(sessionID, "", sizeBytes)
+}
+
+func newThreadRequest(sessionID, thread string, sizeBytes int) *fwksched.InferenceRequest {
 	req := &fwksched.InferenceRequest{
-		RequestID:        "req-" + sessionID,
+		RequestID:        "req-" + sessionID + "-" + thread,
 		RequestSizeBytes: sizeBytes,
 	}
 	if sessionID != "" {
 		req.PutAttribute(agentidentity.AgentIdentityKey, sessionID)
 	}
+	if thread != "" {
+		req.PutAttribute(agentidentity.ThreadIDKey, thread)
+	}
+	return req
+}
+
+func startThreadTurn(t *testing.T, a *ThunderAgent, sessionID, thread string, endpoint fwksched.Endpoint, sizeBytes int) *fwksched.InferenceRequest {
+	t.Helper()
+	req := newThreadRequest(sessionID, thread, sizeBytes)
+	require.NoError(t, a.PreRequest(context.Background(), req, schedulingResultFor(endpoint)))
 	return req
 }
 
@@ -155,6 +169,19 @@ func isPaused(a *ThunderAgent, id string) bool {
 
 func makeQueue(id string, headEnqueue time.Time, headBytes uint64) *fwkfcmocks.MockFlowQueueAccessor {
 	return makeFlowQueue(id, id, headEnqueue, headBytes)
+}
+
+func makeThreadQueue(session, thread string, headEnqueue time.Time, headBytes uint64) *fwkfcmocks.MockFlowQueueAccessor {
+	req := fwkfcmocks.NewMockFlowControlRequest(headBytes, "req-"+session+"-"+thread, fwkfc.FlowKey{ID: session})
+	req.InferenceRequestV = newThreadRequest(session, thread, int(headBytes))
+	return &fwkfcmocks.MockFlowQueueAccessor{
+		LenV:     1,
+		FlowKeyV: fwkfc.FlowKey{ID: session},
+		PeekV: &fwkfcmocks.MockQueueItemAccessor{
+			EnqueueTimeV:     headEnqueue,
+			OriginalRequestV: req,
+		},
+	}
 }
 
 // makeFlowQueue builds a one-item queue named flowID whose head request

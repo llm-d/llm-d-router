@@ -365,3 +365,52 @@ func TestAdmittedSizeAddsTurnsInFlight(t *testing.T) {
 	require.Equal(t, q, pick(t, a, q))
 	require.Equal(t, float64(700), endpointTokens(a, "default/pod-a"))
 }
+
+// A paused session whose queued turn starts a new subagent thread is sized at
+// the existing threads' working set plus the new child turn, holding until the
+// combined footprint fits.
+func TestPausedSubagentTurnSizedAcrossThreads(t *testing.T) {
+	cfg := testConfig()
+	cfg.FallbackCapacityTokens = 40000
+	cfg.UsableCapacityRatio = 1.0
+	a := newTestAgent(cfg)
+	ep := schedEndpoint("pod-a", 0, 0)
+
+	seed(t, a, "s0", "pod-a", 4000) // 36000 room, not yet reclaimable
+	mainReq := startThreadTurn(t, a, "s1", "main", ep, 4000)
+	a.ResponseBody(context.Background(), mainReq, endOfStream(32000, 30000), nil)
+	pause(a, "s1")
+	primeFitView(a, dlEndpoint("pod-a"))
+
+	// Child turn estimates 8000 (32000 bytes / 4): post-charge working set is
+	// 32000 + 8000 = 40000 > 36000 available room, so s1 must hold.
+	childQ := makeThreadQueue("s1", "sub-a", time.Now(), 32000)
+	require.Nil(t, pick(t, a, childQ))
+
+	// Once s0 ages past idleGracePeriod, reclaiming its 4000 makes 40000 room.
+	idleFor(a, "s0", time.Minute)
+	require.Equal(t, childQ, pick(t, a, childQ))
+	require.True(t, isPaused(a, "s0"))
+	require.Equal(t, float64(40000), endpointTokens(a, "default/pod-a"))
+}
+
+// An admitted session spawning a subagent turn reclaims idle sessions for the
+// child thread's incremental growth on top of the parent thread's committed KV.
+func TestAdmittedSubagentSpawnReclaimsForGrowth(t *testing.T) {
+	cfg := testConfig()
+	cfg.FallbackCapacityTokens = 40000
+	cfg.UsableCapacityRatio = 1.0
+	a := newTestAgent(cfg)
+	ep := schedEndpoint("pod-a", 0, 0)
+
+	seed(t, a, "s0", "pod-a", 8000)
+	idleFor(a, "s0", time.Minute)
+	mainReq := startThreadTurn(t, a, "s1", "main", ep, 4000)
+	a.ResponseBody(context.Background(), mainReq, endOfStream(32000, 30000), nil)
+	primeFitView(a, dlEndpoint("pod-a"))
+
+	childQ := makeThreadQueue("s1", "sub-a", time.Now(), 32000) // +8000 child growth
+	require.Equal(t, childQ, pick(t, a, childQ))
+	require.True(t, isPaused(a, "s0"))
+	require.Equal(t, float64(40000), endpointTokens(a, "default/pod-a"))
+}
