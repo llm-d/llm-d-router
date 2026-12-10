@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -508,6 +509,67 @@ func TestDetector_Saturation_DispatchReservationSteadyPlacement(t *testing.T) {
 		require.True(t, d.ReserveDispatch("surge-"+strconv.Itoa(i)))
 	}
 	require.Equal(t, 1.0, d.Saturation(ctx, pool), "six more requests released at once fill both endpoints")
+}
+
+func TestDetector_Saturation_DispatchReservationAfterPause(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := NewDetector("test-detector", Config{
+			QueueDepthThreshold:       4,
+			KVCacheUtilThreshold:      1,
+			MetricsStalenessThreshold: time.Second,
+		}, logr.Discard())
+		ctx := t.Context()
+		pool := func() []fwkdl.Endpoint {
+			now := time.Now()
+			return []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, now), makePodMetric("pod2", 0, 0, now)}
+		}
+
+		// A stream keeps eight requests in placement for 64 placements and then drains.
+		for i := range 8 {
+			require.True(t, d.ReserveDispatch(strconv.Itoa(i)))
+		}
+		for i := range 64 {
+			require.True(t, d.ReleaseDispatch(strconv.Itoa(i)))
+			require.True(t, d.ReserveDispatch(strconv.Itoa(i+8)))
+		}
+		for i := range 8 {
+			require.True(t, d.ReleaseDispatch(strconv.Itoa(i+64)))
+		}
+
+		time.Sleep(500 * time.Millisecond)
+		for i := range 8 {
+			require.True(t, d.ReserveDispatch("short-"+strconv.Itoa(i)))
+		}
+		// The drain leaves an average of 5.39, so five of the eight do not count.
+		require.Equal(t, 0.375, d.Saturation(ctx, pool()), "a pause shorter than the staleness threshold keeps the average")
+
+		time.Sleep(1500 * time.Millisecond)
+		require.True(t, d.ReserveDispatch("short-8"))
+		require.Equal(t, 0.5, d.Saturation(ctx, pool()), "slow placements keep the average while requests await placement")
+
+		for i := range 9 {
+			require.True(t, d.ReleaseDispatch("short-"+strconv.Itoa(i)))
+		}
+		time.Sleep(1500 * time.Millisecond)
+		now := time.Now()
+		full := []fwkdl.Endpoint{makePodMetric("pod1", 4, 0, now), makePodMetric("pod2", 4, 0, now)}
+		require.Equal(t, 1.0, d.Saturation(ctx, full), "full engine queues hold dispatch")
+		for i := range 8 {
+			require.True(t, d.ReserveDispatch("held-"+strconv.Itoa(i)))
+		}
+		// The average is now 4.59, so four of the eight do not count.
+		require.Equal(t, 0.5, d.Saturation(ctx, pool()), "a pause held by the saturation gate keeps the average")
+
+		for i := range 8 {
+			require.True(t, d.ReleaseDispatch("held-"+strconv.Itoa(i)))
+		}
+		time.Sleep(1500 * time.Millisecond)
+		for i := range 8 {
+			require.True(t, d.ReserveDispatch("long-"+strconv.Itoa(i)))
+		}
+		require.Equal(t, 1.0, d.Saturation(ctx, pool()), "after none has been held for the staleness threshold, a burst counts in full")
+	})
 }
 
 func TestDetector_Saturation_DispatchReservationQueueAndKV(t *testing.T) {

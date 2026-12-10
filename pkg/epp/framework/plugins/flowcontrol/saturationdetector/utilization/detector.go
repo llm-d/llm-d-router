@@ -53,8 +53,7 @@ const (
 	staleWarnInterval = 30 * time.Second
 
 	// reservationAverageWeight is the share one release contributes to reservationAverage.
-	// The average follows a change in load within about 16 releases, and after traffic
-	// stops it holds at most about 15 reservations.
+	// The average follows a change in load within about 16 releases.
 	reservationAverageWeight = 1.0 / 16
 )
 
@@ -110,6 +109,10 @@ type Detector struct {
 	// over recent releases. In a steady stream each placement is matched by a completion at
 	// an engine, so this many reservations do not lengthen the engine queues.
 	reservationAverage float64
+	// lastRelease is when a reservation was last released.
+	lastRelease time.Time
+	// lastSaturated is when Saturation last returned 1.0 or more.
+	lastSaturated time.Time
 }
 
 // ReserveDispatch counts a request from its release by flow control. Neither the scrape nor the
@@ -126,6 +129,13 @@ func (d *Detector) ReserveDispatch(requestID string) bool {
 	if d.dispatchReservations == nil {
 		d.dispatchReservations = make(map[string]struct{})
 	}
+	if len(d.dispatchReservations) == 0 && time.Since(d.lastRelease) > d.config.MetricsStalenessThreshold &&
+		time.Since(d.lastSaturated) > d.config.MetricsStalenessThreshold {
+		// Nothing has been in placement, and the pool has read below saturation, since before the
+		// oldest fresh scrape. No steady stream of placements is running or held at the gate, so
+		// this reservation starts a new one.
+		d.reservationAverage = 0
+	}
 	d.dispatchReservations[requestID] = struct{}{}
 	return true
 }
@@ -141,6 +151,7 @@ func (d *Detector) ReleaseDispatch(requestID string) bool {
 		return false
 	}
 	delete(d.dispatchReservations, requestID)
+	d.lastRelease = time.Now()
 	d.reservationAverage += (float64(len(d.dispatchReservations)) - d.reservationAverage) * reservationAverageWeight
 	return true
 }
@@ -252,6 +263,18 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // credit and fall back to the scraped queue depth. See the package README for
 // the assumptions the compensation rests on.
 func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoint) float64 {
+	saturation := d.saturation(ctx, candidates)
+	if saturation >= 1.0 {
+		// While this reading holds dispatch, the engines are full and keep completing requests,
+		// so the reservation average still applies when dispatch resumes.
+		d.reservationMu.Lock()
+		d.lastSaturated = time.Now()
+		d.reservationMu.Unlock()
+	}
+	return saturation
+}
+
+func (d *Detector) saturation(ctx context.Context, candidates []datalayer.Endpoint) float64 {
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(candidates) == 0 {
 		// No candidates means no stale endpoints. Keeping the gauge current here prevents a stale

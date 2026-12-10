@@ -121,8 +121,9 @@ type apiConfig struct {
 	// InFlightLoadProducerName selects which inflight-load-producer's InFlightLoad
 	// attribute supplies the in-flight request count used for scrape-lag
 	// compensation (see Detector.Saturation). Empty selects the default producer.
-	// Without the selected producer, flow control counts dispatch reservations
-	// through PreRequest. After that, the queue estimate uses engine metrics.
+	// Flow control counts each request through a dispatch reservation until
+	// PreRequest. Without the selected producer, the queue estimate after that uses
+	// engine metrics only.
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 }
 
