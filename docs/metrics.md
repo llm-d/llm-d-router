@@ -110,11 +110,14 @@ identity, or their composition `<tenant>/<session>` when `requestHandler.compose
 enabled and a request carries both, has a cap that defaults to 1000 distinct values. Configure it with
 `--fairness-id-metric-label-limit`; setting it to 0 collapses every `fairness_id` to `other`. Caps
 apply over the lifetime of the process. Once a cap is reached, new values are reported as `other`.
-A value longer than 256 bytes, or one that is not valid UTF-8, is always reported as `other`.
+A fairness ID longer than 256 bytes is replaced before flow control, metrics and tracing see it: it
+keeps a prefix of the ID followed by `~sha256:` and the SHA-256 of the whole ID, 256 bytes in all, and
+is then labeled like any other value. A value that is not valid UTF-8 is always reported as `other`.
 `default-flow`, the ID given to requests that have none, keeps its own label unless the limit is 0.
 So does each fairness ID named in the `flowWeights` table of a configured
 `weighted-fair-share-fairness-policy`, except a key named `other` and a key the rule above always
-reports as `other` (longer than 256 bytes or not valid UTF-8). These IDs do not count against
+reports as `other` (not valid UTF-8). A key longer than 256 bytes never matches, since a longer
+request ID is replaced as described above. These IDs do not count against
 the cap: each one adds a label value on top of it. The table is matched on the whole fairness ID,
 so a tenant key does not cover composed `<tenant>/<session>` IDs. At startup the EPP logs the
 limit and the number of pinned IDs (`pinnedFairnessIDs`).
