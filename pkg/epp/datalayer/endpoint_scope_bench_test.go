@@ -33,7 +33,7 @@ func benchEndpoints(count int) []fwksched.Endpoint {
 	endpoints := make([]fwksched.Endpoint, count)
 	for i := range endpoints {
 		attrs := fwkdl.NewAttributes()
-		attrs.Put(consumedKey, cloneableStr("v"))
+		fwkdl.NewSlot[cloneableStr](consumedKey).Put(attrs, cloneableStr("v"))
 		endpoints[i] = fwksched.NewEndpoint(
 			&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: fmt.Sprintf("ep-%d", i)}},
 			&fwkdl.Metrics{}, attrs)

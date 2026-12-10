@@ -130,7 +130,7 @@ func TestEndpointAttributeFilterFactory(t *testing.T) {
 
 func newEndpointWithValue(value float64) scheduling.Endpoint {
 	attrs := fwkdl.NewAttributes()
-	attrs.Put(attrmetrics.ScalarMetricDataKey(testAttribute), attrmetrics.ScalarMetricValue(value))
+	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(testAttribute)).Put(attrs, attrmetrics.ScalarMetricValue(value))
 	return scheduling.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, attrs)
 }
 
@@ -313,9 +313,9 @@ func TestFilterReadsAttributeOfNamedProducer(t *testing.T) {
 		"configured attribute must resolve to the key the DCGM extractor publishes")
 
 	attrs := fwkdl.NewAttributes()
-	attrs.Put(attrgpu.GPUUtilizationDataKey, attrmetrics.ScalarMetricValue(0.5))
+	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrgpu.GPUUtilizationDataKey).Put(attrs, attrmetrics.ScalarMetricValue(0.5))
 	busy := fwkdl.NewAttributes()
-	busy.Put(attrgpu.GPUUtilizationDataKey, attrmetrics.ScalarMetricValue(0.95))
+	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrgpu.GPUUtilizationDataKey).Put(busy, attrmetrics.ScalarMetricValue(0.95))
 
 	endpoints := []scheduling.Endpoint{
 		scheduling.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, attrs),

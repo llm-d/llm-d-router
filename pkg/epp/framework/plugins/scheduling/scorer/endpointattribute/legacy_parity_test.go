@@ -58,12 +58,12 @@ func endpointWith(queue int, kvUsage float64) fwksched.Endpoint {
 
 func endpointWithAll(queue, running int, kvUsage float64) fwksched.Endpoint {
 	attrs := fwkdl.NewAttributes()
-	attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey),
-		attrmetrics.ScalarMetricValue(float64(queue)))
-	attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.RunningRequestsSizeKey),
-		attrmetrics.ScalarMetricValue(float64(running)))
-	attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.KVCacheUsagePercentKey),
-		attrmetrics.ScalarMetricValue(kvUsage))
+	put := func(key string, value float64) {
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(key)).Put(attrs, attrmetrics.ScalarMetricValue(value))
+	}
+	put(extractormetrics.WaitingQueueSizeKey, float64(queue))
+	put(extractormetrics.RunningRequestsSizeKey, float64(running))
+	put(extractormetrics.KVCacheUsagePercentKey, kvUsage)
 	return fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{},
 		&fwkdl.Metrics{

@@ -109,8 +109,8 @@ func (r *scopeReads) record(request *fwksched.InferenceRequest, endpoints []fwks
 
 func scopeTestEndpoint(name string) fwksched.Endpoint {
 	attrs := fwkdl.NewAttributes()
-	attrs.Put(scopeDeclaredKey, testCloneable("declared"))
-	attrs.Put(scopeUndeclaredKey, testCloneable("secret"))
+	fwkdl.NewSlot[testCloneable](scopeDeclaredKey).Put(attrs, testCloneable("declared"))
+	fwkdl.NewSlot[testCloneable](scopeUndeclaredKey).Put(attrs, testCloneable("secret"))
 	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
 		ID:   types.NamespacedName{Namespace: "default", Name: name},
 		Name: name,

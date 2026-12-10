@@ -199,7 +199,7 @@ func (e *ScopedEndpoint) Clone() fwkdl.AttributeMap {
 	clone := fwkdl.NewAttributes()
 	for _, key := range e.Keys() {
 		if value, ok := e.inner.Get(key); ok {
-			clone.Put(key, value)
+			fwkdl.NewRawSlot(key).Put(clone, value)
 		}
 	}
 	return clone

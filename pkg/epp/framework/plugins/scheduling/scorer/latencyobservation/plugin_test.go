@@ -58,10 +58,10 @@ func with(mutate func(*pct)) *pct {
 func newEndpoint(percentiles *pct, inflight *int64) fwksched.Endpoint {
 	attr := fwkdl.NewAttributes()
 	if percentiles != nil {
-		attr.Put(attrlatency.TTFTPercentilesDataKey, percentiles)
+		fwkdl.NewSlot[*attrlatency.TTFTPercentiles](attrlatency.TTFTPercentilesDataKey).Put(attr, percentiles)
 	}
 	if inflight != nil {
-		attr.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: *inflight})
+		fwkdl.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(attr, &attrconcurrency.InFlightLoad{Requests: *inflight})
 	}
 	return fwksched.NewEndpoint(nil, nil, attr)
 }

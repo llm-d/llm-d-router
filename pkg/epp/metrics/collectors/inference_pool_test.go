@@ -154,9 +154,9 @@ func TestNixlFailureCountersCollected(t *testing.T) {
 		t.Fatalf("expected one endpoint for %v, got %d", pod1NamespacedName, len(reporting))
 	}
 	attrs := reporting[0].GetAttributes()
-	attrs.Put(attrmetrics.NixlFailedTransfersDataKey, attrmetrics.ScalarMetricValue(44))
-	attrs.Put(attrmetrics.NixlFailedNotificationsDataKey, attrmetrics.ScalarMetricValue(22))
-	attrs.Put(attrmetrics.NixlKVExpiredRequestsDataKey, attrmetrics.ScalarMetricValue(3))
+	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.NixlFailedTransfersDataKey).Put(attrs, attrmetrics.ScalarMetricValue(44))
+	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.NixlFailedNotificationsDataKey).Put(attrs, attrmetrics.ScalarMetricValue(22))
+	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.NixlKVExpiredRequestsDataKey).Put(attrs, attrmetrics.ScalarMetricValue(3))
 
 	collector := &inferencePoolMetricsCollector{
 		ds: ds,

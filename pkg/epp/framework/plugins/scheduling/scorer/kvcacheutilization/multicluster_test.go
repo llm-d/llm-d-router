@@ -48,7 +48,7 @@ func TestMultiClusterScorer_Score(t *testing.T) {
 	newEP := func(util float64, set bool) fwksched.Endpoint {
 		attr := fwkdl.NewAttributes()
 		if set {
-			attr.Put(attrmetrics.MultiClusterKVCacheUtilizationDataKey, attrmetrics.ScalarMetricValue(util))
+			fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterKVCacheUtilizationDataKey).Put(attr, attrmetrics.ScalarMetricValue(util))
 		}
 		return fwksched.NewEndpoint(nil, nil, attr)
 	}

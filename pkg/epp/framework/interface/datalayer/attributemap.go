@@ -49,19 +49,19 @@ func (d *DynamicAttribute) Clone() Cloneable {
 // Keys are DataKey values rather than strings so that a plugin can only reach
 // an attribute through a key it holds -- the same value it names in Produces()
 // or Consumes(). This removes the raw-string escape hatch by which a plugin
-// could read or write an attribute unrelated to its declaration. Put is the
-// canonical write entry point and is what Slot[T].Put calls; the slot is the
-// recommended path because it additionally pins the value type at compile
-// time.
+// could read or write an attribute unrelated to its declaration.
+//
+// The interface has no write method. Producers write through Slot[T], which
+// pins the value type at compile time, or through RawSlot when the type is
+// only known at runtime.
 type AttributeMap interface {
-	Put(fwkplugin.DataKey, Cloneable)
 	Get(fwkplugin.DataKey) (Cloneable, bool)
 	Keys() []fwkplugin.DataKey
 	Clone() AttributeMap
 }
 
 // Attributes provides a goroutine-safe implementation of AttributeMap.
-// Put is the only writer, so every key in the map is a DataKey.
+// putRaw is the only writer, so every key in the map is a DataKey.
 type Attributes struct {
 	data sync.Map // key: DataKey, value: attribute value (opaque, Cloneable)
 }
@@ -71,10 +71,10 @@ func NewAttributes() AttributeMap {
 	return &Attributes{}
 }
 
-// Put adds or updates an attribute in the map. The value is cloned before
-// storage so that a caller mutating what it passed in after Put returns
+// putRaw adds or updates an attribute in the map. The value is cloned before
+// storage so that a caller mutating what it passed in after the write returns
 // cannot affect the stored copy.
-func (a *Attributes) Put(key fwkplugin.DataKey, value Cloneable) {
+func (a *Attributes) putRaw(key fwkplugin.DataKey, value Cloneable) {
 	if value != nil {
 		a.data.Store(key, value.Clone())
 	}
@@ -130,10 +130,10 @@ func (a *Attributes) Keys() []fwkplugin.DataKey {
 
 // Clone creates a deep copy of the entire attribute map.
 func (a *Attributes) Clone() AttributeMap {
-	clone := NewAttributes()
+	clone := &Attributes{}
 	a.data.Range(func(key, value any) bool {
 		if v, ok := value.(Cloneable); ok {
-			clone.Put(key.(fwkplugin.DataKey), v)
+			clone.putRaw(key.(fwkplugin.DataKey), v)
 		}
 		return true
 	})
@@ -163,14 +163,14 @@ type overlayState struct {
 // overlayAttributes is a goroutine-safe, copy-on-write AttributeMap backed by
 // a read-only base map. Reads check the local overlay first and fall through
 // to base without cloning the map. The overlay state is allocated lazily on
-// the first Put, so untouched endpoints pay no map or lock allocation.
+// the first write, so untouched endpoints pay no map or lock allocation.
 type overlayAttributes struct {
 	base  AttributeMap
 	state atomic.Pointer[overlayState]
 }
 
 // NewOverlayAttributes returns a goroutine-safe, copy-on-write AttributeMap
-// that reads through to base without cloning it and stores Put writes in a
+// that reads through to base without cloning it and stores writes in a
 // lazily allocated local overlay. base may be nil; when shared with concurrent
 // writers (such as datalayer extractors), base must itself be goroutine-safe.
 func NewOverlayAttributes(base AttributeMap) AttributeMap {
@@ -199,8 +199,8 @@ func (a *overlayAttributes) loadOverlay(key fwkplugin.DataKey) (Cloneable, bool)
 	return val, ok
 }
 
-// Put stores a cloned copy of value in the local overlay without modifying base.
-func (a *overlayAttributes) Put(key fwkplugin.DataKey, value Cloneable) {
+// putRaw stores a cloned copy of value in the local overlay without modifying base.
+func (a *overlayAttributes) putRaw(key fwkplugin.DataKey, value Cloneable) {
 	if value == nil {
 		return
 	}
@@ -295,7 +295,7 @@ func (a *overlayAttributes) Clone() AttributeMap {
 	defer st.mu.RUnlock()
 
 	for k, v := range st.overlay {
-		clone.Put(k, v)
+		writeAttribute(clone, k, v)
 	}
 	return clone
 }
