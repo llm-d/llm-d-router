@@ -56,8 +56,12 @@ func bindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.Not
 	log := mgr.GetLogger().WithName("notification-controller").WithValues("gvk", gvk.Kind)
 	initialSync := newNotificationInitialSync(src.TypedName().String())
 
+	// Read from the manager's cache rather than mgr.GetClient(): controller-runtime's
+	// default client bypasses the cache for unstructured.Unstructured objects, which
+	// would issue a live API-server GET on every watch event instead of reading from
+	// the informer registered by source.Kind.
 	reconciler := &notificationReconciler{
-		client:      mgr.GetClient(),
+		reader:      mgr.GetCache(),
 		src:         src,
 		extractors:  extractors,
 		initialSync: initialSync,
@@ -112,7 +116,7 @@ func bindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.Not
 
 // Reconciler for notifications. This is a generic reconciler that can be used for any GVK.
 type notificationReconciler struct {
-	client      client.Client
+	reader      client.Reader
 	src         fwkdl.NotificationSource
 	extractors  []fwkdl.NotificationExtractor
 	initialSync *notificationInitialSync
@@ -167,7 +171,7 @@ func (rn *notificationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		Object: u,
 	}
 
-	err := rn.client.Get(ctx, req.NamespacedName, u)
+	err := rn.reader.Get(ctx, req.NamespacedName, u)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			u.SetName(req.Name)

@@ -25,10 +25,16 @@ import (
 
 	"github.com/go-logr/logr"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -203,5 +209,109 @@ func TestNotificationDispatchRecoversPanickingExtractor(t *testing.T) {
 	}
 	if got := len(working.GetEvents()); got != 1 {
 		t.Fatalf("working extractor received %d events, want 1", got)
+	}
+}
+
+type stubNotificationCache struct {
+	cache.Cache
+	objects map[client.ObjectKey]*unstructured.Unstructured
+	gets    int
+}
+
+func (c *stubNotificationCache) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	c.gets++
+	stored, ok := c.objects[key]
+	if !ok {
+		return apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, key.Name)
+	}
+	u := obj.(*unstructured.Unstructured)
+	stored.DeepCopyInto(u)
+	return nil
+}
+
+type stubNotificationManager struct {
+	ctrl.Manager
+	t            *testing.T
+	cache        cache.Cache
+	clientCalled bool
+	reconciler   reconcile.Reconciler
+}
+
+func (m *stubNotificationManager) GetLogger() logr.Logger {
+	return logr.Discard()
+}
+
+func (m *stubNotificationManager) GetCache() cache.Cache {
+	return m.cache
+}
+
+func (m *stubNotificationManager) GetClient() client.Client {
+	m.clientCalled = true
+	m.t.Errorf("bindNotificationSource must read from mgr.GetCache(), not mgr.GetClient()")
+	return nil
+}
+
+func (m *stubNotificationManager) GetControllerOptions() config.Controller {
+	skip := true
+	return config.Controller{SkipNameValidation: &skip}
+}
+
+func (m *stubNotificationManager) Add(r manager.Runnable) error {
+	if rec, ok := r.(reconcile.Reconciler); ok {
+		m.reconciler = rec
+	}
+	return nil
+}
+
+// TestBindNotificationSourceReadsFromCache verifies that the notification
+// reconciler reads unstructured objects from mgr.GetCache() instead of calling
+// mgr.GetClient(), which bypasses the cache for unstructured objects by default.
+func TestBindNotificationSourceReadsFromCache(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+	presentKey := types.NamespacedName{Namespace: "default", Name: "pod-1"}
+	deletedKey := types.NamespacedName{Namespace: "default", Name: "pod-deleted"}
+
+	pod := &unstructured.Unstructured{}
+	pod.SetGroupVersionKind(gvk)
+	pod.SetNamespace(presentKey.Namespace)
+	pod.SetName(presentKey.Name)
+
+	stubCache := &stubNotificationCache{
+		objects: map[client.ObjectKey]*unstructured.Unstructured{
+			presentKey: pod,
+		},
+	}
+	mgr := &stubNotificationManager{t: t, cache: stubCache}
+	ext := extractormocks.NewNotificationExtractor("test-ext")
+	src := sourcenotifications.NewK8sNotificationSource(sourcenotifications.NotificationSourceType, "cache-test", gvk)
+
+	if err := BindNotificationSource(src, []fwkdl.NotificationExtractor{ext}, mgr); err != nil {
+		t.Fatalf("BindNotificationSource() error = %v", err)
+	}
+	if mgr.clientCalled {
+		t.Fatal("BindNotificationSource called mgr.GetClient()")
+	}
+	if mgr.reconciler == nil {
+		t.Fatal("BindNotificationSource did not register a reconciler")
+	}
+
+	if _, err := mgr.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: presentKey}); err != nil {
+		t.Fatalf("Reconcile(present) error = %v", err)
+	}
+	if _, err := mgr.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: deletedKey}); err != nil {
+		t.Fatalf("Reconcile(deleted) error = %v", err)
+	}
+	if stubCache.gets != 2 {
+		t.Fatalf("cache.Get called %d times, want 2", stubCache.gets)
+	}
+	events := ext.GetEvents()
+	if len(events) != 2 {
+		t.Fatalf("extractor received %d events, want 2", len(events))
+	}
+	if events[0].Type != fwkdl.EventAddOrUpdate || events[0].Object.GetName() != presentKey.Name {
+		t.Errorf("event[0] = (%v, %q), want (%v, %q)", events[0].Type, events[0].Object.GetName(), fwkdl.EventAddOrUpdate, presentKey.Name)
+	}
+	if events[1].Type != fwkdl.EventDelete || events[1].Object.GetName() != deletedKey.Name {
+		t.Errorf("event[1] = (%v, %q), want (%v, %q)", events[1].Type, events[1].Object.GetName(), fwkdl.EventDelete, deletedKey.Name)
 	}
 }
