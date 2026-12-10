@@ -385,8 +385,8 @@ requestHandler:
 The Coordinator signs HTTP pipeline phase calls and transfer-bearing gRPC legs
 (`prefill` and `decode`) with `x-llm-d-trusted-caller-auth`. The signature covers
 the timestamp, `x-llm-d-epp-profile`, and the SHA-256 digest of the wire body.
-The Coordinator does not sign passthrough requests, gRPC `encode` legs, or gRPC
-`conditional-decode` probes. The EPP verifies the signature only when
+Passthrough requests, gRPC `encode` legs, and gRPC `conditional-decode` probes
+omit the body-fields signature. The EPP verifies that signature only when
 router-owned fields appear in the body and removes the header before forwarding
 upstream. Because the EPP strips `x-llm-d-trusted-caller-auth` on egress, a
 downstream cluster EPP in a Coordinator to hub EPP to cluster EPP topology
@@ -426,6 +426,37 @@ is configured, `llm_d_epp_trusted_caller_auth_failures_total` counts each failed
 verification by `reason` (`missing`, `malformed`, `expired`, or `invalid`).
 Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
 sanitizes them under both modes.
+
+### Rollout revision proofs
+
+When a phase relays values captured through `pipeline.forward_response_headers`
+and Coordinator signing is configured, the Coordinator sends
+`x-llm-d-trusted-routing-auth`. The proof covers the forwarded header names and
+values, the request profile, and the SHA-256 digest of the wire body. An unsigned
+gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
+wire body when it attaches a routing proof. It continues to omit the
+body-fields signature.
+
+On shared ingress, the EPP preserves the rollout revision pin only when
+`requestHandler.trustedCallerAuth` verifies a proof covering the configured
+revision header and value. Under `strip` and `reject`, a missing verifier or
+missing or invalid proof makes the Director drop the revision header and leave
+revision selection to the screener. For a dedicated ingress that external
+clients cannot reach, `trustCaller` preserves the revision pin without a proof.
+The Director strips the pin from requests marked as unsanitized passthrough in
+either mode.
+
+Upgrade the Coordinator first to preserve pins during the rollout. Older EPPs
+continue to use the forwarded revision header and can also pass the new proof
+metadata through to workers if the downstream path leaves the proof header
+intact. The upgraded EPP strips that proof before forwarding upstream,
+including when it acts as a hub for another EPP.
+
+If the EPP upgrades first, it drops pins from older Coordinators on shared
+ingress until the Coordinators send valid proofs. This can leave prefill and
+decode on different revisions. For a rollback, roll back the EPPs that receive
+phase calls first, then the Coordinators. During that interval, older EPPs can
+again forward proof metadata to workers.
 
 ### Per-phase scheduling profiles
 

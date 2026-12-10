@@ -47,6 +47,8 @@ const (
 	// it before preserving router-owned body fields and removes it before
 	// forwarding the request upstream.
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
+	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
+	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control

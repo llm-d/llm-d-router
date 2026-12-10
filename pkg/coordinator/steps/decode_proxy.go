@@ -97,7 +97,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	}
 	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
 	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
-	for k, v := range reqCtx.ForwardedHeaders() {
+	for k, v := range reqCtx.PhaseRequestHeaders() {
 		proxyReq.Header.Set(k, v)
 	}
 	proxyReq.Header.Set(reqcommon.RequestIDHeaderKey, reqCtx.RequestID)
