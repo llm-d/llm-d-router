@@ -80,6 +80,17 @@ type HTTPDataSource[T any] struct {
 	interval time.Duration
 	// onExtractor, when set, observes each extractor bound to the source.
 	onExtractor func(fwkplugin.Plugin)
+	// rawQueryProvider, when set, returns a pre-encoded extra query string
+	// appended to every scraped URL (for example Prometheus ?name[]=... filters).
+	rawQueryProvider func() string
+	// retryUnfilteredOnEmpty, when set alongside rawQueryProvider, retries a
+	// filtered scrape once without extra query parameters if the response
+	// parses as empty (e.g. legacy multiprocess Prometheus endpoints that return
+	// an empty 200 body for ?name[]=) and memoizes the fallback per endpoint
+	// for filterFallbackReprobeInterval so subsequent ticks do not double-fetch.
+	retryUnfilteredOnEmpty func(any) bool
+	filterFallbackMu       sync.Mutex
+	filterFallbackUntil    map[string]time.Time
 
 	client Client
 	// parser converts the response body to T. MUST NOT return (zero, nil) for nilable T;
@@ -121,14 +132,16 @@ type TLSOptions struct {
 type Option func(*options)
 
 type options struct {
-	portOverride         int
-	useNodeAddress       bool
-	useInferenceEndpoint bool
-	interval             time.Duration
-	proxyURL             *url.URL
-	onExtractor          func(fwkplugin.Plugin)
-	pathsLabel           string
-	merge                func(parts []any, paths []string) any
+	portOverride           int
+	useNodeAddress         bool
+	useInferenceEndpoint   bool
+	interval               time.Duration
+	proxyURL               *url.URL
+	onExtractor            func(fwkplugin.Plugin)
+	rawQueryProvider       func() string
+	retryUnfilteredOnEmpty func(any) bool
+	pathsLabel             string
+	merge                  func(parts []any, paths []string) any
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -190,6 +203,19 @@ func ParseProxyURLOption(raw string) (Option, error) {
 // adapt its parser to what the extractors read. fn runs under the source's lock.
 func WithExtractorObserver(fn func(fwkplugin.Plugin)) Option {
 	return func(o *options) { o.onExtractor = fn }
+}
+
+// WithRawQueryProvider attaches a function returning a pre-encoded extra query
+// string (without leading '?') to append to each scraped URL while preserving
+// any existing path query string verbatim. Returning "" leaves the URL unchanged.
+func WithRawQueryProvider(fn func() string) Option {
+	return func(o *options) { o.rawQueryProvider = fn }
+}
+
+// WithRetryUnfilteredOnEmpty instructs Poll to retry a scrape once without the
+// extra query string when isEmpty(parsed) reports an empty filtered payload.
+func WithRetryUnfilteredOnEmpty(isEmpty func(any) bool) Option {
+	return func(o *options) { o.retryUnfilteredOnEmpty = isEmpty }
 }
 
 // WithEndpointPaths scrapes the comma-separated paths in an endpoint's label instead of path, merging the payloads.
@@ -286,21 +312,23 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		}
 	}
 	return &HTTPDataSource[T]{
-		typedName:            fwkplugin.TypedName{Type: pluginType, Name: pluginName},
-		scheme:               scheme,
-		path:                 target.Path,
-		rawPath:              target.RawPath,
-		rawQuery:             target.RawQuery,
-		portOverride:         cfg.portOverride,
-		useNodeAddress:       cfg.useNodeAddress,
-		useInferenceEndpoint: cfg.useInferenceEndpoint,
-		interval:             cfg.interval,
-		onExtractor:          cfg.onExtractor,
-		client:               cl,
-		parser:               parser,
-		certWatcher:          watcher,
-		pathsLabel:           cfg.pathsLabel,
-		merge:                cfg.merge,
+		typedName:              fwkplugin.TypedName{Type: pluginType, Name: pluginName},
+		scheme:                 scheme,
+		path:                   target.Path,
+		rawPath:                target.RawPath,
+		rawQuery:               target.RawQuery,
+		portOverride:           cfg.portOverride,
+		useNodeAddress:         cfg.useNodeAddress,
+		useInferenceEndpoint:   cfg.useInferenceEndpoint,
+		interval:               cfg.interval,
+		onExtractor:            cfg.onExtractor,
+		rawQueryProvider:       cfg.rawQueryProvider,
+		retryUnfilteredOnEmpty: cfg.retryUnfilteredOnEmpty,
+		client:                 cl,
+		parser:                 parser,
+		certWatcher:            watcher,
+		pathsLabel:             cfg.pathsLabel,
+		merge:                  cfg.merge,
 	}, nil
 }
 
@@ -436,6 +464,18 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	if err != nil {
 		return zero, err
 	}
+	const filterFallbackReprobeInterval = 5 * time.Minute
+	var extraRawQuery string
+	var epFallbackKey string
+	if s.rawQueryProvider != nil {
+		extraRawQuery = s.rawQueryProvider()
+		if extraRawQuery != "" && s.retryUnfilteredOnEmpty != nil {
+			epFallbackKey = endpointKey(ep)
+			if s.isFilterFallbackActive(epFallbackKey, time.Now()) {
+				extraRawQuery = ""
+			}
+		}
+	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
 	results, errs := make([]any, len(paths)), make([]error, len(paths))
 	var wg sync.WaitGroup
@@ -447,7 +487,21 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			if p != nil {
 				u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
 			}
-			if results[i], errs[i] = s.client.Get(ctx, &u, ep.GetMetadata(), parse); errs[i] != nil && p != nil {
+			origRawQuery := u.RawQuery
+			if extraRawQuery != "" {
+				u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
+			}
+			res, err := s.client.Get(ctx, &u, ep.GetMetadata(), parse)
+			if err == nil && extraRawQuery != "" && s.retryUnfilteredOnEmpty != nil && s.retryUnfilteredOnEmpty(res) {
+				// Endpoint returned an empty 200 payload for filtered query (e.g.
+				// multiprocess Prometheus without support_collectors_without_names);
+				// fall back to an unfiltered scrape and memoize per endpoint.
+				s.recordFilterFallback(epFallbackKey, time.Now().Add(filterFallbackReprobeInterval))
+				u.RawQuery = origRawQuery
+				res, err = s.client.Get(ctx, &u, ep.GetMetadata(), parse)
+			}
+			results[i], errs[i] = res, err
+			if errs[i] != nil && p != nil {
 				errs[i] = fmt.Errorf("%s: %w", p.Path, errs[i])
 			}
 		}()
@@ -553,4 +607,61 @@ func (s *HTTPDataSource[T]) getEndpoint(ep Addressable) *url.URL {
 		host = net.JoinHostPort(ep.GetIPAddress(), ep.GetPort())
 	}
 	return &url.URL{Scheme: s.scheme, Host: host, Path: s.path, RawPath: s.rawPath, RawQuery: s.rawQuery}
+}
+
+func appendRawQuery(existing, extra string) string {
+	if existing == "" {
+		return extra
+	}
+	return existing + "&" + extra
+}
+
+func endpointKey(ep fwkdl.Endpoint) string {
+	if ep == nil {
+		return ""
+	}
+	meta := ep.GetMetadata()
+	if meta == nil {
+		return ""
+	}
+	if meta.ID.Name != "" || meta.ID.Namespace != "" {
+		return meta.ID.String()
+	}
+	return meta.MetricsHost
+}
+
+func (s *HTTPDataSource[T]) isFilterFallbackActive(key string, now time.Time) bool {
+	if key == "" {
+		return false
+	}
+	s.filterFallbackMu.Lock()
+	defer s.filterFallbackMu.Unlock()
+	until, ok := s.filterFallbackUntil[key]
+	if !ok {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	delete(s.filterFallbackUntil, key)
+	return false
+}
+
+func (s *HTTPDataSource[T]) recordFilterFallback(key string, until time.Time) {
+	if key == "" {
+		return
+	}
+	s.filterFallbackMu.Lock()
+	defer s.filterFallbackMu.Unlock()
+	if s.filterFallbackUntil == nil {
+		s.filterFallbackUntil = make(map[string]time.Time)
+	} else if len(s.filterFallbackUntil) >= 64 {
+		now := time.Now()
+		for k, exp := range s.filterFallbackUntil {
+			if !now.Before(exp) {
+				delete(s.filterFallbackUntil, k)
+			}
+		}
+	}
+	s.filterFallbackUntil[key] = until
 }
