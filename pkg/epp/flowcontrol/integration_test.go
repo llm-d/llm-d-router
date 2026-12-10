@@ -1989,3 +1989,113 @@ func TestResumedOrdering_CapacityLimitsEnforced(t *testing.T) {
 	require.ErrorIs(t, err, fcTypes.ErrQueueAtCapacity)
 	require.Equal(t, fcTypes.QueueOutcomeRejectedCapacity, outcome)
 }
+
+// TestResumedOrdering_Metrics verifies that resumed requests emit resumed queue-size, outcome
+// counter, and queue-duration metrics end to end for both dispatched and capacity-rejected outcomes.
+//
+// Sequential because this test reads the process-global Prometheus registry.
+func TestResumedOrdering_Metrics(t *testing.T) {
+	eppmetrics.Register()
+
+	const pool = "integration-resumed-metrics-pool"
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{
+		detector:           detector,
+		bandMaxRequests:    1,
+		endpointCandidates: nonEmptyCandidates(),
+	})
+
+	readResumedQueueSize := func() (float64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_resumed_queue_size" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				labels := map[string]string{}
+				for _, lp := range m.GetLabel() {
+					labels[lp.GetName()] = lp.GetValue()
+				}
+				if labels["inference_pool"] == pool && labels["priority"] == "0" {
+					return m.GetGauge().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	key := flowcontrol.FlowKey{ID: "flow-a", Priority: 0}
+	resumedDispatched := &testRequest{
+		id: "resumed-ok", key: key, byteSize: 100, ttl: 5 * time.Minute, resumed: true, poolName: pool,
+	}
+	results := enqueueSerially(t, h, detector, []*testRequest{resumedDispatched})
+
+	inFlightGauge, ok := readResumedQueueSize()
+	require.True(t, ok, "expected resumed queue size series while queued")
+	require.Equal(t, float64(1), inFlightGauge, "resumed queue size should be 1 while queued")
+
+	// While queued, a second resumed request hits the band capacity limit of 1.
+	resumedRejected := &testRequest{
+		id: "resumed-full", key: key, byteSize: 100, ttl: 5 * time.Minute, resumed: true, poolName: pool,
+	}
+	rejOutcome, rejErr := h.fc.EnqueueAndWait(h.ctx, resumedRejected)
+	require.ErrorIs(t, rejErr, fcTypes.ErrQueueAtCapacity)
+	require.Equal(t, fcTypes.QueueOutcomeRejectedCapacity, rejOutcome)
+
+	inFlightAfterReject, ok := readResumedQueueSize()
+	require.True(t, ok)
+	require.Equal(t, float64(1), inFlightAfterReject, "capacity rejection must not leak resumed queue size")
+
+	detector.Unblock(1)
+	require.Equal(t, []string{"resumed-ok"}, collectDispatchOrder(t, results, 1))
+
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+
+	var (
+		gaugeVal         float64
+		gaugeSeen        bool
+		dispatchedCnt    float64
+		rejectedCnt      float64
+		dispatchedDurCnt uint64
+		rejectedDurCnt   uint64
+	)
+	for _, mf := range families {
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["inference_pool"] != pool || labels["priority"] != "0" {
+				continue
+			}
+			switch mf.GetName() {
+			case "llm_d_epp_flow_control_resumed_queue_size":
+				gaugeVal = m.GetGauge().GetValue()
+				gaugeSeen = true
+			case "llm_d_epp_flow_control_resumed_requests_total":
+				switch labels["outcome"] {
+				case fcTypes.QueueOutcomeDispatched.String():
+					dispatchedCnt = m.GetCounter().GetValue()
+				case fcTypes.QueueOutcomeRejectedCapacity.String():
+					rejectedCnt = m.GetCounter().GetValue()
+				}
+			case "llm_d_epp_flow_control_resumed_request_queue_duration_seconds":
+				switch labels["outcome"] {
+				case fcTypes.QueueOutcomeDispatched.String():
+					dispatchedDurCnt = m.GetHistogram().GetSampleCount()
+				case fcTypes.QueueOutcomeRejectedCapacity.String():
+					rejectedDurCnt = m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+
+	require.True(t, gaugeSeen, "expected resumed queue size series for pool %q", pool)
+	require.Zero(t, gaugeVal, "resumed queue size should return to 0 after completion")
+	require.Equal(t, float64(1), dispatchedCnt)
+	require.Equal(t, float64(1), rejectedCnt)
+	require.Equal(t, uint64(1), dispatchedDurCnt)
+	require.Equal(t, uint64(1), rejectedDurCnt)
+}
