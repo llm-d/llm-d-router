@@ -57,6 +57,7 @@ const (
 
 // Config controls optional behaviors of InFlightLoadProducer.
 type Config struct {
+	TrackActiveBlockShadow bool `json:"trackActiveBlockShadow,omitempty"`
 	// AddEstimatedOutputTokens controls whether estimated output work is added to
 	// the in-flight token counter. Defaults to false. For text requests the
 	// per-request estimate comes from the output-length bucket published by the
@@ -131,6 +132,9 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	if cfg.MaxEstimatedOutputTokens != nil && *cfg.MaxEstimatedOutputTokens < 0 {
 		return nil, fmt.Errorf("maxEstimatedOutputTokens must be non-negative, got %v", *cfg.MaxEstimatedOutputTokens)
 	}
+	if cfg.TrackActiveBlockShadow && (cfg.SyncCrossReplicaState == nil || *cfg.SyncCrossReplicaState) {
+		return nil, errors.New("trackActiveBlockShadow requires syncCrossReplicaState=false; block tracking is local to one EPP")
+	}
 
 	syncCrossReplicaState := true
 	if cfg.SyncCrossReplicaState != nil {
@@ -155,6 +159,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,
 		PluginState:               fwkplugin.NewPluginState(ctx),
+		trackActiveBlockShadow:    cfg.TrackActiveBlockShadow,
 		prefillFromKVEvents:       source != nil,
 		watch:                     newPrefillWatch(prefillPending.WithLabelValues(name)),
 	}
@@ -178,6 +183,8 @@ var (
 )
 
 type InFlightLoadProducer struct {
+	trackActiveBlockShadow   bool
+	activeBlocks             sync.Map // endpoint ID -> *activeBlockLedger
 	typedName                fwkplugin.TypedName
 	requestTracker           *concurrencyTracker
 	tokenTracker             *concurrencyTracker
@@ -465,9 +472,13 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 		}
 		if request != nil {
 			tokens := p.estimateRequestTokens(e, request, inputTokens)
-			p.uncachedRequestTokensSlot.Put(e, &attrconcurrency.UncachedRequestTokens{
+			impact := &attrconcurrency.UncachedRequestTokens{
 				Tokens: tokens,
-			})
+			}
+			if p.trackActiveBlockShadow {
+				impact.ActiveBlockShadow = p.observeActiveBlocks(e, request)
+			}
+			p.uncachedRequestTokensSlot.Put(e, impact)
 		}
 	}
 	return nil
@@ -564,6 +575,12 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 			pendingCounter: pendingCounter,
 			tokenGauge:     tokenGauge,
 			requestGauge:   requestGauge,
+		}
+		if p.trackActiveBlockShadow {
+			reservation := p.reserveActiveBlocks(eid, request, endpoint)
+			if _, existed := p.PluginState.ReadOrWrite(request.RequestID, activeBlocksKey(eid, profileName), reservation); existed {
+				reservation.release()
+			}
 		}
 		entry.tokens.Store(tokens)
 		entry.requests.Store(1)
@@ -666,6 +683,10 @@ func (p *InFlightLoadProducer) ResponseBody(
 	result := request.SchedulingResult
 	if result == nil {
 		return
+	}
+
+	if p.trackActiveBlockShadow {
+		p.updateActiveBlocksStreamProgress(request, result, resp.StreamedEvents, time.Now())
 	}
 
 	// The first response byte means the prefill worker has finished and handed
@@ -934,6 +955,7 @@ func (p *InFlightLoadProducer) Consumes() fwkplugin.DataDependencies {
 // This matches the design of the previous saturation detector and is called by the
 // ExtractNotification hook to ensure deterministic cleanup of stateful data.
 func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
+	p.activeBlocks.Delete(endpointID)
 	p.requestTracker.delete(endpointID)
 	p.tokenTracker.delete(endpointID)
 	p.pendingTracker.delete(endpointID)
