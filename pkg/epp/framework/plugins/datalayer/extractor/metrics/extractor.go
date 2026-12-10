@@ -225,9 +225,18 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		}
 	}
 
+	// Direct cache capacity gauges (e.g. SGLang's sglang:page_size and
+	// sglang:num_pages) are optional across engine versions: an absent family or
+	// unmatched series leaves the field unchanged without emitting an extraction
+	// error, while malformed values (such as NaN/Inf) still fail extraction.
+	trace := log.FromContext(ctx).V(logutil.TRACE)
 	if spec := mapping.CacheBlockSize; spec != nil { // extract block size as direct gauge value
 		if metric, err := spec.getLatestMetric(families, rank); err != nil {
-			errs = append(errs, err)
+			if !errors.Is(err, errMetricNotFound) {
+				errs = append(errs, err)
+			} else if trace.Enabled() {
+				trace.Info("Skipped absent CacheBlockSize metric", "spec", spec.Name, "reason", err.Error())
+			}
 		} else {
 			clone.CacheBlockSize = int(extractValue(metric))
 			updated = true
@@ -236,7 +245,11 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 
 	if spec := mapping.CacheNumBlocks; spec != nil { // extract num GPU blocks as direct gauge value
 		if metric, err := spec.getLatestMetric(families, rank); err != nil {
-			errs = append(errs, err)
+			if !errors.Is(err, errMetricNotFound) {
+				errs = append(errs, err)
+			} else if trace.Enabled() {
+				trace.Info("Skipped absent CacheNumBlocks metric", "spec", spec.Name, "reason", err.Error())
+			}
 		} else {
 			clone.CacheNumBlocks = int(extractValue(metric))
 			updated = true
@@ -262,7 +275,6 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		}
 	}
 
-	trace := log.FromContext(ctx).V(logutil.TRACE)
 	for _, custom := range mapping.CustomMetrics {
 		var value float64
 		var err error
