@@ -159,6 +159,24 @@ func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 	return e.inner.Get(key)
 }
 
+// Peek returns an uncloned attribute view when key is allowed and the wrapped
+// endpoint supports Peek. Callers must not mutate the result. Falls back to
+// Get otherwise.
+func (e *ScopedEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	if _, ok := e.allowedGet[key]; !ok {
+		e.reject(metrics.DataScopeAccessRead, fmt.Errorf(
+			"plugin %q read undeclared DataKey %q; add it to Consumes()", e.typedName.String(), key))
+		return nil, false
+	}
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	if p, ok := e.inner.(peeker); ok {
+		return p.Peek(key)
+	}
+	return e.inner.Get(key)
+}
+
 // reject counts the violation and logs it. The first offence of each kind in an
 // invocation is logged at Error, the rest at DEBUG: a plugin that misreaches on
 // every candidate endpoint would otherwise emit one error line per endpoint per
