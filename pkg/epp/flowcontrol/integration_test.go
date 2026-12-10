@@ -48,6 +48,8 @@ import (
 	evictionordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/edf"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/slodeadline"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
@@ -1675,4 +1677,315 @@ func TestScaleFromZeroOutlivesSaturationBudget(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("request did not dispatch after the pool scaled up")
 	}
+}
+
+// ============================================================================
+// Resumed Request Ordering Tests (#5125)
+// ============================================================================
+
+// enqueueSerially submits requests in order while dispatch is blocked, waiting for each request
+// to become observably queued before starting the next so enqueue timestamps are strictly ordered.
+func enqueueSerially(
+	t *testing.T,
+	h *integrationHarness,
+	detector *switchableDetector,
+	reqs []*testRequest,
+) chan dispatchResult {
+	t.Helper()
+	results := make(chan dispatchResult, len(reqs))
+	for i, req := range reqs {
+		r := req
+		go func() {
+			outcome, err := h.fc.EnqueueAndWait(h.ctx, r)
+			results <- dispatchResult{id: r.id, flowID: r.key.ID, outcome: outcome, err: err}
+			detector.Release()
+		}()
+		wantLen := uint64(i + 1)
+		require.Eventually(t, func() bool {
+			return h.reg.Stats().Global.Len == wantLen
+		}, 2*time.Second, time.Millisecond, "request %s should be queued", r.id)
+	}
+	return results
+}
+
+func collectDispatchOrder(t *testing.T, results <-chan dispatchResult, count int) []string {
+	t.Helper()
+	order := make([]string, 0, count)
+	for i := range count {
+		select {
+		case r := <-results:
+			require.NoError(t, r.err, "request %s should dispatch without error", r.id)
+			require.Equal(t, fcTypes.QueueOutcomeDispatched, r.outcome)
+			order = append(order, r.id)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for dispatch %d/%d", i+1, count)
+		}
+	}
+	return order
+}
+
+// TestResumedOrdering_IntraFlow verifies that within a single flow queue, resumed requests
+// dispatch ahead of fresh requests regardless of the configured OrderingPolicy, while each tier
+// preserves the configured policy's ordering.
+func TestResumedOrdering_IntraFlow(t *testing.T) {
+	t.Parallel()
+
+	key := flowcontrol.FlowKey{ID: "flow-a", Priority: 0}
+	baseTime := time.Now()
+
+	t.Run("fcfs", func(t *testing.T) {
+		t.Parallel()
+		detector := newBlockedDetector()
+		h := newHarness(t, harnessOpts{detector: detector})
+
+		reqs := []*testRequest{
+			{id: "fresh-1", key: key, byteSize: 100, ttl: 5 * time.Minute},
+			{id: "fresh-2", key: key, byteSize: 100, ttl: 5 * time.Minute},
+			{id: "resumed-1", key: key, byteSize: 100, ttl: 5 * time.Minute, resumed: true},
+			{id: "resumed-2", key: key, byteSize: 100, ttl: 5 * time.Minute, resumed: true},
+		}
+		results := enqueueSerially(t, h, detector, reqs)
+		detector.Unblock(1)
+
+		got := collectDispatchOrder(t, results, len(reqs))
+		require.Equal(t, []string{"resumed-1", "resumed-2", "fresh-1", "fresh-2"}, got)
+	})
+
+	t.Run("edf", func(t *testing.T) {
+		t.Parallel()
+		handle := testutils.NewTestHandle(t.Context())
+		edfPlugin, err := edf.EDFOrderingPolicyFactory("edf", nil, handle)
+		require.NoError(t, err)
+
+		detector := newBlockedDetector()
+		h := newHarness(t, harnessOpts{
+			ordering: edfPlugin.(flowcontrol.OrderingPolicy),
+			detector: detector,
+		})
+
+		// Fresh requests have tighter TTLs than resumed requests; resumed must still dispatch first,
+		// ordered by earliest deadline within each tier.
+		reqs := []*testRequest{
+			{id: "fresh-tight", key: key, byteSize: 100, ttl: 10 * time.Second},
+			{id: "fresh-loose", key: key, byteSize: 100, ttl: 30 * time.Second},
+			{id: "resumed-loose", key: key, byteSize: 100, ttl: 2 * time.Minute, resumed: true},
+			{id: "resumed-tight", key: key, byteSize: 100, ttl: 1 * time.Minute, resumed: true},
+		}
+		results := enqueueSerially(t, h, detector, reqs)
+		detector.Unblock(1)
+
+		got := collectDispatchOrder(t, results, len(reqs))
+		require.Equal(t, []string{"resumed-tight", "resumed-loose", "fresh-tight", "fresh-loose"}, got)
+	})
+
+	t.Run("slo_deadline", func(t *testing.T) {
+		t.Parallel()
+		handle := testutils.NewTestHandle(t.Context())
+		sloPlugin, err := slodeadline.SLODeadlineOrderingPolicyFactory("slo", nil, handle)
+		require.NoError(t, err)
+
+		detector := newBlockedDetector()
+		h := newHarness(t, harnessOpts{
+			ordering: sloPlugin.(flowcontrol.OrderingPolicy),
+			detector: detector,
+		})
+
+		makeReq := func(id, sloMs string, resumed bool) *testRequest {
+			return &testRequest{
+				id:        id,
+				key:       key,
+				byteSize:  100,
+				ttl:       5 * time.Minute,
+				resumed:   resumed,
+				timestamp: baseTime,
+				infReq: &fwksched.InferenceRequest{
+					RequestID: id,
+					Headers:   map[string]string{metadata.TTFTSLOHeaderKey: sloMs},
+				},
+			}
+		}
+		reqs := []*testRequest{
+			makeReq("fresh-tight", "500", false),
+			makeReq("fresh-loose", "5000", false),
+			makeReq("resumed-loose", "20000", true),
+			makeReq("resumed-tight", "10000", true),
+		}
+		results := enqueueSerially(t, h, detector, reqs)
+		detector.Unblock(1)
+
+		got := collectDispatchOrder(t, results, len(reqs))
+		require.Equal(t, []string{"resumed-tight", "resumed-loose", "fresh-tight", "fresh-loose"}, got)
+	})
+}
+
+// TestResumedOrdering_GlobalStrictCrossFlow verifies that under global-strict fairness, resumed
+// requests dispatch ahead of earlier fresh requests across different flows in the same band.
+func TestResumedOrdering_GlobalStrictCrossFlow(t *testing.T) {
+	t.Parallel()
+
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{detector: detector})
+
+	flowA := flowcontrol.FlowKey{ID: "flow-a", Priority: 0}
+	flowB := flowcontrol.FlowKey{ID: "flow-b", Priority: 0}
+	flowC := flowcontrol.FlowKey{ID: "flow-c", Priority: 0}
+
+	// Keep flow-a fresh-only so global-strict must compare a fresh head (earlier enqueue time)
+	// against resumed heads on flow-b and flow-c via FlowQueueAccessor.OrderingPolicy().
+	reqs := []*testRequest{
+		{id: "a-fresh-1", key: flowA, byteSize: 100, ttl: 5 * time.Minute},
+		{id: "a-fresh-2", key: flowA, byteSize: 100, ttl: 5 * time.Minute},
+		{id: "b-resumed-1", key: flowB, byteSize: 100, ttl: 5 * time.Minute, resumed: true},
+		{id: "c-resumed-2", key: flowC, byteSize: 100, ttl: 5 * time.Minute, resumed: true},
+	}
+	results := enqueueSerially(t, h, detector, reqs)
+	detector.Unblock(1)
+
+	got := collectDispatchOrder(t, results, len(reqs))
+	require.Equal(t, []string{"b-resumed-1", "c-resumed-2", "a-fresh-1", "a-fresh-2"}, got)
+}
+
+// TestResumedOrdering_FairnessPreserved verifies that under multi-tenant fairness policies,
+// resumed requests jump ahead of fresh requests inside their own flow without bypassing another
+// flow's fairness turn.
+func TestResumedOrdering_FairnessPreserved(t *testing.T) {
+	t.Parallel()
+
+	flowA := flowcontrol.FlowKey{ID: "flow-a", Priority: 0}
+	flowB := flowcontrol.FlowKey{ID: "flow-b", Priority: 0}
+
+	t.Run("round_robin", func(t *testing.T) {
+		t.Parallel()
+		handle := testutils.NewTestHandle(t.Context())
+		rrPlugin, err := roundrobin.RoundRobinFairnessPolicyFactory("rr", nil, handle)
+		require.NoError(t, err)
+
+		detector := newBlockedDetector()
+		h := newHarness(t, harnessOpts{
+			fairness: rrPlugin.(flowcontrol.FairnessPolicy),
+			detector: detector,
+		})
+
+		reqs := []*testRequest{
+			{id: "a-fresh-1", key: flowA, byteSize: 100, ttl: 5 * time.Minute},
+			{id: "a-resumed-1", key: flowA, byteSize: 100, ttl: 5 * time.Minute, resumed: true},
+			{id: "a-resumed-2", key: flowA, byteSize: 100, ttl: 5 * time.Minute, resumed: true},
+			{id: "b-fresh-1", key: flowB, byteSize: 100, ttl: 5 * time.Minute},
+			{id: "b-fresh-2", key: flowB, byteSize: 100, ttl: 5 * time.Minute},
+		}
+		results := enqueueSerially(t, h, detector, reqs)
+		detector.Unblock(1)
+
+		got := collectDispatchOrder(t, results, len(reqs))
+		// Flows must alternate turns (no two consecutive flow-a dispatches while flow-b is queued),
+		// and within flow-a the resumed requests must strictly precede a-fresh-1.
+		require.Equal(t, []string{"a-resumed-1", "b-fresh-1", "a-resumed-2", "b-fresh-2", "a-fresh-1"}, got)
+	})
+
+	t.Run("weighted_fair_share", func(t *testing.T) {
+		t.Parallel()
+		handle := testutils.NewTestHandle(t.Context())
+		wfsPlugin, err := weightedfairshare.WeightedFairShareFairnessPolicyFactory(
+			"wfs", fwkplugin.StrictDecoder([]byte(`{}`)), handle,
+		)
+		require.NoError(t, err)
+		wfs := wfsPlugin.(flowcontrol.FairnessPolicy)
+		// Charge flow-a so flow-b has strictly lower virtual service and must be picked first.
+		wfs.(fwkrh.ResponseBodyProcessor).ResponseBody(
+			t.Context(),
+			&fwksched.InferenceRequest{
+				FairnessID: flowA.ID,
+				Objectives: fwksched.RequestObjectives{Priority: flowA.Priority},
+			},
+			&fwkrh.Response{
+				EndOfStream: true,
+				Usage:       fwkrequest.Usage{PromptTokens: 1000, CompletionTokens: 500},
+			},
+			nil,
+		)
+
+		detector := newBlockedDetector()
+		h := newHarness(t, harnessOpts{
+			fairness: wfs,
+			detector: detector,
+		})
+
+		reqs := []*testRequest{
+			{id: "a-fresh-1", key: flowA, byteSize: 100, ttl: 5 * time.Minute},
+			{id: "a-resumed-1", key: flowA, byteSize: 100, ttl: 5 * time.Minute, resumed: true},
+			{id: "b-fresh-1", key: flowB, byteSize: 100, ttl: 5 * time.Minute},
+		}
+		results := enqueueSerially(t, h, detector, reqs)
+		detector.Unblock(1)
+
+		got := collectDispatchOrder(t, results, len(reqs))
+		// flow-b has lower virtual service so b-fresh-1 dispatches first; when flow-a runs,
+		// a-resumed-1 still dispatches ahead of a-fresh-1.
+		require.Equal(t, []string{"b-fresh-1", "a-resumed-1", "a-fresh-1"}, got)
+	})
+}
+
+// TestResumedOrdering_PriorityBandDominance verifies that a resumed request in a lower priority
+// band never dispatches ahead of a fresh request in a higher priority band.
+func TestResumedOrdering_PriorityBandDominance(t *testing.T) {
+	t.Parallel()
+
+	handle := testutils.NewTestHandle(t.Context())
+	oPolicy, err := fcfs.FCFSOrderingPolicyFactory("fcfs", nil, handle)
+	require.NoError(t, err)
+	fPolicy, err := globalstrict.GlobalStrictFairnessPolicyFactory("gs", nil, handle)
+	require.NoError(t, err)
+	defaults := registry.PriorityBandPolicyDefaults{
+		OrderingPolicy: oPolicy.(flowcontrol.OrderingPolicy),
+		FairnessPolicy: fPolicy.(flowcontrol.FairnessPolicy),
+	}
+
+	highBand, err := registry.NewPriorityBandConfig(10, defaults)
+	require.NoError(t, err)
+	defaultBand, err := registry.NewPriorityBandConfig(0, defaults)
+	require.NoError(t, err)
+	lowBand, err := registry.NewPriorityBandConfig(-10, defaults)
+	require.NoError(t, err)
+
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{
+		bands:    []*registry.PriorityBandConfig{highBand, defaultBand, lowBand},
+		detector: detector,
+	})
+
+	reqs := []*testRequest{
+		{id: "low-resumed", key: flowcontrol.FlowKey{ID: "f-low", Priority: -10}, byteSize: 100, ttl: 5 * time.Minute, resumed: true},
+		{id: "low-fresh", key: flowcontrol.FlowKey{ID: "f-low", Priority: -10}, byteSize: 100, ttl: 5 * time.Minute},
+		{id: "default-fresh", key: flowcontrol.FlowKey{ID: "f-def", Priority: 0}, byteSize: 100, ttl: 5 * time.Minute},
+		{id: "high-fresh", key: flowcontrol.FlowKey{ID: "f-high", Priority: 10}, byteSize: 100, ttl: 5 * time.Minute},
+	}
+	results := enqueueSerially(t, h, detector, reqs)
+	detector.Unblock(1)
+
+	got := collectDispatchOrder(t, results, len(reqs))
+	require.Equal(t, []string{"high-fresh", "default-fresh", "low-resumed", "low-fresh"}, got)
+}
+
+// TestResumedOrdering_CapacityLimitsEnforced verifies that resumed requests remain subject to
+// band capacity limits and are rejected with ErrQueueAtCapacity when the band is full.
+func TestResumedOrdering_CapacityLimitsEnforced(t *testing.T) {
+	t.Parallel()
+
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{
+		detector:           detector,
+		bandMaxRequests:    2,
+		endpointCandidates: nonEmptyCandidates(),
+	})
+
+	key := flowcontrol.FlowKey{ID: "flow-a", Priority: 0}
+	release := h.fillQueue(t, key, 2, 100, func() bool {
+		return h.reg.Stats().Global.Len == 2
+	})
+	defer release()
+
+	resumed := &testRequest{id: "resumed-overflow", key: key, byteSize: 100, ttl: 5 * time.Minute, resumed: true}
+	outcome, err := h.fc.EnqueueAndWait(h.ctx, resumed)
+	require.ErrorIs(t, err, fcTypes.ErrQueueAtCapacity)
+	require.Equal(t, fcTypes.QueueOutcomeRejectedCapacity, outcome)
 }
