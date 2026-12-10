@@ -602,13 +602,16 @@ func forceStreamLossy(shape sseShape, body map[string]any) bool {
 	}
 	// vLLM emits chat reasoning as delta.reasoning, folded into
 	// message.reasoning, which the reassembler drops. The mode is
-	// activated by chat_template_kwargs.enable_thinking or by reasoning_effort, so
-	// a chat request carrying either keeps its reasoning via the pass-through.
+	// activated by chat_template_kwargs.enable_thinking (or a boolean thinking,
+	// for the DeepSeek V3.1 and Granite 3.2 templates) or by reasoning_effort,
+	// so a chat request carrying either keeps its reasoning via the pass-through.
 	if shape == sseShapeChat {
 		if kw, ok := reqcommon.FieldValue(body, reqcommon.FieldChatTemplateKwargs); ok {
 			if kwargs, ok := kw.(map[string]any); ok {
-				if thinking, ok := kwargs[reqcommon.FieldEnableThinking].(bool); ok && thinking {
-					return true
+				for _, field := range []string{reqcommon.FieldEnableThinking, "thinking"} {
+					if thinking, ok := kwargs[field].(bool); ok && thinking {
+						return true
+					}
 				}
 			}
 		}

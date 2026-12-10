@@ -249,6 +249,7 @@ func TestBuildErrResponse(t *testing.T) {
 		name           string
 		err            error
 		apiType        reqcommon.APIType
+		requestID      string
 		wantHTTPStatus envoyTypePb.StatusCode
 		wantGRPCStatus *extProcPb.GrpcStatus
 		wantBody       string
@@ -371,6 +372,23 @@ func TestBuildErrResponse(t *testing.T) {
 			wantBody:       `{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}`,
 		},
 		{
+			name:           "request_id_is_appended_to_the_message",
+			err:            Error{Code: ResourceExhausted, Msg: "request timed out in queue: request TTL expired"},
+			requestID:      "req-1",
+			wantHTTPStatus: envoyTypePb.StatusCode_TooManyRequests,
+			wantGRPCStatus: &extProcPb.GrpcStatus{Status: uint32(codes.ResourceExhausted)},
+			wantBody:       `{"error":{"message":"request timed out in queue: request TTL expired (request_id: req-1)","type":"rate_limit_error","code":429}}`,
+		},
+		{
+			name:           "request_id_is_appended_in_the_anthropic_envelope",
+			err:            Error{Code: ServiceUnavailable, Msg: "failed to find endpoint candidates for serving the request"},
+			apiType:        reqcommon.APITypeMessages,
+			requestID:      "req-2",
+			wantHTTPStatus: envoyTypePb.StatusCode_ServiceUnavailable,
+			wantGRPCStatus: &extProcPb.GrpcStatus{Status: uint32(codes.Unavailable)},
+			wantBody:       `{"type":"error","error":{"type":"overloaded_error","message":"failed to find endpoint candidates for serving the request (request_id: req-2)"}}`,
+		},
+		{
 			name:        "plain error returns gRPC error",
 			err:         errors.New("unknown problem"),
 			wantGRPCErr: true,
@@ -387,7 +405,7 @@ func TestBuildErrResponse(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp, err := BuildErrResponse(tt.err, tt.apiType)
+			resp, err := BuildErrResponse(tt.err, tt.apiType, tt.requestID)
 
 			if tt.wantGRPCErr {
 				if err == nil {

@@ -477,6 +477,15 @@ func TestPoolSaturationByStage(t *testing.T) {
 		assert.Equal(t, []int{1}, det.poolSizes)
 	})
 
+	t.Run("empty_role_label_is_not_a_stage", func(t *testing.T) {
+		det := &fakeDetector{}
+		p := mustNew(t, validConfig(), det)
+		emptyRole := withRole(makeEndpoint("r1", 0, 9000), "")
+		require.NoError(t, p.Admit(context.Background(), sheddableRequest(), []fwksched.Endpoint{prefill, emptyRole}))
+		assert.Equal(t, []string{flowcontrol.SaturationStagePrefill}, det.stages, "every role filter rejects an empty role")
+		assert.Equal(t, []int{1}, det.poolSizes)
+	})
+
 	t.Run("no stage at all falls back to the whole pool", func(t *testing.T) {
 		det := &fakeDetector{saturation: 1.0}
 		p := mustNew(t, validConfig(), det)

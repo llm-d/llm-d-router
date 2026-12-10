@@ -877,6 +877,27 @@ schedulingProfiles:
   - pluginRef: random
 `
 
+// errorDuplicatePluginRefInProfileText lists the same scorer twice in one profile.
+const errorDuplicatePluginRefInProfileText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: single-profile-handler
+- name: testScorer
+  type: test-scorer
+- name: maxScore
+  type: max-score-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: testScorer
+    weight: 2
+  - pluginRef: testScorer
+    weight: 1
+  - pluginRef: maxScore
+`
+
 // errorTwoProfileHandlersText defines multiple profile handlers (global singleton).
 const errorTwoProfileHandlersText = `
 apiVersion: llm-d.ai/v1

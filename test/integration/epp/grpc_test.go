@@ -1014,7 +1014,7 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 			},
 			string(ctrlPayload),
 		)
-		wantResponses := ExpectReject(envoyTypePb.StatusCode_Forbidden, "gRPC method is not allowed")
+		wantResponses := ExpectReject(envoyTypePb.StatusCode_Forbidden, "gRPC method is not allowed (request_id: test-request-id)")
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
 		if diff := cmp.Diff(wantResponses, responses, protocmp.Transform()); diff != "" {

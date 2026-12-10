@@ -255,6 +255,83 @@ func TestPool_NoEventSpansUnlessConfigured(t *testing.T) {
 	assert.Empty(t, recorder.Ended(), "no event spans when Config.Tracing is false")
 }
 
+// newIndexSpanPool builds a pool over a traced index, as the precise prefix
+// cache producer does, with event tracing set to tracing.
+func newIndexSpanPool(t *testing.T, tracing bool) *Pool {
+	t.Helper()
+
+	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+	require.NoError(t, err)
+	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+		BlockSizeTokens: 16, HashSeed: "test",
+	})
+	require.NoError(t, err)
+
+	cfg := DefaultConfig()
+	cfg.Tracing = tracing
+	pool, err := NewPool(cfg, kvblock.NewTracedIndex(idx), tp, &sourceEndpointAdapter{})
+	require.NoError(t, err)
+	return pool
+}
+
+// KV events arrive at many times the request rate, so the index writes they
+// cause are traced only with event tracing on.
+func TestPool_IndexSpansFollowEventTracing(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	msg := func() *RawMessage {
+		return &RawMessage{Topic: "kv@10.0.0.1:8000@test-model", Payload: []byte{1}}
+	}
+
+	t.Run("off", func(t *testing.T) {
+		recorder := setupEventSpanRecorder(t)
+		newIndexSpanPool(t, false).processRawMessage(ctx, msg())
+		assert.Empty(t, recorder.Ended(), "no index spans when Config.Tracing is false")
+	})
+
+	t.Run("on", func(t *testing.T) {
+		recorder := setupEventSpanRecorder(t)
+		newIndexSpanPool(t, true).processRawMessage(ctx, msg())
+		process := findEventSpan(t, recorder, "events_process")
+		add := findEventSpan(t, recorder, "index_add")
+		assert.Equal(t, process.SpanContext().SpanID(), add.Parent().SpanID())
+	})
+}
+
+// A kv-events-source hands its batches to an index consumer through
+// ProcessEvents, and the consumer cannot read the source's tracing setting.
+func TestIndexConsumer_IndexSpansFollowCallerSpan(t *testing.T) {
+	newConsumer := func(t *testing.T) *Pool {
+		t.Helper()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: 16, HashSeed: "test",
+		})
+		require.NoError(t, err)
+		return NewIndexConsumer(kvblock.NewTracedIndex(idx), tp)
+	}
+	source := EventSource{Endpoint: "10.0.0.1:8000", ModelName: "test-model"}
+	batch := EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)},
+	}}
+
+	t.Run("no caller span", func(t *testing.T) {
+		recorder := setupEventSpanRecorder(t)
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		require.NoError(t, newConsumer(t).ProcessEvents(ctx, source, batch))
+		assert.Empty(t, recorder.Ended(), "no index spans without a caller span")
+	})
+
+	t.Run("caller span", func(t *testing.T) {
+		recorder := setupEventSpanRecorder(t)
+		ctx, parent := otel.Tracer("test").Start(logging.NewTestLoggerIntoContext(context.Background()), "events_process")
+		require.NoError(t, newConsumer(t).ProcessEvents(ctx, source, batch))
+		parent.End()
+		add := findEventSpan(t, recorder, "index_add")
+		assert.Equal(t, parent.SpanContext().SpanID(), add.Parent().SpanID())
+	})
+}
+
 // The default path must not pay for spans it never records.
 func TestStartSpan_DisabledPathAllocatesNothing(t *testing.T) {
 	pool, err := NewPool(DefaultConfig(), nil, nil, nil)
