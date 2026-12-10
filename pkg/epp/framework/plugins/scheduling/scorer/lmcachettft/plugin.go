@@ -66,6 +66,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrlmcache "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/lmcache"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 )
 
@@ -153,6 +154,13 @@ type Config struct {
 	// last token, as a leak guard. Set it above the longest response time.
 	// Default 2m.
 	InflightTTL string `json:"inflightTTL"`
+	// TopologyProducerName selects the topology-extractor instance that gives
+	// the node of each endpoint, for the node fetch load. Only the plugin
+	// type tier-ttft-scorer reads it. Empty selects the default one.
+	TopologyProducerName string `json:"topologyProducerName,omitempty"`
+
+	// tierMode is true for the plugin type tier-ttft-scorer.
+	tierMode bool
 }
 
 // defaultNodeFetchWeight is the part of the node fetch load charged as queue
@@ -172,9 +180,18 @@ func (c *Config) defaults() error {
 	if c.KVBytesPerToken <= 0 {
 		return errors.New("kvBytesPerToken is required and must be > 0")
 	}
-	for _, tier := range []string{attrlmcache.TierL1, attrlmcache.TierL2} {
-		if _, ok := c.BandwidthBytesPerSec[tier]; !ok {
-			return fmt.Errorf("bandwidthBytesPerSec[%s] is required", tier)
+	if c.tierMode {
+		if c.PrefixMatchInfoProducerName == "" {
+			return errors.New("prefixMatchInfoProducerName is required")
+		}
+		if len(c.BandwidthBytesPerSec) == 0 {
+			return errors.New("bandwidthBytesPerSec needs one tier or more")
+		}
+	} else {
+		for _, tier := range []string{attrlmcache.TierL1, attrlmcache.TierL2} {
+			if _, ok := c.BandwidthBytesPerSec[tier]; !ok {
+				return fmt.Errorf("bandwidthBytesPerSec[%s] is required", tier)
+			}
 		}
 	}
 	for k, v := range c.BandwidthBytesPerSec {
@@ -265,9 +282,15 @@ type Scorer struct {
 	residencyDK plugin.DataKey
 	prefixDK    plugin.DataKey
 	usePrefix   bool
-	log         logr.Logger
-	metrics     *metrics
-	now         func() time.Time
+	// tierMode: the tiers come from PrefixCacheMatchInfo.CachedBlocksByTier
+	// and no ResidencyMatchInfo is read. tierOrder is the tiers that have a
+	// bandwidth, the fastest first. topoKey gives the node of an endpoint.
+	tierMode  bool
+	tierOrder []string
+	topoKey   plugin.DataKey
+	log       logr.Logger
+	metrics   *metrics
+	now       func() time.Time
 
 	inflight *inflightTable
 	// pending holds, per scored request, each endpoint's estimate from
@@ -347,8 +370,15 @@ func New(ctx context.Context, name string, cfg Config, reg prometheus.Registerer
 	if err != nil {
 		return nil, err
 	}
+	pluginType := PluginType
+	if cfg.tierMode {
+		pluginType = TierPluginType
+	}
 	s := &Scorer{
-		typedName:   plugin.TypedName{Type: PluginType, Name: name},
+		typedName:   plugin.TypedName{Type: pluginType, Name: name},
+		tierMode:    cfg.tierMode,
+		tierOrder:   tierOrder(cfg.BandwidthBytesPerSec),
+		topoKey:     attrtopology.TopologyAttributeKey.WithNonEmptyProducerName(cfg.TopologyProducerName),
 		cfg:         cfg,
 		tieBand:     *cfg.TieBand,
 		l1Weight:    *cfg.IncompleteL1Weight,
@@ -389,6 +419,12 @@ func (s *Scorer) Produces() map[plugin.DataKey]any { return map[plugin.DataKey]a
 
 // Consumes declares the residency and (optional) precise prefix attributes.
 func (s *Scorer) Consumes() plugin.DataDependencies {
+	if s.tierMode {
+		return plugin.DataDependencies{
+			Required: map[plugin.DataKey]any{s.prefixDK: attrprefix.PrefixCacheMatchInfo{}},
+			Optional: map[plugin.DataKey]any{s.topoKey: attrtopology.Topology{}},
+		}
+	}
 	req := map[plugin.DataKey]any{s.residencyDK: attrlmcache.ResidencyMatchInfo{}}
 	opt := map[plugin.DataKey]any{}
 	if s.usePrefix {
@@ -442,46 +478,54 @@ func (s *Scorer) bandwidth(tier, backend string) float64 {
 // which is aligned to the KV block), so the estimate charges all of it; the
 // chunk that straddles the GPU prefix is charged for its part past it.
 func (s *Scorer) estimateFor(res *attrlmcache.ResidencyMatchInfo, gpuTokens, promptTokens, waiting int, inflightCompute float64, inflightCount int, nodeFetch float64) estimate {
+	var segs []segment
+	incomplete, unknown := false, false
+	if res != nil && !res.Unknown && !res.NoData {
+		segs, incomplete = segmentsFromChunks(res), res.Incomplete
+	} else if res == nil || res.Unknown {
+		unknown = true
+	}
+	return s.estimateSegments(segs, unknown, incomplete, gpuTokens, promptTokens, waiting, inflightCompute, inflightCount, nodeFetch)
+}
+
+// estimateSegments computes TTFT(p) from the cached prefix as segments: each
+// segment is a range of prompt tokens that the engine loads from one tier.
+// The segments are in prompt order and do not overlap.
+func (s *Scorer) estimateSegments(segs []segment, unknown, incomplete bool, gpuTokens, promptTokens, waiting int, inflightCompute float64, inflightCount int, nodeFetch float64) estimate {
 	R := s.cfg.PrefillTokensPerSec
 	b := s.cfg.KVBytesPerToken
-	e := estimate{gpuTokens: gpuTokens, promptTokens: promptTokens, fetchByTier: map[string]float64{}}
+	e := estimate{gpuTokens: gpuTokens, promptTokens: promptTokens, fetchByTier: map[string]float64{}, unknown: unknown}
 	if gpuTokens > promptTokens {
 		gpuTokens = promptTokens
 	}
-	chunk := 0
-	var tiers, backends []string
-	incomplete := false
-	if res != nil && !res.Unknown && !res.NoData {
-		chunk = res.ChunkSize
-		tiers, backends, incomplete = res.Tiers, res.Backends, res.Incomplete
-	} else if res == nil || res.Unknown {
-		e.unknown = true
-	}
 	recomputePerToken := 1 / R
 	load := gpuTokens
-	for i := range tiers {
-		end := (i + 1) * chunk
+	for _, seg := range segs {
+		end := seg.end
 		if end <= gpuTokens {
 			continue // already in the GPU
 		}
-		n := chunk
-		if start := i * chunk; start < gpuTokens {
-			n = end - gpuTokens
+		start := seg.start
+		if start < gpuTokens {
+			start = gpuTokens
 		}
 		if end > promptTokens {
-			n -= end - promptTokens
 			end = promptTokens
 		}
-		bw := s.bandwidth(tiers[i], backends[i])
+		n := end - start
+		if n <= 0 {
+			continue
+		}
+		bw := s.bandwidth(seg.tier, seg.backend)
 		if bw <= 0 {
 			break // no bandwidth for the tier: the tokens from here count as uncached
 		}
 		cost := float64(n) * b / bw
-		if tiers[i] == attrlmcache.TierL1 && incomplete {
+		if seg.tier == attrlmcache.TierL1 && incomplete {
 			cost = s.l1Weight*cost + (1-s.l1Weight)*float64(n)*recomputePerToken
 		}
 		e.fetch += cost
-		e.fetchByTier[tiers[i]] += cost
+		e.fetchByTier[seg.tier] += cost
 		load = end
 	}
 	e.loadTokens = load
@@ -679,6 +723,31 @@ func (s *Scorer) Score(ctx context.Context, request *fwksched.InferenceRequest, 
 	haveData := false
 	promptTokens := 0
 	for _, ep := range endpoints {
+		if s.tierMode {
+			var info *attrprefix.PrefixCacheMatchInfo
+			if v, ok := ep.Get(s.prefixDK); ok {
+				info, _ = v.(*attrprefix.PrefixCacheMatchInfo)
+			}
+			gpu, segs := s.segmentsFromTiers(info)
+			if info != nil {
+				if promptTokens == 0 {
+					promptTokens = info.TotalBlocks() * info.BlockSizeTokens()
+				}
+				if info.CachedBlocksByTier() != nil {
+					haveData = true
+				}
+			}
+			waiting := 0
+			if m := ep.GetMetrics(); m != nil {
+				waiting = m.WaitingQueueSize
+			}
+			id := endpointID(ep)
+			node := s.nodeOf(ep)
+			load := s.inflight.load(id, start)
+			ests[ep] = s.estimateSegments(segs, false, false, gpu, promptTokens, waiting, load.Compute, load.Count, s.inflight.fetchOnNode(node, start))
+			nodes[id] = node
+			continue
+		}
 		var res *attrlmcache.ResidencyMatchInfo
 		if v, ok := ep.Get(s.residencyDK); ok {
 			res, _ = v.(*attrlmcache.ResidencyMatchInfo)

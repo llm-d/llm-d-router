@@ -91,6 +91,32 @@ var (
 	}, []string{pluginNameLabel, "kind"})
 )
 
+var (
+	tierRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+		Name:      "lmcache_residency_tier_prefix_requests_total",
+		Help:      help("Requests in shared-index mode by result: hit (an endpoint can read a chunk of the prompt), miss or no_data (no snapshot and no event yet)."),
+	}, []string{pluginNameLabel, "result"})
+
+	tierReadChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+		Name:      "lmcache_residency_tier_prefix_read_chunks_total",
+		Help:      help("Chunks that LMCache can read in its read order, summed over the endpoints of each request, in shared-index mode."),
+	}, []string{pluginNameLabel})
+
+	tierLostChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+		Name:      "lmcache_residency_tier_prefix_lost_chunks_total",
+		Help:      help("Chunks that LMCache can read and that the prefix of no tier covers, summed over the endpoints of each request, in shared-index mode. The prefix changes tier in the middle."),
+	}, []string{pluginNameLabel})
+
+	tierLostEndpointsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+		Name:      "lmcache_residency_tier_prefix_lost_endpoints_total",
+		Help:      help("Endpoint evaluations with one lost chunk or more, in shared-index mode."),
+	}, []string{pluginNameLabel})
+)
+
 // metrics holds the collectors of one plugin instance.
 type metrics struct {
 	produce       prometheus.Observer
@@ -101,10 +127,16 @@ type metrics struct {
 	indexServers  prometheus.Gauge
 	configMissing *prometheus.GaugeVec
 	prompts       *prometheus.CounterVec
+
+	tierRequests      *prometheus.CounterVec
+	tierReadChunks    prometheus.Counter
+	tierLostChunks    prometheus.Counter
+	tierLostEndpoints prometheus.Counter
 }
 
 func newMetrics(registerer prometheus.Registerer, pluginName string) (*metrics, error) {
-	if err := register(registerer, produceSeconds, requestsTotal, skipsTotal, indexKeys, indexServers, configMissing); err != nil {
+	if err := register(registerer, produceSeconds, requestsTotal, skipsTotal, indexKeys, indexServers, configMissing,
+		tierRequestsTotal, tierReadChunksTotal, tierLostChunksTotal, tierLostEndpointsTotal); err != nil {
 		return nil, err
 	}
 	name := prometheus.Labels{pluginNameLabel: pluginName}
@@ -117,5 +149,10 @@ func newMetrics(registerer prometheus.Registerer, pluginName string) (*metrics, 
 		indexServers:  indexServers.WithLabelValues(pluginName),
 		configMissing: configMissing.MustCurryWith(name),
 		prompts:       requestsTotal.MustCurryWith(name),
+
+		tierRequests:      tierRequestsTotal.MustCurryWith(name),
+		tierReadChunks:    tierReadChunksTotal.WithLabelValues(pluginName),
+		tierLostChunks:    tierLostChunksTotal.WithLabelValues(pluginName),
+		tierLostEndpoints: tierLostEndpointsTotal.WithLabelValues(pluginName),
 	}, nil
 }

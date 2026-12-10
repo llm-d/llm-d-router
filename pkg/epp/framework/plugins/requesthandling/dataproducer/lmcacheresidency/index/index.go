@@ -30,6 +30,7 @@ import (
 	attrlmcache "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/lmcache"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/coord"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/hash"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
 
 // Key identifies one chunk object: (model, cache salt, kv_rank, object
@@ -124,7 +125,8 @@ type Match struct {
 // Index is safe for concurrent use.
 type Index struct {
 	mu      sync.RWMutex
-	keys    map[Key][]Placement
+	st      placementStore
+	names   TierNames
 	servers map[string]*ServerState
 	now     func() time.Time
 	// models and l2Backends are the model names and L2 adapter names seen in
@@ -144,7 +146,16 @@ const maxPendingBatches = 65536
 
 // New returns an empty index.
 func New() *Index {
-	return &Index{keys: map[Key][]Placement{}, servers: map[string]*ServerState{}, now: time.Now}
+	return &Index{st: newMapStore(), names: DefaultTierNames(), servers: map[string]*ServerState{}, now: time.Now}
+}
+
+// NewShared returns an index that keeps its placements in kv, an index that
+// other producers also use. The chunk keys have their own key namespace, and
+// each entry has a node or pool scope. names gives the device tier names of
+// the entries.
+func NewShared(kv kvblock.Index, names TierNames) *Index {
+	names = names.WithDefaults()
+	return &Index{st: newSharedStore(kv, names), names: names, servers: map[string]*ServerState{}, now: time.Now}
 }
 
 func (ix *Index) server(id string) *ServerState {
@@ -323,54 +334,13 @@ func (ix *Index) applyEffects(b coord.EventBatch, s *ServerState) bool {
 	return true
 }
 
-// store adds or replaces a placement and returns the size of the placement
-// that it replaced (0 when there was none).
-func (ix *Index) store(k Key, p Placement) int64 {
-	ps := ix.keys[k]
-	for i := range ps {
-		if ps[i].Server == p.Server && ps[i].Tier == p.Tier && ps[i].Backend == p.Backend {
-			old := ps[i].Size
-			ps[i] = p
-			return old
-		}
-	}
-	ix.keys[k] = append(ps, p)
-	return 0
-}
+func (ix *Index) store(k Key, p Placement) int64 { return ix.st.store(k, p) }
 
 func (ix *Index) remove(k Key, server string, tier coord.Tier, backend string) (int64, bool) {
-	ps := ix.keys[k]
-	for i := range ps {
-		if ps[i].Server == server && ps[i].Tier == tier && ps[i].Backend == backend {
-			size := ps[i].Size
-			ps = append(ps[:i], ps[i+1:]...)
-			if len(ps) == 0 {
-				delete(ix.keys, k)
-			} else {
-				ix.keys[k] = ps
-			}
-			return size, true
-		}
-	}
-	return 0, false
+	return ix.st.remove(k, server, tier, backend)
 }
 
-// dropTier removes every placement of one tier on one server.
-func (ix *Index) dropTier(server string, tier coord.Tier) {
-	for k, ps := range ix.keys {
-		kept := ps[:0]
-		for _, p := range ps {
-			if p.Server != server || p.Tier != tier {
-				kept = append(kept, p)
-			}
-		}
-		if len(kept) == 0 {
-			delete(ix.keys, k)
-		} else {
-			ix.keys[k] = kept
-		}
-	}
-}
+func (ix *Index) dropTier(server string, tier coord.Tier) { ix.st.dropTier(server, tier) }
 
 // BeginSnapshot marks the start of a directory read and returns its time
 // (the readAt of ApplySnapshotAt). From this call the index keeps the store
@@ -445,10 +415,18 @@ func (ix *Index) ApplySnapshotAt(keys []coord.KeyPlacements, readAt time.Time) {
 		fresh[k] = ps
 	}
 
+	// A store with its own lock takes the snapshot outside the lock of the
+	// index, so a long write does not stop the lookups. The batches that are
+	// applied in that time are in pending and are applied again below.
+	if ix.st.concurrent() {
+		ix.st.replaceAll(fresh)
+	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	now := ix.now()
-	ix.keys = fresh
+	if !ix.st.concurrent() {
+		ix.st.replaceAll(fresh)
+	}
 	ix.models = models
 	ix.l2Backends = l2Backends
 	for id, u := range used {
@@ -512,8 +490,8 @@ func sortedKeys(m map[string]struct{}) []string {
 func (ix *Index) placements(k Key) ([]Placement, bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	ps, ok := ix.keys[k]
-	return ps, ok
+	ps := ix.st.getMany([]Key{k})[0]
+	return ps, len(ps) > 0
 }
 
 // Lookup answers the query for every server in Query.Servers. For each
@@ -584,7 +562,7 @@ func (ix *Index) firstLocation(chunkKeys []Key, s *ServerState, l2Order []string
 func (ix *Index) all(keys []Key, pred func(Placement) bool) bool {
 	for _, k := range keys {
 		found := false
-		for _, p := range ix.keys[k] {
+		for _, p := range ix.st.getMany([]Key{k})[0] {
 			if pred(p) {
 				found = true
 				break
@@ -620,5 +598,115 @@ func (ix *Index) AnyIncomplete() bool {
 func (ix *Index) Stats() Stats {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	return Stats{Keys: len(ix.keys), Servers: len(ix.servers)}
+	return Stats{Keys: ix.st.len(), Servers: len(ix.servers)}
+}
+
+// TierNames returns the device tier names of this index.
+func (ix *Index) TierNames() TierNames { return ix.names }
+
+// TierMatch is the cached prefix of one server, tier by tier.
+type TierMatch struct {
+	// Chunks is, for each tier name, the number of chunks from the first
+	// chunk until the first chunk that the server cannot read from that tier.
+	// A chunk that is in two tiers counts in both.
+	Chunks map[string]int
+	// ReadOrder is the number of chunks from the first chunk until the first
+	// chunk that the server can read from no tier. It is the prefix that
+	// LMCache loads. It is larger than each value of Chunks when the prefix
+	// changes tier in the middle.
+	ReadOrder  int
+	Unknown    bool // no event within StaleAfter: placements not trusted
+	Incomplete bool // events were lost: L1 placements may be missing
+}
+
+// LookupByTier answers the query for every server in Query.Servers, with one
+// prefix for each tier. The tiers are the L1 of the server, its own L2
+// backends and the shared L2 backends (limited to L2Order when it is set).
+// A chunk counts for a tier only when every key of the chunk (all ranks and
+// object groups) is in that tier. The P2P tier is not included.
+func (ix *Index) LookupByTier(q Query) map[string]TierMatch {
+	flat := make([]Key, 0, len(q.Keys))
+	for _, ks := range q.Keys {
+		flat = append(flat, ks...)
+	}
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	placements := ix.st.getMany(flat)
+	now := ix.now()
+	backendOK := func(b string) bool {
+		if len(q.L2Order) == 0 {
+			return true
+		}
+		for _, a := range q.L2Order {
+			if a == b {
+				return true
+			}
+		}
+		return false
+	}
+	out := make(map[string]TierMatch, len(q.Servers))
+	for _, sid := range q.Servers {
+		s, known := ix.servers[sid]
+		if !known || (q.StaleAfter > 0 && now.Sub(s.LastSeen) > q.StaleAfter) {
+			out[sid] = TierMatch{Unknown: true}
+			continue
+		}
+		preds := [3]func(Placement) bool{
+			func(p Placement) bool { return p.Tier == coord.TierL1 && p.Server == sid },
+			func(p Placement) bool {
+				return p.Tier == coord.TierL2 && !p.Shared && p.Server == sid && backendOK(p.Backend)
+			},
+			func(p Placement) bool { return p.Tier == coord.TierL2 && p.Shared && backendOK(p.Backend) },
+		}
+		names := [3]string{ix.names.L1, ix.names.L2, ix.names.SharedL2}
+		open := [3]bool{true, true, true}
+		count := [3]int{}
+		m := TierMatch{Chunks: map[string]int{}, Incomplete: s.Incomplete}
+		readOpen := true
+		pos := 0
+		for _, chunkKeys := range q.Keys {
+			chunk := placements[pos : pos+len(chunkKeys)]
+			pos += len(chunkKeys)
+			any := false
+			for t := range preds {
+				in := len(chunk) > 0
+				for _, ps := range chunk {
+					found := false
+					for _, p := range ps {
+						if preds[t](p) {
+							found = true
+							break
+						}
+					}
+					if !found {
+						in = false
+						break
+					}
+				}
+				if in {
+					any = true
+					if open[t] {
+						count[t]++
+					}
+				} else {
+					open[t] = false
+				}
+			}
+			if readOpen && any {
+				m.ReadOrder++
+			} else {
+				readOpen = false
+			}
+			if !readOpen && !open[0] && !open[1] && !open[2] {
+				break
+			}
+		}
+		for t, n := range count {
+			if n > m.Chunks[names[t]] {
+				m.Chunks[names[t]] = n
+			}
+		}
+		out[sid] = m
+	}
+	return out
 }
