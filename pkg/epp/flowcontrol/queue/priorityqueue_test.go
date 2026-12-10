@@ -486,3 +486,78 @@ func TestPriorityQueue_ByteSize_BookedAtAdd(t *testing.T) {
 		assert.Equal(t, 1, q.Len())
 	})
 }
+
+// TestPriorityQueue_HandleInvalidation_Concurrent verifies that reading IsInvalidated outside
+// the queue mutex while Remove, Cleanup, and Drain invalidate handles is race-free.
+func TestPriorityQueue_HandleInvalidation_Concurrent(t *testing.T) {
+	t.Parallel()
+	q := New(enqueueTimePolicy)
+
+	const numItems = 64
+	items := make([]*mocks.MockQueueItemAccessor, numItems)
+	for i := range items {
+		items[i] = itemAt(10, fmt.Sprintf("item-%d", i), time.Now())
+		q.Add(items[i])
+	}
+
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					for _, item := range items {
+						_ = item.Handle().IsInvalidated()
+					}
+				}
+			}
+		})
+	}
+
+	for i := range numItems / 2 {
+		_, err := q.Remove(items[i].Handle())
+		require.NoError(t, err)
+	}
+	q.Cleanup(func(item flowcontrol.QueueItemAccessor) bool {
+		return item.OriginalRequest().ID() == fmt.Sprintf("item-%d", numItems/2)
+	})
+	q.Drain()
+
+	close(stop)
+	readers.Wait()
+
+	for _, item := range items {
+		assert.True(t, item.Handle().IsInvalidated())
+	}
+}
+
+// nilRequestItem is a QueueItemAccessor whose OriginalRequest returns nil.
+type nilRequestItem struct {
+	enqueueTime time.Time
+	handle      flowcontrol.QueueItemHandle
+}
+
+func (n *nilRequestItem) OriginalRequest() flowcontrol.FlowControlRequest { return nil }
+func (n *nilRequestItem) EnqueueTime() time.Time                          { return n.enqueueTime }
+func (n *nilRequestItem) EffectiveTTL() time.Duration                     { return 0 }
+func (n *nilRequestItem) Handle() flowcontrol.QueueItemHandle             { return n.handle }
+func (n *nilRequestItem) SetHandle(h flowcontrol.QueueItemHandle)         { n.handle = h }
+
+func TestPriorityQueue_Add_NilOriginalRequest(t *testing.T) {
+	t.Parallel()
+	q := New(enqueueTimePolicy)
+	item := &nilRequestItem{enqueueTime: time.Now()}
+
+	q.Add(item)
+	require.Equal(t, 1, q.Len())
+	require.Zero(t, q.ByteSize())
+	require.Same(t, item, q.Peek())
+
+	removed, err := q.Remove(item.Handle())
+	require.NoError(t, err)
+	assert.Same(t, item, removed)
+	assert.Zero(t, q.Len())
+}
