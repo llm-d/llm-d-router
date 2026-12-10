@@ -33,6 +33,18 @@ type promptSample struct {
 	uncached float64
 }
 
+type vllmSourceDelta struct {
+	at           time.Time
+	localCompute float64
+	promptTotal  float64
+}
+
+type vllmPrefixDelta struct {
+	at           time.Time
+	cacheHits    float64
+	cacheQueries float64
+}
+
 type completionSample struct {
 	at            time.Time
 	outputTokens  float64
@@ -62,6 +74,19 @@ type endpointSnapshot struct {
 	kvCacheUsage       float64
 	kvTokenBudget      float64
 	lastMetricsUpdated time.Time
+
+	hasLocalCompute    bool
+	lastLocalCompute   float64
+	lastLocalComputeAt time.Time
+	hasPromptTotal     bool
+	lastPromptTotal    float64
+	lastPromptTotalAt  time.Time
+	hasCacheHits       bool
+	lastCacheHits      float64
+	lastCacheHitsAt    time.Time
+	hasCacheQueries    bool
+	lastCacheQueries   float64
+	lastCacheQueriesAt time.Time
 }
 
 type targetSample struct {
@@ -76,23 +101,26 @@ type persistenceState struct {
 
 // RoleDecision summarizes one evaluation tick for a single role ("colocated", "prefill", or "decode").
 type RoleDecision struct {
-	Role                string             `json:"role"`
-	DemandRPS           map[string]float64 `json:"demandRps"`
-	CapacityRPS         float64            `json:"capacityRps"`
-	RawRequiredReplicas map[string]int     `json:"rawRequiredReplicas"`
-	RequiredReplicas    map[string]int     `json:"requiredReplicas"`
-	BindingWall         string             `json:"bindingWall"`
-	Eta                 float64            `json:"eta"`
-	EffConcurrency      float64            `json:"effConcurrency"`
-	PrefillTimeSeconds  float64            `json:"prefillTimeSeconds"`
-	DecodeResidencySec  float64            `json:"decodeResidencySeconds"`
-	MeanPromptTokens    float64            `json:"meanPromptTokens"`
-	MeanUncachedTokens  float64            `json:"meanUncachedTokens"`
-	UncensoredOutTokens float64            `json:"uncensoredOutputTokens"`
-	OutputCV2           float64            `json:"outputCv2"`
-	ActiveEndpoints     int                `json:"activeEndpoints"`
-	ColdEndpoints       int                `json:"coldEndpoints"`
-	AntiWindupActive    bool               `json:"antiWindupActive"`
+	Role                   string             `json:"role"`
+	DemandRPS              map[string]float64 `json:"demandRps"`
+	CapacityRPS            float64            `json:"capacityRps"`
+	RawRequiredReplicas    map[string]int     `json:"rawRequiredReplicas"`
+	RequiredReplicas       map[string]int     `json:"requiredReplicas"`
+	BindingWall            string             `json:"bindingWall"`
+	Eta                    float64            `json:"eta"`
+	EffConcurrency         float64            `json:"effConcurrency"`
+	PrefillTimeSeconds     float64            `json:"prefillTimeSeconds"`
+	DecodeResidencySec     float64            `json:"decodeResidencySeconds"`
+	MeanPromptTokens       float64            `json:"meanPromptTokens"`
+	MeanUncachedTokens     float64            `json:"meanUncachedTokens"`
+	VLLMUncachedFraction   float64            `json:"vllmUncachedFraction"`
+	HasVLLMUncached        bool               `json:"hasVllmUncached"`
+	ApproxUncachedFraction float64            `json:"approxUncachedFraction"`
+	UncensoredOutTokens    float64            `json:"uncensoredOutputTokens"`
+	OutputCV2              float64            `json:"outputCv2"`
+	ActiveEndpoints        int                `json:"activeEndpoints"`
+	ColdEndpoints          int                `json:"coldEndpoints"`
+	AntiWindupActive       bool               `json:"antiWindupActive"`
 }
 
 // EvaluationSnapshot holds the full output of one evaluation tick across all active roles.
@@ -102,15 +130,17 @@ type EvaluationSnapshot struct {
 }
 
 type engineModel struct {
-	cfg            resolvedConfig
-	arrivals       []arrivalSample
-	admitted       []time.Time
-	prompts        []promptSample
-	completions    []completionSample
-	effPrefillTokS float64
-	etaByRole      map[string]float64
-	cleanTicksRole map[string]int
-	persist        map[string]*persistenceState // key: role + ":" + scope
+	cfg              resolvedConfig
+	arrivals         []arrivalSample
+	admitted         []time.Time
+	prompts          []promptSample
+	completions      []completionSample
+	vllmSourceDeltas []vllmSourceDelta
+	vllmPrefixDeltas []vllmPrefixDelta
+	effPrefillTokS   float64
+	etaByRole        map[string]float64
+	cleanTicksRole   map[string]int
+	persist          map[string]*persistenceState // key: role + ":" + scope
 }
 
 func newEngineModel(cfg resolvedConfig) *engineModel {
@@ -169,6 +199,49 @@ func (m *engineModel) recordCompletion(sample completionSample) {
 	m.completions = append(m.completions, sample)
 }
 
+func (m *engineModel) recordVLLMSourceDelta(at time.Time, localCompute, promptTotal float64) {
+	if promptTotal <= 0 || localCompute < 0 {
+		return
+	}
+	m.vllmSourceDeltas = append(m.vllmSourceDeltas, vllmSourceDelta{
+		at:           at,
+		localCompute: localCompute,
+		promptTotal:  promptTotal,
+	})
+}
+
+func (m *engineModel) recordVLLMPrefixDelta(at time.Time, cacheHits, cacheQueries float64) {
+	if cacheQueries <= 0 || cacheHits < 0 {
+		return
+	}
+	m.vllmPrefixDeltas = append(m.vllmPrefixDeltas, vllmPrefixDelta{
+		at:           at,
+		cacheHits:    cacheHits,
+		cacheQueries: cacheQueries,
+	})
+}
+
+func (m *engineModel) vllmUncachedFraction() (float64, bool) {
+	var sumCompute, sumPrompt float64
+	for _, d := range m.vllmSourceDeltas {
+		sumCompute += d.localCompute
+		sumPrompt += d.promptTotal
+	}
+	if sumPrompt > 0 {
+		return clampFloat(sumCompute/sumPrompt, 0.0, 1.0), true
+	}
+
+	var sumHits, sumQueries float64
+	for _, d := range m.vllmPrefixDeltas {
+		sumHits += d.cacheHits
+		sumQueries += d.cacheQueries
+	}
+	if sumQueries > 0 {
+		return clampFloat(1.0-sumHits/sumQueries, 0.0, 1.0), true
+	}
+	return 0.0, false
+}
+
 func (m *engineModel) prune(now time.Time) {
 	demandCutoff := now.Add(-m.cfg.demandWindow)
 	idx := 0
@@ -203,6 +276,23 @@ func (m *engineModel) prune(now time.Time) {
 	if idx > 0 {
 		m.completions = append(m.completions[:0], m.completions[idx:]...)
 	}
+
+	vllmCutoff := now.Add(-m.cfg.vllmUncachedWindow)
+	idx = 0
+	for idx < len(m.vllmSourceDeltas) && m.vllmSourceDeltas[idx].at.Before(vllmCutoff) {
+		idx++
+	}
+	if idx > 0 {
+		m.vllmSourceDeltas = append(m.vllmSourceDeltas[:0], m.vllmSourceDeltas[idx:]...)
+	}
+
+	idx = 0
+	for idx < len(m.vllmPrefixDeltas) && m.vllmPrefixDeltas[idx].at.Before(vllmCutoff) {
+		idx++
+	}
+	if idx > 0 {
+		m.vllmPrefixDeltas = append(m.vllmPrefixDeltas[:0], m.vllmPrefixDeltas[idx:]...)
+	}
 }
 
 func (m *engineModel) evaluate(
@@ -229,7 +319,21 @@ func (m *engineModel) evaluate(
 	}
 	admittedRPS := float64(len(m.admitted)) / windowSec
 
-	meanPrompt, meanUncached := m.promptMoments()
+	meanPrompt, approxUncached := m.promptMoments()
+	approxFrac := clampFloat(approxUncached/math.Max(meanPrompt, 1.0), 0.0, 1.0)
+	vllmFrac, hasVLLM := m.vllmUncachedFraction()
+	meanUncached := approxUncached
+	if hasVLLM {
+		vllmUncached := math.Max(1.0, meanPrompt*vllmFrac)
+		switch m.cfg.uncachedTokenSource {
+		case "vllm_exact":
+			meanUncached = vllmUncached
+		case "blend":
+			w := m.cfg.vllmUncachedBlendWeight
+			meanUncached = (1.0-w)*approxUncached + w*vllmUncached
+		}
+	}
+	meanUncached = clampFloat(meanUncached, 1.0, math.Max(1.0, meanPrompt))
 	meanOut, outCV2, obsTPOT, p90TTFT, p90TPOT := m.outputAndLatencyMoments(now, active, admittedRPS)
 
 	// Prefill work and time E[t_pf].
@@ -312,7 +416,7 @@ func (m *engineModel) evaluate(
 		eta := m.updateEta("colocated", demandByScope["all"], capRPS, colocEps, p90TTFT, p90TPOT)
 		dec := m.buildRoleDecision(
 			now, "colocated", demandByScope, capRPS, wall, eta,
-			nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, colocEps,
+			nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, vllmFrac, hasVLLM, approxFrac, meanOut, outCV2, colocEps,
 		)
 		snap.Roles["colocated"] = dec
 		return snap
@@ -331,7 +435,7 @@ func (m *engineModel) evaluate(
 	decEta := m.updateEta("decode", demandByScope["all"], decCap, decEps, p90TTFT, p90TPOT)
 	decDecision := m.buildRoleDecision(
 		now, "decode", demandByScope, decCap, decWall, decEta,
-		nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, decEps,
+		nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, vllmFrac, hasVLLM, approxFrac, meanOut, outCV2, decEps,
 	)
 
 	prefCap := m.cfg.prefillFullness / math.Max(prefillTimeSec, 1e-4)
@@ -343,7 +447,7 @@ func (m *engineModel) evaluate(
 	prefEta := m.updateEta("prefill", demandByScope["all"], prefCap, prefEps, p90TTFT, p90TPOT)
 	prefDecision := m.buildRoleDecision(
 		now, "prefill", demandByScope, prefCap, prefWall, prefEta,
-		nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2, prefEps,
+		nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, vllmFrac, hasVLLM, approxFrac, meanOut, outCV2, prefEps,
 	)
 
 	if m.cfg.enablePrefillAntiWindup {
@@ -362,7 +466,9 @@ func (m *engineModel) buildRoleDecision(
 	capRPS float64,
 	wall string,
 	eta float64,
-	nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, meanOut, outCV2 float64,
+	nEff, prefillTimeSec, decodeResidency, meanPrompt, meanUncached, vllmFrac float64,
+	hasVLLM bool,
+	approxFrac, meanOut, outCV2 float64,
 	eps []endpointSnapshot,
 ) RoleDecision {
 	activeCount := len(eps)
@@ -397,22 +503,25 @@ func (m *engineModel) buildRoleDecision(
 	}
 
 	return RoleDecision{
-		Role:                role,
-		DemandRPS:           demandByScope,
-		CapacityRPS:         capRPS,
-		RawRequiredReplicas: rawReq,
-		RequiredReplicas:    filteredReq,
-		BindingWall:         wall,
-		Eta:                 eta,
-		EffConcurrency:      nEff,
-		PrefillTimeSeconds:  prefillTimeSec,
-		DecodeResidencySec:  decodeResidency,
-		MeanPromptTokens:    meanPrompt,
-		MeanUncachedTokens:  meanUncached,
-		UncensoredOutTokens: meanOut,
-		OutputCV2:           outCV2,
-		ActiveEndpoints:     activeCount,
-		ColdEndpoints:       coldCount,
+		Role:                   role,
+		DemandRPS:              demandByScope,
+		CapacityRPS:            capRPS,
+		RawRequiredReplicas:    rawReq,
+		RequiredReplicas:       filteredReq,
+		BindingWall:            wall,
+		Eta:                    eta,
+		EffConcurrency:         nEff,
+		PrefillTimeSeconds:     prefillTimeSec,
+		DecodeResidencySec:     decodeResidency,
+		MeanPromptTokens:       meanPrompt,
+		MeanUncachedTokens:     meanUncached,
+		VLLMUncachedFraction:   vllmFrac,
+		HasVLLMUncached:        hasVLLM,
+		ApproxUncachedFraction: approxFrac,
+		UncensoredOutTokens:    meanOut,
+		OutputCV2:              outCV2,
+		ActiveEndpoints:        activeCount,
+		ColdEndpoints:          coldCount,
 	}
 }
 
