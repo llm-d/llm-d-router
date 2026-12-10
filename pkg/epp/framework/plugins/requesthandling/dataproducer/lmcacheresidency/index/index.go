@@ -384,10 +384,18 @@ func (ix *Index) ApplySnapshot(keys []coord.KeyPlacements) {
 // order, and only then are the marks cleared. The map is built
 // before the lock is taken: the swap under the lock is O(servers), not
 // O(keys).
+//
+// A server can restart while the snapshot is read. The pages that were read
+// before the restart hold its L1 placements of the old incarnation, and the
+// new incarnation does not have them. After the swap, the L1 placements of
+// an incarnation older than the current one of the server are removed, as
+// ApplyBatch does on a newer incarnation. This step is O(keys) under the
+// lock, and it runs only when the snapshot holds such a placement.
 func (ix *Index) ApplySnapshotAt(keys []coord.KeyPlacements, readAt time.Time) {
 	fresh := make(map[Key][]Placement, len(keys))
 	used := map[string]map[Compartment]int64{}
 	maxInc := map[string]int64{}
+	minL1Inc := map[string]int64{}
 	models := map[string]struct{}{}
 	l2Backends := map[string]struct{}{}
 	for _, kp := range keys {
@@ -410,6 +418,11 @@ func (ix *Index) ApplySnapshotAt(keys []coord.KeyPlacements, readAt time.Time) {
 			u[Compartment{Tier: p.Tier, Backend: p.Backend}] += p.SizeBytes
 			if p.Incarnation > maxInc[p.InstanceID] {
 				maxInc[p.InstanceID] = p.Incarnation
+			}
+			if p.Tier == coord.TierL1 {
+				if m, ok := minL1Inc[p.InstanceID]; !ok || p.Incarnation < m {
+					minL1Inc[p.InstanceID] = p.Incarnation
+				}
 			}
 		}
 		fresh[k] = ps
@@ -439,6 +452,7 @@ func (ix *Index) ApplySnapshotAt(keys []coord.KeyPlacements, readAt time.Time) {
 			s.Incomplete = false
 		}
 	}
+	ix.dropOlderL1(fresh, minL1Inc)
 	// The snapshot can be older than the batches that were applied during
 	// its read: apply them again. A batch of an incarnation older than the
 	// one in the snapshot is discarded, as ApplyBatch does.
@@ -461,6 +475,40 @@ func (ix *Index) ApplySnapshotAt(keys []coord.KeyPlacements, readAt time.Time) {
 		if s.Incomplete && !s.IncompleteAt.After(readAt) {
 			s.Incomplete = false
 		}
+	}
+}
+
+// dropOlderL1 removes the L1 placements of a snapshot whose incarnation is
+// older than the current incarnation of their server, and subtracts their
+// bytes from the used bytes that the snapshot gave. minL1Inc is the oldest
+// incarnation among the L1 placements of each server in the snapshot. The
+// caller holds the lock.
+func (ix *Index) dropOlderL1(snapshot map[Key][]Placement, minL1Inc map[string]int64) {
+	current := map[string]int64{}
+	for id, inc := range minL1Inc {
+		if s := ix.server(id); inc < s.Incarnation {
+			current[id] = s.Incarnation
+		}
+	}
+	if len(current) == 0 {
+		return
+	}
+	type stale struct {
+		k Key
+		p Placement
+	}
+	// The snapshot can be the map of the store: collect first, then remove.
+	var drop []stale
+	for k, ps := range snapshot {
+		for _, p := range ps {
+			if inc, ok := current[p.Server]; ok && p.Tier == coord.TierL1 && p.Incarnation < inc {
+				drop = append(drop, stale{k, p})
+			}
+		}
+	}
+	for _, d := range drop {
+		ix.st.remove(d.k, d.p.Server, d.p.Tier, d.p.Backend)
+		ix.server(d.p.Server).Used[Compartment{Tier: d.p.Tier, Backend: d.p.Backend}] -= d.p.Size
 	}
 }
 

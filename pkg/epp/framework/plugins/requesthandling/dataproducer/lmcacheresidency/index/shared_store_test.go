@@ -23,6 +23,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	attrlmcache "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/lmcache"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/coord"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
@@ -273,6 +274,54 @@ func TestLookupByTier(t *testing.T) {
 		}
 		if m := ix.LookupByTier(Query{Keys: q.Keys, Servers: []string{"ns:e:none"}})["ns:e:none"]; !m.Unknown {
 			t.Errorf("server that is not known: %+v", m)
+		}
+	})
+}
+
+// A server restarts while a snapshot is read. The pages were read before the
+// restart, so they hold the L1 placements of the old incarnation. The first
+// batch of the new incarnation arrives before the snapshot is applied.
+func TestSnapshotDropsL1OfAnOlderIncarnation(t *testing.T) {
+	bothIndexes(t, func(t *testing.T, ix *Index) {
+		a := "ns:e:a"
+		l1 := Compartment{Tier: coord.TierL1}
+		l2 := Compartment{Tier: coord.TierL2, Backend: "fs_native"}
+		ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10)))
+		ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 10)))
+		readAt := ix.BeginSnapshot()
+		// the pages are read here, before the restart
+		snap := []coord.KeyPlacements{
+			{Key: entry(1, 0).Key, Placements: []coord.Placement{
+				{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10},
+				{InstanceID: a, Incarnation: 1, Tier: coord.TierL2, Backend: "fs_native", Shared: true, SizeBytes: 10},
+			}},
+			{Key: entry(2, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
+		}
+		// the restart: the first batch of incarnation 2
+		if r := ix.ApplyBatch(batch(a, 2, 1, coord.EventStore, coord.TierL1, "", false, entry(5, 10))); r != Applied {
+			t.Fatalf("new incarnation: %s", r)
+		}
+		ix.ApplySnapshotAt(snap, readAt)
+
+		if _, ok := ix.placements(key(2)); ok {
+			t.Error("an L1 chunk of the old incarnation must not come back")
+		}
+		if _, ok := ix.placements(key(5)); !ok {
+			t.Error("a chunk stored by the new incarnation must stay")
+		}
+		q := Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}, L2Order: []string{"fs_native"}}
+		if m := ix.LookupByTier(q)[a]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 {
+			t.Errorf("chunk 1 must be in L2 only: %+v", m)
+		}
+		if m := ix.Lookup(q)[a]; len(m.Tiers) != 1 || m.Tiers[0] != attrlmcache.TierL2 {
+			t.Errorf("Lookup of chunk 1 = %+v, want L2", m)
+		}
+		s := ix.Server(a)
+		if s.Incarnation != 2 {
+			t.Errorf("incarnation = %d, want 2", s.Incarnation)
+		}
+		if s.Used[l1] != 10 || s.Used[l2] != 10 {
+			t.Errorf("used L1 = %d, L2 = %d, want 10 and 10", s.Used[l1], s.Used[l2])
 		}
 	})
 }
