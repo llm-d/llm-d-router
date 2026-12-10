@@ -37,6 +37,13 @@ Two decorators wrap any backend: `NewTracedIndex` adds OpenTelemetry spans
 (no-op when tracing is off) and `NewInstrumentedIndex` records the
 [metrics](../metrics/README.md).
 
+The in-memory residency gauges sum each instance's contribution after mutations.
+`NewIndex` withdraws that contribution when its context is canceled. Direct users
+of `NewInMemoryIndex` can call `StopReportingResidency` to withdraw it explicitly; unreachable
+instances also withdraw it through a garbage-collection cleanup. Withdrawal is
+idempotent and later operations on that instance do not publish residency. It
+does not change `Stats` or release memory to the operating system.
+
 ## Grouped (HMA) Entries
 
 `GroupCatalog` tracks group identity for heterogeneous-memory-aware (HMA)
