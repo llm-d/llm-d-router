@@ -570,11 +570,11 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "Failed to configure EPP components")
 		return nil, nil, err
 	}
-	if configuredDiscovery && !r.dlRuntime.HasNotificationExtractor(disc.TypedName()) {
-		err := fmt.Errorf("discovery plugin %s is registered as Kubernetes-backed but registers no notification source; "+
-			"it must implement datalayer.Registrant and register a k8s-notification-source extractor", disc.TypedName())
-		setupLog.Error(err, "Invalid discovery plugin")
-		return nil, nil, err
+	if configuredDiscovery {
+		if err := r.checkKubernetesDiscoveryNotificationSource(disc); err != nil {
+			setupLog.Error(err, "Invalid discovery plugin")
+			return nil, nil, err
+		}
 	}
 
 	// --- Setup Metrics Server ---
@@ -630,7 +630,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 
 	if opts.EnableEndpointsAPI {
-		if err = mgr.AddMetricsServerExtraHandler(runserver.EndpointsAPIPath, runserver.NewEndpointsAPIHandler(ds, ds.PoolHasSynced)); err != nil {
+		if err = mgr.AddMetricsServerExtraHandler(runserver.EndpointsAPIPath, runserver.NewEndpointsAPIHandler(ds, endpointsAPIReady(ds, disc, configuredDiscovery))); err != nil {
 			setupLog.Error(err, "Failed to setup endpoints API handler")
 			return nil, nil, err
 		}
@@ -720,6 +720,17 @@ func notificationCacheOverride(byObject map[client.Object]cache.ByObject) func(*
 	}
 }
 
+// endpointsAPIReady returns the readiness gate of the endpoints API in
+// Kubernetes mode. With a configured discovery plugin the pool is set before
+// discovery runs, so the gate follows the plugin's Ready channel, as in
+// file-discovery mode; otherwise it follows the pool sync.
+func endpointsAPIReady(ds datastore.Datastore, disc fwkdl.EndpointDiscovery, configuredDiscovery bool) func() bool {
+	if !configuredDiscovery {
+		return ds.PoolHasSynced
+	}
+	return func() bool { return discoveryReadiness{disc}.CheckReady() == nil }
+}
+
 // discoveryReadiness reports a discovery plugin ready once its Ready channel
 // is closed, so health checks follow the EndpointDiscovery.Ready contract.
 type discoveryReadiness struct {
@@ -773,7 +784,7 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
+	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.Name, gknn.NamespacedName.String())
 	provisionObjectiveBands(bandControlPlane, objectivePriorities)
 
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
@@ -1283,7 +1294,7 @@ func validateKubernetesDiscoveryFlags(opts *runserver.Options) error {
 		return errors.New("either pool-name or endpoint-selector must be set")
 	}
 	if opts.ObjectivesFile != "" {
-		return errors.New("objectives-file requires file discovery")
+		return errObjectivesFileRequiresFileDiscovery
 	}
 	return nil
 }
@@ -1433,11 +1444,14 @@ func (r *Runner) connectPeerStore(source fwkdl.PeerSource) {
 // FlowControl feature gate. With FC on it constructs the FlowRegistry and
 // FlowController; with FC off it returns the legacy saturation-only controller.
 // Shared by the K8s and file-discovery startup paths so the two cannot drift.
+// poolName is the resolved pool name that labels the flow control metrics and
+// admission records, so it is set even when --pool-name is not.
 func (r *Runner) initAdmissionControl(
 	ctx context.Context,
 	opts *runserver.Options,
 	eppConfig *config.Config,
 	endpointCandidates contracts.EndpointCandidates,
+	poolName string,
 	crossReplicaScope string,
 ) (contracts.EndpointCandidates, requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
 	if !r.featureGates[flowcontrol.FeatureGate] {
@@ -1477,9 +1491,9 @@ func (r *Runner) initAdmissionControl(
 		}
 	}
 
-	fc := fccontroller.NewFlowController(ctx, opts.PoolName, eppConfig.FlowControlConfig.Controller, deps)
+	fc := fccontroller.NewFlowController(ctx, poolName, eppConfig.FlowControlConfig.Controller, deps)
 	return endpointCandidates,
-		requestcontrol.NewFlowControlAdmissionController(fc, opts.PoolName, endpointCandidates),
+		requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
 		registry,
 		requestEvictor
 }
@@ -1564,8 +1578,9 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	if err != nil {
 		return err
 	}
+	var configuredDisc fwkdl.EndpointDiscovery
 	if source == discoverySourceConfig {
-		if _, err := r.resolveDiscovery(rawConfig); err != nil {
+		if configuredDisc, err = r.resolveDiscovery(rawConfig); err != nil {
 			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 		}
 	}
@@ -1580,10 +1595,27 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
 		return fmt.Errorf("failed to configure datalayer: %w", err)
 	}
+	if mode == runModeK8s && configuredDisc != nil {
+		if err := r.checkKubernetesDiscoveryNotificationSource(configuredDisc); err != nil {
+			return err
+		}
+	}
 	if r.schedulerConfig == nil {
 		return errSchedulerConfigMissing
 	}
 	return nil
+}
+
+// checkKubernetesDiscoveryNotificationSource fails for a configured
+// Kubernetes-backed discovery plugin that registers no notification source,
+// which would otherwise never become ready. It runs after dlRuntime.Configure,
+// in both setup and validateConfig.
+func (r *Runner) checkKubernetesDiscoveryNotificationSource(disc fwkdl.EndpointDiscovery) error {
+	if r.dlRuntime.HasNotificationExtractor(disc.TypedName()) {
+		return nil
+	}
+	return fmt.Errorf("discovery plugin %s is registered as Kubernetes-backed but registers no notification source; "+
+		"it must implement datalayer.Registrant and register a k8s-notification-source extractor", disc.TypedName())
 }
 
 // runWithFileDiscovery runs the EPP in runModeNonK8s: it builds the EPP

@@ -41,10 +41,15 @@ func snapshotRegistries(t *testing.T) {
 	for k, v := range DefaultProducerRegistry {
 		origDefaults[k] = v
 	}
+	origDependencies := make(map[string]ConfigParserFunc, len(PluginsWithPluginDependencies))
+	for k, v := range PluginsWithPluginDependencies {
+		origDependencies[k] = v
+	}
 	t.Cleanup(func() {
 		Registry = origRegistry
 		RegistryMetadata = origMetadata
 		DefaultProducerRegistry = origDefaults
+		PluginsWithPluginDependencies = origDependencies
 	})
 }
 
@@ -163,9 +168,21 @@ func TestRegisterKubernetesDiscovery(t *testing.T) {
 	assert.False(t, IsKubernetesDiscovery("cluster-free-discovery"))
 	assert.False(t, IsKubernetesDiscovery("unregistered-plugin"))
 
-	// A later plain Register replaces the metadata, clearing the mark.
-	Register("k8s-discovery", StabilityAlpha, dummyFactory)
-	assert.False(t, IsKubernetesDiscovery("k8s-discovery"))
+	// The other registration helpers keep the mark, whatever order they run in.
+	Register("k8s-discovery", StabilityBeta, dummyFactory)
+	assert.True(t, IsKubernetesDiscovery("k8s-discovery"), "Register cleared the mark")
+	assert.Equal(t, StabilityBeta, GetPluginStability("k8s-discovery"), "Register did not update the stability")
+	RegisterWithPluginDependencies("k8s-discovery", StabilityBeta, dummyFactory, nil)
+	assert.True(t, IsKubernetesDiscovery("k8s-discovery"), "RegisterWithPluginDependencies cleared the mark")
+	RegisterDeprecated("k8s-discovery", StabilityBeta, dummyFactory, "v1.2", "v1.4", "")
+	assert.True(t, IsKubernetesDiscovery("k8s-discovery"), "RegisterDeprecated cleared the mark")
+	assert.True(t, RegistryMetadata["k8s-discovery"].Deprecated)
+
+	// Marking a deprecated type keeps its deprecation.
+	RegisterDeprecated("old-k8s-discovery", StabilityBeta, dummyFactory, "v1.2", "v1.4", "k8s-discovery")
+	RegisterKubernetesDiscovery("old-k8s-discovery", StabilityBeta, dummyFactory)
+	assert.True(t, IsKubernetesDiscovery("old-k8s-discovery"))
+	assert.True(t, RegistryMetadata["old-k8s-discovery"].Deprecated, "RegisterKubernetesDiscovery cleared the deprecation")
 }
 
 func TestValidatePluginStability(t *testing.T) {

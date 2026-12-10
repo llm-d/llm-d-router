@@ -60,19 +60,28 @@ type params struct {
 	// PortName is the slice port to route to. Empty requires the slice to
 	// declare exactly one port.
 	PortName string `json:"portName"`
+	// AddressType restricts discovery to "IPv4" or "IPv6" slices. Empty
+	// accepts both, which works for single-stack Services; dual-stack
+	// Services should set this to avoid duplicate or flipping endpoints.
+	AddressType string `json:"addressType"`
 }
 
 // EndpointSliceDiscovery implements EndpointDiscovery over EndpointSlices.
 type EndpointSliceDiscovery struct {
-	typedName fwkplugin.TypedName
-	namespace string
-	selector  labels.Selector
-	portName  string
+	typedName   fwkplugin.TypedName
+	namespace   string
+	selector    labels.Selector
+	portName    string
+	addressType discoveryv1.AddressType
 
 	// events carries slice changes from the extractor to Start, which applies
 	// them on its own goroutine because DiscoveryNotifier is not
 	// goroutine-safe.
 	events chan sliceEvent
+	// started is closed when Start begins, so the extractor never blocks on
+	// a plugin whose Start was never called.
+	started     chan struct{}
+	startedOnce sync.Once
 	// stopped is closed when Start returns, so the extractor never blocks on
 	// a plugin that is no longer running.
 	stopped     chan struct{}
@@ -126,19 +135,30 @@ func newEndpointSliceDiscovery(name string, p params) (*EndpointSliceDiscovery, 
 	if err != nil {
 		return nil, fmt.Errorf("%s: invalid 'selector' %q: %w", PluginType, p.Selector, err)
 	}
+	var addrType discoveryv1.AddressType
+	switch p.AddressType {
+	case "":
+	case string(discoveryv1.AddressTypeIPv4), string(discoveryv1.AddressTypeIPv6):
+		addrType = discoveryv1.AddressType(p.AddressType)
+	default:
+		return nil, fmt.Errorf("%s: invalid 'addressType' %q: must be %q or %q",
+			PluginType, p.AddressType, discoveryv1.AddressTypeIPv4, discoveryv1.AddressTypeIPv6)
+	}
 	if name == "" {
 		name = PluginType
 	}
 	return &EndpointSliceDiscovery{
-		typedName: fwkplugin.TypedName{Type: PluginType, Name: name},
-		namespace: p.Namespace,
-		selector:  sel,
-		portName:  p.PortName,
-		events:    make(chan sliceEvent),
-		stopped:   make(chan struct{}),
-		slices:    make(map[types.NamespacedName]*discoveryv1.EndpointSlice),
-		endpoints: make(map[types.NamespacedName]*fwkdl.EndpointMetadata),
-		ready:     make(chan struct{}),
+		typedName:   fwkplugin.TypedName{Type: PluginType, Name: name},
+		namespace:   p.Namespace,
+		selector:    sel,
+		portName:    p.PortName,
+		addressType: addrType,
+		events:      make(chan sliceEvent),
+		started:     make(chan struct{}),
+		stopped:     make(chan struct{}),
+		slices:      make(map[types.NamespacedName]*discoveryv1.EndpointSlice),
+		endpoints:   make(map[types.NamespacedName]*fwkdl.EndpointMetadata),
+		ready:       make(chan struct{}),
 	}, nil
 }
 
@@ -162,17 +182,22 @@ func (d *EndpointSliceDiscovery) RegisterDependencies(r fwkdl.Registrar) error {
 	})
 }
 
-// Ready returns a channel closed once Start is applying slice events. The
-// runner additionally waits for the notification source's initial list to be
-// processed, and the extractor returns only after its event is applied, so
-// the datastore holds the initial endpoints before serving starts.
+// Ready returns a channel closed once the notification source's initial list
+// has been applied to the datastore: the runtime calls the extractor's
+// InitialSyncDone after every initial slice was extracted without error, and
+// the extractor returns only after Start has applied its event.
 func (d *EndpointSliceDiscovery) Ready() <-chan struct{} { return d.ready }
+
+// markReady closes Ready once.
+func (d *EndpointSliceDiscovery) markReady() {
+	d.readyOnce.Do(func() { close(d.ready) })
+}
 
 // Start applies slice events from the extractor to notifier until ctx is
 // cancelled.
 func (d *EndpointSliceDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotifier) error {
+	d.startedOnce.Do(func() { close(d.started) })
 	defer d.stoppedOnce.Do(func() { close(d.stopped) })
-	d.readyOnce.Do(func() { close(d.ready) })
 	for {
 		select {
 		case <-ctx.Done():
@@ -191,8 +216,16 @@ func (d *EndpointSliceDiscovery) Start(ctx context.Context, notifier fwkdl.Disco
 }
 
 // emit hands an event to Start and waits until Start has applied it, so a
-// successful Extract means the datastore reflects the slice.
+// successful Extract means the datastore reflects the slice. It returns an
+// error instead of blocking when Start has not been called, so the
+// notification controller's worker is never wedged; the controller retries
+// the event.
 func (d *EndpointSliceDiscovery) emit(ctx context.Context, ev sliceEvent) error {
+	select {
+	case <-d.started:
+	default:
+		return fmt.Errorf("%s: discovery is not running", PluginType)
+	}
 	ev.done = make(chan struct{})
 	select {
 	case d.events <- ev:
@@ -249,11 +282,24 @@ func (d *EndpointSliceDiscovery) reconcile(ctx context.Context, notifier fwkdl.D
 
 func (d *EndpointSliceDiscovery) endpointsFrom(ctx context.Context, slices []*discoveryv1.EndpointSlice) map[types.NamespacedName]*fwkdl.EndpointMetadata {
 	logger := log.FromContext(ctx).WithValues("plugin", PluginType)
-	sort.Slice(slices, func(i, j int) bool { return slices[i].Name < slices[j].Name })
+	// Sort by AddressType before Name so that, when addressType is unset on a
+	// dual-stack Service with hostnames, IPv4 deterministically wins over IPv6
+	// instead of flipping with random slice suffixes.
+	sort.Slice(slices, func(i, j int) bool {
+		if slices[i].AddressType != slices[j].AddressType {
+			return slices[i].AddressType < slices[j].AddressType
+		}
+		return slices[i].Name < slices[j].Name
+	})
 
 	out := make(map[types.NamespacedName]*fwkdl.EndpointMetadata)
 	for _, s := range slices {
-		if s.AddressType != discoveryv1.AddressTypeIPv4 && s.AddressType != discoveryv1.AddressTypeIPv6 {
+		if d.addressType != "" {
+			if s.AddressType != d.addressType {
+				logger.V(logutil.DEBUG).Info("skipping slice with non-matching addressType", "slice", s.Name, "addressType", s.AddressType, "want", d.addressType)
+				continue
+			}
+		} else if s.AddressType != discoveryv1.AddressTypeIPv4 && s.AddressType != discoveryv1.AddressTypeIPv6 {
 			logger.V(logutil.DEBUG).Info("skipping slice with unsupported addressType", "slice", s.Name, "addressType", s.AddressType)
 			continue
 		}
@@ -323,18 +369,9 @@ func sameEndpoint(a, b *fwkdl.EndpointMetadata) bool {
 		maps.Equal(a.Labels, b.Labels)
 }
 
-// maxDebugDumpEndpoints caps DumpState so the debug payload stays bounded.
-const maxDebugDumpEndpoints = 100
-
-// discoveryState is the snapshot returned by DumpState: endpoint identities
-// only, never addresses or labels.
-type discoveryState struct {
-	TotalEndpoints int      `json:"totalEndpoints"`
-	MaxEndpoints   int      `json:"maxEndpoints"`
-	Endpoints      []string `json:"endpoints"`
-}
-
-// DumpState reports the endpoint identities from the last reconcile.
+// DumpState reports the endpoint identities from the last reconcile, never
+// their addresses or labels, sorted and capped to
+// fwkplugin.MaxDebugDumpEndpoints.
 func (d *EndpointSliceDiscovery) DumpState() (json.RawMessage, error) {
 	d.mu.RLock()
 	names := make([]string, 0, len(d.endpoints))
@@ -342,12 +379,5 @@ func (d *EndpointSliceDiscovery) DumpState() (json.RawMessage, error) {
 		names = append(names, id.String())
 	}
 	d.mu.RUnlock()
-
-	sort.Strings(names)
-	state := discoveryState{TotalEndpoints: len(names), MaxEndpoints: maxDebugDumpEndpoints}
-	if len(names) > maxDebugDumpEndpoints {
-		names = names[:maxDebugDumpEndpoints]
-	}
-	state.Endpoints = names
-	return json.Marshal(state)
+	return json.Marshal(fwkplugin.NewEndpointIdentitiesDump(names))
 }

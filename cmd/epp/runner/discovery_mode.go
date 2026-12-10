@@ -18,6 +18,7 @@ package runner
 
 import (
 	"errors"
+	"fmt"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -87,6 +88,9 @@ const (
 // exactly one of --pool-name and --endpoint-selector. Run and validateConfig
 // both call it, so they accept the same configurations.
 func selectDiscovery(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) (discoverySource, runMode, error) {
+	if err := validateKubernetesDiscoveryPluginsSelected(rawConfig); err != nil {
+		return discoverySourceUnknown, runModeUnknown, err
+	}
 	if endpointDiscoveryConfigured(rawConfig) {
 		if !kubernetesDiscoveryPlugin(rawConfig) {
 			return discoverySourceConfig, runModeNonK8s, nil
@@ -100,6 +104,36 @@ func selectDiscovery(opts *runserver.Options, rawConfig *configapiv1.EndpointPic
 		return discoverySourceUnknown, runModeUnknown, err
 	}
 	return flagDiscoverySource(opts), runModeK8s, nil
+}
+
+// validateKubernetesDiscoveryPluginsSelected rejects a configuration that
+// lists a plugin registered with RegisterKubernetesDiscovery under plugins:
+// without selecting it in dataLayer.discovery.endpoints.pluginRef. Every
+// listed plugin registers its notification sources, but only the selected
+// one is started, so the unselected plugin's source could never finish its
+// initial sync and the EPP would never become ready.
+func validateKubernetesDiscoveryPluginsSelected(rawConfig *configapiv1.EndpointPickerConfig) error {
+	if rawConfig == nil {
+		return nil
+	}
+	ref := ""
+	if endpointDiscoveryConfigured(rawConfig) {
+		ref = rawConfig.DataLayer.Discovery.Endpoints.PluginRef
+	}
+	for _, p := range rawConfig.Plugins {
+		if !fwkplugin.IsKubernetesDiscovery(p.Type) {
+			continue
+		}
+		name := p.Name
+		if name == "" {
+			name = p.Type
+		}
+		if name != ref {
+			return fmt.Errorf("plugin %q of type %q is a Kubernetes discovery plugin but is not "+
+				"dataLayer.discovery.endpoints.pluginRef: select it there or remove it", name, p.Type)
+		}
+	}
+	return nil
 }
 
 // endpointDiscoveryConfigured reports whether the configuration references an
@@ -148,10 +182,16 @@ func validateKubernetesDiscoveryPluginFlags(opts *runserver.Options) error {
 		return errors.New("endpoint-selector cannot be set when a discovery plugin supplies the endpoints")
 	}
 	if opts.ObjectivesFile != "" {
-		return errors.New("objectives-file requires file discovery")
+		return errObjectivesFileRequiresFileDiscovery
 	}
 	return nil
 }
+
+// errObjectivesFileRequiresFileDiscovery is returned by both Kubernetes-mode
+// flag validators, validateKubernetesDiscoveryFlags and
+// validateKubernetesDiscoveryPluginFlags: --objectives-file is read only in
+// file-discovery mode.
+var errObjectivesFileRequiresFileDiscovery = errors.New("objectives-file requires file discovery")
 
 // flagDiscoverySource returns the discovery source selected by the flags
 // without validating them: --endpoint-selector, when set, takes precedence

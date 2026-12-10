@@ -106,10 +106,9 @@ func NewNotificationSource(pluginType, name string, gvk schema.GroupVersionKind)
 	}
 }
 
-func (m *NotificationSource) TypedName() plugin.TypedName          { return m.typedName }
-func (m *NotificationSource) GVK() schema.GroupVersionKind         { return m.gvk }
-func (m *NotificationSource) WatchScope() *fwkdl.NotificationScope { return nil }
-func (m *NotificationSource) Extractors() []string                 { return []string{} }
+func (m *NotificationSource) TypedName() plugin.TypedName  { return m.typedName }
+func (m *NotificationSource) GVK() schema.GroupVersionKind { return m.gvk }
+func (m *NotificationSource) Extractors() []string         { return []string{} }
 func (m *NotificationSource) Collect(_ context.Context, _ fwkdl.Endpoint) error {
 	return nil
 }

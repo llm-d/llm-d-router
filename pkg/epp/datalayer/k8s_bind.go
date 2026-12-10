@@ -47,14 +47,19 @@ import (
 )
 
 // NotificationCacheByObject returns manager cache options that scope the
-// watch of every configured NotificationSource that has a WatchScope to its namespace and
+// watch of every configured NotificationSource that implements ScopableNotificationSource and
+// has a WatchScope to its namespace and
 // label selector. Sources that are not scoped are left out and watch their
 // GVK cluster-wide, as before. Call it after Configure and pass the result to
 // the manager that BindNotificationSources binds to.
 func (r *Runtime) NotificationCacheByObject() map[client.Object]cache.ByObject {
 	byObject := make(map[client.Object]cache.ByObject)
 	_ = r.notification.ForEach(func(_ string, src fwkdl.NotificationSource) error {
-		scope := src.WatchScope()
+		scopable, ok := src.(fwkdl.ScopableNotificationSource)
+		if !ok {
+			return nil
+		}
+		scope := scopable.WatchScope()
 		if scope == nil {
 			return nil
 		}

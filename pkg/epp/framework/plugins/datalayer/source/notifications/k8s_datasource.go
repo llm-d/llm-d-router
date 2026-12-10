@@ -28,8 +28,9 @@ import (
 )
 
 var (
-	_ fwkdl.DataSource         = (*K8sNotificationSource)(nil)
-	_ fwkdl.NotificationSource = (*K8sNotificationSource)(nil)
+	_ fwkdl.DataSource                 = (*K8sNotificationSource)(nil)
+	_ fwkdl.NotificationSource         = (*K8sNotificationSource)(nil)
+	_ fwkdl.ScopableNotificationSource = (*K8sNotificationSource)(nil)
 )
 
 // K8sNotificationSource watches a single GVK and dispatches events to

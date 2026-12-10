@@ -132,7 +132,19 @@ type NotificationEvent struct {
 }
 
 // NotificationSource is an event-driven DataSource for a single k8s GVK.
-// NotificationScope narrows the watch of a NotificationSource.
+type NotificationSource interface {
+	DataSource
+	// GVK returns the GroupVersionKind this source watches.
+	GVK() schema.GroupVersionKind
+	// Notify is called by the framework core when a mutation event fires.
+	// The event object is already deep-copied.
+	// Returns the event (possibly modified) for Runtime to dispatch to extractors.
+	// Returns nil event to signal Runtime to skip extractor dispatch.
+	// TODO: why accept event but return *event?
+	Notify(ctx context.Context, event NotificationEvent) (*NotificationEvent, error)
+}
+
+// NotificationScope narrows the watch of a ScopableNotificationSource.
 type NotificationScope struct {
 	// Namespace to watch. Empty watches all namespaces.
 	Namespace string
@@ -140,23 +152,18 @@ type NotificationScope struct {
 	LabelSelector k8slabels.Selector
 }
 
-type NotificationSource interface {
-	DataSource
-	// GVK returns the GroupVersionKind this source watches.
-	GVK() schema.GroupVersionKind
+// ScopableNotificationSource is an optional interface for a NotificationSource
+// whose watch can be narrowed to a namespace and label selector. The runtime
+// type-asserts it; a NotificationSource that does not implement it watches
+// every object of its GVK.
+type ScopableNotificationSource interface {
+	NotificationSource
 	// WatchScope returns the scope the watch for GVK is narrowed to, or nil
-	// when the source watches every object of GVK. Where the
-	// framework builds the controller manager for the source (discovery plugin
-	// mode), it restricts the manager's cache for GVK to the scope, so only
-	// matching objects are listed, watched and dispatched, and RBAC can be
-	// namespaced.
+	// when the source watches every object of GVK. Where the framework builds
+	// the controller manager for the source (discovery plugin mode), it
+	// restricts the manager's cache for GVK to the scope, so only matching
+	// objects are listed, watched and dispatched, and RBAC can be namespaced.
 	WatchScope() *NotificationScope
-	// Notify is called by the framework core when a mutation event fires.
-	// The event object is already deep-copied.
-	// Returns the event (possibly modified) for Runtime to dispatch to extractors.
-	// Returns nil event to signal Runtime to skip extractor dispatch.
-	// TODO: why accept event but return *event?
-	Notify(ctx context.Context, event NotificationEvent) (*NotificationEvent, error)
 }
 
 // EndpointEvent carries an endpoint lifecycle event.

@@ -122,7 +122,6 @@ type multiVariantSource struct {
 
 func (m *multiVariantSource) TypedName() fwkplugin.TypedName                     { return m.typedName }
 func (m *multiVariantSource) GVK() schema.GroupVersionKind                       { return m.gvk }
-func (m *multiVariantSource) WatchScope() *fwkdl.NotificationScope               { return nil }
 func (m *multiVariantSource) Dispatch(_ context.Context, _ fwkdl.Endpoint) error { return nil }
 func (m *multiVariantSource) AppendExtractor(_ fwkplugin.Plugin) error           { return nil }
 func (m *multiVariantSource) Interval() time.Duration                            { return 0 }

@@ -75,6 +75,32 @@ type StateDumper interface {
 	DumpState() (json.RawMessage, error)
 }
 
+// MaxDebugDumpEndpoints caps the endpoints a DumpState lists, so the debug
+// payload stays bounded.
+const MaxDebugDumpEndpoints = 100
+
+// EndpointIdentitiesDump is the DumpState shape for plugins that report the
+// identities of their endpoints, never their addresses or labels. Endpoints
+// holds at most MaxEndpoints sorted identities; the dump is partial when
+// TotalEndpoints exceeds MaxEndpoints.
+type EndpointIdentitiesDump struct {
+	Endpoints      []string `json:"endpoints"`
+	TotalEndpoints int      `json:"totalEndpoints"`
+	MaxEndpoints   int      `json:"maxEndpoints"`
+}
+
+// NewEndpointIdentitiesDump sorts identities in place and caps them to
+// MaxDebugDumpEndpoints.
+func NewEndpointIdentitiesDump(identities []string) EndpointIdentitiesDump {
+	sort.Strings(identities)
+	dump := EndpointIdentitiesDump{TotalEndpoints: len(identities), MaxEndpoints: MaxDebugDumpEndpoints}
+	if len(identities) > MaxDebugDumpEndpoints {
+		identities = identities[:MaxDebugDumpEndpoints]
+	}
+	dump.Endpoints = identities
+	return dump
+}
+
 // ConsumerPlugin defines the interface for a consumer.
 type ConsumerPlugin interface {
 	Plugin

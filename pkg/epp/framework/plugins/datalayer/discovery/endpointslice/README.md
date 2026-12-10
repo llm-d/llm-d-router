@@ -41,9 +41,9 @@ those slices.
   controller that writes the slices sets the keys EPP plugins read, for
   example `llm-d.ai/role` for the role filters and `llm-d.ai/engine-type` for
   the metrics extractor.
-- **Ready channel.** `Ready()` is closed when `Start` runs. The EPP's
-  readiness additionally waits until the notification source has processed
-  its initial list, so the datastore holds the existing endpoints first.
+- **Ready channel.** `Ready()` is closed once the notification source's
+  initial list has been applied to the datastore, so the EPP's readiness and
+  the endpoints API wait for the existing endpoints.
 
 ## Inputs Consumed
 
@@ -53,7 +53,8 @@ Slices of other address types are skipped.
 ## Configuration
 
 **Location:** `dataLayer.discovery.endpoints.pluginRef` referencing a plugin entry of
-type `endpointslice-discovery` in `plugins`.
+type `endpointslice-discovery` in `plugins`. Listing the plugin under `plugins`
+without selecting it there fails startup and `--validate-config`.
 **Enabled by default:** No.
 **Stability:** Alpha (requires `--allow-experimental-plugins`).
 
@@ -64,23 +65,31 @@ type `endpointslice-discovery` in `plugins`.
 | `namespace` | `string` | yes | -- | Namespace of the EndpointSlices. |
 | `selector` | `string` | no | all slices | Label selector, for example `kubernetes.io/service-name=model-server`. |
 | `portName` | `string` | no | -- | Slice port to route to. When empty, a slice must declare exactly one port. |
+| `addressType` | `string` | no | both IPv4 and IPv6 | Restrict discovery to `IPv4` or `IPv6` slices. Set this for dual-stack Services to avoid duplicate endpoints (when endpoints have no hostname) or address-family conflicts. |
 
 The plugin runs under the EPP's regular controller manager, in place of the
 built-in Pod discovery and with the `InferenceObjective` and
 `InferenceModelRewrite` reconcilers off, so no `InferencePool` is needed and
 `--pool-name` is rejected: the leader election lease, metrics and flow control
 scope use the name of the EPP Deployment, derived from the `POD_NAME`
-environment variable that the chart sets. The manager connects to the API server with
+environment variable. The Helm chart does not support this plugin yet (see
+[#5154](https://github.com/llm-d/llm-d-router/issues/5154)). The manager connects to the API server with
 the same client config as the Kubernetes discovery modes (`ctrl.GetConfig()`):
 the EPP's `--kubeconfig` flag, then `$KUBECONFIG`, then the in-cluster config.
 
-### RBAC
+### Deployment requirements
 
-The EPP ServiceAccount needs `get`, `list` and `watch` on
-`discovery.k8s.io/endpointslices` in `namespace`, plus what the enabled
-manager features need, as in the default Kubernetes mode: leases for leader
-election, token reviews and subject access reviews for metrics
-authentication.
+- **RBAC:** The EPP ServiceAccount needs `get`, `list` and `watch` on
+  `discovery.k8s.io/endpointslices` in `namespace`, plus what the enabled
+  manager features need, as in the default Kubernetes mode: leases for leader
+  election, token reviews and subject access reviews for metrics
+  authentication.
+- **`POD_NAME` environment variable (required at startup):** The EPP
+  Deployment must expose its pod name via the Kubernetes Downward API
+  (`metadata.name` -> `POD_NAME`, in the standard `<deployment>-<rs>-<pod>`
+  form) so the runner can derive the Deployment name for the leader election
+  lease, metrics, and flow-control scope. Note that `--validate-config` runs
+  offline without `POD_NAME`, while real startup fails if `POD_NAME` is unset.
 
 ### Examples
 

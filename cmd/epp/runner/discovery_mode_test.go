@@ -193,6 +193,26 @@ func TestSelectDiscovery_KubernetesBackedPlugin(t *testing.T) {
 	assert.Equal(t, runModeUnknown, mode)
 }
 
+func TestSelectDiscovery_RejectsUnselectedKubernetesBackedPlugin(t *testing.T) {
+	registerTestKubernetesDiscovery(t)
+	unselected := configapiv1.PluginSpec{Name: "unselected", Type: testKubernetesDiscoveryType}
+
+	// Listed next to the selected plugin.
+	cfg := discoveryConfigWithPlugin("disc", configapiv1.PluginSpec{Name: "disc", Type: testKubernetesDiscoveryType})
+	cfg.Plugins = append(cfg.Plugins, unselected)
+	source, mode, err := selectDiscovery(runserver.NewOptions(), cfg)
+	require.ErrorContains(t, err, `plugin "unselected"`)
+	assert.Equal(t, discoverySourceUnknown, source)
+	assert.Equal(t, runModeUnknown, mode)
+
+	// Listed with no discovery configured, so the flags select the built-in
+	// discovery.
+	opts := runserver.NewOptions()
+	opts.PoolName = "pool"
+	_, _, err = selectDiscovery(opts, &configapiv1.EndpointPickerConfig{Plugins: []configapiv1.PluginSpec{unselected}})
+	require.ErrorContains(t, err, `plugin "unselected"`)
+}
+
 func TestValidateKubernetesDiscoveryPluginFlags(t *testing.T) {
 	require.NoError(t, validateKubernetesDiscoveryPluginFlags(runserver.NewOptions()))
 
@@ -212,5 +232,5 @@ func TestValidateKubernetesDiscoveryPluginFlags(t *testing.T) {
 
 	opts = runserver.NewOptions()
 	opts.ObjectivesFile = "/etc/epp/objectives.yaml"
-	require.ErrorContains(t, validateKubernetesDiscoveryPluginFlags(opts), "objectives-file requires file discovery")
+	require.ErrorIs(t, validateKubernetesDiscoveryPluginFlags(opts), errObjectivesFileRequiresFileDiscovery)
 }

@@ -38,7 +38,12 @@ type sliceExtractor struct {
 	plugin *EndpointSliceDiscovery
 }
 
-var _ fwkdl.NotificationExtractor = (*sliceExtractor)(nil)
+var _ fwkdl.InitialSyncNotificationExtractor = (*sliceExtractor)(nil)
+
+// InitialSyncDone closes the plugin's Ready channel: the runtime calls it once
+// every slice of the initial list has been extracted, and so applied, without
+// error.
+func (e *sliceExtractor) InitialSyncDone() { e.plugin.markReady() }
 
 func (e *sliceExtractor) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: PluginType + "-slice-extractor", Name: e.plugin.typedName.Name + "/endpointslice"}

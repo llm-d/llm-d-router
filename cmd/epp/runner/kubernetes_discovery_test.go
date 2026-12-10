@@ -35,6 +35,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	discoveryendpointslice "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/endpointslice"
@@ -163,9 +165,30 @@ func TestDiscoveryReadiness(t *testing.T) {
 	require.NoError(t, checker.CheckReady())
 }
 
+// TestEndpointsAPIReady gates the endpoints API on the configured discovery
+// plugin's Ready channel, because the pool is set before discovery runs, and
+// on the pool sync otherwise.
+func TestEndpointsAPIReady(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	r := NewRunner()
+	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(runserver.NewOptions())).
+		WithEndpointPool(datalayer.NewEndpointPool("default", "epp"))
+	require.True(t, ds.PoolHasSynced())
+
+	d := &readyDiscovery{ready: make(chan struct{})}
+	require.True(t, endpointsAPIReady(ds, d, false)(), "without a configured plugin the pool sync gates")
+
+	ready := endpointsAPIReady(ds, d, true)
+	require.False(t, ready(), "a configured plugin gates until its initial sync")
+	close(d.ready)
+	require.True(t, ready())
+}
+
 // TestSetupRejectsKubernetesDiscoveryWithoutNotificationSource fails startup
-// when a plugin registered with RegisterKubernetesDiscovery registers no
-// notification source, instead of never becoming ready.
+// and --validate-config when a plugin registered with
+// RegisterKubernetesDiscovery registers no notification source, instead of
+// never becoming ready.
 func TestSetupRejectsKubernetesDiscoveryWithoutNotificationSource(t *testing.T) {
 	const pluginType = "test-k8s-discovery-without-source"
 	fwkplugin.RegisterKubernetesDiscovery(pluginType, fwkplugin.StabilityAlpha,
@@ -212,4 +235,10 @@ dataLayer:
 	// is never dialed.
 	_, _, err := r.setup(t.Context(), t.Context(), &rest.Config{Host: "https://127.0.0.1:1"}, opts, nil)
 	require.ErrorContains(t, err, "registers no notification source")
+
+	// --validate-config runs the same check.
+	r = NewRunner()
+	rawConfig, err := r.parseConfigurationPhaseOne(t.Context(), opts)
+	require.NoError(t, err)
+	require.ErrorContains(t, r.validateConfig(t.Context(), opts, rawConfig), "registers no notification source")
 }

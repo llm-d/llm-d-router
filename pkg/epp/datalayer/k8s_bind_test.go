@@ -37,6 +37,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	extractormocks "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/mocks"
+	datasourcemocks "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/mocks"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -422,6 +423,7 @@ func TestNotificationCacheByObject(t *testing.T) {
 	podGVK := schema.GroupVersionKind{Version: "v1", Kind: "Pod"}
 	sliceGVK := schema.GroupVersionKind{Group: "discovery.k8s.io", Version: "v1", Kind: "EndpointSlice"}
 	cmGVK := schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
+	svcGVK := schema.GroupVersionKind{Version: "v1", Kind: "Service"}
 	sel := labels.SelectorFromSet(labels.Set{"kubernetes.io/service-name": "model-server"})
 
 	runtime := NewRuntime(time.Second)
@@ -435,6 +437,11 @@ func TestNotificationCacheByObject(t *testing.T) {
 		newSource("pods", podGVK),
 		newSource("slices", sliceGVK, sourcenotifications.WithNamespace("models"), sourcenotifications.WithLabelSelector(sel)),
 		newSource("configmaps", cmGVK, sourcenotifications.WithLabelSelector(sel)),
+		// The mock does not implement the optional interface, so its GVK stays unscoped.
+		{
+			Plugin:     datasourcemocks.NewNotificationSource(sourcenotifications.NotificationSourceType, "services", svcGVK),
+			Extractors: []fwkplugin.Plugin{extractormocks.NewNotificationExtractor("services-extractor").WithGVK(svcGVK)},
+		},
 	}}, logr.Discard()); err != nil {
 		t.Fatalf("Configure: %v", err)
 	}
@@ -444,7 +451,7 @@ func TestNotificationCacheByObject(t *testing.T) {
 		got[obj.GetObjectKind().GroupVersionKind()] = byObject
 	}
 	if len(got) != 2 {
-		t.Fatalf("NotificationCacheByObject() has %d entries, want 2 (unscoped Pod source left out): %v", len(got), got)
+		t.Fatalf("NotificationCacheByObject() has %d entries, want 2 (unscoped Pod and Service sources left out): %v", len(got), got)
 	}
 	slices, ok := got[sliceGVK]
 	if !ok || len(slices.Namespaces) != 1 || slices.Namespaces["models"].LabelSelector.String() != sel.String() {

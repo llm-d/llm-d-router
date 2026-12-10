@@ -272,6 +272,11 @@ plus a notification extractor:
    Kubernetes-backed, the EPP takes the Kubernetes path instead of the
    cluster-free discovery path. Startup fails if the plugin registers no
    extractor on a notification source, since it would never receive events.
+   Startup also fails if a Kubernetes-backed plugin is listed under `plugins:`
+   without being the `pluginRef`: every listed plugin registers its
+   notification sources, but only the selected one is started, so the other
+   plugin's sources would never finish their initial sync. `--validate-config`
+   runs both checks.
 2. The EPP builds its regular controller manager from the standard client
    config (`--kubeconfig`, `$KUBECONFIG`, in-cluster), without the built-in
    Kubernetes discovery plugins and with the `InferenceObjective` and
@@ -298,8 +303,10 @@ authenticated and authorized metrics endpoint, graceful drain on shutdown and
 discovery need the same RBAC as in the default mode (leases, token reviews,
 subject access reviews, pods). Notification sources follow the leader
 election rule described in
-[Kubernetes discovery plugins](#kubernetes-discovery-plugins); only the
-leader reports ready.
+[Kubernetes discovery plugins](#kubernetes-discovery-plugins): with the
+`haPopulateNonLeaderDatastore` feature gate enabled (the default) they run on
+every replica, so every replica reports ready; with the gate disabled only the
+leader does.
 
 `k8s-peer-discovery` follows the same notification pattern for EPP replicas.
 
@@ -329,6 +336,10 @@ there. No `InferencePool` is needed and the `InferenceObjective` and
 `InferenceModelRewrite` reconcilers do not run, so `InferenceObjective`
 priorities and `InferenceModelRewrite` rules are inactive. Parameters, readiness handling and RBAC are described in the
 [plugin README](../pkg/epp/framework/plugins/datalayer/discovery/endpointslice/README.md).
+
+The Helm chart cannot deploy this plugin yet: it always renders `--pool-name`
+or `--endpoint-selector`, and its Role grants only `pods`. Chart support is
+tracked in [#5154](https://github.com/llm-d/llm-d-router/issues/5154).
 
 ---
 

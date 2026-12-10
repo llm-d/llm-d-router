@@ -49,12 +49,17 @@ func StrictDecoder(raw json.RawMessage) *json.Decoder {
 }
 
 // Register registers a factory function for the given plugin type along with its stability level.
+// Metadata recorded by an earlier registration of the same type, such as the
+// KubernetesDiscovery mark or a deprecation, is kept.
 func Register(pluginType string, stability StabilityLevel, factory FactoryFunc) {
 	Registry[pluginType] = factory
-	RegistryMetadata[pluginType] = PluginMetadata{
-		Type:      pluginType,
-		Stability: stability,
-	}
+	// Keep what an earlier registration of the type recorded, such as the
+	// KubernetesDiscovery mark, so the helpers that call Register do not
+	// clear it whatever order they run in.
+	meta := RegistryMetadata[pluginType]
+	meta.Type = pluginType
+	meta.Stability = stability
+	RegistryMetadata[pluginType] = meta
 }
 
 // RegisterAsDefaultProducer registers a factory for the given plugin type with an explicit

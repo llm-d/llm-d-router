@@ -34,6 +34,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
@@ -144,11 +145,11 @@ func start(t *testing.T, p params) *harness {
 	errCh := make(chan error, 1)
 	go func() { errCh <- d.Start(ctx, n) }()
 	select {
-	case <-d.Ready():
+	case <-d.started:
 	case err := <-errCh:
-		t.Fatalf("Start returned before Ready: %v", err)
+		t.Fatalf("Start returned before it started: %v", err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("plugin did not become ready")
+		t.Fatal("plugin did not start")
 	}
 	return &harness{t: t, d: d, extractor: extractor, n: n}
 }
@@ -192,6 +193,53 @@ func TestNewRejectsInvalidSelector(t *testing.T) {
 	}
 }
 
+func TestNewRejectsInvalidAddressType(t *testing.T) {
+	for _, bad := range []string{"FQDN", "ipv4", "IPv5"} {
+		if _, err := newEndpointSliceDiscovery("", params{Namespace: testNamespace, AddressType: bad}); err == nil {
+			t.Errorf("addressType %q: expected error, got nil", bad)
+		}
+	}
+}
+
+func TestAddressTypeFilterAndDualStackOrder(t *testing.T) {
+	// Name the IPv6 slice before the IPv4 slice so alphabetical name order
+	// alone would pick IPv6.
+	v6 := slice("model-server-a-v6", "d0", "2001:db8::20", true, nil)
+	v4 := slice("model-server-z-v4", "d0", "10.0.0.20", true, nil)
+	v4.AddressType = discoveryv1.AddressTypeIPv4
+
+	// Unset addressType deterministically prefers IPv4 over IPv6 on ID
+	// collision instead of depending on random slice suffixes.
+	h := start(t, testParams)
+	h.apply(v6, v4)
+	if m := h.n.get(d0ID); m == nil || m.Address != "10.0.0.20" {
+		t.Fatalf("unset addressType: endpoint = %+v, want 10.0.0.20", m)
+	}
+
+	// Explicit IPv6 selects only the IPv6 slice.
+	pV6 := testParams
+	pV6.AddressType = "IPv6"
+	h = start(t, pV6)
+	h.apply(v6, v4)
+	if m := h.n.get(d0ID); m == nil || m.Address != "2001:db8::20" {
+		t.Fatalf("addressType=IPv6: endpoint = %+v, want 2001:db8::20", m)
+	}
+
+	// Explicit IPv4 ignores IPv6-only endpoints (even without hostnames).
+	v6NoHost := slice("model-server-b-v6", "", "2001:db8::21", true, nil)
+	v6NoHost.Endpoints[0].Hostname = nil
+	pV4 := testParams
+	pV4.AddressType = "IPv4"
+	h = start(t, pV4)
+	h.apply(v6NoHost, v4)
+	if got := h.n.len(); got != 1 {
+		t.Fatalf("addressType=IPv4: endpoints = %d, want 1", got)
+	}
+	if m := h.n.get(d0ID); m == nil || m.Address != "10.0.0.20" {
+		t.Fatalf("addressType=IPv4: endpoint = %+v, want 10.0.0.20", m)
+	}
+}
+
 func TestRegistersScopedEndpointSliceSource(t *testing.T) {
 	d, err := newEndpointSliceDiscovery("slices", testParams)
 	if err != nil {
@@ -212,7 +260,11 @@ func TestRegistersScopedEndpointSliceSource(t *testing.T) {
 	if !ok {
 		t.Fatalf("DefaultSource %T is not a NotificationSource", got.DefaultSource)
 	}
-	scope := src.WatchScope()
+	scopable, ok := src.(fwkdl.ScopableNotificationSource)
+	if !ok {
+		t.Fatalf("DefaultSource %T does not implement ScopableNotificationSource", got.DefaultSource)
+	}
+	scope := scopable.WatchScope()
 	if scope == nil {
 		t.Fatalf("source %v has no watch scope", src.GVK())
 	}
@@ -382,7 +434,7 @@ func TestExtractFailsAfterStop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- d.Start(ctx, newRecordingNotifier()) }()
-	<-d.Ready()
+	<-d.started
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Start: %v", err)
@@ -398,6 +450,58 @@ func TestExtractFailsAfterStop(t *testing.T) {
 	}
 }
 
+// A plugin listed under plugins: but not selected as the endpoint discovery
+// still registers its source, and its Start is never called. Extract must
+// fail instead of blocking the notification controller's worker.
+func TestExtractFailsBeforeStart(t *testing.T) {
+	d, err := newEndpointSliceDiscovery("test", testParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext := &sliceExtractor{plugin: d}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(slice("model-server-d0", "d0", "2001:db8::20", true, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ext.Extract(context.Background(), fwkdl.NotificationEvent{Type: fwkdl.EventAddOrUpdate, Object: &unstructured.Unstructured{Object: obj}})
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("Extract before Start: got nil error, want an error")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Extract before Start blocked")
+	}
+}
+
+// Ready closes only once the runtime reports the initial list applied, not
+// when Start begins.
+func TestReadyClosesAfterInitialSync(t *testing.T) {
+	h := start(t, testParams)
+	h.apply(slice("model-server-d0", "d0", "2001:db8::20", true, nil))
+	select {
+	case <-h.d.Ready():
+		t.Fatal("Ready closed before the initial sync")
+	default:
+	}
+	observer, ok := h.extractor.(fwkdl.InitialSyncNotificationExtractor)
+	if !ok {
+		t.Fatalf("extractor %T does not implement InitialSyncNotificationExtractor", h.extractor)
+	}
+	observer.InitialSyncDone()
+	select {
+	case <-h.d.Ready():
+	default:
+		t.Fatal("Ready not closed after InitialSyncDone")
+	}
+	if h.n.get(d0ID) == nil {
+		t.Fatal("initial endpoint missing when Ready closed")
+	}
+}
+
 func TestDumpStateOmitsAddresses(t *testing.T) {
 	h := start(t, testParams)
 	h.apply(slice("model-server-d0", "d0", "2001:db8::20", true, nil))
@@ -405,7 +509,7 @@ func TestDumpStateOmitsAddresses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var st discoveryState
+	var st fwkplugin.EndpointIdentitiesDump
 	if err := json.Unmarshal(raw, &st); err != nil {
 		t.Fatal(err)
 	}
