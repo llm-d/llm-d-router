@@ -66,6 +66,7 @@ import (
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrgpu "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/gpu"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
@@ -590,7 +591,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
 
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(
+		r.schedulerConfig.WithReservers(endpointReservers(r.requestControlConfig))))
 
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
 		setupLog.Error(err, "Plugin stability validation failed")
@@ -1501,7 +1503,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	}
 	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
 
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(
+		r.schedulerConfig.WithReservers(endpointReservers(r.requestControlConfig))))
 
 	// Per-request priority comes from --objectives-file; a request whose
 	// objective is not loaded gets Director.defaultPriority.
@@ -1685,4 +1688,31 @@ func toRawMap(cfg *configapiv1.EndpointPickerConfig) map[string]any {
 		}
 	}
 	return rawMap
+}
+
+// endpointReservers returns the EndpointReserver implementations among the
+// data producers of both phases, so the scheduler can reserve picked
+// endpoints for each request. Both lists are scanned because
+// ApplyDataProducerPhases moves a producer configured under
+// requestHandler.dataProducers out of the scheduling list; an
+// inflight-load-producer placed there still implements EndpointReserver,
+// and silently skipping it would disable reserve-at-pick with no error.
+func endpointReservers(cfg *requestcontrol.Config) []fwksched.EndpointReserver {
+	if cfg == nil {
+		// Partially-constructed runners (config-reload tests) have no
+		// request-control config; there is nothing to wire.
+		return nil
+	}
+	var reservers []fwksched.EndpointReserver
+	for _, plugin := range cfg.SchedulingDataProducers() {
+		if r, ok := plugin.(fwksched.EndpointReserver); ok {
+			reservers = append(reservers, r)
+		}
+	}
+	for _, plugin := range cfg.RequestHandlingDataProducers() {
+		if r, ok := plugin.(fwksched.EndpointReserver); ok {
+			reservers = append(reservers, r)
+		}
+	}
+	return reservers
 }

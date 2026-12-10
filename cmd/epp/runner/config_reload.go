@@ -64,7 +64,7 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 		}
 
 		hash := hex.EncodeToString(attempt.Hash[:6])
-		candidate, schedulerConfig, buildErr := loader.BuildSchedulerForReload(attempt.Content, r.startupSourceConfig, profiles, r.PluginHandle, opts.FeatureGates...)
+		candidate, schedulerConfig, buildErr := loader.BuildSchedulerForReload(attempt.Content, r.startupSourceConfig, profiles, r.PluginHandle, endpointReservers(r.requestControlConfig), opts.FeatureGates...)
 		if buildErr != nil {
 			result := "invalid"
 			if errors.Is(buildErr, loader.ErrUnsupportedReload) {

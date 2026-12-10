@@ -31,6 +31,8 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -47,7 +49,6 @@ import (
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
@@ -145,6 +146,8 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		typedName:                 fwkplugin.TypedName{Type: InFlightLoadProducerType, Name: name},
 		requestTracker:            newConcurrencyTracker(),
 		tokenTracker:              newConcurrencyTracker(),
+		reservationTracker:        newConcurrencyTracker(),
+		reservationTokenTracker:   newConcurrencyTracker(),
 		pendingTracker:            newConcurrencyTracker(),
 		completionTracker:         newCompletionTracker(),
 		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
@@ -167,6 +170,8 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 }
 
 var (
+	_ fwksched.EndpointReserver         = &InFlightLoadProducer{}
+	_ fwkrh.RequestAbandoned            = &InFlightLoadProducer{}
 	_ fwkrh.PreRequest                  = &InFlightLoadProducer{}
 	_ fwkrh.ResponseBodyProcessor       = &InFlightLoadProducer{}
 	_ fwkrh.DataProducer                = &InFlightLoadProducer{}
@@ -178,9 +183,16 @@ var (
 )
 
 type InFlightLoadProducer struct {
-	typedName                fwkplugin.TypedName
-	requestTracker           *concurrencyTracker
-	tokenTracker             *concurrencyTracker
+	typedName      fwkplugin.TypedName
+	requestTracker *concurrencyTracker
+	tokenTracker   *concurrencyTracker
+	// reservationTracker holds pick-time reservations: requests scheduled
+	// but not yet dispatched. Included in the InFlightLoad the
+	// scorers read, so concurrent scheduling cycles see each other's picks.
+	// Decremented when a reservation entry is evicted (see reservationEntry).
+	reservationTracker *concurrencyTracker
+	// reservationTokenTracker holds the reserved uncached-token estimates.
+	reservationTokenTracker  *concurrencyTracker
 	pendingTracker           *concurrencyTracker
 	completionTracker        *completionTracker
 	tokenEstimator           TokenEstimator
@@ -286,9 +298,10 @@ type inFlightLoadState struct {
 }
 
 type endpointInFlightLoadState struct {
-	Endpoint string `json:"endpoint"`
-	Requests int64  `json:"requests"`
-	Tokens   int64  `json:"tokens"`
+	Endpoint     string `json:"endpoint"`
+	Requests     int64  `json:"requests"`
+	Tokens       int64  `json:"tokens"`
+	Reservations int64  `json:"reservations"`
 }
 
 func (p *InFlightLoadProducer) TypedName() fwkplugin.TypedName {
@@ -323,11 +336,19 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 		tokenCounts = p.tokenTracker.snapshot()
 	}
 
+	reservationCounts := map[string]int64{}
+	if p.reservationTracker != nil {
+		reservationCounts = p.reservationTracker.snapshot()
+	}
+
 	endpointSet := make(map[string]struct{}, len(requestCounts)+len(tokenCounts))
 	for endpointID := range requestCounts {
 		endpointSet[endpointID] = struct{}{}
 	}
 	for endpointID := range tokenCounts {
+		endpointSet[endpointID] = struct{}{}
+	}
+	for endpointID := range reservationCounts {
 		endpointSet[endpointID] = struct{}{}
 	}
 
@@ -344,9 +365,10 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 	}
 	for _, endpointID := range endpointIDs {
 		state.Endpoints = append(state.Endpoints, endpointInFlightLoadState{
-			Endpoint: endpointID,
-			Requests: requestCounts[endpointID],
-			Tokens:   tokenCounts[endpointID],
+			Endpoint:     endpointID,
+			Requests:     requestCounts[endpointID],
+			Tokens:       tokenCounts[endpointID],
+			Reservations: reservationCounts[endpointID],
 		})
 	}
 
@@ -378,6 +400,11 @@ func (p *InFlightLoadProducer) RegisterDependencies(r datalayer.Registrar) error
 }
 
 // CrossReplicaState declares the cross-EPP state this plugin contributes.
+// Read returns the same effective load the local dynamic attribute computes
+// (real counters plus pick-time reservations), so a replica whose attribute
+// was overwritten by the cross-replica publisher still exposes reservations
+// to its scorers, and reservations propagate to remote replicas through the
+// syncer with the same eventual-consistency slack as the real counters.
 func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 	return datalayer.CrossReplicaSpec{
 		StateKey:     datalayer.StateKey("inflight:" + p.typedName.Name),
@@ -385,8 +412,8 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		SyncDisabled: !p.syncCrossReplicaState,
 		Read: func(endpointID string) datalayer.Cloneable {
 			return &attrconcurrency.InFlightLoad{
-				Requests:             p.requestTracker.get(endpointID),
-				Tokens:               p.tokenTracker.get(endpointID),
+				Requests:             p.GetRequests(endpointID) + p.reservationTracker.get(endpointID),
+				Tokens:               p.GetTokens(endpointID) + p.reservationTokenTracker.get(endpointID),
 				PendingRequests:      p.pendingTracker.get(endpointID),
 				CompletionsPerSecond: p.completionTracker.rate(endpointID, time.Now()),
 			}
@@ -441,8 +468,8 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 		datalayer.NewSlot[*datalayer.DynamicAttribute](p.dk).Put(event.Endpoint.GetAttributes(), &datalayer.DynamicAttribute{
 			Get: func() datalayer.Cloneable {
 				return &attrconcurrency.InFlightLoad{
-					Tokens:               p.GetTokens(id),
-					Requests:             p.GetRequests(id),
+					Tokens:               p.GetTokens(id) + p.reservationTokenTracker.get(id),
+					Requests:             p.GetRequests(id) + p.reservationTracker.get(id),
 					PendingRequests:      p.pendingTracker.get(id),
 					CompletionsPerSecond: window.rate(time.Now()),
 				}
@@ -551,6 +578,13 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		tokens := p.estimateRequestTokens(endpoint, request, inputTokens)
 
 		tokenCounter := p.tokenTracker.add(eid, tokens)
+		// Convert this request's pick-time reservation (if any) into the real
+		// in-flight counters: deleting the entry fires OnEvicted, which
+		// decrements the reservation side. A request that never reserved has
+		// no entry, so it cannot decrement anyone else's reservation. The
+		// key is per profile, so this finds the current pick even if the
+		// profile re-ran and picked a different endpoint.
+		p.PluginState.DeleteKey(request.RequestID, fwkplugin.StateKey(reservationKey(profileName)))
 		pendingCounter := p.pendingTracker.inc(eid)
 
 		requestGauge := inflightRequests.WithLabelValues(name, namespace, p.typedName.Name, fairnessID, priority)
@@ -936,12 +970,137 @@ func (p *InFlightLoadProducer) Consumes() fwkplugin.DataDependencies {
 func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	p.requestTracker.delete(endpointID)
 	p.tokenTracker.delete(endpointID)
+	p.reservationTracker.delete(endpointID)
+	p.reservationTokenTracker.delete(endpointID)
 	p.pendingTracker.delete(endpointID)
 	p.completionTracker.delete(endpointID)
 }
 
 func (p *InFlightLoadProducer) GetTokens(eid string) int64 {
 	return p.tokenTracker.get(eid)
+}
+
+// reservationEntry is the request-scoped state backing one pick-time
+// reservation. It is written by ReserveProfileResult and removed by PreRequest
+// (conversion to the real counters) or by the plugin-state janitor when the
+// request is abandoned after scheduling. OnEvicted rolls the reservation back
+// exactly once.
+type reservationEntry struct {
+	// requestCtr and tokenCtr point at the reservation tracker counters this
+	// entry incremented, so the rollback lands on the same instances even if
+	// the endpoint flaps (same pattern as addedTokensEntry).
+	requestCtr *atomic.Int64
+	tokenCtr   *atomic.Int64
+	requests   atomic.Int32
+	tokens     atomic.Int64
+}
+
+var _ fwkplugin.EvictableStateData = (*reservationEntry)(nil)
+
+// Clone returns a distinct copy sharing the counter instances, mirroring
+// addedTokensEntry.Clone.
+func (e *reservationEntry) Clone() fwkplugin.StateData {
+	if e == nil {
+		return nil
+	}
+	clone := &reservationEntry{
+		requestCtr: e.requestCtr,
+		tokenCtr:   e.tokenCtr,
+	}
+	clone.requests.Store(e.requests.Load())
+	clone.tokens.Store(e.tokens.Load())
+	return clone
+}
+
+func (e *reservationEntry) OnEvicted(_ string, _ fwkplugin.StateKey) {
+	if n := e.requests.Swap(0); n != 0 {
+		decrementClamped(e.requestCtr, int64(n))
+	}
+	if t := e.tokens.Swap(0); t != 0 {
+		decrementClamped(e.tokenCtr, t)
+	}
+}
+
+// ReserveProfileResult implements fwksched.EndpointReserver: the scheduler
+// calls it immediately after a profile's picker has selected an endpoint,
+// so concurrent scheduling cycles see this request's pick immediately. The
+// primary target is reserved under the request's plugin state and converted
+// to the real in-flight counters at PreRequest; an abandoned request's
+// reservations are released by RequestAbandoned (janitor as fallback).
+func (p *InFlightLoadProducer) ReserveProfileResult(ctx context.Context, requestID, profileName string, result *fwksched.ProfileRunResult) {
+	if result == nil || requestID == "" || p.PluginState == nil {
+		return
+	}
+	if len(result.TargetEndpoints) == 0 {
+		return
+	}
+	endpoint := result.TargetEndpoints[0]
+	if endpoint == nil || endpoint.GetMetadata() == nil {
+		return
+	}
+	eid := endpoint.GetMetadata().ID.String()
+
+	// The request's uncached-token estimate for this endpoint was recorded
+	// by the Produce phase; reserve that much token load.
+	var tokens int64
+	if v, ok := endpoint.Get(p.uncachedRequestTokensDk); ok {
+		if ut, ok2 := v.(*attrconcurrency.UncachedRequestTokens); ok2 && ut != nil {
+			tokens = ut.Tokens
+		}
+	}
+
+	// Roll back any displaced reservation for this request and profile
+	// before writing the new one: PluginState.Write does not fire
+	// OnEvicted on a displaced value, so a repeated reservation (which an
+	// out-of-tree profile handler can issue through Schedule's Pick loop)
+	// would otherwise strand the old entry's counter increments. This also
+	// covers a profile re-run that picks a DIFFERENT endpoint: the key is
+	// per profile, so the previous pick's entry is found and rolled back
+	// regardless of which pod it reserved. Deleting first makes the
+	// reserve idempotent. The key is computed once and reused for the
+	// delete and the write.
+	key := fwkplugin.StateKey(reservationKey(profileName))
+	p.PluginState.DeleteKey(requestID, key)
+
+	requestCtr := p.reservationTracker.inc(eid)
+	tokenCtr := p.reservationTokenTracker.add(eid, tokens)
+
+	entry := &reservationEntry{requestCtr: requestCtr, tokenCtr: tokenCtr}
+	entry.requests.Store(1)
+	entry.tokens.Store(tokens)
+	p.PluginState.Write(requestID, key, entry)
+	// Bind the request's lifetime so the janitor reclaims reservations from
+	// requests that were scheduled but never dispatched.
+	p.PluginState.BindLiveness(ctx, requestID)
+}
+
+// reservationKey namespaces a pick-time reservation under the request's
+// plugin state, per profile. Each profile run picks one primary endpoint
+// per request, so keying by profile alone means a profile re-run that
+// picks a different endpoint still finds and rolls back the previous
+// pick's reservation through the displaced-entry delete in
+// ReserveProfileResult.
+func reservationKey(profileName string) string {
+	return profileName + "|reserved"
+}
+
+// RequestAbandoned implements fwkrh.RequestAbandoned: the director calls it
+// when a request leaves HandleRequest without being forwarded, releasing the
+// request's plugin state immediately instead of waiting for the staleness
+// janitor. Two cases arise:
+//
+//   - The request exits before PreRequest: only pick-time reservation
+//     entries exist, and deleting them rolls back the reservations.
+//   - prepareRequest fails partway: runPreRequestPlugins does not stop at
+//     the first error, so this producer's PreRequest may already have
+//     converted the reservation into real in-flight counters. Deleting the
+//     request's state then rolls those back too, which is correct: the
+//     request is never forwarded.
+func (p *InFlightLoadProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil || request.RequestID == "" || p.PluginState == nil {
+		return
+	}
+	p.PluginState.Delete(request.RequestID)
 }
 
 func (p *InFlightLoadProducer) GetRequests(eid string) int64 {

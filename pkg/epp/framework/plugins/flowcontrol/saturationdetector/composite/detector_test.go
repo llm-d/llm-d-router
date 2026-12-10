@@ -277,10 +277,17 @@ func TestReservationsReachStageScopedChildren(t *testing.T) {
 	endpoints := []datalayer.Endpoint{decode}
 	assert.InDelta(t, 0.0, sd.Saturation(ctx, endpoints), 1e-9)
 
+	// Dispatch reservations no longer contribute to saturation: InFlightLoad
+	// (which includes pick-time reservations through the inflight-load-producer)
+	// is the sole accounting for the pick-to-PreRequest window. Verify the
+	// stage-scoped dispatch tracking still works (ReserveDispatch and
+	// ReleaseDispatch succeed and reject duplicates) without changing the
+	// saturation signal.
 	require.True(t, tracker.ReserveDispatch("r1"))
-	assert.InDelta(t, 0.5, sd.Saturation(ctx, endpoints), 1e-9, "a dispatched request counts before PreRequest")
+	assert.InDelta(t, 0.0, sd.Saturation(ctx, endpoints), 1e-9,
+		"dispatch reservations do not double-count: InFlightLoad already covers pick-to-PreRequest")
 	require.True(t, tracker.ReserveDispatch("r2"))
-	assert.InDelta(t, 1.0, sd.Saturation(ctx, endpoints), 1e-9)
+	assert.InDelta(t, 0.0, sd.Saturation(ctx, endpoints), 1e-9)
 	assert.False(t, tracker.ReserveDispatch("r2"), "duplicate reservation is rejected")
 
 	require.True(t, tracker.ReleaseDispatch("r1"))

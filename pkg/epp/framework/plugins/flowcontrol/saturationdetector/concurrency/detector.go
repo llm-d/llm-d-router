@@ -224,8 +224,11 @@ func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 // capacity exceeds the average.
 //
 // The inflight counts are read from the InFlightLoad attribute, which the
-// InFlightLoadProducer increments at dispatch and decrements on request
-// completion, so the signal already reflects completions with no scrape lag.
+// InFlightLoadProducer increments at dispatch and at scheduling time
+// through per-endpoint reservations, and decrements on request
+// completion, so the signal already reflects completions with no scrape
+// lag. Scheduled-but-not-dispatched requests count toward this
+// saturation signal.
 func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64 {
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(endpoints) == 0 {
@@ -264,11 +267,11 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// Token saturation counts no dispatches, so it skips the peer view.
 		return ratio(tokInflight, tokCapacity)
 	}
-	pendingDispatches := d.pendingDispatches.Load()
+	peerDispatches := int64(0)
 	if peers := d.peers.Load(); peers != nil {
 		if dispatching, ok := peers.DispatchingRequests(); ok {
 			// Any count at or above capacity saturates the pool, so the bound changes no decision.
-			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+			peerDispatches = int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
 		}
 	}
 
@@ -277,16 +280,20 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		if endpointCount == 0 {
 			return 1.0
 		}
-		// The aggregate ratios cover endpoints whose capacity exceeds the average, and the
-		// request ratio also counts pending dispatches. With uniform capacities the token
-		// ratio never exceeds the per-endpoint average.
+		// The aggregate ratios cover endpoints whose capacity exceeds the average.
+		// InFlightLoad already includes pick-time reservations (the
+		// inflight-load-producer records each pick at scheduling time), so the
+		// pick-to-PreRequest window is counted exactly once through the load
+		// attribute; local dispatch reservations are no longer added to avoid
+		// double-counting that window. Peer dispatches are still added because
+		// the local attribute does not include other replicas' requests.
 		return max(
 			hybridSatSum/float64(endpointCount),
-			ratio(reqInflight+pendingDispatches, reqCapacity),
+			ratio(reqInflight+peerDispatches, reqCapacity),
 			ratio(tokInflight, tokCapacity),
 		)
 	default:
-		return ratio(reqInflight+pendingDispatches, reqCapacity)
+		return ratio(reqInflight+peerDispatches, reqCapacity)
 	}
 }
 

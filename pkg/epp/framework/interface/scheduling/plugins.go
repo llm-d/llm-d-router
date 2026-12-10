@@ -72,8 +72,62 @@ type Scorer interface {
 	Score(ctx context.Context, request *InferenceRequest, pods []Endpoint) map[Endpoint]float64
 }
 
+// PickTimeScorer is an optional Scorer extension for scorers whose input is
+// in-flight load that changes as concurrent requests are scheduled, such as
+// the load reported by inflight-load-producer, which includes pick-time
+// reservations.
+//
+// Requests are scheduled concurrently. A scorer that runs with the other
+// scorers reads the load as it was when the request started scoring, and
+// endpoints picked by concurrent requests in the meantime are invisible to
+// it, so a burst converges on the same endpoint. When ScoreAtPick returns
+// true, the scheduler profile instead runs the scorer at pick time, inside a
+// critical section that also covers the picker and the reservation of the
+// picked endpoint. Every request is then scored against all picks reserved
+// before it, which places a concurrent burst exactly as if its requests had
+// been scheduled one at a time.
+//
+// Only cheap scorers should opt in, since they run while the critical
+// section is held. Of the in-tree scorers that read in-flight load,
+// token-load-scorer and active-request-scorer implement this;
+// latency-observation-scorer also reads in-flight load but deliberately
+// does not (its scoring cost is not justified under the pick mutex).
+//
+// Scope of the guarantee: the one-at-a-time placement holds within a
+// single EPP replica, where the pick mutex enforces it. Across replicas
+// there is no shared mutex; each replica sees the others' reservations
+// only through the cross-replica syncer, so cross-replica placement is
+// only as fresh as the syncer interval. A burst split across replicas
+// can therefore still converge on the same endpoint for one sync
+// interval.
+type PickTimeScorer interface {
+	Scorer
+	// ScoreAtPick reports whether the scorer runs at pick time.
+	ScoreAtPick() bool
+}
+
 // Picker picks the final pod(s) to send the request to.
 type Picker interface {
 	plugin.Plugin
 	Pick(ctx context.Context, scoredPods []*ScoredEndpoint) *ProfileRunResult
+}
+
+// EndpointReserver is implemented by data producers that track per-endpoint
+// in-flight load. The scheduler calls ReserveProfileResult immediately after
+// a profile's picker has selected an endpoint, so that concurrently-scheduled
+// requests observe each pick instead of waiting for the post-dispatch
+// (PreRequest) accounting to land. Without reservations, a burst of requests
+// scheduled in parallel is scored against the same pre-pick snapshot and
+// converges on the same endpoint (the thundering herd).
+//
+// Reservations are request-scoped: each is converted into the real in-flight
+// counters when the request is dispatched (PreRequest) and released through
+// the request-handling RequestAbandoned hook when the request is not
+// forwarded, with the staleness janitor as a fallback.
+type EndpointReserver interface {
+	// ReserveProfileResult reserves the primary target of profileName's run
+	// result on behalf of the request identified by requestID. ctx must be
+	// the request's lifetime context so the reservation is reclaimed if the
+	// request never dispatches.
+	ReserveProfileResult(ctx context.Context, requestID, profileName string, result *ProfileRunResult)
 }
