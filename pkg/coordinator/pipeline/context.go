@@ -19,6 +19,7 @@ package pipeline
 import (
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 
@@ -65,6 +66,7 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.PeerTopologyHeaderKey:       true,
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
 	reqcommon.TrustedCallerAuthHeaderKey:  true,
+	reqcommon.TrustedRoutingAuthHeaderKey: true,
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
@@ -136,6 +138,20 @@ func (rc *RequestContext) ForwardedHeaders() map[string]string {
 		out[reqcommon.RevisionDecisionIDHeaderKey] = rc.RevisionDecisionID
 	}
 	return out
+}
+
+// PhaseRequestHeaders is for the gateway client, which replaces the captured
+// routing metadata with its signed proof or removes it when signing is disabled.
+func (rc *RequestContext) PhaseRequestHeaders() map[string]string {
+	headers := rc.ForwardedHeaders()
+	if len(rc.downstreamHeaders) > 0 {
+		routing := make(url.Values, len(rc.downstreamHeaders))
+		for name, value := range rc.downstreamHeaders {
+			routing.Set(name, value)
+		}
+		headers[reqcommon.TrustedRoutingAuthHeaderKey] = routing.Encode()
+	}
+	return headers
 }
 
 // CaptureResponseHeaders records configured response headers for subsequent

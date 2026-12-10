@@ -28,6 +28,7 @@ import (
 	"maps"
 	"math/rand"
 	"net"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -268,6 +269,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
+	d.sanitizeRoutingHeaders(reqCtx)
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
@@ -586,6 +588,40 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.Re
 	// Field names only: the values are client-controlled.
 	logSanitizedClientFields(ctx, "dropped client-supplied fields", route, found, authErr)
 	return nil
+}
+
+func (d *Director) sanitizeRoutingHeaders(reqCtx *handlers.RequestContext) {
+	headers := reqCtx.Request.Headers
+	unsanitized := hasUnsanitizedBodyHeader(headers)
+	if !unsanitized && d.requestControlPlugins.BodyFieldsSanitizationPolicy() == reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		return
+	}
+
+	var verified url.Values
+	auth := d.requestControlPlugins.TrustedCallerAuth()
+	proof := headers[reqcommon.TrustedRoutingAuthHeaderKey]
+	for _, screener := range d.requestControlPlugins.screeners {
+		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
+		if !ok {
+			continue
+		}
+		name := protected.TrustedRoutingHeaderName()
+		if name == "" || headers[name] == "" {
+			continue
+		}
+		if !unsanitized && auth != nil && proof != "" {
+			var err error
+			verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+			proof = ""
+			if err != nil {
+				metrics.RecordTrustedCallerAuthFailure(trustedCallerAuthFailureReason(err))
+				verified = nil
+			}
+		}
+		if headers[name] != verified.Get(name) {
+			delete(headers, name)
+		}
+	}
 }
 
 // verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
