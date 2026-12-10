@@ -16,7 +16,7 @@ limitations under the License.
 
 // Package capture defines the records of a router profiler capture: one
 // record per scheduling decision, written as one line of NDJSON and read by
-// tools/doctor.
+// tools/doctor. A Recorder runs captures on the router.
 package capture
 
 import "time"
