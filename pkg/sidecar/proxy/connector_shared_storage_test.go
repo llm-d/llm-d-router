@@ -625,3 +625,27 @@ func TestSharedStorage_ReportsPrefillCachedTokens(t *testing.T) {
 		})
 	}
 }
+
+// TestSharedStorage_PrefillTimeout verifies Config.PrefillTimeout bounds the
+// shared-storage prefill leg: a prefiller that accepts the connection and never
+// answers is answered with a 504, and decode is not dispatched.
+func TestSharedStorage_PrefillTimeout(t *testing.T) {
+	held := newHeldPrefill(t)
+	decodeURL, err := url.Parse("http://decoder:8000")
+	require.NoError(t, err)
+	srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSharedStorage,
+		PrefillTimeout: 50 * time.Millisecond})
+	srv.logger = log.Log
+	srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Errorf("decode must not be dispatched after a prefill timeout")
+	})
+
+	body := `{"model":"m","messages":[]}`
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(body))
+	recorder := httptest.NewRecorder()
+	srv.handleSharedStorage(recorder, req, held.host(), reqcommon.APITypeChatCompletions)
+
+	require.Equal(t, http.StatusGatewayTimeout, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "prefill request timed out after 50ms")
+	held.requireCancelled(t)
+}
