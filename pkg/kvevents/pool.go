@@ -1321,7 +1321,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 
 			// Index.Add infers the engine->request mapping from the ratio of
 			// len(engineKeys) to len(requestKeys) (1:1, many:1, or 1:many), and
-			// needs the block sizes to place the canonical block boundaries.
+			// needs the block sizes to place the canonical block boundaries and
+			// to map larger, misaligned engine blocks by token position.
 			engineKeys = coveredEngineKeys(ev, engineKeys, len(requestKeys), format.BlockSize)
 			geometry := kvblock.EngineGeometry{
 				BlockSize:          engineBlockSize(ev),

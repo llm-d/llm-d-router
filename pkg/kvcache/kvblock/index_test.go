@@ -19,6 +19,7 @@ package kvblock_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -123,6 +124,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 	t.Run("MisalignedMarkAcrossStoreShapes", func(t *testing.T) {
 		index := indexFactory(t)
 		testMisalignedMarkAcrossStoreShapes(t, ctx, index)
+	})
+
+	t.Run("MisalignedEvictionAcrossStoreShapes", func(t *testing.T) {
+		index := indexFactory(t)
+		testMisalignedEvictionAcrossStoreShapes(t, ctx, index)
 	})
 
 	t.Run("get_request_keys", func(t *testing.T) {
@@ -895,10 +901,9 @@ func testAddMappingOneToMany(t *testing.T, ctx context.Context, index Index) {
 }
 
 // testMisalignedMarkAcrossStoreShapes stores an engine block that ends inside a
-// canonical block in two event shapes. With 528-token engine blocks over
-// 64-token canonical blocks, a store of four blocks maps nine request keys to
-// the first block and a store of that block alone maps eight. The block ends at
-// token 528 in both, so GetRequestKey must refuse it after either store.
+// canonical block in two event shapes: as the first of four 528-token blocks
+// over 64-token canonical blocks, and alone. The block ends at token 528 in
+// both, so GetRequestKey must refuse it after either store.
 func testMisalignedMarkAcrossStoreShapes(t *testing.T, ctx context.Context, index Index) {
 	t.Helper()
 	geometry := EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64}
@@ -928,6 +933,42 @@ func testMisalignedMarkAcrossStoreShapes(t *testing.T, ctx context.Context, inde
 	require.Len(t, groups, 1)
 	assert.NotContains(t, groups[0], EmptyBlockHash)
 	assert.Subset(t, groups[0], requestKeys[:528/64])
+}
+
+// testMisalignedEvictionAcrossStoreShapes has two pods hold the same four
+// 528-token engine blocks, which share their engine hashes. One pod stores them
+// in one event, the other stores the first block alone. When the first pod
+// evicts all four blocks, it must hold none of the 33 request keys: canonical
+// block 8 (tokens 512 to 575) straddles the first two engine blocks and must map
+// to the same one in both store shapes, or it outlives the eviction.
+func testMisalignedEvictionAcrossStoreShapes(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	geometry := EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64}
+	engineKeys := []BlockHash{40, 41, 42, 43}
+	requestKeys := make([]BlockHash, 4*528/64)
+	for i := range requestKeys {
+		requestKeys[i] = BlockHash(9100 + i)
+	}
+	podA := []PodEntry{{PodIdentifier: "pod-shape-a", DeviceTier: "gpu"}}
+	podB := []PodEntry{{PodIdentifier: "pod-shape-b", DeviceTier: "gpu"}}
+
+	require.NoError(t, index.Add(ctx, engineKeys, requestKeys, podA, geometry))
+	require.NoError(t, index.Add(ctx, engineKeys[:1], requestKeys[:528/64], podB, geometry))
+	require.NoError(t, index.Evict(ctx, EngineKey, engineKeys, podA))
+
+	holds := func(pod string) []int {
+		var held []int
+		for i, rk := range requestKeys {
+			result, err := index.Lookup(ctx, []BlockHash{rk}, nil)
+			require.NoError(t, err)
+			if slices.ContainsFunc(result[rk], func(e PodEntry) bool { return e.PodIdentifier == pod }) {
+				held = append(held, i)
+			}
+		}
+		return held
+	}
+	assert.Empty(t, holds(podA[0].PodIdentifier), "pod A evicted every block")
+	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7}, holds(podB[0].PodIdentifier), "pod B keeps its first block")
 }
 
 // testGetRequestKeys verifies the batch lookup returns every request key an
