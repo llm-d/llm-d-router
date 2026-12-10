@@ -158,12 +158,13 @@ func TestAppendMMAsset_ClampsCount(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			out := make([]byte, tc.prefix*fwkrequest.BytesPerToken)
-			out, features := appendMMAsset(out, nil, reqcommon.ModalityImage, "x", tc.count)
+			var p tokenPacker
+			p.AppendToken(0, tc.prefix)
+			features := appendMMAsset(&p, nil, reqcommon.ModalityImage, "x", tc.count)
 			require.Len(t, features, 1)
 			assert.Equal(t, tc.want, features[0].Length)
 			assert.Equal(t, tc.prefix, features[0].Offset)
-			assert.Len(t, out, (tc.prefix+tc.want)*fwkrequest.BytesPerToken)
+			assert.Len(t, p.Finish(), tc.prefix+tc.want)
 		})
 	}
 }

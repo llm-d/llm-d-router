@@ -24,7 +24,11 @@ import (
 	"sync"
 	"testing"
 
+	uberzap "go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock/workload"
@@ -385,5 +389,46 @@ func BenchmarkInMemoryResidencyAttribution(b *testing.B) {
 				b.ReportMetric(float64(workload.Delta(after.HeapAlloc, before.HeapAlloc))/float64(numKeys), tc.reportAs)
 			}
 		})
+	}
+}
+
+// evictCycleInputs returns one 16-block engine chain, the single pod entry that
+// holds it, and a context whose logger sits at Info level. The index still
+// derives a trace logger per call, and with V(TRACE) disabled the unguarded
+// calls pay only to box their arguments.
+func evictCycleInputs(tb testing.TB) (engineKeys, requestKeys []kvblock.BlockHash, entries []kvblock.PodEntry, ctx context.Context) {
+	tb.Helper()
+	const blocks = 16
+	engineKeys = make([]kvblock.BlockHash, blocks)
+	for i := range engineKeys {
+		engineKeys[i] = kvblock.BlockHash(uint64(i) + 1)
+	}
+	requestKeys = []kvblock.BlockHash{kvblock.BlockHash(1) << 32}
+	entries = []kvblock.PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}}
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	return engineKeys, requestKeys, entries, log.IntoContext(context.Background(), logger)
+}
+
+// BenchmarkInMemoryIndexEvictCycle measures one BlockRemoved-shaped cycle: add a
+// 16-block engine chain, then evict it, with V(TRACE) disabled.
+//
+// Run:
+//
+//	go test -run='^$' -bench=EvictCycle -benchmem -count=10 ./pkg/kvcache/kvblock/ | tee bench.out
+//	benchstat bench.out
+func BenchmarkInMemoryIndexEvictCycle(b *testing.B) {
+	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 20, PodCacheSize: 128})
+	if err != nil {
+		b.Fatal(err)
+	}
+	engineKeys, requestKeys, entries, ctx := evictCycleInputs(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := idx.Add(ctx, engineKeys, requestKeys, entries); err != nil {
+			b.Fatal(err)
+		}
+		if err := idx.Evict(ctx, kvblock.EngineKey, engineKeys, entries); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -17,12 +17,15 @@ limitations under the License.
 package prefix
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 func TestReusablePrefixTokensDataKeyUsesProducerName(t *testing.T) {
@@ -156,4 +159,153 @@ func TestPrefixCacheMatchInfo_MM(t *testing.T) {
 			assert.Equal(t, tt.wantMM, tt.info.MM())
 		})
 	}
+}
+
+func TestPrefixCacheMatchInfo_CachedBlocksForTierAndOverflow(t *testing.T) {
+	noTier := NewPrefixCacheMatchInfo(5, 10, 16)
+	assert.False(t, noTier.HasTierData())
+	_, ok := noTier.CachedBlocksForTier("gpu")
+	assert.False(t, ok)
+	noTierCalls := 0
+	noTier.RangeCachedBlocksByTier(func(string, int) { noTierCalls++ })
+	assert.Zero(t, noTierCalls)
+
+	emptyTier := NewPrefixCacheMatchInfo(0, 10, 16).WithCachedBlocksByTier(map[string]int{})
+	assert.True(t, emptyTier.HasTierData())
+	_, ok = emptyTier.CachedBlocksForTier("gpu")
+	assert.False(t, ok)
+	assert.NotNil(t, emptyTier.CachedBlocksByTier())
+	assert.Empty(t, emptyTier.CachedBlocksByTier())
+
+	inline := NewPrefixCacheMatchInfo(5, 10, 16).WithCachedBlocksByTier(map[string]int{
+		"gpu":              3,
+		"cpu":              2,
+		SpeculativeTierKey: 4,
+	})
+	assert.True(t, inline.HasTierData())
+	v, ok := inline.CachedBlocksForTier("gpu")
+	assert.True(t, ok)
+	assert.Equal(t, 3, v)
+	v, ok = inline.CachedBlocksForTier("cpu")
+	assert.True(t, ok)
+	assert.Equal(t, 2, v)
+	v, ok = inline.CachedBlocksForTier(SpeculativeTierKey)
+	assert.True(t, ok)
+	assert.Equal(t, 4, v)
+	_, ok = inline.CachedBlocksForTier("storage")
+	assert.False(t, ok)
+	assert.Equal(t, map[string]int{"gpu": 3, "cpu": 2, SpeculativeTierKey: 4}, inline.CachedBlocksByTier())
+
+	seenInline := map[string]int{}
+	inline.RangeCachedBlocksByTier(func(tier string, blocks int) { seenInline[tier] = blocks })
+	assert.Equal(t, map[string]int{"gpu": 3, "cpu": 2, SpeculativeTierKey: 4}, seenInline)
+
+	// Passing nil clears prior inline tier state.
+	cleared := inline.Clone().(*PrefixCacheMatchInfo).WithCachedBlocksByTier(nil)
+	assert.False(t, cleared.HasTierData())
+	assert.Nil(t, cleared.CachedBlocksByTier())
+	_, ok = cleared.CachedBlocksForTier("gpu")
+	assert.False(t, ok)
+
+	overflow := NewPrefixCacheMatchInfo(5, 10, 16).WithCachedBlocksByTier(map[string]int{
+		"gpu":     2,
+		"storage": 7,
+	})
+	assert.True(t, overflow.HasTierData())
+	v, ok = overflow.CachedBlocksForTier("storage")
+	assert.True(t, ok)
+	assert.Equal(t, 7, v)
+	assert.Equal(t, map[string]int{"gpu": 2, "storage": 7}, overflow.CachedBlocksByTier())
+	seenOverflow := map[string]int{}
+	overflow.RangeCachedBlocksByTier(func(tier string, blocks int) { seenOverflow[tier] = blocks })
+	assert.Equal(t, map[string]int{"gpu": 2, "storage": 7}, seenOverflow)
+
+	// Clone must deep-copy the overflow map so mutations stay isolated.
+	overflowClone, ok := overflow.Clone().(*PrefixCacheMatchInfo)
+	require.True(t, ok)
+	overflowClone.CachedBlocksByTier()["storage"] = 99
+	v, ok = overflow.CachedBlocksForTier("storage")
+	assert.True(t, ok)
+	assert.Equal(t, 7, v)
+
+	for _, count := range []int{math.MaxInt32 + 1, math.MinInt32 - 1} {
+		bounded := NewPrefixCacheMatchInfo(5, 10, 16).WithCachedBlocksByTier(map[string]int{"gpu": count})
+		assert.True(t, bounded.HasTierData())
+		v, ok = bounded.CachedBlocksForTier("gpu")
+		assert.True(t, ok)
+		assert.Equal(t, count, v)
+		assert.Equal(t, map[string]int{"gpu": count}, bounded.CachedBlocksByTier())
+	}
+}
+
+func TestPrefixCacheMatchInfo_ResetClearsPriorState(t *testing.T) {
+	info := NewPrefixCacheMatchInfo(5, 10, 16).
+		WithCachedBlockCount(8).
+		WithConfirmedCachedBlockCount(6).
+		WithCachedBlocksByTier(map[string]int{"gpu": 3, "storage": 2}).
+		WithMM(MMMatchInfo{MatchBlocks: 2, MatchTokens: 32})
+
+	info.Reset(1, 4, 64)
+	assert.Equal(t, 1, info.MatchBlocks())
+	assert.Equal(t, 4, info.TotalBlocks())
+	assert.Equal(t, 64, info.BlockSizeTokens())
+	assert.Equal(t, 1, info.CachedBlockCount())
+	assert.Equal(t, 1, info.ConfirmedCachedBlockCount())
+	assert.Nil(t, info.CachedBlocksByTier())
+	assert.Nil(t, info.MM())
+}
+
+func TestPrefixCacheMatchInfo_CloneInlineSingleAlloc(t *testing.T) {
+	info := NewPrefixCacheMatchInfo(5, 10, 16).
+		WithCachedBlocksByTier(map[string]int{"gpu": 3, "cpu": 2}).
+		WithMM(MMMatchInfo{MatchBlocks: 1, MatchTokens: 16})
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = info.Clone()
+	})
+	assert.Equal(t, float64(1), allocs, "Clone with standard tiers and MM must allocate only the struct")
+}
+
+type nonPeekingEndpoint struct {
+	fwksched.Endpoint
+	gets int
+}
+
+func (e *nonPeekingEndpoint) Get(key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	e.gets++
+	return e.Endpoint.Get(key)
+}
+
+func TestPeekAttribute(t *testing.T) {
+	key := PrefixCacheMatchInfoDataKey
+	ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: fwkdl.ID{Namespace: "default", Name: "pod-0"},
+	}, nil, nil)
+	ep.Put(key, NewPrefixCacheMatchInfo(4, 8, 16))
+
+	// Direct endpoint supports Peek and returns the same stored pointer.
+	first, ok := PeekAttribute(ep, key)
+	require.True(t, ok)
+	second, ok := PeekAttribute(ep, key)
+	require.True(t, ok)
+	assert.Same(t, first, second)
+
+	// ScoredEndpoint is unwrapped so Peek still avoids cloning.
+	scored := &fwksched.ScoredEndpoint{Endpoint: ep, Score: 1.0}
+	fromScored, ok := PeekAttribute(scored, key)
+	require.True(t, ok)
+	assert.Same(t, first, fromScored)
+
+	// Non-peeking wrapper falls back to Get.
+	fallback := &nonPeekingEndpoint{Endpoint: ep}
+	got, ok := PeekAttribute(fallback, key)
+	require.True(t, ok)
+	assert.NotSame(t, first, got)
+	assert.Equal(t, 1, fallback.gets)
+
+	// Nil endpoint and missing key return false.
+	_, ok = PeekAttribute(nil, key)
+	assert.False(t, ok)
+	_, ok = PeekAttribute(ep, ReusablePrefixTokensDataKey)
+	assert.False(t, ok)
 }

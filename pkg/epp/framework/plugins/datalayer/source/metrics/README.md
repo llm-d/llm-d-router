@@ -109,6 +109,6 @@ all ranks (see
 
 ## Multi-cluster support
 
-`multicluster-metrics-data-source` is the cluster-scoped variant. It scrapes a peer cluster's metrics like the pod source, and a distinct type lets a config pair it with `multicluster-metrics-extractor` independently of the pod pipeline. Because it crosses a cluster trust boundary it verifies the peer certificate by default, unlike the pod source. Set a `caCertPath` for a private cluster CA, or `insecureSkipVerify` to opt out. See the [wiring example](../../../README.md#example).
+`multicluster-metrics-data-source` is the cluster-scoped variant. It scrapes a peer cluster's metrics like the pod source, and a distinct type lets a config pair it with `multicluster-metrics-extractor` independently of the pod pipeline. Because it crosses a cluster trust boundary it verifies the peer certificate by default, unlike the pod source. Set a `caCertPath` for a private cluster CA, or `insecureSkipVerify` to opt out. `proxyURL` applies as it does on the pod source, and `port` is rejected. See the [wiring example](../../../README.md#example).
 
 A cluster with several EPP pools (P/D) lists one path per pool in a `metricsPaths` label (e.g. `/metrics/prefill,/metrics/decode`); the cluster is full when any pool is.

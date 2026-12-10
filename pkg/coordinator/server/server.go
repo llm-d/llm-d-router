@@ -56,7 +56,7 @@ func pickHeaders(h http.Header, names []string) map[string]string {
 		if v == "" {
 			continue
 		}
-		if n == reqcommon.RequestIDHeaderKey && !validRequestID.MatchString(v) {
+		if n == reqcommon.RequestIDHeaderKey && !reqcommon.ValidRequestID(v) {
 			v = "<redacted>"
 		}
 		out[n] = v

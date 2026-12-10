@@ -1189,6 +1189,11 @@ if ! HELM="${HELM}" bash "${SCRIPT_ROOT}/hack/verify-cross-replica-config.sh"; t
   exit 1
 fi
 
+if ! HELM="${HELM}" bash "${SCRIPT_ROOT}/hack/verify-shared-plugins-config.sh"; then
+  echo "Shared plugins configuration validation failed"
+  exit 1
+fi
+
 echo "Verifying standalone proxy sidecar preStop delays..."
 proxy_pre_stop=$(printf '          lifecycle:\n            preStop:\n              sleep:\n                seconds: 5')
 for proxy_type in envoy agentgateway; do
