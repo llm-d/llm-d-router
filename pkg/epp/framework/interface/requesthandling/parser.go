@@ -97,6 +97,18 @@ type PriorityRewriter interface {
 	RewritePriority(ctx PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error)
 }
 
+// TransferFieldsDropper is implemented by parsers of a wire format that names
+// the peer of a KV or encoder transfer in fields that are not part of a JSON
+// payload map.
+type TransferFieldsDropper interface {
+	// DropTransferFields removes the transfer fields that only a trusted caller
+	// may set. Taking and returning a MarshalablePayload guarantees the result
+	// is repackageable. Implementations must not mutate payload in place. The
+	// returned slice holds the canonical names of the dropped fields, or is
+	// empty when payload was unchanged.
+	DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error)
+}
+
 // StreamUsageRequester is implemented by parsers whose API reports token usage
 // in a streamed response only when the request asks for it.
 type StreamUsageRequester interface {

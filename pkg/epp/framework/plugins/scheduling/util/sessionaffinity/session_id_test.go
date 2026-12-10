@@ -18,6 +18,7 @@ package sessionaffinity
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"sync"
@@ -54,10 +55,14 @@ func newTestSessionIDHeader(t *testing.T, overrides func(*testOptions)) *Session
 		EvictionTTLSeconds:   opts.evictionTTLSeconds,
 		EvictionSweepSeconds: 10,
 	}
-	return NewSessionIDHeader(
+	s, err := NewSessionIDHeader(
 		config, opts.profileName, testPluginKey,
 		utils.NewTestHandle(utils.NewTestContext(t)),
 	)
+	if err != nil {
+		t.Fatalf("NewSessionIDHeader: %v", err)
+	}
+	return s
 }
 
 // newTestEndpoint returns an endpoint whose pod key (NamespacedName.String())
@@ -524,6 +529,94 @@ func TestSessionIDHeader_UncancellableContextDoesNotHoldBinding(t *testing.T) {
 	})
 }
 
+// NewSessionIDHeader rejects an eviction schedule that does not convert to
+// positive durations, since the sweep ticker panics on a zero interval.
+func TestNewSessionIDHeader_RejectsUnrepresentableSchedule(t *testing.T) {
+	for _, tt := range []struct {
+		config  SessionIDConfig
+		wantErr string
+	}{
+		{SessionIDConfig{EvictionTTLSeconds: 300}, "evictionSweepSeconds must be > 0, got 0"},
+		{SessionIDConfig{EvictionTTLSeconds: 1e-10, EvictionSweepSeconds: 10}, "evictionTtlSeconds 1e-10 is too small to represent as a duration"},
+		{SessionIDConfig{EvictionTTLSeconds: 300, EvictionSweepSeconds: 1e300}, "evictionSweepSeconds 1e+300 exceeds the representable duration"},
+	} {
+		_, err := NewSessionIDHeader(tt.config, "", testPluginKey, utils.NewTestHandle(utils.NewTestContext(t)))
+		if err == nil || err.Error() != tt.wantErr {
+			t.Errorf("NewSessionIDHeader(%+v) error = %v, want %q", tt.config, err, tt.wantErr)
+		}
+	}
+}
+
+// Choose records, per request, whether the bound pod was a candidate; PreRequest
+// is its only reader and must release it, or it stays until the janitor reaps it.
+func TestSessionIDHeader_PreRequest_ReleasesPresenceRecord(t *testing.T) {
+	endpointA := newTestEndpoint("pod-a")
+	endpointB := newTestEndpoint("pod-b")
+
+	tests := []struct {
+		name       string
+		candidates []scheduling.Endpoint
+		result     *scheduling.SchedulingResult
+		// dropHeader removes the session header between Choose and PreRequest,
+		// as an earlier PreRequest plugin that rewrites request headers can.
+		dropHeader bool
+		wantPod    string
+	}{
+		{
+			name:       "bound pod present and picked",
+			candidates: []scheduling.Endpoint{endpointA, endpointB},
+			result:     schedulingResultFor(endpointA),
+			wantPod:    podKey("pod-a"),
+		},
+		{
+			name:       "bound pod absent, session migrates",
+			candidates: []scheduling.Endpoint{endpointB},
+			result:     schedulingResultFor(endpointB),
+			wantPod:    podKey("pod-b"),
+		},
+		{
+			name:       "profile not scheduled",
+			candidates: []scheduling.Endpoint{endpointA, endpointB},
+			result:     nil,
+			wantPod:    podKey("pod-a"),
+		},
+		{
+			name:       "session header removed before PreRequest",
+			candidates: []scheduling.Endpoint{endpointA, endpointB},
+			result:     schedulingResultFor(endpointA),
+			dropHeader: true,
+			wantPod:    podKey("pod-a"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestSessionIDHeader(t, nil)
+			s.PreRequest(context.Background(), requestWithSession("s1"), schedulingResultFor(endpointA))
+
+			req := requestWithSession("s1")
+			s.Choose(context.Background(), req, tt.candidates)
+			if _, err := plugin.ReadPluginStateKey[*boundPodPresence](s.pluginState, req.RequestID, testPluginKey); err != nil {
+				t.Fatalf("Choose did not record the bound pod's presence: %v", err)
+			}
+			if tt.dropHeader {
+				delete(req.Headers, DefaultHeader)
+			}
+
+			s.PreRequest(context.Background(), req, tt.result)
+
+			if got := s.boundPod("s1"); got != tt.wantPod {
+				t.Errorf("boundPod(s1) = %q, want %q", got, tt.wantPod)
+			}
+			if _, err := plugin.ReadPluginStateKey[*boundPodPresence](s.pluginState, req.RequestID, testPluginKey); !errors.Is(err, plugin.ErrNotFound) {
+				t.Errorf("presence record after PreRequest: err = %v, want %v", err, plugin.ErrNotFound)
+			}
+			if _, ok := s.pluginState.LastAccessTime(req.RequestID); ok {
+				t.Errorf("request %q still has an entry in the PluginState after PreRequest", req.RequestID)
+			}
+		})
+	}
+}
+
 func TestSessionIDHeader_ResponseHeader_IsNoOp(t *testing.T) {
 	s := newTestSessionIDHeader(t, nil)
 	s.ResponseHeader(context.Background(), nil, nil, nil)
@@ -533,10 +626,14 @@ func TestSessionIDHeader_ResponseHeader_IsNoOp(t *testing.T) {
 // for exercising resolveSessionID in isolation.
 func headerWithSources(t *testing.T, sources ...SessionIDSource) *SessionIDHeader {
 	t.Helper()
-	return NewSessionIDHeader(
+	s, err := NewSessionIDHeader(
 		SessionIDConfig{Sources: sources, EvictionTTLSeconds: 300, EvictionSweepSeconds: 10},
 		"", testPluginKey, utils.NewTestHandle(utils.NewTestContext(t)),
 	)
+	if err != nil {
+		t.Fatalf("NewSessionIDHeader: %v", err)
+	}
+	return s
 }
 
 // namedSessionID mimics a producer publishing its identifier under a named
@@ -818,10 +915,13 @@ func TestSessionIDHeader_Consumes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := NewSessionIDHeader(
+			s, err := NewSessionIDHeader(
 				SessionIDConfig{Sources: tt.sources, EvictionTTLSeconds: 300, EvictionSweepSeconds: 10},
 				"", testPluginKey, handle,
 			)
+			if err != nil {
+				t.Fatalf("NewSessionIDHeader: %v", err)
+			}
 
 			consumes := s.Consumes()
 			if len(consumes.Required) != 0 {

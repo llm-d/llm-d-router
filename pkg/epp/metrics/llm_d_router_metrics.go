@@ -396,6 +396,33 @@ var (
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
 	)
 
+	llmdFlowControlReplicasQueueSize = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_replicas_queue_size",
+			Help:      metricsutil.HelpMsgWithStability("Requests held in the Flow Control queues of all EPP replicas sharing the cross-replica syncer.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
+	llmdFlowControlReplicasRecentWait = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_replicas_recent_wait_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Mean queue time of the requests that left the Flow Control queues of all EPP replicas sharing the cross-replica syncer in the last 30 seconds, dispatched, expired or cancelled; 0 when none.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
+	llmdFlowControlReplicasLastDispatch = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_replicas_last_dispatch_timestamp_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Unix time at which any EPP replica sharing the cross-replica syncer last dispatched a request of the band; 0 when none did.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlQueueBytes = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

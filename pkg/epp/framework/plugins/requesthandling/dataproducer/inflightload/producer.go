@@ -438,7 +438,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 	case datalayer.EventAddOrUpdate:
 		p.registeredEndpoints.Store(id, event.Endpoint)
 		window := p.completionTracker.add(id)
-		event.Endpoint.GetAttributes().Put(p.dk, &datalayer.DynamicAttribute{
+		datalayer.NewSlot[*datalayer.DynamicAttribute](p.dk).Put(event.Endpoint.GetAttributes(), &datalayer.DynamicAttribute{
 			Get: func() datalayer.Cloneable {
 				return &attrconcurrency.InFlightLoad{
 					Tokens:               p.GetTokens(id),

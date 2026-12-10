@@ -266,8 +266,18 @@ func responseTrailersMsg(grpcStatus string) *extProcPb.ProcessingRequest {
 	}}
 }
 
+func passthroughRegistryFor(parser fwkrh.Parser) *ParserRegistry {
+	registry := NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard())
+	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{grpcMethodPath})
+	if err != nil {
+		panic(err)
+	}
+	registry.SetGRPCMethodAllowlist(methods)
+	return registry
+}
+
 func passthroughRegistry() *ParserRegistry {
-	return NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+	return passthroughRegistryFor(passthrough.NewPassthroughParser())
 }
 
 // runningRequests sums llm_d_epp_request_running over every series.
@@ -419,7 +429,7 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 			}
 			parser := &recordingPassthroughParser{PassthroughParser: passthrough.NewPassthroughParser()}
 			director := &lifecycleDirector{incomingModel: "client-model", targetModel: "backend-model"}
-			srv, done := startRouted(ctx, t, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), reqHeaders, []byte("request"), responseHeadersMsg(tc.contentType, false))
+			srv, done := startRouted(ctx, t, director, passthroughRegistryFor(parser), reqHeaders, []byte("request"), responseHeadersMsg(tc.contentType, false))
 
 			var forwarded []byte
 			var last *extProcPb.ProcessingResponse
@@ -492,7 +502,7 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 				srv := newPacedProcessServer(ctx)
 				done := make(chan error, 1)
 				go func() {
-					done <- NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
+					done <- NewStreamingServer(nil, director, passthroughRegistryFor(parser), 0).Process(srv)
 				}()
 				srv.feed(t, newRequestHeaders(map[string]string{":path": grpcMethodPath, "content-type": "application/grpc"}))
 				srv.feed(t, requestBodyMsg(grpcFrame(t, []byte("request"))))

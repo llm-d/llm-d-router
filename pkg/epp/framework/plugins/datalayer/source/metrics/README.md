@@ -35,9 +35,11 @@ The plugin config supports:
     such as a local sidecar that adds mTLS. The request still names the endpoint, so the proxy
     reads the target from it. With the `https` scheme the proxy must accept `CONNECT`. Omit to
     dial endpoints directly.
--   `interval` (string, optional): Scrape period (e.g. `"1s"`). Rounded to the nearest
+-   `interval` (string, optional): Scrape period (e.g. `"100ms"`). Rounded to the nearest
     multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
-    base tick.
+    base tick. When the source runs `core-metrics-extractor`, keep the period at or below the
+    `metricsStalenessThreshold` of the
+    [utilization detector](../../../flowcontrol/saturationdetector/utilization/README.md).
 -   `families` (list of strings, optional): Metric families to keep in addition to the ones
     the source's extractors declare. Every other line of the response is dropped before
     parsing, which cuts the scrape's CPU and allocations when the model server exposes far
@@ -56,7 +58,7 @@ parameters:
   scheme: "http"
   path: "/metrics"
   insecureSkipVerify: true
-  interval: "1s"
+  interval: "100ms"
 ```
 
 Keeping a vLLM counter for an extractor that does not declare its families, along with the

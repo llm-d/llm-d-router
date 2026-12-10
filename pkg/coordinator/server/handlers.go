@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"time"
@@ -129,13 +130,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var err error
-	body, err = io.ReadAll(io.LimitReader(r.Body, s.maxRequestBodySize*config.BytesPerMB+1))
+	maxBytes := s.maxRequestBodySize * config.BytesPerMB
+	body, err = readRequestBody(r.Body, r.ContentLength, maxBytes)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
 		return
 	}
-	if int64(len(body)) > s.maxRequestBodySize*config.BytesPerMB {
+	if int64(len(body)) > maxBytes {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusRequestEntityTooLarge, "request body too large")
 		return
@@ -169,11 +171,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 				coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
 			}
 		} else {
-			// A token route keeps the client token IDs. kv_transfer_params and
-			// ec_transfer_params tell a model server which pod to pull KV blocks
-			// or encoder outputs from, so only the connectors and the EPP may
-			// write them. A worker also reads them from vllm_xargs and from
-			// sampling_params.
+			// A token route keeps the client token IDs. kv_transfer_params,
+			// ec_transfer_params, and the SGLang bootstrap fields tell a model
+			// server which pod to pull KV blocks or encoder outputs from, so only
+			// the connectors and the EPP may write them. A vLLM worker also reads
+			// the transfer params from vllm_xargs and from sampling_params.
 			droppedFields = reqcommon.StripTransferParams(parsed)
 		}
 	}
@@ -326,6 +328,50 @@ var inspectedRequestFields = map[string]struct{}{
 	"token_ids":                   {},
 	reqcommon.FieldSamplingParams: {},
 	"features":                    {},
+}
+
+// readBodyInitialCap bounds the first buffer allocated from a client-declared
+// Content-Length. A stalled upload then cannot reserve up to maxRequestBodySize
+// before sending bytes. The extra byte lets an exact 1 MB body hit EOF without
+// growing.
+const readBodyInitialCap = config.BytesPerMB + 1
+
+// readRequestBody reads at most maxBytes+1 bytes from r. When contentLength is
+// positive and at most maxBytes, it pre-sizes the buffer up to
+// readBodyInitialCap and grows toward contentLength+1 as bytes arrive. When a
+// read fails, it returns the bytes read before the error.
+func readRequestBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
+	limit := maxBytes + 1
+	if contentLength <= 0 || contentLength > maxBytes || maxBytes >= int64(math.MaxInt) {
+		return io.ReadAll(io.LimitReader(r, limit))
+	}
+
+	lr := io.LimitedReader{R: r, N: limit}
+	target := contentLength + 1
+	buf := make([]byte, 0, min(target, readBodyInitialCap))
+	for {
+		if len(buf) == cap(buf) {
+			growBy := min(int64(cap(buf)), limit-int64(cap(buf)))
+			nextCap := int64(cap(buf)) + growBy
+			if int64(len(buf)) < target {
+				nextCap = min(nextCap, target)
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+		if int64(len(buf)) == limit {
+			return buf, nil
+		}
+	}
 }
 
 // decodeRequestBody parses a JSON object body, applying inspectedRequestFields.

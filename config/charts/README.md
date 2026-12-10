@@ -310,6 +310,8 @@ OOM kills during large or concurrent uploads.
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
 | `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
+| `router.epp.grpcAllowedMethods` | gRPC methods that a client may call in addition to the methods that a parser claims and the health checks. Each entry is a full method name, such as `/vllm.Control/GetModelInfo`. See [gRPC methods](#grpc-methods). | `[]` |
+| `router.epp.bodyFieldsSanitizationPolicy` | How the EPP handles client copies of router-owned body fields: `strip`, `reject`, or `trustCaller`. Empty keeps the EPP default, `strip`. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
 | `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
 | `router.epp.metricsDataSource.path` | URL path on model server pods that serves Prometheus metrics. | `/metrics` |
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
@@ -586,6 +588,93 @@ metadata:
     llm-d.ai/data-parallel-size-local: "2"
 ```
 
+#### gRPC methods
+
+The EPP forwards a gRPC call only when a parser claims the method, the method is a health check, or `router.epp.grpcAllowedMethods` names it. The EPP answers each other gRPC method with `PERMISSION_DENIED`. [Request Control](../../docs/architecture.md#request-control) lists the health checks.
+
+The parsers that the chart selects for a vLLM or SGLang gRPC pool claim the generate methods. Add each other method by its full name:
+
+```yaml
+router:
+  modelServers:
+    type: vllm
+    protocol: grpc
+  epp:
+    grpcAllowedMethods:
+      - /vllm.Control/GetModelInfo
+      - /vllm.Control/ListLoras
+```
+
+A pool whose only parser is `passthrough-parser` has no claimed method. The chart renders such a pool for `router.modelServers.type: triton` and for `router.epp.pluginsConfigFile: payload-agnostic.yaml`. On such a pool, list each gRPC method that clients call. For example, a pool that serves the KServe gRPC protocol lists `/inference.GRPCInferenceService/ModelInfer`.
+
+#### EPP behind a Coordinator
+
+The Coordinator writes KV transfer fields into the requests that it sends through the gateway. An EPP drops these fields by default, because a client can also send them.
+
+To sanitize direct clients, set `requestHandler.trustedCallerAuth` with a shared secret in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`. When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
+
+```yaml
+router:
+  epp:
+    bodyFieldsSanitizationPolicy: trustCaller
+```
+
+[Caller fields](../../docs/coordinator_architecture.md#caller-fields) describes both modes.
+
+`router.epp.grpcAllowedMethods` and `router.epp.bodyFieldsSanitizationPolicy` apply to the built-in configs, `default-plugins.yaml` and `payload-agnostic.yaml`. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set `requestHandler.grpcAllowedMethods` and `requestHandler.bodyFieldsSanitizationPolicy` in that config. The chart rejects the two values when the selected config is not a built-in config.
+
+#### Restrict access to model server ports
+
+The EPP and the Coordinator check the requests that pass through them. They do not see a call that a client sends to a model server pod directly. A model server serves admin RPCs on its generation port, and it accepts token IDs and KV transfer fields from each caller. A `NetworkPolicy` on the model server pods closes their ports to each peer that has no reason to call them.
+
+The chart does not render this policy, because the peers and the ports differ between clusters. Start from this example and adjust the selectors and the ports:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-server-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: my-model-server            # router.modelServers.matchLabels
+  policyTypes: ["Ingress"]
+  ingress:
+  # Inference port and metrics port.
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: <gateway namespace>
+      podSelector:
+        matchLabels:
+          <gateway data plane pod label>
+    - podSelector:
+        matchLabels:
+          llm-d-router-gateway: <router.fullnameOverride or release>-epp
+    ports:
+    - port: 50051                     # router.modelServers.targetPorts
+      protocol: TCP
+    - port: 8000                      # port that the EPP scrapes for metrics
+      protocol: TCP
+  # All ports between the model server pods, for KV transfer.
+  - from:
+    - podSelector:
+        matchLabels:
+          app: my-model-server
+```
+
+A `NetworkPolicy` with `policyTypes: ["Ingress"]` closes each port of the selected pods that no rule names. Add a rule for each other peer before you apply the policy:
+
+| **Peer** | **Reason** | **Selector** |
+| :--- | :--- | :--- |
+| Gateway data plane | Sends the inference requests. The Coordinator also sends its requests through the gateway. | The gateway pods. For a load balancer outside the cluster, use `ipBlock` entries with the ranges of the load balancer and of its health checks. |
+| EPP | Scrapes metrics on the target port, or on `router.epp.metricsDataSource.port` when it is set. | `llm-d-router-gateway: <router.fullnameOverride or release>-epp` in gateway mode, `llm-d-router-standalone: <router.fullnameOverride or release>-epp` in standalone mode. |
+| Standalone proxy | Sends the inference requests. In `sidecar` mode it runs in the EPP pod. | In `service` mode, `llm-d-router-proxy: <router.fullnameOverride or release>-proxy`. |
+| Model server pods of another pool | Prefill, decode, and encode pods exchange KV blocks and encoder outputs. A decode pod with a P/D sidecar calls the prefill pods. | The labels of each pool. |
+| Monitoring | Scrapes the model server metrics. | The Prometheus pods or their namespace. |
+
+A `NetworkPolicy` takes effect only when the network plugin of the cluster enforces it. [Restrict access to the sidecar port](../../docs/disaggregation.md#restrict-access-to-the-sidecar-port) has a policy for the P/D sidecar port.
+
 ---
 
 ### 3. InferencePool & InferenceObjectives Configuration
@@ -649,7 +738,8 @@ for the request, and the source records which branch resolved it: `header` for t
 `x-llm-d-inference-fairness-id` header or its deprecated alias
 `x-gateway-inference-fairness-id`, `derived_root` when the agent-lineage plugin derives a
 program root, `agent_identity` when the agent-identity plugin supplies the client's session
-identifier, or `default` for the `default-flow` sentinel. Source
+identifier, `tenant_key` when a RequestHeaderProcessor produces the tenant through `TenantKey`
+(for example qos-contract from its team header), or `default` for the `default-flow` sentinel. Source
 `header` identifies the resolution branch, not producer authentication. Requests that fail
 before the identity resolves keep the value set at ingress: the fairness header value, or
 `default-flow` with source `default` when the header is absent, even if the agent-identity

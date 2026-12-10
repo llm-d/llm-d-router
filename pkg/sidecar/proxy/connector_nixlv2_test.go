@@ -27,11 +27,14 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"testing"
 	"time"
 
 	"github.com/llm-d/llm-d-router/test/sidecar/mock"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
+	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -1827,4 +1830,62 @@ func dpRankHeader(h *mock.ChatCompletionHandler, i int) string { //nolint:unpara
 	hdrs := h.GetCompletionHeaders()
 	ExpectWithOffset(1, len(hdrs)).To(BeNumerically(">", i))
 	return hdrs[i].Get(routing.DataParallelRankHeader)
+}
+
+// Each NIXLv2 leg's GetBody returns the body that leg sent, not the client body.
+func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		parallel bool
+	}{
+		{name: "serial"},
+		{name: "parallel", parallel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu      sync.Mutex
+				sent    = map[string][]byte{}
+				replays = map[string][]byte{}
+			)
+			capture := func(leg, reply string) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					var replay []byte
+					if r.GetBody != nil {
+						if rc, err := r.GetBody(); err == nil {
+							replay, _ = io.ReadAll(rc)
+						}
+					}
+					mu.Lock()
+					sent[leg], replays[leg] = body, replay
+					mu.Unlock()
+					statusHandler(http.StatusOK, reply).ServeHTTP(w, r)
+				})
+			}
+			decoderURL, err := url.Parse("http://127.0.0.1:8000")
+			require.NoError(t, err)
+			s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorNIXLV2,
+				MoRIIOWriteMode: tc.parallel, MoRIIOParallelDispatch: tc.parallel,
+				MoRIIODecodePodIP: "127.0.0.1", MoRIIOParallelDecodeWaitTimeout: time.Second})
+			s.allowlistValidator = &AllowlistValidator{}
+			s.prefillerProxies.Add("prefill:8000", capture("prefill", `{"kv_transfer_params":{}}`))
+			s.decoderProxy = capture("decode", `{"choices":[]}`)
+
+			// The KV-cache-source path hands the connector a request whose
+			// GetBody replays the client body.
+			client := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+			inbound := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)
+			r := cloneRequestWithBody(t.Context(), inbound, client)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, r, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
+			require.Equal(t, http.StatusOK, rw.Code, rw.Body.String())
+
+			mu.Lock()
+			defer mu.Unlock()
+			for _, leg := range []string{"prefill", "decode"} {
+				require.NotEmpty(t, sent[leg], "%s leg did not run", leg)
+				require.Equal(t, string(sent[leg]), string(replays[leg]), "%s GetBody must replay the dispatched body", leg)
+			}
+		})
+	}
 }
