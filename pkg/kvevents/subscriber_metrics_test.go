@@ -68,14 +68,15 @@ func TestSubscriberManagerRetiredMetrics(t *testing.T) {
 
 				require.NoError(t, oldManager.EnsureSubscriber(oldCtx, podID, "", "old", "", "", true))
 				synctest.Wait()
-				if scenario == "direct_replace" {
+				switch scenario {
+				case "direct_replace":
 					metrics.MessagesReceived.WithLabelValues(podID).Add(5)
 					exit <- struct{}{}
 					synctest.Wait()
-				} else if scenario == "canceled_replace_and_recreate" {
+				case "canceled_replace_and_recreate":
 					err := oldManager.EnsureSubscriber(newCtx, podID, "", "new", "", "", true)
 					require.ErrorIs(t, err, context.Canceled)
-				} else {
+				default:
 					require.True(t, oldManager.RemoveSubscriber(t.Context(), podID))
 				}
 				require.NoError(t, newManager.EnsureSubscriber(newCtx, podID, "", "new", "", "", true))
