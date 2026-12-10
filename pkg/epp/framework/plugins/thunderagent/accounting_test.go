@@ -22,6 +22,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
 // A turn charges its byte estimate while in flight and settles to the
@@ -180,4 +183,41 @@ func TestSessionFollowsAgentIdentity(t *testing.T) {
 	require.NoError(t, a.PreRequest(context.Background(), fairnessOnly, schedulingResultFor(ep)))
 	_, ok = sessionOf(a, "tenant-a")
 	require.False(t, ok)
+}
+
+// A turn the engine rejected with an error status and no usage allocated no KV,
+// so it must not commit its byte estimate as the session's footprint.
+func TestErrorStatusWithoutUsageCommitsNothing(t *testing.T) {
+	tests := []struct {
+		name          string
+		headers       map[string]string
+		usage         int
+		wantCommitted int64
+	}{
+		{"400 without usage", map[string]string{":status": "400"}, 0, 120},
+		{"503 without usage", map[string]string{":status": "503"}, 0, 120},
+		{"bare status header", map[string]string{"status": "429"}, 0, 120},
+		{"400 with usage", map[string]string{":status": "400"}, 80, 80},
+		{"200 without usage", map[string]string{":status": "200"}, 0, 500},
+		{"no status header", nil, 0, 500},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newTestAgent(testConfig())
+			ep := schedEndpoint("pod-a", 0, 0)
+			runTurn(t, a, "s1", ep, 480, 120) // committed 120
+
+			req := startTurn(t, a, "s1", ep, 2000) // estimate 500
+			a.ResponseBody(context.Background(), req, &fwkrh.Response{
+				EndOfStream: true,
+				Headers:     tt.headers,
+				Usage:       fwkrequest.Usage{TotalTokens: tt.usage, PromptTokens: tt.usage},
+			}, nil)
+
+			s, ok := sessionOf(a, "s1")
+			require.True(t, ok)
+			require.Equal(t, int64(0), s.inflightTokens)
+			require.Equal(t, tt.wantCommitted, s.committedTokens)
+		})
+	}
 }
