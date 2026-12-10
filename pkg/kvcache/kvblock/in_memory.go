@@ -323,24 +323,35 @@ func (pc *PodCache) size() int {
 	return len(pc.load())
 }
 
-// filteredEntries returns the entries whose PodIdentifier is in allowed (all
-// entries when allowed is empty) plus the unfiltered entry count.
-// Entries are returned with their ordinals resolved through ordinalResolver.
-func (pc *PodCache) filteredEntries(ordinalResolver OrdinalResolver, allowed sets.Set[string]) (filtered []PodEntry, total int) {
+// filteredEntries returns the entries whose PodOrdinal is in allowedOrdinals
+// (all entries when hasFilter is false) plus the unfiltered entry count.
+// Entries are returned with their ordinals resolved through the index's
+// interners, loaded once per call. Add assigns an entry's names before it
+// publishes the entry, so names loaded after the entries cover all of them.
+// The index is passed to allow retrieval of the pod and tier names without multiple atomic loads.
+func (pc *PodCache) filteredEntries(index *InMemoryIndex, allowedOrdinals []uint32, hasFilter bool) (filtered []PodEntry, total int) {
 	entries := pc.load()
 	total = len(entries)
 	if total == 0 {
 		return nil, 0
 	}
-	if allowed.Len() == 0 {
+	pods, tiers := *index.pods.names.Load(), *index.tiers.names.Load()
+	if !hasFilter {
 		filtered = make([]PodEntry, 0, total)
 	}
+
 	for i := range entries {
 		ref := &entries[i]
-		if allowed.Len() > 0 && !allowed.Has(ordinalResolver.PodName(ref.PodOrdinal)) {
-			continue
+		if hasFilter {
+			if _, ok := slices.BinarySearch(allowedOrdinals, ref.PodOrdinal); !ok {
+				continue
+			}
 		}
-		filtered = append(filtered, newPodEntry(ordinalResolver, ref))
+		filtered = append(filtered, PodEntry{
+			PodIdentifier: pods[ref.PodOrdinal],
+			DeviceTier:    tiers[ref.TierOrdinal],
+			EntryAttrs:    ref.EntryAttrs,
+		})
 	}
 	return filtered, total
 }
@@ -355,15 +366,6 @@ func (pc *PodCache) matching(podOrdinal uint32) []EntryRef {
 		}
 	}
 	return matched
-}
-
-// newPodEntry resolves ref's ordinals to the names they were assigned to.
-func newPodEntry(ordinalResolver OrdinalResolver, ref *EntryRef) PodEntry {
-	return PodEntry{
-		PodIdentifier: ordinalResolver.PodName(ref.PodOrdinal),
-		DeviceTier:    ordinalResolver.TierName(ref.TierOrdinal),
-		EntryAttrs:    ref.EntryAttrs,
-	}
 }
 
 // lookupRecords returns the records of the entries whose pod and tier were
@@ -444,6 +446,20 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Lookup")
 
+	// Resolve the filter once: comparing ordinals avoids a name lookup per
+	// entry. A name the index has not interned has no entries to match.
+	hasFilter := podIdentifierSet.Len() > 0
+	var allowedOrdinals []uint32
+	if hasFilter {
+		allowedOrdinals = make([]uint32, 0, podIdentifierSet.Len())
+		for name := range podIdentifierSet {
+			if ordinal, ok := m.pods.lookup(name); ok {
+				allowedOrdinals = append(allowedOrdinals, ordinal)
+			}
+		}
+		slices.Sort(allowedOrdinals)
+	}
+
 	podsPerKey := make(map[BlockHash][]PodEntry)
 	highestHitIdx := 0
 
@@ -460,7 +476,7 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 		}
 		var filtered []PodEntry
 		if pods != nil {
-			filtered, _ = pods.filteredEntries(m, podIdentifierSet)
+			filtered, _ = pods.filteredEntries(m, allowedOrdinals, hasFilter)
 		}
 		if len(filtered) == 0 {
 			if traceLogger.Enabled() {
@@ -825,7 +841,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 		}
 
 		matched := slices.DeleteFunc(podCache.matching(podOrdinal), func(ref EntryRef) bool {
-			entry := newPodEntry(m, &ref)
+			entry := PodEntry{PodIdentifier: podIdentifier, DeviceTier: m.tiers.name(ref.TierOrdinal), EntryAttrs: ref.EntryAttrs}
 			return !entry.onTiers(deviceTiers)
 		})
 		if len(matched) == 0 {
