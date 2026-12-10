@@ -395,7 +395,7 @@ a default, configure it explicitly.
 
 Scheduling:
 - When `schedulingProfiles` is omitted, a single `default` profile is created and populated with the
-  listed plugins that are filters, scorers, or pickers.
+  listed plugins that are filters, scorers, or pickers, in `plugins` order.
 - When there is exactly one profile (including the auto-created `default`) and no handler is configured, `single-profile-handler` is added.
 - A profile that lacks a picker gets the first `max-score-picker` in `plugins`, or the first picker in
   `plugins` when none is a `max-score-picker`. When no picker is configured, `max-score-picker` is added.
