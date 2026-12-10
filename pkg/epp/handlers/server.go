@@ -1120,9 +1120,13 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			reqCtx = s.HandleResponseHeaders(ctx, reqCtx, v)
 			reqCtx.respHeaderResp = s.generateResponseHeaderResponse(reqCtx)
 			reqCtx.responseHeadersReceivedAt = respHeadersReceivedAt
-			// A trailers-only response, such as a gRPC error, ends with its headers and no body message follows.
-			// An opaque response completes here so its parser still gets the final call with an empty body.
-			if v.ResponseHeaders.EndOfStream && reqCtx.opaqueResponse {
+			// A response that ends at its headers completes here in two cases: an
+			// opaque parser, whose final call needs the empty body, and a gRPC
+			// trailers-only response, whose status is the whole response. Other
+			// parsers keep the response open at the headers: they expect a body
+			// message, and a stream that ends without one is reported by the
+			// deferred cleanup.
+			if v.ResponseHeaders.EndOfStream && (reqCtx.opaqueResponse || grpcframe.IsContentType(reqCtx.Response.Headers[reqcommon.HeaderContentType])) {
 				reqCtx.responseComplete = true
 				reqCtx.responseCompleteTimestamp = respHeadersReceivedAt
 				s.HandleResponseBody(ctx, reqCtx, nil, true)
