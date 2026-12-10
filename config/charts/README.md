@@ -523,6 +523,15 @@ override. The chart re-renders the selected file, so YAML comments in a raw
 `pluginsCustomConfig` file are not retained. Scheduling profiles and other lists
 outside `plugins` are not shared this way.
 
+An appended plugin runs only when the release's config references it: through a
+scheduling profile `pluginRef`, a parameter of another plugin that names it, such
+as `guardPluginName`, or another plugin's data dependency. A shared scorer or
+filter that nothing references is instantiated but stays inactive. A data
+dependency resolves the producer by its default name, the plugin type, unless a
+consumer parameter such as `inFlightLoadProducerName` names it. Key a shared
+producer whose consumers take no such parameter by its type, as `token-producer`
+is above.
+
 #### Hot reload scheduling profiles
 
 Set `router.epp.watchConfigFile: true` and provide the selected EPP config through
