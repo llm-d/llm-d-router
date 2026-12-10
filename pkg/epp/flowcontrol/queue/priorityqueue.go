@@ -51,17 +51,17 @@ type heapItem struct {
 	// a caller-implemented FlowControlRequest.ByteSize() is not stable across calls.
 	byteSize      uint64
 	index         int // position in itemHeap.items; set to -1 once removed.
-	isInvalidated bool
+	isInvalidated atomic.Bool
 }
 
 // Handle returns the heap item itself, which is used as the handle.
 func (h *heapItem) Handle() any { return h }
 
 // Invalidate marks the handle as invalid.
-func (h *heapItem) Invalidate() { h.isInvalidated = true }
+func (h *heapItem) Invalidate() { h.isInvalidated.Store(true) }
 
 // IsInvalidated returns true if the handle has been invalidated.
-func (h *heapItem) IsInvalidated() bool { return h.isInvalidated }
+func (h *heapItem) IsInvalidated() bool { return h.isInvalidated.Load() }
 
 var _ flowcontrol.QueueItemHandle = &heapItem{}
 
@@ -155,11 +155,21 @@ func (pq *priorityQueue) Peek() flowcontrol.QueueItemAccessor {
 // Add adds an item to the queue.
 // Time complexity: O(log n).
 func (pq *priorityQueue) Add(item flowcontrol.QueueItemAccessor) {
-	hi := &heapItem{item: item, byteSize: item.OriginalRequest().ByteSize()}
-	item.SetHandle(hi)
+	var byteSize uint64
+	if req := item.OriginalRequest(); req != nil {
+		byteSize = req.ByteSize()
+	}
+	hi := &heapItem{
+		item:     item,
+		byteSize: byteSize,
+		index:    -1,
+	}
 
 	pq.mu.Lock()
 	heap.Push(pq.heap, hi)
+	// Publish the handle only once the item is resident in the heap, so a non-nil handle strictly
+	// implies heap membership to concurrent observers.
+	item.SetHandle(hi)
 	pq.len.Store(int64(len(pq.heap.items)))
 	pq.byteSize.Add(hi.byteSize)
 	pq.mu.Unlock()
