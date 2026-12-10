@@ -3014,3 +3014,55 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 		t.Errorf("steady-state streaming chunk allocations regressed: got %.1f, ceiling %d", allocs, maxAllocsPerChunk)
 	}
 }
+
+// TestGenerateResponseHeaderResponse_ContentLengthOnModelRewrite verifies the
+// stale upstream content-length is removed when finishResponse rewrites the
+// non-streaming body to a client-facing model name of a different value.
+func TestGenerateResponseHeaderResponse_ContentLengthOnModelRewrite(t *testing.T) {
+	server := &StreamingServer{}
+
+	tests := []struct {
+		name             string
+		streaming        bool
+		targetModel      string
+		incomingModel    string
+		wantRemoveLength bool
+	}{
+		{
+			name:             "non_streaming_model_rewrite_removes_content_length",
+			targetModel:      "target-model",
+			incomingModel:    "incoming-model",
+			wantRemoveLength: true,
+		},
+		{
+			name:          "streaming_rewrite_keeps_content_length",
+			streaming:     true,
+			targetModel:   "target-model",
+			incomingModel: "incoming-model",
+		},
+		{
+			name:          "same_model_names_keep_content_length",
+			targetModel:   "same-model",
+			incomingModel: "same-model",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reqCtx := &RequestContext{
+				TargetModelName:      tt.targetModel,
+				IncomingModelName:    tt.incomingModel,
+				modelServerStreaming: tt.streaming,
+				Response:             &Response{Headers: map[string]string{"content-length": "123"}},
+			}
+
+			resp := server.generateResponseHeaderResponse(reqCtx)
+			removed := resp.GetResponseHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders()
+			if tt.wantRemoveLength {
+				assert.Contains(t, removed, "content-length")
+			} else {
+				assert.NotContains(t, removed, "content-length")
+			}
+		})
+	}
+}
