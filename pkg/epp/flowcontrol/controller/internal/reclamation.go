@@ -315,7 +315,7 @@ func (p *Processor) maybeReclaim(
 		if err != nil {
 			continue
 		}
-		if !bandHasQueuedItems(band) {
+		if !bandHasWaitingRequests(band) {
 			continue
 		}
 		p.reclamation.Reclaim(ctx, saturation, ceilings[j], priorities[j])
@@ -323,15 +323,21 @@ func (p *Processor) maybeReclaim(
 	}
 }
 
-// bandHasQueuedItems reports whether any flow queue in the band is non-empty.
-func bandHasQueuedItems(band flowcontrol.PriorityBandAccessor) bool {
+// bandHasWaitingRequests reports whether any flow queue in the band has a request still waiting at its head.
+// A request finalized while queued (client disconnect or caller deadline) stays in its queue until the cleanup
+// sweep or the next dispatch removes it, and nothing is waiting for it, so it is not demand. Only the head is
+// checked: a live request behind a finalized head counts once that head is removed.
+func bandHasWaitingRequests(band flowcontrol.PriorityBandAccessor) bool {
 	found := false
 	band.IterateQueues(func(q flowcontrol.FlowQueueAccessor) bool {
-		if q.Len() > 0 {
-			found = true
-			return false
+		if q.Len() == 0 {
+			return true
 		}
-		return true
+		if item, ok := q.Peek().(*FlowItem); ok && item.FinalState() != nil {
+			return true
+		}
+		found = true
+		return false
 	})
 	return found
 }
