@@ -1447,9 +1447,75 @@ func (r *modelNameRewriter) replace(body, from, to []byte) ([]byte, bool) {
 	}
 }
 
+// canRewriteResponseModelName reports whether the response body can safely undergo
+// JSON model-name byte replacement.
+func (r *RequestContext) canRewriteResponseModelName() bool {
+	if r.TargetModelName == "" || r.IncomingModelName == "" || r.TargetModelName == r.IncomingModelName {
+		return false
+	}
+	if r.Response != nil {
+		if enc := strings.TrimSpace(r.Response.Headers["content-encoding"]); enc != "" && !strings.EqualFold(enc, "identity") {
+			return false
+		}
+		if ct := r.Response.Headers[reqcommon.HeaderContentType]; ct != "" {
+			return isModelNameRewritableContentType(ct)
+		}
+	}
+	if r.ResponseGRPCStatus != "" {
+		return false
+	}
+	if r.Request != nil && isGRPCMediaType(r.Request.Headers[reqcommon.HeaderContentType]) {
+		return false
+	}
+	return true
+}
+
+// isModelNameRewritableContentType reports whether contentType is a JSON
+// (including +json subtypes) or SSE media type. Length-prefixed RPC framing
+// (gRPC, gRPC-Web, Connect) and binary media types are excluded so frame
+// headers and opaque payloads stay intact.
+func isModelNameRewritableContentType(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.TrimSpace(mediaType)
+	if strings.EqualFold(mediaType, reqcommon.ContentTypeJSON) || strings.EqualFold(mediaType, reqcommon.MediaTypeEventStream) {
+		return true
+	}
+	if isFramedMediaType(mediaType) {
+		return false
+	}
+	const jsonSuffix = "+json"
+	slash := strings.IndexByte(mediaType, '/')
+	return slash > 0 && slash < len(mediaType)-len(jsonSuffix)-1 &&
+		strings.EqualFold(mediaType[len(mediaType)-len(jsonSuffix):], jsonSuffix)
+}
+
+// isGRPCMediaType reports whether contentType is "application/grpc" or
+// "application/grpc+<subtype>" without allocating on uppercase input.
+func isGRPCMediaType(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.TrimSpace(mediaType)
+	return len(mediaType) >= len(grpcframe.MediaType) &&
+		strings.EqualFold(mediaType[:len(grpcframe.MediaType)], grpcframe.MediaType) &&
+		(len(mediaType) == len(grpcframe.MediaType) || mediaType[len(grpcframe.MediaType)] == '+')
+}
+
+// isFramedMediaType reports whether mediaType (already trimmed and stripped of
+// parameters) carries length-prefixed RPC framing rather than plain JSON.
+func isFramedMediaType(mediaType string) bool {
+	if len(mediaType) >= len(grpcframe.MediaType) &&
+		strings.EqualFold(mediaType[:len(grpcframe.MediaType)], grpcframe.MediaType) &&
+		(len(mediaType) == len(grpcframe.MediaType) || mediaType[len(grpcframe.MediaType)] == '+' || mediaType[len(grpcframe.MediaType)] == '-') {
+		return true
+	}
+	return strings.EqualFold(mediaType, "application/connect+json")
+}
+
 // rewriteModelName replaces the target model name with the client-facing incoming model
 // name in body. It reports whether body changed.
 func (r *RequestContext) rewriteModelName(body []byte) ([]byte, bool) {
+	if !r.canRewriteResponseModelName() {
+		return body, false
+	}
 	return r.modelRewriter.rewrite(body, r.TargetModelName, r.IncomingModelName)
 }
 
@@ -1478,7 +1544,7 @@ func (r *modelNameRewriter) carryLen(body []byte, targetModel, incomingModel str
 // chunks; the suffix that could start one is held back and prepended to the next chunk,
 // and flushed on the end-of-stream chunk.
 func (r *RequestContext) rewriteStreamedModelName(chunk []byte, endOfStream bool) []byte {
-	if r.TargetModelName == "" || r.IncomingModelName == "" || r.TargetModelName == r.IncomingModelName {
+	if !r.canRewriteResponseModelName() {
 		return chunk
 	}
 	body := chunk
@@ -1486,7 +1552,7 @@ func (r *RequestContext) rewriteStreamedModelName(chunk []byte, endOfStream bool
 		body = append(append([]byte(nil), r.modelNameRewriteCarry...), chunk...)
 		r.modelNameRewriteCarry = nil
 	}
-	rewritten, _ := r.rewriteModelName(body)
+	rewritten, _ := r.modelRewriter.rewrite(body, r.TargetModelName, r.IncomingModelName)
 	if endOfStream {
 		return rewritten
 	}
