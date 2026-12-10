@@ -17,7 +17,12 @@ limitations under the License.
 package runner
 
 import (
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/common"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -103,4 +108,36 @@ func flagDiscoverySource(opts *runserver.Options) discoverySource {
 		return discoverySourceEndpointSelector
 	}
 	return discoverySourcePoolName
+}
+
+// kubernetesDiscovery is an endpoint discovery plugin that keeps the
+// datastore populated from Kubernetes objects watched by the controller
+// manager.
+type kubernetesDiscovery interface {
+	fwkdl.EndpointDiscovery
+	// PoolGKNN identifies the pool the EPP serves.
+	PoolGKNN() common.GKNN
+	// Bind sets the datastore the plugin maintains and the reader it lists
+	// Pods with, before the controller manager starts.
+	Bind(store k8sdiscovery.Store, reader client.Reader)
+}
+
+// newKubernetesDiscovery builds the discovery plugin for the discovery source
+// selected by the flags: inference-pool-discovery for --pool-name and
+// static-selector-discovery for --endpoint-selector.
+func newKubernetesDiscovery(opts *runserver.Options) (kubernetesDiscovery, error) {
+	gknn, err := extractGKNN(opts.PoolName, opts.PoolGroup, opts.PoolNamespace, opts.EndpointSelector)
+	if err != nil {
+		return nil, err
+	}
+	return newKubernetesDiscoveryForGKNN(flagDiscoverySource(opts), *gknn), nil
+}
+
+// newKubernetesDiscoveryForGKNN builds the built-in Kubernetes discovery
+// plugin for source and gknn without reading POD_NAME.
+func newKubernetesDiscoveryForGKNN(source discoverySource, gknn common.GKNN) kubernetesDiscovery {
+	if source == discoverySourceEndpointSelector {
+		return k8sdiscovery.NewStaticSelectorDiscovery(k8sdiscovery.StaticSelectorPluginType, gknn)
+	}
+	return k8sdiscovery.NewInferencePoolDiscovery(k8sdiscovery.InferencePoolPluginType, gknn)
 }

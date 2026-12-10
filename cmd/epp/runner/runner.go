@@ -76,6 +76,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/redis"
 	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
+	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/attribute"
 	extdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/dcgm"
@@ -227,6 +228,9 @@ type Runner struct {
 	startupSourceConfig *configapiv1.EndpointPickerConfig
 	startupConfigBytes  []byte
 	reloadableScheduler *scheduling.ReloadableScheduler
+	// endpointDiscovery is the Kubernetes discovery plugin setup() builds from
+	// the flags. parseConfigurationPhaseTwo adds it to the plugin handle.
+	endpointDiscovery kubernetesDiscovery
 
 	// Populated by setup(); see runWithGracefulShutdown.
 	serverRunner     *runserver.ExtProcServerRunner
@@ -489,13 +493,17 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	setupLog.Info("Raw config after phase one", "config", toRawMap(rawConfig))
 
 	epf := r.setupMetricsCollection(opts)
-	gknn, err := extractGKNN(opts.PoolName, opts.PoolGroup, opts.PoolNamespace, opts.EndpointSelector)
+	disc, err := newKubernetesDiscovery(opts)
 	if err != nil {
 		setupLog.Error(err, "Failed to extract GKNN")
 		return nil, nil, err
 	}
+	r.endpointDiscovery = disc
+	gknn := disc.PoolGKNN()
 
-	startCrdReconcilers := flagDiscoverySource(opts) == discoverySourcePoolName
+	// The InferenceObjective and InferenceModelRewrite reconcilers target the
+	// InferencePool the discovery plugin serves.
+	startCrdReconcilers := disc.TypedName().Type == k8sdiscovery.InferencePoolPluginType
 	controllerCfg := runserver.NewControllerConfig(startCrdReconcilers)
 	controllerCfg.PopulateNonLeaderDatastore = r.featureGates[runserver.HAPopulateNonLeaderDatastoreFeatureGate]
 	if err := controllerCfg.PopulateControllerConfig(cfg); err != nil {
@@ -535,7 +543,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.isLeader = isLeader
 
 	overrides := append([]func(*ctrl.Options){opts.LeaderElectionOverride()}, managerOverrides...)
-	mgr, err := runserver.NewDefaultManager(controllerCfg, *gknn, cfg, metricsServerOptions, opts.EnableLeaderElection, overrides...)
+	mgr, err := runserver.NewDefaultManager(controllerCfg, gknn, cfg, metricsServerOptions, opts.EnableLeaderElection, overrides...)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller manager")
 		return nil, nil, err
@@ -581,12 +589,22 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "Failed to configure EPP components")
 		return nil, nil, err
 	}
+	// The discovery plugin's notification sources populate the datastore, so
+	// they follow the same leader-election rule as the datastore reconcilers.
+	disc.Bind(ds, mgr.GetCache())
+	r.dlRuntime.RunNotificationsOnNonLeaders(controllerCfg.PopulateNonLeaderDatastore)
 	if err := r.dlRuntime.Start(servingCtx, mgr); err != nil {
 		setupLog.Error(err, "failed to initialize data layer")
 		return nil, nil, err
 	}
+	if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
+		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
+	}))); err != nil {
+		setupLog.Error(err, "Failed to setup endpoint discovery")
+		return nil, nil, err
+	}
 
-	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, *gknn, controllerCfg, nil)
+	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil)
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP controllers")
@@ -1046,6 +1064,9 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	if err != nil {
 		return nil, fmt.Errorf("failed to load the configuration - %w", err)
 	}
+	if r.endpointDiscovery != nil {
+		handle.AddPlugin(r.endpointDiscovery.TypedName().Name, r.endpointDiscovery)
+	}
 
 	r.schedulerConfig = cfg.SchedulerConfig
 
@@ -1417,10 +1438,23 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 		return err
 	}
 
-	pool := datalayer.NewEndpointPool(resolvePoolNamespace(opts.PoolNamespace), "epp")
+	namespace := resolvePoolNamespace(opts.PoolNamespace)
+	pool := datalayer.NewEndpointPool(namespace, "epp")
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts)).WithEndpointPool(pool)
 	if _, err := loadObjectivesFile(opts.ObjectivesFile, ds); err != nil {
 		return err
+	}
+	if mode == runModeK8s {
+		// setup adds the built-in Kubernetes discovery plugin to the handle
+		// before Configure, where it registers its notification sources, so
+		// validate the data layer with it too. Use a synthetic GKNN so
+		// --validate-config works offline with --endpoint-selector when
+		// POD_NAME is unset.
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: namespace, Name: "epp"},
+			GroupKind:      schema.GroupKind{Group: opts.PoolGroup, Kind: "InferencePool"},
+		}
+		r.endpointDiscovery = newKubernetesDiscoveryForGKNN(source, gknn)
 	}
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	if err != nil {
