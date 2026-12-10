@@ -422,6 +422,12 @@ retryLoop:
 	if !ok {
 		return
 	}
+	// Push-mode engines pair the prefill and decode by transfer_id. Routers
+	// that do not set one still send the same request id on both hops, so the
+	// sidecar's UUID supplies it. MoRI-IO WRITE mode prefixes its own below.
+	if !s.config.MoRIIOWriteMode {
+		pKVTransferParams = ensureTransferID(pKVTransferParams, uuidStr)
+	}
 
 	dCtx, decodeSpan := tracer.Start(ctx, "decode",
 		trace.WithSpanKind(trace.SpanKindInternal),
@@ -982,6 +988,17 @@ func (s *Server) executeNIXLV2WriteParallel(
 	}
 }
 
+func ensureTransferID(pKVTransferParams any, uuidStr string) any {
+	pkv, ok := pKVTransferParams.(map[string]any)
+	if !ok {
+		return pKVTransferParams
+	}
+	if _, present := pkv[requestFieldTransferID]; !present {
+		pkv[requestFieldTransferID] = uuidStr
+	}
+	return pkv
+}
+
 func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, uuidStr string, globalDPRank int, source *kvSource) map[string]any {
 	var pkv map[string]any
 	if s.config.MoRIIOWriteMode {
@@ -1019,6 +1036,7 @@ func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, uuidStr s
 			reqcommon.FieldRemoteBlockIDs:  nil,
 			reqcommon.FieldRemoteHost:      nil,
 			reqcommon.FieldRemotePort:      nil,
+			requestFieldTransferID:         uuidStr,
 		}
 	}
 	addP2PPullToPrefill(pkv, source)

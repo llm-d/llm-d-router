@@ -188,6 +188,21 @@ var _ = Describe("NIXL Connector (v2)", func() {
 
 	})
 
+	It("should set the same transfer_id on the prefill and decode requests", func() {
+		proxyBaseAddr := startProxy()
+		sendChatCompletionsRequest(proxyBaseAddr)
+
+		Expect(testInfo.prefillHandler.RequestCount.Load()).To(BeNumerically("==", 1))
+		Expect(testInfo.decodeHandler.RequestCount.Load()).To(BeNumerically("==", 1))
+
+		pkv := kvParams(testInfo.prefillHandler, 0)
+		dkv := kvParams(testInfo.decodeHandler, 0)
+		Expect(pkv).To(HaveKey(requestFieldTransferID))
+		Expect(pkv[requestFieldTransferID]).ToNot(BeEmpty())
+		Expect(dkv).To(HaveKey(requestFieldTransferID))
+		Expect(dkv[requestFieldTransferID]).To(Equal(pkv[requestFieldTransferID]))
+	})
+
 	It("should carry client prompt_token_ids into both the prefill and decode kv_transfer_params", func() {
 		proxyBaseAddr := startProxy()
 
@@ -1619,16 +1634,17 @@ var _ = Describe("NIXL Connector (v2)", func() {
 		Expect(dkv).To(HaveKeyWithValue(reqcommon.FieldRemotePort, BeNumerically("==", 4032)))
 	})
 
-	// Flags-off path: the sidecar must produce the legacy NIXLv2 wire shape
-	// (remote_host nil, no transfer_id / remote_dp_size) with no DP-rank header.
-	It("keeps the legacy NIXLv2 wire shape and omits the DP-rank header when MoRI flags are off", func() {
+	// Flags-off path: the sidecar sets a transfer_id for push-mode pairing and
+	// omits the MoRI-only fields (remote_host, remote_dp_size) and DP-rank header.
+	It("sets a transfer_id and omits MoRI-only fields when MoRI flags are off", func() {
 		proxyBaseAddr := startProxy()
 		sendChatCompletionsRequest(proxyBaseAddr)
 
 		pkv, ok := testInfo.prefillHandler.CompletionRequests[0][reqcommon.FieldKVTransferParams].(map[string]any)
 		Expect(ok).To(BeTrue())
 		Expect(pkv).To(HaveKeyWithValue(reqcommon.FieldRemoteHost, BeNil()))
-		Expect(pkv).ToNot(HaveKey(requestFieldTransferID))
+		Expect(pkv).To(HaveKey(requestFieldTransferID))
+		Expect(pkv[requestFieldTransferID]).ToNot(BeEmpty())
 		Expect(pkv).ToNot(HaveKey("remote_dp_size"))
 		Expect(pkv).ToNot(HaveKey("remote_hosts"))
 
