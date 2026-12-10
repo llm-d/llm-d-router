@@ -234,6 +234,11 @@ type RequestContext struct {
 	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
 	FlowControlQueueDuration time.Duration
 
+	// xRequestID is the client's x-request-id, or the generated one when the
+	// client sent none. It is set when the request headers arrive, before any
+	// early reply.
+	xRequestID string
+
 	// Lifecycle bookkeeping.
 	apiSurface                 reqcommon.APISurface
 	firstTokenTimestamp        time.Time
@@ -410,6 +415,19 @@ func (r *RequestContext) apiType() reqcommon.APIType {
 		headers = r.Request.Headers
 	}
 	return reqcommon.DetectAPIType(fwkrequest.GetRequestPath(headers))
+}
+
+// requestID returns the ID an error response carries: xRequestID, or the EPP's
+// own request ID when xRequestID fails reqcommon.ValidRequestID. It returns ""
+// before the request headers arrive.
+func (r *RequestContext) requestID() string {
+	if reqcommon.ValidRequestID(r.xRequestID) {
+		return r.xRequestID
+	}
+	if r.Request == nil {
+		return ""
+	}
+	return r.Request.ID
 }
 
 // releaseRequestBody drops the request body once it has been forwarded, because
@@ -868,6 +886,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				loggerTrace.Info("RequestID header is not found in the request, generated a request id")
 				reqCtx.Request.Headers[reqcommon.RequestIDHeaderKey] = requestID
 			}
+			reqCtx.xRequestID = requestID
 			logger = logger.WithValues(reqcommon.RequestIDHeaderKey, requestID, logKeyEPPRequestID, reqCtx.Request.ID)
 			ctx = log.IntoContext(ctx, logger)
 
@@ -1242,7 +1261,7 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 		return ctx.Err()
 	}
 	logger.Error(requestErr, "Failed to process request")
-	resp, err := errcommon.BuildErrResponse(requestErr, reqCtx.apiType())
+	resp, err := errcommon.BuildErrResponse(requestErr, reqCtx.apiType(), reqCtx.requestID())
 	if err != nil {
 		return err
 	}
@@ -1476,7 +1495,7 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		if r.requestDroppedReason != "" {
 			evicted.Headers = map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(r.requestDroppedReason)}
 		}
-		resp, err := errcommon.BuildErrResponse(evicted, r.apiType())
+		resp, err := errcommon.BuildErrResponse(evicted, r.apiType(), r.requestID())
 		if err != nil {
 			return err
 		}
