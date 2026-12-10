@@ -2046,10 +2046,32 @@ for recipe in "${!ha_recipe_charts[@]}"; do
       echo "Helm template failed for HA recipe ${recipe} on ${chart}"
       exit 1
     }
-    "${KUBECTL_VALIDATE}" "${recipe_output_dir}" --local-crds "${TEMP_DIR}" || {
-      echo "Kubectl validation failed for HA recipe ${recipe} on ${chart}"
-      exit 1
-    }
+    if [ "${recipe}" = "mode2-hot-standby-gke-preferred-backends-p2p.yaml" ]; then
+      # gke-gateway-api v1.4.0 omits balancingMode and capacityScalerPercent from GCPBackendPolicy;
+      # validate all other resources (including HealthCheckPolicy) with kubectl-validate and verify
+      # the rendered GCPBackendPolicy tiers via yq.
+      gke_yaml="${recipe_output_dir}/${chart}/templates/gke.yaml"
+      gke_hc_yaml="${TEMP_DIR}/ha-recipe-${chart}-${recipe_key}-hc.yaml"
+      "${YQ}" 'select(.kind == "HealthCheckPolicy")' "${gke_yaml}" > "${gke_hc_yaml}"
+      gke_prefs=$("${YQ}" -N 'select(.kind == "GCPBackendPolicy") | .spec.default.backendPreference' "${gke_yaml}" | sort | tr '\n' ' ')
+      if [ "${gke_prefs}" != "DEFAULT PREFERRED " ]; then
+        echo "Expected PREFERRED and DEFAULT GCPBackendPolicy resources for HA recipe ${recipe}, got: ${gke_prefs}"
+        exit 1
+      fi
+      "${KUBECTL_VALIDATE}" \
+        "${recipe_output_dir}/${chart}/templates/epp.yaml" \
+        "${recipe_output_dir}/${chart}/templates/rbac.yaml" \
+        "${gke_hc_yaml}" \
+        --local-crds "${TEMP_DIR}" || {
+        echo "Kubectl validation failed for HA recipe ${recipe} on ${chart}"
+        exit 1
+      }
+    else
+      "${KUBECTL_VALIDATE}" "${recipe_output_dir}" --local-crds "${TEMP_DIR}" || {
+        echo "Kubectl validation failed for HA recipe ${recipe} on ${chart}"
+        exit 1
+      }
+    fi
   done
 done
 echo "HA reference recipes validation passed."
