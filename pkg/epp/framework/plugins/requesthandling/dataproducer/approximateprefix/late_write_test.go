@@ -34,7 +34,8 @@ import (
 // after the delete, before or after the endpoint returns, must not index the
 // returning endpoint or refill the recent window the syncer publishes. The
 // same write before the delete is cleared by the delete, and without a delete
-// it is indexed.
+// it is indexed. The delete can also land between Locate and Produce, so the
+// endpoint is a candidate but no longer registered when Produce runs.
 func TestLateWriteAfterDeleteDoesNotIndexReturningEndpoint(t *testing.T) {
 	type when int
 	const (
@@ -42,6 +43,7 @@ func TestLateWriteAfterDeleteDoesNotIndexReturningEndpoint(t *testing.T) {
 		beforeDelete
 		afterDelete
 		afterReturn
+		beforeProduce
 	)
 	writers := []struct {
 		name   string
@@ -60,6 +62,7 @@ func TestLateWriteAfterDeleteDoesNotIndexReturningEndpoint(t *testing.T) {
 		{"write before delete", beforeDelete},
 		{"write after delete", afterDelete},
 		{"write after the endpoint returns", afterReturn},
+		{"delete between locate and produce", beforeProduce},
 	}
 	for _, w := range writers {
 		for _, tm := range timings {
@@ -80,7 +83,10 @@ func TestLateWriteAfterDeleteDoesNotIndexReturningEndpoint(t *testing.T) {
 						"decode": {TargetEndpoints: []fwksched.Endpoint{f.decode}},
 					},
 				}
-				// The request is scheduled while the endpoint is registered.
+				if tm.when == beforeProduce {
+					extract(fwkdl.EventDelete, live)
+				}
+				// The request is scheduled on the endpoint (registered, unless deleted above).
 				require.NoError(t, f.p.Produce(ctx, req, []fwksched.Endpoint{f.decode}))
 				preRequest := func() {
 					require.NoError(t, f.p.PreRequest(ctx, req, result))
@@ -119,6 +125,9 @@ func TestLateWriteAfterDeleteDoesNotIndexReturningEndpoint(t *testing.T) {
 					extract(fwkdl.EventDelete, live)
 					extract(fwkdl.EventAddOrUpdate, fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: id}, fwkdl.NewMetrics()))
 					write()
+				case beforeProduce:
+					write()
+					extract(fwkdl.EventAddOrUpdate, fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: id}, fwkdl.NewMetrics()))
 				}
 				// The endpoint is registered, so a cleanup tick keeps whatever it holds.
 				f.p.removeInactivePods(ctx, nil)
@@ -136,4 +145,29 @@ func TestLateWriteAfterDeleteDoesNotIndexReturningEndpoint(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A routine AddOrUpdate for the same Endpoint object between scheduling and the
+// write keeps its registration epoch, so the write is still indexed.
+func TestWriteAfterRoutineUpdateIsIndexed(t *testing.T) {
+	ctx := context.Background()
+	f := newContinuationFixtureWithParams(t, estimateTokenProducer, defaultLRUCapacityPerServer, `{}`, testHandle())
+	id := f.decode.GetMetadata().ID
+	live := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: id}, fwkdl.NewMetrics())
+	require.NoError(t, f.p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: live}))
+
+	req := completionsRequest(contPrompt)
+	require.NoError(t, f.p.Produce(ctx, req, []fwksched.Endpoint{f.decode}))
+	require.NoError(t, f.p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: live}))
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{f.decode}},
+		},
+	}
+	require.NoError(t, f.p.PreRequest(ctx, req, result))
+	f.p.wg.Wait()
+
+	matched, _ := f.nextTurn(t)
+	require.Positive(t, matched, "the write was not indexed")
 }

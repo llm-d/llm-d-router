@@ -94,9 +94,14 @@ type dataProducer struct {
 	syncHashDK            plugin.DataKey
 	syncCrossReplicaState bool
 	recent                *recentWindow
-	// registeredEndpoints maps endpointID to the Endpoint pointer last seen on
+	// registeredEndpoints maps endpointID to the registeredEndpoint last seen on
 	// AddOrUpdate so Extract can ignore stale deletes for a replaced object.
 	registeredEndpoints sync.Map
+	// epoch counts registrations of a new Endpoint object. Produce records it as
+	// the request's ScheduledEpoch, and index writes for the request skip an
+	// endpoint that is absent or was registered after that. It stays 0 until
+	// Extract registers an endpoint, and then writes are not checked.
+	epoch atomic.Uint64
 	// lifecycleMu orders Extract's registration changes with
 	// CleanUpInactivePods, so the cleanup never removes an endpoint that was
 	// registered after it checked. Index writes for a scheduled request hold it
@@ -360,29 +365,25 @@ func (p *dataProducer) removeInactivePods(ctx context.Context, podNames []k8styp
 	}
 }
 
-// registrations returns the Endpoint registered for each of ids. Ids without a
-// registration are absent.
-func (p *dataProducer) registrations(ids []ServerID) map[ServerID]any {
-	registered := make(map[ServerID]any, len(ids))
-	for _, id := range ids {
-		if endpoint, ok := p.registeredEndpoints.Load(id.String()); ok {
-			registered[id] = endpoint
-		}
-	}
-	return registered
+// registeredEndpoint is the Endpoint object registered for an endpointID and
+// the epoch it was registered at.
+type registeredEndpoint struct {
+	endpoint  datalayer.Endpoint
+	bornEpoch uint64
 }
 
-// writeForRegistration runs write, which indexes a scheduled request for id,
-// unless seen, the Endpoint registered for id when the request was scheduled,
-// has since been deleted or replaced. An endpoint that returns under the same
-// name may have restarted with an empty KV cache, and its delete already
-// cleared what the request indexed before it. A nil seen (an endpoint that was
-// not registered) always writes.
-func (p *dataProducer) writeForRegistration(id ServerID, seen any, write func()) {
+// writeForRegistration runs write, which indexes a request scheduled at
+// scheduledEpoch for id, unless id is no longer registered or its Endpoint was
+// registered after the request was scheduled. An endpoint that returns under
+// the same name may have restarted with an empty KV cache, and its delete
+// already cleared what the request indexed before it. Until Extract registers
+// an endpoint (epoch 0), every write runs.
+func (p *dataProducer) writeForRegistration(id ServerID, scheduledEpoch uint64, write func()) {
 	p.lifecycleMu.RLock()
 	defer p.lifecycleMu.RUnlock()
-	if seen != nil {
-		if current, _ := p.registeredEndpoints.Load(id.String()); current != seen {
+	if p.epoch.Load() > 0 {
+		cur, ok := p.registeredEndpoints.Load(id.String())
+		if !ok || cur.(registeredEndpoint).bornEpoch > scheduledEpoch {
 			return
 		}
 	}
@@ -447,7 +448,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		PredictedCachedTokens:     predictedCachedTokens,
 		BestAvailableCachedTokens: bestAvailable,
 		BlockSize:                 blockSize,
-		Registrations:             p.registrations(candidates),
+		ScheduledEpoch:            p.epoch.Load(),
 	}
 
 	p.pluginState.Write(request.RequestID, plugin.StateKey(p.typedName.Name), state)
@@ -498,9 +499,9 @@ func (p *dataProducer) ImportCrossReplica(ctx context.Context, endpointID string
 	if !ok {
 		return errEndpointNotReady
 	}
-	endpoint, ok := registered.(endpointCapacity)
+	endpoint, ok := registered.(registeredEndpoint).endpoint.(endpointCapacity)
 	if !ok {
-		return fmt.Errorf("approx-prefix: endpoint %s has unexpected type %T", endpointID, registered)
+		return fmt.Errorf("approx-prefix: endpoint %s has unexpected type %T", endpointID, registered.(registeredEndpoint).endpoint)
 	}
 	set, ok := peer.(*attrprefix.PrefixHashSet)
 	if !ok && peer != nil {
@@ -683,7 +684,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		p.pluginState.Delete(request.RequestID)
 		return nil
 	}
-	promptIndexed := p.trackContinuation(ctx, request, primaryProfileResult.TargetEndpoints, decode, state.BlockSize, state.Registrations)
+	promptIndexed := p.trackContinuation(ctx, request, primaryProfileResult.TargetEndpoints, decode, state.BlockSize, state.ScheduledEpoch)
 
 	record := &indexUpdateRecord{
 		servers:         servers,
@@ -706,7 +707,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			return
 		}
 		for i, s := range servers {
-			p.writeForRegistration(s.ServerID, state.Registrations[s.ServerID], func() {
+			p.writeForRegistration(s.ServerID, state.ScheduledEpoch, func() {
 				for _, hashes := range state.PerPromptHashes {
 					record.inserted[s.ServerID] = append(record.inserted[s.ServerID], p.indexerInst.Add(hashes, s))
 					if p.syncerActive() {
@@ -902,7 +903,7 @@ func (p *dataProducer) Extract(ctx context.Context, event datalayer.EndpointEven
 		defer p.lifecycleMu.Unlock()
 		// Same pointer-identity guard as inflightload: an out-of-order delete for
 		// a replaced endpoint must not clear the live recent window.
-		if registered, ok := p.registeredEndpoints.Load(endpointID); ok && registered != event.Endpoint {
+		if registered, ok := p.registeredEndpoints.Load(endpointID); ok && registered.(registeredEndpoint).endpoint != event.Endpoint {
 			log.FromContext(ctx).V(logutil.DEFAULT).Info("Ignoring stale delete for replaced endpoint", "endpoint", endpointID)
 			return nil
 		}
@@ -919,7 +920,12 @@ func (p *dataProducer) Extract(ctx context.Context, event datalayer.EndpointEven
 		return nil
 	case datalayer.EventAddOrUpdate:
 		p.lifecycleMu.Lock()
-		p.registeredEndpoints.Store(endpointID, event.Endpoint)
+		// A routine update for the same Endpoint object keeps its epoch; a new
+		// object (a replacement or a return after a delete) gets a new one, so
+		// writes for requests scheduled before it are dropped.
+		if cur, ok := p.registeredEndpoints.Load(endpointID); !ok || cur.(registeredEndpoint).endpoint != event.Endpoint {
+			p.registeredEndpoints.Store(endpointID, registeredEndpoint{endpoint: event.Endpoint, bornEpoch: p.epoch.Add(1)})
+		}
 		p.lifecycleMu.Unlock()
 		// Placeholder for the sync attribute only when a syncer will publish.
 		// Without a syncer, installing a local-only DynamicAttribute would make
