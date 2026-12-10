@@ -431,6 +431,8 @@ func (p Prompt) IsEmpty() bool {
 type CompletionsRequest struct {
 	// Prompt is the prompt(s) sent in the request body.
 	Prompt Prompt `json:"prompt"`
+	// HasPromptEmbeds reports whether the request includes embedding input.
+	HasPromptEmbeds bool `json:"-"`
 	// CacheSalt is an optional request parameter to isolate prefix caches for security reasons.
 	CacheSalt string `json:"cache_salt,omitempty"`
 	// Echo is kept raw so a malformed value does not fail request parsing.
