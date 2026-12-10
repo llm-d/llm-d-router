@@ -473,8 +473,6 @@ func (av *AllowlistValidator) onPodUpdate(oldObj, newObj interface{}) {
 	terminal := podIsTerminal(pod)
 	if oldPod, ok := oldObj.(*unstructured.Unstructured); ok {
 		oldIP, _, _ := unstructured.NestedString(oldPod.Object, "status", "podIP")
-		// A pod that turns terminal keeps its IP, so comparing the IP alone
-		// would leave it in the allowlist.
 		if oldIP == podIP && podIsTerminal(oldPod) == terminal {
 			return
 		}
