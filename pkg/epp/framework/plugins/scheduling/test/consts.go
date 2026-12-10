@@ -23,13 +23,14 @@ const (
 	// The header value is a comma-separated list of endpoint identifiers. Each entry
 	// may be in one of the following formats:
 	//
-	//   - "IP"          — selects all pods whose IP address matches the given value.
-	//   - "IP:port"     — selects only pods whose IP and port both match exactly.
-	//                     Ports correspond to data-parallel ranks or specific targetPorts.
+	//   - "IP"          — selects all endpoints whose IP address matches the given value.
+	//   - "IP:port"     — selects only endpoints whose IP and port both match exactly.
+	//                     Ports correspond to data-parallel ranks or specific targetPorts;
+	//                     ranks served behind one port are all selected.
 	//
 	// IPv6 addresses are supported, with or without brackets (e.g. "fd00::1" or "[fd00::1]:3002").
-	// The returned order matches the order of endpoints specified in the header, and duplicates
-	// are ignored.
+	// The returned order matches the order of endpoints specified in the header, and an
+	// endpoint selected by several entries is returned once.
 	//
 	// Examples:
 	//   "test-epp-endpoint-selection": "10.0.0.7,10.0.0.8:3002"
