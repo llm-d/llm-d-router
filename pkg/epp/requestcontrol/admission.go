@@ -309,6 +309,7 @@ type flowControlRequest struct {
 	inferencePoolName   string
 	modelName           string
 	initialEffectiveTTL time.Duration
+	resumed             bool
 }
 
 var _ flowcontrol.FlowControlRequest = &flowControlRequest{}
@@ -321,6 +322,7 @@ func (r *flowControlRequest) ID() string {
 }
 
 func (r *flowControlRequest) InitialEffectiveTTL() time.Duration { return r.initialEffectiveTTL }
+func (r *flowControlRequest) Resumed() bool                      { return r.resumed }
 func (r *flowControlRequest) ByteSize() uint64                   { return r.requestByteSize }
 
 func (r *flowControlRequest) InferenceRequest() *scheduling.InferenceRequest {

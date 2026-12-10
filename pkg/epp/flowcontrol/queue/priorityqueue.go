@@ -24,21 +24,72 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
 // PriorityQueueName identifies the priority queue implementation (used for benchmark labels).
 //
 // This queue provides a concurrent-safe priority queue whose ordering is maintained by an internal
-// container/heap. Items are ordered by the configured OrderingPolicy, with the highest-priority
-// item (per the policy) at the head.
+// container/heap. Resumed items precede fresh items, and items within each tier are ordered by the
+// configured OrderingPolicy, with the highest-priority item at the head.
 //
 // Each item's position in the heap is tracked on its handle, enabling O(log n) targeted removal.
 const PriorityQueueName = "PriorityQueue"
 
-// New creates a SafeQueue ordered by the given OrderingPolicy. Peek returns the highest-priority
-// item per the policy.
+// New creates a SafeQueue that orders resumed items ahead of fresh items and uses policy within
+// each tier. Passing a policy already wrapped by NewOrderingPolicy unwraps it so resumed status is
+// evaluated once at Add time. Peek returns the highest-priority item.
 func New(policy flowcontrol.OrderingPolicy) contracts.SafeQueue {
 	return newPriorityQueue(policy)
+}
+
+// NewOrderingPolicy wraps policy so resumed items strictly precede fresh items before delegating
+// to policy.Less within each tier. TypedName delegates to policy so cross-flow policy compatibility
+// checks (such as global-strict) verify the configured policy type. Returns nil when policy is nil
+// and returns policy unchanged if it is already wrapped.
+func NewOrderingPolicy(policy flowcontrol.OrderingPolicy) flowcontrol.OrderingPolicy {
+	if policy == nil {
+		return nil
+	}
+	if _, ok := policy.(*resumedFirstOrderingPolicy); ok {
+		return policy
+	}
+	return &resumedFirstOrderingPolicy{inner: policy}
+}
+
+type resumedFirstOrderingPolicy struct {
+	inner flowcontrol.OrderingPolicy
+}
+
+var _ flowcontrol.OrderingPolicy = &resumedFirstOrderingPolicy{}
+
+func (p *resumedFirstOrderingPolicy) TypedName() fwkplugin.TypedName {
+	return p.inner.TypedName()
+}
+
+func (p *resumedFirstOrderingPolicy) Less(a, b flowcontrol.QueueItemAccessor) bool {
+	if a == nil && b == nil {
+		return false
+	}
+	if a == nil {
+		return false
+	}
+	if b == nil {
+		return true
+	}
+	ra, rb := isResumed(a), isResumed(b)
+	if ra != rb {
+		return ra
+	}
+	return p.inner.Less(a, b)
+}
+
+func isResumed(item flowcontrol.QueueItemAccessor) bool {
+	if item == nil {
+		return false
+	}
+	req := item.OriginalRequest()
+	return req != nil && req.Resumed()
 }
 
 // heapItem holds a queued item together with its current position in the heap. It doubles as the
@@ -49,8 +100,11 @@ type heapItem struct {
 	// byteSize is the item's byte size as reported at Add time. Removal paths debit this booked
 	// value rather than re-reading the request, so the queue's byte accounting stays exact even if
 	// a caller-implemented FlowControlRequest.ByteSize() is not stable across calls.
-	byteSize      uint64
-	index         int // position in itemHeap.items; set to -1 once removed.
+	byteSize uint64
+	index    int // position in itemHeap.items; set to -1 once removed.
+	// resumed is booked at Add time alongside byteSize so a caller whose FlowControlRequest.Resumed()
+	// changes after admission cannot violate the heap invariant.
+	resumed       bool
 	isInvalidated atomic.Bool
 }
 
@@ -74,11 +128,14 @@ type itemHeap struct {
 
 func (h *itemHeap) Len() int { return len(h.items) }
 
-// Less orders the heap so that the highest-priority item (per the policy) sits at the root.
-// policy.Less(a, b) reports that 'a' has higher priority than 'b', which is exactly the order
-// container/heap uses to select the root.
+// Less orders the heap so that resumed items precede fresh items and, within each tier, the
+// highest-priority item per policy sits at the root.
 func (h *itemHeap) Less(i, j int) bool {
-	return h.policy.Less(h.items[i].item, h.items[j].item)
+	hi, hj := h.items[i], h.items[j]
+	if hi.resumed != hj.resumed {
+		return hi.resumed
+	}
+	return h.policy.Less(hi.item, hj.item)
 }
 
 func (h *itemHeap) Swap(i, j int) {
@@ -120,6 +177,9 @@ type priorityQueue struct {
 
 // newPriorityQueue creates a new priority queue with the given policy.
 func newPriorityQueue(policy flowcontrol.OrderingPolicy) *priorityQueue {
+	if wrapped, ok := policy.(*resumedFirstOrderingPolicy); ok {
+		policy = wrapped.inner
+	}
 	return &priorityQueue{
 		heap: &itemHeap{
 			items:  make([]*heapItem, 0),
@@ -155,14 +215,19 @@ func (pq *priorityQueue) Peek() flowcontrol.QueueItemAccessor {
 // Add adds an item to the queue.
 // Time complexity: O(log n).
 func (pq *priorityQueue) Add(item flowcontrol.QueueItemAccessor) {
-	var byteSize uint64
+	var (
+		byteSize uint64
+		resumed  bool
+	)
 	if req := item.OriginalRequest(); req != nil {
 		byteSize = req.ByteSize()
+		resumed = req.Resumed()
 	}
 	hi := &heapItem{
 		item:     item,
 		byteSize: byteSize,
 		index:    -1,
+		resumed:  resumed,
 	}
 
 	pq.mu.Lock()
