@@ -288,3 +288,57 @@ func TestFlowItem_Finalize_RecordsQueueDurationFromClock(t *testing.T) {
 	assert.InDelta(t, simulatedLag.Seconds(), hist.GetSampleSum(), 1e-6,
 		"queue duration should be computed from the injected FakeClock rather than wall-clock time.Since")
 }
+
+func TestFlowItem_Finalize_ResumedQueueDuration(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	const (
+		resumedPool  = "resumed-item-duration-pool"
+		freshPool    = "fresh-item-duration-pool"
+		simulatedLag = 125 * time.Millisecond
+	)
+	baseTime := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	fakeClock := testclock.NewFakeClock(baseTime)
+
+	resumedReq := mocks.NewMockFlowControlRequest(100, "req-resumed", flowcontrol.FlowKey{ID: "f-res", Priority: -10})
+	resumedReq.InferencePoolNameV = resumedPool
+	resumedReq.ResumedV = true
+	resumedItem := NewItem(t.Context(), resumedReq, time.Minute, fakeClock.Now(), fakeClock, logr.Discard())
+	// Flipping ResumedV after NewItem must not drop the booked resumed duration metric.
+	resumedReq.ResumedV = false
+
+	freshReq := mocks.NewMockFlowControlRequest(100, "req-fresh", flowcontrol.FlowKey{ID: "f-fresh", Priority: -10})
+	freshReq.InferencePoolNameV = freshPool
+	freshItem := NewItem(t.Context(), freshReq, time.Minute, fakeClock.Now(), fakeClock, logr.Discard())
+
+	fakeClock.Step(simulatedLag)
+	resumedItem.FinalizeWithError(nil)
+	freshItem.FinalizeWithError(nil)
+
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+
+	findHist := func(pool string) *dto.Histogram {
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_resumed_request_queue_duration_seconds" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == "inference_pool" && lp.GetValue() == pool {
+						return m.GetHistogram()
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	resumedHist := findHist(resumedPool)
+	require.NotNil(t, resumedHist, "expected resumed queue duration histogram series for pool %q", resumedPool)
+	assert.Equal(t, uint64(1), resumedHist.GetSampleCount())
+	assert.InDelta(t, simulatedLag.Seconds(), resumedHist.GetSampleSum(), 1e-6)
+
+	assert.Nil(t, findHist(freshPool), "fresh request must not emit resumed queue duration series")
+}

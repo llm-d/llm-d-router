@@ -58,6 +58,7 @@ type FlowItem struct {
 
 	enqueueTime        time.Time
 	effectiveTTL       time.Duration
+	resumed            bool
 	originalRequest    flowcontrol.FlowControlRequest
 	releaseRequestBody func()
 	logger             logr.Logger
@@ -108,6 +109,7 @@ func NewItem(
 	return &FlowItem{
 		enqueueTime:        enqueueTime,
 		effectiveTTL:       effectiveTTL,
+		resumed:            req != nil && req.Resumed(),
 		originalRequest:    req,
 		releaseRequestBody: fwkrequest.RetainRequestBody(ctx),
 		logger:             logger,
@@ -200,12 +202,20 @@ func (fi *FlowItem) finalizeInternal(err error) {
 
 	duration := fi.clock.Since(fi.enqueueTime)
 	flowKey := fi.originalRequest.FlowKey()
+	priorityStr := strconv.Itoa(flowKey.Priority)
+	outcomeStr := outcome.String()
+	poolName := fi.originalRequest.InferencePoolName()
+	metricCtx := trace.ContextWithSpan(context.Background(), fi.span)
 	metrics.RecordFlowControlRequestQueueDuration(
-		trace.ContextWithSpan(context.Background(), fi.span),
-		flowKey.ID, strconv.Itoa(flowKey.Priority), outcome.String(),
-		fi.originalRequest.InferencePoolName(),
+		metricCtx,
+		flowKey.ID, priorityStr, outcomeStr,
+		poolName,
 		fi.OriginalRequest().ModelName(), fi.OriginalRequest().TargetModelName(),
 		duration)
+	if fi.resumed {
+		metrics.RecordFlowControlResumedRequestQueueDuration(
+			metricCtx, priorityStr, outcomeStr, poolName, duration)
+	}
 
 	fi.done <- finalState
 	close(fi.done)

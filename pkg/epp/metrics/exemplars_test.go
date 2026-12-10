@@ -130,6 +130,14 @@ func latencyRecorders() []latencyRecorder {
 			vec:    llmdFlowControlRequestQueueDuration,
 			labels: []string{"f", "1", "Dispatched", "pool", "m", "t"},
 		},
+		{
+			name: "flow_control_resumed_queue",
+			record: func(ctx context.Context) {
+				RecordFlowControlResumedRequestQueueDuration(ctx, "-10", "Dispatched", "pool", 20*time.Millisecond)
+			},
+			vec:    llmdFlowControlResumedRequestQueueDuration,
+			labels: []string{"-10", "Dispatched", "pool"},
+		},
 	}
 }
 

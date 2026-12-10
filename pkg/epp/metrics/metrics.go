@@ -154,6 +154,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlRequestEnqueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlResumedQueueSize)
+		metrics.Registry.MustRegister(llmdFlowControlResumedRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlResumedRequestQueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsIssuedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlReclaimTarget)
@@ -238,6 +241,9 @@ func Reset() {
 	llmdFlowControlRequestEnqueueDuration.Reset()
 	llmdFlowControlDispatchCycleDuration.Reset()
 	llmdFlowControlRequestsTotal.Reset()
+	llmdFlowControlResumedQueueSize.Reset()
+	llmdFlowControlResumedRequestsTotal.Reset()
+	llmdFlowControlResumedRequestQueueDuration.Reset()
 	llmdFlowControlRevocationsIssuedTotal.Reset()
 	llmdFlowControlRevocationsTotal.Reset()
 	llmdFlowControlReclaimTarget.Reset()
@@ -853,6 +859,34 @@ func RecordFlowControlGlobalCapacityUtilizationBytes(inferencePool string, ratio
 // IncFlowControlRequestsTotal increments the total request counter for a given outcome.
 func IncFlowControlRequestsTotal(outcome, priority, inferencePool string) {
 	llmdFlowControlRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// IncFlowControlResumedQueueSize increments the resumed Flow Control queue size gauge.
+func IncFlowControlResumedQueueSize(priority, inferencePool string) {
+	llmdFlowControlResumedQueueSize.WithLabelValues(priority, inferencePool).Inc()
+}
+
+// DecFlowControlResumedQueueSize decrements the resumed Flow Control queue size gauge.
+func DecFlowControlResumedQueueSize(priority, inferencePool string) {
+	llmdFlowControlResumedQueueSize.WithLabelValues(priority, inferencePool).Dec()
+}
+
+// IncFlowControlResumedRequestsTotal increments the resumed request counter for a given outcome.
+func IncFlowControlResumedRequestsTotal(outcome, priority, inferencePool string) {
+	llmdFlowControlResumedRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// RecordFlowControlResumedRequestQueueDuration records the queue residency duration of a resumed request.
+func RecordFlowControlResumedRequestQueueDuration(
+	ctx context.Context,
+	priority, outcome, inferencePool string,
+	duration time.Duration,
+) {
+	metricsutil.ObserveWithTraceExemplar(
+		ctx,
+		llmdFlowControlResumedRequestQueueDuration.WithLabelValues(priority, outcome, inferencePool),
+		duration.Seconds(),
+	)
 }
 
 // Terminal revocation outcomes for the flow control revocations counter. Every issued revocation

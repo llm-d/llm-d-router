@@ -1364,6 +1364,141 @@ func TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority(t *testing.T
 	assert.False(t, hasOrphanedTotal, "RequestsTotal must not record a series at unprovisioned priority 100")
 }
 
+// TestFlowController_EnqueueAndWait_ResumedMetrics verifies that resumed requests emit
+// band-scoped resumed queue size, outcome counter, and queue duration metrics under the leased
+// priority (including on fallback to priority 0), while fresh requests emit no resumed series.
+func TestFlowController_EnqueueAndWait_ResumedMetrics(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	const (
+		resumedPool      = "resumed-fallback-metrics-pool"
+		freshPool        = "fresh-no-resumed-metrics-pool"
+		originalPriority = 100
+	)
+
+	resumedGauge := func(pool, priority string) (float64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_resumed_queue_size" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{"priority": priority, "inference_pool": pool}) {
+					return m.GetGauge().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+	resumedCounter := func(pool, priority, outcome string) (float64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_resumed_requests_total" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{
+					"outcome":        outcome,
+					"priority":       priority,
+					"inference_pool": pool,
+				}) {
+					return m.GetCounter().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+	resumedDurationCount := func(pool, priority, outcome string) (uint64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_resumed_request_queue_duration_seconds" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{
+					"priority":       priority,
+					"outcome":        outcome,
+					"inference_pool": pool,
+				}) {
+					return m.GetHistogram().GetSampleCount(), true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	var (
+		inFlightResumedZero float64
+		inFlightResumedOrig bool
+	)
+	processor := &mockProcessor{
+		SubmitFunc: func(item *internal.FlowItem) error {
+			if item.OriginalRequest().InferencePoolName() == resumedPool {
+				inFlightResumedZero, _ = resumedGauge(resumedPool, "0")
+				_, inFlightResumedOrig = resumedGauge(resumedPool, "100")
+			}
+			go item.FinalizeWithError(nil)
+			return nil
+		},
+	}
+
+	reg := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+	reg.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+		if key.Priority != 0 {
+			return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+		}
+		return fn(&mockActiveFlowConnection{RegistryV: reg, FlowKeyV: key})
+	}
+
+	h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, reg, processor)
+
+	resumedReq := newTestRequest(flowcontrol.FlowKey{ID: "batch", Priority: originalPriority})
+	resumedReq.InferencePoolNameV = resumedPool
+	resumedReq.ResumedV = true
+	outcome, err := h.fc.EnqueueAndWait(t.Context(), resumedReq)
+	require.NoError(t, err)
+	require.Equal(t, types.QueueOutcomeDispatched, outcome)
+
+	assert.Equal(t, float64(1), inFlightResumedZero, "resumed queue size must be 1 at fallback priority 0 while queued")
+	assert.False(t, inFlightResumedOrig, "resumed queue size must not emit a series at unprovisioned priority 100")
+
+	postGauge, ok := resumedGauge(resumedPool, "0")
+	require.True(t, ok)
+	assert.Zero(t, postGauge, "resumed queue size must return to 0 after dispatch")
+	_, orphanedGauge := resumedGauge(resumedPool, "100")
+	assert.False(t, orphanedGauge)
+
+	cnt, ok := resumedCounter(resumedPool, "0", types.QueueOutcomeDispatched.String())
+	require.True(t, ok)
+	assert.Equal(t, float64(1), cnt)
+	_, orphanedCnt := resumedCounter(resumedPool, "100", types.QueueOutcomeDispatched.String())
+	assert.False(t, orphanedCnt)
+
+	durCnt, ok := resumedDurationCount(resumedPool, "0", types.QueueOutcomeDispatched.String())
+	require.True(t, ok)
+	assert.Equal(t, uint64(1), durCnt)
+	_, orphanedDur := resumedDurationCount(resumedPool, "100", types.QueueOutcomeDispatched.String())
+	assert.False(t, orphanedDur)
+
+	// A fresh request must not emit any resumed metrics series.
+	freshReq := newTestRequest(flowcontrol.FlowKey{ID: "batch", Priority: 0})
+	freshReq.InferencePoolNameV = freshPool
+	outcome, err = h.fc.EnqueueAndWait(t.Context(), freshReq)
+	require.NoError(t, err)
+	require.Equal(t, types.QueueOutcomeDispatched, outcome)
+
+	_, hasFreshGauge := resumedGauge(freshPool, "0")
+	_, hasFreshCounter := resumedCounter(freshPool, "0", types.QueueOutcomeDispatched.String())
+	_, hasFreshDur := resumedDurationCount(freshPool, "0", types.QueueOutcomeDispatched.String())
+	assert.False(t, hasFreshGauge)
+	assert.False(t, hasFreshCounter)
+	assert.False(t, hasFreshDur)
+}
+
 // TestFlowController_EnqueueAndWait_FallbackConnectionFailureUsesFallbackPriority verifies that a request whose
 // fallback connection fails before the callback runs is still counted under priority 0.
 func TestFlowController_EnqueueAndWait_FallbackConnectionFailureUsesFallbackPriority(t *testing.T) {
