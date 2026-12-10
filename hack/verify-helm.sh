@@ -71,6 +71,7 @@ test_cases_llm_d_router_gateway["vllm-grpc-gke"]="--set provider.name=gke --set 
 test_cases_llm_d_router_gateway["vllm-grpc-override-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=GRPC --set router.modelServers.grpcServiceName=vllm.grpc.engine.VllmEngine --set router.epp.parsers[0]=vllmgrpc-parser --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-empty-service-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.grpcServiceName= --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["sglang-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["sglang-http"]="--set router.modelServers.type=sglang --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["pdb"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
 test_cases_llm_d_router_gateway["multiple-replicas"]="--set router.replicas=3 --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["latency-predictor"]="--set router.latencyPredictor.enabled=true --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -174,6 +175,16 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
       echo "Validation failed: default SGLang gRPC HealthCheckPolicy did not omit grpcServiceName for test: ${key}"
       exit 1
     fi
+  fi
+
+  if [ "${key}" == "sglang-http" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    for parser in openai-parser anthropic-parser sglanghttp-parser systemone-parser passthrough-parser; do
+      if ! grep -q "pluginRef: ${parser}" "${epp_yaml}"; then
+        echo "Validation failed: ${parser} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
   fi
 
   if [ "${key}" == "pdb" ]; then
@@ -363,6 +374,7 @@ test_cases_llm_d_router_standalone["agentgateway-service"]="--set router.proxy.p
 test_cases_llm_d_router_standalone["triton"]="--set router.modelServers.type=triton --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["vllm-grpc"]="--set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.targetPorts[0].number=50051 --set router.epp.metricsDataSource.port=8000 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["sglang-grpc"]="--set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["sglang-http"]="--set router.modelServers.type=sglang --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
@@ -435,6 +447,15 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       echo "Validation failed: sglanggrpc-parser and passthrough-parser not found in rendered output for test: ${key}"
       exit 1
     fi
+  fi
+  if [ "${key}" == "sglang-http" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    for parser in openai-parser anthropic-parser sglanghttp-parser systemone-parser passthrough-parser; do
+      if ! grep -q "pluginRef: ${parser}" "${epp_yaml}"; then
+        echo "Validation failed: ${parser} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
   fi
   if [ "${key}" == "pdb" ]; then
     epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
@@ -990,6 +1011,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   for engine_case in \
     "vLLM:GRPC:absent:vllminference-parser,vllmgrpc-parser,passthrough-parser" \
     "SGLang:GRPC:sglang:sglanggrpc-parser,passthrough-parser" \
+    "SGLang:HTTP:sglang:openai-parser,anthropic-parser,sglanghttp-parser,systemone-parser,passthrough-parser" \
     "Triton:HTTP:triton:passthrough-parser"; do
     IFS=: read -r engine_set protocol_set engine_want parsers_want <<< "${engine_case}"
     engine_render_output="${TEMP_DIR}/${chart}-model-server-type-${engine_set}-${protocol_set}-render.yaml"
@@ -1014,6 +1036,94 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
       exit 1
     fi
   done
+done
+
+echo "Verifying router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy..."
+rh_render() {
+  ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway "$@"
+}
+# Evaluates a yq expression on the requestHandler of a config file in the
+# rendered ConfigMap and prints the result as JSON.
+rh_query() {
+  "${YQ}" -N "select(.kind == \"ConfigMap\" and (.data | has(\"$1\"))) | .data.\"$1\"" "${rh_out}" | "${YQ}" -o=json -I=0 "(.requestHandler // {}) | $2"
+}
+rh_expect() {
+  rh_got=$(rh_query "$1" ".$2")
+  if [ "${rh_got}" != "$3" ]; then
+    echo "${chart}: expected requestHandler.$2=$3 in $1, got ${rh_got}"
+    exit 1
+  fi
+}
+# A key with a null value is still a key, and an EPP that does not know the
+# field rejects it.
+rh_expect_no_key() {
+  if [ "$(rh_query "$1" "has(\"$2\")")" != "false" ]; then
+    echo "${chart}: unexpected requestHandler.$2 key in $1"
+    exit 1
+  fi
+}
+rh_expect_fail() {
+  if rh_render "$@" >/dev/null 2>&1; then
+    echo "${chart}: expected a render failure for $*"
+    exit 1
+  fi
+}
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  rh_out="${TEMP_DIR}/${chart}-request-handler-render.yaml"
+  rh_values=(--set-json 'router.epp.grpcAllowedMethods=["/vllm.Control/GetModelInfo","/vllm.Control/ListLoras"]' --set router.epp.bodyFieldsSanitizationPolicy=trustCaller)
+  rh_methods_want='["/vllm.Control/GetModelInfo","/vllm.Control/ListLoras"]'
+
+  # Without the values, neither field is rendered, so an EPP image that does
+  # not know grpcAllowedMethods still loads the config.
+  rh_render --set router.modelServers.protocol=grpc > "${rh_out}" || exit 1
+  for rh_file in default-plugins.yaml payload-agnostic.yaml; do
+    rh_expect_no_key "${rh_file}" grpcAllowedMethods
+    rh_expect_no_key "${rh_file}" bodyFieldsSanitizationPolicy
+  done
+
+  rh_render --set router.modelServers.protocol=grpc "${rh_values[@]}" > "${rh_out}" || exit 1
+  for rh_file in default-plugins.yaml payload-agnostic.yaml; do
+    rh_expect "${rh_file}" grpcAllowedMethods "${rh_methods_want}"
+    rh_expect "${rh_file}" bodyFieldsSanitizationPolicy '"trustCaller"'
+  done
+  rh_expect default-plugins.yaml 'parsers | map(.pluginRef)' '["vllminference-parser","vllmgrpc-parser","passthrough-parser"]'
+  rh_expect payload-agnostic.yaml 'parsers | map(.pluginRef)' '["passthrough-parser"]'
+
+  # An HTTP pool renders no parser list. The values still render.
+  rh_render "${rh_values[@]}" > "${rh_out}" || exit 1
+  rh_expect default-plugins.yaml grpcAllowedMethods "${rh_methods_want}"
+  rh_expect default-plugins.yaml bodyFieldsSanitizationPolicy '"trustCaller"'
+  rh_expect_no_key default-plugins.yaml parsers
+
+  for rh_policy in strip reject trustCaller; do
+    rh_render --set "router.epp.bodyFieldsSanitizationPolicy=${rh_policy}" > "${rh_out}" || exit 1
+    rh_expect default-plugins.yaml bodyFieldsSanitizationPolicy "\"${rh_policy}\""
+  done
+  for rh_policy in trust TrustCaller true false 0; do
+    rh_expect_fail --set "router.epp.bodyFieldsSanitizationPolicy=${rh_policy}"
+  done
+  for rh_method in vllm.Control/GetModelInfo /vllm.Control /vllm.Control/ /vllm.Control/GetModelInfo/x '/vllm.Control/Get ModelInfo' '/vllm.Control/GetModelInfo?x=1' '/vllm.Control/Get\nModelInfo' '/vllm.Control/Get\tModelInfo'; do
+    rh_expect_fail --set-json "router.epp.grpcAllowedMethods=[\"${rh_method}\"]"
+  done
+  if ! rh_render --set router.epp.grpcAllowedMethods=/vllm.Control/GetModelInfo 2>&1 | grep -q "must be a list"; then
+    echo "${chart}: expected a list type error for string grpcAllowedMethods"
+    exit 1
+  fi
+  rh_expect_fail --set-json 'router.epp.grpcAllowedMethods={"a":"/vllm.Control/GetModelInfo"}'
+
+  # Selecting the built-in payload-agnostic.yaml accepts the values; custom configs fail.
+  rh_render "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml > "${rh_out}" || exit 1
+  rh_expect payload-agnostic.yaml grpcAllowedMethods "${rh_methods_want}"
+  rh_expect payload-agnostic.yaml bodyFieldsSanitizationPolicy '"trustCaller"'
+
+  # The values edit the built-in configs. A selected config that the chart does
+  # not write would ignore them, so the render fails.
+  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfigFile=custom-plugins.yaml \
+    --set-string 'router.epp.pluginsCustomConfig.custom-plugins\.yaml=apiVersion: llm-d.ai/v1'
+  rh_expect_fail "${rh_values[@]}" --set-string 'router.epp.pluginsCustomConfig.default-plugins\.yaml=apiVersion: llm-d.ai/v1'
+  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
+    --set-string 'router.epp.pluginsCustomConfig.payload-agnostic\.yaml=apiVersion: llm-d.ai/v1'
+  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfig.kind=EndpointPickerConfig
 done
 
 echo "Verifying GOMEMLIMIT follows router.epp.resources.limits.memory..."
@@ -1076,6 +1186,11 @@ fi
 
 if ! HELM="${HELM}" bash "${SCRIPT_ROOT}/hack/verify-cross-replica-config.sh"; then
   echo "Cross-replica configuration validation failed"
+  exit 1
+fi
+
+if ! HELM="${HELM}" bash "${SCRIPT_ROOT}/hack/verify-shared-plugins-config.sh"; then
+  echo "Shared plugins configuration validation failed"
   exit 1
 fi
 
@@ -1595,6 +1710,27 @@ for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_outpu
   fi
 done
 
+echo "Verifying Envoy upstreamIdleTimeout and extraRoutes..."
+for protocol in http grpc; do
+  envoy_opts_output="${TEMP_DIR}/llm-d-router-standalone-envoy-opts-${protocol}.yaml"
+  ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.modelServers.protocol=${protocol} --set router.proxy.upstreamIdleTimeout=100s --set-json 'router.proxy.extraRoutes=[{"match":{"path":"/api/hello"},"direct_response":{"status":200}}]' > "${envoy_opts_output}" || exit 1
+  envoy_opts=$(${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"' "${envoy_opts_output}")
+  for cluster in original_destination_cluster inference_pool_fallback; do
+    got=$(echo "${envoy_opts}" | CLUSTER="${cluster}" ${YQ} '.static_resources.clusters[] | select(.name == strenv(CLUSTER)) | .typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" | .common_http_protocol_options.idle_timeout + " " + (.explicit_http_config | keys | .[0])')
+    want="100s http_protocol_options"
+    if [ "${protocol}" = grpc ]; then want="100s http2_protocol_options"; fi
+    if [ "${got}" != "${want}" ]; then
+      echo "Envoy ${cluster} (${protocol}): got '${got}', want '${want}'"
+      exit 1
+    fi
+  done
+  got=$(echo "${envoy_opts}" | ${YQ} '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[0].match.path')
+  if [ "${got}" != "/api/hello" ]; then
+    echo "Envoy extraRoutes: first route is '${got}', want /api/hello"
+    exit 1
+  fi
+done
+
 echo "Verifying Envoy ext_proc message_timeout and GKE GCPBackendPolicy timeoutSec overrides..."
 envoy_timeout_output="${TEMP_DIR}/llm-d-router-standalone-envoy-timeout-render.yaml"
 ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.proxy.extProcMessageTimeout=2400s > "${envoy_timeout_output}" || exit 1
@@ -1770,6 +1906,103 @@ for mode in gateway envoy-sidecar envoy-service envoy-priority agentgateway lega
   fi
   if ! grep -q -- "${expected}" "${ext_proc_render_output}"; then
     echo "${mode}: expected the ext_proc client to use port ${port}"
+    exit 1
+  fi
+done
+
+echo "Verifying EPP config reload across chart upgrades..."
+reload_config='{
+  "apiVersion": "llm-d.ai/v1",
+  "kind": "EndpointPickerConfig",
+  "plugins": [
+    {"type": "queue-scorer"},
+    {"type": "metrics-data-source", "parameters": {"path": "/metrics"}}
+  ],
+  "schedulingProfiles": [
+    {"name": "default", "plugins": [{"pluginRef": "queue-scorer", "weight": 1}]}
+  ]
+}'
+reload_config_expr='select(.kind == "ConfigMap" and .metadata.name == "reload-epp") | .data."default-plugins.yaml" | from_yaml'
+reload_pod_template() {
+  "${YQ}" -e -N '
+    select(.metadata.name == "reload-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
+    | .spec.template
+    | select((.metadata.annotations."checksum/config" // "") != "")
+  ' "$1" || { echo "$1: expected an EPP pod template with a config checksum" >&2; return 1; }
+}
+
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  reload_args=(
+    --set router.modelServers.matchLabels.app=test-app
+    --set-json "router.epp.pluginsConfig=${reload_config}"
+  )
+  reload_base="${TEMP_DIR}/${chart}-reload-base.yaml"
+  reload_weight="${TEMP_DIR}/${chart}-reload-weight.yaml"
+  reload_static="${TEMP_DIR}/${chart}-reload-static.yaml"
+  reload_name="${TEMP_DIR}/${chart}-reload-name.yaml"
+  reload_chart="${SCRIPT_ROOT}/config/charts/${chart}"
+  reload_weight_arg='router.epp.pluginsConfig.schedulingProfiles[0].plugins[0].weight=2'
+
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" > "${reload_base}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_weight_arg}" > "${reload_weight}" || exit 1
+  reload_template=$(reload_pod_template "${reload_base}") || exit 1
+  reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
+  if grep -q -- '--watch-config-file' <<< "${reload_template}" ||
+     [ "${reload_template}" = "${reload_weight_template}" ]; then
+    echo "${chart}: config reload must be disabled by default and profile edits must roll EPP"
+    exit 1
+  fi
+
+  reload_args+=(--set router.epp.watchConfigFile=true)
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" > "${reload_base}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_weight_arg}" > "${reload_weight}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
+    --set 'router.epp.pluginsConfig.plugins[1].parameters.path=/alternate-metrics' > "${reload_static}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
+    --set 'router.epp.pluginsConfig.schedulingProfiles[0].name=renamed' > "${reload_name}" || exit 1
+
+  reload_template=$(reload_pod_template "${reload_base}") || exit 1
+  reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
+  if ! grep -q -- '--watch-config-file=true' <<< "${reload_template}"; then
+    echo "${chart}: the reload value must enable the EPP watcher"
+    exit 1
+  fi
+  if [ "${reload_template}" != "${reload_weight_template}" ] ||
+     ! "${YQ}" -e "${reload_config_expr}"' | .schedulingProfiles[0].plugins[0].weight == 2' "${reload_weight}" >/dev/null; then
+    echo "${chart}: a profile edit must update the mounted config without changing the EPP pod template"
+    exit 1
+  fi
+  for changed_config in "${reload_static}" "${reload_name}"; do
+    changed_template=$(reload_pod_template "${changed_config}") || exit 1
+    if [ "${reload_template}" = "${changed_template}" ]; then
+      echo "${chart}: startup-only changes must roll EPP"
+      exit 1
+    fi
+  done
+  if ! "${YQ}" -e "${reload_config_expr}"' | .plugins[1].parameters.path == "/alternate-metrics"' "${reload_static}" >/dev/null ||
+     ! "${YQ}" -e "${reload_config_expr}"' | .schedulingProfiles[0].name == "renamed"' "${reload_name}" >/dev/null; then
+    echo "${chart}: startup-only changes must appear in the mounted config"
+    exit 1
+  fi
+
+  for override in config-file=/config/other.yaml config-text=inline watch-config-file=false; do
+    if "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "router.epp.flags.${override}" >/dev/null 2>&1; then
+      echo "${chart}: watchConfigFile must reject the conflicting EPP flag ${override}"
+      exit 1
+    fi
+  done
+
+  "${HELM}" template reload "${reload_chart}" --set router.modelServers.matchLabels.app=test-app \
+    --set router.epp.watchConfigFile=true > "${reload_base}" || exit 1
+  reload_template=$(reload_pod_template "${reload_base}") || exit 1
+  if ! grep -q -- '--watch-config-file=true' <<< "${reload_template}"; then
+    echo "${chart}: watchConfigFile must support the bundled config"
+    exit 1
+  fi
+  if "${HELM}" template reload "${reload_chart}" --set router.modelServers.matchLabels.app=test-app \
+    --set router.epp.watchConfigFile=true --set router.epp.pluginsConfigFile=raw.yaml \
+    --set-json 'router.epp.pluginsCustomConfig={"raw.yaml":"apiVersion: llm-d.ai/v1"}' >/dev/null 2>&1; then
+    echo "${chart}: watchConfigFile must reject a raw selected config"
     exit 1
   fi
 done

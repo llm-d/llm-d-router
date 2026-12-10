@@ -77,10 +77,10 @@ func (f *HeaderBasedTestingFilter) Filter(_ context.Context, request *fwksched.I
 	normalizeIP := func(s string) string { return strings.Trim(s, "[]") }
 
 	// Build lookup maps:
-	//   ip -> endpoint
-	//   ip:port -> endpoint (only when endpoint GetPort() is non-empty)
-	ipToEndpoint := make(map[string]fwksched.Endpoint, len(endpoints))
-	hpToPod := make(map[string]fwksched.Endpoint, len(endpoints))
+	//   ip -> endpoints on that IP, in input order
+	//   ip:port -> endpoints on that ip:port, in input order (only when endpoint GetPort() is non-empty)
+	ipToEndpoints := make(map[string][]fwksched.Endpoint, len(endpoints))
+	hpToEndpoints := make(map[string][]fwksched.Endpoint, len(endpoints))
 	for _, e := range endpoints {
 		if e == nil || e.GetMetadata() == nil {
 			continue
@@ -89,15 +89,15 @@ func (f *HeaderBasedTestingFilter) Filter(_ context.Context, request *fwksched.I
 		if ip == "" {
 			continue
 		}
-		ipToEndpoint[ip] = e
+		ipToEndpoints[ip] = append(ipToEndpoints[ip], e)
 		if port := strings.TrimSpace(e.GetMetadata().GetPort()); port != "" {
-			hpToPod[ip+":"+port] = e
+			hpToEndpoints[ip+":"+port] = append(hpToEndpoints[ip+":"+port], e)
 		}
 	}
 
 	headerVals := strings.Split(hv, ",")
 	filteredEndpoints := make([]fwksched.Endpoint, 0, len(headerVals))
-	seen := make(map[string]struct{}, len(headerVals)) // de-dupe by endpoint IP
+	seen := make(map[fwksched.Endpoint]struct{}, len(headerVals))
 
 	for _, raw := range headerVals {
 		item := strings.TrimSpace(raw)
@@ -114,23 +114,18 @@ func (f *HeaderBasedTestingFilter) Filter(_ context.Context, request *fwksched.I
 		}
 		host = normalizeIP(host)
 
-		var endpoint fwksched.Endpoint
+		var matched []fwksched.Endpoint
 		if port != "" {
 			// Require an exact ip:port match
-			if p, ok := hpToPod[host+":"+port]; ok {
-				endpoint = p
-			}
+			matched = hpToEndpoints[host+":"+port]
 		} else {
 			// IP-only selection
-			if p, ok := ipToEndpoint[host]; ok {
-				endpoint = p
-			}
+			matched = ipToEndpoints[host]
 		}
 
-		if endpoint != nil {
-			ip := normalizeIP(endpoint.GetMetadata().GetIPAddress())
-			if _, dup := seen[ip]; !dup {
-				seen[ip] = struct{}{}
+		for _, endpoint := range matched {
+			if _, dup := seen[endpoint]; !dup {
+				seen[endpoint] = struct{}{}
 				filteredEndpoints = append(filteredEndpoints, endpoint)
 			}
 		}

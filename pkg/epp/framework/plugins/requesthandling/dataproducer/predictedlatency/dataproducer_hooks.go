@@ -25,6 +25,7 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -92,6 +93,7 @@ func (pl *PredictedLatency) Produce(ctx context.Context, request *fwksched.Infer
 		pl.updateRequestContextWithPredictions(predictedLatencyCtx, predictions)
 
 		// Store predictions in endpoint attributes
+		slot := fwkdl.NewSlot[*attrlatency.LatencyPredictionInfo](pl.latencyPredictionInfoDataKey)
 		for _, pred := range predictions {
 			if pred.Endpoint != nil {
 				latencyInfo := attrlatency.NewLatencyPredictionInfo(
@@ -103,7 +105,7 @@ func (pl *PredictedLatency) Produce(ctx context.Context, request *fwksched.Infer
 					pred.TPOT,
 					pl.getEndpointRunningRequestCount(pred.Endpoint),
 				)
-				pred.Endpoint.Put(pl.latencyPredictionInfoDataKey, latencyInfo)
+				slot.Put(pred.Endpoint, latencyInfo)
 				logger.V(logutil.DEBUG).Info("Stored latency prediction in endpoint",
 					"pod", pred.Endpoint.GetMetadata().ID.Name,
 					"ttft", pred.TTFT,

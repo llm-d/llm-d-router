@@ -36,6 +36,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -55,7 +56,7 @@ func pickHeaders(h http.Header, names []string) map[string]string {
 		if v == "" {
 			continue
 		}
-		if n == reqcommon.RequestIDHeaderKey && !validRequestID.MatchString(v) {
+		if n == reqcommon.RequestIDHeaderKey && !reqcommon.ValidRequestID(v) {
 			v = "<redacted>"
 		}
 		out[n] = v
@@ -227,7 +228,11 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, fmt.Errorf("server: %w", err)
 	}
 	sanitizationPolicy := cfg.BodyFieldsSanitizationPolicy.Effective()
-	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller)
+	grpcMethods, err := reqcommon.NewGRPCMethodAllowlist(cfg.GRPCAllowedMethods)
+	if err != nil {
+		return nil, fmt.Errorf("server: grpc_allowed_methods: %w", err)
+	}
+	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller, grpcMethods)
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +315,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 // serving enabled the listener speaks TLS; ctx bounds the certificate
 // reloader.
 func (s *Server) ListenAndServe(ctx context.Context) error {
-	l, err := net.Listen("tcp", s.httpServer.Addr)
+	l, err := (&net.ListenConfig{Control: sockopt.Control}).Listen(ctx, "tcp", s.httpServer.Addr)
 	if err != nil {
 		return err
 	}

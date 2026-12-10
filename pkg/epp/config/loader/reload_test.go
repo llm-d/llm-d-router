@@ -19,12 +19,14 @@ package loader
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -87,6 +89,13 @@ func TestBuildSchedulerForReload(t *testing.T) {
 		require.ErrorContains(t, err, "duplicate name")
 	})
 
+	t.Run("duplicate pluginRef in profile", func(t *testing.T) {
+		candidate := strings.Replace(successSchedulerConfigText, "  - pluginRef: maxScorePicker\n", "  - pluginRef: testScorer\n    weight: 1\n  - pluginRef: maxScorePicker\n", 1)
+		require.NotEqual(t, successSchedulerConfigText, candidate)
+		_, _, err := BuildSchedulerForReload([]byte(candidate), startupSource, startupProfiles, handle)
+		require.ErrorContains(t, err, "lists plugin 'testScorer' more than once")
+	})
+
 	t.Run("large static integer change", func(t *testing.T) {
 		startupText := strings.Replace(successSchedulerConfigText, "blockSize: 32", "blockSize: 9007199254740992", 1)
 		largeSource, largeProfiles, largeHandle := reloadStartup(t, startupText)
@@ -134,7 +143,10 @@ func TestBuildSchedulerForReloadRetainsSaturationFilter(t *testing.T) {
 
 	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, nil, nil)
 	_, err = scheduler.Schedule(context.Background(), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint})
-	require.ErrorContains(t, err, "no endpoints available")
+	var typedErr errcommon.Error
+	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
+	require.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
+	require.Equal(t, string(errcommon.RequestDroppedReasonSaturated), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
 }
 
 func TestApplySchedulingDefaultsForReloadKeepsImplicitProfileOrder(t *testing.T) {

@@ -665,7 +665,7 @@ Specifies which KV transfer protocol the sidecar uses to coordinate prefill/deco
 | `--kv-connector` value | vLLM `kv_connector` | Description |
 |---|---|---|
 | `nixlv2` (default) | `NixlConnector` | NIXL-based KV transfer using RDMA/GPU-direct |
-| `shared-storage` | `SharedStorageConnector` | KV transfer via shared filesystem |
+| `shared-storage` | `ExampleConnector` (named `SharedStorageConnector` before vllm-project/vllm#30201) | KV transfer via shared filesystem |
 | `sglang` | — | SGLang disaggregation protocol |
 | `mooncake` | `MooncakeConnector` | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA |
 | `offloading` | `OffloadingConnector` | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
@@ -819,6 +819,7 @@ the sidecar's outbound connections to the encode, prefill and decode stages.
 | `--enable-tls` | — | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none | Enable TLS for the specified stages. Example: `--enable-tls=prefiller,decoder` |
 | `--tls-insecure-skip-verify` | — | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none | Skip TLS certificate verification for the specified stages. Example: `--tls-insecure-skip-verify=prefiller` |
 | `--enable-prefiller-sampling` | `ENABLE_PREFILLER_SAMPLING` | `true` / `false` | `false` | If true, the prefill instance is selected randomly from the provided prefill host values. |
+| `--prefiller-path-rewrite` | — | `exact:<from>=<to>` or `prefix:<from>=<to>`, repeatable | none | Rewrite the path of prefill requests, for a prefill endpoint behind a proxy that routes only its own paths. `exact` matches only the path `<from>` and replaces it with `<to>`; `prefix` matches `<from>` and every path under it, by path element (`/v1` matches `/v1/chat/completions` but not `/v10`), and replaces that prefix with `<to>`. The types follow the Kubernetes Ingress `pathType`. `<from>` and `<to>` are decoded paths: `<from>` is compared with the request's decoded path and `<to>` is percent-encoded where needed when the request is sent, so write both without percent-encoding (`/` rather than `%2F`); neither may contain `?` or `#`. Rules apply in order and the first match wins, so list specific rules before broader ones; a rule that an earlier one always matches is accepted but never applies. A request no rule matches keeps its path, the query string is kept, and decode requests are unchanged. YAML: `prefiller-path-rewrites: [{type: Exact, from: ..., to: ...}]`. Example: `--prefiller-path-rewrite=exact:/v1/chat/completions=/v1/projects/P/locations/L/endpoints/E/chat/completions`. |
 | `--enable-ssrf-protection` | — | `true` / `false` | `false` | Enable SSRF protection using InferencePool allowlisting. See [SSRF Protection](#ssrf-protection). |
 | `--tracing` | — | `true` / `false` | `false` | Enable OpenTelemetry tracing. See [Sidecar Tracing](#sidecar-tracing). |
 | `--enable-tool-calling-telemetry` | — | `true` / `false` | `false` | Observe tool-calling request fields. Traces and the metrics listener are configured separately. |
@@ -868,7 +869,8 @@ it when it writes a source, and otherwise it reaches vLLM on the decode-only pat
 Set `--enable-ssrf-protection=true` in deployments reachable by untrusted
 clients. The sidecar then accepts a prefill or encoder target only when it is the
 IP or name of a pod selected by the InferencePool on one of the pool's target
-ports. The prefill P2P address and the KV cache source are checked by host alone,
+ports. A pod in the `Failed` or `Succeeded` phase is not a target.
+The prefill P2P address and the KV cache source are checked by host alone,
 since the `OffloadingConnector` P2P tier port is not a pool target port. A request
 with a disallowed prefill target or prefill P2P address is rejected with `403`,
 disallowed encoder targets are dropped from the request, and a disallowed KV
@@ -955,7 +957,7 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 | `ec-mooncake` | `--ec-mooncake-pod-ip` | `POD_IP` | — | Address of the local decoder as encoder pods reach it, named to the encoders as the EC consumer when a request has no prefiller. |
 | `sglang` | — | `SGLANG_BOOTSTRAP_PORT` | `8998` | Port used for the SGLang bootstrap endpoint on prefill pods. |
 | `nixlv2` | `--enable-p2p-pull` | — | `false` | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag. |
-| `nixlv2` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
+| `nixlv2`, `mooncake`, `sglang` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. `mooncake` and `sglang` send decode alongside prefill and do not retry prefill: a prefill that times out before the client response starts also cancels decode, which would otherwise wait for KV until the engine's own KV-wait timeout, and the client gets the same `504`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
 
 ---
 

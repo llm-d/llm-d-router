@@ -289,6 +289,25 @@ EOF
     test ! -s "${TEMP_DIR}/unexpected-pr-redis.yaml"
   fi
 
+  # Verify watchConfigFile and sharedPlugins compatibility with P2P crossReplica.
+  render "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.watchConfigFile=true
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--watch-config-file=true", "--allow-experimental-plugins=true"])'
+  checksum_before=$("${YQ}" '.spec.template.metadata.annotations."checksum/config"' "${deployment}")
+  render "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.watchConfigFile=true \
+    --set 'router.epp.pluginsConfig.schedulingProfiles[0].plugins[0].weight=5'
+  checksum_after_weight=$("${YQ}" '.spec.template.metadata.annotations."checksum/config"' "${deployment}")
+  test "${checksum_before}" = "${checksum_after_weight}"
+  render "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.watchConfigFile=true \
+    --set router.epp.crossReplica.syncInterval=50ms
+  checksum_after_sync=$("${YQ}" '.spec.template.metadata.annotations."checksum/config"' "${deployment}")
+  test "${checksum_before}" != "${checksum_after_sync}"
+  render "${p2p[@]}" --set router.epp.sharedPlugins.custom-scorer.type=queue-scorer
+  "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+  assert_yaml "${config}" '[.plugins[] | select(.name == "custom-scorer" and .type == "queue-scorer")] | length == 1'
+  assert_yaml "${config}" '[.plugins[] | select(.type == "p2p-syncer")] | length == 1'
+  assert_rejected 'already configures p2p-syncer' "${p2p[@]}" --set router.epp.sharedPlugins.p2p-syncer.type=p2p-syncer
+  assert_rejected 'already configures k8s-peer-discovery' "${p2p[@]}" --set router.epp.sharedPlugins.k8s-peer-discovery.type=k8s-peer-discovery
+
   # Verify P2P negative validations.
   assert_rejected 'router.epp.crossReplica.type must be' --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=invalid
   for bad_port in 0 65536 abc -1; do
@@ -328,9 +347,13 @@ for mode in redis redis-single p2p p2p-single all-active all-active-single flag 
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--health-checking=true"])'
   assert_yaml "${output}" 'select(.kind == "Service" and .metadata.name == "sync-test-epp-discovery") | (.spec.clusterIP == "None" and .spec.publishNotReadyAddresses != true and .spec.selector."llm-d-router-standalone" == "sync-test-epp" and .spec.ports[0].port == 9002)'
   assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.type == "STRICT_DNS" and .connect_timeout == "1s" and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp-discovery.default.svc.cluster.local")'
+  assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.dns_refresh_rate == "1s" and .ignore_health_on_host_removal == true)'
   "${YQ}" -o=json 'select(.kind == "Service" and .metadata.name == "sync-test-epp") | .spec' "${output}" > "${TEMP_DIR}/service-after.json"
   diff -u "${TEMP_DIR}/service-before.json" "${TEMP_DIR}/service-after.json"
 done
+
+render --set router.epp.replicas=3 --set router.epp.haMode=all-active --set router.proxy.dnsRefreshRate=3s
+assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.dns_refresh_rate == "3s" and .ignore_health_on_host_removal == true)'
 
 render "${sync[@]}" --set router.epp.flags.health-checking=true
 assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--health-checking=true"])'
@@ -359,13 +382,13 @@ for mode in default leader flag single single-flag-off sidecar disabled priority
   "${YQ}" eval-all -e '[select(.kind == "Service" and .metadata.name == "sync-test-epp-discovery")] | length == 0' "${output}" > /dev/null
   case "${mode}" in
     default|leader|flag|single|single-flag-off|gke|p2p-leader)
-      assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.connect_timeout == "86400s" and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp.default.svc.cluster.local")'
+      assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.connect_timeout == "86400s" and (has("dns_refresh_rate") | not) and (has("ignore_health_on_host_removal") | not) and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp.default.svc.cluster.local")'
       ;;
     priority|p2p-priority)
       assert_yaml "${output}" 'select(.kind == "Service" and .metadata.name == "sync-test-epp-headless") | (.spec.clusterIP == "None" and .spec.publishNotReadyAddresses == true)'
       ;;
     sidecar)
-      assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "127.0.0.1"'
+      assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | ((has("dns_refresh_rate") | not) and (has("ignore_health_on_host_removal") | not) and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "127.0.0.1")'
       ;;
     agentgateway)
       assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-agentgateway") | .data."config.yaml" | contains("sync-test-epp.default.svc.cluster.local:9002")'

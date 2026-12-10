@@ -37,18 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-// requestScope confines a plugin's request-attribute access to the keys it
-// declares, on the same terms as ScopedEndpoint: a write outside Produces() is
-// dropped and recorded, a read outside Consumes() resolves as absent.
-type requestScope struct {
-	allowedPut map[fwkplugin.DataKey]struct{}
-	allowedGet map[fwkplugin.DataKey]struct{}
-	reporter
-}
-
-var _ fwksched.AttributeScope = &requestScope{}
-
-func (s *requestScope) AllowPut(key fwkplugin.DataKey) bool {
+func (s *invocationScope) AllowPut(key fwkplugin.DataKey) bool {
 	if _, ok := s.allowedPut[key]; ok {
 		return true
 	}
@@ -57,7 +46,7 @@ func (s *requestScope) AllowPut(key fwkplugin.DataKey) bool {
 	return false
 }
 
-func (s *requestScope) AllowGet(key fwkplugin.DataKey) bool {
+func (s *invocationScope) AllowGet(key fwkplugin.DataKey) bool {
 	if _, ok := s.allowedGet[key]; ok {
 		return true
 	}
@@ -66,7 +55,7 @@ func (s *requestScope) AllowGet(key fwkplugin.DataKey) bool {
 	return false
 }
 
-func (s *requestScope) Declares(key fwkplugin.DataKey) bool {
+func (s *invocationScope) Declares(key fwkplugin.DataKey) bool {
 	_, ok := s.allowedGet[key]
 	return ok
 }
@@ -76,8 +65,11 @@ func (s *requestScope) Declares(key fwkplugin.DataKey) bool {
 // receives both, ScopeInvocation reports the two halves together.
 func ScopeRequest(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin,
 	request *fwksched.InferenceRequest) (*fwksched.InferenceRequest, *Violations) {
-	violations := &Violations{}
-	return scopeRequest(logger, extensionPoint, plugin, request, violations), violations
+	if request == nil {
+		return nil, &Violations{}
+	}
+	scope := newInvocationScope(logger, extensionPoint, plugin)
+	return request.WithAttributeScope(scope), &scope.violations
 }
 
 // ScopeInvocation confines both stores a plugin reaches during one invocation
@@ -85,27 +77,10 @@ func ScopeRequest(logger logr.Logger, extensionPoint string, plugin fwkplugin.Pl
 // on the first rejected write wherever it happened.
 func ScopeInvocation(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
-	violations := &Violations{}
-	return scopeRequest(logger, extensionPoint, plugin, request, violations),
-		scopeEndpoints(logger, extensionPoint, plugin, endpoints, violations),
-		violations
-}
-
-func scopeRequest(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin,
-	request *fwksched.InferenceRequest, violations *Violations) *fwksched.InferenceRequest {
-	if request == nil {
-		return nil
+	scope := newInvocationScope(logger, extensionPoint, plugin)
+	var scopedReq *fwksched.InferenceRequest
+	if request != nil {
+		scopedReq = request.WithAttributeScope(scope)
 	}
-	typedName := plugin.TypedName()
-	spec := scopeSpecFor(logger, plugin)
-	return request.WithAttributeScope(&requestScope{
-		allowedPut: spec.allowedPut,
-		allowedGet: spec.allowedGet,
-		reporter: reporter{
-			typedName:      typedName,
-			extensionPoint: extensionPoint,
-			logger:         logger,
-			violations:     violations,
-		},
-	})
+	return scopedReq, wrapEndpoints(scope, endpoints), &scope.violations
 }

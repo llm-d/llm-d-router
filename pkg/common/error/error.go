@@ -80,6 +80,7 @@ const (
 	NotFound           = "NotFound"
 	PreconditionFailed = "PreconditionFailed"
 	PayloadTooLarge    = "PayloadTooLarge"
+	RequestTimeout     = "RequestTimeout"
 	Internal           = "Internal"
 	ServiceUnavailable = "ServiceUnavailable"
 	ModelServerError   = "ModelServerError"
@@ -126,6 +127,7 @@ var httpCodes = map[string]envoyTypePb.StatusCode{
 	NotFound:           envoyTypePb.StatusCode_NotFound,
 	PreconditionFailed: envoyTypePb.StatusCode_PreconditionFailed,
 	PayloadTooLarge:    envoyTypePb.StatusCode_PayloadTooLarge,
+	RequestTimeout:     envoyTypePb.StatusCode_RequestTimeout,
 	ResourceExhausted:  envoyTypePb.StatusCode_TooManyRequests,
 	Internal:           envoyTypePb.StatusCode_InternalServerError,
 	ServiceUnavailable: envoyTypePb.StatusCode_ServiceUnavailable,
@@ -161,15 +163,17 @@ func errorBody(apiType reqcommon.APIType, e Error, httpCode envoyTypePb.StatusCo
 }
 
 // BuildErrResponse maps an error to an Envoy ImmediateResponse with the appropriate
-// HTTP status code and a JSON body in the error envelope of apiType. If the error
-// code is not recognized, it returns a gRPC error instead of an ImmediateResponse.
-func BuildErrResponse(err error, apiType reqcommon.APIType) (*extProcPb.ProcessingResponse, error) {
+// HTTP status code and a JSON body in the error envelope of apiType, with
+// requestID appended to the message. If the error code is not recognized, it
+// returns a gRPC error instead of an ImmediateResponse.
+func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*extProcPb.ProcessingResponse, error) {
 	httpCode, ok := httpCodes[CanonicalCode(err)]
 	if !ok {
 		return nil, status.Errorf(status.Code(err), "failed to handle request: %v", err)
 	}
 
 	e, _ := err.(Error)
+	e.Msg = reqcommon.WithRequestID(e.Msg, requestID)
 	body, encodeErr := errorBody(apiType, e, httpCode)
 	if encodeErr != nil {
 		return nil, status.Errorf(codes.Internal, "failed to encode error response: %v", encodeErr)

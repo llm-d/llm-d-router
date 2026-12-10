@@ -64,6 +64,7 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
+	reqcommon.TrustedCallerAuthHeaderKey:  true,
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
@@ -233,6 +234,10 @@ type RequestContext struct {
 	// decode step. Populated by PrefillStep from the prefill response; consumed
 	// by the KV connector when building the decode request.
 	KVTransferParams map[string]any
+	// OmniStageInput is the opaque handoff token the previous omni-stage step
+	// returned; the next omni-stage step sends it as stage_input. Empty before
+	// the first downstream stage.
+	OmniStageInput string
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
 	// reported, read from the details object its route documents:
 	// usage.prompt_tokens_details.cached_tokens, or
@@ -253,6 +258,16 @@ type RequestContext struct {
 	// nothing inflates the count it reports. A consumer that treats nil as zero
 	// reports no cache hits for a request that had them.
 	PrefillCachedTokens *int
+	// PrefillCreatedCacheTokens is the KV/prefix-cache write count the prefill
+	// worker reported: at prompt_tokens_details.created_cache_tokens on the
+	// chat, completions, and generate routes, at
+	// input_tokens_details.cache_write_tokens on the Responses routes. The
+	// decode step substitutes it into the usage block it streams to the
+	// client, because a decode worker never runs the prefill, so the count it
+	// reports describes nothing rather than the cache writes. It follows the
+	// nil semantics of PrefillCachedTokens and is left nil under the same
+	// conditions, including a prefiller that measured no write count.
+	PrefillCreatedCacheTokens *int
 	// PeerTopology carries the prefill endpoint's encoded topology from the
 	// prefill response to the decode request, for topology-affinity-filter
 	// and topology-affinity-scorer running in the decode EPP's profile.
