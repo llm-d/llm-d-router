@@ -159,6 +159,15 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		mergeUsage(&reqCtx.Usage, *reqCtx.salvagedUsage)
 		reqCtx.salvagedUsage = nil
 	}
+	// Applied last: each sample's final event carries only that sample's count,
+	// so the last-wins merges above would keep one sample and drop the rest.
+	var samples map[int]int
+	if parsedResp != nil {
+		samples = parsedResp.SampleCompletionTokens
+	}
+	if len(samples) > 0 || reqCtx.sampleCompletionTokens != nil {
+		mergeSampleCompletionTokens(&reqCtx.Usage, &reqCtx.sampleCompletionTokens, samples, reqCtx.salvagedCompletionTokens)
+	}
 	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" {
 		reqCtx.Completion = parsedResp.Completion
 	}
@@ -542,6 +551,27 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	if prompt := acc.Uncached + acc.CacheRead + acc.CacheCreation; prompt > 0 {
 		dst.PromptTokens = prompt
 	}
+	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+}
+
+// mergeSampleCompletionTokens records the completion tokens of the samples that
+// finished in one chunk and sets the completion and total tokens from the sum over
+// every sample seen so far. A sample reported again keeps its latest count.
+// unindexed holds the counts salvaged from final events dropped for exceeding
+// maxSSELineBytes; the salvager reads only meta_info, so those samples have no
+// index and are added to the sum rather than lost.
+func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src map[int]int, unindexed int) {
+	if *acc == nil {
+		*acc = make(map[int]int, len(src))
+	}
+	for index, tokens := range src {
+		(*acc)[index] = tokens
+	}
+	completion := unindexed
+	for _, tokens := range *acc {
+		completion += tokens
+	}
+	dst.CompletionTokens = completion
 	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
 }
 

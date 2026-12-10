@@ -58,6 +58,14 @@ func salvageDroppedSSELine(ctx context.Context, reqCtx *RequestContext, dropped 
 			reqCtx.salvagedUsage = &fwkrequest.Usage{}
 		}
 		mergeUsage(reqCtx.salvagedUsage, *usage)
+		reqCtx.salvagedCompletionTokens += usage.CompletionTokens
+		// A salvaged event of a parser that reports per-sample counts is one
+		// sample's final event. Start the per-sample sum here, so it also
+		// applies when every sample's final event was dropped and no chunk
+		// lists a sample; otherwise the last-wins merge keeps one sample.
+		if _, ok := reqCtx.Parser.(fwkrh.SSEUsageSalvager); ok && reqCtx.sampleCompletionTokens == nil {
+			reqCtx.sampleCompletionTokens = map[int]int{}
+		}
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("salvaged usage from a dropped oversized SSE line",
 			"limit", maxSSELineBytes)
 	}

@@ -266,6 +266,10 @@ type RequestContext struct {
 	// disjointInput holds the input token buckets folded from the response chunks
 	// whose parser reports them separately; Usage.PromptTokens is their sum.
 	disjointInput fwkrh.DisjointInputTokens
+	// sampleCompletionTokens holds the completion tokens of each finished sample,
+	// keyed by sample index, for parsers that report SampleCompletionTokens;
+	// Usage.CompletionTokens is their sum.
+	sampleCompletionTokens map[int]int
 
 	// sseLineCarry is the partial last SSE line of the previous response chunk.
 	sseLineCarry      []byte
@@ -278,6 +282,10 @@ type RequestContext struct {
 	// line that follows a parsed usage line still wins (last usage event in a
 	// chunk wins), rather than being clobbered by the earlier parser merge.
 	salvagedUsage *fwkrequest.Usage
+	// salvagedCompletionTokens sums the completion tokens of every usage object
+	// salvaged from a dropped line. A dropped sample event loses its index, so
+	// mergeSampleCompletionTokens adds this to the indexed samples.
+	salvagedCompletionTokens int
 
 	// usageFrames removes the usage-only frame when StreamUsageRequested is set.
 	usageFrames usageFrameFilter
