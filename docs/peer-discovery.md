@@ -28,7 +28,9 @@ Peer discovery mirrors the [endpoint discovery](discovery.md) plugin model:
 - It is configured via `dataLayer.discovery.peers.pluginRef` in the
   `EndpointPickerConfig`.
 - Implementations are registered in the plugin registry and selected by name.
-- When omitted, peer discovery is disabled and no peer set is maintained.
+- When omitted, peer discovery is disabled and no peer set is maintained,
+  unless the configured cross-replica syncer implements `PeerConsumer` (such as
+  `p2p-syncer`), in which case Kubernetes mode fails at startup.
 
 ### Why PeerStore is separate from Datastore
 
@@ -126,9 +128,10 @@ type PeerConsumer interface {
 }
 ```
 
-When `dataLayer.discovery.peers` is configured, the runner creates the store,
-hands it to the configured syncer if that syncer implements `PeerConsumer`, and
-starts discovery against the same store. The syncer holds the source rather than
+In Kubernetes mode, when `dataLayer.discovery.peers` is configured, the runner
+creates the store, hands it to the configured syncer if that syncer implements
+`PeerConsumer`, and starts discovery against the same store (file-discovery
+mode does not wire peer discovery). The syncer holds the source rather than
 a snapshot, so peers discovered after startup are visible without re-wiring and
 departing replicas drop out of its view.
 
@@ -207,7 +210,8 @@ dataLayer:
 ```
 
 When `dataLayer.discovery.peers` is absent, peer discovery is disabled and no
-peer set is maintained (backwards compatible).
+peer set is maintained (valid when no `PeerConsumer` cross-replica syncer is
+configured; otherwise Kubernetes mode fails at startup).
 
 ---
 
