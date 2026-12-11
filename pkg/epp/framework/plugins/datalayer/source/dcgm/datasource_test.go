@@ -130,17 +130,17 @@ func TestParsePrometheusCapsResponse(t *testing.T) {
 		wantFamily string
 	}{
 		{
-			name:       "valid sample",
+			name:       "valid_sample",
 			body:       "DCGM_FI_DEV_GPU_UTIL 42\n",
 			wantFamily: "DCGM_FI_DEV_GPU_UTIL",
 		},
 		{
-			name:    "invalid line within the cap is parsed",
+			name:    "invalid_line_within_cap",
 			body:    invalidLine,
 			wantErr: true,
 		},
 		{
-			name: "invalid line past the cap is not read",
+			name: "invalid_line_past_cap_not_read",
 			body: strings.Repeat(" ", maxResponseBytes) + invalidLine,
 		},
 	}
