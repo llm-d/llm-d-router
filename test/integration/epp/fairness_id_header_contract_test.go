@@ -47,7 +47,7 @@ func TestFairnessIDHeaderContract(t *testing.T) {
 		overflowTotal = "llm_d_epp_fairness_id_overflow_total"
 		requestTotal  = "llm_d_epp_request_total"
 	)
-	oversized := strings.Repeat("t", metricsutil.MaxLabelValueLength+1)
+	oversized := strings.Repeat("t", reqcommon.MaxFairnessIDBytes+1)
 	// Envoy sends header values as raw bytes, so a value that is not valid
 	// UTF-8 reaches the EPP.
 	notUTF8 := "contract-\xff"
@@ -117,11 +117,10 @@ func TestFairnessIDHeaderContract(t *testing.T) {
 			wantSource: tracing.AttributionSourceHeader,
 		},
 		{
-			name:       "longer than the label limit",
+			name:       "longer than the fairness ID limit",
 			headers:    map[string]string{metadata.FlowFairnessIDKey: oversized},
-			wantID:     oversized,
-			wantSource: tracing.AttributionSourceHeader,
-			folded:     true,
+			wantID:     reqcommon.DefaultFairnessID,
+			wantSource: tracing.AttributionSourceDefault,
 		},
 		{
 			name:       "not valid UTF-8",
