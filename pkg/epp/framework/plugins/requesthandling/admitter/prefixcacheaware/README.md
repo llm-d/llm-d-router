@@ -26,7 +26,7 @@ The decision is stateless: it depends only on `S` and the request's hit ratios a
 With `holdMaxMs` set, the admitter never denies. A request the rule above would shed (sheddable, cold, `S >= T`) goes back to flow control instead, and `Admit` admits every request. Hold mode needs flow control, and the plugin instance must also be set as `flowControl.dispatchGatePluginRef`.
 
 - The director gives back the request's dispatch reservation and admits it through flow control again, in a sibling of its tenant's flow (`<fairnessID>/cold-held`) at the same priority. The fairness, ordering and queue-limit policies of that band apply to it, and it does not block the warm requests behind it in its tenant's flow.
-- As the dispatch gate, the plugin keeps a held request queued while flow control's saturation is `>= T`. Other flows in the band take the turn.
+- As the dispatch gate, the plugin keeps a held request queued while both flow control's saturation and the latest `S` of this admitter's detector are `>= T`. Other flows in the band take the turn. Flow control's reading releases held requests when the load is gone and no new cold request refreshes `S`.
 - On dispatch the director locates the endpoints, runs the screeners and the data producers again and asks the admitter again, so the request sees the cache and load at that time. A request that is warm by then, or finds `S < T`, continues.
 - A request continues at `holdMaxMs` after it was first held, whatever `S` is. Flow control's queue TTL counts from each enqueue, so `holdMaxMs` at or below the request TTL lets a held request out before it expires.
 - Warm requests are never held. The band between `T` and flow control's limit stays available to them while cold requests wait.

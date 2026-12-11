@@ -94,9 +94,12 @@ func TestHeldColdRequestWaitsInSiblingFlowUntilBelowThreshold(t *testing.T) {
 	assert.Equal(t, "tenant"+heldFlowSuffix, p.RewriteFlowID("tenant", r))
 	assert.False(t, p.Allow(t.Context(), queued(r), 0.7))
 	assert.True(t, p.Allow(t.Context(), queued(heldRequest("other")), 0.7), "a request that is not held is not gated")
-	assert.True(t, p.Allow(t.Context(), queued(r), 0.5))
+	assert.True(t, p.Allow(t.Context(), queued(r), 0.5), "flow control below the threshold releases")
 
 	det.saturation = 0.5
+	assert.False(t, p.Requeue(t.Context(), heldRequest("b"), coldEndpoints()))
+	assert.True(t, p.Allow(t.Context(), queued(r), 0.95), "the admitter's detector below the threshold releases")
+
 	assert.False(t, p.Requeue(t.Context(), r, coldEndpoints()))
 	assert.Equal(t, "tenant", p.RewriteFlowID("tenant", r))
 	assert.Equal(t, 1.0, decisionCount(outcomeHeldSaturated))

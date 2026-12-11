@@ -68,6 +68,8 @@ type holdState struct {
 	held     map[string]*held
 	leaders  map[uint64]*leader
 	leaderOf map[string]uint64
+	// saturation is the detector reading of the latest cold request.
+	saturation float64
 }
 
 func newHoldState() *holdState {
@@ -140,6 +142,9 @@ func (p *Plugin) Requeue(ctx context.Context, request *fwksched.InferenceRequest
 
 	saturation := p.poolSaturation(ctx, endpoints)
 	p.recordSaturation(saturation)
+	s.mu.Lock()
+	s.saturation = saturation
+	s.mu.Unlock()
 	if saturation < p.config.ShedThreshold {
 		p.release(id, "")
 		return false
@@ -185,8 +190,10 @@ func (p *Plugin) release(id, outcome string) {
 }
 
 // Allow keeps a held request in the queue until its leader's prefill is done, or, for a request
-// held at saturation, until the flow control saturation drops below shedThreshold. Every held
-// request may leave at holdMaxMs. Other requests are not gated.
+// held at saturation, until saturation drops below shedThreshold. Saturation is the lower of flow
+// control's and this admitter's latest detector reading: the hold uses the admitter's detector,
+// and flow control's reading keeps a stale one from holding requests after the load is gone.
+// Every held request may leave at holdMaxMs. Other requests are not gated.
 func (p *Plugin) Allow(_ context.Context, item fwkfc.QueueItemAccessor, saturation float64) bool {
 	if item == nil || item.OriginalRequest() == nil {
 		return true
@@ -204,7 +211,7 @@ func (p *Plugin) Allow(_ context.Context, item fwkfc.QueueItemAccessor, saturati
 		return true
 	}
 	if !h.follower {
-		return saturation < p.config.ShedThreshold
+		return min(saturation, s.saturation) < p.config.ShedThreshold
 	}
 	l := s.leaders[h.leaderKey]
 	return l == nil || (!l.finishedAt.IsZero() && !now.Before(l.finishedAt.Add(p.grace()))) ||
