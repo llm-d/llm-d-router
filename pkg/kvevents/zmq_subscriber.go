@@ -35,23 +35,30 @@ import (
 )
 
 const (
-	retryInterval         = 5 * time.Second
-	defaultReplayCooldown = 30 * time.Second
-	snapshotTimeout       = 30 * time.Second
-	publisherIDSize       = 16
+	retryInterval             = 5 * time.Second
+	defaultReplayCooldown     = 30 * time.Second
+	snapshotTimeout           = 30 * time.Second
+	publisherIDSize           = 16
+	defaultCursorPollInterval = 5 * time.Second
 )
 
-// replayTimers configures the snapshot cooldown. A zero or negative Cooldown
-// falls back to the package default.
+// replayTimers configures the snapshot cooldown and the cursor poll. Zero or
+// negative fields fall back to the package defaults.
 type replayTimers struct {
 	// Cooldown is the minimum interval after a failed snapshot before the next
 	// attempt, and between endpoint resyncs.
 	Cooldown time.Duration
+	// CursorPoll is how long a stream from a ChunkedSnapshotDecoder engine stays silent
+	// before the subscriber asks the publisher for its cursor.
+	CursorPoll time.Duration
 }
 
 func (t replayTimers) withDefaults() replayTimers {
 	if t.Cooldown <= 0 {
 		t.Cooldown = defaultReplayCooldown
+	}
+	if t.CursorPoll <= 0 {
+		t.CursorPoll = defaultCursorPollInterval
 	}
 	return t
 }
@@ -84,6 +91,18 @@ type zmqSubscriber struct {
 	publisherID []byte
 	// failedPublisher is the last publisher that answered with SnapshotFailed.
 	failedPublisher []byte
+	// snapshotTopic is the topic the last chunked snapshot named.
+	snapshotTopic string
+	// lastFrameAt is when the last live frame arrived.
+	lastFrameAt time.Time
+	// cursorAhead is a cursor beyond lastSeq that a poll found, -1 for none.
+	cursorAhead int64
+	// countedCursor is the cursor up to which a poll last counted missed
+	// batches. Without a snapshot they stay missed.
+	countedCursor uint64
+	// cursorFailing is set from a failed cursor poll until one succeeds, so a
+	// run of failures is logged once.
+	cursorFailing bool
 
 	// resync is set when a consumer dropped its state for this endpoint while
 	// the stream stayed continuous, so only a rebuild restores that state.
@@ -111,6 +130,7 @@ func newZMQSubscriber(
 		remote:           remote,
 		topicFilter:      topicFilter,
 		replayTimers:     (replayTimers{}).withDefaults(),
+		cursorAhead:      -1,
 	}
 }
 
@@ -205,17 +225,63 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		return
 	}
 
+	// A ChunkedSnapshotDecoder engine names its topic in the snapshot, so the
+	// load need not wait for a live frame, which an idle engine never sends.
+	// Batches published before the subscription took effect show up as a gap
+	// at the first live frame or at a cursor poll.
+	decoder, polls := z.pool.adapter.(ChunkedSnapshotDecoder)
+	polls = polls && z.snapshotEndpoint != ""
+	if polls && !z.hasLastSeq && z.canAttemptReplay() {
+		logger.Info("Requesting snapshot on connect",
+			"endpoint", z.endpoint, "snapshotEndpoint", z.snapshotEndpoint)
+		z.requestSnapshot(ctx, "", true)
+	}
+
+	frames := make(chan zmq4.Msg)
+	recvErr := make(chan error, 1)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			msg, err := sub.Recv()
+			if err != nil {
+				recvErr <- err
+				return
+			}
+			select {
+			case frames <- msg:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	var poll <-chan time.Time
+	if polls {
+		ticker := time.NewTicker(z.replayTimers.CursorPoll)
+		defer ticker.Stop()
+		poll = ticker.C
+	}
+	z.lastFrameAt = time.Now()
+
 	debugLogger := logger.V(logging.DEBUG)
 	for {
-		msg, err := sub.Recv()
-		if err != nil {
+		var msg zmq4.Msg
+		select {
+		case msg = <-frames:
+		case err := <-recvErr:
 			if ctx.Err() != nil {
 				return
 			}
 			metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "recv").Inc()
 			debugLogger.Error(err, "Failed to receive message from zmq subscriber", "endpoint", z.endpoint)
 			return
+		case <-poll:
+			z.pollCursor(ctx, decoder)
+			continue
+		case <-ctx.Done():
+			return
 		}
+		z.lastFrameAt = time.Now()
 		metrics.MessagesReceived.WithLabelValues(z.podIdentifier).Inc()
 		topic, seq, payload, ok := parseEventFrame(msg.Frames)
 		if !ok {
@@ -259,7 +325,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			z.hasLastLiveSeq = false
 			z.lastReplayFailure = time.Time{}
 			snapshotAttempted = true
-			z.requestSnapshot(ctx, topic)
+			z.requestSnapshot(ctx, topic, false)
 		} else if z.takeResync() {
 			logger.Info("Rebuilding endpoint state for consumers that requested a resync",
 				"lastSeq", z.lastSeq, "lastLiveSeq", z.lastLiveSeq, "endpoint", z.endpoint)
@@ -301,7 +367,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			snapshotAttempted = true
 			z.resetForSource(topic)
 			z.hasLastSeq = false
-			z.requestSnapshot(ctx, topic)
+			z.requestSnapshot(ctx, topic, false)
 		}
 
 		if !z.hasLastSeq && seq > 0 {
@@ -309,7 +375,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			if !snapshotAttempted && z.canAttemptReplay() {
 				logger.Info("Joining mid-stream, loading snapshot",
 					"currentSeq", seq, "endpoint", z.endpoint)
-				rebuilt = z.requestSnapshot(ctx, topic)
+				rebuilt = z.requestSnapshot(ctx, topic, false)
 			}
 			if !rebuilt {
 				// Without a base the pod is indexed from live events alone,
@@ -411,7 +477,7 @@ func (z *zmqSubscriber) resyncConsumers(ctx context.Context, topic string) {
 	}
 	z.resyncing, z.resyncThrough = true, through
 	defer func() { z.resyncing = false }()
-	if !z.requestSnapshot(ctx, topic) {
+	if !z.requestSnapshot(ctx, topic, false) {
 		z.resync.Store(true)
 	}
 }
@@ -465,6 +531,9 @@ func (z *zmqSubscriber) markSnapshotFailed(publisherID []byte) {
 	if z.publisherID == nil {
 		z.publisherID = bytes.Clone(publisherID)
 	}
+	if !bytes.Equal(publisherID, z.failedPublisher) {
+		z.countedCursor = 0
+	}
 	z.failedPublisher = bytes.Clone(publisherID)
 }
 
@@ -481,14 +550,114 @@ func (z *zmqSubscriber) setLiveOnly(liveOnly bool) {
 	}
 }
 
+// pollCursor checks the cursor of a silent publisher. A different
+// publisher identity is a restart. A cursor ahead of the stream is a gap if,
+// at the next poll the publisher answers, the stream is still behind it:
+// batches in flight at the first poll would have arrived by then. A new
+// snapshot fills the gap. A publisher that cannot serve a snapshot is still
+// polled, and its gaps are counted without one.
+func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotDecoder) {
+	failed := z.snapshotsFailed()
+	if time.Since(z.lastFrameAt) < z.replayTimers.CursorPoll || (!failed && !z.canAttemptReplay()) {
+		return
+	}
+	logger := log.FromContext(ctx).WithName("zmq-cursor").WithValues("podIdentifier", z.podIdentifier)
+	state, err := z.fetchCursor(ctx, decoder)
+	if err != nil {
+		metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "cursor").Inc()
+		if !z.cursorFailing {
+			logger.Error(err, "Failed to poll cursor", "snapshotEndpoint", z.snapshotEndpoint)
+		}
+		z.cursorFailing = true
+		return
+	}
+	z.cursorFailing = false
+	topic := state.Topic
+	if z.publisherID != nil && !bytes.Equal(state.PublisherID, z.publisherID) {
+		logger.Info("Cursor shows a restarted publisher, rebuilding index",
+			"lastSeq", z.lastSeq, "cursor", state.Cut, "endpoint", z.endpoint)
+		z.resetForSource(topic)
+		z.lastSeq, z.hasLastSeq, z.hasLastLiveSeq = 0, false, false
+		z.publisherID = nil
+		z.cursorAhead = -1
+		z.lastReplayFailure = time.Time{}
+		z.requestSnapshot(ctx, topic, false)
+		return
+	}
+	if state.Status != SnapshotOK && state.Status != SnapshotBusy {
+		z.markSnapshotFailed(state.PublisherID)
+		failed = true
+	}
+	if !failed && state.Status != SnapshotOK {
+		return
+	}
+	if !failed && !z.hasLastSeq {
+		// No base yet: the load on connect did not happen or failed.
+		switch {
+		case state.Cut < 0:
+			z.cursorAhead = -1
+		case z.cursorAhead < 0:
+			z.cursorAhead = state.Cut
+		default:
+			z.cursorAhead = -1
+			logger.Info("Cursor found a stream without a base, rebuilding index",
+				"cursor", state.Cut, "endpoint", z.endpoint)
+			z.requestSnapshot(ctx, topic, false)
+		}
+		return
+	}
+	// Without a snapshot base, gaps are measured from the last live frame.
+	seen, known := z.lastSeq, z.hasLastSeq
+	if failed {
+		seen, known = max(z.lastLiveSeq, z.countedCursor), z.hasLastLiveSeq
+	}
+	if !known || state.Cut < 0 || uint64(state.Cut) <= seen {
+		z.cursorAhead = -1
+		return
+	}
+	if z.cursorAhead < 0 || uint64(z.cursorAhead) <= seen {
+		z.cursorAhead = state.Cut
+		return
+	}
+	missed := uint64(state.Cut) - seen
+	z.countedCursor = uint64(state.Cut)
+	z.cursorAhead = -1
+	metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+	metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(missed))
+	if failed {
+		logger.Info("Cursor is ahead of the idle stream, and the publisher cannot serve a snapshot",
+			"lastLiveSeq", z.lastLiveSeq, "cursor", state.Cut, "missed", missed, "endpoint", z.endpoint)
+		z.hasLastSeq = false
+		return
+	}
+	logger.Info("Cursor is ahead of the idle stream, rebuilding index",
+		"lastSeq", z.lastSeq, "cursor", state.Cut, "missed", missed, "endpoint", z.endpoint)
+	// Without a reset first, a failed load keeps the pod's blocks.
+	z.hasLastSeq = false
+	z.requestSnapshot(ctx, topic, false)
+}
+
 // requestSnapshot queues the publisher's snapshot, event batches that rebuild
 // its cache state up to a sequence cut, and resumes the stream after the cut.
 // A failure starts the cooldown; a SnapshotFailed reply marks the publisher
 // instead.
-func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool {
+func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onConnect bool) bool {
 	logger := log.FromContext(ctx).WithName("zmq-snapshot").WithValues("podIdentifier", z.podIdentifier)
 	started := time.Now()
 	cut, publisherID, batches, err := z.fetchSnapshot(ctx)
+	if onConnect && len(publisherID) > 0 && z.publisherID != nil && !bytes.Equal(publisherID, z.publisherID) {
+		// The engine restarted while the subscriber was away; no live frame on
+		// this connection has shown it.
+		logger.Info("Snapshot on connect shows a restarted publisher, rebuilding index",
+			"endpoint", z.endpoint)
+		z.resetForSource(z.snapshotTopic)
+		z.publisherID = nil
+		z.hasLastLiveSeq = false
+		z.cursorAhead = -1
+	}
+	if err == nil && onConnect {
+		topic = z.snapshotTopic
+	}
 	if err == nil && z.publisherID != nil && !bytes.Equal(publisherID, z.publisherID) {
 		err = fmt.Errorf("snapshot from publisher %x while the live stream is from %x", publisherID, z.publisherID)
 	}

@@ -111,6 +111,13 @@ load, so a failed load after a gap leaves the pod to rebuild from live events.
 A snapshot that loads replaces that state. `replaySocketPort` is deprecated and
 ignored.
 
+An SGLang subscriber loads the snapshot as soon as it connects. Once the live
+stream has been silent for 5 seconds, the subscriber also asks the snapshot
+port every 5 seconds for the engine's last sequence number and publisher
+identity, so it sees a restart or a gap while the engine is idle. Unlike a gap
+in the live stream, a gap found this way keeps the pod's indexed state until a
+snapshot loads.
+
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait
 for a slot, and a snapshot's timeout starts once it holds one.

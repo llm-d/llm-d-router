@@ -37,6 +37,8 @@ type SnapshotChunk struct {
 	Index, Total int
 	// PublisherID is the identity the publisher's live batches carry.
 	PublisherID []byte
+	// Topic is the topic of the publisher's live frames.
+	Topic string
 	// Batches are event batch payloads, decoded like live payloads.
 	Batches [][]byte
 }
@@ -60,14 +62,23 @@ const (
 // snapshot. The subscriber asks over a DEALER socket and loads the snapshot
 // only once every part is in, so a load is all or nothing as with vLLM's
 // single reply.
+//
+// The engine also answers a cursor request with its stream's last sequence,
+// publisher identity and topic, and no snapshot. pollCursor reads it while
+// the stream is idle.
 type ChunkedSnapshotDecoder interface {
 	// DecodeSnapshotChunk decodes one reply message, without the empty
 	// delimiter frame.
 	DecodeSnapshotChunk(frames [][]byte) (SnapshotChunk, error)
+	// DecodeSnapshotCursor decodes a cursor reply, without the empty
+	// delimiter frame.
+	DecodeSnapshotCursor(frames [][]byte) (SnapshotChunk, error)
 }
 
 // snapshotRequest is the request frame vLLM and SGLang publishers both read.
 const snapshotRequest = "snapshot"
+
+const cursorRequest = "cursor"
 
 var (
 	// errSnapshotFailed comes with the identity of the publisher whose state
@@ -116,6 +127,7 @@ func (z *zmqSubscriber) requestChunkedSnapshot(
 	}
 	var first SnapshotChunk
 	var batches [][]byte
+	z.snapshotTopic = ""
 	for index := 0; ; index++ {
 		msg, err := dealer.Recv()
 		if err != nil {
@@ -149,7 +161,32 @@ func (z *zmqSubscriber) requestChunkedSnapshot(
 		}
 		batches = append(batches, chunk.Batches...)
 		if index == first.Total-1 {
+			z.snapshotTopic = first.Topic
 			return first.Cut, first.PublisherID, batches, nil
 		}
 	}
+}
+
+const cursorTimeout = 2 * time.Second
+
+func (z *zmqSubscriber) fetchCursor(ctx context.Context, decoder ChunkedSnapshotDecoder) (SnapshotChunk, error) {
+	ctx, cancel := context.WithTimeout(ctx, cursorTimeout)
+	defer cancel()
+	dealer := zmq4.NewDealer(ctx, zmq4.WithTimeout(cursorTimeout), zmq4.WithDialerMaxRetries(0))
+	defer dealer.Close()
+	if err := dealer.Dial(z.snapshotEndpoint); err != nil {
+		return SnapshotChunk{}, err
+	}
+	if err := dealer.SendMulti(zmq4.NewMsgFrom([]byte{}, []byte(cursorRequest))); err != nil {
+		return SnapshotChunk{}, err
+	}
+	msg, err := dealer.Recv()
+	if err != nil {
+		return SnapshotChunk{}, err
+	}
+	frames := msg.Frames
+	if len(frames) > 0 && len(frames[0]) == 0 {
+		frames = frames[1:]
+	}
+	return decoder.DecodeSnapshotCursor(frames)
 }
