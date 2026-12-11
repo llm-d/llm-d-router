@@ -62,6 +62,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
@@ -777,6 +778,31 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "Success - grpcAllowedMethods defaults to the health checks",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.Empty(t, rawCfg.RequestHandler.GRPCAllowedMethods)
+				require.True(t, cfg.ParserRegistry.AllowsGRPCMethod("/grpc.health.v1.Health/Check"))
+				require.False(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/GetModelInfo"))
+			},
+		},
+		{
+			name:       "Success - grpcAllowedMethods adds a method",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  grpcAllowedMethods:\n  - /vllm.Control/GetModelInfo\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.Equal(t, []string{"/vllm.Control/GetModelInfo"}, rawCfg.RequestHandler.GRPCAllowedMethods)
+				require.True(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/GetModelInfo"))
+				require.False(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/Shutdown"))
+			},
+		},
+		{
+			name:       "Error - grpcAllowedMethods entry without a leading slash",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  grpcAllowedMethods:\n  - vllm.Control/GetModelInfo\n",
+			wantErr:    true,
+		},
+		{
 			name:       "Success - Default Scorer Weight",
 			configText: successWithNoWeightText,
 			wantErr:    false,
@@ -1043,6 +1069,11 @@ func TestInstantiateAndConfigure(t *testing.T) {
 		{
 			name:       "Error (Scheduling) - Two Pickers in One Profile",
 			configText: errorTwoPickersText,
+			wantErr:    true,
+		},
+		{
+			name:       "Error (Scheduling) - Duplicate PluginRef in One Profile",
+			configText: errorDuplicatePluginRefInProfileText,
 			wantErr:    true,
 		},
 		{
@@ -1479,6 +1510,47 @@ schedulingProfiles:
 				require.Equal(t, []string{tc.wantPicker}, pickers, "profile %q", last.Name)
 			}
 		})
+	}
+}
+
+func TestDefaultProfileKeepsConfigOrder(t *testing.T) {
+	registerTestPlugins(t)
+	fwkplugin.Register(bylabel.DecodeRoleType, fwkplugin.StabilityStable, bylabel.DecodeRoleFactory)
+	fwkplugin.Register(bylabel.PrefillRoleType, fwkplugin.StabilityStable, bylabel.PrefillRoleFactory)
+
+	const configText = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- name: first-filter
+  type: decode-filter
+- name: second-filter
+  type: prefill-filter
+- name: first-scorer
+  type: test-scorer
+- name: second-scorer
+  type: test-scorer
+- name: picker
+  type: test-picker
+`
+	want := []string{"first-filter", "second-filter", "first-scorer", "second-scorer", "picker"}
+
+	logger := logging.NewTestLogger()
+	// The loader keeps plugins in a map, so repeat to cover its iteration orders.
+	for range 20 {
+		rawConfig, _, err := LoadRawConfig([]byte(configText), logger)
+		require.NoError(t, err)
+		handle := testutils.NewTestHandle(t.Context())
+		_, err = InstantiateAndConfigure(rawConfig, handle, logger)
+		require.NoError(t, err)
+
+		require.Len(t, rawConfig.SchedulingProfiles, 1)
+		got := make([]string, 0, len(rawConfig.SchedulingProfiles[0].Plugins))
+		for _, ref := range rawConfig.SchedulingProfiles[0].Plugins {
+			got = append(got, ref.PluginRef)
+		}
+		require.Equal(t, want, got)
 	}
 }
 

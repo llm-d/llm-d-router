@@ -41,3 +41,21 @@ func FromSeconds(field string, seconds float64) (time.Duration, error) {
 	}
 	return d, nil
 }
+
+// TTLAndSweep converts a TTL and a sweep interval given in seconds. A zero TTL
+// is returned as zero and a negative TTL is an error. A positive TTL and the
+// sweep must both convert with FromSeconds.
+func TTLAndSweep(ttlField string, ttlSeconds float64, sweepField string, sweepSeconds float64) (ttl, sweep time.Duration, err error) {
+	if ttlSeconds < 0 {
+		return 0, 0, fmt.Errorf("%s must be >= 0, got %v", ttlField, ttlSeconds)
+	}
+	if ttlSeconds > 0 {
+		if ttl, err = FromSeconds(ttlField, ttlSeconds); err != nil {
+			return 0, 0, err
+		}
+	}
+	if sweep, err = FromSeconds(sweepField, sweepSeconds); err != nil {
+		return 0, 0, err
+	}
+	return ttl, sweep, nil
+}

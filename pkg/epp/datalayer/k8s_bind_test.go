@@ -29,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -203,5 +205,171 @@ func TestNotificationDispatchRecoversPanickingExtractor(t *testing.T) {
 	}
 	if got := len(working.GetEvents()); got != 1 {
 		t.Fatalf("working extractor received %d events, want 1", got)
+	}
+}
+
+// readTrackingCache answers Get as an informer would and counts the reads.
+type readTrackingCache struct {
+	cache.Cache
+	gets int
+}
+
+func (c *readTrackingCache) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	c.gets++
+	obj.SetNamespace(key.Namespace)
+	obj.SetName(key.Name)
+	return nil
+}
+
+// liveReadClient stands in for the manager client, whose unstructured reads go
+// to the API server. It fails every read and counts them.
+type liveReadClient struct {
+	client.Client
+	gets int
+}
+
+func (c *liveReadClient) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	c.gets++
+	return errors.New("live API read")
+}
+
+type readTrackingManager struct {
+	*capturingManager
+	cache  *readTrackingCache
+	client *liveReadClient
+}
+
+func (m *readTrackingManager) GetCache() cache.Cache    { return m.cache }
+func (m *readTrackingManager) GetClient() client.Client { return m.client }
+
+// The notification reconciler must read the object from the manager cache:
+// the manager client reads unstructured objects live, so reading through it
+// costs one API GET per event.
+func TestNotificationReconcilerReadsFromCache(t *testing.T) {
+	podGVK := schema.GroupVersionKind{Version: "v1", Kind: "Pod"}
+	base := newCapturingManager(t)
+	mgr := &readTrackingManager{
+		capturingManager: base,
+		cache:            &readTrackingCache{Cache: base.GetCache()},
+		client:           &liveReadClient{Client: base.GetClient()},
+	}
+	ext := extractormocks.NewNotificationExtractor("pods").WithGVK(podGVK)
+	src := sourcenotifications.NewK8sNotificationSource(sourcenotifications.NotificationSourceType, "pods", podGVK)
+	if _, err := bindNotificationSource(src, []fwkdl.NotificationExtractor{ext}, mgr, false); err != nil {
+		t.Fatalf("bindNotificationSource: %v", err)
+	}
+	if len(base.added) != 1 {
+		t.Fatalf("expected 1 controller registered, got %d", len(base.added))
+	}
+	controller, ok := base.added[0].(reconcile.Reconciler)
+	if !ok {
+		t.Fatalf("registered runnable %T is not a Reconciler", base.added[0])
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "pod-a"}}
+	if _, err := controller.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if mgr.client.gets != 0 {
+		t.Errorf("Reconcile read through the manager client %d times, want 0", mgr.client.gets)
+	}
+	if mgr.cache.gets != 1 {
+		t.Errorf("Reconcile read from the cache %d times, want 1", mgr.cache.gets)
+	}
+	events := ext.GetEvents()
+	if len(events) != 1 || events[0].Type != fwkdl.EventAddOrUpdate || events[0].Object.GetName() != "pod-a" {
+		t.Errorf("extractor events = %+v, want one add-or-update of pod-a", events)
+	}
+}
+
+// initialSyncObserver is a NotificationExtractor that counts InitialSyncDone
+// calls.
+type initialSyncObserver struct {
+	*extractormocks.NotificationExtractor
+	syncs int
+}
+
+func (o *initialSyncObserver) InitialSyncDone() { o.syncs++ }
+
+// InitialSyncDone runs once, after the last initial-list key is dispatched
+// without error, and not before.
+func TestNotificationInitialSyncNotifiesObservers(t *testing.T) {
+	podGVK := schema.GroupVersionKind{Version: "v1", Kind: "Pod"}
+	key := types.NamespacedName{Namespace: "default", Name: "pod-a"}
+	newReconciler := func(ext fwkdl.NotificationExtractor, observer *initialSyncObserver) *notificationReconciler {
+		initialSync := newNotificationInitialSync("pods")
+		initialSync.observers = []fwkdl.InitialSyncNotificationExtractor{observer}
+		return &notificationReconciler{
+			reader:      &readTrackingCache{},
+			src:         sourcenotifications.NewK8sNotificationSource(sourcenotifications.NotificationSourceType, "pods", podGVK),
+			extractors:  []fwkdl.NotificationExtractor{ext},
+			initialSync: initialSync,
+			gvk:         podGVK,
+			log:         logr.Discard(),
+		}
+	}
+	waitForSync := func(t *testing.T, rn *notificationReconciler) {
+		t.Helper()
+		wrapped := &notificationInitialSyncSource{SyncingSource: &testSyncingSource{}, initialSync: rn.initialSync}
+		if err := wrapped.WaitForSync(context.Background()); err != nil {
+			t.Fatalf("WaitForSync: %v", err)
+		}
+	}
+	req := reconcile.Request{NamespacedName: key}
+
+	t.Run("empty_initial_list", func(t *testing.T) {
+		observer := &initialSyncObserver{NotificationExtractor: extractormocks.NewNotificationExtractor("pods").WithGVK(podGVK)}
+		rn := newReconciler(observer, observer)
+		waitForSync(t, rn)
+		if observer.syncs != 1 {
+			t.Fatalf("InitialSyncDone calls after an empty initial list = %d, want 1", observer.syncs)
+		}
+	})
+
+	t.Run("after_last_initial_key", func(t *testing.T) {
+		observer := &initialSyncObserver{NotificationExtractor: extractormocks.NewNotificationExtractor("pods").WithGVK(podGVK)}
+		rn := newReconciler(observer, observer)
+		rn.initialSync.tracker.Start(key)
+		waitForSync(t, rn)
+		if observer.syncs != 0 {
+			t.Fatalf("InitialSyncDone called %d times before the initial key was dispatched", observer.syncs)
+		}
+		for range 2 {
+			if _, err := rn.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+		}
+		if observer.syncs != 1 {
+			t.Fatalf("InitialSyncDone calls = %d, want 1", observer.syncs)
+		}
+	})
+
+	t.Run("not_after_failed_dispatch", func(t *testing.T) {
+		observer := &initialSyncObserver{NotificationExtractor: extractormocks.NewNotificationExtractor("pods").WithGVK(podGVK)}
+		failing := extractormocks.NewNotificationExtractor("failing").WithGVK(podGVK).WithExtractError(errors.New("extract failed"))
+		rn := newReconciler(failing, observer)
+		rn.initialSync.tracker.Start(key)
+		waitForSync(t, rn)
+		if _, err := rn.Reconcile(context.Background(), req); err == nil {
+			t.Fatal("Reconcile() = nil, want the extractor error")
+		}
+		if observer.syncs != 0 {
+			t.Fatalf("InitialSyncDone called %d times while the initial key is still pending", observer.syncs)
+		}
+	})
+}
+
+// bindNotificationSource collects the extractors that observe the initial sync.
+func TestBindNotificationSourceCollectsInitialSyncObservers(t *testing.T) {
+	podGVK := schema.GroupVersionKind{Version: "v1", Kind: "Pod"}
+	observer := &initialSyncObserver{NotificationExtractor: extractormocks.NewNotificationExtractor("observer").WithGVK(podGVK)}
+	plain := extractormocks.NewNotificationExtractor("plain").WithGVK(podGVK)
+	src := sourcenotifications.NewK8sNotificationSource(sourcenotifications.NotificationSourceType, "pods", podGVK)
+	initialSync, err := bindNotificationSource(src, []fwkdl.NotificationExtractor{plain, observer}, newCapturingManager(t), false)
+	if err != nil {
+		t.Fatalf("bindNotificationSource: %v", err)
+	}
+	if len(initialSync.observers) != 1 || initialSync.observers[0] != fwkdl.InitialSyncNotificationExtractor(observer) {
+		t.Fatalf("observers = %v, want only the observing extractor", initialSync.observers)
 	}
 }

@@ -79,18 +79,7 @@ func DefaultConfig() Config {
 // pruneDurations returns the idle TTL and sweep interval. A zero TTL turns
 // pruning off.
 func (c Config) pruneDurations() (idleTTL, sweep time.Duration, err error) {
-	if c.IdleTTLSeconds < 0 {
-		return 0, 0, fmt.Errorf("idleTtlSeconds must be >= 0, got %v", c.IdleTTLSeconds)
-	}
-	if c.IdleTTLSeconds > 0 {
-		if idleTTL, err = duration.FromSeconds("idleTtlSeconds", c.IdleTTLSeconds); err != nil {
-			return 0, 0, err
-		}
-	}
-	if sweep, err = duration.FromSeconds("sweepSeconds", c.SweepSeconds); err != nil {
-		return 0, 0, err
-	}
-	return idleTTL, sweep, nil
+	return duration.TTLAndSweep("idleTtlSeconds", c.IdleTTLSeconds, "sweepSeconds", c.SweepSeconds)
 }
 
 func (c Config) validate() error {

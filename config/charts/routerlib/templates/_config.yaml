@@ -2,9 +2,25 @@
 {{ include "llm-d-epp.router-config" (dict "root" .) }}{{ include "llm-d-epp.latency-predictor-config" . }}
 {{- end -}}
 
+{{/*
+requestHandler fields that chart values add to the built-in EPP configs.
+*/}}
+{{- define "llm-d-epp.request-handler-settings" -}}
+{{- with .Values.router.epp.bodyFieldsSanitizationPolicy }}
+bodyFieldsSanitizationPolicy: {{ . | quote }}
+{{- end }}
+{{- with .Values.router.epp.grpcAllowedMethods }}
+grpcAllowedMethods:
+{{- range . }}
+- {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{- define "llm-d-epp.plugins-config-data" -}}
 {{- with .root -}}
 {{- $pluginsConfig := .Values.router.epp.pluginsConfig | default dict }}
+{{- $requestHandler := include "llm-d-epp.request-handler-settings" . | trim }}
 {{- if not (kindIs "map" $pluginsConfig) }}
 {{- fail "router.epp.pluginsConfig must be a map" }}
 {{- end }}
@@ -26,6 +42,8 @@
       {{- $parsers = list "vllminference-parser" "vllmgrpc-parser" "passthrough-parser" }}
     {{- else if and (eq $modelServerType "sglang") (eq $modelServerProtocol "grpc") }}
       {{- $parsers = list "sglanggrpc-parser" "passthrough-parser" }}
+    {{- else if and (eq $modelServerType "sglang") (eq $modelServerProtocol "http") }}
+      {{- $parsers = list "openai-parser" "anthropic-parser" "sglanghttp-parser" "systemone-parser" "passthrough-parser" }}
     {{- else if eq $modelServerType "triton" }}
       {{- $parsers = append $parsers "passthrough-parser" }}
     {{- end }}
@@ -103,11 +121,16 @@
       - pluginRef: prefix-cache-scorer
         weight: 3
     {{- end }}
-    {{- if $parsers }}
+    {{- if or $parsers $requestHandler }}
     requestHandler:
+      {{- if $parsers }}
       parsers:
       {{- range $p := $parsers }}
       - pluginRef: {{ $p }}
+      {{- end }}
+      {{- end }}
+      {{- with $requestHandler }}
+      {{- . | nindent 6 }}
       {{- end }}
     {{- end }}
   {{- end }}
@@ -129,6 +152,9 @@
     requestHandler:
       parsers:
       - pluginRef: passthrough-parser
+      {{- with $requestHandler }}
+      {{- . | nindent 6 }}
+      {{- end }}
     schedulingProfiles:
     - name: default
       plugins:
@@ -170,7 +196,8 @@ metadata:
 data:
 {{- $data := include "llm-d-epp.plugins-config-data" $ }}
 {{- $crossReplica := (.Values.router.epp.crossReplica | default dict).enabled }}
-{{- if or $crossReplica .Values.router.epp.watchConfigFile }}
+{{- $sharedPlugins := .Values.router.epp.sharedPlugins }}
+{{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins }}
   {{- $files := printf "%s\n" $data | fromYaml }}
   {{- $filename := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" }}
   {{- if .Values.router.epp.watchConfigFile }}
@@ -181,12 +208,21 @@ data:
       {{- fail "router.epp.watchConfigFile requires a bundled config or router.epp.pluginsConfig for the selected file" }}
     {{- end }}
   {{- end }}
+  {{- if $sharedPlugins }}
+    {{- if not (hasKey $files $filename) }}
+      {{- fail "router.epp.sharedPlugins requires the selected pluginsConfigFile in the chart ConfigMap" }}
+    {{- end }}
+    {{- $config := include "llm-d-router.sharedPlugins.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
+    {{- $_ := set $files $filename $config }}
+  {{- end }}
   {{- if $crossReplica }}
     {{- if not (hasKey $files $filename) }}
       {{- fail "router.epp.crossReplica.enabled requires the selected pluginsConfigFile in the chart ConfigMap" }}
     {{- end }}
     {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
+  {{- end }}
+  {{- if or $sharedPlugins $crossReplica }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}

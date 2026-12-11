@@ -20,8 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
-	"regexp"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -39,13 +39,6 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
-
-// validRequestID bounds a client-supplied x-request-id to alphanumerics and
-// dashes, at most 128 characters. handleInference replaces a header that fails
-// the match with a generated UUID before it reaches error responses; the
-// request-logging middleware redacts it. This keeps attacker-controlled content
-// out of both surfaces.
-var validRequestID = regexp.MustCompile(`^[a-zA-Z0-9\-]{1,128}$`)
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	receivedAt := time.Now()
@@ -115,7 +108,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
+	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
 	if requestIDReplaced {
 		requestID = uuid.New().String()
 	}
@@ -125,17 +118,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	// is logged.
 	reject := func(status int, msg string) {
 		reqLog.V(logutil.DEFAULT).Info("request rejected", "status", status, "route", route)
-		rejectInference(reqLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
+		rejectInference(reqLog, cw, apiType, status, reqcommon.WithRequestID(msg, requestID))
 	}
 
 	var err error
-	body, err = io.ReadAll(io.LimitReader(r.Body, s.maxRequestBodySize*config.BytesPerMB+1))
+	maxBytes := s.maxRequestBodySize * config.BytesPerMB
+	body, err = readRequestBody(r.Body, r.ContentLength, maxBytes)
 	if err != nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
 		return
 	}
-	if int64(len(body)) > s.maxRequestBodySize*config.BytesPerMB {
+	if int64(len(body)) > maxBytes {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusRequestEntityTooLarge, "request body too large")
 		return
@@ -169,11 +163,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 				coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
 			}
 		} else {
-			// A token route keeps the client token IDs. kv_transfer_params and
-			// ec_transfer_params tell a model server which pod to pull KV blocks
-			// or encoder outputs from, so only the connectors and the EPP may
-			// write them. A worker also reads them from vllm_xargs and from
-			// sampling_params.
+			// A token route keeps the client token IDs. kv_transfer_params,
+			// ec_transfer_params, and the SGLang bootstrap fields tell a model
+			// server which pod to pull KV blocks or encoder outputs from, so only
+			// the connectors and the EPP may write them. A vLLM worker also reads
+			// the transfer params from vllm_xargs and from sampling_params.
 			droppedFields = reqcommon.StripTransferParams(parsed)
 		}
 	}
@@ -328,6 +322,50 @@ var inspectedRequestFields = map[string]struct{}{
 	"features":                    {},
 }
 
+// readBodyInitialCap bounds the first buffer allocated from a client-declared
+// Content-Length. A stalled upload then cannot reserve up to maxRequestBodySize
+// before sending bytes. The extra byte lets an exact 1 MB body hit EOF without
+// growing.
+const readBodyInitialCap = config.BytesPerMB + 1
+
+// readRequestBody reads at most maxBytes+1 bytes from r. When contentLength is
+// positive and at most maxBytes, it pre-sizes the buffer up to
+// readBodyInitialCap and grows toward contentLength+1 as bytes arrive. When a
+// read fails, it returns the bytes read before the error.
+func readRequestBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
+	limit := maxBytes + 1
+	if contentLength <= 0 || contentLength > maxBytes || maxBytes >= int64(math.MaxInt) {
+		return io.ReadAll(io.LimitReader(r, limit))
+	}
+
+	lr := io.LimitedReader{R: r, N: limit}
+	target := contentLength + 1
+	buf := make([]byte, 0, min(target, readBodyInitialCap))
+	for {
+		if len(buf) == cap(buf) {
+			growBy := min(int64(cap(buf)), limit-int64(cap(buf)))
+			nextCap := int64(cap(buf)) + growBy
+			if int64(len(buf)) < target {
+				nextCap = min(nextCap, target)
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+		if int64(len(buf)) == limit {
+			return buf, nil
+		}
+	}
+}
+
 // decodeRequestBody parses a JSON object body, applying inspectedRequestFields.
 func decodeRequestBody(raw []byte) (map[string]any, error) {
 	return reqcommon.DecodeRequestBody(raw, inspectedRequestFields)
@@ -340,11 +378,11 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 // other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
-		return http.StatusBadRequest, fmt.Sprintf("bad request (request_id: %s)", requestID)
+		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)
 	}
 	var upstream *pipeline.UpstreamError
 	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
-		return http.StatusServiceUnavailable, fmt.Sprintf("%s service unavailable (request_id: %s)", upstream.Step, requestID)
+		return http.StatusServiceUnavailable, reqcommon.WithRequestID(upstream.Step+" service unavailable", requestID)
 	}
 	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
 		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
@@ -357,9 +395,9 @@ func classifyPipelineError(err error, requestID string) (int, string) {
 // when the body has none.
 func upstreamRejectionMessage(upstream *pipeline.UpstreamError, requestID string) string {
 	if msg := reqcommon.APIErrorMessage([]byte(upstream.Body)); msg != "" {
-		return fmt.Sprintf("%s (request_id: %s)", msg, requestID)
+		return reqcommon.WithRequestID(msg, requestID)
 	}
-	return fmt.Sprintf("%s rejected the request: HTTP %d (request_id: %s)", upstream.Step, upstream.StatusCode, requestID)
+	return reqcommon.WithRequestID(fmt.Sprintf("%s rejected the request: HTTP %d", upstream.Step, upstream.StatusCode), requestID)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

@@ -21,12 +21,20 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc"
+	pb "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/api/gen"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 )
 
 // testParser is a simple mock parser for testing routing logic.
@@ -265,5 +273,82 @@ func TestParserRegistryDuplicateTypes(t *testing.T) {
 	_, err := registry.Resolve("/v1/completions")
 	if err == nil {
 		t.Error("expected error resolving path for skipped parser type, but succeeded")
+	}
+}
+
+func TestParserRegistrySGLangHTTPPaths(t *testing.T) {
+	registry := NewParserRegistry([]fwkrh.Parser{
+		openai.NewOpenAIParser(),
+		anthropic.NewAnthropicParser(),
+		sglanghttp.NewSGLangHTTPParser(),
+		passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "generate", path: "/generate", want: sglanghttp.SGLangHTTPParserType},
+		{name: "generate_trailing_slash", path: "/generate/", want: sglanghttp.SGLangHTTPParserType},
+		{name: "prefixed_generate", path: "/proxy/generate", want: sglanghttp.SGLangHTTPParserType},
+		{name: "vertex_generate_falls_through", path: "/vertex_generate", want: passthrough.PassthroughParserType},
+		{name: "health_generate_falls_through", path: "/health_generate", want: passthrough.PassthroughParserType},
+		{name: "regenerate_falls_through", path: "/regenerate", want: passthrough.PassthroughParserType},
+		{name: "openai_audio_generate_wins", path: "/v1/audio/generate", want: openai.OpenAIParserType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parser, err := registry.Resolve(tc.path)
+			if err != nil {
+				t.Fatalf("Resolve(%q) error = %v", tc.path, err)
+			}
+			if got := parser.TypedName().Type; got != tc.want {
+				t.Errorf("Resolve(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+// The parser lists are the ones that the Helm charts render for gRPC pools.
+func TestParserRegistryAllowsGRPCMethod(t *testing.T) {
+	vllmRegistry := NewParserRegistry([]fwkrh.Parser{
+		vllminference.NewVllmInferenceParser(), vllmgrpc.NewVllmGRPCParser(), passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+	sglangRegistry := NewParserRegistry([]fwkrh.Parser{
+		sglanggrpc.NewSGLangGRPCParser(), passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+	extended := NewParserRegistry([]fwkrh.Parser{
+		vllminference.NewVllmInferenceParser(), passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{"/vllm.Control/GetModelInfo"})
+	require.NoError(t, err)
+	extended.SetGRPCMethodAllowlist(methods)
+
+	tests := []struct {
+		name     string
+		registry *ParserRegistry
+		path     string
+		want     bool
+	}{
+		{name: "vllm_generate_is_claimed", registry: vllmRegistry, path: "/vllm.Inference/Generate", want: true},
+		{name: "vllm_generate_stream_is_claimed", registry: vllmRegistry, path: "/vllm.Inference/GenerateStream", want: true},
+		{name: "vllm_health_check_is_listed", registry: vllmRegistry, path: "/grpc.health.v1.Health/Check", want: true},
+		{name: "vllm_engine_generate_is_claimed", registry: vllmRegistry, path: pb.VllmEngine_Generate_FullMethodName, want: true},
+		{name: "vllm_engine_health_check_is_listed", registry: vllmRegistry, path: pb.VllmEngine_HealthCheck_FullMethodName, want: true},
+		{name: "vllm_engine_abort_is_denied", registry: vllmRegistry, path: pb.VllmEngine_Abort_FullMethodName, want: false},
+		{name: "vllm_control_shutdown_is_denied", registry: vllmRegistry, path: "/vllm.Control/Shutdown", want: false},
+		{name: "vllm_control_load_lora_is_denied", registry: vllmRegistry, path: "/vllm.Control/LoadLora", want: false},
+		{name: "vllm_control_get_model_info_is_denied_by_default", registry: vllmRegistry, path: "/vllm.Control/GetModelInfo", want: false},
+		{name: "sglang_generate_is_claimed", registry: sglangRegistry, path: "/sglang.api.v1.SglangService/Generate", want: true},
+		{name: "sglang_health_check_is_listed", registry: sglangRegistry, path: "/sglang.api.v1.SglangService/HealthCheck", want: true},
+		{name: "sglang_abort_is_denied", registry: sglangRegistry, path: "/sglang.api.v1.SglangService/Abort", want: false},
+		{name: "configured_method_is_allowed", registry: extended, path: "/vllm.Control/GetModelInfo", want: true},
+		{name: "configured_list_denies_other_methods", registry: extended, path: "/vllm.Control/Shutdown", want: false},
+		{name: "nil_registry_denies", registry: nil, path: "/grpc.health.v1.Health/Check", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.registry.AllowsGRPCMethod(tt.path))
+		})
 	}
 }

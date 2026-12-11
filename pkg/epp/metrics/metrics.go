@@ -285,6 +285,7 @@ func InitFairnessIDResolutionMetrics(inferencePool string) {
 		tracing.AttributionSourceHeader,
 		tracing.AttributionSourceAgentIdentity,
 		tracing.AttributionSourceDerivedRoot,
+		tracing.AttributionSourceTenantKey,
 		tracing.AttributionSourceDefault,
 	} {
 		llmdFairnessIDOverflowCounter.WithLabelValues(source, inferencePool)

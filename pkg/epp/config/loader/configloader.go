@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	configapiv1alpha1 "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
@@ -147,6 +148,7 @@ func InstantiateAndConfigure(
 	if len(dataConfig.Sources) == 0 {
 		logger.Info("No data sources configured; metrics collection is disabled")
 	}
+	warnStaleScrapeIntervals(handle, dataConfig, logger)
 
 	featureGates, err := loadFeatureConfig(rawConfig.FeatureGates)
 	if err != nil {
@@ -168,6 +170,11 @@ func InstantiateAndConfigure(
 	if err != nil {
 		return nil, fmt.Errorf("parser registry build failed: %w", err)
 	}
+	grpcMethods, err := reqcommon.NewGRPCMethodAllowlist(rawConfig.RequestHandler.GRPCAllowedMethods)
+	if err != nil {
+		return nil, fmt.Errorf("requestHandler.grpcAllowedMethods: %w", err)
+	}
+	parserRegistry.SetGRPCMethodAllowlist(grpcMethods)
 
 	dataProducerPhases, err := buildDataProducerPhases(rawConfig.RequestHandler.DataProducers, handle)
 	if err != nil {
@@ -382,7 +389,15 @@ func buildSchedulerConfig(
 	for _, cfgProfile := range configProfiles {
 		fwProfile := scheduling.NewSchedulerProfile().WithName(cfgProfile.Name)
 
+		// The reload path skips validateSchedulingProfiles, so duplicates are rejected here.
+		seen := sets.New[string]()
 		for _, pluginRef := range cfgProfile.Plugins {
+			if seen.Has(pluginRef.PluginRef) {
+				return nil, fmt.Errorf("schedulingProfiles[%s] lists plugin '%s' more than once",
+					cfgProfile.Name, pluginRef.PluginRef)
+			}
+			seen.Insert(pluginRef.PluginRef)
+
 			plugin := handle.Plugin(pluginRef.PluginRef)
 			if plugin == nil { // Should be caught by validation, but defensive check.
 				return nil, fmt.Errorf(

@@ -1444,6 +1444,8 @@ func TestProcessor(t *testing.T) {
 				t.Parallel()
 				endpoints := []fwkdl.Endpoint{
 					makeEndpoint(map[string]string{bylabel.RoleLabel: "unknown-role"}),
+					// Every role filter rejects a label that is present with an empty value.
+					makeEndpoint(map[string]string{bylabel.RoleLabel: ""}),
 				}
 
 				prefill, decode, interleaved := partitionEndpoints(endpoints)
