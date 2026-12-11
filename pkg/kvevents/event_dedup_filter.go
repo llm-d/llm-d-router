@@ -143,10 +143,13 @@ func (f *eventDedupFilter) trackStore(scope blockScope, blockHashes []uint64) {
 // returns only the hashes that should actually be evicted from the index: a
 // hash is forwarded when its count reaches zero, or when it was never tracked
 // (defensive pass-through). The returned slice preserves the input order and
-// multiplicity.
-func (f *eventDedupFilter) filterRemove(scope blockScope, blockHashes []uint64) []uint64 {
+// multiplicity. With podWide, the second result holds the hashes whose last
+// reference in any scope of the pod this call released.
+func (f *eventDedupFilter) filterRemove(
+	scope blockScope, blockHashes []uint64, podWide bool,
+) (kept, released []uint64) {
 	if f == nil || len(blockHashes) == 0 {
-		return blockHashes
+		return blockHashes, nil
 	}
 
 	f.mu.Lock()
@@ -156,9 +159,9 @@ func (f *eventDedupFilter) filterRemove(scope blockScope, blockHashes []uint64) 
 	ps := scope.podScope()
 	counts := pod[ps]
 	if counts == nil {
-		return blockHashes // unknown pod or scope -> defensive pass-through
+		return blockHashes, nil // unknown pod or scope -> defensive pass-through
 	}
-	kept := make([]uint64, 0, len(blockHashes))
+	kept = make([]uint64, 0, len(blockHashes))
 	for _, h := range blockHashes {
 		count, ok := counts[h]
 		if !ok || count <= 0 {
@@ -169,6 +172,9 @@ func (f *eventDedupFilter) filterRemove(scope blockScope, blockHashes []uint64) 
 		if count == 0 {
 			delete(counts, h)
 			kept = append(kept, h) // last reference released -> evict for real
+			if podWide && !referenced(pod, h) {
+				released = append(released, h)
+			}
 			continue
 		}
 		counts[h] = count // still referenced -> suppress this remove
@@ -179,7 +185,17 @@ func (f *eventDedupFilter) filterRemove(scope blockScope, blockHashes []uint64) 
 			delete(f.refs, scope.podIdentifier)
 		}
 	}
-	return kept
+	return kept, released
+}
+
+// referenced reports whether any scope of the pod holds a reference to the hash.
+func referenced(pod map[podScope]map[uint64]int, hash uint64) bool {
+	for _, counts := range pod {
+		if counts[hash] > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // clear drops all reference counts for a pod. It is invoked on

@@ -37,15 +37,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       src: ${{ steps.filter.outputs.src }}
+      base_sha: ${{ steps.base.outputs.pinned_base_sha }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
+      - name: Resolve base commit
+        id: base
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          mode: resolve
       - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
             src:
               - '**/*.go'
+              - '**/*.sh'
               - Dockerfile.*
               - Makefile*
               - go.mod
@@ -59,6 +66,9 @@ jobs:
               - docs/telemetry.md
               - docs/metrics.md
               - test/**
+              - .github/actions/merge-pr-onto-base/action.yml
+              - .github/scripts/merge-pr-onto-base.*
+              - .github/scripts/verify-dockerfile-copy-coverage.*
               - .github/workflows/ci-lint.yaml
 
   lint:
@@ -66,22 +76,25 @@ jobs:
     if: ${{ needs.check-changes.outputs.src == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      sarif_uploaded: ${{ steps.upload-sarif-artifact.outputs.artifact-id != '' }}
     permissions:
       contents: read
       actions: read
-      security-events: write
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
+
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
 
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
-
-      - name: Verify go.mod and go.sum are tidy
-        run: go mod tidy -diff
+          cache: false
 
       - name: Create Go cache dirs
         id: go-cache
@@ -99,6 +112,11 @@ jobs:
           restore-keys: |
             gomod-${{ runner.os }}-
 
+      - name: Verify go.mod and go.sum are tidy
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: go mod tidy -diff
+
       - name: Restore Go build cache
         id: go-build-cache
         uses: actions/cache/restore@v6
@@ -107,6 +125,17 @@ jobs:
           key: gobuild-lint-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
           restore-keys: |
             gobuild-lint-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-
+
+      - name: Test merge-pr-onto-base script
+        run: bash .github/scripts/merge-pr-onto-base.test.sh
+
+      - name: Test verify-dockerfile-copy-coverage script
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: bash .github/scripts/verify-dockerfile-copy-coverage.test.sh
+
+      - name: Verify copyright notices
+        run: make verify-boilerplate
 
       - name: Verify telemetry generation and contracts
         env:
@@ -128,9 +157,10 @@ jobs:
         run: make lint
 
       - name: Run govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.3.0
-          govulncheck ./...
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make vulncheck
 
       # A lint or govulncheck failure would otherwise skip gosec, leaving the
       # SARIF upload below with no file for that commit. Gated on the build
@@ -143,24 +173,10 @@ jobs:
           GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
         run: make lint-security
 
-      # Fork PRs run with a read only GITHUB_TOKEN that cannot upload SARIF.
-      # merge_group is excluded because the checked-out ref is the merge
-      # queue's ephemeral gh-readonly-queue branch, which GitHub can delete
-      # before the upload's processing wait completes, failing the call with
-      # "ref not found". The persistent pull_request/push runs already cover
-      # code scanning for the branch.
-      # Pinned to a commit SHA rather than a tag, unlike other actions in this
-      # workflow, per GitHub's guidance for actions that write security data.
-      - name: Upload gosec SARIF
-        if: ${{ !cancelled() && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
-        with:
-          sarif_file: gosec.sarif
-          category: gosec
-
-      # On runs that skip the upload above the artifact is the only way to
-      # reach the findings.
+      # On runs that skip the Code Scanning upload below (fork PRs, merge_group),
+      # this artifact is the only way to reach the findings.
       - name: Upload gosec SARIF artifact
+        id: upload-sarif-artifact
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
@@ -175,6 +191,66 @@ jobs:
         with:
           path: ${{ steps.go-cache.outputs.build }}
           key: gobuild-lint-${{ runner.os }}-go${{ steps.go-cache.outputs.goversion }}-${{ github.sha }}
+
+  # Separated from lint so security-events: write is never granted to a job that
+  # checks out PR code. Fork PRs run with a read-only GITHUB_TOKEN that cannot
+  # upload SARIF. merge_group is excluded because its ephemeral gh-readonly-queue
+  # branch can be deleted before upload processing completes ("ref not found").
+  upload-gosec-sarif:
+    needs: lint
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.lint.result != 'cancelled' &&
+        needs.lint.result != 'skipped' &&
+        needs.lint.outputs.sarif_uploaded == 'true' &&
+        github.event_name != 'merge_group' &&
+        github.event_name != 'pull_request_target' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Download gosec SARIF artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: gosec-sarif
+
+      # Pinned to a commit SHA rather than a tag, unlike other actions in this
+      # workflow, per GitHub's guidance for actions that write security data.
+      - name: Upload gosec SARIF
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: gosec.sarif
+          category: gosec
+          ref: ${{ github.ref }}
+          sha: ${{ github.sha }}
+
+  # The bundle under docs/review/ links to files and routes paths across the
+  # repository, so a change anywhere can break it and no path filter applies.
+  # The script needs only the Python standard library, so it runs on the
+  # runner instead of in the builder that make verify-review-playbook uses.
+  review-playbook:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      # Independent single job with no cross-job artifacts; unpinned resolution is safe.
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+
+      - name: Verify review playbook
+        run: |
+          python3 hack/render_playbook.py --check || {
+            echo "::error::Review bundle check failed. A new package under cmd/, pkg/, or internal/ needs a row in docs/review/playbooks/review_a_pull_request.md. See docs/review/playbooks/maintain_review_bundle.md."
+            exit 1
+          }
 
   # The configs under test/testdata/plugins/stable/ are the written-down form of the
   # backwards-compatibility promise made when a plugin is promoted to Stable. Editing
@@ -191,9 +267,14 @@ jobs:
           # The diff below needs the merge base with the target branch.
           fetch-depth: 0
 
+      # Independent single job with no cross-job artifacts; unpinned resolution is safe.
+      - name: Merge PR onto live base branch
+        id: merge-base
+        uses: ./.github/actions/merge-pr-onto-base
+
       - name: Fail on modified or deleted frozen plugin configs
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.merge-base.outputs.base_sha }}
         run: |
           set -euo pipefail
 

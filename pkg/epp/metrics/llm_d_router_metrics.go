@@ -35,7 +35,7 @@ var (
 	requestLabelsWithAPISurfaceStreaming = append(append([]string{}, requestLabelsWithAPISurface...), "streaming")
 )
 
-// --- llm-d Inference Objective Metrics ---
+// --- llm-d Request Metrics ---
 var (
 	llmdRequestCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -82,6 +82,24 @@ var (
 		append(append([]string{}, requestLabelsWithAPISurface...), "outcome", "reason"),
 	)
 
+	llmdBodyFieldsSanitizedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "body_fields_sanitized_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.", compbasemetrics.ALPHA),
+		},
+		[]string{"component", "route", "action"},
+	)
+
+	llmdTrustedCallerAuthFailuresTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "trusted_caller_auth_failures_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of requests carrying router-owned body fields that failed trusted caller authentication, by reason.", compbasemetrics.ALPHA),
+		},
+		[]string{"reason"},
+	)
+
 	llmdRequestLatencies = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -100,6 +118,28 @@ var (
 			Buckets:   metricsutil.RequestSizeBuckets,
 		},
 		requestLabelsWithAPISurface,
+	)
+
+	llmdRequestBodyBufferedBytes = prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "request_body_buffered_bytes",
+			Help:      metricsutil.HelpMsgWithStability("Buffered request body bytes currently held by the EPP.", compbasemetrics.ALPHA),
+		},
+		func() float64 {
+			if fn := requestBodyBufferedBytesProvider.Load(); fn != nil {
+				return float64((*fn)())
+			}
+			return 0
+		},
+	)
+
+	llmdRequestBodyBudgetRejections = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "request_body_budget_rejections_total",
+			Help:      metricsutil.HelpMsgWithStability("Requests rejected with HTTP 429 because the EPP request-body memory budget was exhausted.", compbasemetrics.ALPHA),
+		},
 	)
 
 	llmdResponseSizes = prometheus.NewHistogramVec(
@@ -356,6 +396,33 @@ var (
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
 	)
 
+	llmdFlowControlReplicasQueueSize = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_replicas_queue_size",
+			Help:      metricsutil.HelpMsgWithStability("Requests held in the Flow Control queues of all EPP replicas sharing the cross-replica syncer.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
+	llmdFlowControlReplicasRecentWait = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_replicas_recent_wait_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Mean queue time of the requests that left the Flow Control queues of all EPP replicas sharing the cross-replica syncer in the last 30 seconds, dispatched, expired or cancelled; 0 when none.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
+	llmdFlowControlReplicasLastDispatch = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_replicas_last_dispatch_timestamp_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Unix time at which any EPP replica sharing the cross-replica syncer last dispatched a request of the band; 0 when none did.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlQueueBytes = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -363,6 +430,19 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Current total size in bytes of requests actively held in the Flow Control queue.", compbasemetrics.ALPHA),
 		},
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
+	)
+
+	llmdFlowControlPeerQueuedRequests = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_peer_queued_requests",
+			Help: metricsutil.HelpMsgWithStability(
+				"Requests queued per priority band on the other EPP replicas of the pool, including requests "+
+					"dispatched and not yet on an endpoint, as last read from the cross-replica syncer. Reported only "+
+					"when flowControl.crossReplica is set.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
 	)
 
 	llmdFlowControlPoolSaturation = prometheus.NewGaugeVec(
@@ -595,26 +675,26 @@ var (
 		[]string{"source_type"},
 	)
 
-	// LlmdCrossReplicaPublishesTotal records per-endpoint cross-replica
-	// publishes per state key and outcome.
+	// LlmdCrossReplicaPublishesTotal records cross-replica publishes, one per
+	// endpoint or flow control state, per state key and outcome.
 	LlmdCrossReplicaPublishesTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "cross_replica_publishes_total",
-			Help:      metricsutil.HelpMsgWithStability("Per-endpoint cross-replica state publishes per state key and outcome.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Per-endpoint or per-flow-control-state cross-replica state publishes per state key and outcome.", compbasemetrics.ALPHA),
 		},
 		[]string{"state_key", "outcome"},
 	)
 
 	// LlmdCrossReplicaLastPublishTimestamp records when a state key last
-	// completed a clean publish cycle (every attempted endpoint published), so
-	// time() minus it bounds how old this replica's shared state can be for
-	// its peers.
+	// completed a clean publish cycle (every attempted endpoint or flow control state
+	// published), so time() minus it bounds how old this replica's shared
+	// state can be for its peers.
 	LlmdCrossReplicaLastPublishTimestamp = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "cross_replica_last_publish_timestamp_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Unix time of the last cross-replica publish cycle in which every attempted endpoint published, per state key.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Unix time of the last cross-replica publish cycle in which every attempted endpoint or priority band published, per state key.", compbasemetrics.ALPHA),
 		},
 		[]string{"state_key"},
 	)

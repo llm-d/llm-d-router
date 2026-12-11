@@ -61,3 +61,22 @@ func BenchmarkCostAwareMemoryIndexLookup(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkCostAwareIndexEvictCycle measures one BlockRemoved-shaped cycle: add
+// a 16-block engine chain, then evict it, with V(TRACE) disabled.
+func BenchmarkCostAwareIndexEvictCycle(b *testing.B) {
+	idx, err := kvblock.NewCostAwareMemoryIndex(kvblock.DefaultCostAwareMemoryIndexConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	engineKeys, requestKeys, entries, ctx := evictCycleInputs(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := idx.Add(ctx, engineKeys, requestKeys, entries); err != nil {
+			b.Fatal(err)
+		}
+		if err := idx.Evict(ctx, kvblock.EngineKey, engineKeys, entries); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

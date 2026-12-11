@@ -771,6 +771,38 @@ func TestVllmInferenceParser_RewriteModelName(t *testing.T) {
 	})
 }
 
+func TestVllmInferenceParser_DropTransferFields(t *testing.T) {
+	parser := NewVllmInferenceParser()
+
+	t.Run("non-PayloadBytes payload fails closed", func(t *testing.T) {
+		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadMap{"a": 1})
+		require.ErrorContains(t, err, "unexpected payload type")
+		require.Nil(t, rewritten)
+		require.Nil(t, dropped)
+	})
+
+	t.Run("drops transfer params and reports field names", func(t *testing.T) {
+		framed, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+			Model:  "meta-llama/Llama-3.1-8B",
+			Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+			Kv: &vllmpb.KVCacheParameters{
+				CacheSalt:                "tenant-a",
+				KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParamsJson{KvTransferParamsJson: `{"do_remote_prefill":true}`},
+			},
+		})
+		require.NoError(t, err)
+
+		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadBytes(framed))
+		require.NoError(t, err)
+		require.Equal(t, []string{"kv.kv_transfer_params_json"}, dropped)
+
+		var out vllmpb.GenerateRequest
+		grpctest.Unmarshal(t, rewritten.(fwkrequest.PayloadBytes), &out)
+		require.Nil(t, out.GetKv().GetKvTransferParamsEncoding())
+		require.Equal(t, "tenant-a", out.GetKv().GetCacheSalt())
+	})
+}
+
 func TestVllmInferenceParser_RewriteModelName_BaseModelsConfig(t *testing.T) {
 	newConfigured := func(t *testing.T) *VllmInferenceParser {
 		t.Helper()

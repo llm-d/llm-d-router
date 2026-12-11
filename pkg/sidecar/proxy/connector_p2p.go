@@ -210,9 +210,10 @@ type httpSequentialPDLeg struct {
 	decodeBody  []byte
 	toolFields  *toolCallingRequest
 	streaming   bool
-	// cachedTokens is the prefill pod's count from its usage block, nil when
-	// prefill returned none.
-	cachedTokens *int
+	// cachedTokens and createdCacheTokens are the prefill pod's counts from
+	// its usage block, nil when prefill returned none.
+	cachedTokens       *int
+	createdCacheTokens *int
 }
 
 func (l *httpSequentialPDLeg) report(ctx context.Context) {
@@ -221,7 +222,9 @@ func (l *httpSequentialPDLeg) report(ctx context.Context) {
 
 func (l *httpSequentialPDLeg) runPrefill(prefillCtx context.Context, prefillHandler http.Handler, pw *bufferedResponseWriter, r *http.Request, prefillSpan trace.Span) error {
 	l.toolFields.compareDispatchedForSpan(l.prefillBody, prefillSpan)
-	return servePrefill(prefillHandler, pw, cloneRequestWithBody(prefillCtx, r, l.prefillBody))
+	prefillReq := cloneRequestWithBody(prefillCtx, r, l.prefillBody)
+	setPrefillDPRank(prefillReq)
+	return servePrefill(prefillHandler, pw, prefillReq)
 }
 
 func (l *httpSequentialPDLeg) completePrefill(prefillCtx context.Context, w http.ResponseWriter, r *http.Request, pw *bufferedResponseWriter, prefillErr error, prefillSpan trace.Span) bool {
@@ -250,7 +253,7 @@ func (l *httpSequentialPDLeg) completePrefill(prefillCtx context.Context, w http
 	prefillSpan.End()
 	logger.V(logging.DEBUG).Info("PD Multi Tier prefill request completed", "status", pw.statusCode)
 	if !prefillFailed {
-		l.cachedTokens = prefillCachedTokens(logger, pw.bodyBytes())
+		l.cachedTokens, l.createdCacheTokens = prefillCacheCounts(logger, pw.bodyBytes())
 		return true
 	}
 	// Return the prefill error verbatim; decode is never dispatched, so it
@@ -275,14 +278,17 @@ func (l *httpSequentialPDLeg) completePrefill(prefillCtx context.Context, w http
 
 func (l *httpSequentialPDLeg) serveDecode(decodeCtx context.Context, decodeWriter http.ResponseWriter, r *http.Request, decodeSpan trace.Span) {
 	l.toolFields.compareDispatchedForSpan(l.decodeBody, decodeSpan)
-	if l.cachedTokens == nil {
+	if l.cachedTokens == nil && l.createdCacheTokens == nil {
 		l.s.decoderProxy.ServeHTTP(decodeWriter, cloneRequestWithBody(decodeCtx, r, l.decodeBody))
 		return
 	}
 	// Decode pulls the prompt blocks prefill stored, so its own count reports
 	// the pulled prompt as cached. The prefill count is the one that measured
 	// the prompt cache, as on the vLLM gRPC leg and the coordinator.
-	rewriter, finalize := usage.NewCachedTokensResponseWriter(decodeWriter, *l.cachedTokens, l.streaming)
+	rewriter, finalize := usage.NewResponseWriter(decodeWriter, usage.Options{
+		CachedTokens:       l.cachedTokens,
+		CreatedCacheTokens: l.createdCacheTokens,
+	}, l.streaming)
 	l.s.decoderProxy.ServeHTTP(rewriter, cloneRequestWithBody(decodeCtx, r, l.decodeBody))
 	// A failed flush is a failed write to the client, which the status writer
 	// records, so the decode error is counted by the caller.
@@ -292,28 +298,20 @@ func (l *httpSequentialPDLeg) serveDecode(decodeCtx context.Context, decodeWrite
 	}
 }
 
-// prefillCachedTokens returns the cached-token count of a prefill response's
-// usage block, or nil when the body has no usage block, does not decode, or
-// carries no count. A count was measured only when the details object carries
-// a number: vLLM without --enable-prompt-tokens-details sends no details
-// however many tokens were cached, and the decode response is then relayed
-// unchanged.
-func prefillCachedTokens(logger logr.Logger, body []byte) *int {
+// prefillCacheCounts returns the cached-token and cache-write counts of a
+// prefill response's usage block, nil when the body has no usage block, does
+// not decode, or carries no count. A count was measured only when the
+// details object carries a number: vLLM without
+// --enable-prompt-tokens-details sends no details however many tokens were
+// cached, and the decode response is then relayed unchanged.
+func prefillCacheCounts(logger logr.Logger, body []byte) (cachedTokens, createdCacheTokens *int) {
 	var response map[string]any
 	if err := json.Unmarshal(body, &response); err != nil {
 		// A type error leaves the fields decoded before it in the map.
 		logger.Error(jsonErrorForLog(err), "failed to parse prefill response; decode usage is relayed unchanged")
-		return nil
+		return nil, nil
 	}
-	block := response[reqcommon.FieldUsage]
-	if block == nil {
-		return nil
-	}
-	n, ok := usage.CachedTokens(block)
-	if !ok {
-		return nil
-	}
-	return &n
+	return usage.CacheCounts(response[reqcommon.FieldUsage])
 }
 
 func (s *Server) handleP2PSequentialRequests(w http.ResponseWriter, r *http.Request, prefillBody, decodeBody []byte, prefillHost string, toolFields *toolCallingRequest, streaming bool) {

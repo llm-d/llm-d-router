@@ -24,9 +24,11 @@ import (
 	"slices"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -61,15 +63,18 @@ type Parameters struct {
 	PrefixMatchInfoProducerName string `json:"prefixMatchInfoProducerName,omitempty"`
 }
 
-// coldRequestState tracks whether a request triggered a KV cache hit
-// when the cache is missed, isCold is true.
+// coldRequestState holds the candidates of every Score call that found no KV
+// cache hit for the request. The decode and prefill profiles score the same
+// request with their own candidates, so PreRequest checks each target against
+// this set. An endpoint in both candidate sets stays in it when only one call
+// was cold, since that call shows the endpoint had no hit.
 type coldRequestState struct {
-	isCold bool
+	coldEndpoints sets.Set[fwkdl.ID]
 }
 
 // Clone implements the plugin.StateData interface
 func (c *coldRequestState) Clone() plugin.StateData {
-	return &coldRequestState{isCold: c.isCold}
+	return &coldRequestState{coldEndpoints: c.coldEndpoints.Clone()}
 }
 
 // Factory defines the factory function for the NoHitLRU
@@ -300,17 +305,28 @@ func (s *NoHitLRU) Score(ctx context.Context, request *scheduling.InferenceReque
 
 	isCold := s.isColdRequest(ctx, endpoints)
 
-	// Store the cold request state in plugin state for PreRequest to use
-	coldState := &coldRequestState{isCold: isCold}
-	s.pluginState.Write(request.RequestID, plugin.StateKey(s.typedName.String()), coldState)
-
 	if !isCold {
 		logger.Info("Cache hit detected, returning neutral scores")
 		return s.scoreNeutral(endpoints)
 	}
 
+	s.recordColdCandidates(request.RequestID, endpoints)
 	logger.Info("Cold request detected, scoring endpoints by LRU")
 	return s.scoreColdRequestByLRU(endpoints)
+}
+
+// recordColdCandidates adds the candidates of a cold Score call to the
+// request's state for PreRequest.
+func (s *NoHitLRU) recordColdCandidates(requestID string, endpoints []scheduling.Endpoint) {
+	key := plugin.StateKey(s.typedName.String())
+	coldState, err := plugin.ReadPluginStateKey[*coldRequestState](s.pluginState, requestID, key)
+	if err != nil {
+		coldState = &coldRequestState{coldEndpoints: make(sets.Set[fwkdl.ID], len(endpoints))}
+		s.pluginState.Write(requestID, key, coldState)
+	}
+	for _, endpoint := range endpoints {
+		coldState.coldEndpoints.Insert(endpoint.GetMetadata().ID)
+	}
 }
 
 // PreRequest is called before a request is sent to the target endpoint.
@@ -333,24 +349,23 @@ func (s *NoHitLRU) PreRequest(ctx context.Context, request *scheduling.Inference
 		return nil
 	}
 
-	if !coldState.isCold {
-		logger.Info("Not a cold request, skipping LRU update")
-		return nil
-	}
-
 	if targetProfile, ok := schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]; ok && targetProfile != nil && len(targetProfile.TargetEndpoints) != 0 {
-		s.moveTargetPodToFront(ctx, request, targetProfile, schedulingResult.PrimaryProfileName)
+		s.moveTargetPodToFront(ctx, request, coldState, targetProfile, schedulingResult.PrimaryProfileName)
 	}
 	if targetProfile := schedulingResult.PrefillProfile(); targetProfile != nil && len(targetProfile.TargetEndpoints) != 0 {
-		s.moveTargetPodToFront(ctx, request, targetProfile, schedulingResult.PrefillProfileName)
+		s.moveTargetPodToFront(ctx, request, coldState, targetProfile, schedulingResult.PrefillProfileName)
 	}
 	return nil
 }
 
-func (s *NoHitLRU) moveTargetPodToFront(ctx context.Context, request *scheduling.InferenceRequest, targetProfile *scheduling.ProfileRunResult, profileName string) {
+func (s *NoHitLRU) moveTargetPodToFront(ctx context.Context, request *scheduling.InferenceRequest, coldState *coldRequestState, targetProfile *scheduling.ProfileRunResult, profileName string) {
 	logger := log.FromContext(ctx).V(logging.DEBUG)
 
 	targetPod := targetProfile.TargetEndpoints[0]
+	if !coldState.coldEndpoints.Has(targetPod.GetMetadata().ID) {
+		logger.Info("Target was not scored as cold, skipping LRU update", "profile", profileName, "requestId", request.RequestID)
+		return
+	}
 	endpointName := targetPod.GetMetadata().ID.String()
 
 	// Move the endpoint to the front of the LRU.

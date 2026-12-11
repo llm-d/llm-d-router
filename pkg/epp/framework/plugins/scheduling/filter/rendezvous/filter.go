@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
@@ -34,6 +35,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointattribute"
 	rendezvousutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
@@ -68,7 +70,12 @@ const (
 	maxMovedKeys = 100_000
 	// defaultMaxMetricsAgeSeconds is the default Config.MaxMetricsAgeSeconds.
 	defaultMaxMetricsAgeSeconds = 30
+	// adoptInterval is how often Filter copies the moved entries other hub replicas published.
+	adoptInterval = time.Second
 )
+
+// movedDataKey is the cluster attribute that holds the moved entries shared across hub replicas.
+var movedDataKey = plugin.NewDataKey("RendezvousMovedKeys", MultiClusterFilterType)
 
 // sessionSources identify a conversation: the agent-identity plugin's attribute (its session headers,
 // e.g. Claude Code, OpenCode, Codex), then x-session-id. Without one, its text up to the first user message keys it.
@@ -83,6 +90,11 @@ var (
 	_ scheduling.Filter     = &Filter{}
 	_ plugin.ConsumerPlugin = &Filter{}
 	_ fwkrh.PreRequest      = &Filter{}
+	// The moved table is shared across hub replicas when the data layer has a cross-replica syncer.
+	_ fwkdl.EndpointExtractor       = &Filter{}
+	_ fwkdl.Registrant              = &Filter{}
+	_ fwkdl.CrossReplicaContributor = &Filter{}
+	_ fwkdl.CrossReplicaImporter    = &Filter{}
 )
 
 // Config is the filter's JSON parameters.
@@ -152,9 +164,9 @@ func MultiClusterFactory(name string, raw *json.Decoder, handle plugin.Handle) (
 }
 
 // roomCheck is the built-in room check. A cluster with flow control is full for a priority-P
-// request when a band of priority P or higher (served first) waited over maxWait, or held
-// requests with no dispatch for maxWait. Without flow control, it is full when its average
-// vLLM queue per pod reaches maxQueue or is not reported.
+// request when a band of priority P or higher (served first) waited, or is predicted to make a
+// new request wait, over maxWait, or held requests with no dispatch for maxWait. Without flow
+// control, it is full when its average vLLM queue per pod reaches maxQueue or is not reported.
 type roomCheck struct {
 	maxWait float64
 	queue   scheduling.Filter
@@ -218,7 +230,7 @@ func (r *roomCheck) backedUp(bands attrmetrics.MultiClusterFlowControl, priority
 		if p < priority {
 			continue
 		}
-		if band.RecentWait > r.maxWait || (band.Held > 0 && now-band.LastProgress > r.maxWait) {
+		if band.RecentWait > r.maxWait || band.PredictedWait > r.maxWait || (band.Held > 0 && now-band.LastProgress > r.maxWait) {
 			return true
 		}
 	}
@@ -261,9 +273,10 @@ func New(ctx context.Context, name string, config Config, guard scheduling.Filte
 	if guard != nil {
 		f.maxAge = maxAge
 		if ttl > 0 {
-			// A Get refreshes an entry's TTL, so a spilled conversation stays as long as it is used.
-			f.moved = ttlcache.New(ttlcache.WithTTL[uint64, string](time.Duration(ttl*float64(time.Second))),
-				ttlcache.WithCapacity[uint64, string](maxMovedKeys))
+			// Each use rewrites an entry, so a spilled conversation stays as long as it is used.
+			f.ttl = time.Duration(ttl * float64(time.Second))
+			f.moved = ttlcache.New(ttlcache.WithTTL[uint64, movedEntry](f.ttl),
+				ttlcache.WithCapacity[uint64, movedEntry](maxMovedKeys), ttlcache.WithDisableTouchOnHit[uint64, movedEntry]())
 			f.pending = plugin.NewPluginState(ctx)
 		}
 	}
@@ -276,8 +289,15 @@ type Filter struct {
 	guard     scheduling.Filter
 	maxAge    float64 // seconds; 0 = no staleness check
 	now       func() time.Time
-	// moved maps a spilled key to its cluster; nil when not remembered.
-	moved *ttlcache.Cache[uint64, string]
+	// moved maps a key to the cluster it spilled to, or to a Home entry once it went back home, so
+	// the return outranks a peer's older move. nil when not remembered.
+	moved *ttlcache.Cache[uint64, movedEntry]
+	ttl   time.Duration
+	// adoptedAt is when Filter last copied the peers' moved entries, in Unix nanoseconds.
+	adoptedAt atomic.Int64
+	// imported is set once the data layer folds the peers' entries in through ImportCrossReplica,
+	// so Filter stops copying them on the request path.
+	imported atomic.Bool
 	// pending hands a spilled request's key and home to PreRequest, which records the pick.
 	pending *plugin.PluginState
 }
@@ -290,6 +310,31 @@ type spill struct {
 
 func (s *spill) Clone() plugin.StateData { return &spill{key: s.key, home: s.home} }
 
+// movedEntry is the cluster a key last went to and when, in Unix nanoseconds. Home marks a moved
+// key that went back home: it outranks the older move on the other hub replicas. The newest entry wins.
+type movedEntry struct {
+	Cluster string
+	Used    int64
+	Home    bool
+}
+
+// movedUse is one published entry; its cluster is the endpoint it is published under.
+type movedUse struct {
+	Used int64
+	Home bool
+}
+
+// movedKeys are the entries whose cluster is one endpoint.
+type movedKeys map[uint64]movedUse
+
+func (m movedKeys) Clone() fwkdl.Cloneable {
+	clone := make(movedKeys, len(m))
+	for key, use := range m {
+		clone[key] = use
+	}
+	return clone
+}
+
 // TypedName returns the type and name of this plugin instance.
 func (f *Filter) TypedName() plugin.TypedName { return f.typedName }
 
@@ -300,6 +345,10 @@ func (f *Filter) Consumes() plugin.DataDependencies {
 	}}
 	for k, v := range sessionaffinity.SourcesConsumes(sessionSources).Optional {
 		deps.Optional[k] = v
+	}
+	// The data layer attaches the moved entries of the other hub replicas here.
+	if f.moved != nil {
+		deps.Optional[movedDataKey] = movedKeys{}
 	}
 	// Without the extractor every cluster would look down, so require it at startup.
 	if f.maxAge > 0 {
@@ -346,9 +395,11 @@ func (f *Filter) Filter(ctx context.Context, request *scheduling.InferenceReques
 	usable := func(name string) bool { return byName[name] != nil && alive(name) && shares[name] > 0 }
 	spilledTo := ""
 	if f.moved != nil {
-		if item := f.moved.Get(key); item != nil {
-			if spilledTo = item.Value(); byName[spilledTo] != nil && hasRoom(spilledTo) {
+		f.adoptPeers(endpoints)
+		if item := f.moved.Get(key); item != nil && !item.Value().Home {
+			if spilledTo = item.Value().Cluster; byName[spilledTo] != nil && hasRoom(spilledTo) {
 				logger.Info("Rendezvous - kept spilled key", "plugin", f.typedName.Name, "endpoint", spilledTo)
+				f.remember(key, spilledTo, false)
 				f.record(spilledTo, decisionKept)
 				return []scheduling.Endpoint{byName[spilledTo]}
 			}
@@ -376,6 +427,7 @@ func (f *Filter) Filter(ctx context.Context, request *scheduling.InferenceReques
 	// No cluster has room: a spilled conversation stays where it is while usable, so its turns are not split.
 	if !hasRoom(chosen) && spilledTo != "" && usable(spilledTo) {
 		logger.Info("Rendezvous - kept spilled key", "plugin", f.typedName.Name, "endpoint", spilledTo, "noRoom", true)
+		f.remember(key, spilledTo, false)
 		f.record(spilledTo, decisionKept)
 		return []scheduling.Endpoint{byName[spilledTo]}
 	}
@@ -393,11 +445,7 @@ func (f *Filter) Filter(ctx context.Context, request *scheduling.InferenceReques
 		}
 	}
 	if f.moved != nil {
-		if final != chosen {
-			f.moved.Set(key, final, ttlcache.DefaultTTL)
-		} else {
-			f.moved.Delete(key)
-		}
+		f.remember(key, final, final == chosen)
 	}
 	logger.Info("Rendezvous - picked endpoint", "plugin", f.typedName.Name, "chosen", chosen, "endpoint", final,
 		"by", why, "spilled", final != chosen)
@@ -467,11 +515,7 @@ func (f *Filter) PreRequest(ctx context.Context, request *scheduling.InferenceRe
 	}
 	f.pending.Delete(request.RequestID)
 	final := target.GetMetadata().ID.String()
-	if final != s.home {
-		f.moved.Set(s.key, final, ttlcache.DefaultTTL)
-	} else {
-		f.moved.Delete(s.key)
-	}
+	f.remember(s.key, final, final == s.home)
 	log.FromContext(ctx).V(logging.DEBUG).Info("Rendezvous - picked endpoint", "plugin", f.typedName.Name,
 		"chosen", s.home, "endpoint", final, "by", "score", "spilled", final != s.home)
 	if final != s.home {
@@ -480,6 +524,116 @@ func (f *Filter) PreRequest(ctx context.Context, request *scheduling.InferenceRe
 		f.record(final, decisionHome)
 	}
 	return nil
+}
+
+// remember records that key went to cluster now. A key at home needs an entry only when it was moved.
+func (f *Filter) remember(key uint64, cluster string, home bool) {
+	if home {
+		if item := f.moved.Get(key); item == nil || item.Value().Home {
+			return
+		}
+	}
+	f.moved.Set(key, movedEntry{Cluster: cluster, Used: f.now().UnixNano(), Home: home}, ttlcache.DefaultTTL)
+}
+
+// adoptPeers copies, at most once per adoptInterval, the published entries newer than this replica's.
+// It runs on the request path only when the syncer cannot give the data layer the peers' entries
+// (no CrossReplicaPeerReader); otherwise ImportCrossReplica folds them in.
+func (f *Filter) adoptPeers(endpoints []scheduling.Endpoint) {
+	if f.imported.Load() {
+		return
+	}
+	now := f.now()
+	last := f.adoptedAt.Load()
+	if now.UnixNano()-last < int64(adoptInterval) || !f.adoptedAt.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	for _, endpoint := range endpoints {
+		if keys, ok := fwkdl.ReadAttribute[movedKeys](endpoint, movedDataKey); ok {
+			f.adopt(endpoint.GetMetadata().ID.String(), keys, now)
+		}
+	}
+}
+
+// ImportCrossReplica folds the entries the other hub replicas published for cluster endpointID in,
+// off the request path.
+func (f *Filter) ImportCrossReplica(_ context.Context, endpointID string, peer any) error {
+	if f.moved == nil {
+		return nil
+	}
+	f.imported.Store(true)
+	keys, ok := peer.(movedKeys)
+	if !ok && peer != nil {
+		return fmt.Errorf("rendezvous: peer moved entries for %s have unexpected type %T", endpointID, peer)
+	}
+	f.adopt(endpointID, keys, f.now())
+	return nil
+}
+
+// adopt copies the entries of cluster newer than this replica's. The entry keeps its last use, so it
+// expires stickTtlSeconds after that use on every replica.
+// Shortcut: a request that sets the same key between the Get and the Set below is overwritten; the
+// next use writes it again. An atomic compare-and-set in the table would close this.
+func (f *Filter) adopt(cluster string, keys movedKeys, now time.Time) {
+	for key, use := range keys {
+		ttl := f.ttl - now.Sub(time.Unix(0, use.Used))
+		if ttl <= 0 {
+			continue
+		}
+		if item := f.moved.Get(key); item != nil && item.Value().Used >= use.Used {
+			continue
+		}
+		f.moved.Set(key, movedEntry{Cluster: cluster, Used: use.Used, Home: use.Home}, ttl)
+	}
+}
+
+// RegisterDependencies asks for cluster add events, so the data layer can attach the peers' moved entries.
+func (f *Filter) RegisterDependencies(r fwkdl.Registrar) error {
+	if f.moved == nil {
+		return nil
+	}
+	return r.Register(fwkdl.PendingRegistration{
+		Owner:         f.typedName,
+		SourceType:    notifications.EndpointNotificationSourceType,
+		Extractor:     f,
+		DefaultSource: notifications.NewEndpointDataSource(notifications.EndpointNotificationSourceType, notifications.EndpointNotificationSourceType),
+	})
+}
+
+// Extract does nothing: the data layer attaches the shared moved entries itself.
+func (f *Filter) Extract(context.Context, fwkdl.EndpointEvent) error { return nil }
+
+// CrossReplicaState publishes, per cluster, the moved entries whose cluster it is.
+// Shortcut: each publish walks the whole table once per cluster, up to maxMovedKeys entries.
+// Publishing only the entries changed since the last publish would bound it.
+func (f *Filter) CrossReplicaState() fwkdl.CrossReplicaSpec {
+	return fwkdl.CrossReplicaSpec{
+		StateKey:     fwkdl.StateKey("rendezvous-moved:" + f.typedName.Name),
+		AttributeKey: movedDataKey,
+		SyncDisabled: f.moved == nil,
+		Read: func(endpointID string) fwkdl.Cloneable {
+			keys := movedKeys{}
+			f.moved.Range(func(item *ttlcache.Item[uint64, movedEntry]) bool {
+				if entry := item.Value(); entry.Cluster == endpointID {
+					keys[item.Key()] = movedUse{Used: entry.Used, Home: entry.Home}
+				}
+				return true
+			})
+			return keys
+		},
+		Aggregate: func(values []any) any {
+			merged := movedKeys{}
+			for _, value := range values {
+				keys, _ := value.(movedKeys)
+				for key, use := range keys {
+					if old, ok := merged[key]; !ok || use.Used > old.Used {
+						merged[key] = use
+					}
+				}
+			}
+			return merged
+		},
+	}
 }
 
 // withRoom keeps the endpoints with room; else the live ones; else all.

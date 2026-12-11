@@ -27,9 +27,12 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -65,21 +68,24 @@ func pickerSpanAttributes(span sdktrace.ReadOnlySpan) map[attribute.Key]attribut
 	return attrs
 }
 
-func newWeightedScores(names ...string) map[fwksched.Endpoint]float64 {
-	scores := make(map[fwksched.Endpoint]float64, len(names))
+func newWeightedScores(names ...string) ([]fwksched.Endpoint, []fwksched.ScoredEndpoint) {
+	endpoints := make([]fwksched.Endpoint, len(names))
+	storage := make([]fwksched.ScoredEndpoint, len(names))
 	for i, name := range names {
-		endpoint := fwksched.NewEndpoint(
+		endpoints[i] = fwksched.NewEndpoint(
 			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, nil, nil)
-		scores[endpoint] = float64(i)
+		storage[i].Score = float64(i)
 	}
-	return scores
+	return endpoints, storage
 }
 
-// fakePicker returns the first selected candidates as targets, or a nil result
-// when nilResult is set, and optionally emits a child span from its context.
+// fakePicker returns the named candidates in order when pickNames is set,
+// otherwise the first selected candidates as targets, or a nil result when
+// nilResult is set, and optionally emits a child span from its context.
 type fakePicker struct {
 	typedName fwkplugin.TypedName
 	selected  int
+	pickNames []string
 	nilResult bool
 	emitChild bool
 }
@@ -96,6 +102,19 @@ func (f *fakePicker) Pick(ctx context.Context, scoredPods []*fwksched.ScoredEndp
 	if f.nilResult {
 		return nil
 	}
+	if len(f.pickNames) > 0 {
+		byName := make(map[string]fwksched.Endpoint, len(scoredPods))
+		for _, se := range scoredPods {
+			byName[se.GetMetadata().ID.Name] = se.Endpoint
+		}
+		targets := make([]fwksched.Endpoint, 0, len(f.pickNames))
+		for _, name := range f.pickNames {
+			if ep, ok := byName[name]; ok {
+				targets = append(targets, ep)
+			}
+		}
+		return &fwksched.ProfileRunResult{TargetEndpoints: targets}
+	}
 	targets := make([]fwksched.Endpoint, 0, f.selected)
 	for i := 0; i < f.selected && i < len(scoredPods); i++ {
 		targets = append(targets, scoredPods[i].Endpoint)
@@ -108,10 +127,10 @@ func TestRunPickerPluginSingleSpan(t *testing.T) {
 
 	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "max-score", Name: "instance-a"}, selected: 1}
 	profile := NewSchedulerProfile().WithPicker(picker)
-	scores := newWeightedScores("pod1", "pod2", "pod3")
+	endpoints, storage := newWeightedScores("pod1", "pod2", "pod3")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	result := profile.runPickerPlugin(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, scores)
+	result := profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints, storage)
 	root.End()
 
 	if result == nil || len(result.TargetEndpoints) != 1 {
@@ -153,6 +172,9 @@ func TestRunPickerPluginSingleSpan(t *testing.T) {
 	if got, want := attrs[semconv.LLMDEPPPickerTopScoresKey].AsFloat64Slice(), []float64{2, 1, 0}; !reflect.DeepEqual(got, want) {
 		t.Errorf("top_scores = %v, want %v", got, want)
 	}
+	if got, want := attrs[semconv.LLMDEPPPickerTargetEndpointsKey].AsStringSlice(), []string{result.TargetEndpoints[0].GetMetadata().ID.String()}; !reflect.DeepEqual(got, want) {
+		t.Errorf("target_endpoints = %v, want %v", got, want)
+	}
 }
 
 func TestRunPickerPluginTopScoresCapped(t *testing.T) {
@@ -161,10 +183,10 @@ func TestRunPickerPluginTopScoresCapped(t *testing.T) {
 	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "max-score", Name: "multi"}, selected: 2}
 	profile := NewSchedulerProfile().WithPicker(picker)
 	// Seven candidates (scores 0..6) exceed the cap of five.
-	scores := newWeightedScores("pod1", "pod2", "pod3", "pod4", "pod5", "pod6", "pod7")
+	endpoints, storage := newWeightedScores("pod1", "pod2", "pod3", "pod4", "pod5", "pod6", "pod7")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runPickerPlugin(ctx, &fwksched.InferenceRequest{}, scores)
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
@@ -185,10 +207,10 @@ func TestRunPickerPluginNilResult(t *testing.T) {
 
 	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "noop-picker", Name: "noop"}, nilResult: true}
 	profile := NewSchedulerProfile().WithPicker(picker)
-	scores := newWeightedScores("pod1", "pod2")
+	endpoints, storage := newWeightedScores("pod1", "pod2")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	result := profile.runPickerPlugin(ctx, &fwksched.InferenceRequest{}, scores)
+	result := profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	if result != nil {
@@ -200,8 +222,12 @@ func TestRunPickerPluginNilResult(t *testing.T) {
 	}
 	// Scores are captured from the candidates before Pick, so they are recorded
 	// even when the picker selects nothing.
-	if got, want := pickerSpanAttributes(spans[0])[semconv.LLMDEPPPickerTopScoresKey].AsFloat64Slice(), []float64{1, 0}; !reflect.DeepEqual(got, want) {
+	attrs := pickerSpanAttributes(spans[0])
+	if got, want := attrs[semconv.LLMDEPPPickerTopScoresKey].AsFloat64Slice(), []float64{1, 0}; !reflect.DeepEqual(got, want) {
 		t.Errorf("top_scores = %v, want %v", got, want)
+	}
+	if _, ok := attrs[semconv.LLMDEPPPickerTargetEndpointsKey]; ok {
+		t.Errorf("%s set when picker returned nil", semconv.LLMDEPPPickerTargetEndpointsKey)
 	}
 }
 
@@ -210,10 +236,10 @@ func TestRunPickerPluginNestsDelegateSpan(t *testing.T) {
 
 	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "child", Name: "c"}, selected: 1, emitChild: true}
 	profile := NewSchedulerProfile().WithPicker(picker)
-	scores := newWeightedScores("pod1")
+	endpoints, storage := newWeightedScores("pod1")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runPickerPlugin(ctx, &fwksched.InferenceRequest{}, scores)
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	outer := findPickerSpans(recorder.Ended(), "pick_endpoints")
@@ -232,10 +258,10 @@ func TestRunPickerPluginOmitsEmptyGenAI(t *testing.T) {
 
 	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "p", Name: "n"}, selected: 1}
 	profile := NewSchedulerProfile().WithPicker(picker)
-	scores := newWeightedScores("pod1")
+	endpoints, storage := newWeightedScores("pod1")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runPickerPlugin(ctx, &fwksched.InferenceRequest{}, scores)
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
@@ -248,5 +274,54 @@ func TestRunPickerPluginOmitsEmptyGenAI(t *testing.T) {
 	}
 	if _, ok := attrs[semconv.GenAIRequestIDKey]; ok {
 		t.Errorf("%s set without x-request-id", semconv.GenAIRequestIDKey)
+	}
+}
+
+func TestRunPickerPluginTargetEndpointsFollowsPickOrder(t *testing.T) {
+	recorder := setupPickerSpanRecorder(t)
+
+	picker := &fakePicker{
+		typedName: fwkplugin.TypedName{Type: "weighted-random", Name: "wr"},
+		pickNames: []string{"pod1", "pod2"},
+	}
+	profile := NewSchedulerProfile().WithPicker(picker)
+	// pod3 has the highest score (2), while the picker chooses pod1 then pod2.
+	endpoints, storage := newWeightedScores("pod1", "pod2", "pod3")
+
+	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
+	root.End()
+
+	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
+	if len(spans) != 1 {
+		t.Fatalf("got %d pick_endpoints spans, want 1", len(spans))
+	}
+	attrs := pickerSpanAttributes(spans[0])
+	if got, want := attrs[semconv.LLMDEPPPickerTopEndpointsKey].AsStringSlice(), []string{"/pod3", "/pod2", "/pod1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("top_endpoints = %v, want %v", got, want)
+	}
+	if got, want := attrs[semconv.LLMDEPPPickerTargetEndpointsKey].AsStringSlice(), []string{"/pod1", "/pod2"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("target_endpoints = %v, want %v", got, want)
+	}
+}
+
+func TestRunPickerPluginOmitsEmptyTargetEndpoints(t *testing.T) {
+	recorder := setupPickerSpanRecorder(t)
+
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "empty", Name: "empty"}, selected: 0}
+	profile := NewSchedulerProfile().WithPicker(picker)
+	endpoints, storage := newWeightedScores("pod1")
+
+	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
+	root.End()
+
+	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
+	if len(spans) != 1 {
+		t.Fatalf("got %d pick_endpoints spans, want 1", len(spans))
+	}
+	attrs := pickerSpanAttributes(spans[0])
+	if _, ok := attrs[semconv.LLMDEPPPickerTargetEndpointsKey]; ok {
+		t.Errorf("%s set when picker returned empty TargetEndpoints", semconv.LLMDEPPPickerTargetEndpointsKey)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -28,8 +29,10 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	eppdatalayer "github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
@@ -96,13 +99,26 @@ func TestAnyMMHit(t *testing.T) {
 			},
 			wantHit: true, wantTracked: true,
 		},
+		{
+			name: "zero totalBlocks still tracks mm hit",
+			endpoints: []fwksched.Endpoint{
+				mmEndpoint("a", attrprefix.NewPrefixCacheMatchInfo(0, 0, 16).WithMM(attrprefix.MMMatchInfo{MatchBlocks: 1})),
+			},
+			wantHit: true, wantTracked: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hit, tracked := anyMMHit(tt.endpoints, mmMatchInfoKey)
-			assert.Equal(t, tt.wantHit, hit, "hit")
+			p, err := New(context.Background(), PrefixCacheScorerPluginType, mmProducerName)
+			require.NoError(t, err)
+
+			attrs := scoreWithRecordedSpan(t, p, requestWithMMFeatures(), tt.endpoints)
+			got, tracked := attrs["mm.hit"]
 			assert.Equal(t, tt.wantTracked, tracked, "tracked")
+			if tt.wantTracked {
+				assert.Equal(t, tt.wantHit, got, "hit")
+			}
 		})
 	}
 }
@@ -194,4 +210,50 @@ func TestPrefixPluginScoreEmitsMultimodalAttributes(t *testing.T) {
 			}
 		})
 	}
+}
+
+type countingPeekEndpoint struct {
+	fwksched.Endpoint
+	gets  int
+	peeks int
+}
+
+func (e *countingPeekEndpoint) Get(key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	e.gets++
+	return e.Endpoint.Get(key)
+}
+
+func (e *countingPeekEndpoint) Peek(key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	e.peeks++
+	return attrprefix.PeekAttribute(e.Endpoint, key)
+}
+
+func TestPrefixPluginScoreReadsEachEndpointOnceWithTracing(t *testing.T) {
+	p, err := New(context.Background(), PrefixCacheScorerPluginType, mmProducerName)
+	require.NoError(t, err)
+
+	ep1 := &countingPeekEndpoint{Endpoint: mmEndpoint("pod1", attrprefix.NewPrefixCacheMatchInfo(5, 10, 16).WithMM(attrprefix.MMMatchInfo{MatchBlocks: 0}))}
+	ep2 := &countingPeekEndpoint{Endpoint: mmEndpoint("pod2", attrprefix.NewPrefixCacheMatchInfo(8, 10, 16).WithMM(attrprefix.MMMatchInfo{MatchBlocks: 2}))}
+
+	attrs := scoreWithRecordedSpan(t, p, requestWithMMFeatures(
+		fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage, Hash: "h1"},
+	), []fwksched.Endpoint{ep1, ep2})
+
+	assert.Equal(t, true, attrs["mm.hit"])
+	assert.Equal(t, 1, ep1.peeks)
+	assert.Equal(t, 1, ep2.peeks)
+	assert.Zero(t, ep1.gets, "Score must use Peek instead of cloning Get when available")
+	assert.Zero(t, ep2.gets, "Score must use Peek instead of cloning Get when available")
+
+	// Verify the production path where SchedulerProfile wraps endpoints in ScopedEndpoint.
+	eppdatalayer.RegisterScopeSpecs([]plugin.Plugin{p})
+	scoped, _ := eppdatalayer.Scope(logr.Discard(), "scorer", p, []fwksched.Endpoint{ep1, ep2})
+	attrs = scoreWithRecordedSpan(t, p, requestWithMMFeatures(
+		fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage, Hash: "h1"},
+	), scoped)
+	assert.Equal(t, true, attrs["mm.hit"])
+	assert.Equal(t, 2, ep1.peeks)
+	assert.Equal(t, 2, ep2.peeks)
+	assert.Zero(t, ep1.gets, "Score through ScopedEndpoint must use Peek without cloning via Get")
+	assert.Zero(t, ep2.gets, "Score through ScopedEndpoint must use Peek without cloning via Get")
 }

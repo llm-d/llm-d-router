@@ -99,6 +99,92 @@ For example, `disaggregatedset-rollout-screener` with `revisionGating.affinity.p
 step 3 with no `dataProducers` entry; see its
 [producer setup](../pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/README.md#producer-setup).
 
+Before request control starts, the EPP drops client copies of router-owned body fields:
+
+- On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
+  `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
+  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, `input_ids`,
+  `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`. A worker uses client token IDs
+  in place of the chat template.
+- On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
+  `/generate`) it keeps the token IDs and drops `kv_transfer_params`,
+  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`.
+
+`kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
+or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
+vLLM worker reads these fields from `vllm_xargs`, `sampling_params.extra_args`, and
+`sampling_params.vllm_xargs`. On each route, the EPP handles those copies as it handles
+the top-level transfer fields.
+`bootstrap_host`, `bootstrap_port`, and `bootstrap_room` name the prefill pod and room
+that an SGLang decode worker pulls KV blocks from. The sidecar writes its own values on
+P/D requests. On decoder-only HTTP requests it removes client copies, as it removes
+`do_remote_prefill` and `do_remote_decode`, under every
+`bodyFieldsSanitizationPolicy`, including `trustCaller`.
+
+EPP plugins such as `p2p-source-producer` write `kv_transfer_params` after this step, so
+the drop does not affect them. `requestHandler.bodyFieldsSanitizationPolicy` controls the
+behavior (`strip` by default):
+
+```yaml
+requestHandler:
+  # "strip" (default): remove caller-supplied router-owned body fields.
+  # "reject": return HTTP 400 for a text request that carries one of the fields.
+  # "trustCaller": keep the fields. Use this when only trusted callers, such as
+  # the Coordinator, can send requests to the gateway or standalone proxy in
+  # front of this EPP.
+  bodyFieldsSanitizationPolicy: reject
+```
+
+To trust an internal caller such as the Coordinator while still sanitizing
+direct client traffic, configure `requestHandler.trustedCallerAuth` with a
+shared HMAC-SHA256 secret (from `secretEnv` or `secretFile`). When a request
+carrying router-owned fields includes a valid `x-llm-d-trusted-caller-auth`
+signature covering `x-llm-d-epp-profile` and the SHA-256 digest of the raw body,
+the EPP keeps those fields. The EPP always removes `x-llm-d-trusted-caller-auth`
+before forwarding requests upstream. In multi-hop topologies such as Coordinator
+to hub EPP to cluster EPP, only the first EPP hop can verify the signature. The
+EPP reads the secret once at startup, splits it on newlines, trims whitespace on
+each line, and requires each key to be at least 32 bytes. Use printable keys
+such as `openssl rand -base64 32` rather than raw random bytes.
+
+```yaml
+requestHandler:
+  bodyFieldsSanitizationPolicy: strip
+  trustedCallerAuth:
+    secretFile: /etc/llm-d/caller-auth/secret
+    # maxClockSkew: 60s
+```
+
+The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that carries
+one of the fields gets HTTP 400 under both `strip` and `reject` unless it carries a
+valid `x-llm-d-trusted-caller-auth` signature.
+
+On a native gRPC generate route, the EPP drops client transfer and rank fields under
+`strip` and `reject` unless the request carries a valid `x-llm-d-trusted-caller-auth`
+signature. Those fields are `kv.kv_transfer_params`, `kv.ec_transfer_params`,
+`kv.kv_transfer_params_json`, and `kv.ec_transfer_params_json` on `vllm.Inference`,
+and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `routed_dp_rank`, and
+`disagg_prefill_dp_rank` on `sglang.api.v1`.
+
+A model server serves admin RPCs on its generation port: `vllm.Control` on vLLM, and
+`Abort`, weight updates, and `SetInternalState` on `sglang.api.v1.SglangService`. The EPP
+treats a request as gRPC when it carries a gRPC `content-type`, or `te: trailers` on a
+`/package.Service/Method` path suffix. It answers a gRPC call with `PERMISSION_DENIED` unless a
+parser claims the method or the method is a health check (`/grpc.health.v1.Health/Check`,
+`/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`,
+`/vllm.grpc.engine.VllmEngine/HealthCheck`). `requestHandler.grpcAllowedMethods` adds
+methods by full name:
+
+```yaml
+requestHandler:
+  grpcAllowedMethods:
+  - /vllm.Control/GetModelInfo
+```
+
+The EPP checks only the requests that pass through it.
+[Restrict access to model server ports](../config/charts/README.md#restrict-access-to-model-server-ports)
+has a `NetworkPolicy` for a direct call to a model server pod.
+
 #### Scheduling
 
 Each scheduling profile runs the following stages. Multiple profiles may run for one request, such as separate prefill and decode profiles.
@@ -242,6 +328,9 @@ A complete configuration might look like this:
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
+- type: token-producer
+  parameters:
+    modelName: model-name
 - type: precise-prefix-cache-producer
   parameters:
     tokenProcessorConfig:
@@ -284,6 +373,16 @@ Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
  `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
  `--objectives-file` is loaded and checked too.
 
+Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
+supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
+and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
+and the last valid configuration remains active. `--config-text` cannot be watched.
+If EPP cannot start the file watcher, it logs the setup error and polls the file every 30 seconds.
+
+Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
+`--config-file` at the file inside it. A ConfigMap file mounted with `subPath` stays at its
+initial version. For Helm upgrades, see [Hot reload scheduling profiles](../config/charts/README.md#hot-reload-scheduling-profiles).
+
 Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These
  entries are applied after the configuration's own `featureGates` list, so they override it.
@@ -296,15 +395,17 @@ a default, configure it explicitly.
 
 Scheduling:
 - When `schedulingProfiles` is omitted, a single `default` profile is created and populated with the
-  listed plugins that are filters, scorers, or pickers.
+  listed plugins that are filters, scorers, or pickers, in `plugins` order.
 - When there is exactly one profile (including the auto-created `default`) and no handler is configured, `single-profile-handler` is added.
-- `max-score-picker` is added when no picker is configured, and appended to any profile that lacks one.
+- A profile that lacks a picker gets the first `max-score-picker` in `plugins`, or the first picker in
+  `plugins` when none is a `max-score-picker`. When no picker is configured, `max-score-picker` is added.
 - A scorer's `weight` defaults to `1.0` when omitted.
 
 RequestHandler:
 - When no parsers are configured, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, and
   `systemone-parser` are used, followed by `passthrough-parser`, which forwards requests on paths
-  none of them claims without interpreting their payloads.
+  none of them claims without interpreting their payloads. On such a path, a gRPC call is
+  forwarded only for a health check or a method in `requestHandler.grpcAllowedMethods`.
 
 FlowControl:
 - The flow control admission layer itself is off by default; enable it with
@@ -389,7 +490,12 @@ The **vLLM sidecar** handles orchestration between Encode, Prefill and Decode st
 
 ---
 
-## Chunked Decode (Experimental)
+## Chunked Decode (Experimental, Deprecated)
+
+> [!WARNING]
+> Chunked decode is deprecated and will be removed after the two-release deprecation period.
+> Deployments that set `--decode-chunk-size` still get chunked decode and log a deprecation
+> warning at startup.
 
 Chunked decode is an experimental feature of the pd-sidecar that splits the decode stage into a
 sequence of shorter decode calls, each capped at a configurable token budget.
@@ -421,11 +527,11 @@ chunk continues seamlessly from where the previous one left off.
 
 ### Configuration
 
-Enable chunked decode via the pd-sidecar flag:
+Chunked decode is enabled with the deprecated pd-sidecar flag:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--decode-chunk-size` | `0` (disabled) | Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
+| `--decode-chunk-size` | `0` (disabled) | Deprecated. Token budget per chunk. Set to a positive integer to enable chunked decode. For best performance use a multiple of the KV cache block size. |
 
 > [!NOTE]
 > The sidecar falls back to a single regular decode call without chunking in any of these cases:
@@ -444,17 +550,23 @@ Enable chunked decode via the pd-sidecar flag:
 
 ## InferencePool, InferenceObjective & InferenceModelRewrite Design
 
-An `InferenceObjective` sets per-request scheduling goals such as priority
-within a pool.
+An `InferenceObjective` sets request priority within a pool.
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
 
 ### Current Assumptions
 
-- Single `InferencePool` and single `EPP` due to Envoy limitations
-- Model-based filtering can be handled within EPP
-- Currently only one base model **per `InferencePool`** is supported.
-  Multiple models are supported via multiple `InferencePools`.
+- An `InferencePool` selects the model-serving pods for one base model. To serve
+  several base models in one cluster, deploy one pool and an associated EPP
+  deployment for each model.
+- In Gateway mode, pools can share a Gateway. Configure distinct `HTTPRoute`
+  matches on that Gateway and point each rule's backend reference to the
+  intended pool. For example, the Gateway chart's `httpRoute.baseModel`
+  matches the `X-Gateway-Base-Model-Name` HTTP header. This match does not
+  inspect the JSON request body.
+- Size each pool's EPP from its traffic, prefix-matching configuration, and
+  number of model-serving pods. See [EPP sizing](./operations.md#1-endpoint-picker-epp-sizing)
+  for resource and replica sizing, including high availability.
 
 > [!NOTE]
 > The llm-d Router repository defines `InferenceObjective` in `apix/v1` and

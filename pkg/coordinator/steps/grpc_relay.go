@@ -293,7 +293,14 @@ func relayGRPCStream(
 func streamGRPCToGateway(ctx context.Context, gwClient *gateway.Client, upstream, path string, headers map[string]string, body ...[]byte) (*http.Response, error) {
 	call := coordmetrics.StartUpstreamCall(upstream)
 	resp, err := gwClient.StreamGRPC(ctx, path, headers, body...)
-	call.Done()
+	call.Done(ctx)
+	return resp, err
+}
+
+func streamUnsignedGRPCToGateway(ctx context.Context, gwClient *gateway.Client, upstream, path string, headers map[string]string, body ...[]byte) (*http.Response, error) {
+	call := coordmetrics.StartUpstreamCall(upstream)
+	resp, err := gwClient.StreamGRPCUnsigned(ctx, path, headers, body...)
+	call.Done(ctx)
 	return resp, err
 }
 
@@ -486,7 +493,7 @@ func uncommittedHTTPError(step string, reqCtx *pipeline.RequestContext, resp *ht
 	grpcframe.WriteError(
 		reqCtx.ResponseWriter,
 		grpcframe.UpstreamHTTPStatusToCode(resp.StatusCode),
-		fmt.Sprintf("upstream HTTP %d (request_id: %s)", resp.StatusCode, reqCtx.RequestID),
+		reqcommon.WithRequestID(fmt.Sprintf("upstream HTTP %d", resp.StatusCode), reqCtx.RequestID),
 	)
 	return &pipeline.ResponseWrittenError{
 		Step:       step,

@@ -30,14 +30,15 @@ cannot drift apart:
 | Slot | Role |
 |---|---|
 | scheduling profile (`Scorer`) | pin a session to the pod that holds its KV; abstain otherwise |
-| `flowControl.saturationDetector` | refresh the per-pod ledger each dispatch cycle; always reports unsaturated, because the controller's own gate would also block admitted sessions' turns |
+| `flowControl.saturationDetector` | refresh the per-pod ledger each dispatch cycle; reports unsaturated, because the controller's own gate would also block admitted sessions' turns, except for an empty pool, which reads 1.0 so queued requests wait for a pod |
 | `defaultPriorityBand.fairnessPolicyRef` | the admission gate |
 | request lifecycle (`PreRequest`, `ResponseBody`) | token accounting, pod binding |
 
 Ledger: each session's KV footprint is the larger of the
 `usage.total_tokens` of its last completed turn and the sum of the byte
 estimates of its turns in flight (each turn resends the history, so the two
-describe the same KV). Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
+describe the same KV). A turn that ends with an error status and no usage
+adds nothing: the engine rejected it before allocating KV. Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
 a configured fallback.
 
 When a pod leaves the pool, the plugin drops it from the ledger; its sessions

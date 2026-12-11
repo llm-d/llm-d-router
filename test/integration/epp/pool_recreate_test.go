@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -47,6 +48,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	fwkapix "github.com/llm-d/llm-d-router/test/framework/apix"
 	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
 	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
@@ -92,9 +94,13 @@ func TestPoolRecreateKeepsRewritesAndObjectives(t *testing.T) {
 	}
 
 	ds := datastore.NewDatastore(t.Context(), datalayer.NewTestRuntime(t, time.Second))
-	require.NoError(t, (&controller.InferencePoolReconciler{
-		Datastore: ds, Reader: mgr.GetClient(), RunOnNonLeaders: true,
-	}).SetupWithManager(mgr), "failed to set up pool reconciler")
+	pools := k8sdiscovery.NewInferencePoolDiscovery(k8sdiscovery.InferencePoolPluginType, poolGKNN)
+	pools.Bind(ds, mgr.GetCache())
+	notificationRuntime := datalayer.NewRuntime(time.Second)
+	require.NoError(t, pools.RegisterDependencies(notificationRuntime), "failed to register pool discovery sources")
+	require.NoError(t, notificationRuntime.Configure(nil, logr.Discard()), "failed to configure pool discovery sources")
+	notificationRuntime.RunNotificationsOnNonLeaders(true)
+	require.NoError(t, notificationRuntime.Start(t.Context(), mgr), "failed to bind pool discovery sources")
 	require.NoError(t, (&controller.InferenceModelRewriteReconciler{
 		Datastore: ds, Reader: mgr.GetClient(), PoolGKNN: poolGKNN, RunOnNonLeaders: true,
 	}).SetupWithManager(mgr), "failed to set up rewrite reconciler")

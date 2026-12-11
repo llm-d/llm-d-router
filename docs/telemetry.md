@@ -11,6 +11,10 @@ The EPP spans also attach `gen_ai.request.model` and `gen_ai.request.id` when
 available, except `run_scheduler_profile`, which only attaches the profile name.
 Those shared helpers are defined in
 [`genai.go`](../pkg/common/observability/semconv/genai.go).
+When a response stream ends, the `request` span also attaches
+`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` and
+`gen_ai.usage.cache_read.input_tokens` under the same conditions as the
+matching request metrics, and `llm_d.epp.ttft_ms` for streamed responses.
 Span attributes are described for recorded spans. Interrupted operations may end
 before their completion attributes are set.
 
@@ -58,6 +62,7 @@ Custom llm-d router trace attributes.
 | `llm_d.epp.pd.prefill_pod_port` | `string` | Selected prefill pod port. | `LLMDEPPPDPrefillPodPort` |
 | `llm_d.epp.pd.reason` | `string` | Prefill/decode disaggregation reason. | `LLMDEPPPDReason` |
 | `llm_d.epp.picker.candidate_endpoints` | `int` | Candidate endpoints entering the picker. | `LLMDEPPPickerCandidateEndpoints` |
+| `llm_d.epp.picker.target_endpoints` | `string[]` | The endpoint names selected by the picker. | `LLMDEPPPickerTargetEndpoints` |
 | `llm_d.epp.picker.top_endpoints` | `string[]` | The top scored endpoint names. | `LLMDEPPPickerTopEndpoints` |
 | `llm_d.epp.picker.top_scores` | `double[]` | The top scored endpoint values. | `LLMDEPPPickerTopScores` |
 | `llm_d.epp.producer.candidate_endpoints` | `int` | Producer candidate endpoints count. | `LLMDEPPProducerCandidateEndpoints` |
@@ -83,6 +88,7 @@ Custom llm-d router trace attributes.
 | `llm_d.epp.token_producer.backend` | `string` | Token producer backend. | `LLMDEPPTokenProducerBackend` |
 | `llm_d.epp.token_producer.result` | `string` | Token producer result. | `LLMDEPPTokenProducerResult` |
 | `llm_d.epp.token_producer.token_count` | `int` | Token producer token count. | `LLMDEPPTokenProducerTokenCount` |
+| `llm_d.epp.ttft_ms` | `double` | The time to first token measured at the EPP, in milliseconds: from receiving the request to the first chunk of a streamed response. | `LLMDEPPTTFTMs` |
 | `llm_d.kv_cache.block_hit_ratio` | `double` | KV cache block hit ratio. | `LLMDKVCacheBlockHitRatio` |
 | `llm_d.kv_cache.block_keys.count` | `int` | KV cache block keys count. | `LLMDKVCacheBlockKeysCount` |
 | `llm_d.kv_cache.blocks_found` | `int` | KV cache blocks found. | `LLMDKVCacheBlocksFound` |
@@ -179,6 +185,7 @@ Selects an endpoint from the scored candidates. Kind: `internal`.
 | Attribute | Requirement |
 | --- | --- |
 | `llm_d.epp.picker.candidate_endpoints` | required |
+| `llm_d.epp.picker.target_endpoints` | When the picker returns at least one target endpoint. |
 | `llm_d.epp.picker.top_endpoints` | When at least one scored endpoint is available. |
 | `llm_d.epp.picker.top_scores` | When at least one scored endpoint is available. |
 

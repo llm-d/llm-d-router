@@ -19,6 +19,7 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
@@ -32,10 +33,14 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -44,6 +49,10 @@ import (
 
 func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) error {
 	reqCtx.RequestReceivedTimestamp = time.Now()
+
+	if err := s.rejectDisallowedGRPCMethod(ctx, req); err != nil {
+		return err
+	}
 
 	// Responders run before the EndOfStream fallback so they can intercept bodyless
 	// GETs (e.g. /v1/models) that would otherwise be routed to a random endpoint.
@@ -94,7 +103,68 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 	reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
 	reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
 
+	if s.maxRequestBodySize > 0 || s.requestBodyBudget != nil {
+		if cl, ok := reqCtx.Request.Headers["content-length"]; ok {
+			if n, parseErr := strconv.ParseInt(strings.TrimSpace(cl), 10, 64); parseErr == nil {
+				if n == 0 {
+					return nil
+				}
+				if s.maxRequestBodySize > 0 && n > int64(s.maxRequestBodySize) {
+					return errcommon.Error{
+						Code: errcommon.PayloadTooLarge,
+						Msg:  fmt.Sprintf("request body exceeds the %d-byte limit", s.maxRequestBodySize),
+					}
+				}
+				if s.requestBodyBudget != nil && n > 0 && !s.requestBodyBudget.canFit(n) {
+					return rejectRequestBodyBudget()
+				}
+			}
+		}
+	}
+	if s.requestBodyBudget != nil && s.requestBodyBudget.isFull() {
+		return rejectRequestBodyBudget()
+	}
+
 	return nil
+}
+
+// rejectDisallowedGRPCMethod returns a Forbidden error for a gRPC call to a
+// method that no parser claims and the allowlist does not name. It runs before
+// a responder or the bodyless fallback can route the request.
+func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) error {
+	hasContentType, hasTETrailers := detectGRPCHeaders(req)
+	if !hasContentType && !hasTETrailers {
+		return nil
+	}
+	path, _, _ := strings.Cut(envoy.ExtractHeaderValue(req, ":path"), "?")
+	if !hasContentType && !grpcframe.HasPackageQualifiedMethodPath(path) {
+		return nil
+	}
+	if s.parserRegistry.AllowsGRPCMethod(path) {
+		return nil
+	}
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
+	return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
+}
+
+// detectGRPCHeaders reports whether req carries a gRPC content-type or a te
+// header containing trailers. Python grpcio drops content-type without
+// validating it and keys only on te: trailers, while tonic and grpc-go require
+// a gRPC content-type. Every header line is scanned until a gRPC content-type
+// is seen because a request may carry duplicate lines.
+func detectGRPCHeaders(req *extProcPb.ProcessingRequest_RequestHeaders) (hasContentType, hasTETrailers bool) {
+	if req == nil || req.RequestHeaders == nil || req.RequestHeaders.Headers == nil {
+		return false, false
+	}
+	for _, h := range req.RequestHeaders.Headers.Headers {
+		if strings.EqualFold(h.Key, reqcommon.HeaderContentType) && grpcframe.IsContentType(envoy.GetHeaderValue(h)) {
+			return true, false
+		}
+		if !hasTETrailers && strings.EqualFold(h.Key, grpcframe.HeaderTE) && grpcframe.HasTETrailers(envoy.GetHeaderValue(h)) {
+			hasTETrailers = true
+		}
+	}
+	return false, hasTETrailers
 }
 
 // isWebSocketUpgrade reports whether req asks to upgrade to WebSocket (RFC 6455
@@ -249,6 +319,7 @@ func (s *StreamingServer) generateHeaders(ctx context.Context, reqCtx *RequestCo
 // eppOwnedHeaders reach the forwarded request only with a value EPP set.
 var eppOwnedHeaders = request.InputControlHeaders.
 	Union(request.ScreeningHeaders).
+	Union(request.CallerAuthHeaders).
 	Union(request.OutputInjectionHeaders).
 	Union(request.InternalRoutingHeaders).
 	Union(request.TracePropagationHeaders)

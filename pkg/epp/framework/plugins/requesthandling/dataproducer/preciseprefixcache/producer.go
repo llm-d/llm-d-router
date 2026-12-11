@@ -24,9 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
-	"time"
 
-	"github.com/jellydator/ttlcache/v3"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
@@ -64,14 +62,19 @@ type PluginConfig struct {
 	TokenProcessorConfig *kvblock.TokenProcessorConfig `json:"tokenProcessorConfig"`
 	IndexerConfig        *kvcache.Config               `json:"indexerConfig"`
 	KVEventsConfig       *kvevents.Config              `json:"kvEventsConfig"`
-	// SpeculativeIndexing seeds predicted cache entries for the selected
+	// SpeculativeIndexing hints the request's blocks as held by the selected
 	// endpoint(s) immediately after a routing decision, so the next
-	// same-prefix request hits without waiting for engine confirmation.
+	// same-prefix request matches them without waiting for engine
+	// confirmation.
 	SpeculativeIndexing bool `json:"speculativeIndexing"`
-	// SpeculativeTTL bounds how long speculative entries live before
-	// eviction. Go duration string; defaults to defaultSpeculativeTTL when
-	// empty.
+	// SpeculativeTTL is how long a speculative hint lives. Go duration
+	// string; defaults to defaultSpeculativeTTL when empty.
 	SpeculativeTTL string `json:"speculativeTTL"`
+	// SpeculativeLifecycleRelease immediately releases speculative hints when a
+	// request is abandoned, fails with HTTP 4xx/5xx or non-zero gRPC status, or
+	// aborts before the first token, while preserving speculativeTTL on natural
+	// completion and mid-decode aborts.
+	SpeculativeLifecycleRelease bool `json:"speculativeLifecycleRelease,omitempty"`
 	// SeedDecodeWhenDisaggregated also seeds a disaggregated request's decode
 	// endpoint. Off by default: the decoder holds no KV until the P/D transfer
 	// lands, so a same-prefix request inside the TTL would see a full hit there
@@ -80,8 +83,10 @@ type PluginConfig struct {
 }
 
 var (
-	_ fwkrh.DataProducer = &Producer{}
-	_ plugin.StateDumper = &Producer{}
+	_ fwkrh.DataProducer          = &Producer{}
+	_ fwkrh.RequestAbandoned      = &Producer{}
+	_ fwkrh.ResponseBodyProcessor = &speculativeLifecycleReleaser{}
+	_ plugin.StateDumper          = &Producer{}
 )
 
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
@@ -89,7 +94,7 @@ var (
 type subscriberManager interface {
 	EnsureSubscriber(
 		ctx context.Context,
-		podIdentifier, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, topicFilter string,
+		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 		remoteSocket bool,
 	) error
 	RemoveSubscriber(ctx context.Context, podIdentifier string) bool
@@ -117,11 +122,11 @@ type Producer struct {
 
 	pluginState *plugin.PluginState
 
-	speculativeCache   *ttlcache.Cache[string, *speculativeEntries]
-	speculativeLeases  *speculativeLeases
-	speculativeTTL     time.Duration
-	speculativeEnabled bool
-	seedDecode         bool
+	// speculative holds the routing-decision hints the indexer matches next
+	// to the KV-block index; nil when speculativeIndexing is disabled.
+	speculative                 *kvcache.SpeculativeIndex
+	speculativeLifecycleRelease bool
+	seedDecode                  bool
 
 	blockSizeTokens int
 
@@ -202,6 +207,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 			return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
 		}
 	}
+	if p.speculative != nil && p.speculativeLifecycleRelease {
+		return &speculativeLifecycleReleaser{Producer: p}, nil
+	}
 	return p, nil
 }
 
@@ -209,7 +217,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 // the producer name on PrefixCacheMatchInfoDataKey, which downstream
 // consumers must match (see prefix-cache-scorer's prefixMatchInfoProducerName).
 // The kvcache indexer, KV-events pool, and any local ZMQ subscriber start
-// in background goroutines bound to ctx.
+// in background goroutines bound to ctx. Callers that want the conditional
+// ResponseBodyProcessor hook for SpeculativeLifecycleRelease should construct
+// the plugin via PluginFactory.
 func New(ctx context.Context, name string, config PluginConfig) (*Producer, error) {
 	if config.TokenProcessorConfig == nil {
 		config.TokenProcessorConfig = kvblock.DefaultTokenProcessorConfig()
@@ -258,40 +268,52 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)
+		if pd := config.KVEventsConfig.PodDiscoveryConfig; pd != nil {
+			//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
+			if port := pd.ReplaySocketPort; port > 0 {
+				log.FromContext(ctx).Info("kvEventsConfig.podDiscoveryConfig.replaySocketPort is deprecated and ignored: "+
+					"without snapshotSocketPort a sequence gap or engine restart is not recovered and the pod is indexed from live events only",
+					"replaySocketPort", port)
+			}
+		}
 		if config.KVEventsConfig.ZMQEndpoint != "" {
 			log.FromContext(ctx).Info("kvEventsConfig.zmqEndpoint is deprecated: the bound socket takes the pod identity from the topic; "+
 				"drop zmqEndpoint and have each engine bind its own PUB socket, which the EPP subscribes to by default",
 				"zmqEndpoint", config.KVEventsConfig.ZMQEndpoint,
 				"allowUntrustedPublishers", config.KVEventsConfig.AllowUntrustedPublishers)
 			if err := subscribersManager.EnsureSubscriber(ctx, "local-subscriber", "",
-				config.KVEventsConfig.ZMQEndpoint, "", "", config.KVEventsConfig.TopicFilter, false); err != nil {
+				config.KVEventsConfig.ZMQEndpoint, "", config.KVEventsConfig.TopicFilter, false); err != nil {
 				return nil, fmt.Errorf("failed to create local subscriber for global socket mode: %w", err)
 			}
 		}
 	}
 
-	speculativeCache, speculativeLeases, speculativeTTL, err := buildSpeculativeCache(ctx, config, indexer.KVBlockIndex())
-	if err != nil {
-		return nil, err
+	var speculative *kvcache.SpeculativeIndex
+	if config.SpeculativeIndexing {
+		ttl, err := parseSpeculativeTTL(config.SpeculativeTTL)
+		if err != nil {
+			return nil, err
+		}
+		speculative = kvcache.NewSpeculativeIndex(ttl)
+		indexer.SetSpeculativeIndex(speculative)
+		go speculative.Run(ctx)
 	}
 
 	prefixmetrics.Register()
 
 	producer := &Producer{
-		typedName:          plugin.TypedName{Type: PluginType, Name: name},
-		kvCacheIndexer:     indexer,
-		sharedEvents:       sharedEvents,
-		kvEventsConfig:     config.KVEventsConfig,
-		podSelector:        podSelector,
-		dk:                 attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
-		pluginState:        plugin.NewPluginState(ctx),
-		speculativeCache:   speculativeCache,
-		speculativeLeases:  speculativeLeases,
-		speculativeTTL:     speculativeTTL,
-		speculativeEnabled: config.SpeculativeIndexing,
-		seedDecode:         config.SeedDecodeWhenDisaggregated,
-		blockSizeTokens:    tokenProcessor.BlockSize(),
-		subscriberCtx:      ctx,
+		typedName:                   plugin.TypedName{Type: PluginType, Name: name},
+		kvCacheIndexer:              indexer,
+		sharedEvents:                sharedEvents,
+		kvEventsConfig:              config.KVEventsConfig,
+		podSelector:                 podSelector,
+		dk:                          attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
+		pluginState:                 plugin.NewPluginState(ctx),
+		speculative:                 speculative,
+		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
+		seedDecode:                  config.SeedDecodeWhenDisaggregated,
+		blockSizeTokens:             tokenProcessor.BlockSize(),
+		subscriberCtx:               ctx,
 	}
 	if subscribersManager != nil {
 		producer.subscribersManager = subscribersManager
@@ -304,32 +326,28 @@ func (p *Producer) TypedName() plugin.TypedName {
 	return p.typedName
 }
 
-// Debug-dump caps keep the payload bounded. A list is partial when its matching
-// TotalX exceeds MaxX.
-const (
-	maxDumpSubscribers        = 100
-	maxDumpSpeculativeEntries = 100
-)
+// maxDumpSubscribers caps the subscriber list in the debug dump. The list is
+// partial when TotalSubscribers exceeds it.
+const maxDumpSubscribers = 100
 
 // precisePrefixState is the snapshot returned by DumpState. The KV-block index
-// is keyed by prompt-derived block hashes and is not enumerable, so it is not
-// reported; the active subscriber pod identities and the live speculative
-// request ids are enumerated (sorted and capped) for debugging.
+// and the speculative hints are keyed by prompt-derived block hashes and are
+// not enumerable, so only the count of hinted block keys is reported; the
+// active subscriber pod identities are enumerated (sorted and capped) for
+// debugging.
 type precisePrefixState struct {
-	Subscribers             []string `json:"subscribers"`
-	TotalSubscribers        int      `json:"totalSubscribers"`
-	MaxSubscribers          int      `json:"maxSubscribers"`
-	SpeculativeIndexing     bool     `json:"speculativeIndexing"`
-	SpeculativeEntries      []string `json:"speculativeEntries"`
-	TotalSpeculativeEntries int      `json:"totalSpeculativeEntries"`
-	MaxSpeculativeEntries   int      `json:"maxSpeculativeEntries"`
-	BlockSizeTokens         int      `json:"blockSizeTokens"`
+	Subscribers         []string `json:"subscribers"`
+	TotalSubscribers    int      `json:"totalSubscribers"`
+	MaxSubscribers      int      `json:"maxSubscribers"`
+	SpeculativeIndexing bool     `json:"speculativeIndexing"`
+	SpeculativeBlocks   int      `json:"speculativeBlocks"`
+	BlockSizeTokens     int      `json:"blockSizeTokens"`
 }
 
 // DumpState reports the producer's bounded operational state: the active
-// KV-event subscriber pod identities, whether speculative indexing is on and
-// the live speculative request ids, and the block size in tokens. Both lists
-// are sorted and capped; the prompt-derived block index is not exposed.
+// KV-event subscriber pod identities (sorted and capped), whether speculative
+// indexing is on and how many block keys it hints, and the block size in
+// tokens.
 func (p *Producer) DumpState() (json.RawMessage, error) {
 	subscribers := []string{}
 	var totalSubscribers int
@@ -338,22 +356,17 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 		totalSubscribers = len(ids)
 		subscribers = sortedCapped(ids, maxDumpSubscribers)
 	}
-	speculativeEntries := []string{}
-	var totalSpeculativeEntries int
-	if p.speculativeCache != nil {
-		keys := p.speculativeCache.Keys()
-		totalSpeculativeEntries = len(keys)
-		speculativeEntries = sortedCapped(keys, maxDumpSpeculativeEntries)
+	var speculativeBlocks int
+	if p.speculative != nil {
+		speculativeBlocks = p.speculative.Len()
 	}
 	return json.Marshal(precisePrefixState{
-		Subscribers:             subscribers,
-		TotalSubscribers:        totalSubscribers,
-		MaxSubscribers:          maxDumpSubscribers,
-		SpeculativeIndexing:     p.speculativeEnabled,
-		SpeculativeEntries:      speculativeEntries,
-		TotalSpeculativeEntries: totalSpeculativeEntries,
-		MaxSpeculativeEntries:   maxDumpSpeculativeEntries,
-		BlockSizeTokens:         p.blockSizeTokens,
+		Subscribers:         subscribers,
+		TotalSubscribers:    totalSubscribers,
+		MaxSubscribers:      maxDumpSubscribers,
+		SpeculativeIndexing: p.speculative != nil,
+		SpeculativeBlocks:   speculativeBlocks,
+		BlockSizeTokens:     p.blockSizeTokens,
 	})
 }
 
@@ -392,36 +405,54 @@ func (p *Producer) Consumes() plugin.DataDependencies {
 	}
 }
 
-// Produce hashes the request's TokenizedRequest into KV-block keys, looks
-// them up in the per-endpoint KV-block index, and writes PrefixCacheMatchInfo
-// to each candidate endpoint. No-op when the request carries no tokens.
-// With speculativeIndexing enabled, the computed block keys are stashed
-// for PreRequest to seed the index after a routing decision is made.
+// internalSpanOpts is hoisted to avoid allocating a variadic option slice on
+// every Produce and PreRequest call.
+var internalSpanOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+
+// emptyTierMap is a read-only sentinel passed to WithCachedBlocksByTier on a
+// miss so consumers observe a non-nil empty tier map without allocating per
+// endpoint. WithCachedBlocksByTier stores empty tier data inline and never
+// retains or mutates this map.
+var emptyTierMap = map[string]int{}
+
+// Produce hashes the request's TokenizedRequest into KV-block keys, matches
+// them against the per-endpoint KV-block index and the speculative hints, and
+// writes PrefixCacheMatchInfo to each candidate endpoint. No-op when the
+// request carries no tokens. With speculativeIndexing enabled, the computed
+// block keys are stashed for PreRequest to hint after a routing decision is
+// made.
 func (p *Producer) Produce(ctx context.Context,
 	request *scheduling.InferenceRequest, endpoints []scheduling.Endpoint,
 ) error {
-	ctx, span := tracing.Tracer(rhplugins.TracerScope).Start(ctx, "produce_precise_prefix_cache",
-		trace.WithSpanKind(trace.SpanKindInternal),
-	)
+	ctx, span := tracing.Tracer(rhplugins.TracerScope).Start(ctx, "produce_precise_prefix_cache", internalSpanOpts...)
 	defer span.End()
 
-	span.SetAttributes(semconv.LLMDEPPProducerCandidateEndpoints(len(endpoints)))
-	if request != nil {
-		if request.TargetModel != "" {
-			span.SetAttributes(semconv.GenAIRequestModel(request.TargetModel))
-		}
-		if clientRequestID := request.Headers[reqcommon.RequestIDHeaderKey]; clientRequestID != "" {
-			span.SetAttributes(semconv.GenAIRequestID(clientRequestID))
+	if span.IsRecording() {
+		span.SetAttributes(semconv.LLMDEPPProducerCandidateEndpoints(len(endpoints)))
+		if request != nil {
+			if request.TargetModel != "" {
+				span.SetAttributes(semconv.GenAIRequestModel(request.TargetModel))
+			}
+			if clientRequestID := request.Headers[reqcommon.RequestIDHeaderKey]; clientRequestID != "" {
+				span.SetAttributes(semconv.GenAIRequestID(clientRequestID))
+			}
 		}
 	}
 
 	if request == nil || request.Body == nil || request.Body.TokenizedRequest == nil ||
 		len(request.Body.TokenizedRequest.Prompts) == 0 {
-		span.SetAttributes(semconv.LLMDEPPProducerResult("skipped_no_tokens"))
+		if span.IsRecording() {
+			span.SetAttributes(semconv.LLMDEPPProducerResult("skipped_no_tokens"))
+		}
 		return nil
 	}
 
-	groups := make(map[kvblock.CacheFormat][]endpointWithPodID)
+	maskMM := hasLabeledMMFeatures(request)
+	// Fast path: all candidate endpoints share one CacheFormat. Split into a
+	// format map only when a second distinct format is seen.
+	all := make([]endpointWithPodID, 0, len(endpoints))
+	firstFormat := kvblock.CacheFormat{BlockSize: p.blockSizeTokens}
+	var multiGroups map[kvblock.CacheFormat][]endpointWithPodID
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -429,17 +460,59 @@ func (p *Producer) Produce(ctx context.Context,
 		if md := endpoint.GetMetadata(); md != nil {
 			podID := p.indexPodIdentifier(md)
 			format := p.kvCacheIndexer.CacheFormat(podID)
-			groups[format] = append(groups[format], endpointWithPodID{endpoint: endpoint, podID: podID})
+			if !maskMM {
+				format.MaskMMTokens = false
+			}
+			item := endpointWithPodID{endpoint: endpoint, podID: podID}
+			if multiGroups != nil {
+				multiGroups[format] = append(multiGroups[format], item)
+				continue
+			}
+			if len(all) == 0 {
+				firstFormat = format
+			} else if format != firstFormat {
+				multiGroups = make(map[kvblock.CacheFormat][]endpointWithPodID, 2)
+				multiGroups[firstFormat] = all
+				multiGroups[format] = []endpointWithPodID{item}
+				all = nil
+				continue
+			}
+			all = append(all, item)
 		}
 	}
-	if len(groups) == 0 {
-		// Compute default-format keys even when no endpoint has metadata.
-		groups[kvblock.CacheFormat{BlockSize: p.blockSizeTokens}] = nil
+
+	var keysByFormat map[kvblock.CacheFormat][][]kvblock.BlockHash
+	if multiGroups == nil {
+		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, firstFormat)
+		if err != nil {
+			span.SetStatus(codes.Error, err.Error())
+			return fmt.Errorf("failed to compute block keys: %w", err)
+		}
+		if len(perPromptKeys) == 0 {
+			if span.IsRecording() {
+				span.SetAttributes(semconv.LLMDEPPProducerResult("skipped_no_tokens"))
+			}
+			return nil
+		}
+		if p.speculative != nil {
+			keysByFormat = map[kvblock.CacheFormat][][]kvblock.BlockHash{firstFormat: perPromptKeys}
+		}
+		state, totalBlocks, maxMatch, maxMMMatch, mmTracked, err := p.matchAndPublishFormat(ctx, span, request, all,
+			perPromptKeys, perPromptMMContent, perPromptServable, firstFormat)
+		if err != nil {
+			return err
+		}
+		p.finishProduce(request, span, state, keysByFormat, maskMM, totalBlocks, maxMatch, maxMMMatch, mmTracked)
+		return nil
 	}
-	keysByFormat := make(map[kvblock.CacheFormat][][]kvblock.BlockHash, len(groups))
-	var results []endpointResult
-	for format, group := range groups {
-		perPromptKeys, perPromptMMContent, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
+
+	if p.speculative != nil {
+		keysByFormat = make(map[kvblock.CacheFormat][][]kvblock.BlockHash, len(multiGroups))
+	}
+	hasKeys := false
+	results := make([]endpointResult, 0, len(endpoints))
+	for format, group := range multiGroups {
+		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -447,70 +520,102 @@ func (p *Producer) Produce(ctx context.Context,
 		if len(perPromptKeys) == 0 {
 			continue
 		}
-		keysByFormat[format] = perPromptKeys
+		hasKeys = true
+		if keysByFormat != nil {
+			keysByFormat[format] = perPromptKeys
+		}
 		groupResults, err := p.matchEndpointBlockKeys(ctx, span, request, group,
-			perPromptKeys, perPromptMMContent, format)
+			perPromptKeys, perPromptMMContent, perPromptServable, format)
 		if err != nil {
 			return err
 		}
 		results = append(results, groupResults...)
 	}
-	if len(keysByFormat) == 0 {
-		span.SetAttributes(semconv.LLMDEPPProducerResult("skipped_no_tokens"))
+	if !hasKeys {
+		if span.IsRecording() {
+			span.SetAttributes(semconv.LLMDEPPProducerResult("skipped_no_tokens"))
+		}
 		return nil
 	}
 	if err := p.publishEndpointResults(ctx, results); err != nil {
 		return err
 	}
 
-	state := &bestAvailableState{
-		predictedCachedTokens: make(map[datalayer.ID]int, len(results)),
-		gpuCachedTokens:       make(map[datalayer.ID]int, len(results)),
-	}
+	state := &bestAvailableState{}
 	totalBlocks, maxMatch, maxMMMatch := 0, 0, 0
 	mmTracked := false
 	for _, result := range results {
-		predicted := predictedCachedTokens(result.info)
-		state.predictedCachedTokens[result.endpoint.GetMetadata().ID] = predicted
-		state.cachedTokens = max(state.cachedTokens, predicted)
-		gpu := gpuCachedTokens(result.info)
-		state.gpuCachedTokens[result.endpoint.GetMetadata().ID] = gpu
-		state.maxGPUCachedTokens = max(state.maxGPUCachedTokens, gpu)
-		state.maxConfirmedTokens = max(state.maxConfirmedTokens, confirmedCachedTokens(result.info))
-		blockSize := result.info.BlockSizeTokens()
-		totalBlocks = max(totalBlocks, result.info.TotalBlocks()*blockSize/p.blockSizeTokens)
-		maxMatch = max(maxMatch, result.info.MatchBlocks()*blockSize/p.blockSizeTokens)
-		if mm := result.info.MM(); mm != nil {
-			mmTracked = true
-			maxMMMatch = max(maxMMMatch, mm.MatchBlocks*blockSize/p.blockSizeTokens)
-		}
+		p.accumulateResult(state, result.endpoint.GetMetadata().ID, result.info, len(results),
+			&totalBlocks, &maxMatch, &maxMMMatch, &mmTracked)
 	}
-	p.pluginState.Write(request.RequestID, bestAvailableStateKey, state)
-	if p.speculativeEnabled {
-		p.pluginState.Write(request.RequestID, blockKeysStateKey,
-			&blockKeysState{perFormatKeys: keysByFormat})
-	}
-	span.SetAttributes(
-		semconv.LLMDEPPProducerTotalBlocks(totalBlocks),
-		semconv.LLMDEPPProducerMaxMatchBlocks(maxMatch),
-	)
-	if mmTracked && span.IsRecording() {
-		span.SetAttributes(
-			mmMatchedBlocksKey.Int(maxMMMatch),
-			mmTotalBlocksKey.Int(totalMMBlocks(request, p.blockSizeTokens)),
-		)
-	}
+	p.finishProduce(request, span, state, keysByFormat, maskMM, totalBlocks, maxMatch, maxMMMatch, mmTracked)
 	return nil
 }
 
-// matchEndpointBlockKeys matches one format's prompts against its endpoints.
-func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
+func (p *Producer) finishProduce(request *scheduling.InferenceRequest, span trace.Span,
+	state *bestAvailableState, keysByFormat map[kvblock.CacheFormat][][]kvblock.BlockHash,
+	maskMM bool, totalBlocks, maxMatch, maxMMMatch int, mmTracked bool,
+) {
+	p.pluginState.Write(request.RequestID, bestAvailableStateKey, state)
+	if p.speculative != nil {
+		p.pluginState.Write(request.RequestID, blockKeysStateKey,
+			&blockKeysState{perFormatKeys: keysByFormat, maskMM: maskMM})
+	}
+	if span.IsRecording() {
+		span.SetAttributes(
+			semconv.LLMDEPPProducerTotalBlocks(totalBlocks),
+			semconv.LLMDEPPProducerMaxMatchBlocks(maxMatch),
+		)
+		if mmTracked {
+			span.SetAttributes(
+				mmMatchedBlocksKey.Int(maxMMMatch),
+				mmTotalBlocksKey.Int(totalMMBlocks(request, p.blockSizeTokens)),
+			)
+		}
+	}
+}
+
+func (p *Producer) accumulateResult(state *bestAvailableState, id datalayer.ID, info *attrprefix.PrefixCacheMatchInfo,
+	capacityHint int, totalBlocks, maxMatch, maxMMMatch *int, mmTracked *bool,
+) {
+	predicted := predictedCachedTokens(info)
+	gpu := gpuCachedTokens(info)
+	if predicted > 0 || gpu > 0 {
+		if state.predictions == nil {
+			state.predictions = make(map[datalayer.ID]endpointPrediction, capacityHint)
+		}
+		state.predictions[id] = endpointPrediction{predicted: predicted, gpu: gpu}
+	}
+	state.cachedTokens = max(state.cachedTokens, predicted)
+	state.maxGPUCachedTokens = max(state.maxGPUCachedTokens, gpu)
+	state.maxConfirmedTokens = max(state.maxConfirmedTokens, confirmedCachedTokens(info))
+	blockSize := info.BlockSizeTokens()
+	*totalBlocks = max(*totalBlocks, info.TotalBlocks()*blockSize/p.blockSizeTokens)
+	*maxMatch = max(*maxMatch, info.MatchBlocks()*blockSize/p.blockSizeTokens)
+	if mm := info.MM(); mm != nil {
+		*mmTracked = true
+		*maxMMMatch = max(*maxMMMatch, mm.MatchBlocks*blockSize/p.blockSizeTokens)
+	}
+}
+
+// formatMatchAggregate holds the per-format prompt-match aggregates shared by
+// the single-format publish path and matchEndpointBlockKeys.
+type formatMatchAggregate struct {
+	matches           map[string]kvcache.PodMatch
+	mmMatches         map[string]int
+	mmTokens          map[string]int
+	mmTracked         bool
+	totalBlocks       int
+	scale             int
+	reportedBlockSize int
+}
+
+func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	format kvblock.CacheFormat,
-) ([]endpointResult, error) {
+	perPromptServable []int, format kvblock.CacheFormat,
+) (formatMatchAggregate, error) {
 	blockSizeTokens := format.BlockSize
-	logger := log.FromContext(ctx).WithName(p.typedName.String())
 	endpointSet := extractEndpointSet(endpoints)
 
 	// A multi-prompt request scores as the sum of its prompts' matches. The
@@ -519,52 +624,130 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 	// the pod match aggregates across prompts, so each prompt's content is
 	// counted against that prompt's match length and the counts summed per
 	// pod.
-	var matches map[string]kvcache.PodMatch
-	var mmMatches map[string]int
-	var mmTokens map[string]int
-	mmTracked := false
-	totalBlocks := 0
+	var agg formatMatchAggregate
 	for i, blockKeys := range perPromptKeys {
-		promptMatches, err := p.kvCacheIndexer.MatchBlockKeys(ctx, blockKeys, endpointSet)
-		if err != nil {
-			span.SetStatus(codes.Error, err.Error())
-			return nil, fmt.Errorf("failed to match block keys: %w", err)
+		// Match only the blocks the engine can serve; the total still counts
+		// every block of the prompt.
+		agg.totalBlocks += len(blockKeys)
+		var promptMatches map[string]kvcache.PodMatch
+		if servable := blockKeys[:perPromptServable[i]]; len(servable) > 0 {
+			var err error
+			promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, servable, endpointSet)
+			if err != nil {
+				span.SetStatus(codes.Error, err.Error())
+				return agg, fmt.Errorf("failed to match block keys: %w", err)
+			}
 		}
-		totalBlocks += len(blockKeys)
 		if mm := perPromptMMContent[i]; mm != nil {
-			mmTracked = true
-			if mmMatches == nil {
-				mmMatches = map[string]int{}
-				mmTokens = map[string]int{}
+			agg.mmTracked = true
+			if agg.mmMatches == nil {
+				agg.mmMatches = make(map[string]int, len(promptMatches))
+				agg.mmTokens = make(map[string]int, len(promptMatches))
 			}
 			for pod, m := range promptMatches {
-				mmMatches[pod] += countMMMatchedBlocks(mm.blockIndices, m.MatchedBlocks)
-				mmTokens[pod] += countMMMatchedTokens(mm.features, m.MatchedBlocks, blockSizeTokens)
+				agg.mmMatches[pod] += countMMMatchedBlocks(mm.blockIndices, m.MatchedBlocks)
+				agg.mmTokens[pod] += countMMMatchedTokens(mm.features, m.MatchedBlocks, blockSizeTokens)
 			}
 		}
-		if matches == nil {
-			matches = promptMatches
+		if agg.matches == nil {
+			agg.matches = promptMatches
 			continue
 		}
 		for pod, m := range promptMatches {
-			matches[pod] = addPodMatch(matches[pod], m)
+			agg.matches[pod] = addPodMatch(agg.matches[pod], m)
 		}
 	}
 
-	scale, reportedBlockSize := 1, blockSizeTokens
+	agg.scale, agg.reportedBlockSize = 1, blockSizeTokens
 	if format.Bigram {
 		// The denominator includes pages that cannot match without lookahead.
-		scale, reportedBlockSize = blockSizeTokens, 1
-		totalBlocks = 0
+		agg.scale, agg.reportedBlockSize = blockSizeTokens, 1
+		agg.totalBlocks = 0
 		for _, prompt := range request.Body.TokenizedRequest.Prompts {
-			totalBlocks += len(prompt.TokenIDs) / blockSizeTokens * scale
+			agg.totalBlocks += len(prompt.TokenIDs) / blockSizeTokens * agg.scale
 		}
 	}
+	return agg, nil
+}
 
-	// weightedScoreRoundOff absorbs float error in the summed tier weights
-	// before flooring: ten cpu-tier blocks at 0.8 sum to 7.999999999999999.
-	// It covers at least 278,000 blocks at any one default tier weight.
-	const weightedScoreRoundOff = 1e-6
+// weightedScoreRoundOff absorbs float error in the summed tier weights
+// before flooring: ten cpu-tier blocks at 0.8 sum to 7.999999999999999.
+// It covers at least 278,000 blocks at any one default tier weight.
+const weightedScoreRoundOff = 1e-6
+
+func populateMatchInfo(info *attrprefix.PrefixCacheMatchInfo, podKey string, agg *formatMatchAggregate) {
+	match := agg.matches[podKey]
+	tiers := match.BlocksByTier
+	if tiers == nil {
+		tiers = emptyTierMap
+	} else if agg.scale != 1 {
+		tiers = maps.Clone(tiers)
+		for tier, count := range tiers {
+			tiers[tier] = count * agg.scale
+		}
+	}
+	// Token units preserve weighted scores and exact cached-token counts.
+	matchLen := int(match.WeightedScore*float64(agg.scale) + weightedScoreRoundOff)
+	info.Reset(matchLen, agg.totalBlocks, agg.reportedBlockSize).
+		WithCachedBlockCount(match.MatchedBlocks * agg.scale).
+		WithConfirmedCachedBlockCount(match.ConfirmedBlocks * agg.scale).
+		WithCachedBlocksByTier(tiers)
+	if agg.mmTracked {
+		info.WithMM(attrprefix.MMMatchInfo{
+			MatchBlocks: agg.mmMatches[podKey] * agg.scale,
+			MatchTokens: agg.mmTokens[podKey],
+		})
+	}
+}
+
+func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
+	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
+	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
+	perPromptServable []int, format kvblock.CacheFormat,
+) (*bestAvailableState, int, int, int, bool, error) {
+	agg, err := p.matchFormatPrompts(ctx, span, request, endpoints,
+		perPromptKeys, perPromptMMContent, perPromptServable, format)
+	if err != nil {
+		return nil, 0, 0, 0, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, 0, false, err
+	}
+
+	state := &bestAvailableState{}
+	capacityHint := min(len(agg.matches), len(endpoints))
+	totalBlocks, maxMatch, maxMMMatch := 0, 0, 0
+	mmTracked := false
+	var scratch attrprefix.PrefixCacheMatchInfo
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
+	for _, candidate := range endpoints {
+		ep := candidate.endpoint
+		md := ep.GetMetadata()
+		if md == nil {
+			continue
+		}
+		populateMatchInfo(&scratch, candidate.podID, &agg)
+		slot.Put(ep, &scratch)
+		p.accumulateResult(state, md.ID, &scratch, capacityHint,
+			&totalBlocks, &maxMatch, &maxMMMatch, &mmTracked)
+	}
+	if v := log.FromContext(ctx).V(logging.TRACE); v.Enabled() {
+		v.WithName(p.typedName.String()).Info("Produce completed", "blockKeys", agg.totalBlocks/agg.scale, "matches", agg.matches)
+	}
+	return state, totalBlocks, maxMatch, maxMMMatch, mmTracked, nil
+}
+
+// matchEndpointBlockKeys matches one format's prompts against its endpoints.
+func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
+	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
+	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
+	perPromptServable []int, format kvblock.CacheFormat,
+) ([]endpointResult, error) {
+	agg, err := p.matchFormatPrompts(ctx, span, request, endpoints,
+		perPromptKeys, perPromptMMContent, perPromptServable, format)
+	if err != nil {
+		return nil, err
+	}
 
 	results := make([]endpointResult, 0, len(endpoints))
 	for _, candidate := range endpoints {
@@ -572,37 +755,15 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 			return nil, err
 		}
 		ep := candidate.endpoint
-		md := ep.GetMetadata()
-		if md == nil {
+		if ep.GetMetadata() == nil {
 			continue
 		}
-		podKey := candidate.podID
-		match := matches[podKey]
-		tiers := match.BlocksByTier
-		if tiers == nil {
-			tiers = map[string]int{} // no match: consumers still read a map
-		} else if scale != 1 {
-			tiers = maps.Clone(tiers)
-			for tier, count := range tiers {
-				tiers[tier] = count * scale
-			}
-		}
-		// Token units preserve weighted scores and exact cached-token counts.
-		matchLen := int(match.WeightedScore*float64(scale) + weightedScoreRoundOff)
-		info := attrprefix.NewPrefixCacheMatchInfo(matchLen, totalBlocks, reportedBlockSize).
-			WithCachedBlockCount(match.MatchedBlocks * scale).
-			WithConfirmedCachedBlockCount(match.ConfirmedBlocks * scale).
-			WithCachedBlocksByTier(tiers)
-		if mmTracked {
-			info.WithMM(attrprefix.MMMatchInfo{
-				MatchBlocks: mmMatches[podKey] * scale,
-				MatchTokens: mmTokens[podKey],
-			})
-		}
+		info := &attrprefix.PrefixCacheMatchInfo{}
+		populateMatchInfo(info, candidate.podID, &agg)
 		results = append(results, endpointResult{endpoint: ep, info: info})
 	}
-	if v := logger.V(logging.TRACE); v.Enabled() {
-		v.Info("Produce completed", "blockKeys", totalBlocks/scale, "matches", matches)
+	if v := log.FromContext(ctx).V(logging.TRACE); v.Enabled() {
+		v.WithName(p.typedName.String()).Info("Produce completed", "blockKeys", agg.totalBlocks/agg.scale, "matches", agg.matches)
 	}
 	return results, nil
 }
@@ -636,8 +797,9 @@ func (p *Producer) publishEndpointResults(ctx context.Context, results []endpoin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, result := range results {
-		result.endpoint.Put(p.dk, result.info)
+		slot.Put(result.endpoint, result.info)
 	}
 	return nil
 }

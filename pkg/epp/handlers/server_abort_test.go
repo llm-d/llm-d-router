@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -41,7 +42,9 @@ type mockProcessServer struct {
 }
 
 func (m *mockProcessServer) Send(resp *extProcPb.ProcessingResponse) error {
-	m.sentResponses = append(m.sentResponses, resp)
+	// Clone resp to match gRPC Send, which serializes synchronously and does not
+	// retain caller-owned byte slices after returning.
+	m.sentResponses = append(m.sentResponses, proto.CloneOf(resp))
 	return nil
 }
 
@@ -108,6 +111,38 @@ func TestUpdateStateAndSendIfNeeded_Evicted(t *testing.T) {
 			assert.Equal(t, wantHeaders, gotHeaders)
 		})
 	}
+}
+
+func TestUpdateStateAndSendIfNeeded_EvictedCarriesRequestID(t *testing.T) {
+	t.Parallel()
+	srv := &mockProcessServer{}
+
+	reqCtx := &RequestContext{
+		requestState: requestEvicted,
+		xRequestID:   "req-1",
+		Request:      &Request{},
+	}
+
+	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))
+	require.Len(t, srv.sentResponses, 1)
+	assert.Equal(t, `{"error":{"message":"request evicted by flow control (request_id: req-1)","type":"rate_limit_error","code":429}}`,
+		string(srv.sentResponses[0].GetImmediateResponse().GetBody()))
+}
+
+func TestUpdateStateAndSendIfNeeded_EvictedReplacesInvalidRequestID(t *testing.T) {
+	t.Parallel()
+	srv := &mockProcessServer{}
+
+	reqCtx := &RequestContext{
+		requestState: requestEvicted,
+		xRequestID:   "bad id <script>",
+		Request:      &Request{ID: "epp-1"},
+	}
+
+	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))
+	require.Len(t, srv.sentResponses, 1)
+	assert.Equal(t, `{"error":{"message":"request evicted by flow control (request_id: epp-1)","type":"rate_limit_error","code":429}}`,
+		string(srv.sentResponses[0].GetImmediateResponse().GetBody()))
 }
 
 func TestUpdateStateAndSendIfNeeded_NotEvicted(t *testing.T) {
