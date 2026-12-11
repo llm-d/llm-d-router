@@ -565,11 +565,8 @@ with weighted targets for A/B tests and canary rollouts.
   matches the `X-Gateway-Base-Model-Name` HTTP header. This match does not
   inspect the JSON request body.
 - Size each pool's EPP from its traffic, prefix-matching configuration, and
-  number of model-serving pods. Within a pool, EPP scales across multiple
-  replicas in active-passive hot-standby or active-active modes with optional
-  cross-replica state synchronization; see
-  [EPP sizing](./operations.md#1-endpoint-picker-epp-sizing) and
-  [High Availability (HA)](./operations.md#4-high-availability-ha).
+  number of model-serving pods. See [EPP sizing](./operations.md#1-endpoint-picker-epp-sizing)
+  for resource and replica sizing, including high availability.
 
 > [!NOTE]
 > The llm-d Router repository defines `InferenceObjective` in `apix/v1` and
@@ -582,7 +579,7 @@ with weighted targets for A/B tests and canary rollouts.
 
 - [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension)
 - [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)
-- [Operations, Sizing, and High Availability](./operations.md)
+- [EPP Container Sizing Guide](./operations.md)
 - [Inference API Routing](./api-routing.md)
 
 ### Canonical llm-d architecture (upstream)

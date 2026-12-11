@@ -159,7 +159,7 @@ Enable `router.epp.crossReplica.enabled: true` to share `inflight-load-producer`
 
 Choose between two syncer backends via `router.epp.crossReplica.type`:
 
-*   **`p2p` (recommended)**: Uses `p2p-syncer` and `k8s-peer-discovery` with no external store. Use `p2p` unless you already operate Redis 7.4+ (or Valkey 9+) or require `disaggregatedset-rollout-screener` `GetOrSet` coordination. The chart exposes TCP port `router.epp.crossReplica.p2p.port` (default `9005`), injects `POD_IP`, defaults `syncInterval` to `20ms`, and sets `includeNotReady: true` automatically in `leader-elected` mode so the leader streams state to `NotReady` standbys. Isolate the plaintext gRPC port with a Kubernetes `NetworkPolicy`; see [P2P Operational Requirements](../../docs/operations.md#p2p-operational-requirements).
+*   **`p2p` (recommended)**: Uses `p2p-syncer` and `k8s-peer-discovery` with no external store. Use `p2p` unless you already operate Redis 7.4+ (or Valkey 9+) or require `disaggregatedset-rollout-screener` `GetOrSet` coordination. The chart exposes TCP port `router.epp.crossReplica.p2p.port` (default `9005`), injects `POD_IP`, defaults `syncInterval` to `20ms`, and sets `includeNotReady: true` automatically in `leader-elected` mode so the leader streams state to `NotReady` standbys. Isolate the plaintext gRPC port with a Kubernetes `NetworkPolicy`; see [Peer-to-Peer Syncer Deployment](../../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md#deployment).
 *   **`redis` (default for backwards compatibility)**: Uses `redis-syncer` with an externally provisioned **Redis 7.4+** (or Valkey 9+) server (`HPEXPIRE` required) and defaults `syncInterval` to `200ms`. The chart does not deploy Redis. Connections use unencrypted TCP to a standalone Redis server with optional password authentication for the default user (`passwordSecretRef`, exposed as `EPP_REDIS_PASSWORD`; plaintext `redis.password` is rejected). TLS, Redis ACL usernames, Sentinel, and Cluster are unsupported.
 
 P2P active-active example:
@@ -201,7 +201,7 @@ The unmodified `default-plugins.yaml` and `optimized-baseline` profiles share ca
 
 For `redis`, `passwordSecretRef` exposes the Secret key as `EPP_REDIS_PASSWORD` and sets the plugin's `passwordEnv` without writing credentials to the ConfigMap. Omit `passwordSecretRef` for Redis without authentication, and restart EPP pods after rotating an environment-based password. Manual plugin configurations can use `passwordFile` with `router.epp.volumes` and `router.epp.volumeMounts`.
 
-State sync is eventually consistent and does not provide an atomic cluster-wide admission quota. Flow control queues, fairness accounting, and capacity limits stay per replica; see [Operations, Sizing, and High Availability](../../docs/operations.md#4-high-availability-ha), [Peer-to-Peer Syncer](../../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md), and [Redis Syncer](../../pkg/epp/framework/plugins/datalayer/cross_plugin/redis/README.md).
+State sync is eventually consistent and does not provide an atomic cluster-wide admission quota. Flow control queues, fairness accounting, and capacity limits stay per replica; see [High Availability (HA)](../../docs/operations.md#4-high-availability-ha), [Peer-to-Peer Syncer](../../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md), and [Redis Syncer](../../pkg/epp/framework/plugins/datalayer/cross_plugin/redis/README.md).
 
 #### Reference HA Recipes
 
