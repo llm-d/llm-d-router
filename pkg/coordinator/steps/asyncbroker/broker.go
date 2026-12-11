@@ -447,7 +447,7 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 	waitCap := timeout
 	holdIsDeadline := true
 	if s.cfg.WaitCapSeconds > 0 {
-		if capDur := time.Duration(s.cfg.WaitCapSeconds) * time.Second; capDur < waitCap {
+		if capDur := s.cfg.waitCap(); capDur < waitCap {
 			waitCap = capDur
 			holdIsDeadline = false
 		}
