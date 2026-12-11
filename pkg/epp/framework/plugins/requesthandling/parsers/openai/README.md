@@ -19,7 +19,8 @@ The images/edits endpoint accepts multipart/form-data.
 > enabled, the EPP injects the resolved request priority into the outgoing request
 > body's `priority` field (client-supplied `priority` is replaced so backend-native
 > priority scheduling is governed by EPP). When disabled, the request body is
-> forwarded unchanged.
+> forwarded unchanged. When enabled, EPP also removes a client `X-Vllm-Priority`
+> header, which vLLM would otherwise read ahead of the body `priority` field.
 
 > [!NOTE]
 > Requesting usage in chat completions and completions streams is controlled by the global switch
