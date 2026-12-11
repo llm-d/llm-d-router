@@ -17,11 +17,13 @@ limitations under the License.
 package grpctest
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -51,6 +53,13 @@ type VLLMUpstreamOptions struct {
 	// a trailers-only response when no frame was returned. When Respond is
 	// nil the upstream sends DefaultVLLMResponse.
 	Respond func(call VLLMCall) ([]*vllmpb.GenerateResponse, error)
+
+	// Stream handles a call incrementally and takes precedence over Respond.
+	// It runs on the handler goroutine, so send writes a frame to the open
+	// response and ctx reports the client going away: a handler that blocks
+	// on ctx.Done() is how a test observes a disconnect at the upstream. A
+	// non-nil error ends the response with that gRPC status.
+	Stream func(ctx context.Context, call VLLMCall, send func(*vllmpb.GenerateResponse) error) error
 }
 
 // VLLMUpstream is a scripted fake vllm.Inference server over h2c. It
@@ -63,15 +72,29 @@ type VLLMUpstream struct {
 	t    testing.TB
 	opts VLLMUpstreamOptions
 
-	mu    sync.Mutex
-	calls []VLLMCall
+	mu            sync.Mutex
+	calls         []VLLMCall
+	cancellations int
+
+	// cancelled closes when a call first ends with its client gone, so a
+	// test waits on an event instead of polling.
+	cancelled  chan struct{}
+	cancelOnce sync.Once
+
+	// shutdown releases handlers still blocked on ctx.Done() at cleanup,
+	// ahead of the server Close that would otherwise wait for them.
+	shutdown context.Context
 }
 
 // NewVLLMUpstream starts a VLLMUpstream and closes it at cleanup.
 func NewVLLMUpstream(t testing.TB, opts VLLMUpstreamOptions) *VLLMUpstream {
 	t.Helper()
-	u := &VLLMUpstream{t: t, opts: opts}
+	u := &VLLMUpstream{t: t, opts: opts, cancelled: make(chan struct{})}
 	u.server = NewH2CServer(t, http.HandlerFunc(u.serve))
+	// Registered after NewH2CServer, so cleanup runs it before server Close.
+	shutdown, stop := context.WithCancel(context.Background())
+	u.shutdown = shutdown
+	t.Cleanup(stop)
 	return u
 }
 
@@ -98,6 +121,33 @@ func (u *VLLMUpstream) LastCall() (VLLMCall, bool) {
 		return VLLMCall{}, false
 	}
 	return u.calls[len(u.calls)-1], true
+}
+
+// Cancellations returns how many calls ended with their client already gone.
+func (u *VLLMUpstream) Cancellations() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.cancellations
+}
+
+// WaitForCancel blocks until a call has observed its client disconnect, and
+// fails the test if none does within timeout. It replaces polling Calls or
+// sleeping for a propagation window.
+func (u *VLLMUpstream) WaitForCancel(t testing.TB, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-u.cancelled:
+	case <-time.After(timeout):
+		t.Fatalf("grpctest: no upstream call observed a client disconnect within %s", timeout)
+	}
+}
+
+// recordCancel notes that a handler returned with its client gone.
+func (u *VLLMUpstream) recordCancel() {
+	u.mu.Lock()
+	u.cancellations++
+	u.mu.Unlock()
+	u.cancelOnce.Do(func() { close(u.cancelled) })
 }
 
 // DefaultVLLMResponse is the single terminal frame the upstream sends when
@@ -149,6 +199,17 @@ func (u *VLLMUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	u.calls = append(u.calls, call)
 	u.mu.Unlock()
 
+	// The handler context follows the client and is released at cleanup, so a
+	// Stream handler blocked on it cannot outlive the test.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(u.shutdown, cancel)()
+
+	if u.opts.Stream != nil {
+		u.serveStream(ctx, r, w, call)
+		return
+	}
+
 	frames := []*vllmpb.GenerateResponse{DefaultVLLMResponse()}
 	var respErr error
 	if u.opts.Respond != nil {
@@ -178,5 +239,35 @@ func (u *VLLMUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	st := status.Convert(respErr)
+	WriteStatusTrailer(w, st.Code(), st.Message())
+}
+
+// serveStream runs a Stream handler against an open response. Cancellation is
+// recorded from the request context, not the derived one, so releasing handlers
+// at cleanup is never reported as a client disconnect.
+func (u *VLLMUpstream) serveStream(ctx context.Context, r *http.Request, w http.ResponseWriter, call VLLMCall) {
+	w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+
+	send := func(resp *vllmpb.GenerateResponse) error {
+		b, err := grpcframe.MarshalProto(resp)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
+	}
+
+	err := u.opts.Stream(ctx, call, send)
+	if r.Context().Err() != nil {
+		u.recordCancel()
+	}
+	st := status.Convert(err)
 	WriteStatusTrailer(w, st.Code(), st.Message())
 }
