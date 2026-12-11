@@ -112,6 +112,7 @@ func ecMooncakeContentUUID(part map[string]any) string {
 // each encoder reported.
 func (s *Server) fanoutEncoderMooncake(
 	ctx context.Context,
+	baseReq *http.Request,
 	originalRequest map[string]any,
 	encoderHostPorts []string,
 	requestID string,
@@ -190,7 +191,7 @@ func (s *Server) fanoutEncoderMooncake(
 		return nil
 	}
 
-	if err := s.fanoutEncoder(ctx, originalRequest, parts, encoderHostPorts, requestID, apiType, prepare, perItem); err != nil {
+	if err := s.fanoutEncoder(ctx, baseReq, originalRequest, parts, encoderHostPorts, requestID, apiType, prepare, perItem); err != nil {
 		return nil, err
 	}
 	return items, nil
@@ -394,7 +395,7 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 		}
 
 		encodeStart := time.Now()
-		items, err := s.fanoutEncoderMooncake(r.Context(), body, encodeEndPoints, requestID, apiType, prefillEndPoint)
+		items, err := s.fanoutEncoderMooncake(r.Context(), r, body, encodeEndPoints, requestID, apiType, prefillEndPoint)
 		if err != nil {
 			fail(err)
 			return

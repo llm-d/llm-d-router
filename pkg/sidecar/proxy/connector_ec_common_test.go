@@ -336,6 +336,58 @@ func TestECPipelineResponsesImage(t *testing.T) {
 	}
 }
 
+// TestECPipelineForwardsAuthorization pins that the encoder fan-out carries the
+// client's Authorization header, as the prefill and decode legs do: vLLM pods
+// started with --api-key answer 401 on /v1/* to a request without it.
+func TestECPipelineForwardsAuthorization(t *testing.T) {
+	const auth = "Bearer k"
+	requireAuth := func(calls *atomic.Int32, resp string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.Header.Get("Authorization") != auth {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"Unauthorized"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(resp))
+		}
+	}
+
+	for _, connector := range []string{constants.ECExampleConnector, constants.ECConnectorNIXL} {
+		t.Run(connector, func(t *testing.T) {
+			var encoderCalls, prefillCalls, decodeCalls atomic.Int32
+			encoder := httptest.NewServer(requireAuth(&encoderCalls,
+				`{"choices":[{"message":{"content":""}}],"ec_transfer_params":{"hash-0":{"peer_host":"10.0.0.1"}}}`))
+			defer encoder.Close()
+			prefill := httptest.NewServer(requireAuth(&prefillCalls, `{"kv_transfer_params":{}}`))
+			defer prefill.Close()
+
+			decodeURL, err := url.Parse("http://decoder:8000")
+			require.NoError(t, err)
+			srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorNIXLV2, ECConnector: connector})
+			srv.logger = log.Log
+			srv.allowlistValidator = &AllowlistValidator{}
+			srv.decoderProxy = requireAuth(&decodeCalls, `{}`)
+
+			body, err := json.Marshal(userMessageRequest(imageURLItem("https://example.com/img.jpg")))
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body))
+			req.Header.Set("Authorization", auth)
+			req.Header.Set(routing.PrefillEndpointHeader, strings.TrimPrefix(prefill.URL, "http://"))
+			req.Header.Set(routing.EncoderEndpointsHeader, strings.TrimPrefix(encoder.URL, "http://"))
+			recorder := httptest.NewRecorder()
+			srv.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions)(recorder, req)
+
+			require.Equal(t, http.StatusOK, recorder.Code,
+				"failed-stage=%q body=%s", recorder.Header().Get(routing.FailedStageHeader), recorder.Body.String())
+			assert.Equal(t, int32(1), encoderCalls.Load())
+			assert.Equal(t, int32(1), prefillCalls.Load())
+			assert.Equal(t, int32(1), decodeCalls.Load())
+		})
+	}
+}
+
 // TestHandleEC_EncoderErrorStatus pins what a failed fanout answers the client
 // and that it dispatches nothing. The encoder's status is not relayed: the
 // client addressed the gateway, and which of the encoders behind it refused the

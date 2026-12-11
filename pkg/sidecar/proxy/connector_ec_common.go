@@ -216,13 +216,16 @@ func anthropicImagePart(part map[string]any) (map[string]any, bool) {
 // callback may return an error to fail the whole fan-out, or nil to
 // accept. perItem may be nil for fire-and-forget primer-style usage.
 // prepare, when non-nil, may add fields to an item's encoder request body
-// before it is sent.
+// before it is sent. Each encoder request is a clone of baseReq, the client
+// request, so it carries the client's headers, Authorization included, as the
+// prefill and decode requests do.
 //
 // The first goroutine to fail cancels the group context so sibling encoder
 // requests are aborted at the transport layer. Every failure is logged before
 // propagating; grp.Wait returns the first non-nil error.
 func (s *Server) fanoutEncoder(
 	ctx context.Context,
+	baseReq *http.Request,
 	originalRequest map[string]any,
 	items []map[string]any,
 	encoderHostPorts []string,
@@ -279,12 +282,11 @@ func (s *Server) fanoutEncoder(
 				return err
 			}
 
-			req, err := http.NewRequestWithContext(gctx, "POST", encoderPath, bytes.NewReader(body))
-			if err != nil {
-				err = fmt.Errorf("failed to create encoder request for item %d: %w", idx, err)
-				logger.Error(err, "encoder fanout", "item", idx, "requestID", requestID)
-				return err
-			}
+			req := cloneRequestWithBody(gctx, baseReq, body)
+			// The rank header of the client request names a rank of the decode worker.
+			req.Header.Del(routing.DataParallelRankHeader)
+			req.URL.Path = encoderPath
+			req.URL.RawPath = ""
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set(reqcommon.RequestIDHeaderKey, fmt.Sprintf("%s-enc-%d", requestID, idx))
 
