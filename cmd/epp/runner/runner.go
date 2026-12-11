@@ -1158,7 +1158,7 @@ func (r *Runner) crossReplicaSyncers() []fwkplugin.Plugin {
 	if dl != nil {
 		syncers = append(syncers, dl)
 	}
-	if r.flowControlSyncer != nil && fwkplugin.Plugin(r.flowControlSyncer) != dl {
+	if r.flowControlSyncer != nil && (dl == nil || r.flowControlSyncer.TypedName() != dl.TypedName()) {
 		syncers = append(syncers, r.flowControlSyncer)
 	}
 	return syncers
@@ -1473,7 +1473,7 @@ func buildRequestEvictor() (*fceviction.RequestEvictor, error) {
 // empty datastore: the discovery flags of Kubernetes mode, the objectives
 // file of file-discovery mode, plugin instantiation and the config checks of
 // phase two, the discovery plugin of file-discovery mode, the peer discovery
-// of Kubernetes mode, plugin stability, and the data layer configuration. It
+// of both modes, plugin stability, and the data layer configuration. It
 // needs no Kubernetes cluster and starts no server or data source.
 func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
