@@ -26,7 +26,7 @@ The framework is accelerator-independent at the policy and intent layers. Engine
 The mechanisms for acting on KV ahead of a request already exist:
 
 - **vLLM accepts KV hints on a request.** The hints travel in the KV hint envelope, the `kv_hints` field that holds a list of actions (vLLM #53423).
-- **vLLM's CPU offload tier handles retention leases.** A lease is a priority plus a time to live. The actions are `cpu.retain`, `cpu.release` and `cpu.invalidate` (vLLM #70151, #71189).
+- **vLLM's CPU offload tier handles retention leases.** A lease protects blocks from eviction for a time to live. It carries no priority. `cpu.retain` grants a lease. `cpu.release` clears the lease and leaves the blocks to normal eviction. `cpu.invalidate` drops the blocks (vLLM #70151, #71189).
 - **Blocks move between engines' CPU tiers, but only on a request.** vLLM's built-in P2P tier pulls blocks from a peer engine's CPU tier into the local one when a request that needs them arrives. In llm-d, the router's `p2p-source-producer` picks that peer and names it on the request.
 - **Out-of-band migration between engine CPU tiers is proposed.** llm-d-router #2409 copies blocks from one engine's CPU tier to another's with no request in flight. It builds on that same P2P tier and on the connector control RPC.
 - **`kv.*` actions are for custom tiers.** vLLM does not act on them itself. A secondary tier is a KV store that a deployment adds behind the engine's CPU offload. vLLM forwards `kv.*` actions to it untouched (vLLM #53624). At least one such tier handles `kv.fetch` in the version vLLM CI pins today. On its main branch it implements the full set: `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain` and `kv.invalidate`.
@@ -100,7 +100,7 @@ type Intent struct {
     Blocks   []BlockHash
     Target   LocationID   // where the outcome applies
     Source   LocationID   // for migrate: where to copy from, chosen by the policy
-    Lease    *Lease       // for retain: priority and TTL
+    Lease    *Lease       // for retain: TTL, plus the request's priority
     Revision uint64       // newer intents for the same session supersede older ones
 }
 ```
@@ -111,8 +111,8 @@ Policies express outcomes. The executor chooses the operations.
 
 | Intent | Meaning |
 | :---- | :---- |
-| `retain` | Keep KV available for a bounded time. It is a lease with a priority and a TTL, not a hard pin. |
-| `demote` | Lower the retention priority so KV can be evicted sooner. It is not the same as release. |
+| `retain` | Keep KV available for a bounded time. It is a lease with a TTL, not a hard pin. The lease carries the request's priority. |
+| `demote` | Clear the protection so KV can be evicted under pressure. Nothing is removed. It is not the same as release. |
 | `release` | Remove KV from a location |
 | `migrate` | Establish residency at another location. The source keeps its copy. |
 | `cancel` | Withdraw a pending intent. An operation already running is stopped where the location supports cancellation. |
@@ -129,7 +129,7 @@ By default both kinds are rules in config, run by the built-in rules plugin.
 
 | Kind | What it decides | Examples |
 | :---- | :---- | :---- |
-| Retention rules | What to keep, demote or release, and for how long | By session state. Idle: retain with a TTL. Suspended: lower the retain priority on engine CPU, or `demote` on secondary tiers. Deleted: release. This can extend to block metadata when producers provide it, such as system prompts at high priority and scratchpads demoted. |
+| Retention rules | What to keep, demote or release, and for how long | By session state. Idle: retain with a TTL. Suspended: `demote`. Deleted: release. This can extend to block metadata when producers provide it, such as system prompts retained longer and scratchpads demoted. |
 | Placement rules | Where to copy blocks, and whether a copy pays | On resuming: migrate the session's missing blocks to the pod it will run on, if transfer beats recompute within budget. |
 
 Placement rules use named options for the parts that need computation. The rules plugin implements each option. A rule in config only picks one by name:
@@ -162,7 +162,7 @@ type KVExecutor interface {
 }
 ```
 
-The executor's config lists the kinds of location it handles. Each kind is a handler inside the executor, behind an internal interface. The interface covers which actions the handler supports, how it encodes an intent as envelope actions, and how it executes, polls and cancels. For engine CPU on vLLM, `retain` becomes `cpu.retain` and `release` becomes `cpu.invalidate`. Adding node pools or stores later means adding a handler, not a new plugin type.
+The executor's config lists the kinds of location it handles. Each kind is a handler inside the executor, behind an internal interface. The interface covers which actions the handler supports, how it encodes an intent as envelope actions, and how it executes, polls and cancels. For engine CPU on vLLM, `retain` becomes `cpu.retain`, `demote` becomes `cpu.release` and `release` becomes `cpu.invalidate`. Adding node pools or stores later means adding a handler, not a new plugin type.
 
 The executor carries out intents in two ways:
 
@@ -186,7 +186,7 @@ The framework lands in three steps. The first is a thin slice through every laye
 
 | Step | What it adds | What it delivers | Depends on |
 | :---- | :---- | :---- | :---- |
-| 1. Retention on engine CPU, inline | The `KVPlacementPolicy` and `KVExecutor` plugin types. Engine CPU offload as the only kind of location, using the tiers today's index already tracks per pod. Session retention rules. Delivery inline as `kv_hints` on the request. | A session's KV is kept while it is live, kept at lower priority when suspended, and released when it ends | Nothing new. `cpu.retain` and `cpu.invalidate` are merged in vLLM (#70151, #71189), and `kv_hints` ride on `vllm.Inference` gRPC. |
+| 1. Retention on engine CPU, inline | The `KVPlacementPolicy` and `KVExecutor` plugin types. Engine CPU offload as the only kind of location, using the tiers today's index already tracks per pod. Session retention rules. Delivery inline as `kv_hints` on the request. | A session's KV is kept while it is live, left to normal eviction when suspended, and released when it ends | Nothing new. `cpu.retain`, `cpu.release` and `cpu.invalidate` are merged in vLLM (#70151, #71189), and `kv_hints` ride on `vllm.Inference` gRPC. |
 | 2. Acting with no request in flight | The executor's background path. Lease renewal. `migrate`. Lifecycle triggers. | Idle sessions keep their leases. KV is prefetched ahead of a session's next turn. | The connector control RPC (vLLM #68331, plus a gRPC `Control` method). llm-d-router #2409. Real block hashes (vLLM #71018, merged, and llm-d-router #4329). The llm-d #3175 lifecycle stream. |
 | 3. More kinds of location | llm-d #3047 node pools and shared stores, with readers and tier in the data layer | Migration and retention on shared tiers. As a side effect, routing credits a shared-tier hit to every reader. | llm-d #3047 Phase 2, plus KV hint envelope support on its daemon. Residency events or polling from stores. |
 
@@ -205,7 +205,7 @@ Agent session lifecycle is a concrete background source. It arrives as the out-o
 
 | Lifecycle state | Intent |
 | :---- | :---- |
-| `suspended` | Keep the session identity. Lower the retain priority (`cpu.retain`) on engine CPU offload, or `demote` (`kv.no_retain`) on secondary tiers. Blocks can then be evicted under capacity pressure, and they are not deleted at once. |
+| `suspended` | Keep the session identity. `demote` the session's blocks. That is `cpu.release` on engine CPU offload and `kv.no_retain` on secondary tiers. Blocks can then be evicted under capacity pressure, and they are not deleted at once. |
 | `resuming` | A best-effort, budgeted migrate (`kv.prefetch`) of the session's missing blocks to where it will run. Resume never waits on it. |
 | `deleted` or `crashed` (terminal) | `release` (`kv.invalidate` or `cpu.invalidate`) the session's blocks within a fixed time bound |
 
@@ -217,7 +217,7 @@ Policies and the executor agree on these guarantees. Queueing, scheduling, retri
 
 1. **Residency is separate from readers.** A shared copy is resident once. It is credited to every engine that can read it, weighted by that location's tier.
 2. **A migrate is complete only when the destination confirms it.** Confirmation is a KV event or the location's completion report. Acceptance is never reported as completion.
-3. **Retention is a lease, and removal is explicit.** `retain` is a priority plus a TTL that lapses unless renewed. `demote` lowers the priority and removes nothing. `release` removes. Clearing a lease, as `cpu.release` does, is not removal. Release never interrupts an active read. A retain is a preference, not a hard pin. Under memory pressure the tier can still evict, so no policy can starve engines of memory.
+3. **Retention is a lease, and removal is explicit.** `retain` is a TTL that lapses unless renewed. It carries the priority of the request that set it, which EPP already resolves from the request's `InferenceObjective`. The executor uses that priority to choose which leases to renew first when it is over budget. vLLM's CPU tier applies only the TTL today, so ranking inside the engine needs a priority in its lease. `demote` clears the protection and removes nothing. `release` removes. Clearing a lease, as `cpu.release` does, is not removal. Release never interrupts an active read. A retain is a preference, not a hard pin. Under memory pressure the tier can still evict, so no policy can starve engines of memory.
 4. **Ordering is the executor's.** The executor decides the order in which pending intents run. Session-scoped revisions, from llm-d #3175 where available, stop a stale trigger from overriding newer state.
 5. **A location has a stable identity, and it reports when its contents are gone.** An engine restart is one case. The location's residency is then cleared, and operations against it are cancelled.
 6. **Intents are declarative and safe to repeat.** A policy states an outcome. The executor handles repeated equivalent intents idempotently. A repeated retain may renew its lease, and it creates nothing new. The executor removes duplicate pending operations. A superseded intent cannot override a newer decision.
@@ -234,9 +234,9 @@ plugins:
     parameters:
       rules:
         - on: { header: x-llm-d-session-id }       # every request of a session (llm-d-router #4210)
-          retain: { priority: 80, ttl: 5m }
+          retain: { ttl: 5m }                      # priority comes from the request
         - on: { lifecycle: suspended }             # lifecycle state (llm-d #3175)
-          retain: { priority: 40, ttl: 30m }       # demote: lower retain priority
+          demote: {}                               # clear the lease, blocks stay until evicted
         - on: { header: x-llm-d-session-final }    # sent true on the last turn (llm-d-router #4210)
           release: {}
         - on: { lifecycle: [deleted, crashed] }    # terminal lifecycle states (llm-d #3175)
@@ -251,7 +251,7 @@ plugins:
             blocks: session-delta        # only blocks missing at the destination
             from: cheapest-readable
             to: predicted-target
-            retainOnTarget: { priority: 70, ttl: 2m }
+            retainOnTarget: { ttl: 2m }
             when: transfer-beats-recompute
 
   # Executor: inline kv_hints and background intents, within budgets
@@ -269,7 +269,7 @@ The triggers use fields that other proposals already define: the request headers
 
 The first two reference policies are one of each kind:
 
-- **Session retention.** Retain while idle, lower the priority or demote on suspend, and release on delete.
+- **Session retention.** Retain while idle, demote on suspend, and release on delete.
 - **Placement.** On a resuming signal, migrate a session's missing blocks to the pod it will run on.
 
 Together they exercise every layer and give a baseline against pull-on-request. Every shipped policy comes with a benchmark. It replays agent traces through `inference-perf`, and the policy ships only if it beats that baseline. Placement pays off when it acts before a turn arrives, which is what the resuming signal allows. A turn that is routed away from its blocks needs no placement rule. Request-time fetch serves it and lands the blocks on the new pod.
