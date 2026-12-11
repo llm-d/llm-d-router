@@ -76,12 +76,12 @@ Residency means that a location holds a block.
 A location does not replace the KV index's `PodEntry`. Nothing like it exists in llm-d today.
 
 - **Each index entry keeps its per-block fields.** Those are `Speculative` and the KV cache group.
-- **An entry's pod plus tier map to one location.** The pod and tier are `PodIdentifier` and `DeviceTier`. The location holds the per-location fields above.
+- **An entry's pod, tier and owner map to one location.** The pod and tier are `PodIdentifier` and `DeviceTier`. Pod plus tier is not enough. An engine's own CPU tier and a secondary tier on CPU both report `cpu` for one pod, with different owners. The location holds the per-location fields above.
 - **`id` and `tier` name what the index already has.**
 - **`owner` comes from vLLM KV events.** llm-d already decodes it (llm-d-router #3910), but the index drops it today.
 - **`kind` and `readers` are new.**
 
-An index entry finds its location through its pod and tier. A location registry maps each pod plus tier to one location. Scoring and policies can then go from a block's entries to their locations and readers. A shared tier's events have no pod. Its entries carry the location's ID in place of a pod, for example `node-a/pool`, and the registry expands that one entry to all its readers. The KV index still records which blocks a location holds. Tier weights stay a scorer parameter.
+An index entry finds its location through its pod, tier and owner. A location registry maps each such triple to one location. Removal uses the same key, so one owner's removal does not drop the other's copy. Scoring and policies can then go from a block's entries to their locations and readers. A shared tier's events have no pod. Its entries carry the location's ID in place of a pod, for example `node-a/pool`, and the registry expands that one entry to all its readers. The KV index still records which blocks a location holds. Tier weights stay a scorer parameter.
 
 ### KV policies
 
@@ -97,12 +97,15 @@ type KVPlacementPolicy interface {
 
 // Intent names an outcome at a location. It says nothing about how to get there.
 type Intent struct {
-    Action   Action       // retain, demote, release, migrate, cancel
-    Blocks   []BlockHash
-    Target   LocationID   // where the outcome applies
-    Source   LocationID   // for migrate: where to copy from, chosen by the policy
-    Lease    *Lease       // for retain: TTL, plus the request's priority
-    Revision uint64       // newer intents for the same session supersede older ones
+    ID         IntentID     // stable. Used to deduplicate, and as the target of cancel.
+    Session    SessionKey   // the verified session the intent is for
+    Generation uint64       // the session's actor generation (llm-d #3175), when known
+    Action     Action       // retain, demote, release, migrate, cancel
+    Blocks     []BlockHash
+    Target     LocationID   // where the outcome applies
+    Source     LocationID   // for migrate: where to copy from, chosen by the policy
+    Lease      *Lease       // for retain: TTL, plus the request's priority
+    Revision   uint64       // within one generation, a newer intent supersedes an older one
 }
 ```
 
@@ -120,11 +123,11 @@ Policies express outcomes. The executor chooses the operations.
 
 `migrate` works across pods and nodes, and between tiers. Examples are staging from a shared store into an engine's CPU tier, and flushing a CPU tier to a store. A `migrate` may carry an initial `retain` at the destination, so prefetched blocks survive until the next turn.
 
-Request-time fetch is not a policy intent. It stays with routing, in the existing `p2p-source-producer`. The executor only carries it inline.
+Request-time fetch is not a policy intent. It stays with routing, in the existing `p2p-source-producer`. A request has one `kv_hints` envelope. The producer hands its fetch action to the executor, and the executor builds that one envelope with the fetch and retention actions together. Two writers would overwrite each other.
 
 #### Two kinds of policy
 
-Policies fall into two kinds. Placement only adds residency: it copies blocks to a location and never removes them. Retention only keeps, demotes or removes. The two kinds therefore have distinct responsibilities. Placement adds residency, and retention manages its lifetime. No decision to place or to remove has two owners. A session that resumes elsewhere leaves its old copy behind, and that copy goes when its lease lapses or when retention releases it.
+Policies fall into two kinds. Placement only adds residency: it copies blocks to a location and never removes them. Retention only keeps, demotes or removes. The two kinds therefore have distinct responsibilities. Placement adds residency, and retention manages its lifetime. No decision to place or to remove has two owners. A session that resumes elsewhere leaves its old copy behind. That copy loses its protection when its lease lapses, and normal eviction then reclaims it. Retention can also release it.
 
 By default both kinds are rules in config, run by the built-in rules plugin.
 
@@ -136,7 +139,7 @@ By default both kinds are rules in config, run by the built-in rules plugin.
 Placement rules use named options for the parts that need computation. The rules plugin implements each option. A rule in config only picks one by name:
 
 - **Predicting where a session's next turn will run.** This uses EPP's scoring state.
-- **Choosing the source.** `cheapest-readable` picks the readable location in the cheapest tier, using the benchmarked transfer-time parameters.
+- **Choosing the source.** `cheapest-source` picks among the locations that hold the blocks and that the destination's handler can copy from. It takes the one in the cheapest tier, using the benchmarked transfer-time parameters. A source does not need the destination among its readers.
 - **Comparing transfer time with recompute time.**
 
 Rules contain no expressions. Logic that a named option cannot express belongs in Go. Within this reference rules plugin, more specific rules take precedence, and `release` supersedes `retain` and `demote` when they conflict. These are example policy semantics, not ordering requirements for the whole framework. The rules plugin is one implementation, not a required policy model.
@@ -151,7 +154,7 @@ The executor carries out each intent, within the budgets and only where the targ
 
 Budgets cover bandwidth, retained bytes and concurrent transfers. The operator sets them for each location. They are execution limits, not policy objectives, and policies never see or change them.
 
-The executor keeps engine leases short and renews them in the background while the policy's retain is still in force. If EPP crashes, the renewals stop and the engine frees the KV soon after. Policies never see how the executor acts.
+The executor keeps engine leases short and renews them in the background while the policy's retain is still in force. If EPP crashes, the renewals stop and the leases lapse. The blocks are then unprotected, and normal eviction reclaims them. Policies never see how the executor acts.
 
 ```go
 // KVExecutor carries out intents. Illustrative.
@@ -167,7 +170,7 @@ The executor's config lists the kinds of location it handles. Each kind is a han
 
 The executor carries out intents in two ways:
 
-* **Inline, on a live request.** This applies when the intent targets the engine a request is already going to. The executor encodes the intent as envelope actions and attaches them to the request as `kv_hints` on the `vllm.Inference` gRPC API. It does this in `PreRequest`, as llm-d-router #4303 does for `kv.fetch`. There is no extra network call, and it works with vLLM today.
+* **Inline, on a live request.** This applies when the intent targets the engine a request is already going to. The executor encodes the intent as envelope actions and attaches them to the request as `kv_hints` on the `vllm.Inference` gRPC API. It does this in `PreRequest`, as llm-d-router #4303 does for `kv.fetch`. The executor is the only writer of `kv_hints` on a request. There is no extra network call, and it works with vLLM today.
 * **In the background, with no request.** Everything else runs this way: prefetch, renewing an idle session's lease, and release driven by a lifecycle signal. `Submit` returns at once, so the executor never adds latency to routing. The executor's background work starts with EPP, like other background data sources. It runs the pending intents within budgets, tracks transfers in flight and processes cancellations. For engines it uses the connector control RPC (vLLM #68331, plus a gRPC `Control` method). For llm-d #3047 node pools it uses the pool daemon, which needs new envelope support.
 
 ## Mapping onto EPP
@@ -208,9 +211,11 @@ Agent session lifecycle is a concrete background source. It arrives as the out-o
 | :---- | :---- |
 | `suspended` | Keep the session identity. `demote` the session's blocks. That is `cpu.release` on engine CPU offload and `kv.no_retain` on secondary tiers. Blocks can then be evicted under capacity pressure, and they are not deleted at once. |
 | `resuming` | A best-effort, budgeted migrate (`kv.prefetch`) of the session's missing blocks to where it will run. Resume never waits on it. |
-| `deleted` or `crashed` (terminal) | `release` (`kv.invalidate` or `cpu.invalidate`) the session's blocks within a fixed time bound |
+| `deleted` or `crashed` (terminal) | `release` (`kv.invalidate` or `cpu.invalidate`) the session's blocks. On engine CPU this removes blocks only while the session's lease is live. |
 
-If a signal is lost, retain TTLs still expire, so nothing leaks.
+If a signal is lost, retain TTLs still expire, so nothing stays protected.
+
+vLLM's `cpu.invalidate` removes blocks by lease. After a `demote` or an expiry there is no lease, so a later `release` removes nothing on engine CPU. Those blocks are already unprotected, and normal eviction reclaims them. Removal within a time bound in that case needs invalidation by block in the engine.
 
 ## Framework contracts
 
@@ -219,7 +224,7 @@ Policies and the executor agree on these guarantees. Queueing, scheduling, retri
 1. **Residency is separate from readers.** A shared copy is resident once. It is credited to every engine that can read it, weighted by that location's tier.
 2. **A migrate is complete only when the destination confirms it.** Confirmation is a KV event or the location's completion report. Acceptance is never reported as completion.
 3. **Retention is a lease, and removal is explicit.** `retain` is a TTL that lapses unless renewed. It carries the priority of the request that set it, which EPP already resolves from the request's `InferenceObjective`. The executor uses that priority to choose which leases to renew first when it is over budget. vLLM's CPU tier applies only the TTL today, so ranking inside the engine needs a priority in its lease. `demote` clears the protection and removes nothing. `release` removes. Clearing a lease, as `cpu.release` does, is not removal. Release never interrupts an active read. A retain is a preference, not a hard pin. Under memory pressure the tier can still evict, so no policy can starve engines of memory.
-4. **Ordering is the executor's.** The executor decides the order in which pending intents run. Session-scoped revisions, from llm-d #3175 where available, stop a stale trigger from overriding newer state.
+4. **Ordering is the executor's.** The executor decides the order in which pending intents run. Every intent names its session and, where llm-d #3175 provides it, the session's actor generation and revision. The executor rejects an intent from an older generation before it compares revisions. A late release for a deleted actor then cannot undo a retain for a new actor with the same name. Block hashes cannot stand in for the session, because sessions share prefixes. The executor derives engine lease keys from the session.
 5. **A location has a stable identity, and it reports when its contents are gone.** An engine restart is one case. The location's residency is then cleared, and operations against it are cancelled.
 6. **Intents are declarative and safe to repeat.** A policy states an outcome. The executor handles repeated equivalent intents idempotently. A repeated retain may renew its lease, and it creates nothing new. The executor removes duplicate pending operations. A superseded intent cannot override a newer decision.
 7. **Executors on shared KV infrastructure stay logically consistent.** Each EPP replica evaluates policies and runs its own executor. Together they must behave as one. An intent takes effect once. A newer revision wins on every replica. Budgets hold for each shared location as a whole. The framework does not require a central executor, and it does not prescribe how executors coordinate.
@@ -250,7 +255,7 @@ plugins:
         - on: { lifecycle: resuming }    # lifecycle state (llm-d #3175)
           migrate:
             blocks: session-delta        # only blocks missing at the destination
-            from: cheapest-readable
+            from: cheapest-source
             to: predicted-target
             retainOnTarget: { ttl: 2m }
             when: transfer-beats-recompute
