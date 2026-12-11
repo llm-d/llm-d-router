@@ -1197,6 +1197,39 @@ func TestDirector_HandleRequest(t *testing.T) {
 			wantSource:             tracing.AttributionSourceHeader,
 		},
 		{
+			name: "fairness ID at the length bound is kept",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			fairnessIDHeader:       strings.Repeat("a", reqcommon.MaxFairnessIDBytes),
+			wantFairnessID:         strings.Repeat("a", reqcommon.MaxFairnessIDBytes),
+			wantSpanFairnessID:     strings.Repeat("a", reqcommon.MaxFairnessIDBytes),
+			wantSource:             tracing.AttributionSourceHeader,
+		},
+		{
+			name: "fairness ID longer than the length bound falls back to default",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			fairnessIDHeader:       strings.Repeat("a", reqcommon.MaxFairnessIDBytes+1),
+			wantFairnessID:         reqcommon.DefaultFairnessID,
+			wantSource:             tracing.AttributionSourceDefault,
+		},
+		{
 			name: "fairness ID falls back to default when header absent",
 			reqBodyMap: map[string]any{
 				"model":  model,
@@ -1231,6 +1264,26 @@ func TestDirector_HandleRequest(t *testing.T) {
 			wantFairnessID:     "session-abc",
 			wantSpanFairnessID: "session-abc",
 			wantSource:         tracing.AttributionSourceAgentIdentity,
+		},
+		{
+			name: "agent identity longer than the length bound falls back to default",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "agent-identity",
+				attributeKey:   agentidentity.AgentIdentityKey,
+				attributeValue: strings.Repeat("s", reqcommon.MaxFairnessIDBytes+1),
+			},
+			wantFairnessID: reqcommon.DefaultFairnessID,
+			wantSource:     tracing.AttributionSourceDefault,
 		},
 		{
 			name: "tenant produced through TenantKey resolves its own source",

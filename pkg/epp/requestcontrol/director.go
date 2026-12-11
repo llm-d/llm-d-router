@@ -381,6 +381,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		reqCtx.SchedulingRequest.FairnessID = reqcommon.DefaultFairnessID
 		source = tracing.AttributionSourceDefault
 	}
+	if len(reqCtx.SchedulingRequest.FairnessID) > reqcommon.MaxFairnessIDBytes {
+		reqCtx.SchedulingRequest.FairnessID = reqcommon.DefaultFairnessID
+		source = tracing.AttributionSourceDefault
+	}
 	tracing.SetRequestAttribution(ctx, reqCtx.SchedulingRequest.FairnessID, source)
 	tracing.AttributeRequest(ctx, span)
 	metrics.RecordFairnessIDResolution(d.poolName, reqCtx.SchedulingRequest.FairnessID, source)

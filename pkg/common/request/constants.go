@@ -53,6 +53,11 @@ const (
 	// system.
 	DefaultFairnessID = "default-flow"
 
+	// MaxFairnessIDBytes is the maximum byte length of a resolved fairness ID.
+	// Longer IDs fall back to DefaultFairnessID so unbounded client-chosen IDs
+	// cannot grow flow-control state without bound.
+	MaxFairnessIDBytes = 256
+
 	// DefaultTenantID prefixes a composed fairness ID for a request that
 	// carries a derived program root but no fairness-ID header. Such traffic
 	// shares one synthetic tenant, so its programs stay addressable as a
