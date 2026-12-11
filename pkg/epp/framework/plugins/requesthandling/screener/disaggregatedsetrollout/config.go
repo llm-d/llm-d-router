@@ -74,6 +74,7 @@ type RevisionGating struct {
 	RoleLabelKey        string            `json:"roleLabelKey,omitempty"`
 	DisableCoordination bool              `json:"disableCoordination,omitempty"`
 	LocalCoordination   bool              `json:"localCoordination,omitempty"`
+	WaiveScaledToZero   bool              `json:"waiveScaledToZero,omitempty"`
 	Mode                GatingMode        `json:"mode"`
 	RequiredRoles       []string          `json:"requiredRoles,omitempty"`
 	ShareRole           string            `json:"shareRole,omitempty"`
