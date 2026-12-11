@@ -116,7 +116,11 @@ stream has been silent for 5 seconds, the subscriber also asks the snapshot
 port every 5 seconds for the engine's last sequence number and publisher
 identity, so it sees a restart or a gap while the engine is idle. Unlike a gap
 in the live stream, a gap found this way keeps the pod's indexed state until a
-snapshot loads.
+snapshot loads. A sequence number that keeps moving while no live frame arrives
+means the connection delivers nothing, so the subscriber reconnects and loads
+the snapshot on connect. The pod keeps its indexed state through the reconnect.
+If that load fails and its reply does not show a restart, the state stays, with
+live events added to it, until a later load replaces it.
 
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait
