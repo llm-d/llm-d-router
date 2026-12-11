@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -33,12 +34,14 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -362,7 +365,7 @@ func TestExtractMultimodalEntries(t *testing.T) {
 			{Modality: reqcommon.ModalityImage, Hash: "hash2", KwargsData: "d2", Placeholder: pipeline.PlaceholderRange{Offset: 5, Length: 2}},
 		}
 		for i, w := range want {
-			if entries[i] != w {
+			if !reflect.DeepEqual(entries[i], w) {
 				t.Errorf("entry %d: expected %+v, got %+v", i, w, entries[i])
 			}
 		}
@@ -1409,5 +1412,277 @@ func TestGatewayHeaders_IncludesCapturedRoutingAuthMetadata(t *testing.T) {
 	want := url.Values{reqcommon.DisaggregatedRevisionHeaderKey: {capturedRevision}}.Encode()
 	if got := headers[reqcommon.TrustedRoutingAuthHeaderKey]; got != want {
 		t.Fatalf("%s = %q, want %q", reqcommon.TrustedRoutingAuthHeaderKey, got, want)
+	}
+}
+
+// isEmbedMask is the per-position mask the is_embed tests send: a 6-position
+// video span where timestamp text tokens (false) sit between embeddings.
+var isEmbedMask = []bool{false, false, true, true, false, true}
+
+// emittedVideoPlaceholder round-trips features through JSON, as the wire does,
+// and returns the raw fields of mm_placeholders.video[0].
+func emittedVideoPlaceholder(t *testing.T, features any) map[string]json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(features)
+	if err != nil {
+		t.Fatalf("marshal features: %v", err)
+	}
+	var got struct {
+		MMPlaceholders map[string][]map[string]json.RawMessage `json:"mm_placeholders"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal features %s: %v", raw, err)
+	}
+	if len(got.MMPlaceholders["video"]) != 1 {
+		t.Fatalf("want one video placeholder, got %s", raw)
+	}
+	return got.MMPlaceholders["video"][0]
+}
+
+// assertIsEmbed checks the emitted is_embed key: absent when want is nil,
+// since vLLM reads an absent mask as "every position takes an embedding".
+func assertIsEmbed(t *testing.T, p map[string]json.RawMessage, want []bool) {
+	t.Helper()
+	rawMask, ok := p["is_embed"]
+	if want == nil {
+		if ok {
+			t.Errorf("is_embed = %s, want key absent", rawMask)
+		}
+		return
+	}
+	if !ok {
+		t.Fatalf("is_embed missing from emitted placeholder %v, want %v", p, want)
+	}
+	// Compare the raw JSON: decoding into []bool would read a null entry as false.
+	wantJSON, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawMask) != string(wantJSON) {
+		t.Errorf("is_embed = %s, want %s", rawMask, wantJSON)
+	}
+}
+
+// clientVideoFeatures is a client's tokens-in features with one 6-position
+// video span; isEmbed is the raw JSON of the mask, or "" to leave it out.
+func clientVideoFeatures(t *testing.T, isEmbed string) map[string]any {
+	t.Helper()
+	placeholder := `{"offset":4,"length":6}`
+	if isEmbed != "" {
+		placeholder = `{"offset":4,"length":6,"is_embed":` + isEmbed + `}`
+	}
+	var f map[string]any
+	if err := json.Unmarshal([]byte(`{"mm_hashes":{"video":["vidhash"]},"mm_placeholders":{"video":[`+placeholder+`]},"kwargs_data":{"video":["KW"]}}`), &f); err != nil {
+		t.Fatalf("unmarshal features: %v", err)
+	}
+	return f
+}
+
+// A client's tokens-in is_embed mask reaches the prefill features unchanged; a
+// null or absent mask sends no key, so the entry has offset and length only.
+func TestClientIsEmbedMaskReachesPrefill(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		isEmbed string
+		want    []bool
+	}{
+		{name: "mask_forwarded", isEmbed: `[false,false,true,true,false,true]`, want: isEmbedMask},
+		{name: "null_mask_sends_no_key", isEmbed: `null`},
+		{name: "absent_mask_sends_no_key", isEmbed: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries, err := extractMultimodalEntries(clientVideoFeatures(t, tc.isEmbed))
+			if err != nil {
+				t.Fatalf("extractMultimodalEntries: %v", err)
+			}
+			assertIsEmbed(t, emittedVideoPlaceholder(t, buildPrefillMMFeatures(entries, nil)), tc.want)
+		})
+	}
+}
+
+// The coordinator requires exactly length JSON booleans (vLLM checks the same
+// length), so it answers 400 at parse time instead of forwarding a bad mask.
+func TestClientIsEmbedMaskRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		isEmbed string
+		errText string
+	}{
+		{name: "shorter_than_length", isEmbed: `[false,false,true,true,false]`, errText: "has 5 entries, want length 6"},
+		{name: "longer_than_length", isEmbed: `[false,false,true,true,false,true,true]`, errText: "has 7 entries, want length 6"},
+		{name: "non_bool_entry", isEmbed: `[true,"x",true,true,false,true]`, errText: "entry 1 must be a boolean"},
+		{name: "null_entry", isEmbed: `[null,false,true,true,false,true]`, errText: "entry 0 must be a boolean"},
+		{name: "not_an_array", isEmbed: `"x"`, errText: "must be an array of booleans or null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := extractMultimodalEntries(clientVideoFeatures(t, tc.isEmbed))
+			if !errors.Is(err, pipeline.ErrBadRequest) {
+				t.Errorf("err = %v, want ErrBadRequest", err)
+			}
+			if err == nil || !strings.Contains(err.Error(), "is_embed") || !strings.Contains(err.Error(), tc.errText) {
+				t.Errorf("err = %v, want it to name is_embed and contain %q", err, tc.errText)
+			}
+		})
+	}
+}
+
+// newVideoRenderStep returns a RenderStep whose render server answers with one
+// 6-position video span carrying the given is_embed mask.
+func newVideoRenderStep(t *testing.T, isEmbed any) pipeline.Step {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token_ids": []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+			"features": map[string]any{
+				"mm_hashes":       map[reqcommon.Modality][]string{reqcommon.ModalityVideo: {"vidhash"}},
+				"mm_placeholders": map[reqcommon.Modality][]any{reqcommon.ModalityVideo: {map[string]any{"offset": 4, "length": 6, "is_embed": isEmbed}}},
+				"kwargs_data":     map[reqcommon.Modality][]string{reqcommon.ModalityVideo: {"KW"}},
+			},
+		})
+	}))
+	t.Cleanup(server.Close)
+	step, err := NewRenderStep(nil, map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(server.URL)
+	return step
+}
+
+func newVideoRenderRequest() *pipeline.RequestContext {
+	return &pipeline.RequestContext{
+		OriginalPath:      reqcommon.PathChatCompletions,
+		Body:              map[string]any{"model": testModelName, "messages": []any{}},
+		Model:             testModelName,
+		MultimodalEntries: []pipeline.MultimodalEntry{{Modality: reqcommon.ModalityVideo}},
+	}
+}
+
+// Render's is_embed mask survives the render step and reaches the encode and
+// prefill worker bodies; encode re-bases the span to offset 1. A null mask
+// sends no key.
+func TestRenderIsEmbedMaskReachesPrefillAndEncode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		isEmbed any
+		want    []bool
+	}{
+		{name: "mask_forwarded", isEmbed: isEmbedMask, want: isEmbedMask},
+		{name: "null_mask_sends_no_key", isEmbed: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			bodies := map[string]map[string]any{}
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+				mu.Lock()
+				bodies[phase] = body
+				mu.Unlock()
+				if phase == gateway.PhaseEncode {
+					_ = json.NewEncoder(w).Encode(map[string]any{"ec_transfer_params": map[string]any{"vidhash": map[string]any{"peer_port": 5501}}})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{"peer_port": 6001}})
+			}))
+			t.Cleanup(worker.Close)
+			gw := gateway.New(config.GatewayConfig{Address: worker.URL})
+			params := map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL}
+			encode, err := NewEncodeStep(gw, params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefill, err := NewPrefillStep(gw, params)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			reqCtx := newVideoRenderRequest()
+			reqCtx.RequestID = "req-video"
+			reqCtx.KVTransferParams = map[string]any{}
+			for _, step := range []pipeline.Step{newVideoRenderStep(t, tc.isEmbed), encode, prefill} {
+				if err := step.Execute(t.Context(), reqCtx); err != nil {
+					t.Fatalf("execute: %v", err)
+				}
+			}
+
+			for _, phase := range []struct {
+				name   string
+				offset string
+			}{{gateway.PhaseEncode, "1"}, {gateway.PhasePrefill, "4"}} {
+				body, ok := bodies[phase.name]
+				if !ok {
+					t.Fatalf("no %s request reached the worker", phase.name)
+				}
+				p := emittedVideoPlaceholder(t, body["features"])
+				if string(p["offset"]) != phase.offset || string(p["length"]) != "6" {
+					t.Errorf("%s span = (offset %s, length %s), want (%s, 6)", phase.name, p["offset"], p["length"], phase.offset)
+				}
+				assertIsEmbed(t, p, tc.want)
+			}
+		})
+	}
+}
+
+// The DEBUG log carries each span and how many positions take an embedding, not
+// the mask, which has one element per video token.
+func TestRenderDebugLogSummarizesPlaceholders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		isEmbed any
+		embeds  int
+	}{
+		{name: "mask", isEmbed: isEmbedMask, embeds: 3},
+		{name: "no_mask", isEmbed: nil, embeds: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var spans []map[string]int
+			logger := funcr.NewJSON(func(line string) {
+				var entry struct {
+					Msg            string           `json:"msg"`
+					MMPlaceholders []map[string]int `json:"mm_placeholders"`
+				}
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Errorf("log line %s: %v", line, err)
+				}
+				if entry.Msg == "response" {
+					spans = entry.MMPlaceholders
+				}
+			}, funcr.Options{Verbosity: logutil.DEBUG})
+			if err := newVideoRenderStep(t, tc.isEmbed).Execute(log.IntoContext(t.Context(), logger), newVideoRenderRequest()); err != nil {
+				t.Fatal(err)
+			}
+			want := []map[string]int{{"offset": 4, "length": 6, "embeds": tc.embeds}}
+			if !reflect.DeepEqual(spans, want) {
+				t.Errorf("logged mm_placeholders = %v, want %v", spans, want)
+			}
+		})
+	}
+}
+
+// A render response whose mask does not match its span length fails the
+// request in the coordinator rather than reaching a worker. It is an upstream
+// fault, so it is not a client ErrBadRequest.
+func TestRenderIsEmbedMaskInvalidFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		isEmbed any
+		errText string
+	}{
+		{name: "shorter_than_length", isEmbed: isEmbedMask[:5], errText: "is_embed has 5 entries, want length 6"},
+		{name: "longer_than_length", isEmbed: append(append([]bool{}, isEmbedMask...), true), errText: "is_embed has 7 entries, want length 6"},
+		{name: "null_entry", isEmbed: []any{nil, false, true, true, false, true}, errText: "is_embed entry 0 must be a boolean"},
+		{name: "not_an_array", isEmbed: "x", errText: "is_embed must be an array of booleans or null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := newVideoRenderStep(t, tc.isEmbed).Execute(t.Context(), newVideoRenderRequest())
+			if err == nil || !strings.Contains(err.Error(), tc.errText) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.errText)
+			}
+			if errors.Is(err, pipeline.ErrBadRequest) {
+				t.Errorf("err = %v, want a non-ErrBadRequest failure", err)
+			}
+		})
 	}
 }

@@ -743,6 +743,48 @@ func TestNonNegativeInt(t *testing.T) {
 	}
 }
 
+func TestPlaceholderIsEmbed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		raw    any
+		length int
+		want   []bool
+	}{
+		{name: "absent_or_null", raw: nil, length: 2},
+		{name: "mask", raw: []any{false, true}, length: 2, want: []bool{false, true}},
+		{name: "empty_mask_on_empty_span_is_no_mask", raw: []any{}, length: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PlaceholderIsEmbed(tc.raw, tc.length)
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("PlaceholderIsEmbed(%v, %d) = (%#v, %v), want (%#v, nil)", tc.raw, tc.length, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlaceholderIsEmbedInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     any
+		length  int
+		wantErr string
+	}{
+		{name: "short", raw: []any{true}, length: 2, wantErr: "has 1 entries, want length 2"},
+		{name: "long", raw: []any{true, true, true}, length: 2, wantErr: "has 3 entries, want length 2"},
+		{name: "null_entry", raw: []any{true, nil}, length: 2, wantErr: "entry 1 must be a boolean"},
+		{name: "number_entry", raw: []any{float64(1), float64(0)}, length: 2, wantErr: "entry 0 must be a boolean"},
+		{name: "not_an_array", raw: map[string]any{"0": true}, length: 1, wantErr: "must be an array of booleans or null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PlaceholderIsEmbed(tc.raw, tc.length)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestStreamRequested(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
