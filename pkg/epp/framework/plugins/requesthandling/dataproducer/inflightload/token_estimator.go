@@ -177,7 +177,7 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 	// Transcription and translation output length follows the uploaded audio,
 	// not a text prompt.
 	if tr := request.Body.Transcriptions; tr != nil {
-		return e.clampOutput(transcriptionOutputTokens(tr, request.Body.MaxOutputTokens, request.Headers), nil)
+		return e.clampOutput(transcriptionOutputTokens(tr, request.Body.TokenizedRequest, request.Body.MaxOutputTokens, request.Headers), nil)
 	}
 
 	// An absent attribute reads as the zero value (Unknown) and is handled by the
@@ -284,8 +284,8 @@ func imageOutputWork(images *fwkrequest.ImagesGenerationsRequest) int64 {
 // transcriptionOutputTokens estimates transcript or translation output length
 // from the uploaded audio duration. vLLM applies max_completion_tokens per
 // audio chunk, so the client cap scales with the estimated chunk count.
-func transcriptionOutputTokens(tr *fwkrequest.TranscriptionRequest, maxCompletionTokens *int64, headers map[string]string) int64 {
-	duration := tokenproducer.AudioDurationSeconds(tr.Audio.Head, tr.Audio.SizeBytes, headers)
+func transcriptionOutputTokens(tr *fwkrequest.TranscriptionRequest, tokenized *fwkrequest.TokenizedRequest, maxCompletionTokens *int64, headers map[string]string) int64 {
+	duration := tokenproducer.AudioDurationSeconds(tokenized, tr.Audio.Head, tr.Audio.SizeBytes, headers)
 
 	expected := asrMaxOutputTokens
 	if duration <= float64(asrMaxOutputTokens)/asrOutputTokensPerSecond {

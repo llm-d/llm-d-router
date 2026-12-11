@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
@@ -300,6 +301,15 @@ func TestEstimateOutputFromRequest_Transcriptions(t *testing.T) {
 		// 480000 bytes at the default 16000 B/s is 30s.
 		req.Body.Transcriptions.Audio = fwkrequest.UploadedMedia{SizeBytes: 480000, Head: []byte("ID3")}
 		require.Equal(t, int64(120), e.EstimateOutputFromRequest(req))
+	})
+	t.Run("resolved_duration_overrides_default_byte_rate", func(t *testing.T) {
+		req := transcriptionRequest("")
+		req.Body.Transcriptions.Audio = fwkrequest.UploadedMedia{SizeBytes: 480000, Head: []byte("ID3")}
+		// A configured estimate.audio byte rate resolved the clip to 60s on the input side.
+		req.Body.TokenizedRequest = &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+			MultiModalFeatures: []fwkrequest.MultiModalFeature{{Modality: reqcommon.ModalityAudio, DurationSeconds: 60}},
+		}}}
+		require.Equal(t, int64(240), e.EstimateOutputFromRequest(req))
 	})
 }
 

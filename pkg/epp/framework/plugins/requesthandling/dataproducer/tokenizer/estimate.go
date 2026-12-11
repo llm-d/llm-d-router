@@ -536,8 +536,11 @@ func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.Transcrip
 		p.WriteString("\n")
 		p.WriteString(tr.Hotwords)
 	}
-	return appendMMAssetHash(p, nil, reqcommon.ModalityAudio, tr.Audio.Hash,
-		b.aud.placeholderCountUploaded(tr.Audio.Head, tr.Audio.SizeBytes, meta.audio))
+	duration := b.aud.durationSecondsUploaded(tr.Audio.Head, tr.Audio.SizeBytes, meta.audio)
+	features := appendMMAssetHash(p, nil, reqcommon.ModalityAudio, tr.Audio.Hash, b.aud.tokensForDuration(duration))
+	// Output estimation reads this back, so both sides use the configured audio defaults.
+	features[0].DurationSeconds = duration
+	return features
 }
 
 // chatCompletions flattens roles + text into pseudo-tokens, folding multimodal
