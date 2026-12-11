@@ -30,6 +30,7 @@ The mechanisms for acting on KV ahead of a request already exist:
 - **Blocks move between engines' CPU tiers, but only on a request.** vLLM's built-in P2P tier pulls blocks from a peer engine's CPU tier into the local one when a request that needs them arrives. In llm-d, the router's `p2p-source-producer` picks that peer and names it on the request.
 - **Out-of-band migration between engine CPU tiers is proposed.** llm-d-router #2409 copies blocks from one engine's CPU tier to another's with no request in flight. It builds on that same P2P tier and on the connector control RPC.
 - **`kv.*` actions are for custom tiers.** vLLM does not act on them itself. A secondary tier is a KV store that a deployment adds behind the engine's CPU offload. vLLM forwards `kv.*` actions to it untouched (vLLM #53624). At least one such tier handles `kv.fetch` in the version vLLM CI pins today. On its main branch it implements the full set: `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain` and `kv.invalidate`.
+- **One KV policy plugin exists.** `selective-kv-policy` (llm-d-router #2833) switches KV loading and offloading for each request. It is one fixed policy, and it acts only on the request path.
 - **Shared node pools are proposed.** llm-d #3047 adds them as another place blocks can land.
 
 The missing layer is the one that decides when to use those actions. It must say where policies run, what they see, and how their decisions reach a tier safely. Different workloads want different policies, so that layer has to let anyone plug in their own. That layer is this doc.
@@ -38,7 +39,7 @@ Modelling locations has a side benefit. Today the router tracks prefixes per pod
 
 The framework is also where the KV ideas from the [Agent Substrate x llm-d co-design](https://docs.google.com/document/d/1LoRJpnDmBof1hgrDYo0T_aYr9jYO7ubMhiL1Ybmd2Mg/edit?resourcekey=0-As34s4cNFZxGDH7UjYQAPg) would run in llm-d. Those ideas are demoting KV during long tool calls, warming it on resume, and copying a parent prefix on forks. This follows that doc's principle that only the router directs KV placement.
 
-This doc draws on two earlier llm-d docs: [KV-Cache Orchestration for Agentic Inference](https://docs.google.com/document/d/1IHMoVuvfroK6-jZbj3uI5dpr1zyAqUh1HcpkAY_CdFY/edit) and [Session-Graph Orchestration for Agentic Inference](https://docs.google.com/document/d/1oet1juFV8oaJC7fswUSMH4L45gFi3Hbux5doEbBzQZo/edit).
+This doc draws on two earlier llm-d docs: [KV-Cache Orchestration for Agentic Inference](https://docs.google.com/document/d/1IHMoVuvfroK6-jZbj3uI5dpr1zyAqUh1HcpkAY_CdFY/edit) and [Session-Graph Orchestration for Agentic Inference](https://docs.google.com/document/d/1oet1juFV8oaJC7fswUSMH4L45gFi3Hbux5doEbBzQZo/edit). llm-d-router #1979 tracks that work.
 
 ## The framework
 
@@ -316,5 +317,8 @@ Proposed sizing, to be confirmed with owners:
 * vLLM #71018: lossless JSON forms (`payload_json`) for gRPC `Struct` fields, fixing 64-bit `block_hashes` (bug #68216)
 * vLLM #68331: generic control RPC channel (`POST /v1/kv_connector/rpc`)
 * llm-d guide: tiered prefix cache
+* llm-d-router #1979: session-centric prefix-cache affinity and KV-lifecycle orchestration (RFC)
+* llm-d-router #2273: cost-aware P2P KV pulls and KV leases
+* llm-d-router #2833: `selective-kv-policy` plugin
 * [KV-Cache Orchestration for Agentic Inference](https://docs.google.com/document/d/1IHMoVuvfroK6-jZbj3uI5dpr1zyAqUh1HcpkAY_CdFY/edit) (prior art)
 * [Session-Graph Orchestration for Agentic Inference](https://docs.google.com/document/d/1oet1juFV8oaJC7fswUSMH4L45gFi3Hbux5doEbBzQZo/edit) (prior art)
