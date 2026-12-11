@@ -19,6 +19,7 @@ package endpointslice
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"strings"
 	"sync"
@@ -198,6 +199,20 @@ func TestNewRejectsInvalidAddressType(t *testing.T) {
 		if _, err := newEndpointSliceDiscovery("", params{Namespace: testNamespace, AddressType: bad}); err == nil {
 			t.Errorf("addressType %q: expected error, got nil", bad)
 		}
+	}
+}
+
+func TestNewRejectsInvalidDataParallelStartRankLabel(t *testing.T) {
+	for _, bad := range []string{"has space", "bad/prefix/extra", "-leading-dash", "UPPER/key"} {
+		if _, err := newEndpointSliceDiscovery("", params{Namespace: testNamespace, DataParallelStartRankLabel: bad}); err == nil {
+			t.Errorf("dataParallelStartRankLabel %q: expected error, got nil", bad)
+		}
+	}
+	if _, err := newEndpointSliceDiscovery("", params{
+		Namespace:                  testNamespace,
+		DataParallelStartRankLabel: "leaderworkerset.sigs.k8s.io/worker-index",
+	}); err != nil {
+		t.Errorf("valid dataParallelStartRankLabel rejected: %v", err)
 	}
 }
 
@@ -518,5 +533,272 @@ func TestDumpStateOmitsAddresses(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "2001:db8::20") {
 		t.Errorf("state leaks address: %s", raw)
+	}
+}
+
+func TestDataParallelRanks(t *testing.T) {
+	h := start(t, testParams)
+	s := slice("model-server-d0", "d0", "2001:db8::20", true, map[string]string{"llm-d.ai/role": "decode"})
+	s.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+	h.apply(s)
+
+	if got := h.n.len(); got != 4 {
+		t.Fatalf("endpoints = %d, want 4", got)
+	}
+	for rank := range 4 {
+		id := types.NamespacedName{Namespace: testNamespace, Name: fmt.Sprintf("%s.d0-rank-%d", testService, rank)}
+		m := h.n.get(id)
+		if m == nil {
+			t.Fatalf("rank endpoint %s missing", id)
+		}
+		if m.Name != testService+".d0" {
+			t.Errorf("rank %d: Name = %q, want %q", rank, m.Name, testService+".d0")
+		}
+		if m.Address != "2001:db8::20" || m.Port != "9080" || m.MetricsHost != "[2001:db8::20]:9080" {
+			t.Errorf("rank %d: unexpected address/port/metricsHost: %+v", rank, m)
+		}
+		if m.RankIndex != rank || !m.RankByHeader {
+			t.Errorf("rank %d: got RankIndex=%d RankByHeader=%v, want %d/true", rank, m.RankIndex, m.RankByHeader, rank)
+		}
+		if m.Labels["llm-d.ai/role"] != "decode" {
+			t.Errorf("rank %d: labels = %v", rank, m.Labels)
+		}
+	}
+
+	// Re-applying an unchanged slice must not upsert again.
+	before := h.n.upsertCount()
+	h.apply(s.DeepCopy())
+	if got := h.n.upsertCount(); got != before {
+		t.Errorf("unchanged rank slice caused %d extra upserts", got-before)
+	}
+}
+
+func TestDataParallelRanksSizeOne(t *testing.T) {
+	h := start(t, testParams)
+	s := slice("model-server-d0", "d0", "2001:db8::20", true, nil)
+	s.Annotations = map[string]string{dataParallelSizeLocalAnnotation: " 1 "}
+	h.apply(s)
+
+	if got := h.n.len(); got != 1 {
+		t.Fatalf("endpoints = %d, want 1", got)
+	}
+	m := h.n.get(d0ID)
+	if m == nil {
+		t.Fatalf("endpoint %s missing", d0ID)
+	}
+	if m.RankIndex != 0 || m.RankByHeader {
+		t.Errorf("got RankIndex=%d RankByHeader=%v, want 0/false", m.RankIndex, m.RankByHeader)
+	}
+}
+
+func TestDataParallelRanksInvalidAnnotationSkipsSlice(t *testing.T) {
+	for _, bad := range []string{"", "0", "-1", "65", "abc"} {
+		t.Run("value="+bad, func(t *testing.T) {
+			h := start(t, testParams)
+			// Start with a valid slice so we also verify an invalid update removes it.
+			good := slice("model-server-d0", "d0", "2001:db8::20", true, nil)
+			h.apply(good)
+			if got := h.n.len(); got != 1 {
+				t.Fatalf("initial endpoints = %d, want 1", got)
+			}
+
+			updated := good.DeepCopy()
+			updated.Annotations = map[string]string{dataParallelSizeLocalAnnotation: bad}
+			h.apply(updated)
+			if got := h.n.len(); got != 0 {
+				t.Fatalf("annotation %q: endpoints = %d, want 0", bad, got)
+			}
+		})
+	}
+}
+
+func TestDataParallelRanksLiveTransitions(t *testing.T) {
+	h := start(t, testParams)
+	s := slice("model-server-d0", "d0", "2001:db8::20", true, nil)
+	h.apply(s)
+	if h.n.len() != 1 || h.n.get(d0ID) == nil {
+		t.Fatalf("initial state: len=%d d0=%+v", h.n.len(), h.n.get(d0ID))
+	}
+
+	// Expand 1 -> 4 ranks: original unranked ID is deleted, 4 rank IDs added.
+	s4 := s.DeepCopy()
+	s4.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+	h.apply(s4)
+	if h.n.len() != 4 || h.n.get(d0ID) != nil {
+		t.Fatalf("after 1->4: len=%d d0=%+v", h.n.len(), h.n.get(d0ID))
+	}
+
+	// Shrink 4 -> 2 ranks: ranks 2 and 3 are deleted, ranks 0 and 1 remain.
+	s2 := s.DeepCopy()
+	s2.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "2"}
+	h.apply(s2)
+	if h.n.len() != 2 {
+		t.Fatalf("after 4->2: len=%d, want 2", h.n.len())
+	}
+	for _, rank := range []int{0, 1} {
+		id := types.NamespacedName{Namespace: testNamespace, Name: fmt.Sprintf("%s.d0-rank-%d", testService, rank)}
+		if h.n.get(id) == nil {
+			t.Errorf("after 4->2: missing rank %d", rank)
+		}
+	}
+	for _, rank := range []int{2, 3} {
+		id := types.NamespacedName{Namespace: testNamespace, Name: fmt.Sprintf("%s.d0-rank-%d", testService, rank)}
+		if h.n.get(id) != nil {
+			t.Errorf("after 4->2: stale rank %d still present", rank)
+		}
+	}
+
+	// Collapse 2 -> 1: rank IDs deleted, original unranked ID restored.
+	s1 := s.DeepCopy()
+	s1.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "1"}
+	h.apply(s1)
+	if h.n.len() != 1 || h.n.get(d0ID) == nil || h.n.get(d0ID).RankByHeader {
+		t.Fatalf("after 2->1: len=%d d0=%+v", h.n.len(), h.n.get(d0ID))
+	}
+}
+
+func TestDataParallelStartRankLabel(t *testing.T) {
+	p := testParams
+	p.DataParallelStartRankLabel = "leaderworkerset.sigs.k8s.io/worker-index"
+	h := start(t, p)
+
+	s := slice("model-server-d1", "d1", "2001:db8::21", true, map[string]string{
+		"leaderworkerset.sigs.k8s.io/worker-index": "1",
+	})
+	s.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+	h.apply(s)
+
+	if got := h.n.len(); got != 4 {
+		t.Fatalf("endpoints = %d, want 4", got)
+	}
+	// Endpoint IDs use the local rank index (0..N-1), matching Pod discovery,
+	// while RankIndex holds the global rank (startRank + localRank).
+	for localRank := range 4 {
+		id := types.NamespacedName{Namespace: testNamespace, Name: fmt.Sprintf("%s.d1-rank-%d", testService, localRank)}
+		m := h.n.get(id)
+		if m == nil {
+			t.Fatalf("rank endpoint %s missing", id)
+		}
+		if m.Name != testService+".d1" {
+			t.Errorf("localRank %d: Name = %q, want %q", localRank, m.Name, testService+".d1")
+		}
+		wantRank := 4 + localRank
+		if m.RankIndex != wantRank || !m.RankByHeader {
+			t.Errorf("localRank %d: got RankIndex=%d RankByHeader=%v, want %d/true", localRank, m.RankIndex, m.RankByHeader, wantRank)
+		}
+	}
+
+	// Updating the start-rank label updates RankIndex in place on the same IDs.
+	before := h.n.upsertCount()
+	sMoved := s.DeepCopy()
+	sMoved.Labels["leaderworkerset.sigs.k8s.io/worker-index"] = "2"
+	h.apply(sMoved)
+	if got := h.n.upsertCount(); got != before+4 {
+		t.Fatalf("start-rank change caused %d upserts, want 4", got-before)
+	}
+	for localRank := range 4 {
+		id := types.NamespacedName{Namespace: testNamespace, Name: fmt.Sprintf("%s.d1-rank-%d", testService, localRank)}
+		if m := h.n.get(id); m == nil || m.RankIndex != 8+localRank {
+			t.Errorf("after label change localRank %d: endpoint = %+v, want RankIndex=%d", localRank, m, 8+localRank)
+		}
+	}
+
+	// A slice with size 1 does not require the start-rank label.
+	s1 := slice("model-server-d0", "d0", "2001:db8::20", true, nil)
+	s1.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "1"}
+	h.apply(s1)
+	if h.n.get(d0ID) == nil {
+		t.Fatal("size-1 slice without start-rank label was skipped")
+	}
+
+	// Missing, negative, non-integer, or overflowing start-rank labels skip the slice.
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string
+	}{
+		{name: "missing", labels: nil},
+		{name: "negative", labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "-1"}},
+		{name: "non-int", labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "two"}},
+		{name: "overflow", labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "9223372036854775807"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hb := start(t, p)
+			sb := slice("model-server-bad", "bad", "2001:db8::99", true, tc.labels)
+			sb.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+			hb.apply(sb)
+			if got := hb.n.len(); got != 0 {
+				t.Fatalf("%s: endpoints = %d, want 0", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestDataParallelStartRankLabelSkipsMultiEndpointSlice(t *testing.T) {
+	p := testParams
+	p.DataParallelStartRankLabel = "leaderworkerset.sigs.k8s.io/worker-index"
+	h := start(t, p)
+
+	s := slice("model-server-multi", "d0", "2001:db8::20", true, map[string]string{
+		"leaderworkerset.sigs.k8s.io/worker-index": "1",
+	})
+	s.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+	s.Endpoints = append(s.Endpoints, discoveryv1.Endpoint{
+		Addresses:  []string{"2001:db8::21"},
+		Hostname:   ptr.To("d1"),
+		Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+	})
+	h.apply(s)
+	if got := h.n.len(); got != 0 {
+		t.Fatalf("multi-endpoint slice with dataParallelStartRankLabel: endpoints = %d, want 0", got)
+	}
+
+	// If the extra endpoint becomes unready, only one usable endpoint remains and
+	// the slice is accepted.
+	sOneUsable := s.DeepCopy()
+	sOneUsable.Endpoints[1].Conditions.Ready = ptr.To(false)
+	h.apply(sOneUsable)
+	if got := h.n.len(); got != 4 {
+		t.Fatalf("single usable endpoint remaining: endpoints = %d, want 4", got)
+	}
+}
+
+func TestDataParallelRanksDuplicateEndpointDifferentSizes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sizeA     string
+		sizeB     string
+		wantCount int
+		wantRank0 bool
+	}{
+		{name: "unranked wins over ranked", sizeA: "", sizeB: "4", wantCount: 1, wantRank0: false},
+		{name: "ranked wins over unranked", sizeA: "4", sizeB: "", wantCount: 4, wantRank0: true},
+		{name: "smaller ranked wins over larger ranked", sizeA: "2", sizeB: "4", wantCount: 2, wantRank0: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := start(t, testParams)
+			sA := slice("model-server-a", "d0", "2001:db8::20", true, nil)
+			if tc.sizeA != "" {
+				sA.Annotations = map[string]string{dataParallelSizeLocalAnnotation: tc.sizeA}
+			}
+			sB := slice("model-server-b", "d0", "2001:db8::20", true, nil)
+			if tc.sizeB != "" {
+				sB.Annotations = map[string]string{dataParallelSizeLocalAnnotation: tc.sizeB}
+			}
+			// Apply in reverse order to confirm deterministic sort-order precedence.
+			h.apply(sB, sA)
+			if got := h.n.len(); got != tc.wantCount {
+				t.Fatalf("endpoints = %d, want %d", got, tc.wantCount)
+			}
+			rank0ID := types.NamespacedName{Namespace: testNamespace, Name: testService + ".d0-rank-0"}
+			if tc.wantRank0 {
+				if h.n.get(rank0ID) == nil || h.n.get(d0ID) != nil {
+					t.Fatalf("expected ranked endpoints only; d0=%+v rank0=%+v", h.n.get(d0ID), h.n.get(rank0ID))
+				}
+			} else {
+				if h.n.get(d0ID) == nil || h.n.get(rank0ID) != nil {
+					t.Fatalf("expected unranked endpoint only; d0=%+v rank0=%+v", h.n.get(d0ID), h.n.get(rank0ID))
+				}
+			}
+		})
 	}
 }

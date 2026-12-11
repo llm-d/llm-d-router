@@ -30,14 +30,17 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -46,7 +49,20 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
-const PluginType = "endpointslice-discovery"
+const (
+	PluginType = "endpointslice-discovery"
+
+	// dataParallelSizeLocalAnnotation sets the number of data-parallel ranks
+	// each endpoint in the slice serves behind the selected port. When above 1,
+	// each usable endpoint becomes one EPP endpoint per rank with RankIndex set
+	// and RankByHeader enabled.
+	dataParallelSizeLocalAnnotation = "llm-d.ai/data-parallel-size-local"
+
+	// maxDataParallelSizeLocal is the largest rank count of an endpoint. Each
+	// rank is an endpoint with its own metrics collector, so a mistyped value
+	// must not create thousands of them.
+	maxDataParallelSizeLocal = 64
+)
 
 // params is the user-facing configuration, unmarshalled from the plugin's
 // "parameters" block in the EPP config.
@@ -64,15 +80,23 @@ type params struct {
 	// accepts both, which works for single-stack Services; dual-stack
 	// Services should set this to avoid duplicate or flipping endpoints.
 	AddressType string `json:"addressType"`
+	// DataParallelStartRankLabel names the slice label holding the slice's
+	// index in a data-parallel group that spans slices. A rank endpoint's
+	// RankIndex is index*ranksPerPort + localRank. Empty means every slice
+	// starts at rank 0. Because Kubernetes EndpointSlice labels are
+	// slice-scoped (individual endpoints carry no labels), slices with N > 1
+	// must contain at most one usable endpoint when this is set.
+	DataParallelStartRankLabel string `json:"dataParallelStartRankLabel"`
 }
 
 // EndpointSliceDiscovery implements EndpointDiscovery over EndpointSlices.
 type EndpointSliceDiscovery struct {
-	typedName   fwkplugin.TypedName
-	namespace   string
-	selector    labels.Selector
-	portName    string
-	addressType discoveryv1.AddressType
+	typedName                  fwkplugin.TypedName
+	namespace                  string
+	selector                   labels.Selector
+	portName                   string
+	addressType                discoveryv1.AddressType
+	dataParallelStartRankLabel string
 
 	// events carries slice changes from the extractor to Start, which applies
 	// them on its own goroutine because DiscoveryNotifier is not
@@ -90,6 +114,10 @@ type EndpointSliceDiscovery struct {
 	// slices is the current set of selected slices, keyed by name. Only the
 	// Start goroutine touches it.
 	slices map[types.NamespacedName]*discoveryv1.EndpointSlice
+	// sliceErrors remembers the last invalid-configuration error logged for
+	// each skipped slice so repeated reconciles do not spam logs. Only the
+	// Start goroutine touches it.
+	sliceErrors map[types.NamespacedName]string
 
 	// endpoints holds the endpoints last applied to the datastore, keyed by
 	// endpoint ID. reconcile diffs the newly computed set against it. mu
@@ -144,21 +172,29 @@ func newEndpointSliceDiscovery(name string, p params) (*EndpointSliceDiscovery, 
 		return nil, fmt.Errorf("%s: invalid 'addressType' %q: must be %q or %q",
 			PluginType, p.AddressType, discoveryv1.AddressTypeIPv4, discoveryv1.AddressTypeIPv6)
 	}
+	if p.DataParallelStartRankLabel != "" {
+		if errs := validation.IsQualifiedName(p.DataParallelStartRankLabel); len(errs) > 0 {
+			return nil, fmt.Errorf("%s: invalid 'dataParallelStartRankLabel' %q: %s",
+				PluginType, p.DataParallelStartRankLabel, strings.Join(errs, "; "))
+		}
+	}
 	if name == "" {
 		name = PluginType
 	}
 	return &EndpointSliceDiscovery{
-		typedName:   fwkplugin.TypedName{Type: PluginType, Name: name},
-		namespace:   p.Namespace,
-		selector:    sel,
-		portName:    p.PortName,
-		addressType: addrType,
-		events:      make(chan sliceEvent),
-		started:     make(chan struct{}),
-		stopped:     make(chan struct{}),
-		slices:      make(map[types.NamespacedName]*discoveryv1.EndpointSlice),
-		endpoints:   make(map[types.NamespacedName]*fwkdl.EndpointMetadata),
-		ready:       make(chan struct{}),
+		typedName:                  fwkplugin.TypedName{Type: PluginType, Name: name},
+		namespace:                  p.Namespace,
+		selector:                   sel,
+		portName:                   p.PortName,
+		addressType:                addrType,
+		dataParallelStartRankLabel: p.DataParallelStartRankLabel,
+		events:                     make(chan sliceEvent),
+		started:                    make(chan struct{}),
+		stopped:                    make(chan struct{}),
+		slices:                     make(map[types.NamespacedName]*discoveryv1.EndpointSlice),
+		sliceErrors:                make(map[types.NamespacedName]string),
+		endpoints:                  make(map[types.NamespacedName]*fwkdl.EndpointMetadata),
+		ready:                      make(chan struct{}),
 	}, nil
 }
 
@@ -293,6 +329,20 @@ func (d *EndpointSliceDiscovery) endpointsFrom(ctx context.Context, slices []*di
 	})
 
 	out := make(map[types.NamespacedName]*fwkdl.EndpointMetadata)
+	// Track endpoints by base identity (namespace/service.key) so two slices of
+	// one Service with different data-parallel rank counts never mix unranked
+	// and ranked IDs for the same endpoint.
+	seen := make(map[string]struct{})
+	nextErrors := make(map[types.NamespacedName]string)
+	recordSliceError := func(s *discoveryv1.EndpointSlice, err error) {
+		sliceKey := types.NamespacedName{Namespace: s.Namespace, Name: s.Name}
+		msg := err.Error()
+		nextErrors[sliceKey] = msg
+		if d.sliceErrors[sliceKey] != msg {
+			logger.Error(err, "skipping slice with invalid data-parallel rank configuration", "slice", sliceKey.String())
+		}
+	}
+
 	for _, s := range slices {
 		if d.addressType != "" {
 			if s.AddressType != d.addressType {
@@ -308,36 +358,74 @@ func (d *EndpointSliceDiscovery) endpointsFrom(ctx context.Context, slices []*di
 			logger.V(logutil.DEBUG).Info("skipping slice without a matching port", "slice", s.Name, "portName", d.portName)
 			continue
 		}
-		svc := s.Labels[discoveryv1.LabelServiceName]
-		if svc == "" {
-			svc = s.Name
+		ranksPerPort, startRank, err := d.sliceRanks(s)
+		if err != nil {
+			recordSliceError(s, err)
+			continue
 		}
+		usableEndpoints := make([]discoveryv1.Endpoint, 0, len(s.Endpoints))
 		for _, ep := range s.Endpoints {
 			if len(ep.Addresses) == 0 || !usable(ep) {
 				continue
 			}
+			usableEndpoints = append(usableEndpoints, ep)
+		}
+		// Labels live on the EndpointSlice, not individual endpoints. With
+		// dataParallelStartRankLabel set, multiple usable endpoints in one
+		// slice would all be assigned the same global rank range (index*N), so
+		// skip the slice and log a deduplicated error.
+		if d.dataParallelStartRankLabel != "" && ranksPerPort > 1 && len(usableEndpoints) > 1 {
+			recordSliceError(s, fmt.Errorf("slice has %d usable endpoints; dataParallelStartRankLabel %q requires at most one usable endpoint per slice",
+				len(usableEndpoints), d.dataParallelStartRankLabel))
+			continue
+		}
+		svc := s.Labels[discoveryv1.LabelServiceName]
+		if svc == "" {
+			svc = s.Name
+		}
+		for _, ep := range usableEndpoints {
 			// The EndpointSlice API defines only the first address as meaningful.
 			addr := ep.Addresses[0]
 			key := addr
 			if ep.Hostname != nil && *ep.Hostname != "" {
 				key = *ep.Hostname
 			}
-			id := types.NamespacedName{Namespace: s.Namespace, Name: svc + "." + key}
+			baseName := svc + "." + key
+			baseKey := s.Namespace + "/" + baseName
 			// An endpoint listed by two slices of one Service, as during slice
-			// replacement, is reported once.
-			if _, dup := out[id]; dup {
+			// replacement, is reported once (from the first slice in sort order).
+			if _, dup := seen[baseKey]; dup {
 				continue
 			}
-			out[id] = &fwkdl.EndpointMetadata{
-				ID:          id,
-				Name:        id.Name,
-				Address:     addr,
-				Port:        port,
-				MetricsHost: net.JoinHostPort(addr, port),
-				Labels:      maps.Clone(s.Labels),
+			seen[baseKey] = struct{}{}
+			if ranksPerPort == 1 {
+				id := types.NamespacedName{Namespace: s.Namespace, Name: baseName}
+				out[id] = &fwkdl.EndpointMetadata{
+					ID:          id,
+					Name:        id.Name,
+					Address:     addr,
+					Port:        port,
+					MetricsHost: net.JoinHostPort(addr, port),
+					Labels:      maps.Clone(s.Labels),
+				}
+				continue
+			}
+			for localRank := range ranksPerPort {
+				id := types.NamespacedName{Namespace: s.Namespace, Name: fmt.Sprintf("%s-rank-%d", baseName, localRank)}
+				out[id] = &fwkdl.EndpointMetadata{
+					ID:           id,
+					Name:         baseName,
+					Address:      addr,
+					Port:         port,
+					MetricsHost:  net.JoinHostPort(addr, port),
+					Labels:       maps.Clone(s.Labels),
+					RankIndex:    startRank + localRank,
+					RankByHeader: true,
+				}
 			}
 		}
 	}
+	d.sliceErrors = nextErrors
 	return out
 }
 
@@ -356,6 +444,45 @@ func (d *EndpointSliceDiscovery) pickPort(s *discoveryv1.EndpointSlice) (string,
 	return "", false
 }
 
+// sliceRanks returns the number of data-parallel ranks each endpoint in s
+// serves behind the selected port, from dataParallelSizeLocalAnnotation, and
+// the global data-parallel rank of its first rank. A slice without the
+// annotation has one rank starting at 0.
+func (d *EndpointSliceDiscovery) sliceRanks(s *discoveryv1.EndpointSlice) (ranksPerPort, startRank int, err error) {
+	value, ok := s.Annotations[dataParallelSizeLocalAnnotation]
+	if !ok {
+		return 1, 0, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || n < 1 || n > maxDataParallelSizeLocal {
+		return 0, 0, fmt.Errorf("slice annotation %q is %q, not an integer from 1 to %d",
+			dataParallelSizeLocalAnnotation, value, maxDataParallelSizeLocal)
+	}
+	if n == 1 {
+		return 1, 0, nil
+	}
+	startRank, err = d.dataParallelStartRank(s, n)
+	return n, startRank, err
+}
+
+func (d *EndpointSliceDiscovery) dataParallelStartRank(s *discoveryv1.EndpointSlice, ranksPerPort int) (int, error) {
+	if d.dataParallelStartRankLabel == "" {
+		return 0, nil
+	}
+	value, ok := s.Labels[d.dataParallelStartRankLabel]
+	if !ok {
+		return 0, fmt.Errorf("slice has no %q label", d.dataParallelStartRankLabel)
+	}
+	idx, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || idx < 0 {
+		return 0, fmt.Errorf("slice label %q is %q, not a non-negative integer", d.dataParallelStartRankLabel, value)
+	}
+	if idx > (math.MaxInt-ranksPerPort)/ranksPerPort {
+		return 0, fmt.Errorf("slice label %q is %q, which overflows int with %d ranks per port", d.dataParallelStartRankLabel, value, ranksPerPort)
+	}
+	return idx * ranksPerPort, nil
+}
+
 func usable(ep discoveryv1.Endpoint) bool {
 	if ep.Conditions.Terminating != nil && *ep.Conditions.Terminating {
 		return false
@@ -365,7 +492,8 @@ func usable(ep discoveryv1.Endpoint) bool {
 }
 
 func sameEndpoint(a, b *fwkdl.EndpointMetadata) bool {
-	return a.Address == b.Address && a.Port == b.Port && a.MetricsHost == b.MetricsHost &&
+	return a.Name == b.Name && a.Address == b.Address && a.Port == b.Port && a.MetricsHost == b.MetricsHost &&
+		a.RankIndex == b.RankIndex && a.RankByHeader == b.RankByHeader &&
 		maps.Equal(a.Labels, b.Labels)
 }
 

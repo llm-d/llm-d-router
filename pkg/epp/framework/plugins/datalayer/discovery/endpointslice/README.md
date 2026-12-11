@@ -41,6 +41,18 @@ those slices.
   controller that writes the slices sets the keys EPP plugins read, for
   example `llm-d.ai/role` for the role filters and `llm-d.ai/engine-type` for
   the metrics extractor.
+- **Data-parallel ranks.** When a slice carries the
+  `llm-d.ai/data-parallel-size-local` annotation with an integer `N` from `2`
+  to `64`, each usable endpoint in the slice is split into `N` rank endpoints
+  with IDs `<slice namespace>/<service>.<hostname>-rank-<0..N-1>` that share the
+  server's `Name` (`<service>.<hostname>`), address, and port, with `RankIndex`
+  set to the endpoint's rank (`startRank + i`) and `RankByHeader: true`
+  (matching Pod discovery; see
+  [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)).
+  Slices with an invalid rank configuration are skipped (with a deduplicated
+  error log). During a live transition between `N = 1` and `N > 1`, a single
+  reconcile upserts the new IDs before deleting the old ones, so both briefly
+  coexist within that reconcile cycle.
 - **Ready channel.** `Ready()` is closed once the notification source's
   initial list has been applied to the datastore, so the EPP's readiness and
   the endpoints API wait for the existing endpoints.
@@ -66,6 +78,7 @@ without selecting it there fails startup and `--validate-config`.
 | `selector` | `string` | no | all slices | Label selector, for example `kubernetes.io/service-name=model-server`. |
 | `portName` | `string` | no | -- | Slice port to route to. When empty, a slice must declare exactly one port. |
 | `addressType` | `string` | no | both IPv4 and IPv6 | Restrict discovery to `IPv4` or `IPv6` slices. Set this for dual-stack Services to avoid duplicate endpoints (when endpoints have no hostname) or address-family conflicts. |
+| `dataParallelStartRankLabel` | `string` | no | -- | Optional slice label holding the slice's non-negative index in a multi-slice data-parallel group. When `llm-d.ai/data-parallel-size-local` is above `1`, the first rank is `index * N` instead of `0`. Because labels are slice-scoped, the controller must keep at most one usable (ready and non-terminating) endpoint per `N > 1` slice at any time—for rolling replacements, publish a separate slice for the new server or mark the old endpoint terminating/not-ready before marking the new one ready (slices with multiple usable endpoints are skipped). |
 
 The plugin runs under the EPP's regular controller manager, in place of the
 built-in Pod discovery and with the `InferenceObjective` and
@@ -158,5 +171,6 @@ endpoints:
 ## Related Documentation
 
 - [Endpoint Discovery](../../../../../../../docs/discovery.md)
+- [Data-Parallel Ranks](../../../../../../../docs/data-parallel-ranks.md)
 - [File Discovery Plugin](../file/README.md)
 - [Plugins Index](../../../README.md)
