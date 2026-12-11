@@ -124,7 +124,7 @@ table.
 | POST | `/v1/chat/completions/render`, `/v1/completions/render` | passthrough | passthrough | no route |
 | GET, POST, DELETE | `/v1/chat/completions/{id}`, `/v1/chat/completions/{id}/messages` | passthrough [2] | passthrough [2] | no route |
 | GET, POST, DELETE | `/v1/messages/batches` and its sub-paths | passthrough [2] | passthrough [2] | no route |
-| GET, HEAD | `/health` | answered | passthrough | terminates |
+| GET, HEAD | `/health` | answered; passthrough when `--health-path` is set to another path, which the sidecar answers instead | passthrough | terminates |
 | any | `/healthz`, `/readyz` | passthrough | answered for GET; 405 for other methods | no route |
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
 | any method chi recognizes | `/v1/files` and its sub-paths, `/v1/embeddings`, any other path | passthrough | passthrough | no route |
