@@ -79,6 +79,7 @@ type healthDatasourceParams struct {
 // scheme and path. InsecureSkipVerify defaults to true, matching the factory
 // default. Use it in tests to bypass JSON parameter decoding.
 func NewHTTPHealthDataSource(scheme, path, name string, opts ...http.Option) (*http.HTTPDataSource[Status], error) {
+	opts = append([]http.Option{http.WithUseInferenceEndpoint()}, opts...)
 	return http.NewHTTPDataSource(scheme, path, http.TLSOptions{SkipVerify: defaultHealthInsecureSkipVerify},
 		HealthDataSourceType, name, parseHealth, opts...)
 }
@@ -107,7 +108,9 @@ func HealthDataSourceFactory(name string, parameters *json.Decoder, _ fwkplugin.
 		return nil, err
 	}
 
-	opts := []http.Option{intervalOpt, proxyOpt}
+	// Probe the model server's inference address, not MetricsHost, which some
+	// discovery modes point at a separate metrics listener.
+	opts := []http.Option{http.WithUseInferenceEndpoint(), intervalOpt, proxyOpt}
 	if cfg.Port != nil {
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}

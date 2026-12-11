@@ -21,6 +21,7 @@ Use it to decide endpoint health from a dedicated health URL rather than from me
 - **vLLM.** `/health` checks that the engine core answers a heartbeat and returns `503` when the engine is dead or hung, which a `/metrics` scrape served by the API server does not reveal.
 - **SGLang.** With `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0`, `/health` answers without running a generation. `/ready` answers `503` while the engine loads.
 - **A proxy in front of the model server.** Probe the proxy's health route so that the probe also fails when the proxy is down or not ready, since every request goes through it.
+- **Behind the P/D sidecar.** The routing sidecar (`pd-sidecar`) answers `GET /health` with `200 OK` without checking the model server, and the InferencePool's target port is the sidecar's. Set `port` to the model server's port so that the probe reaches the model server directly. Alternatively, once [#5164](https://github.com/llm-d/llm-d-router/pull/5164) lands, run the sidecar with `--health-path` set to another path so that `GET /health` passes through to the model server.
 
 Probe only lightweight health URLs. Each probe must answer within the collector's one-second limit, so a health URL that runs a generation (such as SGLang's `/health_generate`, or `/health` with generation enabled) queues behind traffic and fails probes on a loaded but working engine. In a prefill/decode disaggregated deployment, a generation sent to a prefill engine alone cannot finish, because no decode engine takes the KV cache.
 
@@ -28,7 +29,7 @@ Probe only lightweight health URLs. Each probe must answer within the collector'
 
 - `scheme` (string, optional, default: `"http"`): Protocol scheme: `"http"` or `"https"`.
 - `path` (string, optional, default: `"/health"`): URL path probed on every endpoint. It may carry a query string.
-- `port` (int, optional): Probe this port instead of the endpoint's inference port.
+- `port` (int, optional): Probe this port on the endpoint's address instead of its inference port. Omit it to probe the endpoint's inference address (`Address:Port`). On a data-parallel pool with one port per rank, `port` sends the probes of every rank to this one port.
 - `insecureSkipVerify` (bool, optional, default: `true`): Skip TLS certificate verification.
 - `caCertPath` (string, optional): PEM CA bundle to verify the endpoint's certificate. Setting it enables verification regardless of `insecureSkipVerify`.
 - `clientCertPath` / `clientKeyPath` (string, optional): Client certificate for mTLS. Set both together.

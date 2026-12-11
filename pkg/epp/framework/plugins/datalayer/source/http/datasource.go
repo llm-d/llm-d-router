@@ -72,6 +72,10 @@ type HTTPDataSource[T any] struct {
 	// useNodeAddress, when true, scrapes NodeAddress:portOverride instead
 	// of the pod IP. Used for node-level exporters (e.g. DCGM DaemonSet).
 	useNodeAddress bool
+	// useInferenceEndpoint, when true and portOverride is zero, targets the
+	// endpoint's inference address (Address:Port) instead of its MetricsHost.
+	// Used by sources that probe the model server itself (e.g. health).
+	useInferenceEndpoint bool
 	// interval is the desired scrape period; zero means every base tick.
 	interval time.Duration
 	// onExtractor, when set, observes each extractor bound to the source.
@@ -117,13 +121,14 @@ type TLSOptions struct {
 type Option func(*options)
 
 type options struct {
-	portOverride   int
-	useNodeAddress bool
-	interval       time.Duration
-	proxyURL       *url.URL
-	onExtractor    func(fwkplugin.Plugin)
-	pathsLabel     string
-	merge          func(parts []any, paths []string) any
+	portOverride         int
+	useNodeAddress       bool
+	useInferenceEndpoint bool
+	interval             time.Duration
+	proxyURL             *url.URL
+	onExtractor          func(fwkplugin.Plugin)
+	pathsLabel           string
+	merge                func(parts []any, paths []string) any
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -138,6 +143,15 @@ func WithPortOverride(port int) Option {
 // NodeAddress on the endpoint metadata.
 func WithUseNodeAddress() Option {
 	return func(o *options) { o.useNodeAddress = true }
+}
+
+// WithUseInferenceEndpoint makes the source target the endpoint's inference
+// address (Address:Port) instead of its MetricsHost when no port override is
+// set. MetricsHost is used when the endpoint has no address or port. Use this
+// for sources that probe the model server rather than its metrics, which some
+// discovery modes serve elsewhere (e.g. multicluster-file-discovery).
+func WithUseInferenceEndpoint() Option {
+	return func(o *options) { o.useInferenceEndpoint = true }
 }
 
 // WithInterval sets the desired scrape period for this source. The datalayer
@@ -272,20 +286,21 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		}
 	}
 	return &HTTPDataSource[T]{
-		typedName:      fwkplugin.TypedName{Type: pluginType, Name: pluginName},
-		scheme:         scheme,
-		path:           target.Path,
-		rawPath:        target.RawPath,
-		rawQuery:       target.RawQuery,
-		portOverride:   cfg.portOverride,
-		useNodeAddress: cfg.useNodeAddress,
-		interval:       cfg.interval,
-		onExtractor:    cfg.onExtractor,
-		client:         cl,
-		parser:         parser,
-		certWatcher:    watcher,
-		pathsLabel:     cfg.pathsLabel,
-		merge:          cfg.merge,
+		typedName:            fwkplugin.TypedName{Type: pluginType, Name: pluginName},
+		scheme:               scheme,
+		path:                 target.Path,
+		rawPath:              target.RawPath,
+		rawQuery:             target.RawQuery,
+		portOverride:         cfg.portOverride,
+		useNodeAddress:       cfg.useNodeAddress,
+		useInferenceEndpoint: cfg.useInferenceEndpoint,
+		interval:             cfg.interval,
+		onExtractor:          cfg.onExtractor,
+		client:               cl,
+		parser:               parser,
+		certWatcher:          watcher,
+		pathsLabel:           cfg.pathsLabel,
+		merge:                cfg.merge,
 	}, nil
 }
 
@@ -525,7 +540,8 @@ func (s *HTTPDataSource[T]) AppendExtractor(ext fwkplugin.Plugin) error {
 
 func (s *HTTPDataSource[T]) getEndpoint(ep Addressable) *url.URL {
 	host := ep.GetMetricsHost()
-	if s.portOverride > 0 {
+	switch {
+	case s.portOverride > 0:
 		ip := ep.GetIPAddress()
 		if s.useNodeAddress {
 			if nodeIP := ep.GetNodeAddress(); nodeIP != "" {
@@ -533,6 +549,8 @@ func (s *HTTPDataSource[T]) getEndpoint(ep Addressable) *url.URL {
 			}
 		}
 		host = net.JoinHostPort(ip, strconv.Itoa(s.portOverride))
+	case s.useInferenceEndpoint && ep.GetIPAddress() != "" && ep.GetPort() != "":
+		host = net.JoinHostPort(ep.GetIPAddress(), ep.GetPort())
 	}
 	return &url.URL{Scheme: s.scheme, Host: host, Path: s.path, RawPath: s.rawPath, RawQuery: s.rawQuery}
 }

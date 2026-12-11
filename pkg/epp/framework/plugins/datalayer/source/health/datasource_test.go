@@ -19,6 +19,7 @@ package health
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	nethttp "net/http"
@@ -185,6 +186,30 @@ func TestHealthDataSourceUnreachable(t *testing.T) {
 	assert.Error(t, src.Dispatch(context.Background(), ep))
 }
 
+// Without a port, the probe targets the inference address (Address:Port), not
+// a MetricsHost that points elsewhere, as multicluster-file-discovery sets it.
+func TestHealthDataSourceProbesInferenceAddress(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(_ nethttp.ResponseWriter, _ *nethttp.Request) {}))
+	defer srv.Close()
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+
+	// MetricsHost answers nothing; the probe succeeds only on Address:Port.
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:          types.NamespacedName{Namespace: "default", Name: "ep"},
+		Address:     host,
+		Port:        port,
+		MetricsHost: net.JoinHostPort(host, "1"),
+	}, nil)
+
+	factorySrc := newFactorySource(t, `{}`)
+	assert.NoError(t, factorySrc.Dispatch(context.Background(), ep))
+
+	directSrc, err := NewHTTPHealthDataSource("http", defaultHealthPath, "health")
+	require.NoError(t, err)
+	assert.NoError(t, directSrc.Dispatch(context.Background(), ep))
+}
+
 // A health source needs no extractor: the collector records its poll outcome
 // for the endpoint-health-filter.
 func TestHealthDataSourceConfiguresWithoutExtractors(t *testing.T) {
@@ -204,4 +229,45 @@ func TestParseHealth_Contract(t *testing.T) {
 		[]byte("OK"),
 		[]byte(strings.Repeat("x", maxResponseBytes+1)),
 	)
+}
+
+// countingReader serves n bytes, then err (io.EOF when nil), and records how
+// many bytes were read.
+type countingReader struct {
+	n    int
+	read int
+	err  error
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	if c.n <= 0 {
+		if c.err != nil {
+			return 0, c.err
+		}
+		return 0, io.EOF
+	}
+	k := min(len(p), c.n)
+	c.n -= k
+	c.read += k
+	return k, nil
+}
+
+// parseHealth drains a body up to maxResponseBytes, so the connection can be
+// reused, and stops reading there.
+func TestParseHealthDrainsBoundedBody(t *testing.T) {
+	small := &countingReader{n: 1024}
+	_, err := parseHealth(small)
+	require.NoError(t, err)
+	assert.Equal(t, 1024, small.read, "drains a body below the cap")
+
+	large := &countingReader{n: maxResponseBytes + 4096}
+	_, err = parseHealth(large)
+	require.NoError(t, err)
+	assert.Equal(t, maxResponseBytes, large.read, "stops at the cap")
+}
+
+func TestParseHealthWrapsReadError(t *testing.T) {
+	readErr := errors.New("connection reset")
+	_, err := parseHealth(&countingReader{n: 10, err: readErr})
+	assert.ErrorIs(t, err, readErr)
 }
