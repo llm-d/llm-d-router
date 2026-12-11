@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -50,15 +51,33 @@ const (
 
 // NewSchedulerWithConfig returns a new scheduler with the given scheduler plugins configuration.
 func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
+	var shadowBindings []shadowBinding
+	if len(config.shadowProfiles) > 0 {
+		shadowBindings = make([]shadowBinding, 0, len(config.shadowProfiles))
+		for _, sp := range config.shadowProfiles {
+			if sp.Profile == nil {
+				continue
+			}
+			shadowBindings = append(shadowBindings, shadowBinding{
+				name:          sp.Name,
+				targetProfile: sp.TargetProfile,
+				sampleRate:    sp.SampleRate,
+				headerTrigger: strings.ToLower(strings.TrimSpace(sp.HeaderTrigger)),
+				profile:       sp.Profile,
+			})
+		}
+	}
 	return &Scheduler{
 		profileHandler: config.profileHandler,
 		profiles:       config.profiles,
+		shadowBindings: shadowBindings,
 	}
 }
 
 type Scheduler struct {
 	profileHandler  fwksched.ProfileHandler
 	profiles        map[string]fwksched.SchedulerProfile
+	shadowBindings  []shadowBinding
 	decisionHistory *decisionhistory.Recorder
 }
 
@@ -81,7 +100,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 
 	scheduleStart := time.Now()
 	collector := s.decisionHistory.Begin(request.RequestID, request.TargetModel)
-	ctx = decisionhistory.ContextWithCollector(ctx, collector)
+	scheduleCtx := decisionhistory.ContextWithCollector(ctx, collector)
 	var failureReason string
 	defer func() {
 		metrics.RecordSchedulerE2ELatency(ctx, time.Since(scheduleStart))
@@ -140,7 +159,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 		// filter and scorer is scoped against its own declarations.
 		scopedRequest, _ := datalayer.ScopeRequest(logger, profilePickerExtensionPoint, s.profileHandler, request)
 		before := time.Now()
-		profiles := s.pickProfiles(ctx, logger, handlerName, scopedRequest, profileRunResults)
+		profiles := s.pickProfiles(scheduleCtx, logger, handlerName, scopedRequest, profileRunResults)
 		metrics.RecordPluginProcessingLatency(profilePickerExtensionPoint, handlerName.Type, handlerName.Name, time.Since(before))
 		if verboseEnabled {
 			loggerVerbose.Info("Completed running profile handler Pick profiles successfully", "plugin", handlerName, "result", profiles)
@@ -154,7 +173,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 				loggerVerbose.Info("Running scheduler profile", "profile", name)
 			}
 			// run the selected profiles and collect results (current code runs all profiles)
-			profileRunResult, err := runSchedulerProfile(ctx, logger, tracer, name, profile, request, candidateEndpoints)
+			profileRunResult, err := runSchedulerProfile(scheduleCtx, logger, tracer, name, profile, request, candidateEndpoints)
 			if err != nil {
 				if verboseEnabled {
 					loggerVerbose.Info("failed to run scheduler profile", "profile", name, "error", err.Error())
@@ -185,7 +204,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	}
 	scopedRequest, violations := datalayer.ScopeRequest(logger, processProfilesResultsExtensionPoint, s.profileHandler, request)
 	before := time.Now()
-	result, err = s.processResults(ctx, logger, handlerName, scopedRequest, profileRunResults)
+	result, err = s.processResults(scheduleCtx, logger, handlerName, scopedRequest, profileRunResults)
 	metrics.RecordPluginProcessingLatency(processProfilesResultsExtensionPoint, handlerName.Type, handlerName.Name, time.Since(before))
 	failureReason = metrics.SchedulerFailureReasonProfileHandlerError
 	if err == nil {
@@ -225,6 +244,10 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	}
 
 	fillDefaultPrefillProfile(result)
+
+	if len(s.shadowBindings) > 0 {
+		s.runShadowProfiles(ctx, logger, request, candidateEndpoints, profileRunResults)
+	}
 
 	return result, err
 }

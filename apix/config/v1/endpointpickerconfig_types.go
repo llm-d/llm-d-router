@@ -52,6 +52,11 @@ type EndpointPickerConfig struct {
 	SchedulingProfiles []SchedulingProfile `json:"schedulingProfiles"`
 
 	// +optional
+	// ShadowProfiles is the list of named ShadowProfiles evaluated alongside
+	// primary SchedulingProfiles without affecting production routing.
+	ShadowProfiles []ShadowProfile `json:"shadowProfiles,omitempty"`
+
+	// +optional
 	// DataLayer configures the DataLayer. It is required if the new DataLayer is enabled.
 	DataLayer *DataLayerConfig `json:"dataLayer"`
 
@@ -81,6 +86,9 @@ func (cfg EndpointPickerConfig) String() string {
 	}
 	if len(cfg.SchedulingProfiles) > 0 {
 		parts = append(parts, fmt.Sprintf("SchedulingProfiles: %v", cfg.SchedulingProfiles))
+	}
+	if len(cfg.ShadowProfiles) > 0 {
+		parts = append(parts, fmt.Sprintf("ShadowProfiles: %v", cfg.ShadowProfiles))
 	}
 	if cfg.DataLayer != nil {
 		parts = append(parts, fmt.Sprintf("DataLayer: %v", cfg.DataLayer))
@@ -146,6 +154,54 @@ type SchedulingProfile struct {
 func (sp SchedulingProfile) String() string {
 	var parts []string
 	parts = append(parts, "Name: "+sp.Name)
+	if len(sp.Plugins) > 0 {
+		parts = append(parts, fmt.Sprintf("Plugins: %v", sp.Plugins))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// ShadowProfile defines a candidate scheduling profile evaluated alongside a
+// primary SchedulingProfile without affecting production routing.
+type ShadowProfile struct {
+	// +required
+	// +kubebuilder:validation:Required
+	// Name specifies the unique name of this ShadowProfile. Must be distinct
+	// from all SchedulingProfiles and other ShadowProfiles.
+	Name string `json:"name"`
+
+	// +required
+	// +kubebuilder:validation:Required
+	// TargetProfile names the primary SchedulingProfile whose live decision
+	// this shadow profile is compared against.
+	TargetProfile string `json:"targetProfile"`
+
+	// +optional
+	// SampleRate is the fraction of requests in [0.0, 1.0] on which this shadow
+	// profile runs. Zero disables random sampling; the profile can still run
+	// when HeaderTrigger matches.
+	SampleRate float64 `json:"sampleRate,omitempty"`
+
+	// +optional
+	// HeaderTrigger is the optional request header name that runs this shadow
+	// profile when its trimmed value equals Name.
+	HeaderTrigger string `json:"headerTrigger,omitempty"`
+
+	// +required
+	// +kubebuilder:validation:Required
+	// Plugins is the list of plugins for this ShadowProfile.
+	Plugins []SchedulingPlugin `json:"plugins"`
+}
+
+func (sp ShadowProfile) String() string {
+	var parts []string
+	parts = append(parts, "Name: "+sp.Name)
+	parts = append(parts, "TargetProfile: "+sp.TargetProfile)
+	if sp.SampleRate != 0 {
+		parts = append(parts, fmt.Sprintf("SampleRate: %g", sp.SampleRate))
+	}
+	if sp.HeaderTrigger != "" {
+		parts = append(parts, "HeaderTrigger: "+sp.HeaderTrigger)
+	}
 	if len(sp.Plugins) > 0 {
 		parts = append(parts, fmt.Sprintf("Plugins: %v", sp.Plugins))
 	}
