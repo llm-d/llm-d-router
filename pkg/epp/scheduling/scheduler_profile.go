@@ -19,6 +19,7 @@ package scheduling
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -44,7 +46,11 @@ import (
 
 // internalSpanOpts is hoisted to avoid allocating a variadic option slice on
 // every span start.
-var internalSpanOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+var (
+	internalSpanOpts     = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+	noopTracer           = tracenoop.NewTracerProvider().Tracer("")
+	errShadowAllFiltered = errors.New("shadow profile eliminated all endpoints")
+)
 
 // NewSchedulerProfile creates a new SchedulerProfile object and returns its pointer.
 func NewSchedulerProfile() *SchedulerProfile {
@@ -147,9 +153,20 @@ func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceR
 
 func (p *SchedulerProfile) runWithLoggerAndTracer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
 	var scopeBuf datalayer.ScopeBuffer
+	return p.run(ctx, logger, tracer, &scopeBuf, true, request, candidateEndpoints)
+}
 
-	endpoints, drainedBy := p.runFilterPlugins(ctx, logger, tracer, &scopeBuf, request, candidateEndpoints)
+func (p *SchedulerProfile) runShadow(ctx context.Context, logger logr.Logger, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) *fwksched.ProfileRunResult {
+	result, _ := p.run(ctx, logger, noopTracer, scopeBuf, false, request, candidateEndpoints)
+	return result
+}
+
+func (p *SchedulerProfile) run(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, recordMetrics bool, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
+	endpoints, drainedBy := p.runFilterPlugins(ctx, logger, tracer, scopeBuf, recordMetrics, request, candidateEndpoints)
 	if len(endpoints) == 0 {
+		if !recordMetrics {
+			return nil, errShadowAllFiltered
+		}
 		if _, ok := drainedBy.(fwkfc.SaturationDetector); ok {
 			return nil, errcommon.Error{
 				Code:    errcommon.ResourceExhausted,
@@ -164,16 +181,16 @@ func (p *SchedulerProfile) runWithLoggerAndTracer(ctx context.Context, logger lo
 		}
 	}
 	// if we got here, there is at least one endpoint to score
-	endpoints, storage := p.runScorerPlugins(ctx, logger, tracer, &scopeBuf, request, endpoints)
+	endpoints, storage := p.runScorerPlugins(ctx, logger, tracer, scopeBuf, recordMetrics, request, endpoints)
 
-	result := p.runPickerPlugin(ctx, logger, tracer, &scopeBuf, request, endpoints, storage)
+	result := p.runPickerPlugin(ctx, logger, tracer, scopeBuf, recordMetrics, request, endpoints, storage)
 
 	return result, nil
 }
 
 // runFilterPlugins returns the endpoints left by the filters and, when none are
 // left, the filter that removed the last of them.
-func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, fwksched.Filter) {
+func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, recordMetrics bool, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, fwksched.Filter) {
 	filteredEndpoints := endpoints
 	var drainedBy fwksched.Filter
 	debug := logger.V(logutil.DEBUG)
@@ -192,7 +209,10 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 		span.SetAttributes(requestSpanAttributes(request)...)
 	}
 
-	collector := decisionhistory.CollectorFromContext(ctx)
+	var collector *decisionhistory.Collector
+	if recordMetrics {
+		collector = decisionhistory.CollectorFromContext(ctx)
+	}
 	for _, filter := range p.filters {
 		typedName := filter.TypedName()
 		if verboseEnabled {
@@ -206,13 +226,18 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 		// does fail the request on one.
 		scopedRequest, scoped, _ := scopeBuf.ScopeInvocation(logger, filterExtensionPoint, filter, request, filteredEndpoints)
 		candidates := len(filteredEndpoints)
-		before := time.Now()
+		var before time.Time
+		if recordMetrics {
+			before = time.Now()
+		}
 		filteredEndpoints = scopeBuf.Unscope(filter.Filter(ctx, scopedRequest, scoped))
-		metrics.RecordPluginProcessingLatency(filterExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
-		// A counter panics on a negative Add, and a filter may return more
-		// endpoints than it received.
-		if eliminated := candidates - len(filteredEndpoints); eliminated > 0 {
-			metrics.RecordSchedulerFilterEliminated(p.name, typedName.Type, typedName.Name, eliminated)
+		if recordMetrics {
+			metrics.RecordPluginProcessingLatency(filterExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+			// A counter panics on a negative Add, and a filter may return more
+			// endpoints than it received.
+			if eliminated := candidates - len(filteredEndpoints); eliminated > 0 {
+				metrics.RecordSchedulerFilterEliminated(p.name, typedName.Type, typedName.Name, eliminated)
+			}
 		}
 		if collector != nil {
 			collector.FilterRan(typedName.Type, typedName.Name, candidates, len(filteredEndpoints))
@@ -240,7 +265,7 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 	return filteredEndpoints, drainedBy
 }
 
-func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, []fwksched.ScoredEndpoint) {
+func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, recordMetrics bool, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, []fwksched.ScoredEndpoint) {
 	// Cache the leveled loggers and their enabled state once. The per-endpoint
 	// Info call in the scoring loop below evaluates and boxes its variadic args
 	// even when the verbosity gate would suppress output; on a 100-endpoint,
@@ -284,14 +309,17 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 	storage := make([]fwksched.ScoredEndpoint, len(endpoints))
 	var indexByEndpoint map[fwksched.Endpoint]int
 
-	collector := decisionhistory.CollectorFromContext(ctx)
+	var collector *decisionhistory.Collector
+	if recordMetrics {
+		collector = decisionhistory.CollectorFromContext(ctx)
+	}
 	// Iterate through each scorer in the chain and accumulate the weighted scores.
 	for _, scorer := range p.scorers {
 		typedName := scorer.TypedName()
 		if verboseEnabled {
 			verbose.Info("Running scorer plugin", "plugin", typedName)
 		}
-		scores := runScorer(ctx, logger, tracer, tracingActive, scopeBuf, scorer, request, endpoints)
+		scores := runScorer(ctx, logger, tracer, tracingActive, scopeBuf, recordMetrics, scorer, request, endpoints)
 		if collector != nil {
 			collector.ScorerRan(typedName, scorer.Weight(), endpointScoresByID(scores))
 		}
@@ -341,7 +369,7 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 // score signals; aggregates are derived from the returned score map only, with
 // no per-endpoint attribute keys, to keep span cardinality bounded. When
 // tracing is inactive no span or attribute work is performed.
-func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tracingActive bool, scopeBuf *datalayer.ScopeBuffer, scorer *WeightedScorer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tracingActive bool, scopeBuf *datalayer.ScopeBuffer, recordMetrics bool, scorer *WeightedScorer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	typedName := scorer.TypedName()
 
 	// Scope against the wrapped plugin, not the WeightedScorer: the wrapper
@@ -351,9 +379,14 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 	scopedRequest, scoped, _ := scopeBuf.ScopeInvocation(logger, scorerExtensionPoint, scorer.Scorer, request, endpoints)
 
 	if !tracingActive {
-		before := time.Now()
+		var before time.Time
+		if recordMetrics {
+			before = time.Now()
+		}
 		scores := scorer.Score(ctx, scopedRequest, scoped)
-		metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+		if recordMetrics {
+			metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+		}
 		return scores
 	}
 
@@ -366,9 +399,14 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 		semconv.LLMDEPPScorerCandidateEndpoints(len(endpoints)),
 	)
 
-	before := time.Now()
+	var before time.Time
+	if recordMetrics {
+		before = time.Now()
+	}
 	scores := scorer.Score(ctx, scopedRequest, scoped)
-	metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+	if recordMetrics {
+		metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+	}
 
 	if len(scores) > 0 {
 		var maxScore, totalScore float64
@@ -407,7 +445,7 @@ func requestSpanAttributes(request *fwksched.InferenceRequest) []attribute.KeyVa
 // runPickerPlugin scopes candidates for the picker and restores the underlying
 // endpoints in storage after Pick returns. Callers must pass index-aligned
 // endpoints and storage slices of equal length.
-func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, storage []fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
+func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, recordMetrics bool, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, storage []fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
 	n := len(storage)
 	if len(endpoints) != n {
 		logger.Error(fmt.Errorf("mismatched endpoints (%d) and scored storage (%d)", len(endpoints), n),
@@ -455,9 +493,14 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logg
 		span.SetAttributes(requestSpanAttributes(request)...)
 	}
 
-	before := time.Now()
+	var before time.Time
+	if recordMetrics {
+		before = time.Now()
+	}
 	result := p.picker.Pick(ctx, scoredEndpoints)
-	metrics.RecordPluginProcessingLatency(pickerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+	if recordMetrics {
+		metrics.RecordPluginProcessingLatency(pickerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+	}
 	for i := range storage {
 		storage[i].Endpoint = endpoints[i]
 	}
@@ -480,16 +523,18 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logg
 		}
 	}
 
-	if c := decisionhistory.CollectorFromContext(ctx); c != nil {
-		names, topScores := topScoredEndpoints(scoredEndpoints, c.TopK())
-		var targets []string
-		if result != nil {
-			targets = make([]string, len(result.TargetEndpoints))
-			for i, endpoint := range result.TargetEndpoints {
-				targets[i] = endpointID(endpoint)
+	if recordMetrics {
+		if c := decisionhistory.CollectorFromContext(ctx); c != nil {
+			names, topScores := topScoredEndpoints(scoredEndpoints, c.TopK())
+			var targets []string
+			if result != nil {
+				targets = make([]string, len(result.TargetEndpoints))
+				for i, endpoint := range result.TargetEndpoints {
+					targets[i] = endpointID(endpoint)
+				}
 			}
+			c.Picked(names, topScores, targets)
 		}
-		c.Picked(names, topScores, targets)
 	}
 
 	return result

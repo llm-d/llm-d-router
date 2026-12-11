@@ -982,7 +982,7 @@ func TestRunScorer_ScopesTheWrappedPluginDeclarations(t *testing.T) {
 	scorer := &declaringScorer{key: key, reads: map[string]bool{}}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
 	ctx := context.Background()
-	scores := runScorer(ctx, log.FromContext(ctx), nil, false, &datalayer.ScopeBuffer{},
+	scores := runScorer(ctx, log.FromContext(ctx), nil, false, &datalayer.ScopeBuffer{}, true,
 		NewWeightedScorer(scorer, 1), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint})
 
 	assert.True(t, scorer.reads["ep-1"], "a weighted scorer must still reach the key it declares")
@@ -1053,7 +1053,7 @@ func TestRunPickerPlugin_ScopesThePickerDeclarations(t *testing.T) {
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{picker})
 	ctx := context.Background()
 	result := NewSchedulerProfile().WithPicker(picker).runPickerPlugin(
-		ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+		ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true,
 		&fwksched.InferenceRequest{}, endpoints, storage)
 
 	assert.Equal(t, []bool{true, true, true}, picker.declaredReads, "a picker must reach the key it declares")
@@ -1087,7 +1087,7 @@ func TestRunPickerPluginLogsCandidateNames(t *testing.T) {
 
 	endpoints, storage := newWeightedScores("pod1", "pod2")
 	NewSchedulerProfile().WithPicker(picker).runPickerPlugin(
-		ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+		ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true,
 		&fwksched.InferenceRequest{}, endpoints, storage)
 
 	// Map keys are rendered sorted, so the whole map is deterministic.
@@ -1104,7 +1104,7 @@ func TestRunPickerPlugin_MismatchedLengthsDoesNotPanic(t *testing.T) {
 		endpoints, storage := newWeightedScores("pod1", "pod2")
 		ctx := t.Context()
 		result := profile.runPickerPlugin(
-			ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+			ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true,
 			&fwksched.InferenceRequest{}, endpoints[:1], storage)
 		if !assert.NotNil(t, result) {
 			return
@@ -1117,7 +1117,7 @@ func TestRunPickerPlugin_MismatchedLengthsDoesNotPanic(t *testing.T) {
 		endpoints, storage := newWeightedScores("pod1", "pod2")
 		ctx := t.Context()
 		result := profile.runPickerPlugin(
-			ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+			ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true,
 			&fwksched.InferenceRequest{}, endpoints, storage[:1])
 		if !assert.NotNil(t, result) {
 			return

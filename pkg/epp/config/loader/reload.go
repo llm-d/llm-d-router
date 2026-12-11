@@ -62,7 +62,7 @@ func BuildSchedulerForReload(
 		return nil, nil, err
 	}
 
-	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, handle)
+	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, candidate.ShadowProfiles, handle)
 	if err != nil {
 		return nil, nil, err
 	}

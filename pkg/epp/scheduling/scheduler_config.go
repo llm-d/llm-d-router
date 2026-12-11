@@ -23,6 +23,31 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
+// ShadowProfile binds a candidate SchedulerProfile to a primary target profile
+// for read-only side-by-side evaluation.
+type ShadowProfile struct {
+	Name          string
+	TargetProfile string
+	SampleRate    float64
+	HeaderTrigger string
+	Profile       *SchedulerProfile
+}
+
+func (sp ShadowProfile) String() string {
+	profile := "<nil>"
+	if sp.Profile != nil {
+		profile = sp.Profile.String()
+	}
+	return fmt.Sprintf(
+		"{Name: %s, TargetProfile: %s, SampleRate: %g, HeaderTrigger: %s, Profile: %s}",
+		sp.Name,
+		sp.TargetProfile,
+		sp.SampleRate,
+		sp.HeaderTrigger,
+		profile,
+	)
+}
+
 // NewSchedulerConfig creates a new SchedulerConfig object and returns its pointer.
 func NewSchedulerConfig(profileHandler fwksched.ProfileHandler, profiles map[string]fwksched.SchedulerProfile) *SchedulerConfig {
 	return &SchedulerConfig{
@@ -35,9 +60,25 @@ func NewSchedulerConfig(profileHandler fwksched.ProfileHandler, profiles map[str
 type SchedulerConfig struct {
 	profileHandler fwksched.ProfileHandler
 	profiles       map[string]fwksched.SchedulerProfile
+	shadowProfiles []ShadowProfile
+}
+
+// WithShadowProfiles configures shadow profiles evaluated alongside primary
+// profiles on sampled or header-triggered requests.
+func (c *SchedulerConfig) WithShadowProfiles(shadowProfiles ...ShadowProfile) *SchedulerConfig {
+	c.shadowProfiles = shadowProfiles
+	return c
 }
 
 func (c *SchedulerConfig) String() string {
+	if len(c.shadowProfiles) > 0 {
+		return fmt.Sprintf(
+			"{ProfileHandler: %s, Profiles: %v, ShadowProfiles: %v}",
+			c.profileHandler.TypedName(),
+			c.profiles,
+			c.shadowProfiles,
+		)
+	}
 	return fmt.Sprintf(
 		"{ProfileHandler: %s, Profiles: %v}",
 		c.profileHandler.TypedName(),
