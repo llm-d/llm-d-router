@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
@@ -56,6 +58,7 @@ const (
 
 	// Flags
 	port                      = "port"
+	healthPath                = "health-path"
 	modelServerPort           = "model-server-port"
 	dataParallelSize          = "data-parallel-size"
 	kvConnector               = "kv-connector"
@@ -97,6 +100,7 @@ const (
 
 	// Defaults
 	defaultPort                  = "8000"
+	defaultHealthPath            = "/health"
 	defaultModelServerPort       = "8200"
 	defaultDataParallelSize      = 1
 	defaultMooncakeBootstrapPort = 8998
@@ -119,6 +123,7 @@ const (
 // yamlConfiguration represents structure of YAML configuration for sidecar proxy
 type yamlConfiguration struct {
 	Port                       int      `json:"port,omitempty"`
+	HealthPath                 string   `json:"health-path,omitempty"`
 	ModelServerPort            int      `json:"model-server-port,omitempty"`
 	MooncakeBootstrapPort      int      `json:"mooncake-bootstrap-port,omitempty"`
 	ECMooncakePort             int      `json:"ec-mooncake-port,omitempty"`
@@ -235,6 +240,7 @@ func NewOptions() *Options {
 	return &Options{
 		Config: Config{
 			Port:                    defaultPort,
+			HealthPath:              defaultHealthPath,
 			KVConnector:             constants.KVConnectorNIXLV2,
 			DataParallelSize:        defaultDataParallelSize,
 			SecureServing:           true,
@@ -283,6 +289,11 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	// Add Go flags to pflag (for zap options compatibility)
 	fs.AddGoFlagSet(goFlagSet)
 	fs.StringVar(&opts.Port, port, opts.Port, "the port the sidecar is listening on")
+	fs.StringVar(&opts.HealthPath, healthPath, opts.HealthPath,
+		"HTTP path for the sidecar's own GET/HEAD health check (200 OK). "+
+			"Setting a path other than /health (e.g. /proxy/health) lets GET/HEAD /health pass through to the local decoder model server. "+
+			"Do not use a path the model server serves, such as /metrics, which the sidecar would then answer instead. "+
+			"When changed, update any Kubernetes probes on the sidecar container to match.")
 	fs.StringVar(&opts.modelServerPort, modelServerPort, opts.modelServerPort,
 		fmt.Sprintf("the port the model server is listening on (default %s)", defaultModelServerPort))
 	fs.IntVar(&opts.DataParallelSize, dataParallelSize, opts.DataParallelSize, "the model server's data-parallel size")
@@ -645,6 +656,10 @@ func (opts *Options) Validate() error {
 		return fmt.Errorf("--port %w", err)
 	}
 
+	if err := validateHealthPath(opts.HealthPath); err != nil {
+		return fmt.Errorf("--%s: %w", healthPath, err)
+	}
+
 	portFlagName := "--" + modelServerPort
 	msPort, err := strconv.Atoi(opts.modelServerPort)
 	if err != nil {
@@ -737,6 +752,42 @@ func (opts *Options) Validate() error {
 	return nil
 }
 
+func validateHealthPath(p string) error {
+	if p == "" {
+		return errors.New("must not be empty")
+	}
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("must start with '/', got %q", p)
+	}
+	if p == "/" {
+		return errors.New("must not be '/' (would shadow all GET routes)")
+	}
+	if strings.IndexFunc(p, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
+		return fmt.Errorf("must not contain whitespace or control characters, got %q", p)
+	}
+	if strings.ContainsAny(p, "?#{}%") {
+		return fmt.Errorf("must be a plain path without '?', '#', '{', '}', or '%%', got %q", p)
+	}
+	if path.Clean(p) != p {
+		return fmt.Errorf("must be a clean path without trailing '/' or dot segments, got %q", p)
+	}
+	if isInferencePath(p) {
+		return fmt.Errorf("must not be an inference path the sidecar serves, got %q", p)
+	}
+	return nil
+}
+
+// isInferencePath reports whether p is an HTTP or gRPC path the sidecar
+// registers for disaggregated inference. A GET on such a path passes through
+// to the decoder, so the health check must not take it.
+func isInferencePath(p string) bool {
+	if slices.Contains(routing.PDHTTPPaths, p) || p == sglangapiv1.SglangService_Generate_FullMethodName {
+		return true
+	}
+	_, ok := routing.PDVLLMGRPCMethods[p]
+	return ok
+}
+
 func validatePortRange(startPort, rangeSize int) error {
 	const maxPort = math.MaxUint16
 
@@ -804,6 +855,9 @@ func (opts *Options) extractYAMLConfiguration() error {
 func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.Port != 0 && !opts.isFlagSet(port) {
 		opts.Port = strconv.Itoa(cfg.Port)
+	}
+	if cfg.HealthPath != "" && !opts.isFlagSet(healthPath) {
+		opts.HealthPath = cfg.HealthPath
 	}
 	if cfg.ModelServerPort != 0 && !opts.isFlagSet(modelServerPort) {
 		opts.modelServerPort = strconv.Itoa(cfg.ModelServerPort)
