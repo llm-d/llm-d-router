@@ -18,6 +18,7 @@ package datalayer
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -324,4 +325,142 @@ func TestRegisterScopeSpecs_ReregistrationReplacesTheSpec(t *testing.T) {
 	require.Len(t, scoped, 1)
 	_, ok := scoped[0].Get(consumedKey)
 	assert.False(t, ok, "the registry must serve the last spec registered for a typed name")
+}
+
+type trackingCloneable struct {
+	clones int
+}
+
+func (c *trackingCloneable) Clone() fwkdl.Cloneable {
+	c.clones++
+	return &trackingCloneable{}
+}
+
+type nonPeekingEndpoint struct {
+	fwksched.Endpoint
+	gets int
+}
+
+func (e *nonPeekingEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	e.gets++
+	return e.Endpoint.Get(key)
+}
+
+func TestScopedEndpoint_Peek(t *testing.T) {
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+
+	plug := &producerConsumerPlugin{}
+	plug.name = "peek-scope-test"
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	ep := newEndpoint(t)
+	tracked := &trackingCloneable{}
+	ep.Put(consumedKey, tracked)
+
+	scoped, _ := Scope(testLogger(), "test-extension-point", plug, []fwksched.Endpoint{ep})
+	require.Len(t, scoped, 1)
+	pk, ok := scoped[0].(peeker)
+	require.True(t, ok, "ScopedEndpoint must implement Peek")
+
+	first, found := pk.Peek(consumedKey)
+	require.True(t, found)
+	second, found := pk.Peek(consumedKey)
+	require.True(t, found)
+	assert.Same(t, first, second, "Peek must return the stored view without cloning")
+
+	// Undeclared keys are still denied through Peek.
+	_, found = pk.Peek(undeclaredKey)
+	assert.False(t, found)
+
+	// When the wrapped endpoint does not support Peek, ScopedEndpoint falls back to Get.
+	fallbackInner := &nonPeekingEndpoint{Endpoint: ep}
+	fallbackScoped, _ := Scope(testLogger(), "test-extension-point", plug, []fwksched.Endpoint{fallbackInner})
+	fallbackPK, ok := fallbackScoped[0].(peeker)
+	require.True(t, ok)
+	val, found := fallbackPK.Peek(consumedKey)
+	require.True(t, found)
+	assert.NotNil(t, val)
+	assert.Equal(t, 1, fallbackInner.gets)
+}
+
+func TestScopeBuffer_ReusesSlicesAndTracksOwnership(t *testing.T) {
+	ep1, ep2, ep3 := newEndpoint(t), newEndpoint(t), newEndpoint(t)
+	endpoints := []fwksched.Endpoint{ep1, ep2, ep3}
+	plug := &producerConsumerPlugin{}
+	plug.name = "buffer-reuse"
+	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	var buf ScopeBuffer
+	req := &fwksched.InferenceRequest{RequestID: "req"}
+
+	_, scoped1, _ := buf.ScopeInvocation(testLogger(), "Filter", plug, req, endpoints)
+	require.Len(t, scoped1, 3)
+	firstWrapper := scoped1[0].(*ScopedEndpoint)
+	assert.Equal(t, 0, firstWrapper.Index())
+	assert.Equal(t, 2, scoped1[2].(*ScopedEndpoint).Index())
+	assert.True(t, buf.Owns(firstWrapper))
+
+	// Passing scoped1 directly into Unscope must preserve all endpoints even
+	// though Unscope writes into the buffer's separate unscoped slice.
+	unscoped1 := buf.Unscope(scoped1)
+	assert.Equal(t, endpoints, unscoped1)
+
+	// A stale wrapper from an independent Scope call must not be owned by buf.
+	otherScoped, _ := Scope(testLogger(), "Scorer", plug, endpoints)
+	assert.False(t, buf.Owns(otherScoped[0].(*ScopedEndpoint)))
+
+	// Re-scoping a smaller slice reuses backing storage and invalidates prior scope ownership.
+	_, scoped2, _ := buf.ScopeInvocation(testLogger(), "Scorer", plug, req, unscoped1[:2])
+	require.Len(t, scoped2, 2)
+	assert.Equal(t, ep1, scoped2[0].(*ScopedEndpoint).Unwrap())
+	assert.Equal(t, ep2, scoped2[1].(*ScopedEndpoint).Unwrap())
+	assert.True(t, buf.Owns(scoped2[0].(*ScopedEndpoint)))
+	assert.False(t, buf.Owns(nil))
+
+	// Growing past prior capacity reallocates cleanly and preserves all indices.
+	ep4, ep5 := newEndpoint(t), newEndpoint(t)
+	larger := []fwksched.Endpoint{ep1, ep2, ep3, ep4, ep5}
+	_, scopedLarger, _ := buf.ScopeInvocation(testLogger(), "Scorer", plug, req, larger)
+	require.Len(t, scopedLarger, 5)
+	assert.Equal(t, 4, scopedLarger[4].(*ScopedEndpoint).Index())
+	assert.Equal(t, larger, buf.Unscope(scopedLarger))
+
+	// Steady-state Scope + Unscope on a warmed buffer allocates only invocationScope (1 alloc).
+	logger := logr.Discard()
+	allocs := testing.AllocsPerRun(100, func() {
+		sc, _ := buf.Scope(logger, "Scorer", plug, larger)
+		_ = buf.Unscope(sc)
+	})
+	assert.LessOrEqual(t, allocs, float64(1), "reusing ScopeBuffer must not reallocate endpoint slices")
+}
+
+func TestRegisterScopeSpecs_ConcurrentReadsAndWrites(t *testing.T) {
+	plug := &producerConsumerPlugin{}
+	plug.name = "concurrent-registry"
+	plug.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	ep := newEndpoint(t)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				scoped, _ := Scope(logr.Discard(), "Scorer", plug, []fwksched.Endpoint{ep})
+				_, ok := scoped[0].Get(consumedKey)
+				assert.True(t, ok)
+			}
+		}()
+	}
+	for range 20 {
+		RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+	}
+	wg.Wait()
 }

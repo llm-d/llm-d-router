@@ -403,8 +403,9 @@ filter then rejects the request with HTTP 429 although capacity exists.
   limits stay in the guard's config, so the two cannot drift apart. Only
   endpoints in `scope` count as room.
 - The guard must fail closed: a filter that returns every endpoint when all
-  are full never shows a full revision. A `concurrency-detector` with
-  `failOpen` unset or `true` is rejected at startup.
+  are full never shows a full revision. A `utilization-detector`, or a
+  `concurrency-detector` with `failOpen` unset or `true`, is rejected at
+  startup.
 - Nothing is stored: the next request is drawn again as usual, so only the
   overflowed request leaves the drawn revision.
 - When no revision has room, the drawn revision is kept. A strict revision

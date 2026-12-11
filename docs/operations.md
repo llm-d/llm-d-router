@@ -86,6 +86,22 @@ before receiving each other's updates; this does not provide an atomic
 cluster-wide admission quota. Request-level `GetOrSet` coordination does not
 reserve capacity across different requests.
 
+How fresh the shared view is affects scheduling. With `redis-syncer`, each
+replica publishes every `syncInterval` and refreshes its copy of the other
+replicas' load only when it publishes, so the peer part of a score can be up to
+about two intervals old. During a burst, every replica then reads the same peer
+load and sends its requests to the same endpoints. In the measurements on
+[#3440](https://github.com/llm-d/llm-d-router/issues/3440), `active-request-scorer`
+with bursty arrivals had a higher TTFT p99 at the default `200ms` interval than
+with no syncer. To route bursty traffic with shared in-flight load, keep the
+shared view fresh: use
+[`p2p-syncer`](../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md)
+with an interval such as `20ms`, where a peer applies a change one `syncInterval`
+plus one network hop after it happens, or run `redis-syncer` with an interval of
+a few milliseconds and plan for the extra EPP and Redis CPU. `p2p-syncer` is
+Alpha, needs peer discovery, and does not support request-level `GetOrSet`
+coordination.
+
 During a Redis outage, EPP can start, and it keeps scheduling with the last peer
 state it read, plus its own live load, until Redis is reachable again. An EPP
 that has not read peer state yet uses local load only. Request-level
@@ -399,6 +415,38 @@ router:
 | `router.epp.flags.ha-enable-leader-election` | `true` (when `replicas > 1`) | Enable Kubernetes Lease leader election across EPP replicas. |
 | `router.inferencePool.failureMode` | `FailOpen` | Gateway `InferencePool` failure policy when EPP is unreachable (`FailOpen` or `FailClose`). |
 | `router.proxy.failOpen` | `true` | Sets `failure_mode_allow` on the standalone Envoy `ext_proc` filter and routes requests EPP did not schedule to the model servers through the `inference_pool_fallback` cluster. |
+
+### Envoy in Front of the Coordinator
+
+The coordinator sets a 30s `TCP_USER_TIMEOUT` on Linux on the connections it accepts and on the connections it opens to the gateway and the render service, so it detects a peer that stops acknowledging data and cancels the request.
+
+The Envoy cluster that routes client requests to the coordinator is part of the deployment, not of the charts in this repository. Without TCP keepalive on that cluster, a coordinator that dies or becomes unreachable without closing its connections (node loss, network partition, or a force-killed pod whose connections are not reset) leaves the requests sent to it waiting until the route timeout or the client gives up. Set TCP keepalive and `TCP_USER_TIMEOUT` on that cluster:
+
+```yaml
+- name: coordinator
+  # ...
+  upstream_connection_options:
+    tcp_keepalive:
+      keepalive_time: 30
+      keepalive_interval: 5
+  # Replaces the bootstrap cluster_manager.upstream_bind_config for this
+  # cluster; repeat any source address or socket options set there.
+  upstream_bind_config:
+    socket_options:
+      # TCP_USER_TIMEOUT (IPPROTO_TCP=6, option 18) in milliseconds. Linux
+      # only: on other kernels the setsockopt fails and Envoy closes every
+      # upstream connection to this cluster.
+      - level: 6
+        name: 18
+        int_value: 30000
+        state: STATE_PREBIND
+```
+
+Keepalive detects a dead peer on a connection waiting for the response. `TCP_USER_TIMEOUT` closes a connection whose sent data stays unacknowledged for 30s. With `TCP_USER_TIMEOUT` set, Linux ignores the keepalive probe count and closes an idle connection at the first unanswered probe after the user timeout, about `keepalive_time` plus `keepalive_interval` (35s here). With these values, requests on a dead coordinator fail within about 30 to 50 seconds. A streamed response that was in progress on that coordinator is lost.
+
+`TCP_USER_TIMEOUT` also closes a connection whose peer advertises a zero receive window for longer than the timeout. Envoy closes the connection when the coordinator stops reading a request body for 30s, and the coordinator's own timeout closes it when Envoy stops reading a streamed response for 30s because the client reads slowly. The coordinator value is fixed at 30s; the Envoy value is the one to raise for clients that upload request bodies slowly.
+
+These settings do not detect a coordinator that stays reachable and acknowledges data but produces no response; requests to it wait for the route timeout. The coordinator clusters in `test/e2e/artifacts/environments/dev/coordinator-e2e-infra/` use the same settings.
 
 ### Horizontal Pod Autoscaling (HPA)
 

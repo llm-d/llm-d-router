@@ -206,6 +206,7 @@ func TestForceStreamLossy(t *testing.T) {
 	// request that activates thinking via chat_template_kwargs.enable_thinking or
 	// reasoning_effort is lossy and takes the pass-through.
 	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}))
+	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}))
 	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": "high"}))
 
 	// Absent, empty, or false forms are not lossy.
@@ -213,6 +214,7 @@ func TestForceStreamLossy(t *testing.T) {
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"tools": []any{}}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"logprobs": false}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}))
+	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": false}}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": ""}))
 	// Reasoning is a chat concept; the text shape has no reasoning to drop.
 	require.False(t, forceStreamLossy(sseShapeText, map[string]any{"reasoning_effort": "high"}))
@@ -319,6 +321,7 @@ func TestForceStreamLossy_RawMessageFields(t *testing.T) {
 		{"logprobs true", `{"model":"m","stream":false,"logprobs":true}`},
 		{"logprobs count", `{"model":"m","stream":false,"logprobs":3}`},
 		{"enable_thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"enable_thinking":true}}`},
+		{"thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"thinking":true}}`},
 		{"reasoning_effort", `{"model":"m","stream":false,"reasoning_effort":"high"}`},
 	}
 	for _, tc := range lossy {
@@ -1210,6 +1213,7 @@ func TestForceStream_LossyRequest_PassThrough(t *testing.T) {
 		{"chat logprobs", reqcommon.PathChatCompletions, map[string]any{"logprobs": true}},
 		{"completions logprobs", reqcommon.PathCompletions, map[string]any{"logprobs": 5}},
 		{"chat enable_thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}},
+		{"chat thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}},
 		{"chat reasoning_effort", reqcommon.PathChatCompletions, map[string]any{"reasoning_effort": "high"}},
 	}
 	for _, tc := range cases {

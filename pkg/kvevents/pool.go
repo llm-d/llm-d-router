@@ -206,17 +206,24 @@ type Config struct {
 	// EngineType selects the inference engine adapter ("vllm" or "sglang").
 	// Default: "vllm".
 	EngineType string `json:"engineType,omitempty"`
-	// Tracing enables the receive, process and decode spans this package emits.
-	// KV events arrive at many times the inference request rate, so those spans
-	// are opt-in: with a shared head sampler, always-on event spans would crowd
-	// request traces out of the exported volume. Index spans reached from the
-	// event path are emitted by the traced Index wrapper and are not gated
-	// here, so an exporter still receives those with this unset.
+	// Tracing enables the receive, process and decode spans this package emits,
+	// and the index spans of the writes they cause. KV events arrive at many
+	// times the inference request rate, so those spans are opt-in: with a shared
+	// head sampler, always-on event spans would crowd request traces out of the
+	// exported volume.
 	Tracing bool `json:"tracing,omitempty"`
 	// DiscoverPods enables the Kubernetes pod reconciler for automatic
 	// per-pod subscriber management. When enabled, the reconciler watches
 	// Kubernetes pods and creates/removes ZMQ subscribers dynamically.
 	DiscoverPods bool `json:"discoverPods"`
+	// EventRecordingPath enables wire-event recording when set: every event
+	// message the subscribers hand to the pool is appended to this file as a
+	// length-delimited record, capturing the stream Pool.ReplayFile feeds
+	// back. Records buffer and flush in batches; the final buffered bytes
+	// reach the file when the pool shuts down, so a pool whose owner never
+	// calls Shutdown loses the tail of its recording. Leave it unset outside
+	// a capture or replay session.
+	EventRecordingPath string `json:"eventRecordingPath,omitempty"`
 	// PodDiscoveryConfig holds the configuration for pod discovery.
 	// Only used when DiscoverPods is true.
 	PodDiscoveryConfig *PodDiscoveryConfig `json:"podDiscoveryConfig,omitempty"`
@@ -315,10 +322,13 @@ type Pool struct {
 	// span construction on the default path.
 	tracer trace.Tracer
 	// replayLimiter is shared by every subscriber of the pool, so a burst of
-	// joining pods does not load all of their snapshots or replays at once.
+	// joining pods does not load all of their snapshots at once.
 	replayLimiter   *semaphore.Weighted
 	snapshotTimeout time.Duration
-	wg              sync.WaitGroup
+	// recorder appends every received wire event to a file sink when event
+	// recording is configured; nil otherwise.
+	recorder *eventRecorder
+	wg       sync.WaitGroup
 	// queueDepth mirrors the number of tasks queued across all shards. It is
 	// tracked incrementally rather than by summing queue.Len() so that the
 	// depth gauge stays O(1) on the enqueue/dequeue hot path.
@@ -374,6 +384,13 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		replayLimiter:   semaphore.NewWeighted(int64(maxConcurrentReplays)),
 		snapshotTimeout: snapshotTimeout,
 	}
+	if cfg.EventRecordingPath != "" {
+		recorder, err := newEventRecorder(cfg.EventRecordingPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open event recording sink: %w", err)
+		}
+		p.recorder = recorder
+	}
 
 	for i := 0; i < p.concurrency; i++ {
 		p.queues[i] = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*RawMessage]())
@@ -415,6 +432,19 @@ func (p *Pool) startSpan(ctx context.Context, name string, opts []trace.SpanStar
 		return ctx, disabledSpan
 	}
 	return p.tracer.Start(ctx, name, opts...)
+}
+
+// indexFor returns the index for a write made while handling a KV event. When
+// ctx carries a span (event tracing is on), the traced index nests the write
+// under it. Otherwise the write skips the tracing wrapper, which would start a
+// trace of its own for every KV event. The check covers both a pool's own
+// subscriptions and batches handed over through ProcessEvents, whose source
+// decides whether event spans exist.
+func (p *Pool) indexFor(ctx context.Context) kvblock.Index {
+	if trace.SpanContextFromContext(ctx).IsValid() {
+		return p.index
+	}
+	return kvblock.WithoutTracing(p.index)
 }
 
 // addQueueDepth adjusts the tracked queue depth by delta and publishes the new
@@ -459,6 +489,12 @@ func (p *Pool) Shutdown(ctx context.Context) {
 
 	p.wg.Wait()
 
+	if p.recorder != nil {
+		if err := p.recorder.Close(); err != nil {
+			logger.Error(err, "Failed to flush the event recording sink")
+		}
+	}
+
 	// Tasks still queued at shutdown are dropped with the queues, so reset the
 	// depth rather than leaving the gauge pinned at the undrained count.
 	p.queueDepth.Store(0)
@@ -468,9 +504,18 @@ func (p *Pool) Shutdown(ctx context.Context) {
 }
 
 // AddTask is called by the subscriber to add a message to the processing queue.
-// It hashes the sharding key to select a queue, ensuring messages for the
-// same source endpoint always go to the same worker (ordered queue).
+// It records the message when event recording is configured, then dispatches
+// it to a queue.
 func (p *Pool) AddTask(task *RawMessage) {
+	if p.recorder != nil {
+		p.recorder.record(task)
+	}
+	p.dispatch(task)
+}
+
+// dispatch hashes the sharding key to select a queue, ensuring messages for
+// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) dispatch(task *RawMessage) {
 	key := task.SourceEndpoint
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
@@ -527,7 +572,7 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		if p.consumer != nil {
 			source := EventSource{
 				Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
-				Resync: msg.resync, ResyncAborted: msg.resyncAbort,
+				Resync: msg.resync,
 			}
 			if err := p.consumer.Reset(ctx, source); err != nil {
 				logger.Error(err, "Failed to reset KV event consumer", "endpoint", podID)
@@ -854,7 +899,7 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	if err := p.index.Add(ctx, nil, resolvedKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, nil, resolvedKeys, podEntries); err != nil {
 		debugLogger.Error(err, "Failed to add device-tier update to index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
@@ -874,7 +919,7 @@ func (p *Pool) addToMappedRequestKeys(
 	if requestKeys == nil {
 		return false
 	}
-	if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, nil, requestKeys, podEntries); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
@@ -1012,7 +1057,7 @@ func (p *Pool) anchoredStore(
 		rest := requestKeys
 		if len(head.tokens) > 0 {
 			headKeys = (canonical - len(head.tokens)) / size
-			if err := p.index.Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
@@ -1021,7 +1066,7 @@ func (p *Pool) anchoredStore(
 		}
 		if len(rest) > 0 {
 			covered := engineKeys[headKeys : headKeys+len(rest)*canonical/size]
-			if err := p.index.Add(ctx, covered, rest, podEntries); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, covered, rest, podEntries); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
@@ -1305,7 +1350,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				BlockSize:          engineBlockSize(ev),
 				CanonicalBlockSize: format.BlockSize,
 			}
-			if err := p.index.Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				continue
@@ -1380,14 +1425,14 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			for i, hash := range hashesToEvict {
 				engineKeys[i] = namespacedEngineKey(modelSeed, hash)
 			}
-			if err := p.index.Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
+			if err := p.indexFor(ctx).Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
 				debugLogger.Error(err, "Failed to evict engine keys from index",
 					"podIdentifier", podIdentifier, "keyCount", len(engineKeys))
 			}
 			// Request keys completed over a removed engine block by a later
 			// store are not mapped from that block's engine key.
 			if len(dependents) > 0 {
-				if err := p.index.Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
+				if err := p.indexFor(ctx).Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
 					debugLogger.Error(err, "Failed to evict dependent request keys from index",
 						"podIdentifier", podIdentifier, "keyCount", len(dependents))
 				}

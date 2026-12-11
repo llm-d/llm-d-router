@@ -141,3 +141,30 @@ func TestQueueScorerOmitsNeverScraped(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueScorerExceedsStackLimit(t *testing.T) {
+	const total = stackEndpointLimit + 20
+	endpoints := make([]fwksched.Endpoint, total)
+	for i := range endpoints {
+		if i%10 == 0 {
+			// Never-scraped endpoint must remain unscored.
+			endpoints[i] = fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, nil)
+			continue
+		}
+		endpoints[i] = fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, scraped(fwkdl.Metrics{WaitingQueueSize: i}), nil)
+	}
+
+	scorer := NewQueueScorer()
+	scores := scorer.Score(t.Context(), &fwksched.InferenceRequest{}, endpoints)
+	minQ, maxQ := 1, total-1
+	for i, ep := range endpoints {
+		got, ok := scores[ep]
+		if i%10 == 0 {
+			assert.False(t, ok, "endpoint %d should be unscored", i)
+			continue
+		}
+		assert.True(t, ok, "endpoint %d should be scored", i)
+		want := float64(maxQ-i) / float64(maxQ-minQ)
+		assert.InDelta(t, want, got, 1e-9, "endpoint %d score", i)
+	}
+}

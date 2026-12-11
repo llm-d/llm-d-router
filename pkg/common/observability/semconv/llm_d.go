@@ -128,6 +128,8 @@ const (
 	LLMDEPPTokenProducerResultKey = attribute.Key("llm_d.epp.token_producer.result")
 	// LLMDEPPTokenProducerTokenCountKey: Token producer token count.
 	LLMDEPPTokenProducerTokenCountKey = attribute.Key("llm_d.epp.token_producer.token_count")
+	// LLMDEPPTTFTMsKey: The time to first token measured at the EPP, in milliseconds: from receiving the request to the first chunk of a streamed response.
+	LLMDEPPTTFTMsKey = attribute.Key("llm_d.epp.ttft_ms")
 	// LLMDKVCacheBlockHitRatioKey: KV cache block hit ratio.
 	LLMDKVCacheBlockHitRatioKey = attribute.Key("llm_d.kv_cache.block_hit_ratio")
 	// LLMDKVCacheBlockKeysCountKey: KV cache block keys count.
@@ -542,6 +544,11 @@ func LLMDEPPTokenProducerResult(value string) attribute.KeyValue {
 // LLMDEPPTokenProducerTokenCount: Token producer token count.
 func LLMDEPPTokenProducerTokenCount(value int) attribute.KeyValue {
 	return LLMDEPPTokenProducerTokenCountKey.Int(value)
+}
+
+// LLMDEPPTTFTMs: The time to first token measured at the EPP, in milliseconds: from receiving the request to the first chunk of a streamed response.
+func LLMDEPPTTFTMs(value float64) attribute.KeyValue {
+	return LLMDEPPTTFTMsKey.Float64(value)
 }
 
 // LLMDKVCacheBlockHitRatio: KV cache block hit ratio.
