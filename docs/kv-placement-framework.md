@@ -205,7 +205,7 @@ Triggers come from EPP hooks and from agents. A harness often knows what comes n
 - **On the request, read by a producer.** They use the Agent Harness Protocol headers proposed in llm-d-router #4210: `x-llm-d-session-id`, `x-llm-d-parent-session-id`, `x-llm-d-session-final` and `x-llm-d-speculative-prefill`. A session key from an actor JWT also works.
 - **As an out-of-band stream, read by a background source.** It is keyed by the same session key.
 
-Agent session lifecycle is a concrete background source. It arrives as the out-of-band stream. llm-d #3175 proposes that Agent Substrate publish each session's lifecycle state to llm-d as a signal stream. Each event carries a verified session key, an actor generation, a revision and a state. A producer turns those events into triggers, and policies map them to intents:
+Agent session lifecycle is a concrete background source. It arrives as the out-of-band stream. llm-d #3175 proposes that Agent Substrate publish each session's lifecycle state to llm-d as a signal stream. Each event carries a verified session key, an actor generation, a revision and a state. The session-state producer records each session's lifecycle state and fires a trigger when it changes. That producer exists today for request history (`session-state-producer`). Lifecycle state is new in it. Policies map the triggers to intents:
 
 | Lifecycle state | Intent |
 | :---- | :---- |
