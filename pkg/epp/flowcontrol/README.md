@@ -216,8 +216,13 @@ the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster
 replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
 last values.
 
-The published values do not change dispatch: queues, capacity limits, and fairness stay per replica
-as described above. Publish outcomes and staleness are reported under the state key by the
+Two plugins read the published peer band demand to coordinate dispatch across replicas:
+[`peer-demand-holdback-policy`](../framework/plugins/flowcontrol/usagelimits/peerdemand/README.md)
+gates lower priority bands while any peer replica has higher-priority demand queued or recently
+dispatched, and [`concurrency-detector`](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md)
+counts peer dispatching requests as reservations against pool concurrency capacity. Queues,
+per-replica queue capacity limits, and intra-band fairness accounting remain per replica as
+described above. Publish outcomes and staleness are reported under the state key by the
 [cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).
 
 ### Per-team QoS classes

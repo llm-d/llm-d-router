@@ -566,7 +566,8 @@ with weighted targets for A/B tests and canary rollouts.
   inspect the JSON request body.
 - Size each pool's EPP from its traffic, prefix-matching configuration, and
   number of model-serving pods. See [EPP sizing](./operations.md#1-endpoint-picker-epp-sizing)
-  for resource and replica sizing, including high availability.
+  for resource and replica sizing, and [high availability](./operations.md#4-high-availability-ha)
+  for multi-replica scaling and failover topologies.
 
 > [!NOTE]
 > The llm-d Router repository defines `InferenceObjective` in `apix/v1` and
@@ -579,7 +580,7 @@ with weighted targets for A/B tests and canary rollouts.
 
 - [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension)
 - [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)
-- [EPP Container Sizing Guide](./operations.md)
+- [Operations, Sizing, and High Availability Guide](./operations.md)
 - [Inference API Routing](./api-routing.md)
 
 ### Canonical llm-d architecture (upstream)
