@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,8 @@ import (
 
 	"strconv"
 
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -54,6 +57,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -147,7 +151,6 @@ type Director interface {
 	HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext
 	HandleResponseBody(ctx context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext
 	GetRandomEndpoint() *fwkdl.EndpointMetadata
-	GetRandomDecodeEndpoint() *fwkdl.EndpointMetadata
 }
 
 type Datastore interface {
@@ -355,7 +358,41 @@ type Request struct {
 	// clientHeaderNames are the Headers keys copied from the client request,
 	// except pseudo-headers and host, which Envoy never lets ext_proc remove.
 	clientHeaderNames []string
+	// clientHeaderValues snapshots the value each collected client header had
+	// at collection time, so a later EPP overwrite (e.g. the data-parallel
+	// rank prepareRequest sets) is distinguishable from the client's original.
+	clientHeaderValues map[string]string
 }
+
+// dropClientHeader removes key from both the header map and the client-header
+// ledger, so the Envoy mutation neither sets nor removes it.
+func (r *Request) dropClientHeader(key string) {
+	delete(r.Headers, key)
+	r.clientHeaderNames = slices.DeleteFunc(r.clientHeaderNames, func(k string) bool { return k == key })
+}
+
+// dropAllClientHeaders takes every collected client header the EPP did not
+// overwrite out of the mutation scope, so the mutation carries only
+// EPP-generated headers and Envoy forwards the client's originals untouched.
+// The map-based echo holds one value per name, so re-setting a header sent on
+// several lines (Sec-WebSocket-Protocol, Cookie) would collapse it to one
+// value upstream. A header the EPP overwrote after collection keeps its EPP
+// value, and a header the EPP deleted stays deleted through the remove list.
+// The data-parallel rank always stays set even when its value matches the
+// client's: it is server-authoritative, and re-setting it collapses a
+// multi-value client header to the single rank the scheduler picked. Keys in
+// keep stay set regardless (e.g. input-control headers a hub forwards).
+func (r *Request) dropAllClientHeaders(keep sets.Set[string]) {
+	for _, key := range slices.Clone(r.clientHeaderNames) {
+		if key == routing.DataParallelRankHeader || keep.Has(key) {
+			continue
+		}
+		if v, ok := r.Headers[key]; ok && v == r.clientHeaderValues[key] {
+			r.dropClientHeader(key)
+		}
+	}
+}
+
 type Response struct {
 	Headers         map[string]string
 	DynamicMetadata *structpb.Struct

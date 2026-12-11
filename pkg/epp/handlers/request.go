@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -42,8 +43,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -60,6 +63,45 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		return err
 	}
 
+	// Envoy sends a WebSocket upgrade's headers with no EndOfStream, so the
+	// body-end scheduling trigger never arrives: route the upgrade here and
+	// close the ext_proc stream. The check precedes the EndOfStream fallback
+	// so an upgrade marked EoS still schedules.
+	if isWebSocketUpgrade(req) {
+		// RFC 6455 section 4.1 requires GET. Other methods would carry a body
+		// past admission control.
+		if envoy.ExtractHeaderValue(req, ":method") != http.MethodGet {
+			return errcommon.Error{Code: errcommon.BadRequest, Msg: "WebSocket upgrade requires the GET method"}
+		}
+		// The session stays on one pod for its lifetime, so the upgrade is its
+		// only routing decision: schedule it like any other request. With no
+		// body, only header- and metrics-derived signals apply.
+		collectClientHeaders(reqCtx, req)
+		body := &fwkrequest.InferenceRequestBody{Model: websocketUpgradeModel(reqCtx)}
+		var directorErr error
+		reqCtx, directorErr = s.director.HandleRequest(ctx, reqCtx, body)
+		if directorErr != nil {
+			return directorErr
+		}
+		// Keep the mutation to headers the EPP generated or overwrote (the
+		// data-parallel rank prepareRequest sets); Envoy forwards every other
+		// client original untouched. A hub keeps the input-control headers it
+		// forwards to the cluster EPP. See dropAllClientHeaders for why.
+		keep := sets.New[string]()
+		if s.forwardInputControlHeaders {
+			keep = keep.Union(request.InputControlHeaders)
+		}
+		reqCtx.Request.dropAllClientHeaders(keep)
+		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
+		// Count the upgrade in the request counter, like the body path; the
+		// zero body size stays out of the size histogram, and eviction
+		// tracking ends with the ext_proc stream, not the session.
+		fairnessID, _ := extractFairnessAndPriority(reqCtx)
+		metrics.RecordRequestCounter(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, reqCtx.Priority)
+		reqCtx.requestState = requestResponseProcessingSkipped
+		return nil
+	}
+
 	// an EoS in the request headers means this request has no body or trailers.
 	if req.RequestHeaders.EndOfStream {
 		// We will route this request to a random endpoint as this is assumed to just be a GET
@@ -69,39 +111,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		return s.fallbackToRandomEndpoint(ctx, reqCtx, 0)
 	}
 
-	// Envoy sends the body of a WebSocket upgrade, and then the connection's
-	// frames, with no EndOfStream, so the body-end scheduling trigger never
-	// arrives. Route a GET upgrade now and close the ext_proc stream.
-	if isWebSocketUpgrade(req) {
-		// RFC 6455 section 4.1 requires GET. Other methods would carry a body
-		// past admission control.
-		if envoy.ExtractHeaderValue(req, ":method") != http.MethodGet {
-			return errcommon.Error{Code: errcommon.BadRequest, Msg: "WebSocket upgrade requires the GET method"}
-		}
-		// The session needs one pod for its lifetime, and that pod must serve
-		// decode; a prefill-only pod fails every session after the handshake.
-		if err := s.fallbackToEndpoint(ctx, reqCtx, s.director.GetRandomDecodeEndpoint(), 0); err != nil {
-			return err
-		}
-		reqCtx.requestState = requestResponseProcessingSkipped
-		return nil
-	}
-
-	headers := req.RequestHeaders.Headers.Headers
-	reqCtx.Request.clientHeaderNames = make([]string, 0, len(headers))
-	for _, header := range headers {
-		key := strings.ToLower(header.Key)
-		if request.InternalRoutingHeaders.Has(key) {
-			continue
-		}
-		if _, seen := reqCtx.Request.Headers[key]; !seen && !strings.HasPrefix(key, ":") && key != "host" {
-			reqCtx.Request.clientHeaderNames = append(reqCtx.Request.clientHeaderNames, key)
-		}
-		reqCtx.Request.Headers[key] = envoy.GetHeaderValue(header)
-	}
-
-	reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
-	reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
+	collectClientHeaders(reqCtx, req)
 
 	if s.maxRequestBodySize > 0 || s.requestBodyBudget != nil {
 		if cl, ok := reqCtx.Request.Headers["content-length"]; ok {
@@ -188,6 +198,48 @@ func isWebSocketUpgrade(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
 		}
 	}
 	return toWebSocket && connectionUpgrades
+}
+
+// collectClientHeaders copies the client's request headers into the request
+// context, skipping internal routing headers, and resolves the objective and
+// model-rewrite keys from them.
+func collectClientHeaders(reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) {
+	headers := req.RequestHeaders.Headers.Headers
+	reqCtx.Request.clientHeaderNames = make([]string, 0, len(headers))
+	for _, header := range headers {
+		key := strings.ToLower(header.Key)
+		if request.InternalRoutingHeaders.Has(key) {
+			continue
+		}
+		if _, seen := reqCtx.Request.Headers[key]; !seen && !strings.HasPrefix(key, ":") && key != "host" {
+			reqCtx.Request.clientHeaderNames = append(reqCtx.Request.clientHeaderNames, key)
+		}
+		reqCtx.Request.Headers[key] = envoy.GetHeaderValue(header)
+	}
+
+	reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
+	reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
+
+	reqCtx.Request.clientHeaderValues = make(map[string]string, len(reqCtx.Request.clientHeaderNames))
+	for _, name := range reqCtx.Request.clientHeaderNames {
+		reqCtx.Request.clientHeaderValues[name] = reqCtx.Request.Headers[name]
+	}
+}
+
+// websocketUpgradeModel returns the client-facing model from the ?model=
+// path query. The rewrite header stays in TargetModelName as the target, so
+// the request counter keeps both labels like the body path; the Director
+// fills an empty TargetModelName from the returned model.
+func websocketUpgradeModel(reqCtx *RequestContext) string {
+	rawPath := reqCtx.Request.Headers[":path"]
+	if rawPath == "" {
+		return ""
+	}
+	parsed, err := url.Parse(rawPath)
+	if err != nil {
+		return ""
+	}
+	return parsed.Query().Get("model")
 }
 
 func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {

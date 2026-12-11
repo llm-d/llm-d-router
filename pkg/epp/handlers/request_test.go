@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -1140,8 +1141,12 @@ func (*emptyPoolDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
 	return nil
 }
 
-func (*emptyPoolDirector) GetRandomDecodeEndpoint() *datalayer.EndpointMetadata {
-	return nil
+func (*emptyPoolDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	return reqCtx, errcommon.Error{
+		Code:    errcommon.ServiceUnavailable,
+		Msg:     "no pods available in datastore",
+		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+	}
 }
 
 func headersFrame(headers map[string]string) *extProcPb.ProcessingRequest_RequestHeaders {
@@ -1523,10 +1528,11 @@ func TestIsWebSocketUpgradeMultiLineHeaders(t *testing.T) {
 	}
 }
 
-func TestHandleRequestHeaders_WebSocketUpgradePicksDecodeEndpoint(t *testing.T) {
+func TestHandleRequestHeaders_WebSocketUpgradeRoutesThroughDirector(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{director: &decodePickingDirector{}}
+	director := &schedulingDirector{}
+	server := &StreamingServer{director: director}
 	reqCtx := &RequestContext{
 		Request:  &Request{Headers: make(map[string]string)},
 		Response: &Response{Headers: make(map[string]string)},
@@ -1540,10 +1546,116 @@ func TestHandleRequestHeaders_WebSocketUpgradePicksDecodeEndpoint(t *testing.T) 
 
 	require.NoError(t, err)
 	assert.Equal(t, "1.2.3.4:80", reqCtx.TargetEndpoint,
-		"an upgrade must route through the decode picker, not the plain random pick")
+		"an upgrade must route through the Director's scheduling pipeline, not a random pick")
+	assert.Equal(t, requestResponseProcessingSkipped, reqCtx.requestState)
+	require.NotNil(t, reqCtx.reqHeaderResp, "the upgrade must answer with a header response")
+	assert.Equal(t, 1, director.handleRequestCalls, "the Director must schedule the upgrade exactly once")
 }
 
-func TestHandleRequestHeaders_WebSocketUpgradeWithoutDecodeEndpoints(t *testing.T) {
+func TestHandleRequestHeaders_WebSocketUpgradeResolvesModelFromPathQuery(t *testing.T) {
+	t.Parallel()
+
+	director := &schedulingDirector{}
+	server := &StreamingServer{director: director}
+	reqCtx := &RequestContext{
+		Request:  &Request{Headers: make(map[string]string)},
+		Response: &Response{Headers: make(map[string]string)},
+	}
+
+	err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
+		":method":    http.MethodGet,
+		":path":      "/v1/realtime?model=Qwen%2FQwen3-Omni-30B-A3B-Instruct&duplex=1",
+		"connection": "Upgrade",
+		"upgrade":    "websocket",
+	}))
+
+	require.NoError(t, err)
+	require.NotNil(t, director.handleRequestBody)
+	assert.Equal(t, "Qwen/Qwen3-Omni-30B-A3B-Instruct", director.handleRequestBody.Model,
+		"the upgrade has no body, so the model must come from the ?model= path query")
+}
+
+func TestDropAllClientHeaders(t *testing.T) {
+	t.Parallel()
+
+	newRequest := func(headers map[string]string, ledger []string) *Request {
+		req := &Request{Headers: maps.Clone(headers)}
+		req.clientHeaderNames = ledger
+		req.clientHeaderValues = make(map[string]string, len(ledger))
+		for _, name := range ledger {
+			req.clientHeaderValues[name] = headers[name]
+		}
+		return req
+	}
+
+	t.Run("unchanged client header is neither set nor removed", func(t *testing.T) {
+		req := newRequest(map[string]string{"sec-websocket-key": "abc"}, []string{"sec-websocket-key"})
+		req.dropAllClientHeaders(nil)
+		assert.NotContains(t, req.Headers, "sec-websocket-key")
+		assert.Empty(t, req.clientHeaderNames)
+	})
+
+	t.Run("EPP-overwritten header keeps the EPP value", func(t *testing.T) {
+		req := newRequest(map[string]string{"x-data-parallel-rank": "3"}, []string{"x-data-parallel-rank"})
+		req.Headers["x-data-parallel-rank"] = "1" // prepareRequest's scheduler pick
+		req.dropAllClientHeaders(nil)
+		assert.Equal(t, "1", req.Headers["x-data-parallel-rank"])
+		assert.Contains(t, req.clientHeaderNames, "x-data-parallel-rank")
+	})
+
+	t.Run("rank stays set even when the scheduler picks the client's value", func(t *testing.T) {
+		// The value comparison cannot tell an EPP write from a client value it
+		// happens to equal; the rank is server-authoritative, so it must stay
+		// set regardless, collapsing any multi-value client header.
+		req := newRequest(map[string]string{"x-data-parallel-rank": "5"}, []string{"x-data-parallel-rank"})
+		req.dropAllClientHeaders(nil)
+		assert.Equal(t, "5", req.Headers["x-data-parallel-rank"])
+		assert.Contains(t, req.clientHeaderNames, "x-data-parallel-rank")
+	})
+
+	t.Run("kept keys stay set even when unchanged", func(t *testing.T) {
+		req := newRequest(map[string]string{"x-llm-d-inference-objective": "obj"}, []string{"x-llm-d-inference-objective"})
+		req.dropAllClientHeaders(sets.New("x-llm-d-inference-objective"))
+		assert.Equal(t, "obj", req.Headers["x-llm-d-inference-objective"])
+		assert.Contains(t, req.clientHeaderNames, "x-llm-d-inference-objective")
+	})
+
+	t.Run("EPP-deleted header leaves the remove-list semantic intact", func(t *testing.T) {
+		req := newRequest(map[string]string{"x-custom": "v"}, []string{"x-custom"})
+		delete(req.Headers, "x-custom")
+		req.dropAllClientHeaders(nil)
+		assert.NotContains(t, req.Headers, "x-custom")
+		assert.Contains(t, req.clientHeaderNames, "x-custom") // unsetRoutingHeaders removes it upstream
+	})
+}
+
+func TestHandleRequestHeaders_WebSocketUpgradeKeepsRewriteTargetOutOfIncomingModel(t *testing.T) {
+	t.Parallel()
+
+	director := &schedulingDirector{}
+	server := &StreamingServer{director: director}
+	reqCtx := &RequestContext{
+		Request:  &Request{Headers: make(map[string]string)},
+		Response: &Response{Headers: make(map[string]string)},
+	}
+
+	err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
+		":method":                    http.MethodGet,
+		":path":                      "/v1/realtime?model=client-facing-model&duplex=1",
+		metadata.ModelNameRewriteKey: "rewrite-target-model",
+		"connection":                 "Upgrade",
+		"upgrade":                    "websocket",
+	}))
+
+	require.NoError(t, err)
+	require.NotNil(t, director.handleRequestBody)
+	assert.Equal(t, "client-facing-model", director.handleRequestBody.Model,
+		"the rewrite header names the target; the client-facing model must come from the query")
+	assert.Equal(t, "rewrite-target-model", reqCtx.TargetModelName,
+		"the rewrite header stays the target, so the request counter keeps both labels like the body path")
+}
+
+func TestHandleRequestHeaders_WebSocketUpgradeWithoutEndpoints(t *testing.T) {
 	t.Parallel()
 
 	server := &StreamingServer{director: &emptyPoolDirector{}}
@@ -1558,8 +1670,40 @@ func TestHandleRequestHeaders_WebSocketUpgradeWithoutDecodeEndpoints(t *testing.
 		"upgrade":    "websocket",
 	}))
 
+	require.Error(t, err)
 	assert.Equal(t, errcommon.ServiceUnavailable, errcommon.CanonicalCode(err))
 	assert.Empty(t, reqCtx.TargetEndpoint)
+	// An admission rejection reaching the client must carry the dropped-reason
+	// header, exactly as a body-path rejection does.
+	var typed errcommon.Error
+	require.ErrorAs(t, err, &typed)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonNoEndpoints),
+		typed.Headers[errcommon.RequestDroppedReasonHeaderKey])
+}
+
+func TestHandleRequestHeaders_WebSocketUpgradeWithEndOfStreamStillSchedules(t *testing.T) {
+	t.Parallel()
+
+	director := &schedulingDirector{}
+	server := &StreamingServer{director: director}
+	reqCtx := &RequestContext{
+		Request:  &Request{Headers: make(map[string]string)},
+		Response: &Response{Headers: make(map[string]string)},
+	}
+
+	frame := headersFrame(map[string]string{
+		":method":    http.MethodGet,
+		"connection": "Upgrade",
+		"upgrade":    "websocket",
+	})
+	frame.RequestHeaders.EndOfStream = true
+
+	err := server.HandleRequestHeaders(context.Background(), reqCtx, frame)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, director.handleRequestCalls,
+		"an upgrade marked EndOfStream must still be scheduled, not degraded to the random-endpoint fallback")
+	assert.Equal(t, "1.2.3.4:80", reqCtx.TargetEndpoint)
 }
 
 func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
@@ -1567,19 +1711,27 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// The client sends the rank on two lines; the map keeps the last ("5"),
+	// and prepareRequest picks the same rank, so the value comparison alone
+	// would drop the header and forward both client lines upstream.
 	stream := &blockingReplayProcessServer{replayProcessServer{ctx: ctx, reqs: []*extProcPb.ProcessingRequest{
-		{Request: headersFrame(map[string]string{
-			":method":    http.MethodGet,
-			":path":      "/v1/realtime",
-			"connection": "Upgrade",
-			"upgrade":    "websocket",
-		})},
+		{Request: headersFrameLines(
+			[2]string{":method", http.MethodGet},
+			[2]string{":path", "/v1/realtime"},
+			[2]string{"x-request-id", "test-request-id"},
+			[2]string{"connection", "Upgrade"},
+			[2]string{"upgrade", "websocket"},
+			[2]string{"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="},
+			[2]string{"sec-websocket-version", "13"},
+			[2]string{routing.DataParallelRankHeader, "3"},
+			[2]string{routing.DataParallelRankHeader, "5"},
+		)},
 		// A WebSocket frame the EPP must never receive.
 		{Request: &extProcPb.ProcessingRequest_RequestBody{
 			RequestBody: &extProcPb.HttpBody{Body: []byte{0x81, 0x82, 0, 0, 0, 0, 'h', 'i'}},
 		}},
 	}}}
-	server := NewStreamingServer(nil, &mockDirectorRequest{}, nil, 0)
+	server := NewStreamingServer(nil, &mockDirectorRequest{rank: "5"}, nil, 0)
 
 	done := make(chan error, 1)
 	go func() { done <- server.Process(stream) }()
@@ -1596,26 +1748,95 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 		setHeaders[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 	}
 	assert.Equal(t, "1.2.3.4:80", setHeaders[metadata.DestinationEndpointKey])
-	assert.NotContains(t, setHeaders, "connection")
-	assert.NotContains(t, setHeaders, "upgrade")
+	// Client headers are forwarded by Envoy's original request: the mutation
+	// must neither set nor remove them.
+	for _, key := range []string{
+		"connection", "upgrade", "sec-websocket-key", "sec-websocket-version", "x-request-id",
+	} {
+		assert.NotContains(t, setHeaders, key)
+	}
+	// A header the EPP overwrote after collection keeps its EPP value: the
+	// scheduler's data-parallel rank wins over the client's -- even though the
+	// pick matches the client's last line, re-setting it collapses the
+	// client's two-line header to the single scheduler-picked value.
+	assert.Equal(t, "5", setHeaders[routing.DataParallelRankHeader])
+	mutationHeaders := stream.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders()
+	removeHeaders := make([]string, 0, len(mutationHeaders))
+	for _, key := range mutationHeaders {
+		removeHeaders = append(removeHeaders, strings.ToLower(key))
+	}
+	assert.NotContains(t, removeHeaders, "connection")
+	assert.NotContains(t, removeHeaders, "upgrade")
+	assert.NotContains(t, removeHeaders, "sec-websocket-key")
+}
+
+// A hub forwards the client's input-control headers to the cluster EPP; an
+// upgrade must keep forwarding them instead of stripping them.
+func TestProcessWebSocketUpgradeForwardsInputControlHeaders(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &blockingReplayProcessServer{replayProcessServer{ctx: ctx, reqs: []*extProcPb.ProcessingRequest{
+		{Request: headersFrame(map[string]string{
+			":method":                  http.MethodGet,
+			":path":                    "/v1/realtime",
+			metadata.ObjectiveKey:      "team-a-objective",
+			metadata.FlowFairnessIDKey: "team-a",
+			"connection":               "Upgrade",
+			"upgrade":                  "websocket",
+		})},
+	}}}
+	server := NewStreamingServer(nil, &mockDirectorRequest{}, nil, 0)
+	server.SetForwardInputControlHeaders(true)
+
+	done := make(chan error, 1)
+	go func() { done <- server.Process(stream) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Process kept the ext_proc stream open after a WebSocket upgrade")
+	}
+
+	require.Len(t, stream.sentResponses, 1)
+	mutation := stream.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation()
+	setHeaders := map[string]string{}
+	for _, h := range mutation.GetSetHeaders() {
+		setHeaders[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+	}
+	assert.Equal(t, "team-a-objective", setHeaders[metadata.ObjectiveKey])
+	assert.Equal(t, "team-a", setHeaders[metadata.FlowFairnessIDKey])
+	removeHeaders := make([]string, 0, len(mutation.GetRemoveHeaders()))
+	for _, key := range mutation.GetRemoveHeaders() {
+		removeHeaders = append(removeHeaders, strings.ToLower(key))
+	}
+	assert.NotContains(t, removeHeaders, metadata.ObjectiveKey)
+	assert.NotContains(t, removeHeaders, metadata.FlowFairnessIDKey)
 }
 
 type mockDirectorRequest struct {
 	Director
-	endpoint       *datalayer.EndpointMetadata
-	decodeEndpoint *datalayer.EndpointMetadata
+	endpoint *datalayer.EndpointMetadata
+	// rank is the scheduler-picked data-parallel rank prepareRequest would
+	// write; empty means no rank (a non-RankByHeader pool).
+	rank string
+}
+
+func (m *mockDirectorRequest) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	endpoint := defaultTestEndpoint()
+	reqCtx.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
+	// prepareRequest sets the scheduler-picked rank after the client headers
+	// are collected; the mutation must carry this value, not the client's.
+	if m.rank != "" {
+		reqCtx.Request.Headers[routing.DataParallelRankHeader] = m.rank
+	}
+	return reqCtx, nil
 }
 
 func (m *mockDirectorRequest) GetRandomEndpoint() *datalayer.EndpointMetadata {
 	if m.endpoint != nil {
 		return m.endpoint
-	}
-	return defaultTestEndpoint()
-}
-
-func (m *mockDirectorRequest) GetRandomDecodeEndpoint() *datalayer.EndpointMetadata {
-	if m.decodeEndpoint != nil {
-		return m.decodeEndpoint
 	}
 	return defaultTestEndpoint()
 }
@@ -1627,14 +1848,26 @@ func defaultTestEndpoint() *datalayer.EndpointMetadata {
 	}
 }
 
-// decodePickingDirector answers every plain random pick with no endpoint, so a
-// test can tell whether the request path used the decode picker.
-type decodePickingDirector struct {
-	mockDirectorRequest
+// schedulingDirector records Director.HandleRequest calls so a test can tell
+// whether the request path scheduled the request instead of picking randomly.
+type schedulingDirector struct {
+	Director
+	handleRequestCalls int
+	handleRequestBody  *fwkrequest.InferenceRequestBody
 }
 
-func (*decodePickingDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
+// GetRandomEndpoint answers every plain random pick with no endpoint, so a
+// random fallback surfaces as an error rather than a routed request.
+func (*schedulingDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
 	return nil
+}
+
+func (d *schedulingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	d.handleRequestCalls++
+	d.handleRequestBody = body
+	endpoint := defaultTestEndpoint()
+	reqCtx.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
+	return reqCtx, nil
 }
 
 // Attribution must be established from the incoming headers before the Director

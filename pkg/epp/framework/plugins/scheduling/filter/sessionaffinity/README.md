@@ -99,6 +99,25 @@ Configuring both the filter and the scorer is unnecessary:
 
 Choose one: the filter for a hard pin, or the scorer for a soft preference that can be outweighed by other scorers.
 
+## WebSocket upgrades
+
+A WebSocket upgrade is routed at the request-header phase and the ext_proc
+stream closes immediately after, so the response phase never runs:
+
+- `session_id` **works**: the binding is written during scheduling
+  (`PreRequest`), before the stream closes, and a reconnecting client resends
+  the same `x-session-id`, so the upgrade returns to the pod that owns the
+  session. Use this strategy for sticky WebSocket traffic.
+- `encoded_endpoint_header` **cannot work**: the pod token is stamped on the
+  response, which an upgrade never produces, so the client never learns its
+  pod and sessions never pin.
+
+P/D-disaggregated pools: the profile that serves upgrades must include a role
+filter (e.g. [`bylabel`](../bylabel/README.md) on the decode role), or an
+upgrade can pin a session to a prefill-only endpoint. A WebSocket session
+never gets a second routing decision to correct the placement. Single-pool
+deployments, where every endpoint serves every role, are unaffected.
+
 ## Multi-cluster support
 
 `multicluster-session-affinity-filter` is the cluster-scoped variant. Cluster identity comes from discovery, so it delegates to this filter unchanged and pins a session to its cluster.

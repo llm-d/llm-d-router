@@ -317,7 +317,9 @@ dataLayer:
 					wantResponses: nil,
 				},
 				{
-					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
+					// No EndOfStream: the upgraded stream stays open with no body.
+					// The mutation stays EPP-generated only, plus the
+					// single-valued pseudo-headers.
 					name: "protocol: websocket upgrade routed at header time",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
@@ -325,8 +327,27 @@ dataLayer:
 						"connection":                 "Upgrade",
 						"upgrade":                    "websocket",
 					}),
-					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
-					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000"),
+					pods: []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
+					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000",
+						&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+							Key: ":method", RawValue: []byte("GET"),
+						}},
+					),
+				},
+
+				{
+					// The rejection must carry the no-endpoints dropped-reason,
+					// like the body path's.
+					name: "protocol: websocket upgrade with no backend pods",
+					requests: fwkepp.ReqRaw(map[string]string{
+						":method":                    "GET",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+						"connection":                 "Upgrade",
+						"upgrade":                    "websocket",
+					}),
+					pods:               nil,
+					wantResponses:      ExpectRejectNoEndpoints(),
+					ignoreErrorMessage: true,
 				},
 
 				// --- Response Processing (Buffering & Streaming) ---
