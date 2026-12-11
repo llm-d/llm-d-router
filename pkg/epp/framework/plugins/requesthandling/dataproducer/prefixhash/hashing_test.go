@@ -184,6 +184,31 @@ func TestGetBlockHashes_ModelSaltBoundary(t *testing.T) {
 		"empty salt must not collide with a same-length model split")
 }
 
+// TestGetBlockHashes_CacheSaltDomainIsolatesUnforgeably verifies that
+// CacheSaltDomain partitions the block-0 seed independently of CacheSalt so
+// identical (model, tokens, salt) across domains never collide.
+func TestGetBlockHashes_CacheSaltDomainIsolatesUnforgeably(t *testing.T) {
+	hashesFor := func(domain string) [][]BlockHash {
+		return GetBlockHashes(t.Context(), &fwksched.InferenceRequest{
+			TargetModel: "m",
+			Body: &fwkrequest.InferenceRequestBody{
+				TokenizedRequest: &fwkrequest.TokenizedRequest{
+					Prompts:         []fwkrequest.PromptTokens{{TokenIDs: []uint32{1, 2, 3, 4, 5, 6, 7, 8}}},
+					CacheSalt:       "same-salt",
+					CacheSaltDomain: domain,
+				},
+			},
+		}, 4, testMaxPrefixBlocks)
+	}
+
+	plain := hashesFor("")
+	decisions := hashesFor(fwkrequest.DecisionsPathSuffix)
+	systemOne := hashesFor(fwkrequest.SystemOnePathSuffix)
+	assert.NotEqual(t, plain, decisions)
+	assert.NotEqual(t, plain, systemOne)
+	assert.NotEqual(t, decisions, systemOne)
+}
+
 func TestGetBlockHashes_MultiPrompt(t *testing.T) {
 	tests := []struct {
 		name                    string

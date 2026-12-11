@@ -21,6 +21,7 @@ limitations under the License.
 package systemone
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ import (
 
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -77,6 +79,11 @@ func (p *SystemOneParser) WithName(name string) *SystemOneParser {
 	return p
 }
 
+var (
+	jsonNull        = []byte("null")
+	jsonEmptyString = []byte(`""`)
+)
+
 // ParseRequest handles /v1/systemone and rejects other paths.
 func (p *SystemOneParser) ParseRequest(_ context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
@@ -92,14 +99,29 @@ func (p *SystemOneParser) ParseRequest(_ context.Context, body []byte, headers m
 	if !ok || len(questions) == 0 || questions[0] != '{' {
 		return nil, errors.New("invalid systemone request: questions must be a JSON object")
 	}
+	questionCount, _ := reqcommon.CountJSONObjectKeys(questions)
+
+	decisions := &request.DecisionsRequest{
+		Protocol:       request.SystemOnePathSuffix,
+		QuestionCount:  questionCount,
+		QuestionsBytes: len(questions),
+	}
+	if state, ok := bodyMap["state"].(json.RawMessage); ok && !bytes.Equal(state, jsonNull) && !bytes.Equal(state, jsonEmptyString) {
+		decisions.SharedInput = state
+	}
+	if salt, ok := bodyMap[reqcommon.FieldCacheSalt].(string); ok {
+		decisions.CacheSalt = salt
+	}
+	if kwargs, ok := bodyMap[reqcommon.FieldChatTemplateKwargs].(json.RawMessage); ok {
+		decisions.ChatTemplateKwargs = kwargs
+	}
 
 	result := &request.InferenceRequestBody{
-		Payload: request.PayloadMap(bodyMap),
-		RawBody: body,
-		// The engine renders one prompt per question, which the router cannot reproduce.
-		RenderRequest: true,
+		Decisions: decisions,
+		Payload:   request.PayloadMap(bodyMap),
+		RawBody:   body,
 	}
-	if model, ok := bodyMap["model"].(string); ok {
+	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		result.Model = model
 	}
 	return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: false}, nil

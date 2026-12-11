@@ -17,9 +17,12 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -229,9 +232,16 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	if body.Completions != nil && len(body.Completions.Prompt.Strings) > 1 {
 		return estimateMultiStringCompletions(body.Completions)
 	}
+	if body.Decisions != nil {
+		raw, err := decisionSharedInputBytes(ctx, body.Decisions)
+		if err != nil {
+			return nil, err
+		}
+		return promptTokens(PackBytes(raw), nil), nil
+	}
 
 	// Conversations is a JSON structure rather than one prompt string, so it is
-	// serialized and packed as bytes. It is the only such body.
+	// serialized and packed as bytes.
 	if body.Conversations != nil {
 		raw, err := json.Marshal(body.Conversations.Items)
 		if err != nil {
@@ -280,6 +290,82 @@ func estimateText(body *fwkrequest.InferenceRequestBody) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+const (
+	// maxDecisionCanonicalJSONBytes bounds the size of a structured JSON value
+	// decoded into a Go tree for deterministic key sorting. Larger values fall
+	// back to bounded raw bytes to avoid CPU/memory spikes on large payloads.
+	maxDecisionCanonicalJSONBytes = 256 * 1024
+	// maxDecisionInputBytes caps the byte stream packed for a decisions shared
+	// input, matching maxEstimatedPromptTokens * BytesPerToken.
+	maxDecisionInputBytes = maxEstimatedPromptTokens * fwkrequest.BytesPerToken
+)
+
+var (
+	jsonNullBytes        = []byte("null")
+	jsonEmptyObjectBytes = []byte("{}")
+)
+
+// decisionSharedInputBytes converts a decisions request's shared input/state
+// into capacity-capped canonical bytes for approximate prefix-cache hashing.
+func decisionSharedInputBytes(ctx context.Context, d *fwkrequest.DecisionsRequest) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(d.SharedInput)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, jsonNullBytes) {
+		return nil, nil
+	}
+	var out []byte
+	if trimmed[0] == '"' {
+		if len(trimmed) > maxDecisionInputBytes {
+			out = trimmed[:maxDecisionInputBytes]
+		} else {
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err == nil {
+				if len(s) == 0 {
+					return nil, nil
+				}
+				out = []byte(s)
+			}
+		}
+	}
+	if out == nil {
+		out = canonicalJSON(trimmed)
+	}
+	if len(out) > maxDecisionInputBytes {
+		out = out[:maxDecisionInputBytes]
+	}
+	// Cap capacity so PackBytes's zero-padding cannot overwrite caller-owned SharedInput.
+	return out[:len(out):len(out)], nil
+}
+
+// canonicalJSON normalizes a JSON value into compact bytes with sorted object
+// keys, preserved numeric text, and unescaped HTML characters (<, >, &), so
+// formatting whitespace and key reordering do not alter prefix-cache hashes and
+// HTML characters are not expanded 6x. Values above maxDecisionCanonicalJSONBytes
+// skip full tree decoding and fall back to the trimmed raw bytes.
+func canonicalJSON(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if len(trimmed) <= maxDecisionCanonicalJSONBytes {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var v any
+		var extra struct{}
+		if err := dec.Decode(&v); err == nil && errors.Is(dec.Decode(&extra), io.EOF) {
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(v); err == nil {
+				return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+			}
+		}
+	}
+	return trimmed
 }
 
 // imageGenerationText joins an images-generations/edits request's prompt with

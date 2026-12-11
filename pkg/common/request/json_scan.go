@@ -124,6 +124,52 @@ func VisitJSONArrayElements(data []byte, fn func(elem json.RawMessage) error) (b
 	return false, nil
 }
 
+// CountJSONObjectKeys counts the top-level members of a JSON object without
+// decoding keys or values (for example, a raw field slice from
+// VisitJSONObject or UnmarshalEnvelope), mirroring VisitJSONArrayElements.
+// Because it scans raw members rather than building a map, duplicate keys are
+// each counted. It returns (0, false) when data is not a valid JSON object.
+func CountJSONObjectKeys(data []byte) (int, bool) {
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return 0, false
+	}
+	i = skipJSONSpace(data, i+1)
+	if i >= len(data) {
+		return 0, false
+	}
+	if data[i] == '}' {
+		return 0, skipJSONSpace(data, i+1) == len(data)
+	}
+	count := 0
+	for {
+		valStart, ok := scanJSONObjectKeyColon(data, i)
+		if !ok {
+			return 0, false
+		}
+		end, _, ok := scanJSONValue(data, valStart)
+		if !ok {
+			return 0, false
+		}
+		count++
+		i = skipJSONSpace(data, end)
+		if i >= len(data) {
+			return 0, false
+		}
+		switch data[i] {
+		case '}':
+			if skipJSONSpace(data, i+1) != len(data) {
+				return 0, false
+			}
+			return count, true
+		case ',':
+			i = skipJSONSpace(data, i+1)
+		default:
+			return 0, false
+		}
+	}
+}
+
 // DecodeValidJSONString decodes a validated quoted JSON string. Plain ASCII
 // without escapes returns directly; any escape or non-ASCII byte goes through
 // json.Unmarshal so escape decoding and invalid UTF-8 replacement match stdlib.

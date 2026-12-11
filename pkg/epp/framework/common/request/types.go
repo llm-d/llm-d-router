@@ -104,7 +104,7 @@ func (p PayloadBytes) Marshal() ([]byte, error) { return p, nil }
 // to be used in forming scheduling decisions.
 // An InferenceRequestBody must contain exactly one of CompletionsRequest, ChatCompletionsRequest, ResponsesRequest,
 // TextToSpeechRequest, AudioGenerateRequest, ConversationsRequest, EmbeddingsRequest, GenerateRequest,
-// ImagesGenerationsRequest, VideoGenerationRequest, TranscriptionRequest, or MessagesRequest.
+// ImagesGenerationsRequest, VideoGenerationRequest, TranscriptionRequest, DecisionsRequest, or MessagesRequest.
 type InferenceRequestBody struct {
 	// CompletionsRequest is the representation of the OpenAI /v1/completions request body.
 	Completions *CompletionsRequest `json:"completions,omitempty"`
@@ -134,6 +134,9 @@ type InferenceRequestBody struct {
 	// Transcriptions is the representation of the OpenAI-compatible
 	// /v1/audio/transcriptions and /v1/audio/translations multipart request body.
 	Transcriptions *TranscriptionRequest `json:"transcriptions,omitempty"`
+	// Decisions is the representation of a structured decisions request body
+	// (/v1/decisions or /v1/systemone).
+	Decisions *DecisionsRequest `json:"decisions,omitempty"`
 	// Payload contains the unmarshaled request payload or raw bytes.
 	// If the payload is unmarshaled, we can perform advanced processing (like prefix cache aware routing).
 	// If it remains as raw bytes, such processing may not be supported.
@@ -222,6 +225,11 @@ type TokenizedRequest struct {
 	Prompts []PromptTokens
 	// CacheSalt isolates prefix caches across requests. Populated by the token-producer.
 	CacheSalt string
+	// CacheSaltDomain is an internal, non-wire partition key (e.g. "decisions"
+	// or "systemone") populated by the token-producer to isolate endpoints whose
+	// prompt framing differs from text endpoints, even if a client on another
+	// endpoint supplies a matching CacheSalt. Empty for standard text endpoints.
+	CacheSaltDomain string
 	// LegacyTranslated marks prompts produced by the token-producer's Go-side
 	// legacy /v1/messages or /v1/responses translation rather than by the
 	// backend renderer. Those translations do not guarantee token parity with
@@ -572,6 +580,36 @@ func (r *AudioGenerateRequest) String() string {
 		return nilStr
 	}
 	return fmt.Sprintf("{InputLength: %d, NegativePromptLength: %d}", len(r.Input), len(r.NegativePrompt))
+}
+
+// DecisionsRequest represents the routing-relevant fields of a structured
+// decisions request (POST /v1/decisions or POST /v1/systemone). The engine
+// renders one prompt per question over a shared input/state and scores a single
+// label token per question. Raw JSON fields are zero-copy slices of the
+// incoming request body and are never round-tripped back to wire.
+type DecisionsRequest struct {
+	// Protocol identifies the endpoint ("decisions" or "systemone"), matching
+	// DecisionsPathSuffix or SystemOnePathSuffix.
+	Protocol string `json:"protocol,omitempty"`
+	// SharedInput holds the raw JSON of "input" (/v1/decisions) or "state"
+	// (/v1/systemone), shared across all questions in the request.
+	SharedInput json.RawMessage `json:"shared_input,omitempty"`
+	// QuestionCount is the number of questions in the request.
+	QuestionCount int `json:"question_count,omitempty"`
+	// QuestionsBytes is the raw byte length of the "questions" JSON field.
+	QuestionsBytes int `json:"questions_bytes,omitempty"`
+	// CacheSalt is an optional client-supplied cache_salt to isolate prefix caches.
+	CacheSalt string `json:"cache_salt,omitempty"`
+	// ChatTemplateKwargs holds the optional raw JSON of chat_template_kwargs.
+	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
+}
+
+func (r *DecisionsRequest) String() string {
+	if r == nil {
+		return nilStr
+	}
+	return fmt.Sprintf("{Protocol: %s, SharedInputLength: %d, QuestionCount: %d, QuestionsBytes: %d}",
+		r.Protocol, len(r.SharedInput), r.QuestionCount, r.QuestionsBytes)
 }
 
 // ConversationsRequest represents the OpenAI /v1/conversations request body structure

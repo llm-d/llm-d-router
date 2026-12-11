@@ -512,7 +512,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 				"bucket", bucket.String(),
 				"maxOutputTokens", maxOutputTokens,
 			)
-		} else if p.addEstimatedOutputTokens {
+		} else if p.addEstimatedOutputTokens && !isDecision(request) {
 			// addEstimatedOutputTokens is on but no outlen-bucket attribute was
 			// published: every request is estimated as UNKNOWN. Warn once so the
 			// misconfiguration is visible without spamming per request.
@@ -593,7 +593,17 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 }
 
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64) int64 {
-	adjustedInput := uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK)
+	var adjustedInput int64
+	if request != nil && request.Body != nil && request.Body.Decisions != nil {
+		// Prefix-cache indexing covers only the shared input/state, whose final
+		// block may be partial. Discount only the shared-input portion so the
+		// partial-block slack cannot swallow the uncacheable question suffix.
+		suffix := decisionBytesToTokens(request.Body.Decisions.QuestionsBytes)
+		shared := nonNeg(inputTokens - suffix)
+		adjustedInput = uncachedInputTokens(endpoint, shared, p.prefixMatchInfoDK) + suffix
+	} else {
+		adjustedInput = uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK)
+	}
 
 	// In P/D disaggregation the load is role-specific:
 	//   prefill-only endpoint -> input tokens (it processes the prompt, not the output)
@@ -691,9 +701,9 @@ func (p *InFlightLoadProducer) ResponseBody(
 		if observed {
 			p.recordEndOfStreamCompletions(result)
 		}
-		// TTS, transcription, and image completion counts are not text
+		// TTS, transcription, image, and decision completion counts are not text
 		// output-length samples; they must not train the text UNKNOWN average.
-		if request.Body != nil && !isTextToSpeech(request) && !isTranscription(request) && !isImageGeneration(request) &&
+		if request.Body != nil && !isTextToSpeech(request) && !isTranscription(request) && !isImageGeneration(request) && !isDecision(request) &&
 			resp.TerminationCause == fwkrh.TerminationCauseNatural && resp.Usage.CompletionTokens > 0 {
 			bucket, ok := fwksched.ReadRequestAttribute[outlenbucket.Bucket](request, outlenbucket.AttributeKey)
 			p.tokenEstimator.ObserveOutput(bucket, int64(resp.Usage.CompletionTokens))
@@ -748,6 +758,18 @@ func isImageGeneration(request *fwksched.InferenceRequest) bool {
 	path := fwkrequest.GetRequestPath(request.Headers)
 	return fwkrequest.MatchPathSuffix(path, reqcommon.PathImagesGenerations) ||
 		fwkrequest.MatchPathSuffix(path, reqcommon.PathImagesEdits)
+}
+
+// isDecision reports whether request is a structured decisions request
+// (/v1/decisions or /v1/systemone). The response-phase body drops Decisions,
+// so the path decides from then on.
+func isDecision(request *fwksched.InferenceRequest) bool {
+	if request.Body != nil && request.Body.Decisions != nil {
+		return true
+	}
+	path := fwkrequest.GetRequestPath(request.Headers)
+	return fwkrequest.MatchPathSuffix(path, fwkrequest.SystemOnePathSuffix) ||
+		fwkrequest.MatchPathSuffix(path, fwkrequest.DecisionsPathSuffix)
 }
 
 // recordEndOfStreamCompletions records one completion on each endpoint the

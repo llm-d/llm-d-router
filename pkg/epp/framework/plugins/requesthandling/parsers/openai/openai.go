@@ -658,7 +658,8 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	}
 }
 
-// parseDecisionsRequest reads the routing envelope of a /v1/decisions request.
+// parseDecisionsRequest reads the routing envelope and decision metadata of a
+// /v1/decisions request.
 func parseDecisionsRequest(body []byte) (*fwkrh.ParseResult, error) {
 	bodyMap, err := parserutil.UnmarshalEnvelope(body, reqcommon.FieldInput)
 	if err != nil {
@@ -668,13 +669,31 @@ func parseDecisionsRequest(body []byte) (*fwkrh.ParseResult, error) {
 	if !ok || len(questions) == 0 || questions[0] != '[' {
 		return nil, errors.New("invalid decisions request: questions must be a JSON array")
 	}
-	result := &request.InferenceRequestBody{
-		Payload: request.PayloadMap(bodyMap),
-		RawBody: body,
-		// The engine renders one prompt per question, which the router cannot reproduce.
-		RenderRequest: true,
+	questionCount := 0
+	_, _ = reqcommon.VisitJSONArrayElements(questions, func(json.RawMessage) error {
+		questionCount++
+		return nil
+	})
+	decisions := &request.DecisionsRequest{
+		Protocol:       request.DecisionsPathSuffix,
+		QuestionCount:  questionCount,
+		QuestionsBytes: len(questions),
 	}
-	if model, ok := bodyMap["model"].(string); ok {
+	if input, ok := bodyMap[reqcommon.FieldInput].(json.RawMessage); ok && !bytes.Equal(input, jsonNull) && !bytes.Equal(input, jsonEmptyString) {
+		decisions.SharedInput = input
+	}
+	if salt, ok := bodyMap[reqcommon.FieldCacheSalt].(string); ok {
+		decisions.CacheSalt = salt
+	}
+	if kwargs, ok := bodyMap[reqcommon.FieldChatTemplateKwargs].(json.RawMessage); ok {
+		decisions.ChatTemplateKwargs = kwargs
+	}
+	result := &request.InferenceRequestBody{
+		Decisions: decisions,
+		Payload:   request.PayloadMap(bodyMap),
+		RawBody:   body,
+	}
+	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		result.Model = model
 	}
 	return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: false}, nil
@@ -1095,8 +1114,9 @@ func usageFromFields(fields map[string]any) *request.Usage {
 }
 
 var (
-	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
-	jsonNull = []byte("null")
+	usageKey        = []byte(`"` + reqcommon.FieldUsage + `"`)
+	jsonNull        = []byte("null")
+	jsonEmptyString = []byte(`""`)
 )
 
 // hasUsageObject reports whether payload contains a JSON "usage" property whose
