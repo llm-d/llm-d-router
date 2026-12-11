@@ -493,7 +493,7 @@ func uncommittedHTTPError(step string, reqCtx *pipeline.RequestContext, resp *ht
 	grpcframe.WriteError(
 		reqCtx.ResponseWriter,
 		grpcframe.UpstreamHTTPStatusToCode(resp.StatusCode),
-		fmt.Sprintf("upstream HTTP %d (request_id: %s)", resp.StatusCode, reqCtx.RequestID),
+		reqcommon.WithRequestID(fmt.Sprintf("upstream HTTP %d", resp.StatusCode), reqCtx.RequestID),
 	)
 	return &pipeline.ResponseWrittenError{
 		Step:       step,

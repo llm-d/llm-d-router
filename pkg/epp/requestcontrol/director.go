@@ -1510,17 +1510,19 @@ func (d *Director) runScreeners(ctx context.Context,
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
 	filteredEndpoints := endpoints
+	var scopeBuf datalayer.ScopeBuffer
 	for _, plugin := range d.requestControlPlugins.screeners {
 		name := plugin.TypedName()
 		if debugEnabled {
 			loggerDebug.Info("Running Screener plugin", "plugin", name)
 		}
 		// Violations dropped: Screen has no error return, so the scope's counter
-		// is the only signal. Scoping builds a fresh slice per screener, so no
-		// screener sees another's edits to its input.
-		scopedRequest, scopedEndpoints, _ := datalayer.ScopeInvocation(logger, fwkrh.ScreenerExtensionPoint, plugin, request, endpoints)
+		// is the only signal. ScopeInvocation refreshes the buffer from the
+		// untouched endpoints slice before each screener, so no screener sees
+		// another's edits to its input.
+		scopedRequest, scopedEndpoints, _ := scopeBuf.ScopeInvocation(logger, fwkrh.ScreenerExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
-		pluginEndpoints := datalayer.Unscope(plugin.Screen(ctx, scopedRequest, scopedEndpoints))
+		pluginEndpoints := scopeBuf.Unscope(plugin.Screen(ctx, scopedRequest, scopedEndpoints))
 		metrics.RecordPluginProcessingLatency(fwkrh.ScreenerExtensionPoint,
 			name.Type, name.Name, time.Since(before))
 		allowed := make(map[fwksched.Endpoint]struct{}, len(pluginEndpoints))
@@ -1547,6 +1549,7 @@ func (d *Director) runAdmissionPlugins(ctx context.Context,
 	logger := log.FromContext(ctx)
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
+	var scopeBuf datalayer.ScopeBuffer
 	for _, plugin := range d.requestControlPlugins.admissionPlugins {
 		name := plugin.TypedName()
 		if debugEnabled {
@@ -1554,7 +1557,7 @@ func (d *Director) runAdmissionPlugins(ctx context.Context,
 		}
 		// Violations dropped: Admit returns a denial reason rather than a plugin
 		// error, so a rejected write is not grounds to deny the request.
-		scopedRequest, scopedEndpoints, _ := datalayer.ScopeInvocation(logger, fwkrh.AdmissionExtensionPoint, plugin, request, endpoints)
+		scopedRequest, scopedEndpoints, _ := scopeBuf.ScopeInvocation(logger, fwkrh.AdmissionExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
 		denyReason := plugin.Admit(ctx, scopedRequest, scopedEndpoints)
 		metrics.RecordPluginProcessingLatency(fwkrh.AdmissionExtensionPoint, name.Type, name.Name, time.Since(before))

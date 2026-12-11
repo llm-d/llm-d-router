@@ -196,7 +196,8 @@ metadata:
 data:
 {{- $data := include "llm-d-epp.plugins-config-data" $ }}
 {{- $crossReplica := (.Values.router.epp.crossReplica | default dict).enabled }}
-{{- if or $crossReplica .Values.router.epp.watchConfigFile }}
+{{- $sharedPlugins := .Values.router.epp.sharedPlugins }}
+{{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins }}
   {{- $files := printf "%s\n" $data | fromYaml }}
   {{- $filename := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" }}
   {{- if .Values.router.epp.watchConfigFile }}
@@ -207,12 +208,21 @@ data:
       {{- fail "router.epp.watchConfigFile requires a bundled config or router.epp.pluginsConfig for the selected file" }}
     {{- end }}
   {{- end }}
+  {{- if $sharedPlugins }}
+    {{- if not (hasKey $files $filename) }}
+      {{- fail "router.epp.sharedPlugins requires the selected pluginsConfigFile in the chart ConfigMap" }}
+    {{- end }}
+    {{- $config := include "llm-d-router.sharedPlugins.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
+    {{- $_ := set $files $filename $config }}
+  {{- end }}
   {{- if $crossReplica }}
     {{- if not (hasKey $files $filename) }}
       {{- fail "router.epp.crossReplica.enabled requires the selected pluginsConfigFile in the chart ConfigMap" }}
     {{- end }}
     {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
+  {{- end }}
+  {{- if or $sharedPlugins $crossReplica }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}

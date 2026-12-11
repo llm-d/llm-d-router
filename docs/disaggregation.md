@@ -665,7 +665,7 @@ Specifies which KV transfer protocol the sidecar uses to coordinate prefill/deco
 | `--kv-connector` value | vLLM `kv_connector` | Description |
 |---|---|---|
 | `nixlv2` (default) | `NixlConnector` | NIXL-based KV transfer using RDMA/GPU-direct |
-| `shared-storage` | `SharedStorageConnector` | KV transfer via shared filesystem |
+| `shared-storage` | `ExampleConnector` (named `SharedStorageConnector` before vllm-project/vllm#30201) | KV transfer via shared filesystem |
 | `sglang` | — | SGLang disaggregation protocol |
 | `mooncake` | `MooncakeConnector` | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA |
 | `offloading` | `OffloadingConnector` | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
@@ -869,7 +869,8 @@ it when it writes a source, and otherwise it reaches vLLM on the decode-only pat
 Set `--enable-ssrf-protection=true` in deployments reachable by untrusted
 clients. The sidecar then accepts a prefill or encoder target only when it is the
 IP or name of a pod selected by the InferencePool on one of the pool's target
-ports. The prefill P2P address and the KV cache source are checked by host alone,
+ports. A pod in the `Failed` or `Succeeded` phase is not a target.
+The prefill P2P address and the KV cache source are checked by host alone,
 since the `OffloadingConnector` P2P tier port is not a pool target port. A request
 with a disallowed prefill target or prefill P2P address is rejected with `403`,
 disallowed encoder targets are dropped from the request, and a disallowed KV

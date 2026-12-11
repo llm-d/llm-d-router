@@ -206,12 +206,11 @@ type Config struct {
 	// EngineType selects the inference engine adapter ("vllm" or "sglang").
 	// Default: "vllm".
 	EngineType string `json:"engineType,omitempty"`
-	// Tracing enables the receive, process and decode spans this package emits.
-	// KV events arrive at many times the inference request rate, so those spans
-	// are opt-in: with a shared head sampler, always-on event spans would crowd
-	// request traces out of the exported volume. Index spans reached from the
-	// event path are emitted by the traced Index wrapper and are not gated
-	// here, so an exporter still receives those with this unset.
+	// Tracing enables the receive, process and decode spans this package emits,
+	// and the index spans of the writes they cause. KV events arrive at many
+	// times the inference request rate, so those spans are opt-in: with a shared
+	// head sampler, always-on event spans would crowd request traces out of the
+	// exported volume.
 	Tracing bool `json:"tracing,omitempty"`
 	// DiscoverPods enables the Kubernetes pod reconciler for automatic
 	// per-pod subscriber management. When enabled, the reconciler watches
@@ -433,6 +432,19 @@ func (p *Pool) startSpan(ctx context.Context, name string, opts []trace.SpanStar
 		return ctx, disabledSpan
 	}
 	return p.tracer.Start(ctx, name, opts...)
+}
+
+// indexFor returns the index for a write made while handling a KV event. When
+// ctx carries a span (event tracing is on), the traced index nests the write
+// under it. Otherwise the write skips the tracing wrapper, which would start a
+// trace of its own for every KV event. The check covers both a pool's own
+// subscriptions and batches handed over through ProcessEvents, whose source
+// decides whether event spans exist.
+func (p *Pool) indexFor(ctx context.Context) kvblock.Index {
+	if trace.SpanContextFromContext(ctx).IsValid() {
+		return p.index
+	}
+	return kvblock.WithoutTracing(p.index)
 }
 
 // addQueueDepth adjusts the tracked queue depth by delta and publishes the new
@@ -887,7 +899,7 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	if err := p.index.Add(ctx, nil, resolvedKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, nil, resolvedKeys, podEntries); err != nil {
 		debugLogger.Error(err, "Failed to add device-tier update to index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
@@ -907,7 +919,7 @@ func (p *Pool) addToMappedRequestKeys(
 	if requestKeys == nil {
 		return false
 	}
-	if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, nil, requestKeys, podEntries); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
@@ -1045,7 +1057,7 @@ func (p *Pool) anchoredStore(
 		rest := requestKeys
 		if len(head.tokens) > 0 {
 			headKeys = (canonical - len(head.tokens)) / size
-			if err := p.index.Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
@@ -1054,7 +1066,7 @@ func (p *Pool) anchoredStore(
 		}
 		if len(rest) > 0 {
 			covered := engineKeys[headKeys : headKeys+len(rest)*canonical/size]
-			if err := p.index.Add(ctx, covered, rest, podEntries); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, covered, rest, podEntries); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
@@ -1338,7 +1350,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				BlockSize:          engineBlockSize(ev),
 				CanonicalBlockSize: format.BlockSize,
 			}
-			if err := p.index.Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				continue
@@ -1413,14 +1425,14 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			for i, hash := range hashesToEvict {
 				engineKeys[i] = namespacedEngineKey(modelSeed, hash)
 			}
-			if err := p.index.Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
+			if err := p.indexFor(ctx).Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
 				debugLogger.Error(err, "Failed to evict engine keys from index",
 					"podIdentifier", podIdentifier, "keyCount", len(engineKeys))
 			}
 			// Request keys completed over a removed engine block by a later
 			// store are not mapped from that block's engine key.
 			if len(dependents) > 0 {
-				if err := p.index.Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
+				if err := p.indexFor(ctx).Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
 					debugLogger.Error(err, "Failed to evict dependent request keys from index",
 						"podIdentifier", podIdentifier, "keyCount", len(dependents))
 				}
