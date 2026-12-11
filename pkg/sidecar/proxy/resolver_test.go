@@ -19,7 +19,9 @@ package proxy
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,6 +82,10 @@ func TestResolveTTLFromEnv(t *testing.T) {
 
 	t.Setenv(envMoRIIODNSResolveTTLSeconds, "notanumber")
 	require.Equal(t, defaultResolveTTL, resolveTTLFromEnv())
+
+	// A value too large for a time.Duration is clamped, not wrapped negative.
+	t.Setenv(envMoRIIODNSResolveTTLSeconds, strconv.Itoa(math.MaxInt))
+	require.Greater(t, resolveTTLFromEnv(), 24*365*time.Hour)
 }
 
 func TestResolveTimeoutFromEnv(t *testing.T) {
@@ -94,6 +100,10 @@ func TestResolveTimeoutFromEnv(t *testing.T) {
 
 	t.Setenv(envMoRIIODNSResolveTimeoutSeconds, "notanumber")
 	require.Equal(t, defaultResolveTimeout, resolveTimeoutFromEnv())
+
+	// A value too large for a time.Duration is clamped, not wrapped negative.
+	t.Setenv(envMoRIIODNSResolveTimeoutSeconds, strconv.Itoa(math.MaxInt))
+	require.Greater(t, resolveTimeoutFromEnv(), 24*365*time.Hour)
 }
 
 // TestHostResolver_SingleflightDedupe verifies that a cold-start stampede of
