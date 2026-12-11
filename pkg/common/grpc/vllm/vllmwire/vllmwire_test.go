@@ -1006,6 +1006,64 @@ func TestRewritePriority(t *testing.T) {
 	require.Error(t, err)
 }
 
+// kvFetchHints returns a one-action KVHintsEnvelope naming source.
+func kvFetchHints(t testing.TB, source string) *vllmpb.KVHintsEnvelope {
+	t.Helper()
+	return &vllmpb.KVHintsEnvelope{
+		ProtocolVersion: "1",
+		MessageId:       "msg-" + source,
+		Actions: []*vllmpb.KVHintAction{{
+			ActionId:        "fetch-0",
+			ActionType:      "kv.fetch",
+			PayloadEncoding: &vllmpb.KVHintAction_Payload{Payload: mustStruct(t, map[string]any{"source": source})},
+		}},
+	}
+}
+
+func TestDropKVHints(t *testing.T) {
+	base := &vllmpb.GenerateRequest{
+		Model:    "m",
+		Prompt:   &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+		Kv:       &vllmpb.KVCacheParameters{CacheSalt: "salt"},
+		Priority: 2,
+	}
+	withoutHints, err := grpcframe.MarshalProto(base)
+	require.NoError(t, err)
+	client := proto.Clone(base).(*vllmpb.GenerateRequest)
+	client.KvHints = kvFetchHints(t, "203.0.113.7:7000")
+	withHints, err := grpcframe.MarshalProto(client)
+	require.NoError(t, err)
+
+	framed, dropped, err := DropKVHints(withHints)
+	require.NoError(t, err)
+	require.True(t, dropped)
+	requireProtoEqual(t, base, decodeRequestFrame(t, framed))
+	require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _, _ = DropKVHints(withHints) }))
+
+	// The engine merges repeated kv_hints fields, so every one is dropped.
+	merged, err := grpcframe.FramePayload(concat(
+		withHints[grpcframe.HeaderLen:],
+		mustMarshal(t, &vllmpb.GenerateRequest{KvHints: kvFetchHints(t, "198.51.100.1:7000")}),
+	))
+	require.NoError(t, err)
+	framed, dropped, err = DropKVHints(merged)
+	require.NoError(t, err)
+	require.True(t, dropped)
+	requireProtoEqual(t, base, decodeRequestFrame(t, framed))
+
+	// No hints: the same frame, no allocation.
+	same, dropped, err := DropKVHints(withoutHints)
+	require.NoError(t, err)
+	require.False(t, dropped)
+	require.Same(t, &withoutHints[0], &same[0])
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = DropKVHints(withoutHints) }))
+
+	_, _, err = DropKVHints([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
+	require.ErrorIs(t, err, ErrMalformed)
+	_, _, err = DropKVHints([]byte{0, 0})
+	require.Error(t, err)
+}
+
 func TestRewriteModelAndLoraName(t *testing.T) {
 	base, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
 		Model: "old-model", LoraName: "old-lora", Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"}, Priority: 99,

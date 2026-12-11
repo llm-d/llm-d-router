@@ -62,6 +62,7 @@ var (
 	reqMedia     = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "media")
 	reqLoraName  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "lora_name")
 	reqResponse  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "response")
+	reqKVHints   = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "kv_hints")
 
 	// respPerTokenFields are the ResponseOptions fields that add per-token or
 	// per-prompt-token data to the reply.

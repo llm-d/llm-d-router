@@ -145,3 +145,15 @@ func droppedTransferParamNames(seen uint) []string {
 	}
 	return dropped
 }
+
+// DropKVHints returns frame without GenerateRequest.kv_hints and whether
+// frame had the field. It drops every occurrence, since the engine merges
+// repeated kv_hints. When frame has none it returns frame itself without a
+// copy.
+func DropKVHints(frame []byte) ([]byte, bool, error) {
+	out, err := protoscan.ReplaceBytesField(frame, reqKVHints, "")
+	if err != nil {
+		return nil, false, err
+	}
+	return out, len(out) != len(frame), nil
+}
