@@ -82,7 +82,10 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	prefillRequest := maps.Clone(body)
 	cachedTokens, createdCacheTokens, err := s.prefill(w, r, prefillPodHostPort, prefillRequest, apiType, toolFields)
 	if err != nil {
-		logger.Error(err, "prefill failed")
+		// prefill already logged a client disconnect; it is not a prefill failure.
+		if r.Context().Err() == nil {
+			logger.Error(err, "prefill failed")
+		}
 		return
 	}
 

@@ -2213,7 +2213,7 @@ func TestVLLMGRPCClientCancelDuringPrefillIsNotAPrefillFailure(t *testing.T) {
 			},
 		},
 		{
-			name:      "shared storage",
+			name:      "shared_storage",
 			connector: constants.KVConnectorSharedStorage,
 			handle: func(s *Server, w http.ResponseWriter, r *http.Request, prefillHostPort string) {
 				s.handleSharedStorageVLLMGRPC(w, r, prefillHostPort, p2pRouting{})

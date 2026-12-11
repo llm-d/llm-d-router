@@ -1800,6 +1800,7 @@ func TestSequentialPrefillClientCancelBeforePrefillResponse(t *testing.T) {
 			defer mu.Unlock()
 			for _, entry := range logged {
 				assert.NotContains(t, entry, "prefill request failed")
+				assert.NotContains(t, entry, `"msg"="prefill failed"`)
 			}
 			// Shared storage does not start a prefill span.
 			if name == "p2p" {
