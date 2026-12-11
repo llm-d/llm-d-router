@@ -170,6 +170,17 @@ type Admitter interface {
 	Admit(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error
 }
 
+// Requeuer is an optional interface for an Admitter that sends a request back to flow control
+// instead of denying it. The director calls Requeue after the scheduling-phase data producers and
+// before Admit. On true it gives back the request's dispatch reservation and admits the request
+// through flow control again; after dispatch it locates the endpoints, runs the screeners and the
+// data producers again and calls Requeue again. Done is called once, when the director is finished
+// with a request Requeue returned true for. Without flow control Requeue is not called.
+type Requeuer interface {
+	Requeue(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) bool
+	Done(requestID string)
+}
+
 // RequestHeaderProcessor runs after InferenceRequest creation but before admission control.
 // It processes request metadata (headers, path, method) to attach attributes to the request
 // via request.PutAttribute(). A processor changes the request priority or tenant only by

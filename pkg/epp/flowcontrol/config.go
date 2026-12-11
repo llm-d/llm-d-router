@@ -36,6 +36,8 @@ type Config struct {
 	UsageLimitPolicy    flowcontrol.UsageLimitPolicy
 	BandSelectionPolicy flowcontrol.BandSelectionPolicy
 	CrossReplica        controller.CrossReplicaConfig
+	// DispatchGate, when set, holds individual queued items without changing their priority.
+	DispatchGate flowcontrol.DispatchGate
 }
 
 func (c *Config) String() string {

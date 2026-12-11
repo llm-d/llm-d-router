@@ -70,6 +70,13 @@ func buildFlowControlConfig(
 	}
 
 	cfg := flowcontrol.NewConfig(ctrlCfg, registryConfig, usageLimitPolicy, bandSelectionPolicy)
+	if apiConfig != nil && apiConfig.DispatchGatePluginRef != "" {
+		gate, err := resolvePlugin[fwkfc.DispatchGate](handle, apiConfig.DispatchGatePluginRef)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve dispatch gate: %w", err)
+		}
+		cfg.DispatchGate = gate
+	}
 	if apiConfig != nil && apiConfig.CrossReplica != nil {
 		cfg.CrossReplica, err = buildFlowControlCrossReplica(apiConfig.CrossReplica, handle)
 		if err != nil {

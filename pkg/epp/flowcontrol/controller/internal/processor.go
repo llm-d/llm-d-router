@@ -77,6 +77,7 @@ type Processor struct {
 	endpointCandidates   contracts.EndpointCandidates
 	usageLimitPolicy     flowcontrol.UsageLimitPolicy
 	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
+	dispatchGate         flowcontrol.DispatchGate
 	clock                clock.WithTicker
 	noEndpointRequestTTL time.Duration
 	cleanupSweepInterval time.Duration
@@ -171,6 +172,11 @@ func NewProcessor(
 	// otherwise, which keeps a request that arrives before that cycle on the saturation budget.
 	p.regime.Store(&regimeSample{})
 	return p
+}
+
+// SetDispatchGate installs an optional per-item dispatch filter. Nil admits every selected item.
+func (p *Processor) SetDispatchGate(gate flowcontrol.DispatchGate) {
+	p.dispatchGate = gate
 }
 
 // Submit attempts a non-blocking handoff of an item to the processor's internal enqueue channel.
@@ -593,7 +599,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 			continue
 		}
 
-		item, err := p.selectItem(ctx, originalBand)
+		item, err := p.selectForDispatch(ctx, originalBand, saturation)
 		if err != nil {
 			p.logger.Error(err, "Failed to select item, skipping priority band for this cycle",
 				"priority", priority)
@@ -693,6 +699,70 @@ func partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, decode, interleave
 		}
 	}
 	return
+}
+
+// selectForDispatch chooses the next item in a band. When the dispatch gate holds the fairness
+// pick, fairness runs again over the flows whose head the gate allows. A nil fairness pick stays
+// nil: the gate must not invent work the fairness policy declined to select.
+func (p *Processor) selectForDispatch(
+	ctx context.Context,
+	band flowcontrol.PriorityBandAccessor,
+	saturation float64,
+) (flowcontrol.QueueItemAccessor, error) {
+	item, err := p.selectItem(ctx, band)
+	if err != nil || item == nil || p.dispatchGate == nil || p.dispatchGate.Allow(ctx, item, saturation) {
+		return item, err
+	}
+	return p.selectItem(ctx, &gateEligibleBand{
+		base: band,
+		allow: func(head flowcontrol.QueueItemAccessor) bool {
+			return p.dispatchGate.Allow(ctx, head, saturation)
+		},
+	})
+}
+
+// gateEligibleBand exposes only the queues whose head the dispatch gate allows.
+type gateEligibleBand struct {
+	base  flowcontrol.PriorityBandAccessor
+	allow func(flowcontrol.QueueItemAccessor) bool
+}
+
+func (g *gateEligibleBand) Priority() int    { return g.base.Priority() }
+func (g *gateEligibleBand) PolicyState() any { return g.base.PolicyState() }
+
+func (g *gateEligibleBand) eligible(q flowcontrol.FlowQueueAccessor) bool {
+	if q == nil {
+		return false
+	}
+	head := q.Peek()
+	return head != nil && g.allow(head)
+}
+
+func (g *gateEligibleBand) FlowKeys() []flowcontrol.FlowKey {
+	var keys []flowcontrol.FlowKey
+	for _, key := range g.base.FlowKeys() {
+		if g.eligible(g.base.Queue(key.ID)) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+func (g *gateEligibleBand) Queue(id string) flowcontrol.FlowQueueAccessor {
+	q := g.base.Queue(id)
+	if !g.eligible(q) {
+		return nil
+	}
+	return q
+}
+
+func (g *gateEligibleBand) IterateQueues(callback func(flow flowcontrol.FlowQueueAccessor) bool) {
+	g.base.IterateQueues(func(queue flowcontrol.FlowQueueAccessor) bool {
+		if !g.eligible(queue) {
+			return true
+		}
+		return callback(queue)
+	})
 }
 
 // selectItem applies the configured fairness and ordering policies to select a single item.

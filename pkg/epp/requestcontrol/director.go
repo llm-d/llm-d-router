@@ -431,37 +431,61 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		}()
 	}
 
-	endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
-	if len(endpointCandidates) == 0 {
-		return reqCtx, errcommon.Error{
-			Code:    errcommon.ServiceUnavailable,
-			Msg:     "failed to find endpoint candidates for serving the request",
-			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
-		}
-	}
-
-	snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
 	// A producer whose RequestHandling run fails leaves its keys missing for the
 	// Scheduling phase too, so producers requiring them are skipped there.
 	missingKeys := map[string]struct{}{}
-	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
-		logger.Error(err, "failed to prepare request handling data")
-	}
-	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
-	if len(snapshotOfCandidatePods) == 0 {
-		return reqCtx, errcommon.Error{
-			Code:    errcommon.ServiceUnavailable,
-			Msg:     "screeners eliminated all endpoint candidates",
-			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+	var snapshotOfCandidatePods []fwksched.Endpoint
+	requeuer := d.requeuer()
+	requeued := false
+	for {
+		endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
+		if len(endpointCandidates) == 0 {
+			return reqCtx, errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "failed to find endpoint candidates for serving the request",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+			}
 		}
-	}
-	// Prepare per request data by running DataProducer plugins.
-	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
-		logger.Error(err, "failed to prepare per request data")
+
+		snapshotOfCandidatePods = d.toSchedulerEndpoints(endpointCandidates)
+		if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
+			reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+			// Don't fail the request if DataProducer plugins fail.
+			logger.Error(err, "failed to prepare request handling data")
+		}
+		snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+		if len(snapshotOfCandidatePods) == 0 {
+			return reqCtx, errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "screeners eliminated all endpoint candidates",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+			}
+		}
+		// Prepare per request data by running DataProducer plugins.
+		if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
+			reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+			// Don't fail the request if DataProducer plugins fail.
+			logger.Error(err, "failed to prepare per request data")
+		}
+
+		if requeuer == nil || !requeuer.Requeue(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods) {
+			break
+		}
+		if !requeued {
+			requeued = true
+			defer requeuer.Done(reqCtx.SchedulingRequest.RequestID)
+		}
+		// A request back in the queue is not in flight; its dispatch reservation would count
+		// it against the pool while it waits.
+		if reservationPending {
+			reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+			reservationPending = false
+		}
+		if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
+			return reqCtx, err
+		}
+		reservationPending = hasReservationReleaser
+		clear(missingKeys)
 	}
 
 	// A producer timeout can detach the scheduling headers and body. Keep
@@ -1542,6 +1566,20 @@ func (d *Director) runScreeners(ctx context.Context,
 		}
 	}
 	return filteredEndpoints
+}
+
+// requeuer returns the first Admitter that implements fwkrh.Requeuer. A request goes back to
+// the queue only through flow control, so without it there is none.
+func (d *Director) requeuer() fwkrh.Requeuer {
+	if _, ok := d.admissionController.(*FlowControlAdmissionController); !ok {
+		return nil
+	}
+	for _, p := range d.requestControlPlugins.admissionPlugins {
+		if r, ok := p.(fwkrh.Requeuer); ok {
+			return r
+		}
+	}
+	return nil
 }
 
 func (d *Director) runAdmissionPlugins(ctx context.Context,

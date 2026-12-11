@@ -61,7 +61,7 @@ func TestHandleRequestSaturatedAfterFlowControlRelease(t *testing.T) {
 	dir, ctx := newSinglePodDirector(t, nil)
 	flowController := &mockFlowController{outcome: fctypes.QueueOutcomeDispatched}
 	dir.admissionController = NewFlowControlAdmissionController(flowController, "pool",
-		&mocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{makeMockEndpoint("pod1", "192.168.1.100")}})
+		&mocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{makeMockEndpoint("pod1", "192.168.1.100")}}, nil)
 	profile := scheduling.NewSchedulerProfile().
 		WithFilters(saturatedFilter{}).
 		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))

@@ -1124,8 +1124,9 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`. Priority `>= 0` and a nil request are not counted. `not_applicable` is an empty candidate list. |
-| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`; with `holdMaxMs` set also `held_saturated`, `held_coalesced`, `released_saturation`, `released_timeout`, or `released_coalesced`. A request that is not sheddable and a nil request are not counted. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_held_requests` | Gauge | `plugin_name` | Held requests waiting in flow control. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including requests that are not sheddable. A nil request and an empty candidate list leave it unchanged. |
 
 ### Flow control
 

@@ -20,15 +20,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fctypes "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -209,4 +213,120 @@ func TestDirector_ReleasesRequestHandlingProducerStateWhenScreenersEliminateAll(
 	released, abandoned := producer.counts()
 	assert.Equal(t, 0, released)
 	assert.Equal(t, 1, abandoned)
+}
+
+// requeueingAdmitter sends a request back to flow control the given number of times.
+type requeueingAdmitter struct {
+	*mockAdmissionPlugin
+	requeues int
+	calls    int
+	done     []string
+}
+
+func (r *requeueingAdmitter) Requeue(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) bool {
+	r.calls++
+	return r.calls <= r.requeues
+}
+
+func (r *requeueingAdmitter) Done(requestID string) { r.done = append(r.done, requestID) }
+
+func (r *requeueingAdmitter) RewriteFlowID(base string, _ *fwksched.InferenceRequest) string {
+	if r.calls > 0 {
+		return base + "/held"
+	}
+	return base
+}
+
+// countingFlowController dispatches every request and records each enqueue and release.
+type countingFlowController struct {
+	keys     []string
+	released int
+	failFrom int
+}
+
+func (c *countingFlowController) EnqueueAndWait(_ context.Context, req flowcontrol.FlowControlRequest) (fctypes.QueueOutcome, error) {
+	c.keys = append(c.keys, req.FlowKey().ID)
+	if c.failFrom > 0 && len(c.keys) >= c.failFrom {
+		return fctypes.QueueOutcomeEvictedTTL, fmt.Errorf("%w: %w", fctypes.ErrEvicted, fctypes.ErrTTLExpired)
+	}
+	return fctypes.QueueOutcomeDispatched, nil
+}
+
+func (c *countingFlowController) ReleaseDispatchReservation(string) { c.released++ }
+
+func requeueDirector(t *testing.T, fc *countingFlowController, admitter *requeueingAdmitter,
+	producers ...fwkrh.DataProducer) (*Director, context.Context) {
+	t.Helper()
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	dir.admissionController = NewFlowControlAdmissionController(fc, "pool", dir.endpointCandidates, admitter)
+	cfg := NewConfig().WithAdmissionPlugins(admitter)
+	if len(producers) > 0 {
+		cfg = cfg.WithRequestHandlingDataProducers(producers[0])
+	}
+	if len(producers) > 1 {
+		cfg = cfg.WithDataProducerPlugins(producers[1])
+	}
+	dir.requestControlPlugins = *cfg
+	return dir, ctx
+}
+
+// TestDirector_RequeuesThroughFlowControl verifies that each requeue gives back the dispatch
+// reservation, admits the request through flow control again in the rewritten flow, and runs the
+// producers again before the next decision.
+func TestDirector_RequeuesThroughFlowControl(t *testing.T) {
+	preKey := fwkplugin.NewDataKey("pre", "recording")
+	schedKey := fwkplugin.NewDataKey("sched", "recording")
+	recorder := &phaseRecorder{}
+	pre := &recordingProducer{name: "pre", recorder: recorder, produces: preKey}
+	sched := &recordingProducer{name: "sched", recorder: recorder, produces: schedKey}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{pre, sched})
+	admitter := &requeueingAdmitter{mockAdmissionPlugin: newMockAdmissionPlugin("requeue", nil), requeues: 2}
+	fc := &countingFlowController{}
+	dir, ctx := requeueDirector(t, fc, admitter, pre, sched)
+
+	reqCtx, request := requestHandlingTestRequest(t, "requeued")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+	_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+
+	assert.Equal(t, 3, admitter.calls)
+	require.Len(t, fc.keys, 3)
+	assert.NotContains(t, fc.keys[0], "/held")
+	assert.Equal(t, fc.keys[0]+"/held", fc.keys[1])
+	assert.GreaterOrEqual(t, fc.released, 2, "every requeue gives back the reservation")
+	assert.Equal(t, []string{"pre", "sched", "pre", "sched", "pre", "sched"}, recorder.order)
+	assert.Equal(t, []string{"requeued"}, admitter.done)
+}
+
+// TestDirector_RequeuedRequestFailsWithFlowControl verifies that a flow control rejection on
+// re-admission ends the request and still reports it done.
+func TestDirector_RequeuedRequestFailsWithFlowControl(t *testing.T) {
+	admitter := &requeueingAdmitter{mockAdmissionPlugin: newMockAdmissionPlugin("requeue", nil), requeues: 5}
+	fc := &countingFlowController{failFrom: 2}
+	dir, ctx := requeueDirector(t, fc, admitter)
+
+	reqCtx, request := requestHandlingTestRequest(t, "requeue-rejected")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+	_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	var e errcommon.Error
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, errcommon.ResourceExhausted, e.Code, "a queue-wait expiry with endpoints is backpressure")
+	assert.Equal(t, 1, admitter.calls)
+	assert.Equal(t, []string{"requeue-rejected"}, admitter.done)
+}
+
+// TestDirector_RequeueNeedsFlowControl verifies that without flow control a Requeuer is not asked.
+func TestDirector_RequeueNeedsFlowControl(t *testing.T) {
+	admitter := &requeueingAdmitter{mockAdmissionPlugin: newMockAdmissionPlugin("requeue", nil), requeues: 5}
+	dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	dir.requestControlPlugins = *NewConfig().WithAdmissionPlugins(admitter)
+
+	reqCtx, request := requestHandlingTestRequest(t, "no-flow-control")
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+	require.NoError(t, err)
+	_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+	assert.Zero(t, admitter.calls)
 }
