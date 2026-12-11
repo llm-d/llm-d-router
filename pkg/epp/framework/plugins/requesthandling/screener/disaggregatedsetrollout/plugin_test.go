@@ -17,11 +17,14 @@ limitations under the License.
 package disaggregatedsetrollout
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -854,5 +858,320 @@ func TestScreenerIgnoresStaleMissingRoleSnapshot(t *testing.T) {
 	screener.Screen(ctx, request, candidates)
 	if logged != 0 {
 		t.Fatalf("want no missing-role log from a stale snapshot, got %d", logged)
+	}
+}
+
+func dsEvent(t *testing.T, name string, eventType fwkdl.EventType, desired map[string]*int32) fwkdl.NotificationEvent {
+	t.Helper()
+	roleStatuses := make([]any, 0, len(desired))
+	for _, role := range slices.Sorted(maps.Keys(desired)) {
+		status := map[string]any{"name": role}
+		if v := desired[role]; v != nil {
+			status["desiredReplicas"] = int64(*v)
+		}
+		roleStatuses = append(roleStatuses, status)
+	}
+	object := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "disaggregatedset.x-k8s.io/v1",
+		"kind":       "DisaggregatedSet",
+		"metadata":   map[string]any{"name": name, "namespace": testNS},
+		"status":     map[string]any{"roleStatuses": roleStatuses},
+	}}
+	return fwkdl.NotificationEvent{Type: eventType, Object: object}
+}
+
+// inSet relabels pod as owned by the named DisaggregatedSet; an empty set
+// removes the label.
+func inSet(pod *corev1.Pod, set string) *corev1.Pod {
+	if set == "" {
+		delete(pod.Labels, "disaggregatedset.x-k8s.io/name")
+		return pod
+	}
+	pod.Labels["disaggregatedset.x-k8s.io/name"] = set
+	return pod
+}
+
+// roleScope tracks every Pod carrying a role label, whatever its set.
+const roleScope = "disaggregatedset.x-k8s.io/role"
+
+type dsChange struct {
+	name      string
+	eventType fwkdl.EventType
+	desired   map[string]*int32
+}
+
+func TestScreenerWaivesRequiredRoleOnlyWhenDesiredReplicasAreZero(t *testing.T) {
+	zero, one, two := ptr.To[int32](0), ptr.To[int32](1), ptr.To[int32](2)
+	decodeOnlyPods := []*corev1.Pod{readyPod("v1-decode", "v1", "decode")}
+	decodeOnlyCandidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}
+	tests := []struct {
+		name       string
+		waive      bool
+		mode       GatingMode
+		scope      string
+		changes    []dsChange
+		pods       []*corev1.Pod
+		candidates []fwksched.Endpoint
+		// want is the only revision every request may be served from; empty
+		// means every request fails closed.
+		want string
+	}{
+		{
+			name:       "desired_zero_prefill_decode_only_revision_serves",
+			waive:      true,
+			changes:    []dsChange{{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}}},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+			want:       "v1",
+		},
+		{
+			name:       "desired_zero_max_role_serves",
+			waive:      true,
+			mode:       GatingModeMaxRole,
+			changes:    []dsChange{{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}}},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+			want:       "v1",
+		},
+		{
+			name:       "all_required_roles_desired_zero_fails_closed",
+			waive:      true,
+			changes:    []dsChange{{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": zero}}},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:       "all_required_roles_desired_zero_max_role_fails_closed",
+			waive:      true,
+			mode:       GatingModeMaxRole,
+			changes:    []dsChange{{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": zero}}},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:  "two_sets_both_at_zero_serve",
+			waive: true,
+			scope: roleScope,
+			changes: []dsChange{
+				{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}},
+				{"set-b", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}},
+			},
+			pods:       []*corev1.Pod{readyPod("v1-decode", "v1", "decode"), inSet(readyPod("b-decode", "v1", "decode"), "set-b")},
+			candidates: decodeOnlyCandidates,
+			want:       "v1",
+		},
+		{
+			name:  "two_sets_one_not_at_zero_gates",
+			waive: true,
+			scope: roleScope,
+			changes: []dsChange{
+				{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}},
+				{"set-b", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": one, "decode": one}},
+			},
+			pods:       []*corev1.Pod{readyPod("v1-decode", "v1", "decode"), inSet(readyPod("b-decode", "v1", "decode"), "set-b")},
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:       "pod_without_set_label_gates",
+			waive:      true,
+			scope:      roleScope,
+			changes:    []dsChange{{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}}},
+			pods:       []*corev1.Pod{readyPod("v1-decode", "v1", "decode"), inSet(readyPod("v2-decode", "v2", "decode"), "")},
+			candidates: []fwksched.Endpoint{decodeEndpoint("v1-d", "v1"), decodeEndpoint("v2-d", "v2")},
+		},
+		{
+			name:       "option_off_desired_zero_still_gates",
+			changes:    []dsChange{{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}}},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:       "no_disaggregatedset_seen_gates",
+			waive:      true,
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:       "role_status_missing_gates",
+			waive:      true,
+			changes:    []dsChange{{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"decode": one}}},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:       "desired_replicas_unset_gates",
+			waive:      true,
+			changes:    []dsChange{{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": nil, "decode": one}}},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:  "warm_up_zero_to_one_without_ready_prefill_gates",
+			waive: true,
+			changes: []dsChange{
+				{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}},
+				{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": one, "decode": one}},
+			},
+			pods:       []*corev1.Pod{notReadyPod("v1-prefill", "v1", "prefill"), readyPod("v1-decode", "v1", "decode")},
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:  "warm_up_during_rollout_stays_on_covered_revision",
+			waive: true,
+			changes: []dsChange{
+				{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": two}},
+				{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": one, "decode": two}},
+			},
+			pods: []*corev1.Pod{
+				readyPod("v1-prefill", "v1", "prefill"),
+				readyPod("v1-decode", "v1", "decode"),
+				readyPod("v2-decode", "v2", "decode"),
+				notReadyPod("v2-prefill", "v2", "prefill"),
+			},
+			candidates: []fwksched.Endpoint{decodeEndpoint("v1-d", "v1"), decodeEndpoint("v2-d", "v2")},
+			want:       "v1",
+		},
+		{
+			name:  "disaggregatedset_deleted_gates_again",
+			waive: true,
+			changes: []dsChange{
+				{"my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}},
+				{"my-set", fwkdl.EventDelete, map[string]*int32{"prefill": zero, "decode": one}},
+			},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+		},
+		{
+			name:       "other_disaggregatedset_at_zero_does_not_waive",
+			waive:      true,
+			changes:    []dsChange{{"other-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": zero, "decode": one}}},
+			pods:       decodeOnlyPods,
+			candidates: decodeOnlyCandidates,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := validConfig()
+			config.RevisionGating.WaiveScaledToZero = test.waive
+			config.RevisionGating.Mode = cmp.Or(test.mode, GatingModeSum)
+			config.Scope.LabelSelector = cmp.Or(test.scope, config.Scope.LabelSelector)
+			screener := newTestScreener(config)
+			seedPods(t, screener, test.pods...)
+			handler := &disaggregatedSetNotificationHandler{screener: screener}
+			for _, change := range test.changes {
+				if err := handler.Extract(context.Background(), dsEvent(t, change.name, change.eventType, change.desired)); err != nil {
+					t.Fatalf("apply DisaggregatedSet %s %v: %v", change.name, change.eventType, err)
+				}
+			}
+			for range 20 {
+				got := screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, test.candidates)
+				if test.want == "" {
+					if len(got) != 0 {
+						t.Fatalf("want every request gated, got %v", got)
+					}
+					continue
+				}
+				if len(got) == 0 {
+					t.Fatalf("want revision %s served, got no endpoint", test.want)
+				}
+				for _, e := range got {
+					if rev := e.GetMetadata().Labels[testRevLabel]; rev != test.want {
+						t.Fatalf("served revision %q, want only %q: %v", rev, test.want, got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestScreenerWaivesRoleWhenDisaggregatedSetArrivesBeforePods(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.WaiveScaledToZero = true
+	screener := newTestScreener(config)
+	handler := &disaggregatedSetNotificationHandler{screener: screener}
+	if err := handler.Extract(context.Background(), dsEvent(t, "my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": ptr.To[int32](0), "decode": ptr.To[int32](1)})); err != nil {
+		t.Fatalf("apply DisaggregatedSet: %v", err)
+	}
+	seedPods(t, screener, readyPod("v1-decode", "v1", "decode"))
+	got := screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")})
+	if len(got) != 1 || got[0].GetMetadata().Labels[testRevLabel] != "v1" {
+		t.Fatalf("want the v1 decode endpoint served, got %v", got)
+	}
+}
+
+func TestScreenerGatesAgainWhenDisaggregatedSetStatusIsUnreadable(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.WaiveScaledToZero = true
+	screener := newTestScreener(config)
+	seedPods(t, screener, readyPod("v1-decode", "v1", "decode"))
+	handler := &disaggregatedSetNotificationHandler{screener: screener}
+	if err := handler.Extract(context.Background(), dsEvent(t, "my-set", fwkdl.EventAddOrUpdate, map[string]*int32{"prefill": ptr.To[int32](0), "decode": ptr.To[int32](1)})); err != nil {
+		t.Fatalf("apply DisaggregatedSet: %v", err)
+	}
+	bad := dsEvent(t, "my-set", fwkdl.EventAddOrUpdate, nil)
+	bad.Object.Object["status"] = map[string]any{"roleStatuses": "not-a-list"}
+	if err := handler.Extract(context.Background(), bad); err != nil {
+		t.Fatalf("an unreadable status must not be retried: %v", err)
+	}
+	got := screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")})
+	if len(got) != 0 {
+		t.Fatalf("want the request gated after an unreadable status, got %v", got)
+	}
+}
+
+func TestScreenerGatesRoleListedTwiceWithDisagreeingDesiredReplicas(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.WaiveScaledToZero = true
+	screener := newTestScreener(config)
+	seedPods(t, screener, readyPod("v1-decode", "v1", "decode"))
+	event := dsEvent(t, "my-set", fwkdl.EventAddOrUpdate, nil)
+	event.Object.Object["status"] = map[string]any{"roleStatuses": []any{
+		map[string]any{"name": "prefill", "desiredReplicas": int64(0)},
+		map[string]any{"name": "prefill", "desiredReplicas": int64(1)},
+		map[string]any{"name": "decode", "desiredReplicas": int64(1)},
+	}}
+	handler := &disaggregatedSetNotificationHandler{screener: screener}
+	if err := handler.Extract(context.Background(), event); err != nil {
+		t.Fatalf("apply DisaggregatedSet: %v", err)
+	}
+	got := screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")})
+	if len(got) != 0 {
+		t.Fatalf("want the request gated while one prefill entry is not 0, got %v", got)
+	}
+}
+
+func TestScreenerRegistersDisaggregatedSetDependencyOnlyWhenWaiving(t *testing.T) {
+	tests := []struct {
+		name  string
+		waive bool
+		want  int
+	}{
+		{name: "waive_off_registers_pod_only", want: 1},
+		{name: "waive_on_registers_disaggregatedset", waive: true, want: 2},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := validConfig()
+			config.RevisionGating.WaiveScaledToZero = test.waive
+			registrar := &captureRegistrar{}
+			if err := newTestScreener(config).RegisterDependencies(registrar); err != nil {
+				t.Fatalf("RegisterDependencies: %v", err)
+			}
+			if len(registrar.registrations) != test.want {
+				t.Fatalf("registrations = %d, want %d", len(registrar.registrations), test.want)
+			}
+			if source, ok := registrar.registrations[0].DefaultSource.(fwkdl.NotificationSource); !ok || source.GVK() != podGVK {
+				t.Fatalf("first dependency is not a Pod notification source: %#v", registrar.registrations[0])
+			}
+			if test.want < 2 {
+				return
+			}
+			if source, ok := registrar.registrations[1].DefaultSource.(fwkdl.NotificationSource); !ok || source.GVK() != disaggregatedSetGVK {
+				t.Fatalf("second dependency is not a DisaggregatedSet notification source: %#v", registrar.registrations[1])
+			}
+			if extractor, ok := registrar.registrations[1].Extractor.(fwkdl.NotificationExtractor); !ok || extractor.GVK() != disaggregatedSetGVK {
+				t.Fatalf("second extractor does not match the DisaggregatedSet source: %#v", registrar.registrations[1].Extractor)
+			}
+		})
 	}
 }

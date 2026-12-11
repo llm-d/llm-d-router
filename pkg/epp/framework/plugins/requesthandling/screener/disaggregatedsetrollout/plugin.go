@@ -25,10 +25,12 @@ import (
 	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -46,9 +48,15 @@ const (
 	// filtering, and revision response-header stamping.
 	PluginType       = "disaggregatedset-rollout-screener"
 	podExtractorType = "disaggregatedset-rollout-pod-extractor"
+	setExtractorType = "disaggregatedset-rollout-set-extractor"
+	// setNameLabelKey is the LWS DisaggregatedSet controller's Pod label for the owning set.
+	setNameLabelKey = "disaggregatedset.x-k8s.io/name"
 )
 
-var podGVK = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+var (
+	podGVK              = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+	disaggregatedSetGVK = schema.GroupVersionKind{Group: "disaggregatedset.x-k8s.io", Version: "v1", Kind: "DisaggregatedSet"}
+)
 
 // Screener gates revisions before scheduling. ResponseHeader stamps the
 // selected endpoint's revision.
@@ -73,6 +81,9 @@ type Screener struct {
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
 	distribution revisionDistribution
+	// zeroDesiredRoles holds, per DisaggregatedSet, the roles whose
+	// status.roleStatuses[].desiredReplicas is exactly 0.
+	zeroDesiredRoles map[types.NamespacedName]map[string]struct{}
 
 	// loggedMissingRoles holds the missing role set last logged by Screen.
 	loggedMissingRoles atomic.Pointer[loggedMissingRoles]
@@ -86,6 +97,7 @@ type loggedMissingRoles struct {
 type podInfo struct {
 	revision string
 	role     string
+	set      string
 	ready    bool
 }
 
@@ -108,6 +120,7 @@ var (
 	_ fwkrh.ResponseHeaderProcessor = (*Screener)(nil)
 	_ fwkdl.Registrant              = (*Screener)(nil)
 	_ fwkdl.NotificationExtractor   = (*podNotificationHandler)(nil)
+	_ fwkdl.NotificationExtractor   = (*disaggregatedSetNotificationHandler)(nil)
 )
 
 // ConfigParser decodes the parameters for the config loader, which reads the
@@ -171,6 +184,7 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		handle:                   handle,
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
+		zeroDesiredRoles:         make(map[types.NamespacedName]map[string]struct{}),
 	}
 	if config.RevisionGating.affinityMode() == AffinityModePrefix && config.RevisionGating.Affinity.PrefixCache != nil {
 		screener.prefixCache = config.RevisionGating.Affinity.PrefixCache
@@ -204,13 +218,14 @@ func (c *Screener) Consumes() fwkplugin.DataDependencies {
 }
 
 // RegisterDependencies requests the framework-owned core/v1 Pod notification
-// source. No controller-runtime Manager or Kubernetes client enters the plugin.
+// source, and the DisaggregatedSet source when waiveScaledToZero is set. No
+// controller-runtime Manager or Kubernetes client enters the plugin.
 func (c *Screener) RegisterDependencies(registrar fwkdl.Registrar) error {
 	if !c.config.RevisionGating.Active() {
 		return nil
 	}
 	handler := &podNotificationHandler{screener: c}
-	return registrar.Register(fwkdl.PendingRegistration{
+	if err := registrar.Register(fwkdl.PendingRegistration{
 		Owner:      c.typedName,
 		SourceType: sourcenotifications.NotificationSourceType,
 		Extractor:  handler,
@@ -218,6 +233,21 @@ func (c *Screener) RegisterDependencies(registrar fwkdl.Registrar) error {
 			sourcenotifications.NotificationSourceType,
 			c.typedName.Name+"/pod",
 			podGVK,
+		),
+	}); err != nil {
+		return err
+	}
+	if !c.config.RevisionGating.WaiveScaledToZero {
+		return nil
+	}
+	return registrar.Register(fwkdl.PendingRegistration{
+		Owner:      c.typedName,
+		SourceType: sourcenotifications.NotificationSourceType,
+		Extractor:  &disaggregatedSetNotificationHandler{screener: c},
+		DefaultSource: sourcenotifications.NewK8sNotificationSource(
+			sourcenotifications.NotificationSourceType,
+			c.typedName.Name+"/disaggregatedset",
+			disaggregatedSetGVK,
 		),
 	})
 }
@@ -266,7 +296,73 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	h.screener.pods[key] = podInfo{
 		revision: pod.Labels[h.screener.revisionLabelKey],
 		role:     pod.Labels[h.screener.roleLabelKey],
+		set:      pod.Labels[setNameLabelKey],
 		ready:    podutil.IsPodReady(pod),
+	}
+	h.screener.rebuildDistributionLocked()
+	h.screener.mu.Unlock()
+	return nil
+}
+
+type disaggregatedSetNotificationHandler struct {
+	screener *Screener
+}
+
+func (h *disaggregatedSetNotificationHandler) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: setExtractorType, Name: h.screener.typedName.Name + "/disaggregatedset"}
+}
+
+func (h *disaggregatedSetNotificationHandler) GVK() schema.GroupVersionKind {
+	return disaggregatedSetGVK
+}
+
+// Extract records the roles whose desiredReplicas is exactly 0. An unset
+// desiredReplicas means the target is unknown, so the role stays required.
+func (h *disaggregatedSetNotificationHandler) Extract(ctx context.Context, event fwkdl.NotificationEvent) error {
+	if event.Object == nil {
+		return nil
+	}
+	key := types.NamespacedName{Name: event.Object.GetName(), Namespace: event.Object.GetNamespace()}
+	var zero map[string]struct{}
+	if event.Type != fwkdl.EventDelete {
+		statuses, _, err := unstructured.NestedSlice(event.Object.Object, "status", "roleStatuses")
+		if err != nil {
+			// An unreadable status is unknown, so a previously seen 0 must not linger.
+			// No error is returned: a retry cannot fix the object and would hold readiness.
+			log.FromContext(ctx).Error(err, "Unreadable status.roleStatuses; keeping every role required", "disaggregatedSet", key)
+			h.screener.mu.Lock()
+			delete(h.screener.zeroDesiredRoles, key)
+			h.screener.rebuildDistributionLocked()
+			h.screener.mu.Unlock()
+			return nil
+		}
+		zero = make(map[string]struct{})
+		notZero := make(map[string]struct{})
+		for _, item := range statuses {
+			status, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _, _ := unstructured.NestedString(status, "name")
+			desired, found, err := unstructured.NestedInt64(status, "desiredReplicas")
+			if role != "" && found && err == nil && desired == 0 {
+				zero[role] = struct{}{}
+			} else {
+				notZero[role] = struct{}{}
+			}
+		}
+		// The CRD keys roleStatuses by name; without that marker a duplicate entry
+		// must not waive a role that another entry reports above 0.
+		for role := range notZero {
+			delete(zero, role)
+		}
+	}
+
+	h.screener.mu.Lock()
+	if zero == nil {
+		delete(h.screener.zeroDesiredRoles, key)
+	} else {
+		h.screener.zeroDesiredRoles[key] = zero
 	}
 	h.screener.rebuildDistributionLocked()
 	h.screener.mu.Unlock()
@@ -297,6 +393,7 @@ func (c *Screener) rebuildDistributionLocked() {
 		requiredRoles = c.config.RevisionGating.RequiredRoles
 		mode = c.config.RevisionGating.Mode
 	}
+	requiredRoles = c.requiredRolesNotScaledToZeroLocked(requiredRoles)
 	roleCounts := make(map[string]map[string]int)
 	observedRevisions := make(map[string]struct{})
 	for _, pod := range c.pods {
@@ -314,6 +411,40 @@ func (c *Screener) rebuildDistributionLocked() {
 	next.generation = previous.generation + 1
 	c.distribution = next
 	recordRevisionGatingShares(c.typedName.Name, mode, previous, c.distribution)
+}
+
+// requiredRolesNotScaledToZeroLocked drops each required role that every
+// DisaggregatedSet owning an in-scope Pod reports at desiredReplicas 0. A set
+// with no observed object, or an in-scope Pod without the set name label,
+// counts as unknown and keeps every role required.
+func (c *Screener) requiredRolesNotScaledToZeroLocked(requiredRoles []string) []string {
+	if !c.config.RevisionGating.Active() || !c.config.RevisionGating.WaiveScaledToZero {
+		return requiredRoles
+	}
+	sets := make(map[types.NamespacedName]struct{})
+	for key, pod := range c.pods {
+		if pod.set == "" {
+			return requiredRoles
+		}
+		sets[types.NamespacedName{Namespace: key.Namespace, Name: pod.set}] = struct{}{}
+	}
+	if len(sets) == 0 {
+		return requiredRoles
+	}
+	kept := make([]string, 0, len(requiredRoles))
+	for _, role := range requiredRoles {
+		waived := true
+		for set := range sets {
+			if _, isZero := c.zeroDesiredRoles[set][role]; !isZero {
+				waived = false
+				break
+			}
+		}
+		if !waived {
+			kept = append(kept, role)
+		}
+	}
+	return kept
 }
 
 func missingRoles(roleCounts map[string]map[string]int, requiredRoles []string) []string {

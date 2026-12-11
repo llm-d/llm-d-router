@@ -68,6 +68,7 @@ type RevisionGating struct {
 	RevisionLabelKey    string            `json:"revisionLabelKey,omitempty"`
 	RoleLabelKey        string            `json:"roleLabelKey,omitempty"`
 	DisableCoordination bool              `json:"disableCoordination,omitempty"`
+	WaiveScaledToZero   bool              `json:"waiveScaledToZero,omitempty"`
 	Mode                GatingMode        `json:"mode"`
 	RequiredRoles       []string          `json:"requiredRoles,omitempty"`
 	Overflow            *RevisionOverflow `json:"overflow,omitempty"`
