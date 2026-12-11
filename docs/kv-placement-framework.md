@@ -38,6 +38,8 @@ Modelling locations has a side benefit. Today the router tracks prefixes per pod
 
 The framework is also where the KV ideas from the [Agent Substrate x llm-d co-design](https://docs.google.com/document/d/1LoRJpnDmBof1hgrDYo0T_aYr9jYO7ubMhiL1Ybmd2Mg/edit?resourcekey=0-As34s4cNFZxGDH7UjYQAPg) would run in llm-d. Those ideas are demoting KV during long tool calls, warming it on resume, and copying a parent prefix on forks. This follows that doc's principle that only the router directs KV placement.
 
+Two earlier llm-d docs are prior art for this one. [KV-Cache Orchestration for Agentic Inference](https://docs.google.com/document/d/1IHMoVuvfroK6-jZbj3uI5dpr1zyAqUh1HcpkAY_CdFY/edit) proposes declarative cache policies that llm-d evaluates and the engine carries out through retain, offload and move primitives. [Session-Graph Orchestration for Agentic Inference](https://docs.google.com/document/d/1oet1juFV8oaJC7fswUSMH4L45gFi3Hbux5doEbBzQZo/edit) makes the session and its blocks the unit that llm-d manages. This doc draws on both. It takes the split between policy in llm-d and mechanism in the engine, and retention as a priority with a time to live. The policies do not map one to one. Those docs key rules on what a block means, such as a system prompt or tool definitions. The example rules here key on session events. Semantic block types and selective offload are not covered here. A policy plugin could add them.
+
 ## The framework
 
 ![KV placement framework: policies decide, the executor acts on the locations](images/kv-placement-framework.png)
@@ -314,3 +316,5 @@ Proposed sizing, to be confirmed with owners:
 * vLLM #71018: lossless JSON forms (`payload_json`) for gRPC `Struct` fields, fixing 64-bit `block_hashes` (bug #68216)
 * vLLM #68331: generic control RPC channel (`POST /v1/kv_connector/rpc`)
 * llm-d guide: tiered prefix cache
+* [KV-Cache Orchestration for Agentic Inference](https://docs.google.com/document/d/1IHMoVuvfroK6-jZbj3uI5dpr1zyAqUh1HcpkAY_CdFY/edit) (prior art)
+* [Session-Graph Orchestration for Agentic Inference](https://docs.google.com/document/d/1oet1juFV8oaJC7fswUSMH4L45gFi3Hbux5doEbBzQZo/edit) (prior art)
