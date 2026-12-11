@@ -223,7 +223,7 @@ func TestRunFilterPluginsSingleSpan(t *testing.T) {
 	endpoints := newTestEndpoints("pod1", "pod2", "pod3")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	result, _ := profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
+	result, _ := profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
 	root.End()
 
 	if len(result) != 2 {
@@ -274,7 +274,7 @@ func TestRunFilterPluginsChainEmitsOneSpan(t *testing.T) {
 	endpoints := newTestEndpoints("pod1", "pod2", "pod3")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	result, _ := profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints)
+	result, _ := profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints)
 	root.End()
 
 	if len(result) != 1 {
@@ -308,7 +308,7 @@ func TestRunFilterPluginsDrainBreakStillEndsSpan(t *testing.T) {
 	endpoints := newTestEndpoints("pod1", "pod2")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	result, _ := profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints)
+	result, _ := profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints)
 	root.End()
 
 	if len(result) != 0 {
@@ -346,7 +346,7 @@ func TestRunFilterPluginsNestsDelegateSpan(t *testing.T) {
 	endpoints := newTestEndpoints("pod1")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints)
+	profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints)
 	root.End()
 
 	outer := findSpans(recorder.Ended(), "filter_endpoints")
@@ -371,7 +371,7 @@ func TestRunFilterPluginsOmitsEmptyGenAI(t *testing.T) {
 	endpoints := newTestEndpoints("pod1")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints)
+	profile.runFilterPlugins(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints)
 	root.End()
 
 	spans := findSpans(recorder.Ended(), "filter_endpoints")

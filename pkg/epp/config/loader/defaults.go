@@ -212,35 +212,51 @@ func ensureSchedulingLayerWithRegistration(
 	}
 
 	var defaultPicker string
-	for i, prof := range cfg.SchedulingProfiles {
-		hasPicker := false
-		for j, pluginRef := range prof.Plugins {
-			p := handle.Plugin(pluginRef.PluginRef)
-
-			if _, ok := p.(fwksched.Scorer); ok && pluginRef.Weight == nil {
-				cfg.SchedulingProfiles[i].Plugins[j].Weight = &defaultScorerWeight
-			}
-
-			if _, ok := p.(fwksched.Picker); ok {
-				hasPicker = true
-			}
+	for i := range cfg.SchedulingProfiles {
+		if err := ensureProfilePluginDefaults(&cfg.SchedulingProfiles[i].Plugins, cfg, handle, allPlugins, registerDefaults, &defaultPicker); err != nil {
+			return err
 		}
-
-		if !hasPicker {
-			if defaultPicker == "" {
-				name, err := defaultPickerName(cfg, handle, allPlugins, registerDefaults)
-				if err != nil {
-					return err
-				}
-				defaultPicker = name
-			}
-			cfg.SchedulingProfiles[i].Plugins = append(
-				cfg.SchedulingProfiles[i].Plugins,
-				configapiv1.SchedulingPlugin{PluginRef: defaultPicker},
-			)
+	}
+	for i := range cfg.ShadowProfiles {
+		if err := ensureProfilePluginDefaults(&cfg.ShadowProfiles[i].Plugins, cfg, handle, allPlugins, registerDefaults, &defaultPicker); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+func ensureProfilePluginDefaults(
+	plugins *[]configapiv1.SchedulingPlugin,
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	registerDefaults bool,
+	defaultPicker *string,
+) error {
+	hasPicker := false
+	for j, pluginRef := range *plugins {
+		p := handle.Plugin(pluginRef.PluginRef)
+
+		if _, ok := p.(fwksched.Scorer); ok && pluginRef.Weight == nil {
+			(*plugins)[j].Weight = &defaultScorerWeight
+		}
+
+		if _, ok := p.(fwksched.Picker); ok {
+			hasPicker = true
+		}
+	}
+
+	if !hasPicker {
+		if *defaultPicker == "" {
+			name, err := defaultPickerName(cfg, handle, allPlugins, registerDefaults)
+			if err != nil {
+				return err
+			}
+			*defaultPicker = name
+		}
+		*plugins = append(*plugins, configapiv1.SchedulingPlugin{PluginRef: *defaultPicker})
+	}
 	return nil
 }
 
