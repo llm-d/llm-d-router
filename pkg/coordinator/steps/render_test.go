@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1218,7 +1219,7 @@ func TestRenderStep_GenerateFormat_MultipleImages(t *testing.T) {
 		{Modality: reqcommon.ModalityImage, Hash: "def456", KwargsData: "dGVuc29yMQ==", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 2}},
 	}
 	for i, w := range want {
-		if reqCtx.MultimodalEntries[i] != w {
+		if !reflect.DeepEqual(reqCtx.MultimodalEntries[i], w) {
 			t.Errorf("entry %d: expected %+v, got %+v", i, w, reqCtx.MultimodalEntries[i])
 		}
 	}
@@ -1274,7 +1275,7 @@ func TestRenderStep_GenerateFormat_MultipleModalities(t *testing.T) {
 		{Modality: reqcommon.ModalityVideo, Hash: "vid-hash", KwargsData: "dmlkZW8=", Placeholder: pipeline.PlaceholderRange{Offset: 8, Length: 2}},
 	}
 	for i, w := range want {
-		if reqCtx.MultimodalEntries[i] != w {
+		if !reflect.DeepEqual(reqCtx.MultimodalEntries[i], w) {
 			t.Errorf("entry %d: expected %+v, got %+v", i, w, reqCtx.MultimodalEntries[i])
 		}
 	}

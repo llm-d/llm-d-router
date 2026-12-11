@@ -1585,7 +1585,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 			},
 			"features": map[string]any{
 				"mm_hashes":       map[string]any{"image": []string{"mm-hash-1"}},
-				"mm_placeholders": map[string]any{"image": []map[string]any{{"offset": 1, "length": 2}}},
+				"mm_placeholders": map[string]any{"image": []map[string]any{{"offset": 1, "length": 2, "is_embed": []bool{false, true}}}},
 				"kwargs_data":     map[string]any{"image": []string{rawKwargs}},
 			},
 			"content_parts":      nil,
@@ -1627,10 +1627,12 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Len(t, encodeReq.GetMedia(), 1)
 		require.Equal(t, "mm-hash-1", encodeReq.GetMedia()[0].GetFeatures().GetIdentifier())
 		require.Equal(t, []byte("ipc-tensor-bytes"), encodeReq.GetMedia()[0].GetFeatures().GetKwargs())
+		require.Equal(t, []bool{false, true}, encodeReq.GetMedia()[0].GetFeatures().GetIsEmbed())
 		require.Len(t, prefillReq.GetMedia(), 1)
 		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetIdentifier())
 		require.Equal(t, uint64(1), prefillReq.GetMedia()[0].GetFeatures().GetOffset())
 		require.Equal(t, uint64(2), prefillReq.GetMedia()[0].GetFeatures().GetLength())
+		require.Equal(t, []bool{false, true}, prefillReq.GetMedia()[0].GetFeatures().GetIsEmbed())
 		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetMmHash())
 		require.Empty(t, prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
 		require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must strip all media")
@@ -2021,6 +2023,36 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 			errText: "cannot specify both features and content_parts",
 		},
 		{
+			name:    "is_embed shorter than length",
+			body:    `{"model":"m","token_ids":[1,32000,32000],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "is_embed: has 1 entries, want length 2",
+		},
+		{
+			name:    "is_embed with non-bool entry",
+			body:    `{"model":"m","token_ids":[1,32000,32000],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2,"is_embed":[true,1]}]}}}`,
+			errText: "is_embed: entry 1 must be a boolean",
+		},
+		{
+			name:    "placeholders without mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "matching mm_hashes",
+		},
+		{
+			name:    "placeholders for a modality mm_hashes lacks",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":1}],"video":[{"offset":2,"length":1}]}}}`,
+			errText: "matching mm_hashes",
+		},
+		{
+			name:    "placeholders with empty mm_hashes array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "must match mm_hashes",
+		},
+		{
+			name:    "kwargs_data with empty mm_hashes array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":["a3c="]}}}`,
+			errText: "must match mm_hashes",
+		},
+		{
 			name:    "sampling_params.n above 1",
 			body:    `{"model":"m","token_ids":[1],"sampling_params":{"n":2}}`,
 			errText: "sampling_params.n > 1 is not supported",
@@ -2072,6 +2104,10 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		st, _ := postJSON(`{"model":"` + tc.model + `","token_ids":[1]}`)
 		require.Equal(t, tc.wantHTTP, st, "model=%s", tc.model)
 	}
+
+	// 5. Empty per-modality arrays stay a text-only request.
+	st, _ := postJSON(`{"model":"m","token_ids":[1],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":[]}}}`)
+	require.Equal(t, http.StatusOK, st)
 }
 
 func TestVLLMHTTPGenerate_ConditionalDecodeHitMidStreamSSEErrorAndCancel(t *testing.T) {
