@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/fnv"
+	"strconv"
 	"sync"
 	"time"
 
@@ -27,149 +28,210 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 var (
-	_ fwkrh.Holder                = &Plugin{}
+	_ fwkrh.Requeuer              = &Plugin{}
+	_ fwkfc.DispatchGate          = &Plugin{}
 	_ fwkrh.ResponseBodyProcessor = &Plugin{}
 )
 
-type waiter struct {
-	requestID string
-	ch        chan struct{}
+// heldFlowSuffix names the sibling flow a request held at saturation waits in, so it does not
+// block the requests behind it in its tenant's flow. A follower waits in a flow of its own prefix,
+// so a follower whose leader is done does not queue behind requests held at saturation.
+const (
+	heldFlowSuffix      = "/cold-held"
+	coalescedFlowSuffix = "/cold-coalesced/"
+)
+
+// held is a request waiting in flow control. A follower waits for its leader's prefill; the
+// others wait for the pool to drop below shedThreshold.
+type held struct {
 	deadline  time.Time
-	ctxDone   <-chan struct{}
+	follower  bool
+	leaderKey uint64
 }
 
-func (w *waiter) release() { close(w.ch) }
-
-// leader is the first cold request seen for a prefix. Followers with the same
-// prefix wait until its response ends, then compute against the cached prefix.
+// leader is the first cold request seen for a prefix. Followers with the same prefix wait until
+// its first response chunk, then compute against the cached prefix.
 type leader struct {
 	requestID  string
 	started    time.Time
 	finishedAt time.Time
-	followers  []*waiter
 }
 
-// holdState is the cold-request queue. The queue is FIFO. Each tick releases its
-// head as a probe: the director runs the producers again and calls Hold, which
-// re-queues the probe at the head while the pool is still at or above the threshold.
 type holdState struct {
 	mu       sync.Mutex
-	queue    []*waiter
-	probing  string
-	probeAt  time.Time
-	expired  map[string]time.Time
-	since    map[string]time.Time
+	held     map[string]*held
 	leaders  map[uint64]*leader
 	leaderOf map[string]uint64
-	started  bool
-	kick     chan struct{}
 }
-
-const probeTimeout = 2 * time.Second
 
 func newHoldState() *holdState {
 	return &holdState{
-		expired:  map[string]time.Time{},
-		since:    map[string]time.Time{},
+		held:     map[string]*held{},
 		leaders:  map[uint64]*leader{},
 		leaderOf: map[string]uint64{},
-		kick:     make(chan struct{}, 1),
 	}
 }
 
 func (p *Plugin) holdEnabled() bool { return p.config.HoldMaxMs > 0 }
 
-// Hold defers a cold request while the pool is at or above shedThreshold, and a cold
-// request whose leading tokens match another cold request still in prefill.
-func (p *Plugin) Hold(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) <-chan struct{} {
-	if !p.holdEnabled() || request == nil || len(endpoints) == 0 || !p.sheddable(request) {
-		return nil
-	}
-	s := p.hold
-	id := request.RequestID
-	s.mu.Lock()
-	wasProbe := s.probing == id
-	if wasProbe {
-		s.probing = ""
-	}
-	_, expired := s.expired[id]
-	delete(s.expired, id)
-	if expired {
-		delete(s.since, id)
-	}
-	s.mu.Unlock()
-	if expired {
-		recordDecision(p.typedName.Name, outcomeReleasedTimeout)
-		return nil
-	}
+func (p *Plugin) holdMax() time.Duration { return time.Duration(p.config.HoldMaxMs) * time.Millisecond }
 
-	kept := p.decisionEndpoints(ctx, request, endpoints)
-	if !p.cold(kept) {
-		p.forget(id)
-		if wasProbe {
-			p.kickNext()
-		}
-		return nil
+func (p *Plugin) grace() time.Duration {
+	return time.Duration(p.config.CoalesceGraceMs) * time.Millisecond
+}
+
+// Requeue sends a cold sheddable request back to flow control while the pool is at or above
+// shedThreshold, and a cold request whose leading tokens match a cold request still in prefill.
+// A request held for holdMaxMs continues.
+func (p *Plugin) Requeue(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) bool {
+	if !p.holdEnabled() || request == nil {
+		return false
+	}
+	id := request.RequestID
+	if len(endpoints) == 0 || !p.sheddable(request) {
+		p.release(id, "")
+		return false
+	}
+	now := time.Now()
+	s := p.hold
+	s.mu.Lock()
+	h := s.held[id]
+	s.mu.Unlock()
+	if h != nil && !now.Before(h.deadline) {
+		p.release(id, outcomeReleasedTimeout)
+		return false
+	}
+	if !p.cold(p.decisionEndpoints(ctx, request, endpoints)) {
+		p.release(id, "")
+		return false
+	}
+	deadline := now.Add(p.holdMax())
+	if h != nil {
+		deadline = h.deadline
 	}
 	logger := log.FromContext(ctx).V(logutil.DEBUG)
 
 	if key, ok := p.prefixKey(request); ok {
-		if ch := p.followLeader(ctx, key, id); ch != nil {
-			logger.Info("PrefixCacheAwareAdmitter: holding cold request behind a leader on the same prefix")
-			recordDecision(p.typedName.Name, outcomeHeldCoalesced)
-			return ch
+		s.mu.Lock()
+		p.sweepLeadersLocked(now)
+		l := s.leaders[key]
+		if l != nil && l.requestID != id && (l.finishedAt.IsZero() || now.Before(l.finishedAt.Add(p.grace()))) {
+			s.held[id] = &held{deadline: deadline, follower: true, leaderKey: key}
+			p.setHeldGaugeLocked()
+			s.mu.Unlock()
+			if h == nil || !h.follower {
+				recordDecision(p.typedName.Name, outcomeHeldCoalesced)
+			}
+			logger.Info("PrefixCacheAwareAdmitter: requeueing cold request behind a leader on the same prefix")
+			return true
 		}
+		if l == nil {
+			s.leaders[key] = &leader{requestID: id, started: now}
+			s.leaderOf[id] = key
+		}
+		s.mu.Unlock()
 	}
 
 	saturation := p.poolSaturation(ctx, endpoints)
 	p.recordSaturation(saturation)
+	if saturation < p.config.ShedThreshold {
+		p.release(id, "")
+		return false
+	}
 	s.mu.Lock()
-	queued := len(s.queue)
+	s.held[id] = &held{deadline: deadline}
+	p.setHeldGaugeLocked()
 	s.mu.Unlock()
-	// A new cold request below the threshold still waits behind earlier held ones.
-	if saturation < p.config.ShedThreshold && (wasProbe || queued == 0) {
-		p.forget(id)
-		if wasProbe {
-			recordDecision(p.typedName.Name, outcomeReleasedSaturation)
-			p.kickNext()
-		}
-		return nil
-	}
-	s.mu.Lock()
-	since, ok := s.since[id]
-	if !ok {
-		since = time.Now()
-		s.since[id] = since
-	}
-	w := &waiter{
-		requestID: id,
-		ch:        make(chan struct{}),
-		deadline:  since.Add(time.Duration(p.config.HoldMaxMs) * time.Millisecond),
-		ctxDone:   ctx.Done(),
-	}
-	if wasProbe {
-		s.queue = append([]*waiter{w}, s.queue...)
-	} else {
-		s.queue = append(s.queue, w)
+	if h == nil || h.follower {
 		recordDecision(p.typedName.Name, outcomeHeldSaturated)
 	}
+	logger.Info("PrefixCacheAwareAdmitter: requeueing cold request at saturation", "saturation", saturation)
+	return true
+}
+
+// Done forgets a request the director is finished with.
+func (p *Plugin) Done(requestID string) {
+	s := p.hold
+	s.mu.Lock()
+	delete(s.held, requestID)
+	p.setHeldGaugeLocked()
 	s.mu.Unlock()
-	p.ensureTicker()
-	logger.Info("PrefixCacheAwareAdmitter: holding cold request", "saturation", saturation, "threshold", p.config.ShedThreshold)
-	return w.ch
 }
 
-func (p *Plugin) forget(id string) {
-	p.hold.mu.Lock()
-	delete(p.hold.since, id)
-	p.hold.mu.Unlock()
+// release forgets a held request that continues. outcome overrides the recorded release reason.
+func (p *Plugin) release(id, outcome string) {
+	s := p.hold
+	s.mu.Lock()
+	h := s.held[id]
+	delete(s.held, id)
+	p.setHeldGaugeLocked()
+	s.mu.Unlock()
+	if h == nil {
+		return
+	}
+	if outcome == "" {
+		outcome = outcomeReleasedSaturation
+		if h.follower {
+			outcome = outcomeReleasedCoalesced
+		}
+	}
+	recordDecision(p.typedName.Name, outcome)
 }
 
+// Allow keeps a held request in the queue until its leader's prefill is done, or, for a request
+// held at saturation, until the flow control saturation drops below shedThreshold. Every held
+// request may leave at holdMaxMs. Other requests are not gated.
+func (p *Plugin) Allow(_ context.Context, item fwkfc.QueueItemAccessor, saturation float64) bool {
+	if item == nil || item.OriginalRequest() == nil {
+		return true
+	}
+	request := item.OriginalRequest().InferenceRequest()
+	if request == nil {
+		return true
+	}
+	now := time.Now()
+	s := p.hold
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.held[request.RequestID]
+	if h == nil || !now.Before(h.deadline) {
+		return true
+	}
+	if !h.follower {
+		return saturation < p.config.ShedThreshold
+	}
+	l := s.leaders[h.leaderKey]
+	return l == nil || (!l.finishedAt.IsZero() && !now.Before(l.finishedAt.Add(p.grace()))) ||
+		now.Sub(l.started) > p.holdMax()
+}
+
+// RewriteFlowID queues a held request in a sibling of its tenant's flow.
+func (p *Plugin) RewriteFlowID(base string, request *fwksched.InferenceRequest) string {
+	if request == nil {
+		return base
+	}
+	s := p.hold
+	s.mu.Lock()
+	h := s.held[request.RequestID]
+	s.mu.Unlock()
+	switch {
+	case h == nil:
+		return base
+	case h.follower:
+		return base + coalescedFlowSuffix + strconv.FormatUint(h.leaderKey, 16)
+	default:
+		return base + heldFlowSuffix
+	}
+}
+
+// cold reports whether no endpoint holds enough of the prompt and the request adds at least
+// minUncachedTokens everywhere.
 func (p *Plugin) cold(endpoints []fwksched.Endpoint) bool {
 	hot, _, subBlock := p.classify(endpoints)
 	if hot > 0 || subBlock {
@@ -183,45 +245,20 @@ func (p *Plugin) cold(endpoints []fwksched.Endpoint) bool {
 	return true
 }
 
-// followLeader returns a channel when another cold request with the same prefix is
-// in prefill or finished less than coalesceGraceMs ago, else makes this request the leader.
-func (p *Plugin) followLeader(ctx context.Context, key uint64, id string) <-chan struct{} {
+// sweepLeadersLocked drops leaders whose grace has passed and leaders that never answered within
+// holdMaxMs.
+func (p *Plugin) sweepLeadersLocked(now time.Time) {
 	s := p.hold
-	now := time.Now()
-	grace := time.Duration(p.config.CoalesceGraceMs) * time.Millisecond
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if l, ok := s.leaders[key]; ok && l.requestID != id {
-		if l.finishedAt.IsZero() || now.Before(l.finishedAt.Add(grace)) {
-			w := &waiter{
-				requestID: id,
-				ch:        make(chan struct{}),
-				deadline:  now.Add(time.Duration(p.config.HoldMaxMs) * time.Millisecond),
-				ctxDone:   ctx.Done(),
-			}
-			l.followers = append(l.followers, w)
-			p.ensureTickerLocked()
-			return w.ch
+	for key, l := range s.leaders {
+		if (!l.finishedAt.IsZero() && !now.Before(l.finishedAt.Add(p.grace()))) || now.Sub(l.started) > p.holdMax() {
+			delete(s.leaders, key)
+			delete(s.leaderOf, l.requestID)
 		}
-		p.dropLeaderLocked(key, l)
 	}
-	if _, ok := s.leaders[key]; !ok {
-		s.leaders[key] = &leader{requestID: id, started: now}
-		s.leaderOf[id] = key
-		p.ensureTickerLocked()
-	}
-	return nil
 }
 
-func (p *Plugin) dropLeaderLocked(key uint64, l *leader) {
-	for _, w := range l.followers {
-		w.release()
-	}
-	if len(l.followers) > 0 {
-		recordDecisions(p.typedName.Name, outcomeReleasedCoalesced, len(l.followers))
-	}
-	delete(p.hold.leaders, key)
-	delete(p.hold.leaderOf, l.requestID)
+func (p *Plugin) setHeldGaugeLocked() {
+	heldGauge.WithLabelValues(p.typedName.Name).Set(float64(len(p.hold.held)))
 }
 
 // prefixKey hashes the model, cache salt and the first coalesceTokens prompt tokens.
@@ -256,131 +293,10 @@ func (p *Plugin) ResponseBody(_ context.Context, request *fwksched.InferenceRequ
 	s := p.hold
 	s.mu.Lock()
 	if key, ok := s.leaderOf[request.RequestID]; ok {
-		if l := s.leaders[key]; l != nil {
-			if len(l.followers) == 0 {
-				delete(s.leaders, key)
-			} else {
-				l.finishedAt = time.Now()
-			}
+		if l := s.leaders[key]; l != nil && l.requestID == request.RequestID {
+			l.finishedAt = time.Now()
 		}
 		delete(s.leaderOf, request.RequestID)
 	}
 	s.mu.Unlock()
-}
-
-func (p *Plugin) kickNext() {
-	select {
-	case p.hold.kick <- struct{}{}:
-	default:
-	}
-}
-
-func (p *Plugin) ensureTicker() {
-	p.hold.mu.Lock()
-	p.ensureTickerLocked()
-	p.hold.mu.Unlock()
-}
-
-func (p *Plugin) ensureTickerLocked() {
-	if p.hold.started {
-		return
-	}
-	p.hold.started = true
-	go p.runTicker()
-}
-
-func (p *Plugin) runTicker() {
-	t := time.NewTicker(time.Duration(p.config.HoldProbeIntervalMs) * time.Millisecond)
-	defer t.Stop()
-	for {
-		select {
-		case <-t.C:
-		case <-p.hold.kick:
-		}
-		if !p.tick(time.Now()) {
-			return
-		}
-	}
-}
-
-// tick drops waiters whose request ended, releases expired waiters, releases followers
-// of finished or stale leaders, and releases the queue head as a probe when no probe
-// is out.
-func (p *Plugin) tick(now time.Time) (keepRunning bool) {
-	s := p.hold
-	maxHold := time.Duration(p.config.HoldMaxMs) * time.Millisecond
-	grace := time.Duration(p.config.CoalesceGraceMs) * time.Millisecond
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	kept := s.queue[:0]
-	for _, w := range s.queue {
-		switch {
-		case isDone(w.ctxDone):
-		case !now.Before(w.deadline):
-			s.expired[w.requestID] = now
-			w.release()
-		default:
-			kept = append(kept, w)
-		}
-	}
-	clear(s.queue[len(kept):])
-	s.queue = kept
-
-	for key, l := range s.leaders {
-		if (!l.finishedAt.IsZero() && !now.Before(l.finishedAt.Add(grace))) || now.Sub(l.started) > maxHold {
-			p.dropLeaderLocked(key, l)
-			continue
-		}
-		followers := l.followers[:0]
-		for _, w := range l.followers {
-			switch {
-			case isDone(w.ctxDone):
-			case !now.Before(w.deadline):
-				w.release()
-				recordDecision(p.typedName.Name, outcomeReleasedTimeout)
-			default:
-				followers = append(followers, w)
-			}
-		}
-		l.followers = followers
-	}
-
-	for id, at := range s.expired {
-		if now.Sub(at) > maxHold {
-			delete(s.expired, id)
-		}
-	}
-	for id, at := range s.since {
-		if now.Sub(at) > 2*maxHold {
-			delete(s.since, id)
-		}
-	}
-
-	// A probe whose request ended before it called Hold again never returns.
-	if s.probing != "" && now.Sub(s.probeAt) > probeTimeout {
-		s.probing = ""
-	}
-	heldGauge.WithLabelValues(p.typedName.Name).Set(float64(len(s.queue)))
-	if s.probing == "" && len(s.queue) > 0 {
-		head := s.queue[0]
-		s.queue = s.queue[1:]
-		s.probing = head.requestID
-		s.probeAt = now
-		head.release()
-	}
-	if len(s.queue) == 0 && len(s.leaders) == 0 && s.probing == "" {
-		s.started = false
-		return false
-	}
-	return true
-}
-
-func isDone(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
 }

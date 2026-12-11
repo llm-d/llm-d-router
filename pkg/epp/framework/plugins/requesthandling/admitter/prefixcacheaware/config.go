@@ -68,9 +68,6 @@ type Config struct {
 	// most this long. A request still held at the limit is admitted.
 	HoldMaxMs int64 `json:"holdMaxMs,omitempty"`
 
-	// HoldProbeIntervalMs is how often the head of the hold queue is re-checked.
-	HoldProbeIntervalMs int64 `json:"holdProbeIntervalMs,omitempty"`
-
 	// CoalesceTokens, when positive and hold is on, holds a cold request whose first
 	// CoalesceTokens prompt tokens equal those of a cold request still in prefill.
 	CoalesceTokens int `json:"coalesceTokens,omitempty"`
@@ -92,7 +89,6 @@ type wireConfig struct {
 	PrefixMatchInfoProducerName string   `json:"prefixMatchInfoProducerName,omitempty"`
 	InFlightLoadProducerName    string   `json:"inFlightLoadProducerName,omitempty"`
 	HoldMaxMs                   int64    `json:"holdMaxMs,omitempty"`
-	HoldProbeIntervalMs         *int64   `json:"holdProbeIntervalMs"`
 	CoalesceTokens              int      `json:"coalesceTokens,omitempty"`
 	CoalesceGraceMs             *int64   `json:"coalesceGraceMs"`
 }
@@ -112,9 +108,6 @@ func (c *Config) validate() error {
 	}
 	if c.HoldMaxMs < 0 {
 		return fmt.Errorf("holdMaxMs must be >= 0, got %d", c.HoldMaxMs)
-	}
-	if c.HoldMaxMs > 0 && c.HoldProbeIntervalMs <= 0 {
-		return fmt.Errorf("holdProbeIntervalMs must be > 0 when holdMaxMs is set, got %d", c.HoldProbeIntervalMs)
 	}
 	if c.CoalesceTokens < 0 {
 		return fmt.Errorf("coalesceTokens must be >= 0, got %d", c.CoalesceTokens)
@@ -148,7 +141,7 @@ func (c *Config) errorCode() (string, error) {
 // plugin registry so the config loader instantiates the referenced detector
 // before this admitter.
 func ConfigParser(rawParameters *json.Decoder, _ fwkplugin.Handle) (any, error) {
-	config := Config{ShedStatusCode: http.StatusTooManyRequests, HoldProbeIntervalMs: 20, CoalesceGraceMs: 50}
+	config := Config{ShedStatusCode: http.StatusTooManyRequests, CoalesceGraceMs: 50}
 	if rawParameters != nil {
 		var wire wireConfig
 		if err := rawParameters.Decode(&wire); err != nil {
@@ -171,9 +164,6 @@ func ConfigParser(rawParameters *json.Decoder, _ fwkplugin.Handle) (any, error) 
 		config.PrefixMatchInfoProducerName = wire.PrefixMatchInfoProducerName
 		config.InFlightLoadProducerName = wire.InFlightLoadProducerName
 		config.HoldMaxMs = wire.HoldMaxMs
-		if wire.HoldProbeIntervalMs != nil {
-			config.HoldProbeIntervalMs = *wire.HoldProbeIntervalMs
-		}
 		config.CoalesceTokens = wire.CoalesceTokens
 		if wire.CoalesceGraceMs != nil {
 			config.CoalesceGraceMs = *wire.CoalesceGraceMs

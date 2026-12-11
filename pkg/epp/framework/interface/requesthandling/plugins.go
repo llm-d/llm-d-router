@@ -166,14 +166,15 @@ type Admitter interface {
 	Admit(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error
 }
 
-// Holder is an optional interface for an Admitter that defers a request instead of
-// denying it. The director calls Hold after the scheduling-phase data producers and
-// before Admit. A nil channel lets the request continue. Otherwise the director waits
-// until the channel is closed or the request context ends, then runs the
-// scheduling-phase data producers again and calls Hold again, so the decision sees
-// the cache state at release time.
-type Holder interface {
-	Hold(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) <-chan struct{}
+// Requeuer is an optional interface for an Admitter that sends a request back to flow control
+// instead of denying it. The director calls Requeue after the scheduling-phase data producers and
+// before Admit. On true it gives back the request's dispatch reservation and admits the request
+// through flow control again; after dispatch it locates the endpoints, runs the screeners and the
+// data producers again and calls Requeue again. Done is called once, when the director is finished
+// with a request Requeue returned true for. Without flow control Requeue is not called.
+type Requeuer interface {
+	Requeue(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) bool
+	Done(requestID string)
 }
 
 // RequestHeaderProcessor runs after InferenceRequest creation but before admission control.

@@ -47,7 +47,7 @@ const (
 	outcomeAdmittedSubBlock = "admitted_sub_block"
 	// outcomeNotApplicable: the admitter received no endpoints.
 	outcomeNotApplicable = "not_applicable"
-	// outcomeHeldSaturated: hold mode; a cold request joined the hold queue.
+	// outcomeHeldSaturated: hold mode; a cold request went back to flow control at saturation.
 	outcomeHeldSaturated = "held_saturated"
 	// outcomeHeldCoalesced: hold mode; a cold request waits for a request on the same prefix.
 	outcomeHeldCoalesced = "held_coalesced"
@@ -80,7 +80,7 @@ var (
 		prometheus.GaugeOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 			Name:      "prefix_cache_aware_admitter_held_requests",
-			Help:      metricsutil.HelpMsgWithStability("Cold requests waiting in the prefix-cache-aware admitter's hold queue.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Cold requests the prefix-cache-aware admitter holds in flow control.", compbasemetrics.ALPHA),
 		},
 		[]string{"plugin_name"},
 	)

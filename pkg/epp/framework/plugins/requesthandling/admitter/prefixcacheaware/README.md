@@ -23,22 +23,21 @@ The decision is stateless: it depends only on `S` and the request's hit ratios a
 
 ## Hold mode
 
-With `holdMaxMs` set, the admitter never denies. A request the rule above would shed (sheddable, cold, `S >= T`) waits in a FIFO instead, and `Admit` admits every request.
+With `holdMaxMs` set, the admitter never denies. A request the rule above would shed (sheddable, cold, `S >= T`) goes back to flow control instead, and `Admit` admits every request. Hold mode needs flow control, and the plugin instance must also be set as `flowControl.dispatchGatePluginRef`.
 
-- A cold request is held when `S >= T`, or when older cold requests are already waiting, so a new request does not pass the queue.
-- Every `holdProbeIntervalMs` the request at the head of the queue is released as a probe. The director runs the data producers again and calls the admitter again, so the probe sees the cache and load at release time. A probe that is warm by then, or finds `S < T`, continues and the next probe is released at once. A probe that is still cold with `S >= T` goes back to the head of the queue.
-- A request is admitted at `holdMaxMs` after it was first held, whatever `S` is. A request whose context ends while held leaves the queue.
+- The director gives back the request's dispatch reservation and admits it through flow control again, in a sibling of its tenant's flow (`<fairnessID>/cold-held`) at the same priority. The fairness, ordering and queue-limit policies of that band apply to it, and it does not block the warm requests behind it in its tenant's flow.
+- As the dispatch gate, the plugin keeps a held request queued while flow control's saturation is `>= T`. Other flows in the band take the turn.
+- On dispatch the director locates the endpoints, runs the screeners and the data producers again and asks the admitter again, so the request sees the cache and load at that time. A request that is warm by then, or finds `S < T`, continues.
+- A request continues at `holdMaxMs` after it was first held, whatever `S` is. Flow control's queue TTL counts from each enqueue, so `holdMaxMs` at or below the request TTL lets a held request out before it expires.
 - Warm requests are never held. The band between `T` and flow control's limit stays available to them while cold requests wait.
-
-The hold is placed after the scheduling-phase data producers and before the Admitters. A held request releases the dispatch reservation flow control took for it, so it does not count against the pool while it waits.
 
 ### Coalescing
 
-With `coalesceTokens` set, a cold request whose first `coalesceTokens` prompt tokens (with the same target model and cache salt) match a cold request already admitted waits for that request instead of computing the same prefix. The first request is the leader and proceeds. The others are released when the first chunk of the leader's response arrives, which is when its prefill is done (the end of the response when it is not streamed), plus `coalesceGraceMs` for the model server to publish its KV events, and then run the producers again, find the prefix cached, and are routed to it. Followers are bounded by `holdMaxMs` too. Coalescing needs tokenized prompts; a request without token IDs is not coalesced.
+With `coalesceTokens` set, a cold request whose first `coalesceTokens` prompt tokens (with the same target model and cache salt) match a cold request already admitted waits for that request instead of computing the same prefix. The first request is the leader and proceeds. The others wait in a flow of their own prefix (`<fairnessID>/cold-coalesced/<key>`) until the first chunk of the leader's response arrives, which is when its prefill is done (the end of the response when it is not streamed), plus `coalesceGraceMs` for the model server to publish its KV events. They then run the producers again, find the prefix cached, and are routed to it. Followers wait at any saturation and are bounded by `holdMaxMs` too. Coalescing needs tokenized prompts; a request without token IDs is not coalesced.
 
 ### Notes on hold mode
 
-- Queue and leader state are per EPP replica. With more than one replica, each replica holds and coalesces only the requests it handles, so a burst on one prefix can be computed once per replica.
+- Hold and leader state are per EPP replica. With more than one replica, each replica holds and coalesces only the requests it handles, so a burst on one prefix can be computed once per replica.
 - Time spent held counts against the client and gateway timeouts. Set `holdMaxMs` below them.
 
 ## Placement
@@ -57,8 +56,7 @@ Below `T` the admitter changes nothing.
 | `minUncachedTokens` | `0` | Cost floor: a request that adds fewer uncached tokens than this on its cheapest endpoint is never shed, because its prefill is too small to matter for the TTFT or ITL of other requests. A fraction of the model server's prefill chunk (for example a quarter of `max_num_batched_tokens`) is a reasonable value. `0` disables. When set, `UncachedRequestTokens` becomes a required attribute; an endpoint without it is ignored, and a request with the count unknown on every endpoint is not exempted. A value larger than any prompt (for example `1000000000`) exempts everything and so acts as a kill switch without removing the plugin. |
 | `sheddablePriorityBelow` | `0` | A request with priority below this value is sheddable; priority at or above it is always admitted. Raise it to apply the shed rule to a pool whose traffic all runs at priority `>= 0`, for example `1` for a pool of default-priority requests. |
 | `shedStatusCode` | `429` | `429` or `503`. |
-| `holdMaxMs` | `0` | Hold cold requests instead of denying them, for at most this long. `0` denies (shedding). |
-| `holdProbeIntervalMs` | `20` | Interval between probes of the hold queue. Must be `> 0` when `holdMaxMs` is set. |
+| `holdMaxMs` | `0` | Hold cold requests in flow control instead of denying them, for at most this long. `0` denies (shedding). |
 | `coalesceTokens` | `0` | Length of the prompt prefix that makes cold requests wait for one leader. `0` disables. Requires `holdMaxMs`. |
 | `coalesceGraceMs` | `50` | Wait after a leader's response ends before its followers are released. |
 | `prefixMatchInfoProducerName` | approx producer | Producer of `PrefixCacheMatchInfo`. |
@@ -105,7 +103,7 @@ Admitters are not listed in a scheduling profile; declaring the plugin is enough
 | Metric | Labels | Description |
 | --- | --- | --- |
 | `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. Hold mode adds `held_saturated`, `held_coalesced`, `released_saturation`, `released_timeout` and `released_coalesced`. A request that is not sheddable and a nil request return before a decision is recorded. `not_applicable` is an empty candidate list. |
-| `llm_d_epp_prefix_cache_aware_admitter_held_requests` | `plugin_name` | Requests waiting in the hold queue. |
+| `llm_d_epp_prefix_cache_aware_admitter_held_requests` | `plugin_name` | Held requests waiting in flow control. |
 | `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call that had at least one endpoint, including requests that are not sheddable. A nil request and an empty candidate list leave it unchanged. |
 
 ## Relation to `failOpen: false` and to flow control

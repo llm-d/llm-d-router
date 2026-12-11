@@ -215,24 +215,35 @@ func (lac *LegacyAdmissionController) Admit(
 
 // --- FlowControlAdmissionController ---
 
+// FlowIDRewriter optionally rewrites the fairness ID used as FlowKey.ID. A DispatchGate that keeps
+// held requests in a sibling flow implements it, so a held head does not block the requests behind
+// it in its original flow. The ID is fixed for the whole queue stay of one Admit call.
+type FlowIDRewriter interface {
+	RewriteFlowID(base string, req *scheduling.InferenceRequest) string
+}
+
 // FlowControlAdmissionController delegates admission decisions to the Flow Control layer.
 // It uses the provided Flow Controller to enqueue the request and await an outcome.
 type FlowControlAdmissionController struct {
 	flowController     flowController
 	poolName           string
 	endpointCandidates contracts.EndpointCandidates
+	flowIDRewriter     FlowIDRewriter
 }
 
 // NewFlowControlAdmissionController creates a new FlowControlAdmissionController.
+// flowIDRewriter may be nil.
 func NewFlowControlAdmissionController(
 	fc flowController,
 	poolName string,
 	endpointCandidates contracts.EndpointCandidates,
+	flowIDRewriter FlowIDRewriter,
 ) *FlowControlAdmissionController {
 	return &FlowControlAdmissionController{
 		flowController:     fc,
 		poolName:           poolName,
 		endpointCandidates: endpointCandidates,
+		flowIDRewriter:     flowIDRewriter,
 	}
 }
 
@@ -259,8 +270,12 @@ func (fcac *FlowControlAdmissionController) Admit(
 		}
 	}
 
+	fairnessID := reqCtx.SchedulingRequest.FairnessID
+	if fcac.flowIDRewriter != nil {
+		fairnessID = fcac.flowIDRewriter.RewriteFlowID(fairnessID, reqCtx.SchedulingRequest)
+	}
 	fcReq := &flowControlRequest{
-		fairnessID:          reqCtx.SchedulingRequest.FairnessID,
+		fairnessID:          fairnessID,
 		priority:            priority,
 		requestByteSize:     clamp.Uint64(reqCtx.RequestSize),
 		inferenceRequest:    reqCtx.SchedulingRequest,
@@ -279,7 +294,8 @@ func (fcac *FlowControlAdmissionController) Admit(
 	start := time.Now()
 	outcome, err := fcac.flowController.EnqueueAndWait(ctx, fcReq)
 	if outcome == types.QueueOutcomeDispatched {
-		reqCtx.FlowControlQueueDuration = time.Since(start)
+		// A request that goes back to the queue is admitted more than once; the duration covers every stay.
+		reqCtx.FlowControlQueueDuration += time.Since(start)
 		reqCtx.FlowControlAdmitted = true
 	}
 	logger.V(logutil.DEBUG).Info("Flow control outcome",
