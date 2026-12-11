@@ -33,6 +33,11 @@ server port via `HTTPDataSource` options.
 - `interval` (string, optional): Scrape period (e.g. `"1s"`). Rounded to the nearest
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.
+- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same DCGM URL
+  share one scrape per TTL (e.g. `"500ms"`): the data-parallel ranks of one model server,
+  or, with `useNodeAddress`, the pods on one node. Each endpoint still filters the shared
+  payload to its own pod. Must be shorter than `interval`. Omit to scrape every endpoint
+  separately.
 
 DaemonSet deployments require `DCGM_EXPORTER_KUBERNETES=true` on the exporter
 so metrics include a `pod` label (GPU Operator sets this by default).

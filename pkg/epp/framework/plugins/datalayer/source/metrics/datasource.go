@@ -76,6 +76,10 @@ type metricsDatasourceParams struct {
 	// Interval is the scrape period (e.g. "1s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
+	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
+	// scrape URL, such as the data-parallel ranks of one model server, share one
+	// scrape per TTL. Must be shorter than Interval. Empty disables sharing.
+	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 	// Families lists metric families to keep in addition to the ones the source's extractors
 	// declare (FamilyReader). Every other line of a scrape is dropped before parsing. The list
 	// must cover the families of extractors that do not declare theirs; when it is empty and
@@ -117,7 +121,12 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		return nil, err
 	}
 
-	opts := []http.Option{intervalOpt, proxyOpt}
+	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := []http.Option{intervalOpt, proxyOpt, sharedOpt}
 	if cfg.Port != nil {
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}

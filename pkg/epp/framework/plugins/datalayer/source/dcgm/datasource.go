@@ -48,6 +48,11 @@ type dcgmDatasourceParams struct {
 	// Interval is the scrape period (e.g. "1s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
+	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
+	// DCGM URL, such as the data-parallel ranks of one model server or the pods
+	// of one node with UseNodeAddress, share one scrape per TTL. Must be shorter
+	// than Interval. Empty disables sharing.
+	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
 // NewHTTPDCGMDataSource constructs a DCGMDataSource with the given parameters.
@@ -78,7 +83,11 @@ func DCGMDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Handl
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, intervalOpt)
+	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, intervalOpt, sharedOpt)
 
 	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path, http.TLSOptions{SkipVerify: cfg.InsecureSkipVerify},
 		DCGMDataSourceType, name, parsePrometheus, opts...)
