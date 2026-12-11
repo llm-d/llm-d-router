@@ -400,14 +400,20 @@ func (s *HTTPDataSource[T]) endpointPaths(meta *fwkdl.EndpointMetadata) ([]*url.
 	var paths []*url.URL
 	seen := map[string]bool{}
 	for _, p := range strings.Split(meta.Labels[s.pathsLabel], ",") {
-		if p = strings.TrimSpace(p); p == "" || seen[p] {
+		if p = strings.TrimSpace(p); p == "" {
 			continue
 		}
-		seen[p] = true
 		u, err := parsePath(p)
 		if err != nil {
 			return nil, fmt.Errorf("endpoint label %s: %w", s.pathsLabel, err)
 		}
+		// The request drops an empty query ("/metrics?"), so the pool name does too, and
+		// entries that send the same request are one pool.
+		u.ForceQuery = false
+		if seen[u.String()] {
+			continue
+		}
+		seen[u.String()] = true
 		paths = append(paths, u)
 	}
 	if len(paths) == 0 {
@@ -575,7 +581,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			}
 			results[i], errs[i] = res, err
 			if errs[i] != nil && p != nil {
-				errs[i] = fmt.Errorf("%s: %w", p.Path, errs[i])
+				errs[i] = fmt.Errorf("%s: %w", p, errs[i])
 			}
 		}()
 	}
@@ -589,7 +595,9 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	if len(paths) > 1 {
 		names := make([]string, len(paths))
 		for i, p := range paths {
-			names[i] = p.Path
+			// The escaped path and query: entries that differ only in the query, or in an
+			// escaped "?", are separate pools. A URL-safe path without a query keeps its name.
+			names[i] = p.String()
 		}
 		raw = s.merge(results, names)
 	}
