@@ -102,6 +102,23 @@ type estimateBackend struct {
 	img imageEstimator
 	vid videoEstimator
 	aud audioEstimator
+	// maxMMTokens bounds the multimodal placeholders of one request. Zero means
+	// defaultMaxMultimodalTokens.
+	maxMMTokens int
+}
+
+// effectiveMaxMMTokens returns the configured multimodal placeholder budget, or
+// the default when the backend is unconfigured.
+func (b estimateBackend) effectiveMaxMMTokens() int {
+	if b.maxMMTokens > 0 {
+		return b.maxMMTokens
+	}
+	return defaultMaxMultimodalTokens
+}
+
+// newPacker returns a packer carrying the request's multimodal placeholder budget.
+func (b estimateBackend) newPacker() tokenPacker {
+	return tokenPacker{mmBudget: b.effectiveMaxMMTokens()}
 }
 
 // parseMMMetadataHeaders reads the x-llm-d-* request headers into an mmMetadata.
@@ -130,6 +147,13 @@ func mmMetadataFromContext(ctx context.Context) mmMetadata {
 	return meta
 }
 
+// finitePositive reports whether v is a usable positive header value. NaN and
+// the infinities parse without error but carry no duration or rate, so a header
+// holding one is treated as malformed.
+func finitePositive(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
+}
+
 // parseVideoMetadataHeaders reads the x-llm-d-video- request headers into a
 // videoMetadata, using metadata.GetLowerCaseHeaderValue so aliases resolve the
 // same way as the SLO headers. Missing or malformed values leave their field zero
@@ -137,12 +161,12 @@ func mmMetadataFromContext(ctx context.Context) mmMetadata {
 func parseVideoMetadataHeaders(headers map[string]string) videoMetadata {
 	var meta videoMetadata
 	if s, ok := metadata.GetLowerCaseHeaderValue(headers, metadata.VideoFPSHeaderKey); ok {
-		if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
+		if v, err := strconv.ParseFloat(s, 64); err == nil && finitePositive(v) {
 			meta.fps = v
 		}
 	}
 	if s, ok := metadata.GetLowerCaseHeaderValue(headers, metadata.VideoDurationHeaderKey); ok {
-		if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
+		if v, err := strconv.ParseFloat(s, 64); err == nil && finitePositive(v) {
 			meta.duration = v
 		}
 	}
@@ -163,7 +187,7 @@ func parseVideoMetadataHeaders(headers map[string]string) videoMetadata {
 func parseAudioMetadataHeaders(headers map[string]string) audioMetadata {
 	var meta audioMetadata
 	if s, ok := metadata.GetLowerCaseHeaderValue(headers, metadata.AudioDurationHeaderKey); ok {
-		if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
+		if v, err := strconv.ParseFloat(s, 64); err == nil && finitePositive(v) {
 			meta.duration = v
 		}
 	}
@@ -194,12 +218,12 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	// Chat and Anthropic messages fold multimodal placeholders into the stream
 	// and report them as features.
 	if body.ChatCompletions != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.chatCompletions(&p, body.ChatCompletions, mmMetadataFromContext(ctx))
 		return promptTokens(p.Finish(), features), nil
 	}
 	if body.Messages != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.messages(&p, body.Messages)
 		tokens := p.Finish()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
@@ -211,17 +235,17 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		return promptTokens(tokens, features), nil
 	}
 	if body.Responses != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.responses(&p, body.Responses)
 		return promptTokens(p.Finish(), features), nil
 	}
 	if body.Images != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.images(&p, body.Images)
 		return promptTokens(p.Finish(), features), nil
 	}
 	if body.Transcriptions != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.transcriptions(&p, body.Transcriptions, mmMetadataFromContext(ctx))
 		return promptTokens(p.Finish(), features), nil
 	}
@@ -697,29 +721,46 @@ func (b estimateBackend) appendResponsesContentPart(p *tokenPacker, features []f
 	return features
 }
 
-// maxEstimatedPromptTokens bounds the token stream that multimodal placeholders
-// may grow a request to. Placeholder counts come from client-declared values
-// (image headers, x-llm-d-video-* and x-llm-d-audio-* headers), so without a
-// bound a request of a few bytes could ask for terabytes of placeholders. The
-// value is above the context window of current multimodal models, so it only
-// affects requests the model server would reject anyway.
+// maxEstimatedPromptTokens is the overall memory bound on the token stream that
+// multimodal placeholders may grow a request to. Placeholder counts come from
+// client-declared values (image headers, x-llm-d-video-* and x-llm-d-audio-*
+// headers), so without a bound a request of a few bytes could allocate terabytes
+// of placeholder tokens. The multimodal budget is separate and smaller, so this
+// value only bounds the tokens themselves.
 const maxEstimatedPromptTokens = 1 << 20
+
+// defaultMaxMultimodalTokens bounds the placeholders of all multimodal assets in
+// one request unless estimate.maxMultimodalTokens overrides it. Every asset is
+// priced from client-declared headers, so the request-wide bound holds however
+// a client spreads the count: one huge video or audio header, a fake image
+// header, or many assets. The value fits within typical multimodal context
+// windows, keeping the in-flight load booked for one request realistic.
+const defaultMaxMultimodalTokens = 32768
 
 // appendMMAsset aligns the stream to a token boundary, appends count placeholder
 // pseudo-tokens derived from a stable content hash, and records the matching
 // feature under modality so labels agree with the vllm backend. count is
-// clamped so the stream stays within maxEstimatedPromptTokens, but every asset
-// keeps at least one placeholder so it still carries weight.
+// clamped to the request's remaining multimodal budget and to
+// maxEstimatedPromptTokens, but every asset keeps at least one placeholder so it
+// still carries weight.
 func appendMMAsset(p *tokenPacker, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, content string, count int) []fwkrequest.MultiModalFeature {
 	return appendMMAssetHash(p, features, modality, xxhash.Sum64String(content), count)
 }
 
 // appendMMAssetHash appends count placeholder tokens (a precomputed content
 // hash repeated count times) so the asset carries weight in the stream, and
-// reports it as a MultiModalFeature with its token offset and span.
+// reports it as a MultiModalFeature with its token offset and span. The budget
+// is independent of the stream offset, so a long text history does not shrink
+// the placeholders of a normal image. Truncating the last asset only changes
+// the tail of its own hash run, leaving earlier assets and their blocks stable.
 func appendMMAssetHash(p *tokenPacker, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, sum uint64, count int) []fwkrequest.MultiModalFeature {
 	offset := p.Align()
-	count = max(min(count, maxEstimatedPromptTokens-offset), 1)
+	limit := maxEstimatedPromptTokens - offset
+	if p.mmBudget > 0 {
+		limit = min(limit, max(p.mmBudget-p.mmUsed, 0))
+	}
+	count = max(min(count, limit), 1)
+	p.mmUsed += count
 	p.AppendToken(uint32(sum), count) //#nosec G115 -- intentional hash truncation to build a placeholder token, not an overflow
 
 	return append(features, fwkrequest.MultiModalFeature{
@@ -741,6 +782,11 @@ type tokenPacker struct {
 	// Bytes past n stay zero, so finishing a short tail pads it in place.
 	tail [fwkrequest.BytesPerToken]byte
 	n    int
+	// mmBudget is the multimodal placeholder budget for the request. Zero means
+	// no per-request budget, so a zero-value packer stays usable on its own.
+	mmBudget int
+	// mmUsed is the number of multimodal placeholders written so far.
+	mmUsed int
 }
 
 // WriteString writes s into the stream.
