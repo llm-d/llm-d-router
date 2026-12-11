@@ -515,12 +515,16 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		if request.Body.TokenizedRequest.CacheSalt == "" {
 			request.Body.TokenizedRequest.CacheSalt = CacheSaltFromBody(request.Body)
 		}
+		if request.Body.TokenizedRequest.CacheSaltDomain == "" {
+			request.Body.TokenizedRequest.CacheSaltDomain = CacheSaltDomainFromBody(request.Body)
+		}
 		return nil
 	}
 	arrays, ignored := clientPromptTokenIDs(request.Body)
 	if arrays != nil {
 		tp := fwkrequest.NewTokenizedRequest(arrays)
 		tp.CacheSalt = CacheSaltFromBody(request.Body)
+		tp.CacheSaltDomain = CacheSaltDomainFromBody(request.Body)
 		request.Body.TokenizedRequest = tp
 		log.FromContext(ctx).V(logging.DEBUG).Info("using client-supplied prompt token IDs", "tokenCount", tp.TokenCount())
 		return nil
@@ -577,6 +581,7 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		return nil
 	}
 	tp.CacheSalt = CacheSaltFromBody(request.Body)
+	tp.CacheSaltDomain = CacheSaltDomainFromBody(request.Body)
 	request.Body.TokenizedRequest = tp
 
 	if tracingActive {

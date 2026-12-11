@@ -686,3 +686,63 @@ func TestProduce_PassthroughBackend(t *testing.T) {
 		assert.Nil(t, req.Body.TokenizedRequest)
 	})
 }
+
+func TestProduce_DecisionsBackends(t *testing.T) {
+	ctx := t.Context()
+	makeReq := func(shared json.RawMessage) *scheduling.InferenceRequest {
+		return &scheduling.InferenceRequest{
+			Body: &fwkrequest.InferenceRequestBody{
+				Decisions: &fwkrequest.DecisionsRequest{
+					Protocol:           fwkrequest.SystemOnePathSuffix,
+					SharedInput:        shared,
+					CacheSalt:          "tenant-a",
+					ChatTemplateKwargs: json.RawMessage(`{"enable_thinking":false}`),
+				},
+			},
+		}
+	}
+
+	t.Run("estimate_populates_tokens_salt_and_domain", func(t *testing.T) {
+		p, err := NewPlugin(ctx, PluginType, &tokenizerPluginConfig{Backend: BackendEstimate})
+		require.NoError(t, err)
+		req := makeReq(json.RawMessage(`{"ticket":"Charged twice"}`))
+		require.NoError(t, p.Produce(ctx, req, nil))
+		require.NotNil(t, req.Body.TokenizedRequest)
+		assert.Positive(t, req.Body.TokenizedRequest.TokenCount())
+		assert.NotEmpty(t, req.Body.TokenizedRequest.CacheSalt)
+		assert.Equal(t, fwkrequest.SystemOnePathSuffix, req.Body.TokenizedRequest.CacheSaltDomain)
+	})
+
+	t.Run("estimate_skips_empty_shared_input", func(t *testing.T) {
+		p, err := NewPlugin(ctx, PluginType, &tokenizerPluginConfig{Backend: BackendEstimate})
+		require.NoError(t, err)
+		req := makeReq(nil)
+		require.NoError(t, p.Produce(ctx, req, nil))
+		assert.Nil(t, req.Body.TokenizedRequest)
+	})
+
+	t.Run("vllm_render_skips_decisions", func(t *testing.T) {
+		tok := &mockTokenizer{
+			renderFunc: func(_ fwkrequest.RequestPayload) ([][]uint32, [][]tokenizerTypes.Offset, error) {
+				t.Error("tokenizer.Render must not be called for decisions requests")
+				return nil, nil, nil
+			},
+			renderChatFunc: func(_ fwkrequest.RequestPayload) ([]uint32, *tokenization.MultiModalFeatures, error) {
+				t.Error("tokenizer.RenderChat must not be called for decisions requests")
+				return nil, nil, nil
+			},
+		}
+		p := newTestPlugin(tok)
+		req := makeReq(json.RawMessage(`{"ticket":"Charged twice"}`))
+		require.NoError(t, p.Produce(ctx, req, nil))
+		assert.Nil(t, req.Body.TokenizedRequest)
+	})
+
+	t.Run("passthrough_skips_decisions", func(t *testing.T) {
+		p, err := NewPlugin(ctx, PluginType, &tokenizerPluginConfig{Backend: BackendPassthrough})
+		require.NoError(t, err)
+		req := makeReq(json.RawMessage(`{"ticket":"Charged twice"}`))
+		require.NoError(t, p.Produce(ctx, req, nil))
+		assert.Nil(t, req.Body.TokenizedRequest)
+	})
+}

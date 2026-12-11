@@ -41,6 +41,10 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
+	prefixscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
 )
 
 func testHandle() plugin.Handle {
@@ -1609,4 +1613,84 @@ func TestProduce_ExceedsStackCandidateLimitAndColdCache(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDecisionsApproxPrefixCacheRoutingEndToEnd(t *testing.T) {
+	ctx := t.Context()
+	newHandle := func() plugin.Handle {
+		return plugin.NewEppHandle(ctx, nil, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+	}
+	tokPlugin, err := tokenizer.PluginFactory("tokens", plugin.StrictDecoder(nil), newHandle())
+	require.NoError(t, err)
+	tok := tokPlugin.(*tokenizer.Plugin)
+
+	prefixProducer, err := newDataProducer(ctx, ApproxPrefixCachePluginType, config{
+		BlockSizeTokens:        defaultBlockSizeTokens,
+		MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
+		LRUCapacityPerServer:   defaultLRUCapacityPerServer,
+	}, newHandle())
+	require.NoError(t, err)
+
+	scorer, err := prefixscorer.New(ctx, prefixscorer.PrefixCacheScorerPluginType, ApproxPrefixCachePluginType)
+	require.NoError(t, err)
+
+	openAIParser := openai.NewOpenAIParser()
+	systemOneParser := systemone.NewSystemOneParser()
+
+	podA := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: "pod-a"}}, fwkdl.NewMetrics(), fwkdl.NewAttributes())
+	podB := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: "pod-b"}}, fwkdl.NewMetrics(), fwkdl.NewAttributes())
+	endpoints := []fwksched.Endpoint{podA, podB}
+
+	// Shared input long enough to span multiple default (64-token) blocks.
+	sharedText := strings.Repeat("customer billing ticket context shared across decision questions ", 8)
+	const model = "Qwen/Qwen3-0.6B"
+
+	parseAndTokenize := func(t *testing.T, parser fwkrh.Parser, path, rawBody string) *fwksched.InferenceRequest {
+		t.Helper()
+		headers := map[string]string{":path": path}
+		parsed, parseErr := parser.ParseRequest(ctx, []byte(rawBody), headers)
+		require.NoError(t, parseErr)
+		req := &fwksched.InferenceRequest{
+			RequestID:   uuid.NewString(),
+			TargetModel: model,
+			Headers:     headers,
+			Body:        parsed.Body,
+		}
+		require.NoError(t, tok.Produce(ctx, req, endpoints))
+		require.NotNil(t, req.Body.TokenizedRequest)
+		return req
+	}
+
+	// Request 1 warms Pod A with /v1/decisions (shared input + questions set 1).
+	req1Body := fmt.Sprintf(`{"model":%q,"input":%q,"questions":[{"type":"predicate","name":"urgent","instructions":"Is it urgent?"}]}`, model, sharedText)
+	req1 := parseAndTokenize(t, openAIParser, "/v1/decisions", req1Body)
+	require.NoError(t, prefixProducer.Produce(ctx, req1, endpoints))
+	require.NoError(t, prefixProducer.PreRequest(ctx, req1, &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{podA}},
+		},
+	}))
+	prefixProducer.wg.Wait()
+
+	t.Run("same_input_different_questions_scores_warm_pod_higher", func(t *testing.T) {
+		req2Body := fmt.Sprintf(`{"model":%q,"input":%q,"questions":[{"type":"choice","name":"team","instructions":"Which team?","choices":[{"value":"billing"},{"value":"shipping"}]}]}`, model, sharedText)
+		req2 := parseAndTokenize(t, openAIParser, "/v1/decisions", req2Body)
+		require.NoError(t, prefixProducer.Produce(ctx, req2, endpoints))
+
+		scores := scorer.Score(ctx, req2, endpoints)
+		assert.Greater(t, scores[podA], scores[podB], "warm Pod A should score strictly higher than cold Pod B")
+		assert.Equal(t, 1.0, scores[podA])
+		assert.Equal(t, 0.0, scores[podB])
+	})
+
+	t.Run("systemone_same_text_does_not_hit_decisions_cache", func(t *testing.T) {
+		sysBody := fmt.Sprintf(`{"model":%q,"state":%q,"questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}`, model, sharedText)
+		sysReq := parseAndTokenize(t, systemOneParser, "/v1/systemone", sysBody)
+		require.NoError(t, prefixProducer.Produce(ctx, sysReq, endpoints))
+
+		scores := scorer.Score(ctx, sysReq, endpoints)
+		assert.Equal(t, 0.0, scores[podA], "/v1/systemone must not hit /v1/decisions cache partition")
+		assert.Equal(t, 0.0, scores[podB])
+	})
 }

@@ -138,6 +138,9 @@ func computeBlockHashes(request *scheduling.InferenceRequest, tokens []uint32, b
 	var seedLen [8]byte
 	writeLengthPrefixedString(&seed, seedLen[:], request.TargetModel)
 	writeLengthPrefixedString(&seed, seedLen[:], request.Body.TokenizedRequest.CacheSalt)
+	if domain := request.Body.TokenizedRequest.CacheSaltDomain; domain != "" {
+		writeLengthPrefixedString(&seed, seedLen[:], domain)
+	}
 	prevBlockHash := BlockHash(seed.Sum64())
 
 	var buf [16]byte

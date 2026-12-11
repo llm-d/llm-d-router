@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -238,9 +239,54 @@ func CacheSaltFromBody(body *fwkrequest.InferenceRequestBody) string {
 		return body.Generate.CacheSalt
 	case body.TextToSpeech != nil:
 		return speechCacheSalt(body.TextToSpeech)
+	case body.Decisions != nil:
+		return decisionCacheSalt(body.Decisions)
 	default:
 		return ""
 	}
+}
+
+// CacheSaltDomainFromBody returns an internal, non-wire cache partition key for
+// endpoints whose prompt framing differs from text endpoints, or "" otherwise.
+func CacheSaltDomainFromBody(body *fwkrequest.InferenceRequestBody) string {
+	if body == nil || body.Decisions == nil {
+		return ""
+	}
+	if body.Decisions.Protocol != "" {
+		return body.Decisions.Protocol
+	}
+	return fwkrequest.DecisionsPathSuffix
+}
+
+func writeSaltString(d *xxhash.Digest, lenBuf []byte, s string) {
+	binary.LittleEndian.PutUint64(lenBuf, uint64(len(s)))
+	_, _ = d.Write(lenBuf)
+	_, _ = d.WriteString(s)
+}
+
+func writeSaltBytes(d *xxhash.Digest, lenBuf []byte, b []byte) {
+	binary.LittleEndian.PutUint64(lenBuf, uint64(len(b)))
+	_, _ = d.Write(lenBuf)
+	_, _ = d.Write(b)
+}
+
+// decisionCacheSalt derives the prefix-cache salt for a structured decisions
+// request (/v1/decisions or /v1/systemone) from its canonicalized
+// chat_template_kwargs and optional client cache_salt. Protocol isolation is
+// enforced separately via TokenizedRequest.CacheSaltDomain so a client on a
+// text endpoint cannot collide with a decisions partition by forging cache_salt.
+func decisionCacheSalt(req *fwkrequest.DecisionsRequest) string {
+	d := xxhash.New()
+	var lenBuf [8]byte
+	var kwargs []byte
+	if trimmed := bytes.TrimSpace(req.ChatTemplateKwargs); len(trimmed) > 0 && !bytes.Equal(trimmed, jsonNullBytes) {
+		if canon := canonicalJSON(trimmed); !bytes.Equal(canon, jsonEmptyObjectBytes) {
+			kwargs = canon
+		}
+	}
+	writeSaltBytes(d, lenBuf[:], kwargs)
+	writeSaltString(d, lenBuf[:], req.CacheSalt)
+	return strconv.FormatUint(d.Sum64(), 16)
 }
 
 // speechCacheSalt derives the prefix-cache salt for a speech request from its
@@ -262,16 +308,6 @@ func CacheSaltFromBody(body *fwkrequest.InferenceRequestBody) string {
 func speechCacheSalt(tts *fwkrequest.TextToSpeechRequest) string {
 	d := xxhash.New()
 	var lenBuf [8]byte
-	writeString := func(s string) {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
-		_, _ = d.Write(lenBuf[:])
-		_, _ = d.WriteString(s)
-	}
-	writeRaw := func(b []byte) {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(b)))
-		_, _ = d.Write(lenBuf[:])
-		_, _ = d.Write(b)
-	}
 	for _, part := range []string{
 		tts.Input,
 		tts.Instructions,
@@ -280,16 +316,16 @@ func speechCacheSalt(tts *fwkrequest.TextToSpeechRequest) string {
 		tts.Language,
 		tts.TaskType,
 	} {
-		writeString(part)
+		writeSaltString(d, lenBuf[:], part)
 	}
 	for _, raw := range [][]byte{tts.RefAudio, tts.RefAudio2, tts.References, tts.RefAudioCodes, tts.ExtraParams, tts.SpeakerEmbedding} {
-		writeRaw(raw)
+		writeSaltBytes(d, lenBuf[:], raw)
 	}
 	xVector := ""
 	if tts.XVectorOnlyMode != nil {
 		xVector = strconv.FormatBool(*tts.XVectorOnlyMode)
 	}
-	writeString(xVector)
+	writeSaltString(d, lenBuf[:], xVector)
 	derived := strconv.FormatUint(d.Sum64(), 16)
 	if extraParamsUseRandom(tts.ExtraParams) {
 		derived += ":" + uuid.NewString()
