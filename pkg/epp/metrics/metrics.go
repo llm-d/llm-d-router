@@ -590,6 +590,16 @@ func RecordSchedulerAttempt(err error, targetModelName string, result *fwksched.
 	llmdSchedulerAttemptsTotal.WithLabelValues(SchedulerStatusSuccess, targetModelName, "", "", "").Inc()
 }
 
+// DeleteSchedulerAttemptsEndpoint removes the scheduler attempt series of every target model
+// for an endpoint that left the pool.
+func DeleteSchedulerAttemptsEndpoint(endpointName, namespace, port string) {
+	llmdSchedulerAttemptsTotal.DeletePartialMatch(prometheus.Labels{
+		"endpoint_name": endpointName,
+		"namespace":     namespace,
+		"port":          port,
+	})
+}
+
 const (
 	SchedulerStatusSuccess = "success"
 	SchedulerStatusFailure = "failure"

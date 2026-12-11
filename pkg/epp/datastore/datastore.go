@@ -211,7 +211,7 @@ func (ds *datastore) Clear() {
 	// PoolSet resync.
 	ds.pods.Range(func(k, _ any) bool {
 		if v, ok := ds.pods.LoadAndDelete(k); ok {
-			ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
+			ds.releaseEndpoint(v.(fwkdl.Endpoint))
 		}
 		return true
 	})
@@ -473,7 +473,7 @@ func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
 		}
 		if ep, ok := ds.pods.LoadAndDelete(id); ok {
 			ds.podsVersion.Add(1)
-			ds.epf.ReleaseEndpoint(ep.(fwkdl.Endpoint))
+			ds.releaseEndpoint(ep.(fwkdl.Endpoint))
 		}
 	}
 
@@ -486,7 +486,7 @@ func (ds *datastore) PodDelete(podName string) {
 		if ep.GetMetadata().Name == podName {
 			ds.pods.Delete(k)
 			ds.podsVersion.Add(1)
-			ds.epf.ReleaseEndpoint(ep)
+			ds.releaseEndpoint(ep)
 		}
 		return true
 	})
@@ -501,7 +501,24 @@ func (ds *datastore) EndpointUpsert(ctx context.Context, meta *fwkdl.EndpointMet
 func (ds *datastore) EndpointDelete(id types.NamespacedName) {
 	if v, ok := ds.pods.LoadAndDelete(id); ok {
 		ds.podsVersion.Add(1)
-		ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
+		ds.releaseEndpoint(v.(fwkdl.Endpoint))
+	}
+}
+
+// releaseEndpoint releases an endpoint already removed from the pods map and deletes its
+// scheduler attempt series. The series is kept while another endpoint with the same pod name,
+// namespace and port remains: data-parallel ranks behind one port share it.
+func (ds *datastore) releaseEndpoint(ep fwkdl.Endpoint) {
+	ds.epf.ReleaseEndpoint(ep)
+	meta := ep.GetMetadata()
+	shared := false
+	ds.pods.Range(func(_, v any) bool {
+		other := v.(fwkdl.Endpoint).GetMetadata()
+		shared = other.Name == meta.Name && other.ID.Namespace == meta.ID.Namespace && other.Port == meta.Port
+		return !shared
+	})
+	if !shared {
+		metrics.DeleteSchedulerAttemptsEndpoint(meta.Name, meta.ID.Namespace, meta.Port)
 	}
 }
 
@@ -583,7 +600,7 @@ func (ds *datastore) podResyncAll(ctx context.Context, reader client.Reader) err
 			logger.V(logutil.VERBOSE).Info("Removing endpoint", "endpoint", endpointName)
 			ds.pods.Delete(k)
 			ds.podsVersion.Add(1)
-			ds.epf.ReleaseEndpoint(ep)
+			ds.releaseEndpoint(ep)
 		}
 		return true
 	})
