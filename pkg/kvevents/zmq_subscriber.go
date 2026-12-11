@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -81,6 +82,8 @@ type zmqSubscriber struct {
 	// publisherID identifies the engine process behind the live stream; it
 	// changes only when the engine restarts.
 	publisherID []byte
+	// failedPublisher is the last publisher that answered with SnapshotFailed.
+	failedPublisher []byte
 
 	// resync is set when a consumer dropped its state for this endpoint while
 	// the stream stayed continuous, so only a rebuild restores that state.
@@ -278,6 +281,13 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			missed := seq - z.lastSeq - 1
 			metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
 			metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(missed))
+			if z.snapshotsFailed() {
+				// No snapshot can fill the gap, so the pod follows live events alone.
+				z.hasLastSeq = false
+				z.setLiveOnly(true)
+				z.addTask(ctx, topic, seq, payload)
+				continue
+			}
 			if !z.canAttemptReplay() {
 				metrics.EventsDropped.WithLabelValues(z.podIdentifier, "replay_cooldown").Inc()
 				debugLogger.Info("Dropping event while the snapshot is in cooldown",
@@ -438,7 +448,24 @@ func (z *zmqSubscriber) takeResync() bool {
 }
 
 func (z *zmqSubscriber) canAttemptReplay() bool {
-	return z.lastReplayFailure.IsZero() || time.Since(z.lastReplayFailure) >= z.replayTimers.Cooldown
+	return !z.snapshotsFailed() &&
+		(z.lastReplayFailure.IsZero() || time.Since(z.lastReplayFailure) >= z.replayTimers.Cooldown)
+}
+
+// snapshotsFailed reports whether the live stream's publisher answered with
+// SnapshotFailed.
+func (z *zmqSubscriber) snapshotsFailed() bool {
+	return z.failedPublisher != nil && bytes.Equal(z.failedPublisher, z.publisherID)
+}
+
+// markSnapshotFailed holds off snapshot requests to publisherID. A stream
+// whose publisher is not known yet takes this one, so a different identity
+// later shows as a restart.
+func (z *zmqSubscriber) markSnapshotFailed(publisherID []byte) {
+	if z.publisherID == nil {
+		z.publisherID = bytes.Clone(publisherID)
+	}
+	z.failedPublisher = bytes.Clone(publisherID)
 }
 
 // setLiveOnly moves LiveOnlySubscribers when liveOnly changes.
@@ -456,7 +483,8 @@ func (z *zmqSubscriber) setLiveOnly(liveOnly bool) {
 
 // requestSnapshot queues the publisher's snapshot, event batches that rebuild
 // its cache state up to a sequence cut, and resumes the stream after the cut.
-// A failure starts the cooldown.
+// A failure starts the cooldown; a SnapshotFailed reply marks the publisher
+// instead.
 func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool {
 	logger := log.FromContext(ctx).WithName("zmq-snapshot").WithValues("podIdentifier", z.podIdentifier)
 	started := time.Now()
@@ -466,6 +494,13 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool 
 	}
 	if err == nil && z.resyncing && cut < int64(z.resyncThrough) { //nolint:gosec // wire sequences fit int64
 		err = fmt.Errorf("snapshot cut %d is behind the stream at %d", cut, z.resyncThrough)
+	}
+	if errors.Is(err, errSnapshotFailed) && len(publisherID) > 0 &&
+		(z.publisherID == nil || bytes.Equal(publisherID, z.publisherID)) {
+		z.markSnapshotFailed(publisherID)
+		metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "snapshot").Inc()
+		logger.Error(err, "Failed to load snapshot", "snapshotEndpoint", z.snapshotEndpoint)
+		return false
 	}
 	if err != nil {
 		z.lastReplayFailure = time.Now()
@@ -509,7 +544,8 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool 
 
 // fetchSnapshot requests the snapshot. The reply frames are an 8-byte signed
 // sequence cut, the 16-byte publisher identity and the event batches; a cut
-// below -1 means the publisher cannot serve one.
+// below -1 means the publisher cannot serve one. An engine adapter that
+// implements ChunkedSnapshotDecoder reads its engine's chunked reply instead.
 func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]byte, error) {
 	// The wait for a slot is bounded by the loads ahead of it, each of which
 	// holds its slot for at most snapshotTimeout.
@@ -519,13 +555,16 @@ func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]b
 	defer z.pool.replayLimiter.Release(1)
 	ctx, cancel := context.WithTimeout(ctx, z.pool.snapshotTimeout)
 	defer cancel()
+	if decoder, ok := z.pool.adapter.(ChunkedSnapshotDecoder); ok {
+		return z.fetchChunkedSnapshot(ctx, decoder)
+	}
 
 	req := zmq4.NewReq(ctx, zmq4.WithTimeout(z.pool.snapshotTimeout), zmq4.WithDialerMaxRetries(0))
 	defer req.Close()
 	if err := req.Dial(z.snapshotEndpoint); err != nil {
 		return 0, nil, nil, err
 	}
-	if err := req.Send(zmq4.NewMsgString("snapshot")); err != nil {
+	if err := req.Send(zmq4.NewMsgString(snapshotRequest)); err != nil {
 		return 0, nil, nil, err
 	}
 	msg, err := req.Recv()
