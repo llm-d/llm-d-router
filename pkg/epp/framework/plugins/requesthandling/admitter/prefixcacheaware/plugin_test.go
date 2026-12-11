@@ -366,6 +366,25 @@ func TestAdmitSkipsNonSheddableRequests(t *testing.T) {
 	assert.Equal(t, 1, testutil.CollectAndCount(decisions))
 }
 
+// TestAdmitSheddablePriorityBelow checks that the configured cutoff, not zero,
+// separates sheddable requests from protected ones.
+func TestAdmitSheddablePriorityBelow(t *testing.T) {
+	resetMetrics()
+	config := validConfig()
+	config.SheddablePriorityBelow = 61
+	p := mustNew(t, config, &fakeDetector{saturation: 0.95})
+	cold := []fwksched.Endpoint{makeEndpoint("cold", 0, 9000)}
+	request := func(priority int) *fwksched.InferenceRequest {
+		return &fwksched.InferenceRequest{Objectives: fwksched.RequestObjectives{Priority: priority}}
+	}
+
+	assert.Error(t, p.Admit(context.Background(), request(60), cold), "priority below the cutoff is shed when cold")
+	assert.Equal(t, 1.0, decisionCount(outcomeShedCold))
+
+	assert.NoError(t, p.Admit(context.Background(), request(61), cold), "priority at the cutoff is protected")
+	assert.Equal(t, 1, testutil.CollectAndCount(decisions), "a protected request records no decision")
+}
+
 // TestAdmitUsesDetectorFilter checks the hit-ratio and uncached-token decisions
 // against the pods the referenced detector's Filter keeps. Saturation stays on
 // the full post-screener list. A fail-open Filter result, the original list,

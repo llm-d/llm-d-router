@@ -366,8 +366,8 @@ func TestDecodeStageMarkerChargesDecodeEndpoint(t *testing.T) {
 }
 
 // TestMarkedResponseOutsideFailureCodesResetsNothing covers a marked response
-// whose status is outside responseFailureCodes, such as the 504 of a prefill
-// KV-wait timeout: it is neither a failure nor a reset for any endpoint.
+// whose status is outside responseFailureCodes (other than a prefill 504
+// timeout): it is neither a failure nor a reset for any endpoint.
 func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 	f, _ := newTestFilter(t, parameters{})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
@@ -376,7 +376,7 @@ func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
 
 	for range 10 {
-		pdRespond(f, request, decode, "504", routing.StagePrefill)
+		pdRespond(f, request, decode, "500", routing.StagePrefill)
 	}
 	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)),
 		"a status outside the failure codes ejects no endpoint")
@@ -385,11 +385,51 @@ func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 		pdRespond(f, request, decode, "503", routing.StagePrefill)
 	}
 	for range 10 {
-		pdRespond(f, request, decode, "504", routing.StagePrefill)
+		pdRespond(f, request, decode, "500", routing.StagePrefill)
 	}
 	pdRespond(f, request, decode, "503", routing.StagePrefill)
 	assert.Equal(t, []string{"decode"}, names(f.Filter(context.Background(), nil, candidates)),
 		"a status outside the failure codes does not reset the failure run")
+}
+
+// TestPrefillTimeoutChargesPrefillEndpoint covers a 504 response attributed to
+// the prefill stage: it charges and ejects the prefill endpoint even when 504
+// is outside responseFailureCodes, while non-PD and decode 504s still follow
+// responseFailureCodes.
+func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
+	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+	request := pdRequest(decode, prefill)
+	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+	for range 5 {
+		f.ResponseHeader(t.Context(), nil,
+			&fwkrh.Response{Headers: map[string]string{reqcommon.PseudoHeaderStatus: "504"}}, decode)
+	}
+	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"non-PD 504s do not eject when 504 is outside responseFailureCodes")
+	require.InDelta(t, 0, counterValue(t, ejections, "health", reasonResponse), 0)
+
+	for _, stage := range []string{routing.StageDecode, routing.StageNone, routing.StageNonePrefilled} {
+		for range 5 {
+			pdRespond(f, request, decode, "504", stage)
+		}
+		require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+			"stage %q 504s do not eject when 504 is outside responseFailureCodes", stage)
+		require.InDelta(t, 0, counterValue(t, ejections, "health", reasonResponse), 0)
+	}
+
+	for range 2 {
+		pdRespond(f, request, decode, "504", routing.StagePrefill)
+	}
+	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"two prefill timeouts are below the threshold")
+
+	pdRespond(f, request, decode, "504", routing.StagePrefill)
+	assert.Equal(t, []string{"decode"}, names(f.Filter(t.Context(), nil, candidates)),
+		"the third prefill 504 ejects the prefill endpoint while decode stays healthy")
+	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonResponse), 0)
 }
 
 // TestMarkerIgnoredWithoutDisaggregatedStage covers a pool without the sidecar,
