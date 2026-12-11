@@ -53,7 +53,6 @@ func TestSharedSessionEventSource(t *testing.T) {
 	cfg := kvevents.DefaultConfig()
 	cfg.PodDiscoveryConfig.SocketPort = port
 	cfg.PodDiscoveryConfig.PodLabelSelector = ""
-	cfg.PodDiscoveryConfig.ReplaySocketPort = -1
 	p, err := New(ctx, "cache", PluginConfig{CacheNamespace: "model-v1", SessionCacheRequestProducerName: "sessions", IndexConfig: kvblock.DefaultIndexConfig()})
 	require.NoError(t, err)
 	sessions := &testSessionProducer{observations: make(map[string]attrsession.SessionCachePrefix)}
