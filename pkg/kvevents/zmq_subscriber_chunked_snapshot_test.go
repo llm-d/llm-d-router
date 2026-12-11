@@ -51,6 +51,8 @@ type chunkedSnapshotServer struct {
 	// hangUp closes the socket after a reply, as a publisher that exits
 	// mid-reply.
 	hangUp bool
+	// gate, when set, holds each snapshot reply until it is closed.
+	gate chan struct{}
 	// laterCursor, when set, is the cursor of every chunk after the first.
 	laterCursor *int64
 	// topic is named in every header; the harness sets it to the live topic.
@@ -139,8 +141,15 @@ func startChunkedSnapshotServer(t *testing.T, ctx context.Context) (*chunkedSnap
 				}
 				replies = append(replies, zmq4.NewMsgFrom(client, []byte{}, header, batch))
 			}
-			hangUp := server.hangUp
+			hangUp, gate := server.hangUp, server.gate
 			server.mu.Unlock()
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return
+				}
+			}
 			for _, reply := range replies {
 				if err := router.Send(reply); err != nil {
 					return
@@ -589,6 +598,131 @@ func TestSGLangChunkedSnapshot_FailedCursorStillCountsGaps(t *testing.T) {
 	assert.Equal(t, missed0+3, missed())
 	assert.True(t, resident(h, 100), "without a snapshot the pod keeps its blocks")
 	assert.Equal(t, int32(1), server.requests.Load(), "a failed publisher is not asked for a snapshot")
+}
+
+func TestSGLangChunkedSnapshot_LiveGapReloads(t *testing.T) {
+	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
+	})
+	require.Eventually(t, func() bool { return resident(h, 100) && resident(h, 101) },
+		5*time.Second, 50*time.Millisecond)
+	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
+	require.Eventually(t, func() bool { return resident(h, 200) }, 5*time.Second, 50*time.Millisecond)
+
+	// Batch 7 (101 evicted, 300 stored) is lost, and batch 8 shows the gap.
+	server.mu.Lock()
+	server.cursor = 8
+	server.batches = [][]byte{
+		buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 200),
+		buildSGLangStoredPayload(t, 300), buildSGLangStoredPayload(t, 400),
+	}
+	server.mu.Unlock()
+	h.send(t, 8, identified(t, buildSGLangStoredPayload(t, 400), 0))
+	require.Eventually(t, func() bool { return !resident(h, 101) && resident(h, 300) && resident(h, 400) },
+		5*time.Second, 20*time.Millisecond, "a gap must replace the pod's state with a new snapshot")
+	assert.Equal(t, int32(2), server.requests.Load())
+
+	// The stream continues after the reloaded cursor.
+	h.send(t, 9, identified(t, buildSGLangStoredPayload(t, 500), 0))
+	require.Eventually(t, func() bool { return resident(h, 500) }, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestSGLangChunkedSnapshot_SilentStreamWithMovingCursorReconnects(t *testing.T) {
+	timers := fastCursorPoll
+	timers.RetryInterval = 500 * time.Millisecond
+	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
+	})
+	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 50*time.Millisecond)
+	reconnects := testutil.ToFloat64(metrics.SubscriberReconnections.WithLabelValues(t.Name()))
+
+	// The publisher keeps publishing, and none of its batches reach the
+	// subscriber, as over a half-open connection: the cursor moves between
+	// every two polls. The gate holds the next snapshot reply.
+	gate := make(chan struct{})
+	server.mu.Lock()
+	server.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
+	server.gate = gate
+	server.mu.Unlock()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(timers.CursorPoll / 2)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				server.mu.Lock()
+				server.cursor++
+				server.mu.Unlock()
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+
+	// The next snapshot is requested on a new connection, and the pod keeps
+	// its blocks until that snapshot replaces them.
+	require.Eventually(t, func() bool { return server.requests.Load() >= 2 }, 3*time.Second, 20*time.Millisecond)
+	assert.Greater(t, testutil.ToFloat64(metrics.SubscriberReconnections.WithLabelValues(t.Name())), reconnects,
+		"a moving cursor must not reload over the silent connection")
+	assert.True(t, resident(h, 100), "the pod keeps its blocks until the snapshot on connect replaces them")
+	close(gate)
+	require.Eventually(t, func() bool { return resident(h, 101) }, 3*time.Second, 50*time.Millisecond,
+		"the snapshot on connect must load")
+}
+
+func TestSGLangChunkedSnapshot_RestartWhileReconnectingReloadsOnConnect(t *testing.T) {
+	timers := fastCursorPoll
+	timers.RetryInterval = 500 * time.Millisecond
+	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 900)}
+	})
+	require.Eventually(t, func() bool { return resident(h, 900) }, 5*time.Second, 50*time.Millisecond)
+
+	// The cursor moves while the stream stays silent, so the subscriber
+	// disconnects to connect again.
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(timers.CursorPoll / 2)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				server.mu.Lock()
+				server.cursor++
+				server.mu.Unlock()
+			}
+		}
+	}()
+	var once sync.Once
+	stopMoving := func() { once.Do(func() { close(stop); <-done }) }
+	t.Cleanup(stopMoving)
+	topics, ok := h.pub.(zmq4.Topics)
+	require.True(t, ok)
+	require.Eventually(t, func() bool { return len(topics.Topics()) == 0 }, 3*time.Second, 10*time.Millisecond)
+	stopMoving()
+
+	// The engine restarts before the subscriber connects again.
+	server.mu.Lock()
+	server.publisher = publisherID(1)
+	server.cursor = 2
+	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return !resident(h, 900) && resident(h, 901) },
+		3*time.Second, 20*time.Millisecond, "the snapshot on connect must replace a restarted publisher's state")
 }
 
 func TestSGLangChunkedSnapshot_HeaderWithoutTopicIsRejected(t *testing.T) {
