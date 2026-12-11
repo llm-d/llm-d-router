@@ -20,13 +20,16 @@ Python server.
 - **Model snapshot caching.** Periodically pulls the trained model
   itself from the Python server — coefficients (Bayesian Ridge),
   serialized trees (XGBoost), and bucket counts — on
-  `MetricsRefreshInterval`, and caches it locally. (The server exposes
-  this via a `/metrics`-style endpoint; the artifacts are not sent
-  along with prediction requests.)
-- **Local vs. remote inference.** With the cached snapshot, Bayesian
-  Ridge predictions run in-process from the cached coefficients, no
-  HTTP hop per request. XGBoost and LightGBM predictions go over HTTP
-  via bulk prediction calls.
+  `MetricsRefreshInterval`, and caches it locally. (Bayesian Ridge
+  coefficients and bucket counts are fetched from `GET /metrics`, while
+  XGBoost JSON trees are fetched from `GET /model/ttft/xgb/json` and
+  `GET /model/tpot/xgb/json`; the artifacts are not sent along with
+  prediction requests.)
+- **Local vs. remote inference.** With the cached snapshot, single-item
+  `Predict` evaluates Bayesian Ridge in-process from the cached
+  coefficients with no HTTP hop, while single-item `Predict` for XGBoost
+  or LightGBM and all `PredictBulk` and `PredictBulkStrict` calls
+  (regardless of model type) go over HTTP.
 
 Configuration can be supplied programmatically via `Config` or loaded from
 environment variables via `ConfigFromEnv()`. See [types.go](types.go) for
@@ -38,7 +41,7 @@ the full set of knobs.
   background goroutines (flush loop + coalescing dispatcher).
 - `Start(ctx) error` — prime the predictor with initial server status and
   model info.
-- `PredictBulkStrict`, `AddTrainingEntry`, and related methods — see
+- `PredictBulkStrict`, `AddTrainingDataBulk`, `NewTrainingEntry`, and related methods — see
   [prediction.go](prediction.go), [training.go](training.go).
 
 ## Tests
