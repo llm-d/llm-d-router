@@ -2577,6 +2577,7 @@ func TestOpenAIParser_ParseResponse_Streaming(t *testing.T) {
 					},
 				},
 				StreamedEvents: 1,
+				StopReason:     fwkrh.StopReasonTurnEnded,
 			},
 		},
 		{
@@ -2596,7 +2597,9 @@ func TestOpenAIParser_ParseResponse_Streaming(t *testing.T) {
 					CompletionTokens: 3,
 					TotalTokens:      13,
 				},
-				StreamedEvents: 1,
+				StreamedEvents:            1,
+				StopReason:                fwkrh.StopReasonTurnEnded,
+				StopReasonTerminalFailure: true,
 			},
 		},
 		{
@@ -2608,7 +2611,9 @@ func TestOpenAIParser_ParseResponse_Streaming(t *testing.T) {
 					CompletionTokens: 0,
 					TotalTokens:      10,
 				},
-				StreamedEvents: 1,
+				StreamedEvents:            1,
+				StopReason:                fwkrh.StopReasonUnknown,
+				StopReasonTerminalFailure: true,
 			},
 		},
 		{
@@ -2621,6 +2626,7 @@ func TestOpenAIParser_ParseResponse_Streaming(t *testing.T) {
 					TotalTokens:      49,
 				},
 				StreamedEvents: 2,
+				StopReason:     fwkrh.StopReasonTurnEnded,
 			},
 		},
 		{
@@ -2675,6 +2681,15 @@ func BenchmarkOpenAIParser_ParseResponse_Streaming(b *testing.B) {
 		{
 			name:  "responses_completed",
 			chunk: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":512,\"output_tokens\":128,\"total_tokens\":640,\"input_tokens_details\":{\"cached_tokens\":256}}}}\n\n"),
+		},
+		{
+			name:  "tool_call_finish",
+			chunk: []byte(`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n"),
+		},
+		{
+			name: "responses_function_call",
+			chunk: []byte("event: response.output_item.done\ndata: " + `{"type":"response.output_item.done","item":{"type":"function_call"}}` + "\n\n" +
+				"event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"resp_1"}}` + "\n\n"),
 		},
 		{
 			name:  "speech_audio_done",

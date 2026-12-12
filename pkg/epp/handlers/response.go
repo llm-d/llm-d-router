@@ -147,6 +147,10 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	}
 	if parsedResp != nil {
 		reqCtx.StreamedEvents += parsedResp.StreamedEvents
+		if !reqCtx.stopReasonTerminalFailure {
+			reqCtx.StopReason = fwkrh.MergeStopReason(reqCtx.StopReason, parsedResp.StopReason, parsedResp.StopReasonTerminalFailure)
+			reqCtx.stopReasonTerminalFailure = parsedResp.StopReasonTerminalFailure
+		}
 	}
 	if parsedResp != nil && parsedResp.Usage != nil {
 		mergeUsage(&reqCtx.Usage, *parsedResp.Usage)
