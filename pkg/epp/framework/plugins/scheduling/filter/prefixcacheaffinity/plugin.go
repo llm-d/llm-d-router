@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -44,6 +45,7 @@ import (
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	schedplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 )
 
 const (
@@ -71,6 +73,10 @@ const (
 	// PeakPrefillThroughput, reading InFlightLoad (produced by the
 	// in-flight-load-producer).
 	TTFTSourcePrefillThroughput TTFTSource = "prefillThroughput"
+	// TTFTSourcePrefillSteps estimates TTFT from the PrefillSteps profile of an
+	// engine that prefills in steps, reading InFlightLoad and
+	// UncachedRequestTokens (produced by the in-flight-load-producer).
+	TTFTSourcePrefillSteps TTFTSource = "prefillSteps"
 )
 
 const (
@@ -103,9 +109,12 @@ type Config struct {
 
 	// TTFTSource selects where the load gate reads per-endpoint TTFT from.
 	// TTFTSourcePrefillThroughput (default) estimates it from in-flight tokens and
-	// PeakPrefillThroughput; TTFTSourceLatencyPredictor reads predicted TTFT from
-	// the latency predictor.
+	// PeakPrefillThroughput; TTFTSourcePrefillSteps estimates it from PrefillSteps;
+	// TTFTSourceLatencyPredictor reads predicted TTFT from the latency predictor.
 	TTFTSource TTFTSource `json:"ttftSource,omitempty"`
+
+	// PrefillSteps is the engine profile used when TTFTSource is prefillSteps.
+	PrefillSteps *PrefillSteps `json:"prefillSteps,omitempty"`
 
 	// PeakPrefillThroughput is the peak prefill throughput in tokens/sec, used to
 	// estimate TTFT from in-flight tokens when TTFTSource is prefillThroughput:
@@ -224,8 +233,15 @@ func (c *Config) validate() error {
 	}
 	switch c.TTFTSource {
 	case TTFTSourceLatencyPredictor, TTFTSourcePrefillThroughput:
+		if c.PrefillSteps != nil {
+			return fmt.Errorf("prefillSteps cannot be set when ttftSource is %q", c.TTFTSource)
+		}
+	case TTFTSourcePrefillSteps:
+		if err := c.PrefillSteps.validate(); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("ttftSource must be %q or %q, got %q", TTFTSourceLatencyPredictor, TTFTSourcePrefillThroughput, c.TTFTSource)
+		return fmt.Errorf("ttftSource must be %q, %q or %q, got %q", TTFTSourceLatencyPredictor, TTFTSourcePrefillThroughput, TTFTSourcePrefillSteps, c.TTFTSource)
 	}
 	switch c.TTFTEstimate {
 	case TTFTEstimateBackLog, TTFTEstimateFull:
@@ -241,7 +257,7 @@ func (c *Config) validate() error {
 	if c.MaxColdKVCacheUsage < 0 || c.MaxColdKVCacheUsage > 1.0 {
 		return fmt.Errorf("maxColdKVCacheUsage must be in [0, 1], got %f", c.MaxColdKVCacheUsage)
 	}
-	if !c.usesLatencyPredictor() && c.MaxTTFTPenaltyMs > 0 && c.PeakPrefillThroughput == 0 {
+	if c.TTFTSource == TTFTSourcePrefillThroughput && c.MaxTTFTPenaltyMs > 0 && c.PeakPrefillThroughput == 0 {
 		return errors.New("peakPrefillThroughput must be > 0 when ttftSource is prefillThroughput")
 	}
 	return nil
@@ -254,8 +270,18 @@ func (c *Config) usesLatencyPredictor() bool {
 	return c.TTFTSource == TTFTSourceLatencyPredictor
 }
 
+func (c *Config) usesPrefillSteps() bool {
+	return c.TTFTSource == TTFTSourcePrefillSteps
+}
+
 func (c *Config) usesFullEstimate() bool {
 	return c.TTFTEstimate == TTFTEstimateFull
+}
+
+// needsUncachedTokens reports whether the estimate counts the request's own
+// uncached tokens. The step estimate always does.
+func (c *Config) needsUncachedTokens() bool {
+	return c.usesFullEstimate() || c.usesPrefillSteps()
 }
 
 func (p *Plugin) TypedName() fwkplugin.TypedName {
@@ -381,11 +407,11 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 			required[p.latencyPredictionInfoDataKey] = attrlatency.LatencyPredictionInfo{}
 		} else {
 			required[p.inFlightLoadDataKey] = attrconcurrency.InFlightLoad{}
-			if p.config.usesFullEstimate() {
+			if p.config.needsUncachedTokens() {
 				required[p.uncachedRequestDataKey] = attrconcurrency.UncachedRequestTokens{}
-				if p.config.QueueWaitKVCacheThreshold > 0 {
-					optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
-				}
+			}
+			if p.config.usesFullEstimate() && p.config.QueueWaitKVCacheThreshold > 0 {
+				optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
 			}
 		}
 	}
@@ -485,8 +511,8 @@ func (p *Plugin) bestTTFT(endpoints []fwksched.Endpoint) (float64, bool) {
 }
 
 // endpointTTFT returns the predicted TTFT (ms) for an endpoint, either from the
-// latency predictor or estimated from in-flight tokens and peak prefill
-// throughput. Endpoints missing the required attribute contribute no signal:
+// latency predictor or estimated from in-flight load with peak prefill
+// throughput or the step profile. Endpoints missing the required attribute contribute no signal:
 // the function returns false and the endpoint is excluded from the bestTTFT calculation.
 func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 	if p.config.usesLatencyPredictor() {
@@ -500,14 +526,31 @@ func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	if !p.config.usesFullEstimate() {
+	if !p.config.needsUncachedTokens() {
 		return float64(load.Tokens) / p.config.PeakPrefillThroughput * 1000, true
 	}
 	uncachedTokens, ok := p.uncachedRequestTokens(ep)
 	if !ok {
 		return 0, false
 	}
-	queued := p.queuedRequests(ep, load)
+	var queued int64
+	if p.config.usesFullEstimate() {
+		queued = p.queuedRequests(ep, load)
+	}
+	if p.config.usesPrefillSteps() {
+		steps := p.config.PrefillSteps
+		var cached, outsideGPU int64
+		if steps.RestoreMs > 0 || steps.ReadMicrosecondsPerToken > 0 {
+			cached, outsideGPU = p.cachedRequestTokens(ep)
+		}
+		var restoreMs float64
+		if outsideGPU > 0 {
+			restoreMs = steps.RestoreMs
+		}
+		// The queued requests are charged their wait instead of a request's share of a step.
+		pending := max(load.PendingRequests-queued, 0)
+		return steps.ttftMs(pending, uncachedTokens, cached, restoreMs) + queueWaitMs(load, queued), true
+	}
 	tokens := float64(load.Tokens)
 	if queued > 0 && load.PendingRequests > 0 {
 		// The queued requests' prefill comes after their wait, which the queue
@@ -555,6 +598,40 @@ func (p *Plugin) inFlightLoad(ep fwksched.Endpoint) (*attrconcurrency.InFlightLo
 		}
 	}
 	return nil, false
+}
+
+// cachedRequestTokens returns the number of the request's prompt tokens the
+// endpoint holds in its cache, and how many of those it holds outside GPU
+// memory. Both are 0 when the endpoint has no prefix match info, and the
+// second is 0 when the producer supplies no tier data.
+func (p *Plugin) cachedRequestTokens(ep fwksched.Endpoint) (cached, outsideGPU int64) {
+	// The filter only reads the match info, so it skips the deep copy Get makes
+	// for every candidate endpoint.
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	var (
+		raw fwkdl.Cloneable
+		ok  bool
+	)
+	if pk, isPeeker := ep.(peeker); isPeeker {
+		raw, ok = pk.Peek(p.prefixMatchDataKey)
+	} else {
+		raw, ok = ep.Get(p.prefixMatchDataKey)
+	}
+	if !ok {
+		return 0, 0
+	}
+	info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
+	if !ok || info == nil {
+		return 0, 0
+	}
+	blockSize := int64(info.BlockSizeTokens())
+	cached = int64(info.CachedBlockCount()) * blockSize
+	if byTier := info.CachedBlocksByTier(); byTier != nil {
+		outsideGPU = max(int64(info.ConfirmedCachedBlockCount()-byTier[kvcache.GPUTier])*blockSize, 0)
+	}
+	return cached, outsideGPU
 }
 
 // uncachedRequestTokens returns the number of tokens from the current request
