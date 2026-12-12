@@ -127,7 +127,7 @@ The table shows how each adapter produces the events and applies the actions:
 | Response headers | `ResponseHeaders` message | Response from the pod transport |
 | Response body chunk | `ResponseBody` message | Each `Read` of the response body |
 | Response end | End of stream or trailers | `io.EOF` or `Close` |
-| Eviction | `ImmediateResponse` with `429` | Cancel the upstream request |
+| Eviction | `ImmediateResponse` with `429` | The session context cancels the upstream request |
 
 Standalone `cmd/epp` uses the same engine through the `ext_proc` adapter. The `ext_proc` test suites verify that its behavior does not change (Section 10).
 
@@ -159,7 +159,7 @@ The table compares the architectural pros and cons of the separate-component top
 | `pkg/epp/requestcontrol` | Owns `RequestContext` and `ParserRegistry`. Reads caller trust from the `Session` |
 | `pkg/epp/handlers` | Becomes the `ext_proc` adapter over the engine |
 | `pkg/common/error` | Already done in [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202): dropped its Envoy import and moved `BuildErrResponse` to `pkg/common/envoy` |
-| `cmd/epp` | Same flags and behavior. Assembly moves into `pkg/epp/engine` |
+| `cmd/epp` | Same flags and behavior. Engine assembly moves into `pkg/epp/engine`. The manager, the leader lease, the health server, and the drain sequence stay |
 | `pkg/epp/engine` and `pkg/epp/proxy` | New packages |
 | Coordinator pipeline steps | None |
 | `pkg/coordinator/connectors/kv` | A `kv-none` connector for non-disaggregated deployments |
@@ -289,37 +289,41 @@ type Config struct {
 	RequestBodyMemoryLimit     int64
 	EmitEndpointScores         bool
 	EnableToolCallingTelemetry bool
-
-	// Metrics and admin server.
-	MetricsPort         uint16
-	MetricsEndpointAuth bool
-	EnablePprof         bool
-	EnableEndpointsAPI  bool
 }
 
 type Option func(*Engine)
 
 // Optional dependencies injected by the host process.
-func WithRestConfig(cfg *rest.Config) Option
 func WithEndpointDiscovery(disc fwkdl.EndpointDiscovery) Option
 func WithLogger(logger logr.Logger) Option
 
 type Engine struct { /* datastore, director, dlRuntime, parserRegistry, evictionLookup, ... */ }
 
 func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error)
+
+// SetupWithManager registers the reconcilers, the notification sources, and
+// peer discovery. The binary calls it with Kubernetes discovery only.
+func (e *Engine) SetupWithManager(mgr ctrl.Manager) error
+
+// Start runs the serving components and blocks until ctx ends. It returns the
+// first component error.
 func (e *Engine) Start(ctx context.Context) error
 func (e *Engine) Ready() error
-func (e *Engine) Shutdown(ctx context.Context) error
+
+// AdminHandlers returns /debug/plugins/state and /v1/endpoints, keyed by path.
+func (e *Engine) AdminHandlers() map[string]http.Handler
 func (e *Engine) NewSession(ctx context.Context) *Session
 ```
 
-The `ext_proc` fields of `runserver.Options` stay in `cmd/epp`. Those fields include the gRPC port, the message size limits, the health port, and the serving certificates.
+The `ext_proc` fields of `runserver.Options` stay in `cmd/epp`. Those fields include the gRPC port, the message size limits, the health port, and the serving certificates. The settings of the manager and of the metrics and admin server also stay in the binary. Those settings include leader election, the metrics port, metrics authentication, and pprof.
 
-`Engine.Start` uses two contexts. The caller passes a control-plane context, and its cancellation stops Kubernetes watches and releases leader leases. The engine holds an internal `servingCtx` that stays active until `Engine.Shutdown` runs. `cmd/epp` cancels the control-plane context at `SIGTERM` to release its lease, which preserves the drain behavior in `cmd/epp/runner/runner.go`. `cmd/router` holds no lease and cancels that context after its HTTP server stops (Section 7.1).
+The binary owns the controller manager, the leader lease, and all listeners. Both binaries build the manager with `runserver.NewDefaultManager`, which keeps the Pod cache scope. With Kubernetes discovery, `SetupWithManager` registers the reconcilers, the notification sources, and peer discovery into that manager. File discovery needs no manager, and the binary skips that call.
 
-`Engine.Ready` combines the readiness checks from `cmd/epp/runner/health.go`. It checks datastore pool sync, every plugin that implements `fwkplugin.ReadinessChecker`, and datalayer `Runtime.CheckReady()`. It also checks that a configured parser supports the pool `AppProtocol`. `Engine.Ready` returns an error until the `EndpointDiscovery.Ready()` channel closes, as the file-discovery path in `runner.go` gates its servers.
+`Engine.Start` takes one serving context and blocks until that context ends. It returns the first component error, so the binary can drain and exit. `cmd/epp` keeps `serveWithDrain` in `cmd/epp/runner/runner.go` with no change. It stops its manager at `SIGTERM` to release the lease, tracks `mgr.Elected()` for readiness, and cancels the serving context after the drain. `cmd/router` holds no lease and stops its manager after its HTTP server stops (Section 7.1).
 
-When `WatchConfigFile` is true, the engine watches `ConfigFile` and replaces the scheduling profiles through `ReloadableScheduler`. That logic moves from `cmd/epp/runner/config_reload.go` with no change. The engine also starts the EPP metrics and admin server, as the runner does (Section 7.3).
+`Engine.Ready` combines the readiness checks from `cmd/epp/runner/health.go`. It checks datastore pool sync, every plugin that implements `fwkplugin.ReadinessChecker`, and datalayer `Runtime.CheckReady()`. It also checks that a configured parser supports the pool `AppProtocol`. `Engine.Ready` returns an error until the `EndpointDiscovery.Ready()` channel closes, as the file-discovery path in `runner.go` gates its servers. `Engine.Ready` reports the state of the engine only. `cmd/epp` adds the leader state and the drain state in its health server.
+
+When `WatchConfigFile` is true, the engine watches `ConfigFile` and replaces the scheduling profiles through `ReloadableScheduler`. That logic moves from `cmd/epp/runner/config_reload.go` with no change. The engine starts no listener. `AdminHandlers` returns the handlers for `/debug/plugins/state` and `/v1/endpoints`, and the binary mounts them on its metrics and admin server (Section 7.3).
 
 #### Session API
 
@@ -373,7 +377,6 @@ type RoutingDecision struct {
 	HeaderMutations        HeaderMutations
 	MutatedBody            []byte // nil when the body did not change
 	SkipResponseProcessing bool
-	EvictCh                <-chan struct{}
 	DynamicMetadata        *structpb.Struct // protobuf type, no Envoy import
 }
 
@@ -393,18 +396,26 @@ func (s *Session) OnRequestBody(ctx context.Context, body []byte, metadata map[s
 func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput) ResponseHeaderAction
 func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfStream bool) (out []byte, dynMeta *structpb.Struct)
 func (s *Session) OnResponseTrailers(ctx context.Context, trailers map[string]string)
-func (s *Session) MarkEvicted(reason errcommon.RequestDroppedReason)
+
+// Context returns the session context. The engine cancels it on eviction.
+func (s *Session) Context() context.Context
+
+// EvictionReply returns the reply for an evicted call. It returns nil when the
+// call has no eviction or its response is already complete.
+func (s *Session) EvictionReply() *LocalReply
 func (s *Session) Close(ctx context.Context)
 ```
 
 Key contract details for `Session`:
 
+- **One caller goroutine.** Only one goroutine at a time calls a `Session`, as the `Process` loop does in `pkg/epp/handlers`. The engine writes no session state from another goroutine.
+- **Eviction.** `Context` derives from the context that `NewSession` receives. After scheduling, the engine binds its cancel function to the `EvictionRegistry` entry, and the evictor calls it next to `close(item.EvictCh)`. The adapter observes `Context().Done()` and then calls `EvictionReply`, which returns a `429` with `x-llm-d-request-dropped-reason`, or `RESOURCE_EXHAUSTED` for a gRPC call. `Close` reads the eviction state from the registry and records `Evicted`. `pkg/epp/framework/interface/**` does not change.
 - **Framework interface compatibility.** `OnRequestHeaders` populates `":method"` and `":path"` in the internal request header map. `OnResponseHeaders` populates `":status"` in the response header map. It also maps `ServedEndpoint` into `envoy.lb/x-gateway-destination-endpoint-served` when `in.Metadata` omits that key. Plugins in `pkg/epp/framework/plugins/**` need no code changes.
 - **Pass-through without a second marshal.** If no rewriter or `PreRequest` plugin mutates the request body, `RoutingDecision.MutatedBody` stays `nil`. The proxy then sends the original bytes and does not marshal the body again. Similarly, `OnResponseBodyChunk` returns the input slice unchanged when `TargetModelName == IncomingModelName`.
 - **Guaranteed cleanup.** `Session.Close` is idempotent. If `TargetPod != nil` and the response did not reach `endOfStream`, `Close` sets `TerminationCause` (`ClientDisconnect`, `Evicted`, `NotObserved`, or `Error`). `Close` then calls `Director.HandleResponseBody` with a background context that holds the request logger. `Close` also decrements `llmdRunningRequests`, records outcome metrics, clears eviction state, and ends the OpenTelemetry span.
 - **Admission.** `OnRequestBody` calls `admissionController.Admit` for every `Session`, as `Director.HandleRequest` does for every `ext_proc` stream. Phases 1 to 3 do not change that call.
 - **Caller trust.** `TrustedCaller` tells the engine that the adapter vouches for the router-owned body fields. The engine keeps those fields for a trusted `Session`, unless the request carries `x-llm-d-unsanitized-body: true`. The `ext_proc` adapter leaves the field false, and the engine then verifies the `x-llm-d-trusted-caller-auth` signature.
-- **Body limits.** The engine owns the body size limit and the shared memory budget for bodies. Each adapter reserves from that budget for the bytes that it buffers.
+- **Body limits.** The engine owns the body size limit and the shared memory budget for bodies. Each adapter reserves from that budget for the bytes that it buffers. Each adapter releases those bytes and the reservation once the upstream has the request body. A response stream holds no body charge.
 - **Request identity.** `Engine.NewSession` assigns a new UUID to each session, as `StreamingServer.Process` does for each `ext_proc` stream. Reservations, `PluginState`, and `EvictionRegistry` use that UUID, so worker calls that share one `x-request-id` do not collide.
 - **Dynamic metadata.** `DynamicMetadata` stays `*structpb.Struct`, a protobuf type that adds no Envoy import. The `ext_proc` adapter returns it to Envoy. `cmd/router` has no consumer for it, so `request-attribute-reporter` has no effect there.
 
@@ -414,10 +425,10 @@ Key contract details for `Session`:
 
 - `Process(srv)` opens `sess := s.engine.NewSession(ctx)` and defers `sess.Close(ctx)`.
 - `ProcessingRequest_RequestHeaders` translates Envoy headers into `RequestHeadersInput` and calls `sess.OnRequestHeaders`.
-- `ProcessingRequest_RequestBody` and `RequestTrailers` buffer chunks up to `MaxRequestBodySize` in the existing `sync.Pool`, then call `sess.OnRequestBody`.
+- `ProcessingRequest_RequestBody` and `RequestTrailers` buffer chunks up to `MaxRequestBodySize` in the existing `sync.Pool`, then call `sess.OnRequestBody`. The adapter releases the body and its reservation after it sends the body responses, as the handler does.
 - `RoutingDecision` maps to `extProcPb.ProcessingResponse` messages: `HeaderMutation` (including `x-gateway-destination-endpoint`), `envoy.lb` `structpb.Struct` `DynamicMetadata`, and `62 KB` chunked `BodyMutation` responses.
 - `LocalReply` translates directly into `extProcPb.ImmediateResponse` and sets `GrpcStatus` when `GRPCCode != codes.OK`.
-- When `decision.EvictCh` closes, `Process` calls `sess.MarkEvicted` and sends a `429` `ImmediateResponse`.
+- `Process` selects on `sess.Context().Done()`. When `sess.EvictionReply()` is not nil, it sends that reply as an `ImmediateResponse`.
 - `ResponseHeaders`, `ResponseBody`, and `ResponseTrailers` call the matching `Session` methods and convert `ResponseHeaderAction` and `dynMeta` back to Envoy protobuf responses.
 
 The `ext_proc` unit, integration, and e2e tests verify that behavior does not regress.
@@ -453,13 +464,16 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
    - When `decision.Kind == DecisionLocalReply`, close the session and return a synthetic `*http.Response` from `decision.LocalReply`. On `application/grpc` calls, return a trailers-only HTTP `200` response with `grpc-status`, `grpc-message`, and `LocalReply.Headers`. That preserves Coordinator `rerunOnUnavailable`, `conditional-decode` `FAILED_PRECONDITION` misses, and passthrough gRPC errors.
 4. **Build outbound pod request.** Select `decision.Targets[0]`. Set `outReq.URL.Scheme` to `cfg.BackendScheme` and `outReq.URL.Host` to `target.HostPort`.
    - Apply `HeaderMutations.Remove` and `HeaderMutations.Set`, and skip HTTP/2 pseudo-headers. Parse any `":path"` rewrite with `url.ParseRequestURI` into `outReq.URL.Path`, `outReq.URL.RawPath`, and `outReq.URL.RawQuery`. Remove `x-gateway-destination-endpoint` because the proxy dials the pod directly.
-   - When `decision.MutatedBody != nil`, attach it. Otherwise, attach the bytes from step 3.
-   - Set `outReq.ContentLength` to the length of the attached body, and set `outReq.GetBody` so the transport can replay the body. A `Content-Length` header mutation has no effect here, because `net/http` ignores that header on client requests.
-5. **Bind in-flight eviction.** Derive `upstreamCtx, cancelUpstream := context.WithCancel(req.Context())`. When `decision.EvictCh != nil`, start an eviction watcher. When `decision.EvictCh` closes, call `sess.MarkEvicted` and `cancelUpstream()`.
-   - When eviction fires before response headers arrive, return a synthetic `429` `*http.Response` with `x-llm-d-request-dropped-reason`. On `application/grpc` calls, return trailers-only `ResourceExhausted` instead.
-   - When eviction fires mid-stream, call `cancelUpstream()` to reset the HTTP/2 stream or close the TCP socket. The model server then frees KV cache immediately.
+   - When `decision.MutatedBody != nil`, attach it.
+   - When the body did not change and `req.GetBody` is set, attach the caller's own body from `req.GetBody()`. Coordinator pipeline calls take this path, because their bodies are in-memory segments. Release the copy from step 3 and its reservation before the send.
+   - Otherwise, attach the bytes from step 3. A streamed passthrough body takes this path.
+   - Set `outReq.ContentLength` to the length of the attached body, and set `outReq.GetBody` so the transport can replay the body. `GetBody` reads from a holder, and a release clears that holder, so `outReq` pins no bytes. A `Content-Length` header mutation has no effect here, because `net/http` ignores that header on client requests.
+5. **Bind the session context.** Build `outReq` with `sess.Context()`. The engine cancels that context on eviction, and a client disconnect cancels it through `req.Context()`. `RoundTrip` starts no watcher goroutine.
+   - When eviction fires before response headers arrive, the transport returns an error. Return `sess.EvictionReply()` as a synthetic `429` `*http.Response` with `x-llm-d-request-dropped-reason`. On `application/grpc` calls, return it as trailers-only `ResourceExhausted`.
+   - When eviction fires mid-stream, the context cancel resets the HTTP/2 stream or closes the TCP socket. The model server then frees KV cache immediately, and the next `Read` of the caller returns the error.
 6. **Send the request.** Send `outReq` through `cfg.PodTransport`. `RoundTrip` dials the first target only and never retries.
-   - When the transport returns an error, close the session with cause `Error`. On HTTP calls or a canceled context, return the error so the Coordinator answers `502`. On live `application/grpc` calls, return a trailers-only `grpc-status: 14` (`UNAVAILABLE`) response so `pipeline.max_step_reruns` and gRPC clients match Envoy.
+   - When `cfg.PodTransport.RoundTrip` returns, release the buffered or mutated body and its reservation. A response stream then holds no body charge.
+   - When the transport returns an error with no eviction, close the session with cause `Error`. On HTTP calls or a canceled context, return the error so the Coordinator answers `502`. On live `application/grpc` calls, return a trailers-only `grpc-status: 14` (`UNAVAILABLE`) response so `pipeline.max_step_reruns` and gRPC clients match Envoy.
    - The engine sees no response for that call. The README of `endpoint-health-filter` describes the same result for a connection that a proxy does not open.
    - Poll health in `endpoint-health-filter` removes a pod that refuses connections from the candidates.
 7. **Skip-response fast path.** When `decision.SkipResponseProcessing` is true, call `sess.Close(ctx)` and return `resp` unwrapped. This case covers WebSocket `101` upgrades and parsers that opt out. An unwrapped `resp.Body` preserves the `io.ReadWriteCloser` for WebSocket hijacking in `httputil.ReverseProxy`.
@@ -474,7 +488,8 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 - **Streaming responses (`text/event-stream` or `application/grpc`):** Each `Read(p)` pulls bytes from the upstream body and passes them to `sess.OnResponseBodyChunk(ctx, chunk, false)`. When `TargetModelName == IncomingModelName`, no copy occurs. With a model name rewrite, the output length can differ from the input length, because `rewriteStreamedModelName` carries a partial name to the next chunk. `eppResponseBody` stores bytes beyond `len(p)` in an overflow slice, and the next `Read` drains that slice.
 - **Non-streaming JSON responses:** When `TargetModelName == IncomingModelName`, `eppResponseBody` returns bytes to the caller immediately. It copies those bytes into a small observation buffer and parses them on `io.EOF`. When `TargetModelName != IncomingModelName`, `eppResponseBody` buffers the body until `io.EOF`. It then rewrites the model name and returns the bytes to the caller. Step 8 removes the stale `Content-Length` before the caller reads the body.
 - **Trailers on `io.EOF`:** Go's `http.Transport` populates `resp.Trailer` after `resp.Body.Read` returns `io.EOF`. On `io.EOF`, `eppResponseBody` reads `resp.Trailer`, or reads `resp.Header` for trailers-only gRPC responses. It then calls `sess.OnResponseTrailers`, calls `sess.OnResponseBodyChunk(ctx, nil, true)`, and closes the session.
-- **Early close or disconnect:** `eppResponseBody.Close()` cancels the eviction watcher, closes the upstream body, and calls `sess.Close(ctx)`. This ensures client disconnects and aborted prefill streams always release in-flight load and eviction tracking.
+- **Early close or disconnect:** `eppResponseBody.Close()` closes the upstream body and calls `sess.Close(ctx)`. This ensures client disconnects, evictions, and aborted prefill streams always release in-flight load and eviction tracking.
+- **One goroutine:** `Read` and `Close` run on the caller goroutine. `eppResponseBody` starts no goroutine of its own.
 
 ### 5.4 Coordinator Integration (`pkg/coordinator`)
 
@@ -511,7 +526,7 @@ The engine admits every worker call in `Director.HandleRequest`, as EPP does beh
 - **A rejection can arrive late.** `render` and `encode` run before the later worker calls, so a `429` at `prefill` or `decode` wastes that work.
 - **Encode-only pods do not affect admission.** `partitionEndpoints` excludes `encode`-only pods from both saturation stages. Encode calls therefore wait on prefill and decode saturation, and encode pod load adds no backpressure.
 
-Eviction applies to each worker call. `RequestEvictor` tracks an active call from `PreRequest`. When `EvictCh` closes during `prefill`, `proxy.RoundTripper` cancels the call and returns `429`, which stops the pipeline. When `EvictCh` closes during `decode`, `proxy.RoundTripper` resets the upstream stream, so the worker frees KV cache immediately.
+Eviction applies to each worker call. `RequestEvictor` tracks an active call from `PreRequest`. When the engine evicts a call during `prefill`, the session context cancels the call, and `proxy.RoundTripper` returns `429`, which stops the pipeline. When the engine evicts a call during `decode`, the session context resets the upstream stream, so the worker frees KV cache immediately.
 
 #### Phase 4: Run-Ahead Admission Gate
 
@@ -558,9 +573,10 @@ Coordinator and EPP share one process lifecycle. Coordinator must not serve traf
 - **Shutdown order on `SIGTERM`:**
   1. Call `srv.StartDrain()` so `/readyz` returns `503` and responses send `Connection: close` or HTTP/2 `GOAWAY`.
   2. Wait for `DrainTimeout`, then run `srv.Shutdown(ShutdownTimeout)`. Kubernetes watches stay active, so requests in the drain window schedule on current endpoints.
-  3. Cancel the context for the Kubernetes controller manager to stop watches. `cmd/router` holds no leader lease, so no earlier stop is necessary.
-  4. Call `engine.Shutdown()` to cancel `servingCtx`. This stops datalayer pollers, cross-replica syncers, flow control, and cleanup goroutines for plugin state.
-  5. Flush OpenTelemetry spans and stop the metrics and admin server.
+  3. Cancel the manager context to stop watches. With Kubernetes discovery, the metrics and admin server of the manager stops with it. `cmd/router` holds no leader lease, so no earlier stop is necessary.
+  4. Cancel the engine context, so `engine.Start` returns. This stops datalayer pollers, cross-replica syncers, flow control, and cleanup goroutines for plugin state.
+  5. Flush OpenTelemetry spans. With file discovery, stop the metrics and admin listener.
+- **Component failure:** When the manager or `engine.Start` returns an error before `SIGTERM`, `cmd/router` runs the same shutdown order. It then exits with a non-zero code.
 
 ### 7.2 Backend Transport and TLS
 
@@ -573,8 +589,8 @@ In remote-gateway mode, `gateway.Client` opens connections to one gateway host. 
 
 ### 7.3 Observability
 
-- **Metrics and admin server:** `cmd/router` runs one metrics and admin server, the EPP server. With Kubernetes discovery, `MetricsEndpointAuth` turns authentication and authorization on by default. With file discovery, `serveMetrics` exposes `/metrics` without that filter. The server also serves pprof, `/debug/plugins/state`, and the optional `GET /v1/endpoints`.
-- **Metrics:** Coordinator metrics (`llm_d_coordinator`) and EPP metrics (`llm_d_epp`) register into `sigs.k8s.io/controller-runtime/pkg/metrics.Registry`. The EPP server exposes both metric families with zero name collisions. The Coordinator metrics server does not start in `cmd/router`. Standalone Coordinator serves `/metrics` without authentication, so existing scrapers for `llm_d_coordinator` need a bearer token (or `MetricsEndpointAuth` off) under Kubernetes discovery.
+- **Metrics and admin server:** `cmd/router` owns one metrics and admin server and follows the two paths of the EPP runner. With Kubernetes discovery, it uses the metrics server of its manager, and `MetricsEndpointAuth` turns authentication and authorization on by default. With file discovery, it serves `/metrics` on a plain listener without that filter. The server also serves pprof and the handlers from `engine.AdminHandlers()`: `/debug/plugins/state` and the optional `GET /v1/endpoints`.
+- **Metrics:** Coordinator metrics (`llm_d_coordinator`) and EPP metrics (`llm_d_epp`) register into `sigs.k8s.io/controller-runtime/pkg/metrics.Registry`. That server exposes both metric families with zero name collisions. The Coordinator metrics server does not start in `cmd/router`. Standalone Coordinator serves `/metrics` without authentication, so existing scrapers for `llm_d_coordinator` need a bearer token (or `MetricsEndpointAuth` off) under Kubernetes discovery.
 - **Logging:** Both components share `pkg/common/observability/logging` (`ctrl.Log` with zap). The combined binary initializes logging once at startup.
 - **Tracing:** Both components share `pkg/common/observability/tracing`. In linked mode, `engine.Session` and `Director.HandleRequest` (`request_orchestration`) both start spans with `trace.SpanKindInternal` instead of `trace.SpanKindServer`. Those spans become children of the Coordinator step span. Standalone `ext_proc` mode keeps `trace.SpanKindServer` for Phase 1 parity.
 
@@ -626,7 +642,7 @@ Example `cmd/router` configuration layout:
 ```yaml
 server:
   listen_addr: ":8080"
-  metrics_port: 9090 # the EPP metrics and admin server
+  metrics_port: 9090 # the metrics and admin server of cmd/router
   drain_timeout: 15s
   shutdown_timeout: 25s
 
@@ -666,7 +682,7 @@ The default body limits differ on `upstream/main`: `64 MiB` (`BytesPerMB = 1024 
 - When `server.max_request_body_size` stays unset, `cmd/router` clamps the default for both layers to `min(64 MiB, RequestBodyMemoryLimit/2)`. Small pods under `1 GiB` then start cleanly.
 - When an operator sets `server.max_request_body_size` above `RequestBodyMemoryLimit`, startup validation fails. The operator then raises pod memory (`GOMEMLIMIT`) or sets `epp.request_body_memory_limit`.
 
-In Phase 2, each active body stays in memory twice: once in the Coordinator and once in `proxy.RoundTripper` for the engine. Size pod memory for twice the peak concurrent body bytes, and allocate at least `2 GiB` to keep the full `64 MiB` default. Phase 3 removes the duplicate copy.
+In Phase 2, a pipeline body stays in memory twice only until the engine returns its decision. That period includes the flow-control queue wait. The proxy then sends the Coordinator segments and releases the engine copy with its reservation (Section 5.3, step 4). Size pod memory for twice the peak body bytes of calls in admission, and allocate at least `2 GiB` to keep the full `64 MiB` default. Phase 3 removes the duplicate copy.
 
 The same `cmd/router` binary supports three single-pool deployment modes through `pipeline`:
 
@@ -693,17 +709,17 @@ The one-release chart is the baseline alternative, because it needs the least wo
 
 1. Move `ParserRegistry` and transport-neutral `RequestContext` out of `pkg/epp/handlers`.
 2. Reuse `errcommon.FormatError` from [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202) inside `engine.Session` so `pkg/common/error` stays free of `envoyproxy/go-control-plane`.
-3. Extract `engine.Engine` and `engine.Session` from `cmd/epp/runner` and `pkg/epp/handlers/server.go`.
+3. Extract `engine.Engine` and `engine.Session` from `cmd/epp/runner` and `pkg/epp/handlers/server.go`. Keep the manager, the leader lease, the health server, and `serveWithDrain` in `cmd/epp`.
 4. Rewrite `pkg/epp/handlers.StreamingServer` as a thin `ext_proc` adapter over `engine.Session`.
 5. Land the phase as a series of small pull requests with no behavior change. The cited packages change every day on `upstream/main`, so one large pull request cannot stay current.
 6. **Verification:** Run `make presubmit`, `make test-unit`, `make test-integration-hermetic`, and `make test-e2e`. The handler benchmarks must show no regression, for example `BenchmarkProcessInFlightRetainedHeap` and `BenchmarkHandleResponseBody`. Add a `go list -deps` test for `pkg/epp/engine`, `pkg/epp/requestcontrol`, `pkg/epp/config`, and `pkg/common/error`. Assert that none of them import `github.com/envoyproxy/go-control-plane`.
 
 ### Phase 2: Add `pkg/epp/proxy` and `cmd/router` (Behavior Parity)
 
-1. Implement `pkg/epp/proxy.RoundTripper` and `eppResponseBody`. Add unit tests for HTTP and trailers-only gRPC local replies (`GET /v1/models`, `412`/`FAILED_PRECONDITION`, `429`, `503`/`UNAVAILABLE`). Also test header mutations, chunk-boundary model rewrites, and dial errors. Test WebSocket `101` pass-through, gRPC trailers, client disconnect cleanup, `EvictCh` eviction, and caller trust.
+1. Implement `pkg/epp/proxy.RoundTripper` and `eppResponseBody`. Add unit tests for HTTP and trailers-only gRPC local replies (`GET /v1/models`, `412`/`FAILED_PRECONDITION`, `429`, `503`/`UNAVAILABLE`). Also test header mutations, chunk-boundary model rewrites, and dial errors. Test WebSocket `101` pass-through, gRPC trailers, client disconnect cleanup, eviction before and after response headers, and caller trust. Run the adapter tests with the race detector. Test that a decode stream holds no body reservation after the response headers.
 2. Add `gateway.NewWithRoundTripper` to `pkg/coordinator/gateway` and `kv-none` to `pkg/coordinator/connectors/kv`. Add the `steps: []` passthrough mode and `WithReadinessCheck` to `pkg/coordinator/server`.
 3. Add the local coordination parameter to `disaggregatedset-rollout-screener`.
-4. Build `cmd/router` and its container image. Wire one engine, the EPP metrics and admin server, `/readyz`, and the drain order for graceful shutdown.
+4. Build `cmd/router` and its container image. Wire one engine, the manager, the metrics and admin server, `/readyz`, and the drain order for graceful shutdown.
 5. Add a chart for `cmd/router`. The chart covers the three deployment modes, the `p2p-syncer` values with a NetworkPolicy, and the local coordination parameter.
 6. **Verification:** Run the Coordinator e2e suite (`test/coordinator/e2e/coordinator`) against `cmd/router` with no gateway. The suite selects its topology with `E2E_GATEWAY`, and `cmd/router` becomes a third value next to `envoy` and `agentgateway`. The same suite on the Envoy topology is the parity reference. Add cases for tokenize-once (`[render, decode]` with `kv-none`), pure passthrough (`steps: []`), and `pipeline.max_step_reruns > 0`. Compare p50 and p99 TTFT and ITL with the Envoy topology as a no-regression check.
 
@@ -745,7 +761,10 @@ Phases 3 and 4 do not depend on each other.
 9. **Replica model:** Run EPP in the documented Active-Active mode. Share replica state through `p2p-syncer`, and keep revision decisions local to each engine.
 10. **Non-disaggregated support:** Support and chart `cmd/router` as a single-pool router with no Envoy. Cover tokenize-once (`[render, decode]` with `kv-none`) and pure passthrough (`steps: []`).
 11. **External gateway features:** Keep multi-pool `HTTPRoute`, authentication, and WAF in an external ingress LB or Gateway.
-12. **Operations defaults:** Use the EPP metrics and admin server, and keep the `60s` response header timeout. Backend TLS follows `metrics-data-source`, and cross-replica sync is opt-in.
+12. **Operations defaults:** Follow the EPP defaults for the metrics and admin server, and keep the `60s` response header timeout. Backend TLS follows `metrics-data-source`, and cross-replica sync is opt-in.
+13. **Lifecycle ownership:** The binary owns the controller manager, the leader lease, and all listeners. The engine registers into that manager and returns its admin handlers.
+14. **Session contract:** One goroutine at a time calls a `Session`. The engine signals eviction through the session context, and it builds the eviction reply.
+15. **Body lifetime:** An adapter releases the buffered body and its reservation once the upstream has the request body. A response stream holds no body charge.
 
 ### Open Items
 

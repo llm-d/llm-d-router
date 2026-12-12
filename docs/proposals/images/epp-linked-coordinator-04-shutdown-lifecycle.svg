@@ -41,7 +41,7 @@
   <text x="288" y="128" class="box-title" fill="#5b21b6">Start EPP Engine</text>
   <text x="262" y="148" class="box-sub">Start K8s controllers or</text>
   <text x="262" y="163" class="box-sub">file discovery + datalayer</text>
-  <text x="262" y="178" class="code">servingCtx (outlives SIGTERM)</text>
+  <text x="262" y="178" class="code">engine ctx outlives SIGTERM</text>
 
   <!-- Step 3 -->
   <rect x="474" y="106" width="194" height="92" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
@@ -115,12 +115,12 @@
   <rect x="510" y="370" width="270" height="22" rx="4" fill="#eff6ff" stroke="#3b82f6" stroke-width="1"/>
   <text x="520" y="385" class="code" fill="#1e40af">srv.Shutdown(ShutdownTimeout)</text>
 
-  <!-- Row 4: EPP servingCtx (datalayer, flowcontrol, plugins) -->
-  <text x="42" y="414" class="bar-label">EPP servingCtx</text>
+  <!-- Row 4: EPP engine context (datalayer, flowcontrol, plugins) -->
+  <text x="42" y="414" class="bar-label">EPP engine context</text>
   <rect x="240" y="400" width="540" height="22" rx="4" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.2"/>
   <text x="252" y="415" class="code" fill="#5b21b6">Active: datalayer pollers, flow control, and plugins serve in-flight requests</text>
   <rect x="780" y="400" width="130" height="22" rx="4" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1"/>
-  <text x="790" y="415" class="code" fill="#5b21b6">cancelServing()</text>
+  <text x="790" y="415" class="code" fill="#5b21b6">cancel engine ctx</text>
 
   <!-- Row 5: Metrics + OTel flush -->
   <text x="42" y="444" class="bar-label">Metrics + OTel</text>

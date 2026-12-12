@@ -140,7 +140,7 @@
   <text x="609" y="468" text-anchor="middle" class="box-title" fill="#3730a3">pkg/epp/proxy</text>
   <text x="609" y="486" text-anchor="middle" class="code">RoundTripper</text>
   <text x="609" y="504" text-anchor="middle" class="box-sub">Direct pod dialing</text>
-  <text x="609" y="520" text-anchor="middle" class="box-sub">EvictCh Cancel</text>
+  <text x="609" y="520" text-anchor="middle" class="box-sub">Eviction cancel</text>
   <text x="609" y="536" text-anchor="middle" class="box-sub">HTTP/1.1 + h2c + TLS</text>
 
   <!-- pkg/epp/engine -->
