@@ -129,7 +129,8 @@ func (s *responseStatus) implicitOK() {
 // The values are documented on routing.FailedStageHeader. A value the model
 // server set is dropped, so only the sidecar marks stages. The stamp goes on
 // the first write, header or body: a response can be written without a status,
-// which leaves the headers unset.
+// which leaves the headers unset. A non-final 1xx status is forwarded without
+// the header, and the stamp goes on the final status that follows it.
 func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.ResponseWriter {
 	var stamped atomic.Bool
 	stamp := func() {
@@ -143,7 +144,11 @@ func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.Respo
 	return httpsnoop.Wrap(w, httpsnoop.Hooks{
 		WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
 			return func(statusCode int) {
-				stamp()
+				if isInformationalStatus(statusCode) {
+					w.Header().Del(routing.FailedStageHeader)
+				} else {
+					stamp()
+				}
 				next(statusCode)
 			}
 		},
