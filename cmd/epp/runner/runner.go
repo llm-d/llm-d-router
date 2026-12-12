@@ -40,6 +40,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -75,6 +78,7 @@ import (
 	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/redis"
+	discoveryendpointslice "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/endpointslice"
 	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
@@ -494,17 +498,31 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	setupLog.Info("Raw config after phase one", "config", toRawMap(rawConfig))
 
 	epf := r.setupMetricsCollection(opts)
-	disc, err := newKubernetesDiscovery(opts)
-	if err != nil {
-		setupLog.Error(err, "Failed to extract GKNN")
-		return nil, nil, err
+	// configuredDiscovery is set when a configured plugin registered with
+	// RegisterKubernetesDiscovery supplies the endpoints. Otherwise the flags
+	// select a built-in Kubernetes discovery plugin.
+	configuredDiscovery := kubernetesDiscoveryPlugin(rawConfig)
+	var gknn common.GKNN
+	if configuredDiscovery {
+		deploymentGKNN, err := eppDeploymentGKNN(opts.PoolNamespace)
+		if err != nil {
+			setupLog.Error(err, "Failed to extract GKNN")
+			return nil, nil, err
+		}
+		gknn = *deploymentGKNN
+	} else {
+		flagDiscovery, err := newKubernetesDiscovery(opts)
+		if err != nil {
+			setupLog.Error(err, "Failed to extract GKNN")
+			return nil, nil, err
+		}
+		r.endpointDiscovery = flagDiscovery
+		gknn = flagDiscovery.PoolGKNN()
 	}
-	r.endpointDiscovery = disc
-	gknn := disc.PoolGKNN()
 
 	// The InferenceObjective and InferenceModelRewrite reconcilers target the
 	// InferencePool the discovery plugin serves.
-	startCrdReconcilers := disc.TypedName().Type == k8sdiscovery.InferencePoolPluginType
+	startCrdReconcilers := r.endpointDiscovery != nil && r.endpointDiscovery.TypedName().Type == k8sdiscovery.InferencePoolPluginType
 	controllerCfg := runserver.NewControllerConfig(startCrdReconcilers)
 	controllerCfg.PopulateNonLeaderDatastore = r.featureGates[runserver.HAPopulateNonLeaderDatastoreFeatureGate]
 	if err := controllerCfg.PopulateControllerConfig(cfg); err != nil {
@@ -512,11 +530,18 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
-	ds, err := setupDatastore(servingCtx, epf, startCrdReconcilers,
-		gknn.Namespace, gknn.Name, opts.EndpointSelector, opts.EndpointTargetPorts)
-	if err != nil {
-		setupLog.Error(err, "Failed to setup datastore")
-		return nil, nil, err
+	var ds datastore.Datastore
+	if configuredDiscovery {
+		// No InferencePool exists; the pool only names the endpoints the
+		// discovery plugin reports.
+		ds = datastore.NewDatastore(servingCtx, epf).WithEndpointPool(datalayer.NewEndpointPool(gknn.Namespace, gknn.Name))
+	} else {
+		ds, err = setupDatastore(servingCtx, epf, startCrdReconcilers,
+			gknn.Namespace, gknn.Name, opts.EndpointSelector, opts.EndpointTargetPorts)
+		if err != nil {
+			setupLog.Error(err, "Failed to setup datastore")
+			return nil, nil, err
+		}
 	}
 	ds.WithDataParallelStartRankLabel(opts.DataParallelStartRankLabel)
 	eppConfig, err := r.parseConfigurationPhaseTwo(servingCtx, rawConfig, ds, opts.RefreshMetricsInterval)
@@ -525,6 +550,33 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 	setupLog.Info("EPP config after phase two", "config", eppConfig)
+
+	var disc fwkdl.EndpointDiscovery
+	if configuredDiscovery {
+		if disc, err = r.resolveDiscovery(rawConfig); err != nil {
+			setupLog.Error(err, "Failed to resolve discovery plugin")
+			return nil, nil, err
+		}
+		setupLog.Info("Kubernetes-backed discovery plugin supplies the endpoints; "+
+			"built-in Pod discovery and the InferenceObjective and InferenceModelRewrite reconcilers are off",
+			"discoveryPlugin", disc.TypedName(), "pool", gknn.Name, "namespace", gknn.Namespace)
+	} else {
+		disc = r.endpointDiscovery
+	}
+
+	// Configure the data layer before the manager exists, so the manager's
+	// cache can be scoped to the objects the notification sources watch.
+	scheduler, err := r.configureServing(opts, eppConfig)
+	if err != nil {
+		setupLog.Error(err, "Failed to configure EPP components")
+		return nil, nil, err
+	}
+	if configuredDiscovery {
+		if err := r.checkKubernetesDiscoveryNotificationSource(disc); err != nil {
+			setupLog.Error(err, "Invalid discovery plugin")
+			return nil, nil, err
+		}
+	}
 
 	// --- Setup Metrics Server ---
 	r.registerMetrics(opts, rawConfig, ds, gknn.Name)
@@ -543,7 +595,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	isLeader.Store(false)
 	r.isLeader = isLeader
 
-	overrides := append([]func(*ctrl.Options){opts.LeaderElectionOverride()}, managerOverrides...)
+	overrides := append([]func(*ctrl.Options){opts.LeaderElectionOverride(),
+		notificationCacheOverride(r.dlRuntime.NotificationCacheByObject())}, managerOverrides...)
 	mgr, err := runserver.NewDefaultManager(controllerCfg, gknn, cfg, metricsServerOptions, opts.EnableLeaderElection, overrides...)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller manager")
@@ -578,21 +631,18 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 
 	if opts.EnableEndpointsAPI {
-		if err = mgr.AddMetricsServerExtraHandler(runserver.EndpointsAPIPath, runserver.NewEndpointsAPIHandler(ds, ds.PoolHasSynced)); err != nil {
+		if err = mgr.AddMetricsServerExtraHandler(runserver.EndpointsAPIPath, runserver.NewEndpointsAPIHandler(ds, endpointsAPIReady(ds, disc, configuredDiscovery))); err != nil {
 			setupLog.Error(err, "Failed to setup endpoints API handler")
 			return nil, nil, err
 		}
 	}
 
 	// --- Initialize Core EPP Components ---
-	scheduler, err := r.configureServing(opts, eppConfig)
-	if err != nil {
-		setupLog.Error(err, "Failed to configure EPP components")
-		return nil, nil, err
-	}
 	// The discovery plugin's notification sources populate the datastore, so
 	// they follow the same leader-election rule as the datastore reconcilers.
-	disc.Bind(ds, mgr.GetCache())
+	if r.endpointDiscovery != nil {
+		r.endpointDiscovery.Bind(ds, mgr.GetCache())
+	}
 	r.dlRuntime.RunNotificationsOnNonLeaders(controllerCfg.PopulateNonLeaderDatastore)
 	if err := r.dlRuntime.Start(servingCtx, mgr); err != nil {
 		setupLog.Error(err, "failed to initialize data layer")
@@ -628,6 +678,9 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.healthGRPCPort = opts.GRPCHealthPort
 	readinessCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
 	readinessCheckers = append(readinessCheckers, r.dlRuntime, extProcReadiness{serverRunner})
+	if configuredDiscovery {
+		readinessCheckers = append(readinessCheckers, discoveryReadiness{disc})
+	}
 	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, r.appProtocolSupporters(), readinessCheckers)
 	if opts.WatchConfigFile {
 		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
@@ -637,6 +690,61 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 	return mgr, ds, nil
+}
+
+// notificationCacheOverride returns a manager option override that adds the
+// cache scopes of scoped notification sources (see
+// datalayer.Runtime.NotificationCacheByObject). A GVK the manager already
+// scopes, such as Pods in the pool namespace, keeps the manager's scope.
+func notificationCacheOverride(byObject map[client.Object]cache.ByObject) func(*ctrl.Options) {
+	return func(o *ctrl.Options) {
+		if len(byObject) == 0 {
+			return
+		}
+		if o.Cache.ByObject == nil {
+			o.Cache.ByObject = make(map[client.Object]cache.ByObject, len(byObject))
+		}
+		scoped := make(map[schema.GroupVersionKind]bool, len(o.Cache.ByObject))
+		for obj := range o.Cache.ByObject {
+			if gvk, err := apiutil.GVKForObject(obj, o.Scheme); err == nil {
+				scoped[gvk] = true
+			}
+		}
+		for obj, scope := range byObject {
+			gvk := obj.GetObjectKind().GroupVersionKind()
+			if scoped[gvk] {
+				setupLog.Info("Notification source scope ignored: the manager already scopes this kind", "gvk", gvk.String())
+				continue
+			}
+			o.Cache.ByObject[obj] = scope
+		}
+	}
+}
+
+// endpointsAPIReady returns the readiness gate of the endpoints API in
+// Kubernetes mode. With a configured discovery plugin the pool is set before
+// discovery runs, so the gate follows the plugin's Ready channel, as in
+// file-discovery mode; otherwise it follows the pool sync.
+func endpointsAPIReady(ds datastore.Datastore, disc fwkdl.EndpointDiscovery, configuredDiscovery bool) func() bool {
+	if !configuredDiscovery {
+		return ds.PoolHasSynced
+	}
+	return func() bool { return discoveryReadiness{disc}.CheckReady() == nil }
+}
+
+// discoveryReadiness reports a discovery plugin ready once its Ready channel
+// is closed, so health checks follow the EndpointDiscovery.Ready contract.
+type discoveryReadiness struct {
+	fwkdl.EndpointDiscovery
+}
+
+func (d discoveryReadiness) CheckReady() error {
+	select {
+	case <-d.Ready():
+		return nil
+	default:
+		return fmt.Errorf("discovery plugin %s is not ready", d.TypedName())
+	}
 }
 
 // registerMetrics registers the EPP metrics, labeled with poolName, and the
@@ -677,7 +785,7 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
+	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.Name, gknn.NamespacedName.String())
 	provisionObjectiveBands(bandControlPlane, objectivePriorities)
 
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
@@ -987,6 +1095,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(discoveryfile.MultiClusterPluginType, fwkplugin.StabilityAlpha, discoveryfile.MultiClusterFactory)
 	// Alpha
 	fwkplugin.Register(k8speer.PluginType, fwkplugin.StabilityAlpha, k8speer.Factory)
+	fwkplugin.RegisterKubernetesDiscovery(discoveryendpointslice.PluginType, fwkplugin.StabilityAlpha, discoveryendpointslice.Factory)
 
 	// register request header processor plugins
 	// Alpha
@@ -1191,7 +1300,7 @@ func validateKubernetesDiscoveryFlags(opts *runserver.Options) error {
 		return errors.New("either pool-name or endpoint-selector must be set")
 	}
 	if opts.ObjectivesFile != "" {
-		return errors.New("objectives-file requires file discovery")
+		return errObjectivesFileRequiresFileDiscovery
 	}
 	return nil
 }
@@ -1214,22 +1323,28 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 	}
 
 	if endpointSelector != nil {
-		resolvedPoolNamespace := resolvePoolNamespace(poolNamespace)
-		eppPodNameEnv := os.Getenv("POD_NAME")
-		if eppPodNameEnv == "" {
-			return nil, errors.New("failed to get environment variable POD_NAME")
-
-		}
-		eppName, err := extractDeploymentName(eppPodNameEnv)
-		if err != nil {
-			return nil, err
-		}
-		return &common.GKNN{
-			NamespacedName: types.NamespacedName{Namespace: resolvedPoolNamespace, Name: eppName},
-			GroupKind:      schema.GroupKind{Kind: "Deployment", Group: "apps"},
-		}, nil
+		return eppDeploymentGKNN(poolNamespace)
 	}
 	return nil, errors.New("can't construct gknn as both pool-name and endpoint-selector are missing")
+}
+
+// eppDeploymentGKNN identifies the EPP by its own Deployment, whose name is
+// derived from the POD_NAME environment variable. Discovery that serves no
+// InferencePool uses it, so the leader election lease, metrics and flow
+// control scope use the name of the EPP Deployment.
+func eppDeploymentGKNN(poolNamespace string) (*common.GKNN, error) {
+	eppPodNameEnv := os.Getenv("POD_NAME")
+	if eppPodNameEnv == "" {
+		return nil, errors.New("failed to get environment variable POD_NAME")
+	}
+	eppName, err := extractDeploymentName(eppPodNameEnv)
+	if err != nil {
+		return nil, err
+	}
+	return &common.GKNN{
+		NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: eppName},
+		GroupKind:      schema.GroupKind{Kind: "Deployment", Group: "apps"},
+	}, nil
 }
 
 func resolvePoolNamespace(poolNamespace string) string {
@@ -1335,11 +1450,14 @@ func (r *Runner) connectPeerStore(source fwkdl.PeerSource) {
 // FlowControl feature gate. With FC on it constructs the FlowRegistry and
 // FlowController; with FC off it returns the legacy saturation-only controller.
 // Shared by the K8s and file-discovery startup paths so the two cannot drift.
+// poolName is the resolved pool name that labels the flow control metrics and
+// admission records, so it is set even when --pool-name is not.
 func (r *Runner) initAdmissionControl(
 	ctx context.Context,
 	opts *runserver.Options,
 	eppConfig *config.Config,
 	endpointCandidates contracts.EndpointCandidates,
+	poolName string,
 	crossReplicaScope string,
 ) (contracts.EndpointCandidates, requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
 	if !r.featureGates[flowcontrol.FeatureGate] {
@@ -1379,9 +1497,9 @@ func (r *Runner) initAdmissionControl(
 		}
 	}
 
-	fc := fccontroller.NewFlowController(ctx, opts.PoolName, eppConfig.FlowControlConfig.Controller, deps)
+	fc := fccontroller.NewFlowController(ctx, poolName, eppConfig.FlowControlConfig.Controller, deps)
 	return endpointCandidates,
-		requestcontrol.NewFlowControlAdmissionController(fc, opts.PoolName, endpointCandidates),
+		requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
 		registry,
 		requestEvictor
 }
@@ -1450,12 +1568,12 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	if _, err := loadObjectivesFile(opts.ObjectivesFile, ds); err != nil {
 		return err
 	}
-	if mode == runModeK8s {
-		// setup adds the built-in Kubernetes discovery plugin to the handle
-		// before Configure, where it registers its notification sources, so
-		// validate the data layer with it too. Use a synthetic GKNN so
-		// --validate-config works offline with --endpoint-selector when
-		// POD_NAME is unset.
+	if mode == runModeK8s && source != discoverySourceConfig {
+		// Without a configured Kubernetes discovery plugin, setup adds the
+		// built-in one to the handle before Configure, where it registers its
+		// notification sources, so validate the data layer with it too. Use a
+		// synthetic GKNN so --validate-config works offline with
+		// --endpoint-selector when POD_NAME is unset.
 		gknn := common.GKNN{
 			NamespacedName: types.NamespacedName{Namespace: namespace, Name: "epp"},
 			GroupKind:      schema.GroupKind{Group: opts.PoolGroup, Kind: "InferencePool"},
@@ -1466,8 +1584,9 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	if err != nil {
 		return err
 	}
+	var configuredDisc fwkdl.EndpointDiscovery
 	if source == discoverySourceConfig {
-		if _, err := r.resolveDiscovery(rawConfig); err != nil {
+		if configuredDisc, err = r.resolveDiscovery(rawConfig); err != nil {
 			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 		}
 	}
@@ -1482,10 +1601,27 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
 		return fmt.Errorf("failed to configure datalayer: %w", err)
 	}
+	if mode == runModeK8s && configuredDisc != nil {
+		if err := r.checkKubernetesDiscoveryNotificationSource(configuredDisc); err != nil {
+			return err
+		}
+	}
 	if r.schedulerConfig == nil {
 		return errSchedulerConfigMissing
 	}
 	return nil
+}
+
+// checkKubernetesDiscoveryNotificationSource fails for a configured
+// Kubernetes-backed discovery plugin that registers no notification source,
+// which would otherwise never become ready. It runs after dlRuntime.Configure,
+// in both setup and validateConfig.
+func (r *Runner) checkKubernetesDiscoveryNotificationSource(disc fwkdl.EndpointDiscovery) error {
+	if r.dlRuntime.HasNotificationExtractor(disc.TypedName()) {
+		return nil
+	}
+	return fmt.Errorf("discovery plugin %s is registered as Kubernetes-backed but registers no notification source; "+
+		"it must implement datalayer.Registrant and register a k8s-notification-source extractor", disc.TypedName())
 }
 
 // runWithFileDiscovery runs the EPP in runModeNonK8s: it builds the EPP

@@ -17,11 +17,15 @@ limitations under the License.
 package runner
 
 import (
+	"errors"
+	"fmt"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
@@ -33,10 +37,13 @@ import (
 //     EndpointDiscovery plugin referenced by
 //     dataLayer.discovery.endpoints.pluginRef.
 //   - runMode: whether the EPP runs under a Kubernetes controller manager.
+//     It follows from what the discovery plugin needs, not from where the
+//     plugin is configured.
 //
 // Run and validateConfig resolve both with selectDiscovery. setup, which runs
-// only in Kubernetes mode, takes the source from the flags with
-// flagDiscoverySource.
+// only in Kubernetes mode, runs the configured Kubernetes-backed plugin when
+// kubernetesDiscoveryPlugin reports one, and otherwise takes the source from
+// the flags with flagDiscoverySource.
 
 // discoverySource identifies where the endpoint set comes from.
 type discoverySource int
@@ -76,18 +83,57 @@ const (
 
 // selectDiscovery returns the discovery source and run mode selected by the
 // configuration and flags. A configured endpoint discovery plugin takes
-// precedence and runs without a controller manager; otherwise the flags must
-// select exactly one of --pool-name and --endpoint-selector, and the Pod
-// discovery they select runs under one. Run and validateConfig both call it,
-// so they accept the same configurations.
+// precedence and runs under the controller manager when its type is
+// registered with RegisterKubernetesDiscovery; otherwise the flags must select
+// exactly one of --pool-name and --endpoint-selector. Run and validateConfig
+// both call it, so they accept the same configurations.
 func selectDiscovery(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) (discoverySource, runMode, error) {
+	if err := validateKubernetesDiscoveryPluginsSelected(rawConfig); err != nil {
+		return discoverySourceUnknown, runModeUnknown, err
+	}
 	if endpointDiscoveryConfigured(rawConfig) {
-		return discoverySourceConfig, runModeNonK8s, nil
+		if !kubernetesDiscoveryPlugin(rawConfig) {
+			return discoverySourceConfig, runModeNonK8s, nil
+		}
+		if err := validateKubernetesDiscoveryPluginFlags(opts); err != nil {
+			return discoverySourceUnknown, runModeUnknown, err
+		}
+		return discoverySourceConfig, runModeK8s, nil
 	}
 	if err := validateKubernetesDiscoveryFlags(opts); err != nil {
 		return discoverySourceUnknown, runModeUnknown, err
 	}
 	return flagDiscoverySource(opts), runModeK8s, nil
+}
+
+// validateKubernetesDiscoveryPluginsSelected rejects a configuration that
+// lists a plugin registered with RegisterKubernetesDiscovery under plugins:
+// without selecting it in dataLayer.discovery.endpoints.pluginRef. Every
+// listed plugin registers its notification sources, but only the selected
+// one is started, so the unselected plugin's source could never finish its
+// initial sync and the EPP would never become ready.
+func validateKubernetesDiscoveryPluginsSelected(rawConfig *configapiv1.EndpointPickerConfig) error {
+	if rawConfig == nil {
+		return nil
+	}
+	ref := ""
+	if endpointDiscoveryConfigured(rawConfig) {
+		ref = rawConfig.DataLayer.Discovery.Endpoints.PluginRef
+	}
+	for _, p := range rawConfig.Plugins {
+		if !fwkplugin.IsKubernetesDiscovery(p.Type) {
+			continue
+		}
+		name := p.Name
+		if name == "" {
+			name = p.Type
+		}
+		if name != ref {
+			return fmt.Errorf("plugin %q of type %q is a Kubernetes discovery plugin but is not "+
+				"dataLayer.discovery.endpoints.pluginRef: select it there or remove it", name, p.Type)
+		}
+	}
+	return nil
 }
 
 // endpointDiscoveryConfigured reports whether the configuration references an
@@ -99,6 +145,53 @@ func endpointDiscoveryConfigured(rawConfig *configapiv1.EndpointPickerConfig) bo
 	dl := rawConfig.DataLayer
 	return dl != nil && dl.Discovery != nil && dl.Discovery.Endpoints != nil
 }
+
+// kubernetesDiscoveryPlugin reports whether the endpoint discovery plugin
+// referenced by dataLayer.discovery.endpoints.pluginRef has a type registered
+// with RegisterKubernetesDiscovery. It reads the raw config, so it can choose
+// the run mode before any plugin is instantiated.
+func kubernetesDiscoveryPlugin(rawConfig *configapiv1.EndpointPickerConfig) bool {
+	if !endpointDiscoveryConfigured(rawConfig) {
+		return false
+	}
+	ref := rawConfig.DataLayer.Discovery.Endpoints.PluginRef
+	for _, p := range rawConfig.Plugins {
+		name := p.Name
+		if name == "" {
+			name = p.Type
+		}
+		if name == ref {
+			return fwkplugin.IsKubernetesDiscovery(p.Type)
+		}
+	}
+	return false
+}
+
+// validateKubernetesDiscoveryPluginFlags checks the flags when a configured
+// Kubernetes-backed discovery plugin supplies the endpoints. No InferencePool
+// is read, so the leader election lease, metrics and flow control scope use
+// the name of the EPP Deployment instead of --pool-name, which is rejected
+// together with the flags that select Pods or need file discovery.
+func validateKubernetesDiscoveryPluginFlags(opts *runserver.Options) error {
+	if opts.PoolName != "" {
+		return errors.New("pool-name cannot be set when a discovery plugin supplies the endpoints: " +
+			"no InferencePool is read, so the leader election lease, metrics and flow control scope " +
+			"use the name of the EPP Deployment instead")
+	}
+	if opts.EndpointSelector != nil {
+		return errors.New("endpoint-selector cannot be set when a discovery plugin supplies the endpoints")
+	}
+	if opts.ObjectivesFile != "" {
+		return errObjectivesFileRequiresFileDiscovery
+	}
+	return nil
+}
+
+// errObjectivesFileRequiresFileDiscovery is returned by both Kubernetes-mode
+// flag validators, validateKubernetesDiscoveryFlags and
+// validateKubernetesDiscoveryPluginFlags: --objectives-file is read only in
+// file-discovery mode.
+var errObjectivesFileRequiresFileDiscovery = errors.New("objectives-file requires file discovery")
 
 // flagDiscoverySource returns the discovery source selected by the flags
 // without validating them: --endpoint-selector, when set, takes precedence

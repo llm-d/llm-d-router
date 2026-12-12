@@ -100,8 +100,6 @@ func (pl *PredictedLatency) endpointInFlightLoad(endpoint fwksched.Endpoint) (*a
 	return nil, false
 }
 
-const maxDebugDumpEndpoints = 100
-
 var _ plugin.StateDumper = &PredictedLatency{}
 
 type predictedLatencyState struct {
@@ -182,7 +180,7 @@ func (pl *PredictedLatency) snapshotState() predictedLatencyState {
 	state := predictedLatencyState{
 		Endpoints:       make([]endpointPredictedLatencyState, 0, len(endpoints)),
 		TotalEndpoints:  len(endpoints),
-		MaxEndpoints:    maxDebugDumpEndpoints,
+		MaxEndpoints:    plugin.MaxDebugDumpEndpoints,
 		TrackedRequests: trackedRequests,
 	}
 	for id, a := range endpoints {
@@ -199,8 +197,8 @@ func (pl *PredictedLatency) snapshotState() predictedLatencyState {
 		}
 		return state.Endpoints[i].Endpoint < state.Endpoints[j].Endpoint
 	})
-	if len(state.Endpoints) > maxDebugDumpEndpoints {
-		state.Endpoints = state.Endpoints[:maxDebugDumpEndpoints]
+	if len(state.Endpoints) > plugin.MaxDebugDumpEndpoints {
+		state.Endpoints = state.Endpoints[:plugin.MaxDebugDumpEndpoints]
 		state.Truncated = true
 	}
 

@@ -49,12 +49,17 @@ func StrictDecoder(raw json.RawMessage) *json.Decoder {
 }
 
 // Register registers a factory function for the given plugin type along with its stability level.
+// Metadata recorded by an earlier registration of the same type, such as the
+// KubernetesDiscovery mark or a deprecation, is kept.
 func Register(pluginType string, stability StabilityLevel, factory FactoryFunc) {
 	Registry[pluginType] = factory
-	RegistryMetadata[pluginType] = PluginMetadata{
-		Type:      pluginType,
-		Stability: stability,
-	}
+	// Keep what an earlier registration of the type recorded, such as the
+	// KubernetesDiscovery mark, so the helpers that call Register do not
+	// clear it whatever order they run in.
+	meta := RegistryMetadata[pluginType]
+	meta.Type = pluginType
+	meta.Stability = stability
+	RegistryMetadata[pluginType] = meta
 }
 
 // RegisterAsDefaultProducer registers a factory for the given plugin type with an explicit
@@ -81,6 +86,26 @@ func RegisterDeprecated(pluginType string, stability StabilityLevel, factory Fac
 	meta.ScheduledRemovalIn = scheduledRemovalIn
 	meta.ReplacementType = replacementType
 	RegistryMetadata[pluginType] = meta
+}
+
+// RegisterKubernetesDiscovery registers an endpoint discovery plugin whose
+// endpoints come from Kubernetes objects. The plugin must watch those objects
+// through datalayer notification sources it registers in RegisterDependencies,
+// rather than through a client of its own. When the plugin is the configured
+// discovery plugin, the EPP selects the run mode with a Kubernetes controller
+// manager, which binds those sources, instead of the run mode without
+// Kubernetes.
+func RegisterKubernetesDiscovery(pluginType string, stability StabilityLevel, factory FactoryFunc) {
+	Register(pluginType, stability, factory)
+	meta := RegistryMetadata[pluginType]
+	meta.KubernetesDiscovery = true
+	RegistryMetadata[pluginType] = meta
+}
+
+// IsKubernetesDiscovery reports whether pluginType was registered with
+// RegisterKubernetesDiscovery. It returns false for unregistered types.
+func IsKubernetesDiscovery(pluginType string) bool {
+	return RegistryMetadata[pluginType].KubernetesDiscovery
 }
 
 // GetPluginStability looks up the stability level of a registered plugin type.

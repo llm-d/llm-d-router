@@ -64,7 +64,7 @@ flowControl:
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	require.NoError(t, err)
 
-	r.initAdmissionControl(r.servingCtx, opts, eppConfig, &drainEndpointCandidates{}, "test-ns/"+testPoolName)
+	r.initAdmissionControl(r.servingCtx, opts, eppConfig, &drainEndpointCandidates{}, testPoolName, "test-ns/"+testPoolName)
 
 	require.Eventually(t, func() bool {
 		return syncer.hasSet("flowcontrol-priorityband-demand:test-ns/"+testPoolName, "0")
