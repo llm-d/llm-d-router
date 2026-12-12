@@ -82,7 +82,10 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	prefillRequest := maps.Clone(body)
 	cachedTokens, createdCacheTokens, err := s.prefill(w, r, prefillPodHostPort, prefillRequest, apiType, toolFields)
 	if err != nil {
-		logger.Error(err, "prefill failed")
+		// prefill already logged a client disconnect; it is not a prefill failure.
+		if r.Context().Err() == nil {
+			logger.Error(err, "prefill failed")
+		}
 		return
 	}
 
@@ -343,13 +346,17 @@ func (s *Server) prefill(w http.ResponseWriter, r *http.Request, prefillPodHostP
 	prefillErr := servePrefill(prefillHandler, pw, preq)
 	observeStageDuration(r.Context(), routing.StagePrefill, time.Since(prefillStart))
 
-	if prefillErr != nil {
-		// The reverse proxy also aborts the prefill body copy when the client
-		// disconnects, which is not a prefill failure.
-		if preq.Context().Err() != nil {
-			logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+	// A client that disconnects during prefill fails it without a prefill
+	// failure: the prefill proxy answers 502 itself before the response headers
+	// and aborts the body copy after them.
+	if ctxErr := preq.Context().Err(); ctxErr != nil && (prefillErr != nil || isHTTPError(pw.statusCode)) {
+		logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+		if prefillErr != nil {
 			return nil, nil, prefillErr
 		}
+		return nil, nil, ctxErr
+	}
+	if prefillErr != nil {
 		observeStageError(r.Context(), routing.StagePrefill)
 		logger.Error(prefillErr, "prefill request failed", "status", pw.statusCode)
 		if err := errorBadGateway(w, r); err != nil {

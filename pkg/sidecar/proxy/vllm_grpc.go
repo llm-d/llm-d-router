@@ -761,7 +761,9 @@ func (l *vllmSequentialPDLeg) completePrefill(
 	prefillErr error,
 	prefillSpan trace.Span,
 ) bool {
-	if prefillErr != nil && prefillCtx.Err() != nil {
+	// A client that disconnects before the prefill response makes the prefill
+	// proxy answer gRPC Unavailable itself, which is not a prefill failure.
+	if prefillCtx.Err() != nil && (prefillErr != nil || prefillAttemptFailed(pw)) {
 		prefillSpan.End()
 		return false
 	}
