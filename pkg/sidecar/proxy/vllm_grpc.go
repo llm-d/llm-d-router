@@ -1346,11 +1346,20 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p, mergedEC, encodeRan)
 }
 
+// newECRequestID returns the request ID an EC connector sends on every leg:
+// the client's x-request-id when it is valid, so encoder, prefill and decode
+// logs share the ID the gateway logged, and a generated UUID otherwise.
 func (s *Server) newECRequestID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if requestID := r.Header.Get(reqcommon.RequestIDHeaderKey); reqcommon.ValidRequestID(requestID) {
+		return requestID, true
+	}
 	reqUUID, err := uuid.NewUUID()
 	if err != nil {
-		log.FromContext(r.Context()).Error(err, "failed to generate request ID")
-		_ = errorBadGateway(w, r)
+		logger := log.FromContext(r.Context())
+		logger.Error(err, "failed to generate request ID")
+		if err := errorBadGateway(w, r); err != nil {
+			logger.Error(err, "failed to send error response to client")
+		}
 		return "", false
 	}
 	return reqUUID.String(), true
@@ -1369,7 +1378,7 @@ func (s *Server) runVLLMGRPCPDPipeline(
 	encodeRan bool,
 ) {
 	pdRequest := r.Clone(r.Context())
-	pdRequest.Header.Add(reqcommon.RequestIDHeaderKey, requestID)
+	pdRequest.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 
 	nextP2P := p2pRouting{
 		prefill:   p2p.prefill,
