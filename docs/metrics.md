@@ -1025,6 +1025,27 @@ of attainment ratios over that histogram. `streaming` has the same meaning as on
 expected to match that counter's. The plugin README carries PromQL for percentiles, threshold
 fractions and failure ratios.
 
+### Heavy hitters
+
+These metrics are owned by the `heavy-hitter-tracker` response plugin and are registered only when
+it is configured. They report the fairness IDs carrying the highest token-weighted load over a
+sliding window, per EPP replica.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_heavy_hitter_weight` | Gauge | `plugin_name`, `fairness_id` | Estimated windowed load of each reported tracking key: every heavy key when `heavyThreshold` is set, otherwise the heaviest `metricTopK`. |
+| `llm_d_epp_heavy_hitter_weight_error` | Gauge | `plugin_name`, `fairness_id` | Lower-bound correction of that load: the true load is at least `weight - error`. And `weight` is within `window total / slots per slice` of the true load. |
+| `llm_d_epp_heavy_hitter_window_weight` | Gauge | `plugin_name` | Exact windowed load of all fairness IDs. |
+| `llm_d_epp_heavy_hitter_evictions_total` | Counter | `plugin_name` | Cumulative slot takeovers; a nonzero rate means the reported loads are approximate. |
+
+The `fairness_id` label carries the plugin's tracking key, built from the raw identity headers. It
+can differ from the `fairness_id` on request and flow-control series, so do not join those series
+with these on that label. These series are outside the shared `fairness_id` cap the request and
+flow-control families use: their count is bounded by the plugin's own sizing instead, every heavy
+key when `heavyThreshold` is set and `metricTopK` otherwise. The plugin README carries the cost
+function, accuracy bounds, sizing
+guidance, and the PromQL for a key's share of window load.
+
 ### Predicted latency and SLO
 
 These metrics are registered and recorded by the `predicted-latency-producer`. They are present
