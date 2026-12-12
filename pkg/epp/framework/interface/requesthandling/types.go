@@ -77,6 +77,10 @@ type Response struct {
 	// was generated; ParsedResponse documents which parsers count and how the
 	// count deviates from the token count.
 	StreamedEvents int
+	// ResponseSizeBytes is the number of response body bytes received from the model server,
+	// before any rewriting. Set only at end of stream. A stream that ends early reports the
+	// bytes received before it ended.
+	ResponseSizeBytes int
 	// TerminationCause labels how the stream ended.
 	TerminationCause TerminationCause
 	// Completion is set only on the end-of-stream call; see ParsedResponse.

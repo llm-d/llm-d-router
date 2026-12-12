@@ -83,6 +83,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
@@ -3436,6 +3437,31 @@ func TestDirector_HandleResponseBody_PublishesStreamErrorStatus(t *testing.T) {
 	defer snapshot.mu.Unlock()
 	require.Equal(t, []string{"200", "500"}, snapshot.statuses)
 	require.Equal(t, "200", reqCtx.Response.Headers[reqcommon.PseudoHeaderStatus])
+}
+
+// The response size is set only on the final response, and it is the total of the chunks the
+// handlers received.
+func TestDirector_HandleResponseBody_ResponseSizeBytes(t *testing.T) {
+	ps := newTestResponseStreaming("ps")
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+	ds := datastore.NewDatastore(t.Context(), nil)
+	director := NewDirectorWithConfig(ds, &mockScheduler{}, nil, nil, NewConfig().WithResponseStreamingPlugins(ps), "")
+	server := handlers.NewStreamingServer(nil, director, nil, 0)
+	reqCtx := newResponseBodyTestRequestContext("response-size-request")
+	reqCtx.Parser = passthrough.NewPassthroughParser()
+
+	server.HandleResponseBody(ctx, reqCtx, []byte("12345"), false)
+	server.HandleResponseBody(ctx, reqCtx, []byte("678"), false)
+	server.HandleResponseBody(ctx, reqCtx, []byte("90"), true)
+
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	sizes := make([]int, 0, len(ps.respsOnStreaming))
+	for _, resp := range ps.respsOnStreaming {
+		sizes = append(sizes, resp.ResponseSizeBytes)
+	}
+	assert.Equal(t, []int{0, 0, 10}, sizes)
+	assert.Equal(t, 10, reqCtx.ResponseSize())
 }
 
 func TestDirector_HandleResponseBody_ChunkOrdering(t *testing.T) {
