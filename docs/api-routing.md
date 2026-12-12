@@ -49,8 +49,9 @@ returns Anthropic errors for `/v1/messages`, gRPC status trailers for gRPC
 routes, and OpenAI errors for the other HTTP paths. When the EPP rejects a gRPC
 request, it sets the gRPC status that matches the HTTP status: `INVALID_ARGUMENT`
 for 400, `UNAUTHENTICATED` for 401, `PERMISSION_DENIED` for 403, `NOT_FOUND` for
-404, `FAILED_PRECONDITION` for 412, `RESOURCE_EXHAUSTED` for 413 and 429,
-`INTERNAL` for 500, and `UNAVAILABLE` for 503.
+404, `DEADLINE_EXCEEDED` for 408, `FAILED_PRECONDITION` for 412,
+`RESOURCE_EXHAUSTED` for 413 and 429, `INTERNAL` for 500, and `UNAVAILABLE` for
+503.
 
 ## Path forms
 

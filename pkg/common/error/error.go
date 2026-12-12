@@ -132,7 +132,7 @@ var httpCodes = map[string]int{
 // grpcCodes maps a canonical code to the gRPC status of the answer to a gRPC
 // request. Without it Envoy derives the status from the HTTP status, which gives
 // INTERNAL for 400, UNIMPLEMENTED for 404, UNAVAILABLE for 429, and UNKNOWN for
-// 412, 413 and 500. The coordinator reads a conditional-decode cache miss from
+// 408, 412, 413 and 500. The coordinator reads a conditional-decode cache miss from
 // FAILED_PRECONDITION and maps these codes back to HTTP in grpcStatusToHTTPStatus.
 var grpcCodes = map[string]codes.Code{
 	BadRequest:         codes.InvalidArgument,
@@ -141,6 +141,7 @@ var grpcCodes = map[string]codes.Code{
 	NotFound:           codes.NotFound,
 	PreconditionFailed: codes.FailedPrecondition,
 	PayloadTooLarge:    codes.ResourceExhausted,
+	RequestTimeout:     codes.DeadlineExceeded,
 	ResourceExhausted:  codes.ResourceExhausted,
 	Internal:           codes.Internal,
 	ServiceUnavailable: codes.Unavailable,

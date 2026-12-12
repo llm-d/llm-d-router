@@ -87,6 +87,7 @@ func TestBuildErrResponse(t *testing.T) {
 			name:           "RequestTimeout returns 408",
 			err:            errcommon.Error{Code: errcommon.RequestTimeout, Msg: "request body not received"},
 			wantHTTPStatus: envoyTypePb.StatusCode_RequestTimeout,
+			wantGRPCStatus: &extProcPb.GrpcStatus{Status: uint32(codes.DeadlineExceeded)},
 			wantBody:       `{"error":{"message":"request body not received","type":"invalid_request_error","code":408}}`,
 		},
 		{
