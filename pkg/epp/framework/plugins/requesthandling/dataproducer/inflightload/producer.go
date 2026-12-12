@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -57,6 +58,9 @@ const (
 
 // Config controls optional behaviors of InFlightLoadProducer.
 type Config struct {
+	// TrackSequenceSlots enables observational slot accounting for supported
+	// colocated OpenAI requests.
+	TrackSequenceSlots bool `json:"trackSequenceSlots,omitempty"`
 	// AddEstimatedOutputTokens controls whether estimated output work is added to
 	// the in-flight token counter. Defaults to false. For text requests the
 	// per-request estimate comes from the output-length bucket published by the
@@ -144,6 +148,8 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	p := &InFlightLoadProducer{
 		typedName:                 fwkplugin.TypedName{Type: InFlightLoadProducerType, Name: name},
 		requestTracker:            newConcurrencyTracker(),
+		trackSequenceSlots:        cfg.TrackSequenceSlots,
+		sequenceSlotCounterKey:    fwkplugin.NewDataKey("SequenceSlotCounter", InFlightLoadProducerType).WithNonEmptyProducerName(name),
 		tokenTracker:              newConcurrencyTracker(),
 		pendingTracker:            newConcurrencyTracker(),
 		completionTracker:         newCompletionTracker(),
@@ -180,6 +186,9 @@ var (
 type InFlightLoadProducer struct {
 	typedName                fwkplugin.TypedName
 	requestTracker           *concurrencyTracker
+	trackSequenceSlots       bool
+	sequenceSlotCounterKey   fwkplugin.DataKey
+	sequenceSlotEventsMu     sync.Mutex
 	tokenTracker             *concurrencyTracker
 	pendingTracker           *concurrencyTracker
 	completionTracker        *completionTracker
@@ -219,6 +228,8 @@ type addedTokensEntry struct {
 	tokenCounter   *atomic.Int64
 	requestCounter *atomic.Int64
 	pendingCounter *atomic.Int64
+	slotCounter    *atomic.Int64
+	slots          atomic.Int64
 	requests       atomic.Int32
 	// Retain the original gauges so late releases cannot recreate deleted series
 	// or decrement a replacement endpoint's series with the same labels.
@@ -245,24 +256,31 @@ func (e *addedTokensEntry) Clone() fwkplugin.StateData {
 		tokenCounter:   e.tokenCounter,
 		requestCounter: e.requestCounter,
 		pendingCounter: e.pendingCounter,
+		slotCounter:    e.slotCounter,
 		tokenGauge:     e.tokenGauge,
 		requestGauge:   e.requestGauge,
 		onRelease:      e.onRelease,
 	}
 	clone.tokens.Store(e.tokens.Load())
 	clone.requests.Store(e.requests.Load())
+	clone.slots.Store(e.slots.Load())
 	clone.pending.Store(e.pending.Load())
 	return clone
 }
 
 func (e *addedTokensEntry) OnEvicted(_ string, _ fwkplugin.StateKey) {
+	e.releaseLoad()
+	if e.onRelease != nil {
+		e.onRelease()
+	}
+}
+
+func (e *addedTokensEntry) releaseLoad() {
 	e.releaseTokens()
 	if e.requests.Swap(0) != 0 {
 		decrementClamped(e.requestCounter, 1)
 		e.requestGauge.Dec()
-	}
-	if e.onRelease != nil {
-		e.onRelease()
+		e.releaseSequenceSlots()
 	}
 }
 
@@ -286,9 +304,11 @@ type inFlightLoadState struct {
 }
 
 type endpointInFlightLoadState struct {
-	Endpoint string `json:"endpoint"`
-	Requests int64  `json:"requests"`
-	Tokens   int64  `json:"tokens"`
+	Endpoint            string                  `json:"endpoint"`
+	Requests            int64                   `json:"requests"`
+	Tokens              int64                   `json:"tokens"`
+	BookedSequenceSlots *int64                  `json:"bookedSequenceSlots,omitempty"`
+	EngineRunning       *datalayer.ScalarSample `json:"engineRunning,omitempty"`
 }
 
 func (p *InFlightLoadProducer) TypedName() fwkplugin.TypedName {
@@ -331,6 +351,13 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 		endpointSet[endpointID] = struct{}{}
 	}
 
+	if p.trackSequenceSlots {
+		p.registeredEndpoints.Range(func(id, _ any) bool {
+			endpointSet[id.(string)] = struct{}{}
+			return true
+		})
+	}
+
 	endpointIDs := make([]string, 0, len(endpointSet))
 	for endpointID := range endpointSet {
 		endpointIDs = append(endpointIDs, endpointID)
@@ -343,11 +370,21 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 		MaxEndpoints:   maxDebugDumpEndpoints,
 	}
 	for _, endpointID := range endpointIDs {
-		state.Endpoints = append(state.Endpoints, endpointInFlightLoadState{
+		load := endpointInFlightLoadState{
 			Endpoint: endpointID,
 			Requests: requestCounts[endpointID],
 			Tokens:   tokenCounts[endpointID],
-		})
+		}
+		if p.trackSequenceSlots {
+			if value, ok := p.registeredEndpoints.Load(endpointID); ok {
+				endpoint := value.(datalayer.Endpoint)
+				load.BookedSequenceSlots = new(p.endpointSequenceSlots(endpoint))
+				if sample, ok := endpoint.GetMetrics().ScalarSample(datalayer.ScalarFieldRunningRequestsSize); ok {
+					load.EngineRunning = &sample
+				}
+			}
+		}
+		state.Endpoints = append(state.Endpoints, load)
 	}
 
 	sort.SliceStable(state.Endpoints, func(i, j int) bool {
@@ -386,6 +423,7 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		Read: func(endpointID string) datalayer.Cloneable {
 			return &attrconcurrency.InFlightLoad{
 				Requests:             p.requestTracker.get(endpointID),
+				BookedSequenceSlots:  p.localSequenceSlots(endpointID),
 				Tokens:               p.tokenTracker.get(endpointID),
 				PendingRequests:      p.pendingTracker.get(endpointID),
 				CompletionsPerSecond: p.completionTracker.rate(endpointID, time.Now()),
@@ -396,6 +434,9 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 			for _, v := range values {
 				if ifl, ok := v.(*attrconcurrency.InFlightLoad); ok {
 					total.Requests += ifl.Requests
+					if p.trackSequenceSlots {
+						total.BookedSequenceSlots += min(max(0, ifl.BookedSequenceSlots), math.MaxInt64-total.BookedSequenceSlots)
+					}
 					total.Tokens += ifl.Tokens
 					total.PendingRequests += ifl.PendingRequests
 					total.CompletionsPerSecond += ifl.CompletionsPerSecond
@@ -413,6 +454,22 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 	}
 
 	id := event.Endpoint.GetMetadata().ID.String()
+	if p.trackSequenceSlots {
+		// Serialize installation and retirement with repeated discovery events
+		// for the same generation. Requests only read the handle and counter.
+		p.sequenceSlotEventsMu.Lock()
+		defer p.sequenceSlotEventsMu.Unlock()
+		if value, ok := event.Endpoint.GetAttributes().Get(p.sequenceSlotCounterKey); ok {
+			counter := value.(sequenceSlotCounterRef).counter
+			if event.Type == datalayer.EventDelete {
+				counter.retired.Store(true)
+			} else if counter.retired.Load() {
+				return nil
+			}
+		} else if event.Type == datalayer.EventAddOrUpdate {
+			event.Endpoint.GetAttributes().Put(p.sequenceSlotCounterKey, sequenceSlotCounterRef{counter: &sequenceSlotCounter{}})
+		}
+	}
 
 	switch event.Type {
 	case datalayer.EventDelete:
@@ -443,6 +500,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 				return &attrconcurrency.InFlightLoad{
 					Tokens:               p.GetTokens(id),
 					Requests:             p.GetRequests(id),
+					BookedSequenceSlots:  p.endpointSequenceSlots(event.Endpoint),
 					PendingRequests:      p.pendingTracker.get(id),
 					CompletionsPerSecond: window.rate(time.Now()),
 				}
@@ -529,6 +587,10 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 	}
 
+	var slots int64
+	if p.trackSequenceSlots {
+		slots = requestedSequenceSlots(request.Body, result)
+	}
 	tracked := false
 	for profileName, profileResult := range result.ProfileResults {
 		if profileResult == nil || len(profileResult.TargetEndpoints) == 0 {
@@ -571,9 +633,27 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		entry.pending.Store(1)
 		if stamp != "" {
 			entry.onRelease = func() { p.watch.remove(request.RequestID) }
+		}
+		if slots > 0 {
+			if value, ok := endpoint.Get(p.sequenceSlotCounterKey); ok {
+				counter := value.(sequenceSlotCounterRef).counter
+				if !counter.retired.Load() {
+					entry.slotCounter = &counter.booked
+				}
+			}
+		}
+		if p.trackSequenceSlots {
+			if _, existed := p.PluginState.ReadOrWrite(request.RequestID, key, entry); existed {
+				entry.releaseLoad()
+				continue
+			}
+			entry.bookSequenceSlots(slots)
+		} else {
+			p.PluginState.Write(request.RequestID, key, entry)
+		}
+		if stamp != "" {
 			targets[profileName] = endpoint
 		}
-		p.PluginState.Write(request.RequestID, key, entry)
 		tracked = true
 	}
 	if stamp != "" && tracked {
@@ -898,10 +978,14 @@ func nonNeg(v int64) int64 {
 }
 
 func (p *InFlightLoadProducer) Produces() map[fwkplugin.DataKey]any {
-	return map[fwkplugin.DataKey]any{
+	produces := map[fwkplugin.DataKey]any{
 		p.dk:                      attrconcurrency.InFlightLoad{},
 		p.uncachedRequestTokensDk: attrconcurrency.UncachedRequestTokens{},
 	}
+	if p.trackSequenceSlots {
+		produces[p.sequenceSlotCounterKey] = sequenceSlotCounterRef{}
+	}
+	return produces
 }
 
 // Consumes declares TokenizedRequest as required so the data-layer DAG orders a
