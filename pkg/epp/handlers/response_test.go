@@ -698,6 +698,99 @@ func TestClearToolCallingResponseDetectors(t *testing.T) {
 	assert.False(t, forwardedDetector.Observe(nil, true), "closed forwarded detector must discard the partial event")
 }
 
+func TestHandleResponseBodyWritesUsageRecord(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+	tests := []struct {
+		name      string
+		body      []byte
+		requestID string
+		want      *UsageRecord
+	}{
+		{
+			name:      "stream_usage_is_the_record",
+			body:      []byte(streamingBodyWithUsage),
+			requestID: "3f2a",
+			want: &UsageRecord{
+				PromptTokens:     7,
+				CompletionTokens: 10,
+				TotalTokens:      17,
+				Outcome:          UsageOutcomeCompleted,
+				RequestID:        "3f2a",
+				fromEngine:       true,
+			},
+		},
+		{
+			name: "stream_usage_without_request_id_is_incomplete",
+			body: []byte(streamingBodyWithUsage),
+			want: &UsageRecord{
+				PromptTokens:     7,
+				CompletionTokens: 10,
+				TotalTokens:      17,
+				Outcome:          UsageOutcomeCompleted,
+				fromEngine:       true,
+			},
+		},
+		{
+			name:      "stream_without_usage_is_completed_zeros",
+			body:      []byte(streamingBodyWithoutUsage),
+			requestID: "3f2a",
+			want: &UsageRecord{
+				Outcome:   UsageOutcomeCompleted,
+				RequestID: "3f2a",
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := &StreamingServer{
+				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			reqCtx := &RequestContext{
+				Request: &Request{Headers: map[string]string{}},
+				Response: &Response{Headers: map[string]string{
+					"content-type": "text/event-stream; charset=utf-8",
+				}},
+				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			}
+			if test.requestID != "" {
+				reqCtx.Request.Headers[reqcommon.RequestIDHeaderKey] = test.requestID
+			}
+			server.HandleResponseBody(ctx, reqCtx, test.body, true)
+			assert.Equal(t, test.want, reqCtx.UsageRecord)
+			assert.Equal(t, test.name == "stream_usage_is_the_record", reqCtx.UsageRecord.Complete())
+		})
+	}
+}
+
+func TestHandleResponseBodyUsageRecordWaitsForEndOfStream(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+	server := &StreamingServer{
+		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		director:       &mockDirector{},
+	}
+	reqCtx := &RequestContext{
+		Request: &Request{Headers: map[string]string{
+			reqcommon.RequestIDHeaderKey: "3f2a",
+		}},
+		Response: &Response{Headers: map[string]string{
+			"content-type": "text/event-stream; charset=utf-8",
+		}},
+		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+	}
+	server.HandleResponseBody(ctx, reqCtx, []byte(streamingBodyWithUsage), false)
+	assert.Nil(t, reqCtx.UsageRecord, "an intermediate chunk does not publish the record")
+	server.HandleResponseBody(ctx, reqCtx, nil, true)
+	assert.Equal(t, &UsageRecord{
+		PromptTokens:     7,
+		CompletionTokens: 10,
+		TotalTokens:      17,
+		Outcome:          UsageOutcomeCompleted,
+		RequestID:        "3f2a",
+		fromEngine:       true,
+	}, reqCtx.UsageRecord)
+}
+
 func TestHandleStreamedResponseBody(t *testing.T) {
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
 	tests := []struct {

@@ -103,6 +103,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
+		metrics.Registry.MustRegister(llmdUsageRecordsTotal)
 		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdTrustedCallerAuthFailuresTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
@@ -188,6 +189,7 @@ func Reset() {
 	llmdFairnessIDResolvedCounter.Reset()
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
+	llmdUsageRecordsTotal.Reset()
 	llmdBodyFieldsSanitizedTotal.Reset()
 	llmdTrustedCallerAuthFailuresTotal.Reset()
 	llmdRequestLatencies.Reset()
@@ -260,6 +262,18 @@ func RecordRequestCounter(modelName, targetModelName string, apiSurface reqcommo
 	fairnessID = boundFairnessID(fairnessID)
 	prioStr := strconv.Itoa(priority)
 	llmdRequestCounter.WithLabelValues(modelName, targetModelName, fairnessID, prioStr, apiSurface.String()).Inc()
+}
+
+// RecordUsageRecord counts one finished request's usage record.
+// An empty fairness id is the same bucket as a missing fairness id, default-flow.
+// complete is true when the counts came from an engine usage object whose total
+// equals prompt plus completion, or from an explicit shed or error zero.
+func RecordUsageRecord(fairnessID, outcome string, complete bool) {
+	if fairnessID == "" {
+		fairnessID = reqcommon.DefaultFairnessID
+	}
+	fairnessID = boundFairnessID(fairnessID)
+	llmdUsageRecordsTotal.WithLabelValues(fairnessID, outcome, strconv.FormatBool(complete)).Inc()
 }
 
 // RecordRequestErrCounter records the number of error requests. The request's
