@@ -889,3 +889,28 @@ func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
 	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
 	require.Error(t, err)
 }
+
+func TestResponsesRequestHasTools(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		tools string
+		want  bool
+	}{
+		{name: "absent", tools: "", want: false},
+		{name: "null", tools: `null`, want: false},
+		{name: "empty array", tools: `[]`, want: false},
+		{name: "empty array with whitespace", tools: " [ \n ] ", want: false},
+		{name: "one tool", tools: `[{"type":"function"}]`, want: true},
+		{name: "one tool with whitespace", tools: ` [ {"type":"web_search"} ] `, want: true},
+		{name: "object", tools: `{"type":"function"}`, want: false},
+		{name: "string", tools: `"tools"`, want: false},
+		{name: "number", tools: `123`, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &ResponsesRequest{Tools: json.RawMessage(tt.tools)}
+			assert.Equal(t, tt.want, r.HasTools())
+		})
+	}
+	var nilRequest *ResponsesRequest
+	assert.False(t, nilRequest.HasTools())
+}

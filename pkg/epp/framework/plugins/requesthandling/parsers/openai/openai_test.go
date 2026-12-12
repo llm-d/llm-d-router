@@ -774,8 +774,8 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 			want: &request.InferenceRequestBody{
 				ChatCompletions: &request.ChatCompletionsRequest{
 					Messages:                  []request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}},
-					Tools:                     []any{map[string]any{"type": "function"}},
-					Documents:                 []any{map[string]any{"content": "doc"}},
+					Tools:                     []json.RawMessage{json.RawMessage(`{"type":"function"}`)},
+					Documents:                 []json.RawMessage{json.RawMessage(`{"content":"doc"}`)},
 					ChatTemplate:              "custom template",
 					ReturnAssistantTokensMask: true,
 					ContinueFinalMessage:      true,
@@ -2067,9 +2067,9 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 		},
 		{
 			name: "responses number out of range", path: reqcommon.PathResponses,
-			body:      `{"input":"hi","tools":[{"type":"function","parameters":{"type":"object","maximum":1e400}}]}`,
-			wantField: "tools",
-			wantErr:   "invalid responses request: tools.0.parameters.maximum: cannot unmarshal number 1e400 into float64",
+			body:      `{"input":[{"role":"user","content":"hi","maximum":1e400}]}`,
+			wantField: "input",
+			wantErr:   "invalid responses request: input.0.maximum: cannot unmarshal number 1e400 into float64",
 		},
 		{
 			name: "completions string field from number", path: reqcommon.PathCompletions, body: `{"prompt":"hi","cache_salt":1}`, wantField: "cache_salt",
@@ -2105,6 +2105,51 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOpenAIParser_ToolsStayRawJSON checks that tool and document definitions
+// are kept as the client's raw JSON instead of being decoded, so their nested
+// JSON Schema costs no allocations per node and is never rejected for values
+// the EPP does not read.
+func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
+	const tool = `{"type":"function","function":{"name":"f","parameters":{"type":"object","maximum":1e400}}}`
+	const doc = `{"title":"t","text":"body"}`
+
+	t.Run("chat completions", func(t *testing.T) {
+		body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[` + tool + `],"documents":[` + doc + `]}`
+		got, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathChatCompletions})
+		if err != nil {
+			t.Fatalf("ParseRequest: %v", err)
+		}
+		chat := got.Body.ChatCompletions
+		if chat == nil {
+			t.Fatal("ChatCompletions is nil")
+		}
+		if len(chat.Tools) != 1 || string(chat.Tools[0]) != tool {
+			t.Fatalf("Tools = %q, want [%s]", chat.Tools, tool)
+		}
+		if len(chat.Documents) != 1 || string(chat.Documents[0]) != doc {
+			t.Fatalf("Documents = %q, want [%s]", chat.Documents, doc)
+		}
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		body := `{"model":"m","input":"hi","tools":[` + tool + `]}`
+		got, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathResponses})
+		if err != nil {
+			t.Fatalf("ParseRequest: %v", err)
+		}
+		responses := got.Body.Responses
+		if responses == nil {
+			t.Fatal("Responses is nil")
+		}
+		if want := "[" + tool + "]"; string(responses.Tools) != want {
+			t.Fatalf("Tools = %s, want %s", responses.Tools, want)
+		}
+		if !responses.HasTools() {
+			t.Fatal("HasTools() = false, want true")
+		}
+	})
 }
 
 func TestOpenAIParser_RepackagePreservesLargeJSONInteger(t *testing.T) {
