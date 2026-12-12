@@ -373,3 +373,20 @@ func TestBindNotificationSourceCollectsInitialSyncObservers(t *testing.T) {
 		t.Fatalf("observers = %v, want only the observing extractor", initialSync.observers)
 	}
 }
+
+func TestRuntimeHasNotificationSources(t *testing.T) {
+	runtime := NewRuntime(time.Second)
+	if runtime.HasNotificationSources() {
+		t.Fatal("HasNotificationSources() = true without sources")
+	}
+
+	runtime = NewRuntime(time.Second)
+	src := sourcenotifications.NewK8sNotificationSource(sourcenotifications.NotificationSourceType, "pods",
+		schema.GroupVersionKind{Version: "v1", Kind: "Pod"})
+	if err := runtime.Configure(&Config{Sources: []DataSourceConfig{{Plugin: src}}}, logr.Discard()); err != nil {
+		t.Fatalf("Configure() with a Pod source: %v", err)
+	}
+	if !runtime.HasNotificationSources() {
+		t.Fatal("HasNotificationSources() = false with a Pod source")
+	}
+}
