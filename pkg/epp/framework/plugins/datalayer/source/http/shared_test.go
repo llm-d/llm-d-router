@@ -1,0 +1,304 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package http
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+)
+
+// countingClient counts requests per URL. When gate is set, each request waits
+// on it after recording itself in entered.
+type countingClient struct {
+	mu      sync.Mutex
+	calls   map[string]int
+	err     error
+	gate    chan struct{}
+	entered chan struct{}
+}
+
+func newCountingClient() *countingClient {
+	return &countingClient{calls: map[string]int{}}
+}
+
+func (c *countingClient) Get(ctx context.Context, target *url.URL, _ Addressable,
+	parser func(io.Reader) (any, error)) (any, error) {
+	c.mu.Lock()
+	c.calls[target.String()]++
+	n := c.calls[target.String()]
+	gate, entered, err := c.gate, c.entered, c.err
+	c.mu.Unlock()
+	if entered != nil {
+		entered <- struct{}{}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+func (c *countingClient) count(u string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls[u]
+}
+
+func (c *countingClient) total() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, v := range c.calls {
+		n += v
+	}
+	return n
+}
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func newSharedDS(cl Client, ttl time.Duration) (*HTTPDataSource[int], *fakeClock) {
+	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+	ds := &HTTPDataSource[int]{
+		typedName: fwkplugin.TypedName{Type: "shared-test", Name: "shared-test"},
+		scheme:    "http",
+		path:      "/v1/loads",
+		rawQuery:  "format=prometheus",
+		client:    cl,
+		parser:    func(io.Reader) (int, error) { return 0, nil },
+	}
+	if ttl > 0 {
+		ds.shared = newSharedScrape(ttl)
+		ds.shared.now = clock.Now
+	}
+	return ds, clock
+}
+
+// rankEndpoints returns n rank endpoints of one model server: distinct IDs,
+// one address and port.
+func rankEndpoints(host string, n int) []fwkdl.Endpoint {
+	eps := make([]fwkdl.Endpoint, n)
+	for i := range eps {
+		eps[i] = fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:           types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("server-rank-%d", i)},
+			Name:         "server",
+			MetricsHost:  host,
+			RankIndex:    i,
+			RankByHeader: true,
+		}, fwkdl.NewMetrics())
+	}
+	return eps
+}
+
+const sharedTestURL = "http://10.0.0.1:9080/v1/loads?format=prometheus"
+
+func TestSharedScrape_DisabledFetchesEveryEndpoint(t *testing.T) {
+	cl := newCountingClient()
+	ds, _ := newSharedDS(cl, 0)
+	for _, ep := range rankEndpoints("10.0.0.1:9080", 8) {
+		_, err := ds.Poll(context.Background(), ep)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 8, cl.count(sharedTestURL))
+}
+
+func TestSharedScrape_ReusesResultWithinTTL(t *testing.T) {
+	cl := newCountingClient()
+	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+
+	for _, ep := range rankEndpoints("10.0.0.1:9080", 8) {
+		got, err := ds.Poll(context.Background(), ep)
+		require.NoError(t, err)
+		assert.Equal(t, 1, got, "every rank reads the first fetch")
+		clock.Advance(40 * time.Millisecond) // ranks tick at different times
+	}
+	assert.Equal(t, 1, cl.count(sharedTestURL))
+
+	// A different server is not shared.
+	_, err := ds.Poll(context.Background(), rankEndpoints("10.0.0.2:9080", 1)[0])
+	require.NoError(t, err)
+	assert.Equal(t, 1, cl.count("http://10.0.0.2:9080/v1/loads?format=prometheus"))
+	assert.Equal(t, 2, cl.total())
+}
+
+func TestSharedScrape_RefetchesAfterTTL(t *testing.T) {
+	cl := newCountingClient()
+	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	ep := rankEndpoints("10.0.0.1:9080", 1)[0]
+
+	got, err := ds.Poll(context.Background(), ep)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got)
+
+	clock.Advance(500 * time.Millisecond)
+	got, err = ds.Poll(context.Background(), ep)
+	require.NoError(t, err)
+	assert.Equal(t, 2, got)
+	assert.Equal(t, 2, cl.count(sharedTestURL))
+}
+
+func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
+	cl := newCountingClient()
+	cl.err = errors.New("unexpected status code: 503")
+	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	eps := rankEndpoints("10.0.0.1:9080", 8)
+
+	for _, ep := range eps {
+		_, err := ds.Poll(context.Background(), ep)
+		require.ErrorContains(t, err, "503")
+	}
+	assert.Equal(t, 1, cl.count(sharedTestURL), "a failing server is not fetched once per rank")
+
+	cl.mu.Lock()
+	cl.err = nil
+	cl.mu.Unlock()
+	clock.Advance(500 * time.Millisecond)
+	for _, ep := range eps {
+		_, err := ds.Poll(context.Background(), ep)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 2, cl.count(sharedTestURL))
+}
+
+func TestSharedScrape_CoalescesConcurrentMisses(t *testing.T) {
+	cl := newCountingClient()
+	cl.gate = make(chan struct{})
+	cl.entered = make(chan struct{}, 8)
+	ds, _ := newSharedDS(cl, 500*time.Millisecond)
+	eps := rankEndpoints("10.0.0.1:9080", 8)
+
+	var wg sync.WaitGroup
+	errs := make([]error, len(eps))
+	vals := make([]int, len(eps))
+	for i, ep := range eps {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			vals[i], errs[i] = ds.Poll(context.Background(), ep)
+		}()
+	}
+	<-cl.entered
+	// Let the other goroutines reach the in-flight request before releasing it.
+	time.Sleep(50 * time.Millisecond)
+	close(cl.gate)
+	wg.Wait()
+
+	for i := range eps {
+		require.NoError(t, errs[i])
+		assert.Equal(t, 1, vals[i])
+	}
+	assert.Equal(t, 1, cl.count(sharedTestURL))
+}
+
+func TestSharedScrape_CancelledLeaderDoesNotFailWaiters(t *testing.T) {
+	cl := newCountingClient()
+	cl.gate = make(chan struct{})
+	cl.entered = make(chan struct{}, 1)
+	ds, _ := newSharedDS(cl, 500*time.Millisecond)
+	eps := rankEndpoints("10.0.0.1:9080", 2)
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := ds.Poll(leaderCtx, eps[0])
+		leaderErr <- err
+	}()
+	<-cl.entered
+
+	waiter := make(chan error, 1)
+	var waiterVal int
+	go func() {
+		var err error
+		waiterVal, err = ds.Poll(context.Background(), eps[1])
+		waiter <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+	require.ErrorIs(t, <-leaderErr, context.Canceled)
+
+	close(cl.gate)
+	require.NoError(t, <-waiter)
+	assert.Equal(t, 1, waiterVal)
+	assert.Equal(t, 1, cl.count(sharedTestURL))
+}
+
+func TestSharedScrape_SweepsExpiredEntries(t *testing.T) {
+	cl := newCountingClient()
+	ds, clock := newSharedDS(cl, 100*time.Millisecond)
+
+	_, err := ds.Poll(context.Background(), rankEndpoints("10.0.0.1:9080", 1)[0])
+	require.NoError(t, err)
+	assert.Equal(t, 1, ds.shared.len())
+
+	// After the sweep period, storing another URL drops the expired entry of a
+	// server that is no longer polled.
+	clock.Advance(ds.shared.sweepEvery())
+	_, err = ds.Poll(context.Background(), rankEndpoints("10.0.0.2:9080", 1)[0])
+	require.NoError(t, err)
+	assert.Equal(t, 1, ds.shared.len())
+}
+
+func TestNewHTTPDataSource_SharedScrapeValidation(t *testing.T) {
+	parser := func(io.Reader) (int, error) { return 0, nil }
+	newDS := func(opts ...Option) error {
+		_, err := NewHTTPDataSource("http", "/metrics", TLSOptions{}, "t", "t", parser, opts...)
+		return err
+	}
+	require.NoError(t, newDS(WithInterval(time.Second), WithSharedScrape(500*time.Millisecond)))
+	require.NoError(t, newDS(WithSharedScrape(500*time.Millisecond)))
+	require.Error(t, newDS(WithInterval(time.Second), WithSharedScrape(time.Second)))
+	require.Error(t, newDS(WithSharedScrape(-time.Second)))
+
+	_, err := ParseSharedScrapeOption("bogus")
+	require.Error(t, err)
+	opt, err := ParseSharedScrapeOption("")
+	require.NoError(t, err)
+	require.NoError(t, newDS(opt))
+}

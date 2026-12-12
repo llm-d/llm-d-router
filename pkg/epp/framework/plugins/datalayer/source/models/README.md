@@ -26,6 +26,10 @@ The Models Data Source polls inference server pods for model information and pas
 - `interval` (string, optional): Scrape period (e.g. `"5s"`). Rounded to the nearest
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.
+- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same models URL
+  share one scrape per TTL (e.g. `"2s"`). Use it on a data-parallel pool with several ranks
+  behind one port, so the model server is scraped once per TTL instead of once per rank.
+  Must be shorter than `interval`. Omit to scrape every endpoint separately.
 
 ```yaml
 - type: models-data-source

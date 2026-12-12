@@ -92,6 +92,10 @@ type HTTPDataSource[T any] struct {
 	// certWatcher, when set, hot-reloads the mTLS client certificate. Start runs it.
 	certWatcher *certwatcher.CertWatcher
 	startOnce   sync.Once
+
+	// shared, when set, lets endpoints that resolve to the same URL share one
+	// fetch per TTL (see WithSharedScrape).
+	shared *sharedScrape
 }
 
 // TLSOptions configures the https transport. The zero value verifies the target
@@ -129,6 +133,7 @@ type options struct {
 	onExtractor          func(fwkplugin.Plugin)
 	pathsLabel           string
 	merge                func(parts []any, paths []string) any
+	sharedScrapeTTL      time.Duration
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -215,6 +220,32 @@ func ParseIntervalOption(raw string) (Option, error) {
 	return WithInterval(d), nil
 }
 
+// WithSharedScrape lets the source's endpoints that resolve to the same URL
+// share one fetch: a result is reused by any endpoint that polls the same URL
+// within ttl, and concurrent requests for it are coalesced. Use it when one
+// model server is split into several endpoints behind one address, such as one
+// endpoint per data-parallel rank, so the server is fetched once per ttl rather
+// than once per endpoint. ttl must be shorter than the source's interval, or
+// an endpoint would reuse its own previous result. Extractors bound to the
+// source must treat the payload as read-only. Zero disables sharing.
+func WithSharedScrape(ttl time.Duration) Option {
+	return func(o *options) { o.sharedScrapeTTL = ttl }
+}
+
+// ParseSharedScrapeOption parses a duration string from plugin parameters and
+// returns a WithSharedScrape Option. An empty string returns a no-op Option so
+// callers can always append the result.
+func ParseSharedScrapeOption(raw string) (Option, error) {
+	if raw == "" {
+		return func(*options) {}, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid sharedScrapeTTL %q: %w", raw, err)
+	}
+	return WithSharedScrape(d), nil
+}
+
 // NewHTTPDataSource constructs a typed polling dispatcher. For https, tlsOpts configures
 // server verification (CACertPath) and optional mTLS (ClientCertPath/ClientKeyPath).
 func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
@@ -242,6 +273,12 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	}
 	if cfg.interval < 0 {
 		return nil, fmt.Errorf("interval must be non-negative, got %s", cfg.interval)
+	}
+	if cfg.sharedScrapeTTL < 0 {
+		return nil, fmt.Errorf("sharedScrapeTTL must be non-negative, got %s", cfg.sharedScrapeTTL)
+	}
+	if cfg.sharedScrapeTTL > 0 && cfg.interval > 0 && cfg.sharedScrapeTTL >= cfg.interval {
+		return nil, fmt.Errorf("sharedScrapeTTL %s must be shorter than interval %s", cfg.sharedScrapeTTL, cfg.interval)
 	}
 	target, err := parsePath(path)
 	if err != nil {
@@ -301,7 +338,15 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		certWatcher:          watcher,
 		pathsLabel:           cfg.pathsLabel,
 		merge:                cfg.merge,
+		shared:               newSharedScrapeOrNil(cfg.sharedScrapeTTL),
 	}, nil
+}
+
+func newSharedScrapeOrNil(ttl time.Duration) *sharedScrape {
+	if ttl <= 0 {
+		return nil
+	}
+	return newSharedScrape(ttl)
 }
 
 func (s *HTTPDataSource[T]) endpointPaths(meta *fwkdl.EndpointMetadata) ([]*url.URL, error) {
@@ -447,7 +492,13 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			if p != nil {
 				u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
 			}
-			if results[i], errs[i] = s.client.Get(ctx, &u, ep.GetMetadata(), parse); errs[i] != nil && p != nil {
+			get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &u, ep.GetMetadata(), parse) }
+			if s.shared != nil {
+				results[i], errs[i] = s.shared.get(ctx, u.String(), get)
+			} else {
+				results[i], errs[i] = get(ctx)
+			}
+			if errs[i] != nil && p != nil {
 				errs[i] = fmt.Errorf("%s: %w", p.Path, errs[i])
 			}
 		}()

@@ -35,6 +35,7 @@ Probe only lightweight health URLs. Each probe must answer within the collector'
 - `clientCertPath` / `clientKeyPath` (string, optional): Client certificate for mTLS. Set both together.
 - `proxyURL` (string, optional): HTTP proxy (`http://` or `https://`) that every probe is sent to instead of dialing the endpoint, for endpoints reachable only through a proxy, such as a sidecar that adds mTLS.
 - `interval` (string, optional): Probe period (for example `"2s"`). Rounded to the nearest multiple of `--refresh-metrics-interval` (default 50ms). Omit to probe every base tick.
+- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same probe URL share one probe per TTL (for example `"1s"`). Use it on a data-parallel pool with several ranks behind one port, so the model server is probed once per TTL instead of once per rank. Each rank still records its own `PollStatus` from the shared result. Must be shorter than `interval`. Omit to probe every endpoint separately.
 
 The source needs no extractor. List it under `dataLayer.sources` without extractors, and set the filter's `pollSource` to its name:
 
