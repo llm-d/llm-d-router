@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -69,7 +70,8 @@ func DefaultInMemoryIndexConfig() *InMemoryIndexConfig {
 	}
 }
 
-// NewInMemoryIndex creates a new InMemoryIndex instance.
+// NewInMemoryIndex creates a new InMemoryIndex instance. Call StopReportingResidency when retiring
+// it to withdraw its residency metrics without waiting for garbage collection.
 func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 	if cfg == nil {
 		cfg = DefaultInMemoryIndexConfig()
@@ -95,6 +97,12 @@ func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 		return nil, fmt.Errorf("failed to initialize in-memory index: %w", err)
 	}
 	m.data = cache
+	m.residency = &indexResidency{
+		keysGauge:  metrics.IndexResidentKeys,
+		bytesGauge: metrics.IndexResidentBytes,
+	}
+	// The cleanup argument must not retain the index through an eviction callback.
+	runtime.AddCleanup(m, (*indexResidency).close, m.residency)
 	return m, nil
 }
 
@@ -140,6 +148,7 @@ type InMemoryIndex struct {
 	entries    atomic.Int64
 	entrySlots atomic.Int64
 	truncated  atomic.Int64
+	residency  *indexResidency
 }
 
 // onKeyEvicted accounts a main-store LRU eviction. Remove fires the same

@@ -258,18 +258,18 @@ var (
 			compbasemetrics.ALPHA),
 		Buckets: prometheus.DefBuckets,
 	})
-	// IndexResidentKeys and IndexResidentBytes report the memory backend's
-	// residency, refreshed at the end of each mutating call.
+	// IndexResidentKeys and IndexResidentBytes sum the in-memory instances'
+	// residency contributions, refreshed at the end of each mutating call.
 	IndexResidentKeys = prometheus.NewGauge(prometheus.GaugeOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_index_resident_keys",
 		Help: metricsutil.HelpMsgWithStability(
-			"Request keys resident in the index",
+			"Request keys resident across in-memory index instances",
 			compbasemetrics.ALPHA),
 	})
 	IndexResidentBytes = prometheus.NewGauge(prometheus.GaugeOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_index_resident_bytes",
 		Help: metricsutil.HelpMsgWithStability(
-			"Estimated bytes resident in the index's structures",
+			"Estimated bytes resident across in-memory index instances",
 			compbasemetrics.ALPHA),
 	})
 )
