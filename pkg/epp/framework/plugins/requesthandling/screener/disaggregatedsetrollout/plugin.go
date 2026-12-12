@@ -62,7 +62,7 @@ type Screener struct {
 	revisionDecisionStateKey fwkdl.StateKey
 	handle                   fwkplugin.Handle
 	localRevisionDecisions   *fwkplugin.PluginState
-	overflowGuard            fwksched.Filter
+	overflowGuards           []resolvedOverflowGuard
 
 	// prefixCache, prefixMatchDataKey, and selections are set only when
 	// affinity.prefixCache is configured.
@@ -110,8 +110,7 @@ var (
 	_ fwkdl.NotificationExtractor   = (*podNotificationHandler)(nil)
 )
 
-// ConfigParser decodes the parameters for the config loader, which reads the
-// overflow guard's pluginRef to create the guard before the Screener.
+// ConfigParser decodes the plugin parameters for the factory.
 func ConfigParser(parameters *json.Decoder, _ fwkplugin.Handle) (any, error) {
 	config := &Config{}
 	if parameters == nil {
@@ -121,6 +120,25 @@ func ConfigParser(parameters *json.Decoder, _ fwkplugin.Handle) (any, error) {
 		return nil, fmt.Errorf("decode disaggregatedset-rollout-screener parameters: %w", err)
 	}
 	return config, nil
+}
+
+type overflowDependencies struct {
+	References []string `pluginRef:""`
+}
+
+// DependencyParser projects guard references for plugin initialization ordering.
+func DependencyParser(parameters *json.Decoder, handle fwkplugin.Handle) (any, error) {
+	parsed, err := ConfigParser(parameters, handle)
+	if err != nil {
+		return nil, err
+	}
+	deps := &overflowDependencies{}
+	if gating := parsed.(*Config).RevisionGating; gating != nil && gating.Overflow != nil {
+		for _, guard := range gating.Overflow.guards() {
+			deps.References = append(deps.References, guard.GuardPluginName)
+		}
+	}
+	return deps, nil
 }
 
 // Factory creates a disaggregatedset-rollout-screener from normal plugin parameters.
@@ -186,7 +204,7 @@ func (c *Screener) TypedName() fwkplugin.TypedName { return c.typedName }
 // prefix affinity is enabled, requires PrefixCacheMatchInfo when
 // affinity.prefixCache is set, so the prefix cache producer and the tokenizer
 // it needs run during request handling, before this Screener, and declares
-// what the overflow guard consumes.
+// what the overflow guards consume.
 func (c *Screener) Consumes() fwkplugin.DataDependencies {
 	deps := fwkplugin.DataDependencies{}
 	if c.config.RevisionGating.affinityMode() == AffinityModePrefix {
@@ -195,10 +213,9 @@ func (c *Screener) Consumes() fwkplugin.DataDependencies {
 			deps.Required = map[fwkplugin.DataKey]any{c.prefixMatchDataKey: attrprefix.PrefixCacheMatchInfo{}}
 		}
 	}
-	// The overflow guard runs inside Screen, on the endpoints scoped to this
-	// declaration, so it reads through what the Screener declares.
-	if c.overflowGuard != nil {
-		deps = rendezvous.MergeGuardConsumes(deps, c.overflowGuard)
+	// Overflow guards run inside Screen and read through the Screener's scope.
+	for _, guard := range c.overflowGuards {
+		deps = rendezvous.MergeGuardConsumes(deps, guard.filter)
 	}
 	return deps
 }
