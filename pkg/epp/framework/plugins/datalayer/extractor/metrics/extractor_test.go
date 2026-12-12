@@ -2141,3 +2141,164 @@ func TestCustomMetricRejectsNonScalarFamilies(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheConfigEffectiveAttentionBlockSize(t *testing.T) {
+	registry := NewMappingRegistry()
+	mapping, err := NewMappingFromConfig(MappingConfig{
+		CacheInfo: defaultCacheInfoMetric,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(DefaultEngineType, mapping); err != nil {
+		t.Fatal(err)
+	}
+	extractor, err := NewCoreMetricsExtractor(registry, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name              string
+		labels            []*dto.LabelPair
+		wantBlockSize     int
+		wantEffectiveSize int
+		wantEffective     int
+	}{
+		{
+			name: "dcp_effective_attention_block_size",
+			labels: []*dto.LabelPair{
+				{Name: new("block_size"), Value: new("64")},
+				{Name: new("effective_attention_block_size"), Value: new("256")},
+				{Name: new("num_gpu_blocks"), Value: new("1024")},
+			},
+			wantBlockSize:     64,
+			wantEffectiveSize: 256,
+			wantEffective:     256,
+		},
+		{
+			name: "effective_none_falls_back_to_block_size",
+			labels: []*dto.LabelPair{
+				{Name: new("block_size"), Value: new("64")},
+				{Name: new("effective_attention_block_size"), Value: new("None")},
+				{Name: new("num_gpu_blocks"), Value: new("1024")},
+			},
+			wantBlockSize:     64,
+			wantEffectiveSize: 0,
+			wantEffective:     64,
+		},
+		{
+			name: "effective_omitted_falls_back_to_block_size",
+			labels: []*dto.LabelPair{
+				{Name: new("block_size"), Value: new("32")},
+				{Name: new("num_gpu_blocks"), Value: new("512")},
+			},
+			wantBlockSize:     32,
+			wantEffectiveSize: 0,
+			wantEffective:     32,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ep := fwkdl.NewEndpoint(nil, nil)
+			families := sourcemetrics.PrometheusMetricMap{
+				defaultCacheInfoMetric: {
+					Name: new(defaultCacheInfoMetric),
+					Type: dto.MetricType_GAUGE.Enum(),
+					Metric: []*dto.Metric{{
+						Label: tc.labels,
+						Gauge: &dto.Gauge{Value: new(1.0)},
+					}},
+				},
+			}
+			if err := extractor.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+				Payload:  families,
+				Endpoint: ep,
+			}); err != nil {
+				t.Fatalf("Extract() error: %v", err)
+			}
+			got := ep.GetMetrics()
+			if got.CacheBlockSize != tc.wantBlockSize {
+				t.Errorf("CacheBlockSize = %d, want %d", got.CacheBlockSize, tc.wantBlockSize)
+			}
+			if got.CacheEffectiveBlockSize != tc.wantEffectiveSize {
+				t.Errorf("CacheEffectiveBlockSize = %d, want %d", got.CacheEffectiveBlockSize, tc.wantEffectiveSize)
+			}
+			if got.EffectiveCacheBlockSize() != tc.wantEffective {
+				t.Errorf("EffectiveCacheBlockSize() = %d, want %d", got.EffectiveCacheBlockSize(), tc.wantEffective)
+			}
+		})
+	}
+
+	t.Run("invalid_effective_attention_block_size_returns_error", func(t *testing.T) {
+		ep := fwkdl.NewEndpoint(nil, nil)
+		families := sourcemetrics.PrometheusMetricMap{
+			defaultCacheInfoMetric: {
+				Name: new(defaultCacheInfoMetric),
+				Type: dto.MetricType_GAUGE.Enum(),
+				Metric: []*dto.Metric{{
+					Label: []*dto.LabelPair{
+						{Name: new("block_size"), Value: new("64")},
+						{Name: new("effective_attention_block_size"), Value: new("not-a-number")},
+					},
+					Gauge: &dto.Gauge{Value: new(1.0)},
+				}},
+			},
+		}
+		err := extractor.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+			Payload:  families,
+			Endpoint: ep,
+		})
+		if err == nil {
+			t.Fatal("expected parse error for invalid effective_attention_block_size")
+		}
+		if got := ep.GetMetrics().CacheEffectiveBlockSize; got != 0 {
+			t.Errorf("CacheEffectiveBlockSize = %d, want 0", got)
+		}
+	})
+
+	t.Run("subsequent_scrape_without_effective_resets_field", func(t *testing.T) {
+		ep := fwkdl.NewEndpoint(nil, nil)
+		withEffective := sourcemetrics.PrometheusMetricMap{
+			defaultCacheInfoMetric: {
+				Name: new(defaultCacheInfoMetric),
+				Type: dto.MetricType_GAUGE.Enum(),
+				Metric: []*dto.Metric{{
+					Label: []*dto.LabelPair{
+						{Name: new("block_size"), Value: new("64")},
+						{Name: new("effective_attention_block_size"), Value: new("256")},
+					},
+					Gauge: &dto.Gauge{Value: new(1.0)},
+				}},
+			},
+		}
+		if err := extractor.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+			Payload:  withEffective,
+			Endpoint: ep,
+		}); err != nil {
+			t.Fatalf("first Extract() error: %v", err)
+		}
+		withoutEffective := sourcemetrics.PrometheusMetricMap{
+			defaultCacheInfoMetric: {
+				Name: new(defaultCacheInfoMetric),
+				Type: dto.MetricType_GAUGE.Enum(),
+				Metric: []*dto.Metric{{
+					Label: []*dto.LabelPair{
+						{Name: new("block_size"), Value: new("64")},
+					},
+					Gauge: &dto.Gauge{Value: new(1.0)},
+				}},
+			},
+		}
+		if err := extractor.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+			Payload:  withoutEffective,
+			Endpoint: ep,
+		}); err != nil {
+			t.Fatalf("second Extract() error: %v", err)
+		}
+		if got := ep.GetMetrics().CacheEffectiveBlockSize; got != 0 {
+			t.Errorf("CacheEffectiveBlockSize = %d, want 0 after label disappears", got)
+		}
+	})
+}
