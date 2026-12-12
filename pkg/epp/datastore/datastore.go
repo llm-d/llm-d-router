@@ -202,8 +202,8 @@ func (ds *datastore) dataParallelStartRank(pod *corev1.Pod, ranksPerPort int) (i
 	return index * ranksPerPort, nil
 }
 func (ds *datastore) Clear() {
+	var stale staleSeries
 	ds.mu.Lock()
-	defer ds.mu.Unlock()
 	ds.pool = nil
 	// Objectives and rewrites stay: their reconcilers own their lifecycle.
 	// Upserts store without ds.mu and can add an endpoint during this loop, so each entry is
@@ -211,11 +211,13 @@ func (ds *datastore) Clear() {
 	// PoolSet resync.
 	ds.pods.Range(func(k, _ any) bool {
 		if v, ok := ds.pods.LoadAndDelete(k); ok {
-			ds.releaseEndpoint(v.(fwkdl.Endpoint))
+			ds.releaseEndpoint(v.(fwkdl.Endpoint), &stale)
 		}
 		return true
 	})
 	ds.podsVersion.Add(1)
+	ds.mu.Unlock()
+	ds.pruneSchedulerAttempts(stale)
 }
 
 // /// Pool APIs ///
@@ -225,6 +227,9 @@ func (ds *datastore) PoolSet(ctx context.Context, reader client.Reader, endpoint
 		return nil
 	}
 	logger := log.FromContext(ctx)
+	var stale staleSeries
+	// Deferred first so it runs after the unlock below.
+	defer func() { ds.pruneSchedulerAttempts(stale) }()
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
@@ -244,7 +249,7 @@ func (ds *datastore) PoolSet(ctx context.Context, reader client.Reader, endpoint
 		//    the ones that may have existed already to the store.
 		// 3) If the targetPorts changed, we need to resync to remove orphaned rank endpoints that no longer
 		//    exist in the new targetPorts configuration.
-		if err := ds.podResyncAll(ctx, reader); err != nil {
+		if err := ds.podResyncAll(ctx, reader, &stale); err != nil {
 			ds.needsResync = true
 			return fmt.Errorf("failed to update pods according to the pool selector - %w", err)
 		}
@@ -391,14 +396,17 @@ func (ds *datastore) PodUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Skipping pod upsert, InferencePool not synced", "name", pod.Name)
 		return nil
 	}
-	return ds.podUpdateOrAddIfNotExist(ctx, pod, pool)
+	var stale staleSeries
+	err := ds.podUpdateOrAddIfNotExist(ctx, pod, pool, &stale)
+	ds.pruneSchedulerAttempts(stale)
+	return err
 }
 
 // podUpdateOrAddIfNotExist is the lock-free inner implementation.
 // Callers must ensure pool is a non-nil consistent snapshot (either read under lock
 // or already held, as in podResyncAll which runs under ds.mu.Lock via PoolSet).
 // It returns a joined error covering every endpoint of the pod whose registration was dropped.
-func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod, pool *datalayer.EndpointPool) error {
+func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod, pool *datalayer.EndpointPool, stale *staleSeries) error {
 	if pool == nil {
 		return nil
 	}
@@ -445,7 +453,7 @@ func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
 	existingEpSet := sets.Set[types.NamespacedName]{}
 	for _, endpointMetadata := range pods {
 		existingEpSet.Insert(endpointMetadata.ID)
-		created, err := ds.upsertEndpoint(ctx, endpointMetadata)
+		created, err := ds.upsertEndpoint(ctx, endpointMetadata, stale)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -473,7 +481,7 @@ func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
 		}
 		if ep, ok := ds.pods.LoadAndDelete(id); ok {
 			ds.podsVersion.Add(1)
-			ds.releaseEndpoint(ep.(fwkdl.Endpoint))
+			ds.releaseEndpoint(ep.(fwkdl.Endpoint), stale)
 		}
 	}
 
@@ -481,44 +489,78 @@ func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
 }
 
 func (ds *datastore) PodDelete(podName string) {
+	var stale staleSeries
 	ds.pods.Range(func(k, v any) bool {
 		ep := v.(fwkdl.Endpoint)
 		if ep.GetMetadata().Name == podName {
 			ds.pods.Delete(k)
 			ds.podsVersion.Add(1)
-			ds.releaseEndpoint(ep)
+			ds.releaseEndpoint(ep, &stale)
 		}
 		return true
 	})
+	ds.pruneSchedulerAttempts(stale)
 }
 
 func (ds *datastore) EndpointUpsert(ctx context.Context, meta *fwkdl.EndpointMetadata) {
-	if _, err := ds.upsertEndpoint(ctx, meta); err != nil {
+	var stale staleSeries
+	if _, err := ds.upsertEndpoint(ctx, meta, &stale); err != nil {
 		log.FromContext(ctx).Error(err, "failed to register endpoint", "endpoint", meta.ID)
 	}
+	ds.pruneSchedulerAttempts(stale)
 }
 
 func (ds *datastore) EndpointDelete(id types.NamespacedName) {
 	if v, ok := ds.pods.LoadAndDelete(id); ok {
 		ds.podsVersion.Add(1)
-		ds.releaseEndpoint(v.(fwkdl.Endpoint))
+		var stale staleSeries
+		ds.releaseEndpoint(v.(fwkdl.Endpoint), &stale)
+		ds.pruneSchedulerAttempts(stale)
 	}
 }
 
-// releaseEndpoint releases an endpoint already removed from the pods map and deletes its
-// scheduler attempt series. The series is kept while another endpoint with the same pod name,
-// namespace and port remains: data-parallel ranks behind one port share it.
-func (ds *datastore) releaseEndpoint(ep fwkdl.Endpoint) {
+// schedulerAttemptKey is the endpoint part of the llm_d_epp_scheduler_attempts_total labels.
+// Data-parallel ranks behind one port share it.
+type schedulerAttemptKey struct {
+	name, namespace, port string
+}
+
+func schedulerAttemptKeyOf(meta *fwkdl.EndpointMetadata) schedulerAttemptKey {
+	return schedulerAttemptKey{name: meta.Name, namespace: meta.ID.Namespace, port: meta.Port}
+}
+
+// staleSeries collects the scheduler attempt keys of endpoints removed or relabelled by one
+// operation, so their series are pruned in one pass after ds.mu is released.
+type staleSeries []schedulerAttemptKey
+
+func (s *staleSeries) add(meta *fwkdl.EndpointMetadata) {
+	*s = append(*s, schedulerAttemptKeyOf(meta))
+}
+
+// releaseEndpoint releases an endpoint already removed from the pods map and records its
+// scheduler attempt key for pruning.
+func (ds *datastore) releaseEndpoint(ep fwkdl.Endpoint, stale *staleSeries) {
 	ds.epf.ReleaseEndpoint(ep)
-	meta := ep.GetMetadata()
-	shared := false
+	stale.add(ep.GetMetadata())
+}
+
+// pruneSchedulerAttempts deletes the scheduler attempt series of the stale keys that no
+// remaining endpoint uses. It scans the pods map once and must run without ds.mu held: the
+// delete takes the metric's write lock, which per-request recording waits on.
+func (ds *datastore) pruneSchedulerAttempts(stale staleSeries) {
+	if len(stale) == 0 {
+		return
+	}
+	keys := make(map[schedulerAttemptKey]struct{}, len(stale))
+	for _, k := range stale {
+		keys[k] = struct{}{}
+	}
 	ds.pods.Range(func(_, v any) bool {
-		other := v.(fwkdl.Endpoint).GetMetadata()
-		shared = other.Name == meta.Name && other.ID.Namespace == meta.ID.Namespace && other.Port == meta.Port
-		return !shared
+		delete(keys, schedulerAttemptKeyOf(v.(fwkdl.Endpoint).GetMetadata()))
+		return len(keys) > 0
 	})
-	if !shared {
-		metrics.DeleteSchedulerAttemptsEndpoint(meta.Name, meta.ID.Namespace, meta.Port)
+	for k := range keys {
+		metrics.DeleteSchedulerAttemptsEndpoint(k.name, k.namespace, k.port)
 	}
 }
 
@@ -532,12 +574,17 @@ func (ds *datastore) releaseEndpoint(ep fwkdl.Endpoint) {
 // call's metadata is applied through the update path; when no entry exists (the upsert
 // overlapped an in-flight delete that removed the entry before deregistering the collector,
 // or the collector failed to start), the endpoint is untracked and the caller must retry.
-func (ds *datastore) upsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMetadata) (bool, error) {
+func (ds *datastore) upsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMetadata, stale *staleSeries) (bool, error) {
 	for {
 		if existing, ok := ds.pods.Load(meta.ID); ok {
 			ep := existing.(fwkdl.Endpoint)
-			if ep.GetMetadata().Equal(meta) {
+			old := ep.GetMetadata()
+			if old.Equal(meta) {
 				return false, nil
+			}
+			if schedulerAttemptKeyOf(old) != schedulerAttemptKeyOf(meta) {
+				// An in-place change of name, namespace or port leaves the old series behind.
+				stale.add(old)
 			}
 			ep.UpdateMetadata(meta)
 			ds.epf.UpdateEndpoint(ctx, ep)
@@ -558,7 +605,7 @@ func (ds *datastore) upsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMet
 	}
 }
 
-func (ds *datastore) podResyncAll(ctx context.Context, reader client.Reader) error {
+func (ds *datastore) podResyncAll(ctx context.Context, reader client.Reader, stale *staleSeries) error {
 	logger := log.FromContext(ctx)
 	podList := &corev1.PodList{}
 	if err := reader.List(ctx, podList, &client.ListOptions{
@@ -586,7 +633,7 @@ func (ds *datastore) podResyncAll(ctx context.Context, reader client.Reader) err
 				activeEndpoints.Insert(createEndpointNamespacedName(&pod, idx))
 			}
 		}
-		if err := ds.podUpdateOrAddIfNotExist(ctx, &pod, ds.pool); err != nil {
+		if err := ds.podUpdateOrAddIfNotExist(ctx, &pod, ds.pool, stale); err != nil {
 			// Propagate so PoolSet fails; needsResync makes the retried PoolSet resync again.
 			errs = append(errs, err)
 		}
@@ -600,7 +647,7 @@ func (ds *datastore) podResyncAll(ctx context.Context, reader client.Reader) err
 			logger.V(logutil.VERBOSE).Info("Removing endpoint", "endpoint", endpointName)
 			ds.pods.Delete(k)
 			ds.podsVersion.Add(1)
-			ds.releaseEndpoint(ep)
+			ds.releaseEndpoint(ep, stale)
 		}
 		return true
 	})
