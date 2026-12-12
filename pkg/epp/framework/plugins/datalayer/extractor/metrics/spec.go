@@ -95,6 +95,18 @@ func addQuotesToLabelValues(input string) string {
 	return addQuotesRE.ReplaceAllString(input, `$1$2"$3"`)
 }
 
+// errMetricNotFound classifies errors where a configured metric family or
+// matching series is absent from a scrape payload, as opposed to malformed
+// values (such as NaN/Inf or unsupported metric types).
+var errMetricNotFound = errors.New("metric not found")
+
+type metricNotFoundError struct {
+	msg string
+}
+
+func (e metricNotFoundError) Error() string { return e.msg }
+func (e metricNotFoundError) Unwrap() error { return errMetricNotFound }
+
 // extract the metric family is common to standard and LoRA spec's.
 func extractFamily(spec *Spec, families sourcemetrics.PrometheusMetricMap) (*dto.MetricFamily, error) {
 	if spec == nil {
@@ -103,11 +115,11 @@ func extractFamily(spec *Spec, families sourcemetrics.PrometheusMetricMap) (*dto
 
 	family, exists := families[spec.Name]
 	if !exists {
-		return nil, fmt.Errorf("metric family %q not found", spec.Name)
+		return nil, metricNotFoundError{msg: fmt.Sprintf("metric family %q not found", spec.Name)}
 	}
 
 	if len(family.GetMetric()) == 0 {
-		return nil, fmt.Errorf("no metrics found for %q", spec.Name)
+		return nil, metricNotFoundError{msg: fmt.Sprintf("no metrics found for %q", spec.Name)}
 	}
 	switch family.GetType() {
 	case dto.MetricType_GAUGE, dto.MetricType_COUNTER, dto.MetricType_UNTYPED:
@@ -135,21 +147,21 @@ func (f rankFilter) matches(metric *dto.Metric) bool {
 
 func (spec *Spec) noMatchError(rank rankFilter) error {
 	if rank.label != "" {
-		return fmt.Errorf(
+		return metricNotFoundError{msg: fmt.Sprintf(
 			"no matching metric found for %q with labels %v and excluded label values %v for %s=%q",
 			spec.Name,
 			spec.Labels,
 			spec.NotLabels,
 			rank.label,
 			rank.value,
-		)
+		)}
 	}
-	return fmt.Errorf(
+	return metricNotFoundError{msg: fmt.Sprintf(
 		"no matching metric found for %q with labels %v and excluded label values %v",
 		spec.Name,
 		spec.Labels,
 		spec.NotLabels,
-	)
+	)}
 }
 
 // getLatestMetric retrieves the latest metric based on Spec.
