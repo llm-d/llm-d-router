@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +51,10 @@ const (
 	// metrics. Saturation is evaluated every dispatch cycle (~1ms), so the condition must be logged
 	// on a time budget, never per evaluation.
 	staleWarnInterval = 30 * time.Second
+
+	// reservationAverageWeight is the share one release contributes to reservationAverage.
+	// The average follows a change in load within about 16 releases.
+	reservationAverageWeight = 1.0 / 16
 )
 
 // UtilizationDetectorFactory instantiates the detector plugin using the provided JSON parameters.
@@ -80,9 +85,10 @@ func UtilizationDetectorFactory(
 }
 
 var (
-	_ fwksched.Filter                = &Detector{}
-	_ flowcontrol.SaturationDetector = &Detector{}
-	_ fwkplugin.ConsumerPlugin       = &Detector{}
+	_ fwksched.Filter                        = &Detector{}
+	_ flowcontrol.SaturationDetector         = &Detector{}
+	_ flowcontrol.DispatchReservationTracker = &Detector{}
+	_ fwkplugin.ConsumerPlugin               = &Detector{}
 )
 
 // Detector determines system saturation based on metrics of the given candidate pods.
@@ -95,6 +101,59 @@ type Detector struct {
 	// lastStaleWarnNanos is the wall-clock time (UnixNano) of the most recent stale-metrics log,
 	// accessed atomically because Saturation may be called concurrently.
 	lastStaleWarnNanos atomic.Int64
+
+	// dispatchReservations holds requests released by flow control and awaiting PreRequest.
+	reservationMu        sync.Mutex
+	dispatchReservations map[string]struct{}
+	// reservationAverage is the number of reservations left when one is released, averaged
+	// over recent releases. In a steady stream each placement is matched by a completion at
+	// an engine, so this many reservations do not lengthen the engine queues.
+	reservationAverage float64
+	// lastRelease is when a reservation was last released.
+	lastRelease time.Time
+	// lastSaturated is when Saturation last read 1.0 or more from endpoints with fresh metrics.
+	lastSaturated time.Time
+}
+
+// ReserveDispatch counts a request from its release by flow control. Neither the scrape nor the
+// in-flight credit covers it until PreRequest has run.
+func (d *Detector) ReserveDispatch(requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	d.reservationMu.Lock()
+	defer d.reservationMu.Unlock()
+	if _, exists := d.dispatchReservations[requestID]; exists {
+		return false
+	}
+	if d.dispatchReservations == nil {
+		d.dispatchReservations = make(map[string]struct{})
+	}
+	if len(d.dispatchReservations) == 0 && time.Since(d.lastRelease) > d.config.MetricsStalenessThreshold &&
+		time.Since(d.lastSaturated) > d.config.MetricsStalenessThreshold {
+		// Nothing has been in placement, and the pool has read below saturation, since before the
+		// oldest fresh scrape. No steady stream of placements is running or held at the gate, so
+		// this reservation starts a new one.
+		d.reservationAverage = 0
+	}
+	d.dispatchReservations[requestID] = struct{}{}
+	return true
+}
+
+// ReleaseDispatch removes a dispatch reservation. Duplicate and unknown releases are no-ops.
+func (d *Detector) ReleaseDispatch(requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	d.reservationMu.Lock()
+	defer d.reservationMu.Unlock()
+	if _, exists := d.dispatchReservations[requestID]; !exists {
+		return false
+	}
+	delete(d.dispatchReservations, requestID)
+	d.lastRelease = time.Now()
+	d.reservationAverage += (float64(len(d.dispatchReservations)) - d.reservationAverage) * reservationAverageWeight
+	return true
 }
 
 // NewDetector creates a new instance of the Utilization Detector.
@@ -128,9 +187,9 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 }
 
 // Consumes declares InFlightLoad as an optional dependency: it supplies the
-// scrape-lag compensation in Saturation and Filter, but the detector still functions on
-// scraped metrics alone when no inflight-load-producer is configured. DeferredQueueSize is
-// optional too: only engine configs with a deferredRequestsSpec publish it.
+// scrape-lag compensation in Saturation and Filter. Without a producer, Saturation
+// still counts pending dispatches and both methods use scraped endpoint metrics.
+// Only engine configs with a deferredRequestsSpec publish DeferredQueueSize.
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Optional: map[fwkplugin.DataKey]any{
@@ -169,16 +228,18 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 
 // Saturation calculates the saturation level of the pool.
 //
-// It returns an aggregate saturation signal where:
-//
-//	Saturation = Average(PodSaturationScore)
-//
 // For each pod, the score is determined by the most constrained resource (Compute or Memory):
 //
 //	PodScore = Max(WaitingQueue / QueueThreshold, KVCacheUsage / KVCacheThreshold)
 //
 // WaitingQueue is WaitingQueueSize less the DeferredQueueSize attribute when the extractor
 // publishes one.
+//
+// Each dispatch reservation above reservationAverage adds one request to the pool's estimated
+// queue. On a routing candidate whose KV ratio exceeds its queue ratio, queued work can fit
+// below the existing KV score. Only counted reservations beyond that difference across routing
+// candidates raise the sum of pod scores. If no endpoint passes the routing limits, Filter
+// returns the original pool and all fresh endpoints are considered for placement.
 //
 // Pods with missing or stale metrics contribute 1.0 under the saturated policy, or are excluded
 // from the average under the ignore policy.
@@ -189,8 +250,8 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // controller's dispatch loop runs at ~1ms, so between two scrapes the queue term
 // is stale-low and the gate would let the controller over-dispatch. When an
 // inflight-load-producer is configured, the detector corrects for this using the
-// producer's per-endpoint in-flight request count, which is incremented at
-// dispatch and decremented on request completion (so it already accounts for
+// producer's per-endpoint in-flight request count, which is incremented in
+// PreRequest and decremented on request completion (so it already accounts for
 // requests that returned since the last scrape). The lag is the tracked
 // in-flight requests the scrape does not yet reflect:
 //
@@ -202,38 +263,75 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // credit and fall back to the scraped queue depth. See the package README for
 // the assumptions the compensation rests on.
 func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoint) float64 {
+	saturation, fresh := d.saturation(ctx, candidates)
+	if fresh > 0 && saturation >= 1.0 {
+		// While this reading holds dispatch, the engines are full and keep completing requests,
+		// so the reservation average still applies when dispatch resumes. A reading with no fresh
+		// endpoint holds dispatch without measuring an engine.
+		d.reservationMu.Lock()
+		d.lastSaturated = time.Now()
+		d.reservationMu.Unlock()
+	}
+	return saturation
+}
+
+// saturation returns the pool's saturation and the number of candidates with fresh metrics.
+func (d *Detector) saturation(ctx context.Context, candidates []datalayer.Endpoint) (float64, int) {
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(candidates) == 0 {
 		// No candidates means no stale endpoints. Keeping the gauge current here prevents a stale
 		// reading from a previous evaluation misattributing an empty-pool stall to a metrics
 		// collection failure.
 		metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, 0)
-		return 1.0
+		return 1.0, 0
 	}
 
-	var totalScore float64
+	// The director releases a reservation after PreRequest has published the request's endpoint
+	// load. Sampling reservations first keeps a request released during this evaluation in at
+	// least one of the two counts.
+	d.reservationMu.Lock()
+	pending := max(0, len(d.dispatchReservations)-int(d.reservationAverage))
+	d.reservationMu.Unlock()
+	queueThreshold := float64(d.config.QueueDepthThreshold)
+	var totalScore, queueDepthSum, excludedKVQueueDepth, excludedKVScore float64
+	var hasEligibleEndpoint bool
 	staleCount := 0
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
 		if podMetrics == nil || time.Since(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
-			if d.config.StalenessPolicy != StalenessIgnore {
-				// Saturated: an endpoint whose metrics are missing or stale scores as fully
-				// saturated. A fleet-wide metrics collection failure therefore halts dispatch
-				// entirely rather than admitting blind; the gauge and the rate-limited log below
-				// exist so operators can tell that stall apart from genuine overload (which
-				// typically scores above 1.0).
-				totalScore += 1.0
-			}
 			staleCount++
 			continue
 		}
 
-		qRatio := d.queueDepth(podMetrics, e.GetAttributes()) / float64(d.config.QueueDepthThreshold)
+		queueDepth := d.queueDepth(podMetrics, e.GetAttributes())
+		qRatio := queueDepth / queueThreshold
 		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
 
 		// Roofline Analysis: The pod is saturated if either resource is exhausted.
-		totalScore += max(qRatio, kvRatio)
+		score := max(qRatio, kvRatio)
+		totalScore += score
+		if pending > 0 {
+			eligible := d.withinRoutingLimits(queueDepth, podMetrics.KVCacheUsagePercent)
+			hasEligibleEndpoint = hasEligibleEndpoint || eligible
+			if !eligible && kvRatio > qRatio {
+				excludedKVScore += kvRatio
+				excludedKVQueueDepth += queueDepth
+			} else {
+				queueDepthSum += queueDepth
+			}
+		}
+	}
+
+	if pending > 0 && staleCount < len(candidates) {
+		if !hasEligibleEndpoint {
+			// Filter returns the original candidates when all would be excluded.
+			queueDepthSum += excludedKVQueueDepth
+			excludedKVScore = 0
+		}
+		// Sum queue units before dividing so a full queue reaches the dispatch ceiling exactly.
+		queueRatio := (queueDepthSum + float64(pending)) / queueThreshold
+		totalScore = max(totalScore, excludedKVScore+queueRatio)
 	}
 
 	metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, staleCount)
@@ -243,15 +341,19 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 
 	// Under ignore, stale endpoints are out of the average; if every candidate is stale the pool
 	// scores 0.0 and dispatch continues, consistent with Filter's fail-open fallback.
+	fresh := len(candidates) - staleCount
 	if d.config.StalenessPolicy == StalenessIgnore {
-		fresh := len(candidates) - staleCount
 		if fresh == 0 {
-			return 0.0
+			return 0.0, 0
 		}
-		return totalScore / float64(fresh)
+		return totalScore / float64(fresh), fresh
 	}
 
-	return totalScore / float64(len(candidates))
+	// Saturated: an endpoint whose metrics are missing or stale scores as fully saturated. A
+	// fleet-wide metrics collection failure therefore halts dispatch entirely rather than
+	// admitting blind; the gauge and the rate-limited log above exist so operators can tell that
+	// stall apart from genuine overload (which typically scores above 1.0).
+	return (totalScore + float64(staleCount)) / float64(len(candidates)), fresh
 }
 
 // maybeLogStaleEndpoints logs the stale-metrics condition at most once per staleWarnInterval.
@@ -285,6 +387,11 @@ func queueLimit(threshold int, headroom float64) float64 {
 	return limit
 }
 
+func (d *Detector) withinRoutingLimits(queueDepth, kvUsage float64) bool {
+	return queueDepth < queueLimit(d.config.QueueDepthThreshold, d.config.Headroom) &&
+		kvUsage < min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
+}
+
 // Filter blocks traffic to specific pods that are physically saturated or exceeding their safety limits.
 //
 // It applies a relaxed limit (Threshold * (1 + Headroom)) to allow for scheduling flexibility and burst tolerance.
@@ -295,9 +402,6 @@ func (d *Detector) Filter(
 	_ *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 ) []fwksched.Endpoint {
-	qLimit := queueLimit(d.config.QueueDepthThreshold, d.config.Headroom)
-	kvLimit := min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
-
 	// Pre-allocate assuming most endpoints will pass the filter to minimize allocations.
 	filtered := make([]fwksched.Endpoint, 0, len(endpoints))
 
@@ -307,7 +411,7 @@ func (d *Detector) Filter(
 			continue
 		}
 
-		if d.queueDepth(podMetrics, endpoint) < qLimit && podMetrics.KVCacheUsagePercent < kvLimit {
+		if d.withinRoutingLimits(d.queueDepth(podMetrics, endpoint), podMetrics.KVCacheUsagePercent) {
 			filtered = append(filtered, endpoint)
 		}
 	}

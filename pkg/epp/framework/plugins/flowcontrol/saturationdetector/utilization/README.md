@@ -18,7 +18,7 @@ It relies on a "roofline model", evaluating both the queue depth and the KV cach
 
     EndpointScore = max(QueueDepth / QueueThreshold, KVCacheUsage / KVCacheThreshold)
 
-The global pool saturation is the average of the endpoint scores:
+With no pending dispatches, pool saturation is the average of the endpoint scores:
 
     PoolSaturation = Average(EndpointScore)
 
@@ -49,7 +49,17 @@ the last known score for a bounded window) can be added later.
     Credit = max(0, InFlightRequests - (WaitingQueueSize + RunningRequestsSize))
     QueueScore = (WaitingQueueSize - DeferredQueueSize + Credit) / QueueThreshold
 
-`InFlightRequests` is the producer's per-endpoint counter, incremented at dispatch and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
+`InFlightRequests` is the producer's per-endpoint counter, incremented in `PreRequest` and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
+
+**Requests waiting for placement.** A request released by flow control appears in no engine metric until it is placed, so the EPP replica that released it holds a reservation for it. The director releases the reservation after the `PreRequest` hooks finish. By then the configured in-flight producer has published the request to its endpoints; without a producer, the next engine scrape updates the queue. An error before placement also releases the reservation. Active EPP replicas keep independent reservations.
+
+The detector adds the reservations above their recent average to the queue estimate. While requests are placed at a steady rate, each placement is matched by a completion at an engine, so the reservations held at any moment do not lengthen the engine queues. Requests released faster than that do. For example, with four endpoints, a threshold of five and empty queues, a pool that usually has 30 requests awaiting placement dispatches until 50 are, and a pool that has had none dispatches 20 and then waits for a placement. The average covers about the last 16 releases. Each release contributes the number of reservations it leaves. When a reservation is made after none has been held, and the pool has read below saturation, for `metricsStalenessThreshold`, the average restarts at zero, so a burst after a pause counts in full. A pause in which fresh endpoint metrics held dispatch keeps the average, because the engines kept completing requests. An empty pool, or under `stalenessPolicy: saturated` one whose metrics are all stale, holds dispatch without measuring an engine and does not keep it.
+
+If a possible destination has a higher KV score than queue score, its queue can grow to that score before its saturation increases. The pool score rises when the counted reservations exceed that difference, summed over the fresh endpoints below both scheduling filter limits. When fresh endpoints exist but all reach a filter limit, the filter returns its original list and the detector sums the difference over all fresh endpoints.
+
+The detector reads pending dispatches before it samples the endpoints. From the in-flight producer's `PreRequest` until the director's release, a request can appear in both readings. Dispatch and optional in-flight eviction use the resulting saturation sample.
+
+In a disaggregated pool, the controller evaluates prefill and decode separately and gates on the higher score. Each stage uses the same pending count and its own endpoints. Interleaved endpoints count in both stages. With `stalenessPolicy: ignore`, the denominator is the number of fresh endpoints in that stage.
 
 The correction rests on these assumptions:
 
