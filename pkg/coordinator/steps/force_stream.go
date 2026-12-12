@@ -608,7 +608,7 @@ func forceStreamLossy(shape sseShape, body map[string]any) bool {
 	if shape == sseShapeChat {
 		if kw, ok := reqcommon.FieldValue(body, reqcommon.FieldChatTemplateKwargs); ok {
 			if kwargs, ok := kw.(map[string]any); ok {
-				for _, field := range []string{reqcommon.FieldEnableThinking, "thinking"} {
+				for _, field := range []string{reqcommon.FieldEnableThinking, reqcommon.FieldChatTemplateThinking} {
 					if thinking, ok := kwargs[field].(bool); ok && thinking {
 						return true
 					}
