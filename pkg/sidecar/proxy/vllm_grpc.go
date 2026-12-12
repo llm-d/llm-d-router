@@ -51,6 +51,12 @@ func setUnaryGeneratePath(req *http.Request) {
 	req.URL.RawPath = ""
 }
 
+// isVLLMGenerateStream reports whether r calls the server-streaming
+// vllm.Inference/GenerateStream method.
+func isVLLMGenerateStream(r *http.Request) bool {
+	return strings.TrimSuffix(r.URL.Path, "/") == vllmpb.Inference_GenerateStream_FullMethodName
+}
+
 // readVLLMGRPCRequest reads a single-frame vllm.Inference GenerateRequest from
 // r.Body and scans its protobuf wire structure without decoding untouched fields.
 func (s *Server) readVLLMGRPCRequest(r *http.Request, w http.ResponseWriter) (*vllmwire.Request, bool) {
@@ -538,7 +544,7 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 }
 
 func (l *vllmNIXLSerialLeg) streamingEnabled(r *http.Request) bool {
-	return strings.TrimSuffix(r.URL.Path, "/") == vllmpb.Inference_GenerateStream_FullMethodName
+	return isVLLMGenerateStream(r)
 }
 
 func (l *vllmNIXLSerialLeg) prepareDecode(
@@ -723,7 +729,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
 	defer evictIfFailed()
-	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, false, func(prefillReq, _ *http.Request) {
+	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, isVLLMGenerateStream(r), func(prefillReq, _ *http.Request) {
 		setUnaryGeneratePath(prefillReq)
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 	}, nil)
