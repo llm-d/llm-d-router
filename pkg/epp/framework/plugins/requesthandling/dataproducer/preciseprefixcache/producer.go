@@ -113,6 +113,11 @@ type subscriberManager interface {
 type Producer struct {
 	typedName      plugin.TypedName
 	kvCacheIndexer kvCacheIndexer
+	// kvBlockIndex is the index of kvCacheIndexer. A TierSource can keep its
+	// entries in it.
+	kvBlockIndex kvblock.Index
+	// tierSources give the cached prefix on tiers that no engine reports.
+	tierSources []TierSource
 
 	subscribersManager subscriberManager
 	kvEventsConfig     *kvevents.Config
@@ -311,6 +316,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	producer := &Producer{
 		typedName:                   plugin.TypedName{Type: PluginType, Name: name},
 		kvCacheIndexer:              indexer,
+		kvBlockIndex:                indexer.KVBlockIndex(),
 		sharedEvents:                sharedEvents,
 		kvEventsConfig:              config.KVEventsConfig,
 		podSelector:                 podSelector,
@@ -544,6 +550,9 @@ func (p *Producer) Produce(ctx context.Context,
 		}
 		return nil
 	}
+	if len(p.tierSources) > 0 {
+		p.applyTierSources(ctx, request, endpoints, results)
+	}
 	if err := p.publishEndpointResults(ctx, results); err != nil {
 		return err
 	}
@@ -725,6 +734,14 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 	capacityHint := min(len(agg.matches), len(endpoints))
 	totalBlocks, maxMatch, maxMMMatch := 0, 0, 0
 	mmTracked := false
+	var bySource []map[datalayer.ID]map[string]int
+	if len(p.tierSources) > 0 {
+		eps := make([]scheduling.Endpoint, len(endpoints))
+		for i := range endpoints {
+			eps[i] = endpoints[i].endpoint
+		}
+		bySource = p.tierSourceTokens(ctx, request, eps)
+	}
 	var scratch attrprefix.PrefixCacheMatchInfo
 	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, candidate := range endpoints {
@@ -734,8 +751,9 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 			continue
 		}
 		populateMatchInfo(&scratch, candidate.podID, &agg)
-		slot.Put(ep, &scratch)
-		p.accumulateResult(state, md.ID, &scratch, capacityHint,
+		info := mergeTierSources(&scratch, md.ID, bySource)
+		slot.Put(ep, info)
+		p.accumulateResult(state, md.ID, info, capacityHint,
 			&totalBlocks, &maxMatch, &maxMMMatch, &mmTracked)
 	}
 	if v := log.FromContext(ctx).V(logging.TRACE); v.Enabled() {

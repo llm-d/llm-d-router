@@ -47,6 +47,7 @@ The DAG order applies to every request-control hook (`PreRequest`, `ResponseBody
 | `session-id-producer` | [`sessionid`](sessionid/) | `SessionID` | Extracts a session identifier from a request header or cookie and publishes it for affinity-aware plugins. |
 | `mm-embeddings-cache-producer` | [`multimodal`](multimodal/) | `EncoderCacheMatchInfo` | Tracks which pods recently processed each multimodal input hash and scores encoder-cache affinity. |
 | `p2p-source-producer` | [`p2psource`](p2psource/) | `ReusablePrefixTokens` | Samples a P2P source, publishes a reusable-prefix floor for scheduling, and sets the source header after the computing pod is selected. |
+| `lmcache-residency-producer` | [`lmcacheresidency`](lmcacheresidency/) | `LMCacheResidencyMatchInfo` | Keeps an index of LMCache chunk placements from the LMCache coordinator and its event topic, and reports the cached prefix and the tier of each chunk per endpoint; requires `token-producer` upstream. |
 
 ## Plugin ordering and dependencies
 
@@ -59,6 +60,7 @@ The framework resolves a DAG from each plugin's `Produces` and `Consumes` declar
 - `p2p-source-producer` **requires** `PrefixCacheMatchInfo` from a prefix producer; set `prefixMatchInfoProducerName` to select a non-default producer instance. Omitting it binds the default key, which auto-wires the approximate producer (no error). Set it explicitly for precise-only deployments. `prefillProfileName` is unset by default and follows the prefill profile the scheduling result
 names; set it only to pin a name the result does not carry.
 - `context-length-aware` can require the name-bound `ReusablePrefixTokens` output by setting `reusableTokensProducerName` to the `p2p-source-producer` instance name. See [P2P cache-aware prefill work](../../scheduling/scorer/contextlengthaware/README.md#p2p-cache-aware-prefill-work) for the profile and label requirements.
+- `lmcache-residency-producer` **requires** `token-producer` upstream with exact tokens (it consumes `TokenizedPrompt`), and **optionally** consumes `Topology` from `topology-extractor` to find the node of each endpoint.
 - `predicted-latency-producer` **optionally** consumes `PrefixCacheMatchInfo`; set `prefixMatchInfoProducerName` in its config to the name of the prefix producer instance.
 - `latency-observer-producer-hub` **requires** `InFlightLoad`, so `inflight-load-producer` is ordered ahead of it and auto-created when absent. It must itself be listed under `dataLayer.sources`; auto-creation from `latency-observation-scorer-hub`'s required data key only wires the attribute, not the periodic tick that publishes it. See the [producer README](latencyobserver/README.md#configuration).
 
