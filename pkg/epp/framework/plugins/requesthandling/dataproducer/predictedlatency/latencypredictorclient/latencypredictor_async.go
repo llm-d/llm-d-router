@@ -44,8 +44,10 @@ type Predictor struct {
 	coalesceCh  chan *batchSubmission
 	dispatchSem chan struct{} // semaphore limiting concurrent HTTP dispatches
 
-	wg   sync.WaitGroup
-	done chan struct{}
+	wg         sync.WaitGroup
+	done       chan struct{}
+	stopOnce   sync.Once
+	stopCancel context.CancelFunc
 }
 
 func New(config *Config, logger logr.Logger) *Predictor {
@@ -57,18 +59,20 @@ func New(config *Config, logger logr.Logger) *Predictor {
 	for range maxDispatches {
 		sem <- struct{}{}
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 
 	p := &Predictor{
 		config:      config,
 		httpClient:  &http.Client{Timeout: config.HTTPTimeout},
 		logger:      logger.WithName("latency-predictor-client"),
 		done:        make(chan struct{}),
+		stopCancel:  stopCancel,
 		coalesceCh:  make(chan *batchSubmission, 1024),
 		dispatchSem: sem,
 	}
 	p.wg.Add(2)
-	go p.backgroundLoop()
-	go p.coalesceDispatcher()
+	go p.backgroundLoop(stopCtx)
+	go p.coalesceDispatcher(stopCtx)
 	return p
 }
 
@@ -96,16 +100,19 @@ func (p *Predictor) Start(ctx context.Context) error {
 
 // Stop stops background work, then does a final flush/refresh.
 func (p *Predictor) Stop(ctx context.Context) {
-	close(p.done)
-	p.wg.Wait() // Wait for the background loop to finish
-	// final flush & refresh
-	p.flushTraining(ctx)
-	p.refreshMetrics(ctx)
-	p.logger.Info("Latency predictor async client stopped.")
+	p.stopOnce.Do(func() {
+		close(p.done)
+		p.stopCancel()
+		p.wg.Wait() // Wait for background loops and in-flight dispatches to finish
+		// final flush & refresh
+		p.flushTraining(ctx)
+		p.refreshMetrics(ctx)
+		p.logger.Info("Latency predictor async client stopped.")
+	})
 }
 
 // backgroundLoop runs flush & refresh at configured intervals.
-func (p *Predictor) backgroundLoop() {
+func (p *Predictor) backgroundLoop(stopCtx context.Context) {
 	defer p.wg.Done()
 	flushTicker := time.NewTicker(p.config.FlushInterval)
 	metricsTicker := time.NewTicker(p.config.MetricsRefreshInterval)
@@ -116,12 +123,12 @@ func (p *Predictor) backgroundLoop() {
 		select {
 		case <-flushTicker.C:
 			// ✅ Create context with timeout for background flush
-			ctx, cancel := context.WithTimeout(context.Background(), p.config.HTTPTimeout)
+			ctx, cancel := context.WithTimeout(stopCtx, p.config.HTTPTimeout)
 			p.flushTraining(ctx)
 			cancel()
 		case <-metricsTicker.C:
 			// ✅ Create context with timeout for background refresh
-			ctx, cancel := context.WithTimeout(context.Background(), p.config.HTTPTimeout)
+			ctx, cancel := context.WithTimeout(stopCtx, p.config.HTTPTimeout)
 			p.refreshMetrics(ctx)
 			if err := p.refreshServerStatus(ctx); err != nil {
 				p.logger.Error(err, "failed to refresh server status during background refresh")
