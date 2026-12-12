@@ -55,7 +55,7 @@ The EPP's scaling behavior and effectiveness are highly dependent on the configu
     with the replica count. Whether the dispatch limit covers all replicas depends on the saturation
     detector and the cross-replica syncer; see
     [Multiple active replicas](../pkg/epp/flowcontrol/README.md#multiple-active-replicas).
-  - **Plugin Compatibility**: EPP replicas do not share routing state by default. Active-Active mode works with stateless schedulers (`random-picker`), session affinity (`session-affinity-filter`), or plugins that read metrics from backend model servers. The optional Redis syncer shares in-flight load. Approximate prefix routing (`approx-prefix-cache-producer`) is supported in Active-Active when a `CrossReplicaSyncer` (for example `redis-syncer`) is configured and `syncCrossReplicaState` is left enabled (the default); without that sync path, each replica only learns prefixes from traffic it routed, so approximate hit rate drops under Active-Active. The multi-cluster hub's `multicluster-rendezvous-filter` keeps its moved conversations per replica and does not use a `CrossReplicaSyncer`: run the hub with one replica or Active-Passive.
+  - **Plugin Compatibility**: EPP replicas do not share routing state by default. Active-Active mode works out of the box with stateless schedulers (`random-picker`), header-based session affinity (`session-affinity-filter` with `strategy: encoded_endpoint_header`), and plugins that read metrics from backend model servers. With a configured `CrossReplicaSyncer` (`redis-syncer` or `p2p-syncer`), `inflight-load-producer`, `approx-prefix-cache-producer`, `multicluster-rendezvous-filter`, and `flowControl.crossReplica` consumers share state across replicas; `disaggregatedset-rollout-screener` requires `redis-syncer` for request-level `GetOrSet` coordination unless `revisionGating.disableCoordination: true`. See [Synced vs. Unsynced State](#synced-vs-unsynced-state) for the full plugin inventory.
   - For more technical details and context on EPP replica state sync and scaling limitations, see [Issue #1290](https://github.com/llm-d/llm-d-router/issues/1290).
 
 ##### Sharing in-flight load with Redis (Alpha)
@@ -276,6 +276,8 @@ helm install optimize-baseline ./config/charts/llm-d-router-standalone -f resour
 
 ## 4. High Availability (HA)
 
+For end-to-end operator walkthroughs of mode selection, failover behavior, and cluster rollout practices, see the [llm-d Router High Availability guide](https://github.com/llm-d/llm-d/blob/main/docs/operations/components/router-high-availability.md). For full Helm chart value tables, see [config/charts/README.md](../config/charts/README.md). This section documents router-internal HA mechanics, plugin state synchronization, health probing, and chart snippets.
+
 The router supports multiple High Availability (HA) modes:
 
 1. **Fully Active-Active**: Multiple EPP replicas run concurrently and share load across all instances. Suitable when scheduling algorithms and plugins do not require unified state across pods or there is a synchronization mechanism in place; see [Active-Active Mode](#active-active-mode).
@@ -283,6 +285,60 @@ The router supports multiple High Availability (HA) modes:
    - **Priority Routing (Standalone Service Mode, Recommended)**: Uses Envoy Priority Routing and local outlier detection to route traffic to primary EPP pods and shift to warm standby pods on connection failure; see [Priority Routing (Standalone Service Mode)](#priority-routing-standalone-service-mode).
    - **GKE Preferred Backends (Gateway Mode, Recommended on GKE)**: Uses GKE `GCPBackendPolicy` (`PREFERRED` and `DEFAULT` tiers) and `HealthCheckPolicy` for warm-standby failover and rate/capacity spillover; see [GKE Preferred Backends (Gateway Mode)](#gke-preferred-backends-gateway-mode).
    - **Leader Election with Fail-Open**: Uses Kubernetes `coordination.k8s.io/Lease` coordination so only the elected leader serves inference extension requests while standby pods remain out of rotation until acquiring the lease; see [Leader Election and Fail-Open](#leader-election-and-fail-open).
+
+### Synced vs. Unsynced State
+
+When running multiple EPP replicas, plugins differ in whether and how they share state across pods:
+
+| Component or Plugin | State Scope | Sync Mechanism and Notes |
+| :--- | :--- | :--- |
+| `approx-prefix-cache-producer` | Synced (when enabled) | Uses `dataLayer.crossReplica` (`redis-syncer` or `p2p-syncer`) when `syncCrossReplicaState` is `true` (default). Publishes a capped recent window of prompt block hashes per decode endpoint. Both `redis-syncer` and `p2p-syncer` implement `CrossReplicaPeerReader` (`PeerSnapshot`) and import peer windows off the request path; `redis-syncer` also honors `crossReplicaStateTTL` for in-place container restarts. |
+| `inflight-load-producer` | Synced (when enabled) | Uses `dataLayer.crossReplica` when `syncCrossReplicaState` is `true` (default). Shares per-endpoint in-flight request and token counts read by `active-request-scorer`, `token-load-scorer`, `utilization-detector` scrape-lag compensation, and `concurrency-detector`. |
+| `multicluster-rendezvous-filter` | Synced (when enabled) | Uses `dataLayer.crossReplica` when configured to share moved-conversation entries per cluster across active-active hub replicas (off-path import with `redis-syncer` and `p2p-syncer` via `CrossReplicaPeerReader`; request-path merge only for syncers without peer snapshots). Without a syncer, moved entries stay per replica; run one replica or active-passive mode. |
+| `disaggregatedset-rollout-screener` | Coordinated via `GetOrSet` | Uses `CrossReplicaSyncer.GetOrSet` for atomic per-request revision decisions across replicas (required for parallel E/P/D). Requires `redis-syncer`; fails startup with `p2p-syncer` unless `revisionGating.disableCoordination: true` (for sequential P/D) or `revisionGating.mode: disabled` on decode. |
+| `flowControl.crossReplica` (`peer-demand-holdback-policy`, `concurrency-detector`, pool-wide gauges) | Partially synced | Publishes per-priority-band queued requests, bytes, and dispatching counts via a `CrossReplicaSyncer`. `peer-demand-holdback-policy` gates lower priority bands while any peer has higher-priority demand, `concurrency-detector` counts peer dispatching requests as reservations, and each replica exports summed `llm_d_epp_flow_control_replicas_*` gauges. Queues, per-replica queue capacity limits, and intra-band fairness accounting remain per replica. |
+| `precise-prefix-cache-producer` | Independent per replica (optional shared Redis index) | Each replica runs its own ZMQ KV-event subscribers; it does not use `dataLayer.crossReplica`. Can share the KV-block index across replicas via `indexerConfig.kvBlockIndexConfig.redisConfig`. Speculative hints (`speculativeIndexing: true`) remain local to each replica. |
+| Stateless and model-server-metric plugins (`random-picker`, `session-affinity-filter` and `session-affinity-scorer` with `strategy: encoded_endpoint_header`, `queue-scorer`, `kv-cache-utilization-scorer`, `lora-affinity-scorer`) | Stateless or scraped from model servers | Safe in active-active mode without a cross-replica syncer because routing decisions rely on request headers or model-server `/metrics` scraped independently by `metrics-data-source`. |
+| `predicted-latency-producer` | Local SLO state (optional shared predictor service) | Keeps per-endpoint running-request and TPOT SLO state locally in each EPP replica. With `router.latencyPredictor.mode: service`, all EPP replicas share one training Deployment and shared prediction servers over their Services; in the default `sidecar` mode, training and prediction servers run per EPP pod. |
+| `lora-residency-scorer` | Local only | Tracks per-pod LoRA GPU and CPU LRU residency models and adapter demand rates in process memory. |
+| `session-state-producer` | Local only | Maintains `SessionStateRegistry` factual history for `agent-identity` sessions in process memory. |
+| `session-affinity-filter` and `session-affinity-scorer` with `strategy: session_id` | Local only | Maintains server-side TTL session-to-pod binding maps in process memory. (`session-id-producer` only extracts the session identifier attribute per request.) |
+| `latency-observer-producer-hub` | Local only | Keeps a rolling TTFT percentile window from responses observed by that hub replica. |
+| `burst-prefix-cache-producer` | Local only | Tracks in-flight prompt-sharing burst windows in process memory. |
+| `mm-embeddings-cache-producer` | Local only | Tracks multimodal embeddings cache matches in process memory. |
+| `no-hit-lru-scorer` | Local only | Maintains the cold-request pod LRU ordering in process memory. |
+| `qos-contract` | Local only | Tracks per-team in-flight concurrency, daily token budget usage, and sliding-window request-rate admissions in process memory. |
+| `agent-lineage` | Local only | Maintains a bounded TTL map of session-to-parent lineage links per tenant in process memory. |
+| `thunder-agent` | Local only | Tracks per-pod agentic session bindings and KV-cache token footprints (including idle sessions) in process memory. |
+| `endpoint-health-filter` | Local only | Tracks per-endpoint poll failure counts, response failure counts, stall timers, and ejection windows in process memory. |
+
+### Disambiguation: Redis Roles and P2P Terminology
+
+Three separate subsystems in the router stack can connect to Redis. They serve different contracts and are configured independently:
+
+| Subsystem | Config Surface | Purpose and Requirements |
+| :--- | :--- | :--- |
+| `redis-syncer` | `dataLayer.crossReplica` and `flowControl.crossReplica` | Shares EPP cross-replica endpoint state and flow-control band demand, and provides `GetOrSet` request coordination. Requires Redis 7.4+ or Valkey 9+ for hash-field TTL (`HPEXPIRE`). |
+| `precise-prefix-cache-producer` | `indexerConfig.kvBlockIndexConfig.redisConfig` | Optional shared KV-block index backend storing block-to-pod mappings for precise prefix lookups. |
+| Coordinator `async-broker` | `redis_url` in coordinator pipeline config | Stores queued async requests, results, and tenant quota counters bridging the coordinator to `llm-d-async`; see [Async Broker Step](coordinator_async_broker.md). |
+
+Two unrelated components also use the term P2P:
+
+| Component | Layer | Purpose |
+| :--- | :--- | :--- |
+| `p2p-syncer` | EPP control plane (TCP port `9005` by convention) | Direct EPP-to-EPP gRPC mesh that shares cross-replica routing state without Redis; requires `dataLayer.discovery.peers` (see [Peer Discovery](peer-discovery.md)). |
+| `p2p-source-producer` and vLLM `OffloadingConnector` | Model-server data plane | Coordinates KV-block transfers between prefill and decode model-serving pods over the vLLM `OffloadingConnector` secondary P2P tier (see [Disaggregated Inference Serving](disaggregation.md)). |
+
+### Port 9003 vs. Port 9002 Health Probing
+
+The EPP exposes its gRPC health service (`grpc.health.v1.Health`, plaintext) on `router.epp.grpcHealthPort` (`9003` by default), separate from the `ext_proc` port (`9002`). Port `9003` reports `NOT_SERVING` until the datastore is synced, until the `ext_proc` server is serving, and immediately on SIGTERM while `--drain-timeout` (`45s` by default in standalone Envoy topologies that probe port `9003`) keeps `ext_proc` serving existing streams.
+
+Which port the proxy probes depends on the deployment topology:
+
+| Topology | Probed Port | Drain and Failure Behavior |
+| :--- | :--- | :--- |
+| Standalone Envoy `sidecar` mode, standalone Envoy `service` mode with `priorityRouting`, standalone Envoy `service` mode with `all-active` (headless discovery Service), and GKE Gateway mode (including GKE Preferred Backends) | `9003` | Probes detect SIGTERM drain via `NOT_SERVING` within `healthCheckInterval` x `healthCheckUnhealthyThreshold` (`5s` x `2` = `10s` by default in standalone Envoy). In all-active service mode, Envoy also sets `dns_refresh_rate` (`router.proxy.dnsRefreshRate`, default `1s`) and `ignore_health_on_host_removal: true` so terminating pods leave rotation at the first DNS refresh after leaving the headless Service. |
+| Standalone Envoy `service` mode without `priorityRouting` and without `all-active` (single-EPP or leader-elected ClusterIP Service) | `9002` | The EPP ClusterIP Service exposes only port `9002` (and `9090` for metrics). Kubernetes readiness stops new connections to a draining pod, but Envoy keeps its existing HTTP/2 connection until EPP exits. |
 
 ### Active-Active Mode
 
@@ -306,6 +362,54 @@ For Redis provisioning and authentication requirements, see
 For active-active operation without synchronization, omit `crossReplica` and
 choose plugins compatible with local state.
 
+#### Isolating the `p2p-syncer` Port
+
+`p2p-syncer` listens on an unencrypted, unauthenticated TCP port (commonly `9005`). Restrict ingress to that port with a `NetworkPolicy` so only peer EPP pods can connect. Because a `NetworkPolicy` with `policyTypes: ["Ingress"]` blocks every port not explicitly listed, include rules for `ext_proc` (`9002`), gRPC health (`9003`), and metrics (`9090`) alongside port `9005`:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: epp-p2p-ingress
+spec:
+  podSelector:
+    matchLabels:
+      # Default for both gateway and standalone installs (router.inferencePool.create: true).
+      # Use llm-d-router-standalone: <release>-epp only when router.inferencePool.create is false.
+      llm-d-router-gateway: <release>-epp
+  policyTypes: ["Ingress"]
+  ingress:
+  # Peer-to-peer cross-replica state sync between EPP pods only.
+  - from:
+    - podSelector:
+        matchLabels:
+          # Match the same EPP pod label key as spec.podSelector above.
+          llm-d-router-gateway: <release>-epp
+    ports:
+    - port: 9005
+      protocol: TCP
+  # ext_proc and gRPC health checks from the standalone proxy or Gateway data plane.
+  - from:
+    - podSelector:
+        matchLabels:
+          llm-d-router-proxy: <release>-proxy
+    ports:
+    - port: 9002
+      protocol: TCP
+    - port: 9003
+      protocol: TCP
+  # Metrics scraping from monitoring pods.
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    ports:
+    - port: 9090
+      protocol: TCP
+```
+
+Adjust the selectors for Gateway data-plane pods, external load-balancer health-check CIDR blocks, or sidecar proxy ports if your topology differs. A `NetworkPolicy` takes effect only when the cluster network plugin enforces it.
+
 See [Scaling Modes (Active-Active vs. Active-Passive)](#scaling-modes-active-active-vs-active-passive) for throughput scaling factors, flow control scope, and plugin compatibility requirements.
 
 ### Priority Routing (Standalone Service Mode)
@@ -318,7 +422,7 @@ Priority Routing is the recommended Active-Passive configuration in standalone s
 
 1. **Deterministic Endpoint Discovery**: EPP pods run as a StatefulSet with a headless Service (`publishNotReadyAddresses: true`). Envoy targets individual pod DNS entries (`<release>-epp-0`, `<release>-epp-1`, etc.) mapped to distinct priority levels.
 2. **Active Health Probing**: Envoy actively probes each EPP pod's gRPC health port (`router.epp.grpcHealthPort`, 9003 by default) via gRPC health check (`grpc.health.v1.Health`), in plaintext even when ext_proc uses TLS. Unlike the ext_proc port 9002, this port reports `NOT_SERVING` while EPP drains, until its datastore is synced, and until the ext_proc server is serving. The same applies in sidecar mode and in all-active service mode; ClusterIP service mode (single-EPP or leader-elected) keeps probing port 9002 because the EPP Service exposes only that port. There the Kubernetes readiness probe only stops new connections to a draining pod; Envoy's existing HTTP/2 connection stays on it until EPP exits.
-3. **Outlier Detection Failover**: When priority routing is enabled, if a primary pod fails or crashes, Envoy's passive Outlier Detection (`connectTimeout: 0.250s`, `consecutive_local_origin_failure: 2`) detects TCP connection failure and ejects the primary host, shifting traffic to warm Priority 1 standbys in **sub-second time** (`< 1s`, `0.00s–0.08s` fail window in `1P1S` benchmarks) without lease expiration delays.
+3. **Outlier Detection Failover**: When priority routing is enabled, if a primary pod fails or crashes, Envoy's passive Outlier Detection (`connectTimeout: 0.250s`, `consecutive_local_origin_failure: 1`) detects TCP connection failure and ejects the primary host, shifting traffic to warm Priority 1 standbys in **sub-second time** (`< 1s`, `0.00s-0.08s` fail window in `1P1S` benchmarks) without lease expiration delays.
 4. **Graceful Pod Termination**: EPP pods include a native `lifecycle.preStop.sleep` hook (5 seconds) during planned deletion or rollout on Kubernetes 1.30+ with `PodLifecycleSleepAction` enabled. EPP starts draining at SIGTERM: its gRPC health port reports `NOT_SERVING` while ext_proc keeps serving for `--drain-timeout`. That drain window is what Envoy uses to detect the drain and move new streams to standby endpoints, which takes up to `healthCheckInterval` x `healthCheckUnhealthyThreshold` (10s by default). Wherever Envoy health-checks the gRPC health port, the chart sets `--drain-timeout=45s` unless `router.epp.flags.drain-timeout` is set; raise it if you raise those health check values. In all-active service mode a terminating pod also leaves the headless discovery Service, and Envoy removes it at the first DNS refresh (1s) that no longer returns it, without waiting for those health checks.
 5. **Safe Failback**: When a replacement primary pod is rescheduled, the health check `healthy_threshold` requires consecutive passing health probes before Envoy restores traffic to Priority 0, ensuring the new EPP pod has finished syncing model server state and inference pools.
 
