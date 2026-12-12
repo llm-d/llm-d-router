@@ -1597,7 +1597,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Engine blocks smaller than the canonical block that end mid
 					// canonical block yield no request key, so their hashes stay
 					// unmapped and a child naming one as parent cannot resolve it.
-					if subCanonicalStore(ev, canonical) {
+					if subCanonicalStore(ev, canonicalBlockSize) {
 						metrics.KVEventStoresSkipped.WithLabelValues(
 							cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
@@ -1646,13 +1646,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// granularity. ParseRawExtraKeys returns one entry per engine block, but
 			// TokensToKVBlockKeys expects one entry per canonical block.
 			if extraFeatures != nil && ev.LookaheadToken == nil {
-				canonicalBlockCount := len(ev.Tokens) / canonical
+				canonicalBlockCount := len(ev.Tokens) / canonicalBlockSize
 				if canonicalBlockCount == 0 {
 					// Tokens don't fill a complete canonical block; no realignment needed
 					// since TokensToKVBlockKeys will produce zero keys anyway.
 					extraFeatures = nil
 				} else if len(extraFeatures) != canonicalBlockCount {
-					extraFeatures = realignExtraFeatures(extraFeatures, canonical, len(ev.Tokens))
+					extraFeatures = realignExtraFeatures(extraFeatures, canonicalBlockSize, len(ev.Tokens))
 				}
 			}
 
@@ -1699,7 +1699,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				continue
 			}
 
-			if ev.LookaheadToken == nil && p.tokenProcessor.BlockSize() != canonical {
+			if ev.LookaheadToken == nil && p.tokenProcessor.BlockSize() != canonicalBlockSize {
 				// Canonical block size updated concurrently while this event was
 				// in flight; drop it rather than indexing mixed-geometry keys.
 				continue

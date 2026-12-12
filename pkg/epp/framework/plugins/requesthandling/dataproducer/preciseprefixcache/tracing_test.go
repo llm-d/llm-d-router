@@ -397,7 +397,7 @@ func TestProduce_ReportsIndexFreshnessOnMatchSpan(t *testing.T) {
 	eventSpan.End()
 
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = blockSize
+	p.blockSizeTokens.Store(blockSize)
 	request := &scheduling.InferenceRequest{
 		RequestID: "freshness", TargetModel: model,
 		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{

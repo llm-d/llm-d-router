@@ -23,6 +23,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
@@ -231,7 +232,9 @@ func (p *Producer) applyDerivedBlockSizeLocked(ctx context.Context, newSize int)
 			p.ownedPool.ResetPod(podID)
 		} else if p.kvCacheIndexer != nil {
 			if idx := p.kvCacheIndexer.KVBlockIndex(); idx != nil {
-				_ = idx.Clear(ctx, podID)
+				if err := idx.Clear(ctx, podID); err != nil {
+					log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to clear pod from index", "podIdentifier", podID)
+				}
 			}
 		}
 	}
