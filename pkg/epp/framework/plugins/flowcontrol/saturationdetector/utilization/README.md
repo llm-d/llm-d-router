@@ -44,7 +44,7 @@ longer than the staleness threshold, every sample reads stale between polls and 
 dispatch almost continuously. The policy field is an enum so additional degradations (for example, holding
 the last known score for a bounded window) can be added later.
 
-**Scrape-lag compensation:** `WaitingQueueSize` is scraped on a poller while the Flow Controller's dispatch loop runs far faster, so between two scrapes the queue term is stale-low and the gate would let the controller over-dispatch. When an `inflight-load-producer` is configured, the queue term is corrected by the in-flight requests the scrape does not yet reflect:
+**Scrape-lag compensation:** `WaitingQueueSize` is scraped on a poller while the Flow Controller's dispatch loop runs far faster, so between two scrapes the queue term is stale-low and the gate would let the controller over-dispatch. When an `inflight-load-producer` is configured, the queue term is corrected by the in-flight requests the scrape does not yet reflect. With the `flowControl` gate on and this detector gating dispatch, the EPP adds the default `inflight-load-producer` when the configuration has none:
 
     Credit = max(0, InFlightRequests - (WaitingQueueSize + RunningRequestsSize))
     QueueScore = (WaitingQueueSize - DeferredQueueSize + Credit) / QueueThreshold

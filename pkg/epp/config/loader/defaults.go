@@ -20,17 +20,20 @@ package loader
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
@@ -371,6 +374,18 @@ func ensureSaturationDetectorWithRegistration(
 		}
 	}
 
+	// utilization-detector corrects its scraped queue depth for scrape lag only with InFlightLoad,
+	// which it consumes as optional, so no producer is created for it. When flow control gates on
+	// it, register the default producer so dispatch counts the requests the last scrape missed.
+	if registerDefaults && slices.Contains(cfg.FeatureGates, flowcontrol.FeatureGate) {
+		if sd, ok := allPlugins[sdConfig.PluginRef]; ok && sd.TypedName().Type == utilization.UtilizationDetectorType &&
+			!hasPluginOfType(allPlugins, inflightloadconstants.InFlightLoadProducerType) {
+			if err := registerDefaultPlugin(cfg, handle, inflightloadconstants.InFlightLoadProducerType); err != nil {
+				return err
+			}
+		}
+	}
+
 	if sd, ok := allPlugins[sdConfig.PluginRef]; ok {
 		if _, isFilter := sd.(fwksched.Filter); isFilter {
 			injectFilterIntoProfiles(cfg.SchedulingProfiles, sdConfig.PluginRef)
@@ -427,6 +442,15 @@ func ensureDataLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Han
 	})
 
 	return nil
+}
+
+func hasPluginOfType(allPlugins map[string]fwkplugin.Plugin, pluginType string) bool {
+	for _, p := range allPlugins {
+		if p.TypedName().Type == pluginType {
+			return true
+		}
+	}
+	return false
 }
 
 func hasSourceOfType(dl *configapiv1.DataLayerConfig, handle fwkplugin.Handle, pluginType string) bool {

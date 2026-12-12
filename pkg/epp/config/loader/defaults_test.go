@@ -18,17 +18,21 @@ package loader
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -251,4 +255,74 @@ func TestEnsureSaturationDetector_InjectsFilter(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, cfg.SchedulingProfiles[0].Plugins, 2, "already present, no duplicate")
 	})
+}
+
+func TestEnsureSaturationDetector_InFlightLoadProducer(t *testing.T) {
+	registerTestPlugins(t)
+	const producer = inflightloadconstants.InFlightLoadProducerType
+	flowControlOn := configapiv1.FeatureGates{flowcontrol.FeatureGate}
+
+	tests := []struct {
+		name         string
+		featureGates configapiv1.FeatureGates
+		// configured plugins; the default utilization-detector is registered when detectorRef is empty
+		plugins      []fwkplugin.Plugin
+		detectorRef  string
+		wantProducer bool
+	}{
+		{
+			name:         "flow control gates on the default utilization-detector",
+			featureGates: flowControlOn,
+			wantProducer: true,
+		},
+		{
+			name:         "flow control gates on a utilization-detector with another name",
+			featureGates: flowControlOn,
+			plugins: []fwkplugin.Plugin{&mockSaturationDetector{mockPlugin{t: fwkplugin.TypedName{
+				Name: "waiting-queue", Type: utilization.UtilizationDetectorType}}}},
+			detectorRef:  "waiting-queue",
+			wantProducer: true,
+		},
+		{
+			name:         "flow control off",
+			wantProducer: false,
+		},
+		{
+			name:         "an in-flight load producer is already configured",
+			featureGates: flowControlOn,
+			plugins: []fwkplugin.Plugin{&mockPlugin{t: fwkplugin.TypedName{
+				Name: "load", Type: producer}}},
+			wantProducer: false,
+		},
+		{
+			name:         "flow control gates on another detector",
+			featureGates: flowControlOn,
+			plugins: []fwkplugin.Plugin{&mockSaturationDetector{mockPlugin{t: fwkplugin.TypedName{
+				Name: "concurrency", Type: "concurrency-detector"}}}},
+			detectorRef:  "concurrency",
+			wantProducer: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handle := testutils.NewTestHandle(context.Background())
+			for _, p := range tt.plugins {
+				handle.AddPlugin(p.TypedName().Name, p)
+			}
+			cfg := &configapiv1.EndpointPickerConfig{FeatureGates: tt.featureGates}
+			if tt.detectorRef != "" {
+				cfg.FlowControl = &configapiv1.FlowControlConfig{
+					SaturationDetector: &configapiv1.SaturationDetectorConfig{PluginRef: tt.detectorRef},
+				}
+			}
+
+			require.NoError(t, ensureSaturationDetector(cfg, handle, handle.GetAllPluginsWithNames()))
+
+			_, registered := handle.GetAllPluginsWithNames()[producer]
+			require.Equal(t, tt.wantProducer, registered)
+			require.Equal(t, tt.wantProducer, slices.ContainsFunc(cfg.Plugins, func(s configapiv1.PluginSpec) bool {
+				return s.Name == producer
+			}))
+		})
+	}
 }
