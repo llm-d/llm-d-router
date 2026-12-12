@@ -90,6 +90,7 @@ var (
 	// is enabled on a multi-cluster hub.
 	CallerAuthHeaders = sets.New(
 		reqcommon.TrustedCallerAuthHeaderKey,
+		reqcommon.TrustedRoutingAuthHeaderKey,
 	)
 
 	// TracePropagationHeaders are the W3C Trace Context and Baggage headers.

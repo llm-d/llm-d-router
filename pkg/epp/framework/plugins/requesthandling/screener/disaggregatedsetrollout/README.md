@@ -136,12 +136,9 @@ new weighted choice. It keeps only endpoints with that revision. The header
 revision is not checked against this EPP's own distribution: in P/D the prefill
 EPP that chose it already checked its coverage, and the decode EPP's Pod watch
 can lag behind, for example while the revision's first prefill Pod turns Ready.
-The revision header is router-internal: only an EPP should set it, and it must
-not be accepted from clients. Nothing on the EPP request path strips a
-client-supplied header today, so drop `x-llm-d-disagg-revision` at the gateway in
-front of the first-stage EPP. A client-supplied value still only narrows the
-candidates to that revision's endpoints, so such a request fails closed or runs
-on that revision alone.
+The Director removes the configured revision header unless the Coordinator
+authenticates the forwarded value or the EPP uses `trustCaller` on an isolated
+ingress. Passthrough requests marked as unsanitized still lose the header.
 
 Coordination is enabled by default and does not add a syncer round trip during
 normal operation. The plugin calls `GetOrSet` only while it observes Pods from
@@ -171,6 +168,28 @@ decode request  -> strict revision B -> no GetOrSet
 A decode request without the forwarded `x-llm-d-disagg-revision` does not implement
 the supported P/D protocol. Do not rely on `GetOrSet` to coordinate separate
 prefill and decode EPPs.
+
+On shared ingress, configure Coordinator signing and EPP
+`requestHandler.trustedCallerAuth` with the same secret. Without an EPP
+verifier, the Director drops the configured revision header under `strip` and
+`reject`, even if the Coordinator signed it. Use
+`requestHandler.bodyFieldsSanitizationPolicy: trustCaller` only on isolated
+ingress that external clients cannot reach. Unsanitized passthrough requests
+still lose the revision header.
+
+- **Coordinator first.** Revision pinning continues during the upgrade. An
+  older EPP can forward the new routing proof header to a worker when the
+  downstream path leaves that header intact.
+- **EPP first.** An upgraded EPP on shared ingress drops the revision pin from
+  an older Coordinator until that Coordinator starts sending valid proofs.
+  Prefill and decode can then select different revisions during the upgrade.
+- **Rollback.** Roll back the EPPs that receive Coordinator phase requests
+  before rolling back the Coordinator. This keeps an upgraded EPP from
+  receiving phase requests from a Coordinator that sends no proof. The same
+  worker-header exposure applies while an older EPP receives proofs.
+
+An unsigned gRPC phase still hashes the wire body when attaching a routing
+proof. See [Rollout revision proofs](../../../../../../../docs/coordinator_architecture.md#rollout-revision-proofs).
 
 For this sequential P/D protocol, coordination can be disabled. Each
 logical request makes one unpinned revision choice in prefill, and the forwarded

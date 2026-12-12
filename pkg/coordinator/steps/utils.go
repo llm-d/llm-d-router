@@ -54,7 +54,7 @@ func upstreamError(step string, statusCode int, body []byte) error {
 
 // gatewayHeaders returns a fresh map per call, so the caller may modify it.
 func gatewayHeaders(reqCtx *pipeline.RequestContext, phase string) map[string]string {
-	headers := reqCtx.ForwardedHeaders()
+	headers := reqCtx.PhaseRequestHeaders()
 	headers[reqcommon.RequestIDHeaderKey] = reqCtx.RequestID
 	headers[reqcommon.EPPProfileHeaderKey] = phase
 	return headers

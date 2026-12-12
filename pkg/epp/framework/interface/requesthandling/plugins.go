@@ -41,6 +41,12 @@ const (
 // DataProducerPhaseRequestHandling.
 const RequestHandlingDataProducerExtensionPoint = "RequestHandlingDataProducer"
 
+// TrustedRoutingHeaderScreener declares a header that requires caller trust
+// before the Director lets it reach scheduling.
+type TrustedRoutingHeaderScreener interface {
+	TrustedRoutingHeaderName() string
+}
+
 // ConditionalDecodeHandledAttributeKey is the request-attribute key a
 // PreRequest plugin sets when it has evaluated the "Prefer: if-available"
 // preference for a request. The director consults this after PreRequest
