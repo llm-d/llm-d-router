@@ -1,0 +1,179 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package epp
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
+)
+
+const retryAvoidanceConfigBase = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - type: openai-parser
+  - type: mock-metrics-source
+  - type: random-picker
+  - type: utilization-detector
+    parameters:
+      metricsStalenessThreshold: 1h
+  - type: retry-avoidance-filter
+    name: retry
+%srequestHandler:
+  parsers:
+  - pluginRef: openai-parser
+dataLayer:
+  injectDefaults: false
+  sources:
+  - pluginRef: mock-metrics-source
+flowControl:
+  saturationDetector:
+    pluginRef: utilization-detector
+schedulingProfiles:
+  - name: default
+    plugins:
+    - pluginRef: retry
+    - pluginRef: random-picker
+`
+
+var retryAvoidanceConfig = fmt.Sprintf(retryAvoidanceConfigBase, "")
+
+func retryFailures(t *testing.T, reason string) float64 {
+	t.Helper()
+	return gatheredValue(t, "llm_d_epp_retry_avoidance_failures_total", map[string]string{"plugin_name": "retry", "reason": reason})
+}
+
+// sendAttempt sends one attempt of the request whose x-request-id is key, and
+// returns its stream and the endpoint the EPP picked.
+func sendAttempt(ctx context.Context, t *testing.T, h *eppharness.TestHarness, key string) (extProcPb.ExternalProcessor_ProcessClient, string) {
+	t.Helper()
+	return sendAttemptWithHeaders(ctx, t, h, map[string]string{reqcommon.RequestIDHeaderKey: key})
+}
+
+// sendAttemptWithHeaders sends one attempt carrying the given extra request
+// headers, and returns its stream and the endpoint the EPP picked.
+func sendAttemptWithHeaders(ctx context.Context, t *testing.T, h *eppharness.TestHarness,
+	headers map[string]string) (extProcPb.ExternalProcessor_ProcessClient, string) {
+	t.Helper()
+	client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(ctx)
+	require.NoError(t, err)
+	for _, req := range newRoutedRequest(headers) {
+		require.NoError(t, client.Send(req))
+	}
+	headersResp, err := client.Recv()
+	require.NoError(t, err)
+	endpoint := headerValue(headersResp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders(), metadata.DestinationEndpointKey)
+	require.NotEmpty(t, endpoint, "request headers response must set the destination endpoint")
+	_, err = client.Recv()
+	require.NoError(t, err)
+	return client, endpoint
+}
+
+// TestRetryAvoidance_RetryOfAbandonedAttemptGoesElsewhere abandons the first
+// attempt of each request before any response, as a client whose deadline
+// passed does, and checks that the retry, carrying the same x-request-id, is
+// sent to another endpoint. With four endpoints and a random picker, about one
+// retry in four would return to the same endpoint without the filter.
+func TestRetryAvoidance_RetryOfAbandonedAttemptGoesElsewhere(t *testing.T) {
+	h, _, _ := setupHealthHarness(t, retryAvoidanceConfig)
+
+	const requests = 30
+	before := retryFailures(t, "disconnect")
+	for i := range requests {
+		key := fmt.Sprintf("retry-abandoned-%d", i)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		_, first := sendAttempt(ctx, t, h, key)
+		cancel()
+		require.Eventually(t, func() bool {
+			return retryFailures(t, "disconnect") == before+float64(i+1)
+		}, 10*time.Second, time.Millisecond, "the abandoned attempt was not recorded")
+
+		ctx, cancel = context.WithTimeout(t.Context(), 10*time.Second)
+		client, retry := sendAttempt(ctx, t, h, key)
+		answer(t, client, "200")
+		cancel()
+		assert.NotEqual(t, first, retry, "request %d was retried on the endpoint its first attempt was abandoned on", i)
+	}
+}
+
+// TestRetryAvoidance_RetryOfFailedAttemptGoesElsewhere answers the first
+// attempt of each request with 503 and checks that the retry is sent to
+// another endpoint.
+func TestRetryAvoidance_RetryOfFailedAttemptGoesElsewhere(t *testing.T) {
+	h, _, _ := setupHealthHarness(t, retryAvoidanceConfig)
+
+	const requests = 30
+	before := retryFailures(t, "status")
+	for i := range requests {
+		key := fmt.Sprintf("retry-failed-%d", i)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		client, first := sendAttempt(ctx, t, h, key)
+		answer(t, client, "503")
+		cancel()
+		require.Eventually(t, func() bool {
+			return retryFailures(t, "status") == before+float64(i+1)
+		}, 10*time.Second, time.Millisecond, "the failed attempt was not recorded")
+
+		ctx, cancel = context.WithTimeout(t.Context(), 10*time.Second)
+		client, retry := sendAttempt(ctx, t, h, key)
+		answer(t, client, "200")
+		cancel()
+		assert.NotEqual(t, first, retry, "request %d was retried on the endpoint that failed its first attempt", i)
+	}
+}
+
+// TestRetryAvoidance_TraceIDKey keys retries on the W3C trace ID. Each attempt
+// carries a new span ID and a new x-request-id, as a client whose HTTP
+// instrumentation starts a span per attempt sends, and the retry still avoids
+// the endpoint its first attempt was abandoned on.
+func TestRetryAvoidance_TraceIDKey(t *testing.T) {
+	h, _, _ := setupHealthHarness(t, fmt.Sprintf(retryAvoidanceConfigBase, "    parameters:\n      sources:\n      - traceId: true\n"))
+
+	const requests = 20
+	before := retryFailures(t, "disconnect")
+	for i := range requests {
+		traceID := fmt.Sprintf("%032x", i+1)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		_, first := sendAttemptWithHeaders(ctx, t, h, map[string]string{
+			"traceparent":                fmt.Sprintf("00-%s-%016x-01", traceID, 1),
+			reqcommon.RequestIDHeaderKey: fmt.Sprintf("trace-attempt-%d-1", i),
+		})
+		cancel()
+		require.Eventually(t, func() bool {
+			return retryFailures(t, "disconnect") == before+float64(i+1)
+		}, 10*time.Second, time.Millisecond, "the abandoned attempt was not recorded")
+
+		ctx, cancel = context.WithTimeout(t.Context(), 10*time.Second)
+		client, retry := sendAttemptWithHeaders(ctx, t, h, map[string]string{
+			"traceparent":                fmt.Sprintf("00-%s-%016x-01", traceID, 2),
+			reqcommon.RequestIDHeaderKey: fmt.Sprintf("trace-attempt-%d-2", i),
+		})
+		answer(t, client, "200")
+		cancel()
+		assert.NotEqual(t, first, retry, "trace %d was retried on the endpoint its first attempt was abandoned on", i)
+	}
+}
