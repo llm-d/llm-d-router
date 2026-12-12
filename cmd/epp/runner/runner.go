@@ -604,6 +604,14 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "Failed to setup endpoint discovery")
 		return nil, nil, err
 	}
+	if opts.EnableSchedulingCapture {
+		captureRecorder, err := runserver.SetupSchedulingCaptureHandlers(mgr)
+		if err != nil {
+			setupLog.Error(err, "Failed to setup scheduling capture handlers")
+			return nil, nil, err
+		}
+		director.SetCaptureRecorder(captureRecorder)
+	}
 
 	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil)
 
@@ -1493,6 +1501,13 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
+	// The standalone metrics server serves its handlers without the
+	// metrics-endpoint authentication and authorization filters, and the
+	// capture endpoints start captures and serve request IDs, so the flag is
+	// refused rather than served unauthenticated.
+	if opts.EnableSchedulingCapture {
+		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
+	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.cancelServing()
 

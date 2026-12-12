@@ -127,3 +127,26 @@ func TestRunUsageErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestRunAnalyzeReadsRecorderCapture(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{BlockSize: 4})
+	require.NoError(t, err)
+	for i, hashes := range [][]uint64{{10, 11, 1}, {10, 11, 2}} {
+		r := record(i, both[i], both, hashes...)
+		session.Hold([]capture.Record{r}, r.Profile).Finish(ptr(4 * i))
+	}
+	recorder.Stop()
+	path := filepath.Join(t.TempDir(), "capture.ndjson")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	require.NoError(t, session.WriteRecords(t.Context(), f))
+	require.NoError(t, f.Close())
+
+	var out bytes.Buffer
+	require.NoError(t, run([]string{"analyze", "--fleet-kv-blocks", "100", path}, &out))
+	lines := strings.Split(out.String(), "\n")
+	require.Contains(t, lines, "  Ideal              unbounded shared cache                33.3%")
+	require.Contains(t, lines, "  Observed (engine)  engine-reported cached tokens         16.7%")
+	require.Contains(t, lines, "records: 2 (0 failed, 0 without block hashes), endpoints: 2, blocks: 6")
+}
