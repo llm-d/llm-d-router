@@ -20,7 +20,6 @@ package loader
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -377,7 +376,11 @@ func ensureSaturationDetectorWithRegistration(
 	// utilization-detector corrects its scraped queue depth for scrape lag only with InFlightLoad,
 	// which it consumes as optional, so no producer is created for it. When flow control gates on
 	// it, register the default producer so dispatch counts the requests the last scrape missed.
-	if registerDefaults && slices.Contains(cfg.FeatureGates, flowcontrol.FeatureGate) {
+	featureGates, err := loadFeatureConfig(cfg.FeatureGates)
+	if err != nil {
+		return fmt.Errorf("failed to load feature gates: %w", err)
+	}
+	if registerDefaults && featureGates[flowcontrol.FeatureGate] {
 		if sd, ok := allPlugins[sdConfig.PluginRef]; ok && sd.TypedName().Type == utilization.UtilizationDetectorType &&
 			!hasPluginOfType(allPlugins, inflightloadconstants.InFlightLoadProducerType) {
 			if err := registerDefaultPlugin(cfg, handle, inflightloadconstants.InFlightLoadProducerType); err != nil {

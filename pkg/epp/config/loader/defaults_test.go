@@ -284,7 +284,17 @@ func TestEnsureSaturationDetector_InFlightLoadProducer(t *testing.T) {
 			wantProducer: true,
 		},
 		{
+			name:         "flow control enabled with an explicit value",
+			featureGates: configapiv1.FeatureGates{flowcontrol.FeatureGate + "=true"},
+			wantProducer: true,
+		},
+		{
 			name:         "flow control off",
+			wantProducer: false,
+		},
+		{
+			name:         "a later entry turns flow control off",
+			featureGates: configapiv1.FeatureGates{flowcontrol.FeatureGate, flowcontrol.FeatureGate + "=false"},
 			wantProducer: false,
 		},
 		{
