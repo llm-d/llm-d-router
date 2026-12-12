@@ -62,3 +62,29 @@ func TestCostAwareKeyIndexBoundedUnderEviction(t *testing.T) {
 	// Must stay near the live cost-cache set, not grow with every Add.
 	assert.Less(t, got, n/10, "keyIndex should be pruned on eviction/rejection, not retain every key")
 }
+
+// TestCostAwareRequestKeysBoundedByNumCounters verifies the engineKey->requestKey
+// LRU is bounded by the configured NumCounters rather than the package default.
+// A large default silently disables the only cap on that mapping, so an operator
+// who shrinks NumCounters to bound memory still sees it grow unbounded.
+func TestCostAwareRequestKeysBoundedByNumCounters(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+
+	cfg := DefaultCostAwareMemoryIndexConfig()
+	cfg.NumCounters = 16
+
+	index, err := NewCostAwareMemoryIndex(cfg)
+	require.NoError(t, err)
+
+	const n = 64
+	for i := uint64(0); i < n; i++ {
+		key := BlockHash(i + 1)
+		require.NoError(t, index.Add(ctx,
+			[]BlockHash{key}, []BlockHash{key},
+			[]PodEntry{{PodIdentifier: "pod", DeviceTier: "gpu"}}))
+	}
+
+	// Mappings past the configured counter budget are evicted from the LRU.
+	assert.LessOrEqual(t, index.requestKeys.Len(), int(cfg.NumCounters),
+		"engineKey mapping should be capped by numCounters")
+}
