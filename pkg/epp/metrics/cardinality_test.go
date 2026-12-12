@@ -314,6 +314,67 @@ func TestDeleteFlowControlFlowSeriesPreservesOverflowSeries(t *testing.T) {
 		"deleting the overflow value must be a no-op; the shared overflow series must survive")
 }
 
+// The fallback fairness ID is pinned, so it keeps its own series once the cap is full, and GC of
+// its flow must still prune them.
+func TestDeleteFlowControlFlowSeriesPrunesPinnedID(t *testing.T) {
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(1)
+	llmdFlowControlRequestEnqueueDuration.Reset()
+	t.Cleanup(func() {
+		llmdFlowControlRequestEnqueueDuration.Reset()
+	})
+
+	RecordFlowControlRequestEnqueueDuration("tenant-a", "0", "Dispatched", time.Millisecond)
+	RecordFlowControlRequestEnqueueDuration(reqcommon.DefaultFairnessID, "0", "Dispatched", time.Millisecond)
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdFlowControlRequestEnqueueDuration),
+		"setup: tenant-a holds the cap slot and the pinned fallback ID has its own series")
+
+	DeleteFlowControlFlowSeries(reqcommon.DefaultFairnessID, "0")
+
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdFlowControlRequestEnqueueDuration),
+		"the pinned fallback ID's series must be pruned; tenant-a's must survive")
+}
+
+// An ID the cap folded has no series of its own, so pruning its flow must not scan the vectors:
+// it returns while a scrape holds a vector's read lock.
+func TestDeleteFlowControlFlowSeriesSkipsFoldedID(t *testing.T) {
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(1)
+	llmdFlowControlRequestEnqueueDuration.Reset()
+	t.Cleanup(func() {
+		llmdFlowControlRequestEnqueueDuration.Reset()
+	})
+
+	RecordFlowControlRequestEnqueueDuration("tenant-a", "0", "Dispatched", time.Millisecond)
+	RecordFlowControlRequestEnqueueDuration("tenant-b", "0", "Dispatched", time.Millisecond)
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdFlowControlRequestEnqueueDuration),
+		"setup: tenant-a holds the cap slot and tenant-b folds to the overflow series")
+
+	// A vector keeps its read lock while it sends its series, so a scrape that has sent one of the
+	// two and is not read further holds the lock.
+	scrape := make(chan prometheus.Metric)
+	go func() {
+		defer close(scrape)
+		llmdFlowControlRequestEnqueueDuration.Collect(scrape)
+	}()
+	t.Cleanup(func() {
+		for range scrape {
+		}
+	})
+	<-scrape
+
+	pruned := make(chan struct{})
+	go func() {
+		defer close(pruned)
+		DeleteFlowControlFlowSeries("tenant-b", "0")
+	}()
+	select {
+	case <-pruned:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "pruning a folded fairness ID waited for the metric vector's lock")
+	}
+}
+
 // The configured cap propagates through the record functions to the emitted series.
 func TestFairnessIDLabelLimitAppliesToRecordedMetrics(t *testing.T) {
 	resetFairnessLabelLimit(t)
@@ -386,9 +447,10 @@ func TestInitFairnessIDResolutionMetricsCreatesOverflowSeries(t *testing.T) {
 
 	InitFairnessIDResolutionMetrics("pool-a")
 
-	require.Equal(t, 4, promtestutil.CollectAndCount(llmdFairnessIDOverflowCounter))
+	require.Equal(t, 5, promtestutil.CollectAndCount(llmdFairnessIDOverflowCounter))
 	require.Equal(t, 0.0, promtestutil.ToFloat64(llmdFairnessIDOverflowCounter.WithLabelValues("header", "pool-a")))
 	require.Equal(t, 0.0, promtestutil.ToFloat64(llmdFairnessIDOverflowCounter.WithLabelValues(tracing.AttributionSourceDerivedRoot, "pool-a")))
+	require.Equal(t, 0.0, promtestutil.ToFloat64(llmdFairnessIDOverflowCounter.WithLabelValues(tracing.AttributionSourceTenantKey, "pool-a")))
 }
 
 func TestInterTokenLatencyObserverBoundsLabels(t *testing.T) {

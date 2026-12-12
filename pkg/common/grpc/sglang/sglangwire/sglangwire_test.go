@@ -479,6 +479,84 @@ func TestScanRequestFieldsSubmessageMerge(t *testing.T) {
 	})
 }
 
+func TestDropBootstrap(t *testing.T) {
+	spoofed, err := grpcframe.FramePayload(mustMarshal(t, testRequest()))
+	require.NoError(t, err)
+	framed, dropped, err := DropBootstrap(spoofed)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"bootstrap_host",
+		"bootstrap_port",
+		"bootstrap_room",
+		"routed_dp_rank",
+		"disagg_prefill_dp_rank",
+	}, dropped)
+	body, err := grpcframe.ParsePayload(framed)
+	require.NoError(t, err)
+	require.Len(t, framed, grpcframe.HeaderLen+len(body))
+	want := testRequest()
+	want.BootstrapHost, want.BootstrapPort, want.BootstrapRoom = nil, nil, nil
+	want.RoutedDpRank, want.DisaggPrefillDpRank = nil, nil
+	var got sglangapiv1.GenerateRequest
+	require.NoError(t, proto.Unmarshal(body, &got))
+	if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
+		t.Fatalf("mismatch (-want +got):\n%s", diff)
+	}
+	// Two allocations: the rewritten frame and the dropped-names slice.
+	require.Equal(t, 2.0, testing.AllocsPerRun(100, func() { _, _, _ = DropBootstrap(spoofed) }))
+
+	// Targeted checks for DP-rank fields (fields 17 and 18) on their own.
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*sglangapiv1.GenerateRequest)
+		wantDrop []string
+	}{
+		{
+			name:     "routed_dp_rank_only",
+			mutate:   func(r *sglangapiv1.GenerateRequest) { r.RoutedDpRank = proto.Int64(3) },
+			wantDrop: []string{"routed_dp_rank"},
+		},
+		{
+			name:     "disagg_prefill_dp_rank_only",
+			mutate:   func(r *sglangapiv1.GenerateRequest) { r.DisaggPrefillDpRank = proto.Int64(5) },
+			wantDrop: []string{"disagg_prefill_dp_rank"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := proto.Clone(want).(*sglangapiv1.GenerateRequest)
+			tc.mutate(req)
+			in, err := grpcframe.FramePayload(mustMarshal(t, req))
+			require.NoError(t, err)
+			outFrame, droppedFields, err := DropBootstrap(in)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantDrop, droppedFields)
+			outBody, err := grpcframe.ParsePayload(outFrame)
+			require.NoError(t, err)
+			var decoded sglangapiv1.GenerateRequest
+			require.NoError(t, proto.Unmarshal(outBody, &decoded))
+			if diff := cmp.Diff(want, &decoded, protocmp.Transform()); diff != "" {
+				t.Fatalf("mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	// A request without any of the five fields comes back as the same frame.
+	clean, err := grpcframe.FramePayload(mustMarshal(t, want))
+	require.NoError(t, err)
+	framed, dropped, err = DropBootstrap(clean)
+	require.NoError(t, err)
+	require.Empty(t, dropped)
+	require.Same(t, &clean[0], &framed[0])
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _, _ = DropBootstrap(clean) }))
+
+	malformed, err := grpcframe.FramePayload([]byte{0xff})
+	require.NoError(t, err)
+	_, _, err = DropBootstrap(malformed)
+	require.Error(t, err)
+	_, _, err = DropBootstrap(nil)
+	require.Error(t, err)
+}
+
 func TestRewritePriority(t *testing.T) {
 	clientPrio := int64(99)
 	req := &sglangapiv1.GenerateRequest{

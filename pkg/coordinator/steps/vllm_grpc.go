@@ -385,8 +385,6 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	path := vllmpb.Inference_Generate_FullMethodName
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path)
 
-	// Sign transfer-bearing gRPC legs ahead of EPP native gRPC sanitization.
-	// EPP does not inspect or verify native gRPC bodies yet.
 	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamPrefill, path, gatewayHeaders(reqCtx, gateway.PhasePrefill), segs...)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -491,8 +489,6 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	}
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path, "stream", reqCtx.Stream)
 
-	// Sign transfer-bearing gRPC legs ahead of EPP native gRPC sanitization.
-	// EPP does not inspect or verify native gRPC bodies yet.
 	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamDecode, path, headers, segs...)
 	if err != nil {
 		return legTransportError(ctx, DecodeStepName, reqCtx, err)

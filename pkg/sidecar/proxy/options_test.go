@@ -114,7 +114,8 @@ func TestSidecarConfiguration(t *testing.T) {
 		prefill-timeout: '150ms',
 		decode-chunk-size: 256,
 		mooncake-bootstrap-port: 9001,
-		tracing: true
+		tracing: true,
+		health-path: /inline/health
 	}`, constants.KVConnectorNIXLV2, constants.ECExampleConnector)
 	invalidInlineYAML := "{port: 8200, invalid-yaml}"
 
@@ -174,6 +175,7 @@ func TestSidecarConfiguration(t *testing.T) {
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
+				o.HealthPath = "/inline/health"
 
 				o.inlineConfiguration = inlineYAML
 				o.fileConfiguration = ""
@@ -247,6 +249,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				inferencePool:           "ns/inference-pool",
 				poolGroup:               "pool-group",
 				enableP2PPull:           false, // overrides enable-p2p-pull: true in the inline YAML
+				healthPath:              "/flag/health",
 				inlineConfiguration:     &inlineYAML,
 			},
 			expected: func(o *Options) {
@@ -288,6 +291,7 @@ func TestSidecarConfiguration(t *testing.T) {
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
+				o.HealthPath = "/flag/health"
 
 				o.inlineConfiguration = inlineYAML
 				o.fileConfiguration = ""
@@ -517,6 +521,7 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 	}
 
 	assertEqual(port, expected.Port, actual.Port)
+	assertEqual(healthPath, expected.HealthPath, actual.HealthPath)
 	assertEqual(modelServerPort, expected.modelServerPort, actual.modelServerPort)
 	assertEqual(dataParallelSize, expected.DataParallelSize, actual.DataParallelSize)
 	assertEqual(maxIdleConnsPerHost, expected.MaxIdleConnsPerHost, actual.MaxIdleConnsPerHost)

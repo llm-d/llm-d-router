@@ -172,6 +172,7 @@ func TestUsageOnlyFrame(t *testing.T) {
 		want bool
 	}{
 		{"usage-only frame", "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n", true},
+		{"usage_without_space_after_colon", "data:{\"choices\":[],\"usage\":{\"prompt_tokens\":5}}\n", true},
 		{"usage-only frame with CRLF", "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5}}\r\n", true},
 		{"unterminated usage-only frame", "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5}}", true},
 		{"usage beside choices", "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":5}}\n", false},

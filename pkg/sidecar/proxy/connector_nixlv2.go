@@ -17,12 +17,10 @@ limitations under the License.
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -110,8 +108,7 @@ func (l *httpNIXLSerialLeg) preparePrefill(w http.ResponseWriter, r *http.Reques
 		return nil, 0, nil, false
 	}
 	return func(preq *http.Request) {
-			preq.Body = io.NopCloser(bytes.NewReader(pbody))
-			preq.ContentLength = int64(len(pbody))
+			setRequestBody(preq, pbody)
 		}, len(pbody), func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(pbody, span)
 		}, true
@@ -239,8 +236,7 @@ func (l *httpNIXLSerialLeg) prepareDecode(
 		}
 		return nil, nil, nil, 0, false
 	}
-	dreq.Body = io.NopCloser(bytes.NewReader(dbody))
-	dreq.ContentLength = int64(len(dbody))
+	setRequestBody(dreq, dbody)
 	return decodeResponseWriter,
 		func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(dbody, span)
@@ -591,15 +587,13 @@ type httpNIXLParallelLeg struct {
 }
 
 func (l *httpNIXLParallelLeg) preparePrefill(preq *http.Request, span trace.Span) int {
-	preq.Body = io.NopCloser(bytes.NewReader(l.pbody))
-	preq.ContentLength = int64(len(l.pbody))
+	setRequestBody(preq, l.pbody)
 	l.toolFields.compareValidatedDispatchedForSpan(l.pbody, span)
 	return len(l.pbody)
 }
 
 func (l *httpNIXLParallelLeg) prepareDecode(dreq *http.Request) int {
-	dreq.Body = io.NopCloser(bytes.NewReader(l.dbody))
-	dreq.ContentLength = int64(len(l.dbody))
+	setRequestBody(dreq, l.dbody)
 	return len(l.dbody)
 }
 

@@ -215,6 +215,167 @@ func makePod(name, namespace, ip string, labels map[string]string, ready bool) *
 	}
 }
 
+func TestAcceptsPod(t *testing.T) {
+	now := metav1.Now()
+	matchingLabels := map[string]string{"app": "epp"}
+	otherLabels := map[string]string{"app": "other"}
+
+	podWith := func(name, ip string, labels map[string]string, phase corev1.PodPhase, ready bool, deleting bool) *corev1.Pod {
+		p := makePod(name, "ns", ip, labels, ready)
+		p.Status.Phase = phase
+		if deleting {
+			p.DeletionTimestamp = &now
+		}
+		return p
+	}
+
+	tests := []struct {
+		name            string
+		includeNotReady bool
+		pod             *corev1.Pod
+		want            bool
+	}{
+		{
+			name:            "default_ready_pod_accepted",
+			includeNotReady: false,
+			pod:             podWith("peer", "10.0.0.2", matchingLabels, corev1.PodRunning, true, false),
+			want:            true,
+		},
+		{
+			name:            "default_not_ready_pod_rejected",
+			includeNotReady: false,
+			pod:             podWith("standby", "10.0.0.2", matchingLabels, corev1.PodRunning, false, false),
+			want:            false,
+		},
+		{
+			name:            "default_terminating_pod_rejected",
+			includeNotReady: false,
+			pod:             podWith("draining", "10.0.0.2", matchingLabels, corev1.PodRunning, true, true),
+			want:            false,
+		},
+		{
+			name:            "include_not_ready_running_standby_accepted",
+			includeNotReady: true,
+			pod:             podWith("standby", "10.0.0.2", matchingLabels, corev1.PodRunning, false, false),
+			want:            true,
+		},
+		{
+			name:            "include_not_ready_running_ready_accepted",
+			includeNotReady: true,
+			pod:             podWith("leader", "10.0.0.2", matchingLabels, corev1.PodRunning, true, false),
+			want:            true,
+		},
+		{
+			name:            "include_not_ready_terminating_rejected",
+			includeNotReady: true,
+			pod:             podWith("terminating", "10.0.0.2", matchingLabels, corev1.PodRunning, false, true),
+			want:            false,
+		},
+		{
+			name:            "include_not_ready_pending_rejected",
+			includeNotReady: true,
+			pod:             podWith("pending", "10.0.0.2", matchingLabels, corev1.PodPending, false, false),
+			want:            false,
+		},
+		{
+			name:            "include_not_ready_failed_rejected",
+			includeNotReady: true,
+			pod:             podWith("failed", "10.0.0.2", matchingLabels, corev1.PodFailed, false, false),
+			want:            false,
+		},
+		{
+			name:            "include_not_ready_succeeded_rejected",
+			includeNotReady: true,
+			pod:             podWith("succeeded", "10.0.0.2", matchingLabels, corev1.PodSucceeded, false, false),
+			want:            false,
+		},
+		{
+			name:            "include_not_ready_empty_ip_rejected",
+			includeNotReady: true,
+			pod:             podWith("no-ip", "", matchingLabels, corev1.PodRunning, false, false),
+			want:            false,
+		},
+		{
+			name:            "include_not_ready_self_ip_rejected",
+			includeNotReady: true,
+			pod:             podWith("self", "10.0.0.1", matchingLabels, corev1.PodRunning, false, false),
+			want:            false,
+		},
+		{
+			name:            "include_not_ready_label_mismatch_rejected",
+			includeNotReady: true,
+			pod:             podWith("other", "10.0.0.2", otherLabels, corev1.PodRunning, false, false),
+			want:            false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NAMESPACE", "ns")
+			t.Setenv("POD_IP", "10.0.0.1")
+			raw, err := json.Marshal(params{
+				Selector:        "app=epp",
+				Port:            "9002",
+				Namespace:       "ns",
+				IncludeNotReady: tc.includeNotReady,
+			})
+			if err != nil {
+				t.Fatalf("marshal params: %v", err)
+			}
+			plugin, err := Factory("peer-disc", fwkplugin.StrictDecoder(raw), nil)
+			if err != nil {
+				t.Fatalf("Factory: %v", err)
+			}
+			peerPlugin := plugin.(*Plugin)
+			if got := peerPlugin.acceptsPod(tc.pod); got != tc.want {
+				t.Fatalf("acceptsPod(%s) = %v, want %v", tc.pod.Name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPodExtractorIncludeNotReady(t *testing.T) {
+	t.Setenv("NAMESPACE", "ns")
+	t.Setenv("POD_IP", "10.0.0.1")
+	plugin, err := Factory("peer-disc", fwkplugin.StrictDecoder(
+		json.RawMessage(`{"selector":"app=epp","port":"9002","namespace":"ns","includeNotReady":true}`)), nil)
+	if err != nil {
+		t.Fatalf("Factory: %v", err)
+	}
+	peerPlugin := plugin.(*Plugin)
+
+	var registrar testRegistrar
+	if err := peerPlugin.RegisterDependencies(&registrar); err != nil {
+		t.Fatalf("RegisterDependencies: %v", err)
+	}
+	extractor := registrar.registration.Extractor.(fwkdl.NotificationExtractor)
+	ctx := t.Context()
+
+	extract := func(event fwkdl.NotificationEvent) peerEvent {
+		errCh := make(chan error, 1)
+		go func() { errCh <- extractor.Extract(ctx, event) }()
+		ev := <-peerPlugin.events
+		if err := <-errCh; err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		return ev
+	}
+
+	standby := makePod("standby", "ns", "10.0.0.3", map[string]string{"app": "epp"}, false)
+	standby.Status.Phase = corev1.PodRunning
+	ev := extract(fwkdl.NotificationEvent{Type: fwkdl.EventAddOrUpdate, Object: toUnstructured(t, standby)})
+	if ev.kind != fwkdl.EventAddOrUpdate || ev.peer == nil || ev.peer.Address != "10.0.0.3" {
+		t.Fatalf("event = %+v, want upsert of standby 10.0.0.3", ev)
+	}
+
+	now := metav1.Now()
+	standby.DeletionTimestamp = &now
+	ev = extract(fwkdl.NotificationEvent{Type: fwkdl.EventAddOrUpdate, Object: toUnstructured(t, standby)})
+	if ev.kind != fwkdl.EventDelete || ev.id.Name != "standby" {
+		t.Fatalf("event = %+v, want delete of terminating standby", ev)
+	}
+}
+
 func toUnstructured(t *testing.T, pod *corev1.Pod) *unstructured.Unstructured {
 	t.Helper()
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pod)

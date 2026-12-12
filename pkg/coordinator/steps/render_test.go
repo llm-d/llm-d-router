@@ -1506,3 +1506,52 @@ func TestRenderStep_RejectsFeatureCountMismatch(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderStep_RetriesLargeSegmentedBody(t *testing.T) {
+	rawMessages := json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("r", 64*1024) + `"}]`)
+	var bodies []string
+	var contentLengths []int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		contentLengths = append(contentLengths, r.ContentLength)
+		if len(bodies) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token_ids":[1,2,3]}`))
+	}))
+	defer srv.Close()
+
+	step, err := NewRenderStep(nil, map[string]any{"address": srv.URL})
+	if err != nil {
+		t.Fatalf("NewRenderStep: %v", err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-render-retry",
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body: map[string]any{
+			"messages": rawMessages,
+			"model":    "llama-3",
+		},
+	}
+	if err := step.Execute(context.Background(), reqCtx); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(bodies))
+	}
+	want, err := reqcommon.MarshalRequestBody(reqCtx.Body)
+	if err != nil {
+		t.Fatalf("MarshalRequestBody: %v", err)
+	}
+	for i := range 2 {
+		if bodies[i] != string(want) {
+			t.Errorf("attempt %d body length = %d, want %d", i+1, len(bodies[i]), len(want))
+		}
+		if contentLengths[i] != int64(len(want)) {
+			t.Errorf("attempt %d Content-Length = %d, want %d", i+1, contentLengths[i], len(want))
+		}
+	}
+}

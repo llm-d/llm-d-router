@@ -19,6 +19,7 @@ package crossreplica
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -60,23 +62,30 @@ type Publisher struct {
 
 	view        *peerDemandView
 	dispatching *Dispatching
+	// exporter exports the state summed over the replicas; nil in tests of the sources alone.
+	exporter *replicasExporter
 }
 
-// NewPublisher returns a publisher of the queued work per priority band. Values are
-// shared only with replicas using the same scope. Non-positive durations fall back to their defaults.
+// NewPublisher returns a publisher of the queued work per priority band, and of a snapshot of every
+// band with its queued requests and recent wait, which it also exports summed over the replicas as
+// the llm_d_epp_flow_control_replicas_* gauges labeled with poolName. Values are shared only with
+// replicas using the same scope. Non-positive durations fall back to their defaults.
 func NewPublisher(
 	syncer fwkdl.CrossReplicaSyncer,
 	registry bandOccupancy,
-	scope string,
+	scope, poolName string,
 	interval, publishTimeout time.Duration,
 	clk clock.WithTicker,
 ) *Publisher {
 	dispatching := NewDispatching()
-	source := newPriorityBandDemandSource(registry, scope, dispatching)
-	p := newPublisher(syncer, []*crossReplicaSource{source}, interval, publishTimeout, clk)
+	demand := newPriorityBandDemandSource(registry, scope, dispatching)
+	snapshot := newPriorityBandSnapshotSource(registry, scope, recentWaitTotals, clk.Now)
+	p := newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, interval, publishTimeout, clk)
 	p.dispatching = dispatching
-	p.view = newPeerDemandView(syncer, source, registry, scope, p.interval, clk)
-	source.afterPublish = p.view.refresh
+	p.view = newPeerDemandView(syncer, demand, registry, scope, p.interval, clk)
+	demand.afterPublish = p.view.refresh
+	p.exporter = &replicasExporter{syncer: syncer, snapshot: snapshot.spec, poolName: poolName,
+		record: metrics.RecordFlowControlReplicas, remove: metrics.DeleteFlowControlReplicas}
 	return p
 }
 
@@ -89,6 +98,27 @@ func (p *Publisher) Dispatching() *Dispatching {
 // publish.
 func (p *Publisher) PeerDemand() flowcontrol.PeerDemand {
 	return p.view
+}
+
+// recentWaitTotals reads this process's waits of the requests dispatched and of the requests that
+// left the queue without a dispatch after waiting: their TTL expired, or the client gave up first (a
+// long TTL). They are accumulated as they are recorded. A band that dispatches a few requests fast
+// while most leave that way still shows a long wait. last is the last dispatch only: an expiry or a
+// cancellation is not progress.
+func recentWaitTotals() map[int]waitTotals {
+	totals := map[int]waitTotals{}
+	for priority, t := range metrics.FlowControlWaitTotalsByPriority(types.QueueOutcomeDispatched.String()) {
+		totals[priority] = waitTotals{sum: t.Sum, count: t.Count, last: t.Last}
+	}
+	for _, outcome := range []types.QueueOutcome{types.QueueOutcomeEvictedTTL, types.QueueOutcomeEvictedContextCancelled} {
+		for priority, t := range metrics.FlowControlWaitTotalsByPriority(outcome.String()) {
+			w := totals[priority]
+			w.sum += t.Sum
+			w.count += t.Count
+			totals[priority] = w
+		}
+	}
+	return totals
 }
 
 func newPublisher(
@@ -151,6 +181,9 @@ func (p *Publisher) publishAll(ctx context.Context) {
 			})
 		}
 	}
+	if p.exporter != nil {
+		p.exporter.export(ctx, logger, p)
+	}
 }
 
 // publish writes every ID of the source and reports whether all of them were written. A syncer can answer reads
@@ -197,4 +230,57 @@ func (p *Publisher) logFailure(logger logr.Logger, err error, key fwkdl.StateKey
 	p.failureLog.Do(func() {
 		logger.Error(err, "cross-replica publish failed", "key", key, "id", id)
 	})
+}
+
+// replicasExporter sets the replicas gauges from the syncer's aggregate of every replica's snapshot.
+type replicasExporter struct {
+	syncer   fwkdl.CrossReplicaSyncer
+	snapshot fwkdl.CrossReplicaSpec
+	poolName string
+	record   func(priority, inferencePool string, held, recentWait, lastDispatch float64)
+	remove   func(priority, inferencePool string)
+	// exported are the priorities of the gauges set last cycle.
+	exported map[string]bool
+}
+
+func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Publisher) {
+	snapshot, err := get[*bandSnapshot](ctx, e.syncer, e.snapshot, snapshotID, p.publishTimeout)
+	if err != nil {
+		// A failed read says nothing about the bands: keep their gauges.
+		p.logFailure(logger, err, e.snapshot.StateKey, snapshotID)
+		return
+	}
+	current := map[string]bool{}
+	for _, band := range snapshot.Bands {
+		recentWait := 0.0
+		if band.WaitCount > 0 {
+			recentWait = band.WaitSum / float64(band.WaitCount)
+		}
+		id := strconv.Itoa(band.Priority)
+		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch)
+		current[id] = true
+	}
+	for id := range e.exported {
+		if !current[id] {
+			e.remove(id, e.poolName)
+		}
+	}
+	e.exported = current
+}
+
+// get reads the aggregate of every replica's value for id, or this replica's value alone when the
+// syncer has none.
+func get[T fwkdl.Cloneable](ctx context.Context, syncer fwkdl.CrossReplicaSyncer, spec fwkdl.CrossReplicaSpec,
+	id string, timeout time.Duration) (T, error) {
+	getCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	value, ok, err := syncer.Get(getCtx, spec, id)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	if typed, isT := value.(T); ok && isT {
+		return typed, nil
+	}
+	return spec.Read(id).(T), nil
 }

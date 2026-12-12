@@ -76,6 +76,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/redis"
 	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
+	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/attribute"
 	extdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/dcgm"
@@ -84,6 +85,7 @@ import (
 	extmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/models"
 	exttopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/topology"
 	srcdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/dcgm"
+	sourcehealth "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/health"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	srcmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/models"
@@ -228,6 +230,9 @@ type Runner struct {
 	startupSourceConfig *configapiv1.EndpointPickerConfig
 	startupConfigBytes  []byte
 	reloadableScheduler *scheduling.ReloadableScheduler
+	// endpointDiscovery is the Kubernetes discovery plugin setup() builds from
+	// the flags. parseConfigurationPhaseTwo adds it to the plugin handle.
+	endpointDiscovery kubernetesDiscovery
 
 	// Populated by setup(); see runWithGracefulShutdown.
 	serverRunner     *runserver.ExtProcServerRunner
@@ -315,8 +320,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}
 
-	// If the config specifies a discovery plugin, take the file discovery path which
-	// does not require a Kubernetes cluster. Otherwise fall through to the K8s path.
 	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
 	if err != nil {
 		setupLog.Error(err, "Failed to parse configuration")
@@ -330,14 +333,15 @@ func (r *Runner) Run(ctx context.Context) error {
 		setupLog.Info("Configuration is valid")
 		return nil
 	}
-	dlCfg := rawConfig.DataLayer
-	if dlCfg != nil && dlCfg.Discovery != nil && dlCfg.Discovery.Endpoints != nil {
-		return r.runFileDiscovery(ctx, opts, rawConfig)
-	}
-	if err := validateKubernetesDiscoveryFlags(opts); err != nil {
+	_, mode, err := selectDiscovery(opts, rawConfig)
+	if err != nil {
 		setupLog.Error(err, "Failed to validate flags")
 		return err
 	}
+	if mode == runModeNonK8s {
+		return r.runFileDiscovery(ctx, opts, rawConfig)
+	}
+
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.cancelServing()
 
@@ -491,13 +495,17 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	setupLog.Info("Raw config after phase one", "config", toRawMap(rawConfig))
 
 	epf := r.setupMetricsCollection(opts)
-	gknn, err := extractGKNN(opts.PoolName, opts.PoolGroup, opts.PoolNamespace, opts.EndpointSelector)
+	disc, err := newKubernetesDiscovery(opts)
 	if err != nil {
 		setupLog.Error(err, "Failed to extract GKNN")
 		return nil, nil, err
 	}
+	r.endpointDiscovery = disc
+	gknn := disc.PoolGKNN()
 
-	startCrdReconcilers := opts.EndpointSelector == nil // If endpointSelector is nil, it means it's not in the standalone mode. Then we should start the inferencePool and other CRD Reconciler.
+	// The InferenceObjective and InferenceModelRewrite reconcilers target the
+	// InferencePool the discovery plugin serves.
+	startCrdReconcilers := disc.TypedName().Type == k8sdiscovery.InferencePoolPluginType
 	controllerCfg := runserver.NewControllerConfig(startCrdReconcilers)
 	controllerCfg.PopulateNonLeaderDatastore = r.featureGates[runserver.HAPopulateNonLeaderDatastoreFeatureGate]
 	if err := controllerCfg.PopulateControllerConfig(cfg); err != nil {
@@ -520,12 +528,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	setupLog.Info("EPP config after phase two", "config", eppConfig)
 
 	// --- Setup Metrics Server ---
-	metricsutil.SetFairnessIDLabelLimit(opts.FairnessIDMetricLabelLimit)
-	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
-	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollector(ds))
-	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
-	metrics.InitFairnessIDResolutionMetrics(gknn.Name)
-	metrics.RecordInferenceExtensionInfo(version.CommitSHA, version.BuildRef)
+	r.registerMetrics(opts, rawConfig, ds, gknn.Name)
 	// Register metrics handler.
 	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
 	// More info:
@@ -542,7 +545,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.isLeader = isLeader
 
 	overrides := append([]func(*ctrl.Options){opts.LeaderElectionOverride()}, managerOverrides...)
-	mgr, err := runserver.NewDefaultManager(controllerCfg, *gknn, cfg, metricsServerOptions, opts.EnableLeaderElection, overrides...)
+	mgr, err := runserver.NewDefaultManager(controllerCfg, gknn, cfg, metricsServerOptions, opts.EnableLeaderElection, overrides...)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller manager")
 		return nil, nil, err
@@ -583,42 +586,27 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 
 	// --- Initialize Core EPP Components ---
-	if r.schedulerConfig == nil {
-		err := errSchedulerConfigMissing
-		setupLog.Error(err, "failed to create scheduler")
+	scheduler, err := r.configureServing(opts, eppConfig)
+	if err != nil {
+		setupLog.Error(err, "Failed to configure EPP components")
 		return nil, nil, err
 	}
-
-	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
-
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
-
-	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
-		setupLog.Error(err, "Plugin stability validation failed")
-		return nil, nil, err
-	}
-
-	if err := r.configureAndStartDatalayer(servingCtx, eppConfig.DataConfig, mgr); err != nil {
+	// The discovery plugin's notification sources populate the datastore, so
+	// they follow the same leader-election rule as the datastore reconcilers.
+	disc.Bind(ds, mgr.GetCache())
+	r.dlRuntime.RunNotificationsOnNonLeaders(controllerCfg.PopulateNonLeaderDatastore)
+	if err := r.dlRuntime.Start(servingCtx, mgr); err != nil {
 		setupLog.Error(err, "failed to initialize data layer")
 		return nil, nil, err
 	}
-
-	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
-		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, priorityBandControlPlane, requestEvictor := r.initAdmissionControl(servingCtx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
-
-	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
-	if requestEvictor != nil {
-		director.SetRequestEvictor(requestEvictor)
+	if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
+		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
+	}))); err != nil {
+		setupLog.Error(err, "Failed to setup endpoint discovery")
+		return nil, nil, err
 	}
 
-	serverRunner := runserver.NewExtProcServerRunner(opts, *gknn, controllerCfg, ds, director,
-		r.parserRegistry, eppConfig.SaturationDetector, priorityBandControlPlane)
-	serverRunner.Responders = r.requestControlConfig.Responders()
-	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
-	if requestEvictor != nil {
-		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
-	}
+	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil)
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP controllers")
@@ -630,13 +618,6 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 
 	// --- Add Runnables to Manager ---
-	// Register health server.
-	parsers := r.parserRegistry.Parsers()
-	supporters := make([]appProtocolSupporter, len(parsers))
-	for i, p := range parsers {
-		supporters[i] = p
-	}
-
 	// Keep the ext_proc and health servers OUT of the manager so they outlive
 	// it. Run() runs them on a context that is only cancelled after the drain
 	// window, so on SIGTERM the manager stops (releasing the leader lease) while
@@ -648,7 +629,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.healthGRPCPort = opts.GRPCHealthPort
 	readinessCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
 	readinessCheckers = append(readinessCheckers, r.dlRuntime, extProcReadiness{serverRunner})
-	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, supporters, readinessCheckers)
+	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, r.appProtocolSupporters(), readinessCheckers)
 	if opts.WatchConfigFile {
 		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
 			return r.runConfigWatcher(ctx, opts)
@@ -657,6 +638,73 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 	return mgr, ds, nil
+}
+
+// registerMetrics registers the EPP metrics, labeled with poolName, and the
+// collectors that report ds.
+func (r *Runner) registerMetrics(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, poolName string) {
+	metricsutil.SetFairnessIDLabelLimit(opts.FairnessIDMetricLabelLimit)
+	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
+	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollector(ds))
+	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
+	metrics.InitFairnessIDResolutionMetrics(poolName)
+	metrics.RecordInferenceExtensionInfo(version.CommitSHA, version.BuildRef)
+}
+
+// configureServing builds the scheduler, validates the stability of the
+// instantiated plugins and configures the data layer. It runs after
+// parseConfigurationPhaseTwo. Starting the data layer is left to the caller.
+func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Config) (requestcontrol.Scheduler, error) {
+	if r.schedulerConfig == nil {
+		return nil, errSchedulerConfigMissing
+	}
+	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
+
+	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
+		return nil, fmt.Errorf("plugin stability validation failed: %w", err)
+	}
+	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
+		return nil, fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+	return scheduler, nil
+}
+
+// newServerRunner builds admission control, the director and the ext_proc
+// server runner for the pool identified by gknn. objectivePriorities are
+// provisioned as flow control priority bands before the server runner is
+// returned.
+func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
+	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
+	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
+		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
+	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
+	provisionObjectiveBands(bandControlPlane, objectivePriorities)
+
+	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
+	if requestEvictor != nil {
+		director.SetRequestEvictor(requestEvictor)
+	}
+
+	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, controllerCfg, ds, director,
+		r.parserRegistry, eppConfig.SaturationDetector, bandControlPlane)
+	serverRunner.Responders = r.requestControlConfig.Responders()
+	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
+	if requestEvictor != nil {
+		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
+	}
+	return serverRunner
+}
+
+// appProtocolSupporters returns the configured parsers as the app protocol
+// supporters the health server reports.
+func (r *Runner) appProtocolSupporters() []appProtocolSupporter {
+	parsers := r.parserRegistry.Parsers()
+	supporters := make([]appProtocolSupporter, len(parsers))
+	for i, p := range parsers {
+		supporters[i] = p
+	}
+	return supporters
 }
 
 // metricsRegisterOptions maps the configuration file's metrics section onto the
@@ -821,6 +869,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.RegisterWithPluginDependencies(preciseproducer.PluginType, fwkplugin.StabilityBeta, preciseproducer.PluginFactory, preciseproducer.ConfigParser)
 	// Alpha
 	fwkplugin.Register(headerprofile.HeaderProfileHandlerType, fwkplugin.StabilityAlpha, headerprofile.HeaderProfileHandlerFactory)
+	fwkplugin.RegisterWithPluginDependencies(disagg.NixlHealthPDDeciderPluginType, fwkplugin.StabilityAlpha, disagg.NixlHealthPDDeciderPluginFactory, disagg.NixlHealthPDDeciderConfigParser)
 	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityAlpha, endpointattribute.EndpointAttributeScorerFactory)
 	fwkplugin.Register(latencyobservation.ScorerType, fwkplugin.StabilityAlpha, latencyobservation.ScorerFactory)
 	fwkplugin.Register(topologyaffinityscorer.ScorerType, fwkplugin.StabilityAlpha, topologyaffinityscorer.Factory)
@@ -900,6 +949,10 @@ func (r *Runner) registerInTreePlugins() {
 	// multicluster variants: a pool-aggregate metrics source and extractor
 	fwkplugin.Register(sourcemetrics.MultiClusterMetricsDataSourceType, fwkplugin.StabilityAlpha, sourcemetrics.MultiClusterMetricsDataSourceFactory)
 	fwkplugin.Register(extractormetrics.MultiClusterMetricsExtractorType, fwkplugin.StabilityAlpha, extractormetrics.MultiClusterMetricsExtractorFactory)
+
+	// register datalayer health probe source, read by endpoint-health-filter through pollSource
+	// Alpha
+	fwkplugin.Register(sourcehealth.HealthDataSourceType, fwkplugin.StabilityAlpha, sourcehealth.HealthDataSourceFactory)
 
 	// register datalayer notification source plugins
 	// Beta
@@ -1018,6 +1071,9 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	if err != nil {
 		return nil, fmt.Errorf("failed to load the configuration - %w", err)
 	}
+	if r.endpointDiscovery != nil {
+		handle.AddPlugin(r.endpointDiscovery.TypedName().Name, r.endpointDiscovery)
+	}
 
 	r.schedulerConfig = cfg.SchedulerConfig
 
@@ -1082,14 +1138,6 @@ func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *conf
 	logger.Info("loaded configuration from file/text successfully")
 
 	return cfg, nil
-}
-
-func (r *Runner) configureAndStartDatalayer(ctx context.Context, cfg *datalayer.Config, mgr ctrl.Manager) error {
-	if err := r.dlRuntime.Configure(cfg, setupLog); err != nil {
-		return err
-	}
-
-	return r.dlRuntime.Start(ctx, mgr)
 }
 
 func (r *Runner) setupMetricsCollection(opts *runserver.Options) datalayer.EndpointFactory {
@@ -1364,7 +1412,15 @@ func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, opts *ru
 	}
 	// Scraped sensors (utilization detector, or any custom detector, conservatively): the freed
 	// capacity is visible only after the engine reclaims it and the next non-stale scrape lands.
-	return opts.RefreshMetricsInterval + opts.MetricsStalenessThreshold + evictionEngineReclaimBudget
+	// The utilization detector's staleness window is its metricsStalenessThreshold parameter. For
+	// any other detector the window is unknown, so the grace falls back to
+	// --metrics-staleness-threshold. The grace takes the larger of the two, so raising the
+	// detector's threshold above the flag lengthens the grace and the default is unchanged.
+	staleness := opts.MetricsStalenessThreshold
+	if d, ok := detector.(*utilization.Detector); ok {
+		staleness = max(staleness, d.MetricsStalenessThreshold())
+	}
+	return opts.RefreshMetricsInterval + staleness + evictionEngineReclaimBudget
 }
 
 // buildRequestEvictor assembles the in-flight eviction plumbing: the victim filter and ordering
@@ -1396,29 +1452,42 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	dl := rawConfig.DataLayer
-	fileDiscovery := dl != nil && dl.Discovery != nil && dl.Discovery.Endpoints != nil
-	if !fileDiscovery {
-		if err := validateKubernetesDiscoveryFlags(opts); err != nil {
-			return err
-		}
+	source, mode, err := selectDiscovery(opts, rawConfig)
+	if err != nil {
+		return err
 	}
 
-	pool := datalayer.NewEndpointPool(resolvePoolNamespace(opts.PoolNamespace), "epp")
+	namespace := resolvePoolNamespace(opts.PoolNamespace)
+	pool := datalayer.NewEndpointPool(namespace, "epp")
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts)).WithEndpointPool(pool)
 	if _, err := loadObjectivesFile(opts.ObjectivesFile, ds); err != nil {
 		return err
+	}
+	if mode == runModeK8s {
+		// setup adds the built-in Kubernetes discovery plugin to the handle
+		// before Configure, where it registers its notification sources, so
+		// validate the data layer with it too. Use a synthetic GKNN so
+		// --validate-config works offline with --endpoint-selector when
+		// POD_NAME is unset.
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: namespace, Name: "epp"},
+			GroupKind:      schema.GroupKind{Group: opts.PoolGroup, Kind: "InferencePool"},
+		}
+		r.endpointDiscovery = newKubernetesDiscoveryForGKNN(source, gknn)
 	}
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	if err != nil {
 		return err
 	}
-	if fileDiscovery {
+	if source == discoverySourceConfig {
 		if _, err := r.resolveDiscovery(rawConfig); err != nil {
 			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 		}
-	} else if _, err := r.resolvePeerDiscovery(rawConfig, resolvePoolNamespace(opts.PoolNamespace)); err != nil {
-		return err
+	}
+	if mode == runModeK8s {
+		if _, err := r.resolvePeerDiscovery(rawConfig, resolvePoolNamespace(opts.PoolNamespace)); err != nil {
+			return err
+		}
 	}
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
 		return err
@@ -1432,8 +1501,9 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	return nil
 }
 
-// runWithFileDiscovery handles the execution path when a discovery plugin is configured.
-// It builds the EPP server stack without a Kubernetes cluster or controller manager.
+// runWithFileDiscovery runs the EPP in runModeNonK8s: it builds the EPP
+// server stack without a Kubernetes cluster or controller manager and runs the
+// configured discovery plugin in a runnable group.
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
@@ -1493,55 +1563,29 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 	}
 
-	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
-		return fmt.Errorf("plugin stability validation failed: %w", err)
+	scheduler, err := r.configureServing(opts, eppConfig)
+	if err != nil {
+		return err
 	}
 
-	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
-		return fmt.Errorf("failed to configure datalayer: %w", err)
-	}
-
-	if r.schedulerConfig == nil {
-		return errSchedulerConfigMissing
-	}
-	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
-
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
-
-	// Per-request priority comes from --objectives-file; a request whose
-	// objective is not loaded gets Director.defaultPriority.
-	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
-		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	gknn := common.GKNN{
 		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
 	}
-	// Static bands from config apply at registry construction; --objectives-file
-	// bands are provisioned here, before the server starts serving.
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates, gknn.NamespacedName.String())
-	provisionObjectiveBands(bandControlPlane, objectivePriorities)
-	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, poolName)
-	if requestEvictor != nil {
-		director.SetRequestEvictor(requestEvictor)
-	}
-
-	// nil control plane: file-discovery mode has no InferenceObjective reconciler to drive one.
-	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, runserver.NewControllerConfig(false),
-		ds, director, r.parserRegistry, eppConfig.SaturationDetector, nil)
-	serverRunner.Responders = r.requestControlConfig.Responders()
-	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
-	if requestEvictor != nil {
-		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
-	}
+	// Per-request priority comes from --objectives-file; a request whose
+	// objective is not loaded gets Director.defaultPriority. Static bands from
+	// config apply at registry construction; --objectives-file bands are
+	// provisioned before the server starts serving.
+	// The objectives-file bands are provisioned inside newServerRunner. The server
+	// runner's band control plane is read only by SetupWithManager, which this
+	// mode never calls, and NewControllerConfig(false) starts no
+	// InferenceObjective reconciler, so nothing updates the bands at runtime.
+	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+		runserver.NewControllerConfig(false), objectivePriorities)
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
 	}
 
-	metricsutil.SetFairnessIDLabelLimit(opts.FairnessIDMetricLabelLimit)
-	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
-	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollector(ds))
-	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
-	metrics.InitFairnessIDResolutionMetrics(poolName)
-	metrics.RecordInferenceExtensionInfo(version.CommitSHA, version.BuildRef)
+	r.registerMetrics(opts, rawConfig, ds, poolName)
 
 	setupLog.Info("EPP starting (file discovery mode)",
 		"grpcPort", opts.GRPCPort,
@@ -1553,17 +1597,12 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	isLeader.Store(true)
 
 	healthSrv := grpc.NewServer()
-	parsers := r.parserRegistry.Parsers()
-	ps := make([]appProtocolSupporter, len(parsers))
-	for i, p := range parsers {
-		ps[i] = p
-	}
 	healthPb.RegisterHealthServer(healthSrv, &healthServer{
 		logger:                ctrl.Log.WithName("health"),
 		datastore:             ds,
 		isLeader:              isLeader,
 		leaderElectionEnabled: false,
-		supporters:            ps,
+		supporters:            r.appProtocolSupporters(),
 		readinessCheckers: append(pluginReadinessCheckers(r.PluginHandle.GetAllPlugins()),
 			extProcReadiness{serverRunner}),
 	})
@@ -1626,9 +1665,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	return g.Run(ctx)
 }
 
-// runFileDiscovery runs the file-discovery path and logs the error it returns,
-// so every failure of the mode is named in one place. A canceled context is
-// the normal shutdown and stays unlogged.
+// runFileDiscovery runs the EPP in runModeNonK8s and logs the error it
+// returns, so every failure of the mode is named in one place. A canceled
+// context is the normal shutdown and stays unlogged. The mode serves every
+// configured discovery plugin that needs no Kubernetes objects; file-discovery
+// is the in-tree one.
 func (r *Runner) runFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
 	err := r.runWithFileDiscovery(ctx, opts, rawConfig)
 	if err != nil && !errors.Is(err, context.Canceled) {

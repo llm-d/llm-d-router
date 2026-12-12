@@ -130,3 +130,18 @@ func TestAPIErrorMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestWithRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		name, msg, id, want string
+	}{
+		{"no_id", "internal error", "", "internal error"},
+		{"appends_the_id", "internal error", "req-1", "internal error (request_id: req-1)"},
+		{"keeps_a_message_that_already_carries_the_id", "no capacity (request_id: req-1)", "req-1", "no capacity (request_id: req-1)"},
+		{"appends_when_the_message_carries_another_id", "no capacity (request_id: req-0)", "req-1", "no capacity (request_id: req-0) (request_id: req-1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, WithRequestID(tc.msg, tc.id))
+		})
+	}
+}

@@ -341,6 +341,12 @@ groups:
         stability: development
         annotations:
           go.name: LLMDEPPTokenProducerTokenCount
+      - id: llm_d.epp.ttft_ms
+        type: double
+        brief: "The time to first token measured at the EPP, in milliseconds: from receiving the request to the first chunk of a streamed response."
+        stability: development
+        annotations:
+          go.name: LLMDEPPTTFTMs
       - id: llm_d.kv_cache.block_hit_ratio
         type: double
         brief: "KV cache block hit ratio."

@@ -274,7 +274,9 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 		cost := podCache.CalculateByteSize(keyStr)
 		m.data.Set(keyStr, podCache, cost)
 		m.addKeyIndex(keyStr)
-		traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
+		if traceLogger.Enabled() {
+			traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
+		}
 	}
 	m.data.Wait()
 	return nil
@@ -360,7 +362,9 @@ func (m *CostAwareMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys 
 		for _, key := range keys {
 			rks, found := m.requestKeys.Get(key)
 			if !found {
-				traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				if traceLogger.Enabled() {
+					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				}
 				continue
 			}
 			for _, rk := range rks {
@@ -398,7 +402,9 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 	keyStr := requestKey.String()
 	podCache, found := m.data.Get(keyStr)
 	if !found || podCache == nil {
-		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		}
 		return
 	}
 
@@ -411,10 +417,14 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 	if podCache.Len() == 0 {
 		m.data.Del(keyStr)
 		m.removeKeyIndex(keyStr)
-		traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
+		}
 	} else if podCacheLenBefore != podCache.Len() {
 		m.data.Set(keyStr, podCache, podCache.CalculateByteSize(keyStr))
-		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+		if traceLogger.Enabled() {
+			traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+		}
 	}
 }
 

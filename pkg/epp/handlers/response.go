@@ -26,13 +26,18 @@ import (
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/structpb"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
@@ -42,6 +47,30 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
+
+// recordUsageOnSpan sets the token counts and TTFT on the request span under
+// the same conditions as their metrics, so a trace shows one request's values.
+// TTFT is set only for streaming responses: the span has no streaming label, and
+// the first chunk of a non-streaming response is the whole response.
+func recordUsageOnSpan(span trace.Span, reqCtx *RequestContext, ttftRecorded bool) {
+	if !span.IsRecording() {
+		return
+	}
+	attrs := make([]attribute.KeyValue, 0, 4)
+	if reqCtx.Usage.PromptTokens > 0 {
+		attrs = append(attrs, semconv.GenAIUsageInputTokens(reqCtx.Usage.PromptTokens))
+	}
+	if reqCtx.Usage.CompletionTokens > 0 {
+		attrs = append(attrs, semconv.GenAIUsageOutputTokens(reqCtx.Usage.CompletionTokens))
+	}
+	if reqCtx.Usage.PromptTokenDetails != nil {
+		attrs = append(attrs, semconv.GenAIUsageCacheReadInputTokens(reqCtx.Usage.PromptTokenDetails.CachedTokens))
+	}
+	if ttftRecorded && reqCtx.modelServerStreaming {
+		attrs = append(attrs, semconv.LLMDEPPTTFTMs(float64(reqCtx.firstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp))/float64(time.Millisecond)))
+	}
+	span.SetAttributes(attrs...)
+}
 
 // HandleResponseBody processes response data for both streaming and non-streaming models.
 //
@@ -132,6 +161,15 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		mergeUsage(&reqCtx.Usage, *reqCtx.salvagedUsage)
 		reqCtx.salvagedUsage = nil
 	}
+	// Applied last: each sample's final event carries only that sample's count,
+	// so the last-wins merges above would keep one sample and drop the rest.
+	var samples map[int]int
+	if parsedResp != nil {
+		samples = parsedResp.SampleCompletionTokens
+	}
+	if len(samples) > 0 || reqCtx.sampleCompletionTokens != nil {
+		mergeSampleCompletionTokens(&reqCtx.Usage, &reqCtx.sampleCompletionTokens, samples, reqCtx.salvagedCompletionTokens)
+	}
 	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" {
 		reqCtx.Completion = parsedResp.Completion
 	}
@@ -149,8 +187,9 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
 		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp)
 		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.responseSize)
-		metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
+		ttftRecorded := metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
 		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		recordUsageOnSpan(trace.SpanFromContext(ctx), reqCtx, ttftRecorded)
 	}
 	// Plugins treat their first body call as the first response byte, so a
 	// frame without bytes reaches them only when it ends the stream.
@@ -517,9 +556,88 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
 }
 
+// mergeSampleCompletionTokens records the completion tokens of the samples that
+// finished in one chunk and sets the completion and total tokens from the sum over
+// every sample seen so far. A sample reported again keeps its latest count.
+// unindexed holds the counts salvaged from final events dropped for exceeding
+// maxSSELineBytes; the salvager reads only meta_info, so those samples have no
+// index and are added to the sum rather than lost.
+func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src map[int]int, unindexed int) {
+	if *acc == nil {
+		*acc = make(map[int]int, len(src))
+	}
+	for index, tokens := range src {
+		(*acc)[index] = tokens
+	}
+	completion := unindexed
+	for _, tokens := range *acc {
+		completion += tokens
+	}
+	dst.CompletionTokens = completion
+	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+}
+
+type responseHeaderMeta struct {
+	statusCode    string
+	isEventStream bool
+	grpcStatus    string
+}
+
+func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_ResponseHeaders, traceLogger logr.Logger) responseHeaderMeta {
+	var meta responseHeaderMeta
+	if r.inboundPopulated {
+		return meta
+	}
+	r.inboundPopulated = true
+	var rawHeaders []*configPb.HeaderValue
+	if resp != nil {
+		rawHeaders = resp.ResponseHeaders.GetHeaders().GetHeaders()
+	}
+	if len(r.Headers) == 0 {
+		r.Headers = make(map[string]string, len(rawHeaders))
+	} else {
+		clear(r.Headers)
+	}
+	r.inboundHeaders = make(map[string]string, len(rawHeaders))
+	r.duplicateInbound = nil
+	traceEnabled := traceLogger.Enabled()
+	var seenGRPCStatus bool
+	for _, header := range rawHeaders {
+		val := envoy.GetHeaderValue(header)
+		if traceEnabled {
+			traceLogger.Info("header", "key", header.Key, "value", val)
+		}
+		prevLen := len(r.inboundHeaders)
+		r.Headers[header.Key] = val
+		r.inboundHeaders[header.Key] = val
+		if len(r.inboundHeaders) == prevLen {
+			if r.duplicateInbound == nil {
+				r.duplicateInbound = sets.New[string]()
+			}
+			r.duplicateInbound.Insert(header.Key)
+		}
+		switch header.Key {
+		case reqcommon.PseudoHeaderStatus, reqcommon.HeaderStatus:
+			if code := errcommon.ModelServerStatusCode(val); code != "" {
+				meta.statusCode = code
+			}
+		case reqcommon.HeaderContentType:
+			if reqcommon.IsEventStream(val) {
+				meta.isEventStream = true
+			}
+		case grpcframe.HeaderStatus:
+			if !seenGRPCStatus {
+				seenGRPCStatus = true
+				meta.grpcStatus = val
+			}
+		}
+	}
+	return meta
+}
+
 func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *RequestContext, resp *extProcPb.ProcessingRequest_ResponseHeaders) *RequestContext {
-	for _, header := range resp.ResponseHeaders.Headers.Headers {
-		reqCtx.Response.Headers[header.Key] = envoy.GetHeaderValue(header)
+	if !reqCtx.Response.inboundPopulated {
+		reqCtx.Response.populateFromEnvoyHeaders(resp, logr.Discard())
 	}
 	return s.director.HandleResponseHeader(ctx, reqCtx)
 }
@@ -567,15 +685,14 @@ func generateResponseBodyResponses(responseBodyBytes []byte, setEoS bool, dynami
 
 func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*configPb.HeaderValueOption {
 	// can likely refactor these two bespoke headers to be updated in PostDispatch, to centralize logic.
-	headers := []*configPb.HeaderValueOption{
-		{
-			Header: &configPb.HeaderValue{
-				// This is for debugging purpose only.
-				Key:      "x-went-into-resp-headers",
-				RawValue: []byte("true"),
-			},
+	headers := make([]*configPb.HeaderValueOption, 0, 2)
+	headers = append(headers, &configPb.HeaderValueOption{
+		Header: &configPb.HeaderValue{
+			// This is for debugging purpose only.
+			Key:      "x-went-into-resp-headers",
+			RawValue: []byte("true"),
 		},
-	}
+	})
 
 	// Stamp the flow control queue duration ahead of the streamed body so it reaches the client before the
 	// first token. Absent when flow control did not process the request; zero means a dispatch with no
@@ -589,9 +706,14 @@ func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*con
 		})
 	}
 
-	// Include any non-system-owned headers. The failed-stage marker is
-	// internal; generateResponseHeaderResponse removes it.
+	// Emit only non-system-owned headers added or changed relative to what Envoy
+	// already carries on the response. The failed-stage marker is internal;
+	// generateResponseHeaderResponse removes it.
+	inbound := reqCtx.Response.inboundHeaders
 	for key, value := range reqCtx.Response.Headers {
+		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.Response.duplicateInbound.Has(key) {
+			continue
+		}
 		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
 			continue
 		}

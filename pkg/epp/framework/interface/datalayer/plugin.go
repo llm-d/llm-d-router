@@ -66,6 +66,22 @@ type NotificationExtractor interface {
 	GVK() schema.GroupVersionKind
 }
 
+// InitialSyncNotificationExtractor is an optional interface for a
+// NotificationExtractor that needs to know when its source has delivered its
+// initial list, such as an EndpointDiscovery plugin that closes Ready after
+// its initial sync. The runtime type-asserts it.
+//
+// Contract:
+//   - InitialSyncDone is called at most once per binding: after every object
+//     of the source's initial list has been dispatched to the extractors
+//     without error, or once the source has synced when the list is empty.
+//   - It runs on a controller worker or during controller start-up, so it
+//     must not block.
+type InitialSyncNotificationExtractor interface {
+	NotificationExtractor
+	InitialSyncDone()
+}
+
 // PollingDispatcher is the framework's contract for polling sources. The
 // source owns its extractors and runs them with typed input each tick.
 //
