@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -141,6 +142,28 @@ type NotificationSource interface {
 	// Returns nil event to signal Runtime to skip extractor dispatch.
 	// TODO: why accept event but return *event?
 	Notify(ctx context.Context, event NotificationEvent) (*NotificationEvent, error)
+}
+
+// NotificationScope narrows the watch of a ScopableNotificationSource.
+type NotificationScope struct {
+	// Namespace to watch. Empty watches all namespaces.
+	Namespace string
+	// LabelSelector objects must match. Nil or empty matches every object.
+	LabelSelector k8slabels.Selector
+}
+
+// ScopableNotificationSource is an optional interface for a NotificationSource
+// whose watch can be narrowed to a namespace and label selector. The runtime
+// type-asserts it; a NotificationSource that does not implement it watches
+// every object of its GVK.
+type ScopableNotificationSource interface {
+	NotificationSource
+	// WatchScope returns the scope the watch for GVK is narrowed to, or nil
+	// when the source watches every object of GVK. Where the framework builds
+	// the controller manager for the source (discovery plugin mode), it
+	// restricts the manager's cache for GVK to the scope, so only matching
+	// objects are listed, watched and dispatched, and RBAC can be namespaced.
+	WatchScope() *NotificationScope
 }
 
 // EndpointEvent carries an endpoint lifecycle event.

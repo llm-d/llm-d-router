@@ -8,6 +8,8 @@ A model server that listens on a separate port for each rank needs no rank heade
 
 The EPP splits a pod into N rank endpoints when N, the pod's rank count, is above 1. N comes from the pod's `llm-d.ai/data-parallel-size-local` annotation. Pods in one pool can thus run different DP sizes (for example prefill with 2 ranks and decode with 4; see [Prefill/decode disaggregation](#prefilldecode-disaggregation)). The pool must have exactly one target port. N is at most 64, and a pod with a larger or malformed value gets no endpoints. The endpoints are named `<pod>-rank-<i>`, where `i` is the rank, and share the pod's address and port.
 
+With [EndpointSlice discovery](../pkg/epp/framework/plugins/datalayer/discovery/endpointslice/README.md), annotate the EndpointSlice with `llm-d.ai/data-parallel-size-local` using the same `1..64` range; each usable slice endpoint expands into `<service>.<key>-rank-<0..N-1>` endpoints sharing its `Name` (`<service>.<key>`), address, and selected port. For multi-slice groups, set the plugin's `dataParallelStartRankLabel` parameter to the slice label holding `k` (because labels are slice-scoped, the controller must keep at most one usable endpoint per `N > 1` slice at any time, using a separate slice or marking the old endpoint terminating/not-ready first during replacements).
+
 With file discovery, list one endpoint for each rank. Give all of them the address and port of the model server. In each entry, set `rankIndex` to the rank and `rankByHeader` to `true`:
 
 ```yaml
