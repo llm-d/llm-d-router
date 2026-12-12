@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="500" viewBox="0 0 1120 500" role="img" aria-label="High-level design with one EPP engine and two transport adapters">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .box-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .box-code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 12px; font-weight: 700; fill: #0f172a; }
+      .box-sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11px; fill: #475569; }
+      .edge-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 600; fill: #334155; }
+      .chip { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 600; fill: #5b21b6; }
+      .note { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11px; fill: #334155; }
+    </style>
+    <marker id="o-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="o-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="o-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="o-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="500" rx="12" fill="#ffffff"/>
+  <text x="28" y="36" class="title">High-Level Design: One Engine, Two Transport Adapters</text>
+
+  <!-- Envoy dials the selected pod (path above the caller row) -->
+  <path d="M 210 86 L 210 66 L 975 66 L 975 164" fill="none" stroke="#d97706" stroke-width="1.6" marker-end="url(#o-amber)"/>
+  <text x="592" y="60" text-anchor="middle" class="edge-label" fill="#92400e">Envoy dials the pod that EPP selects</text>
+
+  <!-- Row 1: callers -->
+  <rect x="60" y="86" width="300" height="56" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="210" y="110" text-anchor="middle" class="box-title" fill="#92400e">Envoy Gateway</text>
+  <text x="210" y="128" text-anchor="middle" class="box-sub">ext_proc filter on each request</text>
+
+  <rect x="470" y="86" width="300" height="56" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="620" y="110" text-anchor="middle" class="box-title" fill="#1e40af">Coordinator Pipeline</text>
+  <text x="620" y="128" text-anchor="middle" class="box-sub">gateway.Client sends every worker call</text>
+
+  <!-- Row 1 to Row 2 -->
+  <line x1="210" y1="144" x2="210" y2="194" stroke="#7c3aed" stroke-width="1.8" marker-start="url(#o-purple)" marker-end="url(#o-purple)"/>
+  <text x="222" y="173" class="edge-label" fill="#5b21b6">ext_proc gRPC stream</text>
+  <line x1="620" y1="142" x2="620" y2="194" stroke="#2563eb" stroke-width="1.8" marker-end="url(#o-blue)"/>
+  <text x="632" y="173" class="edge-label" fill="#1e40af">Go call: RoundTrip(req)</text>
+
+  <!-- Row 2: adapters -->
+  <rect x="60" y="196" width="300" height="64" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="210" y="221" text-anchor="middle" class="box-code">pkg/epp/handlers</text>
+  <text x="210" y="242" text-anchor="middle" class="box-sub">ext_proc adapter, used by cmd/epp</text>
+
+  <rect x="470" y="196" width="300" height="64" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
+  <text x="620" y="221" text-anchor="middle" class="box-code" fill="#3730a3">pkg/epp/proxy</text>
+  <text x="620" y="242" text-anchor="middle" class="box-sub">http.RoundTripper adapter, used by cmd/router</text>
+
+  <!-- Adapter dials the selected pod -->
+  <line x1="770" y1="228" x2="878" y2="228" stroke="#059669" stroke-width="1.8" marker-end="url(#o-green)"/>
+  <text x="824" y="220" text-anchor="middle" class="edge-label" fill="#065f46">dials selected pod</text>
+
+  <!-- Row 2 to engine -->
+  <line x1="210" y1="260" x2="210" y2="314" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#o-purple)"/>
+  <line x1="620" y1="260" x2="620" y2="314" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#o-purple)"/>
+  <text x="415" y="292" text-anchor="middle" class="edge-label" fill="#5b21b6">Both adapters send the same five events</text>
+
+  <!-- Engine -->
+  <rect x="60" y="316" width="710" height="160" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="415" y="340" text-anchor="middle" class="box-code" fill="#5b21b6">pkg/epp/engine: one Session for each worker call</text>
+
+  <rect x="80" y="352" width="126" height="28" rx="14" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="143" y="370" text-anchor="middle" class="chip">1 Request headers</text>
+  <rect x="216" y="352" width="126" height="28" rx="14" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="279" y="370" text-anchor="middle" class="chip">2 Request body</text>
+  <rect x="352" y="352" width="126" height="28" rx="14" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="415" y="370" text-anchor="middle" class="chip">3 Response headers</text>
+  <rect x="488" y="352" width="126" height="28" rx="14" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="551" y="370" text-anchor="middle" class="chip">4 Response chunk</text>
+  <rect x="624" y="352" width="126" height="28" rx="14" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="687" y="370" text-anchor="middle" class="chip">5 Response end</text>
+
+  <text x="415" y="408" text-anchor="middle" class="note">Actions: route to pods  |  reply locally  |  mutate headers and body  |  evict</text>
+  <text x="415" y="430" text-anchor="middle" class="note">Inside: parsers, Director, flow control, scheduler, plugins, datalayer</text>
+  <text x="415" y="452" text-anchor="middle" class="note">No Envoy import and no ext_proc import</text>
+
+  <!-- Worker pods -->
+  <rect x="880" y="166" width="190" height="124" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="975" y="210" text-anchor="middle" class="box-title" fill="#065f46">Worker Pods</text>
+  <text x="975" y="230" text-anchor="middle" class="box-sub">Encode / Prefill / Decode</text>
+  <text x="975" y="248" text-anchor="middle" class="box-sub">vLLM / SGLang</text>
+
+  <!-- Binaries note -->
+  <rect x="800" y="316" width="280" height="160" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="818" y="342" class="box-title">Binaries</text>
+  <text x="818" y="366" class="note">cmd/epp: ext_proc adapter + engine</text>
+  <text x="818" y="390" class="note">cmd/router: Coordinator</text>
+  <text x="818" y="408" class="note">+ RoundTripper adapter + engine</text>
+  <text x="818" y="432" class="note">cmd/coordinator: no change,</text>
+  <text x="818" y="450" class="note">calls Envoy as a remote gateway</text>
+</svg>
