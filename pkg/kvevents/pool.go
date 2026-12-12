@@ -935,9 +935,9 @@ func (p *Pool) addToMappedRequestKeys(
 // chain from one that ends mid canonical block. A store whose parent ends mid
 // canonical block completes that block, which the index maps from the engine
 // block that ends it: podEntries are added to it as well, as the token path
-// does. Such a store carries no extra keys, so its anchor holds no extra
-// features. The store stays unanchored when its parent, or that block, does
-// not resolve.
+// does. Such a store carries no extra keys, so the extra features of its
+// blocks are unknown and its anchor is marked mapped. The store stays
+// unanchored when its parent, or that block, does not resolve.
 func (p *Pool) anchorMappedStore(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys, requestKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, scope blockScope, modelSeed uint64,
@@ -983,6 +983,7 @@ func (p *Pool) anchorMappedStore(
 		engineKeys: engineKeys,
 		head:       head,
 		keys:       requestKeys,
+		mapped:     true,
 	}, canonical)
 }
 
@@ -1080,17 +1081,7 @@ func (p *Pool) anchoredStore(
 		var resolved bool
 		head, resolved = p.resumeParent(ctx, podIdentifier, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical)
 		if !resolved {
-			metrics.KVEventStoresSkipped.WithLabelValues(
-				cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
-			log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
-				"podIdentifier", podIdentifier,
-				"groupIdx", ev.GroupIdx,
-				"cacheKind", specKind,
-				"reason", reasonUnresolvedSubCanonicalParent,
-				"parentHash", ev.ParentHash,
-				"numTokens", len(ev.Tokens),
-				"numBlockHashes", len(ev.BlockHashes),
-				"blockSize", ev.BlockSize)
+			logUnresolvedSubCanonicalParent(ctx, ev, specKind, podIdentifier)
 			return
 		}
 		if len(head.tokens) > 0 {
@@ -1107,6 +1098,16 @@ func (p *Pool) anchoredStore(
 		debugLogger.Error(err, "Failed to generate request keys",
 			"podIdentifier", podIdentifier, "effectiveModelName", modelName)
 		return
+	}
+	if head.unverified && len(requestKeys) > 0 {
+		// The residual may hold extra features its store did not carry. The
+		// first request key is wrong when the index already maps the engine
+		// block that completes it to another one.
+		last := (canonical-len(head.tokens))/size - 1
+		if mapped, err := p.index.GetRequestKey(ctx, engineKeys[last]); err == nil && mapped != requestKeys[0] {
+			logUnresolvedSubCanonicalParent(ctx, ev, specKind, podIdentifier)
+			return
+		}
 	}
 
 	if len(requestKeys) > 0 {
@@ -1143,6 +1144,24 @@ func (p *Pool) anchoredStore(
 		keys:       requestKeys,
 	}, canonical)
 	p.dedup.trackStore(scope, ev.BlockHashes)
+}
+
+// logUnresolvedSubCanonicalParent counts and logs a store skipped because the
+// canonical hash chain cannot continue from its parent.
+func logUnresolvedSubCanonicalParent(
+	ctx context.Context, ev *BlockStoredEvent, specKind KVCacheSpecKind, podIdentifier string,
+) {
+	metrics.KVEventStoresSkipped.WithLabelValues(
+		cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+	log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
+		"podIdentifier", podIdentifier,
+		"groupIdx", ev.GroupIdx,
+		"cacheKind", specKind,
+		"reason", reasonUnresolvedSubCanonicalParent,
+		"parentHash", ev.ParentHash,
+		"numTokens", len(ev.Tokens),
+		"numBlockHashes", len(ev.BlockHashes),
+		"blockSize", ev.BlockSize)
 }
 
 // resumeParent returns the residual a store of engine block size size chains
