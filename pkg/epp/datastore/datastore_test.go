@@ -40,12 +40,15 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
 	fwkapix "github.com/llm-d/llm-d-router/test/framework/apix"
 	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
@@ -1839,6 +1842,233 @@ func TestEndpointDelete_Missing(t *testing.T) {
 	})
 }
 
+// schedulerAttemptEndpoints returns the endpoint_name label of every exported
+// llm_d_epp_scheduler_attempts_total series.
+func schedulerAttemptEndpoints(t *testing.T) []string {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var names []string
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_scheduler_attempts_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "endpoint_name" {
+					names = append(names, lp.GetValue())
+				}
+			}
+		}
+	}
+	return names
+}
+
+// schedulerAttemptSeries returns every exported llm_d_epp_scheduler_attempts_total series as
+// "model/endpoint_name/port"; failures and endpoint-less successes read "model//".
+func schedulerAttemptSeries(t *testing.T) []string {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var series []string
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_scheduler_attempts_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			series = append(series, labels["target_model_name"]+"/"+labels["endpoint_name"]+"/"+labels["port"])
+		}
+	}
+	return series
+}
+
+// recordSchedulerAttempts records one successful scheduling attempt for every stored endpoint,
+// once per model (modelA when none is given).
+func recordSchedulerAttempts(ds Datastore, models ...string) {
+	if len(models) == 0 {
+		models = []string{"modelA"}
+	}
+	for _, model := range models {
+		for _, ep := range ds.PodList(AllPodsPredicate) {
+			metrics.RecordSchedulerAttempt(nil, model, &fwksched.SchedulingResult{
+				PrimaryProfileName: "primary",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"primary": {TargetEndpoints: []fwksched.Endpoint{fwksched.NewEndpoint(ep.GetMetadata(), nil, nil)}},
+				},
+			})
+		}
+	}
+}
+
+func TestClear_DeletesSchedulerAttemptSeries(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	ctx := context.Background()
+	ds := NewDatastore(ctx, &mockEndpointFactory{})
+	for _, pod := range []string{"decode-a", "decode-b"} {
+		ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{
+			ID:   types.NamespacedName{Name: pod + "-rank-0", Namespace: "default"},
+			Name: pod,
+			Port: "8000",
+		})
+	}
+	recordSchedulerAttempts(ds, "modelA", "modelB")
+	metrics.RecordSchedulerAttempt(errors.New("no endpoints"), "modelA", nil)
+	require.Len(t, schedulerAttemptSeries(t), 5)
+
+	ds.Clear()
+
+	// The failure series has no endpoint labels and stays.
+	assert.ElementsMatch(t, []string{"modelA//"}, schedulerAttemptSeries(t))
+}
+
+// readyVLLMPod returns a ready pod labelled app=vllm and pod=<name>.
+func readyVLLMPod(name, ip string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Labels: map[string]string{"app": "vllm", "pod": name}},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			PodIP:      ip,
+		},
+	}
+}
+
+func vllmPool(selector map[string]string, ports ...int32) *datalayer.EndpointPool {
+	pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").Selector(selector).ObjRef()
+	for _, port := range ports {
+		pool.Spec.TargetPorts = append(pool.Spec.TargetPorts, v1.Port{Number: v1.PortNumber(port)})
+	}
+	return poolutil.InferencePoolToEndpointPool(pool)
+}
+
+func TestPoolSet_ResyncDeletesSchedulerAttemptSeries(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	ctx := context.Background()
+	fakeClient := fake.NewClientBuilder().WithObjects(readyVLLMPod("pod1", "10.0.0.1"), readyVLLMPod("pod2", "10.0.0.2")).Build()
+	ds := NewDatastore(ctx, &mockEndpointFactory{})
+	all := map[string]string{"app": "vllm"}
+	require.NoError(t, ds.PoolSet(ctx, fakeClient, vllmPool(all, 8000, 8001)))
+	recordSchedulerAttempts(ds, "modelA", "modelB")
+	require.Len(t, schedulerAttemptSeries(t), 8)
+
+	// Dropping port 8001 removes the second endpoint of each pod.
+	require.NoError(t, ds.PoolSet(ctx, fakeClient, vllmPool(all, 8000)))
+	assert.ElementsMatch(t, []string{"modelA/pod1/8000", "modelB/pod1/8000", "modelA/pod2/8000", "modelB/pod2/8000"},
+		schedulerAttemptSeries(t))
+
+	// A selector that no longer matches pod2 removes it.
+	require.NoError(t, ds.PoolSet(ctx, fakeClient, vllmPool(map[string]string{"app": "vllm", "pod": "pod1"}, 8000)))
+	assert.ElementsMatch(t, []string{"modelA/pod1/8000", "modelB/pod1/8000"}, schedulerAttemptSeries(t))
+}
+
+func TestPodUpdateOrAddIfNotExist_InactivePortDeletesSchedulerAttemptSeries(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	ctx := context.Background()
+	ds := NewDatastore(ctx, &mockEndpointFactory{})
+	require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), vllmPool(map[string]string{"app": "vllm"}, 8000, 8001)))
+	pod := readyVLLMPod("pod1", "10.0.0.1")
+	require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod))
+	recordSchedulerAttempts(ds)
+	require.ElementsMatch(t, []string{"modelA/pod1/8000", "modelA/pod1/8001"}, schedulerAttemptSeries(t))
+
+	pod.Annotations = map[string]string{activePortsAnnotation: "8000"}
+	require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod))
+
+	assert.ElementsMatch(t, []string{"modelA/pod1/8000"}, schedulerAttemptSeries(t))
+}
+
+func TestEndpointUpsert_PortChangeDeletesSchedulerAttemptSeries(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	ctx := context.Background()
+	ds := NewDatastore(ctx, &mockEndpointFactory{})
+	id := types.NamespacedName{Name: "decode-a-rank-0", Namespace: "default"}
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Name: "decode-a", Port: "8000"})
+	recordSchedulerAttempts(ds)
+
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Name: "decode-a", Port: "9000"})
+	recordSchedulerAttempts(ds)
+
+	assert.ElementsMatch(t, []string{"modelA/decode-a/9000"}, schedulerAttemptSeries(t))
+}
+
+func TestPodDelete_DeletesSchedulerAttemptSeries(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	ctx := context.Background()
+	ds := NewDatastore(ctx, &mockEndpointFactory{})
+	for _, pod := range []string{"decode-a", "decode-b"} {
+		ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{
+			ID:   types.NamespacedName{Name: pod + "-rank-0", Namespace: "default"},
+			Name: pod,
+			Port: "8000",
+		})
+	}
+	recordSchedulerAttempts(ds)
+	require.ElementsMatch(t, []string{"decode-a", "decode-b"}, schedulerAttemptEndpoints(t))
+
+	ds.PodDelete("decode-a")
+
+	assert.ElementsMatch(t, []string{"decode-b"}, schedulerAttemptEndpoints(t))
+}
+
+func TestEndpointDelete_SchedulerAttemptSeries(t *testing.T) {
+	metrics.Register()
+	rankA0 := types.NamespacedName{Name: "decode-a-rank-0", Namespace: "default"}
+	rankA1 := types.NamespacedName{Name: "decode-a-rank-1", Namespace: "default"}
+	rankB0 := types.NamespacedName{Name: "decode-b-rank-0", Namespace: "default"}
+
+	tests := []struct {
+		name      string
+		endpoints []fwkdl.EndpointMetadata
+		deleted   types.NamespacedName
+		want      []string
+	}{
+		{
+			name: "last_endpoint_of_pod_port",
+			endpoints: []fwkdl.EndpointMetadata{
+				{ID: rankA0, Name: "decode-a", Port: "8000"},
+				{ID: rankB0, Name: "decode-b", Port: "8000"},
+			},
+			deleted: rankA0,
+			want:    []string{"decode-b"},
+		},
+		{
+			name: "rank_on_same_pod_port_remains",
+			endpoints: []fwkdl.EndpointMetadata{
+				{ID: rankA0, Name: "decode-a", Port: "8000", RankIndex: 0},
+				{ID: rankA1, Name: "decode-a", Port: "8000", RankIndex: 1},
+				{ID: rankB0, Name: "decode-b", Port: "8000"},
+			},
+			deleted: rankA1,
+			want:    []string{"decode-a", "decode-b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metrics.Reset()
+			ctx := context.Background()
+			ds := NewDatastore(ctx, &mockEndpointFactory{})
+			for i := range tt.endpoints {
+				ds.EndpointUpsert(ctx, &tt.endpoints[i])
+			}
+			recordSchedulerAttempts(ds)
+
+			ds.EndpointDelete(tt.deleted)
+
+			assert.ElementsMatch(t, tt.want, schedulerAttemptEndpoints(t))
+		})
+	}
+}
+
 // TestPodUpdateOrAddIfNotExist_RegistrationDropReturnsError verifies that a dropped endpoint
 // registration (NewEndpoint returns nil with no surviving pods-map entry) is reported to the
 // caller instead of leaving the pod silently untracked, and that a retry succeeds once the
@@ -1906,7 +2136,7 @@ func TestUpsertEndpoint_ConcurrentStoreDuringNilAppliesMetadata(t *testing.T) {
 	}
 	ds = NewDatastore(ctx, factory).(*datastore)
 
-	created, err := ds.upsertEndpoint(ctx, &fwkdl.EndpointMetadata{ID: id, Address: "10.0.0.2"})
+	created, err := ds.upsertEndpoint(ctx, &fwkdl.EndpointMetadata{ID: id, Address: "10.0.0.2"}, &staleSeries{})
 
 	require.NoError(t, err)
 	assert.False(t, created)
