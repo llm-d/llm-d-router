@@ -305,9 +305,12 @@ type Pool struct {
 	index          kvblock.Index
 	tokenProcessor kvblock.TokenProcessor
 	adapter        EngineAdapter
-	consumer       EventConsumer
-	groupCatalog   *kvblock.GroupCatalog
-	cacheFormats   *kvblock.CacheFormatCatalog
+	// engineType labels the lag metric. Resolved once from the configuration so
+	// the label matches the adapter NewAdapter selected.
+	engineType   string
+	consumer     EventConsumer
+	groupCatalog *kvblock.GroupCatalog
+	cacheFormats *kvblock.CacheFormatCatalog
 	// dedup lives in the Pool, not as an Index decorator, because its scope is
 	// built from event fields absent from the Index.Evict signature (device
 	// tier, KV-cache group, DP rank) and a store must be counted only after
@@ -321,6 +324,9 @@ type Pool struct {
 	// Nil when Config.Tracing is unset, which is what startSpan tests to skip
 	// span construction on the default path.
 	tracer trace.Tracer
+	// eventFreshness is the indexer's view of how current each pod's blocks
+	// are. Nil until SetEventFreshness wires it.
+	eventFreshness *kvcache.EventFreshness
 	// replayLimiter is shared by every subscriber of the pool, so a burst of
 	// joining pods does not load all of their snapshots at once.
 	replayLimiter   *semaphore.Weighted
@@ -374,6 +380,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		queues:          make([]workqueue.TypedRateLimitingInterface[*RawMessage], cfg.Concurrency),
 		concurrency:     cfg.Concurrency,
 		index:           index,
+		engineType:      engineTypeOrDefault(cfg.EngineType),
 		tokenProcessor:  tokenProcessor,
 		adapter:         adapter,
 		groupCatalog:    kvblock.NewGroupCatalog(),
@@ -451,6 +458,12 @@ func (p *Pool) indexFor(ctx context.Context) kvblock.Index {
 // total to the depth gauge.
 func (p *Pool) addQueueDepth(delta int64) {
 	metrics.PoolQueueDepth.Set(float64(p.queueDepth.Add(delta)))
+}
+
+// SetEventFreshness wires the tracker scoring reads. The indexer owns it
+// because it is constructed first; the pool is the only writer.
+func (p *Pool) SetEventFreshness(freshness *kvcache.EventFreshness) {
+	p.eventFreshness = freshness
 }
 
 // GroupCatalog returns the KV cache group metadata learned from events.
@@ -624,9 +637,6 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	if msg.SourceEndpoint != "" {
 		podID = msg.SourceEndpoint
 	}
-	if !msg.replayed && batch.Timestamp > 0 {
-		observeProcessingLag(batch.Timestamp)
-	}
 	if tracingActive {
 		span.SetAttributes(
 			semconv.LLMDKVCacheEventsPodID(podID),
@@ -643,15 +653,34 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		}
 	}
 
+	applied := true
 	if p.consumer != nil {
 		source := EventSource{Endpoint: podID, ModelName: modelName, Sequence: msg.Sequence, Resync: msg.resync}
 		if err := p.consumer.ProcessEvents(ctx, source, batch); err != nil {
 			logger.Error(err, "Failed to consume KV events", "endpoint", podID)
 			p.clearPod(ctx, podID, false)
+			applied = false
 		}
-		return
+	} else {
+		p.processEventBatch(ctx, &batch, podID, modelName)
 	}
-	p.processEventBatch(ctx, &batch, podID, modelName)
+
+	// Lag is the age of the index for this pod, so it is measured once the
+	// batch has reached the index rather than when it was decoded. A replayed
+	// batch carries the original engine timestamp and would report the age of
+	// the snapshot, not of live indexing.
+	if applied && !msg.replayed {
+		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
+			if lag, measured := p.observeApplyLag(eventTime, podID); measured && tracingActive {
+				span.SetAttributes(semconv.LLMDKVCacheEventsApplyLagSeconds(lag))
+			}
+			// Freshness describes the index, which scoring reports with event
+			// tracing off too, so it is recorded outside the tracing guard.
+			// The span context is linkable only when the span is sampled,
+			// which EventFreshness.Record tests for.
+			p.eventFreshness.Record(podID, eventTime, span.SpanContext())
+		}
+	}
 }
 
 // decode spans the adapter's payload decode. It wraps the call rather than the
@@ -677,6 +706,11 @@ func (p *Pool) decode(ctx context.Context, msg *RawMessage) (string, string, Eve
 }
 
 func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) {
+	// The pod's blocks leave the index on both paths below, so its recorded
+	// freshness goes with them: an entry left behind reports an age that only
+	// grows, for blocks scoring can no longer match.
+	p.eventFreshness.Forget(podIdentifier)
+
 	if p.consumer != nil {
 		if err := p.consumer.Reset(ctx, EventSource{Endpoint: podIdentifier, Retired: retire}); err != nil {
 			log.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podIdentifier)
@@ -964,14 +998,42 @@ func (p *Pool) mappedRequestKeys(
 	return requestKeys
 }
 
-func observeProcessingLag(timestamp float64) {
-	sec, nsec := math.Modf(timestamp)
-	eventTime := time.Unix(int64(sec), int64(nsec*float64(time.Second)))
+// engineTypeOrDefault resolves the configured engine type the way NewAdapter
+// does, so the metric label names the adapter that actually decoded the batch.
+func engineTypeOrDefault(engineType string) string {
+	if engineType == "" {
+		return EngineTypeVLLM
+	}
+	return engineType
+}
+
+// observeApplyLag records how far behind the engine's batch timestamp the index
+// now is, both as a metric and on the open events_process span so one
+// measurement feeds both.
+//
+// A batch with no timestamp and one from a clock ahead of this host are both
+// dropped rather than recorded as zero: a zero observation claims a fresh index
+// and would pull a latency quantile down, which is worse than a gap in the
+// series. Clock skew between the engine and the router is the usual cause, so
+// the condition is reported where an operator can see it.
+func (p *Pool) observeApplyLag(eventTime time.Time, podIdentifier string) (float64, bool) {
 	lag := time.Since(eventTime).Seconds()
 	if lag < 0 {
-		lag = 0
+		return 0, false
 	}
-	metrics.EventsProcessingLag.Observe(lag)
+	metrics.EventsProcessingLag.WithLabelValues(p.engineType, podIdentifier).Observe(lag)
+	return lag, true
+}
+
+// eventBatchTime converts an engine batch timestamp to wall clock time. The
+// second result is false when the engine did not set one, which the adapters
+// leave as zero.
+func eventBatchTime(timestamp float64) (time.Time, bool) {
+	if timestamp <= 0 {
+		return time.Time{}, false
+	}
+	sec, frac := math.Modf(timestamp)
+	return time.Unix(int64(sec), int64(frac*float64(time.Second))), true
 }
 
 // anchoredStore indexes a store whose engine blocks are smaller than the

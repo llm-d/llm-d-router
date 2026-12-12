@@ -1448,7 +1448,7 @@ opts in.
 | `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream (`seq > lastSeq + 1`). |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
 | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
-| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Snapshot rebuild batches are excluded. |
+| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` series are removed with the subscriber. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
@@ -1465,6 +1465,26 @@ first event with that tag is skipped. The EPP also logs
 `Skipping KV events with an unknown tag` at INFO level the first time it skips each `tag` value,
 with the pod and model of that event. A rising count for a tag means the engine sends an event type
 that this router version ignores.
+
+#### Explaining a routing decision from a trace
+
+`llm_d_epp_kv_cache_events_processing_lag_seconds` reports how far behind the index runs across all
+pods. To see what the index looked like for one request, the `score_tokens` span carries
+`llm_d.kv_cache.index.freshness.max_age_seconds`, the age of the newest applied event for the
+stalest pod it scored, and `llm_d.kv_cache.index.freshness.top_pod_age_seconds` for the pod that
+scored highest. Both are absent when no scored pod has applied an event, which is the state of a
+router whose engines have not published yet; an age of zero would instead read as a current index.
+These need neither event tracing nor `enableMetrics`.
+
+With event tracing on (`kvEventsConfig.tracing`), `score_tokens` also links to the `events_process`
+spans that last updated the pods it scored, and those spans carry
+`llm_d.kv_cache.events.apply_lag_seconds`. KV events are not owned by one request, so the relation
+is a span link rather than a parent: following it from a request trace in Jaeger or Tempo reaches
+the batch that filled the index for that decision. Links are capped per span, and a pod's entry is
+dropped when its blocks leave the index.
+
+Engine KV events carry no request ID or `traceparent` today, so an `events_process` span cannot be
+linked back to the request that produced the blocks. That direction needs an engine-side change.
 
 ### P/D sidecar request and stage metrics
 

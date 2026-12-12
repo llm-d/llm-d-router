@@ -112,7 +112,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	EventsSequenceGaps.WithLabelValues("pod-a").Inc()
 	EventsMissed.WithLabelValues("pod-a").Add(2)
 	EventsDropped.WithLabelValues("pod-a", "decode_error").Inc()
-	EventsProcessingLag.Observe(0.05)
+	EventsProcessingLag.WithLabelValues("vllm", "pod-a").Observe(0.05)
 
 	mfs, err := reg.Gather()
 	if err != nil {
