@@ -250,6 +250,7 @@ func TestSubscriberManager_RemoveSubscriberResetsQueuedPodState(t *testing.T) {
 
 	manager := NewSubscriberManager(pool)
 	manager.subscribers[podIdentifier] = &subscriberEntry{
+		releaseMetrics: metrics.RetainSubscriberMetrics(podIdentifier),
 		subscriber:     subscriber,
 		cancel:         func() {},
 		sourceEndpoint: sourceEndpoint,
@@ -327,6 +328,7 @@ func TestSubscriberManager_RemoveSubscriberKeepsSharedSourceUntilLastSubscriber(
 	}
 	for i, podIdentifier := range []string{"ns/pod-rank-0", "ns/pod-rank-1"} {
 		manager.subscribers[podIdentifier] = &subscriberEntry{
+			releaseMetrics: metrics.RetainSubscriberMetrics(podIdentifier),
 			subscriber:     subscribers[i],
 			cancel:         func() {},
 			sourceEndpoint: sourceEndpoint,
@@ -350,6 +352,7 @@ func TestSubscriberManager_RemoveSubscriberKeepsSharedSourceUntilLastSubscriber(
 		require.False(t, shutdown)
 		assert.Equal(t, want.reset, msg.reset)
 		assert.Equal(t, want.sequence, msg.Sequence)
+		msg.finishMetrics()
 		pool.queues[0].Done(msg)
 	}
 	for _, done := range dones {
@@ -373,6 +376,7 @@ func TestZMQSubscriber_RetireDropsMessagesWithoutSourceEndpoint(t *testing.T) {
 	msg, shutdown := pool.queues[0].Get()
 	require.False(t, shutdown)
 	assert.Equal(t, uint64(1), msg.Sequence)
+	msg.finishMetrics()
 	pool.queues[0].Done(msg)
 }
 
