@@ -68,7 +68,9 @@ flowControl:
 		usage       string
 		wantService float64
 	}{
-		{name: "without_usage", wantService: 6},
+		// Flow control on the default utilization-detector registers inflight-load-producer, so
+		// the prompt is charged as in the next case.
+		{name: "without_usage", wantService: 9},
 		{
 			// inflight-load-producer consumes TokenizedPrompt, so the estimate token producer runs
 			// and packs "user" + "hello" into 3 tokens, which survive to the response phase.
