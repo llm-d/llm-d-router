@@ -2006,3 +2006,72 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     exit 1
   fi
 done
+
+echo "Verifying HA reference recipes in config/charts/examples/ha..."
+ha_recipes_dir="${SCRIPT_ROOT}/config/charts/examples/ha"
+declare -A ha_recipe_charts=(
+  ["mode1-hot-standby-priority-routing.yaml"]="llm-d-router-standalone"
+  ["mode1-hot-standby-leader-elected.yaml"]="llm-d-router-gateway llm-d-router-standalone"
+  ["mode2-hot-standby-p2p.yaml"]="llm-d-router-standalone"
+  ["mode2-hot-standby-leader-elected-p2p.yaml"]="llm-d-router-gateway llm-d-router-standalone"
+  ["mode2-hot-standby-redis.yaml"]="llm-d-router-standalone"
+  ["mode2-hot-standby-gke-preferred-backends-p2p.yaml"]="llm-d-router-gateway"
+  ["mode3-active-active-p2p.yaml"]="llm-d-router-standalone"
+  ["mode3-active-active-redis.yaml"]="llm-d-router-standalone"
+)
+for recipe_path in "${ha_recipes_dir}"/*.yaml; do
+  recipe="$(basename "${recipe_path}")"
+  if [ -z "${ha_recipe_charts[${recipe}]+x}" ]; then
+    echo "HA recipe ${recipe} is not registered in hack/verify-helm.sh"
+    exit 1
+  fi
+done
+for recipe in "${!ha_recipe_charts[@]}"; do
+  recipe_path="${ha_recipes_dir}/${recipe}"
+  if [ ! -f "${recipe_path}" ]; then
+    echo "Registered HA recipe ${recipe_path} does not exist"
+    exit 1
+  fi
+  for chart in ${ha_recipe_charts[${recipe}]}; do
+    recipe_key="${recipe%.yaml}"
+    recipe_output_dir="${TEMP_DIR}/ha-recipe-${chart}-${recipe_key}"
+    extra_args=()
+    if [ "${chart}" = "llm-d-router-standalone" ] && [[ "${recipe}" == *leader-elected* ]]; then
+      extra_args=(--set router.inferencePool.create=false)
+    fi
+    echo "Validating HA recipe ${recipe} against ${chart}..."
+    "${HELM}" template my-router "${SCRIPT_ROOT}/config/charts/${chart}" \
+      -f "${recipe_path}" "${extra_args[@]}" \
+      --output-dir="${recipe_output_dir}" >/dev/null || {
+      echo "Helm template failed for HA recipe ${recipe} on ${chart}"
+      exit 1
+    }
+    if [ "${recipe}" = "mode2-hot-standby-gke-preferred-backends-p2p.yaml" ]; then
+      # gke-gateway-api v1.4.0 omits balancingMode and capacityScalerPercent from GCPBackendPolicy;
+      # validate all other resources (including HealthCheckPolicy) with kubectl-validate and verify
+      # the rendered GCPBackendPolicy tiers via yq.
+      gke_yaml="${recipe_output_dir}/${chart}/templates/gke.yaml"
+      gke_hc_yaml="${TEMP_DIR}/ha-recipe-${chart}-${recipe_key}-hc.yaml"
+      "${YQ}" 'select(.kind == "HealthCheckPolicy")' "${gke_yaml}" > "${gke_hc_yaml}"
+      gke_prefs=$("${YQ}" -N 'select(.kind == "GCPBackendPolicy") | .spec.default.backendPreference' "${gke_yaml}" | sort | tr '\n' ' ')
+      if [ "${gke_prefs}" != "DEFAULT PREFERRED " ]; then
+        echo "Expected PREFERRED and DEFAULT GCPBackendPolicy resources for HA recipe ${recipe}, got: ${gke_prefs}"
+        exit 1
+      fi
+      "${KUBECTL_VALIDATE}" \
+        "${recipe_output_dir}/${chart}/templates/epp.yaml" \
+        "${recipe_output_dir}/${chart}/templates/rbac.yaml" \
+        "${gke_hc_yaml}" \
+        --local-crds "${TEMP_DIR}" || {
+        echo "Kubectl validation failed for HA recipe ${recipe} on ${chart}"
+        exit 1
+      }
+    else
+      "${KUBECTL_VALIDATE}" "${recipe_output_dir}" --local-crds "${TEMP_DIR}" || {
+        echo "Kubectl validation failed for HA recipe ${recipe} on ${chart}"
+        exit 1
+      }
+    fi
+  done
+done
+echo "HA reference recipes validation passed."

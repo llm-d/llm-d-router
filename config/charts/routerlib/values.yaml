@@ -12,12 +12,22 @@ epp:
   # Explicit modes: leader-elected or all-active.
   haMode: ""
 
-  # Alpha: share in-flight load between active EPP replicas using external Redis 7.4+.
-  # Enabling this selects all-active mode and allows experimental plugins.
+  # Alpha: share in-flight load and capped recent approximate prefix-cache state
+  # across EPP replicas using peer-to-peer gRPC (p2p) or external Redis 7.4+ (redis).
+  # Defaults to all-active mode when no active-passive mode is configured, and enables
+  # experimental plugins.
   crossReplica:
     enabled: false
-    syncInterval: 200ms
+    # Syncer backend: "redis" (default for backwards compatibility) or "p2p"
+    # (recommended unless you already run Redis 7.4+).
+    type: redis
+    # Sync interval. Empty defaults to 20ms for p2p and 200ms for redis.
+    syncInterval: ""
     publishTimeout: 1s
+    p2p:
+      port: 9005
+      stateTTL: 2s
+      refreshInterval: 100ms
     redis:
       address: ""
       db: 0

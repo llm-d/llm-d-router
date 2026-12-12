@@ -1,0 +1,20 @@
+# Mode 1: Hot standby (active-passive, no state sync) using standalone Envoy
+# priority routing. One primary EPP pod handles traffic (priority 0) and one
+# standby pod takes over on outlier ejection (priority 1).
+#
+# Install with the llm-d-router-standalone chart:
+#   helm install my-router config/charts/llm-d-router-standalone \
+#     -f config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml
+router:
+  inferencePool:
+    create: false
+  modelServers:
+    matchLabels:
+      app: vllm
+  proxy:
+    mode: service
+    replicas: 2
+    priorityRouting:
+      enabled: true
+      primaryReplicas: 1
+      standbyReplicas: 1
