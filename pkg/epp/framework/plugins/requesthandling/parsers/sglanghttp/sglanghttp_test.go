@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -486,9 +487,24 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			errContains: "text must be a string",
 		},
 		{
-			name:        "batched input_ids are rejected",
-			body:        `{"input_ids":[[1,2],[3,4]]}`,
+			name:        "mixed_input_ids",
+			body:        `{"input_ids":[[1,2],3]}`,
 			errContains: "input_ids must be an array of uint32 integers",
+		},
+		{
+			name:        "invalid_batched_token_id",
+			body:        `{"input_ids":[[1],[4294967296]]}`,
+			errContains: "input_ids must be an array of uint32 integers",
+		},
+		{
+			name:        "null_batched_token_id",
+			body:        `{"input_ids":[[1,null],[2]]}`,
+			errContains: "input_ids must be an array of uint32 integers",
+		},
+		{
+			name:        "null_batched_text",
+			body:        `{"text":["prompt",null]}`,
+			errContains: "text must be a string",
 		},
 		{
 			name:        "batched_image_data",
@@ -599,6 +615,27 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.errContains) {
 				t.Errorf("ParseRequest() error = %q, want substring %q", err.Error(), tt.errContains)
+			}
+		})
+	}
+}
+
+func TestSGLangHTTPParser_ParseRequest_BatchNotHandled(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{":path": "/generate"}
+
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "batched_text", body: `{"text":["one","two"]}`},
+		{name: "batched_input_ids", body: `{"input_ids":[[1,2],[3,4]]}`},
+		{name: "one_nested_prompt", body: `{"input_ids":[[1,2]]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if !errors.Is(err, fwkrh.ErrNotHandled) {
+				t.Fatalf("ParseRequest() error = %v, want %v", err, fwkrh.ErrNotHandled)
 			}
 		})
 	}

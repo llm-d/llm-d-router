@@ -19,6 +19,7 @@ package requesthandling
 
 import (
 	"context"
+	"errors"
 
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -38,6 +39,8 @@ type Parser interface {
 	// ParseRequest parses the request body and headers and returns the parsed result.
 	// There are three outcomes based on the return values:
 	// 1. err != nil: The request is invalid or cannot be parsed. The framework will fail the request early.
+	//    When err wraps ErrNotHandled, the framework parses the request with the fallback parser instead,
+	//    if one is configured, and fails the request only when there is none.
 	// 2. err == nil and result.SkipResponseProcessing == true: The request is valid but EPP should stop intercepting the stream
 	//    after the request phase. The scheduling director will still route the request, but subsequent
 	//    response interception phases will be skipped.
@@ -55,6 +58,9 @@ type Parser interface {
 	// Claims returns the paths and protocols claimed by this parser.
 	Claims() Claims
 }
+
+// ErrNotHandled reports a valid request that a parser leaves to the fallback parser.
+var ErrNotHandled = errors.New("request not handled by this parser")
 
 // RequestFieldError identifies the JSON field path responsible for a parser failure.
 // Err preserves the client-facing error message.

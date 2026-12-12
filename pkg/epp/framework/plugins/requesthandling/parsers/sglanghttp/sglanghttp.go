@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -167,6 +168,12 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
+	if batched, err := isPromptBatch(inputIDsRaw, textRaw); err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	} else if batched {
+		return nil, fmt.Errorf("batched generate request: %w", fwkrh.ErrNotHandled)
+	}
+
 	var tokenIDs []uint32
 	var text string
 	if hasInputIDs {
@@ -265,6 +272,70 @@ func parseText(data json.RawMessage) (string, error) {
 	return value, nil
 }
 
+// isPromptBatch reports whether the prompt is a list of prompts: input_ids as an
+// array of arrays, or text as an array. Each prompt in a list must be valid.
+func isPromptBatch(inputIDs, text json.RawMessage) (bool, error) {
+	if hasJSONValue(inputIDs) {
+		items, ok := promptList(inputIDs, true)
+		if !ok {
+			return false, nil
+		}
+		for _, item := range items {
+			if err := checkBatchInputIDs(item); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	}
+	items, ok := promptList(text, false)
+	if !ok {
+		return false, nil
+	}
+	for _, item := range items {
+		if !hasJSONValue(item) {
+			return true, errors.New("text must be a string")
+		}
+		if _, err := parseText(item); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+var errInvalidInputIDs = errors.New("input_ids must be an array of uint32 integers")
+
+// checkBatchInputIDs also rejects null token IDs, which json.Unmarshal reads as 0.
+func checkBatchInputIDs(item json.RawMessage) error {
+	if _, ok := request.ParseCanonicalTokenIDs(item); ok {
+		return nil
+	}
+	if _, err := parseInputIDs(item); err != nil {
+		return err
+	}
+	var ids []*uint32
+	if json.Unmarshal(item, &ids) != nil || slices.Contains(ids, nil) {
+		return errInvalidInputIDs
+	}
+	return nil
+}
+
+// promptList returns the elements of a non-empty JSON array. With nested set, the
+// first element must be an array, so a single token array is checked without decoding it.
+func promptList(data json.RawMessage, nested bool) ([]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	if inner := bytes.TrimSpace(trimmed[1:]); nested && (len(inner) == 0 || inner[0] != '[') {
+		return nil, false
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 {
+		return nil, false
+	}
+	return items, true
+}
+
 func parseInputIDs(data json.RawMessage) ([]uint32, error) {
 	if ids, ok := request.ParseCanonicalTokenIDs(data); ok {
 		return ids, nil
@@ -272,7 +343,7 @@ func parseInputIDs(data json.RawMessage) ([]uint32, error) {
 
 	var ids []uint32
 	if err := json.Unmarshal(data, &ids); err != nil {
-		return nil, errors.New("input_ids must be an array of uint32 integers")
+		return nil, errInvalidInputIDs
 	}
 	if len(ids) == 0 {
 		return nil, errors.New("input_ids cannot be empty")
