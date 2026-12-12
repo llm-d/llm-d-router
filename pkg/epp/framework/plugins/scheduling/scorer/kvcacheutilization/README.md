@@ -1,4 +1,20 @@
-# KV Cache Utilization Scorer Plugin
+# KV Cache Utilization Scorer Plugin (Deprecated)
+
+> [!WARNING]
+> `kv-cache-utilization-scorer` is deprecated in `v1.2.0` and scheduled for removal in `v1.4.0`. Use [`endpoint-attribute-scorer`](../endpointattribute/README.md) with the configuration below, which scores endpoints the same way:
+>
+> ```yaml
+> - name: kv-cache-utilization-scorer
+>   type: endpoint-attribute-scorer
+>   parameters:
+>     attributeKey: KVCacheUsagePercent
+>     algorithm:
+>       type: linear_lower_is_better
+>       normalization:
+>         fixedRange:
+>           min: 0
+>           max: 1
+> ```
 
 **Type:** `kv-cache-utilization-scorer`
 

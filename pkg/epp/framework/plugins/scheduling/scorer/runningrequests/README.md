@@ -1,4 +1,18 @@
-# Running Requests Size Scorer Plugin
+# Running Requests Size Scorer Plugin (Deprecated)
+
+> [!WARNING]
+> `running-requests-size-scorer` is deprecated in `v1.2.0` and scheduled for removal in `v1.4.0`. Use [`endpoint-attribute-scorer`](../endpointattribute/README.md) with the configuration below, which scores endpoints the same way:
+>
+> ```yaml
+> - name: running-requests-size-scorer
+>   type: endpoint-attribute-scorer
+>   parameters:
+>     attributeKey: RunningRequestsSize
+>     algorithm:
+>       type: linear_lower_is_better
+>       normalization:
+>         adaptiveRange: {}
+> ```
 
 **Type:** `running-requests-size-scorer`
 

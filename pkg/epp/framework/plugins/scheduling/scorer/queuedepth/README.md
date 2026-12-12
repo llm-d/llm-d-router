@@ -1,4 +1,18 @@
-# Queue Depth Scorer Plugin
+# Queue Depth Scorer Plugin (Deprecated)
+
+> [!WARNING]
+> `queue-scorer` is deprecated in `v1.2.0` and scheduled for removal in `v1.4.0`. Use [`endpoint-attribute-scorer`](../endpointattribute/README.md) with the configuration below, which scores endpoints the same way:
+>
+> ```yaml
+> - name: queue-scorer
+>   type: endpoint-attribute-scorer
+>   parameters:
+>     attributeKey: WaitingQueueSize
+>     algorithm:
+>       type: linear_lower_is_better
+>       normalization:
+>         adaptiveRange: {}
+> ```
 
 **Type:** `queue-scorer`
 

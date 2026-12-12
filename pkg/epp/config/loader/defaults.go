@@ -18,6 +18,7 @@ limitations under the License.
 package loader
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -42,15 +43,30 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
 )
 
 // DefaultScorerWeight is the weight used for scorers referenced in the configuration without explicit weights.
 const DefaultScorerWeight = 1.0
 
 var defaultScorerWeight = DefaultScorerWeight
+
+// The default load scorers keep the instance names of the scorer types they
+// replace, so scorer telemetry and pluginRefs stay the same.
+const (
+	defaultQueueScorerName   = "queue-scorer"
+	defaultKVCacheScorerName = "kv-cache-utilization-scorer"
+)
+
+var (
+	defaultQueueScorerParameters = fmt.Sprintf(
+		`{"attributeKey":%q,"algorithm":{"type":%q,"normalization":{"adaptiveRange":{}}}}`,
+		extractormetrics.WaitingQueueSizeKey, endpointattribute.AlgorithmLinearLowerIsBetter)
+	defaultKVCacheScorerParameters = fmt.Sprintf(
+		`{"attributeKey":%q,"algorithm":{"type":%q,"normalization":{"fixedRange":{"min":0,"max":1}}}}`,
+		extractormetrics.KVCacheUsagePercentKey, endpointattribute.AlgorithmLinearLowerIsBetter)
+)
 
 func loadDefaultConfig() *configapiv1.EndpointPickerConfig {
 	queueScorerWeight := 2.0
@@ -64,10 +80,14 @@ func loadDefaultConfig() *configapiv1.EndpointPickerConfig {
 		FeatureGates: []string{}, // Data layer is now enabled by default (no feature gate needed)
 		Plugins: []configapiv1.PluginSpec{
 			{
-				Type: queuedepth.QueueScorerType,
+				Name:       defaultQueueScorerName,
+				Type:       endpointattribute.EndpointAttributeScorerType,
+				Parameters: json.RawMessage(defaultQueueScorerParameters),
 			},
 			{
-				Type: kvcacheutilization.KvCacheUtilizationScorerType,
+				Name:       defaultKVCacheScorerName,
+				Type:       endpointattribute.EndpointAttributeScorerType,
+				Parameters: json.RawMessage(defaultKVCacheScorerParameters),
 			},
 			{
 				Type: prefix.PrefixCacheScorerPluginType,
@@ -84,11 +104,11 @@ func loadDefaultConfig() *configapiv1.EndpointPickerConfig {
 				Name: "default",
 				Plugins: []configapiv1.SchedulingPlugin{
 					{
-						PluginRef: queuedepth.QueueScorerType,
+						PluginRef: defaultQueueScorerName,
 						Weight:    &queueScorerWeight,
 					},
 					{
-						PluginRef: kvcacheutilization.KvCacheUtilizationScorerType,
+						PluginRef: defaultKVCacheScorerName,
 						Weight:    &kvCacheUtilizationScorerWeight,
 					},
 					{

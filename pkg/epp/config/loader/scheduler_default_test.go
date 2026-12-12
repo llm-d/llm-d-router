@@ -31,10 +31,11 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
@@ -51,8 +52,7 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 	// of the default scorers. Register the real factories the default config
 	// names so the test exercises the shipped plugins.
 	fwkplugin.Register(utilization.UtilizationDetectorType, fwkplugin.StabilityStable, utilization.UtilizationDetectorFactory)
-	fwkplugin.Register(queuedepth.QueueScorerType, fwkplugin.StabilityBeta, queuedepth.QueueScorerFactory)
-	fwkplugin.Register(kvcacheutilization.KvCacheUtilizationScorerType, fwkplugin.StabilityBeta, kvcacheutilization.KvCacheUtilizationScorerFactory)
+	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityBeta, endpointattribute.EndpointAttributeScorerFactory)
 
 	logger := logging.NewTestLogger()
 	rawConfig, _, err := LoadRawConfig(nil, logger)
@@ -124,6 +124,12 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 						KVCacheUsagePercent: spec.kvCache,
 						UpdateTime:          scrapedAt,
 					}, nil)
+				// The default load scorers read the attributes core-metrics-extractor
+				// publishes alongside Metrics.
+				endpoint.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey),
+					attrmetrics.ScalarMetricValue(float64(spec.queue)))
+				endpoint.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.KVCacheUsagePercentKey),
+					attrmetrics.ScalarMetricValue(spec.kvCache))
 				matchedBlocks := 0
 				if spec.prefixFull {
 					matchedBlocks = 10
