@@ -1122,9 +1122,12 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			}
 
 			// The EPP sets the rank of the decode endpoint on the client request.
+			// The x-request-id fails ValidRequestID, so the sidecar generates the
+			// request ID and every leg must carry it in place of the client's.
 			mdPairs := []string{
 				routing.EncoderEndpointsHeader, encSrv0.Addr() + "," + encSrv1.Addr(),
 				routing.DataParallelRankHeader, "3",
+				reqcommon.RequestIDHeaderKey, "rejected_id",
 			}
 			if tc.withPrefill {
 				mdPairs = append(mdPairs, routing.PrefillEndpointHeader, prefillSrv.Addr())
@@ -1178,15 +1181,21 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 				assert.Equal(t, []byte("img-bytes-1"), e0Calls[0].Request.GetMedia()[1].GetRawBytes())
 			}
 
+			requestID, found := strings.CutSuffix(e0Calls[0].Header.Get(reqcommon.RequestIDHeaderKey), "-mm-0")
+			require.True(t, found, "encoder x-request-id must end in -mm-0")
+			assert.NotEqual(t, "rejected_id", requestID)
+
 			dCalls := decodeSrv.Calls()
 			require.Len(t, dCalls, 1)
 			assert.True(t, dCalls[0].Stream)
 			assert.Equal(t, "3", dCalls[0].Header.Get(routing.DataParallelRankHeader))
+			assert.Equal(t, requestID, dCalls[0].Header.Get(reqcommon.RequestIDHeaderKey), "decode must carry the encoder's request ID first")
 
 			if tc.withPrefill {
 				pCalls := prefillSrv.Calls()
 				require.Len(t, pCalls, 1)
 				assert.False(t, pCalls[0].Stream)
+				assert.Equal(t, requestID, pCalls[0].Header.Get(reqcommon.RequestIDHeaderKey), "prefill must carry the encoder's request ID first")
 				if tc.ecConnector != constants.ECExampleConnector {
 					require.NotNil(t, pCalls[0].Request.GetKv().GetEcTransferParams())
 					assert.NotEmpty(t, pCalls[0].Request.GetKv().GetEcTransferParams().AsMap())
