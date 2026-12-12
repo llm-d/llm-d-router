@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -1014,12 +1015,14 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 		ecConnector string
 		withPrefill bool
 		useFeatures bool
+		incomingID  string
+		keepsID     bool // incomingID passes ValidRequestID
 	}{
-		{name: "ec_nixl_epd_features", ecConnector: constants.ECConnectorNIXL, withPrefill: true, useFeatures: true},
-		{name: "ec_nixl_ed_features", ecConnector: constants.ECConnectorNIXL, withPrefill: false, useFeatures: true},
-		{name: "ec_mooncake_epd_raw_media", ecConnector: constants.ECConnectorMooncake, withPrefill: true, useFeatures: false},
-		{name: "ec_mooncake_ed_raw_media", ecConnector: constants.ECConnectorMooncake, withPrefill: false, useFeatures: false},
-		{name: "ec_shared_storage_epd", ecConnector: constants.ECExampleConnector, withPrefill: true, useFeatures: true},
+		{name: "ec_nixl_epd_features", ecConnector: constants.ECConnectorNIXL, withPrefill: true, useFeatures: true, incomingID: "rejected_id"},
+		{name: "ec_nixl_ed_features", ecConnector: constants.ECConnectorNIXL, withPrefill: false, useFeatures: true, incomingID: "client-123", keepsID: true},
+		{name: "ec_mooncake_epd_raw_media", ecConnector: constants.ECConnectorMooncake, withPrefill: true, useFeatures: false, incomingID: "client-123", keepsID: true},
+		{name: "ec_mooncake_ed_raw_media", ecConnector: constants.ECConnectorMooncake, withPrefill: false, useFeatures: false, incomingID: "rejected_id"},
+		{name: "ec_shared_storage_epd", ecConnector: constants.ECExampleConnector, withPrefill: true, useFeatures: true, incomingID: "rejected_id"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			makeEncResponder := func(encName, fallbackPrefix string) func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
@@ -1122,12 +1125,10 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			}
 
 			// The EPP sets the rank of the decode endpoint on the client request.
-			// The x-request-id fails ValidRequestID, so the sidecar generates the
-			// request ID and every leg must carry it in place of the client's.
 			mdPairs := []string{
 				routing.EncoderEndpointsHeader, encSrv0.Addr() + "," + encSrv1.Addr(),
 				routing.DataParallelRankHeader, "3",
-				reqcommon.RequestIDHeaderKey, "rejected_id",
+				reqcommon.RequestIDHeaderKey, tc.incomingID,
 			}
 			if tc.withPrefill {
 				mdPairs = append(mdPairs, routing.PrefillEndpointHeader, prefillSrv.Addr())
@@ -1183,7 +1184,13 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 
 			requestID, found := strings.CutSuffix(e0Calls[0].Header.Get(reqcommon.RequestIDHeaderKey), "-mm-0")
 			require.True(t, found, "encoder x-request-id must end in -mm-0")
-			assert.NotEqual(t, "rejected_id", requestID)
+			assert.Equal(t, requestID+"-mm-0", e0Calls[0].Request.GetRequestId(), "the encoder's proto request ID must match its header")
+			if tc.keepsID {
+				assert.Equal(t, tc.incomingID, requestID)
+			} else {
+				_, err := uuid.Parse(requestID)
+				assert.NoError(t, err, "an invalid incoming ID must be replaced by a UUID, got %q", requestID)
+			}
 
 			dCalls := decodeSrv.Calls()
 			require.Len(t, dCalls, 1)
