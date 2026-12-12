@@ -28,7 +28,7 @@ The detector implements the `Filter` interface to protect individual endpoints. 
 
     EndpointLimit = Capacity * (1 + Headroom)
 
-Capacity is the endpoint's `maxConcurrency` or `maxTokenConcurrency`, from the first matching entry of `endpointOverrides` or the pool-level value.
+Capacity is the endpoint's `maxConcurrency` or `maxTokenConcurrency`, resolved per limit: from the first matching entry of `endpointOverrides` that sets the limit, else from the engine-derived value when the endpoint carries an `EngineCapacity` attribute, else the pool-level value.
 
 In tokens and hybrid modes the token check also counts the uncached tokens the incoming request would add to each endpoint (the `UncachedRequestTokens` attribute from the in-flight load producer), so an endpoint is removed when admitting the request would take it over the limit:
 
@@ -58,7 +58,8 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `headroom` (`float64`): Allowed burst capacity above the ideal threshold, expressed as a fraction (e.g., `0.2` for 20%). Must be >= 0.0. (Default: `0.0`)
 - `failOpen` (`bool`): Whether the filter returns all candidates when every candidate is over its limit. When `false` it returns none. (Default: `true`)
 - `inFlightLoadProducerName` (`string`): Name of the `inflight-load-producer` instance to read. Unset selects the instance named `inflight-load-producer`, the name an unnamed instance gets. (Default: unset)
-- `endpointOverrides` (`[]object`): Per-endpoint capacities for pools that mix hardware classes. Each entry is a Kubernetes label selector (`matchLabels` and/or `matchExpressions`, at least one required) matched against the endpoint's pod labels, plus `maxConcurrency` and/or `maxTokenConcurrency` (at least one required, each > 0). An entry that sets only the limit the mode does not read (`maxTokenConcurrency` in `requests` mode, `maxConcurrency` in `tokens` mode) is rejected. Entries are evaluated in order and the first match applies; a limit left unset in the entry keeps the pool-level value; endpoints matching no entry use the pool-level values. (Default: none)
+- `endpointOverrides` (`[]object`): Per-endpoint capacities for pools that mix hardware classes. Each entry is a Kubernetes label selector (`matchLabels` and/or `matchExpressions`, at least one required) matched against the endpoint's pod labels, plus `maxConcurrency` and/or `maxTokenConcurrency` (at least one required, each > 0). An entry that sets only the limit the mode does not read (`maxTokenConcurrency` in `requests` mode, `maxConcurrency` in `tokens` mode) is rejected. Entries are evaluated in order and the first match applies; a limit left unset in the entry falls through to the engine-derived value and then the pool-level value; endpoints matching no entry resolve each limit through the same chain. (Default: none)
+- `engineCapacityExtractorName` (`string`): Name of the `engine-capacity-extractor` instance whose `EngineCapacity` attribute supplies the engine-derived capacity of an endpoint (`--max-num-seqs` for the request limit, `--max-num-batched-tokens` for the token limit, parsed from the pod's serving container command line). Unset selects the instance named `engine-capacity-extractor`, the name an unnamed instance gets. Engine-derived capacity applies beneath `endpointOverrides`: a matched entry supplies a limit only when the entry sets it. An endpoint whose limits resolve from the pool-level values, because no override matches and the engine's limits are unknown, logs a warning once. Without the extractor configured, every endpoint resolves to the configured values. (Default: unset)
 
   ```yaml
   - type: concurrency-detector

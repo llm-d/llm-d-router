@@ -24,6 +24,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/utils/ptr"
+
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 )
 
 // apiConfig represents the external configuration schema for the concurrency detector.
@@ -40,6 +42,10 @@ type apiConfig struct {
 	// EndpointOverrides entry) to compute PoolSaturation. When the pool approaches or exceeds this
 	// aggregate capacity, the Flow Controller triggers backpressure to buffer new traffic until
 	// capacity becomes available.
+	//
+	// When set, this value is authoritative for every endpoint whose matched override entry
+	// does not set the limit. When unset, the limit resolves from the engine's own
+	// configuration (see EngineCapacityExtractorName) and then from the built-in default.
 	//
 	// Defaults to 100 if unset.
 	MaxConcurrency *int64 `json:"maxConcurrency,omitempty"`
@@ -80,6 +86,10 @@ type apiConfig struct {
 	// combined with Headroom, the per-endpoint filtering limits (for routing). This value applies
 	// to endpoints matching no EndpointOverrides entry.
 	//
+	// When set, this value is authoritative for every endpoint whose matched override entry
+	// does not set the limit. When unset, the limit resolves from the engine's own
+	// configuration (see EngineCapacityExtractorName) and then from the built-in default.
+	//
 	// Defaults to 1000000 if unset.
 	MaxTokenConcurrency      *int64 `json:"maxTokenConcurrency,omitempty"`
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
@@ -95,9 +105,20 @@ type apiConfig struct {
 	// EndpointOverrides sets MaxConcurrency and MaxTokenConcurrency for endpoints whose pod
 	// labels match a selector, so a pool that mixes hardware classes can give each class its
 	// own capacity. Entries are evaluated in order and the first match applies; endpoints
-	// matching no entry use the pool-level values. A limit left unset in an entry keeps the
-	// pool-level value.
+	// matching no entry use the pool-level values. A limit left unset in an entry falls
+	// through the capacity resolution chain: the configured pool-level value when set, else
+	// the engine-derived value, else the built-in default.
 	EndpointOverrides []apiEndpointOverride `json:"endpointOverrides,omitempty"`
+
+	// EngineCapacityExtractorName selects the engine-capacity-extractor instance whose
+	// EngineCapacity attribute supplies the engine-derived capacity of an endpoint
+	// (--max-num-seqs, --max-num-batched-tokens parsed from the pod's serving container).
+	// Defaults to the extractor's default instance. Engine-derived capacity applies beneath
+	// endpointOverrides and beneath explicitly configured pool-level limits: an override
+	// entry that sets a limit, or a configured maxConcurrency / maxTokenConcurrency, wins;
+	// a limit left unset everywhere resolves from the engine when discoverable, else from
+	// the built-in default.
+	EngineCapacityExtractorName string `json:"engineCapacityExtractorName,omitempty"`
 }
 
 // apiEndpointOverride is one entry of EndpointOverrides. The embedded label selector supplies
@@ -142,18 +163,27 @@ type config struct {
 	mode                     concurrencyMode
 	maxTokenConcurrency      int64
 	inFlightLoadProducerName string
+	// engineCapacityExtractorName names the engine-capacity-extractor instance whose
+	// attribute supplies the engine-derived capacity of an endpoint.
+	engineCapacityExtractorName string
 	// failClosed makes the filter return no endpoints when every candidate is over its limit.
 	failClosed bool
 	// endpointOverrides are evaluated in order against an endpoint's labels; the first match
-	// supplies its capacities.
+	// supplies the limits it sets.
 	endpointOverrides []endpointOverride
+	// explicitlySet records the limits the operator configured, as opposed to the defaults
+	// applyDefaults filled in. A set limit is authoritative; an unset limit falls through to
+	// the engine-derived value and then the built-in default.
+	explicitMaxConcurrency      *int64
+	explicitMaxTokenConcurrency *int64
 }
 
-// endpointOverride is a resolved EndpointOverrides entry with both limits populated.
+// endpointOverride is a resolved EndpointOverrides entry. A nil limit is not set by the
+// entry, so that limit falls through to the pool-level resolution chain.
 type endpointOverride struct {
 	selector            labels.Selector
-	maxConcurrency      int64
-	maxTokenConcurrency int64
+	maxConcurrency      *int64
+	maxTokenConcurrency *int64
 }
 
 // buildConfig applies the configuration lifecycle (defaulting and validation) and translates the
@@ -164,6 +194,11 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 	if apiCfg != nil {
 		safeCfg = *apiCfg
 	}
+
+	// Capture the limits before defaulting, so resolution can tell an operator-configured
+	// value from the built-in default.
+	explicitMaxConcurrency := safeCfg.MaxConcurrency
+	explicitMaxTokenConcurrency := safeCfg.MaxTokenConcurrency
 
 	applyDefaults(&safeCfg)
 
@@ -177,19 +212,27 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 		selector, _ := metav1.LabelSelectorAsSelector(&o.LabelSelector)
 		overrides = append(overrides, endpointOverride{
 			selector:            selector,
-			maxConcurrency:      ptr.Deref(o.MaxConcurrency, *safeCfg.MaxConcurrency),
-			maxTokenConcurrency: ptr.Deref(o.MaxTokenConcurrency, *safeCfg.MaxTokenConcurrency),
+			maxConcurrency:      o.MaxConcurrency,
+			maxTokenConcurrency: o.MaxTokenConcurrency,
 		})
 	}
 
+	engineCapacityExtractorName := safeCfg.EngineCapacityExtractorName
+	if engineCapacityExtractorName == "" {
+		engineCapacityExtractorName = attrenginecapacity.EngineCapacityExtractorType
+	}
+
 	return &config{
-		maxConcurrency:           *safeCfg.MaxConcurrency,
-		headroom:                 *safeCfg.Headroom,
-		mode:                     *safeCfg.ConcurrencyMode,
-		maxTokenConcurrency:      *safeCfg.MaxTokenConcurrency,
-		inFlightLoadProducerName: safeCfg.InFlightLoadProducerName,
-		failClosed:               !*safeCfg.FailOpen,
-		endpointOverrides:        overrides,
+		maxConcurrency:              *safeCfg.MaxConcurrency,
+		headroom:                    *safeCfg.Headroom,
+		mode:                        *safeCfg.ConcurrencyMode,
+		maxTokenConcurrency:         *safeCfg.MaxTokenConcurrency,
+		inFlightLoadProducerName:    safeCfg.InFlightLoadProducerName,
+		engineCapacityExtractorName: engineCapacityExtractorName,
+		failClosed:                  !*safeCfg.FailOpen,
+		endpointOverrides:           overrides,
+		explicitMaxConcurrency:      explicitMaxConcurrency,
+		explicitMaxTokenConcurrency: explicitMaxTokenConcurrency,
 	}, nil
 }
 
