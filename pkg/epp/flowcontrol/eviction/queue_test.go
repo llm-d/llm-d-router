@@ -79,7 +79,7 @@ func newItem(id string, priority int, dispatchOffset time.Duration) *flowcontrol
 func drain(q *EvictionQueue) []*flowcontrol.EvictionItem {
 	var items []*flowcontrol.EvictionItem
 	for {
-		item := q.PopIfBelow(math.MaxInt)
+		item := q.PopIfBelow(math.MaxInt, nil)
 		if item == nil {
 			return items
 		}
@@ -290,27 +290,27 @@ func TestEvictionQueue_PopIfBelow(t *testing.T) {
 	t.Parallel()
 	q := NewEvictionQueue(&testOrdering{}, &acceptAllFilter{})
 
-	assert.Nil(t, q.PopIfBelow(0), "PopIfBelow on empty queue should return nil")
+	assert.Nil(t, q.PopIfBelow(0, nil), "PopIfBelow on empty queue should return nil")
 
 	q.Track(newItem("req-low", -5, 0))
 	q.Track(newItem("req-mid", -1, 0))
 	q.Track(newItem("req-high", 0, 0))
 
 	// Bound at or below the top item's priority (-5) must return nil without mutating state.
-	assert.Nil(t, q.PopIfBelow(-5), "PopIfBelow should return nil when top item priority == priorityBound")
-	assert.Nil(t, q.PopIfBelow(-10), "PopIfBelow should return nil when top item priority > priorityBound")
+	assert.Nil(t, q.PopIfBelow(-5, nil), "PopIfBelow should return nil when top item priority == priorityBound")
+	assert.Nil(t, q.PopIfBelow(-10, nil), "PopIfBelow should return nil when top item priority > priorityBound")
 	assert.Equal(t, 3, q.InFlightLen(), "InFlightLen must be unchanged when PopIfBelow returns nil")
 	assert.Equal(t, 3, q.EvictableLen(), "EvictableLen must be unchanged when PopIfBelow returns nil")
 
 	// Bound strictly above -5 pops req-low.
-	popped := q.PopIfBelow(-1)
+	popped := q.PopIfBelow(-1, nil)
 	require.NotNil(t, popped)
 	assert.Equal(t, "req-low", popped.RequestID)
 	assert.Equal(t, 2, q.InFlightLen())
 	assert.Equal(t, 2, q.EvictableLen())
 
 	// Next top item is req-mid (priority -1); bound -1 must return nil and leave req-mid tracked.
-	assert.Nil(t, q.PopIfBelow(-1))
+	assert.Nil(t, q.PopIfBelow(-1, nil))
 	assert.Equal(t, 2, q.InFlightLen())
 	assert.Equal(t, 2, q.EvictableLen())
 
@@ -346,7 +346,7 @@ func TestEvictionQueue_Concurrency(t *testing.T) {
 				case 2:
 					// Priorities span 0..goroutines-1, so a mid-range bound exercises both the
 					// pop and the at-bound return under contention.
-					q.PopIfBelow(goroutines / 2)
+					q.PopIfBelow(goroutines/2, nil)
 				case 3:
 					q.EvictableLen()
 					q.InFlightLen()
@@ -373,4 +373,28 @@ func TestEvictionQueue_Concurrency(t *testing.T) {
 			"Remaining items should pop in priority order")
 	}
 	assert.Equal(t, 0, q.EvictableLen(), "Queue should be empty after draining")
+}
+
+// TestEvictionQueue_PopIfBelowHookUnderLock verifies the onPop hook runs while the
+// queue lock is held, before the popped item is returned. RequestEvictor relies on
+// this to set its eviction marker atomically with the pop: a completion that
+// removes the queue entry and then consumes the marker must observe the marker.
+func TestEvictionQueue_PopIfBelowHookUnderLock(t *testing.T) {
+	t.Parallel()
+	q := NewEvictionQueue(&testOrdering{}, &acceptAllFilter{})
+	q.Track(newItem("req-low", -5, 0))
+
+	var hookRan bool
+	popped := q.PopIfBelow(0, func(requestID string) {
+		hookRan = true
+		assert.Equal(t, "req-low", requestID)
+		if q.mu.TryLock() {
+			q.mu.Unlock()
+			t.Fatal("onPop must run under the queue lock")
+		}
+	})
+
+	require.NotNil(t, popped)
+	assert.True(t, hookRan)
+	assert.Equal(t, 0, q.InFlightLen())
 }
