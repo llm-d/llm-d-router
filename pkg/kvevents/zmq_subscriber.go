@@ -267,6 +267,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		if z.hasLastLiveSeq && seq == z.lastLiveSeq {
 			continue
 		}
+		prevLiveSeq, hadLiveSeq := z.lastLiveSeq, z.hasLastLiveSeq
 		z.lastLiveSeq = seq
 		z.hasLastLiveSeq = true
 
@@ -277,7 +278,13 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		if z.hasLastSeq && seq > z.lastSeq+1 {
 			missed := seq - z.lastSeq - 1
 			metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
-			metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(missed))
+			// A frame dropped in cooldown leaves lastSeq behind, and the
+			// sequences up to it are already counted.
+			countedThrough := z.lastSeq
+			if hadLiveSeq {
+				countedThrough = max(countedThrough, prevLiveSeq)
+			}
+			metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - countedThrough - 1))
 			if !z.canAttemptReplay() {
 				metrics.EventsDropped.WithLabelValues(z.podIdentifier, "replay_cooldown").Inc()
 				debugLogger.Info("Dropping event while the snapshot is in cooldown",
