@@ -103,6 +103,67 @@ func TestEqualScoreDistribution_WithLowerScoredCandidates(t *testing.T) {
 	}
 }
 
+func TestEqualScoreDistribution_AlternatingTiers(t *testing.T) {
+	// Two prefixes hit disjoint pairs in the same pool. With three targets,
+	// each pair also competes for the last slot on the other prefix's requests.
+	a := []float64{1, 0, 0, 1}
+	b := []float64{0, 1, 1, 0}
+	requests := []struct {
+		scores []float64
+		want   []string
+	}{
+		{a, []string{"pod0", "pod3", "pod1"}},
+		{b, []string{"pod1", "pod2", "pod0"}},
+		// A different pool with the same tied pairs has its own rotation.
+		{[]float64{1, 0.5, 0.5, 1, 0}, []string{"pod0", "pod3", "pod1"}},
+		{a, []string{"pod3", "pod0", "pod2"}},
+		{b, []string{"pod2", "pod1", "pod3"}},
+	}
+
+	for _, limit := range []int{1, 3} {
+		picker := NewMaxScorePicker(limit)
+		for i, req := range requests {
+			scored := make([]*fwksched.ScoredEndpoint, len(req.scores))
+			for j, score := range req.scores {
+				ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+					ID: k8stypes.NamespacedName{Name: fmt.Sprintf("pod%d", j)},
+				}, nil, nil)
+				scored[j] = &fwksched.ScoredEndpoint{Endpoint: ep, Score: score}
+			}
+			got := make([]string, 0, limit)
+			for _, ep := range picker.Pick(t.Context(), scored).TargetEndpoints {
+				got = append(got, ep.GetMetadata().ID.Name)
+			}
+			if diff := cmp.Diff(req.want[:limit], got); diff != "" {
+				t.Errorf("limit %d, request %d (-want +got):\n%s", limit, i, diff)
+			}
+		}
+	}
+}
+
+func TestEqualScoreDistribution_ActiveTieAtCapacity(t *testing.T) {
+	picker := NewMaxScorePicker(1)
+	pick := func(pool string) string {
+		scored := make([]*fwksched.ScoredEndpoint, 2)
+		for i := range scored {
+			ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+				ID: k8stypes.NamespacedName{Namespace: pool, Name: fmt.Sprintf("pod%d", i)},
+			}, nil, nil)
+			scored[i] = &fwksched.ScoredEndpoint{Endpoint: ep}
+		}
+		return picker.Pick(t.Context(), scored).TargetEndpoints[0].GetMetadata().ID.Name
+	}
+
+	for i := range maxTieCounters - 1 {
+		pick(fmt.Sprintf("pool%d", i))
+	}
+	first := pick("active")
+	pick("new")
+	if got := pick("active"); got == first {
+		t.Errorf("active pool picked %s twice across eviction", got)
+	}
+}
+
 func TestEqualScoreDistribution_PoolsSharingPicker(t *testing.T) {
 	// Decode and prefill share one picker in P/D; each pool must still alternate.
 	newPool := func(prefix string) []fwksched.Endpoint {

@@ -24,7 +24,7 @@ limitations under the License.
 package picker
 
 import (
-	"hash/fnv"
+	"hash/maphash"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -70,17 +70,13 @@ func (r *lockedRand) Shuffle(n int, swap func(i, j int)) {
 	r.rand.Shuffle(n, swap)
 }
 
-// PoolKey hashes the endpoint names of a candidate set, independent of their order.
+var poolSeed = maphash.MakeSeed()
+
+// PoolKey returns a process-local hash of the endpoint names, independent of their order.
 func PoolKey(scoredEndpoints []*fwksched.ScoredEndpoint) uint64 {
 	var key uint64
-	var buf []byte
-	h := fnv.New64a()
 	for _, ep := range scoredEndpoints {
-		id := ep.GetMetadata().GetNamespacedName()
-		buf = append(append(append(buf[:0], id.Namespace...), '/'), id.Name...)
-		h.Reset()
-		_, _ = h.Write(buf)
-		key += h.Sum64()
+		key += maphash.Comparable(poolSeed, ep.GetMetadata().GetNamespacedName())
 	}
 	return key
 }
@@ -100,8 +96,7 @@ func ShuffleScoredEndpoints(scoredEndpoints []*fwksched.ScoredEndpoint) {
 // equal-score endpoints. Under concurrent load with prefix cache affinity,
 // multiple requests can see identical scores simultaneously. Pure random
 // shuffling causes them to converge on the same winner, creating severe
-// routing imbalance. The caller supplies a counter drawn once per request,
-// ensuring independent rotation across multiple tie groups.
+// routing imbalance. The caller supplies the position for this tie group.
 func RotateScoredEndpoints(scoredEndpoints []*fwksched.ScoredEndpoint, counter int) {
 	n := len(scoredEndpoints)
 	if n <= 1 {
