@@ -23,9 +23,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -133,6 +136,7 @@ type Options struct {
 	EnableToolCallingTelemetry bool     // Enables tool-calling request and response telemetry.
 	HealthChecking             bool     // Enables health checking.
 	MetricsPort                uint16   // The metrics port exposed by EPP.
+	MetricsBindAddress         string   // IP address the metrics server listens on. Empty listens on all interfaces.
 	GRPCHealthPort             uint16   // The port used for gRPC liveness and readiness probes.
 	EnablePprof                bool     // Enables pprof handlers.
 	EnableEndpointsAPI         bool     // Serves the read-only endpoints API on the metrics server.
@@ -322,6 +326,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&opts.EnableToolCallingTelemetry, "enable-tool-calling-telemetry", opts.EnableToolCallingTelemetry, "Enable tool-calling request and response telemetry.")
 	fs.BoolVar(&opts.HealthChecking, "health-checking", opts.HealthChecking, "Enables health checking.")
 	fs.Uint16Var(&opts.MetricsPort, "metrics-port", opts.MetricsPort, "The metrics port exposed by EPP.")
+	fs.StringVar(&opts.MetricsBindAddress, "metrics-bind-address", opts.MetricsBindAddress,
+		"IP address the metrics server listens on, with the port from --metrics-port. Empty listens on all interfaces.")
 	fs.Uint16Var(&opts.GRPCHealthPort, "grpc-health-port", opts.GRPCHealthPort,
 		"The port used for gRPC liveness and readiness probes.")
 	fs.BoolVar(&opts.EnablePprof, "enable-pprof", opts.EnablePprof,
@@ -531,7 +537,17 @@ func ConfigureMetricsTLS(opts *Options, mo *metricsserver.Options) error {
 	return nil
 }
 
+// MetricsAddr returns the address the metrics server listens on.
+func (opts *Options) MetricsAddr() string {
+	return net.JoinHostPort(opts.MetricsBindAddress, strconv.Itoa(int(opts.MetricsPort)))
+}
+
 func (opts *Options) Validate() error {
+	if opts.MetricsBindAddress != "" {
+		if _, err := netip.ParseAddr(opts.MetricsBindAddress); err != nil {
+			return fmt.Errorf("invalid metrics-bind-address %q: must be an IP address without a port; set the port with --metrics-port", opts.MetricsBindAddress)
+		}
+	}
 	// pool-name and endpoint-selector are checked on the Kubernetes discovery
 	// path only; file discovery reads neither.
 	if opts.EndpointSelector != nil {
