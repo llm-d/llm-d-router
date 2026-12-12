@@ -109,7 +109,7 @@ func defaultDataSourceConfigParams() *modelsDatasourceParams {
 }
 
 func parseModels(data io.Reader) (*extmodels.ModelResponse, error) {
-	body, err := io.ReadAll(data)
+	body, err := io.ReadAll(io.LimitReader(data, http.MaxResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %v", err)
 	}
