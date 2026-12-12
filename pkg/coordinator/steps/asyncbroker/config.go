@@ -21,8 +21,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
@@ -65,6 +68,12 @@ const (
 	// max_seconds is configured: every wait holds a live connection, so an
 	// arbitrarily large requested deadline must not pin one for days.
 	defaultWaitMaxSecs = 3600
+
+	defaultPrimaryEvalQueue  = "eval:primary"
+	defaultShadowEvalQueue   = "eval:shadow"
+	defaultShadowQueue       = "shadow-request-sortedset"
+	defaultShadowResultsKey  = "shadow-results"
+	defaultShadowTimeoutSecs = 3600
 )
 
 // asyncRoute maps a request to a broker queue and tier. Empty Model or Tenant
@@ -74,6 +83,96 @@ type asyncRoute struct {
 	Tenant string `json:"tenant,omitempty"`
 	Queue  string `json:"queue,omitempty"`
 	Tier   string `json:"tier,omitempty"`
+}
+
+// asyncMirroringConfig configures one asynchronous shadow traffic mirror target
+// on the async-broker step.
+type asyncMirroringConfig struct {
+	// RedisURL points at the Redis instance holding this shadow pool's
+	// llm-d-async queues. Must not point at the same Redis database as the
+	// primary broker or another mirror.
+	RedisURL string `json:"redis_url"`
+	// Models optionally restricts this mirror to requests whose incoming model
+	// name is in this list (enabling multiple independent model A/B pairs behind
+	// one coordinator). Empty matches all models.
+	Models []string `json:"models,omitempty"`
+	// Routes selects the shadow queue and tier per (model, tenant); first match
+	// wins and empty fields match anything.
+	Routes       []asyncRoute `json:"routes,omitempty"`
+	DefaultQueue string       `json:"default_queue,omitempty"`
+	DefaultTier  string       `json:"default_tier,omitempty"`
+	// ResultQueue names the shadow llm-d-async result list that the coordinator
+	// claims from via ReceiveResult and copies into EvalQueue.
+	ResultQueue string `json:"result_queue,omitempty"`
+	// EvalQueue names the durable evaluation queue storing this shadow pool's
+	// request/response records keyed by tenant-scoped request id.
+	EvalQueue string `json:"eval_queue,omitempty"`
+	// Headers specifies additional HTTP headers stamped onto mirrored shadow
+	// requests (e.g. x-llm-d-pool: shadow for Gateway HTTPRoute selection and
+	// x-llm-d-model-name-rewrite for candidate model name rewriting).
+	Headers map[string]string `json:"headers,omitempty"`
+	// TrafficFraction in [0.0, 1.0] controls the fraction of eligible traffic
+	// mirrored to this shadow pool. Defaults to 1.0.
+	TrafficFraction *float64 `json:"traffic_fraction,omitempty"`
+	// WaitForResponse, when true and x-llm-d-async-mode is "wait", holds the
+	// request (up to the async-broker wait timeout) until this shadow's
+	// response lands before returning the primary response.
+	WaitForResponse bool `json:"wait_for_response,omitempty"`
+	// TimeoutSeconds sets the deadline (in seconds) for mirrored shadow copies.
+	// When unset and wait_for_response is false, defaults to 3600s so shadow
+	// pools scaled to zero have time to scale up before copies expire. When
+	// unset and wait_for_response is true, inherits the primary wait timeout.
+	TimeoutSeconds int64 `json:"timeout_seconds,omitempty"`
+}
+
+func (m *asyncMirroringConfig) trafficFraction() float64 {
+	if m == nil || m.TrafficFraction == nil {
+		return 1.0
+	}
+	return *m.TrafficFraction
+}
+
+func (m *asyncMirroringConfig) route(model, tenant string) (queue, tier string) {
+	return matchAsyncRoute(m.Routes, m.DefaultQueue, m.DefaultTier, model, tenant)
+}
+
+func (m *asyncMirroringConfig) matchesModel(model string) bool {
+	if len(m.Models) == 0 {
+		return true
+	}
+	return slices.Contains(m.Models, model)
+}
+
+// targetModel returns the rewritten model name configured via
+// x-llm-d-model-name-rewrite (or its deprecated alias) in Headers, or falls
+// back to incomingModel when no rewrite header is configured.
+func (m *asyncMirroringConfig) targetModel(incomingModel string) string {
+	var legacy string
+	for k, v := range m.Headers {
+		if v == "" {
+			continue
+		}
+		if strings.EqualFold(k, metadata.ModelNameRewriteKey) {
+			return v
+		}
+		if strings.EqualFold(k, metadata.OldModelNameRewriteKey) {
+			legacy = v
+		}
+	}
+	if legacy != "" {
+		return legacy
+	}
+	return incomingModel
+}
+
+func (m *asyncMirroringConfig) copyDeadline(primaryWaitTimeout time.Duration) time.Duration {
+	if m.TimeoutSeconds > 0 {
+		return time.Duration(m.TimeoutSeconds) * time.Second
+	}
+	if m.WaitForResponse && primaryWaitTimeout > 0 {
+		return primaryWaitTimeout
+	}
+	return defaultShadowTimeoutSecs * time.Second
 }
 
 // asyncTimeoutBounds holds the default and maximum request deadline for a
@@ -168,6 +267,17 @@ type asyncBrokerConfig struct {
 	Objectives      map[string]asyncObjectivePair `json:"objectives,omitempty"`
 	ObjectiveHeader string                        `json:"objective_header,omitempty"`
 	FairnessHeader  string                        `json:"fairness_header,omitempty"`
+
+	// EvalQueue names the durable evaluation queue storing primary model
+	// requests/responses keyed by tenant-scoped request id when mirroring is active.
+	EvalQueue string `json:"eval_queue,omitempty"`
+	// EvalTransport selects and configures the internal transport backing
+	// EvalQueue and each mirror's eval_queue. Defaults to type "redis"
+	// reusing the primary Redis client when omitted.
+	EvalTransport *evalTransportConfig `json:"eval_transport,omitempty"`
+	// MirroringConfig configures one or more asynchronous shadow traffic
+	// mirrors (e.g., for concurrent A/B model evaluations).
+	MirroringConfig []asyncMirroringConfig `json:"mirroring_config,omitempty"`
 }
 
 func (c *asyncBrokerConfig) applyDefaults() {
@@ -206,6 +316,36 @@ func (c *asyncBrokerConfig) applyDefaults() {
 	}
 	if c.FairnessHeader == "" {
 		c.FairnessHeader = metadata.FlowFairnessIDKey
+	}
+	if len(c.MirroringConfig) > 0 {
+		if c.EvalQueue == "" {
+			c.EvalQueue = defaultPrimaryEvalQueue
+		}
+		if c.EvalTransport == nil {
+			c.EvalTransport = &evalTransportConfig{Type: evalTransportTypeRedis}
+		} else if c.EvalTransport.Type == "" {
+			c.EvalTransport.Type = evalTransportTypeRedis
+		}
+		for i := range c.MirroringConfig {
+			m := &c.MirroringConfig[i]
+			if m.DefaultQueue == "" {
+				m.DefaultQueue = defaultShadowQueue
+			}
+			if m.ResultQueue == "" {
+				m.ResultQueue = defaultShadowResultsKey
+			}
+			if m.EvalQueue == "" {
+				if len(c.MirroringConfig) == 1 {
+					m.EvalQueue = defaultShadowEvalQueue
+				} else {
+					m.EvalQueue = fmt.Sprintf("%s:%d", defaultShadowEvalQueue, i)
+				}
+			}
+			if m.TrafficFraction == nil {
+				defaultFrac := 1.0
+				m.TrafficFraction = &defaultFrac
+			}
+		}
 	}
 }
 
@@ -254,7 +394,69 @@ func (c *asyncBrokerConfig) validate() error {
 			}
 		}
 	}
+	if len(c.MirroringConfig) > 0 {
+		if c.EvalTransport != nil && c.EvalTransport.Type != "" {
+			if _, ok := lookupEvalTransportFactory(c.EvalTransport.Type); !ok {
+				return fmt.Errorf("unknown eval_transport.type %q (supported: %s)",
+					c.EvalTransport.Type, strings.Join(registeredEvalTransports(), ", "))
+			}
+		}
+		primaryEndpoint, err := redisEndpointKey(c.RedisURL)
+		if err != nil {
+			return fmt.Errorf("invalid redis_url: %w", err)
+		}
+		seenRedis := map[string]string{primaryEndpoint: "primary redis_url"}
+		seenEvalQueues := map[string]string{c.EvalQueue: "eval_queue"}
+		for i := range c.MirroringConfig {
+			m := &c.MirroringConfig[i]
+			prefix := fmt.Sprintf("mirroring_config[%d]", i)
+			if m.RedisURL == "" {
+				return fmt.Errorf("%s.redis_url is required", prefix)
+			}
+			shadowEndpoint, err := redisEndpointKey(m.RedisURL)
+			if err != nil {
+				return fmt.Errorf("%s.redis_url: %w", prefix, err)
+			}
+			if other, dup := seenRedis[shadowEndpoint]; dup {
+				return fmt.Errorf("%s.redis_url must not share the same Redis database as %s (%s)", prefix, other, shadowEndpoint)
+			}
+			seenRedis[shadowEndpoint] = prefix + ".redis_url"
+
+			frac := m.trafficFraction()
+			if frac < 0 || frac > 1 || frac != frac {
+				return fmt.Errorf("%s.traffic_fraction must be between 0.0 and 1.0, got %v", prefix, frac)
+			}
+			if m.TimeoutSeconds < 0 {
+				return fmt.Errorf("%s.timeout_seconds must not be negative, got %d", prefix, m.TimeoutSeconds)
+			}
+			if other, dup := seenEvalQueues[m.EvalQueue]; dup {
+				return fmt.Errorf("%s.eval_queue must differ from %s, both are %q", prefix, other, m.EvalQueue)
+			}
+			seenEvalQueues[m.EvalQueue] = prefix + ".eval_queue"
+			for idx, modelName := range m.Models {
+				if strings.TrimSpace(modelName) == "" {
+					return fmt.Errorf("%s.models[%d] must not be empty", prefix, idx)
+				}
+			}
+			for k := range m.Headers {
+				if strings.EqualFold(k, c.ModeHeader) {
+					return fmt.Errorf("%s.headers must not include %s", prefix, k)
+				}
+			}
+		}
+	}
 	return nil
+}
+
+// redisEndpointKey normalizes a Redis URL into "<lower-addr>/<db>" so
+// validation can detect when primary and shadow brokers target the same Redis
+// database (where envelope-ID-derived active/cancel keys would collide).
+func redisEndpointKey(rawURL string) (string, error) {
+	opts, err := redis.ParseURL(rawURL)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/%d", strings.ToLower(opts.Addr), opts.DB), nil
 }
 
 // fetchGrace resolves the mailbox TTL applied after a delivered fetch, per
@@ -298,19 +500,23 @@ func (c *asyncBrokerConfig) timeoutBounds(m asyncMode) asyncTimeoutBounds {
 
 // route returns the queue and tier for a (model, tenant) pair.
 func (c *asyncBrokerConfig) route(model, tenant string) (queue, tier string) {
-	for _, r := range c.Routes {
+	return matchAsyncRoute(c.Routes, c.DefaultQueue, c.DefaultTier, model, tenant)
+}
+
+func matchAsyncRoute(routes []asyncRoute, defaultQueue, defaultTier, model, tenant string) (queue, tier string) {
+	for _, r := range routes {
 		if (r.Model == "" || r.Model == model) && (r.Tenant == "" || r.Tenant == tenant) {
 			q, t := r.Queue, r.Tier
 			if q == "" {
-				q = c.DefaultQueue
+				q = defaultQueue
 			}
 			if t == "" {
-				t = c.DefaultTier
+				t = defaultTier
 			}
 			return q, t
 		}
 	}
-	return c.DefaultQueue, c.DefaultTier
+	return defaultQueue, defaultTier
 }
 
 // parseAsyncBrokerConfig decodes the step's params block into a validated

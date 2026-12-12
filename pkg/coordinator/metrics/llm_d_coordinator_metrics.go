@@ -322,3 +322,62 @@ var promptTokenMismatchTotal = prometheus.NewCounterVec(
 	},
 	parityLabels,
 )
+
+// Async traffic mirroring family. Recorded by the async-broker step when
+// mirroring_config is enabled.
+var (
+	mirrorRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_requests_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of async-broker mirroring decisions by model, mode, and status (mirrored, enqueue_error, skipped_streaming, skipped_sampling).", compbasemetrics.ALPHA),
+		},
+		[]string{"model_name", "mode", "status"},
+	)
+
+	mirrorResultsStoredTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_results_stored_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of primary and shadow responses stored into durable evaluation queues by pool and status.", compbasemetrics.ALPHA),
+		},
+		[]string{"pool", "status"},
+	)
+
+	mirrorShadowDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_shadow_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("End-to-end latency in seconds from shadow request enqueue to durable shadow evaluation storage.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		modelLabel,
+	)
+
+	mirrorWaitOutcomesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_wait_outcomes_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of wait-mode shadow waits (when wait_for_response is enabled) by outcome (completed, timeout).", compbasemetrics.ALPHA),
+		},
+		[]string{"outcome"},
+	)
+
+	mirrorEvalEvictedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_eval_evicted_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of unread evaluation records evicted when an evaluation queue exceeds max_entries, by pool (primary, shadow).", compbasemetrics.ALPHA),
+		},
+		[]string{"pool"},
+	)
+
+	mirrorInflight = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_inflight",
+			Help:      metricsutil.HelpMsgWithStability("Mirrored shadow requests currently queued or in flight for shadow submission.", compbasemetrics.ALPHA),
+		},
+		[]string{},
+	)
+)
