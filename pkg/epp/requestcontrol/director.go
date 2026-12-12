@@ -1228,6 +1228,9 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 
 	startOfStream := !reqCtx.ResponseBodyStarted
 	reqCtx.ResponseBodyStarted = true
+	if !endOfStream && !d.requestControlPlugins.hasPerChunkResponseStreaming {
+		return reqCtx
+	}
 	response := &fwkrh.Response{
 		RequestID:      reqCtx.Request.ID,
 		Headers:        reqCtx.Response.Headers,
@@ -1248,11 +1251,14 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 		// Drain the async queue: close the channel and wait for the goroutine to finish
 		// processing all previously queued chunks before running the final chunk synchronously.
 		var plugins []scopedResponseStreamingPlugin
-		if val, ok := d.responseBodyQueues.LoadAndDelete(reqCtx); ok {
-			q := val.(*responseBodyQueue)
-			q.closeAndWait()
-			plugins = q.plugins
-		} else {
+		if d.requestControlPlugins.hasPerChunkResponseStreaming {
+			if val, ok := d.responseBodyQueues.LoadAndDelete(reqCtx); ok {
+				q := val.(*responseBodyQueue)
+				q.closeAndWait()
+				plugins = q.plugins
+			}
+		}
+		if plugins == nil {
 			plugins = d.scopeResponseStreamingPlugins(ctx, reqCtx.SchedulingRequest)
 		}
 		// A gRPC response's final status arrives in trailers, after the headers
@@ -1651,6 +1657,9 @@ func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedRe
 	loggerTrace := log.FromContext(ctx).V(logutil.TRACE)
 	traceEnabled := loggerTrace.Enabled()
 	for i, plugin := range d.requestControlPlugins.responseStreamingPlugins {
+		if !response.EndOfStream && isResponseBodyEndOfStreamOnly(plugin) {
+			continue
+		}
 		var name fwkplugin.TypedName
 		if traceEnabled {
 			name = plugin.TypedName()

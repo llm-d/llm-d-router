@@ -104,8 +104,9 @@ func (c Config) validate() error {
 }
 
 var (
-	_ flowcontrol.FairnessPolicy  = &weightedFairShare{}
-	_ fwkrh.ResponseBodyProcessor = &weightedFairShare{}
+	_ flowcontrol.FairnessPolicy        = &weightedFairShare{}
+	_ fwkrh.ResponseBodyProcessor       = &weightedFairShare{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &weightedFairShare{}
 )
 
 type weightedFairShare struct {
@@ -235,6 +236,11 @@ func (p *weightedFairShare) Pick(
 		minVS.virtualService = max(minVS.virtualService, bestVS)
 	}
 	return best, nil
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *weightedFairShare) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody charges the flow for a completed request.
