@@ -937,44 +937,103 @@ func (d *Director) applyWeightedModelRewrite(ctx context.Context, reqCtx *handle
 	if rewriteRule == nil {
 		return
 	}
-	key := rand.Uint64() //#nosec G404 -- model traffic split, not security-sensitive
-	if decisionID := reqCtx.Request.Headers[reqcommon.RevisionDecisionIDHeaderKey]; decisionID != "" {
-		key = xxhash.Sum64String(decisionID)
-	}
-	reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets, key)
+	decisionID := reqCtx.Request.Headers[reqcommon.RevisionDecisionIDHeaderKey]
+	reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets, decisionID)
 	metrics.RecordInferenceModelRewriteDecision(modelRewriteName, reqCtx.IncomingModelName, reqCtx.TargetModelName)
 }
 
-func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.TargetModel, key uint64) string {
-	if len(models) == 0 {
+var rewriteSharesPool = sync.Pool{New: func() any { return make(map[string]float64) }}
+
+func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.TargetModel, decisionID string) string {
+	switch len(models) {
+	case 0:
 		return ""
+	case 1:
+		return models[0].ModelRewrite
 	}
 
-	var totalWeight int32
-	var weightedTargets int
-	shares := make(map[string]float64, len(models))
+	var totalWeight, weightedTargets, targets int
 	for _, model := range models {
+		if model.ModelRewrite == "" {
+			continue
+		}
+		targets++
 		if model.Weight != nil {
 			weightedTargets++
-			totalWeight += *model.Weight
-			shares[model.ModelRewrite] += float64(*model.Weight)
+			totalWeight += int(*model.Weight)
 		}
 	}
-	if weightedTargets > 0 && weightedTargets < len(models) {
+	if targets == 0 {
+		return ""
+	}
+	if weightedTargets > 0 && weightedTargets < targets {
 		log.FromContext(ctx).Info("Warning: model rewrite target weights are mixed; targets without weights will not be selected",
 			"weightedTargets", weightedTargets,
-			"unweightedTargets", len(models)-weightedTargets,
+			"unweightedTargets", targets-weightedTargets,
 		)
 	}
 
-	if totalWeight == 0 {
-		// If total weight is 0, distribute evenly
-		for _, model := range models {
-			shares[model.ModelRewrite]++
+	weight := func(model v1alpha2.TargetModel) int {
+		if totalWeight == 0 {
+			return 1
 		}
+		if model.Weight == nil {
+			return 0
+		}
+		return int(*model.Weight)
+	}
+	if decisionID == "" {
+		total := totalWeight
+		if total == 0 {
+			total = targets
+		}
+		draw := rand.Intn(total) //#nosec G404 -- model traffic split, not security-sensitive
+		for _, model := range models {
+			if model.ModelRewrite != "" {
+				draw -= weight(model)
+				if draw < 0 {
+					return model.ModelRewrite
+				}
+			}
+		}
+		return ""
 	}
 
-	return rendezvous.Pick(shares, key)
+	key := xxhash.Sum64String(decisionID)
+	// Bound the duplicate-name scan for large rules.
+	if len(models) > 8 {
+		shares := rewriteSharesPool.Get().(map[string]float64)
+		for _, model := range models {
+			if model.ModelRewrite != "" {
+				shares[model.ModelRewrite] += float64(weight(model))
+			}
+		}
+		target := rendezvous.Pick(shares, key)
+		clear(shares)
+		rewriteSharesPool.Put(shares)
+		return target
+	}
+
+	var best string
+	var bestScore float64
+	for i, model := range models {
+		name := model.ModelRewrite
+		share := weight(model)
+		if name == "" || share == 0 {
+			continue
+		}
+		// The last occurrence scores the combined weight and beats earlier occurrences.
+		for _, prev := range models[:i] {
+			if prev.ModelRewrite == name {
+				share += weight(prev)
+			}
+		}
+		score := rendezvous.Score(key, name, float64(share))
+		if best == "" || score < bestScore || (score == bestScore && name < best) {
+			best, bestScore = name, score
+		}
+	}
+	return best
 }
 
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins

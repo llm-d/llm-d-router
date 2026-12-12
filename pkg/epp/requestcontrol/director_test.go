@@ -2972,46 +2972,81 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 	}
 }
 
-func TestDirector_ApplyWeightedModelRewrite_SameDecisionIDSameTarget(t *testing.T) {
-	rewrite := &v1alpha2.InferenceModelRewrite{
-		ObjectMeta: metav1.ObjectMeta{Name: "rewrite-split"},
-		Spec: v1alpha2.InferenceModelRewriteSpec{
-			Rules: []v1alpha2.InferenceModelRewriteRule{{
-				Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model-c"}}},
-				Targets: []v1alpha2.TargetModel{
-					{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](50)},
-					{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
-				},
-			}},
-		},
-	}
-	mockDs := &mockDatastore{rewrites: []*v1alpha2.InferenceModelRewrite{rewrite}}
-	newDirector := func() *Director {
-		return NewDirectorWithConfig(mockDs, &mockScheduler{}, &mockAdmissionController{}, NewDatastoreEndpointCandidates(mockDs), NewConfig(), "")
-	}
-	pick := func(director *Director, headers map[string]string) string {
-		reqCtx := &handlers.RequestContext{
-			IncomingModelName: "model-c",
-			Request:           &handlers.Request{Headers: headers},
+func TestDirector_HandleRequest_SameDecisionIDSameTarget(t *testing.T) {
+	newDirector := func(targets []v1alpha2.TargetModel) *Director {
+		rewrite := &v1alpha2.InferenceModelRewrite{
+			ObjectMeta: metav1.ObjectMeta{Name: "rewrite-split"},
+			Spec: v1alpha2.InferenceModelRewriteSpec{
+				Rules: []v1alpha2.InferenceModelRewriteRule{{
+					Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model-c"}}},
+					Targets: targets,
+				}},
+			},
 		}
-		director.applyWeightedModelRewrite(t.Context(), reqCtx)
-		return reqCtx.TargetModelName
+		endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			Address: "192.168.1.100", Port: "8000",
+			ID: types.NamespacedName{Name: "pod1", Namespace: "default"},
+		}, nil, fwkdl.NewAttributes())
+		director, _ := newSinglePodDirector(t, &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+			},
+		})
+		director.datastore.(datastore.Datastore).ModelRewriteSet(rewrite)
+		return director
 	}
-	prefillDirector, decodeDirector := newDirector(), newDirector()
+	pick := func(director *Director, decisionID string) string {
+		t.Helper()
+		headers := map[string]string{":path": "/v1/completions"}
+		if decisionID != "" {
+			headers[reqcommon.RevisionDecisionIDHeaderKey] = decisionID
+		}
+		reqCtx := &handlers.RequestContext{
+			Request: &handlers.Request{Headers: headers, RawBody: []byte(`{"model":"model-c","prompt":"hello"}`)},
+			Parser:  openai.NewOpenAIParser(),
+		}
+		parsed, err := reqCtx.Parser.ParseRequest(t.Context(), reqCtx.Request.RawBody, headers)
+		require.NoError(t, err)
+		_, err = director.HandleRequest(t.Context(), reqCtx, parsed.Body)
+		require.NoError(t, err)
+		body, err := parsed.Body.WirePayload().(fwkrequest.Marshaler).Marshal()
+		require.NoError(t, err)
+		var payload struct{ Model string }
+		require.NoError(t, json.Unmarshal(body, &payload))
+		require.Equal(t, reqCtx.TargetModelName, payload.Model)
+		return payload.Model
+	}
+	prefillDirector := newDirector([]v1alpha2.TargetModel{
+		{ModelRewrite: "", Weight: ptr.To[int32](100)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](25)},
+		{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](25)},
+	})
+	decodeDirector := newDirector([]v1alpha2.TargetModel{
+		{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](50)},
+	})
+	repeated := make([]v1alpha2.TargetModel, 0, 10)
+	for range 5 {
+		repeated = append(repeated, v1alpha2.TargetModel{ModelRewrite: "model-c-v1"}, v1alpha2.TargetModel{ModelRewrite: "model-c-v2"})
+	}
+	repeatedDirector := newDirector(repeated)
 	allTargets := sets.New("model-c-v1", "model-c-v2")
 
 	byDecisionID := sets.New[string]()
 	for i := range 40 {
-		headers := map[string]string{reqcommon.RevisionDecisionIDHeaderKey: fmt.Sprintf("decision-%d", i)}
-		prefillTarget := pick(prefillDirector, headers)
-		require.Equal(t, prefillTarget, pick(decodeDirector, headers), "phases of decision-%d got different targets", i)
+		decisionID := fmt.Sprintf("decision-%d", i)
+		prefillTarget := pick(prefillDirector, decisionID)
+		require.Equal(t, prefillTarget, pick(decodeDirector, decisionID), "phases of decision-%d got different targets", i)
+		require.Equal(t, prefillTarget, pick(repeatedDirector, decisionID))
 		byDecisionID.Insert(prefillTarget)
 	}
 	assert.Equal(t, allTargets, byDecisionID, "decision IDs split across targets")
 
 	withoutDecisionID := sets.New[string]()
 	for range 100 {
-		withoutDecisionID.Insert(pick(prefillDirector, map[string]string{}))
+		withoutDecisionID.Insert(pick(prefillDirector, ""))
 	}
 	assert.Equal(t, allTargets, withoutDecisionID, "requests without a decision ID split across targets")
 }
@@ -3071,7 +3106,7 @@ func TestDirector_SelectWeightedModel(t *testing.T) {
 			counter := make(map[string]int)
 			numRuns := 1000
 			for i := range numRuns {
-				selected := director.selectWeightedModel(t.Context(), test.targets, uint64(i))
+				selected := director.selectWeightedModel(t.Context(), test.targets, fmt.Sprintf("decision-%d", i))
 				counter[selected]++
 			}
 
