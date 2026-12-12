@@ -17,13 +17,16 @@ limitations under the License.
 package kvblock
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"math"
 	"slices"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/fxamacker/cbor/v2"
@@ -35,6 +38,10 @@ import (
 // defaultBlockSize is the default number of tokens per block.
 // 16 is the default value used by vLLM.
 const defaultBlockSize = 16
+
+// BlockSizeAuto selects automatic block size derivation from endpoint metrics
+// when set on TokenProcessorConfig.BlockSizeTokens in JSON/YAML config.
+const BlockSizeAuto = "auto"
 
 // Accepted TokenProcessorConfig.HashAlgorithm values.
 const (
@@ -54,7 +61,9 @@ type TokenProcessorConfig struct {
 	// Deprecated: Use BlockSizeTokens instead.
 	BlockSize int `json:"blockSize,omitempty"`
 	// BlockSizeTokens is the number of tokens per block.
-	// A value of zero is treated as "not set" and resolved to the default (16) by NewChunkedTokenDatabase.
+	// Zero or "auto" in JSON/YAML leaves the size unset so NewChunkedTokenDatabase
+	// falls back to the default (16) and precise-prefix-cache-producer derives it
+	// from endpoint metrics.
 	BlockSizeTokens int `json:"blockSizeTokens"`
 	// HashSeed is used to prefix initial hash chunks, similarly to vLLM's NONE_HASH.
 	// This should be aligned with vLLM's `PYTHONHASHSEED` environment variable.
@@ -74,6 +83,48 @@ type TokenProcessorConfig struct {
 	// to the same value.
 	HashAlgorithm string `json:"hashAlgorithm"`
 	initHash      uint64 // cache once
+}
+
+// UnmarshalJSON decodes TokenProcessorConfig, accepting either an integer or
+// "auto" for blockSizeTokens. "auto" and omitted/null values decode to 0.
+func (c *TokenProcessorConfig) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	var raw struct {
+		BlockSize       int             `json:"blockSize,omitempty"`
+		BlockSizeTokens json.RawMessage `json:"blockSizeTokens"`
+		HashSeed        string          `json:"hashSeed"`
+		HashAlgorithm   string          `json:"hashAlgorithm"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	var blockSizeTokens int
+	if trimmed := bytes.TrimSpace(raw.BlockSizeTokens); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if trimmed[0] == '"' {
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err != nil {
+				return fmt.Errorf("invalid blockSizeTokens: %w", err)
+			}
+			if s != BlockSizeAuto {
+				return fmt.Errorf("invalid blockSizeTokens %q: must be a positive integer or %q", s, BlockSizeAuto)
+			}
+		} else {
+			if err := json.Unmarshal(trimmed, &blockSizeTokens); err != nil {
+				return fmt.Errorf("invalid blockSizeTokens: %w", err)
+			}
+		}
+	}
+	*c = TokenProcessorConfig{
+		BlockSize:       raw.BlockSize,
+		BlockSizeTokens: blockSizeTokens,
+		HashSeed:        raw.HashSeed,
+		HashAlgorithm:   raw.HashAlgorithm,
+	}
+	return nil
 }
 
 // DefaultTokenProcessorConfig returns the default configuration for the token processor.
@@ -107,13 +158,17 @@ type TokenProcessor interface {
 
 	// BlockSize returns the number of tokens per block used by this processor.
 	BlockSize() int
+
+	// SetBlockSize updates the number of tokens per block used by this processor.
+	SetBlockSize(blockSize int) error
 }
 
 // chunkedTokenDatabase is a concrete implementation of TokenDatabase.
 // It mimics the chunkedTokenDatabase in the Python code.
 type chunkedTokenDatabase struct {
 	TokenProcessorConfig
-	encoder cbor.EncMode // cached CBOR encoder for interoperable encoding
+	blockSize atomic.Int64
+	encoder   cbor.EncMode // cached CBOR encoder for interoperable encoding
 }
 
 var _ TokenProcessor = &chunkedTokenDatabase{}
@@ -168,10 +223,12 @@ func NewChunkedTokenDatabase(config *TokenProcessorConfig) (TokenProcessor, erro
 		return nil, fmt.Errorf("failed to create CBOR encoder: %w", err)
 	}
 
-	return &chunkedTokenDatabase{
+	db := &chunkedTokenDatabase{
 		TokenProcessorConfig: cfg,
 		encoder:              encoder,
-	}, nil
+	}
+	db.blockSize.Store(int64(cfg.BlockSizeTokens))
+	return db, nil
 }
 
 // getInitHash returns the initial hash for the given model name.
@@ -320,12 +377,20 @@ func (db *chunkedTokenDatabase) prefixHashes(
 
 // BlockSize returns the number of tokens per block.
 func (db *chunkedTokenDatabase) BlockSize() int {
-	return db.BlockSizeTokens
+	return int(db.blockSize.Load())
 }
 
-// chunkTokens splits the input slice of tokens into chunks of size blockSize.
-func (db *chunkedTokenDatabase) chunkTokens(tokens []uint32) [][]uint32 {
-	bs := db.BlockSizeTokens
+// SetBlockSize updates the number of tokens per block used for chunking.
+func (db *chunkedTokenDatabase) SetBlockSize(blockSize int) error {
+	if blockSize <= 0 {
+		return fmt.Errorf("blockSizeTokens must be greater than 0, got %d", blockSize)
+	}
+	db.blockSize.Store(int64(blockSize))
+	return nil
+}
+
+// chunkTokens splits the input slice of tokens into chunks of size bs.
+func (db *chunkedTokenDatabase) chunkTokens(tokens []uint32, bs int) [][]uint32 {
 	var chunks [][]uint32
 	for i := 0; i < len(tokens); i += bs {
 		end := i + bs
@@ -344,10 +409,11 @@ func (db *chunkedTokenDatabase) TokensToKVBlockKeys(
 	parentKey BlockHash, tokens []uint32, modelName string,
 	extraFeatures []*BlockExtraFeatures,
 ) ([]BlockHash, error) {
-	chunks := db.chunkTokens(tokens)
+	bs := db.BlockSize()
+	chunks := db.chunkTokens(tokens, bs)
 	keys, err := db.chunksToKVBlockKeys(parentKey, chunks, modelName, extraFeatures, 0)
 	if err != nil {
-		return nil, fmt.Errorf("%w (blockSizeTokens=%d, tokens=%d)", err, db.BlockSizeTokens, len(tokens))
+		return nil, fmt.Errorf("%w (blockSizeTokens=%d, tokens=%d)", err, bs, len(tokens))
 	}
 	return keys, nil
 }

@@ -204,6 +204,31 @@ func TestTokenProcessorConfig_JSONUnmarshal(t *testing.T) {
 			json:            `{"blockSizeTokens": 16, "hashSeed": "abc"}`,
 			wantBlockTokens: 16,
 		},
+		{
+			name:            "blockSizeTokens_auto_decodes_to_zero",
+			json:            `{"blockSizeTokens": "auto", "hashSeed": "abc"}`,
+			wantBlockTokens: 0,
+		},
+		{
+			name:            "blockSizeTokens_null_decodes_to_zero",
+			json:            `{"blockSizeTokens": null}`,
+			wantBlockTokens: 0,
+		},
+		{
+			name:    "blockSizeTokens_invalid_string_rejected",
+			json:    `{"blockSizeTokens": "bogus"}`,
+			wantErr: true,
+		},
+		{
+			name:    "blockSizeTokens_float_rejected",
+			json:    `{"blockSizeTokens": 16.5}`,
+			wantErr: true,
+		},
+		{
+			name:    "unknown_field_rejected",
+			json:    `{"blockSizeTokens": 16, "unknownField": true}`,
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -1132,6 +1157,66 @@ func TestXXH64_PartialTrailingBlockExcluded(t *testing.T) {
 	shortKeys, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens[:8], "test-model", nil)
 	require.NoError(t, err)
 	assert.Empty(t, shortKeys)
+}
+
+func TestTokenProcessor_SetBlockSize(t *testing.T) {
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+		BlockSizeTokens: 16,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 16, processor.BlockSize())
+
+	tokens := make([]uint32, 128)
+	for i := range tokens {
+		tokens[i] = uint32(i + 1) //#nosec G115 -- test data
+	}
+
+	keys16, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "model", nil)
+	require.NoError(t, err)
+	assert.Len(t, keys16, 8)
+
+	require.NoError(t, processor.SetBlockSize(64))
+	assert.Equal(t, 64, processor.BlockSize())
+
+	keys64, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "model", nil)
+	require.NoError(t, err)
+	assert.Len(t, keys64, 2)
+
+	require.Error(t, processor.SetBlockSize(0))
+	require.Error(t, processor.SetBlockSize(-4))
+	assert.Equal(t, 64, processor.BlockSize())
+}
+
+func TestTokenProcessor_SetBlockSizeConcurrent(t *testing.T) {
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+		BlockSizeTokens: 16,
+	})
+	require.NoError(t, err)
+
+	tokens := make([]uint32, 256)
+	for i := range tokens {
+		tokens[i] = uint32(i + 1) //#nosec G115 -- test data
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for _, bs := range []int{16, 32, 64, 128, 256} {
+			assert.NoError(t, processor.SetBlockSize(bs))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			bs := processor.BlockSize()
+			assert.Positive(t, bs)
+			keys, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "model", nil)
+			assert.NoError(t, err)
+			assert.NotEmpty(t, keys)
+		}
+	}()
+	wg.Wait()
 }
 
 func benchmarkTokensToKVBlockKeys(b *testing.B, algorithm string) {

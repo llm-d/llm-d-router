@@ -141,6 +141,17 @@ var mmPromptTokens = prometheus.NewHistogramVec(
 	[]string{"plugin_name", "plugin_type", "endpoint_role"},
 )
 
+var blockSizeMismatchEndpoints = prometheus.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+		Name:      "prefix_block_size_mismatch_endpoints",
+		Help: metricsutil.HelpMsgWithStability(
+			"Endpoints whose effective KV block size exceeds the producer's blockSizeTokens, placing the index on the 1:many mapping path.",
+			compbasemetrics.ALPHA),
+	},
+	[]string{"plugin_name", "plugin_type"},
+)
+
 var registerOnce sync.Once
 
 // Register makes the shared prefix metrics collectable. Every prefix producer
@@ -148,7 +159,8 @@ var registerOnce sync.Once
 func Register() {
 	registerOnce.Do(func() {
 		metrics.Registry.MustRegister(predictedCachedTokens, bestPredictedCachedTokens,
-			bestAvailableCachedTokens, promptTokens, gpuMissTokens, mmPredictedCachedTokens, mmPromptTokens)
+			bestAvailableCachedTokens, promptTokens, gpuMissTokens, mmPredictedCachedTokens, mmPromptTokens,
+			blockSizeMismatchEndpoints)
 	})
 }
 
@@ -233,6 +245,12 @@ func RecordGPUMiss(pluginName, pluginType, role string, m GPUMiss) {
 func RecordMMPrediction(pluginName, pluginType, role string, mmPredictedCached, mmPrompt int) {
 	mmPredictedCachedTokens.WithLabelValues(pluginName, pluginType, role).Observe(float64(mmPredictedCached))
 	mmPromptTokens.WithLabelValues(pluginName, pluginType, role).Observe(float64(mmPrompt))
+}
+
+// SetBlockSizeMismatchEndpoints reports how many endpoints currently have an
+// effective KV block size larger than the producer's blockSizeTokens.
+func SetBlockSizeMismatchEndpoints(pluginName, pluginType string, count int) {
+	blockSizeMismatchEndpoints.WithLabelValues(pluginName, pluginType).Set(float64(count))
 }
 
 // PredictionTarget returns the profile result whose first target endpoint the

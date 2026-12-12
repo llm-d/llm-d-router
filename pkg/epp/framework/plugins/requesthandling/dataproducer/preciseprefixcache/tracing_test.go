@@ -272,7 +272,7 @@ func TestPreRequest_MultiPromptMMTotalBlocksSums(t *testing.T) {
 
 	const name = "precise-mm-span-multi"
 	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
-	p.blockSizeTokens = testBlockSize
+	p.blockSizeTokens.Store(testBlockSize)
 
 	endpoint := freshEndpoints()[0]
 	endpoint.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(2, 2, testBlockSize).
@@ -309,7 +309,7 @@ func TestPreRequest_EmitsChosenEndpointMMBlocks(t *testing.T) {
 
 	const name = "precise-mm-span"
 	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
-	p.blockSizeTokens = testBlockSize
+	p.blockSizeTokens.Store(testBlockSize)
 
 	chosen, warmer := freshEndpoints()[0], freshEndpoints()[1]
 	chosen.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(3, 8, testBlockSize).
@@ -337,7 +337,7 @@ func TestPreRequest_NoMMAttributionOmitsMMBlockAttributes(t *testing.T) {
 
 	const name = "precise-mm-span-none"
 	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
-	p.blockSizeTokens = testBlockSize
+	p.blockSizeTokens.Store(testBlockSize)
 
 	endpoint := freshEndpoints()[0]
 	endpoint.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(2, 8, testBlockSize).WithCachedBlockCount(2))

@@ -647,6 +647,7 @@ match data but is not instrumented here. Requests that reach no endpoint are not
 | `llm_d_epp_prefix_gpu_miss_tokens_total` | Counter | `plugin_name`, `plugin_type`, `endpoint_role`, `reason` | Prompt tokens the chosen endpoint does not hold in GPU memory, by where the index holds them. Precise prefix-cache producer only. |
 | `llm_d_epp_prefix_mm_predicted_cached_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role` | Multimodal prompt tokens predicted to hit the chosen endpoint's prefix cache. |
 | `llm_d_epp_prefix_mm_prompt_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role` | Multimodal prompt tokens the multimodal prediction was measured against. |
+| `llm_d_epp_prefix_block_size_mismatch_endpoints` | Gauge | `plugin_name`, `plugin_type` | Endpoints whose effective KV block size exceeds the producer's `blockSizeTokens` (1:many mapping path). Precise prefix-cache producer only. |
 
 For a request disaggregated into prefill and decode stages, the prediction is recorded for the
 endpoint of the prefill profile the scheduling result names, and `endpoint_role` is `prefill`,
