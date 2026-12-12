@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
@@ -441,6 +442,101 @@ func (fx *mooncakeEngineMapTest) statusOrDefault(stage *atomic.Int32) int {
 		return code
 	}
 	return http.StatusOK
+}
+
+func TestMooncakePrefillCachedTokens(t *testing.T) {
+	const decodeUsage = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49}}}`
+	const prefillUsage = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}}}`
+	const prefillUsageZero = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":0}}}`
+	const streamRequest = `{"model":"Qwen/Qwen2-0.5B","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"stream":true,"stream_options":{"include_usage":true}}`
+	const streamDecodeResponse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49}}}\n\n" +
+		"data: [DONE]\n"
+
+	for _, tc := range []struct {
+		name            string
+		prefillResponse string
+		decodeFirst     bool
+		streaming       bool
+		want            int
+	}{
+		{name: "prefill_first", prefillResponse: prefillUsage, want: 7},
+		{name: "zero_cached_tokens", prefillResponse: prefillUsageZero, want: 0},
+		{name: "decode_does_not_wait", prefillResponse: prefillUsage, decodeFirst: true, want: 49},
+		{name: "no_prefill_usage", prefillResponse: `{}`, want: 49},
+		{name: "stream_prefill_first", prefillResponse: prefillUsage, streaming: true, want: 7},
+		{name: "stream_decode_first", prefillResponse: prefillUsage, decodeFirst: true, streaming: true, want: 7},
+		{name: "stream_no_prefill_usage", prefillResponse: `{}`, streaming: true, want: 49},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const prefillHost = "prefill:8000"
+				decodeURL := &url.URL{Scheme: "http", Host: "decode:8000"}
+				s := NewProxy(Config{DecoderURL: decodeURL, KVConnector: constants.KVConnectorMooncake})
+				s.mooncakeEngineIDs.Add(prefillHost, map[string]string{"0": "engine"})
+
+				prefillReady, decodeReady := make(chan struct{}), make(chan struct{})
+				s.prefillerProxies.Add(prefillHost, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-prefillReady
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.prefillResponse)
+				}))
+				request, contentType, response := chatCompletionsRequestBody, "application/json", decodeUsage
+				if tc.streaming {
+					request, contentType, response = streamRequest, eventStreamContentType, streamDecodeResponse
+				}
+				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-decodeReady
+					w.Header().Set("Content-Type", contentType)
+					_, _ = io.WriteString(w, response)
+				})
+
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(request))
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					s.handleMooncake(rec, withContextLogger(s, r), prefillHost, reqcommon.APITypeChatCompletions)
+				}()
+
+				first, second := prefillReady, decodeReady
+				if tc.decodeFirst {
+					first, second = decodeReady, prefillReady
+				}
+				close(first)
+				// Let the proxy process the first response while the other handler is blocked.
+				synctest.Wait()
+				returned := false
+				select {
+				case <-done:
+					returned = true
+				default:
+				}
+				close(second)
+				<-done
+
+				require.Equal(t, tc.decodeFirst && !tc.streaming, returned, "unexpected completion while the second backend was blocked")
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				if tc.streaming {
+					require.Contains(t, rec.Body.String(), fmt.Sprintf(`"cached_tokens":%d`, tc.want))
+					if tc.want != 49 {
+						require.NotContains(t, rec.Body.String(), `"cached_tokens":49`)
+					}
+					return
+				}
+				var result struct {
+					Usage struct {
+						PromptTokensDetails struct {
+							CachedTokens *int `json:"cached_tokens"`
+						} `json:"prompt_tokens_details"`
+					} `json:"usage"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+				require.NotNil(t, result.Usage.PromptTokensDetails.CachedTokens)
+				require.Equal(t, tc.want, *result.Usage.PromptTokensDetails.CachedTokens)
+			})
+		})
+	}
 }
 
 // A failed request must drop the cached engine map: vLLM mints a new engine_id
