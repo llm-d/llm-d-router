@@ -76,6 +76,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/redis"
 	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
+	grpcdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/grpc"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/attribute"
@@ -986,6 +987,7 @@ func (r *Runner) registerInTreePlugins() {
 	// multicluster variant
 	fwkplugin.Register(discoveryfile.MultiClusterPluginType, fwkplugin.StabilityAlpha, discoveryfile.MultiClusterFactory)
 	// Alpha
+	fwkplugin.Register(grpcdiscovery.PluginType, fwkplugin.StabilityAlpha, grpcdiscovery.Factory)
 	fwkplugin.Register(k8speer.PluginType, fwkplugin.StabilityAlpha, k8speer.Factory)
 
 	// register request header processor plugins
@@ -1646,6 +1648,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 			endpointsAPI = runserver.NewEndpointsAPIHandler(ds, func() bool {
 				select {
 				case <-disc.Ready():
+					if checker, ok := disc.(fwkplugin.ReadinessChecker); ok {
+						return checker.CheckReady() == nil
+					}
 					return true
 				default:
 					return false
