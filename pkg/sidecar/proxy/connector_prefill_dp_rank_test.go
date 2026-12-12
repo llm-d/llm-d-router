@@ -549,6 +549,58 @@ func TestMooncakePrefillDPRankNoneSelectsRandomRank(t *testing.T) {
 	require.Equal(t, wantEngine, decodeRemoteEngineID(t, path.decode, 0))
 }
 
+// Reproduces llm-d/llm-d-router#4938: with no EPP-picked rank, the sidecar
+// auto-picks a bootstrap entry whose raw key is a LOCAL dp rank, but the
+// prefill frontend routes the header by GLOBAL rank. The pinned header must
+// be the picked engine's global rank parsed from the "_dpN" engine_id suffix,
+// so the header names the same engine whose engine_id decode receives.
+func TestMooncakePrefillDPRankNoneUsesGlobalRankFromSuffix(t *testing.T) {
+	// Pod started with --data-parallel-start-rank 6: local keys, global suffixes.
+	engines := map[string]string{"6": "engine-abc_dp6", "7": "engine-abc_dp7"}
+	bootstrap := startMooncakeBootstrapStub(t, `{"0": {"engine_id": "engine-abc_dp6"}, "1": {"engine_id": "engine-abc_dp7"}}`)
+	path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, bootstrap.port)
+
+	resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+		routing.PrefillEndpointHeader:         path.prefillHostPort,
+		routing.PrefillDataParallelRankHeader: routing.NoDataParallelRank,
+		routing.DataParallelRankHeader:        "0",
+	})
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	waitForCompletionCount(t, path.prefill, 1)
+
+	gotRank := path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader)
+	wantEngine, ok := engines[gotRank]
+	require.True(t, ok, "unexpected prefill rank %q: want a global rank from the engine_id suffix, got a raw local key", gotRank)
+	require.Equal(t, wantEngine, decodeRemoteEngineID(t, path.decode, 0))
+}
+
+func TestMooncakeGlobalRankFromEngineIDSuffix(t *testing.T) {
+	tests := []struct {
+		name      string
+		engineID  string
+		wantRank  string
+		wantFound bool
+	}{
+		{name: "vllm uuid suffix", engineID: "8f3e1c2b9a4d_dp6", wantRank: "6", wantFound: true},
+		{name: "plain id with suffix", engineID: "engine-abc_dp11", wantRank: "11", wantFound: true},
+		{name: "zero suffix", engineID: "engine-abc_dp0", wantRank: "0", wantFound: true},
+		{name: "no suffix", engineID: "test-engine-abc123", wantFound: false},
+		{name: "sglang style id", engineID: "sgl-engine-20250101_abc", wantFound: false},
+		{name: "non numeric suffix", engineID: "engine-abc_dpX", wantFound: false},
+		{name: "negative suffix", engineID: "engine-abc_dp-1", wantFound: false},
+		{name: "trailing junk suffix", engineID: "engine-abc_dp6x", wantFound: false},
+		{name: "empty id", engineID: "", wantFound: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rank, ok := mooncakeGlobalRank(tt.engineID)
+			require.Equal(t, tt.wantFound, ok)
+			require.Equal(t, tt.wantRank, rank)
+		})
+	}
+}
+
 func TestMooncakePrefillDPRankCanonicalizesNumericHeader(t *testing.T) {
 	bootstrap := startMooncakeBootstrapStub(t, `{"0": {"engine_id": "engine-dp0"}, "1": {"engine_id": "engine-dp1"}}`)
 	path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, bootstrap.port)
