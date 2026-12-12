@@ -27,6 +27,7 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
@@ -373,19 +374,9 @@ func ensureSaturationDetectorWithRegistration(
 		}
 	}
 
-	// utilization-detector corrects its scraped queue depth for scrape lag only with InFlightLoad,
-	// which it consumes as optional, so no producer is created for it. When flow control gates on
-	// it, register the default producer so dispatch counts the requests the last scrape missed.
-	featureGates, err := loadFeatureConfig(cfg.FeatureGates)
-	if err != nil {
-		return fmt.Errorf("failed to load feature gates: %w", err)
-	}
-	if registerDefaults && featureGates[flowcontrol.FeatureGate] {
-		if sd, ok := allPlugins[sdConfig.PluginRef]; ok && sd.TypedName().Type == utilization.UtilizationDetectorType &&
-			!hasPluginOfType(allPlugins, inflightloadconstants.InFlightLoadProducerType) {
-			if err := registerDefaultPlugin(cfg, handle, inflightloadconstants.InFlightLoadProducerType); err != nil {
-				return err
-			}
+	if registerDefaults {
+		if err := ensureInFlightLoadProducer(cfg, handle, allPlugins, sdConfig.PluginRef); err != nil {
+			return err
 		}
 	}
 
@@ -395,6 +386,53 @@ func ensureSaturationDetectorWithRegistration(
 		}
 	}
 	return nil
+}
+
+// ensureInFlightLoadProducer registers the default inflight-load-producer when flow control gates on
+// a utilization-detector, directly or as a child of a composite detector, and the configuration has
+// no producer. utilization-detector corrects its scraped queue depth for scrape lag only with
+// InFlightLoad, which it consumes as optional, so no producer is created for it otherwise.
+func ensureInFlightLoadProducer(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	detectorRef string,
+) error {
+	featureGates, err := loadFeatureConfig(cfg.FeatureGates)
+	if err != nil {
+		return fmt.Errorf("failed to load feature gates: %w", err)
+	}
+	if sd, ok := allPlugins[detectorRef]; !ok || !featureGates[flowcontrol.FeatureGate] || !usesUtilizationDetector(sd) {
+		return nil
+	}
+	// A producer configured under any name is used, and a plugin of another type configured under
+	// the default name is kept rather than replaced.
+	if _, taken := allPlugins[inflightloadconstants.InFlightLoadProducerType]; taken ||
+		hasPluginOfType(allPlugins, inflightloadconstants.InFlightLoadProducerType) {
+		return nil
+	}
+	return registerDefaultPlugin(cfg, handle, inflightloadconstants.InFlightLoadProducerType)
+}
+
+// childDetectors is implemented by a composite saturation detector.
+type childDetectors interface {
+	ChildDetectors() []fwkfc.SaturationDetector
+}
+
+// usesUtilizationDetector reports whether p is a utilization-detector or a composite detector with
+// one among its children, at any depth.
+func usesUtilizationDetector(p fwkplugin.Plugin) bool {
+	if p.TypedName().Type == utilization.UtilizationDetectorType {
+		return true
+	}
+	if composite, ok := p.(childDetectors); ok {
+		for _, child := range composite.ChildDetectors() {
+			if usesUtilizationDetector(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func injectFilterIntoProfiles(profiles []configapiv1.SchedulingProfile, pluginRef string) {
