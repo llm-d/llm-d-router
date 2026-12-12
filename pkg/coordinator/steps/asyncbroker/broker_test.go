@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1130,4 +1131,19 @@ func TestAsyncBrokerRetryReattaches(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "chat.completion")
 		assert.Equal(t, int64(0), queueLen(t, rdb), "no enqueue for a completed request")
 	})
+}
+
+// TestAsyncBrokerConfigHugeSecondsDoNotOverflow checks that very large
+// fetch_grace_seconds and wait_cap_seconds values are clamped instead of
+// wrapping to a negative time.Duration.
+func TestAsyncBrokerConfigHugeSecondsDoNotOverflow(t *testing.T) {
+	huge := int64(math.MaxInt64)
+	cfg := &asyncBrokerConfig{FetchGraceSeconds: &huge, WaitCapSeconds: huge}
+
+	assert.Equal(t, time.Duration(maxTimeoutSeconds)*time.Second, cfg.fetchGrace())
+	assert.Equal(t, cfg.fetchGrace(), cfg.waitGrace())
+	assert.Equal(t, time.Duration(maxTimeoutSeconds)*time.Second, cfg.waitCap())
+
+	assert.Equal(t, time.Duration(0), (&asyncBrokerConfig{}).waitCap())
+	assert.Equal(t, 30*time.Second, (&asyncBrokerConfig{WaitCapSeconds: 30}).waitCap())
 }
