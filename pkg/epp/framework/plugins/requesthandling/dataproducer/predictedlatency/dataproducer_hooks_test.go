@@ -38,6 +38,7 @@ import (
 	attrmm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/multimodal"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	latencypredictor "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 func TestProducesConsumes(t *testing.T) {
@@ -212,6 +213,114 @@ func TestProduce_TimeSinceReceivedCountsAgainstTTFT(t *testing.T) {
 				assert.Equal(t, tt.wantTTFTValid, info.TTFTValid(), "TTFTValid")
 				assert.InDelta(t, tt.wantHeadroom, info.TTFTHeadroom(), 1e-9, "TTFTHeadroom")
 			})
+		})
+	}
+}
+
+// TestProduce_TPOTOnlyRequest verifies that a request with only a TPOT SLO is judged on TPOT alone by
+// the endpoints that generate tokens, that the other endpoints cannot show the SLO is met, and that
+// requests with both SLOs or none are judged as before.
+func TestProduce_TPOTOnlyRequest(t *testing.T) {
+	type endpointResult struct {
+		valid                      bool
+		ttftHeadroom, tpotHeadroom float64
+	}
+	tests := []struct {
+		name             string
+		nonStreaming     bool
+		noRoleLabel      bool   // endpointRoleLabel unset, as in a pool without P/D
+		prefillRole      string // role of the endpoint that does not serve decode; prefill when empty
+		ttftSLO, tpotSLO float64
+		decodeTPOT       float64
+		wantPrefill      endpointResult
+		wantDecode       endpointResult
+	}{
+		{
+			name:        "decode_within_the_slo",
+			tpotSLO:     50,
+			decodeTPOT:  40,
+			wantPrefill: endpointResult{valid: false, ttftHeadroom: -500},
+			wantDecode:  endpointResult{valid: true, tpotHeadroom: 10},
+		},
+		{
+			name:        "decode_exceeds_the_slo",
+			tpotSLO:     50,
+			decodeTPOT:  60,
+			wantPrefill: endpointResult{valid: false, ttftHeadroom: -500},
+			wantDecode:  endpointResult{valid: false, tpotHeadroom: -10},
+		},
+		{
+			name:        "encode_prefill_endpoint_does_not_stand_in_for_decode",
+			prefillRole: bylabel.RoleEncodePrefill,
+			tpotSLO:     50,
+			decodeTPOT:  60,
+			wantPrefill: endpointResult{valid: false, ttftHeadroom: -500, tpotHeadroom: 30},
+			wantDecode:  endpointResult{valid: false, tpotHeadroom: -10},
+		},
+		{
+			name:         "non_streaming_judges_no_endpoint_on_tpot",
+			nonStreaming: true,
+			tpotSLO:      50,
+			decodeTPOT:   40,
+			wantPrefill:  endpointResult{valid: false, ttftHeadroom: -500},
+			wantDecode:   endpointResult{valid: false, ttftHeadroom: -100},
+		},
+		{
+			name:        "role_label_unset_judges_every_endpoint_on_tpot",
+			noRoleLabel: true,
+			tpotSLO:     50,
+			decodeTPOT:  60,
+			wantPrefill: endpointResult{valid: true, tpotHeadroom: 30},
+			wantDecode:  endpointResult{valid: false, tpotHeadroom: -10},
+		},
+		{
+			name:        "both_slos_still_judge_decode_on_ttft",
+			ttftSLO:     50,
+			tpotSLO:     50,
+			decodeTPOT:  40,
+			wantPrefill: endpointResult{valid: false, ttftHeadroom: -450},
+			wantDecode:  endpointResult{valid: false, ttftHeadroom: -50, tpotHeadroom: 10},
+		},
+		{
+			name:        "no_slo_keeps_ttft_headroom_on_decode",
+			decodeTPOT:  40,
+			wantPrefill: endpointResult{valid: false, ttftHeadroom: -500},
+			wantDecode:  endpointResult{valid: false, ttftHeadroom: -100, tpotHeadroom: -40},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig
+			cfg.StreamingMode = !tt.nonStreaming
+			if !tt.noRoleLabel {
+				cfg.EndpointRoleLabel = "role"
+			}
+			pl := NewPredictedLatency(LatencyDataProviderPluginType, cfg, &mockPredictor{
+				bulkPredictionsOverride: []latencypredictor.PredictionResponse{
+					{TTFT: 500, TPOT: 20},
+					{TTFT: 100, TPOT: tt.decodeTPOT},
+				},
+			})
+			prefillRole := bylabel.RolePrefill
+			if tt.prefillRole != "" {
+				prefillRole = tt.prefillRole
+			}
+			prefill := createTestEndpointWithLabels("prefill", 0.1, 0, 0, map[string]string{"role": prefillRole})
+			decode := createTestEndpointWithLabels("decode", 0.1, 0, 0, map[string]string{"role": bylabel.RoleDecode})
+
+			request := createTestInferenceRequest("req", tt.ttftSLO, tt.tpotSLO)
+			require.NoError(t, pl.Produce(context.Background(), request, []fwksched.Endpoint{prefill, decode}))
+
+			for endpoint, want := range map[fwksched.Endpoint]endpointResult{prefill: tt.wantPrefill, decode: tt.wantDecode} {
+				name := endpoint.GetMetadata().ID.Name
+				raw, ok := endpoint.Get(pl.latencyPredictionInfoDataKey)
+				require.True(t, ok, name)
+				info := raw.(*attrlatency.LatencyPredictionInfo)
+				assert.Equal(t, want.valid, info.IsValid(), "%s IsValid", name)
+				assert.InDelta(t, want.ttftHeadroom, info.TTFTHeadroom(), 1e-9, "%s TTFTHeadroom", name)
+				assert.InDelta(t, want.tpotHeadroom, info.TPOTHeadroom(), 1e-9, "%s TPOTHeadroom", name)
+			}
 		})
 	}
 }
