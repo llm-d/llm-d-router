@@ -223,6 +223,37 @@ func TestGetBlockHashesMultiModalSpansMatchReference(t *testing.T) {
 	}
 }
 
+func TestGetBlockHashesMultiModalAllocs(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	tokens := make([]uint32, 2048*64)
+	for i := range tokens {
+		tokens[i] = uint32(i)
+	}
+	features := make([]fwkrequest.MultiModalFeature, 256)
+	for i := range features {
+		features[i] = fwkrequest.MultiModalFeature{
+			Modality: "image",
+			Hash:     fmt.Sprintf("%064d", i),
+			Offset:   i * (len(tokens) / len(features)),
+			Length:   96,
+		}
+	}
+	features[0].Length = len(tokens)
+	req := &fwksched.InferenceRequest{TargetModel: "bench-model", Body: &fwkrequest.InferenceRequestBody{
+		TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+			TokenIDs: tokens, MultiModalFeatures: features,
+		}}}}}
+
+	// Hashing must not allocate per block or per multimodal feature: only the
+	// output slices and the sorted feature copy allocate (4 allocs total).
+	const maxAllocs = 10
+	if got := testing.AllocsPerRun(50, func() {
+		GetBlockHashesWithPromptTokens(ctx, req, 64, 2048)
+	}); got > maxAllocs {
+		t.Errorf("GetBlockHashesWithPromptTokens multimodal allocations regressed: got %.0f, ceiling %d", got, maxAllocs)
+	}
+}
+
 func BenchmarkGetBlockHashesMultiModal(b *testing.B) {
 	for _, tt := range []struct {
 		name         string

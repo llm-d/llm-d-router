@@ -58,3 +58,83 @@ kind: EndpointPickerConfig
 	assert.Equal(t, map[fwkplugin.DataKey]any{fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType): &fwkdl.PollStatus{}},
 		producer.Produces())
 }
+
+// TestHealthDataSourceConfigLoad loads the documented health-data-source and
+// endpoint-health-filter configuration through the production config path.
+func TestHealthDataSourceConfigLoad(t *testing.T) {
+	const plugins = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: health-data-source
+  name: health
+  parameters:
+    path: /health
+    interval: 2s
+- type: endpoint-health-filter
+  parameters:
+    pollSource: health
+- type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: endpoint-health-filter
+  - pluginRef: max-score-picker
+`
+	const withSource = plugins + `dataLayer:
+  sources:
+  - pluginRef: health
+`
+	// The source alone, so the stability error names it rather than the
+	// endpoint-health-filter, which is Alpha too.
+	const sourceOnly = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: health-data-source
+  name: health
+- type: max-score-picker
+- type: single-profile-handler
+dataLayer:
+  sources:
+  - pluginRef: health
+`
+	for name, tc := range map[string]struct {
+		config            string
+		allowExperimental bool
+		wantErr           string
+	}{
+		"loads":                  {config: withSource, allowExperimental: true},
+		"alpha plugins disabled": {config: sourceOnly, wantErr: "(type: 'health-data-source') has Alpha stability"},
+		"source not listed": {config: plugins, allowExperimental: true,
+			wantErr: "no default producer found for missing data key poll-status/health"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			opts := runserver.NewOptions()
+			opts.ConfigText = tc.config
+			opts.PoolName = "poll-status-test-pool"
+			opts.AllowExperimentalPlugins = tc.allowExperimental
+
+			r := NewRunner()
+			rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+			if err == nil {
+				ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
+				_, err = r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
+			}
+			if err == nil {
+				err = fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins)
+			}
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			want := datalayer.NewPollStatusProducer(nil).TypedName().Name
+			producer, ok := r.PluginHandle.Plugin(want).(fwkplugin.ProducerPlugin)
+			require.True(t, ok, "the poll status producer is registered on the plugin handle")
+			assert.Contains(t, producer.Produces(), fwkdl.PollStatusDataKey("health"))
+		})
+	}
+}
