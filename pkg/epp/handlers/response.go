@@ -591,6 +591,15 @@ func (s *StreamingServer) generateResponseHeaderResponse(reqCtx *RequestContext)
 	if _, ok := reqCtx.Response.Headers[routing.FailedStageHeader]; ok {
 		mutation.RemoveHeaders = []string{routing.FailedStageHeader}
 	}
+	// finishResponse rewrites the model name back to the client-facing name in a
+	// non-streaming body, which can change the body length. content-length is a
+	// protocol header, so generateResponseHeaders leaves the upstream value out
+	// of SetHeaders; without removing it here Envoy forwards the stale length
+	// and the client reads a truncated body or desyncs on the connection.
+	if !reqCtx.modelServerStreaming && reqCtx.TargetModelName != "" &&
+		reqCtx.TargetModelName != reqCtx.IncomingModelName {
+		mutation.RemoveHeaders = append(mutation.RemoveHeaders, "content-length")
+	}
 	return &extProcPb.ProcessingResponse{
 		Response: &extProcPb.ProcessingResponse_ResponseHeaders{
 			ResponseHeaders: &extProcPb.HeadersResponse{
