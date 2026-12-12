@@ -68,7 +68,13 @@ flowControl:
 		usage       string
 		wantService float64
 	}{
-		{name: "without_usage", wantService: 6},
+		{
+			// The passthrough backend produces no tokens for a text prompt, so only the 3 streamed
+			// events are charged, at 2 each.
+			name:        "without_usage",
+			plugins:     "\n- type: token-producer\n  parameters:\n    backend: passthrough",
+			wantService: 6,
+		},
 		{
 			// inflight-load-producer consumes TokenizedPrompt, so the estimate token producer runs
 			// and packs "user" + "hello" into 3 tokens, which survive to the response phase.
@@ -77,9 +83,11 @@ flowControl:
 			wantService: 9,
 		},
 		{
+			// 2 + 2*5. Ignoring the usage would charge the 3 estimated prompt tokens and the 3
+			// events instead: 3 + 2*3 = 9.
 			name:        "reported_usage",
-			usage:       `,"usage":{"prompt_tokens":3,"completion_tokens":3,"total_tokens":6}`,
-			wantService: 9,
+			usage:       `,"usage":{"prompt_tokens":2,"completion_tokens":5,"total_tokens":7}`,
+			wantService: 12,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -64,7 +64,10 @@ flowControl:
 		usage       string
 		wantService float64
 	}{
-		{name: "without_usage", wantService: 6},
+		// Flow control on the default utilization-detector registers inflight-load-producer, whose
+		// TokenizedPrompt dependency runs the estimate token producer: 3 prompt tokens at a cost
+		// of 1 each on top of 3 streamed events at 2 each.
+		{name: "without_usage", wantService: 9},
 		{
 			name:        "reported_usage",
 			usage:       `,"usage":{"prompt_tokens":0,"completion_tokens":10,"total_tokens":10}`,
