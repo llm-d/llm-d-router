@@ -364,6 +364,13 @@ func (p *Prompt) UnmarshalJSON(data []byte) error {
 		p.TokenIDs = tokenIDs
 		return nil
 	}
+	// An array the scanner refuses may still be token IDs written in another
+	// number form ("1e0"); reading it here keeps it out of the []any decode
+	// below, which costs a float64 and a slice slot per token.
+	if tokenIDs, ok := parseTokenIDRows(data); ok {
+		p.TokenIDs = tokenIDs
+		return nil
+	}
 
 	var raw any
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -603,6 +610,12 @@ type EmbeddingsInput struct {
 func (e *EmbeddingsInput) UnmarshalJSON(data []byte) error {
 	*e = EmbeddingsInput{}
 	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
+		e.TokenIDs = tokenIDs
+		return nil
+	}
+	// As in Prompt.UnmarshalJSON: keep a token-ID array in another number form
+	// out of the []any decode below.
+	if tokenIDs, ok := parseTokenIDRows(data); ok {
 		e.TokenIDs = tokenIDs
 		return nil
 	}
@@ -886,12 +899,17 @@ type generateRequestCanonicalTokenIDs struct {
 
 func (t *generateRequestCanonicalTokenIDs) UnmarshalJSON(data []byte) error {
 	t.Seen = true
-	tokenIDs, ok := ParseCanonicalTokenIDs(data)
-	if !ok {
-		return errNonCanonicalTokenIDs
+	if tokenIDs, ok := parseCanonicalTokenIDs(data, true); ok {
+		t.Values = tokenIDs
+		return nil
 	}
-	t.Values = tokenIDs
-	return nil
+	// token_ids is one list, so an array of arrays is not a value this field
+	// holds even when its numbers are readable.
+	if tokenIDs, ok := parseTokenIDListTokens(data); ok {
+		t.Values = tokenIDs
+		return nil
+	}
+	return errNonCanonicalTokenIDs
 }
 
 type generateRequestFastWire struct {

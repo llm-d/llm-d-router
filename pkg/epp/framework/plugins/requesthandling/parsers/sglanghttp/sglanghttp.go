@@ -266,6 +266,11 @@ func parseText(data json.RawMessage) (string, error) {
 }
 
 func parseInputIDs(data json.RawMessage) ([]uint32, error) {
+	// Strict on purpose: the fallback is a []uint32 decode, which refuses every
+	// decimal form, and the raw input_ids are forwarded to SGLang either way.
+	// Reading "1.0" here would pass on a value the fallback rejects, and would
+	// still refuse "1e0", so the two paths would disagree on which decimals a
+	// client may send.
 	if ids, ok := request.ParseCanonicalTokenIDs(data); ok {
 		return ids, nil
 	}
