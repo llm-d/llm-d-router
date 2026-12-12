@@ -19,6 +19,7 @@ package latencypredictorclient
 import (
 	"context"
 	"log"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -86,6 +87,13 @@ func DefaultConfig() *Config {
 	}
 }
 
+// fitsDuration reports whether n units can be represented as a time.Duration.
+// Larger values overflow int64 and wrap to a negative duration, which makes
+// time.NewTicker panic and an http.Client time out every request at once.
+func fitsDuration(n int, unit time.Duration) bool {
+	return int64(n) <= math.MaxInt64/int64(unit)
+}
+
 func ConfigFromEnv() *Config {
 	cfg := DefaultConfig()
 
@@ -109,7 +117,7 @@ func ConfigFromEnv() *Config {
 		}
 	}
 	if intervalStr := os.Getenv("LATENCY_FLUSH_INTERVAL_SEC"); intervalStr != "" {
-		if sec, err := strconv.Atoi(intervalStr); err == nil && sec > 0 {
+		if sec, err := strconv.Atoi(intervalStr); err == nil && sec > 0 && fitsDuration(sec, time.Second) {
 			cfg.FlushInterval = time.Duration(sec) * time.Second
 		}
 	}
@@ -117,12 +125,12 @@ func ConfigFromEnv() *Config {
 		cfg.UseNativeXGBoost = strings.ToLower(nativeStr) == "true"
 	}
 	if timeoutStr := os.Getenv("LATENCY_HTTP_TIMEOUT_SEC"); timeoutStr != "" {
-		if sec, err := strconv.Atoi(timeoutStr); err == nil && sec > 0 {
+		if sec, err := strconv.Atoi(timeoutStr); err == nil && sec > 0 && fitsDuration(sec, time.Second) {
 			cfg.HTTPTimeout = time.Duration(sec) * time.Second
 		}
 	}
 	if s := os.Getenv("LATENCY_METRICS_INTERVAL_SEC"); s != "" {
-		if sec, err := strconv.Atoi(s); err == nil && sec > 0 {
+		if sec, err := strconv.Atoi(s); err == nil && sec > 0 && fitsDuration(sec, time.Second) {
 			cfg.MetricsRefreshInterval = time.Duration(sec) * time.Second
 		}
 	}
@@ -132,7 +140,7 @@ func ConfigFromEnv() *Config {
 		}
 	}
 	if msStr := os.Getenv("LATENCY_COALESCE_WINDOW_MS"); msStr != "" {
-		if ms, err := strconv.Atoi(msStr); err == nil && ms >= 0 {
+		if ms, err := strconv.Atoi(msStr); err == nil && ms >= 0 && fitsDuration(ms, time.Millisecond) {
 			cfg.CoalesceWindow = time.Duration(ms) * time.Millisecond
 		}
 	}
