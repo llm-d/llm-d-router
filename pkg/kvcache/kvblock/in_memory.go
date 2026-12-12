@@ -517,7 +517,8 @@ func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, g
 				rks = requestKeys[ri : ri+1]
 			}
 		}
-		m.engineToRequestKeys.Add(engineKeys[pe], rks)
+		old, _ := m.engineToRequestKeys.Peek(engineKeys[pe])
+		m.engineToRequestKeys.Add(engineKeys[pe], mergeRequestKeys(old, rks))
 		prev = next
 	}
 }
@@ -723,7 +724,7 @@ func (m *InMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHa
 	groups := make([][]BlockHash, len(engineKeys))
 	for i, engineKey := range engineKeys {
 		rks, _ := m.engineToRequestKeys.Get(engineKey)
-		groups[i] = trimInteriorMark(rks)
+		groups[i] = latestStoreKeys(rks)
 	}
 	return groups, nil
 }
