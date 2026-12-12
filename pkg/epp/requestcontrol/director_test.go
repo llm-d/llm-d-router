@@ -31,6 +31,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -4679,6 +4680,83 @@ func TestEscapeFairnessTenant(t *testing.T) {
 			assert.Equal(t, tt.want, escapeFairnessTenant(tt.in))
 		})
 	}
+}
+
+func TestBoundFairnessID(t *testing.T) {
+	atLimit := strings.Repeat("a", maxFairnessIDBytes)
+	assert.Equal(t, atLimit, boundFairnessID(atLimit), "an ID at the limit is kept as sent")
+	assert.Equal(t, "tenant-1/session-1", boundFairnessID("tenant-1/session-1"))
+	assert.Equal(t, "", boundFairnessID(""))
+
+	long := "tenant-1/" + strings.Repeat("s", 48*1024)
+	bounded := boundFairnessID(long)
+	assert.Equal(t, maxFairnessIDBytes, len(bounded))
+	assert.True(t, strings.HasPrefix(bounded, "tenant-1/"), "the tenant at the start stays readable")
+	assert.Contains(t, bounded, fairnessIDDigestMarker)
+	assert.Equal(t, bounded, boundFairnessID(long), "the same ID maps to the same flow")
+	assert.NotEqual(t, bounded, boundFairnessID(long+"x"), "distinct long IDs keep distinct flows")
+	assert.NotEqual(t, bounded, boundFairnessID(atLimit+"x"))
+
+	// A multi-byte rune that straddles the cut is dropped whole.
+	multiByte := strings.Repeat("\u00e9", maxFairnessIDBytes)
+	boundedMultiByte := boundFairnessID(multiByte)
+	assert.LessOrEqual(t, len(boundedMultiByte), maxFairnessIDBytes)
+	assert.True(t, utf8.ValidString(boundedMultiByte))
+}
+
+// A client-chosen fairness ID longer than maxFairnessIDBytes keys flow control on a
+// bounded ID, whichever source the ID came from.
+func TestDirector_BoundsLongFairnessID(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	})
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+	send := func(fairnessHeader string) string {
+		headers := map[string]string{":path": "/v1/completions"}
+		if fairnessHeader != "" {
+			headers[metadata.FlowFairnessIDKey] = fairnessHeader
+		}
+		reqCtx := &handlers.RequestContext{
+			Request: &handlers.Request{ID: "req", Headers: headers, RawBody: body},
+			Parser:  openai.NewOpenAIParser(),
+		}
+		parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, headers)
+		require.NoError(t, err)
+		reqCtx, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+		require.NoError(t, err)
+		return reqCtx.SchedulingRequest.FairnessID
+	}
+
+	longHeader := strings.Repeat("h", 48*1024)
+	assert.Equal(t, boundFairnessID(longHeader), send(longHeader), "a long fairness header is bounded")
+	assert.Equal(t, "team-a", send("team-a"), "a short fairness header is kept as sent")
+
+	longSession := strings.Repeat("s", 48*1024)
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: longSession})
+	assert.Equal(t, boundFairnessID(longSession), send(""), "a long agent identity is bounded")
+
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: longSession}).
+		WithComposeFairnessIDs(true)
+	composed := send("team/a")
+	assert.Equal(t, maxFairnessIDBytes, len(composed), "a long composed ID is bounded")
+	assert.True(t, strings.HasPrefix(composed, "team%2Fa/"), "the composed ID keeps its tenant prefix")
 }
 
 type priorityCapturingAdmissionController struct {
