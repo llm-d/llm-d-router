@@ -474,7 +474,7 @@ func names(endpoints []scheduling.Endpoint) []string {
 // what the guard consumes; otherwise every cluster looks full and nothing spills.
 func TestRealGuardOnScopedEndpoints(t *testing.T) {
 	guard, err := endpointattribute.EndpointAttributeFilterFactory("not-overloaded", json.NewDecoder(strings.NewReader(
-		`{"attribute":"llm-d.ai/multicluster-queue-size","producer":"","onMissing":"Fail",
+		`{"attributeKey":"llm-d.ai/multicluster-queue-size","producer":"","onMissing":"Fail",
 		  "algorithm":{"type":"threshold","threshold":{"operator":"LessThan","value":4}}}`)), nil)
 	if err != nil {
 		t.Fatal(err)

@@ -103,9 +103,9 @@ func ResolveConfiguredKey(pluginDesc, attribute string, producer *string) (plugi
 	}
 	if idx := strings.LastIndex(attribute, "/"); idx != -1 {
 		return plugin.DataKey{}, fmt.Errorf(
-			"%s: attribute %q contains %q but no producer is set. The attribute and its producer are "+
+			"%s: attributeKey %q contains %q but no producer is set. The attributeKey and its producer are "+
 				"separate parameters; if this is the combined \"Attribute/Producer\" spelling, split it into "+
-				"attribute: %q and producer: %q. If the attribute name itself contains %q, set producer explicitly",
+				"attributeKey: %q and producer: %q. If the attribute name itself contains %q, set producer explicitly",
 			pluginDesc, attribute, "/", attribute[:idx], attribute[idx+1:], "/")
 	}
 	return ScalarMetricDataKey(attribute), nil

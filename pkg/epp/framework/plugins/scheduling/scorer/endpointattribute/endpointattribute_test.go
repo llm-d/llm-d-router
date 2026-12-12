@@ -54,7 +54,7 @@ func TestEndpointAttributeScorerFactory(t *testing.T) {
 			name: "combined AttributeKey/Producer spelling is rejected",
 			parameters: `{"attributeKey": "GPUUtilization/dcgm-extractor",
 				"algorithm": {"type": "linear_lower_is_better"}}`,
-			wantErr: `split it into attribute: "GPUUtilization" and producer: "dcgm-extractor"`,
+			wantErr: `split it into attributeKey: "GPUUtilization" and producer: "dcgm-extractor"`,
 		},
 		{
 			name: "explicit empty producer allows a slash in the attribute name",

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -21,6 +21,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	filterendpointattribute "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointattribute"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -33,7 +36,7 @@ plugins:
 - type: endpoint-attribute-filter
   name: kv-cache-below-90
   parameters:
-    attribute: KVCacheUsagePercent
+    attributeKey: KVCacheUsagePercent
     algorithm:
       type: threshold
       threshold:
@@ -78,4 +81,13 @@ func TestEndpointAttributePluginsLoadWithoutExperimentalFlag(t *testing.T) {
 	rawConfig, err := r.parseConfigurationPhaseOne(t.Context(), opts)
 	require.NoError(t, err)
 	require.NoError(t, r.validateConfig(t.Context(), opts, rawConfig))
+
+	for _, pluginType := range []string{
+		endpointattribute.EndpointAttributeScorerType,
+		filterendpointattribute.EndpointAttributeFilterType,
+	} {
+		meta, ok := fwkplugin.RegistryMetadata[pluginType]
+		require.True(t, ok, "%s must be registered", pluginType)
+		require.Equal(t, fwkplugin.StabilityBeta, meta.Stability, pluginType)
+	}
 }

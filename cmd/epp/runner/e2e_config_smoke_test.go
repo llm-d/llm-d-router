@@ -147,7 +147,7 @@ plugins:
 - type: endpoint-attribute-filter
   name: running-requests-filter
   parameters:
-    attribute: RunningRequestsSize
+    attributeKey: RunningRequestsSize
     onMissing: Pass
     algorithm:
       type: threshold

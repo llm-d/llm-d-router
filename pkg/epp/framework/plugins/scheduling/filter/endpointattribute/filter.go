@@ -93,7 +93,7 @@ type algorithmParameters struct {
 }
 
 type parameters struct {
-	Attribute string `json:"attribute"`
+	AttributeKey string `json:"attributeKey"`
 	// Producer names the plugin publishing the attribute. Omitted selects the
 	// core metrics extractor, the only producer whose attribute names come
 	// from configuration; set it to read another producer's attribute, e.g.
@@ -137,8 +137,8 @@ func NewEndpointAttributeFilter(name string, params parameters) (*EndpointAttrib
 	if name == "" {
 		name = EndpointAttributeFilterType
 	}
-	if params.Attribute == "" {
-		return nil, errors.New("endpoint attribute filter requires a non-empty attribute")
+	if params.AttributeKey == "" {
+		return nil, errors.New("endpoint attribute filter requires a non-empty attributeKey")
 	}
 	switch params.OnMissing {
 	case "":
@@ -170,7 +170,7 @@ func NewEndpointAttributeFilter(name string, params parameters) (*EndpointAttrib
 			algorithmThreshold, algorithmRange, algorithmTopK, algorithmPercentile, params.Algorithm.Type)
 	}
 
-	dataKey, err := attrmetrics.ResolveConfiguredKey("endpoint attribute filter", params.Attribute, params.Producer)
+	dataKey, err := attrmetrics.ResolveConfiguredKey("endpoint attribute filter", params.AttributeKey, params.Producer)
 	if err != nil {
 		return nil, err
 	}
