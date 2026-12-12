@@ -228,7 +228,7 @@ func responsesPayload(r *fwkrequest.ResponsesRequest) (fwkrequest.PayloadMap, er
 	}
 	rr := buildChatRenderRequest(&tokenizerTypes.RenderChatRequest{
 		Conversation: conversation,
-		Tools:        convertResponsesTools(r.Tools),
+		Tools:        convertResponsesTools(decodeResponsesTools(r.Tools)),
 	})
 	pm := fwkrequest.PayloadMap{"messages": rr.Messages}
 	if len(rr.Tools) > 0 {
@@ -500,6 +500,20 @@ func responsesContentPart(p map[string]any) (tokenizerTypes.ContentBlock, error)
 	default:
 		return tokenizerTypes.ContentBlock{}, fmt.Errorf("responses content part type %q is not supported by legacy translation", partType)
 	}
+}
+
+// decodeResponsesTools decodes the raw Responses tools field for the render
+// request, which is the only path that needs the tool definitions as values.
+// A missing or undecodable field yields nil, which convertResponsesTools drops.
+func decodeResponsesTools(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var tools any
+	if json.Unmarshal(raw, &tools) != nil {
+		return nil
+	}
+	return tools
 }
 
 // convertResponsesTools reshapes the Responses API's flat tool shape

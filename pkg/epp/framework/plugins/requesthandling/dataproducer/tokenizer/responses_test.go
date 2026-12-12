@@ -338,21 +338,13 @@ func TestResponsesPayloadWire_ArrayContentNonTextPartsFailClosed(t *testing.T) {
 func TestResponsesPayloadWire_Tools(t *testing.T) {
 	r := &fwkrequest.ResponsesRequest{
 		Input: "hi",
-		Tools: []any{
-			map[string]any{
-				"type":        "function",
-				"name":        "get_weather",
-				"description": "look up the weather",
-				"parameters":  map[string]any{"type": "object"},
-			},
-			// already nested passes through unchanged
-			map[string]any{
-				"type":     "function",
-				"function": map[string]any{"name": "nested"},
-			},
-			// a non-function tool type passes through unchanged
-			map[string]any{"type": "web_search"},
-		},
+		// The second tool is already nested and the third is not a function
+		// tool; both pass through unchanged.
+		Tools: json.RawMessage(`[
+			{"type":"function","name":"get_weather","description":"look up the weather","parameters":{"type":"object"}},
+			{"type":"function","function":{"name":"nested"}},
+			{"type":"web_search"}
+		]`),
 	}
 	got, err := responsesPayload(r)
 	require.NoError(t, err)

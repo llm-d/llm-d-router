@@ -363,6 +363,8 @@ func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.Transcrip
 func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
 	var tools []byte
 	if len(chat.Tools) > 0 {
+		// Marshaling the raw elements only compacts them; the tool schemas
+		// are never decoded.
 		if raw, err := json.Marshal(chat.Tools); err == nil {
 			tools = raw
 		}
@@ -566,7 +568,7 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 // is a string or an array of items (see appendResponsesItem for per-item
 // coverage).
 func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesRequest) []fwkrequest.MultiModalFeature {
-	if r.Tools != nil {
+	if len(r.Tools) > 0 && string(r.Tools) != "null" {
 		if raw, err := json.Marshal(r.Tools); err == nil {
 			p.WriteBytes(raw)
 		}
