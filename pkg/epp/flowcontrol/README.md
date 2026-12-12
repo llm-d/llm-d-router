@@ -78,6 +78,35 @@ Tuning knobs, all under the `flowControl:` config section:
   when the selected band uses `0s`. The header cannot extend a finite configured TTL. These TTLs apply
   while the pool has endpoints. When the pool is empty, `noEndpointRequestTTL` controls how long
   requests wait.
+* Per-band `standingRequestTTL` shortens the wait once the band's long budget is already expiring
+  requests. Omit it or set it to `0s` to disable it. A positive value must be shorter than the band's
+  effective `defaultRequestTTL`. With budgets of 30s and 3s, a flow and its band start standing when
+  one of the flow's requests waits out the 30s budget while the pool has endpoints. They also start
+  standing when callers give up sooner than 30s: once as many callers have given up on the band's
+  requests as the band held queued at its fullest, both since the band last showed no backlog for
+  3s. A caller gives up by cancelling a queued request or by disconnecting from a dispatched one
+  before any response body, and counts when its request queued for 3s or longer and for at least as
+  long as it then spent dispatched, so a caller that waited longer for the model server than in the
+  queue does not count. One burst over a pool with spare capacity does not reach that number,
+  whatever its size and however many of its callers leave: the head of the burst is served, and
+  callers that arrive behind it stop leaving once it has drained to their deadline. A steady
+  overload of ρ times capacity whose callers leave after D reaches it about 2ρD/(ρ-1) after it
+  starts, 60s at 1.5x and 220s at 1.1x for a D of 10s, by which time one queue of callers has left.
+  Patient callers in the band then get the short budget too. From then on the
+  expiry sweep applies the 3s budget from the later of enqueue or that moment. Until then the band
+  behaves as with `defaultRequestTTL` alone, so a burst or a short overload that the long budget
+  absorbs sees no extra 429s. A flow or band stops standing once it shows no backlog
+  for 3s: a flow shows backlog when it dispatches a request that waited 1.5s or longer, and a band
+  when it holds at least as many requests as it dispatched during the last 1.5s. The band-wide check
+  covers traffic spread over many flows that each queue one request at a time, and while the band
+  stands, every flow in it gets the 3s budget. Set the value to several times the pool's interval
+  between dispatches: with one or two dispatches per `standingRequestTTL`, waits can reach about
+  twice that budget. A request is evicted at the first expiry sweep after its budget ends and can
+  still be dispatched until then. The sweep runs every second. While the pool has endpoints, bands
+  with a `standingRequestTTL` below 1s get extra checks for that budget, at the smallest such value
+  configured and no more often than every 100ms. A request that outlives `standingRequestTTL` gets
+  its 429 after waiting that budget, without `Retry-After`; a client that retries it joins the same
+  queue. `llm_d_epp_flow_control_standing_ttl_evictions_total` counts these evictions per band.
 * `noEndpointRequestTTL` — the queue-wait budget that replaces `defaultRequestTTL` while the pool has
   no endpoints, where the queue acts as a scale-from-zero waiting room. Left unset it follows
   `defaultRequestTTL`, so splitting the regimes is opt-in. Size it above pod startup (image pull plus
@@ -89,7 +118,8 @@ Tuning knobs, all under the `flowControl:` config section:
 * The priority-holdback usage-limit policy — a gating knob, not a shedding one. It lowers the
   admission ceiling for low-priority traffic as utilization rises, so that traffic waits in queue
   rather than being rejected; it sheds only by way of the two limits above. Configure it via
-  `usageLimitPolicyPluginRef`.
+  `usageLimitPolicyPluginRef`. Time spent held back counts toward `standingRequestTTL`, so leave
+  that unset on bands meant to wait for spare capacity.
 
 For example, limit each flow to 100 queued requests and 1 MiB within a band that holds up to
 1000 requests and 16 MiB:

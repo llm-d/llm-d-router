@@ -420,10 +420,20 @@ type mockAdmissionController struct {
 	admitErr        error
 	releaseDispatch func(requestID string)
 	admitPriorities []int
+	// flowControlled marks admitted requests as dispatched by flow control, as FlowControlAdmissionController does.
+	flowControlled bool
+	callersLeft    []*handlers.RequestContext
 }
 
-func (m *mockAdmissionController) Admit(_ context.Context, _ *handlers.RequestContext, priority int) error {
+func (m *mockAdmissionController) RecordCallerLeft(reqCtx *handlers.RequestContext) {
+	m.callersLeft = append(m.callersLeft, reqCtx)
+}
+
+func (m *mockAdmissionController) Admit(_ context.Context, reqCtx *handlers.RequestContext, priority int) error {
 	m.admitPriorities = append(m.admitPriorities, priority)
+	if m.flowControlled && m.admitErr == nil {
+		reqCtx.FlowControlAdmitted = true
+	}
 	return m.admitErr
 }
 
@@ -4866,6 +4876,47 @@ func TestDirector_RequestHeaderPluginUndeclaredOverrideFails(t *testing.T) {
 	require.True(t, errors.As(err, &e), "want errcommon.Error, got %v", err)
 	assert.Equal(t, errcommon.Internal, e.Code)
 	assert.False(t, admission.called)
+}
+
+// TestDirector_HandleResponseBody_RecordsCallerLeft verifies that the admission controller learns of a caller
+// that disconnected from a flow-controlled request before any response body, and of no other ending.
+func TestDirector_HandleResponseBody_RecordsCallerLeft(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cause        fwkrh.TerminationCause
+		admitted     bool
+		bodyReceived bool
+		want         bool
+	}{
+		{"disconnect_before_any_body", fwkrh.TerminationCauseClientDisconnect, true, false, true},
+		{"disconnect_after_a_body_chunk", fwkrh.TerminationCauseClientDisconnect, true, true, false},
+		{"disconnect_without_flow_control", fwkrh.TerminationCauseClientDisconnect, false, false, false},
+		{"natural_end", "", true, false, false},
+		{"model_server_error", fwkrh.TerminationCauseError, true, false, false},
+		{"evicted", fwkrh.TerminationCauseEvicted, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := logutil.NewTestLoggerIntoContext(context.Background())
+			admission := &mockAdmissionController{}
+			director := NewDirectorWithConfig(nil, &mockScheduler{}, admission, nil, NewConfig(), "")
+			reqCtx := newResponseBodyTestRequestContext("test-req-id")
+			reqCtx.FlowControlAdmitted = tc.admitted
+			if tc.bodyReceived {
+				reqCtx.Parser = openai.NewOpenAIParser()
+				handlers.NewStreamingServer(nil, director, nil, 0).HandleResponseBody(ctx, reqCtx, []byte("data: {}\n\n"), false)
+				require.False(t, reqCtx.FirstTokenTimestamp().IsZero())
+			}
+			reqCtx.TerminationCause = tc.cause
+
+			director.HandleResponseBody(ctx, reqCtx, true)
+
+			if tc.want {
+				require.Equal(t, []*handlers.RequestContext{reqCtx}, admission.callersLeft)
+			} else {
+				require.Empty(t, admission.callersLeft)
+			}
+		})
+	}
 }
 
 // TestDirector_HandleResponseBody_LifecycleTimestamps verifies that the end-of-stream response

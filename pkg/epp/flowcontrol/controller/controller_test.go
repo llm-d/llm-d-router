@@ -1747,3 +1747,153 @@ func TestEnqueueAndWait_ReleasesRequestBodyOnControllerShutdownRace(t *testing.T
 	require.Equal(t, types.QueueOutcomeRejectedOther, outcome)
 	require.Zero(t, refs.Load(), "controller shutdown must release the item's request body reservation")
 }
+
+// callerLeftRecorder is a contracts.StandingQueue that records CallerLeft calls.
+type callerLeftRecorder struct {
+	contracts.StandingQueue
+	queued, sinceDispatch []time.Duration
+	at                    []time.Time
+}
+
+func (r *callerLeftRecorder) CallerLeft(queued, sinceDispatch time.Duration, now time.Time) {
+	r.queued, r.sinceDispatch, r.at = append(r.queued, queued), append(r.sinceDispatch, sinceDispatch), append(r.at, now)
+}
+
+func TestFlowController_RecordCallerLeft(t *testing.T) {
+	t.Parallel()
+	const queued, sinceDispatch = 5 * time.Second, 200 * time.Millisecond
+	bandNotFound := fmt.Errorf("band: %w", contracts.ErrPriorityBandNotFound)
+	for _, tc := range []struct {
+		name string
+		key  flowcontrol.FlowKey
+		// errs maps a priority to the error ManagedQueue returns for it.
+		errs       map[int]error
+		noStanding bool
+		wantLookup []int
+		wantCalls  int
+	}{
+		{name: "reaches_the_flow's_standing_queue", key: flowcontrol.FlowKey{ID: "a", Priority: 5},
+			wantLookup: []int{5}, wantCalls: 1},
+		{name: "follows_the_fallback_to_priority_0", key: flowcontrol.FlowKey{ID: "a", Priority: 5},
+			errs: map[int]error{5: bandNotFound}, wantLookup: []int{5, 0}, wantCalls: 1},
+		{name: "priority_0_has_no_fallback", key: flowcontrol.FlowKey{ID: "a", Priority: 0},
+			errs: map[int]error{0: bandNotFound}, wantLookup: []int{0}},
+		{name: "a_collected_flow_is_skipped", key: flowcontrol.FlowKey{ID: "a", Priority: 5},
+			errs:       map[int]error{5: fmt.Errorf("flow: %w", contracts.ErrFlowInstanceNotFound)},
+			wantLookup: []int{5}},
+		{name: "a_band_without_a_standing_budget_is_skipped", key: flowcontrol.FlowKey{ID: "a", Priority: 5},
+			noStanding: true, wantLookup: []int{5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			recorder := &callerLeftRecorder{}
+			var lookups []int
+			registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+				ManagedQueueFunc: func(key flowcontrol.FlowKey) (contracts.ManagedQueue, error) {
+					require.Equal(t, tc.key.ID, key.ID)
+					lookups = append(lookups, key.Priority)
+					if err := tc.errs[key.Priority]; err != nil {
+						return nil, err
+					}
+					q := &mocks.MockManagedQueue{FlowKeyV: key}
+					if !tc.noStanding {
+						q.Standing = recorder
+					}
+					return q, nil
+				},
+			}}
+			h := newUnitHarness(t.Context(), t, &Config{}, registry, &mockProcessor{})
+
+			h.fc.RecordCallerLeft(tc.key, queued, sinceDispatch)
+
+			assert.Equal(t, tc.wantLookup, lookups)
+			require.Len(t, recorder.at, tc.wantCalls)
+			if tc.wantCalls == 1 {
+				assert.Equal(t, queued, recorder.queued[0])
+				assert.Equal(t, sinceDispatch, recorder.sinceDispatch[0])
+				assert.Equal(t, h.clock.Now(), recorder.at[0])
+			}
+		})
+	}
+}
+
+func TestFlowController_CountsCallerThatCancelsInQueue(t *testing.T) {
+	t.Parallel()
+	const waited = 5 * time.Second
+	for _, tc := range []struct {
+		name string
+		// queued reports whether the processor has placed the item in a queue when the request ends.
+		queued bool
+		// dispatch ends the request with a dispatch and timeout with the deadline of its context; otherwise its
+		// caller cancels it.
+		dispatch, timeout bool
+		wantCalls         int
+	}{
+		{name: "a_caller_that_cancels_a_queued_request_is_counted", queued: true, wantCalls: 1},
+		{name: "a_caller_that_cancels_before_the_request_reaches_a_queue_is_not", queued: false},
+		{name: "a_dispatched_request_is_not", queued: true, dispatch: true},
+		{name: "a_queued_request_whose_deadline_passes_is_not", queued: true, timeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			itemSubmitted := make(chan *internal.FlowItem, 1)
+			processor := &mockProcessor{
+				SubmitFunc: func(item *internal.FlowItem) error {
+					if tc.queued {
+						item.SetHandle(&fwkfcmocks.MockQueueItemHandle{})
+					}
+					itemSubmitted <- item
+					return nil
+				},
+			}
+			recorder := &callerLeftRecorder{}
+			registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+				ManagedQueueFunc: func(key flowcontrol.FlowKey) (contracts.ManagedQueue, error) {
+					return &mocks.MockManagedQueue{FlowKeyV: key, Standing: recorder}, nil
+				},
+			}}
+			h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+			h.mockRegistry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(_ contracts.ActiveFlowConnection) error) error {
+				return fn(&mockActiveFlowConnection{RegistryV: h.mockRegistry, FlowKeyV: key})
+			}
+
+			reqCtx, cancelReq := context.WithCancel(context.Background())
+			defer cancelReq()
+			if tc.timeout {
+				var cancelTimeout context.CancelFunc
+				reqCtx, cancelTimeout = context.WithTimeout(reqCtx, 50*time.Millisecond)
+				defer cancelTimeout()
+			}
+			done := make(chan struct{})
+			go func() {
+				_, _ = h.fc.EnqueueAndWait(reqCtx, newTestRequest(defaultFlowKey))
+				close(done)
+			}()
+			var item *internal.FlowItem
+			select {
+			case item = <-itemSubmitted:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for the item to reach the processor")
+			}
+			h.mockClock.Step(waited)
+			switch {
+			case tc.dispatch:
+				item.FinalizeWithError(nil)
+			case !tc.timeout:
+				cancelReq()
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for EnqueueAndWait to return")
+			}
+
+			require.Len(t, recorder.at, tc.wantCalls)
+			if tc.wantCalls == 1 {
+				assert.Equal(t, waited, recorder.queued[0], "the request queued from its enqueue to the cancellation")
+				assert.Zero(t, recorder.sinceDispatch[0], "the request was never dispatched")
+				assert.Equal(t, h.clock.Now(), recorder.at[0])
+			}
+		})
+	}
+}

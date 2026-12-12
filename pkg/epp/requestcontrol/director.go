@@ -1222,6 +1222,14 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 		}, reqCtx.TargetPod)
 	}
 
+	// Flow control reads callers that leave an admitted request before any response body as a sign that its
+	// queue-wait budget outlasts them.
+	if cause == fwkrh.TerminationCauseClientDisconnect && reqCtx.FlowControlAdmitted && reqCtx.FirstTokenTimestamp().IsZero() {
+		if recorder, ok := d.admissionController.(callerLeftRecorder); ok {
+			recorder.RecordCallerLeft(reqCtx)
+		}
+	}
+
 	if len(d.requestControlPlugins.responseStreamingPlugins) == 0 {
 		return reqCtx
 	}

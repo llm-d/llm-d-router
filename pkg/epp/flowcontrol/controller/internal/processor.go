@@ -822,7 +822,11 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 		p.recordDrop(outcome)
 		return false, nil
 	}
-	p.drain.recordDispatch(key.Priority, p.clock.Now())
+	now := p.clock.Now()
+	if standing := managedQ.StandingQueue(); standing != nil {
+		standing.RecordDispatch(removedItem.EnqueueTime(), now)
+	}
+	p.drain.recordDispatch(key.Priority, now)
 	return true, nil
 }
 
@@ -835,9 +839,16 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 	logger.V(logutil.DEFAULT).Info("Cleanup sweep goroutine starting.")
 	defer logger.V(logutil.DEFAULT).Info("Cleanup sweep goroutine stopped.")
 
+	if registry, ok := p.registry.(contracts.StandingSweepRegistry); ok {
+		if short := registry.StandingSweepPeriod(p.cleanupSweepInterval); short > 0 {
+			p.runStandingCleanup(ctx, short, func(priority int) bool {
+				return registry.NeedsStandingSweep(priority, p.cleanupSweepInterval)
+			})
+			return
+		}
+	}
 	ticker := p.clock.NewTicker(p.cleanupSweepInterval)
 	defer ticker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -849,6 +860,43 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 	}
 }
 
+// runStandingCleanup preserves the phase of both periods. One ordinary sweep
+// covers all short deadlines that are already due when the worker wakes up.
+func (p *Processor) runStandingCleanup(ctx context.Context, short time.Duration, eligible func(int) bool) {
+	now := p.clock.Now()
+	ordinary := p.cleanupSweepInterval
+	nextOrdinary, nextShort := now.Add(ordinary), now.Add(short)
+	timer := p.clock.NewTimer(short)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C():
+			now = p.clock.Now()
+			if !now.Before(nextOrdinary) {
+				nextOrdinary = nextSweepDeadline(nextOrdinary, now, ordinary)
+				p.sweepFinalizedItems()
+				p.flushDropSummary()
+			} else if !now.Before(nextShort) {
+				p.sweepQueues(true, eligible)
+			}
+			if !now.Before(nextShort) {
+				nextShort = nextSweepDeadline(nextShort, now, short)
+			}
+			// Scanning consumes real time. A deadline that passed meanwhile
+			// must wake the worker immediately rather than wait another period.
+			now = p.clock.Now()
+			timer.Reset(max(0, min(nextOrdinary.Sub(now), nextShort.Sub(now))))
+		}
+	}
+}
+
+// nextSweepDeadline advances a due deadline to its next period, preserving its original phase.
+func nextSweepDeadline(due, now time.Time, period time.Duration) time.Time {
+	return now.Add(period - now.Sub(due)%period)
+}
+
 // sweepFinalizedItems performs a single scan of all queues, evicting items that have exhausted the queue-wait budget in
 // force and removing finalized items in batch, releasing their memory.
 //
@@ -856,11 +904,29 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 // request outlives: a pool that scales from zero moves its queued requests from the no-endpoint budget onto the
 // saturation budget. The regime is sampled once per sweep so that every queue decides against the same view.
 func (p *Processor) sweepFinalizedItems() {
+	p.sweepQueues(false, nil)
+}
+
+func (p *Processor) sweepQueues(standingOnly bool, eligible func(int) bool) {
 	now := p.clock.Now()
 	regime := p.regime.Load()
+	if standingOnly && regime.empty {
+		return
+	}
 	expiryErr := expiryError(regime.empty)
 
 	processFn := func(managedQ contracts.ManagedQueue, logger logr.Logger) {
+		standing := managedQ.StandingQueue()
+		if standingOnly && standing == nil {
+			return
+		}
+		if regime.empty {
+			// The standing budget applies only while the pool has endpoints.
+			standing = nil
+		}
+		var standingCutoff time.Time
+		var cutoffSampled bool
+		var standingEvictions int
 		predicate := func(itemAcc flowcontrol.QueueItemAccessor) bool {
 			item, ok := itemAcc.(*FlowItem)
 			if !ok {
@@ -868,21 +934,38 @@ func (p *Processor) sweepFinalizedItems() {
 				return false
 			}
 			if item.FinalState() != nil {
-				return true
+				return !standingOnly
 			}
-			if !isExpired(item, now, regime, p.noEndpointRequestTTL) {
+			if standing != nil && !cutoffSampled {
+				// Sample once inside Cleanup, while the queue lock prevents a drain and refill.
+				standingCutoff = standing.ExpiryCutoff(now, regime.since)
+				cutoffSampled = true
+			}
+			expired := !standingOnly && isExpired(item, now, regime, p.noEndpointRequestTTL)
+			if expired && standing != nil {
+				standing.LongBudgetExpired(item.EnqueueTime(), now)
+			}
+			if !expired && (standingCutoff.IsZero() || item.EnqueueTime().After(standingCutoff)) {
 				return false
 			}
 			// Finalizing here rather than in a separate pass keeps expiry to a single scan. Finalization is
 			// idempotent, and an item finalized but not removed is the same zombie state the sweep already
 			// tolerates, so a queue that declines the removal costs nothing beyond a later sweep.
 			item.FinalizeWithError(expiryErr)
+			// A client cancellation can finalize the item first, and then its outcome stays a cancellation.
+			if !expired && item.FinalState().Outcome == types.QueueOutcomeEvictedTTL {
+				standingEvictions++
+			}
 			logger.V(logutil.TRACE).Info("Evicted item, queue-wait budget exhausted.",
 				"requestID", item.OriginalRequest().ID(), "outcome", item.FinalState().Outcome,
 				"poolEmpty", regime.empty)
 			return true
 		}
 		removedItems := managedQ.Cleanup(predicate)
+		if standingEvictions > 0 {
+			metrics.RecordFlowControlStandingTTLEvictions(
+				strconv.Itoa(managedQ.FlowQueueAccessor().FlowKey().Priority), p.poolName, standingEvictions)
+		}
 		if len(removedItems) > 0 {
 			for _, itemAcc := range removedItems {
 				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {
@@ -896,7 +979,7 @@ func (p *Processor) sweepFinalizedItems() {
 				"count", len(removedItems))
 		}
 	}
-	p.processAllQueuesConcurrently("sweepFinalizedItems", processFn)
+	p.processQueuesConcurrently("sweepFinalizedItems", eligible, processFn)
 }
 
 // isExpired reports whether item has exhausted the queue-wait budget in force. A zero budget disables eviction in
@@ -1021,8 +1104,13 @@ func (p *Processor) flushDropSummary() {
 
 // processAllQueuesConcurrently iterates over all queues in all priority bands and executes the given
 // `processFn` for each queue using a dynamically sized worker pool.
-func (p *Processor) processAllQueuesConcurrently(
+func (p *Processor) processAllQueuesConcurrently(ctxName string, processFn func(contracts.ManagedQueue, logr.Logger)) {
+	p.processQueuesConcurrently(ctxName, nil, processFn)
+}
+
+func (p *Processor) processQueuesConcurrently(
 	ctxName string,
+	eligible func(int) bool,
 	processFn func(mq contracts.ManagedQueue, logger logr.Logger),
 ) {
 	logger := p.logger.WithName(ctxName)
@@ -1036,6 +1124,9 @@ func (p *Processor) processAllQueuesConcurrently(
 	// This avoids holding registry locks while processing, and allows us to determine the optimal number of workers.
 	var resolvedQueues []resolvedQueue
 	for _, priority := range p.registry.AllOrderedPriorityLevels() {
+		if eligible != nil && !eligible(priority) {
+			continue
+		}
 		band, err := p.registry.PriorityBandAccessor(priority)
 		if err != nil {
 			logger.Error(err, "Failed to get PriorityBandAccessor", "priority", priority)
