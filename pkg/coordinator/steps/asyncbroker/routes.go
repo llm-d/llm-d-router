@@ -96,6 +96,9 @@ func (s *Step) handleFetch(w http.ResponseWriter, r *http.Request) {
 		if _, err := writeResult(w, res); err != nil {
 			s.logger.Error(err, "failed to deliver result, retaining mailbox", "id", id)
 		} else {
+			if s.mirrors != nil {
+				s.mirrors.enqueuePrimaryFetchClaim(tenant, id, res)
+			}
 			graceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if grace := s.cfg.fetchGrace(); grace > 0 {
@@ -126,6 +129,9 @@ func (s *Step) handleDelete(w http.ResponseWriter, r *http.Request) {
 	// and its result then sits out the mailbox TTL.
 	if err := s.sub.CancelRequests(r.Context(), []string{envelopeID(tenant, id)}); err != nil {
 		s.logger.Error(err, "failed to cancel request on delete", "id", id)
+	}
+	if s.mirrors != nil {
+		s.mirrors.removePendingPrimary(r.Context(), envelopeID(tenant, id))
 	}
 	if err := s.rdb.Del(r.Context(), resultKey(tenant, id)).Err(); err != nil {
 		s.logger.Error(err, "failed to delete result", "id", id)
@@ -170,7 +176,7 @@ const (
 // detected via the producer-maintained active-token key, which exists from
 // submit until the result is flushed. Both reads are tenant-scoped, so a
 // caller with the wrong tenant sees an unknown id.
-func lookupResult(ctx context.Context, rdb *redis.Client, tenant, id string) (asyncRequestState, *api.ResultMessage, error) {
+func lookupResult(ctx context.Context, rdb redis.UniversalClient, tenant, id string) (asyncRequestState, *api.ResultMessage, error) {
 	res, found, err := readMailbox(ctx, rdb, tenant, id)
 	if err != nil {
 		return asyncStateUnknown, nil, err
@@ -200,7 +206,7 @@ func lookupResult(ctx context.Context, rdb *redis.Client, tenant, id string) (as
 }
 
 // readMailbox returns the stored result, reporting whether one was present.
-func readMailbox(ctx context.Context, rdb *redis.Client, tenant, id string) (*api.ResultMessage, bool, error) {
+func readMailbox(ctx context.Context, rdb redis.UniversalClient, tenant, id string) (*api.ResultMessage, bool, error) {
 	vals, err := rdb.LRange(ctx, resultKey(tenant, id), 0, 0).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return nil, false, fmt.Errorf("failed to read result: %w", err)

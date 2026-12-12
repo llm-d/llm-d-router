@@ -1,0 +1,1052 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package asyncbroker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/producer"
+	"github.com/redis/go-redis/v9"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+)
+
+const (
+	shadowClaimReclaimInterval = 50 * time.Millisecond
+	evalStoreTimeout           = 5 * time.Second
+	mirrorDrainTimeout         = 5 * time.Second
+	mirrorSubmitQueueSize      = 1024
+	mirrorSubmitWorkers        = 4
+	evalWriteQueueSize         = 1024
+	evalWriteWorkers           = 2
+	evalWriteMaxAttempts       = 3
+	primarySweepInterval       = 250 * time.Millisecond
+	primarySweepBatchSize      = 100
+	primarySweepMaxPages       = 100
+	mirrorMetaGrace            = 10 * time.Minute
+	mirrorMetaKeyPrefix        = "mirror:meta:"
+	mirrorPrimaryPendingKey    = "mirror:primary:pending"
+)
+
+// EvalRecord is the durable evaluation entry stored per tenant-scoped request
+// ID in each model version's evaluation queue (eval:primary and eval:shadow*).
+type EvalRecord struct {
+	RequestID      string `json:"request_id"`
+	Tenant         string `json:"tenant,omitempty"`
+	Model          string `json:"model,omitempty"`
+	TargetModel    string `json:"target_model,omitempty"`
+	Mode           string `json:"mode"`
+	Pool           string `json:"pool"`
+	RequestPayload string `json:"request_payload,omitempty"`
+	StatusCode     int    `json:"status_code,omitempty"`
+	Payload        string `json:"payload"`
+	ErrorCode      string `json:"error_code,omitempty"`
+	ErrorMessage   string `json:"error_message,omitempty"`
+	RecordedAt     int64  `json:"recorded_at"`
+}
+
+// mirroredReqMeta is stored in primary Redis under mirror:meta:<tenant>:<id>
+// with a TTL so any coordinator replica claiming a shadow result or sweeping
+// a pending primary enqueue result can recover request_payload, model, and mode.
+type mirroredReqMeta struct {
+	Tenant         string    `json:"tenant,omitempty"`
+	Model          string    `json:"model,omitempty"`
+	Mode           asyncMode `json:"mode,omitempty"`
+	RequestPayload string    `json:"request_payload,omitempty"`
+	EnqueuedAtUnix int64     `json:"enqueued_at_unix,omitempty"`
+}
+
+func mirrorMetaKey(entryKey string) string {
+	return mirrorMetaKeyPrefix + entryKey
+}
+
+// shadowBrokerProducer combines enqueue submission with durable result popping
+// (ReceiveResult / AckResult) from llm-d-async's RedisSortedSetProducer.
+type shadowBrokerProducer interface {
+	asyncSubmitter
+	ReceiveResult(ctx context.Context) (*producer.ResultDelivery, error)
+	AckResult(ctx context.Context, delivery *producer.ResultDelivery) error
+}
+
+// mirrorTarget holds the runtime state for a single shadow mirror destination.
+type mirrorTarget struct {
+	cfg           asyncMirroringConfig
+	evalTransport evalTransport
+	primaryRDB    redis.UniversalClient
+	rdb           redis.UniversalClient
+	prod          shadowBrokerProducer
+	logger        logr.Logger
+
+	mu      sync.Mutex
+	waiters map[string][]chan struct{}
+}
+
+func (t *mirrorTarget) shouldSample() bool {
+	frac := t.cfg.trafficFraction()
+	if frac >= 1.0 {
+		return true
+	}
+	if frac <= 0.0 {
+		return false
+	}
+	return rand.Float64() < frac //#nosec G404 -- traffic sampling, not security-sensitive
+}
+
+func (t *mirrorTarget) registerWaiter(entryKey string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	t.mu.Lock()
+	t.waiters[entryKey] = append(t.waiters[entryKey], ch)
+	t.mu.Unlock()
+	cleanup := func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		list := t.waiters[entryKey]
+		for i, c := range list {
+			if c == ch {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(t.waiters, entryKey)
+		} else {
+			t.waiters[entryKey] = list
+		}
+	}
+	return ch, cleanup
+}
+
+func (t *mirrorTarget) notifyWaiters(entryKey string) {
+	t.mu.Lock()
+	list := append([]chan struct{}(nil), t.waiters[entryKey]...)
+	t.mu.Unlock()
+	for _, ch := range list {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (t *mirrorTarget) waitForShadow(waitCtx context.Context, entryKey string, wakeCh <-chan struct{}) bool {
+	ticker := time.NewTicker(waitPollInterval)
+	defer ticker.Stop()
+	lookupUnsupported := false
+	for {
+		if !lookupUnsupported {
+			exists, err := t.evalTransport.exists(waitCtx, t.cfg.EvalQueue, entryKey)
+			if err == nil && exists {
+				return true
+			}
+			if errors.Is(err, errEvalLookupUnsupported) {
+				lookupUnsupported = true
+			}
+		}
+		select {
+		case <-waitCtx.Done():
+			if lookupUnsupported {
+				select {
+				case <-wakeCh:
+					return true
+				default:
+					return false
+				}
+			}
+			checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			exists, err := t.evalTransport.exists(checkCtx, t.cfg.EvalQueue, entryKey)
+			cancel()
+			return err == nil && exists
+		case <-wakeCh:
+			if lookupUnsupported {
+				return true
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
+// collectShadowResults continuously claims completed shadow responses from
+// this target's llm-d-async result queue via ReceiveResult, enriches them with
+// shared Redis metadata (without deleting the metadata before ack so retries
+// preserve prompt/model/mode), stores them via evalTransport, acknowledges the
+// delivery, and wakes any wait_for_response caller.
+func (t *mirrorTarget) collectShadowResults(ctx context.Context) {
+	backoff := 100 * time.Millisecond
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		delivery, err := t.prod.ReceiveResult(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				continue
+			}
+			t.logger.Error(err, "failed to receive shadow result")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			continue
+		}
+		if delivery == nil || delivery.Result == nil {
+			continue
+		}
+
+		res := delivery.Result
+		tenant, reqID := parseEnvelopeID(res.ID)
+		entryKey := envelopeID(tenant, reqID)
+
+		var meta mirroredReqMeta
+		metaCtx, metaCancel := context.WithTimeout(ctx, evalStoreTimeout)
+		if loaded, ok := loadMirrorMeta(metaCtx, t.primaryRDB, entryKey); ok {
+			meta = loaded
+			if tenant == "" {
+				tenant = meta.Tenant
+			}
+			if meta.EnqueuedAtUnix > 0 {
+				coordmetrics.RecordMirrorShadowDuration(meta.Model, time.Since(time.Unix(meta.EnqueuedAtUnix, 0)))
+			}
+		}
+		metaCancel()
+
+		rec := EvalRecord{
+			RequestID:      reqID,
+			Tenant:         tenant,
+			Model:          meta.Model,
+			TargetModel:    t.cfg.targetModel(meta.Model),
+			Mode:           string(meta.Mode),
+			Pool:           coordmetrics.MirrorPoolShadow,
+			RequestPayload: meta.RequestPayload,
+			StatusCode:     res.StatusCode,
+			Payload:        res.Payload,
+			ErrorCode:      res.ErrorCode,
+			ErrorMessage:   res.ErrorMessage,
+			RecordedAt:     time.Now().Unix(),
+		}
+
+		storeCtx, storeCancel := context.WithTimeout(context.Background(), evalStoreTimeout)
+		storeErr := t.evalTransport.store(storeCtx, t.cfg.EvalQueue, entryKey, rec)
+		storeCancel()
+		if storeErr != nil {
+			t.logger.Error(storeErr, "failed to store shadow evaluation record", "id", reqID)
+			coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolShadow, coordmetrics.MirrorStoreError)
+			// Leave unacknowledged so lease expiry requeues the result; Redis
+			// metadata remains intact via TTL so retries keep full context.
+			continue
+		}
+
+		if resStatusIsSuccess(res.StatusCode) {
+			coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolShadow, coordmetrics.MirrorStoreSuccess)
+		} else {
+			coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolShadow, coordmetrics.MirrorStoreUpstreamError)
+		}
+
+		ackCtx, ackCancel := context.WithTimeout(context.Background(), evalStoreTimeout)
+		if err := t.prod.AckResult(ackCtx, delivery); err != nil {
+			t.logger.Error(err, "failed to acknowledge shadow result delivery", "id", reqID)
+		}
+		ackCancel()
+
+		t.notifyWaiters(entryKey)
+	}
+}
+
+type mirrorSubmitJob struct {
+	entryKey            string
+	reqID               string
+	tenant              string
+	model               string
+	mode                asyncMode
+	endpoint            string
+	payload             json.RawMessage
+	baseHeaders         map[string]string
+	metaMap             map[string]string
+	primaryWaitTimeout  time.Duration
+	trackPrimaryPending bool
+	primaryPendingUntil int64
+	targets             []*mirrorTarget
+	enqueuedAt          time.Time
+}
+
+type evalWriteJob struct {
+	entryKey          string
+	reqID             string
+	tenant            string
+	claimPending      bool
+	trackPendingUntil int64
+	rec               EvalRecord
+	fetchResult       *api.ResultMessage
+}
+
+// mirrorManager coordinates asynchronous shadow submission, background shadow
+// result collection across one or more mirror targets, batched sweeping of
+// pending primary enqueue results, and asynchronous primary eval writes.
+type mirrorManager struct {
+	targets          []*mirrorTarget
+	primaryRDB       redis.UniversalClient
+	primaryEvalQueue string
+	evalTransport    evalTransport
+	logger           logr.Logger
+
+	submitCh    chan mirrorSubmitJob
+	evalWriteCh chan evalWriteJob
+
+	stopOnce     sync.Once
+	bgCancel     context.CancelFunc
+	bgWG         sync.WaitGroup
+	draining     chan struct{}
+	workerCancel context.CancelFunc
+	workerWG     sync.WaitGroup
+	drainTimeout time.Duration
+}
+
+func newMirrorManager(
+	cfgs []asyncMirroringConfig,
+	primaryEvalQueue string,
+	evalTransport evalTransport,
+	primaryRDB redis.UniversalClient,
+	logger logr.Logger,
+) (*mirrorManager, error) {
+	targets := make([]*mirrorTarget, 0, len(cfgs))
+	for i := range cfgs {
+		cfg := cfgs[i]
+		shadowRdb, _, err := newRedisUniversalClient(cfg.RedisURL, cfg.RedisMode, cfg.RedisAddrs, cfg.RedisMasterName, true)
+		if err != nil {
+			for _, created := range targets {
+				_ = created.rdb.Close()
+			}
+			return nil, fmt.Errorf("invalid mirroring_config[%d].redis_url: %w", i, err)
+		}
+
+		prod, err := producer.NewRedisSortedSetProducer(
+			producer.RedisSortedSetConfig{
+				RequestQueueName: cfg.DefaultQueue,
+				ResultQueueName:  cfg.ResultQueue,
+			},
+			producer.WithRedisClient(shadowRdb),
+			producer.WithResultClaimReclaimInterval(shadowClaimReclaimInterval),
+		)
+		if err != nil {
+			_ = shadowRdb.Close()
+			for _, created := range targets {
+				_ = created.rdb.Close()
+			}
+			return nil, fmt.Errorf("failed to create shadow producer[%d]: %w", i, err)
+		}
+		targets = append(targets, &mirrorTarget{
+			cfg:           cfg,
+			evalTransport: evalTransport,
+			primaryRDB:    primaryRDB,
+			rdb:           shadowRdb,
+			prod:          prod,
+			logger:        logger.WithName("mirror").WithValues("mirror", i, "eval_queue", cfg.EvalQueue),
+			waiters:       make(map[string][]chan struct{}),
+		})
+	}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	m := &mirrorManager{
+		targets:          targets,
+		primaryRDB:       primaryRDB,
+		primaryEvalQueue: primaryEvalQueue,
+		evalTransport:    evalTransport,
+		logger:           logger.WithName("mirror"),
+		submitCh:         make(chan mirrorSubmitJob, mirrorSubmitQueueSize),
+		evalWriteCh:      make(chan evalWriteJob, evalWriteQueueSize),
+		bgCancel:         bgCancel,
+		draining:         make(chan struct{}),
+		workerCancel:     workerCancel,
+		drainTimeout:     mirrorDrainTimeout,
+	}
+
+	for _, t := range targets {
+		target := t
+		m.bgWG.Add(1)
+		go func() {
+			defer m.bgWG.Done()
+			target.collectShadowResults(bgCtx)
+		}()
+	}
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		m.sweepPrimaryPending(bgCtx)
+	}()
+	for range mirrorSubmitWorkers {
+		m.workerWG.Add(1)
+		go func() {
+			defer m.workerWG.Done()
+			m.runSubmitWorker(workerCtx)
+		}()
+	}
+	for range evalWriteWorkers {
+		m.workerWG.Add(1)
+		go func() {
+			defer m.workerWG.Done()
+			m.runEvalWriteWorker(workerCtx)
+		}()
+	}
+
+	return m, nil
+}
+
+func (m *mirrorManager) close() error {
+	var errs []error
+	m.stopOnce.Do(func() {
+		// 1. Stop shadow collectors and the pending sweeper so no further
+		// background jobs are enqueued onto evalWriteCh.
+		m.bgCancel()
+		m.bgWG.Wait()
+
+		// 2. Signal submit and eval-write workers to drain queued items,
+		// bounded by m.drainTimeout before cancelling in-flight worker ops.
+		close(m.draining)
+		drained := make(chan struct{})
+		go func() {
+			m.workerWG.Wait()
+			close(drained)
+		}()
+		timer := time.NewTimer(m.drainTimeout)
+		defer timer.Stop()
+		select {
+		case <-drained:
+		case <-timer.C:
+			m.logger.Info("mirror worker drain timed out, cancelling remaining background writes", "timeout", m.drainTimeout)
+			m.workerCancel()
+			<-drained
+		}
+		m.workerCancel()
+
+		for _, t := range m.targets {
+			if err := t.rdb.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	})
+	return errors.Join(errs...)
+}
+
+func (m *mirrorManager) hasWaitTargets() bool {
+	for _, t := range m.targets {
+		if t.cfg.WaitForResponse {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *mirrorManager) runSubmitWorker(ctx context.Context) {
+	for {
+		select {
+		case job := <-m.submitCh:
+			m.executeSubmitJob(ctx, job)
+		case <-m.draining:
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case job := <-m.submitCh:
+					m.executeSubmitJob(ctx, job)
+				default:
+					return
+				}
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJob) {
+	defer func() {
+		for range job.targets {
+			coordmetrics.DecMirrorInflight()
+		}
+	}()
+
+	maxDeadline := job.primaryWaitTimeout
+	for _, t := range job.targets {
+		if d := t.cfg.copyDeadline(job.primaryWaitTimeout); d > maxDeadline {
+			maxDeadline = d
+		}
+	}
+	if maxDeadline <= 0 {
+		maxDeadline = defaultShadowTimeoutSecs * time.Second
+	}
+
+	// Persist shared request metadata in primary Redis BEFORE submitting to
+	// shadow brokers so any coordinator replica claiming a shadow result (or
+	// sweeping a primary enqueue result) sees the full prompt, model, and mode.
+	meta := mirroredReqMeta{
+		Tenant:         job.tenant,
+		Model:          job.model,
+		Mode:           job.mode,
+		RequestPayload: string(job.payload),
+		EnqueuedAtUnix: job.enqueuedAt.Unix(),
+	}
+	if rawMeta, err := json.Marshal(meta); err == nil {
+		metaCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+		pipe := m.primaryRDB.Pipeline()
+		pipe.Set(metaCtx, mirrorMetaKey(job.entryKey), rawMeta, maxDeadline+mirrorMetaGrace)
+		if job.trackPrimaryPending {
+			pipe.ZAdd(metaCtx, mirrorPrimaryPendingKey, redis.Z{
+				Score:  float64(job.primaryPendingUntil),
+				Member: job.entryKey,
+			})
+		}
+		if _, err := pipe.Exec(metaCtx); err != nil && ctx.Err() == nil {
+			m.logger.Error(err, "failed to store mirror request metadata", "id", job.reqID)
+		}
+		cancel()
+	}
+
+	for _, t := range job.targets {
+		queue, _ := t.cfg.route(job.model, job.tenant)
+		headers := make(map[string]string, len(job.baseHeaders)+len(t.cfg.Headers))
+		for k, v := range job.baseHeaders {
+			headers[k] = v
+		}
+		for k, v := range t.cfg.Headers {
+			headers[k] = v
+		}
+		deadline := t.cfg.copyDeadline(job.primaryWaitTimeout)
+		msg := &api.RedisRequest{
+			RequestMessage: api.RequestMessage{
+				ID:       job.entryKey,
+				Created:  job.enqueuedAt.Unix(),
+				Deadline: job.enqueuedAt.Add(deadline).Unix(),
+				Payload:  job.payload,
+				Model:    job.model,
+				Metadata: job.metaMap,
+				Headers:  headers,
+				Endpoint: job.endpoint,
+			},
+			RequestQueueName: queue,
+			ResultQueueName:  t.cfg.ResultQueue,
+		}
+		submitCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+		err := t.prod.SubmitRequest(submitCtx, msg)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				t.logger.Error(err, "failed to enqueue mirrored shadow request", "id", job.reqID)
+			}
+			coordmetrics.IncMirrorRequests(job.model, string(job.mode), coordmetrics.MirrorStatusEnqueueError)
+			continue
+		}
+		coordmetrics.IncMirrorRequests(job.model, string(job.mode), coordmetrics.MirrorStatusMirrored)
+	}
+}
+
+func (m *mirrorManager) runEvalWriteWorker(ctx context.Context) {
+	for {
+		select {
+		case job := <-m.evalWriteCh:
+			m.executeEvalWriteJob(ctx, job)
+		case <-m.draining:
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case job := <-m.evalWriteCh:
+					m.executeEvalWriteJob(ctx, job)
+				default:
+					return
+				}
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (m *mirrorManager) executeEvalWriteJob(ctx context.Context, job evalWriteJob) {
+	if job.trackPendingUntil > 0 {
+		zCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+		_ = m.primaryRDB.ZAdd(zCtx, mirrorPrimaryPendingKey, redis.Z{
+			Score:  float64(job.trackPendingUntil),
+			Member: job.entryKey,
+		}).Err()
+		cancel()
+		return
+	}
+	rec := job.rec
+	if job.claimPending {
+		// Atomic claim against mirror:primary:pending guarantees exactly-once
+		// recording between handleFetch and sweepPrimaryPending.
+		claimCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+		removed, err := m.primaryRDB.ZRem(claimCtx, mirrorPrimaryPendingKey, job.entryKey).Result()
+		cancel()
+		if err != nil || removed == 0 {
+			return
+		}
+		metaCtx, metaCancel := context.WithTimeout(ctx, evalStoreTimeout)
+		meta, _ := loadMirrorMeta(metaCtx, m.primaryRDB, job.entryKey)
+		metaCancel()
+		if job.fetchResult == nil {
+			return
+		}
+		rec = EvalRecord{
+			RequestID:      job.reqID,
+			Tenant:         job.tenant,
+			Model:          meta.Model,
+			TargetModel:    meta.Model,
+			Mode:           string(meta.Mode),
+			Pool:           coordmetrics.MirrorPoolPrimary,
+			RequestPayload: meta.RequestPayload,
+			StatusCode:     job.fetchResult.StatusCode,
+			Payload:        job.fetchResult.Payload,
+			ErrorCode:      job.fetchResult.ErrorCode,
+			ErrorMessage:   job.fetchResult.ErrorMessage,
+			RecordedAt:     time.Now().Unix(),
+		}
+	}
+
+	var storeErr error
+	backoffs := []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond}
+	for attempt := range evalWriteMaxAttempts {
+		if d := backoffs[attempt]; d > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(d):
+			}
+		}
+		storeCtx, cancel := context.WithTimeout(context.Background(), evalStoreTimeout)
+		storeErr = m.evalTransport.store(storeCtx, m.primaryEvalQueue, job.entryKey, rec)
+		cancel()
+		if storeErr == nil {
+			if resStatusIsSuccess(rec.StatusCode) {
+				coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreSuccess)
+			} else {
+				coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreUpstreamError)
+			}
+			return
+		}
+	}
+	m.logger.Error(storeErr, "failed to store primary evaluation record", "id", rec.RequestID)
+	coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreError)
+}
+
+func (m *mirrorManager) enqueuePrimaryEval(entryKey string, rec EvalRecord) {
+	select {
+	case m.evalWriteCh <- evalWriteJob{entryKey: entryKey, rec: rec}:
+	default:
+		m.logger.Error(errors.New("eval write queue full"), "dropped primary evaluation record", "id", rec.RequestID)
+		coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreError)
+	}
+}
+
+func (m *mirrorManager) enqueuePrimaryFetchClaim(tenant, reqID string, res *api.ResultMessage) {
+	if res == nil {
+		return
+	}
+	entryKey := envelopeID(tenant, reqID)
+	select {
+	case m.evalWriteCh <- evalWriteJob{
+		entryKey:     entryKey,
+		reqID:        reqID,
+		tenant:       tenant,
+		claimPending: true,
+		fetchResult:  res,
+	}:
+	default:
+		// If the queue is saturated, sweepPrimaryPending will still pick up
+		// the entry while the mailbox remains within fetch_grace_seconds.
+	}
+}
+
+// trackPendingPrimary registers an existing mirrored request (e.g., a wait-mode
+// request that hit wait_cap_seconds and fell back to 202) in the shared Redis
+// pending set so sweepPrimaryPending records its result once ready.
+func (m *mirrorManager) trackPendingPrimary(entryKey string, deadlineUnix int64) {
+	select {
+	case m.evalWriteCh <- evalWriteJob{entryKey: entryKey, trackPendingUntil: deadlineUnix}:
+	default:
+		m.logger.Error(errors.New("eval write queue full"), "dropped primary pending tracking", "entry_key", entryKey)
+		coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreError)
+	}
+}
+
+// removePendingPrimary removes a cancelled or deleted request from
+// mirror:primary:pending so it does not linger in the pending set until its
+// deadline expires.
+func (m *mirrorManager) removePendingPrimary(ctx context.Context, entryKey string) {
+	remCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+	defer cancel()
+	if err := m.primaryRDB.ZRem(remCtx, mirrorPrimaryPendingKey, entryKey).Err(); err != nil && ctx.Err() == nil {
+		m.logger.Error(err, "failed to remove cancelled request from primary pending set", "entry_key", entryKey)
+	}
+}
+
+// sweepPrimaryPending runs a single batched sweeper per coordinator replica to
+// detect completed mirrored enqueue-mode primary results in Redis without
+// spawning a goroutine per request. Because state lives in Redis, pending
+// records survive coordinator restarts and are claimed atomically via ZREM.
+func (m *mirrorManager) sweepPrimaryPending(ctx context.Context) {
+	ticker := time.NewTicker(primarySweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.sweepPrimaryPendingOnce(ctx)
+		}
+	}
+}
+
+func (m *mirrorManager) sweepPrimaryPendingOnce(ctx context.Context) {
+	sweepCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+	defer cancel()
+
+	now := time.Now().Unix()
+	_ = m.primaryRDB.ZRemRangeByScore(sweepCtx, mirrorPrimaryPendingKey, "-inf", strconv.FormatInt(now, 10)).Err()
+
+	var offset int64
+	for range primarySweepMaxPages {
+		if sweepCtx.Err() != nil {
+			return
+		}
+		entries, err := m.primaryRDB.ZRange(sweepCtx, mirrorPrimaryPendingKey, offset, offset+primarySweepBatchSize-1).Result()
+		if err != nil || len(entries) == 0 {
+			return
+		}
+
+		pipe := m.primaryRDB.Pipeline()
+		cmds := make([]*redis.StringCmd, len(entries))
+		for i, eid := range entries {
+			cmds[i] = pipe.LIndex(sweepCtx, resultKeyPrefix+eid, 0)
+		}
+		_, _ = pipe.Exec(sweepCtx)
+
+		var claimed int64
+		for i, eid := range entries {
+			raw, err := cmds[i].Result()
+			if err != nil || raw == "" {
+				continue
+			}
+			var res api.ResultMessage
+			if err := json.Unmarshal([]byte(raw), &res); err != nil {
+				continue
+			}
+			// Atomically claim the pending entry so only one replica (or
+			// handleFetch) records it, preventing duplicate metric counts.
+			removed, err := m.primaryRDB.ZRem(sweepCtx, mirrorPrimaryPendingKey, eid).Result()
+			if err != nil || removed == 0 {
+				continue
+			}
+			claimed++
+			tenant, reqID := parseEnvelopeID(eid)
+			meta, _ := loadMirrorMeta(sweepCtx, m.primaryRDB, eid)
+			if tenant == "" {
+				tenant = meta.Tenant
+			}
+			rec := EvalRecord{
+				RequestID:      reqID,
+				Tenant:         tenant,
+				Model:          meta.Model,
+				TargetModel:    meta.Model,
+				Mode:           string(meta.Mode),
+				Pool:           coordmetrics.MirrorPoolPrimary,
+				RequestPayload: meta.RequestPayload,
+				StatusCode:     res.StatusCode,
+				Payload:        res.Payload,
+				ErrorCode:      res.ErrorCode,
+				ErrorMessage:   res.ErrorMessage,
+				RecordedAt:     time.Now().Unix(),
+			}
+			m.enqueuePrimaryEval(eid, rec)
+		}
+
+		if len(entries) < primarySweepBatchSize {
+			return
+		}
+		// Advance past unready entries only; claimed entries were removed from
+		// this slice, shifting subsequent entries left by `claimed`.
+		offset += int64(len(entries)) - claimed
+	}
+}
+
+func loadMirrorMeta(ctx context.Context, rdb redis.UniversalClient, entryKey string) (mirroredReqMeta, bool) {
+	raw, err := rdb.Get(ctx, mirrorMetaKey(entryKey)).Result()
+	if err != nil || raw == "" {
+		return mirroredReqMeta{}, false
+	}
+	var meta mirroredReqMeta
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return mirroredReqMeta{}, false
+	}
+	return meta, true
+}
+
+func parseEnvelopeID(eid string) (tenant, reqID string) {
+	if t, id, ok := strings.Cut(eid, ":"); ok {
+		return t, id
+	}
+	return "", eid
+}
+
+func cloneRawPayload(reqCtx *pipeline.RequestContext) (json.RawMessage, error) {
+	if len(reqCtx.OriginalBody) > 0 {
+		return json.RawMessage(bytes.Clone(reqCtx.OriginalBody)), nil
+	}
+	raw, err := json.Marshal(reqCtx.Body)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(raw), nil
+}
+
+// preparedShadowWait holds pre-registered wake channels for every
+// wait_for_response target so no arriving shadow result can be missed between
+// mirroring and waiting.
+type preparedShadowWait struct {
+	entryKey string
+	chans    map[*mirrorTarget]<-chan struct{}
+	cleanups []func()
+}
+
+func (m *mirrorManager) prepareShadowWait(entryKey string) *preparedShadowWait {
+	pw := &preparedShadowWait{
+		entryKey: entryKey,
+		chans:    make(map[*mirrorTarget]<-chan struct{}),
+	}
+	for _, t := range m.targets {
+		if t.cfg.WaitForResponse {
+			ch, cleanup := t.registerWaiter(entryKey)
+			pw.chans[t] = ch
+			pw.cleanups = append(pw.cleanups, cleanup)
+		}
+	}
+	return pw
+}
+
+func (pw *preparedShadowWait) cleanup() {
+	if pw == nil {
+		return
+	}
+	for _, fn := range pw.cleanups {
+		fn()
+	}
+}
+
+func (pw *preparedShadowWait) waitFunc(sampled []*mirrorTarget) func(context.Context) bool {
+	if pw == nil || len(sampled) == 0 {
+		return nil
+	}
+	var waitTargets []*mirrorTarget
+	for _, t := range sampled {
+		if t.cfg.WaitForResponse {
+			waitTargets = append(waitTargets, t)
+		}
+	}
+	if len(waitTargets) == 0 {
+		return nil
+	}
+	return func(waitCtx context.Context) bool {
+		allOK := true
+		for _, t := range waitTargets {
+			if !t.waitForShadow(waitCtx, pw.entryKey, pw.chans[t]) {
+				allOK = false
+			}
+		}
+		return allOK
+	}
+}
+
+// mirrorRequest samples configured shadow targets and enqueues an asynchronous
+// submit job without blocking the client path. It returns the sampled targets,
+// cloned raw request payload, and whether at least one target was sampled.
+func (s *Step) mirrorRequest(
+	reqCtx *pipeline.RequestContext,
+	mode asyncMode,
+	tenant string,
+	timeout time.Duration,
+	trackPrimaryPending bool,
+) ([]*mirrorTarget, string, bool) {
+	if s.mirrors == nil {
+		return nil, "", false
+	}
+	if mode == asyncModePassthrough && reqCtx.Stream {
+		for _, t := range s.mirrors.targets {
+			if t.cfg.matchesModel(reqCtx.Model) {
+				coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusSkippedStreaming)
+			}
+		}
+		return nil, "", false
+	}
+
+	sampled := make([]*mirrorTarget, 0, len(s.mirrors.targets))
+	for _, t := range s.mirrors.targets {
+		if !t.cfg.matchesModel(reqCtx.Model) {
+			continue
+		}
+		if t.shouldSample() {
+			sampled = append(sampled, t)
+		} else {
+			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusSkippedSampling)
+		}
+	}
+	if len(sampled) == 0 {
+		return nil, "", false
+	}
+
+	payload, err := cloneRawPayload(reqCtx)
+	if err != nil {
+		s.mirrors.logger.Error(err, "failed to encode shadow payload", "id", reqCtx.RequestID)
+		for range sampled {
+			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
+		}
+		return nil, "", false
+	}
+
+	now := time.Now()
+	metaMap := map[string]string{s.cfg.Quota.Attribute: tenant}
+	if tp := reqCtx.OriginalHeaders.Get("traceparent"); tp != "" {
+		metaMap["traceparent"] = tp
+	}
+
+	baseHeaders := make(map[string]string, len(s.cfg.ForwardHeaders)+1)
+	for _, h := range s.cfg.ForwardHeaders {
+		if v := reqCtx.OriginalHeaders.Get(h); v != "" {
+			baseHeaders[h] = v
+		}
+	}
+	// Preserve the same x-request-id across primary and shadow InferencePools.
+	baseHeaders[reqcommon.RequestIDHeaderKey] = reqCtx.RequestID
+
+	entryKey := envelopeID(tenant, reqCtx.RequestID)
+	pendingUntil := now.Add(timeout + 10*time.Second).Unix()
+	job := mirrorSubmitJob{
+		entryKey:            entryKey,
+		reqID:               reqCtx.RequestID,
+		tenant:              tenant,
+		model:               reqCtx.Model,
+		mode:                mode,
+		endpoint:            reqCtx.OriginalPath,
+		payload:             payload,
+		baseHeaders:         baseHeaders,
+		metaMap:             metaMap,
+		primaryWaitTimeout:  timeout,
+		trackPrimaryPending: trackPrimaryPending,
+		primaryPendingUntil: pendingUntil,
+		targets:             sampled,
+		enqueuedAt:          now,
+	}
+
+	for range sampled {
+		coordmetrics.IncMirrorInflight()
+	}
+	select {
+	case s.mirrors.submitCh <- job:
+		return sampled, string(payload), true
+	default:
+		for range sampled {
+			coordmetrics.DecMirrorInflight()
+			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
+		}
+		s.mirrors.logger.Error(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
+		return nil, "", false
+	}
+}
+
+func (s *Step) enqueuePrimaryEvalFromResult(reqID, tenant, model, requestPayload string, mode asyncMode, res *api.ResultMessage) {
+	if s.mirrors == nil || res == nil {
+		return
+	}
+	rec := EvalRecord{
+		RequestID:      reqID,
+		Tenant:         tenant,
+		Model:          model,
+		TargetModel:    model,
+		Mode:           string(mode),
+		Pool:           coordmetrics.MirrorPoolPrimary,
+		RequestPayload: requestPayload,
+		StatusCode:     res.StatusCode,
+		Payload:        res.Payload,
+		ErrorCode:      res.ErrorCode,
+		ErrorMessage:   res.ErrorMessage,
+		RecordedAt:     time.Now().Unix(),
+	}
+	s.mirrors.enqueuePrimaryEval(envelopeID(tenant, reqID), rec)
+}
+
+func resStatusIsSuccess(code int) bool {
+	return code >= 200 && code < 400
+}
+
+// passthroughResponseRecorder wraps an http.ResponseWriter to capture the
+// non-streaming primary response body and status code for durable evaluation
+// storage while forwarding all writes transparently to the client.
+type passthroughResponseRecorder struct {
+	http.ResponseWriter
+	statusCode int
+	wroteHdr   bool
+	body       bytes.Buffer
+}
+
+func newPassthroughResponseRecorder(w http.ResponseWriter) *passthroughResponseRecorder {
+	return &passthroughResponseRecorder{ResponseWriter: w, statusCode: http.StatusOK}
+}
+
+func (r *passthroughResponseRecorder) WriteHeader(code int) {
+	if !r.wroteHdr {
+		r.statusCode = code
+		r.wroteHdr = true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *passthroughResponseRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHdr {
+		r.wroteHdr = true
+	}
+	r.body.Write(p)
+	return r.ResponseWriter.Write(p)
+}
+
+func (r *passthroughResponseRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (r *passthroughResponseRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
