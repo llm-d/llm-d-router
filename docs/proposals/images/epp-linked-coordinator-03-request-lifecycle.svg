@@ -114,10 +114,10 @@
   <text x="435" y="534" text-anchor="middle" class="msg-sub">ReverseProxy / StreamGRPC (profile=decode)</text>
 
   <line x1="555" y1="562" x2="791" y2="562" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#s-purple)"/>
-  <text x="675" y="556" text-anchor="middle" class="msg-sub">OnRequestBody: admit -&gt; Targets[0], EvictCh</text>
+  <text x="675" y="556" text-anchor="middle" class="msg-sub">OnRequestBody: admit -&gt; Targets[0]</text>
 
   <line x1="555" y1="586" x2="1021" y2="586" stroke="#059669" stroke-width="1.8" marker-end="url(#s-green)"/>
-  <text x="790" y="580" text-anchor="middle" class="msg-sub">Direct HTTP/1.1 or h2c gRPC to decode pod (ctx bound to EvictCh)</text>
+  <text x="790" y="580" text-anchor="middle" class="msg-sub">Direct HTTP/1.1 or h2c gRPC to decode pod (session context)</text>
 
   <line x1="1025" y1="610" x2="559" y2="610" stroke="#059669" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-green)"/>
   <text x="790" y="604" text-anchor="middle" class="msg-sub">200 OK (text/event-stream or application/grpc) + headers</text>
@@ -143,10 +143,10 @@
   <text x="234" y="770" class="phase-tag" fill="#9f1239">Failure Path: Flow-Control Eviction or Client Disconnect</text>
 
   <line x1="795" y1="796" x2="559" y2="796" stroke="#e11d48" stroke-width="1.8" marker-end="url(#s-red)"/>
-  <text x="675" y="790" text-anchor="middle" class="msg-sub" fill="#9f1239">close(decision.EvictCh)</text>
+  <text x="675" y="790" text-anchor="middle" class="msg-sub" fill="#9f1239">engine cancels sess.Context()</text>
 
   <line x1="555" y1="818" x2="1021" y2="818" stroke="#e11d48" stroke-width="1.8" marker-end="url(#s-red)"/>
-  <text x="790" y="812" text-anchor="middle" class="msg-sub" fill="#9f1239">cancelUpstream() -&gt; reset HTTP/2 stream or close TCP socket to worker pod</text>
+  <text x="790" y="812" text-anchor="middle" class="msg-sub" fill="#9f1239">Context cancel -&gt; reset HTTP/2 stream or close TCP socket to worker pod</text>
 
   <line x1="555" y1="842" x2="319" y2="842" stroke="#e11d48" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-red)"/>
   <text x="435" y="836" text-anchor="middle" class="msg-sub" fill="#9f1239">Pre-header: synthetic 429 | Mid-stream: abort + Close()</text>
