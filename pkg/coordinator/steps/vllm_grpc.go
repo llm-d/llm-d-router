@@ -215,10 +215,9 @@ type vllmUnaryResult struct {
 func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
 	logger := log.FromContext(ctx).WithName(ConditionalDecodeStepName)
 
-	// Conditional-decode probes decode workers directly; decode workers never
-	// decode media bytes (Section 7.1).
+	// A served probe is the final answer, so it carries the media.
 	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
-		Media: vllmwire.MediaNone,
+		Media: vllmwire.MediaAll,
 	})
 	if err != nil {
 		return fmt.Errorf("%s: build GenerateRequest: %w", ConditionalDecodeStepName, err)

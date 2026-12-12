@@ -660,9 +660,9 @@ On `vllm.Inference` gRPC legs, the coordinator supports `kv-nixl`, `kv-shared-st
 [pkg/common/grpc/vllm/vllmwire](../pkg/common/grpc/vllm/vllmwire) drop client
 `kv_transfer_params` and `ec_transfer_params` and preserve `cache_salt` and
 `bypass_prefix_cache`. The coordinator sends full `media` items (`MediaAll`) on `encode`
-and on `prefill` when `encode` does not run. It sends metadata-only `media` items
+and `conditional-decode` probes, and on `prefill` when `encode` does not run. It sends metadata-only `media` items
 (`MediaMetadataOnly`) on `prefill` after `encode` and strips all `media` items
-(`MediaNone`) on `decode` after `prefill` and on `conditional-decode` probes. Both
+(`MediaNone`) on `decode` after `prefill`. Both
 `encode` and `prefill` call unary `Generate` with `max_new_tokens=1` and
 `min_new_tokens=0` and read transfer descriptors from `FinishInfo`. When prefill reports
 cached tokens, the coordinator overwrites `FinishInfo.num_cached_tokens` on the terminal
