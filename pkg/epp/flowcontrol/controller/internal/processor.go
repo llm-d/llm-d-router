@@ -687,7 +687,9 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	if breakIdx < len(priorities) {
 		p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
 			"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
-		if p.reclamation != nil {
+		// An empty pool has no measured load to reclaim against, and the blocked work cannot dispatch
+		// until an endpoint appears, so revoking in-flight requests would free nothing it can use.
+		if p.reclamation != nil && len(pool) > 0 {
 			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
 		}
 	}
