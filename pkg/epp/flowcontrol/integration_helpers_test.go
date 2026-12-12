@@ -119,6 +119,12 @@ func (d *switchableDetector) Unblock(limit int64) {
 	d.blocked.Store(false)
 }
 
+// Block returns the detector to full saturation, so dispatch cycles keep ticking without
+// dispatching.
+func (d *switchableDetector) Block() {
+	d.blocked.Store(true)
+}
+
 func (d *switchableDetector) Release() {
 	d.inFlight.Add(-1)
 }
@@ -237,17 +243,18 @@ type integrationHarness struct {
 }
 
 type harnessOpts struct {
-	ordering           flowcontrol.OrderingPolicy
-	fairness           flowcontrol.FairnessPolicy
-	detector           flowcontrol.SaturationDetector
-	bands              []*registry.PriorityBandConfig
-	maxRequests        uint64
-	maxBytes           uint64
-	bandMaxBytes       uint64
-	bandMaxRequests    uint64
-	controllerCfg      *controller.Config
-	endpointCandidates contracts.EndpointCandidates
-	usageLimitPolicy   flowcontrol.UsageLimitPolicy
+	ordering            flowcontrol.OrderingPolicy
+	fairness            flowcontrol.FairnessPolicy
+	detector            flowcontrol.SaturationDetector
+	bands               []*registry.PriorityBandConfig
+	maxRequests         uint64
+	maxBytes            uint64
+	bandMaxBytes        uint64
+	bandMaxRequests     uint64
+	controllerCfg       *controller.Config
+	endpointCandidates  contracts.EndpointCandidates
+	usageLimitPolicy    flowcontrol.UsageLimitPolicy
+	bandSelectionPolicy flowcontrol.BandSelectionPolicy
 }
 
 func newHarness(t *testing.T, opts harnessOpts) *integrationHarness {
@@ -325,6 +332,10 @@ func newHarness(t *testing.T, opts harnessOpts) *integrationHarness {
 		endpointCandidates = &contractmocks.MockEndpointCandidates{}
 	}
 
+	bandSelectionPolicy := opts.bandSelectionPolicy
+	if bandSelectionPolicy == nil {
+		bandSelectionPolicy = bandselection.DefaultPolicy()
+	}
 	usageLimitPolicy := opts.usageLimitPolicy
 	if usageLimitPolicy == nil {
 		usageLimitPolicy = usagelimits.DefaultPolicy()
@@ -335,7 +346,7 @@ func newHarness(t *testing.T, opts harnessOpts) *integrationHarness {
 		SaturationDetector:  opts.detector,
 		EndpointCandidates:  endpointCandidates,
 		UsageLimitPolicy:    usageLimitPolicy,
-		BandSelectionPolicy: bandselection.DefaultPolicy(),
+		BandSelectionPolicy: bandSelectionPolicy,
 	})
 
 	t.Cleanup(func() {
