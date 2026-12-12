@@ -416,12 +416,13 @@ but is absent from the new file.  Reload errors are logged but do not
 terminate the plugin -- the datastore retains its previous state.
 
 Atomic file replacement (write to a temp file then rename) triggers a
-`Create` event and is handled correctly.
+`Create` event and is handled correctly. The plugin also re-reads the file
+every 10 seconds, which picks up changes the watch misses, such as the file
+being moved aside or deleted and recreated.
 
 On Docker Desktop for macOS, a host-side atomic replace of a bind-mounted
-endpoints file does not reach the watch inside the container, and later
-changes to the file are not reloaded until the EPP restarts. Edit the file in
-place, or restart the EPP after replacing it.
+endpoints file does not reach the watch inside the container. The change is
+picked up by the next periodic re-read, within 10 seconds.
 
 ### Validation rules
 

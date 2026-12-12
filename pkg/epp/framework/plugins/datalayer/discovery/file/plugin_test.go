@@ -79,6 +79,7 @@ func newFD(path string, watch bool) *FileDiscovery {
 		path:            path,
 		watchFile:       watch,
 		validateAddress: validateIPv4Address,
+		pollInterval:    defaultPollInterval,
 		endpoints:       make(map[types.NamespacedName]struct{}),
 		ready:           make(chan struct{}),
 	}
@@ -543,6 +544,145 @@ func TestStart_WatchFileReloadsAfterAtomicReplace(t *testing.T) {
 		}
 		return upserted("in-place-2")
 	}, 2*time.Second, 50*time.Millisecond, "reload missed for in-place write after atomic replace")
+
+	cancel()
+	assert.NoError(t, <-done)
+}
+
+func TestStart_WatchFileReloadsAfterRenameAway(t *testing.T) {
+	path := writeTemp(t, validYAML)
+	fd := newFD(path, true)
+	fd.pollInterval = 100 * time.Millisecond
+	notifier := &recordingNotifier{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+
+	upserted := func(name string) bool {
+		notifier.mu.Lock()
+		defer notifier.mu.Unlock()
+		for _, m := range notifier.upserted {
+			if m.ID.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	endpointYAML := func(name string) []byte {
+		return []byte("endpoints:\n  - name: " + name + "\n    address: \"10.0.0.9\"\n    port: \"9000\"\n")
+	}
+
+	// An in-place write confirms the watcher is attached.
+	require.Eventually(t, func() bool {
+		if err := os.WriteFile(path, endpointYAML("in-place-1"), 0o600); err != nil {
+			return false
+		}
+		return upserted("in-place-1")
+	}, 2*time.Second, 50*time.Millisecond)
+
+	// Move the file aside as a backup, then write a new one at the watched path.
+	require.NoError(t, os.Rename(path, path+".bak"))
+	require.Eventually(t, func() bool {
+		if err := os.WriteFile(path, endpointYAML("replaced"), 0o600); err != nil {
+			return false
+		}
+		return upserted("replaced")
+	}, 2*time.Second, 50*time.Millisecond, "reload missed after renaming the file away")
+
+	require.Eventually(t, func() bool {
+		if err := os.WriteFile(path, endpointYAML("in-place-2"), 0o600); err != nil {
+			return false
+		}
+		return upserted("in-place-2")
+	}, 2*time.Second, 50*time.Millisecond, "reload missed for in-place write after renaming the file away")
+
+	cancel()
+	assert.NoError(t, <-done)
+}
+
+func TestStart_PollSkipsUnchangedFile(t *testing.T) {
+	path := writeTemp(t, validYAML)
+	fd := newFD(path, true)
+	fd.pollInterval = 10 * time.Millisecond
+	notifier := &recordingNotifier{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+	<-fd.Ready()
+
+	notifier.mu.Lock()
+	loaded := len(notifier.upserted)
+	notifier.mu.Unlock()
+	require.Never(t, func() bool {
+		notifier.mu.Lock()
+		defer notifier.mu.Unlock()
+		return len(notifier.upserted) > loaded
+	}, 300*time.Millisecond, 20*time.Millisecond, "unchanged file was reloaded")
+
+	cancel()
+	assert.NoError(t, <-done)
+}
+
+func TestStart_WatchFileReloadsAfterDeleteAndCreate(t *testing.T) {
+	path := writeTemp(t, validYAML)
+	fd := newFD(path, true)
+	fd.pollInterval = 100 * time.Millisecond
+	notifier := &recordingNotifier{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+
+	upserted := func(name string) bool {
+		notifier.mu.Lock()
+		defer notifier.mu.Unlock()
+		for _, m := range notifier.upserted {
+			if m.ID.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	endpointYAML := func(name string) []byte {
+		return []byte("endpoints:\n  - name: " + name + "\n    address: \"10.0.0.9\"\n    port: \"9000\"\n")
+	}
+
+	// An in-place write confirms the watcher is attached.
+	require.Eventually(t, func() bool {
+		if err := os.WriteFile(path, endpointYAML("in-place-1"), 0o600); err != nil {
+			return false
+		}
+		return upserted("in-place-1")
+	}, 2*time.Second, 50*time.Millisecond)
+
+	// Delete the file on the first poll and create a new one on later polls, so the
+	// removal is handled while no file exists at the watched path.
+	removed := false
+	require.Eventually(t, func() bool {
+		if !removed {
+			removed = os.Remove(path) == nil
+			return false
+		}
+		if err := os.WriteFile(path, endpointYAML("recreated"), 0o600); err != nil {
+			return false
+		}
+		return upserted("recreated")
+	}, 2*time.Second, 50*time.Millisecond, "reload missed after deleting and creating the file")
+
+	require.Eventually(t, func() bool {
+		if err := os.WriteFile(path, endpointYAML("in-place-2"), 0o600); err != nil {
+			return false
+		}
+		return upserted("in-place-2")
+	}, 2*time.Second, 50*time.Millisecond, "reload missed for in-place write after deleting and creating the file")
 
 	cancel()
 	assert.NoError(t, <-done)
