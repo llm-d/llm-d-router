@@ -76,7 +76,7 @@ func blockSizeTestRequest(id string, numTokens int) *scheduling.InferenceRequest
 	}
 }
 
-func newTestBlockSizeProducer(t *testing.T, ctx context.Context, name string, tpCfg *kvblock.TokenProcessorConfig) *Producer {
+func newTestBlockSizeProducer(ctx context.Context, t *testing.T, name string, tpCfg *kvblock.TokenProcessorConfig) *Producer {
 	t.Helper()
 	idxCfg, err := kvcache.NewDefaultConfig()
 	require.NoError(t, err)
@@ -123,7 +123,7 @@ func TestProducer_AutoDerivesBlockSizeFromEffectiveAttentionBlockSize(t *testing
 			t.Cleanup(cancel)
 
 			pluginName := "auto-derive-" + tc.name
-			p := newTestBlockSizeProducer(t, ctx, pluginName, tc.tpCfg)
+			p := newTestBlockSizeProducer(ctx, t, pluginName, tc.tpCfg)
 
 			ep := endpointWithMetrics("prefill-0", "10.0.0.1", &datalayer.Metrics{
 				CacheBlockSize:          64,
@@ -156,7 +156,7 @@ func TestProducer_AutoDerivesBlockSizeFallsBackToCacheBlockSize(t *testing.T) {
 	t.Cleanup(cancel)
 
 	const pluginName = "auto-derive-fallback-block-size"
-	p := newTestBlockSizeProducer(t, ctx, pluginName, nil)
+	p := newTestBlockSizeProducer(ctx, t, pluginName, nil)
 
 	ep := endpointWithMetrics("prefill-0", "10.0.0.1", &datalayer.Metrics{
 		CacheBlockSize: 64,
@@ -177,7 +177,7 @@ func TestProducer_ExplicitBlockSizeBelowEngineWarnsOnceAndSetsMetric(t *testing.
 	t.Cleanup(cancel)
 
 	const pluginName = "explicit-below-engine"
-	p := newTestBlockSizeProducer(t, ctx, pluginName, &kvblock.TokenProcessorConfig{
+	p := newTestBlockSizeProducer(ctx, t, pluginName, &kvblock.TokenProcessorConfig{
 		BlockSizeTokens: 64,
 	})
 
@@ -241,7 +241,7 @@ func TestProducer_HeterogeneousEndpointBlockSizesKeepsConfiguredAndWarnsOnce(t *
 			t.Cleanup(cancel)
 
 			pluginName := "heterogeneous-" + tc.name
-			p := newTestBlockSizeProducer(t, ctx, pluginName, tc.tpCfg)
+			p := newTestBlockSizeProducer(ctx, t, pluginName, tc.tpCfg)
 
 			epSmall := endpointWithMetrics("pod-small", "10.0.0.1", &datalayer.Metrics{
 				CacheBlockSize: 64,
@@ -288,7 +288,7 @@ func TestProducer_AutoDeriveConcurrentProduceAndDumpState(t *testing.T) {
 	t.Cleanup(cancel)
 
 	const pluginName = "auto-derive-concurrent"
-	p := newTestBlockSizeProducer(t, ctx, pluginName, nil)
+	p := newTestBlockSizeProducer(ctx, t, pluginName, nil)
 
 	var wg sync.WaitGroup
 	for i := range 8 {
