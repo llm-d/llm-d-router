@@ -172,6 +172,11 @@ type PrefixCacheMatchInfo struct {
 	tierMask           uint8
 	hasMM              bool
 	cachedBlocksByTier map[string]int
+	// totalTokens is the full prompt length in the token units of this match,
+	// including any tail beyond the indexed blocks. Unset when the producer
+	// supplies block counts only.
+	totalTokens    int
+	hasTotalTokens bool
 	// optional multimodal block-match attribution
 	mmVal MMMatchInfo
 }
@@ -410,6 +415,21 @@ func PeekAttribute(endpoint fwksched.Endpoint, key plugin.DataKey) (fwkdl.Clonea
 		return pk.Peek(key)
 	}
 	return endpoint.Get(key)
+}
+
+// WithTotalTokens sets the full prompt length in the token units of this
+// match. Consumers that account prompt cost use it instead of their own
+// length estimate, so cost and match share units.
+func (p *PrefixCacheMatchInfo) WithTotalTokens(count int) *PrefixCacheMatchInfo {
+	p.totalTokens = count
+	p.hasTotalTokens = true
+	return p
+}
+
+// TotalTokens returns the full prompt length set by WithTotalTokens and
+// whether the producer set one.
+func (p *PrefixCacheMatchInfo) TotalTokens() (int, bool) {
+	return p.totalTokens, p.hasTotalTokens
 }
 
 func (p *PrefixCacheMatchInfo) Clone() fwkdl.Cloneable {
