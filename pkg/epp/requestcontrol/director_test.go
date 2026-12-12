@@ -5033,6 +5033,24 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 		}
 		assert.Equal(t, []string{"enc1-rank-0", "enc2-rank-0"}, encTargets)
 	})
+
+	// The log names endpoints by ID, since ranks behind one port share an address.
+	t.Run("profile endpoints for the log name each rank picked", func(t *testing.T) {
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "decode",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"decode":  {TargetEndpoints: []fwksched.Endpoint{endpoint("dec-rank-5", "10.0.0.1", 5, 8)}},
+				"prefill": {TargetEndpoints: []fwksched.Endpoint{endpoint("pre-rank-3", "10.0.0.2", 3, 8)}},
+				"encode":  {TargetEndpoints: []fwksched.Endpoint{endpoint("enc", "10.0.0.3", 0, 0)}},
+				"skipped": nil,
+			},
+		}
+		assert.Equal(t, map[string][]string{
+			"decode":  {"default/dec-rank-5 (dataParallelRank=5)"},
+			"prefill": {"default/pre-rank-3 (dataParallelRank=3)"},
+			"encode":  {"default/enc"},
+		}, profileEndpointsForLog(res))
+	})
 }
 
 func TestDirector_HandleResponseBody_PluginLatencyAcrossReset(t *testing.T) {
