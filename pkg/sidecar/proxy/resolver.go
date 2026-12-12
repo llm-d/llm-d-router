@@ -27,6 +27,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/singleflight"
+
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 )
 
 // envMoRIIODNSResolveTTLSeconds overrides the peer-IP re-resolution TTL (in
@@ -55,7 +57,7 @@ const defaultResolveTimeout = 5 * time.Second
 func resolveTTLFromEnv() time.Duration {
 	if v := os.Getenv(envMoRIIODNSResolveTTLSeconds); v != "" {
 		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-			return time.Duration(secs) * time.Second
+			return clamp.Seconds(secs)
 		}
 	}
 	return defaultResolveTTL
@@ -67,7 +69,7 @@ func resolveTTLFromEnv() time.Duration {
 func resolveTimeoutFromEnv() time.Duration {
 	if v := os.Getenv(envMoRIIODNSResolveTimeoutSeconds); v != "" {
 		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-			return time.Duration(secs) * time.Second
+			return clamp.Seconds(secs)
 		}
 	}
 	return defaultResolveTimeout
