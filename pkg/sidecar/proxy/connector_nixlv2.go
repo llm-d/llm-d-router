@@ -332,6 +332,12 @@ func (s *Server) runNIXLV2Serial(
 	}
 
 	prefillKV := s.buildNIXLV2SerialPrefillKVParams(ctx, uuidStr, globalDPRank, source)
+	var transferID string
+	if !s.config.MoRIIOWriteMode {
+		// Clients can reuse a request ID across independent transfers.
+		transferID = newUUID()
+		prefillKV[requestFieldTransferID] = transferID
+	}
 	setPrefillReq, pbodyLen, observePrefillSpan, ok := leg.preparePrefill(w, r, uuidStr, prefillKV)
 	if !ok {
 		prefillSpan.End()
@@ -421,6 +427,11 @@ retryLoop:
 	pKVTransferParams, pCachedTokens, pCreatedCacheTokens, ok := leg.extractPrefill(w, r, uuidStr, pw, prefillErr, prefillSpan)
 	if !ok {
 		return
+	}
+
+	// The vLLM NIXL push connector omits transfer_id from the prefill response.
+	if decodeKV, ok := pKVTransferParams.(map[string]any); ok && transferID != "" {
+		decodeKV[requestFieldTransferID] = transferID
 	}
 
 	dCtx, decodeSpan := tracer.Start(ctx, "decode",
