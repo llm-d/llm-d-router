@@ -16,7 +16,47 @@ limitations under the License.
 
 package api
 
-import "testing"
+import (
+	"encoding/json"
+	"math"
+	"testing"
+)
+
+func TestWholeRequestOptionalLoadFeatures(t *testing.T) {
+	data := []byte(`{"model":"m","runtime":"r","route":"amd","input_tokens":576,"output_budget":4,
+		"prefill":{"cached_tokens":0,"running":0,"waiting":0,"kv_cache_usage":0,"tokens_in_flight":0},
+		"decode":{"cached_tokens":0,"running":0,"waiting":0,"kv_cache_usage":0,"tokens_in_flight":0}}`)
+	var f Features
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Valid() || f.Prefill.KVCacheUsage == nil || f.Decode.TokensInFlight == nil {
+		t.Fatalf("equal reported zeroes must be valid: %+v", f)
+	}
+	f.Decode.KVCacheUsage = nil
+	if f.Valid() {
+		t.Fatal("unknown KV usage must not equal a reported zero")
+	}
+	f.Prefill, f.Decode = Load{}, Load{}
+	if !f.Valid() {
+		t.Fatal("rows without optional load fields must be valid")
+	}
+	badKV := math.NaN()
+	f.Prefill.KVCacheUsage, f.Decode.KVCacheUsage = &badKV, &badKV
+	if f.Valid() {
+		t.Fatal("nonfinite KV usage must be invalid")
+	}
+	outOfRangeKV := 1.1
+	f.Prefill.KVCacheUsage, f.Decode.KVCacheUsage = &outOfRangeKV, &outOfRangeKV
+	if f.Valid() {
+		t.Fatal("KV usage above 1 must be invalid")
+	}
+	negativeTokens := int64(-1)
+	f.Prefill, f.Decode = Load{TokensInFlight: &negativeTokens}, Load{TokensInFlight: &negativeTokens}
+	if f.Valid() {
+		t.Fatal("negative in-flight token count must be invalid")
+	}
+}
 
 func TestChoose(t *testing.T) {
 	baseline := Prediction{TTFT: 400, TPOT: 30}

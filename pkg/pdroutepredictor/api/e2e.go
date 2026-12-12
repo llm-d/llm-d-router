@@ -31,9 +31,23 @@ const (
 )
 
 type Load struct {
-	Cached  int `json:"cached_tokens"`
-	Running int `json:"running"`
-	Waiting int `json:"waiting"`
+	Cached         int      `json:"cached_tokens"`
+	Running        int      `json:"running"`
+	Waiting        int      `json:"waiting"`
+	KVCacheUsage   *float64 `json:"kv_cache_usage,omitempty"`
+	TokensInFlight *int64   `json:"tokens_in_flight,omitempty"`
+}
+
+func equalOptional[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (l Load) equal(other Load) bool {
+	return l.Cached == other.Cached && l.Running == other.Running && l.Waiting == other.Waiting &&
+		equalOptional(l.KVCacheUsage, other.KVCacheUsage) && equalOptional(l.TokensInFlight, other.TokensInFlight)
 }
 
 type Features struct {
@@ -60,9 +74,15 @@ func (f Features) Valid() bool {
 		if load.Cached < 0 || load.Cached > f.Input || load.Running < 0 || load.Waiting < 0 {
 			return false
 		}
+		if (load.KVCacheUsage != nil && !ValidKVCacheUsage(*load.KVCacheUsage)) ||
+			(load.TokensInFlight != nil && *load.TokensInFlight < 0) {
+			return false
+		}
 	}
-	return IsPD(f.Route) || f.Prefill == f.Decode
+	return IsPD(f.Route) || f.Prefill.equal(f.Decode)
 }
+
+func ValidKVCacheUsage(value float64) bool { return value >= 0 && value <= 1 }
 
 type Candidate struct {
 	ID       string   `json:"id"`
@@ -110,19 +130,20 @@ func (p Prediction) E2E(budget int64) float64 {
 	return p.TTFT + float64(budget-1)*p.TPOT
 }
 
+func (p Prediction) Valid(budget int64) bool {
+	return budget > 0 && Positive(p.TTFT) && (budget == 1 || Positive(p.TPOT)) && Positive(p.E2E(budget))
+}
+
 // Choose returns the stable best alternative, or the baseline if its estimate is
 // missing or no alternative can improve E2E within the relative TTFT budget.
 func Choose(baseline string, estimates map[string]Prediction, budget int64) string {
-	valid := func(p Prediction) bool {
-		return budget > 0 && Positive(p.TTFT) && (budget == 1 || Positive(p.TPOT)) && Positive(p.E2E(budget))
-	}
 	base := estimates[baseline]
-	if !valid(base) {
+	if !base.Valid(budget) {
 		return baseline
 	}
 	bestID, best := baseline, base
 	for id, p := range estimates {
-		if id == baseline || !valid(p) || p.TTFT > base.TTFT+TTFTAllowanceMS || p.E2E(budget) >= base.E2E(budget) {
+		if id == baseline || !p.Valid(budget) || p.TTFT > base.TTFT+TTFTAllowanceMS || p.E2E(budget) >= base.E2E(budget) {
 			continue
 		}
 		if p.E2E(budget) < best.E2E(budget) ||

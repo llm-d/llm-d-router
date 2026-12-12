@@ -36,13 +36,29 @@ type groupKey struct {
 
 func key(f api.Features) groupKey { return groupKey{f.Model, f.Runtime, f.Route} }
 
-type vector [9]float64
+type vector [13]float64
+
+func optionalFloat(v *float64) float64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func optionalTokens(v *int64) float64 {
+	if v == nil {
+		return 0
+	}
+	return float64(*v) / 2048
+}
 
 func features(f api.Features) vector {
 	return vector{
 		float64(f.Input) / 1024, float64(f.Budget) / 1024,
 		float64(f.Input-f.Prefill.Cached) / 576, float64(f.Prefill.Running) / 4, float64(f.Prefill.Waiting) / 2,
+		optionalFloat(f.Prefill.KVCacheUsage), optionalTokens(f.Prefill.TokensInFlight),
 		float64(f.Input-f.Decode.Cached) / 576, float64(f.Decode.Running) / 4, float64(f.Decode.Waiting) / 2,
+		optionalFloat(f.Decode.KVCacheUsage), optionalTokens(f.Decode.TokensInFlight),
 		float64(f.InFlight) / 2,
 	}
 }

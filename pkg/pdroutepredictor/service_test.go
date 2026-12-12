@@ -48,8 +48,11 @@ func TestOnlineFitPredictionAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	kv := 0.25
+	tokens := int64(1024)
 	query := api.Features{Model: "test", Runtime: "v1", Route: api.NPAD, Input: 2048, Budget: 128,
-		Prefill: api.Load{Cached: 576, Running: 2}, Decode: api.Load{Running: 2}}
+		Prefill: api.Load{Cached: 576, Running: 2, KVCacheUsage: &kv, TokensInFlight: &tokens},
+		Decode:  api.Load{Running: 2, KVCacheUsage: &kv, TokensInFlight: &tokens}}
 	unknown := query
 	unknown.Runtime = "v2"
 	batch := api.Batch{Candidates: []api.Candidate{{ID: "warm", Features: query}, {ID: "unknown", Features: unknown}}}

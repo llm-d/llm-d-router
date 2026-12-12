@@ -57,7 +57,14 @@ func (h *Handler) post(ctx context.Context, resource string, body, out any) erro
 		return errors.New(resp.Status)
 	}
 	if out != nil {
-		return json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(out)
+		limited := &io.LimitedReader{R: resp.Body, N: (256 << 10) + 1}
+		decoder := json.NewDecoder(limited)
+		if err := decoder.Decode(out); err != nil {
+			return err
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF || limited.N == 0 {
+			return errors.New("invalid prediction response body")
+		}
 	}
 	return nil
 }

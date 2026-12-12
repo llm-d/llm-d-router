@@ -11,13 +11,15 @@ eligibility rules to both profiles. Set `llm-d.ai/accelerator-vendor` to
 For OpenAI Chat Completions and Completions, the handler compares
 `TTFT + (output token budget - 1) * TPOT` for the baseline and eligible
 whole-request and P/D candidates. Candidates need a known prefix match,
-fresh running and waiting counts, and an explicit output budget. A
-replacement must predict strictly lower E2E and a TTFT at most 5000 ms
-above the baseline. Missing or invalid baseline estimates, predictor
-errors, and prediction timeouts retain the baseline. The prediction
-deadline defaults to 35 ms. Load samples may be at most 10 seconds old.
-Configure these limits with `predictionTimeoutMillis` and
-`metricsMaxAgeSeconds`.
+fresh running and waiting counts, and an explicit output budget. When
+reported, fresh KV cache utilization and in-flight token load are
+included with each endpoint's load snapshot; stale KV cache samples
+exclude the candidate. A replacement must predict strictly lower E2E and
+a TTFT at most 5000 ms above the baseline. Missing or invalid baseline
+estimates, predictor errors, and prediction timeouts retain the
+baseline. The prediction deadline defaults to 35 ms. Load samples may be
+at most 10 seconds old. Configure these limits with
+`predictionTimeoutMillis` and `metricsMaxAgeSeconds`.
 
 Split routing defaults to disabled. Enable a direction in `verifiedPD`
 after testing KV interoperability for the model, engine, and transport
