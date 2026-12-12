@@ -1305,6 +1305,39 @@ func TestFlowControlRequestsTotalMetric(t *testing.T) {
 	require.Equal(t, float64(1), val)
 }
 
+func TestFlowControlResumedMetrics(t *testing.T) {
+	Reset()
+
+	const pool = "test-resumed-pool"
+
+	IncFlowControlResumedQueueSize("-10", pool)
+	IncFlowControlResumedQueueSize("-10", pool)
+	DecFlowControlResumedQueueSize("-10", pool)
+	gaugeVal, err := testutil.GetGaugeMetricValue(llmdFlowControlResumedQueueSize.WithLabelValues("-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), gaugeVal)
+
+	IncFlowControlResumedRequestsTotal("Dispatched", "-10", pool)
+	IncFlowControlResumedRequestsTotal("RejectedCapacity", "-10", pool)
+	counterVal, err := testutil.GetCounterMetricValue(llmdFlowControlResumedRequestsTotal.WithLabelValues("Dispatched", "-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), counterVal)
+	counterVal, err = testutil.GetCounterMetricValue(llmdFlowControlResumedRequestsTotal.WithLabelValues("RejectedCapacity", "-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), counterVal)
+
+	RecordFlowControlResumedRequestQueueDuration(t.Context(), "-10", "Dispatched", pool, 150*time.Millisecond)
+	h, err := getHistogramVecLabelValues(t, llmdFlowControlResumedRequestQueueDuration, "-10", "Dispatched", pool)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), h.GetSampleCount())
+	require.InDelta(t, 0.15, h.GetSampleSum(), 1e-6)
+
+	Reset()
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedQueueSize))
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedRequestsTotal))
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedRequestQueueDuration))
+}
+
 func TestRecordRequestTTFT(t *testing.T) {
 	Reset()
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())

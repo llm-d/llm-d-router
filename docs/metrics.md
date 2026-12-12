@@ -1168,6 +1168,9 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_bytes` | Gauge | `inference_pool` | Global byte capacity use. |
 | `llm_d_epp_flow_control_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Requests by terminal outcome. |
+| `llm_d_epp_flow_control_resumed_queue_size` | Gauge | `priority`, `inference_pool` | Resumed requests currently held in the queue. |
+| `llm_d_epp_flow_control_resumed_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Resumed requests by terminal outcome. |
+| `llm_d_epp_flow_control_resumed_request_queue_duration_seconds` | Histogram | `priority`, `outcome`, `inference_pool` | Time resumed requests spend from queue entry to terminal outcome. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_flow_control_revocations_issued_total` | Counter | `priority`, `inference_pool` | In-flight revocations issued. |
 | `llm_d_epp_flow_control_revocations_total` | Counter | `outcome`, `inference_pool` | In-flight revocations by terminal outcome. |
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
@@ -1334,6 +1337,35 @@ These metrics are owned by the EPP Flow Control layer.
         endpoint appearing - investigate scaling latency, or raise the budget above pod startup.
     *   `outcome="Dispatched"` is the healthy baseline; compare against total request rate for the
         acceptance ratio.
+
+#### `llm_d_epp_flow_control_resumed_queue_size`
+
+*   **Type:** Gauge
+*   **Labels:** `priority`, `inference_pool`
+*   **Description:** Current number of resumed requests actively held in the Flow Control queue.
+*   **Usage:** Tracks backlog in the resumed tier per priority band. Compare against
+    `llm_d_epp_flow_control_queue_size` to see how much queued work is waiting to resume.
+
+#### `llm_d_epp_flow_control_resumed_requests_total`
+
+*   **Type:** Counter
+*   **Labels:** `outcome` (same values as `llm_d_epp_flow_control_requests_total`), `priority`,
+    `inference_pool`
+*   **Description:** Total resumed requests processed by the Flow Control layer, incremented once per
+    resumed request after its terminal outcome is determined.
+*   **Usage:** Measures resume dispatch rate vs. capacity rejections and TTL expiries. Rising
+    `outcome="RejectedCapacity"` or `outcome="EvictedTTL"` indicates resumed traffic is saturating
+    its band before capacity reopens.
+
+#### `llm_d_epp_flow_control_resumed_request_queue_duration_seconds`
+
+*   **Type:** Histogram
+*   **Labels:** `priority`, `outcome`, `inference_pool`
+*   **Description:** Total time a resumed request spends in the Flow Control layer, from enqueue to
+    final outcome. Carries a trace exemplar when the request span is sampled.
+*   **Usage:** Compare against `llm_d_epp_flow_control_request_queue_duration_seconds` to verify
+    resumed requests drain faster than fresh arrivals and stay within KV prefix-cache residency
+    windows.
 
 ### EPP ext_proc streams
 

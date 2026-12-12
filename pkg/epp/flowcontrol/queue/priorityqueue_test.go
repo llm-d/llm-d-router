@@ -67,6 +67,13 @@ func itemAt(byteSize uint64, id string, enqueue time.Time) *mocks.MockQueueItemA
 	return item
 }
 
+// resumedItemAt builds a resumed mock item with the given byte size and enqueue time.
+func resumedItemAt(byteSize uint64, id string, enqueue time.Time) *mocks.MockQueueItemAccessor {
+	item := itemAt(byteSize, id, enqueue)
+	item.OriginalRequestV.(*mocks.MockFlowControlRequest).ResumedV = true
+	return item
+}
+
 // TestPriorityQueue_Ordering verifies that the queue dispatches items in the order dictated by its
 // configured policy, while keeping Len/ByteSize consistent across the Add/Peek/Remove lifecycle.
 // itemsInOrder is the expected dispatch order (head first).
@@ -441,7 +448,7 @@ func assertHeapProperty(t *testing.T, q *priorityQueue, msgAndArgs ...any) {
 			}
 			// policy.Less(a, b) == true means 'a' has higher priority than 'b'. A child must never
 			// outrank its parent.
-			require.False(t, q.heap.policy.Less(items[child].item, items[i].item),
+			require.False(t, q.heap.Less(child, i),
 				"child %d must not outrank parent %d. %v", child, i, msgAndArgs)
 		}
 	}
@@ -484,5 +491,263 @@ func TestPriorityQueue_ByteSize_BookedAtAdd(t *testing.T) {
 		require.Len(t, removed, 1)
 		assert.Equal(t, uint64(75), q.ByteSize(), "Cleanup must debit the booked size, not the re-read size")
 		assert.Equal(t, 1, q.Len())
+	})
+}
+
+// TestPriorityQueue_HandleInvalidation_Concurrent verifies that reading IsInvalidated outside
+// the queue mutex while Remove, Cleanup, and Drain invalidate handles is race-free.
+func TestPriorityQueue_HandleInvalidation_Concurrent(t *testing.T) {
+	t.Parallel()
+	q := New(enqueueTimePolicy)
+
+	const numItems = 64
+	items := make([]*mocks.MockQueueItemAccessor, numItems)
+	for i := range items {
+		items[i] = itemAt(10, fmt.Sprintf("item-%d", i), time.Now())
+		q.Add(items[i])
+	}
+
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					for _, item := range items {
+						_ = item.Handle().IsInvalidated()
+					}
+				}
+			}
+		})
+	}
+
+	for i := range numItems / 2 {
+		_, err := q.Remove(items[i].Handle())
+		require.NoError(t, err)
+	}
+	q.Cleanup(func(item flowcontrol.QueueItemAccessor) bool {
+		return item.OriginalRequest().ID() == fmt.Sprintf("item-%d", numItems/2)
+	})
+	q.Drain()
+
+	close(stop)
+	readers.Wait()
+
+	for _, item := range items {
+		assert.True(t, item.Handle().IsInvalidated())
+	}
+}
+
+// nilRequestItem is a QueueItemAccessor whose OriginalRequest returns nil.
+type nilRequestItem struct {
+	enqueueTime time.Time
+	handle      flowcontrol.QueueItemHandle
+}
+
+func (n *nilRequestItem) OriginalRequest() flowcontrol.FlowControlRequest { return nil }
+func (n *nilRequestItem) EnqueueTime() time.Time                          { return n.enqueueTime }
+func (n *nilRequestItem) EffectiveTTL() time.Duration                     { return 0 }
+func (n *nilRequestItem) Handle() flowcontrol.QueueItemHandle             { return n.handle }
+func (n *nilRequestItem) SetHandle(h flowcontrol.QueueItemHandle)         { n.handle = h }
+
+func TestPriorityQueue_Add_NilOriginalRequest(t *testing.T) {
+	t.Parallel()
+	q := New(enqueueTimePolicy)
+	item := &nilRequestItem{enqueueTime: time.Now()}
+
+	q.Add(item)
+	require.Equal(t, 1, q.Len())
+	require.Zero(t, q.ByteSize())
+	require.Same(t, item, q.Peek())
+
+	removed, err := q.Remove(item.Handle())
+	require.NoError(t, err)
+	assert.Same(t, item, removed)
+	assert.Zero(t, q.Len())
+}
+
+func TestPriorityQueue_ResumedOrdering(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+
+	testCases := []struct {
+		name         string
+		policy       flowcontrol.OrderingPolicy
+		enqueueOrder []*mocks.MockQueueItemAccessor
+		wantOrder    []string
+	}{
+		{
+			name:   "fifo_resumed_precedes_earlier_fresh",
+			policy: enqueueTimePolicy,
+			enqueueOrder: []*mocks.MockQueueItemAccessor{
+				itemAt(100, "fresh-1", now.Add(-10*time.Second)),
+				itemAt(100, "fresh-2", now.Add(-9*time.Second)),
+				resumedItemAt(100, "resumed-2", now.Add(-1*time.Second)),
+				resumedItemAt(100, "resumed-1", now.Add(-2*time.Second)),
+			},
+			wantOrder: []string{"resumed-1", "resumed-2", "fresh-1", "fresh-2"},
+		},
+		{
+			name:   "lifo_resumed_precedes_newer_fresh",
+			policy: reverseEnqueueTimePolicy,
+			enqueueOrder: []*mocks.MockQueueItemAccessor{
+				itemAt(100, "fresh-newest", now),
+				resumedItemAt(100, "resumed-old", now.Add(-10*time.Second)),
+				resumedItemAt(100, "resumed-new", now.Add(-5*time.Second)),
+				itemAt(100, "fresh-older", now.Add(-1*time.Second)),
+			},
+			wantOrder: []string{"resumed-new", "resumed-old", "fresh-newest", "fresh-older"},
+		},
+		{
+			name:   "by_size_resumed_precedes_smaller_fresh",
+			policy: byteSizePolicy,
+			enqueueOrder: []*mocks.MockQueueItemAccessor{
+				itemAt(10, "fresh-small", now),
+				resumedItemAt(500, "resumed-large", now),
+				resumedItemAt(200, "resumed-mid", now),
+				itemAt(50, "fresh-mid", now),
+			},
+			wantOrder: []string{"resumed-mid", "resumed-large", "fresh-small", "fresh-mid"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q := newPriorityQueue(tc.policy)
+			for _, item := range tc.enqueueOrder {
+				q.Add(item)
+				assertHeapProperty(t, q, "after adding %s", item.OriginalRequest().ID())
+			}
+
+			got := make([]string, 0, len(tc.wantOrder))
+			for q.Len() > 0 {
+				head := q.Peek()
+				require.NotNil(t, head)
+				removed, err := q.Remove(head.Handle())
+				require.NoError(t, err)
+				got = append(got, removed.OriginalRequest().ID())
+				assertHeapProperty(t, q, "after removing %s", removed.OriginalRequest().ID())
+			}
+			assert.Equal(t, tc.wantOrder, got)
+			assert.Zero(t, q.ByteSize())
+		})
+	}
+}
+
+func TestPriorityQueue_Resumed_BookedAtAdd(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	q := newPriorityQueue(enqueueTimePolicy)
+
+	fresh := itemAt(10, "fresh-early", now.Add(-10*time.Second))
+	resumed := resumedItemAt(20, "resumed-late", now)
+	q.Add(fresh)
+	q.Add(resumed)
+
+	// Flipping Resumed() after Add must not corrupt the heap or removal.
+	resumed.OriginalRequestV.(*mocks.MockFlowControlRequest).ResumedV = false
+	fresh.OriginalRequestV.(*mocks.MockFlowControlRequest).ResumedV = true
+
+	assertHeapProperty(t, q, "after mutating ResumedV post-Add")
+	assert.Equal(t, "resumed-late", q.Peek().OriginalRequest().ID())
+
+	removed, err := q.Remove(resumed.Handle())
+	require.NoError(t, err)
+	assert.Equal(t, "resumed-late", removed.OriginalRequest().ID())
+	assert.Equal(t, "fresh-early", q.Peek().OriginalRequest().ID())
+}
+
+func TestPriorityQueue_Resumed_CleanupAndDrain(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	q := newPriorityQueue(enqueueTimePolicy)
+
+	fKeep := itemAt(20, "fresh-keep", now.Add(-10*time.Second))
+	fDrop := itemAt(11, "fresh-drop", now.Add(-9*time.Second))
+	rDrop := resumedItemAt(13, "resumed-drop", now.Add(-2*time.Second))
+	rKeep := resumedItemAt(22, "resumed-keep", now.Add(-1*time.Second))
+	for _, it := range []*mocks.MockQueueItemAccessor{fKeep, fDrop, rDrop, rKeep} {
+		q.Add(it)
+	}
+
+	removed := q.Cleanup(func(item flowcontrol.QueueItemAccessor) bool {
+		return item.OriginalRequest().ByteSize()%2 != 0
+	})
+	require.Len(t, removed, 2)
+	assert.Equal(t, 2, q.Len())
+	assert.Equal(t, uint64(42), q.ByteSize())
+	assertHeapProperty(t, q, "after mixed Cleanup")
+	assert.Equal(t, "resumed-keep", q.Peek().OriginalRequest().ID())
+
+	drained := q.Drain()
+	require.Len(t, drained, 2)
+	assert.Zero(t, q.Len())
+	assert.Zero(t, q.ByteSize())
+	for _, it := range drained {
+		assert.True(t, it.Handle().IsInvalidated())
+	}
+}
+
+func TestNewOrderingPolicy(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+
+	t.Run("nil_returns_nil", func(t *testing.T) {
+		t.Parallel()
+		assert.Nil(t, NewOrderingPolicy(nil))
+	})
+
+	t.Run("idempotent_and_preserves_typed_name", func(t *testing.T) {
+		t.Parallel()
+		inner := &mocks.MockOrderingPolicy{
+			TypedNameV: plugin.TypedName{Type: "fcfs-ordering-policy", Name: "fcfs-1"},
+			LessFunc:   enqueueTimePolicy.LessFunc,
+		}
+		wrapped := NewOrderingPolicy(inner)
+		require.NotNil(t, wrapped)
+		assert.Equal(t, inner.TypedName(), wrapped.TypedName())
+		assert.Same(t, wrapped, NewOrderingPolicy(wrapped))
+
+		// Passing a wrapped policy to New unwraps it to avoid double checking Resumed().
+		pq := newPriorityQueue(wrapped)
+		assert.Same(t, inner, pq.heap.policy)
+	})
+
+	t.Run("less_semantics", func(t *testing.T) {
+		t.Parallel()
+		// enqueueTimePolicy does not nil-check its inputs; NewOrderingPolicy must handle nil first.
+		wrapped := NewOrderingPolicy(enqueueTimePolicy)
+		freshEarly := itemAt(10, "fresh-early", now.Add(-10*time.Second))
+		freshLate := itemAt(10, "fresh-late", now.Add(-5*time.Second))
+		resumedEarly := resumedItemAt(10, "resumed-early", now.Add(-2*time.Second))
+		resumedLate := resumedItemAt(10, "resumed-late", now)
+
+		cases := []struct {
+			name string
+			a, b flowcontrol.QueueItemAccessor
+			want bool
+		}{
+			{"nil_nil", nil, nil, false},
+			{"nil_fresh", nil, freshEarly, false},
+			{"nil_resumed", nil, resumedEarly, false},
+			{"fresh_nil", freshEarly, nil, true},
+			{"resumed_nil", resumedEarly, nil, true},
+			{"resumed_beats_earlier_fresh", resumedLate, freshEarly, true},
+			{"earlier_fresh_loses_to_resumed", freshEarly, resumedLate, false},
+			{"resumed_tier_uses_inner_policy_asc", resumedEarly, resumedLate, true},
+			{"resumed_tier_uses_inner_policy_desc", resumedLate, resumedEarly, false},
+			{"fresh_tier_uses_inner_policy_asc", freshEarly, freshLate, true},
+			{"fresh_tier_uses_inner_policy_desc", freshLate, freshEarly, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				assert.Equal(t, tc.want, wrapped.Less(tc.a, tc.b))
+			})
+		}
 	})
 }
