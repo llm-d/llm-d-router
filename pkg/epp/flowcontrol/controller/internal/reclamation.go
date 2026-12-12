@@ -330,10 +330,13 @@ func (p *Processor) maybeReclaim(
 func bandHasWaitingRequests(band flowcontrol.PriorityBandAccessor) bool {
 	found := false
 	band.IterateQueues(func(q flowcontrol.FlowQueueAccessor) bool {
-		if q.Len() == 0 {
+		// Not guarded by Len: a cleanup sweep can drain the queue while Len is still nonzero, and Peek then
+		// returns nil.
+		head := q.Peek()
+		if head == nil {
 			return true
 		}
-		if item, ok := q.Peek().(*FlowItem); ok && item.FinalState() != nil {
+		if item, ok := head.(*FlowItem); ok && item.FinalState() != nil {
 			return true
 		}
 		found = true
