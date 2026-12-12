@@ -332,6 +332,12 @@ func (s *Server) runNIXLV2Serial(
 	}
 
 	prefillKV := s.buildNIXLV2SerialPrefillKVParams(ctx, uuidStr, globalDPRank, source)
+	var transferID string
+	if !s.config.MoRIIOWriteMode {
+		// Clients can reuse a request ID across independent transfers.
+		transferID = newUUID()
+		prefillKV[requestFieldTransferID] = transferID
+	}
 	setPrefillReq, pbodyLen, observePrefillSpan, ok := leg.preparePrefill(w, r, uuidStr, prefillKV)
 	if !ok {
 		prefillSpan.End()
@@ -422,11 +428,10 @@ retryLoop:
 	if !ok {
 		return
 	}
-	// Push-mode engines pair the prefill and decode by transfer_id. Routers
-	// that do not set one still send the same request id on both hops, so the
-	// sidecar's UUID supplies it. MoRI-IO WRITE mode prefixes its own below.
-	if !s.config.MoRIIOWriteMode {
-		pKVTransferParams = ensureTransferID(pKVTransferParams, uuidStr)
+
+	// The vLLM NIXL push connector omits transfer_id from the prefill response.
+	if decodeKV, ok := pKVTransferParams.(map[string]any); ok && transferID != "" {
+		decodeKV[requestFieldTransferID] = transferID
 	}
 
 	dCtx, decodeSpan := tracer.Start(ctx, "decode",
@@ -988,17 +993,6 @@ func (s *Server) executeNIXLV2WriteParallel(
 	}
 }
 
-func ensureTransferID(pKVTransferParams any, uuidStr string) any {
-	pkv, ok := pKVTransferParams.(map[string]any)
-	if !ok {
-		return pKVTransferParams
-	}
-	if _, present := pkv[requestFieldTransferID]; !present {
-		pkv[requestFieldTransferID] = uuidStr
-	}
-	return pkv
-}
-
 func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, uuidStr string, globalDPRank int, source *kvSource) map[string]any {
 	var pkv map[string]any
 	if s.config.MoRIIOWriteMode {
@@ -1036,7 +1030,6 @@ func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, uuidStr s
 			reqcommon.FieldRemoteBlockIDs:  nil,
 			reqcommon.FieldRemoteHost:      nil,
 			reqcommon.FieldRemotePort:      nil,
-			requestFieldTransferID:         uuidStr,
 		}
 	}
 	addP2PPullToPrefill(pkv, source)

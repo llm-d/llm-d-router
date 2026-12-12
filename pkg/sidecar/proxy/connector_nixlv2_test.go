@@ -188,21 +188,6 @@ var _ = Describe("NIXL Connector (v2)", func() {
 
 	})
 
-	It("should set the same transfer_id on the prefill and decode requests", func() {
-		proxyBaseAddr := startProxy()
-		sendChatCompletionsRequest(proxyBaseAddr)
-
-		Expect(testInfo.prefillHandler.RequestCount.Load()).To(BeNumerically("==", 1))
-		Expect(testInfo.decodeHandler.RequestCount.Load()).To(BeNumerically("==", 1))
-
-		pkv := kvParams(testInfo.prefillHandler, 0)
-		dkv := kvParams(testInfo.decodeHandler, 0)
-		Expect(pkv).To(HaveKey(requestFieldTransferID))
-		Expect(pkv[requestFieldTransferID]).ToNot(BeEmpty())
-		Expect(dkv).To(HaveKey(requestFieldTransferID))
-		Expect(dkv[requestFieldTransferID]).To(Equal(pkv[requestFieldTransferID]))
-	})
-
 	It("should carry client prompt_token_ids into both the prefill and decode kv_transfer_params", func() {
 		proxyBaseAddr := startProxy()
 
@@ -1846,6 +1831,43 @@ func dpRankHeader(h *mock.ChatCompletionHandler, i int) string { //nolint:unpara
 	hdrs := h.GetCompletionHeaders()
 	ExpectWithOffset(1, len(hdrs)).To(BeNumerically(">", i))
 	return hdrs[i].Get(routing.DataParallelRankHeader)
+}
+
+func TestNIXLV2SerialTransferID(t *testing.T) {
+	const requestID = "reused-request-id"
+	prefill := &mock.ChatCompletionHandler{Connector: constants.KVConnectorNIXLV2, Role: mock.RolePrefill}
+	decode := &mock.ChatCompletionHandler{Connector: constants.KVConnectorNIXLV2, Role: mock.RoleDecode}
+	s := NewProxy(Config{KVConnector: constants.KVConnectorNIXLV2})
+	s.prefillerProxies.Add("prefill:8000", prefill)
+	s.decoderProxy = decode
+	s.nixlRequestIDFn = func() (string, error) { return requestID, nil }
+
+	for range 2 {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(chatCompletionsRequestBody))
+		req.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
+		rec := httptest.NewRecorder()
+		s.handleNIXLV2(rec, req, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	prefillRequests := prefill.GetCompletionRequests()
+	decodeRequests := decode.GetCompletionRequests()
+	require.Len(t, prefillRequests, 2)
+	require.Len(t, decodeRequests, 2)
+	var transferIDs [2]string
+	for i, prefillRequest := range prefillRequests {
+		pkv, ok := prefillRequest[reqcommon.FieldKVTransferParams].(map[string]any)
+		require.True(t, ok)
+		transferID, ok := pkv[requestFieldTransferID].(string)
+		require.True(t, ok)
+		require.NotEmpty(t, transferID)
+		require.NotEqual(t, requestID, transferID)
+		dkv, ok := decodeRequests[i][reqcommon.FieldKVTransferParams].(map[string]any)
+		require.True(t, ok)
+		require.Equal(t, transferID, dkv[requestFieldTransferID])
+		transferIDs[i] = transferID
+	}
+	require.NotEqual(t, transferIDs[0], transferIDs[1])
 }
 
 // Each NIXLv2 leg's GetBody returns the body that leg sent, not the client body.
