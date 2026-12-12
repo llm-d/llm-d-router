@@ -1238,6 +1238,22 @@ func TestParseVideoMetadataHeaders(t *testing.T) {
 			headers: map[string]string{metadata.VideoResolutionHeaderKey: "1920x"},
 			want:    videoMetadata{},
 		},
+		{
+			name: "non-finite ignored",
+			headers: map[string]string{
+				metadata.VideoFPSHeaderKey:      "+Inf",
+				metadata.VideoDurationHeaderKey: "Inf",
+			},
+			want: videoMetadata{},
+		},
+		{
+			name: "nan and negative infinity ignored",
+			headers: map[string]string{
+				metadata.VideoFPSHeaderKey:      "NaN",
+				metadata.VideoDurationHeaderKey: "-Inf",
+			},
+			want: videoMetadata{},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, parseVideoMetadataHeaders(tc.headers))
@@ -1444,6 +1460,16 @@ func TestParseAudioMetadataHeaders(t *testing.T) {
 		{
 			name:    "non-positive ignored",
 			headers: map[string]string{metadata.AudioDurationHeaderKey: "-1"},
+			want:    audioMetadata{},
+		},
+		{
+			name:    "positive infinity ignored",
+			headers: map[string]string{metadata.AudioDurationHeaderKey: "+Inf"},
+			want:    audioMetadata{},
+		},
+		{
+			name:    "nan ignored",
+			headers: map[string]string{metadata.AudioDurationHeaderKey: "NaN"},
 			want:    audioMetadata{},
 		},
 	} {

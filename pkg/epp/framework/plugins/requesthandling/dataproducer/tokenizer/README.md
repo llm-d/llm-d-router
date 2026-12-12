@@ -209,11 +209,12 @@ EPP contract does not establish parity for them.
 | `vllm.circuitBreaker.openDuration` | `10s`           | Open duration each time the circuit opens from closed.                       |
 | `vllm.circuitBreaker.maxOpenDuration` | `2m`         | Cap on the open duration, which doubles on each failed probe.                |
 
-The `estimate` backend tunes multimodal image placeholder estimation (empty uses
+The `estimate` backend tunes multimodal placeholder estimation (empty uses
 the defaults below):
 
 | Parameter                          | Default   | Description                                                                |
 | ---------------------------------- | --------- | -------------------------------------------------------------------------- |
+| `estimate.maxMultimodalTokens`     | `32768`   | Placeholder budget for all multimodal assets in one request (0 = default, negative rejected at startup, hard ceiling `1048576`). |
 | `estimate.image.mode`              | `dynamic` | `dynamic` (width×height/factor) or `static` (a constant per-image count).  |
 | `estimate.image.defaultResolution` | 640×360   | Dynamic-mode fallback when an image's dimensions can't be decoded.         |
 | `estimate.image.dynamic.factor`    | `1024`    | Dynamic-mode pixels-per-placeholder-token divisor.                         |
@@ -248,7 +249,7 @@ apply to every video in the request.
 | `estimate.video.frames.strided.frameStride`   | `1`       | Strided-mode divisor: keep every Nth source frame.                                                                                                          |
 | `estimate.video.defaultResolution`    | 640×360   | Per-frame resolution for dynamic tokens-per-frame; fallback for the `x-llm-d-video-resolution` header.                                                      |
 | `estimate.video.defaultDuration`      | `10`      | Video length in seconds for frame counting; fallback for the `x-llm-d-video-duration-seconds` header.                                                       |
-| `estimate.video.maxVideoTokens`       | –         | Overall placeholder cap for a video (0 = uncapped).                                                                                                         |
+| `estimate.video.maxVideoTokens`       | –         | Overall placeholder cap for a video (0 = no per-video cap; negative rejected at startup; `estimate.maxMultimodalTokens` still bounds the request).                                                                                                         |
 
 Audio estimation is `min(duration × tokensPerSecond, maxAudioTokens) +
 overheadTokens`. Audio towers turn a clip into encoder frames at a fixed rate and
@@ -273,14 +274,15 @@ per 40ms of audio (`tokensPerSecond: 25`), Qwen3-Omni's encoder 13 per 1s chunk
 | `estimate.audio.overheadTokens`                 | `14`      | Constant added to every clip, modeling the prompt template and per-clip markers. |
 | `estimate.audio.defaultBytesPerSecond`          | `16000`   | Byte rate used for a non-WAV payload when the request does not declare one (~128kbps). |
 | `estimate.audio.defaultDuration`                | `10`      | Clip length in seconds when neither the header nor a payload supplies one.    |
-| `estimate.audio.maxAudioTokens`                 | –         | Cap on the tower's tokens for a clip, before `overheadTokens`; use the model's own limit, e.g. 750 for gemma4 (0 = uncapped). |
+| `estimate.audio.maxAudioTokens`                 | –         | Cap on the tower's tokens for a clip, before `overheadTokens`; use the model's own limit, e.g. 750 for gemma4 (0 = no per-clip cap; negative rejected at startup; `estimate.maxMultimodalTokens` still bounds the request). |
 
 Image sizes and the video and audio headers are declared by the client, so the
-backend bounds what they can add: placeholders stop growing a request once its
-estimated stream reaches 1,048,576 (2^20) tokens, and any further image, video,
-or audio part keeps a single placeholder. This bound applies after the
-per-modality caps above and sits above the context window of current
-multimodal models.
+backend bounds what they can add. Placeholders stop growing a request once its
+multimodal assets reach `estimate.maxMultimodalTokens` (32768 by default), and
+any further image, video, or audio part keeps a single placeholder. This bound
+applies after the per-modality caps above. Independently, the estimated stream
+never grows past 1,048,576 (2^20) tokens, which bounds the memory the placeholder
+tokens themselves occupy.
 
 ## Failure mode
 
