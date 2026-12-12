@@ -794,12 +794,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	// After scheduling, it is set to the eviction channel, dynamically
 	// enabling eviction listening.
 	var evictCh chan struct{}
+	var scalingEligible, scalingRecorded bool
 
 	// Create error handling var as each request should only report once for
 	// error metrics. This doesn't cover the error "Cannot receive stream request" because
 	// such errors might happen even though response is processed.
 	var err error
 	defer func() {
+		if scalingEligible && !scalingRecorded {
+			metrics.RecordScalingRequest(metrics.ScalingRequestUnknown)
+		}
 		// Clean up eviction channel registration on exit.
 		if s.evictionLookup != nil && evictionRequestID != "" {
 			s.evictionLookup.Deregister(evictionRequestID)
@@ -1108,6 +1112,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				}
 				fairnessID, priority := extractFairnessAndPriority(reqCtx)
 				metrics.RecordRequestCounter(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, reqCtx.Priority)
+				scalingEligible = true
 				metrics.RecordRequestSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestSize)
 
 				if parseResult.SkipResponseProcessing {
@@ -1142,6 +1147,12 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				reqCtx.ResponseGRPCStatus = meta.grpcStatus
 				if meta.grpcStatus != grpcframe.StatusOK {
 					setGRPCStatusError(reqCtx, meta.grpcStatus)
+				}
+			}
+			if scalingEligible && !scalingRecorded && !reqCtx.opaqueResponse && reqCtx.apiSurface != reqcommon.APISurfaceUnknown {
+				if class, ok := scalingResponseClass(v.ResponseHeaders); ok {
+					metrics.RecordScalingRequest(class)
+					scalingRecorded = true
 				}
 			}
 			reqCtx.requestState = responseReceived
