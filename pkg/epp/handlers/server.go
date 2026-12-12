@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,9 +43,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-
-	"strconv"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -352,13 +352,35 @@ type Request struct {
 	RawBody  []byte // This field will be updated when request body is modified (e.g. model mutation in requestBody)
 	Metadata map[string]any
 
-	// clientHeaderNames are the Headers keys copied from the client request,
-	// except pseudo-headers and host, which Envoy never lets ext_proc remove.
-	clientHeaderNames []string
+	// inboundHeaders snapshots the normalized client headers received from Envoy
+	// (excluding InternalRoutingHeaders, which are dropped on ingress). Nil when
+	// Request is constructed directly without populating from Envoy headers.
+	inboundHeaders map[string]string
+	// duplicateInbound records lowercased header keys that appeared more than
+	// once in the inbound frame so SetHeaders still collapses them with OVERWRITE.
+	duplicateInbound sets.Set[string]
+	// inboundPopulated avoids scanning and lowercasing the same RequestHeaders frame twice.
+	inboundPopulated bool
+	// webSocketUpgrade records RFC 6455 §4.1 WebSocket upgrade detection from the
+	// single inbound pass, including multi-line Connection/Upgrade headers.
+	webSocketUpgrade bool
+	// grpcContentType and grpcTETrailers record gRPC header detection from the
+	// single inbound pass so duplicate header lines cannot bypass the method allowlist.
+	grpcContentType bool
+	grpcTETrailers  bool
+	// traceHeaders lazily collects inbound W3C trace/baggage headers preserving
+	// multi-line ordering for propagation.HeaderCarrier extraction.
+	traceHeaders http.Header
 }
 type Response struct {
 	Headers         map[string]string
 	DynamicMetadata *structpb.Struct
+
+	// inboundHeaders snapshots the upstream response headers received from Envoy.
+	// Nil when Response is constructed directly without HandleResponseHeaders.
+	inboundHeaders   map[string]string
+	duplicateInbound sets.Set[string]
+	inboundPopulated bool
 }
 type streamRequestState int
 
@@ -478,30 +500,26 @@ func compareEPPToolCallingSnapshotToBody(surface reqcommon.APIType, inbound tool
 	return statuses, nil
 }
 
-// extractTraceContext returns ctx augmented with the upstream trace context
-// carried in the incoming ext_proc gRPC metadata and Envoy request headers (e.g.
-// the traceparent set by the client or the Gateway), using the globally configured
-// text map propagator. Header extraction happens last so an explicitly supplied
-// client trace context takes precedence over the proxy's context.
+// extractTraceContextFromRequest returns ctx augmented with the upstream trace
+// context carried in the incoming ext_proc gRPC metadata and normalized Envoy
+// request headers (e.g. the traceparent set by the client or the Gateway), using
+// the globally configured text map propagator. Header extraction happens last so
+// an explicitly supplied client trace context takes precedence over the proxy's
+// context.
 //
 // The header wire format is the W3C Trace Context spec:
 // https://www.w3.org/TR/trace-context/
 // Extraction uses OpenTelemetry context propagation:
 // https://opentelemetry.io/docs/concepts/context-propagation/
-func extractTraceContext(ctx context.Context, req *extProcPb.ProcessingRequest_RequestHeaders) context.Context {
+func extractTraceContextFromRequest(ctx context.Context, r *Request) context.Context {
 	ctx = tracing.ExtractGRPCMetadata(ctx)
-
-	headers := make(http.Header)
-	lastValues := make(map[string]string)
-	if req != nil && req.RequestHeaders != nil && req.RequestHeaders.Headers != nil {
-		for _, header := range req.RequestHeaders.Headers.Headers {
-			value := envoy.GetHeaderValue(header)
-			headers.Add(header.Key, value)
-			lastValues[strings.ToLower(header.Key)] = value
-		}
+	if r == nil {
+		return tracing.BeginRequestAttribution(ctx, "")
 	}
-	ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(headers))
-	id, _ := metadata.GetLowerCaseHeaderValue(lastValues, metadata.FlowFairnessIDKey)
+	if len(r.traceHeaders) > 0 {
+		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(r.traceHeaders))
+	}
+	id, _ := metadata.GetLowerCaseHeaderValue(r.Headers, metadata.FlowFairnessIDKey)
 	return tracing.BeginRequestAttribution(ctx, id)
 }
 
@@ -559,23 +577,6 @@ func grpcStatusFromTrailers(trailers *extProcPb.HttpTrailers) string {
 	}
 
 	for _, header := range trailers.GetTrailers().GetHeaders() {
-		if header.Key == grpcframe.HeaderStatus {
-			return envoy.GetHeaderValue(header)
-		}
-	}
-	return ""
-}
-
-// grpcStatusFromHeaders returns the grpc-status value the response headers
-// carry, or "" when they carry none. A response that fails before streaming
-// any frame carries its status in the only HEADERS frame it has, so the value
-// arrives here rather than in trailers.
-func grpcStatusFromHeaders(headers *extProcPb.HttpHeaders) string {
-	if headers == nil || headers.GetHeaders() == nil {
-		return ""
-	}
-
-	for _, header := range headers.GetHeaders().GetHeaders() {
 		if header.Key == grpcframe.HeaderStatus {
 			return envoy.GetHeaderValue(header)
 		}
@@ -689,12 +690,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		requestState: requestReceived,
 		apiSurface:   reqcommon.APISurfaceUnknown,
 		Request: &Request{
-			Headers:  make(map[string]string),
 			Metadata: make(map[string]any),
 		},
-		Response: &Response{
-			Headers: make(map[string]string),
-		},
+		Response: &Response{},
 	}
 	defer func() {
 		// Finalize observations before detector cleanup and span.End.
@@ -889,10 +887,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				break
 			}
 			headersReceived = true
+			reqCtx.Request.populateFromEnvoyHeaders(v)
 			// Capture the client API before routing or rendering can rewrite the path.
-			reqCtx.apiSurface = reqcommon.DetectAPISurface(envoy.ExtractHeaderValue(v, ":path"))
+			reqCtx.apiSurface = reqcommon.DetectAPISurface(reqCtx.Request.Headers[":path"])
 			reqCtx.Request.ID = uuid.NewString()
-			requestID := envoy.ExtractHeaderValue(v, reqcommon.RequestIDHeaderKey)
+			requestID := reqCtx.Request.Headers[reqcommon.RequestIDHeaderKey]
 			if len(requestID) == 0 {
 				requestID = reqCtx.Request.ID
 				loggerTrace.Info("RequestID header is not found in the request, generated a request id")
@@ -906,7 +905,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// traceparent set by the client or the Gateway) carried in the incoming
 			// headers, then start it. The headers are only available here, so the span
 			// cannot be started at the top of Process without orphaning the trace.
-			ctx = extractTraceContext(ctx, v)
+			ctx = extractTraceContextFromRequest(ctx, reqCtx.Request)
+			reqCtx.Request.traceHeaders = nil
 			ctx, span = tracer.Start(ctx, "request",
 				trace.WithSpanKind(trace.SpanKindServer),
 			)
@@ -1094,6 +1094,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				reqCtx.opaqueResponse = parseResult.OpaqueResponse
 
 				reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
+				reqCtx.Request.inboundHeaders = nil
+				reqCtx.Request.duplicateInbound = nil
 				reqCtx.reqBodyResp = envoy.GenerateRequestBodyResponses(reqCtx.Request.RawBody, !trailers)
 				if trailers {
 					reqCtx.reqBodyResp = append(reqCtx.reqBodyResp, &extProcPb.ProcessingResponse{
@@ -1116,40 +1118,33 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// served the request, and Envoy only reports that at the response phase.
 			reqCtx.Request.Metadata = envoy.ExtractMetadataValues(req)
 			respHeadersReceivedAt := time.Now()
-			// Skip building trace-log args per header when tracing is off.
-			traceEnabled := loggerTrace.Enabled()
-			for _, header := range v.ResponseHeaders.Headers.GetHeaders() {
-				if traceEnabled {
-					loggerTrace.Info("header", "key", header.Key, "value", envoy.GetHeaderValue(header))
-				}
-				if header.Key == reqcommon.PseudoHeaderStatus || header.Key == reqcommon.HeaderStatus {
-					if code := errcommon.ModelServerStatusCode(envoy.GetHeaderValue(header)); code != "" {
-						reqCtx.responseStatusCode = code
-					}
-				} else if header.Key == reqcommon.HeaderContentType {
-					if !reqcommon.IsEventStream(envoy.GetHeaderValue(header)) {
-						continue
-					}
-					reqCtx.modelServerStreaming = true
-					reqCtx.toolCallingResponseEventStream = true
-					if traceEnabled {
-						loggerTrace.Info("model server is streaming response")
-					}
+			reqCtx.Response.inboundPopulated = false
+			meta := reqCtx.Response.populateFromEnvoyHeaders(v, loggerTrace)
+			if meta.statusCode != "" {
+				reqCtx.responseStatusCode = meta.statusCode
+			}
+			if meta.isEventStream {
+				reqCtx.modelServerStreaming = true
+				reqCtx.toolCallingResponseEventStream = true
+				if loggerTrace.Enabled() {
+					loggerTrace.Info("model server is streaming response")
 				}
 			}
 			// A gRPC response that fails before streaming a frame is
 			// trailers-only: its grpc-status arrives in the headers, and no
 			// trailers message follows. Classify it here so the request is
 			// counted like the HTTP status the code maps to.
-			if grpcStatus := grpcStatusFromHeaders(v.ResponseHeaders); grpcStatus != "" {
-				reqCtx.ResponseGRPCStatus = grpcStatus
-				if grpcStatus != grpcframe.StatusOK {
-					setGRPCStatusError(reqCtx, grpcStatus)
+			if meta.grpcStatus != "" {
+				reqCtx.ResponseGRPCStatus = meta.grpcStatus
+				if meta.grpcStatus != grpcframe.StatusOK {
+					setGRPCStatusError(reqCtx, meta.grpcStatus)
 				}
 			}
 			reqCtx.requestState = responseReceived
 			reqCtx = s.HandleResponseHeaders(ctx, reqCtx, v)
 			reqCtx.respHeaderResp = s.generateResponseHeaderResponse(reqCtx)
+			reqCtx.Response.inboundHeaders = nil
+			reqCtx.Response.duplicateInbound = nil
 			reqCtx.responseHeadersReceivedAt = respHeadersReceivedAt
 			// A trailers-only response, such as a gRPC error, ends with its headers and no body message follows.
 			// An opaque response completes here so its parser still gets the final call with an empty body.

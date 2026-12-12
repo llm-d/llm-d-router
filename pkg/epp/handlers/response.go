@@ -26,9 +26,11 @@ import (
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/structpb"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
@@ -575,9 +577,67 @@ func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src ma
 	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
 }
 
+type responseHeaderMeta struct {
+	statusCode    string
+	isEventStream bool
+	grpcStatus    string
+}
+
+func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_ResponseHeaders, traceLogger logr.Logger) responseHeaderMeta {
+	var meta responseHeaderMeta
+	if r.inboundPopulated {
+		return meta
+	}
+	r.inboundPopulated = true
+	var rawHeaders []*configPb.HeaderValue
+	if resp != nil {
+		rawHeaders = resp.ResponseHeaders.GetHeaders().GetHeaders()
+	}
+	if len(r.Headers) == 0 {
+		r.Headers = make(map[string]string, len(rawHeaders))
+	} else {
+		clear(r.Headers)
+	}
+	r.inboundHeaders = make(map[string]string, len(rawHeaders))
+	r.duplicateInbound = nil
+	traceEnabled := traceLogger.Enabled()
+	var seenGRPCStatus bool
+	for _, header := range rawHeaders {
+		val := envoy.GetHeaderValue(header)
+		if traceEnabled {
+			traceLogger.Info("header", "key", header.Key, "value", val)
+		}
+		prevLen := len(r.inboundHeaders)
+		r.Headers[header.Key] = val
+		r.inboundHeaders[header.Key] = val
+		if len(r.inboundHeaders) == prevLen {
+			if r.duplicateInbound == nil {
+				r.duplicateInbound = sets.New[string]()
+			}
+			r.duplicateInbound.Insert(header.Key)
+		}
+		switch header.Key {
+		case reqcommon.PseudoHeaderStatus, reqcommon.HeaderStatus:
+			if code := errcommon.ModelServerStatusCode(val); code != "" {
+				meta.statusCode = code
+			}
+		case reqcommon.HeaderContentType:
+			if reqcommon.IsEventStream(val) {
+				meta.isEventStream = true
+			}
+		case grpcframe.HeaderStatus:
+			if !seenGRPCStatus {
+				seenGRPCStatus = true
+				meta.grpcStatus = val
+			}
+		}
+	}
+	return meta
+}
+
 func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *RequestContext, resp *extProcPb.ProcessingRequest_ResponseHeaders) *RequestContext {
-	for _, header := range resp.ResponseHeaders.Headers.Headers {
-		reqCtx.Response.Headers[header.Key] = envoy.GetHeaderValue(header)
+	if !reqCtx.Response.inboundPopulated {
+		reqCtx.Response.populateFromEnvoyHeaders(resp, logr.Discard())
 	}
 	return s.director.HandleResponseHeader(ctx, reqCtx)
 }
@@ -625,15 +685,14 @@ func generateResponseBodyResponses(responseBodyBytes []byte, setEoS bool, dynami
 
 func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*configPb.HeaderValueOption {
 	// can likely refactor these two bespoke headers to be updated in PostDispatch, to centralize logic.
-	headers := []*configPb.HeaderValueOption{
-		{
-			Header: &configPb.HeaderValue{
-				// This is for debugging purpose only.
-				Key:      "x-went-into-resp-headers",
-				RawValue: []byte("true"),
-			},
+	headers := make([]*configPb.HeaderValueOption, 0, 2)
+	headers = append(headers, &configPb.HeaderValueOption{
+		Header: &configPb.HeaderValue{
+			// This is for debugging purpose only.
+			Key:      "x-went-into-resp-headers",
+			RawValue: []byte("true"),
 		},
-	}
+	})
 
 	// Stamp the flow control queue duration ahead of the streamed body so it reaches the client before the
 	// first token. Absent when flow control did not process the request; zero means a dispatch with no
@@ -647,9 +706,14 @@ func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*con
 		})
 	}
 
-	// Include any non-system-owned headers. The failed-stage marker is
-	// internal; generateResponseHeaderResponse removes it.
+	// Emit only non-system-owned headers added or changed relative to what Envoy
+	// already carries on the response. The failed-stage marker is internal;
+	// generateResponseHeaderResponse removes it.
+	inbound := reqCtx.Response.inboundHeaders
 	for key, value := range reqCtx.Response.Headers {
+		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.Response.duplicateInbound.Has(key) {
+			continue
+		}
 		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
 			continue
 		}
