@@ -259,20 +259,8 @@ func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHas
 			return err
 		}
 
-		// scriptKeys and groupSizes carry the per-engine-key layout that
-		// pruneEngineKeyScript expects. Engine keys with no mapping are skipped.
 		var allRks []BlockHash
-		var scriptKeys []string
-		var groupSizes []interface{}
-		for i, rks := range groups {
-			if len(rks) == 0 {
-				continue
-			}
-			scriptKeys = append(scriptKeys, redisEngineKey(keys[i]))
-			groupSizes = append(groupSizes, len(rks))
-			for _, rk := range rks {
-				scriptKeys = append(scriptKeys, rk.String())
-			}
+		for _, rks := range groups {
 			allRks = append(allRks, rks...)
 		}
 
@@ -282,15 +270,43 @@ func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHas
 		if err := r.evictPodsFromRequestKeys(ctx, allRks, entries); err != nil {
 			return err
 		}
-		if err := pruneEngineKeyScript.Run(ctx, r.RedisClient, scriptKeys, groupSizes...).Err(); err != nil && !errors.Is(err, redis.Nil) {
-			return fmt.Errorf("failed to prune engine key mappings: %w", err)
-		}
-		return nil
+		_, err = r.pruneEngineKeys(ctx, keys, groups)
+		return err
 	case RequestKey:
 		return r.evictPodsFromRequestKeys(ctx, keys, entries)
 	default:
 		return fmt.Errorf("unknown key type: %d", keyType)
 	}
+}
+
+// pruneEngineKeys runs pruneEngineKeyScript over engineKeys. groups holds the
+// request keys mapped to each engine key, aligned with engineKeys as
+// GetRequestKeys returns them. Engine keys with no mapping are skipped. It
+// returns the number of engine keys pruned.
+func (r *RedisIndex) pruneEngineKeys(ctx context.Context, engineKeys []BlockHash, groups [][]BlockHash) (int64, error) {
+	// scriptKeys and groupSizes carry the per-engine-key layout that
+	// pruneEngineKeyScript expects.
+	var scriptKeys []string
+	var groupSizes []interface{}
+	for i, rks := range groups {
+		if len(rks) == 0 {
+			continue
+		}
+		scriptKeys = append(scriptKeys, redisEngineKey(engineKeys[i]))
+		groupSizes = append(groupSizes, len(rks))
+		for _, rk := range rks {
+			scriptKeys = append(scriptKeys, rk.String())
+		}
+	}
+
+	if len(groupSizes) == 0 {
+		return 0, nil
+	}
+	pruned, err := pruneEngineKeyScript.Run(ctx, r.RedisClient, scriptKeys, groupSizes...).Int64()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return 0, fmt.Errorf("failed to prune engine key mappings: %w", err)
+	}
+	return pruned, nil
 }
 
 // evictPodsFromRequestKeys removes the given pod entries from the request keys
@@ -401,15 +417,19 @@ func (r *RedisIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (Bl
 	return BlockHash(hash), nil
 }
 
+const redisEngineKeyPrefix = "engine:"
+
 func redisEngineKey(engineKey BlockHash) string {
-	return "engine:" + engineKey.String()
+	return redisEngineKeyPrefix + engineKey.String()
 }
 
 // Clear removes every hash field for the pod across all request-key hashes and
 // device tiers. Each field is a JSON-encoded PodEntry, so matching decodes the
 // field and compares PodIdentifier — catching every tier, group, and speculative
 // variant. It pages the keyspace with SCAN (skipping non-hash keys) and HDELs
-// the pod's fields. O(keyspace), but Clear is rare and
+// the pod's fields, then prunes the engine key mappings whose request keys are
+// all empty: no BlockRemoved follows for the cleared blocks, so Evict would
+// never prune them. O(keyspace), but Clear is rare and
 // off the Lookup/Add hot path. Because it deletes from the shared store, it is
 // correct for multi-replica deployments with no cross-process coordination.
 func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
@@ -450,6 +470,50 @@ func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
 		}
 	}
 
-	logger.Info("cleared pod from index", "pod", podIdentifier, "removed", removed)
+	pruned, err := r.pruneOrphanedEngineKeys(ctx, scanBatch)
+	if err != nil {
+		return err
+	}
+
+	logger.Info("cleared pod from index", "pod", podIdentifier, "removed", removed, "prunedEngineKeys", pruned)
 	return nil
+}
+
+// pruneOrphanedEngineKeys pages the engine key sorted sets with SCAN and
+// deletes each mapping whose request keys are all empty. It returns the number
+// of engine keys pruned.
+func (r *RedisIndex) pruneOrphanedEngineKeys(ctx context.Context, scanBatch int64) (int64, error) {
+	var pruned int64
+	var cursor uint64
+	for {
+		keys, next, err := r.RedisClient.ScanType(ctx, cursor, redisEngineKeyPrefix+"*", scanBatch, "zset").Result()
+		if err != nil {
+			return pruned, fmt.Errorf("clear engine key scan failed: %w", err)
+		}
+
+		engineKeys := make([]BlockHash, 0, len(keys))
+		for _, key := range keys {
+			hash, err := strconv.ParseUint(strings.TrimPrefix(key, redisEngineKeyPrefix), 10, 64)
+			if err != nil {
+				continue // not an engine key written by this index
+			}
+			engineKeys = append(engineKeys, BlockHash(hash))
+		}
+		if len(engineKeys) > 0 {
+			groups, err := r.GetRequestKeys(ctx, engineKeys)
+			if err != nil {
+				return pruned, err
+			}
+			n, err := r.pruneEngineKeys(ctx, engineKeys, groups)
+			if err != nil {
+				return pruned, err
+			}
+			pruned += n
+		}
+
+		if cursor = next; cursor == 0 {
+			break
+		}
+	}
+	return pruned, nil
 }

@@ -106,6 +106,57 @@ func TestRedisClear_ConnectionFailureReturnsError(t *testing.T) {
 	require.ErrorContains(t, index.Clear(t.Context(), "target"), "clear scan failed")
 }
 
+// TestRedisClear_RemovesOrphanedEngineMappings verifies that clearing the only
+// pod holding a set of blocks leaves no engine:<hash> mapping behind, since no
+// later BlockRemoved can prune it.
+func TestRedisClear_RemovesOrphanedEngineMappings(t *testing.T) {
+	tests := []struct {
+		name        string
+		engineKeys  []BlockHash
+		requestKeys []BlockHash
+	}{
+		{name: "one_to_one", engineKeys: []BlockHash{101, 102, 103}, requestKeys: []BlockHash{1, 2, 3}},
+		{name: "one_to_many", engineKeys: []BlockHash{201}, requestKeys: []BlockHash{11, 12, 13, 14}},
+		{name: "many_to_one", engineKeys: []BlockHash{301, 302, 303, 304}, requestKeys: []BlockHash{31}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+
+			ctx := t.Context()
+			pod := PodEntry{PodIdentifier: "pod-a:8000", DeviceTier: "gpu"}
+			require.NoError(t, index.Add(ctx, tt.engineKeys, tt.requestKeys, []PodEntry{pod}))
+
+			require.NoError(t, index.Clear(ctx, pod.PodIdentifier))
+
+			got, err := index.Lookup(ctx, tt.requestKeys, nil)
+			require.NoError(t, err)
+			require.Empty(t, got)
+			require.Empty(t, server.Keys(), "Clear of the only pod must leave no keys in Redis")
+		})
+	}
+}
+
+// TestRedisClear_KeepsEngineMappingsOfOtherPods verifies that Clear keeps an
+// engine key mapping while another pod still holds one of its request keys.
+func TestRedisClear_KeepsEngineMappingsOfOtherPods(t *testing.T) {
+	index := createRedisIndexForTesting(t)
+	ctx := t.Context()
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{11}, []BlockHash{21, 22}, []PodEntry{target}))
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{22}, []PodEntry{keeper}))
+
+	require.NoError(t, index.Clear(ctx, target.PodIdentifier))
+
+	got, err := index.GetRequestKey(ctx, 11)
+	require.NoError(t, err)
+	require.Equal(t, BlockHash(22), got)
+}
+
 // TestRedisIndexEvictLookupFailure verifies that a lookup failure (e.g. lost
 // connectivity) is propagated instead of being reported as a successful no-op,
 // so callers and metrics do not treat a failed eviction as completed.
