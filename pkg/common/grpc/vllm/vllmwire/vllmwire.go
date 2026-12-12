@@ -22,8 +22,10 @@ limitations under the License.
 package vllmwire
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 
@@ -107,10 +109,12 @@ var (
 
 	seqFinishInfo = protoscan.FieldNum(&vllmpb.SequenceOutput{}, "finish_info")
 
-	finishNumOutputTokens  = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_output_tokens")
-	finishKVTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params")
-	finishECTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "ec_transfer_params")
-	finishNumCachedTokens  = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_cached_tokens")
+	finishNumOutputTokens      = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_output_tokens")
+	finishKVTransferParams     = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params")
+	finishKVTransferParamsJSON = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params_json")
+	finishECTransferParams     = protoscan.FieldNum(&vllmpb.FinishInfo{}, "ec_transfer_params")
+	finishECTransferParamsJSON = protoscan.FieldNum(&vllmpb.FinishInfo{}, "ec_transfer_params_json")
+	finishNumCachedTokens      = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_cached_tokens")
 
 	// clientTransferParamFields lists every KVCacheParameters field that names
 	// a remote worker or KV/EC transfer coordinate.
@@ -169,6 +173,14 @@ func (l *spanList) at(i int) []byte {
 	return l.extra[i-inlineSpans]
 }
 
+type clientKVKind uint8
+
+const (
+	clientKVNone clientKVKind = iota
+	clientKVStruct
+	clientKVJSON
+)
+
 // Request holds the scanned view of a GenerateRequest. Large fields
 // (token_ids, text, media) stay in place as sub-slices of the original
 // payload. The payload must stay alive and unchanged while the Request is in
@@ -206,8 +218,10 @@ type Request struct {
 	hasCacheSalt      bool
 	cacheSalt         []byte
 
+	clientKVKind      clientKVKind
 	clientKVFirst     []byte // client kv_transfer_params Struct bodies
 	clientKVMore      [][]byte
+	clientKVJSON      []byte // client kv_transfer_params_json UTF-8 bytes
 	hadClientTransfer bool
 
 	// base holds every top-level field except request_id, stopping, kv, and
@@ -224,7 +238,7 @@ type Request struct {
 	stoppingCopied bool
 
 	hasKV    bool
-	kvBody   []byte // client kv body without kv_transfer_params and ec_transfer_params
+	kvBody   []byte // client kv body without kv_transfer_params{_json} and ec_transfer_params{_json}
 	kvCopied bool
 }
 
@@ -339,27 +353,52 @@ func (r *Request) Priority() (int32, bool) { return r.priority, r.hasPriority }
 // kv.ec_transfer_params_json. Frames built from r never carry them.
 func (r *Request) HadClientTransferParams() bool { return r.hadClientTransfer }
 
-// ClientKVTransferParams decodes the client's kv.kv_transfer_params. The
-// sidecar reads it only when the EPP sets the P2P KV source header. ok is
-// false when the client sent none.
+// ClientKVTransferParams decodes the client's kv.kv_transfer_params or
+// kv.kv_transfer_params_json. The sidecar reads it only when the EPP sets the
+// P2P KV source header. ok is false when the client sent neither.
 func (r *Request) ClientKVTransferParams() (params map[string]any, ok bool, err error) {
-	if r.clientKVFirst == nil {
+	switch r.clientKVKind {
+	case clientKVNone:
 		return nil, false, nil
-	}
-	raw := r.clientKVFirst
-	if len(r.clientKVMore) > 0 {
-		merged := make([]byte, 0, len(raw)+totalLen(r.clientKVMore))
-		merged = append(merged, raw...)
-		for _, more := range r.clientKVMore {
-			merged = append(merged, more...)
+	case clientKVJSON:
+		m, err := decodeJSONObject(r.clientKVJSON)
+		if err != nil {
+			return nil, false, fmt.Errorf("vllmwire: client kv_transfer_params_json: %w", err)
 		}
-		raw = merged
+		return m, true, nil
+	case clientKVStruct:
+		raw := r.clientKVFirst
+		if len(r.clientKVMore) > 0 {
+			merged := make([]byte, 0, len(raw)+totalLen(r.clientKVMore))
+			merged = append(merged, raw...)
+			for _, more := range r.clientKVMore {
+				merged = append(merged, more...)
+			}
+			raw = merged
+		}
+		m, err := protoscan.DecodeStruct(raw)
+		if err != nil {
+			return nil, false, fmt.Errorf("vllmwire: client kv_transfer_params: %w", err)
+		}
+		return m, true, nil
 	}
-	m, err := protoscan.DecodeStruct(raw)
-	if err != nil {
-		return nil, false, fmt.Errorf("vllmwire: client kv_transfer_params: %w", err)
+	return nil, false, nil
+}
+
+// decodeJSONObject decodes a UTF-8 JSON object into a map with standard
+// encoding/json value kinds, matching protoscan.DecodeStruct.
+func decodeJSONObject(raw []byte) (map[string]any, error) {
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("%w: invalid UTF-8 in JSON string", ErrMalformed)
 	}
-	return m, true, nil
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrMalformed, err)
+	}
+	if m == nil {
+		return nil, fmt.Errorf("%w: expected JSON object", ErrMalformed)
+	}
+	return m, nil
 }
 
 func totalLen(bufs [][]byte) int {
@@ -577,9 +616,9 @@ func appendDetached(cur, body []byte, copied *bool) []byte {
 }
 
 // scanKV validates a KVCacheParameters body, records cache_salt,
-// bypass_prefix_cache, and the client's kv_transfer_params, and keeps a
-// sanitized copy of the body without kv_transfer_params and
-// ec_transfer_params.
+// bypass_prefix_cache, and the client's kv_transfer_params{_json}, and keeps a
+// sanitized copy of the body without kv_transfer_params{_json} and
+// ec_transfer_params{_json}.
 func (r *Request) scanKV(body []byte) error {
 	hasTransfer := false
 	err := protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
@@ -604,11 +643,23 @@ func (r *Request) scanKV(body []byte) error {
 				return err
 			}
 			hasTransfer = true
-			if r.clientKVFirst == nil {
+			if r.clientKVKind != clientKVStruct {
+				r.clientKVKind = clientKVStruct
 				r.clientKVFirst = value
+				r.clientKVMore = nil
+				r.clientKVJSON = nil
 			} else {
 				r.clientKVMore = append(r.clientKVMore, value)
 			}
+		case kvTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			hasTransfer = true
+			r.clientKVKind = clientKVJSON
+			r.clientKVJSON = value
+			r.clientKVFirst = nil
+			r.clientKVMore = nil
 		case ecTransferParams:
 			if wt != protowire.BytesType {
 				return ErrMalformed
@@ -617,7 +668,7 @@ func (r *Request) scanKV(body []byte) error {
 				return err
 			}
 			hasTransfer = true
-		case kvTransferParamsJSON, ecTransferParamsJSON:
+		case ecTransferParamsJSON:
 			if wt != protowire.BytesType {
 				return ErrMalformed
 			}
