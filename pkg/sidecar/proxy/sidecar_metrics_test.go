@@ -664,7 +664,7 @@ func TestSidecarTraceLogPrivacy(t *testing.T) {
 				case "peer":
 					s.decodeWithP2PSource(rw, r, p2pRouting{source: &kvSource{kvRequestID: "request", p2pPeer: p2pPeer{host: "peer", port: 8000}}})
 				case "mooncake":
-					s.mooncakeEngineIDs.Add(prefillURL.Host, map[string]string{"0": "engine"})
+					s.mooncakeEngineIDs.Add(prefillURL.Host, &mooncakeEngineMap{byRank: map[string]string{"0": "engine"}})
 					s.handleMooncake(rw, r, prefillURL.Host, reqcommon.APITypeChatCompletions)
 				case "sglang":
 					s.handleSGLang(rw, r, prefillURL.Host)
@@ -1012,7 +1012,7 @@ func TestConcurrentPDConnectorToolCallingMetrics(t *testing.T) {
 						s.config.MooncakeBootstrapPort, err = strconv.Atoi(bootstrapURL.Port())
 						require.NoError(t, err)
 						if tt.cachedBootstrap {
-							s.mooncakeEngineIDs.Add(target, map[string]string{"3": "engine-3"})
+							s.mooncakeEngineIDs.Add(target, &mooncakeEngineMap{byRank: map[string]string{"3": "engine-3"}})
 						}
 					}
 					r := httptest.NewRequest(http.MethodPost, tt.api.Path(), strings.NewReader(tt.body))
