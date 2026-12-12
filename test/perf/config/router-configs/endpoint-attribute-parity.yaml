@@ -1,11 +1,10 @@
 # Endpoint-attribute variant of optimized-baseline, for the #2059 parity
-# benchmark. It differs from optimized-baseline.yaml in two places:
+# benchmark. It differs from optimized-baseline.yaml in one place:
 # queue-scorer and kv-cache-utilization-scorer are replaced by two
 # endpoint-attribute-scorer instances configured to reproduce them, reading
 # WaitingQueueSize and KVCacheUsagePercent from the attributes published by
-# the default core-metrics-extractor, and allow-experimental-plugins is set
-# because endpoint-attribute-scorer is an Alpha plugin. All other plugins,
-# weights and settings match optimized-baseline.yaml.
+# the default core-metrics-extractor. All other plugins, weights and settings
+# match optimized-baseline.yaml.
 
 router:
   extraServicePorts:
@@ -25,7 +24,6 @@ router:
       v: 4
       enable-pprof: "true"
       tracing: "false"
-      allow-experimental-plugins: "true"
     pluginsConfigFile: "ea-parity-plugins.yaml"
     pluginsCustomConfig:
       ea-parity-plugins.yaml: |
