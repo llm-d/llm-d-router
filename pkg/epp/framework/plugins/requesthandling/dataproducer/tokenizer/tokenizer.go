@@ -509,6 +509,10 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 	if request.Body.RenderRequest {
 		return nil
 	}
+	if completion := request.Body.Completions; completion != nil && completion.HasPromptEmbeds {
+		// Text token IDs only describe part of a mixed completion request.
+		return nil
+	}
 	if request.Body.TokenizedRequest != nil {
 		// A parser (e.g. vLLM gRPC) may pre-populate tokens without a salt;
 		// ensure cache-salt isolation still applies on the skip path.

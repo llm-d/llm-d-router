@@ -218,3 +218,28 @@ func TestNativeRenderDoesNotReconstructNonHTTPInput(t *testing.T) {
 		require.Nil(t, body.TokenizedRequest)
 	}
 }
+
+func TestProduce_CompletionsPromptEmbeds(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		wantTokens   int
+	}{
+		{"embeddings_only", `"prompt_embeds":"AAAA"`, 0},
+		{"text_with_embeddings", `"prompt":"hello","prompt_embeds":"AAAA"`, 0},
+		{"token_ids_with_embeddings", `"prompt":[1,2,3],"prompt_embeds":["AAAA","BBBB"]`, 0},
+		{"token_ids_with_null_embeddings", `"prompt":[1,2,3],"prompt_embeds":null`, 3},
+		{"token_ids_with_empty_embeddings", `"prompt":[1,2,3],"prompt_embeds":[ ]`, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"m",` + tc.fields + "}")
+			parsed, err := openai.NewOpenAIParser().ParseRequest(t.Context(), raw, map[string]string{":path": "/v1/completions"})
+			require.NoError(t, err)
+			req := &scheduling.InferenceRequest{Body: parsed.Body, TargetModel: "m"}
+
+			p := newTestPlugin(failingTokenizer(t))
+			require.NoError(t, p.Produce(t.Context(), req, nil))
+			require.Equal(t, tc.wantTokens, req.Body.TokenizedRequest.TokenCount())
+			require.Equal(t, fwkrequest.RawPayload(raw), req.Body.WirePayload())
+		})
+	}
+}
