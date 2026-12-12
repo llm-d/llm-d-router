@@ -494,11 +494,24 @@ func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, g
 	if e == 0 || r == 0 {
 		return
 	}
-	n := max(e, r)
 	var sizes EngineGeometry
 	if len(geometry) > 0 {
 		sizes = geometry[0]
 	}
+	if sizes.spans(e, r) {
+		// Larger, misaligned engine blocks take the request keys their tokens
+		// complete, as in engineToRequestMapping.
+		for pe, ek := range engineKeys {
+			lo, hi := sizes.span(pe)
+			rks := requestKeys[lo:hi]
+			if !sizes.boundary(pe) {
+				rks = append(slices.Clone(rks), EmptyBlockHash)
+			}
+			m.engineToRequestKeys.Add(ek, rks)
+		}
+		return
+	}
+	n := max(e, r)
 	for prev := 0; prev < n; {
 		pe := prev * e / n
 		next := prev + 1
@@ -516,6 +529,8 @@ func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, g
 				ri := min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
 				rks = requestKeys[ri : ri+1]
 			}
+		} else if sizes.misaligned() && !sizes.boundary(pe) {
+			rks = append(slices.Clone(rks), EmptyBlockHash)
 		}
 		m.engineToRequestKeys.Add(engineKeys[pe], rks)
 		prev = next

@@ -195,6 +195,15 @@ func isPipelineFailure(results []*redis.StringSliceCmd) bool {
 	return false
 }
 
+// interiorMarkScore is the sorted-set score of the EmptyBlockHash that marks an
+// engine key ending inside a canonical block. Request keys are scored by their
+// index in the mapping, and an engine key maps to a different number of request
+// keys when it is stored in a different event shape. A mark scored by its index
+// can then drop to the score of a request key that a longer store left behind,
+// where it no longer sorts last. A fixed score above any index keeps the mark
+// last, as GetRequestKey and trimInteriorMark expect.
+const interiorMarkScore = float64(1 << 53)
+
 // Add adds a set of keys and their associated pod entries to the index backend.
 // If engineKeys is nil, only requestKey -> PodEntry mappings are created (no engineKey -> requestKey mapping).
 // This is used for speculative entries where engine keys are not yet known.
@@ -218,7 +227,11 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
 		for ek, rks := range mappings {
 			for j, rk := range rks {
-				pipe.ZAdd(ctx, redisEngineKey(ek), redis.Z{Score: float64(j), Member: rk.String()})
+				score := float64(j)
+				if rk == EmptyBlockHash {
+					score = interiorMarkScore
+				}
+				pipe.ZAdd(ctx, redisEngineKey(ek), redis.Z{Score: score, Member: rk.String()})
 			}
 		}
 	}
