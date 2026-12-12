@@ -337,20 +337,51 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 
 // executeRender posts the client body to the render service under path and
 // applies the token_ids and per-image features it returns. The render service
-// tokenizes whatever shape the prompt field holds, so this step does not
-// inspect it.
+// tokenizes whatever shape the prompt field holds, so this step reads the prompt
+// only to check, before calling the service, that the media it carries has been
+// registered (see checkMediaRegistered).
 //
 // Chat completions and responses share this path because vLLM's renderer
 // declares the same response model for both. /v1/completions/render returns
 // one object per prompt instead, so executeCompletions decodes and applies its
 // own shape.
 func (s *RenderStep) executeRender(ctx context.Context, reqCtx *pipeline.RequestContext, path string) error {
+	if err := checkMediaRegistered(reqCtx, reqcommon.DetectAPIType(path)); err != nil {
+		return err
+	}
 	var renderResp renderResponse
 	askedToOmit, err := s.postRender(ctx, reqCtx, path, &renderResp)
 	if err != nil {
 		return err
 	}
 	return s.applyRenderResponse(ctx, reqCtx, renderResp, askedToOmit)
+}
+
+// checkMediaRegistered rejects a request that carries media parts when no entry
+// is registered for them. replace-media-urls is the only step that registers
+// entries for chat, Responses and Messages requests, and the renderer hashes
+// every media part regardless, so without that step applyRenderResponse fails
+// on the hash count after the renderer has done the work.
+//
+// Parts are found with the gate and walker replace-media-urls registers from,
+// so both agree on what counts as media. A request that does not positively
+// show a media part passes unchanged. collectMediaParts may add a type to an
+// untyped chat part in place; the request ends with this error, so that body is
+// never forwarded.
+func checkMediaRegistered(reqCtx *pipeline.RequestContext, apiType reqcommon.APIType) error {
+	if len(reqCtx.MultimodalEntries) > 0 || !mayContainMedia(reqCtx.Body, apiType) {
+		return nil
+	}
+	items, ok := promptItems(reqCtx.Body, apiType)
+	if !ok {
+		return nil
+	}
+	parts := collectMediaParts(items, apiType)
+	if len(parts) == 0 {
+		return nil
+	}
+	return fmt.Errorf("render: request carries %d media part(s), the first at %s, but no replace-media-urls step ran before render; configure replace-media-urls ahead of render to serve multimodal requests",
+		len(parts), parts[0].location)
 }
 
 // applyRenderResponse stores a renderResponse's token_ids and reconciles its
