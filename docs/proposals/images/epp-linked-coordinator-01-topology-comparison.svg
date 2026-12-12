@@ -62,7 +62,7 @@
   <text x="776" y="139" text-anchor="middle" class="box-title" fill="#92400e">Envoy Gateway</text>
   <text x="776" y="157" text-anchor="middle" class="box-sub">Phase route + ext_proc</text>
   <text x="776" y="174" text-anchor="middle" class="code">x-llm-d-epp-profile</text>
-  <text x="776" y="191" text-anchor="middle" class="box-sub">62 KiB chunk streaming</text>
+  <text x="776" y="191" text-anchor="middle" class="box-sub">62 KB chunk streaming</text>
 
   <!-- EPP Standalone Process -->
   <rect x="688" y="246" width="176" height="70" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
@@ -104,7 +104,7 @@
   <rect x="42" y="246" width="558" height="64" rx="7" fill="#fff1f2" stroke="#fda4af" stroke-width="1.2"/>
   <text x="58" y="267" class="box-title" fill="#9f1239">Cost of the three-component topology:</text>
   <text x="58" y="285" class="box-sub">1. Envoy phase route, ext_proc filter and timeouts, and an HMAC secret on Coordinator and EPP.</text>
-  <text x="58" y="301" class="box-sub">2. Each worker call re-enters Envoy and opens a full-duplex ext_proc stream (62 KiB body chunks).</text>
+  <text x="58" y="301" class="box-sub">2. Each worker call re-enters Envoy and opens a full-duplex ext_proc stream (62 KB body chunks).</text>
 
   <!-- ==================== SECTION 2: PROPOSED LINKED TOPOLOGY ==================== -->
   <rect x="24" y="352" width="1072" height="304" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
