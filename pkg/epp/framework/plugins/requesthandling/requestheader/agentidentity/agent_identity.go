@@ -24,15 +24,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity/implicitidentity"
 )
 
 // AgentIdentityKey is the request-attribute key under which this plugin
@@ -47,7 +53,10 @@ var AgentIdentityKey = plugin.NewDataKey("agent-identity", "")
 // ThreadIDKey is the request-attribute key under which this plugin publishes
 // the thread that sent the request: the main conversation or one sub-agent.
 // It equals the agent-identity value when no thread header is present, so a
-// client that sends none yields one thread per session.
+// client that sends none yields one thread per session. With
+// implicitIdentity, a request with no thread header gets a thread derived
+// from its content when it also has no session header, or only one from
+// additionalSessionHeaders.
 var ThreadIDKey = plugin.NewDataKey("thread-id", "")
 
 // ParentThreadIDKey is the request-attribute key under which this plugin
@@ -146,6 +155,15 @@ type Parameters struct {
 	// false. Only one
 	// agent-identity instance per EPP may enable it.
 	Metrics bool `json:"metrics,omitempty"`
+	// ImplicitIdentity derives the thread-id from the request content for a
+	// request with no thread header and no session header, or only one from
+	// AdditionalSessionHeaders; a request with no session header also gets
+	// that id as its agent-identity. Defaults to false. Requests are tokenized
+	// by a token producer with produceAtRequestHeader enabled.
+	ImplicitIdentity bool `json:"implicitIdentity,omitempty"`
+	// ImplicitIdentityConfig overrides the implicit identity defaults. It is
+	// read only when ImplicitIdentity is true.
+	ImplicitIdentityConfig implicitidentity.Config `json:"implicitIdentityConfig"`
 }
 
 // PluginFactory is the factory function for the agent identity plugin.
@@ -159,6 +177,17 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 	silent := params.PublishIdentity != nil && !*params.PublishIdentity
 	if silent && !params.Metrics {
 		return nil, errors.New("agent-identity: publishIdentity: false without metrics: true does nothing; remove the plugin or enable metrics")
+	}
+	var implicitCfg implicitidentity.Config
+	if params.ImplicitIdentity {
+		if silent {
+			return nil, errors.New("agent-identity: implicitIdentity does nothing with publishIdentity: false")
+		}
+		implicitCfg = params.ImplicitIdentityConfig
+		implicitCfg.ApplyDefaults()
+		if err := implicitCfg.Validate(); err != nil {
+			return nil, fmt.Errorf("agent-identity: implicitIdentityConfig.%w", err)
+		}
 	}
 
 	p := &Plugin{
@@ -186,6 +215,19 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 			go p.runActiveSessions(handle.Context())
 		}
 	}
+	if params.ImplicitIdentity {
+		p.implicit = implicitidentity.NewIndex(implicitCfg)
+		p.tokensKey = tokenizer.TokenizedPromptDataKey.WithNonEmptyProducerName(implicitCfg.TokenizedPromptProducerName)
+		p.contentThreadSessionHeaders = make(map[string]bool, len(params.AdditionalSessionHeaders))
+		for _, h := range mergeHeaders(params.AdditionalSessionHeaders, nil) {
+			if !slices.Contains(defaultPriorityHeaders, h) {
+				p.contentThreadSessionHeaders[h] = true
+			}
+		}
+		if handle != nil {
+			go p.runEviction(handle.Context(), implicitCfg.SweepInterval())
+		}
+	}
 	return p, nil
 }
 
@@ -207,7 +249,10 @@ func mergeHeaders(extras, defaults []string) []string {
 // compile-time interface assertions
 var (
 	_ fwkrh.RequestHeaderProcessor = &Plugin{}
+	_ fwkrh.ResponseBodyProcessor  = &Plugin{}
+	_ fwkrh.RequestAbandoned       = &Plugin{}
 	_ plugin.ProducerPlugin        = &Plugin{}
+	_ plugin.ConsumerPlugin        = &Plugin{}
 )
 
 // Plugin resolves agent identity from provider-specific headers and stores it
@@ -227,6 +272,15 @@ type Plugin struct {
 	harnessLabels   *metrics.BoundedLabel
 	active          *activeSessions
 	activeHarnesses map[string]int // owned by the refresh goroutine
+
+	// The fields below are set when implicitIdentity is configured.
+	implicit  *implicitidentity.Index
+	tokensKey plugin.DataKey
+	// contentThreadSessionHeaders holds the additionalSessionHeaders that are
+	// not built in, whose sessions get a content-derived thread. The built-in
+	// session headers keep thread = session, even when listed again, because
+	// their harnesses define how a session relates to its conversations.
+	contentThreadSessionHeaders map[string]bool
 }
 
 func (p *Plugin) TypedName() plugin.TypedName {
@@ -250,7 +304,19 @@ func (p *Plugin) Produces() map[plugin.DataKey]any {
 	}
 }
 
-func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceRequest) error {
+// Consumes declares the tokenized prompt as an optional input when the
+// implicit identity is enabled, so the token producer's header-phase render
+// (produceAtRequestHeader) runs before RequestHeader.
+func (p *Plugin) Consumes() plugin.DataDependencies {
+	if p.implicit == nil {
+		return plugin.DataDependencies{}
+	}
+	return plugin.DataDependencies{
+		Optional: map[plugin.DataKey]any{p.tokensKey: fwkrequest.TokenizedRequest{}},
+	}
+}
+
+func (p *Plugin) RequestHeader(ctx context.Context, request *scheduling.InferenceRequest) error {
 	sessionHeader, session := p.resolveSession(request.Headers)
 	if p.requests != nil {
 		p.observe(request.Headers, sessionHeader, session)
@@ -272,6 +338,20 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	if thread == "" {
 		// No thread header: the session is the only thread.
 		thread = session
+	}
+	if p.implicit != nil && threadHeader == "" && (session == "" || p.contentThreadSessionHeaders[sessionHeader]) {
+		// No header names the thread, and no harness convention ties it to
+		// the session, so the content does. A headerless request also takes
+		// it as its session. A request the index does not record keeps its
+		// session as its thread or, without one, gets a thread of its own.
+		if id := p.implicit.ResolveRequest(ctx, request); id != "" {
+			thread = id
+			if session == "" {
+				request.PutAttribute(AgentIdentityKey, id)
+			}
+		} else if thread == "" {
+			thread = uuid.NewString()
+		}
 	}
 	if thread == "" {
 		return nil
@@ -296,6 +376,40 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	return nil
 }
 
+// ResponseBody makes the request's implicit thread available again at end of
+// stream, whatever ended the stream: a completed response, a client
+// disconnect, an eviction or an error all count, because the conversation's
+// client has seen the request resolve either way. Until then a request that
+// would join the thread starts a new one, so two conversations that begin
+// with the same content do not share a thread.
+func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRequest, response *fwkrh.Response, _ *datalayer.EndpointMetadata) {
+	if p.implicit == nil || request == nil || response == nil || !response.EndOfStream {
+		return
+	}
+	p.implicit.RequestDone(p.contentThread(request), request.RequestID)
+}
+
+// RequestAbandoned makes the request's implicit thread available again when
+// the request left the director before dispatch, such as a flow-control
+// rejection, so its conversation's next request does not start a new thread.
+func (p *Plugin) RequestAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
+	if p.implicit == nil || request == nil {
+		return
+	}
+	p.implicit.RequestDone(p.contentThread(request), request.RequestID)
+}
+
+// contentThread returns the thread id this plugin published for the request,
+// content-derived or from a header; the implicit index holds only the
+// content-derived ones, so any other id is a no-op for it.
+func (p *Plugin) contentThread(request *scheduling.InferenceRequest) string {
+	id, ok := scheduling.ReadRequestAttribute[string](request, ThreadIDKey)
+	if !ok {
+		return ""
+	}
+	return id
+}
+
 // resolveSession returns the first priority header with a non-empty trimmed
 // value and that value, or two empty strings when none matches.
 func (p *Plugin) resolveSession(headers map[string]string) (header, id string) {
@@ -317,5 +431,20 @@ func (p *Plugin) observe(headers map[string]string, sessionHeader, session strin
 	p.requests.WithLabelValues(harness, sessionHeader).Inc()
 	if !p.active.observe(session, harness, time.Now()) {
 		p.untracked.Inc()
+	}
+}
+
+// runEviction removes idle implicit-identity threads every interval, off the
+// request path.
+func (p *Plugin) runEviction(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.implicit.EvictIdle(time.Now())
+		}
 	}
 }

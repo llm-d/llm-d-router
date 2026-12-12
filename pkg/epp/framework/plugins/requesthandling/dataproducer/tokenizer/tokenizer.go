@@ -112,6 +112,11 @@ type tokenizerPluginConfig struct {
 	// ModelName is used for startup probes, native gRPC text, and legacy Messages.
 	// Native HTTP rendering keeps the effective model, including aliases and adapters.
 	ModelName string `json:"modelName"`
+	// ProduceAtRequestHeader runs the tokenize work at the RequestHeader
+	// extension point, before FairnessID derivation, instead of waiting for
+	// the DataProducer phase. The later Produce call finds the body already
+	// tokenized and skips.
+	ProduceAtRequestHeader bool `json:"produceAtRequestHeader,omitempty"`
 }
 
 // estimateConfig configures the estimation backend. Multimodal image, video,
@@ -338,6 +343,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		return nil, err
 	}
 
+	if config.ProduceAtRequestHeader {
+		return &headerTokenizer{p}, nil
+	}
 	return p, nil
 }
 
@@ -422,12 +430,35 @@ type Plugin struct {
 	sessionSources    []sessionaffinity.SessionIDSource
 }
 
+// headerTokenizer is the token producer configured with
+// produceAtRequestHeader: the same plugin with the tokenize work also exposed
+// at the RequestHeader extension point, before FairnessID derivation. The
+// wrapper exists only for that configuration so the layer model promotes the
+// plugin to the request-header layer only when the operator asked for it; a
+// producer the tokenizer consumes (a session-affinity source) then also has
+// to run at or before that layer, which configuration loading enforces.
+type headerTokenizer struct {
+	*Plugin
+}
+
+// RequestHeader tokenizes at the RequestHeader extension point so identity
+// plugins that run there can read the tokens. It is fail-open: the later
+// Produce call tries again and reports a failure through its own error path,
+// so the failure here is logged only at debug level.
+func (h *headerTokenizer) RequestHeader(ctx context.Context, request *scheduling.InferenceRequest) error {
+	if err := h.tokenize(ctx, request); err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Info("tokenize at request header failed", "error", err)
+	}
+	return nil
+}
+
 // compile-time assertions.
 var (
-	_ fwkrh.DataProducer         = &Plugin{}
-	_ plugin.ConsumerPlugin      = &Plugin{}
-	_ fwkrh.TimeoutAwareProducer = &Plugin{}
-	_ datalayer.Registrant       = &Plugin{}
+	_ fwkrh.DataProducer           = &Plugin{}
+	_ plugin.ConsumerPlugin        = &Plugin{}
+	_ fwkrh.TimeoutAwareProducer   = &Plugin{}
+	_ datalayer.Registrant         = &Plugin{}
+	_ fwkrh.RequestHeaderProcessor = &headerTokenizer{}
 )
 
 // TypedName returns the typed name of the plugin.
@@ -503,6 +534,12 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 // The tokenize span opens below the skip paths, so it is emitted only when the
 // backend is invoked.
 func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceRequest, _ []scheduling.Endpoint) error {
+	return p.tokenize(ctx, request)
+}
+
+// tokenize is the produce path shared by the DataProducer and RequestHeader
+// extension points.
+func (p *Plugin) tokenize(ctx context.Context, request *scheduling.InferenceRequest) error {
 	if request.Body == nil {
 		return errors.New("request body is nil")
 	}
