@@ -602,6 +602,34 @@ func TestFlowControlReplicasGaugesKeepPredictedWait(t *testing.T) {
 	require.InDelta(t, 6, b.PredictedWait, 1e-9, "this replica's 30 held at its 5/s")
 }
 
+// TestFlowControlReplicasPredictedWait: with the replicas' predicted wait gauge the hub uses it, so a
+// scrape that moves to another replica, whose own counters jump, does not read low.
+func TestFlowControlReplicasPredictedWait(t *testing.T) {
+	s := newFlowScraper(t)
+	family := func(metricType dto.MetricType, metric *dto.Metric) *dto.MetricFamily {
+		metric.Label = append(metric.Label, &dto.LabelPair{Name: ptr.To("inference_pool"), Value: ptr.To("p")})
+		return &dto.MetricFamily{Type: metricType.Enum(), Metric: []*dto.Metric{metric}}
+	}
+	scrape := func(after time.Duration, dispatched, predicted float64) attrmetrics.FlowControlBand {
+		g := func(v float64) *dto.MetricFamily {
+			return family(dto.MetricType_GAUGE, &dto.Metric{Label: labeled("40"), Gauge: &dto.Gauge{Value: ptr.To(v)}})
+		}
+		b, _ := s.extract(after, sourcemetrics.PrometheusMetricMap{
+			defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+			defaultFlowControlQueueMetric: g(30),
+			defaultFlowControlWaitMetric:  family(dto.MetricType_HISTOGRAM, waitSeries("40", "x", dispatched, dispatched)),
+			replicasQueueMetric:           g(60), replicasWaitMetric: g(3), replicasLastDispatchMetric: g(dispatched),
+			replicasPredictedMetric: g(predicted),
+		})
+		return b[40]
+	}
+	scrape(0, 100, 12)
+	scrape(time.Second, 105, 12)
+	require.InDelta(t, 12, scrape(time.Second, 110, 12).PredictedWait, 1e-9, "the replicas' prediction")
+	require.InDelta(t, 12, scrape(time.Second, 510, 12).PredictedWait, 1e-9, "another replica's counters")
+	require.Zero(t, scrape(time.Second, 515, 0).PredictedWait, "no replica has a rate")
+}
+
 // TestFlowControlPoolsMergeToWorse: a cluster scraped for two pools (P/D prefill and decode EPPs)
 // reads as the worse pool. Pooled together, decode's 15 s waits would average to about 2.6 s with
 // prefill's many fast ones and show room.

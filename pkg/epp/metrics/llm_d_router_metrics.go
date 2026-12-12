@@ -423,6 +423,15 @@ var (
 		[]string{"priority", "inference_pool"},
 	)
 
+	llmdFlowControlReplicasPredictedWait = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_replicas_predicted_wait_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Highest predicted Flow Control queue wait of a new request among the EPP replicas sharing the cross-replica syncer: per replica, the requests it holds divided by the requests per second it dispatched while holding requests in the last 30 seconds; 0 when none has a rate.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlQueueBytes = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

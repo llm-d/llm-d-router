@@ -1708,16 +1708,17 @@ func TestFlowControlWaitTotals(t *testing.T) {
 	require.Empty(t, FlowControlWaitTotalsByPriority("Dispatched"))
 }
 
-// TestFlowControlReplicasGauges: Record sets the three gauges of a band and Delete removes only that band's.
+// TestFlowControlReplicasGauges: Record sets the four gauges of a band and Delete removes only that band's.
 func TestFlowControlReplicasGauges(t *testing.T) {
 	Reset()
 	t.Cleanup(Reset)
-	RecordFlowControlReplicas("60", "pool", 7, 2.5, 100)
-	RecordFlowControlReplicas("0", "pool", 1, 0, 0)
+	RecordFlowControlReplicas("60", "pool", 7, 2.5, 100, 4)
+	RecordFlowControlReplicas("0", "pool", 1, 0, 0, 0)
 	DeleteFlowControlReplicas("0", "pool")
 
 	for gauge, want := range map[*prometheus.GaugeVec]float64{
 		llmdFlowControlReplicasQueueSize: 7, llmdFlowControlReplicasRecentWait: 2.5, llmdFlowControlReplicasLastDispatch: 100,
+		llmdFlowControlReplicasPredictedWait: 4,
 	} {
 		require.Equal(t, 1, promtestutil.CollectAndCount(gauge), "only band 60 is left")
 		require.Equal(t, want, promtestutil.ToFloat64(gauge.WithLabelValues("60", "pool")))
