@@ -26,11 +26,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -43,7 +43,7 @@ const (
 	// MaxScorePickerType is the registered name of the max score picker plugin.
 	MaxScorePickerType = "max-score-picker"
 
-	// maxTieCounters caps the per-pool state as pods come and go.
+	// maxTieCounters bounds rotation state as pools and tied subsets change.
 	maxTieCounters = 1024
 )
 
@@ -80,7 +80,12 @@ type MaxScorePicker struct {
 	maxNumOfEndpoints int // maximum number of endpoints to pick
 
 	mu       sync.Mutex
-	counters map[uint64]int // round-robin position per candidate pool
+	counters *simplelru.LRU[tieKey, int]
+}
+
+type tieKey struct {
+	pool, tier uint64
+	start      int // A fallback tie must not advance the same endpoints' first-choice rotation.
 }
 
 // WithName sets the picker's name
@@ -113,17 +118,19 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 		return cmp.Or(strings.Compare(a.Namespace, b.Namespace), strings.Compare(a.Name, b.Name))
 	})
 
-	// RotateScoredEndpoints provides deterministic round-robin tie-breaking
-	// for equal-score candidates. Rotating within each equal-score tier ensures
-	// traffic is distributed evenly without distortion from lower-scoring endpoints.
-	counter := p.nextCounter(picker.PoolKey(scoredEndpoints))
+	pool := picker.PoolKey(scoredEndpoints)
 	for start := 0; start < len(scoredEndpoints) && start < p.maxNumOfEndpoints; {
 		end := start + 1
 		for end < len(scoredEndpoints) && scoredEndpoints[end].Score == scoredEndpoints[start].Score {
 			end++
 		}
 		if end-start > 1 {
-			picker.RotateScoredEndpoints(scoredEndpoints[start:end], counter)
+			tier := scoredEndpoints[start:end]
+			key := tieKey{pool: pool, tier: pool, start: start}
+			if len(tier) < len(scoredEndpoints) {
+				key.tier = picker.PoolKey(tier)
+			}
+			picker.RotateScoredEndpoints(tier, p.nextCounter(key, len(tier)))
 		}
 		start = end
 	}
@@ -141,17 +148,15 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 	return &fwksched.ProfileRunResult{TargetEndpoints: targetEndpoints}
 }
 
-// nextCounter returns the next round-robin position for the candidate pool poolKey.
-// The position belongs to this picker, so another picker instance does not move it.
-// Prefill and decode share one picker but rotate independently unless they see the same pods.
-func (p *MaxScorePicker) nextCounter(poolKey uint64) int {
+func (p *MaxScorePicker) nextCounter(key tieKey, size int) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.counters == nil || len(p.counters) >= maxTieCounters {
-		p.counters = make(map[uint64]int)
+	if p.counters == nil {
+		// Evict cold ties without resetting the rotation of frequently used ones.
+		p.counters, _ = simplelru.NewLRU[tieKey, int](maxTieCounters, nil)
 	}
-	c := p.counters[poolKey]
-	p.counters[poolKey] = (c + 1) % math.MaxInt
+	c, _ := p.counters.Peek(key)
+	p.counters.Add(key, (c+1)%size)
 	return c
 }
