@@ -44,6 +44,10 @@ import (
 const eventStreamContentType = "text/event-stream"
 const testMoRIRequestID = "00000000-0000-0000-0000-000000000002"
 
+// testInboundRequestID stands in for the x-request-id Envoy stamps on requests
+// through the gateway.
+const testInboundRequestID = "inbound-request-id"
+
 var _ = Describe("NIXL Connector (v2)", func() {
 
 	var testInfo *sidecarTestInfo
@@ -1485,6 +1489,8 @@ var _ = Describe("NIXL Connector (v2)", func() {
 			decodeRank, err := strconv.Atoi(dpRankHeader(env.decodeHandler, 0))
 			Expect(err).ToNot(HaveOccurred())
 
+			Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testMoRIRequestID}))
+			Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testMoRIRequestID}))
 			requestID := env.prefillHandler.GetCompletionHeaders()[0].Get(reqcommon.RequestIDHeaderKey)
 			expectedGlobalRank, expectedLocalRank := pickDPRanks(requestID, 16, 8)
 			Expect(expectedGlobalRank).To(Equal(15))
@@ -1715,6 +1721,65 @@ var _ = Describe("NIXL Connector (v2)", func() {
 			Expect(prefillHeaders.Get(routing.PrefillDataParallelRankHeader)).To(BeEmpty())
 		}
 	})
+
+	// A valid inbound x-request-id is the sidecar's ID. The generator is set to
+	// a different value so that ignoring the inbound header fails the test.
+	It("reuses a valid inbound x-request-id as the serial NIXLv2 request ID", func() {
+		env := startMoRIProxy(nil)
+		env.proxy.nixlRequestIDFn = func() (string, error) {
+			return testMoRIRequestID, nil
+		}
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		// transfer_id stays sidecar-generated so a reused inbound ID cannot collide.
+		Expect(kvParams(env.prefillHandler, 0)).To(HaveKeyWithValue(requestFieldTransferID, "tx"+testMoRIRequestID))
+	})
+
+	It("generates the serial NIXLv2 request ID when the inbound x-request-id is invalid", func() {
+		env := startMoRIProxy(nil)
+		env.proxy.nixlRequestIDFn = func() (string, error) {
+			return testMoRIRequestID, nil
+		}
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, "not valid!")
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testMoRIRequestID}))
+		Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testMoRIRequestID}))
+	})
+
+	It("reuses a valid inbound x-request-id in MoRI-IO parallel dispatch", func() {
+		env := startMoRIProxy(func(c *Config) {
+			c.MoRIIOParallelDispatch = true
+		})
+		env.proxy.nixlRequestIDFn = func() (string, error) {
+			return testMoRIRequestID, nil
+		}
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		Expect(kvParams(env.decodeHandler, 0)).To(HaveKeyWithValue("remote_request_id", testInboundRequestID))
+		Expect(kvParams(env.prefillHandler, 0)).To(HaveKeyWithValue(requestFieldTransferID, "tx"+testMoRIRequestID))
+		Expect(kvParams(env.decodeHandler, 0)).To(HaveKeyWithValue(requestFieldTransferID, "tx"+testMoRIRequestID))
+	})
+
+	It("gives requests that share an inbound x-request-id distinct MoRI-IO transfer_ids", func() {
+		env := startMoRIProxy(func(c *Config) {
+			c.MoRIIOParallelDispatch = true
+		})
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[1].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		first := kvParams(env.prefillHandler, 0)[requestFieldTransferID]
+		second := kvParams(env.prefillHandler, 1)[requestFieldTransferID]
+		Expect(first).To(HavePrefix("tx"))
+		Expect(second).To(HavePrefix("tx"))
+		Expect(first).ToNot(Equal("tx" + testInboundRequestID))
+		Expect(second).ToNot(Equal(first))
+		Expect(kvParams(env.decodeHandler, 1)).To(HaveKeyWithValue(requestFieldTransferID, second))
+	})
 })
 
 // moriProxyEnv bundles a running MoRI-IO proxy with its mock prefill/decode
@@ -1802,11 +1867,21 @@ func (env *moriProxyEnv) send() {
 	env.sendTo(reqcommon.PathChatCompletions, chatCompletionsRequestBody)
 }
 
-// sendTo sends a caller-supplied body to one of the proxy's inference paths.
+// sendTo sends a caller-supplied body to one of the proxy's inference paths
+// without an inbound x-request-id, so the sidecar generates the request ID.
 func (env *moriProxyEnv) sendTo(path, body string) {
+	env.sendWithRequestID(path, body, "")
+}
+
+// sendWithRequestID sends body with requestID as the inbound x-request-id when
+// it is non-empty.
+func (env *moriProxyEnv) sendWithRequestID(path, body, requestID string) {
 	req, err := http.NewRequest(http.MethodPost, env.baseAddr+path, strings.NewReader(body))
 	Expect(err).ToNot(HaveOccurred())
 	req.Header.Add(routing.PrefillEndpointHeader, env.prefillBackend.URL[len("http://"):])
+	if requestID != "" {
+		req.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
+	}
 
 	rp, err := http.DefaultClient.Do(req)
 	Expect(err).ToNot(HaveOccurred())
@@ -1816,7 +1891,7 @@ func (env *moriProxyEnv) sendTo(path, body string) {
 }
 
 // kvParams returns the kv_transfer_params map of the i-th request captured by h.
-func kvParams(h *mock.ChatCompletionHandler, i int) map[string]any { //nolint:unparam // i kept for future multi-request tests
+func kvParams(h *mock.ChatCompletionHandler, i int) map[string]any {
 	reqs := h.GetCompletionRequests()
 	ExpectWithOffset(1, len(reqs)).To(BeNumerically(">", i))
 	kv, ok := reqs[i][reqcommon.FieldKVTransferParams].(map[string]any)
