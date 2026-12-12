@@ -818,15 +818,13 @@ func TestSGLangParseMessage_MapEncodedBlockStored_CacheSaltAtRoot(t *testing.T) 
 	assert.Equal(t, [][]any{{kvblock.CacheSaltKey("tenant-a")}, nil}, blockStored.ExtraKeys)
 }
 
-// TestSGLangBlockStored_PositionalSaltMetadataIgnored verifies that a positional
-// event carrying the {"cache_salt": ...} metadata slot (sgl-project/sglang#30827,
-// before #37482) still decodes, without reading its salt.
-func TestSGLangBlockStored_PositionalSaltMetadataIgnored(t *testing.T) {
+// The positional metadata slot in SGLang v0.5.18 and v0.5.19 carries cache_salt.
+func TestSGLangBlockStored_PositionalSaltMetadata(t *testing.T) {
 	adapter := NewSGLangAdapter()
 
 	event := []any{
 		"BlockStored", []any{uint64(1)}, nil, []uint32{1, 2}, 2, nil, "GPU",
-		map[string]any{"cache_salt": "tenant-a"},
+		map[string]any{"cache_salt": "tenant-a", "unknown": []int{1}},
 	}
 	payload, err := msgpack.Marshal([]any{0.0, []any{event}, nil})
 	require.NoError(t, err)
@@ -841,7 +839,7 @@ func TestSGLangBlockStored_PositionalSaltMetadataIgnored(t *testing.T) {
 	blockStored, ok := eventBatch.Events[0].(*kvevents.BlockStoredEvent)
 	require.True(t, ok)
 	assert.Equal(t, []uint64{1}, blockStored.BlockHashes)
-	assert.Nil(t, blockStored.ExtraKeys)
+	assert.Equal(t, [][]any{{kvblock.CacheSaltKey("tenant-a")}}, blockStored.ExtraKeys)
 }
 
 // TestSGLangParseMessage_MapEncodedBlockStored_RealCaptureTwoBlocks replays a
@@ -1183,7 +1181,7 @@ func TestSGLangCacheSalt_EndToEndIndexParity(t *testing.T) {
 		tokens[i] = uint32(100 + i) //nolint:gosec // small fixed loop bound
 	}
 
-	ingest := func(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor, event map[string]any) {
+	ingest := func(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor, event any) {
 		t.Helper()
 		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
 		require.NoError(t, err)
@@ -1212,6 +1210,33 @@ func TestSGLangCacheSalt_EndToEndIndexParity(t *testing.T) {
 		}
 		return matched
 	}
+
+	t.Run("positional_metadata_salt", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+
+		ingest(t, idx, tp, []any{
+			eventTagBlockStored, []uint64{3100}, nil, tokens, len(tokens), nil, "GPU",
+			map[string]string{"cache_salt": "tenant-a"},
+		})
+
+		for _, salt := range []string{"tenant-a", "tenant-b", ""} {
+			features := []*kvblock.BlockExtraFeatures{{CacheSalt: salt}, nil, nil, nil}
+			keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "base-model", features)
+			require.NoError(t, err)
+			want := 0
+			if salt == "tenant-a" {
+				want = len(keys)
+			}
+			assert.Equal(t, want, countMatched(t, idx, keys), "salt %q", salt)
+		}
+	})
 
 	t.Run("one_to_many_salted_text_only", func(t *testing.T) {
 		t.Parallel()
