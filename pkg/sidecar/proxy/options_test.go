@@ -1851,3 +1851,29 @@ func TestWideEPScenarios(t *testing.T) {
 		require.Contains(t, err.Error(), "dp-size-local")
 	})
 }
+
+func TestValidateSGLangBootstrapPortEnv(t *testing.T) {
+	testCases := []struct {
+		name    string
+		port    string
+		wantErr string
+	}{
+		{name: "rejects zero", port: "0", wantErr: "SGLANG_BOOTSTRAP_PORT must be an integer between 1 and 65535"},
+		{name: "rejects above the port range", port: "65536", wantErr: "SGLANG_BOOTSTRAP_PORT must be an integer between 1 and 65535"},
+		{name: "rejects a non-integer", port: "abc", wantErr: "SGLANG_BOOTSTRAP_PORT must be an integer between 1 and 65535"},
+		{name: "accepts an in-range port", port: "9000"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SGLANG_BOOTSTRAP_PORT", tc.port)
+			opts := NewOptions()
+			require.NoError(t, opts.Complete())
+			err := opts.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
