@@ -80,6 +80,8 @@ func TestFindAndStripExternalTextFields(t *testing.T) {
 		"bootstrap_host":            "10.0.0.66",
 		"bootstrap_port":            8998,
 		"bootstrap_room":            7,
+		"routed_dp_rank":            9,
+		"disagg_prefill_dp_rank":    3,
 	}
 	wantFields := []string{
 		FieldPromptTokenIDs,
@@ -91,9 +93,11 @@ func TestFindAndStripExternalTextFields(t *testing.T) {
 		FieldBootstrapHost,
 		FieldBootstrapPort,
 		FieldBootstrapRoom,
+		FieldRoutedDPRank,
+		FieldDisaggPrefillDPRank,
 	}
 	require.Equal(t, wantFields, FindExternalTextFields(dirty))
-	require.Len(t, dirty, 10, "FindExternalTextFields must not mutate the map")
+	require.Len(t, dirty, 12, "FindExternalTextFields must not mutate the map")
 
 	stripped := StripExternalTextFields(dirty)
 	require.Equal(t, wantFields, stripped)
@@ -187,6 +191,14 @@ func TestTransferParams(t *testing.T) {
 				return map[string]any{"input_ids": []any{1}, "bootstrap_host": "10.0.0.66", "bootstrap_port": 8998, "bootstrap_room": 7}
 			},
 			wantNames: []string{"bootstrap_host", "bootstrap_port", "bootstrap_room"},
+			wantBody:  `{"input_ids":[1]}`,
+		},
+		{
+			name: "top_level_sglang_dp_rank_fields",
+			body: func() map[string]any {
+				return map[string]any{"input_ids": []any{1}, "routed_dp_rank": 9, "disagg_prefill_dp_rank": 3}
+			},
+			wantNames: []string{"routed_dp_rank", "disagg_prefill_dp_rank"},
 			wantBody:  `{"input_ids":[1]}`,
 		},
 		{

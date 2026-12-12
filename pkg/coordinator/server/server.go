@@ -18,6 +18,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -25,12 +26,14 @@ import (
 	"net/url"
 	"path"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	otelsemconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -194,20 +197,33 @@ func WithWorkerProtocol(protocol string) Option {
 	}
 }
 
+// WithLoopbackResponseHeaderTimeout sets the header wait for the local frontend.
+func WithLoopbackResponseHeaderTimeout(timeout time.Duration) Option {
+	return func(s *Server) {
+		s.loopbackResponseHeaderTimeout = timeout
+	}
+}
+
 type Server struct {
-	httpServer                   *http.Server
-	pipeline                     *pipeline.Pipeline
-	workerProtocol               string
-	maxRequestBodySize           int64
-	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
-	passthrough                  *passthroughHandler
-	secureServing                bool
-	certPath                     string
-	tls                          tlsProfile
-	draining                     atomic.Bool
+	httpServer                    *http.Server
+	callbackServer                *http.Server
+	loopback                      *loopbackForwarder
+	loopbackResponseHeaderTimeout time.Duration
+	pipeline                      *pipeline.Pipeline
+	workerProtocol                string
+	maxRequestBodySize            int64
+	bodyFieldsSanitizationPolicy  reqcommon.BodyFieldsSanitizationPolicy
+	passthrough                   *passthroughHandler
+	secureServing                 bool
+	certPath                      string
+	tls                           tlsProfile
+	draining                      atomic.Bool
 }
 
 func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client, opts ...Option) (*Server, error) {
+	if err := cfg.ValidateLoopback(); err != nil {
+		return nil, err
+	}
 	maxBodySize := cfg.MaxRequestBodySize
 	if maxBodySize == 0 {
 		// Zero means unset; Viper fills this from the config default in
@@ -241,14 +257,15 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, err
 	}
 	s := &Server{
-		pipeline:                     p,
-		workerProtocol:               config.WorkerProtocolHTTP,
-		maxRequestBodySize:           maxBodySize,
-		bodyFieldsSanitizationPolicy: sanitizationPolicy,
-		passthrough:                  passthrough,
-		secureServing:                cfg.SecureServing,
-		certPath:                     cfg.CertPath,
-		tls:                          profile,
+		pipeline:                      p,
+		workerProtocol:                config.WorkerProtocolHTTP,
+		loopbackResponseHeaderTimeout: config.DefaultGatewayTimeout,
+		maxRequestBodySize:            maxBodySize,
+		bodyFieldsSanitizationPolicy:  sanitizationPolicy,
+		passthrough:                   passthrough,
+		secureServing:                 cfg.SecureServing,
+		certPath:                      cfg.CertPath,
+		tls:                           profile,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -277,7 +294,18 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	r.Post(reqcommon.PathResponses, s.handleInference)
 	r.Post(reqcommon.PathMessages, s.handleInference)
 	r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-	// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	if cfg.Loopback.Enabled() {
+		if s.workerProtocol != config.WorkerProtocolHTTP {
+			return nil, fmt.Errorf("server.loopback requires worker protocol %q, got %q", config.WorkerProtocolHTTP, s.workerProtocol)
+		}
+		s.loopback = newLoopbackForwarder(cfg.Loopback.FrontendAddr, s.loopbackResponseHeaderTimeout)
+		s.callbackServer = &http.Server{
+			Addr:        cfg.Loopback.CallbackAddr,
+			Handler:     s.sglangCallbackHandler(gwClient),
+			ReadTimeout: cfg.ReadTimeout,
+		}
+		r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	}
 	for _, gr := range grpcRoutes {
 		scan := gr.scan
 		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
@@ -326,6 +354,51 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // cfg.ListenAddr itself. With secure serving enabled the listener speaks
 // TLS; ctx bounds the certificate reloader. l is closed when Serve returns.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	var callback net.Listener
+	if s.callbackServer != nil {
+		var err error
+		callback, err = (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
+		if err != nil {
+			_ = l.Close()
+			return fmt.Errorf("bind callback listener: %w", err)
+		}
+	}
+	if callback == nil {
+		return s.servePublic(ctx, l)
+	}
+	return s.serveWithCallback(ctx, l, callback)
+}
+
+func (s *Server) serveWithCallback(ctx context.Context, l, callback net.Listener) error {
+	defer l.Close()
+	defer callback.Close()
+	defer s.loopback.transport.CloseIdleConnections()
+
+	var group errgroup.Group
+	group.Go(func() error {
+		err := s.servePublic(ctx, l)
+		if errors.Is(err, http.ErrServerClosed) {
+			// Shutdown closes the callback listener after public handlers drain.
+			return nil
+		}
+		_ = s.callbackServer.Close()
+		return err
+	})
+	group.Go(func() error {
+		err := s.callbackServer.Serve(callback)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		_ = s.httpServer.Close()
+		return fmt.Errorf("callback listener: %w", err)
+	})
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return http.ErrServerClosed
+}
+
+func (s *Server) servePublic(ctx context.Context, l net.Listener) error {
 	if !s.secureServing {
 		return s.httpServer.Serve(l)
 	}
@@ -395,5 +468,13 @@ func (w *drainResponseWriter) FlushError() error {
 func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.httpServer.Shutdown(ctx)
+	if s.callbackServer == nil {
+		return s.httpServer.Shutdown(ctx)
+	}
+	defer s.loopback.transport.CloseIdleConnections()
+	defer s.callbackServer.Close()
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		return err
+	}
+	return s.callbackServer.Shutdown(ctx)
 }

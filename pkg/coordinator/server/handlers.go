@@ -41,6 +41,11 @@ import (
 )
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
+	s.serveInference(w, r, true, s.dispatchInference)
+}
+
+// serveInference validates ingress before handing the request to a transport.
+func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, public bool, dispatch func(*countingResponseWriter, *http.Request, *pipeline.RequestContext) error) {
 	receivedAt := time.Now()
 	cw := newCountingResponseWriter(w)
 	route := inferenceRoute(r.URL.Path)
@@ -56,7 +61,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	// "requests being processed"; after JSON parse the label is swapped
 	// from "unknown" to the parsed model when they differ.
 	inflightModel := ""
-	coordmetrics.IncRequestRunning(inflightModel)
+	if public {
+		coordmetrics.IncRequestRunning(inflightModel)
+	}
+	recordRequestError := func(code string) {
+		if public {
+			coordmetrics.IncRequestErrorTotal(model, code)
+		}
+	}
 	// body is declared before the defer so RecordRequestSize can observe its
 	// final length even when an early validation branch returns. Read
 	// failures land here with the partial length; 413/invalid-JSON/null
@@ -66,31 +78,33 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	var parseDuration time.Duration
 	var stream bool
 	var reqCtx *pipeline.RequestContext
-	defer func() {
-		// A pipeline panic bypasses the err-branch call to IncRequestErrorTotal
-		// below; recovering here records the panic under error_code=internal
-		// and re-panics so chi Recoverer at the server edge still answers 500.
-		r := recover()
-		if r != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
-		}
-		coordmetrics.IncRequestTotal(model)
-		coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
-		if firstByteAt := cw.FirstByteAt(); stream && !firstByteAt.IsZero() {
-			coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
-		}
-		coordmetrics.RecordRequestSize(model, len(body))
-		stepDuration := time.Duration(0)
-		if reqCtx != nil {
-			stepDuration = reqCtx.StepDuration
-		}
-		coordmetrics.RecordOrchestrationOverhead(route, time.Since(receivedAt)-parseDuration-stepDuration)
-		coordmetrics.RecordResponseSize(stream, cw.BytesWritten())
-		coordmetrics.DecRequestRunning(inflightModel)
-		if r != nil {
-			panic(r)
-		}
-	}()
+	if public {
+		defer func() {
+			// A pipeline panic bypasses the err-branch call to IncRequestErrorTotal
+			// below; recovering here records the panic under error_code=internal
+			// and re-panics so chi Recoverer at the server edge still answers 500.
+			r := recover()
+			if r != nil {
+				recordRequestError(coordmetrics.ErrorCodeInternal)
+			}
+			coordmetrics.IncRequestTotal(model)
+			coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
+			if firstByteAt := cw.FirstByteAt(); stream && !firstByteAt.IsZero() {
+				coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
+			}
+			coordmetrics.RecordRequestSize(model, len(body))
+			stepDuration := time.Duration(0)
+			if reqCtx != nil {
+				stepDuration = reqCtx.StepDuration
+			}
+			coordmetrics.RecordOrchestrationOverhead(route, time.Since(receivedAt)-parseDuration-stepDuration)
+			coordmetrics.RecordResponseSize(stream, cw.BytesWritten())
+			coordmetrics.DecRequestRunning(inflightModel)
+			if r != nil {
+				panic(r)
+			}
+		}()
+	}
 
 	parseStart := time.Now()
 	// parseDuration measures the parse phase only: body read + JSON
@@ -125,19 +139,19 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	maxBytes := s.maxRequestBodySize * config.BytesPerMB
 	body, err = readRequestBody(r.Body, r.ContentLength, maxBytes)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
 		return
 	}
 	if int64(len(body)) > maxBytes {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
 
 	parsed, err := decodeRequestBody(body)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -153,7 +167,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
 				if s.bodyFieldsSanitizationPolicy == reqcommon.BodyFieldsSanitizationPolicyReject {
 					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
-					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+					recordRequestError(coordmetrics.ErrorCodeBadRequest)
 					// Field names only: the values are client-controlled.
 					reqLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
 					reject(http.StatusBadRequest, fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
@@ -164,10 +178,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			// A token route keeps the client token IDs. kv_transfer_params,
-			// ec_transfer_params, and the SGLang bootstrap fields tell a model
-			// server which pod to pull KV blocks or encoder outputs from, so only
-			// the connectors and the EPP may write them. A vLLM worker also reads
-			// the transfer params from vllm_xargs and from sampling_params.
+			// ec_transfer_params, the SGLang bootstrap fields, and the SGLang
+			// data-parallel rank fields name the peer or rank a model server
+			// uses, so only the connectors and the EPP may write them. A vLLM
+			// worker also reads the transfer params from vllm_xargs and from
+			// sampling_params.
 			droppedFields = reqcommon.StripTransferParams(parsed)
 		}
 	}
@@ -175,7 +190,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		// OriginalBody must not keep the dropped fields either.
 		sanitizedBody, err := reqcommon.MarshalRequestBody(parsed)
 		if err != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+			recordRequestError(coordmetrics.ErrorCodeInternal)
 			reject(http.StatusInternalServerError, "failed to sanitize request body")
 			return
 		}
@@ -186,11 +201,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	stream, err = reqcommon.StreamRequested(parsed)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, err.Error())
 		return
 	}
-	if model != inflightModel {
+	if public && model != inflightModel {
 		coordmetrics.DecRequestRunning(inflightModel)
 		coordmetrics.IncRequestRunning(model)
 		inflightModel = model
@@ -205,7 +220,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		// or not; the rest is resolved upstream of it. err names a field from
 		// a fixed list, so echoing it reflects no client-controlled content.
 		if err := reqcommon.RejectStatefulResponsesFields(parsed); err != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+			recordRequestError(coordmetrics.ErrorCodeBadRequest)
 			reject(http.StatusBadRequest, err.Error())
 			return
 		}
@@ -232,7 +247,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	if apiType == reqcommon.APITypeVLLMGenerate && s.workerProtocol == config.WorkerProtocolGRPC {
 		converted, convErr := prepareVLLMGenerateFromHTTP(parsed, requestID)
 		if convErr != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+			recordRequestError(coordmetrics.ErrorCodeBadRequest)
 			reject(http.StatusBadRequest, convErr.Error())
 			return
 		}
@@ -267,13 +282,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
-	if err := s.pipeline.Execute(ctx, reqCtx); err != nil {
+	if err := dispatch(cw, r.WithContext(ctx), reqCtx); err != nil {
 		if pipeline.IsClientCancellation(ctx, err) {
 			logger.V(logutil.VERBOSE).Info("pipeline aborted: client cancelled", "error", err)
 			return
 		}
 		logger.Error(err, "pipeline execution failed")
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+		recordRequestError(coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 		var streamed *pipeline.UpstreamStreamedError
 		var written *pipeline.ResponseWrittenError
 		if errors.As(err, &streamed) || errors.As(err, &written) {
@@ -285,6 +300,16 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		status, msg := classifyPipelineError(err, reqCtx.RequestID)
 		rejectInference(logger, cw, apiType, status, msg)
 	}
+}
+
+func (s *Server) dispatchInference(w *countingResponseWriter, r *http.Request, req *pipeline.RequestContext) error {
+	if s.loopback != nil && reqcommon.IsExternalTextRoute(reqcommon.DetectAPIType(req.OriginalPath), req.Body[reqcommon.FieldPrompt]) {
+		start := time.Now()
+		defer func() { req.StepDuration += time.Since(start) }()
+		s.loopback.forward(w, r, req)
+		return nil
+	}
+	return s.pipeline.Execute(r.Context(), req)
 }
 
 // inferenceRoute maps an inbound path onto the bounded route label used by

@@ -516,3 +516,113 @@ func TestServerDrain_HTTP2InformationalResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestServerRejectsLoopbackWithGRPCWorkers(t *testing.T) {
+	cfg := config.ServerConfig{Loopback: config.LoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: "127.0.0.1:30000",
+		CallbackAddr: "127.0.0.1:8081",
+	}}
+	_, err := New(cfg, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL), WithWorkerProtocol(config.WorkerProtocolGRPC))
+	if err == nil || !strings.Contains(err.Error(), "server.loopback requires worker protocol") {
+		t.Fatalf("New with Loopback and gRPC workers returned %v", err)
+	}
+}
+
+func TestServerLoopbackDispatch(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		path     string
+		body     string
+		forwards bool
+	}{
+		{"chat", reqcommon.PathChatCompletions, `{"prompt_token_ids":[1],"routed_dp_rank":9,"disagg_prefill_dp_rank":3}`, true},
+		{"text_completions", reqcommon.PathCompletions, `{"prompt":"hello"}`, true},
+		{"batched_text_completions", reqcommon.PathCompletions, `{"prompt":["hello","world"]}`, true},
+		{"missing_completions_prompt", reqcommon.PathCompletions, `{}`, true},
+		{"messages", reqcommon.PathMessages, `{"messages":[]}`, true},
+		{"responses", reqcommon.PathResponses, `{"input":"hello"}`, true},
+		{"token_completions", reqcommon.PathCompletions, `{"prompt":[1]}`, false},
+		{"sglang_generate", reqcommon.PathSGLangGenerate, `{"input_ids":[1]}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusCreated, "from sidecar")
+			var directPath string
+			step := stubStep{name: "record", fn: func(_ context.Context, req *pipeline.RequestContext) error {
+				directPath = req.OriginalPath
+				return nil
+			}}
+			cfg := config.ServerConfig{
+				Loopback: config.LoopbackConfig{
+					Engine:       config.LoopbackEngineSGLang,
+					FrontendAddr: upstream.Listener.Addr().String(),
+					CallbackAddr: "127.0.0.1:0",
+				},
+			}
+			srv, err := New(cfg, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, tt.path+"?test=1", strings.NewReader(tt.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "invalid request ID")
+			req.Header.Set(reqcommon.EPPProfileHeaderKey, "client-profile")
+			req.Header.Set("Connection", "X-Test")
+			req.Header.Set("X-Test", "client-hop")
+			req.Header.Set("X-Render-Fingerprint", "client-fingerprint")
+			rec := httptest.NewRecorder()
+			srv.httpServer.Handler.ServeHTTP(rec, req)
+			method, path, query, headers, body := capture.get()
+
+			if !tt.forwards {
+				if method != "" || directPath != tt.path {
+					t.Fatalf("sidecar method = %q, direct path = %q, want direct dispatch to %q", method, directPath, tt.path)
+				}
+				return
+			}
+			if directPath != "" || rec.Code != http.StatusCreated || rec.Body.String() != "from sidecar" {
+				t.Fatalf("direct path = %q, response = %d %q", directPath, rec.Code, rec.Body.String())
+			}
+			if method != http.MethodPost || path != tt.path || query != "test=1" {
+				t.Errorf("sidecar request = %s %s?%s", method, path, query)
+			}
+			if !validRequestID.MatchString(headers.Get(reqcommon.RequestIDHeaderKey)) {
+				t.Error("sidecar did not receive a valid request ID")
+			}
+			for _, key := range []string{reqcommon.EPPProfileHeaderKey, "X-Test", "X-Render-Fingerprint"} {
+				if headers.Get(key) != "" {
+					t.Errorf("sidecar received %s", key)
+				}
+			}
+			wantBody := tt.body
+			if tt.path == reqcommon.PathChatCompletions {
+				wantBody = "{}"
+			}
+			if string(body) != wantBody {
+				t.Errorf("sidecar body = %s, want %s", body, wantBody)
+			}
+		})
+	}
+}
+
+func TestServerLoopbackRejectsStatefulResponses(t *testing.T) {
+	upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+	cfg := config.ServerConfig{
+		Loopback: config.LoopbackConfig{
+			Engine:       config.LoopbackEngineSGLang,
+			FrontendAddr: upstream.Listener.Addr().String(),
+			CallbackAddr: "127.0.0.1:0",
+		},
+	}
+	srv, err := New(cfg, pipeline.New(nil), gateway.NewWithTransport(nil, stubGatewayURL))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathResponses, strings.NewReader(`{"previous_response_id":"resp_1"}`))
+	srv.httpServer.Handler.ServeHTTP(rec, req)
+	method, _, _, _, _ := capture.get()
+	if rec.Code != http.StatusBadRequest || method != "" {
+		t.Fatalf("status = %d, sidecar method = %q, want local 400", rec.Code, method)
+	}
+}

@@ -80,6 +80,9 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 	case *pipeline.VLLMGRPCRequest:
 		return s.executeVLLMGRPC(ctx, reqCtx, g)
 	}
+	if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeSGLangGenerate {
+		return nil
+	}
 	logger := log.FromContext(ctx).WithName(ConditionalDecodeStepName)
 
 	body, err := s.prepareBody(reqCtx)
@@ -235,8 +238,8 @@ func (s *ConditionalDecodeStep) prepareBody(reqCtx *pipeline.RequestContext) (ma
 		if len(reqCtx.TokenIDs) > 0 {
 			body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}
-	case reqcommon.APITypeVLLMGenerate:
-		// The client's generate body already carries token_ids.
+	case reqcommon.APITypeVLLMGenerate, reqcommon.APITypeSGLangGenerate:
+		// The native generate body already carries the input token IDs.
 	default:
 		return nil, unreachableFormatError(format)
 	}

@@ -238,6 +238,10 @@ type RequestContext struct {
 	// returned; the next omni-stage step sends it as stage_input. Empty before
 	// the first downstream stage.
 	OmniStageInput string
+
+	// SGLangHTTPPrefillStream tracks the concurrent native HTTP prefill leg.
+	SGLangHTTPPrefillStream *SGLangPrefillStream
+
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
 	// reported, read from the details object its route documents:
 	// usage.prompt_tokens_details.cached_tokens, or

@@ -298,8 +298,9 @@ any other leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
-every inference route, and the top-level `bootstrap_host`, `bootstrap_port`, and
-`bootstrap_room` that an SGLang decode worker reads. The fields name the pod a model
+every inference route, and the top-level `bootstrap_host`, `bootstrap_port`,
+`bootstrap_room`, `routed_dp_rank`, and `disagg_prefill_dp_rank` that an SGLang decode
+worker reads. The fields name the pod a model
 server pulls KV blocks or encoder outputs from, and `p2p-source-producer` treats a request
 that carries `remote_prefiller` as a decode request.
 A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and
@@ -529,18 +530,13 @@ default for any `Prefer: if-available` request so a missing gate surfaces as a d
 rather than a silent forward. See
 [disaggregation.md](disaggregation.md#prefix-based-pd-decider) for configuration.
 
-`conditional-decode` is not supported with `kv-sglang`. The step sends the decode
-request without bootstrap fields, and an SGLang decode server rejects such a request
-with HTTP 400 instead of serving it. When the router forwards the request (the gate
-does not answer 412), the client gets that error. The coordinator does not reject the
-combination at startup. When `kv_connector` is `kv-sglang`, leave the step out and keep
-the `prefill` step. Every request then runs remote prefill and a KV transfer, including
-short or already-cached prompts.
+SGLang decode workers require bootstrap fields from the prefill leg. SGLang Loopback
+rejects `conditional-decode` at startup. When using `kv-sglang` without Loopback,
+configure `prefill` and `decode` and omit `conditional-decode`.
 
-On `POST /sglang.api.v1.SglangService/Generate`, `conditional-decode` does nothing and
-the pipeline continues to the next step. A pipeline that includes the step for HTTP
-requests therefore runs `prefill` and `decode` on every gRPC Generate request. The
-`render`, `replace-media-urls`, `encode`, and `async-broker` steps also do nothing on this path.
+On SGLang HTTP `POST /generate` and gRPC `POST /sglang.api.v1.SglangService/Generate`,
+`conditional-decode` skips the probe so the pipeline runs prefill and decode. On the
+gRPC route, `render`, `replace-media-urls`, `encode`, and `async-broker` also skip the request.
 
 On `POST /vllm.Inference/Generate` and `POST /vllm.Inference/GenerateStream`, the
 coordinator runs `conditional-decode`, `encode`, `prefill`, and `decode` in sequence

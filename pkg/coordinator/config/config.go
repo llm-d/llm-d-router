@@ -19,6 +19,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,7 +61,11 @@ const BytesPerMB = 1024 * 1024
 // inline images as data: URIs; text-only deployments can lower it.
 const DefaultMaxRequestBodySize = 64 // 64 MB
 
+// DefaultGatewayTimeout bounds the wait for upstream response headers.
+const DefaultGatewayTimeout = 60 * time.Second
+
 type ServerConfig struct {
+	Loopback                     LoopbackConfig                       `mapstructure:"loopback"`
 	ListenAddr                   string                               `mapstructure:"listen_addr"`
 	MetricsPort                  int                                  `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
 	MetricsCertDir               string                               `mapstructure:"metrics_cert_dir"`
@@ -72,6 +79,58 @@ type ServerConfig struct {
 	MaxRequestBodySize           int64                                `mapstructure:"max_request_body_size"`
 	BodyFieldsSanitizationPolicy request.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
+}
+
+// LoopbackEngineSGLang selects the SGLang frontend.
+const LoopbackEngineSGLang = "sglang"
+
+type LoopbackConfig struct {
+	Engine       string `mapstructure:"engine"`
+	FrontendAddr string `mapstructure:"frontend_addr"`
+	CallbackAddr string `mapstructure:"callback_addr"`
+}
+
+// Enabled reports whether all Loopback settings are present.
+func (l LoopbackConfig) Enabled() bool {
+	return l.Engine != "" && l.FrontendAddr != "" && l.CallbackAddr != ""
+}
+
+// ValidateLoopback checks the configuration before either listener is started.
+func (s ServerConfig) ValidateLoopback() error {
+	l := s.Loopback
+	if l == (LoopbackConfig{}) {
+		return nil
+	}
+	if !l.Enabled() {
+		return errors.New("server.loopback.engine, server.loopback.frontend_addr, and server.loopback.callback_addr must all be set or all be empty")
+	}
+	if l.Engine != LoopbackEngineSGLang {
+		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineSGLang, l.Engine)
+	}
+	frontendPort, err := validateLoopbackAddr("server.loopback.frontend_addr", l.FrontendAddr, false)
+	if err != nil {
+		return err
+	}
+	callbackPort, err := validateLoopbackAddr("server.loopback.callback_addr", l.CallbackAddr, true)
+	if err != nil {
+		return err
+	}
+	if frontendPort == callbackPort {
+		return errors.New("server.loopback.callback_addr must differ from server.loopback.frontend_addr")
+	}
+	return nil
+}
+
+func validateLoopbackAddr(key, addr string, allowEphemeralPort bool) (uint64, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		return 0, fmt.Errorf("%s must be 127.0.0.1 with a TCP port, got %q", key, addr)
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || (number == 0 && !allowEphemeralPort) {
+		return 0, fmt.Errorf("%s has an invalid TCP port in %q", key, addr)
+	}
+	return number, nil
 }
 
 type GatewayConfig struct {
@@ -185,6 +244,9 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("log_level", 2)
 	v.SetDefault("tracing", false)
 	v.SetDefault("server.listen_addr", ":8080")
+	v.SetDefault("server.loopback.engine", "")
+	v.SetDefault("server.loopback.frontend_addr", "")
+	v.SetDefault("server.loopback.callback_addr", "")
 	v.SetDefault("server.metrics_port", 9090)
 	v.SetDefault("server.metrics_cert_dir", "")
 	v.SetDefault("server.secure_serving", true)
@@ -199,7 +261,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.grpc_allowed_methods", []string{})
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
-	v.SetDefault("gateway.timeout", 60*time.Second)
+	v.SetDefault("gateway.timeout", DefaultGatewayTimeout)
 	v.SetDefault("gateway.auth_secret_env", "")
 	v.SetDefault("gateway.auth_secret_file", "")
 	v.SetDefault("pipeline.worker_protocol", WorkerProtocolHTTP)
@@ -220,6 +282,19 @@ func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
+	}
+	// Viper ignores empty environment values, which must override Loopback YAML settings.
+	if value, ok := os.LookupEnv("COORDINATOR_SERVER_LOOPBACK_ENGINE"); ok && value == "" {
+		cfg.Server.Loopback.Engine = value
+	}
+	if value, ok := os.LookupEnv("COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR"); ok && value == "" {
+		cfg.Server.Loopback.FrontendAddr = value
+	}
+	if value, ok := os.LookupEnv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR"); ok && value == "" {
+		cfg.Server.Loopback.CallbackAddr = value
+	}
+	if err := cfg.Server.ValidateLoopback(); err != nil {
+		return nil, err
 	}
 	if v.IsSet("server.write_timeout") {
 		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, "server.write_timeout")

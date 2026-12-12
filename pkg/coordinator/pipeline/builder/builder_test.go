@@ -31,6 +31,7 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
@@ -181,6 +182,106 @@ func TestValidatePipeline(t *testing.T) {
 				t.Fatalf("validatePipeline() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestBuildRejectsIncompatibleLoopbackSteps(t *testing.T) {
+	for _, step := range []string{asyncbroker.StepName, steps.ConditionalDecodeStepName} {
+		t.Run(strings.ReplaceAll(step, "-", "_"), func(t *testing.T) {
+			cfg := &config.Config{
+				Server: config.ServerConfig{Loopback: config.LoopbackConfig{
+					Engine:       config.LoopbackEngineSGLang,
+					FrontendAddr: "127.0.0.1:30000",
+					CallbackAddr: "127.0.0.1:8081",
+				}},
+				Pipeline: config.PipelineConfig{Steps: []config.StepConfig{{Type: step}}},
+			}
+			_, err := Build(cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), "server.loopback.engine") {
+				t.Fatalf("Build with Loopback and %s returned %v", step, err)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsMissingLoopbackHandoff(t *testing.T) {
+	prefill := config.StepConfig{Type: steps.PrefillStepName}
+	decode := config.StepConfig{Type: steps.DecodeStepName}
+	for _, tt := range []struct {
+		name  string
+		steps []config.StepConfig
+	}{
+		{"prefill_only", []config.StepConfig{prefill}},
+		{"decode_before_prefill", []config.StepConfig{decode, prefill}},
+		{"step_between_prefill_and_decode", []config.StepConfig{prefill, {Type: steps.EncodeStepName}, decode}},
+		{"decode_before_valid_handoff", []config.StepConfig{decode, prefill, decode}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Server: config.ServerConfig{Loopback: config.LoopbackConfig{
+					Engine:       config.LoopbackEngineSGLang,
+					FrontendAddr: "127.0.0.1:30000",
+					CallbackAddr: "127.0.0.1:8081",
+				}},
+				Pipeline: config.PipelineConfig{KVConnector: kv.SGLang, Steps: tt.steps},
+			}
+			_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+			if err == nil || !strings.Contains(err.Error(), "server.loopback requires a single") {
+				t.Fatalf("Build returned %v, want Loopback handoff error", err)
+			}
+		})
+	}
+}
+
+func TestBuildAcceptsSupportedHandoff(t *testing.T) {
+	prefill := config.StepConfig{Type: steps.PrefillStepName}
+	decode := config.StepConfig{Type: steps.DecodeStepName}
+	for _, tt := range []struct {
+		name     string
+		loopback config.LoopbackConfig
+		steps    []config.StepConfig
+	}{
+		{
+			name: "loopback_prefill_then_decode",
+			loopback: config.LoopbackConfig{
+				Engine:       config.LoopbackEngineSGLang,
+				FrontendAddr: "127.0.0.1:30000",
+				CallbackAddr: "127.0.0.1:8081",
+			},
+			steps: []config.StepConfig{prefill, decode},
+		},
+		{name: "non_loopback_prefill_only", steps: []config.StepConfig{prefill}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Server:   config.ServerConfig{Loopback: tt.loopback},
+				Pipeline: config.PipelineConfig{KVConnector: kv.SGLang, Steps: tt.steps},
+			}
+			if _, err := Build(cfg, gateway.New(config.GatewayConfig{})); err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsLoopbackWithNonSGLangPrefillOverride(t *testing.T) {
+	cfg := &config.Config{
+		Server: config.ServerConfig{Loopback: config.LoopbackConfig{
+			Engine:       config.LoopbackEngineSGLang,
+			FrontendAddr: "127.0.0.1:30000",
+			CallbackAddr: "127.0.0.1:8081",
+		}},
+		Pipeline: config.PipelineConfig{
+			KVConnector: kv.SGLang,
+			Steps: []config.StepConfig{{
+				Type:   steps.PrefillStepName,
+				Params: map[string]any{steps.ParamKVConnector: kv.NIXL},
+			}},
+		},
+	}
+	_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+	if err == nil || !strings.Contains(err.Error(), "server.loopback requires") {
+		t.Fatalf("Build with Loopback and a non-SGLang prefill connector returned %v", err)
 	}
 }
 

@@ -186,7 +186,6 @@ func NewWithForwardResponseHeaders(steps []Step, headers []string) (*Pipeline, e
 // the named steps again.
 func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	logger := log.FromContext(ctx)
-
 	ctx, span := tracing.Tracer(TracerScope).Start(ctx, pipelineSpanName,
 		trace.WithSpanKind(trace.SpanKindInternal),
 	)

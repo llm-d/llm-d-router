@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -90,6 +92,28 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return s.executeSGLangGRPC(ctx, reqCtx, g)
 	case *pipeline.VLLMGRPCRequest:
 		return s.executeVLLMGRPC(ctx, reqCtx, g)
+	}
+	requestCtx := ctx
+	ps := reqCtx.SGLangHTTPPrefillStream
+	reqCtx.SGLangHTTPPrefillStream = nil
+	decodeSucceeded := false
+	if ps != nil {
+		decodeCtx, cancelDecode := context.WithCancelCause(ctx)
+		defer cancelDecode(nil)
+		ps.OnFailure(cancelDecode)
+		ctx = decodeCtx
+		defer func() {
+			if !decodeSucceeded || requestCtx.Err() != nil {
+				ps.Close()
+				return
+			}
+			ps.DetachRequestContext()
+			select {
+			case <-ps.Done():
+			default:
+				time.AfterFunc(sglangPrefillGrace, ps.Close)
+			}
+		}()
 	}
 	logger := log.FromContext(ctx).WithName(DecodeStepName)
 
@@ -170,7 +194,12 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		// the body before the tail are already on the wire.
 		logger.Error(err, "flushing the rewritten usage block failed: client received a partial response")
 	}
-	return out.streamedError(DecodeStepName)
+	if out.Cancelled != nil && ps != nil && requestCtx.Err() == nil {
+		return context.Cause(ctx)
+	}
+	err = out.streamedError(DecodeStepName)
+	decodeSucceeded = err == nil
+	return err
 }
 
 // kvHandoffReplaySafe reports whether a decode body's kv_transfer_params may be
@@ -202,10 +231,20 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 			kvParams[reqcommon.FieldPromptTokenIDs] = reqCtx.TokenIDs
 		}
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+	case reqcommon.APITypeSGLangGenerate:
+		if s.kv.Name() == kv.SGLang {
+			for field, value := range kvParams {
+				reqCtx.Body[field] = value
+			}
+		}
 	case reqcommon.APITypeVLLMGenerate:
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:
-		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+		if s.kv.Name() == kv.SGLang {
+			maps.Copy(reqCtx.Body, kvParams)
+		} else {
+			reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+		}
 		if len(reqCtx.TokenIDs) > 0 {
 			reqCtx.Body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}

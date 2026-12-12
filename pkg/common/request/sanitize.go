@@ -77,7 +77,8 @@ const (
 // as kv_transfer_params.prompt_token_ids and do_remote_prefill/do_remote_decode.
 // An SGLang decode server reads bootstrap_host, bootstrap_port, and
 // bootstrap_room at the top level and pulls the KV blocks of that room from
-// that host and port.
+// that host and port. routed_dp_rank and disagg_prefill_dp_rank name the
+// data-parallel rank a request leg runs on.
 // FindExternalTextFields and StripExternalTextFields also cover the copies of
 // the transfer fields in nestedTransferParams.
 var ExternalTextRouteSanitizedFields = []string{
@@ -90,18 +91,23 @@ var ExternalTextRouteSanitizedFields = []string{
 	FieldBootstrapHost,
 	FieldBootstrapPort,
 	FieldBootstrapRoom,
+	FieldRoutedDPRank,
+	FieldDisaggPrefillDPRank,
 }
 
 // transferParams lists the fields that name the peer from which a model
-// server pulls KV blocks (kv_transfer_params and the SGLang bootstrap fields)
-// or encoder outputs (ec_transfer_params). Only the Coordinator, the EPP
-// plugins, and the sidecar may write them.
+// server pulls KV blocks (kv_transfer_params and the SGLang bootstrap fields),
+// the encoder outputs (ec_transfer_params), or the data-parallel rank of a
+// request leg (routed_dp_rank, disagg_prefill_dp_rank). Only the Coordinator,
+// the EPP plugins, and the sidecar may write them.
 var transferParams = []string{
 	FieldKVTransferParams,
 	FieldECTransferParams,
 	FieldBootstrapHost,
 	FieldBootstrapPort,
 	FieldBootstrapRoom,
+	FieldRoutedDPRank,
+	FieldDisaggPrefillDPRank,
 }
 
 // nestedTransferParams lists router-owned keys inside nested vLLM extra-arg

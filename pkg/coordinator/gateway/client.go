@@ -141,6 +141,19 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte, 
 // steps. At TRACE verbosity the segments are joined only to redact and log the
 // request body. The returned response body follows the same contract as Request.
 func (c *Client) RequestSegments(ctx context.Context, method, path string, segments [][]byte, headers map[string]string) (*http.Response, error) {
+	return c.request(ctx, method, path, segments, headers, false)
+}
+
+// PostStreaming sends a POST whose response body must remain unread at TRACE.
+func (c *Client) PostStreaming(ctx context.Context, path string, body []byte, headers map[string]string) (*http.Response, error) {
+	var segments [][]byte
+	if body != nil {
+		segments = [][]byte{body}
+	}
+	return c.request(ctx, http.MethodPost, path, segments, headers, true)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, segments [][]byte, headers map[string]string, streaming bool) (*http.Response, error) {
 	url := c.baseURL + path
 
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
@@ -171,7 +184,7 @@ func (c *Client) RequestSegments(ctx context.Context, method, path string, segme
 
 	// Buffer the body only to log it at TRACE; otherwise hand the caller the
 	// unread stream so large prefill/encode responses are not held in memory.
-	if v := logger.V(logutil.TRACE); v.Enabled() {
+	if v := logger.V(logutil.TRACE); !streaming && v.Enabled() {
 		respBody, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		var replay io.Reader = bytes.NewReader(respBody)

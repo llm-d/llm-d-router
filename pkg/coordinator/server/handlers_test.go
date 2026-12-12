@@ -1021,6 +1021,37 @@ func TestHandleInference_UpstreamErrorRecordsErrorCode(t *testing.T) {
 	)
 }
 
+func TestHandleInference_LoopbackRecordsUpstreamErrorCode(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+		code   string
+	}{
+		{"upstream_4xx", http.StatusBadRequest, coordmetrics.ErrorCodeUpstream4xx},
+		{"upstream_5xx", http.StatusServiceUnavailable, coordmetrics.ErrorCodeUpstream5xx},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			const responseBody = "frontend error"
+			frontend, _ := newCapturingUpstream(t, tt.status, responseBody)
+			cfg := config.ServerConfig{Loopback: config.LoopbackConfig{
+				Engine:       config.LoopbackEngineSGLang,
+				FrontendAddr: frontend.Listener.Addr().String(),
+				CallbackAddr: "127.0.0.1:0",
+			}}
+			srv, err := New(cfg, pipeline.New(nil), gateway.NewWithTransport(nil, stubGatewayURL))
+			require.NoError(t, err)
+
+			rec := postInference(t, srv)
+			require.Equal(t, tt.status, rec.Code)
+			require.Equal(t, responseBody, rec.Body.String())
+			require.Equal(t, 1, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
+			require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total",
+				map[string]string{"model_name": "m", "error_code": tt.code})))
+		})
+	}
+}
+
 func TestHandleInference_StreamedUpstreamErrorClassifiedAndNotOverwritten(t *testing.T) {
 	reg := newMetricsRegistry(t)
 
