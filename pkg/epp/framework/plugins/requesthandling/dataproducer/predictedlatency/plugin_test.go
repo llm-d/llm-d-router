@@ -392,6 +392,35 @@ func TestPredictedLatency_GetPodMinTPOTSLO(t *testing.T) {
 			},
 			expectedSLO: 0.03,
 		},
+		{
+			name: "request_without_tpot_slo_does_not_hide_the_minimum",
+			setupRequests: func(r *PredictedLatency, e fwksched.Endpoint) {
+				endpointName := types.NamespacedName{
+					Name:      e.GetMetadata().ID.Name,
+					Namespace: e.GetMetadata().ID.Namespace,
+				}
+				queue := newRequestPriorityQueue()
+				queue.Add("req1", 20)
+				queue.Add("req2", 0) // no TPOT SLO
+				r.runningRequestLists.Store(endpointName, queue)
+			},
+			expectedSLO: 20,
+		},
+		{
+			name: "only_requests_without_tpot_slo",
+			setupRequests: func(r *PredictedLatency, e fwksched.Endpoint) {
+				endpointName := types.NamespacedName{
+					Name:      e.GetMetadata().ID.Name,
+					Namespace: e.GetMetadata().ID.Namespace,
+				}
+				queue := newRequestPriorityQueue()
+				queue.Add("req1", 0)
+				queue.Add("req2", 20)
+				queue.Remove("req2")
+				r.runningRequestLists.Store(endpointName, queue)
+			},
+			expectedSLO: 0,
+		},
 	}
 
 	for _, tt := range tests {

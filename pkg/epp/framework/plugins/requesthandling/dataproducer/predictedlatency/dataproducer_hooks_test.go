@@ -216,6 +216,47 @@ func TestProduce_TimeSinceReceivedCountsAgainstTTFT(t *testing.T) {
 	}
 }
 
+func TestProduce_RunningRequestWithoutTPOTSLO(t *testing.T) {
+	// The prediction is TTFT 50 ms and TPOT 25 ms, and the incoming request sets SLOs of 100 ms and 30 ms.
+	tests := []struct {
+		name string
+		// running is the TPOT SLO of each request running on the endpoint, 0 for one that sets none.
+		running       []float64
+		wantTPOTValid bool
+		wantHeadroom  float64
+	}{
+		{name: "no_running_request", wantTPOTValid: true, wantHeadroom: 5},
+		{name: "one_with_a_tighter_tpot_slo", running: []float64{20}, wantHeadroom: -5},
+		{name: "one_with_a_tighter_tpot_slo_and_one_without", running: []float64{20, 0}, wantHeadroom: -5},
+		{name: "none_with_a_tpot_slo", running: []float64{0}, wantTPOTValid: true, wantHeadroom: 5},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig
+			cfg.StreamingMode = true
+			pl := NewPredictedLatency(LatencyDataProviderPluginType, cfg, &mockPredictor{
+				bulkPredictionsOverride: []latencypredictor.PredictionResponse{{TTFT: 50, TPOT: 25}},
+			})
+			endpoint := createTestEndpoint("pod-a", 0.5, 2, 0)
+			endpoints := []fwksched.Endpoint{endpoint}
+			for i, tpotSLO := range tt.running {
+				running := createTestInferenceRequest("running-"+string(rune('a'+i)), 100, tpotSLO)
+				require.NoError(t, pl.Produce(context.Background(), running, endpoints))
+				require.NoError(t, pl.PreRequest(context.Background(), running, createTestSchedulingResult(endpoint.GetMetadata())))
+			}
+
+			require.NoError(t, pl.Produce(context.Background(), createTestInferenceRequest("incoming", 100, 30), endpoints))
+
+			raw, ok := endpoint.Get(pl.latencyPredictionInfoDataKey)
+			require.True(t, ok)
+			info := raw.(*attrlatency.LatencyPredictionInfo)
+			assert.Equal(t, tt.wantTPOTValid, info.TPOTValid(), "TPOTValid")
+			assert.InDelta(t, tt.wantHeadroom, info.TPOTHeadroom(), 1e-9, "TPOTHeadroom")
+		})
+	}
+}
+
 func TestProduce_PredictionFailureObservability(t *testing.T) {
 	resetMetrics()
 	t.Cleanup(resetMetrics)
