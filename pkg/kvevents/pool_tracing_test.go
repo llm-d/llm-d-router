@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
 
@@ -370,4 +372,66 @@ func BenchmarkPipelineSpans_Disabled(b *testing.B) {
 		decode.End()
 		process.End()
 	}
+}
+
+// The lag the metric records is also on the span, so a trace shows how stale
+// the blocks this batch added were by the time the index held them.
+func TestProcessRawMessage_ApplyLagAttribute(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool := newTracingPool(t)
+	adapter := &timestampAdapter{timestamp: float64(time.Now().Add(-3*time.Second).UnixNano()) / 1e9}
+	pool.adapter = adapter
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	attrs := eventSpanAttrs(findEventSpan(t, recorder, "events_process"))
+	assert.InDelta(t, 3.0, attrs[semconv.LLMDKVCacheEventsApplyLagSecondsKey].AsFloat64(), 1.0)
+}
+
+// A batch the engine stamped from a clock ahead of this host has no lag to
+// report, and a zero would claim the index was current.
+func TestProcessRawMessage_ApplyLagAttributeSkippedOnClockSkew(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool := newTracingPool(t)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(time.Hour).UnixNano()) / 1e9}
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	attrs := eventSpanAttrs(findEventSpan(t, recorder, "events_process"))
+	assert.NotContains(t, attrs, semconv.LLMDKVCacheEventsApplyLagSecondsKey)
+}
+
+// A batch without an engine timestamp carries no lag at all.
+func TestProcessRawMessage_ApplyLagAttributeAbsentWithoutTimestamp(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool := newTracingPool(t)
+	pool.adapter = &timestampAdapter{}
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	attrs := eventSpanAttrs(findEventSpan(t, recorder, "events_process"))
+	assert.NotContains(t, attrs, semconv.LLMDKVCacheEventsApplyLagSecondsKey)
+}
+
+// Scoring links to the span that applied the batch, so the pool records the
+// span context it was processed under.
+func TestProcessRawMessage_RecordsFreshnessSpanContext(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool := newTracingPool(t)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-time.Second).UnixNano()) / 1e9}
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	process := findEventSpan(t, recorder, "events_process")
+	obs := freshness.Observe([]string{"pod-a"})
+	assert.Equal(t, 1, obs.Known)
+	require.Len(t, obs.Links, 1)
+	assert.Equal(t, process.SpanContext().SpanID(), obs.Links[0].SpanContext.SpanID())
 }
