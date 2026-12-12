@@ -572,6 +572,57 @@ func TestDetector_Saturation_DispatchReservationAfterPause(t *testing.T) {
 	})
 }
 
+func TestDetector_Saturation_DispatchReservationAfterHoldWithoutFreshMetrics(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// endpoints is how many endpoints, all last scraped before the pause, the pool holds during it.
+		endpoints int
+	}{
+		{"all_metrics_stale", 2},
+		{"empty_pool", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				d := NewDetector("test-detector", Config{
+					QueueDepthThreshold:       4,
+					KVCacheUtilThreshold:      1,
+					MetricsStalenessThreshold: time.Second,
+					StalenessPolicy:           StalenessSaturated,
+				}, logr.Discard())
+				ctx := t.Context()
+				pool := func() []fwkdl.Endpoint {
+					now := time.Now()
+					return []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, now), makePodMetric("pod2", 0, 0, now)}
+				}
+
+				// A stream keeps eight requests in placement for 64 placements and then drains,
+				// which leaves an average of 5.39.
+				for i := range 8 {
+					require.True(t, d.ReserveDispatch(strconv.Itoa(i)))
+				}
+				for i := range 64 {
+					require.True(t, d.ReleaseDispatch(strconv.Itoa(i)))
+					require.True(t, d.ReserveDispatch(strconv.Itoa(i+8)))
+				}
+				for i := range 8 {
+					require.True(t, d.ReleaseDispatch(strconv.Itoa(i+64)))
+				}
+
+				held := pool()[:tc.endpoints]
+				time.Sleep(1500 * time.Millisecond)
+				require.Equal(t, 1.0, d.Saturation(ctx, held), "a pool with no fresh endpoint holds dispatch")
+				for i := range 8 {
+					require.True(t, d.ReserveDispatch("burst-"+strconv.Itoa(i)))
+				}
+				require.Equal(t, 1.0, d.Saturation(ctx, pool()), "a hold that read no engine restarts the average")
+			})
+		})
+	}
+}
+
 func TestDetector_Saturation_DispatchReservationQueueAndKV(t *testing.T) {
 	t.Parallel()
 

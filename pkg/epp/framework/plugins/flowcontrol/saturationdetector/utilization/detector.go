@@ -111,7 +111,7 @@ type Detector struct {
 	reservationAverage float64
 	// lastRelease is when a reservation was last released.
 	lastRelease time.Time
-	// lastSaturated is when Saturation last returned 1.0 or more.
+	// lastSaturated is when Saturation last read 1.0 or more from endpoints with fresh metrics.
 	lastSaturated time.Time
 }
 
@@ -263,10 +263,11 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // credit and fall back to the scraped queue depth. See the package README for
 // the assumptions the compensation rests on.
 func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoint) float64 {
-	saturation := d.saturation(ctx, candidates)
-	if saturation >= 1.0 {
+	saturation, fresh := d.saturation(ctx, candidates)
+	if fresh > 0 && saturation >= 1.0 {
 		// While this reading holds dispatch, the engines are full and keep completing requests,
-		// so the reservation average still applies when dispatch resumes.
+		// so the reservation average still applies when dispatch resumes. A reading with no fresh
+		// endpoint holds dispatch without measuring an engine.
 		d.reservationMu.Lock()
 		d.lastSaturated = time.Now()
 		d.reservationMu.Unlock()
@@ -274,14 +275,15 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	return saturation
 }
 
-func (d *Detector) saturation(ctx context.Context, candidates []datalayer.Endpoint) float64 {
+// saturation returns the pool's saturation and the number of candidates with fresh metrics.
+func (d *Detector) saturation(ctx context.Context, candidates []datalayer.Endpoint) (float64, int) {
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(candidates) == 0 {
 		// No candidates means no stale endpoints. Keeping the gauge current here prevents a stale
 		// reading from a previous evaluation misattributing an empty-pool stall to a metrics
 		// collection failure.
 		metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, 0)
-		return 1.0
+		return 1.0, 0
 	}
 
 	// The director releases a reservation after PreRequest has published the request's endpoint
@@ -339,19 +341,19 @@ func (d *Detector) saturation(ctx context.Context, candidates []datalayer.Endpoi
 
 	// Under ignore, stale endpoints are out of the average; if every candidate is stale the pool
 	// scores 0.0 and dispatch continues, consistent with Filter's fail-open fallback.
+	fresh := len(candidates) - staleCount
 	if d.config.StalenessPolicy == StalenessIgnore {
-		fresh := len(candidates) - staleCount
 		if fresh == 0 {
-			return 0.0
+			return 0.0, 0
 		}
-		return totalScore / float64(fresh)
+		return totalScore / float64(fresh), fresh
 	}
 
 	// Saturated: an endpoint whose metrics are missing or stale scores as fully saturated. A
 	// fleet-wide metrics collection failure therefore halts dispatch entirely rather than
 	// admitting blind; the gauge and the rate-limited log above exist so operators can tell that
 	// stall apart from genuine overload (which typically scores above 1.0).
-	return (totalScore + float64(staleCount)) / float64(len(candidates))
+	return (totalScore + float64(staleCount)) / float64(len(candidates)), fresh
 }
 
 // maybeLogStaleEndpoints logs the stale-metrics condition at most once per staleWarnInterval.
