@@ -1449,6 +1449,26 @@ first event with that tag is skipped. The EPP also logs
 with the pod and model of that event. A rising count for a tag means the engine sends an event type
 that this router version ignores.
 
+#### Explaining a routing decision from a trace
+
+`llm_d_epp_kv_cache_events_processing_lag_seconds` reports how far behind the index runs across all
+pods. To see what the index looked like for one request, the `score_tokens` span carries
+`llm_d.kv_cache.index.freshness.max_age_seconds`, the age of the newest applied event for the
+stalest pod it scored, and `llm_d.kv_cache.index.freshness.top_pod_age_seconds` for the pod that
+scored highest. Both are absent when no scored pod has applied an event, which is the state of a
+router whose engines have not published yet; an age of zero would instead read as a current index.
+These need neither event tracing nor `enableMetrics`.
+
+With event tracing on (`kvEventsConfig.tracing`), `score_tokens` also links to the `events_process`
+spans that last updated the pods it scored, and those spans carry
+`llm_d.kv_cache.events.apply_lag_seconds`. KV events are not owned by one request, so the relation
+is a span link rather than a parent: following it from a request trace in Jaeger or Tempo reaches
+the batch that filled the index for that decision. Links are capped per span, and a pod's entry is
+dropped when its blocks leave the index.
+
+Engine KV events carry no request ID or `traceparent` today, so an `events_process` span cannot be
+linked back to the request that produced the blocks. That direction needs an engine-side change.
+
 ### P/D sidecar request and stage metrics
 
 Emitted by the sidecar proxy on its `/metrics` endpoint; see [P/D sidecar](#pd-sidecar) for

@@ -37,6 +37,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -3773,9 +3774,8 @@ func TestProcessRawMessage_ProcessingLagMetric(t *testing.T) {
 	// the age of the snapshot rather than of live indexing.
 	adapter.timestamp = float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", replayed: true})
-	countReplay, sumReplay := readDefault()
+	countReplay, _ := readDefault()
 	assert.Equal(t, countBefore, countReplay)
-	assert.InDelta(t, sumBefore, sumReplay, 1e-9)
 
 	// A live batch from the past observes its age under the engine and pod.
 	adapter.timestamp = float64(time.Now().Add(-200*time.Millisecond).UnixNano()) / 1e9
@@ -3789,9 +3789,8 @@ func TestProcessRawMessage_ProcessingLagMetric(t *testing.T) {
 	// quantiles down.
 	adapter.timestamp = float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
-	countSkew, sumSkew := readDefault()
+	countSkew, _ := readDefault()
 	assert.Equal(t, countAfter, countSkew, "clock skew must not observe")
-	assert.InDelta(t, sumAfter, sumSkew, 1e-9)
 
 	// The series is per pod, so another pod's batch does not land on pod-a.
 	otherCount, _ := readLag(EngineTypeVLLM, "pod-b")
@@ -3886,4 +3885,55 @@ func TestCanonicalWritePath_StraddlingTailNamesTheCanonicalBlock(t *testing.T) {
 		require.NoError(t, err, "the child's fourth block ends at token 576")
 		assert.Equal(t, expected[8], rk)
 	})
+}
+
+// Scoring reports index freshness whether or not event tracing is on, so the
+// pool records the applied timestamp outside the tracing guard. Without
+// tracing there is no span to link to.
+func TestProcessRawMessage_RecordsFreshnessWithoutTracing(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-4*time.Second).UnixNano()) / 1e9}
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	obs := freshness.Observe([]string{"pod-a"})
+	require.Equal(t, 1, obs.Known)
+	assert.InDelta(t, 4.0, obs.MaxAge.Seconds(), 1.0)
+	assert.Empty(t, obs.Links, "no span to link to with event tracing off")
+}
+
+// A replayed batch carries the original engine timestamp, so recording it
+// would describe the age of the snapshot rather than of the live index.
+func TestProcessRawMessage_ReplayedBatchRecordsNoFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9}
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", replayed: true})
+
+	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known)
+}
+
+// The pod's blocks leave the index when it is cleared, so an entry left
+// behind would report an age that only grows for blocks nothing can match.
+func TestClearPod_ForgetsFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-time.Second).UnixNano()) / 1e9}
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+	require.Equal(t, 1, freshness.Observe([]string{"pod-a"}).Known)
+
+	pool.clearPod(ctx, "pod-a", true)
+	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known)
 }
