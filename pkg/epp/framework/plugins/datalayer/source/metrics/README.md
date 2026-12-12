@@ -49,6 +49,18 @@ The plugin config supports:
     extractor makes the source parse the whole response. A family is named as it appears in
     the `# TYPE` line: a counter by its `_total` name, a histogram or summary by its base name,
     which keeps its `_bucket`, `_sum` and `_count` samples.
+-   `filterByQueryParam` (bool, default false): Appends repeated Prometheus `name[]` query
+    parameters derived from bound `FamilyReader` extractors (plus `families` and `metricNames`)
+    to each scrape URL so supporting endpoints serialize only requested metrics. Note that
+    `prometheus_client` filters by sample name (gauges and `_total` counters match directly;
+    histograms/summaries need both base name in `families` and explicit `_bucket`/`_sum`/`_count`
+    in `metricNames`). If a filtered scrape returns an empty HTTP 200 payload (for example,
+    multiprocess Prometheus servers without `support_collectors_without_names=True`), the source
+    falls back to an unfiltered scrape and remembers that fallback per endpoint for 5 minutes
+    before re-probing.
+-   `metricNames` (list of strings, optional): Explicit Prometheus sample names to request
+    via `name[]` query parameters, always unioned with families declared by bound
+    `FamilyReader` extractors so built-in extractors are never starved.
 
 ### Example Configuration
 
