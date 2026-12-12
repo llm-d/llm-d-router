@@ -24,11 +24,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,8 +80,10 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/models"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/modelhealth"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -89,6 +93,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	sessionaffinityscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
@@ -5132,4 +5137,76 @@ func TestDirector_HandleResponseBody_PluginLatencyAcrossReset(t *testing.T) {
 	req3 := newReqCtx("req-3")
 	director.HandleResponseBody(ctx, req3, true)
 	require.Equal(t, uint64(1), pluginLatencySampleCount(t))
+}
+
+func TestModelHealthProbeLifecycle(t *testing.T) {
+	release := make(chan struct{})
+	var started atomic.Bool
+	var first sync.Once
+	var fail atomic.Bool
+	fail.Store(true)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		first.Do(func() {
+			started.Store(true)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		})
+		if payload.Model == "new-model" && fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"content":"ok"},"finish_reason":"stop"}]}`, payload.Model)
+	}))
+	t.Cleanup(backend.Close)
+	plugin, err := modelhealth.Factory(t.Name(), json.NewDecoder(strings.NewReader(`{"inactivityInterval":"200ms","requestTimeout":"1s"}`)), fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())))
+	require.NoError(t, err)
+	monitor := plugin.(*modelhealth.Monitor)
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(backend.URL, "http://"))
+	require.NoError(t, err)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "worker"}, Address: host, Port: port}, nil)
+	ep.GetAttributes().Put(attrmodels.ModelsAttributeKey, attrmodels.ModelDataCollection{{ID: "m"}})
+	require.NoError(t, monitor.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	require.Never(t, started.Load, 350*time.Millisecond, 10*time.Millisecond)
+	filter, err := endpointhealth.Factory("health-filter", nil, nil)
+	require.NoError(t, err)
+	director := NewDirectorWithConfig(nil, &mockScheduler{}, nil, nil, NewConfig().WithResponseStreamingPlugins(filter.(*endpointhealth.EndpointHealthFilter), monitor), "")
+	req := newResponseBodyTestRequestContext(t.Name())
+	req.TargetPod = ep.GetMetadata()
+	req.SchedulingRequest = &fwksched.InferenceRequest{TargetModel: "m"}
+	req.RequestReceivedTimestamp = time.Now()
+	req.Request.Metadata = map[string]any{metadata.DestinationEndpointNamespace: map[string]any{metadata.DestinationEndpointServedKey: net.JoinHostPort(host, port)}}
+	req.Response.Headers[reqcommon.PseudoHeaderStatus] = "200"
+	req.Parser = openai.NewOpenAIParser()
+	handlers.NewStreamingServer(nil, director, nil, 0).HandleResponseBody(t.Context(), req, []byte("{}"), true)
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", time.Now(), 0)
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, 0)
+	ep.UpdateMetrics(&fwkdl.Metrics{ScalarSamples: samples.Result()})
+	require.Never(t, started.Load, 100*time.Millisecond, 10*time.Millisecond)
+	key := attrmodels.InferenceHealthDataKey.WithNonEmptyProducerName(t.Name())
+	health := func() *attrmodels.InferenceHealth {
+		raw, ok := ep.GetAttributes().Get(key)
+		require.True(t, ok)
+		return raw.(*attrmodels.InferenceHealth)
+	}
+	require.Eventually(t, started.Load, 2*time.Second, time.Millisecond)
+	ep.GetAttributes().Put(attrmodels.ModelsAttributeKey, attrmodels.ModelDataCollection{{ID: "new-model"}})
+	require.False(t, health().Known)
+	close(release)
+	require.Never(t, func() bool { return health().Known }, 100*time.Millisecond, time.Millisecond)
+	require.Eventually(t, func() bool { return health().Known && !health().Up }, 2*time.Second, time.Millisecond)
+	fail.Store(false)
+	require.Eventually(t, func() bool { return health().Up }, 2*time.Second, time.Millisecond)
+	require.Equal(t, "new-model", health().Model)
+	require.NoError(t, monitor.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: ep}))
+	_, ok := ep.GetAttributes().Get(key)
+	require.False(t, ok)
 }

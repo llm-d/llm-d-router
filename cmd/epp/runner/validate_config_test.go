@@ -216,6 +216,11 @@ func TestRunValidateConfig(t *testing.T) {
 			args:       []string{"--pool-name=epp"},
 		},
 		{
+			name:       "model_inference_health_with_endpoint_health_filter",
+			configText: strings.ReplaceAll(editBase(t, "- type: decode-filter", "- type: model-inference-health\n- type: models-data-source\n  parameters: {scheme: http, interval: 10s}\n- type: endpoint-health-filter"), "pluginRef: decode-filter", "pluginRef: endpoint-health-filter") + "dataLayer: {sources: [{pluginRef: models-data-source}]}\n",
+			args:       []string{"--pool-name=epp", "--allow-experimental-plugins=true"},
+		},
+		{
 			name:       "invalid config",
 			configText: editBase(t, "type: max-score-picker", "type: max-score-pickr"),
 			args:       []string{"--pool-name=epp"},
