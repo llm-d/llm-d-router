@@ -44,6 +44,8 @@ type ModelData struct {
 	OwnedBy      string `json:"owned_by,omitempty"`
 	ShutdownDate string `json:"shutdown_date,omitempty"`
 	Parent       string `json:"parent,omitempty"`
+	// Root is the model path vLLM reports; served-name aliases of one model share it.
+	Root string `json:"root,omitempty"`
 }
 
 // UnmarshalJSON ignores invalid shutdown dates so one malformed field does not reject the model list.
