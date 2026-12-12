@@ -38,6 +38,9 @@ import (
 )
 
 func (s *invocationScope) AllowPut(key fwkplugin.DataKey) bool {
+	if s.readOnly {
+		return false
+	}
 	if _, ok := s.allowedPut[key]; ok {
 		return true
 	}
@@ -68,7 +71,7 @@ func ScopeRequest(logger logr.Logger, extensionPoint string, plugin fwkplugin.Pl
 	if request == nil {
 		return nil, &Violations{}
 	}
-	scope := newInvocationScope(logger, extensionPoint, plugin)
+	scope := newInvocationScope(logger, extensionPoint, plugin, false)
 	return request.WithAttributeScope(scope), &scope.violations
 }
 
@@ -77,7 +80,7 @@ func ScopeRequest(logger logr.Logger, extensionPoint string, plugin fwkplugin.Pl
 // on the first rejected write wherever it happened.
 func ScopeInvocation(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
-	scope := newInvocationScope(logger, extensionPoint, plugin)
+	scope := newInvocationScope(logger, extensionPoint, plugin, false)
 	var scopedReq *fwksched.InferenceRequest
 	if request != nil {
 		scopedReq = request.WithAttributeScope(scope)

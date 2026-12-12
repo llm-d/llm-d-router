@@ -130,7 +130,7 @@ func TestRunPickerPluginSingleSpan(t *testing.T) {
 	endpoints, storage := newWeightedScores("pod1", "pod2", "pod3")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	result := profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints, storage)
+	result := profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints, storage)
 	root.End()
 
 	if result == nil || len(result.TargetEndpoints) != 1 {
@@ -186,7 +186,7 @@ func TestRunPickerPluginTopScoresCapped(t *testing.T) {
 	endpoints, storage := newWeightedScores("pod1", "pod2", "pod3", "pod4", "pod5", "pod6", "pod7")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
@@ -210,7 +210,7 @@ func TestRunPickerPluginNilResult(t *testing.T) {
 	endpoints, storage := newWeightedScores("pod1", "pod2")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	result := profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
+	result := profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	if result != nil {
@@ -239,7 +239,7 @@ func TestRunPickerPluginNestsDelegateSpan(t *testing.T) {
 	endpoints, storage := newWeightedScores("pod1")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	outer := findPickerSpans(recorder.Ended(), "pick_endpoints")
@@ -261,7 +261,7 @@ func TestRunPickerPluginOmitsEmptyGenAI(t *testing.T) {
 	endpoints, storage := newWeightedScores("pod1")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
@@ -289,7 +289,7 @@ func TestRunPickerPluginTargetEndpointsFollowsPickOrder(t *testing.T) {
 	endpoints, storage := newWeightedScores("pod1", "pod2", "pod3")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")
@@ -313,7 +313,7 @@ func TestRunPickerPluginOmitsEmptyTargetEndpoints(t *testing.T) {
 	endpoints, storage := newWeightedScores("pod1")
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, &fwksched.InferenceRequest{}, endpoints, storage)
+	profile.runPickerPlugin(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{}, true, &fwksched.InferenceRequest{}, endpoints, storage)
 	root.End()
 
 	spans := findPickerSpans(recorder.Ended(), "pick_endpoints")

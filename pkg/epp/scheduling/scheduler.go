@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -49,15 +50,33 @@ const (
 
 // NewSchedulerWithConfig returns a new scheduler with the given scheduler plugins configuration.
 func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
+	var shadowBindings []shadowBinding
+	if len(config.shadowProfiles) > 0 {
+		shadowBindings = make([]shadowBinding, 0, len(config.shadowProfiles))
+		for _, sp := range config.shadowProfiles {
+			if sp.Profile == nil {
+				continue
+			}
+			shadowBindings = append(shadowBindings, shadowBinding{
+				name:          sp.Name,
+				targetProfile: sp.TargetProfile,
+				sampleRate:    sp.SampleRate,
+				headerTrigger: strings.ToLower(strings.TrimSpace(sp.HeaderTrigger)),
+				profile:       sp.Profile,
+			})
+		}
+	}
 	return &Scheduler{
 		profileHandler: config.profileHandler,
 		profiles:       config.profiles,
+		shadowBindings: shadowBindings,
 	}
 }
 
 type Scheduler struct {
 	profileHandler fwksched.ProfileHandler
 	profiles       map[string]fwksched.SchedulerProfile
+	shadowBindings []shadowBinding
 }
 
 // Schedule finds the target pod based on metrics and the requested lora adapter.
@@ -180,6 +199,10 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	}
 
 	fillDefaultPrefillProfile(result)
+
+	if len(s.shadowBindings) > 0 {
+		s.runShadowProfiles(ctx, logger, request, candidateEndpoints, profileRunResults)
+	}
 
 	return result, err
 }

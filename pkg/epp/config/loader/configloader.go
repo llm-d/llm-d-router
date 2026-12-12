@@ -136,7 +136,7 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	schedulerConfig, err := buildSchedulerConfig(rawConfig.SchedulingProfiles, handle)
+	schedulerConfig, err := buildSchedulerConfig(rawConfig.SchedulingProfiles, rawConfig.ShadowProfiles, handle)
 	if err != nil {
 		return nil, fmt.Errorf("scheduler config build failed: %w", err)
 	}
@@ -381,44 +381,36 @@ func findPluginDependencies(params any) []string {
 
 func buildSchedulerConfig(
 	configProfiles []configapiv1.SchedulingProfile,
+	configShadowProfiles []configapiv1.ShadowProfile,
 	handle fwkplugin.Handle,
 ) (*scheduling.SchedulerConfig, error) {
 
-	profiles := make(map[string]fwksched.SchedulerProfile)
+	profiles := make(map[string]fwksched.SchedulerProfile, len(configProfiles))
 
 	for _, cfgProfile := range configProfiles {
-		fwProfile := scheduling.NewSchedulerProfile().WithName(cfgProfile.Name)
-
-		// The reload path skips validateSchedulingProfiles, so duplicates are rejected here.
-		seen := sets.New[string]()
-		for _, pluginRef := range cfgProfile.Plugins {
-			if seen.Has(pluginRef.PluginRef) {
-				return nil, fmt.Errorf("schedulingProfiles[%s] lists plugin '%s' more than once",
-					cfgProfile.Name, pluginRef.PluginRef)
-			}
-			seen.Insert(pluginRef.PluginRef)
-
-			plugin := handle.Plugin(pluginRef.PluginRef)
-			if plugin == nil { // Should be caught by validation, but defensive check.
-				return nil, fmt.Errorf(
-					"plugin '%s' referenced in profile '%s' not found in handle",
-					pluginRef.PluginRef, cfgProfile.Name)
-			}
-
-			// Wrap Scorers with weights.
-			if scorer, ok := plugin.(fwksched.Scorer); ok {
-				weight := DefaultScorerWeight
-				if pluginRef.Weight != nil {
-					weight = *pluginRef.Weight
-				}
-				plugin = scheduling.NewWeightedScorer(scorer, weight)
-			}
-
-			if err := fwProfile.AddPlugins(plugin); err != nil {
-				return nil, fmt.Errorf("failed to add plugin '%s' to profile '%s': %w", pluginRef.PluginRef, cfgProfile.Name, err)
-			}
+		fwProfile, err := buildSchedulerProfile("schedulingProfiles", cfgProfile.Name, cfgProfile.Plugins, handle)
+		if err != nil {
+			return nil, err
 		}
 		profiles[cfgProfile.Name] = fwProfile
+	}
+
+	var shadowProfiles []scheduling.ShadowProfile
+	if len(configShadowProfiles) > 0 {
+		shadowProfiles = make([]scheduling.ShadowProfile, 0, len(configShadowProfiles))
+		for _, cfgShadow := range configShadowProfiles {
+			fwProfile, err := buildSchedulerProfile("shadowProfiles", cfgShadow.Name, cfgShadow.Plugins, handle)
+			if err != nil {
+				return nil, err
+			}
+			shadowProfiles = append(shadowProfiles, scheduling.ShadowProfile{
+				Name:          cfgShadow.Name,
+				TargetProfile: cfgShadow.TargetProfile,
+				SampleRate:    cfgShadow.SampleRate,
+				HeaderTrigger: cfgShadow.HeaderTrigger,
+				Profile:       fwProfile,
+			})
+		}
 	}
 
 	var profileHandler fwksched.ProfileHandler
@@ -440,7 +432,51 @@ func buildSchedulerConfig(
 		return nil, errors.New("SingleProfileHandler cannot support multiple scheduling profiles")
 	}
 
-	return scheduling.NewSchedulerConfig(profileHandler, profiles), nil
+	cfg := scheduling.NewSchedulerConfig(profileHandler, profiles)
+	if len(shadowProfiles) > 0 {
+		cfg.WithShadowProfiles(shadowProfiles...)
+	}
+	return cfg, nil
+}
+
+func buildSchedulerProfile(
+	section string,
+	name string,
+	pluginRefs []configapiv1.SchedulingPlugin,
+	handle fwkplugin.Handle,
+) (*scheduling.SchedulerProfile, error) {
+	fwProfile := scheduling.NewSchedulerProfile().WithName(name)
+
+	// The reload path skips validateSchedulingProfiles, so duplicates are rejected here.
+	seen := sets.New[string]()
+	for _, pluginRef := range pluginRefs {
+		if seen.Has(pluginRef.PluginRef) {
+			return nil, fmt.Errorf("%s[%s] lists plugin '%s' more than once",
+				section, name, pluginRef.PluginRef)
+		}
+		seen.Insert(pluginRef.PluginRef)
+
+		plugin := handle.Plugin(pluginRef.PluginRef)
+		if plugin == nil { // Should be caught by validation, but defensive check.
+			return nil, fmt.Errorf(
+				"plugin '%s' referenced in profile '%s' not found in handle",
+				pluginRef.PluginRef, name)
+		}
+
+		// Wrap Scorers with weights.
+		if scorer, ok := plugin.(fwksched.Scorer); ok {
+			weight := DefaultScorerWeight
+			if pluginRef.Weight != nil {
+				weight = *pluginRef.Weight
+			}
+			plugin = scheduling.NewWeightedScorer(scorer, weight)
+		}
+
+		if err := fwProfile.AddPlugins(plugin); err != nil {
+			return nil, fmt.Errorf("failed to add plugin '%s' to profile '%s': %w", pluginRef.PluginRef, name, err)
+		}
+	}
+	return fwProfile, nil
 }
 
 func loadFeatureConfig(gates configapiv1.FeatureGates) (map[string]bool, error) {
