@@ -200,7 +200,7 @@ type RequestContext struct {
 	TargetEndpoint string
 	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
 	// every endpoint the primary profile scored rather than only those in TargetEndpoint.
-	// Nil when the primary profile ran no scorers.
+	// Nil when the primary profile ran no scorers or EmitEndpointScores is false.
 	TargetEndpointScores     map[string]float64
 	IncomingModelName        string
 	TargetModelName          string
@@ -218,10 +218,13 @@ type RequestContext struct {
 	StreamUsageRequested bool
 	// ResponseBodyStarted is maintained by the director for start-of-stream detection.
 	ResponseBodyStarted bool
-	Request             *Request
-	Response            *Response
-	Parser              fwkrh.Parser
-	SchedulingRequest   *fwksched.InferenceRequest
+	// EmitEndpointScores controls whether the director populates TargetEndpointScores.
+	// StreamingServer copies it from emitEndpointScores. Off by default.
+	EmitEndpointScores bool
+	Request            *Request
+	Response           *Response
+	Parser             fwkrh.Parser
+	SchedulingRequest  *fwksched.InferenceRequest
 
 	// TerminationCause is set only when the stream ends without completing; the end-of-stream
 	// response record defaults an unset cause to a natural completion.
@@ -687,8 +690,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	// Create request context to share states during life time of an HTTP request.
 	// See https://github.com/envoyproxy/envoy/issues/17540.
 	reqCtx := &RequestContext{
-		requestState: requestReceived,
-		apiSurface:   reqcommon.APISurfaceUnknown,
+		EmitEndpointScores: s.emitEndpointScores,
+		requestState:       requestReceived,
+		apiSurface:         reqcommon.APISurfaceUnknown,
 		Request: &Request{
 			Metadata: make(map[string]any),
 		},

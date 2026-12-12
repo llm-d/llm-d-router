@@ -30,6 +30,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
@@ -44,6 +45,10 @@ const (
 	// 100 endpoints + 100 copy-on-write attribute overlays); a failure is a
 	// regression to investigate, not a number to raise.
 	maxAllocsToSchedulerEndpoints100 = 205
+	// maxAllocsPrepareRequestNoScores caps allocations per prepareRequest call
+	// when EmitEndpointScores is false, regardless of scored candidate count.
+	// Investigate a failure as a regression instead of raising the ceiling.
+	maxAllocsPrepareRequestNoScores = 8
 )
 
 // newStreamingDirectorFixture builds a Director with one streaming plugin and
@@ -193,4 +198,86 @@ func makeBenchmarkDatastoreEndpoints(n, attrs int) []fwkdl.Endpoint {
 		}
 	}
 	return endpoints
+}
+
+func makeBenchmarkSchedulingResult(scoredCandidates int) *fwksched.SchedulingResult {
+	scored := make([]fwksched.ScoredEndpoint, scoredCandidates)
+	for i := range scored {
+		ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:      types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("pod%d", i)},
+			Address: fmt.Sprintf("10.0.%d.%d", i/250, i%250+1),
+			Port:    "8000",
+		}, nil, nil)
+		scored[i] = fwksched.ScoredEndpoint{
+			Endpoint: ep,
+			Score:    float64(scoredCandidates-i) / float64(scoredCandidates),
+		}
+	}
+	return &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {
+				TargetEndpoints:  []fwksched.Endpoint{scored[0].Endpoint},
+				ScoredCandidates: scored,
+			},
+		},
+	}
+}
+
+func TestPrepareRequestAllocs(t *testing.T) {
+	director := &Director{}
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	ctx := log.IntoContext(t.Context(), logger)
+	result := makeBenchmarkSchedulingResult(100)
+	reqCtx := &handlers.RequestContext{
+		Request:           &handlers.Request{Headers: map[string]string{}},
+		SchedulingRequest: &fwksched.InferenceRequest{Headers: map[string]string{}},
+	}
+
+	avg := testing.AllocsPerRun(100, func() {
+		reqCtx.TargetEndpointScores = nil
+		if _, err := director.prepareRequest(ctx, reqCtx, result); err != nil {
+			t.Fatalf("prepareRequest failed: %v", err)
+		}
+	})
+	if reqCtx.TargetEndpointScores != nil {
+		t.Errorf("expected nil TargetEndpointScores when EmitEndpointScores is false, got %d entries", len(reqCtx.TargetEndpointScores))
+	}
+	if avg > maxAllocsPrepareRequestNoScores {
+		t.Errorf("prepareRequest allocations regressed: got %.0f, ceiling %d", avg, maxAllocsPrepareRequestNoScores)
+	}
+}
+
+// BenchmarkPrepareRequest measures Director.prepareRequest cost across scored
+// candidate counts with EmitEndpointScores disabled and enabled.
+//
+// Run:
+//
+//	go test -run='^$' -bench=BenchmarkPrepareRequest -benchmem -count=10 \
+//	    ./pkg/epp/requestcontrol/ | tee bench.out
+//	benchstat bench.out
+func BenchmarkPrepareRequest(b *testing.B) {
+	director := &Director{}
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	ctx := log.IntoContext(b.Context(), logger)
+
+	for _, emitScores := range []bool{false, true} {
+		for _, n := range []int{5, 25, 100} {
+			result := makeBenchmarkSchedulingResult(n)
+			reqCtx := &handlers.RequestContext{
+				EmitEndpointScores: emitScores,
+				Request:            &handlers.Request{Headers: map[string]string{}},
+				SchedulingRequest:  &fwksched.InferenceRequest{Headers: map[string]string{}},
+			}
+			b.Run(fmt.Sprintf("emit_scores=%t/candidates=%d", emitScores, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					reqCtx.TargetEndpointScores = nil
+					if _, err := director.prepareRequest(ctx, reqCtx, result); err != nil {
+						b.Fatalf("prepareRequest failed: %v", err)
+					}
+				}
+			})
+		}
+	}
 }

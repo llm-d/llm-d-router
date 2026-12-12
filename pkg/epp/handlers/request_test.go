@@ -735,6 +735,93 @@ func TestGenerateRequestHeaderResponse_EndpointScores(t *testing.T) {
 	}
 }
 
+type emitScoresCapturingDirector struct {
+	mockDirector
+	seenEmitEndpointScores bool
+	scores                 map[string]float64
+}
+
+func (d *emitScoresCapturingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	d.seenEmitEndpointScores = reqCtx.EmitEndpointScores
+	reqCtx.TargetEndpoint = "1.2.3.4:8080"
+	if reqCtx.EmitEndpointScores {
+		reqCtx.TargetEndpointScores = d.scores
+	}
+	return reqCtx, nil
+}
+
+func TestProcessPropagatesEmitEndpointScores(t *testing.T) {
+	t.Parallel()
+
+	scores := map[string]float64{
+		"1.2.3.4:8080": 0.91,
+		"5.6.7.8:8080": 0.74,
+	}
+
+	tests := []struct {
+		name               string
+		emitEndpointScores bool
+	}{
+		{
+			name:               "disabled_by_default",
+			emitEndpointScores: false,
+		},
+		{
+			name:               "enabled",
+			emitEndpointScores: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := log.IntoContext(t.Context(), logr.Discard())
+			director := &emitScoresCapturingDirector{scores: scores}
+			registry := NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+			server := NewStreamingServer(nil, director, registry, 0)
+			if tc.emitEndpointScores {
+				server.SetEmitEndpointScores(true)
+			}
+
+			srv := &replayProcessServer{
+				ctx: ctx,
+				reqs: []*extProcPb.ProcessingRequest{
+					{Request: &extProcPb.ProcessingRequest_RequestHeaders{
+						RequestHeaders: &extProcPb.HttpHeaders{
+							Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+								{Key: ":method", RawValue: []byte("POST")},
+								{Key: ":path", RawValue: []byte("/v1/chat/completions")},
+							}},
+						},
+					}},
+					{Request: &extProcPb.ProcessingRequest_RequestBody{
+						RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m","prompt":"hi"}`), EndOfStream: true},
+					}},
+				},
+			}
+
+			require.NoError(t, server.Process(srv))
+			assert.Equal(t, tc.emitEndpointScores, director.seenEmitEndpointScores, "reqCtx.EmitEndpointScores mismatch")
+
+			require.NotEmpty(t, srv.sentResponses)
+			endpointNamespace, ok := srv.sentResponses[0].GetDynamicMetadata().GetFields()[metadata.DestinationEndpointNamespace]
+			require.True(t, ok, "expected DestinationEndpointNamespace in DynamicMetadata")
+			scoresValue, hasScores := endpointNamespace.GetStructValue().GetFields()[metadata.DestinationEndpointScoresKey]
+			if !tc.emitEndpointScores {
+				assert.False(t, hasScores, "expected DestinationEndpointScoresKey to be absent when disabled")
+				return
+			}
+			require.True(t, hasScores, "expected DestinationEndpointScoresKey when enabled")
+			gotScores := make(map[string]float64, len(scoresValue.GetStructValue().GetFields()))
+			for ep, val := range scoresValue.GetStructValue().GetFields() {
+				gotScores[ep] = val.GetNumberValue()
+			}
+			assert.Equal(t, scores, gotScores)
+		})
+	}
+}
+
 func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) {
 	t.Parallel()
 
