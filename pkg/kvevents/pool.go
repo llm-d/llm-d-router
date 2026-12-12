@@ -21,6 +21,7 @@ import (
 	"hash/fnv"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -622,6 +623,19 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	}
 
 	if msg.SourceEndpoint != "" {
+		if !topicNamesSource(podID, msg.SourceEndpoint) {
+			dropPodID := msg.PodIdentifier
+			if dropPodID == "" {
+				dropPodID = "unknown"
+			}
+			metrics.EventsDropped.WithLabelValues(dropPodID, "topic_pod_mismatch").Inc()
+			if tracingActive {
+				span.SetStatus(codes.Error, "topic names another pod")
+			}
+			logger.V(logging.DEBUG).Info("Dropping KV events whose topic names another pod",
+				"topic", msg.Topic, "sourceEndpoint", msg.SourceEndpoint)
+			return
+		}
 		podID = msg.SourceEndpoint
 	}
 	if !msg.replayed && batch.Timestamp > 0 {
@@ -652,6 +666,66 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		return
 	}
 	p.processEventBatch(ctx, &batch, podID, modelName)
+}
+
+// topicNamesSource reports whether the pod an adapter parsed from a topic can be
+// the host a per-pod subscriber dialed. Only addresses are compared: a topic
+// that names no pod, or names the pod by name (kv@vllm-0@<model>), keeps the
+// dialed endpoint. Ports are ignored because an engine's data-parallel ranks
+// share one topic while each rank is dialed on its own port. An unbracketed
+// IPv6 topic may or may not end in a port (fd00::1:2 is that address, or
+// fd00::1 on port 2), so it matches when either reading is the dialed host.
+func topicNamesSource(topicPod, sourceEndpoint string) bool {
+	if topicPod == "" || topicPod == sourceEndpoint {
+		return true
+	}
+	sourceIP, ok := hostIP(sourceEndpoint)
+	if !ok {
+		return true
+	}
+	namesIP := false
+	for _, s := range [2]string{topicPod, endpointHost(topicPod)} {
+		if ip, ok := parseIP(s); ok {
+			if ip == sourceIP {
+				return true
+			}
+			namesIP = true
+		}
+	}
+	return !namesIP
+}
+
+// hostIP returns the IP address of an "<address>:<port>" endpoint, falling back
+// to s for bare IPv4 or single-group IPv6 addresses.
+func hostIP(s string) (netip.Addr, bool) {
+	if ip, ok := parseIP(endpointHost(s)); ok {
+		return ip, true
+	}
+	return parseIP(s)
+}
+
+func parseIP(s string) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(s)
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
+// endpointHost returns endpoint without its ":<port>" suffix or IPv6 brackets.
+// Endpoints are built as "<address>:<port>", which leaves an IPv6 address
+// unbracketed, so in an unbracketed endpoint the port follows the last colon.
+func endpointHost(endpoint string) string {
+	if strings.HasPrefix(endpoint, "[") {
+		if host, _, ok := strings.Cut(endpoint[1:], "]:"); ok {
+			return host
+		}
+		return strings.TrimSuffix(endpoint[1:], "]")
+	}
+	if i := strings.LastIndexByte(endpoint, ':'); i >= 0 {
+		return endpoint[:i]
+	}
+	return endpoint
 }
 
 // decode spans the adapter's payload decode. It wraps the call rather than the

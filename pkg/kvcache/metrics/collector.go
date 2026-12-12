@@ -217,7 +217,8 @@ var (
 			"Total number of missed KV-event messages inferred from sequence gaps", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel})
 	// EventsDropped counts KV-event messages dropped before indexing, labeled by
-	// pod identifier and drop reason (e.g. "malformed_frame", "replay_cooldown", "decode_error").
+	// pod identifier and drop reason (e.g. "malformed_frame", "replay_cooldown", "decode_error",
+	// "topic_pod_mismatch").
 	EventsDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_dropped_total",
 		Help: metricsutil.HelpMsgWithStability(
