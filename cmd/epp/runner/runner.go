@@ -187,6 +187,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
 	"github.com/llm-d/llm-d-router/version"
@@ -229,6 +230,9 @@ type Runner struct {
 	startupSourceConfig *configapiv1.EndpointPickerConfig
 	startupConfigBytes  []byte
 	reloadableScheduler *scheduling.ReloadableScheduler
+	// decisionRecorder backs /debug/scheduling/recent. Nil unless
+	// --scheduling-decisions-history is set.
+	decisionRecorder *decisionhistory.Recorder
 	// endpointDiscovery is the Kubernetes discovery plugin setup() builds from
 	// the flags. parseConfigurationPhaseTwo adds it to the plugin handle.
 	endpointDiscovery kubernetesDiscovery
@@ -584,6 +588,14 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 
+	if opts.SchedulingDecisionsHistory > 0 {
+		r.decisionRecorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
+		if err = runserver.SetupSchedulingDecisionsDebugHandler(mgr, r.decisionRecorder); err != nil {
+			setupLog.Error(err, "Failed to setup scheduling decisions debug handler")
+			return nil, nil, err
+		}
+	}
+
 	// --- Initialize Core EPP Components ---
 	scheduler, err := r.configureServing(opts, eppConfig)
 	if err != nil {
@@ -658,7 +670,7 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 		return nil, errSchedulerConfigMissing
 	}
 	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig).WithDecisionRecorder(r.decisionRecorder))
 
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
 		return nil, fmt.Errorf("plugin stability validation failed: %w", err)
@@ -1504,6 +1516,16 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.cancelServing()
+
+	// The standalone metrics server serves its handlers without the
+	// metrics-endpoint authentication and authorization filters, and a
+	// scheduling decision exposes request IDs and model names, so decision
+	// history is refused here rather than served unauthenticated.
+	if opts.SchedulingDecisionsHistory > 0 {
+		err := fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
+		setupLog.Error(err, "Failed to start EPP")
+		return err
+	}
 
 	epf := r.setupMetricsCollection(opts)
 
