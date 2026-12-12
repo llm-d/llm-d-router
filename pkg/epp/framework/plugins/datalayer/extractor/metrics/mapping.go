@@ -61,6 +61,10 @@ type Mapping struct {
 	// endpoint with several ranks behind its port reads only the series of
 	// its own rank. Empty disables the filtering.
 	RankLabel string
+	// dedupReplicas collapses intra-shard parallelism replicas (pp_rank, tp_rank,
+	// moe_ep_rank) to the lowest rank tuple when summing built-in request counts
+	// for series that carry RankLabel.
+	dedupReplicas bool
 }
 
 // MappingConfig holds configuration used to build a Mapping.
@@ -80,6 +84,14 @@ type MappingConfig struct {
 	CacheOffloadDetection string
 	CustomMetrics         []CustomMetric
 	RankLabel             string
+	dedupReplicas         bool
+}
+
+func (m *Mapping) dedupShardLabel() string {
+	if m == nil || !m.dedupReplicas {
+		return ""
+	}
+	return m.RankLabel
 }
 
 type metricAggregation string
@@ -243,6 +255,7 @@ func NewMappingFromConfig(cfg MappingConfig) (*Mapping, error) {
 		CacheOffloadDetection:  cacheOffloadDetectionSpec,
 		CustomMetrics:          customMetrics,
 		RankLabel:              cfg.RankLabel,
+		dedupReplicas:          cfg.dedupReplicas,
 	}, nil
 }
 
