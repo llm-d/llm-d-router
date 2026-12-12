@@ -28,8 +28,6 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/fxamacker/cbor/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-
-	"github.com/llm-d/llm-d-router/pkg/common/collections"
 )
 
 // defaultBlockSize is the default number of tokens per block.
@@ -289,20 +287,23 @@ func hashXXH64(h *xxhash.Digest, parent uint64, tokens []uint32, extras []MMHash
 	return h.Sum64()
 }
 
-// prefixHashes returns a slice of uint64 hashes.
-// extraFeatures must be the same length as tokenChunks (callers guarantee this).
+// prefixHashes returns one block hash per chunk. A nil extraFeatures slice
+// means every chunk has no features; a non-nil one must have the same length
+// as tokenChunks (callers guarantee this).
 func (db *chunkedTokenDatabase) prefixHashes(
 	parentHash uint64, tokenChunks [][]uint32, extraFeatures []*BlockExtraFeatures,
 	digest *xxhash.Digest,
-) []uint64 {
+) []BlockHash {
 	prefix := parentHash
-	hashes := make([]uint64, len(tokenChunks))
+	hashes := make([]BlockHash, len(tokenChunks))
 	for i, chunk := range tokenChunks {
 		var extras []MMHash
-		if f := extraFeatures[i]; f != nil {
-			extras = f.MMHashes
-			if f.CacheSalt != "" {
-				extras = append(slices.Clip(extras), MMHash{Hash: f.CacheSalt})
+		if extraFeatures != nil {
+			if f := extraFeatures[i]; f != nil {
+				extras = f.MMHashes
+				if f.CacheSalt != "" {
+					extras = append(slices.Clip(extras), MMHash{Hash: f.CacheSalt})
+				}
 			}
 		}
 		switch {
@@ -313,7 +314,7 @@ func (db *chunkedTokenDatabase) prefixHashes(
 		default:
 			prefix = db.hash(prefix, chunk, extras)
 		}
-		hashes[i] = prefix
+		hashes[i] = BlockHash(prefix)
 	}
 	return hashes
 }
@@ -326,7 +327,7 @@ func (db *chunkedTokenDatabase) BlockSize() int {
 // chunkTokens splits the input slice of tokens into chunks of size blockSize.
 func (db *chunkedTokenDatabase) chunkTokens(tokens []uint32) [][]uint32 {
 	bs := db.BlockSizeTokens
-	var chunks [][]uint32
+	chunks := make([][]uint32, 0, len(tokens)/bs)
 	for i := 0; i < len(tokens); i += bs {
 		end := i + bs
 		if end > len(tokens) {
@@ -395,20 +396,14 @@ func (db *chunkedTokenDatabase) chunksToKVBlockKeys(
 				{Hash: "sglang-bigram"},
 				{Hash: strconv.Itoa(bigramBlockSize)},
 			}}}
-			currentParentHash = db.prefixHashes(currentParentHash, [][]uint32{nil}, format, digest)[0]
+			currentParentHash = uint64(db.prefixHashes(currentParentHash, [][]uint32{nil}, format, digest)[0])
 		}
 	}
 
-	if extraFeatures == nil {
-		extraFeatures = make([]*BlockExtraFeatures, len(chunks))
-	} else if len(extraFeatures) != len(chunks) {
+	if extraFeatures != nil && len(extraFeatures) != len(chunks) {
 		return nil, fmt.Errorf("extraFeatures length %d does not match token chunk count %d",
 			len(extraFeatures), len(chunks))
 	}
 
-	ph := db.prefixHashes(currentParentHash, chunks, extraFeatures, digest)
-
-	return collections.SliceMap(ph, func(hashVal uint64) BlockHash {
-		return BlockHash(hashVal)
-	}), nil
+	return db.prefixHashes(currentParentHash, chunks, extraFeatures, digest), nil
 }
