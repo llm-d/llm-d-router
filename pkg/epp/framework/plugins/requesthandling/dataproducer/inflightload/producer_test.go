@@ -848,6 +848,32 @@ func TestInFlightLoadProducer_ImageCompletionAfterBodyReleaseDoesNotTrainTextEst
 	require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
 }
 
+func TestInFlightLoadProducer_TranscriptionCompletionAfterBodyReleaseDoesNotTrainTextEstimate(t *testing.T) {
+	for _, path := range []string{reqcommon.PathAudioTranscriptions, reqcommon.PathAudioTranslations} {
+		t.Run(strings.TrimPrefix(path, "/v1/audio/"), func(t *testing.T) {
+			producer := newTestProducer(t)
+			body := &fwkrequest.InferenceRequestBody{
+				Transcriptions: &fwkrequest.TranscriptionRequest{Prompt: "transcript"},
+			}
+			req := &fwksched.InferenceRequest{
+				RequestID:        "req-transcription",
+				Headers:          map[string]string{":path": path},
+				Body:             body.ResponsePhaseView(),
+				SchedulingResult: &fwksched.SchedulingResult{},
+			}
+
+			producer.ResponseBody(context.Background(), req, &fwkrh.Response{
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+				Usage:            fwkrequest.Usage{CompletionTokens: 4096},
+			}, nil)
+
+			textReq := makeTokenRequest("req-text", 4)
+			require.Equal(t, UnknownOutputTokens, producer.tokenEstimator.EstimateOutputFromRequest(textReq))
+		})
+	}
+}
+
 // makeTokenRequest builds a request whose tokenized prompt carries inputTokens token IDs,
 // which is what the estimator reads to derive the input token count. No outlen-bucket
 // attribute is set, so the estimator reads the request as UNKNOWN (the zero value) --
@@ -1243,6 +1269,11 @@ func TestInFlightLoadProducer_LateResponseAfterReap(t *testing.T) {
 	require.Equal(t, int64(0), producer.tokenTracker.get(endpointID))
 }
 
+func TestCrossReplicaStateKeepsSyncerTTL(t *testing.T) {
+	require.Zero(t, newTestProducer(t).CrossReplicaState().StateTTL,
+		"dead in-flight load must expire with the syncer TTL")
+}
+
 // newTestProducerWithFastJanitor rebuilds the producer's PluginState with a
 // short staleness threshold and cleanup interval so tests can exercise the real
 // janitor goroutine.
@@ -1452,6 +1483,54 @@ func TestUncachedInputTokens_UsesCachedBlockCount(t *testing.T) {
 
 		require.Equal(t, int64(24), uncachedInputTokens(endpoint, 32, attrprefix.PrefixCacheMatchInfoDataKey))
 	})
+}
+
+func TestUncachedInputTokens_PartialFinalBlock(t *testing.T) {
+	tests := []struct {
+		name        string
+		inputTokens int64
+		matchBlocks int
+		totalBlocks int
+		blockSize   int
+		want        int64
+	}{
+		{
+			// 100 tokens round up to 2 blocks of 64 (128 indexed); nothing is
+			// cached, so the charge stays at the prompt's own 100.
+			name:        "partial_final_block_no_match",
+			inputTokens: 100,
+			matchBlocks: 0,
+			totalBlocks: 2,
+			blockSize:   64,
+			want:        100,
+		},
+		{
+			// 128 tokens are exactly 2 blocks, so the clamp does not bite.
+			name:        "exact_block_alignment",
+			inputTokens: 128,
+			matchBlocks: 0,
+			totalBlocks: 2,
+			blockSize:   64,
+			want:        128,
+		},
+		{
+			// 8 indexed minus 4 cached (input 5) is the smaller count and wins.
+			name:        "indexed_smaller_than_input",
+			inputTokens: 5,
+			matchBlocks: 1,
+			totalBlocks: 2,
+			blockSize:   4,
+			want:        4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint := newStubSchedulingEndpoint("test-ep")
+			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.matchBlocks, tt.totalBlocks, tt.blockSize))
+
+			require.Equal(t, tt.want, uncachedInputTokens(endpoint, tt.inputTokens, attrprefix.PrefixCacheMatchInfoDataKey))
+		})
+	}
 }
 
 func TestInFlightLoadProducer_PanicSafety(t *testing.T) {

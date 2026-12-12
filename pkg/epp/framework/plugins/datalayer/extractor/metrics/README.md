@@ -86,6 +86,8 @@ vLLM 0.28.0 or later reports these counters, and only when it runs with `Tiering
 
 No built-in plugin reads these attributes by default. `endpoint-attribute-scorer` reads them through `attributeKey`; `endpoint-attribute-filter` reads them through `attribute`. The values are cumulative counters.
 
+The built-in `vllm` config stores the number of open WebSocket connections as the `ActiveWebSockets` scalar attribute, read from `vllm:websocket_connections_active`. vLLM reports this metric only when the served model supports the realtime endpoint (`/v1/realtime`). An endpoint that has never reported it has no `ActiveWebSockets` attribute. To drop endpoints above a connection limit, use the [endpoint attribute filter](../../../scheduling/filter/endpointattribute/README.md) with `attribute: ActiveWebSockets`.
+
 ## Configuration
 
 The plugin config supports:
@@ -251,5 +253,5 @@ parameters:
 | `llm_d_epp_average_kv_cache_utilization` (`kvCacheUtilizationMetric`) | `llm-d.ai/multicluster-kv-cache-utilization` | |
 | `llm_d_epp_average_queue_size` (`queueSizeMetric`) | `llm-d.ai/multicluster-queue-size` | |
 | `llm_d_epp_ready_endpoints` (`readyEndpointsMetric`) | `llm-d.ai/multicluster-ready-endpoints` | Optional. A new count applies after holding 5 min (from 0: 30 s); a drop to 0 at once; missing for 5 min: -1 (not reported) |
-| `llm_d_epp_flow_control_queue_size` (`flowControlQueueMetric`), `llm_d_epp_flow_control_request_queue_duration_seconds` (`flowControlWaitMetric`) | `llm-d.ai/multicluster-flow-control` | Optional. Per priority: requests held, mean wait of requests dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`) in the last 30 s, last dispatch time. Each series is diffed on its own, so a deleted idle flow is not a counter reset |
+| `llm_d_epp_flow_control_queue_size` (`flowControlQueueMetric`), `llm_d_epp_flow_control_request_queue_duration_seconds` (`flowControlWaitMetric`) | `llm-d.ai/multicluster-flow-control` | Optional. Per priority: requests held, mean wait of requests dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`) in the last 30 s, predicted wait (see `FlowControlBand.PredictedWait`), last dispatch time. Each series is diffed on its own, so a deleted idle flow is not a counter reset. When the pool exports the `llm_d_epp_flow_control_replicas_*` gauges (its EPP replicas share flow control state through `flowControl.crossReplica`), the bands come from those instead, so any replica's scrape reads the whole pool; the predicted wait stays the scraped replica's own |
 | (written on every scrape that reads a pool aggregate) | `llm-d.ai/multicluster-metrics-updated-at` | Unix seconds; readers treat an old value as a cluster that stopped answering |

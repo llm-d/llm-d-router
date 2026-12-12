@@ -9,7 +9,11 @@ Plugins for disaggregated inference scheduling: a profile handler that selects t
 - [Decider Plugins](#decider-plugins)
   - [PrefixBasedPDDecider](#prefixbasedpddecider)
   - [AlwaysDisaggPDDecider](#alwaysdisaggpddecider)
+  - [NixlHealthPDDecider](#nixlhealthpddecider)
   - [AlwaysDisaggMultimodalDecider](#alwaysdisaggmultimodaldecider)
+  - [KVCompatPDDecider](#kvcompatpddecider)
+- [Filter Plugins](#filter-plugins)
+  - [KVCompatFilter](#kvcompatfilter)
 
 ---
 
@@ -174,6 +178,81 @@ None.
 
 ---
 
+### NixlHealthPDDecider
+
+**Type:** `nixl-health-pd-decider`
+
+Declines P/D disaggregation for a period for a decode endpoint whose engine reports failed NIXL KV cache transfers at or above a threshold within a window. For every other decode endpoint it returns the decision of the PD decider it wraps.
+
+#### What it does
+
+1. Read the `NixlFailedTransfers` attribute from the decode endpoint. If the endpoint does not report it, return the wrapped decider's decision.
+2. If the endpoint is in a decline period, return false. The decode endpoint serves the request without remote prefill.
+3. Record the increase of the counter since the previous evaluation of the endpoint.
+4. If the increases recorded within `window` add up to `failedTransfersThreshold` or more, start a decline period and return false.
+5. Otherwise return the wrapped decider's decision.
+
+#### How It Works
+
+vLLM increments `vllm:nixl_num_failed_transfers_total` on the engine that pulls the KV cache, which in P/D is the decode engine. The built-in `vllm` engine config of the `core-metrics-extractor` stores the counter as the `NixlFailedTransfers` endpoint attribute when the engine runs with the NixlConnector.
+
+The counter is cumulative. The decider records increases at the times it evaluates the endpoint, so failures counted before its first evaluation of an endpoint do not count toward the threshold.
+
+A decline takes the same path as a wrapped decider returning false, so the request completes on the decode endpoint instead of failing the way a required prefill stage with no endpoint does. The first decline lasts `declineDuration`. A decline that starts within `window` after the previous one ended lasts one `declineDuration` longer than it, up to `maxDeclineDuration`, so a link that stays broken is probed less often. A decline that starts later lasts `declineDuration` again.
+
+While declining, the decode endpoint makes no NIXL transfers for requests this decider routes, so an increase of the counter seen during a decline, or at the evaluation that ends it, comes from transfers that started before it and is not recorded. A decrease of the counter means the engine restarted: it ends the decline and clears the recorded failures and the decline length. The history of an endpoint that is not evaluated for one `window`, and whose last decline ended more than one `window` ago, is dropped.
+
+The plugin logs at the default level when a decline starts and when remote prefill resumes, and counts declined requests in `llm_d_epp_nixl_health_prefill_declined_total`. An evaluation that finds the counter unchanged takes a read lock and does not allocate.
+
+#### Inputs consumed
+
+- `NixlFailedTransfers`: optional endpoint attribute from the `core-metrics-extractor`, read from the decode endpoint.
+- Whatever the wrapped decider consumes.
+
+#### Configuration
+
+##### Parameters
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `decider` | `string` | Yes | | Name of the PD decider whose decision applies to decode endpoints that are not declining. It must be declared in the same configuration. |
+| `failedTransfersThreshold` | `int` | No | `5` | Failed NIXL transfers within `window` that start a decline. Must be positive. |
+| `window` | `duration` | No | `1m` | Period over which failed transfers are counted, and within which a decline that follows the previous one lasts longer. Must be positive. |
+| `declineDuration` | `duration` | No | `30s` | Length of the first decline, and the step by which consecutive declines grow. Must be positive. |
+| `maxDeclineDuration` | `duration` | No | `5m` | Upper bound on the length of a decline. Must be at least `declineDuration`. |
+
+##### Example
+```yaml
+plugins:
+  - type: prefix-based-pd-decider
+    parameters:
+      nonCachedTokens: 512
+  - type: nixl-health-pd-decider
+    parameters:
+      decider: prefix-based-pd-decider
+      failedTransfersThreshold: 5
+      window: 1m
+      declineDuration: 30s
+      maxDeclineDuration: 5m
+  - type: disagg-profile-handler
+    parameters:
+      deciders:
+        prefill: nixl-health-pd-decider
+```
+
+#### Limitations
+
+- The plugin is Alpha, so the EPP must run with `--allow-experimental-plugins`.
+- The disagg profile handler accepts a prefill decider only in the `decode-first` stage order.
+- The counter does not identify the prefill endpoint of a failed transfer. With several prefill endpoints, failures with one of them decline P/D for the decode endpoint with all of them.
+- The decider runs after the decode endpoint is picked, so a declined request is served decode-only on that endpoint and is not moved to another decode endpoint.
+- vLLM counts failed transfers, and one request can count more than one.
+- A transfer that hangs, for example on a network path that drops packets, does not increase the counter, so the decider does not decline P/D for it.
+- Increases are recorded when the decider evaluates the endpoint, so an endpoint that receives fewer requests within `window` than `failedTransfersThreshold` cannot reach the threshold.
+- The attribute holds the counter as of the last metrics scrape of the endpoint.
+- Each EPP replica keeps its own history and decline periods.
+
+---
+
 ### AlwaysDisaggMultimodalDecider
 
 **Type:** `always-disagg-multimodal-decider`
@@ -193,6 +272,106 @@ Inspects the chat completions message content blocks for `image_url`, `video_url
 ##### Parameters
 
 None.
+
+---
+
+### KVCompatPDDecider
+
+**Type:** `kv-compat-pd-decider` (Alpha)
+
+Declines P/D disaggregation when no prefill endpoint can exchange KV with the selected decode endpoint, and otherwise returns the answer of another decider.
+
+#### What it does
+
+Two vLLM instances exchange KV over NIXL only when their handshake compatibility hash matches. The hash covers the vLLM version, model, dtypes, KV cache layout and attention backend, so two GPU generations can differ even with the same model. When the hashes differ, the decode instance rejects every transfer from that prefill instance and the request fails.
+
+Each endpoint carries a compatibility key in a label (`llm-d.ai/kv-compat-key` by default), set by the compat labeler in #4037/#4038 or by any deployment tool that patches the label. Endpoints with equal keys can exchange KV. A decode endpoint also accepts a prefill key that is listed in `approvedPairs`, or for which it carries the label `<acceptLabelPrefix><prefillKey>=true`.
+
+1. If no endpoint in the pool carries a key, ask the wrapped decider.
+2. If the decode endpoint has no key, return false.
+3. If a prefill-capable endpoint exists whose key the decode endpoint accepts, ask the wrapped decider.
+4. Otherwise return false, so the request is served decode-only. Set `rejectOnIncompatible: true` for strict P/D deployments where decode pods cannot run prefill; the decider forces disaggregation instead, and the prefill profile returns an explicit error. `rejectOnIncompatible` requires `kv-compat-filter` in the prefill profile; without the filter, forced disaggregation picks any prefill endpoint, including an incompatible one.
+
+The decider counts all prefill-capable endpoints in the pool, not the subset that survives other filters in the prefill profile. A compatible endpoint that is removed by a later filter (load, resource limits) can cause the prefill profile to produce no result even though the decider allowed disaggregation. This is a general property of the plugin pipeline: no decider can predict what downstream filters will remove.
+
+#### How It Works
+
+The decider keeps a count of prefill-capable endpoints per key, updated from endpoint lifecycle events, so a decision reads a few map entries and does not scan the pool. Use it together with `kv-compat-filter` in the prefill profile, so the prefill profile picks one of the compatible endpoints.
+
+#### Inputs consumed
+
+- Endpoint labels: `llm-d.ai/role`, the key label and the accept labels, from endpoint lifecycle events and from the decode endpoint.
+- Whatever the wrapped decider consumes.
+
+#### Configuration
+
+##### Parameters
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `decider` | `string` | Yes | | Name of the prefill decider asked when a compatible prefill endpoint exists. |
+| `keyLabel` | `string` | No | `llm-d.ai/kv-compat-key` | Endpoint label holding the compatibility key. |
+| `acceptLabelPrefix` | `string` | No | `accept.kv-compat.llm-d.ai/` | Prefix of the decode endpoint labels that accept another prefill key. `-` disables these labels. |
+| `approvedPairs` | `[]string` | No | | `prefillKey->decodeKey` pairs that may exchange KV although their keys differ, in that direction only. |
+
+##### Example
+```yaml
+plugins:
+  - type: prefix-based-pd-decider
+    parameters:
+      nonCachedTokens: 512
+  - type: kv-compat-pd-decider
+    parameters:
+      decider: prefix-based-pd-decider
+  - type: kv-compat-filter
+    parameters:
+      decider: kv-compat-pd-decider
+  - type: disagg-profile-handler
+    parameters:
+      deciders:
+        prefill: kv-compat-pd-decider
+schedulingProfiles:
+  - name: prefill
+    plugins:
+      - pluginRef: prefill-filter
+      - pluginRef: kv-compat-filter
+      - pluginRef: max-score-picker
+  - name: decode
+    plugins:
+      - pluginRef: decode-filter
+      - pluginRef: max-score-picker
+```
+
+#### Limitations
+
+- The key is only as accurate as the settings it is computed from. An endpoint labelled with the wrong key can still be paired with an incompatible one.
+- Once any endpoint carries a key, an endpoint without one is never paired.
+- Declined requests are counted in `llm_d_epp_kv_compat_prefill_declined_total`.
+
+---
+
+## Filter Plugins
+
+### KVCompatFilter
+
+**Type:** `kv-compat-filter` (Alpha)
+
+Keeps the prefill candidates that can exchange KV with the decode endpoint picked earlier in the cycle, using the rule of a `kv-compat-pd-decider`.
+
+#### What it does
+
+Reads the decode endpoint that `disagg-profile-handler` publishes before it runs the prefill profile, and keeps the candidates whose key the decode endpoint accepts. When no decode endpoint was published, or no endpoint carries a key, it keeps every candidate. It never keeps an incompatible candidate, so an empty result means no candidate can take the KV.
+
+#### Inputs consumed
+
+- The decode endpoint published by `disagg-profile-handler` (optional).
+- Labels of the candidate and decode endpoints.
+
+#### Configuration
+
+##### Parameters
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `decider` | `string` | Yes | | Name of the `kv-compat-pd-decider` whose rule the filter applies. |
 
 ---
 

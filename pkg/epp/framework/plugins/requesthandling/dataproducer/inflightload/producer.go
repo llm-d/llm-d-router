@@ -438,7 +438,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 	case datalayer.EventAddOrUpdate:
 		p.registeredEndpoints.Store(id, event.Endpoint)
 		window := p.completionTracker.add(id)
-		event.Endpoint.GetAttributes().Put(p.dk, &datalayer.DynamicAttribute{
+		datalayer.NewSlot[*datalayer.DynamicAttribute](p.dk).Put(event.Endpoint.GetAttributes(), &datalayer.DynamicAttribute{
 			Get: func() datalayer.Cloneable {
 				return &attrconcurrency.InFlightLoad{
 					Tokens:               p.GetTokens(id),
@@ -691,9 +691,9 @@ func (p *InFlightLoadProducer) ResponseBody(
 		if observed {
 			p.recordEndOfStreamCompletions(result)
 		}
-		// TTS and image completion counts are not text output-length samples;
-		// they must not train the text UNKNOWN average.
-		if request.Body != nil && !isTextToSpeech(request) && !isImageGeneration(request) &&
+		// TTS, transcription, and image completion counts are not text
+		// output-length samples; they must not train the text UNKNOWN average.
+		if request.Body != nil && !isTextToSpeech(request) && !isTranscription(request) && !isImageGeneration(request) &&
 			resp.TerminationCause == fwkrh.TerminationCauseNatural && resp.Usage.CompletionTokens > 0 {
 			bucket, ok := fwksched.ReadRequestAttribute[outlenbucket.Bucket](request, outlenbucket.AttributeKey)
 			p.tokenEstimator.ObserveOutput(bucket, int64(resp.Usage.CompletionTokens))
@@ -724,6 +724,19 @@ func isTextToSpeech(request *fwksched.InferenceRequest) bool {
 		return true
 	}
 	return reqcommon.DetectAPIType(fwkrequest.GetRequestPath(request.Headers)) == reqcommon.APITypeAudioSpeech
+}
+
+// isTranscription reports whether request is an audio transcription or
+// translation request. Once the request is forwarded the handler keeps only the
+// response-phase view of the body, which drops Transcriptions, so the path
+// decides from then on.
+func isTranscription(request *fwksched.InferenceRequest) bool {
+	if request.Body != nil && request.Body.Transcriptions != nil {
+		return true
+	}
+	path := fwkrequest.GetRequestPath(request.Headers)
+	return fwkrequest.MatchPathSuffix(path, reqcommon.PathAudioTranscriptions) ||
+		fwkrequest.MatchPathSuffix(path, reqcommon.PathAudioTranslations)
 }
 
 // isImageGeneration reports whether request generates images. The response-phase
@@ -841,6 +854,10 @@ func addedTokensKey(endpointID, profileName string) string {
 // cap is added back from the (estimated) inputTokens so the full prompt cost is
 // still reflected.
 //
+// The result does not exceed nonNeg(inputTokens): the index rounds a prompt up
+// to whole blocks, so a partial final block with no match would otherwise charge
+// more uncached tokens than the prompt contains.
+//
 // When the attribute is missing, we fall back to the estimated inputTokens.
 func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMatchInfoKey fwkplugin.DataKey) int64 {
 	if endpoint == nil {
@@ -870,7 +887,7 @@ func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMa
 		tail = 0
 	}
 
-	return uncachedIndexed + tail
+	return min(uncachedIndexed+tail, nonNeg(inputTokens))
 }
 
 func nonNeg(v int64) int64 {

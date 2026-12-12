@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
@@ -56,6 +58,7 @@ const (
 
 	// Flags
 	port                      = "port"
+	healthPath                = "health-path"
 	modelServerPort           = "model-server-port"
 	dataParallelSize          = "data-parallel-size"
 	kvConnector               = "kv-connector"
@@ -80,6 +83,7 @@ const (
 	prefillMaxRetries         = "prefill-max-retries"
 	prefillRetryBackoff       = "prefill-retry-backoff"
 	prefillTimeout            = "prefill-timeout"
+	prefillerPathRewrite      = "prefiller-path-rewrite"
 	decodeChunkSize           = "decode-chunk-size"
 	inlineConfiguration       = "configuration"
 	configurationFile         = "configuration-file"
@@ -96,6 +100,7 @@ const (
 
 	// Defaults
 	defaultPort                  = "8000"
+	defaultHealthPath            = "/health"
 	defaultModelServerPort       = "8200"
 	defaultDataParallelSize      = 1
 	defaultMooncakeBootstrapPort = 8998
@@ -118,6 +123,7 @@ const (
 // yamlConfiguration represents structure of YAML configuration for sidecar proxy
 type yamlConfiguration struct {
 	Port                       int      `json:"port,omitempty"`
+	HealthPath                 string   `json:"health-path,omitempty"`
 	ModelServerPort            int      `json:"model-server-port,omitempty"`
 	MooncakeBootstrapPort      int      `json:"mooncake-bootstrap-port,omitempty"`
 	ECMooncakePort             int      `json:"ec-mooncake-port,omitempty"`
@@ -147,6 +153,9 @@ type yamlConfiguration struct {
 	EnableToolCallingTelemetry *bool    `json:"enable-tool-calling-telemetry,omitempty"`
 	MetricsPort                int      `json:"metrics-port,omitempty"`
 	MetricsCertDir             string   `json:"metrics-cert-dir,omitempty"`
+
+	// PrefillerPathRewrites are the --prefiller-path-rewrite rules, in order.
+	PrefillerPathRewrites []PathRewrite `json:"prefiller-path-rewrites,omitempty"`
 }
 
 // Options holds the CLI-facing configuration for the pd-sidecar proxy.
@@ -166,6 +175,8 @@ type Options struct {
 	tlsInsecureSkipVerify []string
 	tlsMinVersion         string
 	tlsCipherSuites       []string
+	// prefillerPathRewrites holds the --prefiller-path-rewrite values; parsed into Config.PrefillerPathRewrites in Complete().
+	prefillerPathRewrites []string
 	// inferencePool in namespace/name or name format; used to compute Config.InferencePoolNamespace/Name in Complete().
 	inferencePool string
 
@@ -229,6 +240,7 @@ func NewOptions() *Options {
 	return &Options{
 		Config: Config{
 			Port:                    defaultPort,
+			HealthPath:              defaultHealthPath,
 			KVConnector:             constants.KVConnectorNIXLV2,
 			DataParallelSize:        defaultDataParallelSize,
 			SecureServing:           true,
@@ -277,6 +289,11 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	// Add Go flags to pflag (for zap options compatibility)
 	fs.AddGoFlagSet(goFlagSet)
 	fs.StringVar(&opts.Port, port, opts.Port, "the port the sidecar is listening on")
+	fs.StringVar(&opts.HealthPath, healthPath, opts.HealthPath,
+		"HTTP path for the sidecar's own GET/HEAD health check (200 OK). "+
+			"Setting a path other than /health (e.g. /proxy/health) lets GET/HEAD /health pass through to the local decoder model server. "+
+			"Do not use a path the model server serves, such as /metrics, which the sidecar would then answer instead. "+
+			"When changed, update any Kubernetes probes on the sidecar container to match.")
 	fs.StringVar(&opts.modelServerPort, modelServerPort, opts.modelServerPort,
 		fmt.Sprintf("the port the model server is listening on (default %s)", defaultModelServerPort))
 	fs.IntVar(&opts.DataParallelSize, dataParallelSize, opts.DataParallelSize, "the model server's data-parallel size")
@@ -370,6 +387,14 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&opts.PrefillMaxRetries, prefillMaxRetries, opts.PrefillMaxRetries, "max retry attempts when a prefill request fails with a 5xx error; 0 means no retries (default)")
 	fs.DurationVar(&opts.PrefillRetryBackoff, prefillRetryBackoff, opts.PrefillRetryBackoff, "delay between prefill retry attempts")
 	fs.DurationVar(&opts.PrefillTimeout, prefillTimeout, opts.PrefillTimeout, "timeout for the first prefill attempt and each retry separately; an attempt that times out before the response arrives is retried under --prefill-max-retries, and a timed-out last attempt answers 504; 0 means no timeout (default)")
+	fs.StringArrayVar(&opts.prefillerPathRewrites, prefillerPathRewrite, opts.prefillerPathRewrites,
+		"rewrite the path of prefill requests, as <exact|prefix>:<from>=<to>; repeat for more rules. "+
+			"Rules apply in order and the first match wins, so list specific rules first. "+
+			"exact matches only the path <from> and replaces it with <to>; prefix matches <from> and every path under it "+
+			"(by path element, so /v1 does not match /v10) and replaces that prefix with <to>. "+
+			"<from> and <to> are decoded paths: write them without percent-encoding, and without \"?\" or \"#\". "+
+			"The query string is kept and decode requests are unchanged. "+
+			"Example: --prefiller-path-rewrite=exact:/v1/chat/completions=/v1/projects/P/locations/L/endpoints/E/chat/completions")
 	fs.StringVar(&opts.inlineConfiguration, inlineConfiguration, "", "Sidecar configuration in YAML provided as inline specification. Example `--configuration={port: 8085, model-server-port: 8203}. Inline configuration and file configuration are mutually exclusive.`")
 	fs.StringVar(&opts.fileConfiguration, configurationFile, "", "Path to file which contains sidecar configuration in YAML. Example `--configuration-file=/etc/config/sidecar-config.yaml`. Inline configuration and file configuration are mutually exclusive.")
 }
@@ -403,6 +428,19 @@ func (opts *Options) Complete() error {
 			opts.InferencePoolNamespace = "default"
 			opts.InferencePoolName = parts[0]
 		}
+	}
+
+	// Flag rules replace YAML rules (mergeYAMLConfiguration skips YAML when the flag is set).
+	if len(opts.prefillerPathRewrites) > 0 {
+		rules := make([]PathRewrite, 0, len(opts.prefillerPathRewrites))
+		for _, v := range opts.prefillerPathRewrites {
+			rule, err := parsePathRewrite(v)
+			if err != nil {
+				return fmt.Errorf("--%s: %w", prefillerPathRewrite, err)
+			}
+			rules = append(rules, rule)
+		}
+		opts.PrefillerPathRewrites = rules
 	}
 
 	// Compute Config TLS fields from stage slices
@@ -618,6 +656,10 @@ func (opts *Options) Validate() error {
 		return fmt.Errorf("--port %w", err)
 	}
 
+	if err := validateHealthPath(opts.HealthPath); err != nil {
+		return fmt.Errorf("--%s: %w", healthPath, err)
+	}
+
 	portFlagName := "--" + modelServerPort
 	msPort, err := strconv.Atoi(opts.modelServerPort)
 	if err != nil {
@@ -667,6 +709,9 @@ func (opts *Options) Validate() error {
 	if opts.PrefillTimeout < 0 {
 		return fmt.Errorf("--prefill-timeout must be non-negative (0 means no timeout), got %v", opts.PrefillTimeout)
 	}
+	if err := validatePathRewrites(opts.PrefillerPathRewrites); err != nil {
+		return fmt.Errorf("--%s: %w", prefillerPathRewrite, err)
+	}
 
 	// Validate chunked decode
 	if opts.DecodeChunkSize < 0 {
@@ -705,6 +750,42 @@ func (opts *Options) Validate() error {
 	}
 
 	return nil
+}
+
+func validateHealthPath(p string) error {
+	if p == "" {
+		return errors.New("must not be empty")
+	}
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("must start with '/', got %q", p)
+	}
+	if p == "/" {
+		return errors.New("must not be '/' (would shadow all GET routes)")
+	}
+	if strings.IndexFunc(p, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
+		return fmt.Errorf("must not contain whitespace or control characters, got %q", p)
+	}
+	if strings.ContainsAny(p, "?#{}%") {
+		return fmt.Errorf("must be a plain path without '?', '#', '{', '}', or '%%', got %q", p)
+	}
+	if path.Clean(p) != p {
+		return fmt.Errorf("must be a clean path without trailing '/' or dot segments, got %q", p)
+	}
+	if isInferencePath(p) {
+		return fmt.Errorf("must not be an inference path the sidecar serves, got %q", p)
+	}
+	return nil
+}
+
+// isInferencePath reports whether p is an HTTP or gRPC path the sidecar
+// registers for disaggregated inference. A GET on such a path passes through
+// to the decoder, so the health check must not take it.
+func isInferencePath(p string) bool {
+	if slices.Contains(routing.PDHTTPPaths, p) || p == sglangapiv1.SglangService_Generate_FullMethodName {
+		return true
+	}
+	_, ok := routing.PDVLLMGRPCMethods[p]
+	return ok
 }
 
 func validatePortRange(startPort, rangeSize int) error {
@@ -774,6 +855,9 @@ func (opts *Options) extractYAMLConfiguration() error {
 func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.Port != 0 && !opts.isFlagSet(port) {
 		opts.Port = strconv.Itoa(cfg.Port)
+	}
+	if cfg.HealthPath != "" && !opts.isFlagSet(healthPath) {
+		opts.HealthPath = cfg.HealthPath
 	}
 	if cfg.ModelServerPort != 0 && !opts.isFlagSet(modelServerPort) {
 		opts.modelServerPort = strconv.Itoa(cfg.ModelServerPort)
@@ -856,6 +940,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 		} else {
 			opts.PrefillRetryBackoff = d
 		}
+	}
+	if len(cfg.PrefillerPathRewrites) > 0 && !opts.isFlagSet(prefillerPathRewrite) {
+		opts.PrefillerPathRewrites = cfg.PrefillerPathRewrites
 	}
 	if cfg.PrefillTimeout != "" && !opts.isFlagSet(prefillTimeout) {
 		d, err := time.ParseDuration(cfg.PrefillTimeout)

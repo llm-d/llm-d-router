@@ -276,13 +276,21 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 
 		logger.V(logging.DEBUG).Info("no prefiller or encoder, using decoder only")
 		// dataParallelHandler and the decoder passthrough forward r as given, so
-		// a caller's P/D flags are removed here for every HTTP branch below. An
-		// unknown data-parallel replica is refused without reading the body.
+		// a caller's P/D flags are removed here for every HTTP and vLLM gRPC
+		// branch below. A vLLM gRPC request whose frame was already read for a
+		// KV cache source is rebuilt without any client transfer params further
+		// down. An unknown data-parallel replica is refused without reading the body.
 		dataParallelTarget := r.Header.Get(routing.DataParallelEndpointHeader)
 		unknownReplica := s.forwardDataParallel && dataParallelTarget != "" && s.dataParallelProxies[dataParallelTarget] == nil
 		if !isGRPCRequest(r) && !unknownReplica {
 			var ok bool
 			if r, ok = s.decoderOnlyRequest(w, r, p2p, apiType); !ok {
+				return
+			}
+		}
+		if p2p.grpcReq == nil && isVLLMGRPCRequest(r) && !unknownReplica {
+			var ok bool
+			if r, ok = s.decoderOnlyVLLMGRPCRequest(w, r); !ok {
 				return
 			}
 		}

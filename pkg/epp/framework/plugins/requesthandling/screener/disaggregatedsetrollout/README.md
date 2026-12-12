@@ -185,6 +185,30 @@ Disabling coordination is an optional optimization. Use it only when the
 deployment cannot issue parallel E/P/D requests. When the serving topology is
 uncertain, leave `disableCoordination` unset.
 
+When every request reaching the decode EPP carries the forwarded header, the
+decode EPP makes no revision choice, so it can run the Screener in
+[`disabled`](#disabled) mode:
+
+```yaml
+- type: disaggregatedset-rollout-screener
+  parameters:
+    revisionGating:
+      mode: disabled
+```
+
+This mode watches no Pods and does not use `scope`, `requiredRoles`, or
+`affinity`, and it rejects `overflow`, so the decode EPP needs none of the
+plugins those settings reference, such as a prefill prefix-cache producer or a
+prefill concurrency guard. Leave `affinity` unset: its `sources` still declare
+request attribute dependencies in this mode. Strict filtering on the header and
+response stamping still apply.
+
+A decode EPP that also receives requests without the header, such as the
+coordinator's `conditional-decode` phase, which runs before prefill, chooses the
+revision for those requests and needs an active mode with the same
+`requiredRoles` as prefill. Its `scope` must then match the Pods of every
+required role, not only the decode pool.
+
 With revision gating active and `disableCoordination` unset, EPP fails at
 startup when the configured `CrossReplicaSyncer` does not support `GetOrSet`,
 such as `p2p-syncer`.
@@ -332,7 +356,7 @@ request. Do not add it to a scheduling profile.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `scope.labelSelector` | string | Yes | | Selects the Pods observed for cross-role revision coverage. |
+| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`; when a required role has no Ready Pod in scope in any revision, or no Pod in scope carries both `roleLabelKey` and `revisionLabelKey`, the Screener logs `Required roles have no Ready Pod in scope` with the missing roles. |
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
 | `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
@@ -379,8 +403,9 @@ filter then rejects the request with HTTP 429 although capacity exists.
   limits stay in the guard's config, so the two cannot drift apart. Only
   endpoints in `scope` count as room.
 - The guard must fail closed: a filter that returns every endpoint when all
-  are full never shows a full revision. A `concurrency-detector` with
-  `failOpen` unset or `true` is rejected at startup.
+  are full never shows a full revision. A `utilization-detector`, or a
+  `concurrency-detector` with `failOpen` unset or `true`, is rejected at
+  startup.
 - Nothing is stored: the next request is drawn again as usual, so only the
   overflowed request leaves the drawn revision.
 - When no revision has room, the drawn revision is kept. A strict revision

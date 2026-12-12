@@ -149,6 +149,7 @@ lifecycle handled by the router.
 | `llm_d_epp_request_streaming_tpot_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Time per output token for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_streaming_itl_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Inter-token latency for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_body_fields_sanitized_total` | Counter | `component`, `route`, `action` | External text requests where EPP stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. |
+| `llm_d_epp_trusted_caller_auth_failures_total` | Counter | `reason` | Requests carrying router-owned body fields that failed `x-llm-d-trusted-caller-auth` verification (`missing`, `malformed`, `expired`, or `invalid`). |
 
 Requests answered locally by a responder, such as `GET /v1/models`, are not counted in
 `llm_d_epp_request_total` or `llm_d_epp_request_size_bytes`. A responder error is counted in
@@ -257,11 +258,11 @@ whose body reached the EPP and whose ending the EPP observes.
 
 | `outcome` | Meaning | `reason` |
 |---|---|---|
-| `completed` | The model server answered with a status below 400 and the response finished. | empty |
+| `completed` | The model server answered with a status below 400 and the response finished without an error event. | empty |
 | `rejected` | Dropped before it reached a model server. | The `x-llm-d-request-dropped-reason` value sent to the client, for example `rejected-saturated` or `rejected-flow-limit`. |
 | `evicted` | Dispatched, then evicted to free capacity. | The dropped-reason value, for example `evicted`. |
 | `cancelled` | The stream was torn down before the response finished, usually because the client disconnected, either while queued or after dispatch. | `rejected-context-cancelled` if the client left while queued, otherwise empty. |
-| `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status or a gRPC error status in the trailers. | The `error_code` value used by `llm_d_epp_request_error_total`. |
+| `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status, a gRPC error status in the trailers, or an error event in a streamed response, classified by the status the event names. | The `error_code` value used by `llm_d_epp_request_error_total`. |
 
 When more than one applies, `evicted` wins over the error that ends the stream, and an error or a
 4xx or 5xx status wins over `cancelled`, unless the error only says the client left while queued.
@@ -404,9 +405,11 @@ tool names, or tool arguments, and do not measure model-server tool-parser quali
 ### Baggage trace attributes
 
 `--trace-baggage-keys` takes a comma-separated list of W3C Baggage keys. EPP records each listed
-key found in the request's `baggage` header as an attribute on the request span, named after the
-key. The list is empty by default, which records none. Values longer than 256 bytes are cut to
-that length. An attribute EPP sets itself keeps its value when a baggage key has the same name.
+key found in the request's `baggage` headers as an attribute on the request span, named after the
+key. Multiple `baggage` headers are merged, and a repeated key keeps its last value. If the
+combined headers exceed 8192 bytes, all baggage is dropped. The list is empty by default, which
+records none. Values longer than 256 bytes are cut to that length. An attribute EPP sets itself
+keeps its value when a baggage key has the same name.
 Baggage is set by the client, so list only keys that are safe to export to the tracing backend.
 
 ### Inference pool
@@ -499,7 +502,7 @@ decisions.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_config_reload_total` | Counter | `result` | Reload activity by result. Values are `success`, `invalid`, `unsupported`, `read_error`, and `watch_error`. |
+| `llm_d_epp_config_reload_total` | Counter | `result` | Reload activity by result. Values are `success`, `invalid`, `unsupported`, `read_error`, and `watch_error`. `watch_error` includes watcher setup failures and errors reported by a running watcher. |
 | `llm_d_epp_config_active_generation` | Gauge | None | Active scheduler generation. Starts at 1 when file watching is enabled and increases on each successful reload. |
 | `llm_d_epp_config_last_reload_success_timestamp_seconds` | Gauge | None | Unix timestamp of the last successful reload. Starts at 0. |
 
@@ -616,7 +619,7 @@ multi-cluster hub and updated once per request it routes; `cluster` is the clust
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_multicluster_rendezvous_decisions_total` | Counter | `plugin_name`, `cluster`, `decision` | Requests routed, by decision: `home` (hashed cluster), `pin` (tenant's pinned cluster), `kept` (stays on its spill cluster), `spill` (home full or down, the scorers picked this cluster), `failover` (home down or without ready pods, and no cluster had room). |
-| `llm_d_epp_multicluster_rendezvous_moved_entries` | Gauge | `plugin_name` | Conversations kept on a cluster other than their home. |
+| `llm_d_epp_multicluster_rendezvous_moved_entries` | Gauge | `plugin_name` | Entries in the moved table: conversations kept on a cluster other than their home, and moved conversations that went back home. |
 
 ### Prefix cache indexer (approximate)
 
@@ -713,13 +716,13 @@ request token metrics come from the model server's response, so a request that f
 usage is counted in the predicted rate and absent from the delivered rate. Do not divide across the
 two pairs.
 
-The `prefill` attribution matches the `nixlv2` and `offloading` KV connectors when the prefill
-response carries a usage block; without one, the decode pod's count is returned. Under
-`offloading`, a decode pod that fails to pull the prefill blocks and recomputes the prompt still
-reports the prefill pod's count. The `shared-storage`, `sglang`, and `mooncake` connectors return the decoder's
-usage unchanged, so for a disaggregated request `llm_d_epp_request_cached_tokens` carries the decode
-pod's count while the prediction describes the prefill pod. Under those connectors the gap between
-the ratios is not index accuracy.
+The `prefill` attribution matches the `nixlv2`, `offloading`, and `shared-storage` KV connectors
+when the prefill response carries a usage block; without one, the decode pod's count is returned.
+Under `offloading` and `shared-storage`, a decode pod that fails to load the prefill blocks and
+recomputes the prompt still reports the prefill pod's count. The `sglang` and `mooncake` connectors
+return the decoder's usage unchanged, so for a disaggregated request
+`llm_d_epp_request_cached_tokens` carries the decode pod's count while the prediction describes the
+prefill pod. Under those connectors the gap between the ratios is not index accuracy.
 
 The two maxima are scoped differently from each other for a disaggregated request.
 `llm_d_epp_prefix_best_predicted_cached_tokens` covers the prefill profile's scored candidates,
@@ -889,7 +892,8 @@ included. Requests that fail earlier, such as a body that cannot be parsed, are 
   `requestHandler.composeFairnessIDs` is enabled.
 - `derived_root`: no header, and the agent-lineage plugin derived a program root.
 - `agent_identity`: no header, and the agent identity plugin supplied an ID.
-- `default`: neither, so the request uses `default-flow`.
+- `tenant_key`: no header, and a RequestHeaderProcessor produced a tenant through `TenantKey`.
+- `default`: none of the above, so the request uses `default-flow`.
 
 `inference_pool` is the pool the EPP serves, the same value as the `name` label on the inference
 pool metrics. Flow Control metrics leave `inference_pool` empty when the EPP runs without
@@ -901,21 +905,23 @@ identity or `default-flow`. A gateway in front of the EPP should set the fairnes
 overwrite any client-supplied value under both header names.
 
 When `requestHandler.composeFairnessIDs` is enabled, a request carrying both the header and an
-agent identity is recorded under the composed `<tenant>/<session>` ID with `source="header"`. The
-tenant part is percent-encoded (`%` to `%25`, `/` to `%2F`), so the first segment is always the
-whole tenant. On such a pool, `llm_d:epp_named_fairness_ids:count5m` counts distinct composed IDs,
-which are sessions rather than tenants, `llm_d:epp_request_running:ratio` splits a tenant's share
-across its sessions, and `llm_d:epp_agent_sessions:count5m` does not count tenant-stamped sessions
-because those requests resolve with `source="header"`.
+agent identity is recorded under the composed `<tenant>/<session>` ID with `source="header"`. A
+tenant produced through `TenantKey` composes the same way and is recorded with
+`source="tenant_key"`. The tenant part is percent-encoded (`%` to `%25`, `/` to `%2F`), so the
+first segment is always the whole tenant. On such a pool, `llm_d:epp_named_fairness_ids:count5m`
+counts distinct composed IDs, which are sessions rather than tenants,
+`llm_d:epp_request_running:ratio` splits a tenant's share across its sessions, and
+`llm_d:epp_agent_sessions:count5m` does not count tenant-stamped sessions
+because those requests resolve with `source="header"` or `source="tenant_key"`.
 
 The `fairness_id` label uses the shared cap described in [Metrics catalog](#metrics-catalog).
 Scheduling and Flow Control always use the original ID; only the label is folded. Per replica:
 
 - `fairness_id` takes at most cap + 2 values (`default-flow` and `other` on top of the cap), plus
   at most one for each distinct fairness ID named in a `flowWeights` table.
-  `llm_d_epp_fairness_id_resolved_total` has about cap + 3 series, and at most 2 × cap + 5 when
-  the same IDs arrive from both the header and agent identity, plus one for each `flowWeights` ID
-  and source it arrives from.
+  `llm_d_epp_fairness_id_resolved_total` has about cap + 3 series, at most 2 × cap + 5 when the
+  same IDs arrive from both the header and agent identity, and one more cap for each further
+  source the same IDs arrive from, plus one for each `flowWeights` ID and source it arrives from.
 - Cap slots are not freed until the EPP restarts. Short-lived agent session IDs can fill the cap,
   after which new header IDs are folded too.
 - A client that sends `default-flow` or `other` as its ID is counted with `source="header"`. A
@@ -936,9 +942,9 @@ in-flight requests:
 
 | Rule | Value |
 |---|---|
-| `llm_d:epp_named_fairness_ids:count5m` | Header IDs, including composed `<tenant>/<session>` IDs, that sent at least one request in the last 5 minutes. `default-flow` and `other` are excluded. |
-| `llm_d:epp_named_fairness_ids:incomplete5m` | 1 when header IDs were folded in the same window, so the count is a lower bound; otherwise 0. |
-| `llm_d:epp_agent_sessions:count5m` | Agent identity or derived-root IDs that sent at least one request in the last 5 minutes. A lower bound once `llm_d_epp_fairness_id_overflow_total{source=~"agent_identity\|derived_root"}` increases. With `requestHandler.composeFairnessIDs` enabled, tenant-stamped sessions resolve with `source="header"` and are not counted here. |
+| `llm_d:epp_named_fairness_ids:count5m` | Header and `TenantKey` IDs, including composed `<tenant>/<session>` IDs, that sent at least one request in the last 5 minutes. An ID that arrives from both sources counts once. `default-flow` and `other` are excluded. |
+| `llm_d:epp_named_fairness_ids:incomplete5m` | 1 when header or `TenantKey` IDs were folded in the same window, so the count is a lower bound; otherwise 0. |
+| `llm_d:epp_agent_sessions:count5m` | Agent identity or derived-root IDs that sent at least one request in the last 5 minutes. A lower bound once `llm_d_epp_fairness_id_overflow_total{source=~"agent_identity\|derived_root"}` increases. With `requestHandler.composeFairnessIDs` enabled, tenant-stamped sessions resolve with `source="header"` or `source="tenant_key"` and are not counted here. |
 | `llm_d:epp_request_running:ratio` | Each fairness ID's share of `llm_d_epp_request_running` (dispatched, unfinished requests) per pool, summed across EPP replicas before dividing. `other` and `default-flow` count in the total, so the values in a pool sum to 1, and an ID's share is a lower bound while `other` is above 0. Queued requests are not included. While the pool is busy, an ID a replica has served reports 0 when nothing is in flight; an idle pool has no sample. |
 
 The rules group by `namespace` and `inference_pool`, so the scrape must attach a `namespace`
@@ -997,7 +1003,7 @@ keeps its InferenceObjective priority.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_qos_contract_decisions_total` | Counter | `team`, `class`, `served_class`, `decision`, `reason`, `mode` | `decision` is `within_contract`, `downgraded`, `rejected_concurrency`, `rejected_size` or `rejected_daily`. `reason` is the limit a downgraded or rejected request exceeded (`size`, `daily` or `concurrency`) and is empty within the contract. `served_class` is empty for rejections. |
+| `llm_d_epp_qos_contract_decisions_total` | Counter | `team`, `class`, `served_class`, `decision`, `reason`, `mode` | `decision` is `within_contract`, `downgraded`, `rejected_concurrency`, `rejected_size`, `rejected_daily` or `rejected_rate`. `reason` is the limit a downgraded or rejected request exceeded (`size`, `daily`, `concurrency` or `rate`) and is empty within the contract. `served_class` is empty for rejections. |
 | `llm_d_epp_qos_contract_charged_tokens_total` | Counter | `team`, `served_class` | Weighted tokens charged after refunds. |
 | `llm_d_epp_qos_contract_inflight_requests` | Gauge | `team` | Requests counted against the concurrency commit. |
 
@@ -1066,6 +1072,37 @@ This plugin records the routing decision for each request.
     disaggregation mode. Sudden ratio changes may indicate configuration issues, workload shifts, or
     problems in the decision logic.
 
+#### `kv-compat-pd-decider`
+
+This Alpha plugin records requests it serves decode-only for KV compatibility.
+
+#### `llm_d_epp_kv_compat_prefill_declined_total`
+
+*   **Type:** Counter
+*   **Labels:**
+    *   `plugin_name`: the `kv-compat-pd-decider` plugin instance
+*   **Description:** Counts requests for which no prefill endpoint could exchange KV with the
+    selected decode endpoint, so remote prefill was declined.
+*   **Actionability:** A sustained rate means the prefill pool has no endpoint whose
+    compatibility key the decode endpoints accept. Check the keys on both pools.
+
+#### `nixl-health-pd-decider`
+
+This Alpha plugin records requests it serves decode-only because NIXL transfers to the decode
+endpoint are failing.
+
+#### `llm_d_epp_nixl_health_prefill_declined_total`
+
+*   **Type:** Counter
+*   **Labels:**
+    *   `plugin_name`: the `nixl-health-pd-decider` plugin instance
+*   **Description:** Counts requests for which remote prefill was declined because the selected
+    decode endpoint was in a decline period after its engine reported failed NIXL transfers at or
+    above the configured threshold.
+*   **Actionability:** A sustained rate means KV transfers to one or more decode endpoints keep
+    failing. Compare `llm_d_epp_per_endpoint_nixl_failed_transfers_total` across decode endpoints
+    and check the NIXL path between the prefill and decode pools.
+
 #### `disaggregatedset-rollout-screener`
 
 This Alpha plugin records revision-match failures and revision-gating state.
@@ -1105,8 +1142,8 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`. Priority `>= 0` and a nil request are not counted. `not_applicable` is an empty candidate list. |
-| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`. A request that is not sheddable and a nil request are not counted. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including requests that are not sheddable. A nil request and an empty candidate list leave it unchanged. |
 
 ### Flow control
 
@@ -1137,6 +1174,9 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
 | `llm_d_epp_flow_control_pending_reclaim` | Gauge | `inference_pool` | Outstanding and cooling reclamation debit. |
 | `llm_d_epp_flow_control_revocation_confirmation_seconds` | Histogram | `inference_pool` | Time from revocation to confirmed stream termination. |
+| `llm_d_epp_flow_control_replicas_queue_size` | Gauge | `priority`, `inference_pool` | Requests held across all EPP replicas of the pool. Exported only when `flowControl.crossReplica` is set; every replica reports the same pool-wide value. |
+| `llm_d_epp_flow_control_replicas_recent_wait_seconds` | Gauge | `priority`, `inference_pool` | Mean queue wait of requests that left the queue in the last 30 s, dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`), across all EPP replicas. A band where most requests expire or are cancelled shows a long wait even when a few dispatch fast. Exported only when `flowControl.crossReplica` is set. |
+| `llm_d_epp_flow_control_replicas_last_dispatch_timestamp_seconds` | Gauge | `priority`, `inference_pool` | Latest time any EPP replica saw a dispatch from the band, Unix seconds. Exported only when `flowControl.crossReplica` is set. |
 
 #### `llm_d_epp_flow_control_request_queue_duration_seconds`
 
@@ -1211,8 +1251,9 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Description:** Number of candidate endpoints whose metrics are missing or older than the
     staleness threshold, as of the most recent saturation evaluation. Recorded by the utilization
     saturation detector; emitted under the `llm_d_epp` prefix only (no deprecated
-    `inference_extension_*` twin). `stage` is `prefill` or `decode` when flow control evaluates a
-    pipeline stage separately, and empty when the detector is evaluated without stage partitioning.
+    `inference_extension_*` twin). `stage` is `prefill` or `decode` when a pipeline stage is
+    evaluated separately, in the flow control dispatch cycle or on the default admission path, and
+    empty when the detector is evaluated without stage partitioning.
 *   **Usage:** A nonzero value during a dispatch stall indicates a model server metrics collection
     problem (endpoint path, port, TLS, or authentication) rather than genuine overload. Check the
     `stage` label to localize the collection problem to one pipeline stage.
@@ -1401,14 +1442,14 @@ opts in.
 | `llm_d_epp_kv_cache_events_subscriber_reconnections_total` | Counter | `pod_identifier` | ZMQ subscriber reconnection attempts. |
 | `llm_d_epp_kv_cache_events_messages_received_total` | Counter | `pod_identifier` | Messages received from ZMQ subscribers. |
 | `llm_d_epp_kv_cache_events_zmq_errors_total` | Counter | `pod_identifier`, `operation` | ZMQ subscriber errors. |
-| `llm_d_epp_kv_cache_events_live_only_subscribers` | Gauge | - | ZMQ subscribers indexing from live events only after a failed snapshot or replay load, until they follow a complete event sequence again or are removed. The failed load is logged with the pod identifier. |
+| `llm_d_epp_kv_cache_events_live_only_subscribers` | Gauge | - | ZMQ subscribers indexing from live events only after a failed snapshot load, until they follow a complete event sequence again or are removed. The failed load is logged with the pod identifier. |
 | `llm_d_epp_kv_cache_events_snapshot_load_duration_seconds` | Histogram | - | Successful snapshot loads, from the request until the batches are queued for indexing. Failed and unavailable snapshots are counted in `llm_d_epp_kv_cache_events_zmq_errors_total` with `operation="snapshot"`. |
 | `llm_d_epp_kv_cache_events_pool_queue_depth` | Gauge | - | Messages queued across event-pool workers. |
 | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
 | `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream (`seq > lastSeq + 1`). |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
 | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
-| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Replayed and snapshot rebuild batches are excluded. |
+| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Snapshot rebuild batches are excluded. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |

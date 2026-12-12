@@ -158,6 +158,9 @@ func (i *indexer) Add(hashes []blockHash, pod server) []blockHash {
 	var inserted []blockHash
 	for idx := len(hashes) - 1; idx >= 0; idx-- {
 		if pc.lru.Add(hashes[idx]) {
+			if inserted == nil {
+				inserted = make([]blockHash, 0, min(idx+1, 16))
+			}
 			inserted = append(inserted, hashes[idx])
 		}
 	}
@@ -188,12 +191,26 @@ func (i *indexer) Remove(hashes []blockHash, pod ServerID) {
 // LRU.
 func (i *indexer) MatchLongestPrefix(hashes []blockHash, candidates []ServerID) []int {
 	res := make([]int, len(candidates))
-	if len(hashes) == 0 {
-		return res
+	i.matchLongestPrefixInto(hashes, candidates, res)
+	return res
+}
+
+// matchLongestPrefixInto writes each candidate's matched prefix length into res.
+// res must have length len(candidates).
+func (i *indexer) matchLongestPrefixInto(hashes []blockHash, candidates []ServerID, res []int) {
+	clear(res)
+	if len(hashes) == 0 || len(candidates) == 0 {
+		return
 	}
 	// Release i.mu before waiting on pod locks, so a pending RemovePod or new
 	// pod does not stall other queries behind an in-progress Add.
-	caches := make([]*podCache, len(candidates))
+	var stackCaches [stackCandidateLimit]*podCache
+	var caches []*podCache
+	if len(candidates) <= len(stackCaches) {
+		caches = stackCaches[:len(candidates)]
+	} else {
+		caches = make([]*podCache, len(candidates))
+	}
 	i.mu.RLock()
 	for j, c := range candidates {
 		caches[j] = i.pods[c]
@@ -208,7 +225,6 @@ func (i *indexer) MatchLongestPrefix(hashes []blockHash, candidates []ServerID) 
 		res[j] = runLength(pc.lru, hashes)
 		pc.mu.RUnlock()
 	}
-	return res
 }
 
 // runLength returns the largest n such that the LRU holds hashes[n-1], relying
