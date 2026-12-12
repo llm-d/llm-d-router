@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -340,8 +341,30 @@ func (s *Server) prefill(w http.ResponseWriter, r *http.Request, prefillPodHostP
 	pw := &bufferedResponseWriter{}
 	prefillStart := time.Now()
 	_, _ = toolFields.compareValidatedDispatched(pbody)
-	prefillErr := servePrefill(prefillHandler, pw, preq)
+	// Bound the attempt by Config.PrefillTimeout. Without it a prefiller that
+	// accepts the connection but never answers holds the request open with no
+	// deadline, the same way the NIXLv2 and concurrent-dispatch legs are bounded.
+	attemptCtx := preq.Context()
+	if s.config.PrefillTimeout > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(attemptCtx, s.config.PrefillTimeout)
+		defer cancel()
+	}
+	prefillErr := servePrefill(prefillHandler, pw, preq.WithContext(attemptCtx))
 	observeStageDuration(r.Context(), routing.StagePrefill, time.Since(prefillStart))
+
+	// A timeout ends the attempt before a complete response arrives. The request
+	// context is still live, so the deadline is this attempt's, not a client
+	// disconnect's.
+	if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && preq.Context().Err() == nil &&
+		(prefillErr != nil || prefillAttemptFailed(pw)) {
+		observeStageError(r.Context(), routing.StagePrefill)
+		logger.Error(context.DeadlineExceeded, "prefill request timed out", "timeout", s.config.PrefillTimeout.String())
+		if err := s.sendPrefillTimeout(w, r); err != nil {
+			logger.Error(err, "failed to send prefill timeout response to client")
+		}
+		return nil, nil, context.DeadlineExceeded
+	}
 
 	if prefillErr != nil {
 		// The reverse proxy also aborts the prefill body copy when the client

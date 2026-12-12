@@ -19,6 +19,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -349,14 +350,39 @@ func (s *Server) runSequentialPD(w http.ResponseWriter, r *http.Request, prefill
 	)
 	prefillStart := time.Now()
 
+	// Bound the prefill leg by Config.PrefillTimeout. Without it a prefiller that
+	// accepts the connection but never answers holds the request open with no
+	// deadline, the same way the NIXLv2 and concurrent-dispatch legs are bounded.
+	attemptCtx := prefillCtx
+	if s.config.PrefillTimeout > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(prefillCtx, s.config.PrefillTimeout)
+		defer cancel()
+	}
+
 	pw := &bufferedResponseWriter{}
-	prefillErr := leg.runPrefill(prefillCtx, prefillHandler, pw, r, prefillSpan)
+	prefillErr := leg.runPrefill(attemptCtx, prefillHandler, pw, r, prefillSpan)
 	prefillDuration := time.Since(prefillStart)
 	observeStageDuration(r.Context(), routing.StagePrefill, prefillDuration)
 	prefillSpan.SetAttributes(
 		semconv.LLMDPDProxyPrefillStatusCode(pw.statusCode),
 		semconv.LLMDPDProxyPrefillDurationMs(float64(prefillDuration.Milliseconds())),
 	)
+	// A timeout ends the attempt before a complete response arrives. The request
+	// context is still live, so the deadline is this leg's, not a client
+	// disconnect's.
+	if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && prefillCtx.Err() == nil &&
+		(prefillErr != nil || prefillAttemptFailed(pw)) {
+		observeStageError(r.Context(), routing.StagePrefill)
+		prefillSpan.SetStatus(codes.Error, "prefill request timed out")
+		prefillSpan.End()
+		logger.Error(context.DeadlineExceeded, "sequential prefill request timed out",
+			"connector", connector, "timeout", s.config.PrefillTimeout.String())
+		if err := s.sendPrefillTimeout(w, r); err != nil {
+			logger.Error(err, "failed to send prefill timeout response")
+		}
+		return
+	}
 	if !leg.completePrefill(prefillCtx, w, r, pw, prefillErr, prefillSpan) {
 		return
 	}
