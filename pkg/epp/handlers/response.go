@@ -127,6 +127,10 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 				reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
 			}
 		}
+		if len(parseBytes) != 0 && reqCtx.SchedulingRequest != nil &&
+			reqCtx.observesGeneratedStream() {
+			reqCtx.observeOpenAIStream(parseBytes, time.Now())
+		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
 	}
@@ -648,8 +652,10 @@ func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *Req
 // client never sees it.
 func (s *StreamingServer) generateResponseHeaderResponse(reqCtx *RequestContext) *extProcPb.ProcessingResponse {
 	mutation := &extProcPb.HeaderMutation{SetHeaders: s.generateResponseHeaders(reqCtx)}
-	if _, ok := reqCtx.Response.Headers[routing.FailedStageHeader]; ok {
-		mutation.RemoveHeaders = []string{routing.FailedStageHeader}
+	for _, header := range []string{routing.FailedStageHeader, routing.PDExecutionHeader} {
+		if _, ok := reqCtx.Response.Headers[header]; ok {
+			mutation.RemoveHeaders = append(mutation.RemoveHeaders, header)
+		}
 	}
 	return &extProcPb.ProcessingResponse{
 		Response: &extProcPb.ProcessingResponse_ResponseHeaders{
@@ -714,7 +720,7 @@ func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*con
 		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.Response.duplicateInbound.Has(key) {
 			continue
 		}
-		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
+		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader || key == routing.PDExecutionHeader {
 			continue
 		}
 		headers = append(headers, &configPb.HeaderValueOption{
