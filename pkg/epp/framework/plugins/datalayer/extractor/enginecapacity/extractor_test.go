@@ -1,0 +1,566 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package enginecapacity
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
+)
+
+// captureRegistrar collects PendingRegistrations for test inspection.
+type captureRegistrar struct {
+	regs []fwkdl.PendingRegistration
+}
+
+func (r *captureRegistrar) Register(reg fwkdl.PendingRegistration) error {
+	r.regs = append(r.regs, reg)
+	return nil
+}
+
+func (r *captureRegistrar) epHandler() fwkdl.EndpointExtractor {
+	for _, reg := range r.regs {
+		if ext, ok := reg.Extractor.(fwkdl.EndpointExtractor); ok {
+			return ext
+		}
+	}
+	return nil
+}
+
+func (r *captureRegistrar) podHandler() fwkdl.NotificationExtractor {
+	for _, reg := range r.regs {
+		if ext, ok := reg.Extractor.(fwkdl.NotificationExtractor); ok {
+			return ext
+		}
+	}
+	return nil
+}
+
+const (
+	testPluginName = "test"
+	testNamespace  = "default"
+)
+
+func readCapacity(ep fwkdl.Endpoint) (*attrenginecapacity.EngineCapacity, bool) {
+	dk := attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(testPluginName)
+	raw, ok := ep.GetAttributes().Get(dk)
+	if !ok {
+		return nil, false
+	}
+	c, ok := raw.(*attrenginecapacity.EngineCapacity)
+	return c, ok
+}
+
+// newRankEndpoint creates an endpoint whose NamespacedName uses the rank suffix
+// matching the real datastore convention (pod.Name + "-rank-" + idx).
+func newRankEndpoint(podName string, rank int) fwkdl.Endpoint {
+	epName := fmt.Sprintf("%s-rank-%d", podName, rank)
+	return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:     types.NamespacedName{Name: epName, Namespace: testNamespace},
+		Name:   podName,
+		Labels: map[string]string{"app": "vllm"},
+	}, nil)
+}
+
+// makePod builds an unstructured Pod with the given containers, readiness, and
+// deletion state. Each container is a map with optional "command" and "args"
+// string slices.
+func makePod(name string, ready bool, containers ...map[string]any) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(podGVK)
+	u.SetName(name)
+	u.SetNamespace(testNamespace)
+	status := "False"
+	if ready {
+		status = "True"
+	}
+	_ = unstructured.SetNestedSlice(u.Object, []any{
+		map[string]any{"type": "Ready", "status": status},
+	}, "status", "conditions")
+	if containers != nil {
+		list := make([]any, 0, len(containers))
+		for _, c := range containers {
+			list = append(list, c)
+		}
+		_ = unstructured.SetNestedSlice(u.Object, list, "spec", "containers")
+	}
+	return u
+}
+
+func container(command, args []string) map[string]any {
+	c := map[string]any{"name": "vllm"}
+	if command != nil {
+		list := make([]any, 0, len(command))
+		for _, s := range command {
+			list = append(list, s)
+		}
+		c["command"] = list
+	}
+	if args != nil {
+		list := make([]any, 0, len(args))
+		for _, s := range args {
+			list = append(list, s)
+		}
+		c["args"] = list
+	}
+	return c
+}
+
+// getHandlers creates an EngineCapacityExtractor and returns its endpoint and
+// pod handlers via a captureRegistrar.
+func getHandlers(t *testing.T) (*EngineCapacityExtractor, fwkdl.EndpointExtractor, fwkdl.NotificationExtractor) {
+	t.Helper()
+	plugin, err := Factory(testPluginName, nil, nil)
+	if err != nil {
+		t.Fatalf("Factory: %v", err)
+	}
+	ext := plugin.(*EngineCapacityExtractor)
+	var reg captureRegistrar
+	if err := ext.RegisterDependencies(&reg); err != nil {
+		t.Fatalf("RegisterDependencies: %v", err)
+	}
+	epH := reg.epHandler()
+	podH := reg.podHandler()
+	if epH == nil {
+		t.Fatal("no EndpointExtractor registered")
+	}
+	if podH == nil {
+		t.Fatal("no NotificationExtractor registered")
+	}
+	return ext, epH, podH
+}
+
+func epEvent(t fwkdl.EventType, ep fwkdl.Endpoint) fwkdl.EndpointEvent {
+	return fwkdl.EndpointEvent{Type: t, Endpoint: ep}
+}
+
+func podEvent(t fwkdl.EventType, pod *unstructured.Unstructured) fwkdl.NotificationEvent {
+	return fwkdl.NotificationEvent{Type: t, Object: pod}
+}
+
+// --- command line parsing ---
+
+func TestParseEngineLimits(t *testing.T) {
+	seqs := int64(256)
+	seqs2 := int64(128)
+	tokens2 := int64(512)
+	tests := []struct {
+		name              string
+		tokens            []string
+		wantMaxNumSeqs    *int64
+		wantMaxNumBatched *int64
+	}{
+		{name: "separate_value_form", tokens: []string{"vllm", "serve", "model", "--max-num-seqs", "256"}, wantMaxNumSeqs: &seqs},
+		{name: "inline_value_form", tokens: []string{"--max-num-seqs=256"}, wantMaxNumSeqs: &seqs},
+		{name: "both_flags", tokens: []string{"--max-num-seqs", "256", "--max-num-batched-tokens=512"}, wantMaxNumSeqs: &seqs, wantMaxNumBatched: &tokens2},
+		{name: "missing_value", tokens: []string{"--max-num-seqs"}},
+		{name: "value_is_flag", tokens: []string{"--max-num-seqs", "--max-num-batched-tokens", "512"}, wantMaxNumBatched: &tokens2},
+		{name: "zero_value_ignored", tokens: []string{"--max-num-seqs", "0"}},
+		{name: "negative_value_ignored", tokens: []string{"--max-num-seqs", "-1"}},
+		{name: "non_numeric_value_ignored", tokens: []string{"--max-num-seqs", "auto"}},
+		{name: "last_occurrence_wins", tokens: []string{"--max-num-seqs", "256", "--max-num-seqs", "128"}, wantMaxNumSeqs: &seqs2},
+		{name: "no_flags", tokens: []string{"vllm", "serve", "--model", "qwen"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotSeqs, gotTokens := parseEngineLimits(tt.tokens)
+			if !equalPtr(gotSeqs, tt.wantMaxNumSeqs) {
+				t.Errorf("maxNumSeqs = %v, want %v", ptrStr(gotSeqs), ptrStr(tt.wantMaxNumSeqs))
+			}
+			if !equalPtr(gotTokens, tt.wantMaxNumBatched) {
+				t.Errorf("maxNumBatchedTokens = %v, want %v", ptrStr(gotTokens), ptrStr(tt.wantMaxNumBatched))
+			}
+		})
+	}
+}
+
+func ptrStr(p *int64) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return strconv.FormatInt(*p, 10)
+}
+
+func equalPtr(got, want *int64) bool {
+	if got == nil || want == nil {
+		return got == want
+	}
+	return *got == *want
+}
+
+func TestParsePodEngineCapacity_ContainerOrder(t *testing.T) {
+	pod := makePod("worker-1", true,
+		container([]string{"sidecar"}, []string{"--verbose"}),
+		container(nil, []string{"--max-num-seqs", "256", "--max-num-batched-tokens", "512"}),
+	)
+	got := parsePodEngineCapacity(pod)
+	if got == nil {
+		t.Fatal("expected EngineCapacity")
+	}
+	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 256 {
+		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got.MaxNumSeqs))
+	}
+	if got.MaxNumBatchedTokens == nil || *got.MaxNumBatchedTokens != 512 {
+		t.Errorf("MaxNumBatchedTokens = %v, want 512", ptrStr(got.MaxNumBatchedTokens))
+	}
+}
+
+func TestParsePodEngineCapacity_CommandAndArgsCombined(t *testing.T) {
+	pod := makePod("worker-2", true,
+		container([]string{"vllm", "serve", "model"}, []string{"--max-num-batched-tokens=4096"}),
+	)
+	got := parsePodEngineCapacity(pod)
+	if got == nil {
+		t.Fatal("expected EngineCapacity")
+	}
+	if got.MaxNumSeqs != nil {
+		t.Errorf("MaxNumSeqs = %v, want nil", ptrStr(got.MaxNumSeqs))
+	}
+	if got.MaxNumBatchedTokens == nil || *got.MaxNumBatchedTokens != 4096 {
+		t.Errorf("MaxNumBatchedTokens = %v, want 4096", ptrStr(got.MaxNumBatchedTokens))
+	}
+}
+
+func TestParsePodEngineCapacity_ScriptStringForm(t *testing.T) {
+	// A shell wrapper carries the whole engine command line as one argument.
+	pod := makePod("worker-2b", true,
+		container([]string{"bash", "-c"}, []string{"vllm serve model --max-num-seqs 256"}),
+	)
+	got := parsePodEngineCapacity(pod)
+	if got == nil {
+		t.Fatal("expected EngineCapacity")
+	}
+	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 256 {
+		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got.MaxNumSeqs))
+	}
+}
+
+func TestParsePodEngineCapacity_NoFlags_ReturnsNil(t *testing.T) {
+	pod := makePod("worker-3", true, container(nil, []string{"--model", "qwen"}))
+	if got := parsePodEngineCapacity(pod); got != nil {
+		t.Errorf("expected nil, got %+v", got)
+	}
+}
+
+func TestParsePodEngineCapacity_NoContainers_ReturnsNil(t *testing.T) {
+	pod := makePod("worker-4", true)
+	if got := parsePodEngineCapacity(pod); got != nil {
+		t.Errorf("expected nil, got %+v", got)
+	}
+}
+
+// --- pod event then endpoint event (normal production order) ---
+
+func TestPodFirst_SingleEndpoint(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+
+	pod := makePod("worker-5", true, container(nil, []string{"--max-num-seqs", "256"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+
+	ep := newRankEndpoint("worker-5", 0)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+
+	got, ok := readCapacity(ep)
+	if !ok {
+		t.Fatal("expected EngineCapacity attribute")
+	}
+	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 256 {
+		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got.MaxNumSeqs))
+	}
+	if got.MaxNumBatchedTokens != nil {
+		t.Errorf("MaxNumBatchedTokens = %v, want nil", ptrStr(got.MaxNumBatchedTokens))
+	}
+}
+
+func TestPodFirst_MultiRank(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+
+	pod := makePod("worker-6", true, container(nil, []string{"--max-num-seqs=64"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+
+	eps := []fwkdl.Endpoint{newRankEndpoint("worker-6", 0), newRankEndpoint("worker-6", 1)}
+	for i, ep := range eps {
+		if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+			t.Fatalf("epH.Extract rank %d: %v", i, err)
+		}
+	}
+
+	for i, ep := range eps {
+		got, ok := readCapacity(ep)
+		if !ok {
+			t.Fatalf("rank %d: expected EngineCapacity attribute", i)
+		}
+		if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 64 {
+			t.Errorf("rank %d: MaxNumSeqs = %v, want 64", i, ptrStr(got.MaxNumSeqs))
+		}
+	}
+}
+
+// --- endpoint event then pod event (race edge case) ---
+
+func TestEndpointFirst_StampedByLaterPodEvent(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+
+	ep := newRankEndpoint("worker-7", 0)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	if _, ok := readCapacity(ep); ok {
+		t.Fatal("expected no attribute before the pod event")
+	}
+
+	pod := makePod("worker-7", true, container(nil, []string{"--max-num-seqs", "32"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+
+	got, ok := readCapacity(ep)
+	if !ok {
+		t.Fatal("expected EngineCapacity attribute after the pod event")
+	}
+	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 32 {
+		t.Errorf("MaxNumSeqs = %v, want 32", ptrStr(got.MaxNumSeqs))
+	}
+}
+
+// --- pods without discoverable limits ---
+
+func TestPodWithoutFlags_NoAttribute(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+
+	pod := makePod("worker-8", true, container(nil, []string{"--model", "qwen"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+
+	ep := newRankEndpoint("worker-8", 0)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	if _, ok := readCapacity(ep); ok {
+		t.Error("expected no EngineCapacity attribute for a pod without engine limits")
+	}
+}
+
+// --- readiness filtering and cache lifecycle ---
+
+func TestNotReadyPod_NotCached(t *testing.T) {
+	ext, epH, podH := getHandlers(t)
+
+	pod := makePod("worker-9", false, container(nil, []string{"--max-num-seqs", "256"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+
+	ep := newRankEndpoint("worker-9", 0)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	if _, ok := readCapacity(ep); ok {
+		t.Error("expected no EngineCapacity attribute for a not-ready pod")
+	}
+
+	ext.mu.Lock()
+	_, cached := ext.capacities[types.NamespacedName{Name: "worker-9", Namespace: testNamespace}]
+	ext.mu.Unlock()
+	if cached {
+		t.Error("expected capacity not cached for not-ready pod")
+	}
+}
+
+func TestNotReadyEvictsCache(t *testing.T) {
+	ext, _, podH := getHandlers(t)
+
+	podKey := types.NamespacedName{Name: "worker-10", Namespace: testNamespace}
+	ready := makePod("worker-10", true, container(nil, []string{"--max-num-seqs", "256"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, ready)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	ext.mu.Lock()
+	_, cached := ext.capacities[podKey]
+	ext.mu.Unlock()
+	if !cached {
+		t.Fatal("precondition: expected capacity cached")
+	}
+
+	notReady := makePod("worker-10", false, container(nil, []string{"--max-num-seqs", "256"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, notReady)); err != nil {
+		t.Fatalf("podH.Extract not-ready: %v", err)
+	}
+	ext.mu.Lock()
+	_, still := ext.capacities[podKey]
+	ext.mu.Unlock()
+	if still {
+		t.Error("expected capacity cache evicted when pod becomes not-ready")
+	}
+}
+
+func TestPodDelete_ClearsCache(t *testing.T) {
+	ext, _, podH := getHandlers(t)
+
+	podKey := types.NamespacedName{Name: "worker-11", Namespace: testNamespace}
+	ready := makePod("worker-11", true, container(nil, []string{"--max-num-seqs", "256"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, ready)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+
+	deleted := makePod("worker-11", false)
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventDelete, deleted)); err != nil {
+		t.Fatalf("podH.Extract delete: %v", err)
+	}
+	ext.mu.Lock()
+	_, still := ext.capacities[podKey]
+	ext.mu.Unlock()
+	if still {
+		t.Error("expected capacity cache cleared on pod delete")
+	}
+}
+
+func TestPodUpdate_RestampsEndpoints(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+
+	ep := newRankEndpoint("worker-12", 0)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+
+	first := makePod("worker-12", true, container(nil, []string{"--max-num-seqs", "16"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, first)); err != nil {
+		t.Fatalf("podH.Extract first: %v", err)
+	}
+	got, ok := readCapacity(ep)
+	if !ok || got.MaxNumSeqs == nil || *got.MaxNumSeqs != 16 {
+		t.Fatalf("MaxNumSeqs = %v, want 16", ptrStr(got.MaxNumSeqs))
+	}
+
+	// The same pod name is recreated with different limits (StatefulSet rollout).
+	second := makePod("worker-12", true, container(nil, []string{"--max-num-seqs", "48"}))
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, second)); err != nil {
+		t.Fatalf("podH.Extract second: %v", err)
+	}
+	got, ok = readCapacity(ep)
+	if !ok || got.MaxNumSeqs == nil || *got.MaxNumSeqs != 48 {
+		t.Errorf("MaxNumSeqs = %v, want 48 after update", ptrStr(got.MaxNumSeqs))
+	}
+}
+
+func TestEndpointDelete_RemovesFromMap(t *testing.T) {
+	ext, epH, _ := getHandlers(t)
+
+	podKey := types.NamespacedName{Name: "worker-13", Namespace: testNamespace}
+	ep0 := newRankEndpoint("worker-13", 0)
+	ep1 := newRankEndpoint("worker-13", 1)
+	_ = epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep0))
+	_ = epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep1))
+
+	ext.mu.Lock()
+	count := len(ext.endpoints[podKey])
+	ext.mu.Unlock()
+	if count != 2 {
+		t.Fatalf("precondition: expected 2 endpoints, got %d", count)
+	}
+
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventDelete, ep0)); err != nil {
+		t.Fatalf("epH.Extract delete: %v", err)
+	}
+	ext.mu.Lock()
+	count = len(ext.endpoints[podKey])
+	ext.mu.Unlock()
+	if count != 1 {
+		t.Errorf("expected 1 endpoint after deleting rank-0, got %d", count)
+	}
+
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventDelete, ep1)); err != nil {
+		t.Fatalf("epH.Extract delete: %v", err)
+	}
+	ext.mu.Lock()
+	_, still := ext.endpoints[podKey]
+	ext.mu.Unlock()
+	if still {
+		t.Error("expected pod entry removed from map when all endpoints deleted")
+	}
+}
+
+// --- registration ---
+
+func TestRegisterDependencies_RegistersBothHandlers(t *testing.T) {
+	plugin, err := Factory("", nil, nil)
+	if err != nil {
+		t.Fatalf("Factory: %v", err)
+	}
+	var reg captureRegistrar
+	if err := plugin.(*EngineCapacityExtractor).RegisterDependencies(&reg); err != nil {
+		t.Fatalf("RegisterDependencies: %v", err)
+	}
+	if len(reg.regs) != 2 {
+		t.Fatalf("expected 2 registrations, got %d", len(reg.regs))
+	}
+	if reg.epHandler() == nil {
+		t.Error("no EndpointExtractor registered")
+	}
+	if reg.podHandler() == nil {
+		t.Error("no NotificationExtractor registered")
+	}
+}
+
+func TestPodHandler_GVK(t *testing.T) {
+	_, _, podH := getHandlers(t)
+	gvk := podH.GVK()
+	if gvk.Group != "" || gvk.Version != "v1" || gvk.Kind != "Pod" {
+		t.Errorf("unexpected GVK: %v", gvk)
+	}
+}
+
+func TestTypedName_DefaultsToPluginType(t *testing.T) {
+	plugin, err := Factory("", nil, nil)
+	if err != nil {
+		t.Fatalf("Factory: %v", err)
+	}
+	tn := plugin.TypedName()
+	if tn.Type != attrenginecapacity.EngineCapacityExtractorType {
+		t.Errorf("type = %q, want %q", tn.Type, attrenginecapacity.EngineCapacityExtractorType)
+	}
+	if tn.Name != attrenginecapacity.EngineCapacityExtractorType {
+		t.Errorf("name = %q, want %q", tn.Name, attrenginecapacity.EngineCapacityExtractorType)
+	}
+}
+
+func TestProduces_DeclaresEngineCapacity(t *testing.T) {
+	plugin, err := Factory(testPluginName, nil, nil)
+	if err != nil {
+		t.Fatalf("Factory: %v", err)
+	}
+	produces := plugin.(fwkplugin.ProducerPlugin).Produces()
+	dk := attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(testPluginName)
+	if _, ok := produces[dk]; !ok {
+		t.Errorf("Produces() does not declare key %v", dk)
+	}
+}
