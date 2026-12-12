@@ -35,7 +35,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -374,15 +373,10 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 		return
 	}
 
-	reqUUID, err := uuid.NewUUID()
-	if err != nil {
-		logger.Error(err, "failed to generate request ID")
-		if err := errorBadGateway(w, r); err != nil {
-			logger.Error(err, "failed to send error response to client")
-		}
+	requestID, ok := s.newECRequestID(w, r)
+	if !ok {
 		return
 	}
-	requestID := reqUUID.String()
 
 	if len(encodeEndPoints) > 0 {
 		fail := func(err error) {

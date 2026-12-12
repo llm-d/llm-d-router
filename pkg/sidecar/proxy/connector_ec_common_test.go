@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
@@ -333,6 +334,82 @@ func TestECPipelineResponsesImage(t *testing.T) {
 				assert.Nil(t, prefillECParams, "ec-example must not synthesize ec_transfer_params")
 			}
 		})
+	}
+}
+
+// TestECPipelineRequestID pins that the encoder, prefill and decode legs carry
+// one request ID: the client's x-request-id when it is valid, a generated UUID
+// otherwise. vLLM uses the first x-request-id value, so the first value on
+// prefill and decode is the one asserted.
+func TestECPipelineRequestID(t *testing.T) {
+	tests := []struct {
+		name          string
+		incoming      string
+		wantRequestID string // empty: a generated UUID
+	}{
+		{name: "valid_incoming_id", incoming: "client-123", wantRequestID: "client-123"},
+		{name: "invalid_incoming_id", incoming: "bad id!"},
+		{name: "missing_incoming_id"},
+	}
+	for _, connector := range []string{constants.ECExampleConnector, constants.ECConnectorNIXL} {
+		for _, tt := range tests {
+			t.Run(connector+"_"+tt.name, func(t *testing.T) {
+				var encoderID, prefillID atomic.Value
+				encoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					encoderID.Store(r.Header.Values(reqcommon.RequestIDHeaderKey))
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"choices":[{"message":{"content":""}}],"ec_transfer_params":{"hash-0":{"peer_host":"10.0.0.1"}}}`))
+				}))
+				defer encoder.Close()
+				prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					prefillID.Store(r.Header.Values(reqcommon.RequestIDHeaderKey))
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"kv_transfer_params":{}}`))
+				}))
+				defer prefill.Close()
+
+				decodeURL, err := url.Parse("http://decoder:8000")
+				require.NoError(t, err)
+				srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorNIXLV2, ECConnector: connector})
+				srv.logger = log.Log
+				srv.allowlistValidator = &AllowlistValidator{}
+				var decodeID []string
+				srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					decodeID = r.Header.Values(reqcommon.RequestIDHeaderKey)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{}`))
+				})
+
+				body, err := json.Marshal(userMessageRequest(imageURLItem("https://example.com/img.jpg")))
+				require.NoError(t, err)
+				req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body))
+				if tt.incoming != "" {
+					req.Header.Set(reqcommon.RequestIDHeaderKey, tt.incoming)
+				}
+				req.Header.Set(routing.PrefillEndpointHeader, strings.TrimPrefix(prefill.URL, "http://"))
+				req.Header.Set(routing.EncoderEndpointsHeader, strings.TrimPrefix(encoder.URL, "http://"))
+				recorder := httptest.NewRecorder()
+				srv.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions)(recorder, req)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+				encoderValues, _ := encoderID.Load().([]string)
+				require.Len(t, encoderValues, 1, "the encoder request must carry exactly one x-request-id")
+				requestID, found := strings.CutSuffix(encoderValues[0], "-enc-0")
+				require.True(t, found, "encoder x-request-id %q must end in -enc-0", encoderValues[0])
+				if tt.wantRequestID != "" {
+					assert.Equal(t, tt.wantRequestID, requestID)
+				} else {
+					_, err := uuid.Parse(requestID)
+					assert.NoError(t, err, "a missing or invalid incoming ID must be replaced by a UUID, got %q", requestID)
+				}
+
+				prefillValues, _ := prefillID.Load().([]string)
+				require.NotEmpty(t, prefillValues)
+				assert.Equal(t, requestID, prefillValues[0], "prefill must carry the encoder's request ID first")
+				require.NotEmpty(t, decodeID)
+				assert.Equal(t, requestID, decodeID[0], "decode must carry the encoder's request ID first")
+			})
+		}
 	}
 }
 

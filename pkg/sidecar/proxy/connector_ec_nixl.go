@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -121,15 +120,10 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 	r = r.WithContext(context.WithValue(r.Context(), toolCallingBaselineKey, toolFields))
 
-	reqUUID, err := uuid.NewUUID()
-	if err != nil {
-		logger.Error(err, "failed to generate request ID")
-		if err := errorBadGateway(w, r); err != nil {
-			logger.Error(err, "failed to send error response to client")
-		}
+	requestID, ok := s.newECRequestID(w, r)
+	if !ok {
 		return
 	}
-	requestID := reqUUID.String()
 
 	// Step 1: fan out to encoders, collect per-image ec_transfer_params.
 	if len(encodeEndPoints) > 0 {
