@@ -29,6 +29,8 @@ import (
 	testclock "k8s.io/utils/clock/testing"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 )
 
 // fakeInFlightEvictor is a configurable InFlightEvictor for controller tests.
@@ -286,6 +288,61 @@ func TestDispatchCycle_NoQueuedDemand_NoReclamation(t *testing.T) {
 
 	h.processor.dispatchCycle(h.ctx)
 	assert.Empty(t, evictor.totalEvictCalls(), "no queued demand means nothing to reclaim for")
+}
+
+func TestDispatchCycle_CancelledDemandOnly_NoReclamation(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, testCleanupTick)
+	evictor := &fakeInFlightEvictor{inFlight: 6, evictable: 3, victimPriority: -1, hasVictim: true}
+	withReclamation(h, evictor, testReclamationConfig)
+
+	q := h.addQueue(testFlow) // Priority 10.
+	item := h.newTestItem("req-cancelled", testFlow, testTTL)
+	require.NoError(t, q.Add(item))
+	// The client disconnects while the request waits in the gated band: the controller finalizes it
+	// asynchronously and the item stays in the queue until the next cleanup sweep.
+	item.Finalize(context.Canceled)
+	require.NotNil(t, item.FinalState())
+
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.2 }
+
+	h.processor.dispatchCycle(h.ctx)
+	assert.Empty(t, evictor.totalEvictCalls(), "a band holding only cancelled requests has no demand to reclaim for")
+}
+
+func TestDispatchCycle_CancelledBesideLiveQueue_TriggersReclamation(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, testCleanupTick)
+	evictor := &fakeInFlightEvictor{inFlight: 6, evictable: 3, victimPriority: -1, hasVictim: true}
+	withReclamation(h, evictor, testReclamationConfig)
+
+	// The cancelled queue is visited first, so the scan must move on to its live sibling.
+	cancelledQueue := h.addQueue(testFlow) // Priority 10.
+	cancelled := h.newTestItem("req-cancelled", testFlow, testTTL)
+	require.NoError(t, cancelledQueue.Add(cancelled))
+	cancelled.Finalize(context.Canceled)
+
+	liveFlow := flowcontrol.FlowKey{ID: "flow-b", Priority: testFlow.Priority}
+	liveQueue := h.addQueue(liveFlow)
+	require.NoError(t, liveQueue.Add(h.newTestItem("req-live", liveFlow, testTTL)))
+
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.2 }
+
+	h.processor.dispatchCycle(h.ctx)
+	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "a live request beside a cancelled one is still demand")
+}
+
+func TestBandHasWaitingRequests_DrainedQueueWithNilHead(t *testing.T) {
+	t.Parallel()
+	// A cleanup sweep drained the queue but has not updated its length yet.
+	drained := &fwkfcmocks.MockFlowQueueAccessor{FlowKeyV: testFlow, LenV: 1}
+	band := &fwkfcmocks.MockPriorityBandAccessor{
+		PriorityV: testFlow.Priority,
+		IterateQueuesFunc: func(callback func(flowcontrol.FlowQueueAccessor) bool) {
+			callback(drained)
+		},
+	}
+	assert.False(t, bandHasWaitingRequests(band), "a queue with no head has no waiting request")
 }
 
 func TestDispatchCycle_VictimNotStrictlyLower_NoReclamation(t *testing.T) {
