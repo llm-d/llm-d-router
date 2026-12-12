@@ -148,6 +148,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
+		metrics.Registry.MustRegister(llmdFlowControlEffectiveRequestBudget)
+		metrics.Registry.MustRegister(llmdFlowControlBudgetReplicas)
+		metrics.Registry.MustRegister(llmdFlowControlLocalInflightRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationRequests)
@@ -231,6 +234,9 @@ func Reset() {
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
+	llmdFlowControlEffectiveRequestBudget.Reset()
+	llmdFlowControlBudgetReplicas.Reset()
+	llmdFlowControlLocalInflightRequests.Reset()
 	llmdFlowControlCapacityUtilizationRequests.Reset()
 	llmdFlowControlCapacityUtilizationBytes.Reset()
 	llmdFlowControlGlobalCapacityUtilizationRequests.Reset()
@@ -820,6 +826,25 @@ func RecordFlowControlDetectorCapacity(detector, stage, unit string, capacity in
 // detector for a pipeline stage.
 func DeleteFlowControlDetectorCapacityStage(stage string) {
 	llmdFlowControlDetectorCapacity.DeletePartialMatch(prometheus.Labels{"stage": stage})
+}
+
+// RecordFlowControlRequestBudget records the per-endpoint request capacity a concurrency detector
+// enforces after dividing maxConcurrency across replicas, and the replica count it divided by.
+func RecordFlowControlRequestBudget(detector string, budget int64, replicas int) {
+	llmdFlowControlEffectiveRequestBudget.WithLabelValues(detector).Set(float64(budget))
+	llmdFlowControlBudgetReplicas.WithLabelValues(detector).Set(float64(replicas))
+}
+
+// RecordFlowControlLocalInflightRequests records the requests this replica has in flight on the
+// endpoints a concurrency detector evaluated for a pipeline stage.
+func RecordFlowControlLocalInflightRequests(detector, stage string, requests int64) {
+	llmdFlowControlLocalInflightRequests.WithLabelValues(detector, stage).Set(float64(requests))
+}
+
+// DeleteFlowControlLocalInflightRequestsStage removes the local in-flight request series of every
+// detector for a pipeline stage.
+func DeleteFlowControlLocalInflightRequestsStage(stage string) {
+	llmdFlowControlLocalInflightRequests.DeletePartialMatch(prometheus.Labels{"stage": stage})
 }
 
 // RecordFlowControlCapacityUtilizationRequests sets the request-count capacity utilization ratio

@@ -594,6 +594,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 			metrics.DeleteFlowControlPoolSaturation(p.poolName, part.name)
 			metrics.DeleteFlowControlDetectorSaturationStage(part.name)
 			metrics.DeleteFlowControlDetectorCapacityStage(part.name)
+			metrics.DeleteFlowControlLocalInflightRequestsStage(part.name)
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
 			continue
 		}
@@ -609,6 +610,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
 		metrics.DeleteFlowControlDetectorSaturationStage("")
 		metrics.DeleteFlowControlDetectorCapacityStage("")
+		metrics.DeleteFlowControlLocalInflightRequestsStage("")
 		metrics.DeleteFlowControlStaleEndpointsStage("")
 	}
 
