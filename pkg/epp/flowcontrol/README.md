@@ -70,6 +70,14 @@ Tuning knobs, all under the `flowControl:` config section:
   refused only by its own flow's limit gets 429 with reason `rejected-flow-limit`; a request refused
   by a full band or global limit gets `rejected-saturated`, even if its flow is also at its limit.
   With no endpoints, every capacity refusal is 503 `rejected-no-endpoints`.
+* Per-band `fairAdmission` (off by default, per replica): while the pool has endpoints and only the
+  band's `maxRequests` refuses an arrival, it evicts the last-added (insertion order) queued request of the flow with
+  the most live (uncancelled) queued requests if that flow holds at least two more than the arrival's
+  flow; the victim gets 429 `rejected-fair-admission`. It needs FCFS ordering, since under other
+  orderings the last-added request may be the most urgent, and a fairness policy other than
+  `weighted-fair-share`, since a victim chosen by count would undo the configured shares. Flow IDs
+  must be trusted: the gateway must stamp `x-llm-d-inference-fairness-id` on every request and strip
+  the deprecated alias, with `requestHandler.composeFairnessIDs` off, so no client can rotate IDs to evict others.
 * `defaultRequestTTL` — the queue-wait budget against a pool that has endpoints, and the other way a
   request is shed. Keep it under the client or gateway deadline, and size it to the time-to-first-token
   budget you are willing to spend waiting on a saturated pool. Priority-band entries and templates
@@ -137,9 +145,9 @@ cap bounds how many requests can be scheduled against one set of counts.
 
 ### Multiple active replicas
 
-Each active EPP replica runs its own flow controller. Queues, fairness accounting, and the queue
-capacity limits (global, per band, and per flow) are per replica, so N active replicas can together
-queue up to N times each limit.
+Each active EPP replica runs its own flow controller. Queues, fairness accounting, fair admission,
+and the queue capacity limits (global, per band, and per flow) are per replica, so N active replicas
+can together queue up to N times each limit.
 
 A replica dispatches queued requests while pool saturation, as reported by the saturation detector,
 is below the band's usage limit. `utilization-detector` reads model-server metrics, which count

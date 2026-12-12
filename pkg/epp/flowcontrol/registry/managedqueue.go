@@ -37,7 +37,8 @@ import (
 // wrapper does not keep its own copy; reads delegate to the queue. Registry aggregates are updated
 // with deltas measured from the queue's reported stats before and after each mutation, all within
 // the same critical section, so the aggregates are sums of true per-queue histories and cannot go
-// negative. There is no duplicated state and therefore no cross-copy invariant to enforce.
+// negative. Apart from the fair-admission length index (see queueLenIndex), there is no duplicated
+// state and therefore no cross-copy invariant to enforce.
 //
 // # Invariant Protection
 //
@@ -85,6 +86,7 @@ func newManagedQueue(
 	bandStats *occupancyStats,
 	registryStats *occupancyStats,
 	onActiveTransition func(mq *managedQueue, active bool),
+	lenIndex *queueLenIndex,
 ) *managedQueue {
 	mqLogger := logger.WithName("managed-queue").WithValues("flowKey", key)
 	mq := &managedQueue{
@@ -97,12 +99,27 @@ func newManagedQueue(
 		logger:             mqLogger,
 	}
 	mq.flowQueueAccessor = &flowQueueAccessor{mq: mq}
+	// lenIndex is set only in bands that enable fair admission; other bands use the queue undecorated.
+	if lenIndex != nil {
+		fq := &fairAdmissionQueue{SafeQueue: queue, mq: mq, index: lenIndex}
+		fq.byQueued.q, fq.byLive.q = fq, fq
+		mq.queue = fq
+	}
 	return mq
 }
 
 // FlowQueueAccessor returns a read-only, flow-aware view of this queue.
 func (mq *managedQueue) FlowQueueAccessor() flowcontrol.FlowQueueAccessor {
 	return mq.flowQueueAccessor
+}
+
+// evictNewest runs FlowRegistry.EvictNewest's commit on this queue of a fair-admission band.
+func (mq *managedQueue) evictNewest(arrival *fairAdmissionQueue, margin int, admit func() bool) (evicted flowcontrol.QueueItemAccessor, room bool) {
+	fq := mq.queue.(*fairAdmissionQueue)
+	mq.mu.Lock()
+	defer mq.mu.Unlock()
+	mq.applyAndPropagateLocked(func() { evicted, room = fq.evictNewest(arrival, margin, admit) })
+	return evicted, room
 }
 
 // Add enqueues an item into the underlying queue and propagates the measured statistics delta.

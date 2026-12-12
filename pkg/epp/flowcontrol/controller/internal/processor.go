@@ -139,6 +139,11 @@ type Processor struct {
 	// queue-capacity rejections. Only accessed from the Run goroutine.
 	drain *drainEstimator
 
+	// staleDropped holds the flows whose stale requests fair admission has dropped since sweep number staleDropSweep
+	// completed. Only accessed from the Run goroutine, so it needs no synchronization.
+	staleDropped   map[flowcontrol.FlowKey]struct{}
+	staleDropSweep uint64
+
 	// wg is used to wait for background tasks (cleanup sweep) to complete on shutdown.
 	wg             sync.WaitGroup
 	isShuttingDown atomic.Bool
@@ -148,6 +153,9 @@ type Processor struct {
 	// Written by both the main Run goroutine (enqueue, shutdown) and the runCleanupSweep goroutine (sweep),
 	// so each slot is an atomic to avoid a data race.
 	dropCounts [types.NumQueueOutcomes]atomic.Uint64
+
+	// sweeps counts completed cleanup sweeps. Written by the runCleanupSweep goroutine, read by Run.
+	sweeps atomic.Uint64
 }
 
 // regimeSample is one observation of the unavailability regime: whether the candidate pool was empty, and when that
@@ -193,6 +201,7 @@ func NewProcessor(
 		enqueueChan:          make(chan *FlowItem, enqueueChannelBufferSize),
 		reclamation:          reclamation,
 		drain:                newDrainEstimator(),
+		staleDropped:         make(map[flowcontrol.FlowKey]struct{}),
 	}
 	// Seeded so readers never handle a nil sample. The pool reads as non-empty until the first dispatch cycle observes
 	// otherwise, which keeps a request that arrives before that cycle on the saturation budget.
@@ -379,17 +388,20 @@ func (p *Processor) enqueue(item *FlowItem) {
 	// --- Capacity Check ---
 	// This check is safe because it is performed by the single-writer Run goroutine.
 	flowQueue := managedQ.FlowQueueAccessor()
-	ok, flowLimit, stats, err := p.hasCapacity(flowQueue, req.ByteSize())
+	limit, stats, err := p.checkCapacity(flowQueue, req.ByteSize())
 	if err != nil {
 		finalErr := fmt.Errorf("configuration error: failed to read capacity for priority %d: %v", key.Priority, err)
 		p.logger.Error(finalErr, "Rejecting request, capacity lookup failed", "flowKey", key, "requestID", req.ID())
 		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, finalErr))
 		return
 	}
-	if !ok {
+	if limit == limitBandRequests && !regime.empty && p.admitFairly(item, managedQ, regime) {
+		limit = limitNone
+	}
+	if limit != limitNone {
 		// When the pool has no endpoints, the queue is acting as a scale-from-zero waiting room. A capacity rejection in
 		// that state reflects genuine unavailability (surfaced as 503), not backpressure against a contended pool (429).
-		if p.regime.Load().empty {
+		if regime.empty {
 			p.logger.V(logutil.DEBUG).Info("Rejecting request, queue at capacity with no endpoints",
 				"flowKey", key, "requestID", req.ID(), "reqByteSize", req.ByteSize(),
 				"bandLen", stats.Band.Len, "bandCapacityRequests", stats.Band.CapacityRequests,
@@ -403,14 +415,14 @@ func (p *Processor) enqueue(item *FlowItem) {
 			rejectErr error
 			hint      time.Duration
 		)
-		if flowLimit {
+		if limit == limitFlow {
 			rejectErr = fmt.Errorf("%w: %w", types.ErrQueueAtCapacity, types.ErrFlowAtCapacity)
 		} else {
 			hint = p.drain.retryAfterHint(stats, key.Priority, req.ByteSize(), p.clock.Now())
 			rejectErr = &types.QueueCapacityError{RetryAfterHint: hint}
 		}
 		p.logger.V(logutil.DEBUG).Info("Rejecting request, queue at capacity",
-			"flowKey", key, "requestID", req.ID(), "reqByteSize", req.ByteSize(), "flowAtLimit", flowLimit,
+			"flowKey", key, "requestID", req.ID(), "reqByteSize", req.ByteSize(), "flowAtLimit", limit == limitFlow,
 			"retryAfterHint", hint,
 			"maxRequestsPerFlow", stats.MaxRequestsPerFlow, "maxBytesPerFlow", stats.MaxBytesPerFlow,
 			"bandLen", stats.Band.Len, "bandCapacityRequests", stats.Band.CapacityRequests,
@@ -435,34 +447,57 @@ func (p *Processor) enqueue(item *FlowItem) {
 		"flowKey", key, "requestID", req.ID())
 }
 
-// hasCapacity checks the global, priority-band, and per-flow queue limits.
+// capacityLimit names the queue limit that refuses an item.
+type capacityLimit int
+
+const (
+	limitNone capacityLimit = iota
+	// limitShared is a global limit, the band byte limit, or the band request limit while the flow is also at its own
+	// limit.
+	limitShared
+	// limitBandRequests is the band request limit with every other limit having room, the one limit that fair
+	// admission relieves.
+	limitBandRequests
+	// limitFlow is the flow's own per-flow limit with every global and band limit having room.
+	limitFlow
+)
+
+// checkCapacity checks the global, priority-band, and per-flow queue limits and names the one refusing the item.
 // This check reflects actual resource utilization, including "zombie" items (finalized but unswept), to prevent
 // physical resource overcommitment.
-// flowLimit reports that the flow's own per-flow limit is the only limit refusing the item.
 // A non-nil error means the capacity could not be read (the priority band is not configured), not that capacity is
 // exhausted.
-func (p *Processor) hasCapacity(flowQueue flowcontrol.FlowQueueAccessor, itemByteSize uint64) (ok, flowLimit bool, snapshot contracts.CapacitySnapshot, err error) {
-	snapshot, err = p.registry.CapacitySnapshot(flowQueue.FlowKey().Priority)
+func (p *Processor) checkCapacity(
+	flowQueue flowcontrol.FlowQueueAccessor,
+	itemByteSize uint64,
+) (capacityLimit, contracts.CapacitySnapshot, error) {
+	snapshot, err := p.registry.CapacitySnapshot(flowQueue.FlowKey().Priority)
 	if err != nil {
-		return false, false, snapshot, err
+		return limitShared, snapshot, err
 	}
 	global, band := snapshot.Global, snapshot.Band
 	if global.CapacityBytes > 0 && global.ByteSize+itemByteSize > global.CapacityBytes {
-		return false, false, snapshot, nil
+		return limitShared, snapshot, nil
 	}
 	if global.CapacityRequests > 0 && global.Len+1 > global.CapacityRequests {
-		return false, false, snapshot, nil
+		return limitShared, snapshot, nil
 	}
 	if band.CapacityBytes > 0 && band.ByteSize+itemByteSize > band.CapacityBytes {
-		return false, false, snapshot, nil
-	}
-	if band.CapacityRequests > 0 && band.Len+1 > band.CapacityRequests {
-		return false, false, snapshot, nil
+		return limitShared, snapshot, nil
 	}
 	// Read the flow's occupancy once: only Run adds items, but the cleanup sweep can remove finalized ones concurrently,
 	// and the reported reason must match this decision.
-	flowLimit = flowAtLimit(snapshot, flowQueue, itemByteSize)
-	return !flowLimit, flowLimit, snapshot, nil
+	flowLimit := flowAtLimit(snapshot, flowQueue, itemByteSize)
+	if band.CapacityRequests > 0 && band.Len+1 > band.CapacityRequests {
+		if flowLimit {
+			return limitShared, snapshot, nil
+		}
+		return limitBandRequests, snapshot, nil
+	}
+	if flowLimit {
+		return limitFlow, snapshot, nil
+	}
+	return limitNone, snapshot, nil
 }
 
 // flowAtLimit reports whether admitting an item of itemByteSize would exceed the flow's own per-flow request or byte
@@ -477,6 +512,49 @@ func flowAtLimit(snapshot contracts.CapacitySnapshot, flowQueue flowcontrol.Flow
 		return used > limit || itemByteSize > limit-used
 	}
 	return false
+}
+
+// fairAdmissionMargin is how many more live queued requests the longest flow must hold than the arriving request's flow
+// before fair admission evicts from it. A margin of one would let two flows trade places on alternate arrivals.
+const fairAdmissionMargin = 2
+
+// admitFairly relieves only the band's request limit. Other limits can only relax while Run is admitting this item:
+// only Run adds, and the band configuration is immutable. The commit checks indexed room and the live margin once.
+func (p *Processor) admitFairly(item *FlowItem, arrival contracts.ManagedQueue, regime *regimeSample) bool {
+	key := arrival.FlowQueueAccessor().FlowKey()
+	// Dropping cancelled and expired requests from the longest queued flow can free a slot before eviction. This scan
+	// runs on Run and delays dispatch, so each flow is scanned at most once per cleanup sweep.
+	if candidate := p.registry.FairAdmissionLongestQueue(key.Priority); candidate != nil {
+		if sweep := p.sweeps.Load(); sweep != p.staleDropSweep {
+			clear(p.staleDropped)
+			p.staleDropSweep = sweep
+		}
+		candidateKey := candidate.FlowQueueAccessor().FlowKey()
+		if _, done := p.staleDropped[candidateKey]; !done {
+			p.staleDropped[candidateKey] = struct{}{}
+			p.dropStale(candidate, p.clock.Now(), regime, expiryError(regime.empty), p.logger)
+		}
+	}
+	// admit runs under the band index lock; it only reads the arrival's atomic final state.
+	evicted, room := p.registry.EvictNewest(arrival, fairAdmissionMargin, func() bool { return item.FinalState() == nil })
+	if room {
+		return true
+	}
+	if evicted == nil {
+		return false
+	}
+	victim, ok := evicted.(*FlowItem)
+	if !ok {
+		p.logger.Error(fmt.Errorf("unexpected queue item type %T", evicted), "Invariant violation: fair admission removed a non-FlowItem",
+			"flowKey", key)
+		return false
+	}
+	p.finalizeAndRecordDrop(victim, fmt.Errorf("%w: %w", types.ErrEvicted, types.ErrFairAdmissionEvicted))
+	victim.ReleaseRequestBody()
+	p.logger.V(logutil.DEBUG).Info("Removed queued request for fair admission",
+		"victimFlowKey", victim.OriginalRequest().FlowKey(), "victimRequestID", victim.OriginalRequest().ID(),
+		"flowKey", key, "outcome", victim.FinalState().Outcome)
+	return true
 }
 
 // recordCapacityUtilization emits occupancy/effective-capacity ratio gauges per priority band (aggregated over every
@@ -863,42 +941,55 @@ func (p *Processor) sweepFinalizedItems() {
 	expiryErr := expiryError(regime.empty)
 
 	processFn := func(managedQ contracts.ManagedQueue, logger logr.Logger) {
-		predicate := func(itemAcc flowcontrol.QueueItemAccessor) bool {
-			item, ok := itemAcc.(*FlowItem)
-			if !ok {
-				// Nothing to finalize on an unknown type; leave it for the queue that owns it.
-				return false
-			}
-			if item.FinalState() != nil {
-				return true
-			}
-			if !isExpired(item, now, regime, p.noEndpointRequestTTL) {
-				return false
-			}
-			// Finalizing here rather than in a separate pass keeps expiry to a single scan. Finalization is
-			// idempotent, and an item finalized but not removed is the same zombie state the sweep already
-			// tolerates, so a queue that declines the removal costs nothing beyond a later sweep.
-			item.FinalizeWithError(expiryErr)
-			logger.V(logutil.TRACE).Info("Evicted item, queue-wait budget exhausted.",
-				"requestID", item.OriginalRequest().ID(), "outcome", item.FinalState().Outcome,
-				"poolEmpty", regime.empty)
-			return true
-		}
-		removedItems := managedQ.Cleanup(predicate)
-		if len(removedItems) > 0 {
-			for _, itemAcc := range removedItems {
-				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {
-					fi.ReleaseRequestBody()
-					if fi.FinalState() != nil {
-						p.recordDrop(fi.FinalState().Outcome)
-					}
-				}
-			}
-			logger.V(logutil.TRACE).Info("Swept finalized items and released capacity.",
-				"count", len(removedItems))
+		if n := p.dropStale(managedQ, now, regime, expiryErr, logger); n > 0 {
+			logger.V(logutil.TRACE).Info("Swept finalized items and released capacity.", "count", n)
 		}
 	}
 	p.processAllQueuesConcurrently("sweepFinalizedItems", processFn)
+	p.sweeps.Add(1)
+}
+
+// dropStale removes the queue's stale items: items finalized while queued, and items whose queue-wait budget in regime
+// has run out at now, which it finalizes with expiryErr. It releases each removed item's request body, records its
+// outcome, and returns how many it removed. Both the cleanup sweep and fair admission use it, so they agree on which
+// items hold slots they should not.
+func (p *Processor) dropStale(
+	managedQ contracts.ManagedQueue,
+	now time.Time,
+	regime *regimeSample,
+	expiryErr error,
+	logger logr.Logger,
+) int {
+	removedItems := managedQ.Cleanup(func(itemAcc flowcontrol.QueueItemAccessor) bool {
+		item, ok := itemAcc.(*FlowItem)
+		if !ok {
+			// Nothing to finalize on an unknown type; leave it for the queue that owns it.
+			return false
+		}
+		if item.FinalState() != nil {
+			return true
+		}
+		if !isExpired(item, now, regime, p.noEndpointRequestTTL) {
+			return false
+		}
+		// Finalizing here rather than in a separate pass keeps expiry to a single scan. Finalization is
+		// idempotent, and an item finalized but not removed is the same zombie state the sweep already
+		// tolerates, so a queue that declines the removal costs nothing beyond a later sweep.
+		item.FinalizeWithError(expiryErr)
+		logger.V(logutil.TRACE).Info("Evicted item, queue-wait budget exhausted.",
+			"requestID", item.OriginalRequest().ID(), "outcome", item.FinalState().Outcome,
+			"poolEmpty", regime.empty)
+		return true
+	})
+	for _, itemAcc := range removedItems {
+		if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {
+			fi.ReleaseRequestBody()
+			if fi.FinalState() != nil {
+				p.recordDrop(fi.FinalState().Outcome)
+			}
+		}
+	}
+	return len(removedItems)
 }
 
 // isExpired reports whether item has exhausted the queue-wait budget in force. A zero budget disables eviction in
