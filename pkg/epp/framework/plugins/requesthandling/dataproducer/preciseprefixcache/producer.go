@@ -25,6 +25,7 @@ import (
 	"maps"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -138,7 +139,10 @@ type Producer struct {
 	speculativeLifecycleRelease bool
 	seedDecode                  bool
 
-	blockSizeTokens int
+	blockSizeTokens  atomic.Int64
+	tokenProcessor   kvblock.TokenProcessor
+	ownedPool        *kvevents.Pool
+	blockSizeTracker *blockSizeTracker
 
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
@@ -252,7 +256,7 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 	if err != nil {
 		return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
 	}
-	if pools != nil && parameters.SpeculativeIndexing && pools.MinLoadTokens() > p.blockSizeTokens {
+	if pools != nil && parameters.SpeculativeIndexing && pools.MinLoadTokens() > p.currentBlockSize() {
 		return nil, errors.New("speculativeIndexing requires a shared CPU minimum load of at most one router block")
 	}
 	if source != nil {
@@ -261,7 +265,7 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		}
 	}
 	if pools != nil {
-		err = pools.AddConsumer(p.TypedName(), p.poolEvents, p.blockSizeTokens)
+		err = pools.AddConsumer(p.TypedName(), p.poolEvents, p.currentBlockSize())
 		if err != nil {
 			return nil, fmt.Errorf("bind shared CPU source: %w", err)
 		}
@@ -282,6 +286,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 // ResponseBodyProcessor hook for SpeculativeLifecycleRelease should construct
 // the plugin via PluginFactory.
 func New(ctx context.Context, name string, config PluginConfig) (*Producer, error) {
+	//nolint:staticcheck // SA1019: checking deprecated BlockSize to detect explicit configuration.
+	autoBlockSize := config.TokenProcessorConfig == nil ||
+		(config.TokenProcessorConfig.BlockSizeTokens == 0 && config.TokenProcessorConfig.BlockSize == 0)
 	if config.TokenProcessorConfig == nil {
 		config.TokenProcessorConfig = kvblock.DefaultTokenProcessorConfig()
 	}
@@ -312,6 +319,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 
 	shared := config.KVEventsSourceRef != ""
 	var sharedEvents *kvevents.Pool
+	var ownedPool *kvevents.Pool
 	var subscribersManager *kvevents.SubscriberManager
 	if shared {
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
@@ -331,6 +339,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KV-events pool: %w", err)
 		}
+		ownedPool = pool
 		indexer.SetCacheFormats(pool.CacheFormats())
 		pool.SetEventFreshness(indexer.EventFreshness())
 		pool.Start(ctx)
@@ -368,11 +377,15 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	}
 
 	prefixmetrics.Register()
+	prefixmetrics.SetBlockSizeMismatchEndpoints(name, PluginType, 0)
 
+	initialBlockSize := tokenProcessor.BlockSize()
 	producer := &Producer{
 		typedName:                   plugin.TypedName{Type: PluginType, Name: name},
 		kvCacheIndexer:              indexer,
 		sharedEvents:                sharedEvents,
+		ownedPool:                   ownedPool,
+		tokenProcessor:              tokenProcessor,
 		kvEventsConfig:              config.KVEventsConfig,
 		podSelector:                 podSelector,
 		dk:                          attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
@@ -380,13 +393,14 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		speculative:                 speculative,
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
-		blockSizeTokens:             tokenProcessor.BlockSize(),
+		blockSizeTracker:            newBlockSizeTracker(autoBlockSize, initialBlockSize),
 		subscriberCtx:               ctx,
 	}
 	if config.SharedCPUEventsSourceRef != "" {
 		producer.poolEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 		producer.poolEvents.SetEventFreshness(indexer.EventFreshness())
 	}
+	producer.blockSizeTokens.Store(int64(initialBlockSize))
 	if subscribersManager != nil {
 		producer.subscribersManager = subscribersManager
 	}
@@ -438,7 +452,7 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 		MaxSubscribers:      maxDumpSubscribers,
 		SpeculativeIndexing: p.speculative != nil,
 		SpeculativeBlocks:   speculativeBlocks,
-		BlockSizeTokens:     p.blockSizeTokens,
+		BlockSizeTokens:     p.currentBlockSize(),
 	})
 }
 
@@ -537,11 +551,13 @@ func (p *Producer) Produce(ctx context.Context,
 		return nil
 	}
 
+	p.reconcileEndpointBlockSizes(ctx, endpoints)
+
 	maskMM := hasLabeledMMFeatures(request)
 	// Fast path: all candidate endpoints share one CacheFormat. Split into a
 	// format map only when a second distinct format is seen.
 	all := make([]endpointWithPodID, 0, len(endpoints))
-	firstFormat := kvblock.CacheFormat{BlockSize: p.blockSizeTokens}
+	firstFormat := kvblock.CacheFormat{BlockSize: p.currentBlockSize()}
 	var multiGroups map[kvblock.CacheFormat][]endpointWithPodID
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
@@ -659,7 +675,7 @@ func (p *Producer) finishProduce(request *scheduling.InferenceRequest, span trac
 		if mmTracked {
 			span.SetAttributes(
 				mmMatchedBlocksKey.Int(maxMMMatch),
-				mmTotalBlocksKey.Int(totalMMBlocks(request, p.blockSizeTokens)),
+				mmTotalBlocksKey.Int(totalMMBlocks(request, p.currentBlockSize())),
 			)
 		}
 	}
@@ -680,11 +696,15 @@ func (p *Producer) accumulateResult(state *bestAvailableState, id datalayer.ID, 
 	state.maxGPUCachedTokens = max(state.maxGPUCachedTokens, gpu)
 	state.maxConfirmedTokens = max(state.maxConfirmedTokens, confirmedCachedTokens(info))
 	blockSize := info.BlockSizeTokens()
-	*totalBlocks = max(*totalBlocks, info.TotalBlocks()*blockSize/p.blockSizeTokens)
-	*maxMatch = max(*maxMatch, info.MatchBlocks()*blockSize/p.blockSizeTokens)
+	currentBlockSize := p.currentBlockSize()
+	if currentBlockSize <= 0 {
+		currentBlockSize = blockSize
+	}
+	*totalBlocks = max(*totalBlocks, info.TotalBlocks()*blockSize/currentBlockSize)
+	*maxMatch = max(*maxMatch, info.MatchBlocks()*blockSize/currentBlockSize)
 	if mm := info.MM(); mm != nil {
 		*mmTracked = true
-		*maxMMMatch = max(*maxMMMatch, mm.MatchBlocks*blockSize/p.blockSizeTokens)
+		*maxMMMatch = max(*maxMMMatch, mm.MatchBlocks*blockSize/currentBlockSize)
 	}
 }
 
@@ -706,7 +726,7 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	perPromptServable []int, format kvblock.CacheFormat,
 ) (formatMatchAggregate, error) {
 	endpointSet := extractEndpointSet(endpoints)
-	if p.sharedCPU != nil && format.BlockSize == p.blockSizeTokens && !format.Bigram && !format.MaskMMTokens &&
+	if p.sharedCPU != nil && format.BlockSize == p.currentBlockSize() && !format.Bigram && !format.MaskMMTokens &&
 		request.Body.TokenizedRequest.CacheSalt == "" && !hasLabeledMMFeatures(request) {
 		version := p.sharedCPU.Version()
 		var readers map[string]kvcache.SharedCPUReader

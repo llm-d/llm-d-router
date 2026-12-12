@@ -693,6 +693,16 @@ func (p *Pool) Shutdown(ctx context.Context) {
 	logger.Info("event processing pool shut down.")
 }
 
+// ResetPod enqueues a reset for podIdentifier on its assigned worker shard so
+// indexed entries, dedup state, and partial-block anchors clear in order with
+// incoming events. No-op for pools without worker queues (index consumers).
+func (p *Pool) ResetPod(podIdentifier string) {
+	if p == nil || len(p.queues) == 0 || podIdentifier == "" {
+		return
+	}
+	p.dispatch(&RawMessage{SourceEndpoint: podIdentifier, reset: true})
+}
+
 // AddTask is called by the subscriber to add a message to the processing queue.
 // It records the message when event recording is configured, then dispatches
 // it to a queue. Config.MaxQueueDepth does not apply to it.
@@ -1515,11 +1525,10 @@ func eventBatchTime(timestamp float64) (time.Time, bool) {
 // Every engine block of the event is recorded as an anchor for later stores.
 func (p *Pool) anchoredStore(
 	ctx context.Context, index *batchIndex, ev *BlockStoredEvent, specKind KVCacheSpecKind, groupMeta kvblock.GroupMetadata,
-	engineKeys []kvblock.BlockHash, podEntries []kvblock.PodEntry, scope blockScope, modelSeed uint64, modelName string,
+	engineKeys []kvblock.BlockHash, podEntries []kvblock.PodEntry, scope blockScope, modelSeed uint64, modelName string, canonical int,
 ) {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 	podIdentifier := scope.podIdentifier
-	canonical := p.tokenProcessor.BlockSize()
 	size := engineBlockSize(ev)
 
 	var features []*kvblock.BlockExtraFeatures
@@ -1583,6 +1592,9 @@ func (p *Pool) anchoredStore(
 	if err != nil {
 		debugLogger.Error(err, "Failed to generate request keys",
 			"podIdentifier", podIdentifier, "effectiveModelName", modelName)
+		return
+	}
+	if p.tokenProcessor.BlockSize() != canonical {
 		return
 	}
 
@@ -1762,9 +1774,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				switch size := p.windowStoreBlockSize(podIdentifier, ev); {
 				case !p.windowGroup(podIdentifier, ev.GroupIdx):
 					reason = "unknown_sliding_window"
-				case size > 0 && size < p.tokenProcessor.BlockSize():
+				case size > 0 && size < canonicalBlockSize:
 					reason = "incomplete_canonical_block"
-				case size > p.tokenProcessor.BlockSize():
+				case size > canonicalBlockSize:
 					// GetRequestKey resolves an engine block to the last of the
 					// canonical blocks it covers, so a larger engine block would
 					// mark only that one.
@@ -1808,7 +1820,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if canAnchor {
-				p.anchoredStore(ctx, prefixIndex, ev, specKind, groupMeta, engineKeys, podEntries, storeScope, modelSeed, effectiveModelName)
+				p.anchoredStore(ctx, prefixIndex, ev, specKind, groupMeta, engineKeys, podEntries, storeScope, modelSeed, effectiveModelName, canonicalBlockSize)
 				continue
 			}
 
@@ -1833,7 +1845,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Engine blocks smaller than the canonical block that end mid
 					// canonical block yield no request key, so their hashes stay
 					// unmapped and a child naming one as parent cannot resolve it.
-					if subCanonicalStore(ev, p.tokenProcessor.BlockSize()) {
+					if subCanonicalStore(ev, canonicalBlockSize) {
 						reason := skipReason(err, reasonUnresolvedSubCanonicalParent)
 						metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
@@ -1888,13 +1900,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// granularity. ParseRawExtraKeys returns one entry per engine block, but
 			// TokensToKVBlockKeys expects one entry per canonical block.
 			if extraFeatures != nil && ev.LookaheadToken == nil {
-				canonicalBlockCount := len(ev.Tokens) / p.tokenProcessor.BlockSize()
+				canonicalBlockCount := len(ev.Tokens) / canonicalBlockSize
 				if canonicalBlockCount == 0 {
 					// Tokens don't fill a complete canonical block; no realignment needed
 					// since TokensToKVBlockKeys will produce zero keys anyway.
 					extraFeatures = nil
 				} else {
-					extraFeatures = realignExtraFeatures(extraFeatures, p.tokenProcessor.BlockSize(), len(ev.Tokens))
+					extraFeatures = realignExtraFeatures(extraFeatures, canonicalBlockSize, len(ev.Tokens))
 				}
 			}
 
@@ -1938,6 +1950,12 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			if err != nil {
 				debugLogger.Error(err, "Failed to generate request keys",
 					"podIdentifier", podIdentifier, "effectiveModelName", effectiveModelName)
+				continue
+			}
+
+			if ev.LookaheadToken == nil && p.tokenProcessor.BlockSize() != canonicalBlockSize {
+				// Canonical block size updated concurrently while this event was
+				// in flight; drop it rather than indexing mixed-geometry keys.
 				continue
 			}
 

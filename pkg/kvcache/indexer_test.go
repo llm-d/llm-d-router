@@ -46,6 +46,10 @@ func (m *mockTokenProcessor) BlockSize() int {
 	return 16
 }
 
+func (m *mockTokenProcessor) SetBlockSize(_ int) error {
+	return nil
+}
+
 func (m *mockTokenProcessor) TokensToBigramKVBlockKeys(
 	parent kvblock.BlockHash, tokens []uint32, _ int, model string, extra []*kvblock.BlockExtraFeatures,
 ) ([]kvblock.BlockHash, error) {
