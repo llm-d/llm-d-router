@@ -1,0 +1,5 @@
+{{ include "llm-d-coordinator.validations" . }}
+{{ include "llm-d-coordinator.configmap" . }}
+{{ include "llm-d-coordinator.deployment" . }}
+{{ include "llm-d-coordinator.service" . }}
+{{ include "llm-d-coordinator.service-monitor" . }}
