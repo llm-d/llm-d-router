@@ -19,7 +19,6 @@ package proxy
 import (
 	"context"
 	"fmt"
-	"math"
 	"net"
 	"os"
 	"strconv"
@@ -28,6 +27,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/singleflight"
+
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 )
 
 // envMoRIIODNSResolveTTLSeconds overrides the peer-IP re-resolution TTL (in
@@ -50,21 +51,13 @@ const defaultResolveTTL = 30 * time.Second
 // timeout the resolver falls back to the last-known-good IP (or the raw spec).
 const defaultResolveTimeout = 5 * time.Second
 
-// secondsToDuration converts a positive number of seconds to a duration,
-// clamping to the largest representable value. Scaling first would overflow
-// time.Duration for a very large value and wrap it to a negative one.
-func secondsToDuration(secs int) time.Duration {
-	const maxSecs = int64(math.MaxInt64) / int64(time.Second)
-	return time.Duration(min(int64(secs), maxSecs)) * time.Second
-}
-
 // resolveTTLFromEnv returns the configured re-resolution TTL, honoring
 // MORIIO_DNS_RESOLVE_TTL_SECONDS when set to a positive integer and falling
 // back to defaultResolveTTL otherwise.
 func resolveTTLFromEnv() time.Duration {
 	if v := os.Getenv(envMoRIIODNSResolveTTLSeconds); v != "" {
 		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-			return secondsToDuration(secs)
+			return clamp.Seconds(secs)
 		}
 	}
 	return defaultResolveTTL
@@ -76,7 +69,7 @@ func resolveTTLFromEnv() time.Duration {
 func resolveTimeoutFromEnv() time.Duration {
 	if v := os.Getenv(envMoRIIODNSResolveTimeoutSeconds); v != "" {
 		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-			return secondsToDuration(secs)
+			return clamp.Seconds(secs)
 		}
 	}
 	return defaultResolveTimeout

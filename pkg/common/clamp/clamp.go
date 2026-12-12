@@ -18,7 +18,10 @@ limitations under the License.
 // wrapping, for sites where the value is expected to stay in range but the compiler cannot prove it.
 package clamp
 
-import "math"
+import (
+	"math"
+	"time"
+)
 
 // Uint64 converts a signed integer to uint64, clamping to 0 instead of wrapping if v is negative.
 func Uint64[T int | int32 | int64](v T) uint64 {
@@ -54,4 +57,13 @@ func Uint32[T int | int32 | int64](v T) uint32 {
 		return math.MaxUint32
 	}
 	return uint32(v)
+}
+
+// MaxDurationSeconds is the largest whole number of seconds a time.Duration can hold.
+const MaxDurationSeconds = int64(math.MaxInt64) / int64(time.Second)
+
+// Seconds converts a non-negative number of seconds to a time.Duration, clamping to
+// MaxDurationSeconds instead of letting the multiplication overflow and wrap negative.
+func Seconds[T int | int32 | int64](secs T) time.Duration {
+	return time.Duration(min(int64(secs), MaxDurationSeconds)) * time.Second
 }
