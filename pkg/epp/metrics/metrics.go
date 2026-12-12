@@ -898,8 +898,9 @@ func RecordFlowControlRevocationConfirmationDuration(inferencePool string, durat
 // the queue size/bytes gauges negative until the flow's next collection deletes the series again.
 func DeleteFlowControlFlowSeries(fairnessID, priority string) {
 	// The overflow value aggregates every capped-out fairness ID, so a flow whose client-chosen ID
-	// equals it must not delete the shared series.
-	if fairnessID == metricsutil.OverflowValue {
+	// equals it must not delete the shared series. Any other ID the cap did not admit was recorded
+	// under the overflow value and has no series to scan for.
+	if fairnessID == metricsutil.OverflowValue || !metricsutil.FairnessIDAdmitted(fairnessID) {
 		return
 	}
 	labels := prometheus.Labels{"fairness_id": fairnessID, "priority": priority}
