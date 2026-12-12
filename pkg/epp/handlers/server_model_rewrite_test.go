@@ -22,15 +22,27 @@ import (
 	"strings"
 	"testing"
 
+	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/api/httpbody"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -55,9 +67,12 @@ type modelRewriteDirector struct {
 	mockDirector
 }
 
-func (d *modelRewriteDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *modelRewriteDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
 	reqCtx.IncomingModelName = modelRewriteIncoming
 	reqCtx.TargetModelName = modelRewriteTarget
+	if body != nil {
+		reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
+	}
 	return reqCtx, nil
 }
 
@@ -198,4 +213,194 @@ func TestStreamedResponseFlushesModelRewriteCarryBeforeTrailers(t *testing.T) {
 	require.NoError(t, server.Process(srv))
 
 	require.Equal(t, modelRewriteUpstreamStream[:cut], string(forwardedBody(srv.sentResponses)))
+}
+
+// gRPC responses carry length-prefixed binary frames, so raw JSON byte replacement
+// would corrupt frame and protobuf lengths or split frames on a trailing quote byte.
+func TestProcess_SkipsModelNameRewriteForGRPCResponses(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	vllmReq := grpctest.Frame(t, &vllmpb.GenerateRequest{
+		Model:  modelRewriteIncoming,
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+	})
+	vllmRespWithModelText := &vllmpb.GenerateResponse{
+		Outputs: &vllmpb.SequenceOutput{
+			Text:      `{"model":"` + modelRewriteTarget + `"}`,
+			NumTokens: 1,
+		},
+	}
+	vllmRespTrailingQuote := &vllmpb.GenerateResponse{
+		Outputs: &vllmpb.SequenceOutput{
+			Text: `quote:"`,
+		},
+	}
+	// Verify the trailing byte of the serialized frame is '"' (0x22) so any
+	// active carry buffer would split the frame across chunks.
+	trailingQuoteFrame := grpctest.Frame(t, vllmRespTrailingQuote)
+	require.Equal(t, byte('"'), trailingQuoteFrame[len(trailingQuoteFrame)-1])
+
+	vertexReq := grpctest.Frame(t, &aiplatformpb.ChatCompletionsRequest{
+		HttpBody: &httpbody.HttpBody{
+			ContentType: reqcommon.ContentTypeJSON,
+			Data:        []byte(`{"model":"` + modelRewriteIncoming + `","messages":[{"role":"user","content":"hi"}]}`),
+		},
+	})
+	vertexResp := &httpbody.HttpBody{
+		ContentType: reqcommon.ContentTypeJSON,
+		Data:        []byte(`{"id":"1","model":"` + modelRewriteTarget + `","choices":[]}`),
+	}
+
+	registry := NewParserRegistry([]fwkrh.Parser{
+		vllminference.NewVllmInferenceParser(),
+		vertexai.NewVertexAIParser(),
+	}, logr.Discard())
+
+	tests := []struct {
+		name        string
+		path        string
+		reqBody     []byte
+		contentType string
+		chunks      [][]byte
+		wantMsgs    []proto.Message
+	}{
+		{
+			name:        "unary_vllm_generate",
+			path:        vllmpb.Inference_Generate_FullMethodName,
+			reqBody:     vllmReq,
+			contentType: grpcframe.MediaType,
+			chunks:      [][]byte{grpctest.Frame(t, vllmRespWithModelText)},
+			wantMsgs:    []proto.Message{vllmRespWithModelText},
+		},
+		{
+			name:        "streaming_vllm_generate_stream",
+			path:        vllmpb.Inference_GenerateStream_FullMethodName,
+			reqBody:     vllmReq,
+			contentType: grpcframe.MediaType + "+proto",
+			chunks:      [][]byte{trailingQuoteFrame, grpctest.Frame(t, vllmRespWithModelText)},
+			wantMsgs:    []proto.Message{vllmRespTrailingQuote, vllmRespWithModelText},
+		},
+		{
+			name:        "unary_vertexai_httpbody",
+			path:        "/google.cloud.aiplatform.v1beta1.PredictionService/ChatCompletions",
+			reqBody:     vertexReq,
+			contentType: grpcframe.MediaType,
+			chunks:      [][]byte{grpctest.Frame(t, vertexResp)},
+			wantMsgs:    []proto.Message{vertexResp},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := []*extProcPb.ProcessingRequest{
+				newRequestHeaders(map[string]string{
+					":path":                     tc.path,
+					reqcommon.HeaderContentType: grpcframe.MediaType,
+				}),
+				{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: tc.reqBody, EndOfStream: true},
+				}},
+				{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+						{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+						{Key: reqcommon.HeaderContentType, RawValue: []byte(tc.contentType)},
+					}}},
+				}},
+			}
+			for _, chunk := range tc.chunks {
+				reqs = append(reqs, modelRewriteResponseBody(chunk, false))
+			}
+			reqs = append(reqs, &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_ResponseTrailers{
+					ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+						{Key: grpcframe.HeaderStatus, RawValue: []byte(grpcframe.StatusOK)},
+					}}},
+				},
+			})
+
+			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
+			server := NewStreamingServer(nil, &modelRewriteDirector{}, registry, 0)
+			require.NoError(t, server.Process(srv))
+
+			gotChunks := forwardedBodies(srv.sentResponses)
+			require.Len(t, gotChunks, len(tc.chunks), "gRPC response chunks must forward without carry buffering or extra trailer flush")
+			for i, wantChunk := range tc.chunks {
+				require.Equal(t, wantChunk, []byte(gotChunks[i]), "chunk %d bytes must remain unmodified", i)
+
+				payload, err := grpcframe.ParsePayload([]byte(gotChunks[i]))
+				require.NoError(t, err, "chunk %d must remain a valid gRPC frame", i)
+				gotMsg := tc.wantMsgs[i].ProtoReflect().New().Interface()
+				require.NoError(t, proto.Unmarshal(payload, gotMsg))
+				require.Empty(t, cmp.Diff(tc.wantMsgs[i], gotMsg, protocmp.Transform()))
+			}
+		})
+	}
+}
+
+func TestProcess_SkipsModelNameRewriteForBinaryHTTPResponses(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	nonStreamReq := []byte(`{"model":"` + modelRewriteIncoming + `","input":"hello"}`)
+	streamReq := []byte(`{"model":"` + modelRewriteIncoming + `","input":"hello","stream_format":"audio"}`)
+	chunk1 := []byte("\x00\x01binary-audio\"")
+	chunk2 := []byte(`{"model":"` + modelRewriteTarget + `"}` + "\xff\xfe")
+	combined := string(chunk1) + string(chunk2)
+
+	tests := []struct {
+		name        string
+		reqBody     []byte
+		contentType string
+		wantChunks  []string
+	}{
+		{
+			name:        "audio_mpeg_non_streaming",
+			reqBody:     nonStreamReq,
+			contentType: "audio/mpeg",
+			wantChunks:  []string{combined},
+		},
+		{
+			name:        "audio_pcm_streaming",
+			reqBody:     streamReq,
+			contentType: "audio/pcm",
+			wantChunks:  []string{string(chunk1), string(chunk2)},
+		},
+		{
+			name:        "octet_stream_non_streaming",
+			reqBody:     nonStreamReq,
+			contentType: "application/octet-stream",
+			wantChunks:  []string{combined},
+		},
+	}
+
+	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := []*extProcPb.ProcessingRequest{
+				newRequestHeaders(map[string]string{
+					":path":                     reqcommon.PathAudioSpeech,
+					reqcommon.HeaderContentType: reqcommon.ContentTypeJSON,
+				}),
+				{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: tc.reqBody, EndOfStream: true},
+				}},
+				{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+						{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+						{Key: reqcommon.HeaderContentType, RawValue: []byte(tc.contentType)},
+					}}},
+				}},
+				modelRewriteResponseBody(chunk1, false),
+				modelRewriteResponseBody(chunk2, true),
+			}
+
+			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
+			server := NewStreamingServer(nil, &modelRewriteDirector{}, registry, 0)
+			require.NoError(t, server.Process(srv))
+			require.Equal(t, tc.wantChunks, forwardedBodies(srv.sentResponses))
+		})
+	}
 }
